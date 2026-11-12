@@ -56,9 +56,15 @@ class SongListPane : public QWidget {
   // row arguments are per tab: `currentMusicRow`/`currentSfxRow` are each tab's selected row (the caller
   // passes `musicRow()`/`soundEffectRow()` back on a refresh, which is how per-tab selection survives),
   // and `activeMusicRow`/`activeSfxRow` are the rows the LOADED song is, for the "[Active]" marker.
+  //
+  // `musicSubtitles` is optional and parallel to `catalog.music`: the row's SECONDARY text, shown in the info
+  // column's FILE row and appended to the row's tooltip while the list itself stays a list of names (the N64
+  // ROM route titles a row from a companion USF rip and keeps the set blob's own "seq_103.aseq" as secondary
+  // text, user report 2026-11-12). A shorter/empty vector is the ordinary case: no second line anywhere.
   void setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
                        const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
-                       int currentMusicRow, int activeMusicRow, int currentSfxRow, int activeSfxRow);
+                       int currentMusicRow, int activeMusicRow, int currentSfxRow, int activeSfxRow,
+                       const std::vector<std::string>& musicSubtitles = {});
 
   [[nodiscard]] int selectedRow() const;
   [[nodiscard]] int currentRow() const;
@@ -170,6 +176,10 @@ class SongListPane : public QWidget {
   // setNesSongs), which must keep behaving exactly as before while the shell is migrated.
   akseq::collection::SongCatalog catalog_{};
   bool hasCatalog_ = false;
+  // THE MUSIC ROWS' SECONDARY TEXT (parallel to `catalog_.music`), empty strings where a row has none. Set only
+  // by the caller that has it (the N64 ROM route's companion-USF titles); every other route passes nothing and
+  // the info column's FILE row stays empty exactly as before.
+  std::vector<std::string> musicSubtitles_;
   akseq::collection::SongKind activeKind_ = akseq::collection::SongKind::Music;
   // Per tab, indexed by `songListTabIndex`: the remembered selection and the loaded row ([Active]).
   std::array<int, 2> tabRow_{-1, -1};

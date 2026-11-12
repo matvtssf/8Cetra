@@ -1887,7 +1887,7 @@ std::vector<std::string> sm64FullSetReport() {
       "bank: SM64 .ctl/.tbl: 1 ALSeqFile bank record(s) parsed",
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); gBankSetsData bank set [0]",
       "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
-      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop "
+      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop/tuning "
       "14 cent",
       "bank: sm64 banks: 1 bank, 1 instrument slot(s) (1 used), 1 drum slot(s), 2 distinct sample record(s), "
       "1 envelope block(s)",
@@ -1895,6 +1895,8 @@ std::vector<std::string> sm64FullSetReport() {
       "bank: bank model: sm64 .ctl/.tbl (1 bank(s), 1 used by the song)",
       "bank: uses: 1 of 1 resolved (banks 1); kinds sample 0, key-split 1, drum 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
+      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block "
+      "rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
       "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into "
       "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated); worst segment "
@@ -2111,9 +2113,11 @@ std::vector<std::string> zeldaBuiltReport() {
       "command(s), 0 truncated read(s), 0 depth refusal(s)",
       "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), "
       "2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
+      "bank: sequence table id 0 recovered from the AudioTables descriptor's non-empty rows and their sizes "
+      "(the set image carries no blob names, so the dense blob index 0 is not used as a table id)",
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); sequence font list [0]",
       "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
-      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop "
+      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop/tuning "
       "14 cent",
       "bank: zelda64 banks: 1 soundfont row(s) (1 real); sequence 0 font list [0] (reverse operand law)",
       "bank: soundfont records: 2 instrument slot(s)/2 real, 3 drum slot(s)/2 real, 2 sample header(s), 2 font "
@@ -2126,6 +2130,8 @@ std::vector<std::string> zeldaBuiltReport() {
       "bank: font list: sequence 0 [0] reverse operand law (docs/166 \u00a77.4)",
       "bank: uses: 1 of 1 resolved; kinds sample 0, key-split 1, drum 0, font-SFX 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
+      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block "
+      "rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
       "bank: encoder: worst SNR 100.000000 dB; worst tuning residual 14 cents (folded into "
       "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use "
@@ -2160,6 +2166,8 @@ std::vector<std::string> zeldaDegradedNoUsesReport() {
       "command(s), 0 truncated read(s), 0 depth refusal(s)",
       "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), "
       "2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
+      "bank: sequence table id 0 recovered from the AudioTables descriptor's non-empty rows and their sizes "
+      "(the set image carries no blob names, so the dense blob index 0 is not used as a table id)",
       "bank: program uses: 0 unique use(s) (0 deduped, 1 unresolved operand(s)); sequence font list [0]",
       "bank: note at track 0 sounds before any instrument was selected",
       zeldaDegradedNoUsesLine(),
@@ -2344,8 +2352,10 @@ void testSetZeldaDegradedNoUses() {
     if (line == zeldaDegradedNoUsesLine()) degradedLineFound = true;
   }
   check(degradedLineFound, "oot-degraded: the report carries the EXACT named degraded line");
-  check(result.stats.diagnostics.size() > 7u && result.stats.diagnostics[7] == zeldaDegradedNoUsesLine(),
-        "oot-degraded: the degraded line is the 8th report line, at its contract position");
+  // Position 8: the contract prefix (set/abi/sequence/decode + the Zelda set line) plus the recovered
+  // sequence-table-id line the byte route needs (added 2026-11-12) then the program-use and its diagnostic.
+  check(result.stats.diagnostics.size() > 8u && result.stats.diagnostics[8] == zeldaDegradedNoUsesLine(),
+        "oot-degraded: the degraded line is the 9th report line, at its contract position");
 
   checkReport(result.stats.diagnostics, zeldaDegradedNoUsesReport(), "oot-degraded");
 }
@@ -2712,3 +2722,5 @@ int main() {
   std::printf("n64_import: PASS\n");
   return 0;
 }
+
+

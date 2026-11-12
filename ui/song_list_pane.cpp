@@ -485,6 +485,7 @@ void SongListPane::clearCollection() {
   mode_ = Mode::Empty;
   hasCatalog_ = false;
   catalog_ = {};
+  musicSubtitles_.clear();
   activeKind_ = akseq::collection::SongKind::Music;
   tabRow_.fill(-1);
   tabActiveRow_.fill(-1);
@@ -515,6 +516,7 @@ void SongListPane::enterLegacyMode(Mode mode) {
   // or a second list in the meantime.
   hasCatalog_ = false;
   catalog_ = {};
+  musicSubtitles_.clear();
   activeKind_ = akseq::collection::SongKind::Music;
   tabRow_.fill(-1);
   tabActiveRow_.fill(-1);
@@ -677,11 +679,15 @@ int SongListPane::currentRow() const {
 void SongListPane::setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
                                    const akseq::codec::snes::SnesRomInfo& rom,
                                    const std::string& driverId, int currentMusicRow,
-                                   int activeMusicRow, int currentSfxRow, int activeSfxRow) {
+                                   int activeMusicRow, int currentSfxRow, int activeSfxRow,
+                                   const std::vector<std::string>& musicSubtitles) {
   const bool hadCatalog = hasCatalog_;
   mode_ = mode;
   hasCatalog_ = true;
   catalog_ = std::move(catalog);
+  // THE ROWS' SECONDARY TEXT travels with the rows it describes; a caller with none passes nothing and the
+  // FILE row stays empty, which is every mode but the N64 ROM route.
+  musicSubtitles_ = musicSubtitles;
   rom_ = rom;
   romDriverId_ = driverId;
   folderPaths_.clear();
@@ -791,6 +797,13 @@ void SongListPane::rebuildCatalogTab() {
     // a family that does not measure its data's length gets no "0 bytes" tooltip. The unit is a catalog
     // sentence with the number as a placeholder, so Japanese can put the count where it belongs.
     QString tip = song.address != 0 ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString();
+    // THE ROW'S SECONDARY TEXT (the sequence's own name/id under a companion-rip song title) goes into the
+    // tooltip; the list stays a list of NAMES, and the info column repeats it beside them.
+    if (activeKind_ == akseq::collection::SongKind::Music && i < musicSubtitles_.size() &&
+        !musicSubtitles_[i].empty()) {
+      if (!tip.isEmpty()) tip += QStringLiteral("  ");
+      tip += QString::fromStdString(musicSubtitles_[i]);
+    }
     if (song.length != 0) {
       if (!tip.isEmpty()) tip += QStringLiteral("  ");
       tip += QString::fromStdString(akseq::loc::tr(
@@ -860,7 +873,14 @@ void SongListPane::updateCatalogInfoRow(int row) {
   lastParsedRow_ = row;
 
   infoRow(Field::Title).value->setText(QString::fromStdString(song.title));
-  infoRow(Field::File).value->setText(QString());
+  // THE FILE ROW IS THE SECONDARY TEXT (there is no file behind a catalogue row). The N64 ROM route fills it
+  // with the sequence blob's own name/id so the rip's song title and the engine's seq id sit together; every
+  // other catalogue leaves it empty exactly as before (user report 2026-11-12, item 5).
+  const bool musicRow = activeKind_ == akseq::collection::SongKind::Music;
+  infoRow(Field::File).value->setText(
+      musicRow && row < static_cast<int>(musicSubtitles_.size())
+          ? QString::fromStdString(musicSubtitles_[static_cast<std::size_t>(row)])
+          : QString());
 
   // GAME: the catalogue's own name for its source (an ISO's "Final Fantasy VII disc 1") wins; the ROM
   // probe's title is the fallback. An unidentified source leaves the row empty rather than guessing.

@@ -76,7 +76,8 @@ class InstrumentPanel : public QWidget {
   // instruments, which the synthesized bank's programs cannot describe. `setBank` stays the path for a
   // bank-derived (FF7/SNES) model. The panel owns the copy it is handed and resets the selection and the
   // unsaved marker, so both entry points leave the pane in the same consistent state.
-  void setSourceModel(const akseq::config::InstrumentModel& model);
+  void setSourceModel(const akseq::config::InstrumentModel& model,
+                      const QString& headingNote = QString());
   // WHICH DRIVER THIS BUILD PLAYS, as a fact from the shell: called on song load and on driver change.
   // It is shown in the EFFECT DESTINATIONS modal's OUTPUT DRIVER line and used as that dialog's default
   // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to
@@ -201,6 +202,9 @@ class InstrumentPanel : public QWidget {
   // program the model records. ONE derivation, because the rows and the "(n)" in the heading are the same
   // claim and drifted apart the moment they were computed twice.
   [[nodiscard]] std::vector<int> listedPrograms() const;
+  // THE HEADING, from the count and the scheme: one construction for `rebuildList` and `updateSummary`, which
+  // both write it (the second runs on every commit) so the words cannot drift from the rows beneath them.
+  [[nodiscard]] QString listHeading(int shown) const;
   void showInstrument(int program);
   void showSample(int id);
   void commitFields();
@@ -349,6 +353,12 @@ class InstrumentPanel : public QWidget {
   // BANK's programs instead of the source model's instruments. Samples' names may still come from the
   // bank — only the list and the instrument records are the model's.
   bool modelOwnsList_ = false;
+  // THE SCHEME THE CURRENT LIST'S NAMES COME FROM, appended to the heading ("N64 source bank"). Set by
+  // `setSourceModel` when the caller's model is built from a source identity the pane cannot derive itself
+  // (the N64 bank's program/drum rows); cleared by `setBank`, so a bank-derived list states nothing. The
+  // heading is where the scheme belongs: a row reading "N64 program 0" must say what that number is rather
+  // than look like a game instrument name (user report 2026-11-12, item 1).
+  QString headingNote_;
 
   int soundingKeyCount_ = 0;
   // The selection, held as IDS rather than as list rows: the sample list lives in another pane now, so "the

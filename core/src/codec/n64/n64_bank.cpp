@@ -24,9 +24,12 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <tuple>
@@ -1169,8 +1172,22 @@ struct EnvelopeChoice {
   // Near-silence sustains only: a decreasing SPU sustain always ramps to zero, so a script that fades to a
   // HALF-level hold (the SM64 fixture's 0.5) maps better as the held-decay approximation than as a ramp
   // past its hold level. The audit's Lon Lon rows fade to 0 - those are the ramps.
-  if (times.decaySeconds > slowestDecay * 2.0 && times.sustainLevel01 > 0.0 &&
-      times.sustainLevel01 <= 0.25) {
+  //
+  // EXACTLY-ZERO SUSTAIN ALWAYS TAKES THE RAMP (2026-11-12, user report: "release ADSR is too fast now in
+  // End Credits C"). A script whose sustain level is 0 cannot be expressed by the decay field at all: the
+  // field always hands over to the 0x800 sustain floor (6 %), which then HOLDS until key-off and releases
+  // from 6 %, so the tail is the floor level times the release field instead of the script's fade. The
+  // decreasing-sustain ramp is the only segment that reaches exact silence, so a decay-to-silence script
+  // takes it whenever it has a decay time to express (any length: the ramp ladder is dense from microseconds
+  // to hours). This is not the old "long fade the decay field cannot express" test (`slowestDecay * 2.0`,
+  // which for a zero-sustain script degenerates to a 30 s threshold because the decay stand-in level is 1.0
+  // and the decay therefore never qualifies). MEASURED on 82c End Credits C: the six decay-to-silence rows
+  // carry ~0.83-1.25 s scripts; before this the chip faded to the 6 % floor in ~0.26 s, held it, and cut in
+  // 0.0116-0.0929 s - against the oracle's 0.919 s median / 2.694 s max release on the same song.
+  const bool zeroSustainFade = times.sustainLevel01 <= 0.0 && times.decaySeconds > 0.0;
+  const bool longNearSilenceFade = times.decaySeconds > slowestDecay * 2.0 &&
+                                   times.sustainLevel01 > 0.0 && times.sustainLevel01 <= 0.25;
+  if (zeroSustainFade || longNearSilenceFade) {
     std::vector<double> sustainCandidates(128);
     for (int rate = 0; rate < 128; ++rate) {
       if (rate == 127) {
@@ -1209,10 +1226,19 @@ struct EnvelopeChoice {
   // ---- release: 32 shift fields ----------------------------------------------------------------
   const int releaseShift = [&] {
     std::vector<double> candidates(32);
-    // Release in the SPU starts from the instantaneous envelope level at key-off. For notes keyed off
-    // during decay or with low/zero sustain, fitting against level 1.0 would choose shift 0 (instant cutoff:
-    // 0.0003s). Fitting against the envelope ceiling (kEnvelopeMax) models the decay rate / slope accurately.
-    const double releaseFrom = static_cast<double>(kEnvelopeMax);
+    // THE LEVEL THE RELEASE IS FITTED FROM IS THE WANTED TIME'S OWN LEVEL (2026-11-12 fix). The source release
+    // time is level-proportional: `measureSm64Envelope` computes `ticks = level/(24*releaseRate)` with
+    // `level = effectiveLevel01 * kEnvelopeMax`, and `measureOotEnvelope` computes `level01 * scaleInv / 60`.
+    // The chip's LINEAR release step is a CONSTANT (chip/spu_adsr.cpp Ramp: -8 per interval, independent of
+    // level), so its duration is proportional to the starting level too. The candidate ladder must therefore
+    // be measured from the SAME level as the wanted time, or the fit is short by that level: with the ladder
+    // at full scale (the e71107bb change this corrects), a wanted time W is matched by a full-scale candidate
+    // S(W), the chip then releases from L in S(W)*L = L*W seconds - the user's "the release envelopes are too
+    // short compared to the original game" (a 0.5 script hold halves it, a 0.125 hold cuts it to an eighth).
+    // The >0.05 stand-in is the rule the two source-time functions already use: a script that decays to
+    // silence has no sustain level to start from, so BOTH sides take full scale and cannot drift apart.
+    const double releaseLevel01 = times.sustainLevel01 > 0.05 ? times.sustainLevel01 : 1.0;
+    const double releaseFrom = releaseLevel01 * static_cast<double>(kEnvelopeMax);
     for (int shift = 0; shift < 32; ++shift) {
       candidates[static_cast<std::size_t>(shift)] = psxLinearDecreaseSeconds(shift, releaseFrom, 1.0);
     }
@@ -1331,6 +1357,102 @@ constexpr double kN64SourcePitchUnity = 39.0;
 // is the widest a grid snap can be and still be the same loop; the measured real-ROM residuals are <= 30c.
 constexpr int kMaxLoopSnapCents = 100;
 
+// THE GENERAL EXACT-GRID RATE LAW (2026-11-12, the Zelda loop-click fix). `play::planExactLoop`'s route B
+// solves the PSX grid with one fixed rate law, `R = 896000/divisor = 28*32000/divisor`, which is only valid
+// for a 32000 Hz source: it is what makes `outputSamples = 28*total/d` the resampled length. The same algebra
+// holds for ANY source rate:
+//     R = 28 * sourceRate / d,   d | gcd(start, total),   R inside the caller's band,
+// because then startOutput = 28*start/d and outputSamples = 28*total/d are whole blocks while the loop's
+// DURATION is preserved exactly: (outputSamples - startOutput)/R == (total - start)/sourceRate, so the loop
+// residual is 0 cents instead of the block-grid snap's fractional error. The rate change is compensated by the
+// existing storage-rate fold into `unityKey`/`fineTuneCents` (docs/167 §167.5.4), exactly as the 32000 Hz
+// solver's route B already relies on.
+//
+// WHY THE LADDER NEEDED IT: below 32000 Hz - most of a Zelda soundfont's tuned rows, e.g. Title Theme's
+// 20158.8 Hz rows - the exact grid refused (its rate law did not apply) and the block-grid snap floored the
+// loop start onto a 28-sample block while keeping the padded sample end as the loop end. The loop LENGTH is
+// then wrong by the residual the report names (measured up to 49 cents), so every wrap lands at a different
+// phase of the periodic body and clicks on a sustained note. MEASURED on End Credits A before this rung: 10 of
+// its 11 distinct looped payloads were snaps and 9 of the 11 showed a wrap discontinuity >= 3x the material's
+// own sample-to-sample step.
+//
+// The construction is `planExactLoop`'s: append whole bodies (`copies`) so a divisor in the band exists, and
+// put the loop start on the period grid. `k >= 1` whenever a period was measured, so the material immediately
+// before the chosen start is the body's own PREVIOUS period: that is what makes the ADPCM encoder's predictor
+// history entering the loop-start block match the history the wrap produces (the decoder does not reset at the
+// repeat address), which removes the second click source rather than masking it.
+[[nodiscard]] play::ExactLoopPlan planGeneralExactLoop(std::size_t totalSource, std::size_t loopStartSource,
+                                                       double periodSource, double sourceRate,
+                                                       double minRate, double maxRate,
+                                                       std::size_t maxCopies) {
+  play::ExactLoopPlan best;
+  if (totalSource == 0 || loopStartSource >= totalSource || !(sourceRate > 0.0)) return best;
+  if (!(minRate > 0.0) || !(maxRate > minRate)) return best;
+  const std::size_t body = totalSource - loopStartSource;
+  if (body < play::kPsxSamplesPerBlock) return best;
+  const double periodsInBody =
+      periodSource > 1.0 ? std::max(1.0, std::round(static_cast<double>(body) / periodSource)) : 1.0;
+  const double period = static_cast<double>(body) / periodsInBody;
+  const bool periodMeasured = periodsInBody >= 2.0;
+  // R = 28*sourceRate/d inside [minRate,maxRate] bounds the divisor.
+  const std::size_t dMin =
+      static_cast<std::size_t>(std::max(1.0, std::ceil(28.0 * sourceRate / maxRate)));
+  const std::size_t dMax =
+      static_cast<std::size_t>(std::max(1.0, std::floor(28.0 * sourceRate / minRate)));
+  if (dMin > dMax) return best;
+  for (std::size_t copies = 0; copies <= maxCopies; ++copies) {
+    const std::size_t total = totalSource + copies * body;
+    const std::size_t periods = static_cast<std::size_t>(
+        std::max(1.0, std::round(periodsInBody * static_cast<double>(copies + 1))));
+    const std::size_t firstK = (periodMeasured || copies >= 1) ? 1u : 0u;
+    for (std::size_t k = firstK; k + 1 <= periods; ++k) {
+      const std::size_t start =
+          loopStartSource + static_cast<std::size_t>(std::llround(static_cast<double>(k) * period));
+      if (start >= total) break;
+      if (total - start < play::kPsxSamplesPerBlock) continue;
+      const auto consider = [&](play::ExactLoopPlan candidate) {
+        candidate.copies = copies;
+        candidate.startSource = start;
+        candidate.periodsInLoop = periods - k;
+        const bool better = !best.solved || candidate.outputSamples < best.outputSamples ||
+                            (candidate.outputSamples == best.outputSamples &&
+                             candidate.startSource < best.startSource);
+        if (better) best = std::move(candidate);
+      };
+      // QUICK ROUTE: both endpoints already sit on the 28-sample grid at the source rate - no resampling.
+      if (start % play::kPsxSamplesPerBlock == 0 && total % play::kPsxSamplesPerBlock == 0) {
+        play::ExactLoopPlan candidate;
+        candidate.solved = true;
+        candidate.sourceRate = true;
+        candidate.rate = sourceRate;
+        candidate.outputSamples = total;
+        candidate.startOutput = start;
+        consider(std::move(candidate));
+      }
+      const std::size_t common = std::gcd(start, total);
+      for (std::size_t trial = 1; trial * trial <= common; ++trial) {
+        if (common % trial != 0) continue;
+        const std::size_t divisors[2] = {trial, common / trial};
+        for (const std::size_t divisor : divisors) {
+          if (divisor < dMin || divisor > dMax) continue;
+          const double rate = 28.0 * sourceRate / static_cast<double>(divisor);
+          if (rate < minRate || rate > maxRate) continue;
+          play::ExactLoopPlan candidate;
+          candidate.solved = true;
+          candidate.sourceRate = false;
+          candidate.rate = rate;
+          candidate.outputSamples = 28u * total / divisor;
+          candidate.startOutput = 28u * start / divisor;
+          consider(std::move(candidate));
+        }
+      }
+    }
+    // A larger extension only adds material, so it cannot beat a solved smaller output.
+    if (best.solved) break;
+  }
+  return best;
+}
+
 // THE ENCODE LADDER (docs/167 §167.5.5). The exact 28-sample grid is the default; when it cannot place a
 // loop, the row falls back - FIRST to a block-grid snap at the source rate (the loop start/end snap to PSX
 // block boundaries, the fractional residual is reported and folded into `fineTuneCents`), THEN to a one-shot
@@ -1356,80 +1478,93 @@ constexpr int kMaxLoopSnapCents = 100;
   // (1) THE EXACT GRID (the default). `exactFailure` names why it refused; the ladder then continues.
   std::string exactFailure;
   if (looped) {
-    EncodedRow exact;
     const std::size_t loopStart = static_cast<std::size_t>(loopStartSource);
     const std::size_t body = pcm.size() - loopStart;
-    const double period =
-        static_cast<double>(play::measureLoopPeriodSource(pcm.subspan(loopStart),
-                                                          static_cast<std::size_t>(2),
-                                                          options.loopPeriodMinCorrelation));
-    const play::ExactLoopPlan plan =
-        play::planExactLoop(pcm.size(), loopStart, period, sourceRate, targetRate * 0.70,
-                            targetRate * 1.40, static_cast<std::size_t>(std::max(options.maxLoopCopies, 1)));
-    // ROUTE B'S RATE LAW IS A 32000 Hz LAW (oracle finding 2026-11-10): the solver's exact-grid route uses
-    // `rate = 896000 / divisor` (896000 = 32000 * 28) with an output length derived from that rate. For a
-    // source recorded at another rate it hands back a plan whose resampled material the encoder then
-    // truncates - measured on the real Title Theme: stored 28000 Hz for a 26908.7 Hz source, +300 cents of
-    // loop residual and the loop cut at the wrong musical position. An exact-grid plan is therefore accepted
-    // only for a 32000 Hz source; every other rate takes the block-grid snap / one-shot fallback instead.
-    const bool exactRateLawApplies = std::abs(sourceRate - 32000.0) < 0.5;
-    if (plan.solved && !exactRateLawApplies) {
-      exactFailure = "the exact-grid rate law is calibrated for a 32000 Hz source (this row's source rate is " +
-                     std::to_string(static_cast<std::int64_t>(std::lround(sourceRate))) +
-                     " Hz); the block-grid snap at the native rate is used instead";
-    }
-    if (!plan.solved || !exactRateLawApplies) {
-      if (exactFailure.empty()) {
-        exactFailure = "a " + std::to_string(body) + "-sample loop body at " +
-                       std::to_string(loopStart) +
-                       " cannot be placed on the PSX 28-sample grid inside the rate band " +
-                       std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
-                       std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz";
+    // ACCEPT ONE SOLVED PLAN: extend by whole bodies, resample loop-wrap aware, encode CONTINUOUSLY across the
+    // seam (the encoder's predictor history runs from the sample start through the loop end - the decoder never
+    // resets it at the repeat address), then measure the residual against the source's own loop duration.
+    // Shared by both solvers, so the 32000 Hz route and the general route cannot drift apart in what they
+    // accept or in the facts they report.
+    const auto acceptPlan = [&](const play::ExactLoopPlan& plan, EncodedRow& out) -> bool {
+      if (plan.startSource >= pcm.size() + plan.copies * body) {
+        exactFailure = "the loop solver placed the start past the material it built";
+        return false;
       }
-    } else {
       std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
       for (std::size_t copy = 0; copy < plan.copies; ++copy) {
         extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStart), pcm.end());
       }
-      if (plan.startSource >= extended.size()) {
-        exactFailure = "the loop solver placed the start past the material it built";
-      } else {
-        const std::size_t outputSamples = plan.outputSamples;
-        std::vector<std::int16_t> input = play::resamplePcm(
-            extended, sourceRate, plan.rate, static_cast<std::int64_t>(plan.startSource), true);
-        if (input.size() < outputSamples) {
-          exactFailure = "resampling produced " + std::to_string(input.size()) +
-                         " samples, fewer than the " + std::to_string(outputSamples) +
-                         " the loop plan requires";
-        } else {
-          input.resize(outputSamples);
-          const play::AdpcmStream encoded =
-              play::encodeSpuAdpcm(input, static_cast<std::int64_t>(plan.startOutput));
-          if (!encoded.looped) {
-            exactFailure = "the PSX encoder did not mark the exact-grid stream looped";
-          } else if (encoded.loopBlock != static_cast<std::size_t>(plan.startOutput) / 28) {
-            exactFailure = "the PSX encoder moved the loop block: expected " +
-                           std::to_string(static_cast<std::size_t>(plan.startOutput) / 28) + ", got " +
-                           std::to_string(encoded.loopBlock);
-          } else {
-            exact.blocks = encoded.blocks;
-            exact.loopBlock = encoded.loopBlock;
-            exact.looped = true;
-            exact.rateHz = static_cast<int>(std::lround(plan.rate));
-            exact.pcmSamples = static_cast<std::uint32_t>(outputSamples);
-            const double idealLoopSamples =
-                static_cast<double>(extended.size() - plan.startSource) * plan.rate / sourceRate;
-            const double actualLoopSamples = static_cast<double>(outputSamples - plan.startOutput);
-            if (idealLoopSamples > 0.0 && actualLoopSamples > 0.0) {
-              exact.loopResidualCents = static_cast<int>(
-                  std::lround(1200.0 * std::log2(idealLoopSamples / actualLoopSamples)));
-            }
-            exact.ok = true;
-            finalInput = input;
-            row = std::move(exact);
-          }
-        }
+      std::vector<std::int16_t> input = play::resamplePcm(
+          extended, sourceRate, plan.rate, static_cast<std::int64_t>(plan.startSource), true);
+      if (input.size() < plan.outputSamples) {
+        exactFailure = "resampling produced " + std::to_string(input.size()) + " samples, fewer than the " +
+                       std::to_string(plan.outputSamples) + " the loop plan requires";
+        return false;
       }
+      input.resize(plan.outputSamples);
+      const play::AdpcmStream encoded =
+          play::encodeSpuAdpcm(input, static_cast<std::int64_t>(plan.startOutput));
+      if (!encoded.looped) {
+        exactFailure = "the PSX encoder did not mark the exact-grid stream looped";
+        return false;
+      }
+      if (encoded.loopBlock != static_cast<std::size_t>(plan.startOutput) / 28) {
+        exactFailure = "the PSX encoder moved the loop block: expected " +
+                       std::to_string(static_cast<std::size_t>(plan.startOutput) / 28) + ", got " +
+                       std::to_string(encoded.loopBlock);
+        return false;
+      }
+      out.blocks = encoded.blocks;
+      out.loopBlock = encoded.loopBlock;
+      out.looped = true;
+      out.rateHz = static_cast<int>(std::lround(plan.rate));
+      out.pcmSamples = static_cast<std::uint32_t>(plan.outputSamples);
+      const double idealLoopSamples =
+          static_cast<double>(extended.size() - plan.startSource) * plan.rate / sourceRate;
+      const double actualLoopSamples = static_cast<double>(plan.outputSamples - plan.startOutput);
+      if (idealLoopSamples > 0.0 && actualLoopSamples > 0.0) {
+        out.loopResidualCents =
+            static_cast<int>(std::lround(1200.0 * std::log2(idealLoopSamples / actualLoopSamples)));
+      }
+      out.ok = true;
+      finalInput = std::move(input);
+      return true;
+    };
+
+    const std::size_t maxCopies = static_cast<std::size_t>(std::max(options.maxLoopCopies, 1));
+    // THE PERIOD IS MEASURED LAZILY (2026-11-12, the loading-speed fix). `measureLoopPeriodSource` is an
+    // O(body x min(body/2, 4096)) autocorrelation - measured at ~100-200 ms for one long Zelda sample, and it
+    // THE PERIOD IS MEASURED ONCE PER ROW, as before. (A lazy "solve without the period first" experiment was
+    // reverted: it did not lower the import time - with no period menu the general solver answered with larger
+    // body-copy extensions, which cost more resampling than the autocorrelation saved - and it changed the loop
+    // start placement this round's measured route counts name.)
+    const double period = static_cast<double>(play::measureLoopPeriodSource(
+        pcm.subspan(loopStart), static_cast<std::size_t>(2), options.loopPeriodMinCorrelation));
+    // (1a) THE 32000 Hz SOLVER: route B's `R = 896000/divisor` law is only duration-exact at a 32000 Hz
+    // source, so a plan it solves for any other rate is refused rather than accepted with a wrong loop length
+    // (the measured +300-cent Title Theme defect this guard was added for).
+    const play::ExactLoopPlan plan = play::planExactLoop(
+        pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, maxCopies);
+    const bool exactRateLawApplies = std::abs(sourceRate - 32000.0) < 0.5;
+    if (plan.solved && exactRateLawApplies) {
+      EncodedRow exact;
+      if (acceptPlan(plan, exact)) row = std::move(exact);
+    }
+    // (1b) THE GENERAL RATE LAW (the loop-click fix): R = 28*sourceRate/d keeps the loop's duration exact at
+    // ANY source rate. Every rate the 32000 Hz solver cannot serve lands here before the snap.
+    if (!row.ok) {
+      const play::ExactLoopPlan general = planGeneralExactLoop(
+          pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, maxCopies);
+      if (general.solved) {
+        EncodedRow generalRow;
+        if (acceptPlan(general, generalRow)) row = std::move(generalRow);
+      }
+    }
+    if (!row.ok && exactFailure.empty()) {
+      exactFailure = "a " + std::to_string(body) + "-sample loop body at " + std::to_string(loopStart) +
+                     " cannot be placed on the PSX 28-sample grid inside the rate band " +
+                     std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
+                     std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz at any body-copy count";
     }
   }
 
@@ -2257,7 +2392,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       worstWanted = row.envelope.worstWantedSeconds;
       worstChosen = row.envelope.worstChosenSeconds;
     }
-    if (row.envelope.silentSustain) ++silentSustain;
+    if (row.envelope.silentSustain && !row.envelope.faded) ++silentSustain;
     if (row.envelope.faded) ++faded;
     worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
@@ -2315,6 +2450,16 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
                               " distinct payload(s), " + std::to_string(build.loopedSamples) +
                               " looped; " + std::to_string(build.sourceSampleBytes) + " source bytes -> " +
                               std::to_string(build.encodedSampleBytes) + " encoded bytes");
+  // WHICH ROUTE EACH LOOPED ROW TOOK (2026-11-12, the loop-click fix): exact on the source-rate grid, the
+  // general R = 28*sourceRate/divisor law (rate change shown by a non-source storage rate), the block-grid
+  // snap, or the one-shot rung. Named here as well as in the Zelda64 build so both bank models report it.
+  build.diagnostics.push_back(
+      "loops: " + std::to_string(build.loopedSamples) + " looped use(s): " +
+      std::to_string(build.exactGridSamples) + " exact at the source rate, " +
+      std::to_string(build.loopExtendedSamples) +
+      " placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact "
+      "to 0 cents), " + std::to_string(build.loopFitSamples) + " snapped, " +
+      std::to_string(build.loopDroppedSamples) + " dropped");
   // THE LOOP-PLAN FALLBACK LADDER's report (docs/167 §167.5.5): the exact grid is the default; a snapped
   // loop names its worst residual and a dropped loop is named per reason. A use is never left unresolved by
   // this ladder, so these lines describe the samples that DO resolve.
@@ -2359,8 +2504,9 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     }
     if (build.envelopeSilentSustain > 0) {
       line += "; " + std::to_string(build.envelopeSilentSustain) +
-              " script(s) decay to silence: the model holds the 0x800 sustain floor (the PSX sustain "
-              "nibble cannot express silence) until the note's release";
+              " short-decay script(s) decay to silence: the decay field fits them, so the model holds the "
+              "0x800 sustain floor (the PSX sustain nibble cannot express silence) until the note's release "
+              "(a LONG decay to silence maps to a decreasing-sustain ramp instead, counted above)";
     }
     build.diagnostics.push_back(std::move(line));
   }
@@ -3613,7 +3759,6 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     build.fitsAram = true;
     return result;
   }
-
   // ---- 1. resolve uses and decode every distinct sample payload --------------------------------
   std::vector<OotResolved> resolved(uses.size());
   std::map<OotSlotKey, OotSlot> slots;
@@ -3656,7 +3801,6 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
                          "buildZelda64Bank: no use resolved, so the song would sound nothing", 0};
     return result;
   }
-
   // ---- 2. encode + ARAM fit (identical law to the SM64 build) ----------------------------------
   const auto encodeAll = [&](double scale) {
     std::size_t total = 0;
@@ -3664,8 +3808,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       (void)key;
       if (!slot.ok) continue;
       const double target = options.resampleTo44100 ? 44100.0 : slot.sourceRateHz * scale;
-      slot.encoded =
-          encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, slot.referenceKey, options);
+      slot.encoded = encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, slot.referenceKey, options);
       if (slot.encoded.ok) total += slot.encoded.blocks.size();
     }
     return total;
@@ -3700,7 +3843,6 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     }
   }
   build.usesResolved = usesResolved;
-
   // ---- 3. bake articulations + programs --------------------------------------------------------
   struct ArtKey {
     OotSlotKey slot;
@@ -3847,7 +3989,6 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     }
     if (slot.encoded.loopDropped) ++build.loopDroppedSamples;
   }
-
   // ---- 4. lay out the sample section + absolute SPU addresses ----------------------------------
   std::uint32_t offset = 0;
   std::map<int, std::pair<std::uint32_t, std::uint32_t>> slotLayout;
@@ -3874,7 +4015,6 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       build.bank.programMap[static_cast<std::size_t>(program)] = art;
     }
   }
-
   // ---- 5. counts + report ---------------------------------------------------------------------
   int sampleKinds[5] = {0, 0, 0, 0, 0};
   int saturated = 0;
@@ -3906,7 +4046,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       worstWanted = row.envelope.worstWantedSeconds;
       worstChosen = row.envelope.worstChosenSeconds;
     }
-    if (row.envelope.silentSustain) ++silentSustain;
+    if (row.envelope.silentSustain && !row.envelope.faded) ++silentSustain;
     if (row.envelope.faded) ++faded;
     worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
@@ -3977,6 +4117,17 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
                               " distinct payload(s), " + std::to_string(build.loopedSamples) + " looped; " +
                               std::to_string(build.sourceSampleBytes) + " source bytes -> " +
                               std::to_string(build.encodedSampleBytes) + " encoded bytes");
+  // WHICH ROUTE EACH LOOPED ROW TOOK (2026-11-12): the two exact-grid solvers put the loop on the block grid
+  // with an exact duration (the 32000 Hz route, counted exact at the source rate, or the general
+  // R = 28*sourceRate/divisor law, whose rate change shows as a non-source storage rate). `snapped` is the
+  // block-grid fallback and `dropped` is the one-shot last resort; both are reported separately by name.
+  build.diagnostics.push_back(
+      "loops: " + std::to_string(build.loopedSamples) + " looped use(s): " +
+      std::to_string(build.exactGridSamples) + " exact at the source rate, " +
+      std::to_string(build.loopExtendedSamples) +
+      " placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact "
+      "to 0 cents), " + std::to_string(build.loopFitSamples) + " snapped, " +
+      std::to_string(build.loopDroppedSamples) + " dropped");
   if (build.loopFitSamples > 0) {
     build.diagnostics.push_back(
         "loop fallback: " + std::to_string(build.loopFitSamples) +
@@ -4018,8 +4169,9 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     }
     if (build.envelopeSilentSustain > 0) {
       line += "; " + std::to_string(build.envelopeSilentSustain) +
-              " script(s) decay to silence: the model holds the 0x800 sustain floor (the PSX sustain "
-              "nibble cannot express silence) until the note's release";
+              " short-decay script(s) decay to silence: the decay field fits them, so the model holds the "
+              "0x800 sustain floor (the PSX sustain nibble cannot express silence) until the note's release "
+              "(a LONG decay to silence maps to a decreasing-sustain ramp instead, counted above)";
     }
     line += "; segment times use the 240 Hz envelope-delay unit derived in n64_bank.cpp";
     build.diagnostics.push_back(std::move(line));
@@ -4067,3 +4219,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
 }
 
 }  // namespace akseq::codec::n64
+
+
+
+
+
+
+
+
+
+
+

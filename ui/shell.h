@@ -900,6 +900,10 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] std::size_t n64SongCount() const { return n64Songs_.size(); }
   [[nodiscard]] int n64ActiveSongIndex() const { return activeN64SongIndex_; }
   [[nodiscard]] std::vector<std::string> n64SongTitles() const;
+  // EACH ROW'S SECONDARY TEXT: the sequence blob's own name/id ("seq_103.aseq") when the row's title is the
+  // song name a companion USF rip attached. Empty string for a row whose title already IS the blob name, so
+  // the list shows one line for an untitled set and two fields for a titled one (user report 2026-11-12).
+  [[nodiscard]] std::vector<std::string> n64SongSubtitles() const;
   // WHAT THE LAST N64 IMPORT ACTUALLY LOADED, as printable lines (the `snesImportReport`/`nesImportReport`
   // shape): the driver's own report, the set/bank identity and the model counts.
   [[nodiscard]] std::vector<std::string> n64ImportReport() const { return n64ImportReport_; }
@@ -1589,6 +1593,14 @@ class MainWindow : public QMainWindow {
   // "only use it for Impulse Tracker for now".
   std::shared_ptr<akseq::edit::NoteVelocities> velocities_;
   std::shared_ptr<const akseq::config::InstrumentModel> importedInstrumentModel_;
+  // THE N64 DOCUMENT'S OWN INSTRUMENT LIST (user report 2026-11-12: "the instrument lists are not actually from
+  // the N64 inputs, they're showing ff7 inputs"). The N64 input driver fills no `ImportedSong::instrumentModel`
+  // and an N64 bank carries no articulation names, so without this the pane and the track rows fall back to the
+  // FF7 catalogue. Built ONCE per N64 import from the bank the import just built
+  // (`n64InstrumentModelFromBank`), and gated on `driverId_ == "n64"` everywhere it is read, so a later FF7
+  // document cannot inherit it. Null for every non-N64 document and for a degraded set whose bank did not
+  // build (the report names that state; a fabricated list would not).
+  std::shared_ptr<const akseq::config::InstrumentModel> n64InstrumentModel_;
   // THE SOUND LIBRARY the MIDI import patch-matches against, when one was imported (docs/153 §153.7). It
   // holds the parsed file (PCM kept) plus the editable catalog; empty until `Import SoundFont` succeeds.
   std::shared_ptr<const akseq::sf2::Sf2ImportResult> sf2Library_;

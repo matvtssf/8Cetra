@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -64,6 +65,11 @@ using akseq::base::Code;
 struct N64SongEntry {
   int sequenceIndex = -1;
   std::string title;   // the blob's own name when the loader knows one, else "Sequence <n>"
+  // THE SEQUENCE'S OWN NAME/ID, as secondary text under `title` (user report 2026-11-12: "the song list should
+  // populate with the song names attached to the song it's playing, not just the seq name"). A USF rip names
+  // the song ("82a End Credits A") while the set's blob keeps the engine's own id ("seq_103.aseq"); a route
+  // with no title to attach leaves this equal to `title`, which the list renders as one line.
+  std::string sequenceName;
   std::size_t bytes = 0;
 };
 
@@ -81,6 +87,11 @@ struct N64LoadedSet {
   std::string sourceName;   // the probe's title, or "extracted: <dir>"
   std::string abiName;      // "sm64" / "oot" / "mm"; empty when the set states neither
   std::string locatorNote;  // the locator/loader report (also on the set image)
+  // THE PICKED PATH WAS ONE `.miniusf` FILE, so this offer IS that song: exactly one row, and the shell's open
+  // route imports it directly instead of raising the song-list picker (user report 2026-11-12: "when loading a
+  // miniusf file the preview song list loads? that's odd. It should just load the song I load"). A folder, an
+  // extracted set, a ROM and a set image always leave this false and keep their picker.
+  bool singleSong = false;
 };
 
 [[nodiscard]] inline const char* n64AbiName(akseq::codec::n64::MmlAbiId abi) noexcept {
@@ -113,6 +124,9 @@ inline void fillN64Songs(N64LoadedSet& loaded) {
     entry.sequenceIndex = sequence++;
     const std::string sourceName = blob.name;
     entry.title = sourceName.empty() ? "Sequence " + std::to_string(entry.sequenceIndex) : sourceName;
+    // The blob's own name is what a titled row shows as SECONDARY text; a route with no richer title leaves
+    // the two equal and the list renders a single line.
+    entry.sequenceName = sourceName;
     // A `.prg` blob is the engine's program/macro data, not a playable sequence (the Zelda64 extraction
     // names it so). Say that in the title; `defaultN64Member` skips these, and the Song List row is honest.
     if (sourceName.find(".prg") != std::string::npos) entry.title += " (program)";
@@ -230,6 +244,78 @@ struct N64RomLocation {
   return answer;
 }
 
+// THE NAME A USF RIP ATTACHES TO ITS SONG. A rip's tags carry a set-ordering label ("82a") and the song's
+// title ("End Credits A"); either may be absent, and the file name is the last honest fallback. One rule,
+// used by the folder route, the single-file route and the companion-title attachment, so the three cannot
+// label the same song differently.
+[[nodiscard]] inline std::string usfSongTitle(const akseq::codec::n64::UsfSongInfo& song) {
+  if (!song.track.empty() && !song.title.empty()) return song.track + " " + song.title;
+  if (!song.title.empty()) return song.title;
+  return song.path.stem().string();
+}
+
+// THE SET BLOB'S OWN NAME for one Sequence ordinal ("seq_103.aseq"), or empty when the set does not name it.
+// This is the SECONDARY text a titled row keeps: the rip's title is the song, the blob name is the engine's
+// own id.
+[[nodiscard]] inline std::string sequenceBlobNameForOrdinal(
+    const akseq::codec::n64::N64SetImage& set, int ordinal) {
+  using akseq::codec::n64::N64BlobKind;
+  if (ordinal < 0) return {};
+  int sequence = 0;
+  for (const akseq::codec::n64::N64SetBlob& blob : set.blobs) {
+    if (blob.kind != N64BlobKind::Sequence) continue;
+    if (sequence == ordinal) return blob.name;
+    ++sequence;
+  }
+  return {};
+}
+
+// THE GAME ROM BESIDE A USF SOURCE. The sparse USF deliberately omits most soundfont/sample payloads and its
+// save state does not replace the ROM's AudioTables, so a set assembled from the USF alone cannot align a song
+// with its bank-set row. When the user's own game dump sits beside the USFs (it does in the shipped fixture
+// folders), the ROM locator's table-aligned set IS the set: it carries the AudioTables (with the sequence
+// table's own indices and gBankSetsData), the Soundfont and the SampleBank. Shared by the folder route and the
+// single-file route so both recognise the same titles with the same locators and cannot drift.
+[[nodiscard]] inline std::optional<akseq::codec::n64::N64SetImage> companionRomSet(
+    const std::filesystem::path& folder, akseq::codec::n64::MmlAbiId usfAbi, std::string* companionNote) {
+  using akseq::codec::n64::MmlAbiId;
+  std::optional<akseq::codec::n64::N64SetImage> companionSet;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) break;
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = n64LowerExtension(it->path());
+    if (extension != ".z64" && extension != ".n64" && extension != ".v64") continue;
+    std::vector<std::uint8_t> romBytes;
+    if (!akseq::play::readFileBytes(it->path(), romBytes) || romBytes.empty()) continue;
+    auto located = locateRomBytes(romBytes, it->path().string());
+    if (!located.ok()) {
+      if (companionNote != nullptr) {
+        *companionNote = "companion ROM " + it->path().filename().string() +
+                         " refused: " + located.error.detail;
+      }
+      continue;
+    }
+    const bool romIsSm64 = located.value.abiName == "sm64";
+    const bool usfIsSm64 = usfAbi == MmlAbiId::Sm64;
+    if (usfAbi != MmlAbiId::Unknown && romIsSm64 != usfIsSm64) {
+      if (companionNote != nullptr) {
+        *companionNote = "companion ROM " + it->path().filename().string() +
+                         " skipped: game mismatch with the USF library";
+      }
+      continue;
+    }
+    companionSet = std::move(located.value.set);
+    if (companionNote != nullptr) {
+      *companionNote = "companion ROM " + it->path().filename().string() +
+                       " supplies the table-aligned set (AudioTables, soundfont, sample bank) the sparse "
+                       "USF omits";
+    }
+    break;
+  }
+  return companionSet;
+}
+
 // BUILD THE SET FOR A USF SOURCE. See the block comment above for the merge law.
 [[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadUsfSource(
     const std::filesystem::path& pickedPath) {
@@ -249,43 +335,12 @@ struct N64RomLocation {
   const std::string sourceName =
       catalogue.value.game.empty() ? folder.filename().string() : catalogue.value.game;
 
-  // THE COMPANION ROM DECIDES THE SHAPE. The sparse USF deliberately omits most soundfont/sample
-  // payloads and its save state does not replace the ROM's AudioTables, so a set assembled from the USF
-  // alone cannot align a song with its bank-set row. When the user's own game dump sits beside the USFs
-  // (it does in the shipped fixture folders), the ROM locator's table-aligned set IS the set: it carries
-  // the AudioTables (with the sequence table's own indices and gBankSetsData), the Soundfont and the
-  // SampleBank. The USF catalogue then contributes what only the rip has — one row per track with its
-  // real title and the rip's order — and rows whose sequence-table entry the ROM carries open through the
-  // ordinary N64 import. A variation that differs only in save-state patches shares its sequence and is
-  // named as such in the report; nothing is invented and the bank stays table-correct.
-  std::optional<N64SetImage> companionSet;
+  // THE COMPANION ROM DECIDES THE SHAPE. See `companionRomSet` for the merge law: the ROM's table-aligned
+  // set IS the set and the USF catalogue contributes one row per track with its real title and the rip's
+  // order. A variation that differs only in save-state patches shares its sequence and is named as such in
+  // the report; nothing is invented and the bank stays table-correct.
   std::string companionNote;
-  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
-    if (ec) break;
-    if (!it->is_regular_file(ec)) continue;
-    const std::string extension = n64LowerExtension(it->path());
-    if (extension != ".z64" && extension != ".n64" && extension != ".v64") continue;
-    std::vector<std::uint8_t> romBytes;
-    if (!akseq::play::readFileBytes(it->path(), romBytes) || romBytes.empty()) continue;
-    auto located = locateRomBytes(romBytes, it->path().string());
-    if (!located.ok()) {
-      companionNote = "companion ROM " + it->path().filename().string() +
-                      " refused: " + located.error.detail;
-      continue;
-    }
-    const bool romIsSm64 = located.value.abiName == "sm64";
-    const bool usfIsSm64 = catalogue.value.abi == MmlAbiId::Sm64;
-    if (catalogue.value.abi != MmlAbiId::Unknown && romIsSm64 != usfIsSm64) {
-      companionNote = "companion ROM " + it->path().filename().string() +
-                      " skipped: game mismatch with the USF library";
-      continue;
-    }
-    companionSet = std::move(located.value.set);
-    companionNote = "companion ROM " + it->path().filename().string() +
-                    " supplies the table-aligned set (AudioTables, soundfont, sample bank) the sparse "
-                    "USF omits";
-    break;
-  }
+  std::optional<N64SetImage> companionSet = companionRomSet(folder, catalogue.value.abi, &companionNote);
   if (companionSet.has_value()) {
     N64LoadedSet loaded;
     loaded.set = std::move(*companionSet);
@@ -304,13 +359,10 @@ struct N64RomLocation {
       }
       N64SongEntry entry;
       entry.sequenceIndex = index;
-      if (!song.track.empty() && !song.title.empty()) {
-        entry.title = song.track + " " + song.title;
-      } else if (!song.title.empty()) {
-        entry.title = song.title;
-      } else {
-        entry.title = song.path.stem().string();
-      }
+      entry.title = usfSongTitle(song);
+      // THE SET BLOB'S OWN ID stays as the row's secondary text (the rip's title is the song; "seq_34.aseq"
+      // is the engine's name for the sequence).
+      entry.sequenceName = sequenceBlobNameForOrdinal(loaded.set, index);
       entry.bytes = loaded.set.blob(N64BlobKind::Sequence, index).size();
       loaded.songs.push_back(std::move(entry));
     }
@@ -371,15 +423,7 @@ struct N64RomLocation {
       buildNotes += "skip: " + song.path.filename().string() + ": no sequence blob\n";
       continue;
     }
-    std::string name;
-    if (!song.track.empty() && !song.title.empty()) {
-      name = song.track + " " + song.title;
-    } else if (!song.title.empty()) {
-      name = song.title;
-    } else {
-      name = song.path.stem().string();
-    }
-    sequenceNames.push_back(std::move(name));
+    sequenceNames.push_back(usfSongTitle(song));
     sequences.emplace_back(sequence.begin(), sequence.end());
   }
   if (sequenceNames.empty()) {
@@ -429,6 +473,225 @@ struct N64RomLocation {
     return n64Failure(Code::NoSequence, "the merged USF set carries no sequence blob: " + folder.string());
   }
   return {.value = std::move(loaded), .error = {}};
+}
+
+// ONE `.miniusf` FILE IS ONE SONG (user report 2026-11-12: "when loading a miniusf file the preview song list
+// loads? that's odd. It should just load the song I load"). The folder route above deliberately opens the SET -
+// a folder of rips is one source (docs/171 §171.6(d)) - but a picked FILE is a request for that song alone, so
+// this route builds the same companion-ROM table-aligned set (falling back to the file's own set when no ROM
+// sits beside it) and offers exactly ONE row: the picked song, named from its own USF tags. The shell's open
+// route imports that row directly and raises no picker.
+[[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadUsfSingleSong(
+    const std::filesystem::path& pickedFile) {
+  using namespace akseq::codec::n64;
+  akseq::codec::n64::UsfLoadOptions options;  // defaults: ABI inferred, decode-validated
+  std::string songDetail;
+  auto inspected = akseq::codec::n64::inspectUsfSong(pickedFile, options, &songDetail);
+  if (!inspected.ok()) {
+    return n64Failure(inspected.error.code, "USF song: " + inspected.error.detail);
+  }
+  const akseq::codec::n64::UsfSongInfo& song = inspected.value;
+  const std::filesystem::path folder = pickedFile.parent_path();
+  const std::string sourceName =
+      song.game.empty() ? pickedFile.parent_path().filename().string() : song.game;
+
+  std::string companionNote;
+  std::optional<N64SetImage> companionSet = companionRomSet(folder, song.abi, &companionNote);
+  N64LoadedSet loaded;
+  loaded.singleSong = true;
+  loaded.sourceName = sourceName;
+  loaded.documentKind = "n64-set";
+  if (companionSet.has_value()) {
+    loaded.set = std::move(*companionSet);
+    loaded.sourceKind = "usf-file+rom";
+    loaded.documentBytes = loaded.set.bytes;
+    loaded.abiName = n64AbiName(loaded.set.abiHint);
+    const int ordinal = song.sequenceTableIndex;
+    const std::size_t sequenceCount = loaded.set.blobCount(N64BlobKind::Sequence);
+    if (ordinal < 0 || static_cast<std::size_t>(ordinal) >= sequenceCount) {
+      return n64Failure(Code::NoSequence,
+                        "the picked USF song '" + usfSongTitle(song) + "' names sequence " +
+                            std::to_string(ordinal) + ", which the companion ROM's set does not carry (" +
+                            std::to_string(sequenceCount) + " sequence(s))");
+    }
+    N64SongEntry entry;
+    entry.sequenceIndex = ordinal;
+    entry.title = usfSongTitle(song);
+    entry.sequenceName = sequenceBlobNameForOrdinal(loaded.set, ordinal);
+    entry.bytes = loaded.set.blob(N64BlobKind::Sequence, ordinal).size();
+    loaded.songs.push_back(std::move(entry));
+    std::string note = songDetail;
+    if (!note.empty()) note += "\n";
+    note += companionNote;
+    note += "\n1 track listed: this open is the one .miniusf picked, not the folder's catalogue";
+    loaded.locatorNote = note;
+    return {.value = std::move(loaded), .error = {}};
+  }
+
+  // NO COMPANION ROM: the file's own set, built through the SAME builder the folder route uses (the sparse USF
+  // omits the soundfont/sample payloads, so the importer reports the bank degradation by name; nothing is
+  // fabricated).
+  std::string buildDetail;
+  auto built = akseq::codec::n64::buildUsfSet(pickedFile, options, &buildDetail);
+  if (!built.ok()) {
+    return n64Failure(built.error.code, "USF song: " + built.error.detail);
+  }
+  loaded.set = std::move(built.value);
+  loaded.sourceKind = "usf-file";
+  loaded.documentBytes = loaded.set.bytes;
+  loaded.abiName = n64AbiName(loaded.set.abiHint != MmlAbiId::Unknown ? loaded.set.abiHint : song.abi);
+  N64SongEntry entry;
+  entry.sequenceIndex = 0;  // the built image carries exactly one Sequence blob: this song's
+  entry.title = usfSongTitle(song);
+  entry.sequenceName = sequenceBlobNameForOrdinal(loaded.set, 0);
+  entry.bytes = loaded.set.blob(N64BlobKind::Sequence).size();
+  loaded.songs.push_back(std::move(entry));
+  std::string note = buildDetail;
+  if (note.empty()) note = songDetail;
+  note += "\n1 track listed: this open is the one .miniusf picked, not the folder's catalogue";
+  loaded.locatorNote = note;
+  return {.value = std::move(loaded), .error = {}};
+}
+
+// TITLE A SET'S ROWS FROM THE USF RIP THAT SITS BESIDE IT (user report 2026-11-12: "the song list should
+// populate with the song names attached to the song it's playing, not just the seq name").
+//
+// A ROM (or an extracted set) carries no song titles in its sequence table, so its rows were named after the
+// Sequence blobs the locator built: "seq_103.aseq" and nothing else. A USF rip names every sequence it carries,
+// and `UsfSongInfo::sequenceTableIndex` is ALREADY this build's dense Sequence-blob ordinal (measured on the
+// fixtures: "82a End Credits A" -> blob 102 = seq_103.aseq; the catalogue row and the blob ordinal agree, there
+// is no id-minus-one step) - so a rip sitting beside the ROM titles the ROM's own rows with no reordering, and
+// the blob name stays as the row's secondary text. The library's ABI must match the set's: a foreign game's
+// titles would be worse than the honest seq names, so a mismatch attaches nothing and says so.
+// A FOLDER'S USF TITLES, SCANNED ONCE PER SESSION (user report 2026-11-12: "loading songs is very slow too").
+//
+// The title attachment above is a LIST-NAMING cost, not an import cost, so it must not be paid per open. The
+// scan reads every `.miniusf` in the rip (109 files in the Zelda64 fixture), and a ROM open used to do that
+// fresh every time - the measured cost of the first version was +0.5 s on a sidecar folder (and the folder ride
+// happens on every open of the same ROM). The cache is keyed by the folder's own cheap signature (the
+// `*.miniusf` count and the newest write time among them), so a re-open of the same source is free and an
+// edited rip is still re-read. Only the TITLES are cached: the sequence bytes and the bank still come from the
+// set image, which the caller built.
+struct UsfTitleScan {
+  akseq::codec::n64::MmlAbiId abi = akseq::codec::n64::MmlAbiId::Unknown;
+  bool ok = false;
+  std::string failure;                       // the named refusal, when !ok
+  std::map<int, std::string> titlesByOrdinal;  // USF sequence-table ordinal -> song title
+};
+
+struct UsfTitleSignature {
+  std::size_t songFiles = 0;
+  std::filesystem::file_time_type newest{};
+
+  [[nodiscard]] bool operator==(const UsfTitleSignature& other) const noexcept {
+    return songFiles == other.songFiles && newest == other.newest;
+  }
+};
+
+namespace detail {
+
+// The folder's cheap identity: how many `*.miniusf`/`*.usf` files it holds and when the newest was written.
+// One directory pass, no file is opened.
+[[nodiscard]] inline UsfTitleSignature usfTitleSignature(const std::filesystem::path& folder) {
+  UsfTitleSignature signature;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) break;
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = n64LowerExtension(it->path());
+    if (extension != ".miniusf" && extension != ".usf") continue;
+    ++signature.songFiles;
+    const auto written = it->last_write_time(ec);
+    if (!ec && written > signature.newest) signature.newest = written;
+  }
+  return signature;
+}
+
+// Scan once per (folder, signature). A cache hit is a hash lookup; a miss is the one real scan.
+[[nodiscard]] inline akseq::base::Result<UsfTitleScan> scanUsfTitlesCached(
+    const std::filesystem::path& folder) {
+  static std::map<std::string, std::pair<UsfTitleSignature, UsfTitleScan>> cache;
+  const std::string key = folder.lexically_normal().string();
+  const UsfTitleSignature signature = usfTitleSignature(folder);
+  const auto found = cache.find(key);
+  if (found != cache.end() && found->second.first == signature) {
+    if (!found->second.second.ok) {
+      return akseq::base::Result<UsfTitleScan>{
+          UsfTitleScan{}, akseq::base::Error{Code::BadSignature, found->second.second.failure, 0}};
+    }
+    return akseq::base::Result<UsfTitleScan>{found->second.second, akseq::base::Error{}};
+  }
+  // THE CHEAP SCAN OPTIONS: titles need the tags and the save-state patch's sequence id, not the sequence
+  // bytes' decode validation nor the AudioTables descriptor - the set image the caller already built carries
+  // those. Both options exist on UsfLoadOptions for exactly this reason.
+  akseq::codec::n64::UsfLoadOptions options;
+  options.validateByDecode = false;
+  options.includeAudioTables = false;
+  std::string catalogueDetail;
+  auto catalogue = akseq::codec::n64::scanUsfFolder(folder, options, &catalogueDetail);
+  UsfTitleScan scan;
+  if (!catalogue.ok()) {
+    scan.failure = std::string(akseq::base::codeName(catalogue.error.code)) + ": " + catalogue.error.detail;
+    cache[key] = {signature, scan};
+    return akseq::base::Result<UsfTitleScan>{scan,
+                                             akseq::base::Error{Code::BadSignature, scan.failure, 0}};  }
+  scan.ok = true;
+  scan.abi = catalogue.value.abi;
+  for (const akseq::codec::n64::UsfSongInfo& song : catalogue.value.songs) {
+    if (song.sequenceTableIndex < 0) continue;
+    // FIRST TRACK NAMING A BLOB WINS: two variations that differ only by save-state patch share a sequence,
+    // and the list keeps the blob's own order (one row per blob), so the first rip title is the name shown.
+    scan.titlesByOrdinal.emplace(song.sequenceTableIndex, usfSongTitle(song));
+  }
+  cache[key] = {signature, scan};
+  return akseq::base::Result<UsfTitleScan>{std::move(scan), akseq::base::Error{}};
+}
+
+}  // namespace detail
+
+inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem::path& sourcePath,
+                                     akseq::codec::n64::MmlAbiId setAbi) {
+  using akseq::codec::n64::MmlAbiId;
+  using akseq::codec::n64::N64BlobKind;
+  std::error_code ec;
+  const std::filesystem::path folder =
+      std::filesystem::is_directory(sourcePath, ec) ? sourcePath : sourcePath.parent_path();
+  if (!looksLikeUsfSource(folder)) return;  // no rip beside this source: the seq names stand
+  const auto appendNote = [&loaded](const std::string& line) {
+    loaded.locatorNote += (loaded.locatorNote.empty() ? "" : "\n") + line;
+  };
+  auto catalogue = detail::scanUsfTitlesCached(folder);
+  if (!catalogue.ok()) {
+    appendNote("companion USF rip not used for titles: " + catalogue.error.detail);
+    return;
+  }
+  const bool catalogueSm64 = catalogue.value.abi == MmlAbiId::Sm64;
+  const bool setSm64 = setAbi == MmlAbiId::Sm64;
+  if (catalogue.value.abi != MmlAbiId::Unknown && setAbi != MmlAbiId::Unknown &&
+      catalogueSm64 != setSm64) {
+    appendNote("companion USF rip not used for titles: its library is a different game");
+    return;
+  }
+  const std::size_t sequenceCount = loaded.set.blobCount(N64BlobKind::Sequence);
+  std::map<int, std::string>& titlesByOrdinal = catalogue.value.titlesByOrdinal;
+  int outside = 0;
+  for (const auto& [ordinal_, title] : titlesByOrdinal) {
+    (void)title;
+    if (ordinal_ < 0 || static_cast<std::size_t>(ordinal_) >= sequenceCount) ++outside;
+  }
+  int named = 0;
+  for (N64SongEntry& row : loaded.songs) {
+    const auto found = titlesByOrdinal.find(row.sequenceIndex);
+    if (found == titlesByOrdinal.end()) continue;
+    row.title = found->second;
+    ++named;
+  }
+  std::string note = "companion USF rip supplies " + std::to_string(named) + " song title(s)";
+  if (outside > 0) {
+    note += "; " + std::to_string(outside) +
+            " rip track(s) name a sequence this set does not carry";
+  }
+  appendNote(note);
 }
 
 }  // namespace n64_detail
@@ -531,7 +794,15 @@ struct N64RomLocation {
   // A USF SET IS ITS OWN SOURCE KIND (issue 1, 2026-11-10): a folder of miniUSFs (or any one of the files)
   // opens the folder's set through the USF loader above. Tried FIRST because a USF file is neither an
   // extracted set directory nor a ROM, and a USF folder must not be handed to the extracted-set loader.
+  // A PICKED `.miniusf` FILE IS ONE SONG, NOT THE FOLDER (user report 2026-11-12: "when loading a miniusf file
+  // the preview song list loads? that's odd. It should just load the song I load"). A folder - and the shared
+  // `.usflib`, which is a library rather than a song - keeps the set route and its picker.
   if (n64_detail::looksLikeUsfSource(path)) {
+    std::error_code fileEc;
+    const std::string extension = n64_detail::n64LowerExtension(path);
+    const bool pickedSongFile = std::filesystem::is_regular_file(path, fileEc) &&
+                                (extension == ".miniusf" || extension == ".usf");
+    if (pickedSongFile) return n64_detail::loadUsfSingleSong(path);
     return n64_detail::loadUsfSource(path);
   }
   const bool isDirectory = std::filesystem::is_directory(path, ec);
@@ -592,6 +863,9 @@ struct N64RomLocation {
         return n64_detail::n64Failure(Code::NoSequence,
                                       "the SM64 set located no sequence blob: " + path.string());
       }
+      // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): the sequence table stores no
+      // names, so without this the list is "seq_<n>.aseq" and nothing else.
+      n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
       return {.value = std::move(loaded), .error = {}};
     }
     if (probe.gameCode == "CZLE" || probe.gameCode == "NZLE" || probe.gameCode == "CZME" ||
@@ -618,6 +892,9 @@ struct N64RomLocation {
         return n64_detail::n64Failure(Code::NoSequence,
                                       "the Zelda64 set located no sequence blob: " + path.string());
       }
+      // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): matched by the USF catalogue's
+      // sequence-table ordinal, which is this set's own dense Sequence-blob ordinal.
+      n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
       return {.value = std::move(loaded), .error = {}};
     }
     return n64_detail::n64Failure(Code::UnsupportedValue,

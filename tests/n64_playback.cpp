@@ -758,12 +758,15 @@ void runN64ReverbSection() {
 // Re-pinned 2026-11-11 after N64 sample loop seam crossfade and synthetic wave pitch fixes:
 // loop fallback (a) now passes looped=true to resamplePcm (eliminating 0-sample padding) and crossfades
 // the tail seam into the loop start precursor, removing clicks across loop repeats.
-constexpr std::uint64_t kUsRomSequence1Checksum = 0xA61E3D1598F05C65ull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0x2E6BB9536E5B587Cull;  // blob 2, 2.0 s @ 44100
+// Re-pinned 2026-11-12 (round 2 adds the exact-zero-sustain fade ramp: EC C release fix): the release-envelope fix (the PSX candidate release ladder is now fitted from the
+// key-off LEVEL, so a half-level hold releases over the script's own time instead of half of it) and the
+// general exact-loop rate law change every sustained row's tail and many looped samples' bytes.
+constexpr std::uint64_t kUsRomSequence1Checksum = 0xD66B57F8132B5A7Full;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0xB6F9AF2EFC970290ull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
-// Re-pinned 2026-11-11 after N64 loop seam fix.
-constexpr std::uint64_t kOotMusicChecksum = 0xB2B591CE700682FAull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+// Re-pinned 2026-11-12 for the release-envelope level fix + the general exact-loop rate law (see the SM64 pins).
+constexpr std::uint64_t kOotMusicChecksum = 0x685FE41C308A2B56ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 // (was 0xD307BD56AF9B8A15 pre docs/173's envelope fixes; moved for the same reason as the SM64 pins)
 
 struct SongRender {
@@ -1117,6 +1120,150 @@ int runOotSection(const std::string& root) {
   return 0;
 }
 
+// ---- [7] the BYTES route: the driver's set-image path must read the SONG's own font list --------------------
+//
+// THE DEFECT THIS PINS (measured 2026-11-12 from the shipped 0.8.8 build, user report: "End Credits are
+// playing the wrong samples unless instruments are changed, my guess is that it's playing the instruments
+// from the song before it"). The set image's wire format does not serialise blob names (n64_set.h:150-167),
+// and the `n64` input driver imports the BYTES (`InputBytes::image`), so the "seq_<tableId>.aseq" name the
+// ROM locator stamped on each Sequence blob is gone by the time `importN64Set` runs. The pre-fix fallback
+// used the DENSE blob index as the game's sequence-table id. Every OoT table id after the size-0 alias row
+// is one higher than its dense ordinal (109 packed blobs for 110 later rows... measured on this fixture:
+// End Credits A = table id 103, dense ordinal 102), so the font list read was the NEIGHBOURING sequence's and
+// the song played another soundfont. This section imports the SAME member two ways - the in-memory located
+// set (names present) and `set.bytes` (the driver's route, names stripped) - and requires them to resolve the
+// same font list, program uses and articulations, and the bytes route to report the recovered id 103.
+// WITHOUT THIS: the bytes route resolves font list [9] / 126 of 147 uses instead of [33] / 147 of 147, and
+// nothing else in the suite exercises the driver route for a Zelda64 set.
+int runOotBytesRouteSection(const std::string& root) {
+  std::printf("== [7] fixture-gated: the driver's BYTES route recovers the OoT sequence-table id ==\n");
+  const std::filesystem::path folder = std::filesystem::path(root) / "Zelda64N64";
+  std::filesystem::path romPath;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) break;
+    if (!it->is_regular_file(ec)) continue;
+    std::string extension = it->path().extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".z64" || extension == ".n64" || extension == ".v64") {
+      romPath = it->path();
+      break;
+    }
+  }
+  if (romPath.empty()) {
+    std::printf("SKIP [7]: no Zelda64 ROM under %s\n", folder.string().c_str());
+    return 3;
+  }
+  const std::vector<std::uint8_t> romBytes = readWholeFile(romPath);
+  check(!romBytes.empty(), "oot-bytes: the Zelda64 ROM reads");
+  if (romBytes.empty()) return 1;
+  const n64::N64RomProbe probe = n64::probeN64Rom(romBytes);
+  check(probe.order != n64::N64RomOrder::Unknown, "oot-bytes: the Zelda64 ROM is recognised");
+  if (probe.order == n64::N64RomOrder::Unknown) return 1;
+  const std::vector<std::uint8_t> normalised = n64::normaliseN64Rom(romBytes, probe.order);
+  std::string locateDetail;
+  const akseq::base::Result<n64::N64SetImage> located =
+      n64::locateOotSet(normalised, {}, &locateDetail);
+  check(located.ok(), "oot-bytes: locateOotSet builds the table-aligned set");
+  if (!located.ok()) {
+    std::printf("  (locator refused: %s: %s)\n", akseq::base::codeName(located.error.code),
+                located.error.detail.c_str());
+    return 1;
+  }
+  const n64::N64SetImage& set = located.value;
+  const int sequenceBlobs = static_cast<int>(set.blobCount(n64::N64BlobKind::Sequence));
+  std::printf("  locator: %zu blob(s), %d Sequence blob(s)\n", set.blobs.size(), sequenceBlobs);
+
+  // END CREDITS A is the user's report; the locator names each Sequence blob with its game-side table id.
+  int endCreditsOrdinal = -1;
+  int ordinal = 0;
+  for (const n64::N64SetBlob& blob : set.blobs) {
+    if (blob.kind != n64::N64BlobKind::Sequence) continue;
+    if (blob.name == "seq_103.aseq") {
+      endCreditsOrdinal = ordinal;
+      break;
+    }
+    ++ordinal;
+  }
+  check(endCreditsOrdinal >= 0,
+        "oot-bytes: the locator's Sequence blob for sequence table id 103 (End Credits A) is present");
+  if (endCreditsOrdinal < 0) {
+    std::printf("SKIP [7]: this Zelda64 fixture carries no sequence table id 103\n");
+    return 3;
+  }
+  check(endCreditsOrdinal != 103,
+        "oot-bytes: the dense blob ordinal is NOT the table id (the zero-size alias row makes them differ; "
+        "ordinal " + std::to_string(endCreditsOrdinal) + ")");
+  std::printf("  End Credits A: table id 103, dense blob ordinal %d\n", endCreditsOrdinal);
+
+  n64::N64ImportOptions options;
+  options.sequenceIndex = endCreditsOrdinal;
+  const akseq::base::Result<n64::N64Import> named =
+      n64::importN64Set(set, options);  // the in-memory route: blob names present
+  check(named.ok(), "oot-bytes: the in-memory (named) import succeeds");
+  const akseq::base::Result<n64::N64Import> driver =
+      n64::importN64Set(std::span<const std::uint8_t>(set.bytes.data(), set.bytes.size()), options);
+  check(driver.ok(), "oot-bytes: the BYTES (driver) import succeeds");
+  if (!named.ok() || !driver.ok()) {
+    if (!named.ok()) {
+      std::printf("  named error: %s: %s\n", akseq::base::codeName(named.error.code),
+                  named.error.detail.c_str());
+    }
+    if (!driver.ok()) {
+      std::printf("  bytes error: %s: %s\n", akseq::base::codeName(driver.error.code),
+                  driver.error.detail.c_str());
+    }
+    return 1;
+  }
+  const n64::N64Import& inMemory = named.value;
+  const n64::N64Import& bytesRoute = driver.value;
+  auto reportLine = [](const n64::N64Import& imported, const std::string& prefix) {
+    for (const std::string& line : imported.stats.diagnostics) {
+      if (line.rfind(prefix, 0) == 0) return line;
+    }
+    return std::string();
+  };
+  auto fontListOf = [&reportLine](const n64::N64Import& imported) {
+    const std::string uses = reportLine(imported, "bank: program uses:");
+    const std::size_t at = uses.find("sequence font list ");
+    return at == std::string::npos ? std::string() : uses.substr(at);
+  };
+  const std::string namedRecovered = reportLine(inMemory, "bank: sequence table id ");
+  const std::string bytesRecovered = reportLine(bytesRoute, "bank: sequence table id ");
+  const std::string namedFonts = fontListOf(inMemory);
+  const std::string bytesFonts = fontListOf(bytesRoute);
+  std::printf("  in-memory: %s | uses %d/%d resolved | %d articulation(s) | hasBank=%d\n",
+              namedFonts.c_str(), inMemory.stats.bankUsesResolved, inMemory.stats.bankUses,
+              inMemory.stats.bankArticulations, inMemory.hasBank ? 1 : 0);
+  std::printf("  bytes    : %s | uses %d/%d resolved | %d articulation(s) | hasBank=%d\n",
+              bytesFonts.c_str(), bytesRoute.stats.bankUsesResolved, bytesRoute.stats.bankUses,
+              bytesRoute.stats.bankArticulations, bytesRoute.hasBank ? 1 : 0);
+  std::printf("  in-memory recovered line: %s\n", namedRecovered.c_str());
+  std::printf("  bytes     recovered line: %s\n", bytesRecovered.c_str());
+
+  // THE FALSIFIABLE CLAIMS. Pre-fix (fallback id = dense ordinal = 102) the bytes route read font list [9]
+  // and 126/147 uses: every one of the four equality checks below fails, and so does the recovered-id line.
+  check(bytesRecovered.find("sequence table id 103 recovered") != std::string::npos,
+        "oot-bytes: the report names the RECOVERED sequence table id 103 (not the dense ordinal)");
+  check(!namedFonts.empty() && bytesFonts == namedFonts,
+        "oot-bytes: the bytes route reads the SAME sequence font list as the named route (got \"" + bytesFonts +
+            "\" vs \"" + namedFonts + "\")");
+  checkEq(bytesRoute.stats.bankUsesResolved, inMemory.stats.bankUsesResolved,
+          "oot-bytes: the bytes route resolves as many program uses as the named route");
+  checkEq(bytesRoute.stats.bankUsesUnresolved, inMemory.stats.bankUsesUnresolved,
+          "oot-bytes: the bytes route leaves as few program uses unresolved as the named route");
+  checkEq(bytesRoute.stats.bankUses, inMemory.stats.bankUses,
+          "oot-bytes: the bytes route needs the same number of program uses");
+  checkEq(bytesRoute.stats.bankArticulations, inMemory.stats.bankArticulations,
+          "oot-bytes: the bytes route builds the same articulation count");
+  check(bytesRoute.hasBank && inMemory.hasBank,
+        "oot-bytes: both routes built a real Zelda64 bank (not the degraded empty one)");
+  checkEq(inMemory.stats.bankUsesResolved, inMemory.stats.bankUses,
+          "oot-bytes: the named route resolves every program use (the font list is the song's own)");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1167,6 +1314,16 @@ int main() {
     std::printf("n64_playback: note - the optional OoT extracted-set section was skipped\n");
   }
 
+  const int ootBytesResult = runOotBytesRouteSection(root);
+  if (ootBytesResult == 1) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (OoT bytes-route section)\n", gChecks,
+                gFailures);
+    return 1;
+  }
+  if (ootBytesResult == 3) {
+    std::printf("n64_playback: note - the optional OoT bytes-route section was skipped\n");
+  }
+
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
@@ -1176,3 +1333,4 @@ int main() {
               gChecks);
   return 0;
 }
+

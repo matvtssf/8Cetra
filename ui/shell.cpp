@@ -7334,11 +7334,12 @@ bool MainWindow::exportPsfInteractive(QString* error) {
         psfExportSelfContained_ ||
         (pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2);
     // THE SNES FAMILY SAVES A `.spc` (docs/87): it is the file format, not a PSF with its own extension,
-    // so the suggested name says so and the Save picker starts on that filter.
+    // so the suggested name says so and the Save picker starts on that filter. THE WRITER ID DECIDES (the
+    // 2026-11-12 io-driver audit): the version-family test answered None for the six N-SPC/Suzuki writers,
+    // so an ActRaiser/SMW/SD2/SD3/SMRPG export suggested `_export.minipsf`, offered the PSF filter and
+    // skipped the SPC driver-base resolution below — the same misroute the dispatch had.
     const bool snesTarget =
-        pluginDriver != nullptr &&
-        akseq::config::akaoVersionFamily(pluginDriver->version()) ==
-            akseq::config::AkaoVersionFamily::Snes;
+        pluginDriver != nullptr && akseq::config::isSnesWriterDriverId(pluginDriver->id());
     // THE FFX/PS2 WRITER (docs/122 §122.2.8): a COMPLETE .minipsf2 (PSF2 container), not a
     // MiniPSF overlay — the suggested name carries the format's own extension.
     const bool psf2Target =
@@ -7879,8 +7880,16 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // THE SNES FAMILY WRITES A `.spc`, NOT A PSF (docs/87 §1). Its output form is a complete snapshot file,
   // so the bytes ARE the file: routing here keeps `driver::writePsf` from ever wrapping SPC bytes in a PSF
   // header (which would produce a file that looks valid and that no emulator will read).
-  if (akseq::config::akaoVersionFamily(driver->version()) ==
-      akseq::config::AkaoVersionFamily::Snes) {
+  // THE WRITER'S IDENTITY DECIDES, NOT THE AKAO VERSION FAMILY (2026-11-12, the io-driver audit; the
+  // user's report is the live form of this: "all output drivers must output to their correct file
+  // formats"). The family test deliberately answers None for NinSpcSpc700/SuzukiSnes — they are not
+  // AKAO — so the six N-SPC/Suzuki writers fell through to the PSF path below, whose base hunt showed
+  // the PSF driver-base picker and then failed ("no driver-base document was chosen") without writing
+  // anything: MEASURED on the shipped 0.8.8 exe, an `--export-psf` run per writer wrote a file for
+  // ff4/ff5/ff6/ct/rd and NOTHING for actraiser/actraiser2/smw/sd2/sd3/smrpg. `isSnesWriterDriverId`
+  // is the one list of ids that own an .spc writer, and every id on it returns an
+  // `OutputForm::SpcSnapshot` from `encode`.
+  if (akseq::config::isSnesWriterDriverId(driver->id())) {
     return exportSpcWithOutputDriver(driverId, outPath, error);
   }
 
@@ -8069,35 +8078,91 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   }
   // A LIBRARY-DEPENDENT FILE MUST NOT BE CALLED `.psf`, and a self-contained one must not be `.minipsf`:
   // the format's convention is what players use to decide whether to look for a companion.
+  // A PSF2 CONTAINER KEEPS THE FORMAT'S OWN NAME (2026-11-12, the io-driver audit; measured live: an
+  // FFX export asked for `X.minipsf2` and landed as `X.psf`, because this tail only knew Overlay vs
+  // everything-else — the form the correction predates). A PSF2 container's bytes start with the PSF2
+  // header and the FFX pair convention names it `.minipsf2`, so the correction now accepts both PSF2
+  // spellings and renames only when the path carries neither.
   const bool libraryFile = written.value.form == akseq::driver::OutputForm::Overlay;
+  const bool psf2File = written.value.form == akseq::driver::OutputForm::Psf2Container;
   std::filesystem::path finalPath = written.value.outputPath;
-  const std::filesystem::path wantExtension = libraryFile ? ".minipsf" : ".psf";
-  if (finalPath.extension() != wantExtension) {
+  if (libraryFile || psf2File) {
+    const std::filesystem::path wantExtension = libraryFile ? ".minipsf" : ".minipsf2";
+    const bool rightExtension =
+        psf2File ? (finalPath.extension() == ".minipsf2" || finalPath.extension() == ".psf2")
+                 : finalPath.extension() == wantExtension;
+    if (!rightExtension) {
+      std::filesystem::path wanted = finalPath;
+      wanted.replace_extension(wantExtension);
+      std::error_code ec;
+      std::filesystem::rename(finalPath, wanted, ec);
+      if (!ec) finalPath = wanted;
+      psfExportDetail_.push_back(
+          QStringLiteral("renamed to %1 (a %2 file)")
+              .arg(akseq::ui::pathText(finalPath.filename()),
+                   libraryFile ? QStringLiteral("library-dependent") : QStringLiteral("PSF2 container"))
+              .toStdString());
+    }
+  }
+  // A SELF-CONTAINED PSF MUST BE CALLED `.psf` (the same convention, the other half): a `.minipsf`
+  // would send every player hunting for a library the file does not name.
+  if (written.value.form == akseq::driver::OutputForm::TextImage &&
+      finalPath.extension() == ".minipsf") {
     std::filesystem::path wanted = finalPath;
-    wanted.replace_extension(wantExtension);
+    wanted.replace_extension(".psf");
     std::error_code ec;
     std::filesystem::rename(finalPath, wanted, ec);
     if (!ec) finalPath = wanted;
     psfExportDetail_.push_back(
-        QStringLiteral("renamed to %1 (a %2 file)")
-            .arg(akseq::ui::pathText(finalPath.filename()),
-                 libraryFile ? QStringLiteral("library-dependent") : QStringLiteral("self-contained"))
+        QStringLiteral("renamed to %1 (a self-contained file)")
+            .arg(akseq::ui::pathText(finalPath.filename()))
             .toStdString());
   }
 
-  // IF IT IS A LIBRARY-DEPENDENT MINIPSF, ENSURE COMPANION LIBRARY EXISTS IN DESTINATION FOLDER
-  if (libraryFile && !basePath.isEmpty()) {
+  // IF IT IS A LIBRARY-DEPENDENT MINIPSF, ENSURE COMPANION LIBRARY EXISTS IN DESTINATION FOLDER.
+  // THE COMPANION IS THE `_lib` NAME, NOT THE BASE DOCUMENT (2026-11-12, the io-driver audit; measured
+  // live: an FF8 export composed around the opened song — the normal route, since the song IS a valid
+  // FF8 base — copied the SONG (`103 Blue Fields.psf`) beside the exported overlay, while the
+  // overlay's `_lib` names `ff8.psflib`; the pair did not play anywhere). The writer now says which
+  // library the file names (`PsfWriteResult::libraryName`), and the copy looks for a file with THAT
+  // name: beside the base document first (its own folder holds it in every real set), then beside the
+  // song, then the locally stored engine copy. Said when none is found, rather than shipping a song
+  // under the library's name.
+  if (libraryFile && !written.value.libraryName.empty()) {
     const std::filesystem::path destDir = finalPath.parent_path();
-    const std::filesystem::path companionName = std::filesystem::path(basePath.toStdString()).filename();
-    const std::filesystem::path destCompanion = destDir / companionName;
+    const std::filesystem::path destCompanion = destDir / written.value.libraryName;
     if (!std::filesystem::exists(destCompanion)) {
-      std::error_code copyEc;
-      std::filesystem::copy_file(akseq::ui::songPath(basePath), destCompanion,
-                                 std::filesystem::copy_options::overwrite_existing, copyEc);
-      if (!copyEc) {
+      std::vector<std::filesystem::path> candidates;
+      if (!basePath.isEmpty()) {
+        candidates.push_back(std::filesystem::path(basePath.toStdString()).parent_path() /
+                             written.value.libraryName);
+      }
+      candidates.push_back(songFolder_ / written.value.libraryName);
+      const std::filesystem::path storedEngine =
+          akseq::driver::driverEnginePath(driverId.toStdString());
+      if (!storedEngine.empty()) candidates.push_back(storedEngine);
+      bool copied = false;
+      for (const std::filesystem::path& candidate : candidates) {
+        std::error_code probeEc;
+        if (candidate.empty() || !std::filesystem::is_regular_file(candidate, probeEc)) continue;
+        std::error_code copyEc;
+        std::filesystem::copy_file(candidate, destCompanion,
+                                   std::filesystem::copy_options::overwrite_existing, copyEc);
+        if (!copyEc) {
+          psfExportDetail_.push_back(
+              QStringLiteral("copied companion %1 into %2 (from %3)")
+                  .arg(QString::fromStdString(written.value.libraryName),
+                       akseq::ui::pathText(destDir), akseq::ui::pathText(candidate.filename()))
+                  .toStdString());
+          copied = true;
+          break;
+        }
+      }
+      if (!copied) {
         psfExportDetail_.push_back(
-            QStringLiteral("copied companion %1 into %2")
-                .arg(akseq::ui::pathText(companionName), akseq::ui::pathText(destDir))
+            QStringLiteral("no %1 was found to copy beside the export; the file names it as its "
+                           "_lib, so it needs that library beside it to play")
+                .arg(QString::fromStdString(written.value.libraryName))
                 .toStdString());
       }
     }
@@ -8533,9 +8598,10 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
   // "PSF" are format names, identical in both catalogues.
   const std::string targetId = psfOutputDriverId_.empty() ? currentDriverId_ : psfOutputDriverId_;
   const akseq::driver::OutputDriver* target = akseq::driver::outputDriverById(targetId);
+  // THE WRITER ID DECIDES (2026-11-12 audit): the family test answered None for the six N-SPC/Suzuki
+  // writers, so this probe asserted a PSF label for what the dispatch writes as an .spc.
   const bool targetIsSnes =
-      target != nullptr &&
-      akseq::config::akaoVersionFamily(target->version()) == akseq::config::AkaoVersionFamily::Snes;
+      target != nullptr && akseq::config::isSnesWriterDriverId(target->id());
   {
     ExportDialog probe(theme_, QStringLiteral("label probe"), QString(), 0.0,
                        QString::fromStdString(targetId), nullptr);
@@ -10474,8 +10540,9 @@ unsigned playbackHardwareVoiceCeiling(const std::string& driverId,
   if (driverId == "n64") return 16;
   if (target == nullptr) return 0;
   if (target->akaoVersion == akseq::config::AkaoVersion::N64Mml) return 16;
-  const bool targetIsSnes =
-      akseq::config::akaoVersionFamily(target->akaoVersion) == akseq::config::AkaoVersionFamily::Snes;
+  // THE HARDWARE QUESTION (2026-11-12 audit): the N-SPC/Suzuki targets are S-DSP rows with their own
+  // budgets, and the family test answered None for them — their channel figure printed 0.
+  const bool targetIsSnes = akseq::config::isSdspHardwareVersion(target->akaoVersion);
   return targetIsSnes ? static_cast<unsigned>(target->budget.channels) : 0u;
 }
 
@@ -12733,7 +12800,8 @@ void MainWindow::refreshSongListPane() {
   if (isN64SetOpen()) {
     songListPane_->setCatalogSongs(n64CollectionCatalog(), SongListPane::Mode::N64, {},
                                    driverId_, songListPane_->musicRow(), activeN64SongIndex_,
-                                   songListPane_->soundEffectRow(), activeN64SfxRow_);
+                                   songListPane_->soundEffectRow(), activeN64SfxRow_,
+                                   n64SongSubtitles());
     return;
   }
 
@@ -16743,7 +16811,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     if (isN64SetOpen()) {
       auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::N64, this);
       dialog->setCatalogSongs(n64CollectionCatalog(), SongListDialog::Mode::N64, {}, "n64",
-                              activeN64SongIndex_, activeN64SfxRow_);
+                              activeN64SongIndex_, activeN64SfxRow_, n64SongSubtitles());
       return dialog;
     }
     // THE DISC'S CATALOGUE FIRST (docs/124 W4): with a disc open, the picker is the tabbed modal over the
@@ -18573,6 +18641,92 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 // ONE SOURCE AT A TIME, INERT-BY-GATE. A source switch cannot leave this set answering for another source's
 // song: every list surface gates on `isN64SetOpen()`, which requires the session's `driverId_` to be "n64".
 // The N64 loader also clears the NES/SNES/disc state it replaces, the way every other open route does.
+namespace {
+
+// THE INSTRUMENTS AN N64 DOCUMENT ACTUALLY HAS (user report 2026-11-12: "the instrument lists are not actually
+// from the N64 inputs, they're showing ff7 inputs").
+//
+// THE DEFECT THIS REPLACES. The N64 input driver fills no `ImportedSong::instrumentModel`, and an N64 bank
+// carries no `articulationNames`, so `InstrumentPanel::rebuildList` fell through to its FF7-catalogue branch:
+// 128 rows named "Sine Wave Mid", "prophet", "moog" over a Zelda64 song that has ONE articulation. Those names
+// describe the PS1 TARGET catalogue, not the loaded document.
+//
+// WHAT THE DOCUMENT CAN HONESTLY SAY. The bank the import built IS this song's instrument set: `programMap` is
+// the program -> articulation table the Player itself resolves through (an N64 build sets
+// `programMapIsPerSong`), and the build puts the SOURCE percussion index on the articulation
+// (`AkaoArticulation::percussionIndex`, the drum the engine keys). So the list is ONE ROW PER PROGRAM THE BANK
+// CAN PLAY:
+//   * melodic -> "N64 program <program>";
+//   * drum    -> "Drum <percussion index>" over the program 64+index that selects it.
+// Every row's SOURCE names the bank articulation and its SPU start address, so the number is traceable to the
+// bank it came from. No game-instrument name is invented and no catalogue name can appear: the model is built
+// here from the bank, never from `instrumentNames_`. The pane's heading names the scheme
+// ("N64 source bank"), so the rows cannot be mistaken for a game's instrument list.
+[[nodiscard]] akseq::config::InstrumentModel n64InstrumentModelFromBank(const akseq::play::AkaoBank& bank) {
+  using akseq::config::Instrument;
+  using akseq::config::InstrumentKind;
+  using akseq::config::InstrumentModel;
+  using akseq::config::InstrumentRegion;
+  using akseq::config::Sample;
+
+  InstrumentModel model;
+  model.samples.reserve(bank.articulationCount());
+  for (std::size_t a = 0; a < bank.articulationCount(); ++a) {
+    const akseq::play::AkaoArticulation& articulation = bank.articulations[a];
+    Sample sample;
+    sample.id = static_cast<int>(a);
+    sample.name = articulation.percussionIndex >= 0
+                      ? "N64 drum " + std::to_string(articulation.percussionIndex)
+                      : "N64 articulation " + std::to_string(a);
+    sample.spuStart = articulation.spuStart;
+    sample.spuLoop = articulation.spuLoop;
+    sample.unityKey = articulation.unityKey;
+    sample.fineTuneCents = articulation.fineTuneCents;
+    model.samples.push_back(std::move(sample));
+  }
+  for (int program = 0; program < static_cast<int>(bank.programMap.size()); ++program) {
+    const std::int32_t articulationIndex = bank.programMap[static_cast<std::size_t>(program)];
+    if (articulationIndex < 0 ||
+        static_cast<std::size_t>(articulationIndex) >= bank.articulationCount()) {
+      continue;
+    }
+    const akseq::play::AkaoArticulation& articulation =
+        bank.articulations[static_cast<std::size_t>(articulationIndex)];
+    const bool drum = program >= static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase);
+    Instrument instrument;
+    instrument.program = program;
+    instrument.kind = drum ? InstrumentKind::Drum : InstrumentKind::Melodic;
+    if (drum) {
+      instrument.drumNote = akseq::config::kDrumNoteAny;
+      instrument.name = articulation.percussionIndex >= 0
+                            ? "Drum " + std::to_string(articulation.percussionIndex)
+                            : "Drum program " + std::to_string(program);
+    } else {
+      instrument.name = "N64 program " + std::to_string(program);
+    }
+    instrument.source = "N64 bank articulation " + std::to_string(articulationIndex) + " (SPU 0x" +
+                        [](std::uint32_t value) {
+                          char text[16];
+                          std::snprintf(text, sizeof(text), "%X", value);
+                          return std::string(text);
+                        }(articulation.spuStart) +
+                        ")";
+    // ONE REGION OVER THE WHOLE KEYBOARD, the FF4-FF7 shape: a single-sample instrument that the note key
+    // pitches (the model's "assigned samples cover the whole keyboard" state), so the KEY MAP section shows
+    // the source's own range instead of claiming a key split the bank does not have.
+    InstrumentRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = static_cast<int>(articulationIndex);
+    instrument.regions.push_back(region);
+    instrument.samples.push_back(static_cast<int>(articulationIndex));
+    model.instruments.push_back(std::move(instrument));
+  }
+  return model;
+}
+
+}  // namespace
+
 void MainWindow::clearN64SourceState() {
   n64Set_ = {};
   n64Songs_.clear();
@@ -18582,6 +18736,10 @@ void MainWindow::clearN64SourceState() {
   activeN64SongIndex_ = -1;
   activeN64SfxRow_ = -1;
   n64ImportReport_.clear();
+  // THE DOCUMENT'S INSTRUMENT LIST GOES WITH THE SOURCE (user report 2026-11-12, item 1): a later non-N64 open
+  // must not have an N64 bank's rows left where its catalogue belongs. Gated on `driverId_` too, but clearing
+  // here is the honest ownership rule - the model describes a set that is no longer open.
+  n64InstrumentModel_.reset();
 }
 
 bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
@@ -18644,13 +18802,21 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
 
 int MainWindow::defaultN64SongMember() const {
   if (n64Songs_.empty()) return -1;
+  // THE PROBE ANSWERS IN SET-BLOB ORDINALS; THE RESULT IS A ROW (2026-11-12). `openN64Song` takes a ROW index
+  // and imports the row's own `sequenceIndex`, so a probed blob ordinal is only a row index when the offer is
+  // one row per blob in blob order. That is true for a ROM/extracted set, but NOT for a one-file open (one row,
+  // sequence 102) or a USF catalogue (rows ordered by the rip), and the old code returned the blob ordinal
+  // there - a wrong song or an out-of-range refusal. Map the probe's answer through the offer.
+  const int probed = akseq::ui::firstN64MemberWithNotes(n64Set_, n64Set_.abiHint);
+  if (probed >= 0) {
+    for (std::size_t i = 0; i < n64Songs_.size(); ++i) {
+      if (n64Songs_[i].sequenceIndex == probed) return static_cast<int>(i);
+    }
+  }
   // SM64: the measured first music member after the engine's SFX program (sequence 0).
   if (n64AbiName_ == "sm64") return n64Songs_.size() > 1 ? 1 : 0;
-  // Zelda64: an extracted set marks its engine-program blobs `.prg`; a ROM-located set names every member
-  // `seq_<n>.aseq`, so the name cannot answer — probe the ABI's own walker (decode only, no bank) for the
-  // first member whose stream carries notes, then fall back to the name rule.
-  const int probed = akseq::ui::firstN64MemberWithNotes(n64Set_, n64Set_.abiHint);
-  if (probed >= 0) return probed;
+  // Zelda64: an extracted set marks its engine-program blobs `.prg`; fall back to the name rule when the set's
+  // own walker found no member with notes (or when the probe's blob has no row in this offer).
   return akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
 }
 
@@ -18667,6 +18833,12 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
     return;
   }
   const std::size_t songs = loaded.value.songs.size();
+  // ONE PICKED `.miniusf` FILE IS ONE SONG (user report 2026-11-12: "when loading a miniusf file the preview
+  // song list loads? that's odd. It should just load the song I load"). The loader marks that offer
+  // `singleSong`; the SOURCE and the SONG are the same thing there, so the open imports it directly and no
+  // picker is raised - asking "which song of a one-song source" is the oddity the user reported. A folder, an
+  // extracted set, a ROM and a set image keep the picker below.
+  const bool singleSongOffer = loaded.value.singleSong;
   QString adoptError;
   if (!adoptN64Source(std::move(loaded.value), romOrSetPath, &adoptError)) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", adoptError.toStdString()}}));
@@ -18677,6 +18849,19 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
                                    {"songs", std::to_string(songs)},
                                    {"file", akseq::ui::pathUtf8(romOrSetPath.filename())}}),
                            8000);
+  if (singleSongOffer) {
+    // THE ONE ROW IS THE PICKED SONG. `openN64Song` imports it through the same driver call a row click
+    // makes, so the document, the report, the active row and the Songs tab are the states every other
+    // single-file open produces (a `.spc`, an `.it` module).
+    QString songError;
+    if (!openN64Song(0, &songError)) {
+      if (!songError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", songError.toStdString()}}));
+      }
+      return;
+    }
+    return;
+  }
   // NO SONG IS LOADED HERE, DELIBERATELY (user report 2026-11-11: "it should be opening the sequencer tab
   // after a song is opened, it shouldn't open it when a ROM is opened ... all the input drivers must act the
   // same"). Every other input driver's open route installs the source and raises the picker; the previously
@@ -18727,6 +18912,13 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // real, NAMED state (a Zelda64 set whose transcode refused says so in its report), not an error.
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   const bool builtBank = !imported.bank.empty();
+  // THE DOCUMENT'S OWN INSTRUMENT LIST, built from the bank this import just built (user report 2026-11-12:
+  // "the instrument lists are not actually from the N64 inputs, they're showing ff7 inputs"). Computed BEFORE
+  // the bank is moved into the Player; a degraded import with no bank clears it, because the honest list then
+  // is the report's "bank EMPTY" sentence rather than the FF7 catalogue's 128 names.
+  n64InstrumentModel_ = builtBank ? std::make_shared<const akseq::config::InstrumentModel>(
+                                        n64InstrumentModelFromBank(imported.bank))
+                                  : nullptr;
   if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
   const std::string bankLabel = imported.bankLabel;
   std::vector<std::uint8_t> noImage;
@@ -18823,6 +19015,16 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
 
 bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error) {
   if (error != nullptr) error->clear();
+  // THE OPEN'S STAGES, MEASURED (user report 2026-11-12: "loading songs is very slow too"). `--n64-rom` is the
+  // shipping route, so a user-visible slowness has to be attributable to a STAGE rather than to "the open".
+  // Gated on an environment variable so a normal run prints nothing; a check run sets AKSEQ_N64_TIMING=1 and
+  // reads one line per open. The three stages are the whole route: the loader/locator, the source adoption
+  // (which enumerates the set's sound-effect catalogue), and the driver import of one song.
+  const bool timing = qEnvironmentVariableIsSet("AKSEQ_N64_TIMING");
+  const auto started = std::chrono::steady_clock::now();
+  const auto stageMs = [](std::chrono::steady_clock::time_point from) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+  };
   auto loaded = akseq::ui::loadN64SetFromPath(path);
   if (!loaded.ok()) {
     if (error != nullptr) {
@@ -18832,12 +19034,21 @@ bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int song
     }
     return false;
   }
+  const double loadMs = stageMs(started);
+  auto adopted = std::chrono::steady_clock::now();
   if (!adoptN64Source(std::move(loaded.value), path, error)) return false;
+  const double adoptMs = stageMs(adopted);
   // A NEGATIVE index means "the first MUSIC member" (member 0 is the engine's SFX program on both ABIs;
   // the Zelda64 `.prg` blobs are programs too, and a ROM-located set is probed for the first member that
   // decodes to notes — `defaultN64SongMember`).
+  auto imported = std::chrono::steady_clock::now();
   const int slot = songIndex >= 0 ? songIndex : defaultN64SongMember();
-  return openN64Song(slot, error);
+  const bool ok = openN64Song(slot, error);
+  if (timing) {
+    std::fprintf(stderr, "n64 timing: load %.1f ms, adopt %.1f ms, import %.1f ms, total %.1f ms\n",
+                 loadMs, adoptMs, stageMs(imported), stageMs(started));
+  }
+  return ok;
 }
 
 std::vector<std::string> MainWindow::n64SongTitles() const {
@@ -18845,6 +19056,19 @@ std::vector<std::string> MainWindow::n64SongTitles() const {
   titles.reserve(n64Songs_.size());
   for (const akseq::ui::N64SongEntry& song : n64Songs_) titles.push_back(song.title);
   return titles;
+}
+
+std::vector<std::string> MainWindow::n64SongSubtitles() const {
+  // THE SECONDARY TEXT PER ROW: the sequence blob's own name/id when the row's title is a song name a USF rip
+  // attached, empty otherwise. The list rows themselves stay names; the info column's FILE row and the row
+  // tooltip carry this, so "82a End Credits A" and "seq_103.aseq" can be seen together without the seq id
+  // becoming the row's name again (user report 2026-11-12: "not just the seq name").
+  std::vector<std::string> subtitles;
+  subtitles.reserve(n64Songs_.size());
+  for (const akseq::ui::N64SongEntry& song : n64Songs_) {
+    subtitles.push_back(song.sequenceName == song.title ? std::string() : song.sequenceName);
+  }
+  return subtitles;
 }
 
 bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
@@ -21228,9 +21452,11 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     // THE N64 PICKER (user report 2026-11-10: opening a miniUSF folder or a ROM must open the song-list
     // modal). The catalogue is the same one the Songs tab renders - the set's Sequence blobs in table order
     // plus the enumerated Sound Effects - so a row here, a row in the tab and the importer's slot cannot
-    // drift. `activeN64SongIndex_`/`activeN64SfxRow_` seed the two tabs on the row the session has.
+    // drift. `activeN64SongIndex_`/`activeN64SfxRow_` seed the two tabs on the row the session has. The
+    // subtitles are the same per-row secondary text the tab shows (a companion rip's song title over the
+    // set blob's own seq name).
     dialog.setCatalogSongs(n64CollectionCatalog(), SongListDialog::Mode::N64, {}, "n64",
-                           activeN64SongIndex_, activeN64SfxRow_);
+                           activeN64SongIndex_, activeN64SfxRow_, n64SongSubtitles());
   } else {
     dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
                            activeSnesSongIndex_, activeSnesSfxRow_);
@@ -23217,6 +23443,147 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       } else {
         out.push_back("FAIL: opening " + std::string(folder.name) +
                       " did not request the song-list picker");
+      }
+    }
+  }
+
+  // 5. THE THREE USER REPORTS OF 2026-11-12, MEASURED ON THE SHIPPING PATH.
+  //
+  // (a) REPORT 3, a single .miniusf must be ONE song with NO picker. The fixture is the exact file the user's
+  //     complaint names ("82a End Credits A.miniusf"); before this fix the open expanded to the 108-song
+  //     folder and imported "04 Fairy Flying", and the picker listed the whole folder.
+  {
+    const std::filesystem::path single =
+        rootPath / "Zelda64N64" / "82a End Credits A.miniusf";
+    if (!std::filesystem::is_regular_file(single, ec)) {
+      out.push_back("SKIP: no Zelda64N64/82a End Credits A.miniusf for the single-file case");
+    } else {
+      const auto oneFile = akseq::ui::loadN64SetFromPath(single);
+      if (!oneFile.ok()) {
+        out.push_back(std::string("FAIL: single .miniusf open: ") +
+                      akseq::base::codeName(oneFile.error.code) + ": " + oneFile.error.detail);
+      } else {
+        const bool oneSong = oneFile.value.singleSong && oneFile.value.songs.size() == 1;
+        const std::string title =
+            oneFile.value.songs.empty() ? std::string() : oneFile.value.songs.front().title;
+        const int slot =
+            oneFile.value.songs.empty() ? -1 : oneFile.value.songs.front().sequenceIndex;
+        if (!oneSong || title.find("End Credits A") == std::string::npos) {
+          out.push_back("FAIL: single .miniusf should offer exactly the picked song, got " +
+                        std::to_string(oneFile.value.songs.size()) + " row(s) titled '" + title + "'");
+        } else {
+          out.push_back("Single .miniusf: '" + single.filename().string() + "' -> 1 song '" + title +
+                        "' (sequence " + std::to_string(slot) + "), the folder's catalogue is not built");
+        }
+      }
+      // THE OPEN BODY: `openN64Rom` must import the one row and raise NO picker (the oddity the user
+      // reported). Driven rather than inspected, so deleting the direct-load branch fails here.
+      const int requestsBefore = n64SongListModalRequests_;
+      openN64Rom(single);
+      const std::string loadedTitle = currentSongLabel();
+      const bool noPicker = n64SongListModalRequests_ == requestsBefore;
+      const bool importedPicked = n64SongCount() == 1 && n64ActiveSongIndex() == 0 &&
+                                  loadedTitle.find("End Credits A") != std::string::npos;
+      if (noPicker && importedPicked) {
+        out.push_back("Single .miniusf: the open imports it directly ('" + loadedTitle +
+                      "') and requests no picker (modal suppressed in this run)");
+      } else {
+        out.push_back("FAIL: single .miniusf open: pickerRequested=" +
+                      std::string(noPicker ? "no" : "YES") + ", loaded '" + loadedTitle + "' member " +
+                      std::to_string(n64ActiveSongIndex()) + " of " + std::to_string(n64SongCount()));
+      }
+      // (b) REPORT 1, the Instruments tab / track rows must describe the N64 bank, never the FF7 catalogue.
+      //     The list this checks is the SAME `instrumentModel_` the track rows and score labels read, and the
+      //     pane is handed it through `applyInstrumentPanelContext` (driven by the load above).
+      if (n64InstrumentModel_ == nullptr || n64InstrumentModel_->instruments.empty()) {
+        out.push_back("FAIL: the N64 document left no instrument model (the pane would fall back to FF7)");
+      } else {
+        std::string first;
+        bool schemeHolds = true;
+        for (const akseq::config::Instrument& instrument : n64InstrumentModel_->instruments) {
+          if (first.empty()) first = instrument.name;
+          const bool named = instrument.program >=
+                                      static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase)
+                                 ? instrument.name.starts_with("Drum")
+                                 : instrument.name.starts_with("N64 program ");
+          if (!named) {
+            schemeHolds = false;
+            break;
+          }
+        }
+        const bool shellModelMatches =
+            instrumentModel_.instruments.size() == n64InstrumentModel_->instruments.size();
+        if (schemeHolds && shellModelMatches) {
+          out.push_back("Instruments: " +
+                        std::to_string(n64InstrumentModel_->instruments.size()) +
+                        " row(s) from the N64 bank, first '" + first +
+                        "' (scheme 'N64 source bank'; no catalogue name can appear)");
+        } else {
+          out.push_back("FAIL: the N64 instrument list is not the bank's own scheme (first '" + first +
+                        "', shell model rows " + std::to_string(instrumentModel_.instruments.size()) +
+                        " vs N64 model " + std::to_string(n64InstrumentModel_->instruments.size()) + ")");
+        }
+      }
+    }
+  }
+
+  // (c) REPORT 5, the ROM route's rows carry the USF rip's song titles with the set blob's seq name as the
+  //     secondary text. The companion folder sits beside the ROM in the fixtures (109 .miniusf files), so this
+  //     is the real reproduction; `sequenceTableIndex` is that set's own dense Sequence-blob ordinal (measured:
+  //     "82a End Credits A" -> blob 102 = seq_103.aseq), so the match needs no offset.
+  if (!zelda.empty()) {
+    const auto titled = akseq::ui::loadN64SetFromPath(zelda);
+    if (!titled.ok()) {
+      out.push_back(std::string("FAIL: Zelda64 ROM title pass: ") +
+                    akseq::base::codeName(titled.error.code) + ": " + titled.error.detail);
+    } else {
+      std::size_t ripTitled = 0;
+      int endCreditsRow = -1;
+      for (std::size_t i = 0; i < titled.value.songs.size(); ++i) {
+        const akseq::ui::N64SongEntry& entry = titled.value.songs[i];
+        if (entry.title.rfind("seq_", 0) != 0) ++ripTitled;
+        if (entry.title.find("End Credits A") != std::string::npos) {
+          endCreditsRow = static_cast<int>(i);
+        }
+      }
+      if (endCreditsRow < 0 || ripTitled * 2 < titled.value.songs.size()) {
+        out.push_back("FAIL: Zelda64 ROM rows are not titled from the companion rip (" +
+                      std::to_string(ripTitled) + " of " +
+                      std::to_string(titled.value.songs.size()) + " rip-titled, End Credits row " +
+                      std::to_string(endCreditsRow) + ")");
+      } else {
+        const akseq::ui::N64SongEntry& row =
+            titled.value.songs[static_cast<std::size_t>(endCreditsRow)];
+        const bool keepsSeqId = row.sequenceName.find("seq_") != std::string::npos;
+        out.push_back("Zelda64 ROM titles: " + std::to_string(ripTitled) + " of " +
+                      std::to_string(titled.value.songs.size()) + " row(s) named by the rip, e.g. member " +
+                      std::to_string(endCreditsRow) + " = '" + row.title + "' (sequence " +
+                      std::to_string(row.sequenceIndex) + ", secondary '" + row.sequenceName + "')" +
+                      (keepsSeqId ? "" : " FAIL: the seq id is not kept as secondary text"));
+      }
+    }
+  }
+
+  // (d) THE REGRESSION GUARD: an FF7 PSF document must still show the FF7 catalogue (the report-1 fix is
+  //     gated on the N64 driver, and this is the gate's other side). Program 0's FF7 name is "Sine Wave Mid"
+  //     - the very row the bug showed over an N64 song.
+  {
+    const std::filesystem::path ff7Song = rootPath / "FF7PSF" / "101 The Prelude.minipsf";
+    if (!std::filesystem::is_regular_file(ff7Song, ec)) {
+      out.push_back("SKIP: no FF7PSF/101 The Prelude.minipsf for the catalogue regression case");
+    } else {
+      QString ff7Error;
+      if (!openSong(akseq::ui::pathText(ff7Song), &ff7Error)) {
+        out.push_back("FAIL: FF7 catalogue regression: the FF7 PSF did not open: " +
+                      ff7Error.toStdString());
+      } else {
+        const std::string programZero = instrumentModel_.labelForProgram(0);
+        const bool catalogue = driverId_ == "ff7" && programZero == "Sine Wave Mid" &&
+                               n64InstrumentModel_ == nullptr;
+        out.push_back("FF7 regression: '" + ff7Song.filename().string() + "' -> driver " + driverId_ +
+                      ", program 0 named '" + programZero + "' " +
+                      (catalogue ? "(the FF7 catalogue still owns a non-N64 document)"
+                                 : "FAIL: the FF7 catalogue was replaced"));
       }
     }
   }
@@ -26140,6 +26507,15 @@ void MainWindow::applyInstrumentPanelContext() {
     instruments_->setSourceModel(*importedInstrumentModel_);
     return;
   }
+  // AN N64 DOCUMENT'S OWN INSTRUMENT LIST (user report 2026-11-12: "the instrument lists are not actually from
+  // the N64 inputs, they're showing ff7 inputs"). The pane would otherwise fall back to its FF7-catalogue
+  // branch, because the N64 driver fills no `ImportedSong::instrumentModel` and an N64 bank carries no
+  // articulation names. The model is the bank's own program/drum identity (`n64InstrumentModelFromBank`), and
+  // the heading note states the scheme so "N64 program 0" is not read as a game instrument name.
+  if (driver.id == "n64" && n64InstrumentModel_ != nullptr) {
+    instruments_->setSourceModel(*n64InstrumentModel_, QStringLiteral("N64 source bank"));
+    return;
+  }
   // THE SONG'S OWN INSTRUMENT SET, when the input driver carried one: the FF8/FF9 imports, and since the
   // NDS round the Nintendo DS 2SF imports, whose `importNds` fills the same `SourceInstrumentSet` from the
   // SBNK/SWAR the song actually selects. A song opened afterwards clears this in `refreshFromModel`, so the
@@ -26239,6 +26615,19 @@ void MainWindow::refreshFromModel() {
   // `instrumentModel_` built under the previous driver and the mapping modal's OUTPUT suggestions describing
   // the wrong catalogue. One construction, every path.
   rebuildInstrumentModelFromTargetManifest();
+  // AN N64 DOCUMENT'S MODEL IS ITS OWN BANK'S (user report 2026-11-12, item 1). The catalogue overlay just
+  // above is the FF7 TARGET catalogue; on an N64 song it must name nothing - not the Instruments tab, not the
+  // track rows (`pushTrackInstrumentNames` reads this model) and not the score's staff labels. The model was
+  // built once per import from the bank the import built (`n64InstrumentModelFromBank`), and the driver gate
+  // keeps a later FF7/FF8/... document from inheriting it.
+  if (driverId_ == "n64" && n64InstrumentModel_ != nullptr) {
+    instrumentModel_ = *n64InstrumentModel_;
+  } else if (driverId_ != "n64") {
+    // THE MODEL DESCRIBES A DOCUMENT THAT IS NO LONGER LOADED: a later FF7/FF8/... song release it here, so the
+    // ownership rule is stated once rather than only in `clearN64SourceState` (a non-N64 open does not call
+    // that function, and a stale N64 model would then be one driver-id typo away from naming the wrong list).
+    n64InstrumentModel_.reset();
+  }
   // AND THE PANE'S OWN CONTEXT: the running output driver's destination table, and - for an FF8/FF9
   // import - the song's real instruments rather than the conversion's internal programs. AFTER the
   // catalogue overlay above, because the source model replaces the pane's model wholesale.

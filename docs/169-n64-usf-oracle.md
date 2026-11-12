@@ -370,7 +370,18 @@ stdio JSON-RPC test: PASS
 `python mcp\usf_oracle_mcp.py --self-test` additionally exercises every tool through the same
 in-process wrappers (11/11 checks pass; §8.4).
 
-### 7.2 Registering it in DSH (instructions; not registered this round)
+### 7.2 Registering it in DSH — **registered 2026-11-12**, and the exact snippet
+
+**Status change.** The user's instruction of 2026-11-12 — *"remember we have a usf MCP we can use as
+oracle. Please add it to the list of tools if it isn't added already"* — was carried out: the row below
+was added to the desktop profile's `cordis.patch.yml`, the profile hot-reloaded, and the model now sees
+the nine tools as `mcp__usf-oracle__usf_load`, `…_run`, `…_state`, `…_channels`, `…_players`,
+`…_notes`, `…_commands`, `…_render`, `…_mem` (the runtime appends a short hash to each name). The
+server's own `--self-test` is 11/11 and `mcp/test_mcp_stdio.py` is the transport proof. Nothing about the
+licence/limits below changes: the server and the player it drives live in gitignored scratch and are
+dev-only. On a tree where the oracle was never built the stdio probe simply fails and the rest of the
+profile loads unchanged (no `failOnStartupError`). A restart of the harness is what re-reads the profile
+on a clean start, so a session that predates the edit keeps its old tool list until it is restarted.
 
 DSH plugins are configured in the profile's `cordis.patch.yml` (here:
 `C:\Users\I'm Mat Man\.dsh\profiles\desktop\cordis.patch.yml`). Each MCP server is one

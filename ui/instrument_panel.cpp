@@ -677,6 +677,9 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
   // A BANK-DERIVED MODEL: the list describes the BANK's programs again (the FF7 catalogue or the
   // importing game's own names). `setSourceModel` is the other shape, and it sets this false's opposite.
   modelOwnsList_ = false;
+  // AND THE PREVIOUS CALLER'S SCHEME NOTE GOES WITH ITS MODEL: a bank-derived list names no source scheme, so
+  // a stale "N64 source bank" over an FF7 catalogue would be a lie in the heading.
+  headingNote_.clear();
   // BOTH panes that read hardware need the bank, and the waveform pane needs it before it can resolve
   // anything — the first version of this forgot to forward it and the pane reported "no bank parsed"
   // while the panel happily listed 99 samples. A pane with a dependency the parent holds has to be given
@@ -762,7 +765,8 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
   updateSummary();
 }
 
-void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model) {
+void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model,
+                                     const QString& headingNote) {
   // THE SHELL'S MODEL REPLACES OURS WHOLESALE. This is the FF8/FF9 import path: the song's REAL
   // instruments, translated from the importer's source set by shell.cpp, whose records the synthesized
   // bank's programs cannot describe. The panel owns its copy, exactly as it owns the bank-derived one.
@@ -771,6 +775,10 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
   // `bankCarriesNames()` answer would make the list describe the bank's PROGRAMS instead of the source
   // instruments this model was built from — the two are different records by construction.
   modelOwnsList_ = true;
+  // THE CALLER'S SCHEME, when it has one. The N64 document's rows are the built bank's own program/drum
+  // identity, which the pane cannot derive from a name it did not build; the heading is where that is said.
+  // An empty note is the FF8/FF9/IT case and adds nothing to the heading.
+  headingNote_ = headingNote;
   dirty_ = false;
   instrumentRow_ = -1;
   currentSampleId_ = -1;
@@ -1075,10 +1083,9 @@ void InstrumentPanel::rebuildList() {
 
     // `app.tab.instruments` is the catalog's own word for this list (the sidebar tab uses it too); the count
     // and the brackets are layout. The count is the number of ROWS, so "the full bank" is a number the user
-    // can check against the bank rather than a claim.
-    heading_->setText(QStringLiteral("  %1 (%2)")
-                          .arg(QString::fromStdString(akseq::loc::tr("app.tab.instruments")))
-                          .arg(programs.size()));
+    // can check against the bank rather than a claim. `listHeading` appends the source scheme when the caller's
+    // model carries one, so a row that reads "N64 program 0" is explained above it.
+    heading_->setText(listHeading(static_cast<int>(programs.size())));
     for (std::size_t rowIndex = 0; rowIndex < programs.size(); ++rowIndex) {
       const int program = programs[rowIndex];
       // THE NAME, IF THERE IS ONE. A blank list of bare numbers is unreadable — the earlier version
@@ -2428,13 +2435,27 @@ void InstrumentPanel::updateSummary() {
   // other than the one on screen. It described 128 FF7 instruments above 22 FF4 rows for exactly one build.
   const int shown = tab_ == 0 ? static_cast<int>(listedPrograms().size())
                               : static_cast<int>(model_.samples.size());
-  // The same two words `rebuildList` headed the list with, from the same two keys — the heading is
+  // The same two words `rebuildList` headed the list with, from the same construction — the heading is
   // re-set here whenever a field commits, so it must not drift from the one the list was built with.
-  heading_->setText(QStringLiteral("  %1 (%2)%3")
-                        .arg(QString::fromStdString(akseq::loc::tr(
-                            tab_ == 0 ? "app.tab.instruments" : "app.tab.samples")))
-                        .arg(shown)
-                        .arg(dirty_ ? QStringLiteral("  •") : QString()));
+  heading_->setText(listHeading(shown));
+}
+
+QString InstrumentPanel::listHeading(int shown) const {
+  // ONE CONSTRUCTION for the two writers (`rebuildList`, `updateSummary`). The `dirty_` mark is part of the
+  // heading only on the Instruments tab, which is where the list it describes lives.
+  QString text = QStringLiteral("  %1 (%2)")
+                     .arg(QString::fromStdString(
+                         akseq::loc::tr(tab_ == 0 ? "app.tab.instruments" : "app.tab.samples")))
+                     .arg(shown);
+  // THE SOURCE SCHEME, when the caller's model carries one: the N64 document's rows are "N64 program N" /
+  // "Drum K", and those numbers need the sentence that says what they are.
+  if (!headingNote_.isEmpty()) {
+    text += QStringLiteral("  ·  %1").arg(headingNote_);
+  }
+  if (tab_ == 0 && dirty_) {
+    text += QStringLiteral("  •");
+  }
+  return text;
 }
 
 QString InstrumentPanel::summary() const {

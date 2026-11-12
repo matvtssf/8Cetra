@@ -81,7 +81,8 @@ class SongListDialog : public QDialog {
   // selection, and per-tab selection is remembered across a tab switch.
   void setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
                        const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
-                       int currentMusicRow, int currentSfxRow);
+                       int currentMusicRow, int currentSfxRow,
+                       const std::vector<std::string>& musicSubtitles = {});
 
   // The row the user accepted, or -1. In a tabbed collection this is the ACTIVE tab's row, which is
   // why a caller that needs to know which SONG it is asks `selectedSong()`: a row number means one tab
@@ -195,6 +196,10 @@ class SongListDialog : public QDialog {
   // `songListTabIndex`, so a tab switch restores the tab's own selection.
   akseq::collection::SongCatalog catalog_{};
   bool hasCatalog_ = false;
+  // THE MUSIC ROWS' SECONDARY TEXT (parallel to `catalog_.music`), empty strings where a row has none: the
+  // dialog shows it in the info column's FILE row and the row tooltip, exactly like the Songs tab. Only the
+  // N64 ROM route fills it (companion-USF song title over the set blob's own seq name, user report 2026-11-12).
+  std::vector<std::string> musicSubtitles_;
   akseq::collection::SongKind activeKind_ = akseq::collection::SongKind::Music;
   std::array<int, 2> tabRow_{-1, -1};
 

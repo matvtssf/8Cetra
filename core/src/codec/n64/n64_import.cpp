@@ -1677,6 +1677,9 @@ struct SetImportContext {
   const N64ImportOptions& options;
   int sequenceIndex = 0;
   int bankSequenceId = 0;
+  // The report line that says HOW `bankSequenceId` was obtained, when the set image itself had to answer it
+  // (the wire format carries no blob names - see `recoverZeldaBankSequenceId`). Empty when a blob name said it.
+  std::string bankSequenceIdNote;
   std::string sequenceLabel;  // for the bank's over-budget/report lines
   N64Import& out;
   BankPhase phase;
@@ -1832,7 +1835,7 @@ void sm64BankPhase(SetImportContext& ctx) {
       std::to_string(stats.bankArticulations) + " articulation(s) from " + std::to_string(stats.bankSamples) +
       " transcoded sample payload(s) (" + std::to_string(stats.bankSourceSampleBytes) + " source -> " +
       std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
-      plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop " +
+      plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop/tuning " +
       std::to_string(stats.bankWorstLoopCents) + " cent" +
       (stats.bankLoopFitSamples > 0
            ? "; loop fallback " + std::to_string(stats.bankLoopFitSamples) + " row(s)"
@@ -1981,6 +1984,10 @@ void zeldaBankPhase(SetImportContext& ctx) {
                         std::to_string(drums) + " drum(s)); " + std::to_string(samplesResolved) +
                         " sample payload span(s) resolved, " + std::to_string(samplesRefused) + " refused; " +
                         std::to_string(sampleBankBlob.size()) + " sample-bank byte(s)");
+  // HOW the font list's sequence id was obtained. A named blob is silent (the name IS the answer); the byte
+  // route the driver uses has no names, so the recovered-id line is the proof this import read the song's own
+  // font list and not a neighbouring sequence's.
+  if (!ctx.bankSequenceIdNote.empty()) phase.lines.push_back("bank: " + ctx.bankSequenceIdNote);
   if (!fontListNote.empty()) phase.lines.push_back("bank: " + fontListNote);
   for (const std::string& note : parseNotes) phase.lines.push_back("bank: " + note);
 
@@ -2037,7 +2044,7 @@ void zeldaBankPhase(SetImportContext& ctx) {
         std::to_string(stats.bankSamples) + " transcoded sample payload(s) (" +
         std::to_string(stats.bankSourceSampleBytes) + " source -> " +
         std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
-        plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop " +
+        plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop/tuning " +
         std::to_string(stats.bankWorstLoopCents) + " cent" +
         (stats.bankLoopFitSamples > 0
              ? "; loop fallback " + std::to_string(stats.bankLoopFitSamples) + " row(s)"
@@ -2415,6 +2422,84 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
 
 }  // namespace
 
+namespace {
+
+// RECOVERING THE OoT SEQUENCE-TABLE ID FROM THE SET ITSELF (measured defect, 2026-11-12).
+//
+// The set image's WIRE FORMAT carries no blob names: `buildSetImage` writes kind/offset/size/reserved only and
+// `parseSetImage` reconstructs `name` empty (n64_set.h:150-167). The `n64` input driver hands `importN64Set`
+// the BYTES (`InputBytes::image`, builtin_inputs.cpp), so by the time the import runs, the
+// "seq_<tableId>.aseq" name the ROM locator stamped on every Sequence blob is gone. The e71107bb fix read that
+// name to map a dense blob ordinal back to the game's sequence-table id; with no name it fell back to the
+// dense ordinal as if it were a table id. Every OoT sequence-table id after the size-0 alias row is one higher
+// than its blob ordinal (the locator packs exactly the nonzero-size rows, skipping the alias), so the fallback
+// read a NEIGHBOURING sequence's font list. Measured on End Credits A, same ROM, two call routes: in-memory
+// (table id 103) font list [33], 147/147 uses resolved; bytes route (fallback id 102) font list [9], 126/147
+// resolved, 21 notes keeping another program. That is the user's "End Credits plays the wrong samples".
+//
+// The AudioTables descriptor the set carries still lists the sequence table with the per-row SIZES the locator
+// sliced the blobs by, so the table row is recoverable without the name: the nonzero-size rows, in order, are
+// exactly the packed Sequence blobs, in order. A row-vs-blob count disagreement is NOT guessed at - the note
+// names why and the caller keeps the dense-index fallback (a USF-only set's AudioTables describe the whole
+// game's table while the set carries only the songs the rip could extract, so its count legitimately differs).
+struct RecoveredBankSequenceId {
+  int id = -1;
+  std::string note;  // the report line; empty only when `id` came from a blob name instead
+};
+
+[[nodiscard]] RecoveredBankSequenceId recoverZeldaBankSequenceId(
+    const N64SetImage& set, const std::vector<N64DescriptorTable>& tables, int sequenceIndex) {
+  RecoveredBankSequenceId out;
+  const std::string fallback =
+      " using the dense blob index " + std::to_string(sequenceIndex) + " instead (only a table id when no "
+      "zero-size row precedes it)";
+  const N64DescriptorTable* sequenceTable = findDescriptorTable(tables, N64DescriptorKind::SequenceTable);
+  if (sequenceTable == nullptr) {
+    out.note = "sequence table id not recoverable from the AudioTables descriptor (the payload carries no "
+               "SequenceTable row)" +
+               fallback;
+    return out;
+  }
+  std::vector<int> tableRows;
+  std::vector<std::uint32_t> tableSizes;
+  for (std::size_t row = 0; row < sequenceTable->entries.size(); ++row) {
+    if (sequenceTable->entries[row].size == 0) continue;  // the locator made no blob for an alias row
+    tableRows.push_back(static_cast<int>(row));
+    tableSizes.push_back(sequenceTable->entries[row].size);
+  }
+  const int blobCount = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
+  if (static_cast<int>(tableRows.size()) != blobCount) {
+    out.note = "sequence table id not recoverable from the AudioTables descriptor (" +
+               std::to_string(tableRows.size()) + " non-empty sequence-table row(s) vs " +
+               std::to_string(blobCount) + " Sequence blob(s))" + fallback;
+    return out;
+  }
+  // The count agreeing is the locator's own law; the sizes are the independent check that the two lists are the
+  // same list and not merely the same length. A size disagreement is named, and the COUNT still decides (the
+  // locator packed exactly the non-empty rows in order).
+  bool sizesAgree = true;
+  int firstSizeMismatch = -1;
+  for (int blob = 0; blob < blobCount; ++blob) {
+    if (static_cast<std::uint32_t>(set.blob(N64BlobKind::Sequence, blob).size()) !=
+        tableSizes[static_cast<std::size_t>(blob)]) {
+      sizesAgree = false;
+      if (firstSizeMismatch < 0) firstSizeMismatch = blob;
+    }
+  }
+  out.id = tableRows[static_cast<std::size_t>(sequenceIndex)];
+  out.note = "sequence table id " + std::to_string(out.id) +
+             " recovered from the AudioTables descriptor's non-empty rows and their sizes (the set image carries "
+             "no blob names, so the dense blob index " +
+             std::to_string(sequenceIndex) + " is not used as a table id)";
+  if (!sizesAgree) {
+    out.note += "; WARNING: Sequence blob " + std::to_string(firstSizeMismatch) +
+                "'s byte size disagrees with its table row's, so the row order is not fully corroborated";
+  }
+  return out;
+}
+
+}  // namespace
+
 Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
                                         const N64ImportOptions& options, const N64ProgramBakePlan* bake) {
   // ---- the ABI is not a guess ------------------------------------------------------------------
@@ -2482,10 +2567,9 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
     }
   }
 
-  // If the blob's name explicitly names an OoT sequence ID (e.g., "seq_103.aseq"),
-  // use that table ID for bank/font lookups instead of the dense 0-based blob index.
-  const int bankSequenceId = parsedSequenceId.has_value() ? static_cast<int>(*parsedSequenceId)
-                                                          : options.sequenceIndex;
+  // The bank/font lookups need the GAME's sequence-table id, not the dense blob ordinal. A named blob says it
+  // directly ("seq_103.aseq", the extracted/ROM in-memory routes); the byte route loses the name, so it is
+  // recovered below from the AudioTables descriptor after both have been parsed.
 
   // ---- 3. descriptor payload (needed for detection, the bank set, and the Zelda64 fonts) --------
   std::vector<N64DescriptorTable> tables;
@@ -2517,6 +2601,20 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                     " has no opcode table in this build");
   }
 
+  // ---- 4b. the bank's SEQUENCE-TABLE ID: name first, then the descriptor, dense index last -------------
+  // Order is deliberate: a named blob (in-memory/extracted/ROM routes) is authoritative; the byte route the
+  // driver actually uses has no names, so the set's own AudioTables descriptor recovers the id; only when
+  // neither can answer does the dense ordinal stand (and the report says so, because it is only a table id
+  // when no zero-size alias row precedes it).
+  int bankSequenceId = options.sequenceIndex;
+  std::string bankSequenceIdNote;
+  if (parsedSequenceId.has_value()) {
+    bankSequenceId = static_cast<int>(*parsedSequenceId);
+  } else if (haveTables && abiRow->bankModel == MmlAbi::BankModel::OotSoundfont) {
+    const RecoveredBankSequenceId recovered = recoverZeldaBankSequenceId(set, tables, options.sequenceIndex);
+    if (recovered.id >= 0) bankSequenceId = recovered.id;
+    bankSequenceIdNote = recovered.note;
+  }
   // ---- 5. decode the chosen sequence with that ABI's row ---------------------------------------
   MmlDecodeOptions decodeOptions;
   decodeOptions.length = static_cast<std::uint32_t>(sequenceBytes.size());
@@ -2550,6 +2648,7 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                        options,
                        options.sequenceIndex,
                        bankSequenceId,
+                       bankSequenceIdNote,
                        sequenceName.empty() ? std::string("sequence ") + std::to_string(options.sequenceIndex)
                                             : sequenceName,
                        out,
@@ -2567,16 +2666,13 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   if (!out.hasBank) {
     out.bank = play::AkaoBank{};
   }
-
   // ---- 7. the canonical mapper (the same one the sequence-only entry point uses), with the program bake --
   mapDecodedSequence(*decoded, *abiRow, options, out, unmapped,
                      ctx.phase.bake.active() ? &ctx.phase.bake : nullptr);
-
   // ---- 8. the full-set report -----------------------------------------------------------------
   buildSetReport(set, out.mml, options, abiRow->id, abiLabel(*abiRow), abiChoice.value.source,
                  options.sequenceIndex, sequenceName, static_cast<int>(sequenceBytes.size()), ctx.phase,
                  out.stats, unmapped);
-
   Result<N64Import> result;
   result.value = std::move(out);
   return result;
@@ -2596,3 +2692,8 @@ Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
 }
 
 }  // namespace akseq::codec::n64
+
+
+
+
+

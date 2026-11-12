@@ -464,7 +464,8 @@ void appendVadpcmPair(Bytes& out, std::uint8_t seedA, std::uint8_t seedB) {
 // pointer alias of row 0) — the convention the extracted/ROM loader writes for the real OoT set (38 font rows,
 // 7 sample-bank rows, one blob each).
 OotFixture makeOotFixture(bool nullInstrumentSlot = false, bool reverbCodec = false,
-                          bool raggedSampleSize = false, bool multiRow = false) {
+                          bool raggedSampleSize = false, bool multiRow = false,
+                          bool decayToSilence = false) {
   OotFixture fixture;
   fixture.nullInstrumentSlot = nullInstrumentSlot;
   fixture.reverbCodec = reverbCodec;
@@ -513,14 +514,16 @@ OotFixture makeOotFixture(bool nullInstrumentSlot = false, bool reverbCodec = fa
   appendLoopingLoop(font);
   font.align16();
   // the envelope script: {2,32000} {1,32000} {1000,16384} HANG (attack 8.3 ms, a 4.2 s decay that
-  // saturates, half-level sustain; the key-off release comes from the record's adsrDecayIndex).
+  // saturates, half-level sustain; the key-off release comes from the record's adsrDecayIndex). The
+  // decayToSilence variant ends the same 4.2 s decay at level 0: the script's sustain IS silence, which is
+  // the case the decreasing-sustain fade ramp exists for (2026-11-12).
   const std::size_t envelope = font.size();
   font.s16(2);
   font.s16(32000);
   font.s16(1);
   font.s16(32000);
   font.s16(1000);
-  font.s16(16384);
+  font.s16(decayToSilence ? 0 : 16384);
   font.s16(-1);
   font.s16(0);
   font.align16();
@@ -696,14 +699,17 @@ bool vadpcmDecoderImplemented() {
 //
 // WHAT THIS CATCHES. The exact 28-sample grid is the default, but a loop it cannot place must NOT drop the
 // program use (the real SM64 Title Theme lost 39/82 uses that way, so 564 notes played the wrong program).
-// The ladder is: exact grid -> block-grid snap with the residual reported -> one-shot with the loop dropped
-// and named. Each rung is exercised here on a deterministic geometry, and the public build is asked to
-// resolve every use for the same geometries through real `.ctl`/`.tbl` fixtures.
+// The ladder is: exact grid (32000 Hz solver OR the general R = 28*sourceRate/divisor law) -> block-grid snap
+// with the residual reported -> one-shot with the loop dropped and named. Each rung is exercised here on a
+// deterministic geometry, and the public build is asked to resolve every use for the same geometries through
+// real `.ctl`/`.tbl` fixtures.
 //
-// The geometries (the solver's own math): `routePlan` needs a divisor of `gcd(start,total)` that divides
-// 896000 and lands its rate in the band. start 9267 / total 16049 are coprime, so ONLY the block-grid snap can
-// place that loop; start 0 / total 34 has no in-band divisor and is shorter than two PSX blocks, so even the
-// snap refuses and the one-shot rung must catch it.
+// THE GENERAL RATE LAW (2026-11-12). Before it, a loop whose geometry the 32000 Hz solver could not place
+// (e.g. start 9267 / total 16049, coprime) always took the block-grid snap and kept a loop-length error; that
+// fractional error is the Zelda loop click. The general law appends whole bodies and searches divisors of
+// `gcd(start,total)` in the R = 28*sourceRate/divisor band, so the same geometry is now placed EXACTLY (loop
+// length preserved, residual 0). The snap rung is therefore only reachable for a loop body shorter than one
+// PSX block, which the one-shot rung then catches. Both facts are pinned below.
 void testLoopPlanFallbackLadder() {
   std::printf("\n=== the loop-plan fallback ladder (docs/167 §167.5.5) ===\n");
   const auto makePcm = [](std::size_t samples) {
@@ -722,29 +728,49 @@ void testLoopPlanFallbackLadder() {
           "fallback control: the exact 28-sample grid placed the loop (no fallback rung used)");
     check(facts.note.empty(), "fallback control: no fallback reason is recorded");
   }
-  // Rung (a): exact grid refuses (coprime loop geometry) -> block-grid snap, residual reported and small.
+  // THE GENERAL RATE LAW (2026-11-12): the coprime 9267/16049 geometry that the 32000 Hz solver cannot place
+  // is now placed EXACTLY by the general law - loop residual 0, no fallback reason. BEFORE the general rung
+  // this row encoded with loopFitted == true and a non-empty "snapped" note (the loop-length error that
+  // clicks); those two assertions are the falsifier.
   {
     const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(16049), 9267, 32000.0, 32000.0);
-    check(facts.ok, "fallback (a): the row still encodes (a use is never dropped)");
-    check(facts.looped && facts.loopFitted && !facts.loopDropped,
-          "fallback (a): the exact grid refused and the block-grid snap encoded a looping row");
-    check(facts.note.find("snapped") != std::string::npos,
-          "fallback (a): the named reason says the loop was snapped to the block grid");
-    check(std::abs(facts.loopResidualCents) <= 100,
-          "fallback (a): the snap's pitch residual is reported and small (<= 100 cents)");
-    check(facts.rateHz == 32000, "fallback (a): the snapped row is stored at the source rate");
+    check(facts.ok, "general law: the coprime-geometry row encodes");
+    check(facts.looped && !facts.loopFitted && !facts.loopDropped,
+          "general law: the exact integer-block rate law placed the loop (no snap, no drop)");
+    check(facts.note.empty(), "general law: no fallback reason is recorded");
+    check(std::abs(facts.loopResidualCents) <= 1,
+          "general law: the loop's duration is preserved exactly (|residual| <= 1 cent)");
+    check(facts.rateHz != 32000,
+          "general law: the rate really was re-solved, not accepted at the source rate by luck");
   }
-  // Rung (b): both loop rungs refuse -> one-shot, loop dropped, named.
+  // THE GENERAL LAW ALSO SERVES A RATE THAT IS NOT 32000 (the Zelda case: tuned rows at e.g. 26908.7 Hz that
+  // previously ALWAYS took the snap and the crossfade). Body 1000 source samples is not a multiple of 28, so
+  // the snap's block rounding moves the loop length by ~14 cents; the general law must report <= 1.
   {
-    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(34), 0, 32000.0, 32000.0);
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(2000), 1000, 26908.704, 26908.704);
+    check(facts.ok, "general law (non-32000 source): the tuned row encodes");
+    check(facts.looped && !facts.loopFitted && !facts.loopDropped,
+          "general law (non-32000 source): the loop was placed exactly, not snapped");
+    check(std::abs(facts.loopResidualCents) <= 1,
+          "general law (non-32000 source): loop residual 0 cents instead of the snap's fractional error");
+    const double bodyOut =
+        static_cast<double>(1000) * static_cast<double>(facts.rateHz) / 26908.704;
+    const long long bodySamples = static_cast<long long>(std::llround(bodyOut));
+    checkEq(bodySamples % 28, 0,
+            "general law (non-32000 source): the resampled loop body is a whole number of PSX blocks");
+  }
+  // Rung (b): a loop body SHORTER than one PSX block cannot be placed by the general law either -> one-shot,
+  // loop dropped, named.
+  {
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(40), 35, 32000.0, 32000.0);
     check(facts.ok, "fallback (b): the row still encodes (never dropped)");
     check(!facts.looped && facts.loopDropped && !facts.loopFitted,
-          "fallback (b): both loop rungs refused => one-shot with the loop dropped");
+          "fallback (b): a sub-block loop body is refused => one-shot with the loop dropped");
     check(facts.note.find("loop dropped") != std::string::npos,
           "fallback (b): the named reason says the loop was dropped");
   }
-  // Integration through the PUBLIC build: the same two geometries as real bank fixtures; every use must
-  // resolve and the report must name the fallback. The bank fixture's sample B carries the geometry.
+  // Integration through the PUBLIC build: the same geometry as a real bank fixture; every use must resolve,
+  // and the report must name the loop row's route. The bank fixture's sample B carries the geometry.
   const MmlAbi* abi = akseq::codec::n64::mmlAbi(MmlAbiId::Sm64);
   check(abi != nullptr, "the SM64 ABI row is available for the fallback build");
   if (abi == nullptr) return;
@@ -771,30 +797,30 @@ void testLoopPlanFallbackLadder() {
     return false;
   };
   {
-    // Rung (a) through the whole pipeline: a 1004-frame sample whose loop start (9267) and total (16049) are
-    // coprime, so the exact grid must refuse and the snap must catch it.
+    // The coprime geometry through the whole pipeline: the general law places it exactly, so NO row needs the
+    // block-grid snap any more. The report must still name the loop-route line (the contract this pins).
     const Fixture fixture = makeFixture(0, 18, 1004, 9267, 16049);
     N64BankBuild build;
     const bool built = buildFrom(fixture, &build);
-    check(built, "fallback ladder: the snapped-loop fixture builds");
+    check(built, "loop ladder: the coprime-geometry fixture builds");
     if (built) {
-      checkEq(build.usesUnresolved, 0, "fallback ladder: the snapped-loop geometry leaves NO use unresolved");
-      // THE ROUTE-B GUARD (docs/167 §167.5.5, oracle finding 2026-11-10) sends a non-32000 Hz source's
-  // exact-grid plan to the snap rung, so this fixture (one 32000 Hz and one off-32000 row) now has TWO
-  // snapped rows; the LADDER's contract is "never drop a use", not a fixed row count.
-  check(build.loopFitSamples >= 1, "fallback ladder: at least one row took the block-grid snap");
-      check(build.worstLoopSnapCents <= 100, "fallback ladder: the snapped loop's residual is small");
-      check(reportHas(build, "loop fallback:"), "fallback ladder: the report names the block-grid snap");
-      check(build.loopedSamples >= 1, "fallback ladder: the snapped row is still a looping sample");
+      checkEq(build.usesUnresolved, 0, "loop ladder: the coprime geometry leaves NO use unresolved");
+      checkEq(build.loopFitSamples, 0,
+              "loop ladder: the general rate law placed the coprime loop (no block-grid snap)");
+      check(build.loopExtendedSamples >= 1,
+            "loop ladder: the general law's rate change is reported as integer-block placement");
+      check(reportHas(build, "loops:"), "loop ladder: the report names the loop-route line");
+      check(reportHas(build, "general integer-block rate law"),
+            "loop ladder: the report names the general integer-block rate law");
+      check(build.loopedSamples >= 1, "loop ladder: the row is still a looping sample");
     }
   }
   {
-    // Rung (b) through the whole pipeline: 3-frame looping sample, loop start 0 / end 34 (no in-band divisor,
-    // shorter than two PSX blocks) => one-shot, loop dropped, use still resolved.
-    const Fixture fixture = makeFixture(0, 18, 3, 0, 34);
+    // A sub-block loop body through the whole pipeline: the one-shot rung carries it, use still resolved.
+    const Fixture fixture = makeFixture(0, 18, 3, 0, 20);
     N64BankBuild build;
     const bool built = buildFrom(fixture, &build);
-    check(built, "fallback ladder: the dropped-loop fixture builds");
+    check(built, "fallback ladder: the sub-block-loop fixture builds");
     if (built) {
       checkEq(build.usesUnresolved, 0, "fallback ladder: the dropped-loop geometry leaves NO use unresolved");
       checkEq(build.loopDroppedSamples, 1, "fallback ladder: one row encoded one-shot with the loop dropped");
@@ -1067,18 +1093,22 @@ int main() {
             "the measured PSX attack is within 2x of the script's 2-tick attack");
       checkNear(envelope.sustainLevel, 0.5, 0.06, "the sustain level is the script's half-level hold");
       check(build.envelopeSaturated > 0, "the 1000-tick decay is reported as saturated");
-      // The SM64 release law: level falls releaseRate*24 per tick, so 16384/(24*200) ticks = 14.2 ms;
-      // the PSX release field's measured time must be the nearest expressible one (within 2x).
+      // The SM64 release law: level falls releaseRate*24 per tick, so 16384/(24*200) ticks = 14.2 ms; the PSX
+      // release field is a CONSTANT decrement, so its duration is proportional to the level the note releases
+      // from. The chosen field must therefore deliver the script's own (level-scaled) time, not that time
+      // times the sustain level - the l^2 defect that made every low-sustain release too short (2026-11-12).
+      // The old full-scale candidate ladder lands at ~0.5x here and fails the 0.85 lower bound.
       const double scriptRelease = (16384.0 / (24.0 * 200.0)) / 240.0;
       check(envelope.releaseSeconds <= scriptRelease * 2.0 &&
-                envelope.releaseSeconds >= scriptRelease * 0.5,
-            "the measured PSX release is within 2x of the SM64 releaseRate law");
+                envelope.releaseSeconds >= scriptRelease * 0.85,
+            "the measured PSX release is within 2x of the SM64 releaseRate law (and not shortened by the "
+            "sustain level)");
       checkEq(build.envelopeHeld, 4, "the hang terminal is reported as a held sustain on every row");
-      // The report-line set, in order: a dropped line fails this check. `loop fallback:` / `loop dropped:`
-      // are OPTIONAL: they appear only when a row used the fallback ladder (and the route-B guard now sends
-      // a non-32000 Hz source's exact-grid plan to the snap rung, docs/167 §167.5.5).
+      // The report-line set, in order: a dropped line fails this check. `loops:` is always emitted (the
+      // loop-route tally added with the 2026-11-12 general rate law); `loop fallback:` / `loop dropped:` are
+      // OPTIONAL: they appear only when a row used those rungs of the ladder.
       const std::vector<std::string> requiredPrefixes{
-          "bank model:", "uses:", "samples:", "encoder:", "envelopes:", "tuning:", "ARAM:"};
+          "bank model:", "uses:", "samples:", "loops:", "encoder:", "envelopes:", "tuning:", "ARAM:"};
       const std::vector<std::string> optionalPrefixes{"loop fallback:", "loop dropped:"};
       std::size_t requiredIndex = 0;
       bool reportOk = true;
@@ -1481,9 +1511,14 @@ int main() {
           checkNear(instrumentEnvelope.sustainLevel, 0.5, 0.06,
                     "the sustain level is the script's half-level hold");
           const double scriptRelease = 0.5 * (4.0 * (143.0 - 16.0)) / 60.0;  // decay-index law, heap.c:25-56
+          // THE LEVEL THE WANTED TIME USES IS THE LEVEL THE FIELD MUST USE (2026-11-12). The decay-index law
+          // is level-scaled, so a full-scale candidate ladder matches the wanted time with a field that the
+          // chip then plays at HALF that time from the 0.5 hold (the reported too-short releases). The chosen
+          // field must deliver the script's own 4.2 s; the old ladder measures ~2.97 s, failing the 0.85 bound.
           check(instrumentEnvelope.releaseSeconds <= scriptRelease * 2.0 &&
-                    instrumentEnvelope.releaseSeconds >= scriptRelease * 0.5,
-                "the measured PSX release is within 2x of the decay-index law");
+                    instrumentEnvelope.releaseSeconds >= scriptRelease * 0.85,
+                "the measured PSX release is within 2x of the decay-index law (and not shortened by the "
+                "sustain level)");
           // Deliberate-break visibility: the script row and the engine-default row must be DISTINGUISHABLE.
           // If the builder indexed `envelopes` with the record's FILE OFFSET (the defect this pins), the
           // instrument would report the default level and the offset-0 drum would report the script's 0.5.
@@ -1510,8 +1545,8 @@ int main() {
           // The report-line set, in order: a dropped line fails this check. Extra lines are allowed between
           // the named prefixes (the decay-index rows and any degraded-envelope lines sit there).
           const std::vector<std::string> expectedOotPrefixes{
-              "bank model:", "font list:", "uses:",  "samples:",  "encoder:",
-              "envelopes:",   "release:",  "decay-index", "tuning:", "ARAM:"};
+              "bank model:", "font list:", "uses:",   "samples:",  "loops:",    "encoder:",
+              "envelopes:",  "release:",  "decay-index", "tuning:", "ARAM:"};
           bool reportOk = true;
           std::size_t at = 0;
           for (const std::string& prefix : expectedOotPrefixes) {
@@ -1660,6 +1695,54 @@ int main() {
                         "the tail byte is NOT decoded: the row stores the two whole frames' 32 samples");
                 checkEq(static_cast<int>(raggedBuild->encodedSampleBytes), 144,
                         "and the encoded payload is identical to the whole-frame fixture");
+              }
+            }
+          }
+        }
+        {
+          // THE DECAY-TO-SILENCE FADE (2026-11-12; user report: "release ADSR is too fast now in end
+          // credits C"). A script whose sustain level is EXACTLY 0 is the decreasing-sustain ramp's natural
+          // endpoint: the model must map its long decay onto the ramp, not fit the decay field then HOLD the
+          // 0x800 sustain floor and release from 6 % (an abrupt cut where the source fades over the script's
+          // own seconds). MEASURED on 82c End Credits C: six such rows released in 0.0116-0.0929 s against
+          // the oracle's 0.919 s median / 2.694 s max. The old code produces envelopeFadeRamps == 0 here (the
+          // branch used to require sustain > 0) and counts these rows under the floor line instead.
+          const OotFixture silent = makeOotFixture(false, false, false, false, true);
+          const auto silentImage = parseSetImage(silent.image);
+          check(silentImage.ok(), "the decay-to-silence fixture set image parses");
+          if (silentImage.ok()) {
+            const auto silentSet = parseZelda64BankSet(*silentImage, 0);
+            check(silentSet.ok(), "the decay-to-silence script parses");
+            if (silentSet.ok()) {
+              const auto silentBuild = buildN64Bank(*silentSet, ootUses.uses, ootOptions);
+              check(silentBuild.ok(), "the decay-to-silence bank builds");
+              if (silentBuild.ok()) {
+                check(silentBuild->envelopeFadeRamps >= 1,
+                      "the exact-zero-sustain script takes the decreasing-sustain fade ramp");
+                checkEq(silentBuild->envelopeSilentSustain, 0,
+                        "a ramped decay-to-silence row is NOT reported as holding the 0x800 floor");
+                int ramped = 0;
+                for (const akseq::play::AkaoArticulation& art : silentBuild->bank.articulations) {
+                  const bool decreasingRamp = art.adsrFields[6] == 2 && art.adsrFields[1] == 15 &&
+                                              art.adsrFields[2] == 15 && art.adsrFields[3] != 0x7F;
+                  if (!decreasingRamp) continue;
+                  ++ramped;
+                  const akseq::play::PsxEnvelopeTimes ramp =
+                      akseq::play::measurePsxEnvelope(art.adsr, 44100.0);
+                  check(ramp.sustainLevel > 0.9,
+                        "the ramped row starts at the peak level, not at the 0x800 floor");
+                }
+                check(ramped >= 1,
+                      "the ramped row's fields are the fade mapping (decay-to-peak, decreasing linear "
+                      "sustain, a real sustain rate)");
+                bool floorLine = false;
+                for (const std::string& line : silentBuild->diagnostics) {
+                  if (line.find("short-decay script(s) decay to silence") != std::string::npos) {
+                    floorLine = true;
+                  }
+                }
+                check(!floorLine,
+                      "the report does not claim the floor-hold mapping for a row that ramps to silence");
               }
             }
           }
