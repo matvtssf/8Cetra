@@ -690,12 +690,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   {
     std::optional<std::int32_t> start;
     std::int32_t end = 0;
+    // A loop closed by a FOR-EVER back-edge (`0xCA LoopAgain`) does NOT continue into the events after it:
+    // the reader returns to the enclosing `0xC8` for ever, so the music after the close is unreachable from
+    // inside the loop. That is what makes a CT continuation (docs/175 WP-H: 102 Chrono Trigger's ending)
+    // expressible in this model at all: the decoded coda sits after the game's loop close, and the loop
+    // range must end at the close, not at the end of the ending. A `0xC9 LoopUntil` is the opposite case --
+    // counted, with code after it that belongs to the music -- and keeps the "loop to the music's end" rule.
+    std::int32_t endForever = 0;
     for (std::size_t t = 0; t < trackCount; ++t) {
       const auto& track = sequence.tracks[t];
       if (!track.loops) continue;
+      std::int32_t closingTick = 0;
+      bool closesForever = false;
       for (const auto& e : track.events) {
-        if (e.offset == track.loopEnd) end = std::max(end, e.tick + std::max(e.duration, 1));
+        if (e.offset == track.loopEnd) {
+          closingTick = std::max(closingTick, e.tick + std::max(e.duration, 1));
+          if (e.opcode == 0xCA) closesForever = true;
+        }
       }
+      end = std::max(end, closingTick);
+      if (closesForever) endForever = std::max(endForever, closingTick);
       std::uint32_t probe = 0;
       bool haveProbe = false;
       for (const auto& e : track.events) {
@@ -750,7 +764,12 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       // padded up to `musicLastTick` (timeline_expand.cpp) so those two agree today; the field is read
       // anyway because the loop end is what defines the cut, and deriving it from the padded maximum
       // would let padding stretch the loop it was bounded by.
-      loopEndTick_ = std::max(end, timeline_.musicLastTick);
+      //
+      // A FOR-EVER CLOSE IS THE BOUND (docs/175 WP-H, CT 102): when any looping track closes with a
+      // `0xCA LoopAgain`, the loop ends at that back-edge's tick even when the sequence carries music
+      // after it, because that music is the game's ending, not part of the loop. Without this the imported
+      // CT 102 looped 1584..9456 (over the ending) instead of the game's 1584..4656.
+      loopEndTick_ = endForever > 0 ? endForever : std::max(end, timeline_.musicLastTick);
     }
     // THE LOOP POLICY IS THE PRODUCT OF TWO SWITCHES (docs/175 WP-H): the transport's end-loop request
     // (`PlayerOptions::loop`, toggled live by `setLooping`) and the Markers tab's "follow the imported

@@ -1293,6 +1293,22 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           if (visited != state.visitedAt.end()) {
             track.loopRomAddress = destination;
             track.loopTick = visited->second;
+            // THE CAPTURED GAME EXIT INTO THE CONTINUATION (docs/175 WP-H). MEASURED on `102 Chrono
+            // Trigger`: the loop body carries a CT `$FA CpuControlledJumpV2` whose destination is the byte
+            // immediately after this `$F6`. That is the game's own exit into the bridge and ending; a
+            // straight-through play must reach it, while the LOOP RANGE must stay this back-edge's range.
+            // With `ctContinuation` on, record the loop end and keep walking at the exit instead of ending
+            // the track -- the coda's events are then appended after the loop body.
+            if (ct && options.ctContinuation && track.ctContinuationRomAddress == 0) {
+              const auto exit = std::find(track.ctExitDestinations.begin(),
+                                          track.ctExitDestinations.end(), next);
+              if (exit != track.ctExitDestinations.end()) {
+                track.ctContinuationRomAddress = next;
+                track.ctLoopEndTick = tick;
+                pc = next;
+                continue;
+              }
+            }
             track.end = Ff6TrackEnd::GotoLoop;
             done = true;
             break;
@@ -1355,6 +1371,14 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           if (ct || bsg) {
             track.cpuJumpSites++;
             out.cpuJumpSites++;
+            if (ct) {
+              // THE GAME'S EXIT ADDRESS. Recorded, not taken: the branch's condition is a value the GAME CPU
+              // writes, so a plain music decode keeps continuing linearly. `ctContinuation` is the one
+              // MEASURED exception (docs/175 WP-H): when this destination is the byte right after the
+              // track's `$F6` back-edge, it is the game's own exit into the continuation (CT 102's bridge
+              // and ending) and the walk takes it there.
+              track.ctExitDestinations.push_back(relo(1, 2));
+            }
             if (bsg && !state.cpuControlReported) {
               state.cpuControlReported = true;
               addDiagnostic(out, "track " + std::to_string(t) +

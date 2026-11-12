@@ -1398,10 +1398,16 @@ std::size_t adsrSlotEvents = 0;
     // FF6 gate, after `akao_snes_v4.cpp` stopped stamping `loopTick` with the `$F6`'s own tick): 338 of
     // 458 looped tracks carried the pair, and the 120 missing were exactly the ones whose loop point is
     // tick 0. The tick was never the right flag; `Ff6TrackEnd::GotoLoop` is.
-    const bool hasLoop = source.end == Ff6TrackEnd::GotoLoop;
+    const bool hasLoop = source.end == Ff6TrackEnd::GotoLoop || source.ctContinuationRomAddress != 0;
     const std::uint32_t loopTick =
         hasLoop ? static_cast<std::uint32_t>(std::max(0, source.loopTick)) : 0;
+    // A CT CONTINUATION CLOSES THE LOOP AT THE GAME'S LOOP END, NOT AT THE TRACK'S END (docs/175 WP-H):
+    // `ctContinuationRomAddress != 0` means the walk decoded the coda the game's `$FA` exit lands on, so the
+    // model's events after `ctLoopEndTick` are the ending, not another pass of the loop.
+    const bool continuesAfterLoop =
+        source.ctContinuationRomAddress != 0 && source.ctLoopEndTick >= 0;
     bool loopMarked = false;
+    bool loopClosed = false;
 
     // ---- HOW AN FF6 FIGURE IS SPELLED IN FF7 ----------------------------------------------------------
     //
@@ -1499,6 +1505,18 @@ std::size_t adsrSlotEvents = 0;
         build.ff7->loops = true;
         loopMarked = true;
         ++loopsEmitted;
+      }
+      // THE BACK-EDGE GOES AT THE GAME'S LOOP END WHEN A CT CONTINUATION WAS DECODED. A `$F6` loop is
+      // infinite, so its close is `0xCA LoopAgain`; for a continuation track that close must land where the
+      // game's loop ends (`ctLoopEndTick`), NOT after the coda, or an exported file would loop over the
+      // ending and the model's loop range would name the coda's last byte. The coda events follow it.
+      if (hasLoop && loopMarked && !loopClosed && continuesAfterLoop &&
+          static_cast<std::uint32_t>(std::max(0, item.tick)) >=
+              static_cast<std::uint32_t>(source.ctLoopEndTick)) {
+        build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+        loopClosed = true;
+        tally.bump("a CT continuation track closes its 0xC8 loop at the game's loop end (0xCA LoopAgain) "
+                   "and then plays the decoded coda -- the loop range keeps the game's end, not the ending's");
       }
 
       if (item.isNote) {
@@ -2813,7 +2831,7 @@ std::size_t adsrSlotEvents = 0;
     // the converted track ends at `0xCA LoopAgain` (which `akao_seq.cpp` implements as a return to the
     // enclosing `0xC8` for ever) instead of simply stopping. A track whose walk stopped at an `$FC` is NOT
     // looping and gets no back-edge -- its music after the gate is genuinely not in the sequence.
-    if (loopMarked) {
+    if (loopMarked && !loopClosed) {
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a looped FF6 track is emitted with 0xC8 LoopStart / 0xCA LoopAgain, so an EXPORTED file "
                  "loops and not only the editor");
@@ -2841,10 +2859,13 @@ std::size_t adsrSlotEvents = 0;
                  "the track instead of running out of the sequence (R-8)");
     }
     seq.tracks[t].endTick = build.tick;
-    if (source.end == Ff6TrackEnd::GotoLoop) {
+    if (hasLoop) {
       seq.tracks[t].loops = true;
-      seq.diagnostics.push_back("track " + std::to_string(t) + " loops at tick " +
-                                std::to_string(source.loopTick));
+      seq.diagnostics.push_back(
+          std::string("track ") + std::to_string(t) + " loops at tick " + std::to_string(source.loopTick) +
+          (continuesAfterLoop ? " and continues into the game's ending after tick " +
+                                    std::to_string(source.ctLoopEndTick) + " (CT $FA exit)"
+                              : ""));
     }
     if (source.stoppedOnCpuJump) {
       seq.diagnostics.push_back(
@@ -2943,7 +2964,7 @@ std::size_t adsrSlotEvents = 0;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     const Ff6Track& source = song.tracks[static_cast<std::size_t>(sourceIndexForTrack[t])];
     Track& target = seq.tracks[t];
-    if (source.end != Ff6TrackEnd::GotoLoop) continue;
+    if (source.end != Ff6TrackEnd::GotoLoop && source.ctContinuationRomAddress == 0) continue;
     target.loops = true;
     // ---- THE LOOP POINT IS THE `0xC8` THE TRACK HOLDS, BY CONSTRUCTION --------------------------
     //

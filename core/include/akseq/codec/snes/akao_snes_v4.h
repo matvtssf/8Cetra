@@ -721,6 +721,17 @@ struct Ff6Track {
   int cpuJumpSites = 0;
   std::vector<std::uint32_t> cpuJumpDestinations;
 
+  // CHRONO TRIGGER'S `$FA` EXITS, and the CONTINUATION the walk took when
+  // `Ff6DecodeOptions::ctContinuation` was on (docs/175 WP-H). `ctExitDestinations` holds every CT `$FA
+  // CpuControlledJumpV2` destination the walk passed (a runtime address, recorded whether or not the branch
+  // is taken -- the condition is a GAME-CPU value). When an exit lands exactly on the byte after this
+  // track's `$F6` back-edge, the walk CONTINUES there instead of ending the track:
+  // `ctContinuationRomAddress` is that byte and `ctLoopEndTick` is the `$F6`'s tick -- the game's loop end,
+  // which must stay the loop end even though the track's last decoded event is now in the coda.
+  std::vector<std::uint32_t> ctExitDestinations;
+  std::uint32_t ctContinuationRomAddress = 0;
+  std::int32_t ctLoopEndTick = -1;
+
   // CHRONO TRIGGER'S PERCUSSION MODE, as it stands at the end of the track. CT's `$FB`/`$FC` switch
   // the driver's percussion interpretation on and off (VGMTrans' AKAOSNES_V4_CT map; FF6 has no such
   // pair -- its `$FB` is IgnoreMasterVolume and its `$FC` is CpuControlledJump). While it is on, a
@@ -896,6 +907,15 @@ struct Ff6DecodeOptions {
   // 2 = take first $FC gate (branches into Tier 2)
   // 3 = take first and second $FC gate (branches into Tier 3)
   int cpuJumpBranch = 0;
+  // TAKE CHRONO TRIGGER'S CAPTURED GAME-EXIT CONTINUATION (docs/175 WP-H, the "bridge and ending"). MEASURED
+  // on `102 Chrono Trigger`: every track's `$F6 Goto` is the song loop, and a CT `$FA CpuControlledJumpV2`
+  // names the byte immediately AFTER that `$F6` -- the game's own exit into the continuation. With this on,
+  // the walk keeps the loop metadata, decodes the coda that the exit lands on (appending it after the loop
+  // body) and records where the game's loop ends (`Ff6Track::ctLoopEndTick`), so playback can loop the
+  // game's range and still reach the ending when it plays straight through. OFF by default: only
+  // `decodeFf6AramSongToFf7` turns it on for a CT snapshot, so ROM decodes, FF6/BSGAME and every existing
+  // caller are byte-identical.
+  bool ctContinuation = false;
   // THE SRCN A VOICE STARTS WITH, before its stream's first `$DC`. 0 (the default) means "the driver has
   // no program yet": `Ff6Track::lastProgram` and `initialProgram` stay -1 and every music decode is
   // byte-identical. A positive value is the CT SOUND-EFFECT law -- the SFX start leaves SRCN at 2

@@ -332,6 +332,12 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   }
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  // CT 102'S GAME EXIT INTO THE BRIDGE AND ENDING (docs/175 WP-H). The SAME policy as the `.spc` route
+  // (`ff6_spc_encode.cpp`): a CT song decodes the coda its own `$FA` exit lands on, after the loop body,
+  // so the cartridge and snapshot routes agree on the song's shape. The decoder only takes it where an
+  // exit lands exactly on the byte after that track's `$F6` back-edge, so FF6/BSGAME decodes are
+  // unchanged and only a CT song with that measured shape grows.
+  decodeOptions.ctContinuation = probe.variant == Ff6Variant::ChronoTrigger;
   // THE VARIANT THE PROBE ESTABLISHED, so the walk uses the right command table and opcode meanings.
   decodeOptions.variant = probe.variant;
   auto decoded = decodeFf6RomSong(rom, song, decodeOptions, probe.driverRomBase);

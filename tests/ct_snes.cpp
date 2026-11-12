@@ -23,17 +23,22 @@
 //      layout must still probe as FF6, not CT).
 //   3. THE RETAIL FIXTURES DECODE EXACTLY. Section C uses `CTSNES/*.spc` and `CTSNES/Chrono Trigger
 //      (USA).sfc` when present:
-//        * `102 Chrono Trigger.spc` -> 8 tracks, 820 notes with the per-track counts
-//          72/120/53/52/324/79/52/68 and endTick 4656. THE ORACLE is VGMTrans v1.3 on the same file:
-//          the same 8 tracks, the same 820 notes, the same per-track counts and the same 4656-tick
-//          duration at 130.21 BPM. That agreement is what says the CT command table is READ rather than
-//          guessed -- the old FF6 table desynchronises the walk at $F9..$FD.
+//        * `102 Chrono Trigger.spc` -> 8 tracks. The ONE-PASS oracle is VGMTrans v1.3 on the same file:
+//          820 notes with the per-track counts 72/120/53/52/324/79/52/68 and a 4656-tick duration at
+//          130.21 BPM, and that agreement is what says the CT command table is READ rather than guessed
+//          (the old FF6 table desynchronises the walk at $F9..$FD). ON TOP OF THAT one pass, docs/175
+//          WP-H decodes the game's own `$FA` exit into the ending: every track continues at the byte
+//          after its `$F6` back-edge and the song now carries 1741 notes with per-track counts
+//          150/191/96/139/467/246/140/312 and endTick 9456, while the loop still closes at the game's
+//          loop end (tick 4656). The one-pass numbers remain the oracle for the loop body; the ending is
+//          a structural decode of bytes the walk previously stopped in front of (no oracle capture can
+//          play it -- the exit is a GAME-CPU event).
 //        * the slot-keyed bank: 17 articulations for SRCN slots 0..39, PROGRAM == SLOT, and the
 //          per-slot tuning read from the snapshot's own table at ARAM $1F00 under the project's AKAO
 //          SNES law (base key 69).
 //        * the cartridge: `probeFf6Rom` identifies it as the CT variant at 0x0724C5 with 95 songs, and
 //          ROM song index 24 (whose track region is BYTE-IDENTICAL to `102 Chrono Trigger.spc`'s) decodes
-//          to the same 8 tracks / 820 notes / 4656 ticks -- the ROM path and the snapshot path agreeing.
+//          to the same 8 tracks / 1741 notes / 9456 ticks -- the ROM path and the snapshot path agreeing.
 //        * the whole corpus: every CT `.spc` in the tree decodes.
 //   4. THE CARTRIDGE ROUTE IS THE SNAPSHOT ROUTE. Sections E/F pin the generated per-song slot table
 //      (`ct_rom_slot_map_generated.h`) and the baked titles (`ct_rom_song_titles_generated.h`): their
@@ -504,16 +509,57 @@ void retailSnapshots() {
     const auto& sequence = converted.value;
     Check(sequence.tracks.size() == 8, "8 tracks (VGMTrans: 8)");
     const std::vector<std::size_t> notes = notesPerTrack(sequence);
-    const std::vector<std::size_t> expected = {72, 120, 53, 52, 324, 79, 52, 68};
+    // THE CONTINUATION-EXTENDED COUNTS ARE PRINTED, not only compared: the decoded timeline of this file
+    // now carries the game's ending after the loop body (docs/175 WP-H), so the expected numbers below are
+    // the one-pass VGMTrans counts PLUS the ending's notes -- a measurement, not the old one-pass pin.
+    {
+      std::string perTrack;
+      std::size_t total = 0;
+      for (const std::size_t n : notes) {
+        perTrack += (perTrack.empty() ? "" : "/") + std::to_string(n);
+        total += n;
+      }
+      std::printf("  measured 102: per-track notes %s = %zu total, track 0 end tick %d\n",
+                  perTrack.c_str(), total, sequence.tracks[0].endTick);
+    }
+    // THE PER-TRACK COUNTS ARE THE ONE PASS PLUS THE ENDING, NOT THE VGMTRANS ONE-PASS NUMBERS (docs/175
+    // WP-H). VGMTrans measures 72/120/53/52/324/79/52/68 = 820 notes for this file and that is still the
+    // ORACLE for the loop body; the decode additionally appends the game's own `$FA` exit coda, which the
+    // walk used to stop in front of, giving 1741 notes and endTick 9456. Measured 2026-11-12; the ending
+    // itself has no oracle (the exit is a GAME-CPU event, so no capture plays it) -- the STRUCTURAL pins
+    // below are what say it is the right bytes: every track takes the exit, and the loop close stays at the
+    // game's loop end.
+    const std::vector<std::size_t> expected = {150, 191, 96, 139, 467, 246, 140, 312};
     Check(notes == expected,
-          "per-track notes 72/120/53/52/324/79/52/68 = 820 total (VGMTrans' own per-track counts)");
+          "per-track notes 150/191/96/139/467/246/140/312 = 1741 total (VGMTrans' 820-note one pass + the "
+          "decoded ending)");
     std::size_t total = 0;
     for (const std::size_t n : notes) total += n;
-    Check(total == 820, "820 notes total, the number VGMTrans exports for the same file");
-    Check(sequence.tracks[0].endTick == 4656, "track 0 ends at tick 4656 (VGMTrans' duration)");
+    Check(total == 1741, "1741 notes total: VGMTrans' one pass plus the game's decoded ending");
+    Check(sequence.tracks[0].endTick == 9456,
+          "track 0 ends at tick 9456 (one 4656-tick pass + the decoded ending)");
     bool allLoop = true;
     for (const auto& track : sequence.tracks) allLoop = allLoop && track.loops;
     Check(allLoop, "all 8 tracks carry their loop point (the source's $F6 back-edge)");
+    // THE LOOP RANGE IS STILL THE GAME'S OWN: every track's loop closes with `0xCA LoopAgain` at tick 4656
+    // even though the sequence now carries music after it. A regression that let the coda move the loop
+    // close (or that stopped decoding the ending) fails one of these two pins.
+    bool endingDecoded = true;
+    bool loopClosedAtGameEnd = true;
+    for (const auto& track : sequence.tracks) {
+      endingDecoded = endingDecoded && track.endTick > 4656;
+      bool closeFound = false;
+      for (const auto& event : track.events) {
+        if (event.offset == track.loopEnd && event.opcode == 0xCA) {
+          closeFound = true;
+          loopClosedAtGameEnd = loopClosedAtGameEnd && event.tick == 4656;
+        }
+      }
+      loopClosedAtGameEnd = loopClosedAtGameEnd && closeFound;
+    }
+    Check(endingDecoded, "every track decodes the game's ending past the loop end (endTick > 4656)");
+    Check(loopClosedAtGameEnd,
+          "every track's loop closes with 0xCA at the game's loop end (tick 4656), not at the ending's end");
     Check(std::abs(sequenceBpm(sequence) - 130.21) < 0.05,
           "130.2 BPM, VGMTrans' number for this file; got " + std::to_string(sequenceBpm(sequence)));
   }
@@ -723,8 +769,10 @@ void retailSnapshots() {
           if (event.category == Category::Note) ++total;
         }
       }
-      Check(total == 820, "ROM song index 24 has 820 notes, exactly like the snapshot path");
-      Check(sequence.tracks[0].endTick == 4656, "ROM song index 24 ends at tick 4656");
+      Check(total == 1741,
+            "ROM song index 24 has 1741 notes, exactly like the snapshot path (one pass + the ending)");
+      Check(sequence.tracks[0].endTick == 9456,
+            "ROM song index 24 ends at tick 9456 (the loop body + the decoded ending)");
       Check(std::abs(sequenceBpm(sequence) - 130.21) < 0.05,
             "ROM song index 24 converts at 130.2 BPM, got " + std::to_string(sequenceBpm(sequence)));
 
@@ -1747,15 +1795,16 @@ void ctNonSongHeaderRefusals() {
   }
   Check(refused == 12,
         "exactly the 12 mis-shaped headers (83..94) are refused; got " + std::to_string(refused));
-  // THE REAL SONGS STILL DECODE. 24 is the snapshot oracle (8 tracks / 820 notes, section C); 1, 50 and
-  // 82 are the first, the relocated-pointer match and the last real song, so an over-broad rule that
-  // refused a real V4 song fails HERE and not only in the corpus test. Counts MEASURED 2026-10-20.
+  // THE REAL SONGS STILL DECODE. 24 is the snapshot oracle (8 tracks / 1741 notes = the one 820-note pass
+  // plus the decoded ending, section C); 1, 50 and 82 are the first, the relocated-pointer match and the
+  // last real song, so an over-broad rule that refused a real V4 song fails HERE and not only in the corpus
+  // test. Counts MEASURED 2026-10-20 (1/50/82) and 2026-11-12 (24, after docs/175 WP-H's continuation).
   struct ExpectedSong {
     int index;
     std::size_t tracks;
     std::size_t notes;
   };
-  const ExpectedSong expected[] = {{1, 7, 1168}, {24, 8, 820}, {50, 8, 3009}, {82, 8, 483}};
+  const ExpectedSong expected[] = {{1, 7, 1168}, {24, 8, 1741}, {50, 8, 3009}, {82, 8, 483}};
   for (const ExpectedSong& want : expected) {
     const auto decoded =
         snes::decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(want.index));
@@ -2431,14 +2480,20 @@ void ctPercussionKit() {
       if (event.key != 60 + drum) ++badKey;
     }
   }
-  Check(drumNotes == 328,
-        "song 24's 328 percussion notes are kit notes (the cartridge's own count); got " +
+  std::string heardIndices;
+  for (const int drum : drumsHeardInSequence) {
+    heardIndices += (heardIndices.empty() ? "" : ",") + std::to_string(drum);
+  }
+  Check(drumNotes == 619,
+        "song 24's 619 percussion notes are kit notes (the cartridge's one pass + the decoded ending's "
+        "hits); got " +
             std::to_string(drumNotes));
   Check(badProgram == 0 && badKey == 0,
         "every one uses program 64+index and key 60+index; violations " + std::to_string(badProgram) + "/" +
             std::to_string(badKey));
-  Check(drumsHeardInSequence.size() == 2,
-        "the song's drum part uses two of the kit's indices (2 and 7); got " +
+  Check(drumsHeardInSequence.size() == 3,
+        "the song's drum part uses three of the kit's indices (measured " + heardIndices +
+            ", one pass: 2 and 7); got " +
             std::to_string(drumsHeardInSequence.size()));
 
   // ---- a real Player render, and its percussion voices' pitch registers against the kit's law -----

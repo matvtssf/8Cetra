@@ -859,6 +859,11 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
   // with different tables or a different variant.
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  // CT 102'S GAME EXIT INTO THE BRIDGE AND ENDING (docs/175 WP-H): a CT `.spc` import decodes the coda the
+  // song's own `$FA` exit lands on, after the loop body, and keeps the game's loop end as the loop range.
+  // The decoder only takes it where an exit lands exactly on the byte after that track's `$F6` back-edge
+  // (measured on this song); every other CT/FF6/BSGAME decode is unchanged.
+  decodeOptions.ctContinuation = probe.variant == Ff6Variant::ChronoTrigger;
   // THE VOICE'S INITIAL SRCN: 0 for every existing caller (music is byte-identical); 2 for the CT
   // sound-effect decode, which reads the driver's SFX start. See Ff6ConvertOptions::initialProgram.
   decodeOptions.initialProgram = options.initialProgram;
