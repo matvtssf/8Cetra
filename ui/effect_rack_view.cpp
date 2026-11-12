@@ -26,6 +26,7 @@
 #include <QElapsedTimer>
 #include <QFontMetrics>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QFormLayout>
 #include <QIntValidator>
 #include <QLabel>
@@ -5678,6 +5679,26 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
     setGridSnapTicks(gridTicks);
   });
   headerLayout->addWidget(snapGridCombo_);
+
+  // THE MARKERS PAGE'S LOOP POLICIES (docs/175 WP-H). The user's requirement: the sequencer must SHOW every
+  // loop point but IGNORE them for playback by default -- play straight through the entire song -- with the
+  // loop control exposed as a Markers-tab setting that simulates the game's own loop management. This is
+  // that setting: a real checkbox in the header strip, visible only while the Markers page is selected (the
+  // header strip is shared by every page, so an always-visible control would sit above the tempo/effect
+  // pages too). The shell owns the Player value: `setFollowSongLoops` mirrors it and `followSongLoopsChanged`
+  // reports the user's toggle.
+  followLoopsCheck_ =
+      new QCheckBox(QString::fromStdString(akseq::loc::tr("effect.markers.followLoops")), headerBar_);
+  followLoopsCheck_->setFont(theme_.uiFont(-3));
+  followLoopsCheck_->setToolTip(
+      QString::fromStdString(akseq::loc::tr("effect.markers.followLoops.hint")));
+  followLoopsCheck_->setChecked(followSongLoops_);
+  connect(followLoopsCheck_, &QCheckBox::toggled, this, [this](bool on) {
+    followSongLoops_ = on;
+    emit followSongLoopsChanged(on);
+  });
+  followLoopsCheck_->setVisible(false);
+  headerLayout->addWidget(followLoopsCheck_);
   layout->addWidget(headerBar_, 0);
 
   auto* centerRow = new QWidget(this);
@@ -5748,6 +5769,8 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 
   connect(tabs_, &QTabBar::currentChanged, this, [this](int index) {
     if (stack_ != nullptr) stack_->setCurrentIndex(index);
+    // The loop-policy box belongs to the Markers page alone (docs/175 WP-H); the strip is shared.
+    if (followLoopsCheck_ != nullptr) followLoopsCheck_->setVisible(index == 2);
     emit tabChanged(index);
   });
 
@@ -5774,6 +5797,11 @@ void EffectRackView::retranslate() {
     for (int i = 0; i < count; ++i) {
       snapGridCombo_->setItemText(i, QString::fromStdString(akseq::loc::tr(kGridKeys[i])));
     }
+  }
+  if (followLoopsCheck_ != nullptr) {
+    followLoopsCheck_->setText(QString::fromStdString(akseq::loc::tr("effect.markers.followLoops")));
+    followLoopsCheck_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("effect.markers.followLoops.hint")));
   }
   if (addTabBtn_ != nullptr) {
     addTabBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.add.tab.hint")));
@@ -6360,6 +6388,21 @@ void EffectRackView::setSnapToNote(bool on) {
   }
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setSnapToNote(on);
+  }
+}
+
+void EffectRackView::setFollowSongLoops(bool on) {
+  // MIRRORED, NOT ECHOED: `setChecked` fires `toggled`, and that signal is the USER's report to the shell. A
+  // programmatic set (a load, or the shell pushing the Player's state back) must not be mistaken for a click,
+  // or every load would write the default back over the user's choice -- so the state is assigned first and
+  // the widget is updated with the signal blocked.
+  followSongLoops_ = on;
+  if (followLoopsCheck_ != nullptr) {
+    const QSignalBlocker blocker(followLoopsCheck_);
+    followLoopsCheck_->setChecked(on);
+    followLoopsCheck_->setText(QString::fromStdString(akseq::loc::tr("effect.markers.followLoops")));
+    followLoopsCheck_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("effect.markers.followLoops.hint")));
   }
 }
 

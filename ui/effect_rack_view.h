@@ -51,6 +51,7 @@ class QPushButton;
 class QStackedWidget;
 class QTabBar;
 class QComboBox;
+class QCheckBox;
 class QDialog;
 class QLabel;
 class QToolButton;
@@ -283,6 +284,15 @@ class EffectRackView : public QWidget {
   void setGridSnapTicks(int ticks);
   [[nodiscard]] bool snapToNote() const noexcept { return snapToNote_; }
   [[nodiscard]] int gridSnapTicks() const noexcept { return gridSnapTicks_; }
+  // THE MARKERS-TAB POLICY (docs/175 WP-H): "follow the imported song's own loop jumps", a real QCheckBox in
+  // the header strip that is shown only while the Markers page is selected. The shell owns the Player value:
+  // `setFollowSongLoops` mirrors it (silently, no signal) and `followSongLoopsChanged` reports the user's
+  // own toggle. The import default is OFF -- the song plays straight through, every loop point is shown.
+  void setFollowSongLoops(bool on);
+  [[nodiscard]] bool followSongLoops() const noexcept { return followSongLoops_; }
+  // The checkbox itself, for the shipped-path check (`--selftest-ui`): a control that exists but is never
+  // laid out is not offered, so the check reports visibility as well.
+  [[nodiscard]] QCheckBox* followSongLoopsCheck() const noexcept { return followLoopsCheck_; }
 
   void openAddEffectDialog();
   void confirmDeleteEffectTab(int tabIndex);
@@ -298,6 +308,7 @@ class EffectRackView : public QWidget {
 
  signals:
   void tabChanged(int index);
+  void followSongLoopsChanged(bool on);
   void effectAddRequested(akseq::edit::EffectKind kind);
   void effectDeleteRequested(akseq::edit::EffectKind kind);
   void reverbTypeChanged(int type);
@@ -378,6 +389,9 @@ class EffectRackView : public QWidget {
   CakewalkZoomWidget* vZoomWidget_ = nullptr;
   QToolButton* snapToNoteBtn_ = nullptr;
   QComboBox* snapGridCombo_ = nullptr;
+  // docs/175 WP-H: the Markers page's "follow the imported song's own loop jumps" box (header strip).
+  QCheckBox* followLoopsCheck_ = nullptr;
+  bool followSongLoops_ = false;
   QToolButton* addTabBtn_ = nullptr;
   bool snapToNote_ = false;
   int gridSnapTicks_ = 0;

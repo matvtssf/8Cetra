@@ -695,6 +695,19 @@ int main(int argc, char** argv) {
     const int n = parser.value(opts.railOption).toInt(&ok);
     if (ok) QTimer::singleShot(600, [&window, n]() { window.selectRailForCheck(n - 1); });
   }
+  // docs/175 WP-I: the Samples page's PWM Pulse group renders only while the PWM row is selected, and a
+  // mouse is not available to a headless check. `pwm` selects that row by its measured SPU start; a number
+  // selects a 1-based sample row. Both go through the pane's own selection path, after the rail switch.
+  if (parser.isSet(opts.sampleOption)) {
+    const QString value = parser.value(opts.sampleOption).trimmed();
+    if (value == QStringLiteral("pwm")) {
+      QTimer::singleShot(950, [&window]() { window.selectPwmSampleForCheck(); });
+    } else {
+      bool ok = false;
+      const int n = value.toInt(&ok);
+      if (ok) QTimer::singleShot(950, [&window, n]() { window.selectSampleForCheck(n - 1); });
+    }
+  }
   // THE SCORE HEADER BAR'S TWO CHOICES, before the screenshot timer fires. Grouping first (it rebuilds the
   // part list), then the part, so the second selection is not wiped by the first.
   if (parser.isSet(opts.scoreGroupOption)) {

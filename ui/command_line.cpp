@@ -348,6 +348,12 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                                                "4 Samples, 5 Score, 6 Sequencer, 7 Tracker, 8 MML)."),
                                 QStringLiteral("n"));
   parser.addOption(opts.railOption);
+  opts.sampleOption = QCommandLineOption(
+      QStringLiteral("sample"),
+      QStringLiteral("Select a 1-based sample row on the Samples page, for a headless check (the PWM "
+                     "Pulse group exists only while the PWM row itself is selected)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.sampleOption);
   opts.scoreReportOption = QCommandLineOption(
       QStringLiteral("score-report"),
       QStringLiteral("Print the Score tab's layout facts for the loaded song and exit."));

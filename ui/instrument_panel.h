@@ -161,6 +161,13 @@ class InstrumentPanel : public QWidget {
   // Check / test helpers to simulate pressing and releasing a key on the keyboard.
   void auditionKeyPressForCheck(int key, int velocity = 100);
   void auditionKeyReleaseForCheck(int key);
+  // docs/175 WP-I headless seam: open the Samples tab on sample `id` through the pane's own path (the same
+  // one a list click takes), so a screenshot can show the PWM Pulse group, which exists only for that row.
+  void selectSampleForCheck(int id);
+  // The PWM pulse row is a BANK articulation with no model sample of its own, so it is selected by its
+  // measured start address through the same `setArticulation` a list click reaches; the group exists only
+  // while that row is showing.
+  void selectPwmSampleForCheck();
 
  signals:
   // (The old `saveRequested()` signal was emitted on every field commit and connected nowhere. The pane's

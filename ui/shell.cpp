@@ -2674,6 +2674,12 @@ void MainWindow::buildUi() {
     seq_.reverbType = type;
     applyModelChange("Change Reverb Preset");
   });
+  // THE MARKERS-TAB LOOP POLICY (docs/175 WP-H): the box writes the Player's "follow the imported song's own
+  // loop jumps" switch LIVE (the Player recomputes `loopEnabled_`, so the song keeps playing and simply starts
+  // or stops wrapping at the game's loop end -- no restart, like the transport's own loop toggle).
+  connect(rack_, &EffectRackView::followSongLoopsChanged, this, [this](bool on) {
+    playback_.setFollowSongLoops(on);
+  });
   // THE ZOOM CONTROLS GO THROUGH THE ONE AXIS, not through a second scale of the rack's own. A zoom that
   // changed only the rack's drawing would make the three panes disagree about where a bar line is.
   connect(arrangement_, &ArrangementView::horizontalZoomRequested, this, [this](double factor) {
@@ -5020,6 +5026,71 @@ std::vector<std::string> MainWindow::geometryReport() const {
     out.push_back(rbuf);
   }
   if (roll_ != nullptr) out.push_back(roll_->noteOrderReport());
+
+  // ---- THE MARKERS TAB'S LOOP POLICY (docs/175 WP-H) ---------------------------------------------
+  //
+  // The user's requirement, verbatim: the sequencer must parse and SHOW ALL loop points, but IGNORE them for
+  // playback by default (play straight through the whole song), with the loop control exposed as a
+  // Markers-tab setting that simulates the game's own loop management. This check runs the SHIPPED path: the
+  // real QCheckBox in the real header strip, clicked with QCheckBox::click() (the code path a mouse click
+  // takes), through the shell's connection to the live Player. It runs only when a song was opened for the
+  // self-test (`--spc ... --selftest-ui`), because the policy is a property of a loaded song.
+  //
+  // WHAT A BROKEN BUILD SAYS: without `applySourcePitchPolicy`'s family default the loaded value would be 1
+  // for an imported SNES song; without the shell's `rack_->setFollowSongLoops(playback_.followSongLoops())`
+  // the box would not mirror the Player; without the `followSongLoopsChanged` connection the click would
+  // leave the Player's value unchanged; and without the header-strip creation there is no box at all.
+  if (rack_ != nullptr && !seq_.tracks.empty() && playback_.hasPlayer()) {
+    const bool loadedFollow = playback_.followSongLoops();
+    QCheckBox* box = rack_->followSongLoopsCheck();
+    out.push_back(std::string("loopPolicy loaded: playerFollow=") + (loadedFollow ? "1" : "0") +
+                  " rack=" + (rack_->followSongLoops() ? "1" : "0") +
+                  " checkbox=" +
+                  (box == nullptr ? "none" : (box->isChecked() ? "checked" : "unchecked")));
+    if (box == nullptr) {
+      out.push_back("FAIL loopPolicy: the Markers tab has no follow-loops checkbox");
+    } else {
+      rack_->selectTab(2);
+      // The Markers tab itself is offered only when the document HAS markers (WP-H's visibility rule), so a
+      // song with none must not be failed for hiding the page's control. `isVisibleTo` rather than
+      // `isVisible`: the self-test runs before every pane has been shown, so a correctly laid-out child of a
+      // not-yet-shown pane reports isVisible()==false.
+      const bool markersTabOffered =
+          rack_->tabBar() != nullptr && rack_->tabBar()->isTabVisible(2);
+      const bool boxShown = box->isVisibleTo(rack_->headerBar()) && !box->isHidden();
+      out.push_back(std::string("loopPolicy markersTab: offered=") + (markersTabOffered ? "1" : "0") +
+                    " visible=" + (boxShown ? "1" : "0") + " checked=" +
+                    (box->isChecked() ? "1" : "0"));
+      if (markersTabOffered != boxShown) {
+        out.push_back(markersTabOffered
+                          ? "FAIL loopPolicy: the checkbox is not shown on the Markers tab"
+                          : "FAIL loopPolicy: the checkbox is shown although the Markers tab is not offered");
+      }
+      if (rack_->followSongLoops() != loadedFollow) {
+        out.push_back("FAIL loopPolicy: the checkbox does not mirror the Player's loaded value");
+      }
+      const bool before = playback_.followSongLoops();
+      box->click();
+      const bool after = playback_.followSongLoops();
+      out.push_back(std::string("loopPolicy click: player ") + (before ? "1" : "0") + " -> " +
+                    (after ? "1" : "0") + (after != before ? " (wired)" : " (NOT WIRED)"));
+      if (after == before) {
+        out.push_back("FAIL loopPolicy: clicking the box did not change the Player's followSongLoops");
+      }
+      if (box->isChecked() != after) {
+        out.push_back("FAIL loopPolicy: the Player and the checkbox disagree after the click");
+      }
+      box->click();  // restore the loaded state for the rest of the run
+      // AND THE BOX IS THE MARKERS PAGE'S OWN: it hides again on the other rack tabs (the strip is shared).
+      rack_->selectTab(0);
+      const bool boxShownOnMain = box->isVisibleTo(rack_->headerBar()) && !box->isHidden();
+      out.push_back(std::string("loopPolicy otherTab: visible=") + (boxShownOnMain ? "1" : "0"));
+      if (boxShownOnMain) {
+        out.push_back("FAIL loopPolicy: the checkbox is shown outside the Markers tab");
+      }
+      rack_->selectTab(2);
+    }
+  }
   return out;
 }
 
@@ -12368,6 +12439,20 @@ QString MainWindow::newSongSummary() const {
 }
 
 void MainWindow::selectRailForCheck(int index) { onRailChanged(index); }
+
+void MainWindow::selectSampleForCheck(int sampleId) {
+  // THE SAME PATH A LIST CLICK TAKES: the pane's Samples tab, then its own sample selection (metadata, the
+  // waveform and `setArticulation`, which is what decides whether the PWM group is offered at all).
+  selectRailForCheck(3);  // the Samples rail page
+  if (instruments_ == nullptr) return;
+  instruments_->selectSampleForCheck(sampleId);
+}
+
+void MainWindow::selectPwmSampleForCheck() {
+  selectRailForCheck(3);  // the Samples rail page
+  if (instruments_ == nullptr) return;
+  instruments_->selectPwmSampleForCheck();
+}
 
 void MainWindow::selectRackTabForCheck(int tabIndex) {
   if (rack_ != nullptr) {
@@ -27735,6 +27820,10 @@ void MainWindow::refreshEffectRack() {
     rack_->setProgramLabels(names);
   }
   const int track = selectedTrack();
+  // THE MARKERS-TAB LOOP POLICY (docs/175 WP-H), pushed from the Player on every load/reload: OFF for an
+  // imported ff4/ff5/ff6/ct/sd2 song (the source-family default in `applySourcePitchPolicy`: show the loop
+  // points, play straight through) and whatever the user last asked for otherwise.
+  rack_->setFollowSongLoops(playback_.followSongLoops());
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) {
     rack_->setTabs({});
     return;

@@ -648,6 +648,10 @@ class MainWindow : public QMainWindow {
   void selectTrackForCheck(int track);
   // Select a rail tab as if its icon had been clicked, for a headless check.
   void selectRailForCheck(int index);
+  // Select a 1-based sample row on the Samples page, for a headless check (docs/175 WP-I): the PWM Pulse
+  // group exists only while the PWM row itself is selected, and a still image of it needs that selection.
+  void selectSampleForCheck(int sampleId);
+  void selectPwmSampleForCheck();
   // Select an effect rack tab by index, for a headless check.
   void selectRackTabForCheck(int tabIndex);
   // THE TRACKER'S CHORD EXPANSION, drivable without a mouse. The user asked for "an option to go one level

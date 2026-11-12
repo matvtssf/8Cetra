@@ -977,6 +977,31 @@ void InstrumentPanel::markSaved() {
   updateSummary();
 }
 
+void InstrumentPanel::selectSampleForCheck(int id) {
+  // THE SAME PATH A SAMPLE-LIST CLICK TAKES (docs/175 WP-I): choose the Samples tab, then the pane's own
+  // selection, which updates the metadata, the waveform and `setArticulation` -- the call that decides
+  // whether the PWM Pulse group is offered for this row.
+  setTab(1);
+  showSample(id);
+}
+
+void InstrumentPanel::selectPwmSampleForCheck() {
+  if (sampleView_ == nullptr || bank_ == nullptr || !bank_->pwmPulse.has_value()) return;
+  // THE ROW'S IDENTITY IS ITS MEASURED SPU START (`AkaoBank::PwmPulse::startAddress`), not an index
+  // convention: the PWM row is appended to the bank with no model sample of its own, so the search is over
+  // the bank's articulations. `setArticulation` is the same call a list click reaches through
+  // `showResolvedSample`, and it is what makes the pane offer the "Chrono Trigger PWM Pulse" group.
+  const std::uint32_t pwmStart = bank_->pwmPulse->startAddress;
+  for (std::size_t i = 0; i < bank_->articulationCount(); ++i) {
+    if (bank_->articulations[i].spuStart != pwmStart) continue;
+    const int index = static_cast<int>(i);
+    setTab(1);
+    sampleView_->setArticulation(index);
+    sampleView_->setSelectedSample(index);
+    return;
+  }
+}
+
 void InstrumentPanel::setTab(int tab) {
   if (tab_ == tab) return;
   tab_ = tab;

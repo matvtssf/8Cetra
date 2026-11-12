@@ -1771,6 +1771,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // (An `isSnesFamily` lambda used to live here and was the predicate's SECOND copy; the policy is
   // `applySourcePitchPolicy` alone, so the dead copy was removed rather than left to drift.)
   applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
+  // AN EXPLICIT MARKERS-TAB CHOICE BEATS THE SOURCE-FAMILY DEFAULT (docs/175 WP-H): once the user has
+  // ticked/unticked "follow the imported song's own loop jumps", a reload keeps that request instead of
+  // silently going back to the import default.
+  if (followSongLoopsRequested_.has_value()) options.followSongLoops = *followSongLoopsRequested_;
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
   //
@@ -2377,6 +2381,19 @@ void Playback::setLooping(bool on) {
   if (player_ != nullptr) player_->setLooping(on);
 }
 
+void Playback::setFollowSongLoops(bool on) {
+  // THE MARKERS TAB'S POLICY (docs/175 WP-H), pushed to the live player exactly like `setLooping`: the
+  // range is recomputed inside the Player (`loopEnabled_ = loopRequested_ && followSongLoops_ && hasLoop()`),
+  // so turning it on/off changes whether the song wraps WITHOUT rebuilding or restarting the song.
+  followSongLoopsRequested_ = on;
+  if (player_ != nullptr) player_->setFollowSongLoops(on);
+}
+
+bool Playback::followSongLoops() const {
+  if (player_ != nullptr) return player_->followSongLoops();
+  return followSongLoopsRequested_.value_or(true);
+}
+
 void Playback::setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz) {
   if (player_ != nullptr) player_->setPwmPulseSettings(dutyMin, dutyMax, lfoHz, updateHz);
   if (bank_ != nullptr && bank_->pwmPulse.has_value()) {
@@ -2525,6 +2542,13 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // go inert in the Player (player.cpp's CueKind::Reverb gate), which also covers models carrying the
   // 0xC2 sends the ReverbDialog injected for dry imports.
   options.reverbSupported = akseq::driver::driverSupportsReverb(targetDriverId);
+  // AND WHETHER PLAYBACK FOLLOWS THE IMPORTED SONG'S OWN SONG-LEVEL LOOP (docs/175 WP-H). The user's
+  // requirement: the sequencer must SHOW every loop point but IGNORE them for playback by default -- play
+  // straight through the entire song -- with the Markers tab's checkbox simulating the game's own loop
+  // management. OFF for an AKAO SNES source (ff4/ff5/ff6/ct/sd2: their decoders carry the game's own
+  // `$F6`/`$F4` back-edge as `Track::loops`, including CT 102's ending continuation); TRUE otherwise, which
+  // is every existing caller's behaviour and keeps a native FF7/PSX sequence looping as the transport asks.
+  options.followSongLoops = !isSnesAkaoFamily(sourceDriverId);
 }
 
 }  // namespace akseq::ui

@@ -427,7 +427,7 @@ sample.loopStart.hint = where the sample repeats from, in 16-byte SPU blocks (th
 sample.pwm.title = Chrono Trigger PWM Pulse
 sample.pwm.dutyMin = Duty Min (%)
 sample.pwm.dutyMax = Duty Max (%)
-sample.pwm.lfoHz = LFO Rate (Hz)
+sample.pwm.lfoHz = LFO Rate (0.1 Hz)
 sample.pwm.updateHz = Update Rate (Hz)
 sample.list.more = {hidden} more below
 #. Shown when the pane cannot hold every sample the bank has.
@@ -2414,6 +2414,8 @@ effect.markers.badge.described = {name}: {desc} (tick {tick})
 effect.markers.count = {count} timeline markers
 effect.markers.count.one = {count} timeline marker
 effect.markers.empty = No timeline markers in this sequence
+effect.markers.followLoops = Follow the song's own loop jumps
+effect.markers.followLoops.hint = Off: the imported song plays straight through every loop point (the game's own loop management is shown, not applied). On: playback wraps at the game's loop end, as the cartridge does.
 effect.markers.title = Markers
 effect.page.echoSettings = ECHO SETTINGS
 effect.page.reverbSettings = REVERB SETTINGS

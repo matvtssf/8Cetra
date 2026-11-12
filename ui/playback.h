@@ -338,6 +338,12 @@ class Playback {
   [[nodiscard]] bool finished() const;
 
   void setLooping(bool on);
+  // docs/175 WP-H: the Markers-tab "follow the imported song's own loop jumps" policy. The DEFAULT comes
+  // from the source family in `applySourcePitchPolicy` (OFF for an AKAO SNES import: play straight through);
+  // this stores an explicit user request so a reload keeps the user's choice, and applies it live to the
+  // running Player so toggling the box changes playback without restarting the song.
+  void setFollowSongLoops(bool on);
+  [[nodiscard]] bool followSongLoops() const;
   void setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz);
   [[nodiscard]] bool hasPwmPulse() const;
   [[nodiscard]] std::optional<akseq::play::AkaoBank::PwmPulse> pwmPulse() const;
@@ -837,6 +843,9 @@ void triggerMetronomeClick(int sound);
   // without a caller having to remember which call site it used.
   bool bankOverridden_ = false;
   std::unique_ptr<akseq::play::Player> player_;
+  // The Markers-tab policy as the USER asked for it (docs/175 WP-H). Empty = no explicit request yet, so
+  // every load uses the source-family default `applySourcePitchPolicy` writes.
+  std::optional<bool> followSongLoopsRequested_;
   std::vector<std::uint8_t> image_;
   // ---- the audition slot -------------------------------------------------------------------------
   //
