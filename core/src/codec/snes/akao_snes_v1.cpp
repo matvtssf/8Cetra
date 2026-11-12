@@ -2916,6 +2916,35 @@ Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
   const Result<SpcFile> spc = loadSpc(spcBytes);
   if (!spc.ok()) return fail<Sequence>(spc.error.code, spc.error.detail, spc.error.offset);
 
+  // A SNAPSHOT THAT DOES NOT CARRY FF4'S V1 DRIVER IMAGE IS NOT FF4 MUSIC, and it is refused HERE rather
+  // than handed to the walk below.
+  //
+  // The walk below reads ARAM $2000 as eight FF4 track pointers and follows each one with FF4's command
+  // widths. Another driver's ARAM can satisfy that shape by accident -- and one measurably does:
+  // `CTSNES/999 Ozzie Laugh.spc` is a pure sound-effect capture (its V4-CT header has an empty track
+  // region, D == E) whose ARAM $2000 holds the V4 driver's SFX data; this entry point read it as 8 tracks
+  // of 32 notes and the Song List's preview rendered that as a click train (docs/175 WP-K). The open path
+  // already refuses such an image BY NAME (shell.cpp `openV4Spc`'s comment: "a snapshot that carries a
+  // game's V4 driver cannot be another game's music reader"), but every other caller of this decoder --
+  // the preview path included -- inherited the misroute. The mixed-route rule belongs at the reader, so the
+  // check is here and no caller has to remember it.
+  //
+  // THE TEST IS THE EXACT ONE. `ff4DriverImageInAram` wants the 20-byte VCmdExec fingerprint at its
+  // documented ARAM address `kDriverPatternAram` ($0C71), because the driver uploads to a fixed base: 67 of
+  // 67 FF4 snapshots in this tree match it and 0 of 802 non-FF4 snapshots do (the census in
+  // akako_snes_v1.h's comment beside the probe). Every image the FF4 route legitimately decodes carries
+  // it: a real snapshot, an export written by this project on an FF4 base (the writer keeps the base's
+  // driver), and the sound-effect decoder's synthesised image (it copies the ROM driver to ARAM
+  // $0800..$1FFF, which spans $0C71).
+  if (!ff4DriverImageInAram(spc.value.aram)) {
+    return fail<Sequence>(
+        base::Code::BadSignature,
+        "not an FF4 snapshot: the FF4 V1 driver image is absent from ARAM $0C71 (the fingerprint every one "
+        "of the 67 FF4 snapshots in this tree carries and none of the 802 other snapshots does), so this "
+        "image is another driver's -- reading its data as FF4 track pointers would play a foreign machine's "
+        "state as music");
+  }
+
   // THE SNAPSHOT'S OWN ECHO DELAY WINS OVER THE DEFAULT, and it is read from the register the hardware
   // actually uses.
   //

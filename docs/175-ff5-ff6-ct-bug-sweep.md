@@ -403,6 +403,77 @@ clock (0xAC bit 7) handling. If the clicks are at the frame rate → streaming (
 capture campaign's method applies: per-frame ARAM diff). **Acceptance:** the laugh matches the
 oracle's character; the mechanism written down.
 
+### WP-K progress log — 2026-11-11, measured and fixed
+
+**THE FIXTURE IS NOT A SONG.** `CTSNES/999 Ozzie Laugh.spc` is the corpus's one pure SOUND-EFFECT capture
+(the open path has refused it by name since the CT round: docs/94 §4). Measured this session:
+* Its V4-CT header at ARAM $2000 is empty -- D == E == $8AF2, which is the probe's own "empty track region"
+  refusal. `decodeFf6SpcToTf7` refuses it, correctly.
+* Its ARAM $2F00..$46FF is the cartridge's resident effect bank at ROM 0x07430B **byte for byte (0 bytes
+  differ)**, so the machine state is complete enough to identify the effect.
+* **WHICH EFFECT.** The driver's live stream cursors (`dp $1E/$1F` = $3817, `dp $20/$21` = $3835 -- the CT
+  effect player's two per-voice program counters, docs/130 §3's join) both fall inside the two streams of
+  effect id **$6B**: first stream $3809..$3818 (cursor +$0E), second $381A..$383D (cursor +$1B). Effect $6B
+  is "Evil laugh" in the 2005 Chrono Compendium SFX pack's names; the file's own ID666 title is "Ozzie
+  Laugh". `dp $8E` reads $A4 and is the STALE last-effect cell of a game-play capture, not this effect --
+  the pack's single-effect captures are why $8E is normally the reliable cell, and this file is the
+  counter-example.
+
+**THE AUDIBLE MECHANISM (the clicks).** The OPEN path refuses the file, so the only route that makes sound
+for this row is the Song List / Open modal ROW PREVIEW. `previewSpcBytesCore` tests `probeFf6SpcAram(...)
+.isFf6` -- FALSE here (`driverAramBase != 0` with an unreadable song) -- and falls through the SD2/FF5
+probes to the FF4 V1 branch, which is the "silent misroute" the open path's own comment records as found
+and fixed in `openV4Spc`. It was still live on the preview path. Measured (the new `ct_snes` section V,
+pre-fix): `buildFf4SpcBankForImport` builds a **5-row** bank from the CT tuning page read as FF4 records and
+`decodeSpcToFf7` walks the V4 driver's SFX data as **8 tracks / 32 notes**, shortest note **46 ticks**
+(~0.48 s at the CT effect tempo). That is four 8-voice attacks of FF4-decoded garbage on a 5-row garbage
+bank: a short burst train, i.e. the user's "clickclick click". Nothing in the laugh's own machinery
+(streamed payload, loop point, noise clock) is involved -- the ranked hypotheses are all closed as NOT the
+symptom: the capture's ARAM $2F00 block is static and the rewrite cadence measured earlier (~4.3 Hz, docs/94
+§6D) is not audible, the file has no song region to loop, and 0xAC handling does not enter it.
+
+**SHIPPED-PATH A/B (`--folder CTSNES --spc "CTSNES/102 Chrono Trigger.spc" --preview-song <row>`, row 80 =
+`999 Ozzie Laugh.spc` in `folderSongPaths`' sorted 94 rows):**
+* `dist\8Cetra\8Cetra.exe` (pre-fix, built 2026-11-11 20:43): `previewSong 80: playing` -- the misroute
+  sounds.
+* rebuilt `build-ui\ui\akseq-qt.exe` (post-fix): `previewSong 80: FAILED to start` -- the row now reports
+  the ordinary preview error instead of playing garbage.
+* Controls are unchanged in both binaries: rows 2 (`102 Chrono Trigger`), 79 (`999 Ocean Waves`) and 81
+  (`999 Ozzie Scream`) all `playing`. Only the pure-SFX capture's row changed.
+
+**THE FIX.** The FF4 V1 snapshot decoder now refuses an image that does not carry FF4's V1 driver image at
+ARAM $0C71 (`ff4DriverImageInAram`, the fingerprint censused 2026-10-24: **67/67** FF4 snapshots match,
+**0/802** non-FF4 snapshots do). The mixed-driver rule belongs at the reader, not at each caller: the open
+path's by-name rule was right and the preview inherited the gap. Every image the FF4 route legitimately
+decodes carries the fingerprint (a real snapshot; an 8Cetra export on an FF4 base; the FF4 sound-effect
+decoder's synthesised image, whose driver copy spans ARAM $0800..$1FFF). Files: `core/src/codec/snes/
+akao_snes_v1.cpp` (guard + its comment), `core/include/akseq/codec/snes/akao_snes_v1.h` (contract),
+`tests/ct_snes.cpp` section V (the failing pin, written BEFORE the fix: pre-fix 597 checks / 1 failure,
+post-fix 597 / 0). Related FF4/SNES tests all green: the 26-test group `ff4_|ct_*|snes_*|rd_snes|driver_fit`
+passes (see the commit body for the exact command).
+
+**THE LAUGH ITSELF: WHERE IT PLAYS AND HOW CLOSE IT IS.** A captured CPU/DSP state cannot be rendered by
+8Cetra -- that needs an SPC700 emulator, which is what spcplay is. The laugh IS playable through the
+cartridge's own sound-effect route (`--rom "CTSNES/Chrono Trigger (USA).sfc" --snes-sfx 55`, row 55 = id
+$6B), and it matches the oracle strongly:
+* Oracle render of the .spc (spcplay, 3.5 s, 32 kHz): audible 0.50..2.40 s, three "ha" humps at 730/1190/
+  1650 ms (**460 ms spacing**), peak 4814, RMS 535.
+* Our render of effect $6B (48 kHz): audible 0..1.66 s, humps at 220/680/1140 ms (**460 ms spacing**), peak
+  4141. Aligning the two 10 ms envelopes: **best lag 510 ms (spcplay's start latency), correlation 0.978**
+  over the whole 3 s. The 510 ms lead is the only timing difference; peak-normalised window RMS tracks
+  within ~0.05 (e.g. 0.565/0.601, 0.379/0.419, 0.208/0.235).
+* Named residual: the inter-burst valleys are drier in ours -- 9% / 5% of peak against the oracle's 22% /
+  16%. That is the effect player's echo/release tail (the decoder carries the measured EDL 5, EFB $41,
+  EVOL $14 constant), a timbre difference on a sound that *does* play; it is not the reported click and is
+  left as a residual rather than folded into this fix.
+
+**RESIDUALS / RISKS.** (1) The preview now shows the generic "cannot preview" status for such an image
+rather than the open path's detailed sentence; opening the row still prints the full by-name refusal.
+(2) The rule is FF4-specific by construction: the other readers have their own discriminators, and a
+foreign image reaching one of those would need the same treatment if a caller ever bypasses its probe --
+no such caller is measured. (3) The echo-tail residual above. (4) `999 Ozzie Laugh.spc` remains
+unrenderable in-app by design; the honest route to the sound is the cartridge effect row, now measured.
+
 ## Suggested execution order and delegation
 
 1. **WP-A** (loops/blips — 6 symptoms, biggest bang), **WP-E1** ($D5/$D6 — unlocks Musica and

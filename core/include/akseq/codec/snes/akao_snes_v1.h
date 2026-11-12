@@ -475,6 +475,14 @@ using chip::reverbTypeForDelay;
 // boot-copied copy at ARAM $1D00/$F900, but a SYNTHESISED image (the sound-effect decoder builds one from
 // the ROM) does not. Pass the ROM and the programs resolve from it; leave it empty and the SPC-path
 // behaviour is unchanged. Only FF4's 0xDC handler reads it.
+//
+// AN IMAGE THAT DOES NOT CARRY FF4'S V1 DRIVER IMAGE IS REFUSED (`ff4DriverImageInAram`, below): ARAM
+// $2000 read as FF4 track pointers can be satisfied by accident by another driver's data, and one
+// measurably is -- `CTSNES/999 Ozzie Laugh.spc`, a pure V4-CT sound-effect capture, decoded as 8 tracks /
+// 32 notes and played as a click train by any caller that reached this function without the open path's
+// probe (the Song List preview did; docs/175 WP-K). Every image this entry point legitimately decodes
+// carries the fingerprint: a real snapshot, a project export on an FF4 base, and the FF4 sound-effect
+// decoder's synthesised image.
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeSpcToFf7(
     std::span<const std::uint8_t> spcBytes, const SnesConvertOptions& options = {},
     std::span<const std::uint8_t> rom = {});
