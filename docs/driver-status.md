@@ -15,7 +15,8 @@ How to edit:
 
 Compatibility audit 2026-11-07: every supported driver below was reviewed against the measurement
 rounds recorded in `docs/` (oracle A/Bs, cartridge comparisons, round-trip exports). "Open" names the
-defects still known, not guesses.
+defects still known, not guesses. Updated 2026-11-12: the Nintendo 64 family below is new since that
+audit, and the FF5/FF6/CT/RD entries carry the driver bug sweep recorded in `docs/175`.
 
 ## AKAO PlayStation
 
@@ -34,20 +35,20 @@ ja: 完成に近づいています。1,696 曲の市販曲を取り込み・再�
 ## AKAO SNES
 
 ### Final Fantasy 4 SNES — ファイナルファンタジー IV SNES
-en: near completion. Pitch oracle-calibrated against the cartridge (+14-cent correction landed); volume and decay laws measured; $FF40 tuning decoded. Open: per-row pitch (rows land on 28k/32k/56k), the Fight 2 loop swallowing the ending, SFX pitch bends, one hot lead (Theme of Love), and Red Wings / Kingdom Baron still unverified.
-ja: 完成に近づいています。ピッチはカートリッジと照合して補正済み（+14セント修正を反映）、音量・減衰の法則を実測、$FF40 チューニングを解析済み。残項目: 行単位のピッチ、Fight 2 のループが終端を飲み込む問題、効果音のピッチベンド、Theme of Love の主旋律が大きすぎる問題、Red Wings / Kingdom Baron は未検証
+en: near completion. Pitch oracle-calibrated against the cartridge (+14-cent correction landed); volume and decay laws measured; $FF40 tuning decoded; the ROM-route sound effects keep S-DSP MVOL at unity in their synthesized snapshot (the new MVOL law had rendered them silent). Open: per-row pitch (rows land on 28k/32k/56k), the Fight 2 loop swallowing the ending, SFX pitch bends, one hot lead (Theme of Love), and Red Wings / Kingdom Baron still unverified.
+ja: 完成に近づいています。ピッチはカートリッジと照合して補正済み（+14セント修正を反映）、音量・減衰の法則を実測、$FF40 チューニングを解析済み。ROM 経由の効果音は合成スナップショット内で S-DSP MVOL を unity に保ちます（新しい MVOL 則で無音になっていたため）。残項目: 行単位のピッチ、Fight 2 のループが終端を飲み込む問題、効果音のピッチベンド、Theme of Love の主旋律が大きすぎる問題、Red Wings / Kingdom Baron は未検証
 
 ### Final Fantasy 5 / 6 SNES — ファイナルファンタジー V / VI SNES
-en: near completion. The retail corpora import and play; FF6's vibrato and LFO behaviour measured against the cartridge. The echo is the S-DSP echo, never the PSX reverb. Open: the deep audit round.
-ja: 完成に近づいています。市販曲の取り込みと再生に対応し、FF6 のビブラートと LFO は実機と照合済みです。エコーは S-DSP のエコーを使用します（PSX リバーブではありません）。残項目: 詳細監査
+en: near completion. The retail corpora import and play; FF6's vibrato and LFO behaviour measured against the cartridge; the echo is the S-DSP echo, never the PSX reverb. The FF5/FF6 bug sweep landed: FF5's vibrato depth ramp (1/4, 1/2, 3/4, full over three LFO cycles), the $D5/$D6 slide amount read as literal semitones (the "0.4x law" is falsified), the S-DSP MVOL law scaling the dry path only (echo/dry was 5.19 dB low) with synthesized ROM-SFX snapshots keeping MVOL at unity, and FF6's looped-tone blips, wrong-game sample names, $DB tuning law and noise take cycles are fixed. Open: FF6 tracks 5/6's sustained loop tones where the oracle is broadband noise, Devil's Lab's noise-sweep acceptance, a click metric on the doubled-take loop seam, and the loop-marker / follow-loop UI wiring.
+ja: 完成に近づいています。市販曲の取り込みと再生に対応し、FF6 のビブラートと LFO は実機と照合済み、エコーは S-DSP エコーを使用します（PSX リバーブではありません）。FF5/FF6 のバグ掃討では、FF5 のビブラート深さランプ（LFO 3 周期で 1/4→1/2→3/4→フル）、$D5/$D6 のスライド量をリテラル半音として読む修正（「0.4倍則」は否定済み）、S-DSP MVOL 則のドライ経路限定適用（エコー/ドライが 5.19 dB 低かった）と合成 ROM 効果音スナップショットの MVOL unity 化、FF6 のループ音ブリップ・別ゲームのサンプル名結合・$DB チューニング則・ノイズのテイク周期を修正しました。残項目: FF6 トラック 5/6 の持続ループ音（オラクルは広帯域ノイズ）、Devil's Lab のノイズ掃引の受け入れ判定、テイク 2 倍後のループ継ぎ目のクリック計測、ループマーカー/ループ追従 UI の配線
 
 ### Chrono Trigger SNES — クロノ・トリガー SNES
-en: near completion. Whole-corpus cartridge A/B leaves only 2 duration and 1 shape differences; echo constants, the percussion kit and the PWM instrument are decoded, and the song runs its own unmodified V4-CT driver when written. Open: SFX extraction.
-ja: 完成に近づいています。全曲のカートリッジ比較で残差は長さ 2 件・波形 1 件のみ。エコー定数・パーカッションキット・PWM 楽器を解析済みで、書き出しはゲーム本来の V4-CT ドライバーで動作します。残項目: 効果音の抽出
+en: near completion. Whole-corpus cartridge A/B leaves only 2 duration and 1 shape differences; echo constants, the percussion kit and the PWM instrument are decoded, and a written song runs its own unmodified V4-CT driver. The CT bug sweep: the PWM row's stored sample rate is now folded into the tuning (it was 413 cents flat; oracle median +4.8 cents over 288 rows), PWM duty/LFO have their settings panel, FF6/CT loop markers are emitted, and CT sound-effect captures decode as their real effects ($6B Ozzie Laugh, $BD Ozzie Scream) and play through the cartridge's SFX route — the oracle A/B matches the burst spacing (460 ms) at 0.978 envelope correlation. Open: Fall of Zeal's bends (measured; the next step is recorded), the captured-state resume policy setting, 102's continuation/ending decode, SFX extraction, and the follow-loop UI wiring.
+ja: 完成に近づいています。全曲のカートリッジ比較で残差は長さ 2 件・波形 1 件のみ。エコー定数・パーカッションキット・PWM 楽器を解析済みで、書き出しはゲーム本来の V4-CT ドライバーで動作します。CT のバグ掃討では、PWM 行の保存サンプルレートをチューニングに反映（413 セント低かった；オラクル中央値 +4.8 セント／288 行）、PWM デューティ/LFO の設定パネル、FF6/CT のループマーカー出力、CT 効果音キャプチャを実効果（$6B オズジー・ラフ、$BD オズジー・スクリーム）としてデコードしカートリッジの効果音経路で再生（オラクル A/B はバースト間隔 460 ms、包絡相関 0.978）を反映しました。残項目: Fall of Zeal のベンド（実測済み・次の手順を記録）、キャプチャ状態の再開ポリシー設定、102 の継続/エンディング解読、効果音抽出、ループ追従 UI の配線
 
 ### Radical Dreamers — ラジカルドリーマーズ
-en: working but lightly covered. Imports, plays and writes its own BSGAME-dialect .spc, audited on 24 snapshot fixtures only — not yet the whole corpus.
-ja: 動作しますが検証は限定的です。BSGAME 系 .spc の取り込み・再生・書き出しに対応し、24 曲のスナップショットで監査済み。全曲規模の監査はまだです
+en: working. Imports, plays and writes its own BSGAME-dialect .spc; the 446-check `rd_snes` profile gate (VGMTrans-matched command-length table, 24/24 fixtures) is green. The playback-side S-DSP laws measured in the FF5/FF6/CT sweep — MVOL scaling the dry path — apply through the shared chip model; the echo-operand halving is explicitly FF4/FF5/FF6-only, and CT/RD are pinned byte-identical, so it does not apply here. Open: a whole-corpus audit — only 24 snapshot fixtures exist and no per-song cartridge A/B has been run.
+ja: 動作します。BSGAME 系 .spc の取り込み・再生・書き出しに対応し、446 チェックの `rd_snes` プロファイル検証（VGMTrans と一致するコマンド長テーブル、24/24 フィクスチャ）は緑です。FF5/FF6/CT 掃討で実測した再生側の S-DSP 則（MVOL のドライ経路スケーリング）は共通チップモデル経由で適用されます。エコー量の半減則は FF4/FF5/FF6 限定で、CT/RD はバイト一致で固定されているため適用外です。残項目: 全曲規模の監査（スナップショット 24 件のみで、曲ごとのカートリッジ A/B は未実施）
 
 ## Suzuki SNES
 
@@ -76,6 +77,20 @@ ja: ベータ版です。スーパーマリオワールドと同じ Earlier 系�
 ### ActRaiser 1 and 2 — アクトレイザー 1・2
 en: beta. The loop-region fix applies here too. Open: sequences and tuning are still off; no cartridge capture harness for this family yet.
 ja: ベータ版です。ループ領域の修正はここにも適用済み。残項目: シーケンスとチューニングの乱れ。このファミリー向けのカートリッジ検証環境はまだありません
+
+## Nintendo 64 (Audioseq / USF)
+
+### Super Mario 64 — スーパーマリオ64
+en: supported. ROM and miniUSF rips import and play as one source: the ROM container with Yaz0 streaming, the USF set reader (sparse ROM + Project64 save state), the byte-exact VADPCM decoder, the soundfont/AudioTable parsers and the Audioseq MML engine are in, and the engine reverb is a cleanroom behaviour simulation wired into the wet bus. The 38-row song set and the Sound Effects tab open with their real titles, and a built-in N64 output driver targets the engine. Open: the drum attack character and release tails (the render is flat where the oracle swings 685..3,600 RMS), the -12 dB player volume-unity defect, absolute timing/tempo on the non-taken variation branch, the synthetic-wave base-key convention, and a listening audit of the full set.
+ja: 対応済み。ROM と miniUSF リップをひとつのソースとして取り込み・再生します（ROM コンテナと Yaz0 展開、USF セット読込〈sparse ROM + Project64 セーブステート〉、バイト一致の VADPCM デコーダ、サウンドフォント/AudioTable パーサ、Audioseq MML エンジンを実装し、エンジンリバーブはクリーンルームの挙動模擬としてウェットバスに接続）。38 曲のセットと効果音タブは実タイトルで開き、内蔵 N64 出力ドライバもエンジンを対象にします。残項目: ドラムのアタックとリリース（レンダーが平坦で、オラクルは RMS 685..3,600 で振れる）、音量統一の -12 dB 欠陥、バリエーション分岐での絶対タイミング/テンポ、合成波形の基準キー規約、全曲の聴き比べ監査
+
+### The Legend of Zelda: Ocarina of Time — ゼルダの伝説 時のオカリナ
+en: supported. The extracted set and the ROM import and play: 109 sequence blobs (108 song rows), 1,437 sound-effect engine rows, AudioTable discovery by exact segment tiling, every CHAN bend and portamento carried into the model (they used to be dropped), the volumeScale (0xE0) channel multiplicand folded correctly, and the per-tone pitch-fold law exact. Open: OoT/MM vibrato on 317 SFX sites, the song-level loop pair, Kokiri Forest's sequence bytes (absent from the supplied USF, so it refuses by name), and the passage-level loudness spread the oracle measured (median -6 dB after the sample-derived-gate fix).
+ja: 対応済み。展開セットと ROM を取り込み・再生します（シーケンス 109 個〈曲 108 行〉、効果音エンジン行 1,437、AudioTable は正確なセグメント分割で発見、CHAN のベンドとポルタメントはすべてモデルへ取込〈以前は破棄〉、volumeScale（0xE0）のチャンネル乗数を正しく折込み、音ごとのピッチ折返し則は厳密）。残項目: OoT/MM のビブラート（効果音 317 箇所）、曲レベルのループ対、コキリの森のシーケンスバイト（供給 USF に無いため名前付きで拒否）、サンプル由来ゲート修正後の残差（オラクル比較で中央値 -6 dB のパッセージ音量差）
+
+### The Legend of Zelda: Majora's Mask — ゼルダの伝説 ムジュラの仮面
+en: format mapped, not measured. It shares Ocarina of Time's Audioseq engine and import path; the MM deltas (the MML_VERSION split) were read from the decompilation, but this build has no MM fixture, so there is no song census, no song set and no pitch/level A/B. Open: an MM ROM or extracted set to measure against.
+ja: 形式は解析済みですが実測は未実施です。時のオカリナと同じ Audioseq エンジンと取り込み経路を使い、MM の差分（MML_VERSION 分岐）は逆コンパイル資料から読み取っていますが、本ビルドには MM のフィクスチャがないため曲数調査・曲セット・音程/音量の A/B はいずれも未実施です。残項目: 実測用の MM ROM または展開セット
 
 ## NES 2A03
 
