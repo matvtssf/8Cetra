@@ -343,6 +343,39 @@ marker with its opcode; tests pin the marker enumeration on fixtures.
 duty/LFO settings is audible immediately and survives save/reload.
 **Delegation:** measurement half is small (any agent); the UI half medium.
 
+### WP-I progress log — 2026-11-12: the PWM pitch is measured and FIXED; the editable-settings UI half is not started
+
+**ITEM 1 (TUNE IT) IS DONE.** The recorded unityKey 72 / fine +77 was the right trim but it was missing the
+stored-rate fold, so the row played ~4 semitones flat.
+* **Oracle measurement.** `CTSNES/308 Undersea Palace.spc`, spcplay channel-1 solo vs our
+  `snes_spc_route_audit wav ct <spc> 0` track-0 render, same-instant f0 (autocorrelation 25-4000 Hz,
+  `scratch/wp-e1/f0_analysis.py` + `compare_f0.py`). BEFORE: a CONSTANT ratio error -- median -405.8 cents
+  over 333 matched rows, -405..-416 on every individual note (550.8/522.7/347.7/695.8 Hz oracle groups).
+  A constant ratio (not an interval error) is the signature of a dropped rate fold. The arithmetic is exact:
+  the row's 112-sample loop is 500 Hz at its recorded 56,000 Hz, but the model plays rows at 44,100-Hz
+  semantics, so at unity it sounds 44100/112 = 393.75 Hz -- 12*log2(56000/44100) = **413.5 cents flat**.
+* **Failing pin FIRST.** New `tests/ct_pwm_pitch.cpp` (target `ct_pwm_pitch`, fixture-gated on CTSNES/, SKIP
+  return 3): red on the old tree at **-412.7 cents** on both `308 Undersea Palace` and `313 World
+  Revolution` (want 522.46 Hz = the hardware's 4280/4096 register * the pulse's recorded 500 Hz, got
+  411.66 Hz; trim wanted 490.6 cents, got 77).
+* **Fix.** `appendCtPwmPulseRow` now folds the stored rate like every other bank row
+  (`rateTuningShift(kCtPwmRateHz)`: whole semitones into `unityKey`, remainder into `fineTuneCents`):
+  unityKey 72 -> 68, fine +77 -> +90, sounding trim 490 cents at model key 72 = 522.4 Hz. The `ct_snes`
+  PWM tuning check is re-expressed as the same sounding-trim invariant (it had pinned the pre-fold pair).
+* **AFTER (oracle A/B, same method).** Over 288 non-octave matched rows: median **+4.8 cents**, mean +2.2,
+  p10 -3.0, p90 +10.0 (a further 52 rows were f0 octave-artifact detections on one side, not pitch errors);
+  per-key groups +3.5..+11 cents at 347.8 / 522.7 / 550.8 Hz. Inside the WP's "a few cents" bar at several
+  keys. Residual: the +5-cent median is the integer-cents fold rounding (413.5 -> 413) plus per-widget
+  pitch quantisation; named rather than tuned away.
+* Verified: `pwsh tools\devbuild.ps1 -Target ct_pwm_pitch,ct_snes -Test "ct_pwm_pitch|ct_snes"` -> both
+  Passed; the audit-tool A/B above was run on the freshly relinked `snes_spc_route_audit.exe`.
+
+**ITEM 2 (MAKE IT EDITABLE) IS STILL OPEN**: expose the `AkaoBank::PwmPulse` fields (dutyMin/dutyMax,
+lfoHz, updateHz, attackBytes) as an editable section in the most appropriate tab, written to a per-song copy
+the Player uses and persisted in the song document. The core plumbing already reads everything from
+`bank->pwmPulse` (`Player::applyPwmFrame`), so the work is one UI section + a document field + a save/load
+pin. No measured law needs to change for it.
+
 ## WP-J — CT snapshot/game-state inputs: 204's variant first notes + Ozzie Scream's channel suppression
 **Size: medium-large. Two symptoms, one root: we ignore snapshot state the game/players honour.**
 1. **204 People Without Hope** (+ Variants 1/2): the first note(s) differ per a game memory state.

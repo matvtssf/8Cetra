@@ -556,14 +556,24 @@ void retailSnapshots() {
         const akseq::play::AkaoArticulation& art = bank->articulations[pwmIndex];
         Check(art.sourceBrrBytes == 45 && art.sourceBrrLoop == 9,
               "the PWM row carries the captured 45-byte pulse, loop at byte 9");
-        // THE MEASURED PWM PITCH (2026-10-27). The dense S-DSP trace of `308 Undersea Palace` shows voice
-        // 0/1 sounding SRCN 16 at PITCH 2856/4280/4534/5712 for model keys 65/72/73/77 (ET ratios, 4280 at
-        // key 72). The 56,000 Hz/112-sample row is 500 Hz at unity, so key 72 needs +76.5 cents to reach the
-        // hardware's 522.46 Hz; before this check the row was folded to key 62 and played ~9 semitones sharp.
-        Check(art.unityKey == 72 && art.fineTuneCents == 77,
-              "the PWM row is tuned to the measured S-DSP pitch (key 72 + 77 cents, from the Undersea Palace "
-              "trace); got key " + std::to_string(art.unityKey) + " + " +
-                  std::to_string(art.fineTuneCents) + " cents");
+        // THE MEASURED PWM PITCH (2026-10-27) PLUS THE STORED-RATE FOLD (2026-11-12, docs/175 WP-I). The
+        // dense S-DSP trace of `308 Undersea Palace` shows voice 0/1 sounding SRCN 16 at PITCH
+        // 2856/4280/4534/5712 for model keys 65/72/73/77 (ET ratios, 4280 at key 72): +76.5 cents above the
+        // pulse's recorded 500 Hz. But the row is STORED at 56,000 Hz and the model plays rows at 44,100-Hz
+        // semantics, so the trim must also carry 12*log2(56000/44100) = +413.5 cents (the fold every other
+        // articulation carries); without it the row sounded 411.7 Hz where hardware plays 522.46 Hz. So the
+        // check is on the SOUNDING trim, not on the raw key/fine pair: (72 - unityKey)*100 + fine must equal
+        // 77 + the fold. `ct_pwm_pitch` pins the same invariant end-to-end from the .spc without the ROM.
+        const double pwmSoundingCents =
+            static_cast<double>((72 - art.unityKey) * 100 + art.fineTuneCents);
+        const double pwmWantCents =
+            77.0 + 1200.0 * std::log2(static_cast<double>(art.storedRateHz) / 44100.0);
+        Check(std::abs(pwmSoundingCents - pwmWantCents) <= 3.0,
+              "the PWM row's sounding trim is the measured +77 cents plus the stored-rate fold (want " +
+                  std::to_string(pwmWantCents) + ", got " + std::to_string(pwmSoundingCents) +
+                  " cents; row key " + std::to_string(art.unityKey) + " + " +
+                  std::to_string(art.fineTuneCents) + " cents at " +
+                  std::to_string(art.storedRateHz) + " Hz)");
         Check(pwm.frames.size() == 31,
               "31 duty frames (33/64..63/64, the driver's own k/64 values) for the Player's LFO");
         bool sameLength = !pwm.frames.empty();

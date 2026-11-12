@@ -876,12 +876,26 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   // THE PWM'S OWN PITCH, FROM THE DENSE S-DSP TRACE (2026-10-27). `scratch/ct/pwm_fine_308 Undersea
   // Palace.json` records voice 0/1 sounding SRCN 16 with PITCH registers 2856/4280/4534/5712 for the model
   // keys 65/72/73/77 -- ratio-exact equal temperament, 4280 at key 72. The row's 56,000 Hz / 112-sample loop
-  // plays 500.0 Hz at its unity key, so matching the hardware's 4280/4096 * 500 = 522.46 Hz at key 72 needs
-  // +76.5 cents. The old `72 - rateTuningShift(56000).semitones` fold put unity at key 62 and played the
-  // pulse ~9 semitones sharp -- the user's "Undersea Palace's PWM pitch is off". Key 72 + 77 cents is the
-  // measured law, not a rate guess.
-  art.unityKey = 72;
-  art.fineTuneCents = 77;
+  // is 500 Hz at its recorded rate, so matching the hardware's 4280/4096 * 500 = 522.46 Hz at key 72 needs
+  // +76.5 cents on top of that rate. So the measured trim is key 72 + 77 cents IN THE ROW'S OWN STORED-RATE
+  // UNIT -- and then the stored rate itself must be folded in, exactly like every other row:
+  //
+  // THE STORED-RATE FOLD WAS MISSING AND THE ROW PLAYED 4 SEMITONES FLAT (docs/175 WP-I, measured
+  // 2026-11-12). The model plays rows at 44,100-Hz semantics (`kPitchRegisterRate`), so this row's
+  // 112-sample loop sounds 44100/112 = 393.75 Hz at unity, not 500: the 56,000/44,100 shift is
+  // 12*log2(56000/44100) = +413.5 cents and has to be added to the trim for the row to sound like the
+  // cartridge. Without it the row played 411.7 Hz where the hardware plays 522.5 Hz. Measured through the
+  // spcplay oracle on `308 Undersea Palace` (channel-1 solo vs our track-0 render): a CONSTANT -405..-416
+  // cents across every matched note before the fold (median -406 over 52 f0 rows) -- the user's "PWM pitch
+  // is off". The `ct_pwm_pitch` test pins the invariant: at model key 72 the row sounds 522.46 Hz.
+  //
+  // The old `72 - rateTuningShift(56000).semitones` fold this replaced put unity at key 62 and played the
+  // pulse ~9 semitones sharp -- wrong in the other direction because it ALSO kept the rate out of the fine
+  // cents. Folding BOTH halves (whole semitones into unityKey, remainder into fineTuneCents) is the law
+  // every other bank row here uses; this row is now the same.
+  const RateTuningShift pwmRateShift = rateTuningShift(kCtPwmRateHz);
+  art.unityKey = 72 - pwmRateShift.semitones;
+  art.fineTuneCents = 77 + pwmRateShift.cents;
   art.storedRateHz = static_cast<std::uint32_t>(kCtPwmRateHz);
   bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
   bank.articulations.push_back(art);

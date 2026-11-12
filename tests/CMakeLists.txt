@@ -2113,6 +2113,17 @@ add_test(NAME ct_snes COMMAND ct_snes)
 # exits 3 so a fixtureless clone is a SKIP rather than a vacuous PASS (docs/04 4.5).
 set_tests_properties(ct_snes PROPERTIES SKIP_RETURN_CODE 3)
 
+# CHRONO TRIGGER'S RESIDENT PWM PULSE PITCH (docs/175 WP-I). The row's trim is the S-DSP trace's
+# +77 cents; the row is stored at 56,000 Hz and played at 44,100-Hz semantics, so the trim must ALSO
+# carry the stored-rate fold every other articulation carries. Measured 2026-11-12 against the spcplay
+# oracle as a constant -405..-416 cents before the fold. Fixture-gated on CTSNES/ and exits 3 without it.
+add_executable(ct_pwm_pitch ct_pwm_pitch.cpp)
+target_link_libraries(ct_pwm_pitch PRIVATE akseq_core)
+target_compile_options(ct_pwm_pitch PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_pwm_pitch PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME ct_pwm_pitch COMMAND ct_pwm_pitch)
+set_tests_properties(ct_pwm_pitch PROPERTIES SKIP_RETURN_CODE 3)
+
 # NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF + SDAT/SSEQ/SBNK/SWAR input family. The
 # corpus measurement: the container's mapping law (the mini2sf u16 IS the INFO/SEQ record index; FF4's
 # empty record slots are exactly its missing indices), the SDAT/SSEQ decode census of all 724 sequences
