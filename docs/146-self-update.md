@@ -221,6 +221,22 @@ zip's `.sha256` and `files.json` as its assets (the API accepts an existing tag;
 `tools/publish_release.ps1` refuses a tag it did not create), or bump `kPatch` to 0.8.6 and run the script
 normally. Step 5 (making the repository public) remains deliberately not done, exactly as for 0.8.1-0.8.4.
 
+**Done for 0.8.8 (2026-11-12) — steps 1-3 ran; step 4 (the GitHub release) did NOT.** Step 1: `kPatch` 7→8
+in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.8, `kStage` empty) with
+`docs/releases/0.8.8.md` as the changelog (101 commits since v0.8.7: the FF5/FF6/CT driver sweep plus the N64
+and library/UI rounds). Step 2: the release-prep commit `38d6b516` is on `origin/main` and tag `v0.8.8`
+points at it. Step 3: `tools/publish_release.ps1 -DryRun -NotesFile docs/releases/0.8.8.md` packaged the
+portable folder from this commit (64 files, 55.6 MB), wrote `release.json` + `files.json` into it, produced
+`dist\8Cetra-0.8.8-win64.zip` (24.2 MB, sha256
+`47a424733dbf3250c3bd9eb8123c1930335e9f6df9f9923e47830ad933fe56cc`) and verified that the packaged executable
+reports 8Cetra 0.8.8, with ui-strings 344/344 resolved in both locales and the packager's own selftest list
+passing. **Step 4 was not run: the publishing session had no `$env:GITHUB_TOKEN` (and the `gh` CLI is not
+installed on this machine), so there is no GitHub release for the tag yet.** To publish, with a token set,
+create the release for the existing `v0.8.8` tag with `docs/releases/0.8.8.md` as its body and the zip, the
+zip's `.sha256` and `files.json` as its assets (the API accepts an existing tag; `tools/publish_release.ps1`
+refuses a tag it did not create), or bump `kPatch` to 0.8.9 and run the script normally. Step 5 (making the
+repository public) remains deliberately not done, exactly as for 0.8.1-0.8.5 and 0.8.7.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
