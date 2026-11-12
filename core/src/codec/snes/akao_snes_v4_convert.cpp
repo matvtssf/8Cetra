@@ -2003,48 +2003,64 @@ std::size_t adsrSlotEvents = 0;
                        "emitted as 0xC1 -- emitting it played the track a transposition sharp");
           }
           break;
-        case 0xDB: {  // Tuning: an absolute 16-bit addend on the sounding pitch register
-          // THE SCALE IS ESTABLISHED NOW, FROM THE DRIVER'S OWN ARITHMETIC, and the two earlier wrong
-          // readings are recorded below so they are not tried again.
+        case 0xDB: {  // Tuning: the per-voice addend on the pitch register's own tuning scale
+          // ==========================================================================================
+          // THE USER'S REPORT IS THIS COMMAND: "FF6 206 Spinach Rag missing detuned chorusing".
+          // ==========================================================================================
           //
           // THE HANDLER is ARAM $174E and it is four bytes: `d5 60 f7` (`mov $F760+x,a`) then `6f` (`ret`).
-          // ONE operand byte, written as the LOW byte of a 16-bit cell. Its high byte (`$F761`) is zeroed at
-          // voice/SFX init (ARAM $0B2F) and by `$D3 PitchModOff` (ARAM $14F2), and nothing on the music path
-          // increments it -- so the addend is simply the operand, and the command is ABSOLUTE, not
-          // accumulating. That is the fact the earlier `asl a,#6` reading got wrong: there is no shift, and
-          // the two bytes after the handler are the NEXT handler.
+          // ONE operand byte, written to the voice's note-tuning cell, and the value is ABSOLUTE (a later
+          // `$DB` replaces it; nothing on the music path accumulates it).
           //
-          // THE CONSUMER is the pitch routine at ARAM $0554, and it is a carry-aware 16-bit add into the
-          // register the pitch table produced:
-          //     $0569  f5 40 f7   mov a !$f740+x
-          //     $056C  60         clrc
-          //     $056D  95 60 f7   adc a !$f760+x     <- the operand's LOW byte
-          //     $0570  0d 2d      push psw / push a  <- carry preserved
-          //     $057E  f5 41 f7   mov a !$f741+x     <- the HIGH byte, added with that carry
+          // THE CONSUMER is the pitch routine at ARAM $0554. The line that decides the law is
+          //     $056B  f5 40 f7   mov a !$f740+x     <- the PROGRAM tuning word's LOW byte
+          //     $056E  60         clrc
+          //     $056F  95 60 f7   adc a !$f760+x    <- plus this command's operand
+          // and the products that follow are `pitchTable[semitone] x (that sum)`, so the addend is
+          // **1/256 of the TUNING SCALE**, i.e.
           //
-          // SO THE UNIT IS A FRACTION OF THE PITCH REGISTER, NOT A SEMITONE LADDER: `$DB n` adds `n/65536`
-          // of the register, and the interval it produces therefore DEPENDS ON THE NOTE,
-          //     cents = 1200 * log2(1 + n/(65536 * k)),   k = the note's pitch-table entry / 4096,
-          // which at the table's unity entry (4096, i.e. B at octave 4) is `1200*log2(1 + n/65536)`:
-          // **0.293 cents per unit, 0.0029 semitones per unit**. MEASURED over the corpus
-          // (`scratch/ff6/db_tuning.exe`): 15 commands in 8 songs, and FOUR distinct operands --
-          // `1 x2, 2 x9, 4 x1, 254 x3` -- i.e. +0.03, +0.05, +0.11 and +6.70 cents. FF6's tuning is a
-          // FINE tune: the largest addend any of the 77 songs asks for is a fourteenth of a semitone.
+          //     T(n) = 256 + signed8(tuningWordLow + n)     cents = 1200 * log2( T(n) / T(0) )
           //
-          // WHAT THE SECOND WRONG READING WAS, recorded: the pitch table at ROM 0x051C9F is a 100-cent
-          // SEMITONE ladder (+99.8 cents at its top) and says nothing about this command, because the
-          // command never reads it -- it adds to the register the table produced.
+          // THE EARLIER READING WAS WRONG BY A FACTOR OF ~256 and the error was audible rather than
+          // academic: it treated the operand as 1/65536 of the pitch register (0.293 cents/unit), so
+          // `$DB 2` came out +0.05 cents, ROUNDED TO ZERO FF7 UNITS and was DROPPED. What that costs, on
+          // the song the user named: tracks 4-7 of "206 Spinach Rag" are the doubled piano part, they
+          // issue `$DB 2` right after `$DC 32`, and the cartridge's own captured state shows the result --
+          // `$1A00+2*32` = $60B0, `$F760` low 0 on voices 0-3 vs 2 on voices 4-7, and pitch registers
+          // 0x0B04 vs 0x0B24 for two voices on the SAME note ($F761 = $3B both): 1200*log2(2852/2820) =
+          // **+19.53 cents**. Without it the two copies play in dead unison -- no chorus, just louder.
           //
-          // THE TARGET. FF7's `0xD8 Tuning` is a signed byte in SIXTEENTHS OF A SEMITONE -- `player.cpp`
-          // divides it by 16 to get semitones and `akao_seq.cpp`'s table gives it one operand -- so one FF7
-          // unit is 6.25 cents. The conversion is therefore `units = round(cents / 6.25)` with the
-          // quantisation error counted, exactly the way every other loss in this converter is counted.
+          // THE PROGRAM'S WORD IS REQUIRED, so both routes supply it (`Ff6ConvertOptions::
+          // ff6ProgramTuning`): the `.spc` route reads the snapshot's own ARAM $1A00 page, the ROM route
+          // joins the per-song slot map to the measured per-sample word. When it is absent -- CT/BSGAME
+          // in this build, or a bare `convertFf6SongToFf7` caller -- the superseded unity-entry model is
+          // used and the loss is counted rather than silently changed.
           //
-          // WHAT IS LOST, and it is the one thing the target cannot express: FF7's value is a FLAT interval
-          // while FF6's is register-proportional, so a `$DB` that is exact at one note is up to a factor of
-          // two out at another (the corpus's deepest note would get 13.4 cents where its top note gets 3.4).
-          // The error is bounded by the operand's own size, which is why it is stated rather than modelled.
-          const double cents = ff6TuningCentsAtUnity(a);
+          // THE TARGET. FF7's `0xD8 Tuning` is a signed byte spanning ONE OCTAVE (`player.cpp` maps it as
+          // raw/128*12 semitones), so one unit is 9.375 cents: `units = round(cents / 9.375)`. Spinach
+          // Rag's +19.56 is 2 units = +18.75 cents, half a unit (0.8 c) low -- inside the target's own
+          // resolution, and the beat period it produces is within ~5% of the oracle's.
+          const bool haveWord = variant == Ff6Variant::FinalFantasy6 && options.haveFf6ProgramTuning;
+          int programInForce = ctSourceProgram;
+          if (haveWord && programInForce < 0) {
+            // THE COMMAND CAN PRECEDE THE TRACK'S FIRST `$DC` (measured: `999 Rumbling` tracks 2/3,
+            // `999 Blazing Fire` track 2, `210a` tracks 2/3). The byte still takes effect, because the
+            // pitch routine reads it at NOTE-ON and by then the track's first `$DC` has loaded the word.
+            // Use that program: the first one whose word will weight the addend.
+            for (const Ff6Event& first : source.events) {
+              if (first.opcode != 0xDC) continue;
+              programInForce = first.raw[0];
+              break;
+            }
+          }
+          const std::uint16_t tuningWord =
+              haveWord
+                  ? (programInForce >= 0 && programInForce < static_cast<int>(kFf6CtSlotCount)
+                         ? options.ff6ProgramTuning[static_cast<std::size_t>(programInForce)]
+                         : static_cast<std::uint16_t>(0xFFFF))
+                  : static_cast<std::uint16_t>(0xFFFF);
+          const double cents =
+              haveWord ? ff6TuningCentsForWord(a, tuningWord) : ff6TuningCentsAtUnity(a);
           const long units = std::lround(cents / kFf7TuningCentsPerUnit);
           const long clamped = std::clamp<long>(units, -128, 127);
           if (clamped != units) tally.bump("$DB tuning clamped to the target's signed-byte range");
@@ -2052,10 +2068,19 @@ std::size_t adsrSlotEvents = 0;
             build.pushRaw(0xD8, Category::Control, "Tuning",
                           {static_cast<std::uint8_t>(static_cast<std::int8_t>(clamped))});
           }
-          tally.bump(cents == 0.0
-                         ? "$DB tuning: the operand asks for no pitch change and no event is emitted"
-                         : "$DB tuning converted from the driver's own register addend (0.293 cents/unit at "
-                           "unity) into FF7's 1/16-semitone scale, error counted");
+          if (haveWord) {
+            tally.bump("$DB tuning: the driver adds the operand to the pitch register's TUNING-WORD LOW "
+                       "BYTE (1/256 of the scale), so the interval is register-proportional; converted "
+                       "from the song's own per-program tuning word (ARAM $1A00 on the .spc route, the "
+                       "slot map + per-sample word on the ROM route) into FF7's 1/16-semitone scale");
+          } else {
+            tally.bump(cents == 0.0
+                           ? "$DB tuning: the operand asks for no pitch change and no event is emitted "
+                             "(SUPERSEDED unity-entry model: this route supplied no tuning page)"
+                           : "$DB tuning converted with the SUPERSEDED unity-entry model (0.293 c/unit) "
+                             "because this route supplied no per-program tuning page; the driver's law is "
+                             "register-proportional and this is a NAMED approximation");
+          }
           break;
         }
         case 0xDC: {  // ProgramChange - the operand IS the sample number

@@ -35,6 +35,7 @@
 //
 // IT NEEDS THE ROM, so it exits 3 and CTest reports SKIP when the fixture is absent -- the same
 // convention `ff5_decode` uses.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -49,6 +50,7 @@
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"  // ff6SlotAdsrFor: the cartridge's per-slot envelope
+#include "akseq/codec/snes/ff6_tuning_generated.h"    // ff6SampleTuningWord: the $DB law's row word
 // The per-row loop flag this gate compares our bank against.
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
 #include "akseq/play/akao_bank.h"
@@ -163,30 +165,43 @@ int main() {
         "every emitted opcode's operand width matches the table" +
             (firstMismatch.empty() ? std::string() : (" - first: " + firstMismatch)));
 
-  // ---- 3. FF6's $DB TUNING IS NOW CONVERTED, ON A SCALE DERIVED FROM THE DRIVER ---------------------
+  // ---- 3. FF6's $DB TUNING: THE DRIVER'S REGISTER-PROPORTIONAL LAW, ONE 0xD8 PER SITE ---------------
   //
-  // This check used to assert the DROP ("no FF6 $DB becomes an FF7 0xD8 event while the scale is
-  // unestablished"). The scale IS established now, from the driver's own arithmetic, so the assertion is
-  // REPLACED rather than deleted -- exactly as the old comment instructed.
+  // This check used to assert a DROP and then a 1/65536-of-the-register scale. BOTH ARE SUPERSEDED: the
+  // law below is measured against the cartridge's own live voice state (see ff6_tuning.cpp section 3 and
+  // `ff6TuningCentsForWord`), and the old scale was wrong by a factor of ~256 -- it rounded every one of
+  // the corpus's sites but three to zero FF7 units and DROPPED the command, which is the user's "206
+  // Spinach Rag missing detuned chorusing".
   //
-  // THE SCALE, and where it comes from. FF6's handler at ARAM $174E is `d5 60 f7` / `6f`: one operand byte
-  // stored as the LOW byte of `$F760+x`. Its high byte is zeroed at voice init and by `$D3`, and nothing on
-  // the music path increments it. The pitch routine at ARAM $0554 then does a CARRY-AWARE 16-bit add of
-  // `$F740+x` and `$F760+x` (`mov a !$f740+x` / `clrc` / `adc a !$f760+x` / `push psw` / ... / `mov a
-  // !$f741+x`). So `$DB n` adds `n/65536` OF THE PITCH REGISTER, and at the table's unity entry (4096) that
-  // is `1200*log2(1 + n/65536)` = **0.293 cents per unit**.
+  // THE LAW. FF6's handler at ARAM $174E is `d5 60 f7` / `6f`: one operand byte written to `$F760+x`. The
+  // pitch routine at ARAM $0554 adds it to the PROGRAM TUNING WORD'S LOW BYTE before the multiply
+  // (`mov a !$f740+x` / `clrc` / `adc a !$f760+x`), so
   //
-  // FF7's 0xD8 is a signed byte in sixteenths of a semitone (6.25 cents per unit), so the conversion is
-  // `units = round(cents/6.25)`. MEASURED over the corpus: 15 commands in 8 songs with FOUR distinct
-  // operands -- 1 x2, 2 x9, 4 x1, 254 x3 -- i.e. +0.03, +0.05, +0.11 and +6.70 cents. The three small ones
-  // round to zero units and emit NOTHING (a zero-unit tuning event would be a real command that does
-  // nothing, and the driver's own `$D3` is the way to clear one); only operand 254 reaches one unit.
+  //     T(n) = 256 + signed8(tuningWordLow + n)          cents = 1200*log2( T(n) / T(0) )
+  //
+  // i.e. 1/256 of the TUNING SCALE per unit (13.5..27 cents, depending on the word), not 1/65536 of the
+  // pitch register. THE HARDWARE WITNESS: FF6SNES/206 Spinach Rag's captured voice state has `$F760` low
+  // 0 on voices 0-3 and 2 on voices 4-7, `$F740` = $B0/$60 on all eight, and pitch registers 0x0B04 vs
+  // 0x0B24 on the SAME note -- +19.53 cents. FF7's 0xD8 maps a signed byte across ONE OCTAVE (9.375
+  // cents per unit), so that is 2 units = +18.75 cents, within the target's own resolution.
   //
   // WHY IT COUNTS THE RAW COMMAND FIRST. The decoder's `$DB` case advances past the operand and emits no
   // event of its own, so a check that only counted 0xD8 events would pass whether the converter converted
   // the tuning or never saw it -- the same vacuous-check trap as `--ui-strings en`/`ja` (AGENTS.md §5).
   // The raw floor is asserted alongside, and MEASURED the corpus really exercises the path.
   {
+    // The tuning word of the program in force for a (song, program): the per-song slot map joins the
+    // program to the library row, the row carries the measured per-sample word, and a program the song
+    // does not load keeps the driver's unity sentinel $FFFF.
+    const auto wordForProgram = [](std::size_t songOrdinal, int program) {
+      if (program < 0 || program >= akseq::codec::snes::kFf6SlotSpan) {
+        return static_cast<std::uint16_t>(0xFFFF);
+      }
+      const std::int16_t row =
+          akseq::codec::snes::kFf6SlotMap[songOrdinal][static_cast<std::size_t>(program)];
+      if (row < 1) return static_cast<std::uint16_t>(0xFFFF);
+      return akseq::codec::snes::ff6SampleTuningWord(static_cast<std::size_t>(row - 1));
+    };
     std::size_t rawTuningCommands = 0;
     std::size_t songsWithRawTuning = 0;
     std::size_t tuningEvents = 0;
@@ -198,14 +213,29 @@ int main() {
       if (decoded.ok()) {
         bool any = false;
         for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+          // The program in force at note-on: the last `$DC`, or -- for a `$DB` that precedes the track's
+          // first `$DC` (measured on 4 songs) -- the first `$DC`, because the pitch routine reads the
+          // addend at note-on, when that word is loaded.
+          int program = -1;
+          int firstProgram = -1;
           for (const akseq::codec::snes::Ff6Event& ev : track.events) {
+            if (ev.opcode != 0xDC) continue;
+            firstProgram = ev.raw[0];
+            break;
+          }
+          for (const akseq::codec::snes::Ff6Event& ev : track.events) {
+            if (ev.opcode == 0xDC) {
+              program = ev.raw[0];
+              continue;
+            }
             if (ev.opcode != 0xDB) continue;
             ++rawTuningCommands;
             any = true;
-            // The operand's own arithmetic: does it ask for a pitch change the target can express?
+            const int siteProgram = program >= 0 ? program : firstProgram;
+            const double cents = akseq::codec::snes::ff6TuningCentsForWord(
+                ev.raw[0], wordForProgram(i, siteProgram));
             const long units =
-                std::lround(akseq::codec::snes::ff6TuningCentsAtUnity(ev.raw[0]) /
-                            akseq::codec::snes::kFf7TuningCentsPerUnit);
+                std::lround(cents / akseq::codec::snes::kFf7TuningCentsPerUnit);
             if (units != 0) ++nonZeroOperandCommands; else ++zeroOperandCommands;
           }
         }
@@ -229,23 +259,29 @@ int main() {
           "the corpus really exercises $DB (" + std::to_string(rawTuningCommands) +
               " raw command(s) decoded in " + std::to_string(songsWithRawTuning) +
               " song(s); the checks below are vacuous without them)");
-    Check(zeroOperandCommands > 0,
-          "at least one $DB operand rounds to zero FF7 units, so the skip path is exercised (" +
+    // THE LAW'S OWN NUMBERS, independent of any song: the piano row's word and the unity sentinel.
+    Check(std::abs(akseq::codec::snes::ff6TuningCentsForWord(2, 0x60B0) - 19.53) < 0.1,
+          "the register law gives `$DB 2` on Spinach Rag's piano word $60B0 +19.53 cents (the hardware's "
+          "own measured detune), not the superseded +0.05");
+    Check(std::abs(akseq::codec::snes::ff6TuningCentsForWord(2, 0xFFFF) - 13.55) < 0.15,
+          "even at the unity sentinel $FFFF `$DB 2` is +13.55 cents -- the old model's 0.05 was never "
+          "right anywhere");
+    Check(std::lround(akseq::codec::snes::ff6TuningCentsForWord(0, 0x60B0) * 1000.0) == 0,
+          "operand 0 asks for no pitch change, so no event is emitted (the only silent case)");
+    // THE CONVERSION: every site whose law interval rounds to a non-zero FF7 unit must produce exactly one
+    // event, and nothing else may be emitted. The floor assertion below is what the OLD law failed -- it
+    // gave 13 of the corpus's sites zero units and dropped them.
+    Check(zeroOperandCommands == 0,
+          "no $DB site in the corpus rounds to zero under the register law (" +
               std::to_string(zeroOperandCommands) + " of " + std::to_string(rawTuningCommands) + ")");
-    // THE CONVERSION, asserted as a count rather than as a value per site: every operand whose arithmetic
-    // asks for a non-zero interval must produce exactly one event, and every zero-unit operand none.
     Check(tuningEvents == nonZeroOperandCommands,
           "every $DB whose arithmetic asks for a non-zero interval becomes one FF7 0xD8 Tuning event (" +
               std::to_string(tuningEvents) + " event(s) for " +
               std::to_string(nonZeroOperandCommands) + " non-zero operand(s), in " +
               std::to_string(songsWithTuningEvents) + " song(s))");
-    // And the bytes that reach the wire must be the quantisation the header documents: 254 -> 1 unit.
-    Check(akseq::codec::snes::ff6TuningCentsAtUnity(254) > 6.0 &&
-              akseq::codec::snes::ff6TuningCentsAtUnity(254) < 7.0,
-          "operand 254 asks for about 6.7 cents, i.e. one FF7 unit of 6.25");
-    Check(std::lround(akseq::codec::snes::ff6TuningCentsAtUnity(2) /
-                      akseq::codec::snes::kFf7TuningCentsPerUnit) == 0,
-          "operand 2 asks for 0.05 cents, which the target cannot express, so it emits nothing");
+    Check(songsWithTuningEvents == songsWithRawTuning,
+          "every song that issues $DB carries at least one Tuning event (" +
+              std::to_string(songsWithTuningEvents) + " of " + std::to_string(songsWithRawTuning) + ")");
   }
 
   // ---- 4. AN EXPORTED FF6 SEQUENCE CARRIES AN IN-STREAM LOOP ----------------------------------------
@@ -772,52 +808,31 @@ int main() {
               "track the increment would not produce a ratio near 1");
   }
 
-  // ---- 13. `$DB` TUNING: THE NOTE-DEPENDENCE IS REAL, AND MEASURABLY IMMATERIAL FOR THIS CORPUS ----
+  // ---- 13. `$DB` TUNING: THE OLD NOTE-DEPENDENCE STUDY IS RETIRED -- THE LAW IS REGISTER-PROPORTIONAL --
   //
-  // R-3, docs/49 section 14.5w. `$DB n` adds `n` to the pitch register with a carry-aware `adc`
-  // (ARAM $056D `adc a !$f760+x`, $057E the high byte), so the addend is a FRACTION OF THE REGISTER and the
-  // interval is `cents = 1200*log2(1 + n/(65536*k))` -- NOTE-DEPENDENT, the same shape the FF5 `$E9`
-  // result has. So the question is not whether the dependence exists (it does) but whether a fixed 0.293
-  // cents/unit costs anything here.
-  //
-  // MEASURED (`scratch/ff6/tuning_dependence.cpp`): the corpus has 15 `$DB` sites with FOUR distinct
-  // operands -- `1 x2, 2 x9, 4 x1, 254 x3`. One FF7 unit is 6.25 cents, the target's quantisation floor.
-  // Operands 1, 2 and 4 give 0 FF7 units at EVERY octave (0.026-0.21 cents against a 6.25-cent floor), so
-  // for those 12 of 15 sites the dependence CANNOT change the emitted value. Only operand 254 differs
-  // (1 unit at unity, 2 at an octave down), so its 3 sites are bounded by one target unit.
+  // This section used to ask whether the note-dependence of the superseded `cents = 1200*log2(1 +
+  // n/(65536*k))` model mattered for the corpus. THE MODEL ITSELF WAS MEASURED WRONG (the snapshot's own
+  // captured pitch registers: see section 3 and ff6_tuning.cpp section 3), and in the TRUE law the
+  // interval depends on the song's program TUNING WORD and carries no note term at all -- so the question
+  // this section asked is answered by construction. Its arithmetic is RETIRED rather than re-pinned on a
+  // formula that is no longer the driver's.
   {
-    const auto centsAt = [](int n, double k) {
-      return 1200.0 * std::log2(1.0 + static_cast<double>(n) / (65536.0 * k));
-    };
-    const auto unitOf = [&](int n, double k) {
-      return std::lround(centsAt(n, k) / akseq::codec::snes::kFf7TuningCentsPerUnit);
-    };
-    struct Op { int operand; std::size_t sites; long unity; long low; long high; };
-    const Op kMeasured[] = {
-        {1, 2, unitOf(1, 1.0), unitOf(1, 0.5), unitOf(1, 2.0)},
-        {2, 9, unitOf(2, 1.0), unitOf(2, 0.5), unitOf(2, 2.0)},
-        {4, 1, unitOf(4, 1.0), unitOf(4, 0.5), unitOf(4, 2.0)},
-        {254, 3, unitOf(254, 1.0), unitOf(254, 0.5), unitOf(254, 2.0)},
-    };
-    // THE ANCHOR: the corpus's sub-cent operands are below the target's resolution at every octave, so
-    // per-site evaluation could not improve them. This FAILS if a constant change makes one emit.
-    std::size_t unaffected = 0;
-    for (const Op& o : kMeasured) {
-      if (o.unity == 0 && o.low == 0 && o.high == 0) unaffected += o.sites;
-    }
-    Check(unaffected == 12,
-          "12 of the corpus's 15 `$DB` sites use an operand BELOW the target's 6.25-cent resolution at "
-          "every octave (" + std::to_string(unaffected) +
-              " found), which is what makes the fixed constant adequate for them");
-    // AND the dependence IS real for the one operand big enough to show it, so the doc's claim that the
-    // value is note-dependent cannot be quietly dropped.
-    long spread = 0;
-    for (const Op& o : kMeasured) {
-      if (o.operand == 254 && o.low > o.unity) spread = o.low - o.unity;
-    }
-    Check(spread >= 1,
-          "the note-dependence IS real for that operand (254: " + std::to_string(spread) +
-              " target unit(s) of spread across an octave), so this is a bounded loss, not no loss");
+    // The replacement anchors. (a) The interval is the word's own scale ratio, exactly.
+    const double expected = 1200.0 * std::log2(178.0 / 176.0);
+    Check(std::abs(akseq::codec::snes::ff6TuningCentsForWord(2, 0x60B0) - expected) < 1e-9,
+          "the law is the tuning word's scale ratio (256+signed8(low+operand))/(256+signed8(low)) -- a "
+          "function of the WORD, with no note term, which is what retires the note-dependence question");
+    // (b) DIFFERENT WORDS give DIFFERENT intervals for the same operand: that is the property the old
+    // fixed-constant model could not represent, and it is why the converter now needs the page.
+    Check(std::abs(akseq::codec::snes::ff6TuningCentsForWord(2, 0x60B0) -
+                   akseq::codec::snes::ff6TuningCentsForWord(2, 0xFFFF)) > 5.0,
+          "the same operand gives different intervals on different words (+19.56 at $60B0 vs +13.55 at the "
+          "unity sentinel $FFFF), so a fixed cents-per-unit constant was never adequate");
+    // (c) The superseded model is still reachable ONLY as the no-page fallback, and its number is far
+    // outside the measured law -- pinned so a revert has to face it.
+    Check(akseq::codec::snes::ff6TuningCentsAtUnity(2) < 0.1,
+          "the fallback unity-entry model is still the old +0.05 cents (0.02x the measured law), which is "
+          "why it is only used when a route cannot supply the tuning page");
   }
 
   // ---- 14. THE BANK'S LOOP DECISION: HARDWARE FOR "WHETHER", AND EVERY DRUM ROW CHECKED ------------

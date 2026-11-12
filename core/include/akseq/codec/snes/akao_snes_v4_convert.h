@@ -317,27 +317,64 @@ struct Ff6LfoConversion {
 // the identity - which is what the audit's 0 % delay error has always been.
 [[nodiscard]] int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept;
 
-// --- FF6's `$DB` tuning: an ABSOLUTE 16-BIT ADDEND ON THE PITCH REGISTER ----------------------
+// --- FF6's `$DB` tuning: a REGISTER-PROPORTIONAL addend on the pitch register's tuning scale ---------
 //
-// Derived from the driver, not from a ladder: the handler (ARAM $174E) writes the one operand byte as the
-// LOW byte of `$F760+x`, and the pitch routine (ARAM $0554) adds `$F760`/`$F761` into the pitch register
-// with a carry-aware 16-bit `adc`. So `$DB n` adds `n/65536` OF THE REGISTER, and the interval depends on
-// the note: `cents = 1200*log2(1 + n/(65536*k))` with `k` the note's pitch-table entry over 4096.
+// Derived from the driver's own arithmetic and MEASURED against the cartridge's live voice state.
 //
-// `ff6TuningCentsAtUnity` is that law at the table's UNITY entry (4096, B at octave 4), which is what the
-// converter uses: **0.293 cents per unit, 0.0029 semitones per unit.** Measured over the corpus, the four
-// distinct operands in use are 1, 2, 4 and 254 -- +0.03, +0.05, +0.11 and +6.70 cents -- so FF6's tuning
-// is a FINE tune and no song asks for as much as a seventh of a semitone.
+// THE HANDLER (ARAM `$174E`) is `mov $F760+x,a` / `ret`: one operand byte written to the voice's
+// note-tuning cell. THE CONSUMER is the pitch routine (ARAM `$0554`), and it adds that byte to the
+// PROGRAM TUNING WORD LOW BYTE BEFORE THE MULTIPLY (`clrc` / `adc a !$f760+x` in the parameter block),
+// i.e.
 //
-// One FF6 `$DB` operand as cents at the unity pitch-register entry.
+//     T(n) = 256 + signed8(tuningWordLow + n)          cents = 1200 * log2( T(n) / T(0) )
+//
+// The addend's unit is therefore 1/256 OF THE TUNING SCALE (13.5..27 cents per unit, depending on the
+// word's low byte), NOT the 1/65536 of the pitch register the earlier reading assumed (0.293 c/unit).
+// That distinction is an audible defect, not a rounding difference: see the Spinach Rag measurement below.
+//
+// THE MEASUREMENT THAT SETTLED IT is the snapshot's own voice state in `FF6SNES/206 Spinach Rag.spc`.
+// Its `$1A00` page gives program 32 the word `$60B0` (low byte `$B0`), tracks 4-7 issue `$DB 2`, and the
+// captured state holds `$F760` low = 0 on voices 0-3 and 2 on voices 4-7 while `$F740` is `$B0/$60` on
+// all eight. The pitch registers the driver computed are **0x0B04 and 0x0B24 for two voices playing the
+// SAME note** (`$F761` = `$3B` on both) -- 1200*log2(2852/2820) = **+19.53 cents**. This law reproduces
+// that to 0.03 cents (178/176); the superseded 1/65536 reading calls it +0.05 cents, rounds it to zero
+// FF7 units and drops the command, which is exactly the user's "206 Spinach Rag missing detuned
+// chorusing" (the two duplicated piano lines then play in unison).
+//
+// Pinned by `tests/ff6_tuning.cpp` section 3 across the corpus's 16 `$DB` sites in 8 songs and on BOTH
+// import routes, with the snapshot's captured registers as the hardware witness.
+//
+// One FF6 `$DB` operand as cents, given the tuning word of the program in force (the `.spc` route's
+// `$1A00` page, or the ROM route's slot-map + per-sample word). Callers that cannot supply the page use
+// `ff6TuningCentsAtUnity` below, which is the SUPERSEDED model and is kept only so CT/BSGAME -- variants
+// whose `$DB` page this build does not locate -- keep their historical behaviour.
+[[nodiscard]] inline double ff6TuningCentsForWord(int operand, std::uint16_t tuningWord) noexcept {
+  const auto scale = [](int raw) {
+    return 256.0 + static_cast<double>(static_cast<std::int8_t>(static_cast<std::uint8_t>(raw & 0xFF)));
+  };
+  const double base = scale(static_cast<int>(tuningWord & 0xFFu));
+  const double moved = scale(static_cast<int>(tuningWord & 0xFFu) + operand);
+  if (base <= 0.0 || moved <= 0.0) return 0.0;
+  return 1200.0 * std::log2(moved / base);
+}
+
+// THE SUPERSEDED MODEL, retained only as the fallback for a caller that cannot supply the tuning page
+// (`Ff6ConvertOptions::haveFf6ProgramTuning == false`). It treats the operand as 1/65536 of the pitch
+// register, which is 256x too small in scale; MEASURED against Spinach Rag's captured registers it is not
+// the driver's law. Do not use it for FF6 when the page is known.
 [[nodiscard]] inline double ff6TuningCentsAtUnity(int operand) noexcept {
   return 1200.0 * std::log2(1.0 + static_cast<double>(operand) / 65536.0);
 }
 
-// FF7's `0xD8 Tuning` resolution: `player.cpp` divides the operand by 16 to get semitones, so one unit is
-// 1/16 semitone = 6.25 cents. A converter must quantise through this, and the corpus's operands are small
-// enough that three of the four round to zero -- which is why the converter counts that as a loss.
-inline constexpr double kFf7TuningCentsPerUnit = 6.25;
+// FF7's `0xD8 Tuning` resolution, READ FROM THE PLAYER THAT CONSUMES IT. `player.cpp` maps the signed
+// byte as `raw / 128 * 12` semitones -- the documented FF7 range is ONE OCTAVE across a signed byte, which
+// is what makes `0x80` = -1 octave -- so one raw unit is 12*100/128 = **9.375 cents**, NOT the 6.25
+// (1/16 semitone) this constant carried in its first version. That 1.5x error was measured on the fixed
+// Spinach Rag render: a converter value of 3 units came out of the player at 33.8 cents where the oracle
+// has 19.5, because 3 x 9.375 = 28.125 and the extra came from the piano's own stretch. With the correct
+// unit the same +19.56-cent law quantises to **2 units = 18.75 cents**, which is what the beat measurement
+// in docs/175 WP-C reports.
+inline constexpr double kFf7TuningCentsPerUnit = 9.375;
 
 // --- the tempo law ---------------------------------------------------------------------------
 
@@ -598,6 +635,28 @@ struct Ff6ConvertOptions {
   // converter keeps its historical semitone-ratio model for slides.
   std::array<std::uint16_t, kFf6CtSlotCount> ctProgramTuning{};
   bool haveCtProgramTuning = false;
+
+  // FINAL FANTASY VI'S PER-PROGRAM PITCH TUNING WORDS, keyed by the `$DC` operand (an S-DSP SRCN slot).
+  //
+  // WHY THE CONVERTER NEEDS THIS PAGE. FF6's `$DB Tuning` is NOT a flat interval: the driver adds its
+  // operand to the pitch register's TUNING WORD LOW BYTE before the multiply, so the cents it produces
+  // depend on the program's own tuning word (see `ff6TuningCentsForWord`). Measured on FF6SNES/206
+  // Spinach Rag: the piano's word is `$60B0`, and tracks 4-7's `$DB 2` is +19.53 cents of real detune
+  // ($F760 low 0x00 vs 0x02, pitch registers 0x0B04 vs 0x0B24 in the snapshot); the superseded 1/65536
+  // reading calls the same command +0.05 cents, rounds it to zero FF7 units and DROPS it -- which is the
+  // user's "missing detuned chorusing".
+  //
+  // THE TWO ROUTES FILL IT FROM THEIR OWN SOURCES, and neither can be inferred from the other:
+  //   * the `.spc` route reads the loaded snapshot's own ARAM `$1A00` page inside `decodeFf6AramSongToFf7`
+  //     (the driver's instrument loader names that address, and the snapshot IS the runtime state);
+  //   * the ROM route joins the song's per-song slot map (`kFf6SlotMap[songOrdinal][program]`) to the
+  //     measured per-sample word (`ff6SampleTuningWord(row)`), inside `decodeFf6RomSongToFf7`.
+  // `haveFf6ProgramTuning == false` keeps the historical unity-entry model, so a caller that supplies
+  // nothing (CT, BSGAME, or a bare `convertFf6SongToFf7` call) is unchanged -- those variants do not have
+  // this page located in this build, and changing their pitch behaviour without a measurement would be
+  // the kind of silent approximation this tree's gates exist to refuse.
+  std::array<std::uint16_t, kFf6CtSlotCount> ff6ProgramTuning{};
+  bool haveFf6ProgramTuning = false;
 
   // CHRONO TRIGGER'S PER-SONG ECHO STATE for the ROM route. A CT cartridge song has no `.spc` register
   // block, so before this field the converter used corpus defaults for every song (EDL 5 = 80 ms); the

@@ -170,6 +170,85 @@ records prove it: 166 snapshots, every (song, slot) has a word). **Acceptance:**
 chorus beats match the oracle's beat period within a few percent; the generated per-sample table
 stays for the ROM route (documented residual).
 
+### WP-C progress log — 2026-11-12, measurement + fix (`$DB Tuning`, NOT per-slot tuning)
+
+**THE HYPOTHESIS ABOVE IS REFUTED, MEASURED.** For `FF6SNES/206 Spinach Rag.spc` there is no doubled sample
+across slots: all eight voices play **SRCN slot 32** (the snapshot's own DSP SRCN registers are 0x20 on every
+voice), every track selects **program 32**, and ARAM `$1A00 + 2*32` carries **one** word (`$60B0`). A per-slot
+tuning copy cannot detune anything in this song; the `.spc` route already reads the per-slot word. The real
+cause is the SEQUENCE's `$DB Tuning` command, and the converter's scale for it was wrong by ~256x.
+
+**ROOT CAUSE.** Tracks 4-7 (the doubled piano lines) issue `$DC 32` then `$DB 2` at tick 0 (ROM file offsets
+0x0968D5/0x0968DA, 0x0968E1/0x0968E6, 0x0968ED/0x0968F2, 0x0968F9/0x0968FE). FF6's pitch routine at ARAM `$0554`
+adds the operand to the PROGRAM TUNING WORD'S LOW BYTE before the multiply (`mov a !$f740+x` / `clrc` / `adc a
+!$f760+x`), so
+
+```
+T(n) = 256 + signed8(tuningWordLow + n)        cents = 1200*log2( T(n) / T(0) )
+```
+
+i.e. one unit is 1/256 of the TUNING SCALE (13.5..27 cents), not 1/65536 of the pitch register (0.293 c as
+docs/49 §14.5 recorded). The old law called `$DB 2` **+0.05 cents**, rounded it to zero FF7 units and dropped
+the command -- both piano copies then played in dead unison, the user's "missing detuned chorusing".
+
+**HARDWARE WITNESS = the snapshot's own live voice state** (a `.spc` IS the oracle for its own song):
+`$F740` = `$B0/$60` on all eight voices; `$F760` low = **0 on voices 0-3, 2 on voices 4-7**; captured pitch
+registers `0x0B04` vs `0x0B24` for two voices playing the SAME note (`$F761` = `$3B` both) =
+**1200*log2(2852/2820) = +19.53 cents**. The new law reproduces that to 0.03 cents (178/176).
+
+**MEASUREMENT TABLE** (oracle = spcplay via `scratch/spc_oracle.py`; ours = `snes_spc_route_audit.exe wav ff6
+<abs spc> <track> <abs outdir> 10`, solo tracks; analysis `scratch/wp-c/analyze.py diff`).
+
+| measurement | oracle (spcplay) | ours BEFORE the fix | ours AFTER the fix |
+|---|---|---|---|
+| detune between the doubled voices (sustained A4, 4.3-4.8 s, high-resolution f0) | 440.46 Hz vs 445.58 Hz = **+20.0 cents** | 440.506 vs 440.506 Hz = **+0.01 c** (median of 98 windows, 4-10 s) -- no detune at all | trk0 440.5 Hz vs trk4 18.75 c sharp = **+18.79 c** (median 98 windows); emitted value 2 FF7 units |
+| detune implied by the snapshot's own pitch registers (hardware state) | 0x0B04 vs 0x0B24 = **+19.53 c** | not modelled (command dropped) | law = +19.56 c, emitted +18.75 c (0.8 c quantisation) |
+| beat rate at that note (beat = abs(f1-f2)) | 5.12 Hz from the two f0s = **195 ms**; 19.53 c at 440.5 Hz predicts 4.99 Hz = 200 ms | **0 Hz -- no beat** | 18.75 c at 440.5 Hz = 4.79 Hz = **209 ms** (+4.5% vs the register-derived 200 ms) |
+| band-envelope beat (pair-sum, 4.3-4.8 s, 443+-55 Hz, 2 Hz FFT resolution on 0.5 s) | dominant 4 Hz bin, 49.2% share | 4 Hz bin absent (23% at 4.6 Hz in the pre-fix run) | dominant 4 Hz bin, 49.0% share -- same modulation structure as the oracle |
+| `$DB` sites converted, all 77 songs | 16 sites in 8 songs (this decoder; the earlier probe recorded 15, the walk has since reached one more in `314e`) | 3 converted, 13 DROPPED | **16 converted**, one `0xD8` each, per-track values equal to the law |
+| Spinach Rag's four emitted `0xD8` | +19.56 c on the cartridge | none | 4 x `0xD8 2` = +18.75 c |
+| `tests/ff6_tuning` / `ff6_opcode_widths` / other ff6 gates | -- | the new pin failed (19 failures) | **82 checks / 0 failures; all 17 ff6-pattern ctest tests green** |
+
+**THE FIX (files).**
+* `core/include/akseq/codec/snes/akao_snes_v4_convert.h` -- `ff6TuningCentsForWord(operand, tuningWord)` (the
+  law above) and `Ff6ConvertOptions::ff6ProgramTuning` / `haveFf6ProgramTuning`. ALSO
+  `kFf7TuningCentsPerUnit` corrected **6.25 -> 9.375**: `player.cpp` maps FF7's `0xD8` as `raw/128*12`
+  semitones (a signed byte spans ONE octave), so a raw unit is 9.375 cents, not 1/16 semitone. The 1.5x error
+  was MEASURED on the intermediate fix (3 units rendered 33.8 c where the oracle has 19.5); with 9.375 the
+  law's +19.56 quantises to 2 units = +18.75 c.
+* `core/src/codec/snes/akao_snes_v4_convert.cpp` `case 0xDB` -- computes cents from the tuning word of the
+  program in force (`ctSourceProgram`), falling back to the track's first `$DC` when the `$DB` precedes it
+  (measured on `999 Rumbling`, `999 Blazing Fire`, `210a`), quantises through 9.375 c/unit.
+* `core/src/codec/snes/ff6_spc_encode.cpp` -- the `.spc` route fills the per-program table from the snapshot's
+  own ARAM `$1A00` page (address taken from the driver's loader through `Ff6AramProbe::tuningTableAram`).
+* `core/src/codec/snes/akao_snes_v4_rom.cpp` -- the ROM route fills it from `kFf6SlotMap[song][program]` joined
+  to `ff6SampleTuningWord(row)`; programs the song does not load keep the driver's `$FFFF` unity sentinel.
+* `tests/ff6_tuning.cpp` section 3 (the failing pin, written FIRST and watched fail: 19 failures pre-fix):
+  corpus population 16 sites / 8 songs; Spinach Rag's four sites on tracks 4-7 with program 32; the snapshot's
+  captured registers as the hardware witness; the law against that witness; BOTH routes emit 4 x `0xD8` with
+  the law's value; every corpus site's per-track value. PASSES: 82 checks, 0 failures.
+* `tests/ff6_opcode_widths.cpp` -- its `$DB` block encoded the superseded 1/65536 law (and asserted "12 of 15
+  round to zero"); rewritten to the measured law. Its section 13 "note-dependence" study is RETIRED: the true
+  interval is a function of the tuning WORD and has no note term, so that question is answered by
+  construction.
+* Commands: `pwsh -NoProfile -File tools/devbuild.ps1 -Target ff6_tuning,ff6_opcode_widths -Test "ff6"` ->
+  17/17 ff6 tests pass (the only failure in the first run, `ff6_name_join`, was another agent's in-flight file
+  and went green on the retry after 60 s -- external, not this change).
+
+**RESIDUALS, named.**
+1. **The ROM route's generated per-sample tuning table STAYS for FF6** (this WP's acceptance): measured
+   equivalent to the runtime page over the corpus (166 snapshots, 818 (song, slot) occurrences, every one of
+   the 71 rows one word), so per-slot copies are NOT needed for FF6. The `.spc` route reads the live page.
+2. **FF7's `0xD8` is FLAT while FF6's `$DB` is register-proportional**: the emitted interval is quantised to
+   one FF7 unit (9.375 c; 0.8 c low here) and cannot re-weight if that track changes program after the site.
+   Both effects are below the target's resolution for this corpus.
+3. **The SPC WRITE path's `$DB` inverse (`encodeTuning` in ff6_spc_encode.cpp) still uses the superseded
+   unity law** -- it is the export direction, out of this WP's read path, and named here rather than changed
+   without a measurement.
+4. **CT/BSGAME keep the superseded unity model** (`haveFf6ProgramTuning == false`): their `$DB` page is not
+   located in this build; changing their pitch behaviour without a measurement would be the silent
+   approximation this tree's gates exist to refuse.
+
 ## WP-D — FF5 vibrato delay remeasure (the user hears 2x too fast)
 **Size: medium, measurement-led.** Fixtures: find 2-3 FF5 songs with clearly delayed vibrato
 (candidates: 126 Reminiscence, 220 fragments, strings-heavy songs — sweep the corpus with the f0

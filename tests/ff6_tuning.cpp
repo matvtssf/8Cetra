@@ -54,7 +54,9 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"  // decodeFf6SpcToFf7: the .spc route of the $DB gate
 #include "akseq/codec/snes/ff6_tuning_generated.h"
+#include "akseq/codec/snes/snes_spc.h"        // SpcSnapshot: the .spc route's own page
 #include "akseq/play/akao_bank.h"
 
 namespace {
@@ -534,6 +536,335 @@ int main() {
   Check(zeroTargetFades > 0,
         "the corpus contains fade-outs to silence, so the check above has content (" +
             std::to_string(zeroTargetFades) + " site(s))");
+
+  // ===========================================================================================
+  // 3. THE PER-VOICE `$DB` TUNING: SPINACH RAG'S DOUBLED, DETUNED VOICES
+  // ===========================================================================================
+  //
+  // THE USER'S REPORT: "FF6 206 Spinach Rag missing detuned chorusing".
+  //
+  // THE MEASURED ROOT CAUSE, AND WHY IT IS NOT THE BANK. All eight voices of the captured `.spc` play
+  // SRCN slot 32 (the snapshot's own DSP SRCN registers say so), the whole song's tracks select program
+  // 32, and ARAM `$1A00 + 2*32` carries ONE word ($60B0) -- so the per-slot tuning hypothesis is refuted
+  // for this song and a per-slot copy could not detune anything. The detune is the SEQUENCE's `$DB
+  // Tuning` command: tracks 4-7 issue `$DB 2` at tick 0, immediately after `$DC 32`.
+  //
+  // WHAT THE COMMAND DOES, FROM THE DRIVER'S ARITHMETIC. The pitch routine adds the operand to the
+  // tuning word's LOW byte before the multiply, so `$DB n` moves the pitch REGISTER-PROPORTIONALLY and
+  // its unit is 1/256 of the tuning scale, not 1/65536:
+  //
+  //     T = 256 + signed8(tuning_low + operand)          cents = 1200 * log2( T(n) / T(0) )
+  //
+  // For the piano row (word $60B0, tuning_low $B0) `$DB 2` is 1200*log2(178/176) = +19.5 CENTS, not the
+  // +0.05 cents the old 1/65536 reading gave -- and the old reading rounds to zero FF7 units, so the
+  // converter DROPPED the command and every one of the four tracks played at exactly tracks 0-3's pitch.
+  // MEASURED A/B from the oracle before the fix: the two voices carrying the doubled part are 440.46 Hz
+  // and 445.58 Hz (+20 cents, a 5.1 Hz beat / ~196 ms period); ours were 440.506 Hz and 440.506 Hz
+  // (median +0.01 cent over 98 windows, no beat at all).
+  //
+  // THE HARDWARE WITNESS IS THE SNAPSHOT'S OWN VOICE STATE, and it is pinned below: `$F760` low is 0 on
+  // voices 0-3 and 2 on voices 4-7, `$F740` is `$B0/$60` on all eight, and the captured pitch registers
+  // are 0x0B04 vs 0x0B24 = 1200*log2(2852/2820) = +19.53 cents between two voices playing the SAME note
+  // (`$F761` = $3B on both). That is the chorusing: two copies of one sample, one two `$DB` units sharp.
+  //
+  // WHAT THIS SECTION ASSERTS, and each half is needed:
+  //   1. the corpus sites are the measured ones (15 `$DB` in 8 songs; 206 has four, on tracks 4-7);
+  //   2. the snapshot's live state carries the +19.53 cent detune, and the law reproduces it;
+  //   3. BOTH routes emit one 0xD8 Tuning per site with the law's interval (ROM: per-song slot map +
+  //      per-sample word; `.spc`: the snapshot's own `$1A00` page);
+  //   4. the emitted interval is within one FF7 quantisation step (9.375 cents) of the measured detune.
+  std::printf("-- 3. $DB Tuning: the register-proportional per-voice detune (Spinach Rag's chorus) --\n");
+  {
+    // THE LAW, WRITTEN OUT HERE rather than called, so this gate is an INDEPENDENT check of the emitted
+    // value. It is the driver's own arithmetic: the pitch routine adds the operand to the tuning word's
+    // low byte and the multiply turns a 1/256-scale addend into the register offset.
+    const auto tuningScale = [](int raw) {
+      return 256 + static_cast<int>(static_cast<std::int8_t>(static_cast<std::uint8_t>(raw & 0xFF)));
+    };
+    const auto centsForDb = [&](int operand, std::uint16_t word) {
+      const double base = static_cast<double>(tuningScale(static_cast<int>(word & 0xFFu)));
+      const double moved =
+          static_cast<double>(tuningScale(static_cast<int>(word & 0xFFu) + operand));
+      return 1200.0 * std::log2(moved / base);
+    };
+    // The same law's FF7 carrier: `player.cpp` maps 0xD8 as raw/128*12 semitones (one octave across a
+    // signed byte), so one raw unit is 9.375 cents.
+    const auto ff7UnitsForCents = [](double cents) {
+      return std::clamp<long>(std::lround(cents / kFf7TuningCentsPerUnit), -128, 127);
+    };
+    // The cartridge's per-program tuning WORD for one (song, program): the per-song slot map joins the
+    // program to the library row, and the row carries the measured per-sample word. A program this song
+    // does not load (or one above the table's span) is the driver's unity sentinel $FFFF.
+    const auto wordForProgram = [](std::size_t songOrdinal, int program) -> std::uint16_t {
+      if (program < 0 || program >= kFf6SlotSpan) {
+        return static_cast<std::uint16_t>(0xFFFF);
+      }
+      const std::int16_t row =
+          kFf6SlotMap[songOrdinal][static_cast<std::size_t>(program)];
+      if (row < 1) return static_cast<std::uint16_t>(0xFFFF);
+      return ff6SampleTuningWord(static_cast<std::size_t>(row - 1));
+    };
+    struct DbSite {
+      std::size_t track = 0;
+      int tick = 0;
+      int operand = 0;
+      int program = -1;  // the program in force at note-on: the last `$DC`, or the track's first one
+    };
+    const auto dbSites = [&](const Ff6Song& song) {
+      std::vector<DbSite> out;
+      for (std::size_t t = 0; t < song.tracks.size(); ++t) {
+        const Ff6Track& tr = song.tracks[t];
+        int program = -1;
+        int firstProgram = -1;
+        for (const Ff6Event& ev : tr.events) {
+          if (ev.opcode == 0xDC) {
+            if (firstProgram < 0) firstProgram = ev.raw[0];
+            break;
+          }
+        }
+        for (const Ff6Event& ev : tr.events) {  // the decoder keeps events in EXECUTION order
+          if (ev.opcode == 0xDC) {
+            program = ev.raw[0];
+          } else if (ev.opcode == 0xDB) {
+            out.push_back(DbSite{t, ev.tick, ev.raw[0], program >= 0 ? program : firstProgram});
+          }
+        }
+      }
+      return out;
+    };
+
+    // ---- (1) the corpus's measured population ----------------------------------------------------
+    std::size_t corpusSites = 0;
+    std::size_t songsWithSites = 0;
+    std::size_t spinach = kFf6RomSongCount;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      if (std::string(kFf6RomSongs[i].title) == "206 Spinach Rag") spinach = i;
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (!decoded.ok()) continue;
+      const std::size_t n = dbSites(decoded.value).size();
+      corpusSites += n;
+      if (n > 0) ++songsWithSites;
+    }
+    Check(corpusSites == 16, "the corpus's measured $DB population is 16 site(s) in 8 songs (" +
+                                  std::to_string(corpusSites) + " in " +
+                                  std::to_string(songsWithSites) + ")");
+    Check(spinach < kFf6RomSongCount, "the ROM song table carries '206 Spinach Rag'");
+    if (spinach >= kFf6RomSongCount) {
+      // The gate cannot reach its subject; say so rather than pass silently.
+      std::printf("  SKIP the Spinach Rag section: the ROM table has no '206 Spinach Rag' row\n");
+    } else {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[spinach]);
+      Check(decoded.ok(), "206 Spinach Rag decodes from the ROM");
+      std::size_t spinachDbSites = 0;
+      std::set<std::size_t> siteTracks;
+      bool allOperand2 = true;
+      bool allProgram32 = true;
+      if (decoded.ok()) {
+        const std::vector<DbSite> sites = dbSites(decoded.value);
+        spinachDbSites = sites.size();
+        for (const DbSite& site : sites) {
+          siteTracks.insert(site.track);
+          if (site.operand != 2) allOperand2 = false;
+          if (site.program != 32) allProgram32 = false;
+          std::printf("    $DB site: track %zu tick %d operand %d, program in force %d\n", site.track,
+                      site.tick, site.operand, site.program);
+        }
+      }
+      Check(spinachDbSites == 4, "206 Spinach Rag carries the measured four $DB sites (" +
+                                     std::to_string(spinachDbSites) + ")");
+      Check(siteTracks == std::set<std::size_t>{4, 5, 6, 7},
+            "all four sites are on tracks 4-7, the doubled voices (" + std::to_string(siteTracks.size()) +
+                " track(s))");
+      Check(allOperand2, "every site's operand is the measured 2 (two tuning units)");
+      Check(allProgram32, "every site's program in force is the piano, program 32");
+      const std::uint16_t word32 = wordForProgram(spinach, 32);
+      Check(word32 == 0x60B0, "song 206's program 32 word is the piano's measured $60B0");
+      std::printf("    the law at word $60B0: $DB 2 = %+.2f cents, $DB 0 = %+.2f\n",
+                  centsForDb(2, word32), centsForDb(0, word32));
+
+      // ---- (2) the hardware witness: the snapshot's own live voice state -------------------------
+      //
+      // A `.spc` IS the oracle for its own song: this is the DSP state the cartridge had when the rip
+      // was taken, not a reconstruction. Voices 0-3 carry no `$DB` yet (low byte 0) and voices 4-7 carry
+      // 2; `$F740` (the program tuning word, loaded by `$DC`) is `$B0/$60` on all eight; and the pitch
+      // registers the driver computed are 0x0B04 vs 0x0B24.
+      const std::vector<std::uint8_t> spc =
+          readFile(std::string(AKSEQ_FF6_DIR) + "/206 Spinach Rag.spc");
+      Check(!spc.empty(), "FF6SNES/206 Spinach Rag.spc is readable");
+      Check(spc.size() >= 0x10180u, "the snapshot carries the header, ARAM and DSP register block (" +
+                                        std::to_string(spc.size()) + " bytes)");
+      double measuredDetuneCents = 0.0;
+      if (spc.size() >= 0x10180u) {
+        const std::uint8_t* aram = spc.data() + 0x100;
+        const std::uint8_t* dsp = spc.data() + 0x10100;
+        const auto u16 = [](const std::uint8_t* p) {
+          return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+        };
+        const std::uint16_t pageWord32 = u16(aram + 0x1A00 + 2 * 32);
+        Check(pageWord32 == 0x60B0, "the snapshot's own $1A00 page holds $60B0 for program 32");
+        std::size_t voicesOnPiano = 0;
+        for (int v = 0; v < 8; ++v) {
+          if (dsp[v * 0x10 + 4] == 32u) ++voicesOnPiano;
+        }
+        Check(voicesOnPiano == 8, "all eight voices play SRCN slot 32, the one piano sample (" +
+                                      std::to_string(voicesOnPiano) + " of 8)");
+        bool noteTuneMatches = true;
+        bool tuningWordSame = true;
+        bool notesSame = true;
+        for (int v = 0; v < 8; ++v) {
+          const std::uint8_t expectedLow = static_cast<std::uint8_t>(v < 4 ? 0 : 2);
+          if (aram[0xF760 + 2 * v] != expectedLow) noteTuneMatches = false;
+          if (u16(aram + 0xF740 + 2 * v) != 0x60B0u) tuningWordSame = false;
+        }
+        if (aram[0xF761 + 2 * 0] != aram[0xF761 + 2 * 4]) notesSame = false;
+        Check(noteTuneMatches,
+              "the snapshot's $F760 low byte is 0 on voices 0-3 and 2 on voices 4-7 (the $DB sites)");
+        Check(tuningWordSame, "all eight voices' $F740 is the same tuning word $60B0 (one sample, one word)");
+        Check(notesSame, "the paired voices are on the SAME note at the capture ($F760/$F761 agree)");
+        const std::uint16_t pitch0 = u16(aram + 0xF8E0);
+        const std::uint16_t pitch4 = u16(aram + 0xF8E0 + 8);
+        Check(pitch0 == 0x0B04u && pitch4 == 0x0B24u,
+              "the captured pitch registers are 0x0B04 and 0x0B24 (voice 0 and voice 4)");
+        if (pitch0 != 0 && pitch4 != 0) {
+          measuredDetuneCents =
+              1200.0 * std::log2(static_cast<double>(pitch4) / static_cast<double>(pitch0));
+        }
+        std::printf("    measured hardware detune: pitch 0x%04X vs 0x%04X = %+.3f cents\n",
+                    static_cast<unsigned>(pitch0), static_cast<unsigned>(pitch4),
+                    measuredDetuneCents);
+        Check(std::abs(measuredDetuneCents - 19.53) < 0.1,
+              "the captured voices are detuned by the measured +19.53 cents (" +
+                  std::to_string(measuredDetuneCents) + ")");
+        Check(std::abs(centsForDb(2, pageWord32) - measuredDetuneCents) < 0.1,
+              "the law reproduces the hardware detune from the snapshot's own word (" +
+                  std::to_string(centsForDb(2, pageWord32)) + " vs " +
+                  std::to_string(measuredDetuneCents) + ")");
+        // The old reading, recorded as a number so a revert cannot hide behind a comment: the 1/65536
+        // model calls the same command +0.05 cents, which is why the emitted event was dropped.
+        const double oldReading = 1200.0 * std::log2(1.0 + 2.0 / 65536.0);
+        Check(measuredDetuneCents > 100.0 * oldReading,
+              "the measured detune is two orders of magnitude above the superseded 1/65536 reading (" +
+                  std::to_string(measuredDetuneCents) + " vs " + std::to_string(oldReading) + " cents)");
+      }
+
+      // ---- (3) the ROM route's conversion: one 0xD8 per site, with the law's interval -----------------
+      const auto romSeq = decodeFf6RomSongToFf7(rom, spinach);
+      Check(romSeq.ok(), "206 Spinach Rag converts to an FF7 sequence from the ROM");
+      std::size_t romTuningEvents = 0;
+      std::set<std::int64_t> tuningValues;
+      if (romSeq.ok()) {
+        for (std::size_t t = 0; t < romSeq.value.tracks.size(); ++t) {
+          const akseq::codec::akao::Track& tr = romSeq.value.tracks[t];
+          std::size_t inTrack = 0;
+          for (const akseq::codec::akao::Event& e : tr.events) {
+            if (e.opcode != 0xD8) continue;
+            ++inTrack;
+            tuningValues.insert(static_cast<std::int64_t>(static_cast<std::int8_t>(e.raw[0])));
+          }
+          if (t >= 4 && t <= 7) {
+            Check(inTrack == 1, "ROM route: track " + std::to_string(t) +
+                                    " carries its $DB site as exactly one 0xD8 event (" +
+                                    std::to_string(inTrack) + ")");
+          } else {
+            Check(inTrack == 0, "ROM route: track " + std::to_string(t) +
+                                    " carries no $DB site and emits no 0xD8 event (" +
+                                    std::to_string(inTrack) + ")");
+          }
+          romTuningEvents += inTrack;
+        }
+      }
+      Check(romTuningEvents == 4, "ROM route: the four sites become four 0xD8 Tuning events (" +
+                                      std::to_string(romTuningEvents) + ")");
+      const long expectedUnits = ff7UnitsForCents(centsForDb(2, wordForProgram(spinach, 32)));
+      Check(tuningValues == std::set<std::int64_t>{expectedUnits},
+            "ROM route: every event carries the law's quantised interval (" +
+                std::to_string(expectedUnits) + " FF7 unit(s) = " +
+                std::to_string(expectedUnits * kFf7TuningCentsPerUnit) + " cents)");
+      Check(std::abs(static_cast<double>(expectedUnits) * kFf7TuningCentsPerUnit -
+                     measuredDetuneCents) <= 0.5 * kFf7TuningCentsPerUnit + 1e-9,
+            "the emitted interval is within half an FF7 step (4.6875 cents) of the hardware detune (" +
+                std::to_string(static_cast<double>(expectedUnits) * kFf7TuningCentsPerUnit) + " vs " +
+                std::to_string(measuredDetuneCents) + " cents)");
+
+      // ---- (4) the `.spc` route's conversion: the same events, from the snapshot's own page -----------
+      //
+      // This is the route a lone `.spc` import takes. It has no ROM slot map, so the converter's tuning
+      // table must come from the snapshot's `$1A00` page -- the page this test has just read above.
+      const auto parsed = SpcSnapshot::fromBytes(spc);
+      Check(parsed.ok(), "the Spinach Rag snapshot parses");
+      std::size_t spcTuningEvents = 0;
+      std::set<std::int64_t> spcTuningValues;
+      if (parsed.ok()) {
+        const auto spcSeq = decodeFf6SpcToFf7(parsed.value);
+        Check(spcSeq.ok(), "the snapshot converts through the .spc route");
+        if (spcSeq.ok()) {
+          for (const akseq::codec::akao::Track& tr : spcSeq.value.tracks) {
+            for (const akseq::codec::akao::Event& e : tr.events) {
+              if (e.opcode != 0xD8) continue;
+              ++spcTuningEvents;
+              spcTuningValues.insert(static_cast<std::int64_t>(static_cast<std::int8_t>(e.raw[0])));
+            }
+          }
+        }
+      }
+      Check(spcTuningEvents == 4, ".spc route: the four sites become four 0xD8 Tuning events (" +
+                                      std::to_string(spcTuningEvents) + ")");
+      Check(spcTuningValues == std::set<std::int64_t>{expectedUnits},
+            ".spc route: every event carries the same law interval the ROM route emits");
+    }
+
+    // ---- (5) EVERY corpus site, not just this song: the aggregate count and the VALUE per site --------
+    //
+    // The old law rounded all but three of the corpus's sites to zero and dropped them (operand 254 was
+    // the only survivor, and at the wrong sign and size); the register law gives every site its own
+    // interval. This compares the decoded corpus against the converted corpus PER TRACK as a multiset of
+    // values -- counts alone would pass on 207c Overture, whose three 254 sites already produced one
+    // (wrong, positive) event each.
+    std::size_t corpusExpectedEvents = 0;
+    std::size_t corpusEmittedEvents = 0;
+    std::size_t songsCompared = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (!decoded.ok()) continue;
+      std::map<std::size_t, std::multiset<long>> wantByTrack;
+      for (const DbSite& site : dbSites(decoded.value)) {
+        const long units =
+            ff7UnitsForCents(centsForDb(site.operand, wordForProgram(i, site.program)));
+        if (units != 0) wantByTrack[site.track].insert(units);
+      }
+      const auto converted = decodeFf6RomSongToFf7(rom, i);
+      if (!converted.ok()) continue;
+      std::map<std::size_t, std::multiset<long>> gotByTrack;
+      for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+        for (const akseq::codec::akao::Event& e : converted.value.tracks[t].events) {
+          if (e.opcode != 0xD8) continue;
+          gotByTrack[t].insert(static_cast<long>(static_cast<std::int8_t>(e.raw[0])));
+        }
+      }
+      ++songsCompared;
+      std::size_t want = 0;
+      std::size_t got = 0;
+      for (const auto& [track, values] : wantByTrack) want += values.size();
+      for (const auto& [track, values] : gotByTrack) got += values.size();
+      if (wantByTrack != gotByTrack) {
+        Check(false, std::string("song ") + std::to_string(i) + " '" + kFf6RomSongs[i].title +
+                         "': every $DB site with a non-zero register interval becomes one 0xD8 event "
+                         "with the law's value (" +
+                         std::to_string(got) + " emitted for " + std::to_string(want) + " site(s))");
+      }
+      corpusExpectedEvents += want;
+      corpusEmittedEvents += got;
+    }
+    Check(songsCompared == kFf6RomSongCount,
+          "all 77 songs were compared for their $DB conversion (" + std::to_string(songsCompared) + ")");
+    Check(corpusExpectedEvents == 16,
+          "the register law gives all 16 measured sites a non-zero interval (" +
+              std::to_string(corpusExpectedEvents) +
+              "; the superseded 1/65536 reading gives 13 of them zero and drops them)");
+    Check(corpusEmittedEvents == corpusExpectedEvents,
+          "the converted corpus carries one 0xD8 event per non-zero $DB site (" +
+              std::to_string(corpusEmittedEvents) + " of " + std::to_string(corpusExpectedEvents) + ")");
+  }
 
   std::printf("\n%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

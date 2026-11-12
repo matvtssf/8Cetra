@@ -811,6 +811,34 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
     effective.haveCtProgramTuning = true;
   }
 
+  // ---- AND FINAL FANTASY VI'S PER-PROGRAM TUNING WORDS, from this snapshot's ARAM `$1A00` page ---------
+  //
+  // THE CONVERTER NEEDS THE PAGE, NOT A UNITY ASSUMPTION, because FF6's `$DB Tuning` is register-
+  // proportional: the cents it produces depend on the program's own tuning word (see
+  // `ff6TuningCentsForWord`). MEASURED on FF6SNES/206 Spinach Rag: program 32's word is $60B0 and tracks
+  // 4-7's `$DB 2` is +19.53 cents of real detune -- the two doubled piano lines' chorus. The superseded
+  // unity model called the same command +0.05 cents, rounded it to zero FF7 units and DROPPED it.
+  //
+  // THE SNAPSHOT IS THE ONLY SOURCE: the ROM does not contain these bytes (the whole page occurs ZERO
+  // times in the 3 MiB image -- docs/49 section 14.5am), the APU builds it at run time, and this route
+  // already holds the captured ARAM. The page is one 16-bit word per program; the driver's instrument
+  // loader copies the word of the `$DC` operand into `$F740+x`/`$F741+x` (handler at ARAM `$1502`).
+  // Programs the song never loaded read `$FFFF`, the driver's own sentinel, which the law reads as unity.
+  //
+  // The page address comes from the driver's loader (`Ff6AramProbe::tuningTableAram`, $1A00 here), never
+  // from a constant, so a relocated driver is read where its own code says the page is.
+  std::size_t ff6TuningWords = 0;
+  if (probe.variant == Ff6Variant::FinalFantasy6 && probe.tuningTableAram != 0 &&
+      static_cast<std::size_t>(probe.tuningTableAram) + 2 * kFf6CtSlotCount <= kAramBytes) {
+    for (std::size_t program = 0; program < kFf6CtSlotCount; ++program) {
+      effective.ff6ProgramTuning[program] = static_cast<std::uint16_t>(
+          aram[probe.tuningTableAram + 2 * program] |
+          (aram[probe.tuningTableAram + 2 * program + 1] << 8));
+      if (effective.ff6ProgramTuning[program] != 0xFFFFu) ++ff6TuningWords;
+    }
+    effective.haveFf6ProgramTuning = true;
+  }
+
   // BSGAME'S PER-SLOT ENVELOPE PAGE, from the address the RD driver's own instrument loader names
   // (measured: ARAM $2380 in all 24 `RDSNES/*.spc`, loader at $1D33's immediate `mov a,$23xx+y`). It is a
   // DIFFERENT PAGE with different provenance from CT's `$1F80`, so it fills its own converter field
@@ -877,6 +905,17 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
           "CT program pitch tuning: the snapshot's tuning page was not located, so $C8 slide targets keep "
           "the converter's semitone-ratio model");
     }
+  }
+  if (probe.variant == Ff6Variant::FinalFantasy6) {
+    converted.value.diagnostics.push_back(
+        "FF6 program pitch tuning: ARAM $" + hex16(probe.tuningTableAram) +
+        " (the page the driver's instrument loader names), " + std::to_string(ff6TuningWords) +
+        " non-unity word(s) of " + std::to_string(kFf6CtSlotCount) +
+        " supplied to the converter; each `$DB Tuning` is converted through the driver's own "
+        "register-proportional law 1200*log2((256+signed8(tuningLow+operand))/(256+signed8(tuningLow))) "
+        "quantised to FF7's `0xD8` (a signed byte spanning one octave, 9.375 cents per unit) -- e.g. "
+        "`$DB 2` on the piano row $60B0 is +19.56 cents on the cartridge and +18.75 cents here, which is "
+        "the doubled voices' chorus");
   }
   if (probe.variant == Ff6Variant::BsGame) {
     // THE BSGAME-SPECIFIC FACTS, named in the report so a listener's question ("why is this note shaped

@@ -32,6 +32,8 @@
 #include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the per-song $1F80 pairs for the ROM route
 #include "akseq/codec/snes/ct_rom_echo_generated.h"        // the per-song echo registers for the ROM route
 #include "akseq/codec/snes/akao_snes_v4_convert.h"        // Ff6ConvertOptions::ctSlotEnvelopes
+#include "akseq/codec/snes/ff6_slot_map_generated.h"      // the per-song (program -> library row) join
+#include "akseq/codec/snes/ff6_tuning_generated.h"        // the measured per-sample tuning word
 
 #include <algorithm>
 #include <array>
@@ -388,6 +390,31 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
       }
       effective.haveCtProgramTuning = true;
     }
+  }
+  // ---- AND FINAL FANTASY VI'S PER-PROGRAM TUNING WORDS, from the measured per-song slot map -----------
+  //
+  // THE CONVERTER NEEDS THE WORD because FF6's `$DB Tuning` is register-proportional: the driver adds the
+  // operand to the pitch register's TUNING-WORD LOW BYTE before the multiply, so the cents depend on the
+  // program's own word (see `ff6TuningCentsForWord`). MEASURED on FF6SNES/206 Spinach Rag: program 32's
+  // word $60B0 makes tracks 4-7's `$DB 2` +19.53 cents of real detune -- the doubled piano lines' chorus;
+  // the superseded unity model called it +0.05 cents and dropped the command.
+  //
+  // WHERE IT COMES FROM, AND WHY NOT THE ROM. The `$1A00` page is runtime state the APU builds; MEASURED,
+  // it occurs ZERO times in the 3 MiB image (docs/49 section 14.5am), so the cartridge cannot supply it.
+  // The two generated tables below ARE the snapshots' answer, and both already have their own provenance
+  // and gates: `kFf6SlotMap` is the per-song join measured from 166 captures' own directories ("which
+  // library sample did program n hold in THIS song"), and `ff6SampleTuningWord` is the per-sample word
+  // the same corpus proves is a property of the sample. Joining them is therefore a reading of the
+  // oracle, not a second model. A program the song does not load (or one above the slot map's span) keeps
+  // `$FFFF`, the driver's own unity sentinel.
+  if (probe.variant == Ff6Variant::FinalFantasy6 && songIndex < kFf6SlotMapRows) {
+    effective.ff6ProgramTuning.fill(static_cast<std::uint16_t>(0xFFFF));
+    for (std::size_t program = 0; program < kFf6CtSlotCount && program < kFf6SlotSpan; ++program) {
+      const std::int16_t row = kFf6SlotMap[songIndex][program];
+      if (row < 1) continue;
+      effective.ff6ProgramTuning[program] = ff6SampleTuningWord(static_cast<std::size_t>(row - 1));
+    }
+    effective.haveFf6ProgramTuning = true;
   }
   auto converted = convertFf6SongToFf7(decoded.value, effective);
   if (converted.ok() && probe.variant == Ff6Variant::ChronoTrigger) {
