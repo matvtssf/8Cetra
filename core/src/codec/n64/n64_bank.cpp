@@ -847,14 +847,32 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
       int noteOrdinal = 0;  // index among this layer's usable-key notes, matching N64ProgramUseSite
       for (const MmlCommand& command : layer.commands) {
         switch (command.kind) {
-          case MmlCommandKind::Instrument:
-          case MmlCommandKind::FontInstrument: {
+          case MmlCommandKind::Instrument: {
             if (command.argCount == 0) break;
             const int operand = command.args[0];
             if (command.section == kMmlSectionLayer) {
               layerOperand = operand;
             } else {
               channelOperand = operand;
+            }
+            break;
+          }
+          case MmlCommandKind::FontInstrument: {
+            if (command.argCount >= 2) {
+              bankOperand = command.args[0];
+              const int operand = command.args[1];
+              if (command.section == kMmlSectionLayer) {
+                layerOperand = operand;
+              } else {
+                channelOperand = operand;
+              }
+            } else if (command.argCount == 1) {
+              const int operand = command.args[0];
+              if (command.section == kMmlSectionLayer) {
+                layerOperand = operand;
+              } else {
+                channelOperand = operand;
+              }
             }
             break;
           }
@@ -2999,14 +3017,32 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
       int noteOrdinal = 0;  // index among this layer's usable-key notes, matching N64ProgramUseSite
       for (const MmlCommand& command : layer.commands) {
         switch (command.kind) {
-          case MmlCommandKind::Instrument:
-          case MmlCommandKind::FontInstrument: {
+          case MmlCommandKind::Instrument: {
             if (command.argCount == 0) break;
             const int operand = command.args[0];
             if (command.section == kMmlSectionLayer) {
               layerOperand = operand;
             } else {
               channelOperand = operand;
+            }
+            break;
+          }
+          case MmlCommandKind::FontInstrument: {
+            if (command.argCount >= 2) {
+              fontOperand = command.args[0];
+              const int operand = command.args[1];
+              if (command.section == kMmlSectionLayer) {
+                layerOperand = operand;
+              } else {
+                channelOperand = operand;
+              }
+            } else if (command.argCount == 1) {
+              const int operand = command.args[0];
+              if (command.section == kMmlSectionLayer) {
+                layerOperand = operand;
+              } else {
+                channelOperand = operand;
+              }
             }
             break;
           }

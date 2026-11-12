@@ -1321,6 +1321,36 @@ int main() {
         for (const N64ProgramUse& use : reversedOne.uses) sawFirst = sawFirst || use.soundfont == 7;
         check(sawFirst, "operand 1 maps to the first font-list entry");
 
+        // FontInstrument (0xEB) check: args[0] = font operand, args[1] = instrument operand
+        {
+          MmlSequence fontInstrSeq;
+          fontInstrSeq.abi = MmlAbiId::Oot;
+          MmlChannel ch;
+          ch.index = 0;
+          ch.present = true;
+          ch.program = -1;
+          ch.soundfont = 0;
+          MmlLayer l;
+          l.index = 0;
+          MmlCommand fontInstrCmd;
+          fontInstrCmd.kind = MmlCommandKind::FontInstrument;
+          fontInstrCmd.section = akseq::codec::n64::kMmlSectionLayer;
+          fontInstrCmd.argCount = 2;
+          fontInstrCmd.args[0] = 1;  // font operand 1 -> maps to font 7 in twoFonts{7, 3}
+          fontInstrCmd.args[1] = 0;  // instrument operand 0
+          l.commands.push_back(fontInstrCmd);
+          l.commands.push_back(noteCommand(60));
+          ch.layers.push_back(l);
+          fontInstrSeq.channels.push_back(ch);
+
+          const N64ProgramUseList fiUses = collectZelda64ProgramUses(fontInstrSeq, *ootAbi, twoFonts);
+          checkEq(static_cast<int>(fiUses.uses.size()), 1, "FontInstrument produces 1 program use");
+          if (!fiUses.uses.empty()) {
+            checkEq(fiUses.uses[0].soundfont, 7, "FontInstrument args[0] selects font operand 1 (font 7)");
+            checkEq(fiUses.uses[0].operand, 0, "FontInstrument args[1] selects instrument operand 0");
+          }
+        }
+
         std::printf("\n=== the Zelda64 transcode (same pipeline, measured-time ADSR) ===\n");
         const SoundfontSet ootSet = *parsedOot;
         N64BankOptions ootOptions;
