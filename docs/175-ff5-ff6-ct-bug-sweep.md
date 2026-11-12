@@ -154,6 +154,99 @@ Measure first: which slots/names the song's directory actually loads (dump) vs w
 shows. **Acceptance:** 313's track list names match the library rows the directory loads;
 ff6 tests green.
 
+### WP-B progress log — 2026-11-12: FIXED in 7b67a2cc (the shown list never held the game's names at all)
+
+**THE DEFECT WAS THREE FAULTS IN A ROW, not one wrong table entry.** Measured over all 166
+`FF6SNES/*.spc` fixtures, on three independent sides: the SHOWN side (`build-ui\ui\akseq-qt.exe --spc
+<fixture> --report` -> the shell's own `trackName track N name=... shows=...` lines, the exact strings
+`ArrangementView::instrumentNameReport()` paints); the title-join side (`snapshotSampleNames()`); and
+the LOADED side (each DSP directory entry at ARAM `$5D<<8` walked to its END block and content-matched
+against `instruments/ff6.sample_library.json` -- the extraction's own method,
+`counts.snapshotsResolvedByContent` = 163/166).
+
+1. **THE SHOWN LIST COULD NOT CARRY THE NAMES.** The `.spc` slot bank the Open path installs,
+   `buildSnesSpcSlotBankForImport`, rebuilt every row's name as `"Sample <slot>"` and threw away the
+   auto bank's library-name join. So even a correct join could not reach the track list: on the
+   pre-fix tree the cited fixtures' `trackName` rows read `Sample 0`/`Sample 1`/..., and the pin's
+   corpus check measured **2238 of 2238** loaded rows named wrongly.
+2. **THE TITLE JOIN WAS A FIRST-MATCH SUFFIX, AND IT TRIED THE FF5 TABLE FIRST.** Measured on the
+   pre-fix `snapshotSampleNames()`:
+   * 9 of 166 fixtures joined the **FF5 slot map** -- the wrong game's library -- because four FF6
+     titles are shared with FF5 songs: `106 Fanfare` ("Fanfare" suffix-matched FF5 "Victory's
+     Fanfare"), `124 The Decisive Battle`, `303 The Fierce Battle`, `316 The Prelude` (+ their
+     `ff6-*` copies). "Fanfare" also suffix-matched the FF6 decoy "999 Unused Fanfare" before its own
+     "106 Fanfare" by the same rule; "Train" matched "116 The Phantom Train" only by forgetting the
+     word "Phantom", which happened to be right because the extraction unions those captures.
+   * 14 fixtures joined **nothing at all**: `314b`/`314c` ("Dancing Mad (part 2/3)"), `315b` ("Ending
+     Theme (part 2)"), `3.15 - Ending theme #2 fixed for TSSF` (ID666 "3.15 - Ending Theme #2"),
+     `999 Strong Wind` ("Strong Wind"), `999 Train` (**EMPTY** ID666 title -- this file also carries
+     an APE tag, not a title), `216 uh` (ID666 `"??"`), the two composites `999 Dancing Mad (Full)` /
+     `ff6-b01`, and the foreign V4 test snapshot. Their lists fell back to placeholders/FF7 words.
+3. **THE LOADED SIDE was already right.** 313 Last Dungeon: all 14 named DIR rows match its own
+   library rows, and its title join happened to be correct -- the acceptance held for 313 but the
+   mechanism did not work for the other 15 fixtures (the WP-B text's "suspects" were both wrong; it
+   was neither the row identity nor WP-A's loops).
+
+**SHOWN vs LOADED, post-fix (app `--report`, cited fixtures; loaded row = DIR content match).**
+Pre-fix `shown` was `Sample <slot>` for every line below (the pin failed on exactly that).
+
+| fixture | shown track names (post-fix) | loaded rows include | verdict |
+|---|---|---|---|
+| 313 Last Dungeon (ord 71) | sfx2, timpani, sbass, sfx1 | trumpet, timpani, strings, sbass, rsnare, crash | match |
+| 106 Fanfare (ord 40) | trumpet, dbass2, dguit, rsnare, kick, sfx1 | trumpet, dbass2, dguit, rsnare, chh, ohh, kick | match (was FF5) |
+| 999 Train (ord 29, EMPTY title) | sfx1, chh, sfx5 | nguit2, trumpet, strings, bassstr, trombone, timpani, flute, rsnare, chh | match, content-named |
+| 315b Ending Theme (part 2) (ord 76) | strings, bassstr, trombone, rsnare, crash, timpani | strings, bassstr, trombone, oboe, horn, crash, timpani, harp | match (union 3.15) |
+| 3.15 - Ending theme #2 ... (ord 76) | same names as 315b | same union rows | match |
+| 314b Dancing Mad (part 2) (ord 52) | organl, tbell, organh, sbass, crash, timpani | organl/tbell/organh/sbass/... | match (union 314a) |
+| 999 Strong Wind (ord 50) | sfx5, sfx4, sfx1 | sfx rows of the 999 Rumbling union | match |
+| 316 The Prelude (ord 0) | harp | harp (+ song slots) | match (was FF5) |
+
+**THE FIX (7b67a2cc; `core/src/play/snes_auto_bank.cpp` targeted, FF5 path untouched).**
+1. **The game comes from the DRIVER PROBE, not the title** (`probeFf6SpcAram` -> only a native
+   `FinalFantasy6` variant may use `kFf6SlotMap`/`kFf6SampleContentIds`; the V3 FF5/SD2 probe keeps
+   its existing join). An FF6 snapshot can no longer join the FF5 table.
+2. **Strict title rule** in the new `codec/snes/ff6_snapshot_song.h`: exact table title, else the
+   UNIQUE exact remainder after the ROM catalogue token (`^[0-9]+[a-z]?\s+`); an exact/remainder tie
+   returns -1 (missing names beat another song's names). The multi-snapshot unions are an explicit
+   alias table with provenance (the extraction's `primary`/`aliases` union sets, cited from
+   `instruments/ff6.sample_library.json` `songKeyRule`): `314b`/`314c` -> 314a, `315b`/`3.15` -> 76,
+   `Strong Wind` -> 999 Rumbling, `Train` -> 116.
+3. **Content identity for every loaded slot.** New generated
+   `codec/snes/ff6_sample_content_ids_generated.h` (generator `tools/make_ff6_sample_content_ids.py`,
+   registered in `tools/check_generated_provenance.py`; it verifies each row's `sha1`/`lengthBytes`
+   against the manifest before emitting): one (length, FNV-1a 64) key per library row over the row's
+   whole BRR stream. The DIR walk fingerprints each slot's bytes and names the row it ACTUALLY loads,
+   overriding the title-joined row when they disagree. This is what names `999 Train` (empty title),
+   `216 uh`, and the union captures -- the extraction's own resolution, run at import time.
+   Why FNV-1a 64 and not the manifest's sha1: the core has SHA-256 only and the bank already carries
+   the FNV primitive; a row needs BOTH keys and a unique hit, so a foreign stream would need a
+   64-bit collision (<= 71/2^64) to be misnamed.
+4. **The `.spc` slot bank carries the auto bank's real row names** instead of rebuilding
+   `"Sample <slot>"` (a generic `Sample NN` placeholder still falls back to the slot placeholder, so
+   an unknown image behaves exactly as before). That is the half that makes the names reach the list.
+
+**PIN.** `tests/ff6_name_join.cpp`, registered in `tests/CMakeLists.txt`, fixture-gated (exit 3 with
+no `FF6SNES/`). Proven FAILING on the pre-fix tree: **13 failures** -- all 12 cited fixtures'
+`Sample N` rows against their extraction ordinal (`313->71, 106->40, 999 Train->29, 315b/3.15->76,
+314b/c->52, 999 Strong Wind->50, 999 Unused Fanfare->34, 316->0, 124->16, 303->44`), the corpus check
+2238/2238 mismatched, and the (then absent) resolver cases. Now green, including the corpus property
+"every loaded row's name IS that row's library name" and the resolver's exact/remainder/union/
+ambiguous cases (`Fanfare` -> 40 not 34; `Dancing Mad (Full)` -> no join, named by content instead).
+Commands: `pwsh -NoProfile -File tools/devbuild.ps1 -Target ff6_name_join -Test "ff6_name_join"` ->
+1/1 passed; `... -Test "ff6|ff4_spc_import|spc_slot_bank_completeness"` -> 19/19 passed.
+
+**RESIDUALS, named.** (a) `999 Dancing Mad (Full)` and `ff6-b01` name their rows correctly by content
+but have no single ROM ordinal -- they are composites of 314a-e, and the extraction excludes them from
+the per-song map; no title join is attempted. (b) `ff6FierceBattle_test` is a foreign V4 driver
+snapshot: the probe gate keeps FF6 names off it (the library excludes its 8 non-FF6 samples).
+(c) The content table is regenerable only with the manifest's `.brr` cache or the FF6 ROM plus
+`scratch/ff6/rom_song_table.json`-era inputs, like the other fixture-backed generated headers.
+(d) The in-app MCP spawn (`--mcp-port <p> --spc <fixture>`) did not become ready in this environment
+--- the readiness line named a port the flag did not set and nothing listened; the name measurement
+therefore used `--report` (the same `instrumentNameReport()` strings the track rows paint) plus the
+pin's bank-level assertions. The MCP name gap itself is real: `akseq_bank`/`akseq_snapshot` carry no
+name strings, so `--report` is the headless surface for this WP.
+
 ## WP-C — FF6 per-slot tuning: Spinach Rag's missing chorusing
 **Size: medium.** Fixture: FF6SNES/206 Spinach Rag.spc (+ oracle solo of the chorusing voices).
 **Hypothesis.** The FF6 bank tunes each row from `ff6SampleTuningWord(row)` — ONE word per unique
@@ -503,6 +596,135 @@ theme plays through all its (broken-in-the-SPC) loop points; the Markers tab lis
 marker with its opcode; tests pin the marker enumeration on fixtures.
 **Delegation:** needs both core and UI work; the largest UI surface in this sweep.
 
+### WP-H progress log — 2026-11-12 (increment 1: the audit, the markers, the PlayerOption; the CT ending decode and the Markers-tab control are still open)
+
+**STATUS: PARTIAL, AND THE PART THAT LANDED IS VERIFIED.** The loop-opcode audit is done, the FF6/CT
+decoder now emits every loop/branch point into `Sequence::markers`, and `PlayerOptions::followSongLoops`
+(the Markers-tab policy: "play the imported song straight through") exists and is pinned. NOT landed: the
+CT 102 continuation decode (the "bridge and ending"), the Markers-tab UI control, the shell wiring that
+makes OFF the default for an import, and FF4/FF5 marker emission. The residual list is at the end of this
+log, named rather than hidden.
+
+#### 1. THE AUDIT — every loop/branch-affecting opcode and what it does today
+
+The plan's named suspects (`0xEE Jump` / `0xEF conditional` / `0xF0 loop-branch` / `0xF1 break`) turned
+out to be **the AKAO MODEL's opcodes, not the SNES drivers'**: no FF4/FF5/FF6/CT converted sequence
+contains one (`grep pushRaw(0xEE|0xEF|0xF0|0xF1` in `akao_snes_v1.cpp`, `akao_snes_v3_convert.cpp`,
+`akao_snes_v4_convert.cpp` = no hits). Those three converters resolve the driver's branches AT DECODE TIME
+and emit only `0xC8 LoopStart` / `0xC9 LoopUntil` / `0xCA LoopAgain`. So no song-level loop jump is
+"followed as a playback jump"; what playback followed was the **end-loop range** (`track.loops` /
+`loopPoint` / `loopEnd` → the wrap at `loopEndTick`), which is exactly what the user wants off by default.
+
+Source-driver layer (what the walk does with the byte):
+
+| family / file | opcode | meaning | decoder today |
+|---|---|---|---|
+| FF4 V1 `akao_snes_v1.cpp` | `$E0 count` | LoopStart | counted loop **unrolled by the walk** (no model event); operand 0 = for ever |
+| FF4 V1 | `$F0` | LoopEnd | counted: **unrolled**; infinite: walk **STOPS**, records `loopForever`+`loopTick`, converter emits `0xC8`+`0xC9(1)` |
+| FF4 V1 | `$F4 u16` | Goto | **followed**; a revisit to a decoded address = the track's for-ever loop → `0xC8`+`0xC9(1)` |
+| FF4 V1 | `$F5 count,u16` | LoopBreak | **conditional, followed** when the per-level counter matches; not emitted (control flow already resolved) |
+| FF4 V1 | `$F6` | CPU-controlled jump | **NOT followed** (falls through; recorded as "undetermined") |
+| FF4 V1 | `$F1`, `$F7`..`$FF` | End | ends the track |
+| FF5 V3 `akao_snes_v3.cpp` | `$F0 count` | LoopStart | counted **unrolled**; 0 = for ever |
+| FF5 V3 | `$F1` | LoopEnd | infinite: walk **STOPS**, `loopsForever`+`loopAddress`+`loopTick`; counted: **unrolled** |
+| FF5 V3 | `$F9 count,u16` | LoopBreak | **conditional, followed** when the per-level counter equals the operand; not emitted |
+| FF5 V3 | `$FA u16` | Goto (base in `dp $06/07`) | **followed**; a backward jump = the song loop |
+| FF5 V3 | `$F2`,`$FC`,`$FD`,`$FE`,`$FF` | End | ends the track (SD2: `$FC/$FD` fall through) |
+| FF5 V3 | `$FB` | — | **not a named V3 command** in this build; recorded as an unknown command if it appears |
+| FF6/CT V4 `akao_snes_v4.cpp` | `$E2 count` | LoopStart | counted **unrolled by the walk** (`operand+1` passes); operand 0 = infinite → `$E3` stops with `GotoLoop` |
+| FF6/CT V4 | `$E3` | LoopEnd | decrements/returns; the event is recorded (once per pass) |
+| FF6/CT V4 | `$F5 count,u16` | LoopBreak | **taken on pass == count** of the innermost loop (VGMTrans rule; the measured 105 Battle Theme fix) and followed; not emitted |
+| FF6/CT V4 | `$F6 u16` | Goto | **followed**; a destination already visited = the song loop (`GotoLoop`); converter emits `0xC8`/`0xCA` + `track.loops`/`loopPoint`/`loopEnd` |
+| FF6/CT V4 | `$F9` | FF6 IncCpuSharedCounter (0 op); CT/BSGAME CpuControlledSetValue (1) | **report-only**: counted, no branch modelled |
+| FF6/CT V4 | `$FA` | FF6 ZeroCpuSharedCounter (0 op); CT/BSGAME **CpuControlledJumpV2** (selector + u16) | **NOT followed** (parse-and-ignore; recorded/counted only). *This is where CT 102's exit into the bridge/ending is.* |
+| FF6/CT V4 | `$FC` | FF6 CpuControlledJump (u16); CT/BSGAME PercussionOff (0) | FF6: the walk **STOPS** at the site by default (`Ff6DecodeOptions::cpuJumpBranch` 0..3, the Dancing Mad gate); CT/BSGAME: percussion mode switch |
+| FF6/CT V4 | `$EB`..`$EF`, `$FD`..`$FF` | End | ends the track |
+
+Model / playback layer:
+
+| opcode (AKAO model) | decoder (`akao_seq.cpp`) | playback (`timeline_expand.cpp` + `player.cpp`) |
+|---|---|---|
+| `0xC8 LoopStart` | opens a counted loop (no jump in the model; records `loopPoint`) | the expansion **unrolls** the body `count` times |
+| `0xC9 LoopUntil` count | closes; sets `track.loops`/`loopPoint`/`loopEnd`; the walk falls through | expansion **unrolls** `count` passes (0 = 256) |
+| `0xCA LoopAgain` | jumps back to the opener → walk revisits and the track's decode ends | expansion **repeats the body to `musicLastTick`**; FF6/CT converters emit this close for every looping track |
+| `0xEE Jump` (2 op) | **TAKEN at decode** (walk follows; a backward target ends the track) | no playback jump — already resolved; no marker |
+| `0xEF CpuConditionalJump` (3 op) | recorded, **NOT taken** | not taken; no marker |
+| `0xF0 LoopBranch` (3 op) | recorded with target, **NOT taken** | the expansion **TAKES it on the final pass** of the enclosing counted loop (jumps past its `0xC9`); no marker |
+| `0xF1 LoopBreak` (3 op) | recorded with target, **NOT taken** | **not taken**; no marker |
+| per-track `loops`/`loopPoint`/`loopEnd` | set by `0xC9`/`0xCA` and by the FF4/FF5/FF6/CT converters | the Player derives the wrap range from it; `PlayerOptions::loop` (transport Loop) decides whether it wraps |
+| `edit::loopRegions` | separate editor walk: one region per `0xC8`/`0xC9` pair (count) and per `0xC8`/`0xCA` (uncounted) | drawn as repeat barlines by the score/arrangement; **it never saw the song-level loop-jump opcodes** (`$F5`/`$F6`/`$FA`) at all |
+
+**What was actually followed at playback today, in one sentence:** the model's end-loop range and its
+counted loops — `0xC8/0xC9` unrolled, `0xCA` padded to the music's length, `0xF0` taken on the final pass
+— and nothing else. The FF4/FF5/FF6/CT branches were already resolved by the decode, and the markers list
+was **empty for every one of those songs**, so the Markers page said "No markers" for the streams that are
+full of them.
+
+#### 2. WHAT LANDED (verified increment 1)
+
+* **Markers, FF6/CT:** `akao_snes_v4_convert.cpp` now emits one marker per SOURCE BYTE of a loop/branch
+  opcode (`$E2 LoopStart`, `$E3 LoopEnd`, `$F5 LoopBreak`, `$F6 Goto`, CT `$FA CpuJump`, FF6 `$FC CpuJump`),
+  grouped by address (an `$E3` re-read once per pass is ONE point, with "reached Nx" in the description),
+  deduped by (tick,name), sorted by tick. The NAME is the source opcode (the tab lists the marker "with its
+  opcode"); the description names the track and the branch's resolved destination TICK (or its byte plus
+  "(not decoded)" when the walk never reached it). `$F6` markers sit at the DESTINATION (the loop start /
+  movement start); every other opcode at its site. Measured enumerations (pinned by `loop_markers`):
+  CT `102 Chrono Trigger` **11 markers** (`0xF6 Goto @1584` = the song loop start, `0xFA CpuJump @4464` =
+  the game-state exit, `0xE2/0xE3` brackets on tracks 4/7); FF6 `3.15 - Ending theme #2 fixed for TSSF`
+  **186 markers** (`$E2/$E3` brackets, `$F5` voltes with resolved destination ticks e.g. `pass 3 → tick
+  34752`, `$F6` movement jumps); `315b Ending Theme (part 2)` its `$F6` back-edge marker at tick 13248;
+  `315a` has no loop points (straight playthrough).
+* **Playback policy:** new `PlayerOptions::followSongLoops` (`true` by default, so every existing caller
+  and test is byte-identical). The wrap is now the PRODUCT of the two switches —
+  `loopEnabled_ = options.loop && options.followSongLoops && hasLoop()` — with live setters
+  `Player::setFollowSongLoops` / `Player::setLooping` that compose rather than overwrite each other. With
+  following OFF the loop RANGE is still computed and published (`hasLoop()`, `loopStartTick()`,
+  `loopEndTick()`), so the tab can draw it, but the song plays from tick 0 to its last played tick and
+  reports `finished()` with `loopCount() == 0`.
+* **Failing pin FIRST:** new `tests/loop_markers.cpp` (+ one `add_test` in `tests/CMakeLists.txt`,
+  fixture-gated on `CTSNES/` + `FF6SNES/`, SKIP exit 3). Written before the marker emission: **red on the
+  old tree at 12 FAILURES of 39 checks** (every fixture printed "0 marker(s)"), **green after at 39/39**.
+  Command: `pwsh -NoProfile -File tools\devbuild.ps1 -Target loop_markers,ff6_loop_structure -Test
+  "loop_markers|ff6_loop_structure"` → both Passed.
+* **Existing pin adjusted:** `tests/ff6_loop_structure.cpp` used to assert `markers.size() == 3` for
+  Dancing Mad; the contract is now "the three Tier markers are present and ordered by position, the loop
+  markers come with them", so the exact count is no longer meaningful.
+* **Audit table:** above. `Sequence::markers` and `edit::loopRegions` are both included.
+
+#### 3. RESIDUAL — not landed, named
+
+1. **CT 102 continuation (the "bridge and ending").** Measured on track 0: the `$FA CpuControlledJumpV2`
+   at tick 4464 (`+0xA7` in the stream, `01 D5 F6`) names destination `0xF6D5` = **the byte immediately
+   after the `$F6 Goto`** at `+0xAF` (`68 F6 00`, whose destination `0xF668` is the loop start at tick
+   1584): i.e. the game's own exit into the continuation. The walk still stops at the `$F6` revisit, so the
+   coda is never decoded and the played length is the one pass (tick 4656). Required next:
+   `Ff6DecodeOptions` continuation mode (when a CT `$F6` back-edge is found and the track's `$FA` exit
+   targets the byte after it, continue the walk there; record the loop metadata AND the continuation),
+   plus a `Sequence` field for the bounded loop end tick so the wrap stays at the game's loop end (4656)
+   and not at the coda's end. The pin for this was REMOVED from `loop_markers.cpp` rather than left failing
+   (the increment has to be green); the shape is recorded here so the next round can restore it verbatim.
+2. **The Markers-tab control + shell wiring.** Not started. The Markers page is a painted `LaneCanvas`
+   (tab index 2, `ui/effect_rack_view.cpp`'s `paintMarkersPage` — the "page 3" of the render switch), so the
+   control wants a real `QCheckBox` in its header strip: `EffectRackView::setFollowSongLoops` +
+   `followSongLoopsChanged`, `Playback::setFollowSongLoops` (pass `options.followSongLoops` in
+   `Playback::load` and call `player_->setFollowSongLoops` live), and a shell connection that sets it
+   **FALSE on load for an `ff4/ff5/ff6/ct` source** and TRUE otherwise, then mirrors it into the transport
+   loop state. **Until that lands the app's default behaviour is unchanged** — the core policy is in place
+   and pinned, but no UI writes it.
+3. **FF4/FF5 markers.** The FF6/CT converter is fully covered; FF4's walk keeps its loop bookkeeping private
+   (`loopForever`/`loopTick` only) and FF5's `Ff5Song` event list would need a small emission helper. The
+   audit table records their opcodes; no markers yet.
+4. **Native AKAO (FF7) `0xEE/0xEF/0xF0/0xF1` markers** — out of this WP's FF4/FF5/FF6/CT scope; the table
+   records what decode and playback do with each.
+5. **Markers for FF6 `$FC`** are emitted only for the FF6 family; the CT/BSGAME `$FC` is PercussionOff and
+   is deliberately not a marker (a percussion switch is not a loop point).
+6. **Marker density.** 186 markers on the FF6 ending theme is "every loop point" as asked, but a crowded
+   Markers page; a level/opcode filter (song loops vs counted brackets) is the obvious UI follow-up.
+7. **The `$F0` final-pass rule has no marker round trip**: the expansion takes `0xF0 LoopBranch` on the last
+   pass, but `akao_seq.cpp` still does not take it at decode (comment "NOT YET FIXED"); that is recorded in
+   the table rather than changed here.
+
+
 ## WP-I — CT PWM tuning + editable PWM settings (308 Undersea Palace)
 **Size: medium-large (one measurement + one feature).**
 1. **Tune it.** The recorded suspect stands: `appendCtPwmPulseRow` carries unityKey 72 / fine 77
@@ -567,6 +789,105 @@ pin. No measured law needs to change for it.
 **Acceptance:** each variant's first notes match the oracle; Ozzie Scream renders the SFX only;
 settings exposed and persisted.
 **Delegation:** one agent, core-only.
+
+### WP-J progress log — 2026-11-11/12, measurement session 1 (two symptoms, one root: the import ignores captured state)
+
+**STATUS: the measurement half is DONE and the plan's CPU-conditional hypothesis is FALSIFIED. The
+core is landed as a new self-contained module (`core/include/akseq/codec/snes/ct_snapshot_capture.h`,
+`core/src/codec/snes/ct_snapshot_capture.cpp`) with pins in `tests/ct_snes.cpp` section W; the app
+wiring is deliberately NOT landed yet (the decode file `ff6_spc_encode.cpp` is under another WP's
+targeted edits — see "Residual" below).**
+
+Instrument notes that change how every number below is read:
+
+* spcplay's FULL-MIX CUI render prepends exactly **0.5 s of digital silence** (16000 samples at
+  32 kHz): `spcplay -wav -q -o` and the MCP wrapper's `spc_render` both show it; `-s N` solo renders
+  do NOT (verified by direct invocations under the oracle's render mutex, 2026-11-12). So a full-mix
+  oracle render is (0.5 s silence + the song from t=0), and the eye/pitch comparisons below use the
+  solo renders (time-correct) or subtract the 16000 samples.
+* The `snes_spc_route_audit wav ct` route takes DECIMAL track numbers: `0x40+n` is parsed by
+  `std::atoi`, so event forensics is `64+n`, not `0x40+n`.
+
+**SYMPTOM 1 — CT 204 People Without Hope (+ Variant 1, Variant 2). The CPU-conditional hypothesis is
+FALSIFIED; the differing state is the captured S-DSP voices.**
+
+1. The three snapshots are NOT flag variants. Their ARAM song bytes are identical — V4 header at
+   ARAM `$2000`, track region `$2024..$244D` (span **1065** bytes), compared byte-for-byte — and so
+   are their per-track cursors (dp `$02..$11` = `$203F,$210D,$2186,$21FB,$226E,$22CC,$2357,$23FB`)
+   and dp `$D2/$D3/$7B/$8E` (all **0**). A walk of all eight tracks with CT's on-snapshot 60-byte
+   command-length table (ARAM `$15CC`) finds **zero `$F9` CpuControlledSetValue and zero `$FA`
+   CpuControlledJumpV2 sites**: nothing in this song branches on a game flag.
+2. The oracle (spcplay) renders of the three variants are sample-identical up to sample **16069**
+   (t = 0.502 s, i.e. the 0.5 s pre-roll plus the first 2 ms of audio), then diverge (first-4 s
+   max |diff| 8,488-15,313 LSB). Solo-channel renders localise it: **channel 7's opening differs
+   materially in every variant** (base 50/175/200 Hz; Variant 1 725/875 Hz; Variant 2 1475/1750 Hz),
+   while channels 2/3/4/5/6/8 differ only slightly and only from 0.8 s on (echo-ring/state tails,
+   max diff 1.6k-12.4k LSB on a 32k full scale). The cause is in the snapshot's DSP register block:
+   voice 7's captured pitch register is **`$0233` / `$08CC` / `$1198`** for base / V1 / V2, with KON
+   `$F0` (voices 5-8 keyed) in all three.
+3. Ours renders the three variants IDENTICALLY (we ignore the captured state) and the song's own
+   opening matches the oracle base channel-for-channel once the pre-roll is removed: our track
+   solos map to the oracle channels 1:1 (track 1 -> channel 2 at 800 ms with 1300/450 Hz,
+   track 4 -> channel 5 = the 75 Hz drone, track 7 -> channel 8, etc.). So the play-from-tick-0
+   content is right; what is missing is the **captured voice state** (`readCtSnapshotCapture`
+   exposes it: per-voice pitch/SRCN/volumes/ADSR/GAIN + the two volume registers, and the per-track
+   cursors). The effect on the first notes is precisely the oracle's per-variant channel-7 pitch.
+4. `tests/ct_snes.cpp` section W pins the measurements: identical song bytes + cursors, the three
+   different voice-7 pitch registers, the captured-pitch-to-key law, and (for absence of doubt) that
+   the 204 snapshots are a MUSIC capture, not an effect capture.
+
+**SYMPTOM 2 — CT 999 Ozzie Scream.spc is a CT EFFECT CAPTURE; the castle-theme song region is stale
+silenced state.**
+
+1. Oracle: the effect is a **single voice**. Channel-solo renders over the 5 s capture: channels
+   1-7 are **rms 0 in every 100 ms window** for the whole render; channel 8 alone sounds (rms
+   1404-1840, first audible at 0 ms in its solo render / 500 ms in the full-mix render after the
+   pre-roll). The full mix equals the channel-8 solo plus the 0.5 s pre-roll.
+2. The snapshot state says why, in registers: **KON `$C0`** (voices 7,8 keyed), **NON `$80`** (the
+   S-DSP noise generator on voice 8), **ENDX `$2F`** (voices 1,2,3,4,6 ended), voices 1-6 volumes
+   **0/0** (the driver's own suppression), dp `$8E` = **`$BD`** = effect id, and the effect player's
+   cursors dp `$1E/$20` = **`$411C`/`$412F`** — both INSIDE effect `$BD`'s streams
+   (**`$4111`/`$4134`**, verified against the resident effect table at ARAM `$2F00`).
+3. The resident CT effect bank is present in this snapshot at its documented home (table `$2F00`,
+   streams `$3300..$46FF`; 183 non-zero rows, every non-zero word inside the stream area — the same
+   183 rows docs/130 section 1 measured on the cartridge). So the snapshot can decode its OWN effect
+   with the synthetic machine state docs/130 section 5 established for the ROM route.
+4. `decodeCtSnapshotSoundEffect(999 Ozzie Scream)` decodes effect `$BD` from the snapshot's own
+   driver image + bank: **2 tracks** (the row's two streams), note events present, the effect
+   player's measured echo (EDL 5, EFB `$41`, EVOL `$14`, FIR `$7F`) and the snapshot's MVOL. Ours
+   currently decodes the stale music region instead (**6 tracks, castle theme** — the user's
+   report). The detection is not a blanket "has a bank": the three 204 music snapshots carry the
+   same resident bank and must NOT be treated as effect captures; the rule is bank validates AND
+   a playable row under dp `$8E` AND a cursor inside the stream area AND >= 6 voices silenced
+   (<= 2 keyed). Pinned in section W, including the negative (204 refuses effect decode by name).
+
+**LANDED (this session).** `ct_snapshot_capture.{h,cpp}`: `readCtSnapshotCapture` (per-track
+cursors, delta, DSP voice state, KON/KOFF/ENDX/NON/MVOL, effect bank validation, effect-capture
+decision), `ctSnapshotEffectBankOk` / `ctSnapshotEffectRow`, `decodeCtSnapshotSoundEffect`, and
+`ctCapturedPitchKey` (the captured pitch register -> model key law a resume policy needs). Pinned in
+`tests/ct_snes.cpp` section W; `ct_snes` green (see the WP-E1-style build/run command below).
+
+**RESIDUAL / NOT LANDED (named, not hidden).**
+
+* **The app wiring.** Two additions are required, both in `core/src/codec/snes/ff6_spc_encode.cpp`
+  which another WP is editing this session, so they were not made: (i) `#include
+  "akseq/codec/snes/ct_snapshot_capture.h"`, and (ii) at the top of `decodeFf6SpcToFf7`, before the
+  music decode, route an effect capture through `decodeCtSnapshotSoundEffect(snapshot)` and a
+  captured-state policy through the capture state. Until then the app still plays the castle theme
+  for `999 Ozzie Scream.spc` and still starts 204 from tick 0.
+* **The user-facing policy** (planned as an import/Markers setting, default "play the song from the
+  start", opt-in "start from the captured game state") is not exposed or persisted yet; the module
+  provides the state and the pitch law it needs.
+* **The 204 resume itself** is a playback-policy feature, not a sequence fix: the captured voices are
+  keyed mid-note and the per-track cursors are mid-stream, so resuming means seeding the eight voices
+  and starting the tracks at the cursors. The measurement stub showed a naive "start at the captured
+  cursors" render does NOT reproduce the oracle opening (it keys high alternating notes at t=0) —
+  the oracle's content matches play-from-tick-0 + the captured sustained voices, which is why the
+  module reads the voices rather than re-pointing the sequence.
+* **Oracle A/B caveat**: spcplay's full-mix 0.5 s pre-roll must be subtracted in any future A/B, and
+  the SNESAPU-vs-chipsynth looped-END-block disagreement (docs/135 section 6) still applies to
+  loop-pitch questions.
+
 
 ## WP-K — CT 999 Ozzie Laugh "clickclick click"
 **Size: small-medium.** Fixture: CTSNES/999 Ozzie Laugh.spc. Measure first: oracle vs ours;
