@@ -523,6 +523,136 @@ envelope + drift-match against a LONG oracle capture (60 s) before asking the us
 **Acceptance:** Slam Shuffle noise A/B vs oracle — spectral-envelope delta under ~1 octave of
 tilt and no audible repetition period; Devil's Lab sweeps follow WP-E1's law.
 
+### WP-F progress log — 2026-11-12: the `$D5` premise is falsified, the A/B is measured, and option (a) is landed
+
+**0. THE PLAN'S PREMISE IS DEAD, SO THE SYMPTOM GOT ITS OWN MEASUREMENT.** The "sweeps" half above
+assumed a `$D5` pitch envelope. WP-E1's second log (this file) falsifies that: in the FF5 driver
+`$D5` is PanFade, and the `$D6` slide operand is literal semitones. FF6's own noise commands are
+`$CF NoiseFreq` / `$D0 NoiseOn` / `$D1 NoiseOff` (docs/49 §4) and the V4 converter already maps
+them to `0xAC` / `0xC4` / `0xC5`; no `$D5`-class envelope exists to import. The two fixtures were
+therefore measured oracle-first with no pitch-envelope assumption.
+
+**1. WHICH TRACKS CARRY THE SOUND, AND HOW THEY MAP TO THE ORACLE.** Renders: ours =
+`snes_spc_route_audit.exe wav ff6 <spc> <track|0x40+track> <outdir> 20` (44.1 kHz mono solos; the
+0x40+track mode is the converted-event/row forensics); oracle = `scratch/spc_oracle.py render`
+(spcplay/SNESAPU, 32 kHz stereo, `--solo 1..8`, one pass; 136.4 s for 205) and `--mute` not needed.
+Tracks were mapped to oracle CHANNELS (DSP voices) by RMS-envelope cross-correlation over a ±2 s lag
+search, 20 ms envelopes, `scratch/wp-f/map_channels.py`. The mapping is unambiguous and aligned
+(lags -0.10..+0.16 s):
+
+| our track | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| best oracle channel | 1 | 2 | 3 | 4 | 5 | 6 and 7 | 7 and 6 | 8 |
+| envelope correlation | .78 | .86 | .93 | .85 | .96 | .97 / .96 | .96 / .95 | .82 |
+
+Tracks 5/6 share oracle voices 6/7: FF6's driver allocates voices dynamically, so one sequence
+track's hits land on more than one DSP voice over the song. Track 7 (622 events, converted program 4)
+is the one row the streamed-noise instrument installs on, and it maps to channel 8.
+
+**2. SLAM SHUFFLE'S STREAMED-NOISE A/B — INSIDE THE ACCEPTANCE.** Frame-based spectral statistics
+(2048-sample Hann frames, hop 1024; frames kept when RMS >= 10 % of the file's 95th-percentile frame;
+`scratch/wp-f/frames.py`), 20 s of ours against the oracle's channel-8 solo:
+
+| measurement | oracle ch8 | ours, before option (a) | ours, after option (a) |
+|---|---|---|---|
+| active / total frames | 1939 / 4239 | 185 / 860 | 185 / 860 |
+| RMS of active frames | 0.01466 | 0.01082 | 0.01083 |
+| spectral centroid | 2589 Hz | 2186 Hz | 2229 Hz |
+| spectral flatness | 0.1404 | 0.0885 | 0.0923 |
+| spectral tilt | -13.04 dB/oct | -9.64 | -9.61 |
+| median narrow-peak ratio | x9.0 | x8.4 | x8.3 |
+| bands 20-100/100-300/300-900/900-2.7k/2.7-8.1k/8.1k+ dB | 9.8 / 14.1 / 18.1 / 20.0 / 16.5 / 6.9 | 10.0 / 13.3 / 16.4 / 16.9 / 11.3 / 3.4 | 10.0 / 13.3 / 16.4 / 16.9 / 11.3 / 3.5 |
+
+Centroid delta **0.21 octave** (bar ~1 octave); worst band delta 5.2 dB (top octave, where the
+oracle is brighter); no narrow peaks beyond the oracle's own class. Repetition: both sides' band
+envelopes autocorrelate at **1.040-1.060 s** (the song's bar, r 0.85-0.92) and at 2.08-2.12 s; ours
+has NO separate peak at the take loop (1.0038 s: waveform r = +0.009, band envelope adds nothing).
+The PSX resampler interpolates fractionally, so a raw waveform-autocorrelation test AT the loop
+length cannot show an exact repeat; the loop length is therefore pinned as a designed constant by
+the test (section 5) rather than inferred from audio.
+
+**3. THE NAMED RESIDUAL — THE WHINE IS NOT THE NOISE ROW.** Tracks 5 and 6 (both select converted
+program 7) correlate .95-.97 with oracle voices 6/7 but are a completely different TIMBRE: ours are
+**sustained loop tones at 1050.0 Hz (= 44100/42, an exact 42-sample period) and 3708.7 Hz** with a
+harmonic series (.5x/2x/3x/4x), while the oracle's same voices are broadband noise:
+
+| measurement | oracle ch6 / ch7 | ours track 5 / track 6 |
+|---|---|---|
+| spectral centroid | 6991 / 7135 Hz | 9879 / 9664 Hz |
+| spectral flatness | 0.526 / 0.548 | **0.000 / 0.082** |
+| spectral tilt | -0.73 / -0.53 dB/oct | +0.57 / +0.61 |
+| dominant period (waveform) | none (LFSR noise) | **42 samples = 1050.0 Hz** / 3708.7 Hz |
+| envelope correlation to oracle | -- | .97 (same rhythm) |
+
+Root cause is NOT the zone takes: these tracks select program 7 (the 81-byte slot-7 "epianotone"
+sample), not the noise instrument. They are rendered as pitched loops at their (octave-10/15) keys;
+the hardware's same voices are noise. This is an FF6 percussion/noise-generator-path question
+(does the hardware select the S-DSP noise generator for these voices), NOT a captured-take question,
+and options (a)/(b) cannot touch it. **Recorded as WP-F's accepted residual and a new open item**;
+next measurement: a Mesen DSP-register capture of `NON ($3D)`/`PMON ($2D)` for song 205 while these
+voices sound (or the driver's `$D0`/`$CF` census for this song) — not run in this increment.
+
+**4. THE DRIFT, RE-MEASURED.** From the generator's pinned oracle capture
+(`wave/noise_capture_ch3.wav`, 32 kHz, the user's one-note `ff5noise` fixture through spcplay): the
+steady region's consecutive cycles (2006.869 samples = 62.715 ms each) correlate **median r = 0.907**
+over 12 pairs, i.e. **9.3 % drift per cycle** — confirms docs/172's ~9 %.
+
+**5. OPTION CHOSEN: (a), WITH THE FAILING PIN FIRST.** Option (b) was not run: the unmasked
+whole-ARAM diff needs a fresh 60 s Mesen capture (the docs/172 capture already records the payload
+STATIC over 12 fixtures / 42 played rows, and AGENTS §7 makes emulator work the expensive, approval-
+bearing option), and the measured delta above is not in the take loop. So (**a**): every zone take's
+consecutive-cycle count is doubled, which (i) removes the LOW zone's literally ONE frozen cycle — a
+100 %-periodic texture, exactly the "bandpass coloration" the user reported — and (ii) halves the
+base/mid loop repetition:
+
+| zone take | before | after | loop period before -> after |
+|---|---|---|---|
+| low, key 33 | 1 cycle | 2 cycles | 0.6324 s -> 1.2641 s |
+| mid, key 54 | 4 cycles | 8 cycles | 0.7517 s -> 1.5035 s |
+| base, key 73 | 16 cycles | 32 cycles | 1.0038 s -> 2.0070 s |
+| appended run | 60,176 B | 120,320 B | +60,144 B of SPU-ADPCM |
+
+Bank size consequence: FF6 205's slot bank 60,688 -> 120,832 sample bytes; 214's 101,600 ->
+161,776 (against the PS1's 512 KiB profile, still 32 %). **Failing pin first**: new section [7] of
+`tests/streamed_samples.cpp` asserts the doubled design in SECONDS (base >= 2.0 s, mid >= 1.4 s,
+low >= 1.2 s, low >= 2 captured cycles). Written before the change: **177 checks, 4 failures**
+(the four new ones, reported values 1.004 / 0.752 / 0.632 s, low 1.00 cycles). After regenerating
+the table with `tools/make_streamed_sample_table.py` (`ZONE_BASE_CYCLES = (2, 8, 32)`):
+`streamed_samples` green, and the affected suites all green —
+`devbuild.ps1 -Target streamed_samples,noise_key_zones,snes_auto_bank,ff5_bank,ct_snes,snes_spc_route_audit,snes_library_scope,ff6_tuning,ff6_spc_slot_envelopes,spc_slot_bank_completeness -Test "<those names>"`:
+9/9 tests passed (streamed_samples 5.16 s; ff5_bank, noise_key_zones, snes_auto_bank, ff6_tuning,
+ff6_spc_slot_envelopes, spc_slot_bank_completeness, snes_library_scope, ct_snes all Passed).
+The generated header diff is ONLY the three zone PCM arrays and their loop ends/length comments
+(21,810 changed lines are those arrays); no capture row, reference PCM or long-loop constant moved.
+
+**6. DEVIL'S LAB (214): THE FIXTURE DOES NOT USE THE NOISE INSTRUMENT.** Measured converted program
+map per track: tracks select programs 0, 1, 2, 7 (track 7) and 32, 33, 34, 35 (tracks 0-6) — **no
+track selects program 4**, the row the streamed-noise installs on; 205 is the only one of the two
+fixtures that plays the zone instrument. One converted pitch slide is visible in the first 30 control
+events (track 7, tick 1230, `0xA4` operand 6162; the audit's forensic print caps at 30 control
+events, so this is not a census). The acceptance sentence "Devil's Lab sweeps follow WP-E1's law"
+**could not be adjudicated on these tracks**: the affected tracks are texture/percussion, and
+same-instant f0 comparison scattered by thousands of cents on both sides (spc_f0_compare: rows at
+-2491, +1689, +5912 c) because there is no single pitch to track. Next measurement (open): a
+`sustain` one-note probe per program with a `$C8`-driven slide, comparing the swept interval against
+the oracle's own channel solo — the FF6 `$C8` operand law itself is not yet measured and is a
+candidate for its own WP.
+
+**7. FILES.** `tools/make_streamed_sample_table.py` (ZONE_BASE_CYCLES + comments),
+`core/include/akseq/codec/snes/streamed_samples_generated.h` (regenerated: the three zone arrays,
+their loop ends and the provenance comments), `tests/streamed_samples.cpp` (section [7], the failing
+pin now green), this log. Measurement scripts under `scratch/wp-f/` (spectral.py, frames.py,
+repeat.py, eval_lags.py, map_channels.py, drift.py; renders under `scratch/wp-f/{ours,oracle,after}`).
+
+**8. RESIDUAL RISK.** (1) The doubled takes cost +60 KB of SPU-ADPCM per bank that carries the zone
+instrument; both measured banks stay under a third of the PS1 profile, but a bank already near the
+ceiling would now overflow — no such bank was measured here. (2) The loop-seam discontinuity is
+LARGER after doubling: 32 cycles of a 9 %/cycle drift means the take start and end are further
+apart, so the audible artifact moves from "short repetition" to "a 2 s-periodic seam click"; the
+test pins the design, not the seam, and no click metric was run on the shipped render. (3) The
+Slam Shuffle whine residual above is unfixed and is NOT the zone take. (4) 214's sweep acceptance is
+unverified (section 6).
+
 ## WP-G — FF5 echo loudness (The Prelude)
 **Size: small-medium.** Fixture: FF6SNES/316 The Prelude.spc (FF5's Prelude) — solo the echo-wet
 voices. The recorded echo law (e8f1c9d): "AKAO SNES drivers write EVOL = EchoVolume operand >> 1 —

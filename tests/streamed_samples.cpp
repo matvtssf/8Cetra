@@ -1820,6 +1820,56 @@ int main(int argc, char** argv) {
     std::printf("SKIP: CTSNES/999 Voice of Lavos.spc not found; the real-bank plan checks are skipped\n");
   }
 
+  // =============================================================================================
+  // [7] THE ZONE TAKES CARRY ENOUGH CONSECUTIVE CYCLES -- docs/175 WP-F, option (a)
+  // =============================================================================================
+  //
+  // THE MEASUREMENT THIS PINS. Each zone take is a run of CONSECUTIVE cycles of one oracle capture
+  // (the user's one-note `ff5noise` fixture rendered through spcplay, docs/172 section 6). The
+  // capture's steady stream repeats with a measured cycle of 2006.869 samples at 32 kHz = 62.715 ms,
+  // and consecutive cycles correlate only r ~ 0.907: the texture DRIFTS about 9% per cycle. A take
+  // that carries too few cycles freezes that drift, so the instrument repeats a short, fixed
+  // texture -- the user's "Q on a filter" / whine-class coloration. The original design carried
+  // 16 / 4 / 1 cycles (base / mid / low = 1.004 s / 752 ms / 632 ms at their anchors). WP-F's
+  // measured A/B found the repetition period at exactly the take loop, so option (a) doubles every
+  // take's cycle count (32 / 8 / 2) at a cost of about 59 KB of SPU-ADPCM.
+  //
+  // The bar is expressed in SECONDS so it cannot be satisfied by moving the anchor keys: base
+  // >= 2.0 s, mid >= 1.4 s, low >= 1.2 s (each is the previous take's own length doubled, rounded
+  // down). It fails on the pre-option-(a) takes by roughly a factor of two.
+  {
+    constexpr double kCapturedCycleSeconds = 2006.869 / 32000.0;  // measured; docs/172 section 6
+    const std::size_t starts[3] = {codec::snes::kStreamedNoiseZoneLoopStart0,
+                                   codec::snes::kStreamedNoiseZoneLoopStart1,
+                                   codec::snes::kStreamedNoiseZoneLoopStart2};
+    const std::size_t ends[3] = {codec::snes::kStreamedNoiseZoneLoopEnd0,
+                                 codec::snes::kStreamedNoiseZoneLoopEnd1,
+                                 codec::snes::kStreamedNoiseZoneLoopEnd2};
+    const char* names[3] = {"low (key 33)", "mid (key 54)", "base (key 73)"};
+    const double secondsBar[3] = {1.20, 1.40, 2.00};  // 2 / 8 / 32 captured cycles
+    std::printf("== [7] the zone takes hold enough consecutive cycles (docs/175 WP-F option a) ==\n");
+    for (int zone = 0; zone < 3; ++zone) {
+      check(ends[zone] > starts[zone], std::string("zone take ") + names[zone] + " has a loop window");
+      const double seconds = static_cast<double>(ends[zone] - starts[zone]) / 44100.0;
+      std::printf("      %s take: %.0f sample(s) = %.3f s (bar %.2f s)\n", names[zone],
+                  static_cast<double>(ends[zone] - starts[zone]), seconds, secondsBar[zone]);
+      check(seconds >= secondsBar[zone],
+            std::string("the ") + names[zone] +
+                " zone take carries the doubled cycle count (>= " + std::to_string(secondsBar[zone]) +
+                " s; measured " + std::to_string(seconds) + " s)");
+    }
+    // THE LOW ZONE IS THE ONE THAT WAS STILL FROZEN: one captured cycle carried no drift at all.
+    // The take is the capture transposed DOWN 40 semitones, so one captured cycle is stretched
+    // 2^(40/12) = 10.08x in time; two cycles is the minimum that can hold one step of the drift.
+    const double lowStretch = std::pow(2.0, (73.0 - 33.0) / 12.0);
+    const double lowCycles =
+        static_cast<double>(codec::snes::kStreamedNoiseZoneLoopEnd0) / 44100.0 /
+        (kCapturedCycleSeconds * lowStretch);
+    std::printf("      the low take holds %.2f captured cycles (bar 2)\n", lowCycles);
+    check(lowCycles >= 1.9, "the low zone take holds at least two captured cycles (one frozen cycle was "
+                            "the earlier bandpass-coloration defect)");
+  }
+
   std::printf("\n%d check(s), %d failure(s)\n", checks, failures);
   if (failures != 0) return 1;
   if (!anyFixture) {

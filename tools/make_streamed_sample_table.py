@@ -209,11 +209,12 @@ LONG_LOOP_WORSE_MIN_RATIO = 4.0
 # transposed to its zone anchor (33 / 54 / 73) by PERIODIC resampling -- the read index wraps the
 # cycle, so the loop seam is the cycle's own continuation at every length, and the grid trim
 # (whole 28-sample blocks) is folded into the same read, which tunes the take exactly: a down
-# transpose STRETCHES the loop (key 33 -> 10.08x -> a 632 ms loop of the stream divided by 16 --
-# the hardware's own low sound, a wash with a 1.6 Hz loop period, not a whine), an up transpose
-# shortens it (key 54 -> 188 ms; key 73 -> 63 ms, the capture itself). Envelope centroids
+# transpose STRETCHES the loop (why the low take needs only 2 cycles for the same 1.27 s loop
+# period: 2 x 10.08 x 62.7 ms), an up transpose shortens it. Envelope centroids
 # 508 / 1632 / 4572 Hz; seam steps 1.3-1.6x the median adjacent step (the signal's own movement,
-# far under the docs/94 6E click rule of 4); total ARAM 22,256 bytes.
+# far under the docs/94 6E click rule of 4); each take's loop period is its ZONE_BASE_CYCLES x
+# 62.715 ms x its anchor stretch (1.268 / 1.504 / 2.007 s after the WP-F doubling), and the three
+# appended runs total 120,352 bytes of SPU-ADPCM.
 #
 # THE PITCH LAW is unchanged from the previous build: the render row's undoed unity is 71 (the
 # fixture's own `$0000` word), the capture was made at the fixture's key 73, so a target row whose
@@ -234,10 +235,15 @@ ZONE_GRID = 28                        # PSX/SPU2 SPU-ADPCM block = 28 samples (1
 # r ~ 0.907 (measured over six pairs) -- the live texture drifts ~9 % every 62.7 ms, and a
 # ONE-cycle loop freezes that drift, which the user heard as a bandpass-like coloration
 # ("sounds like there's a bandpass or something"). Looping whole consecutive cycles keeps every
-# boundary seam-exact (the period is sample-stable) while letting the texture wander: the base
-# take carries 16 cycles (1.003 s, drift decorrelated to ~0.22), the mid 4 (753 ms), the low one
-# (its 10x stretch already spreads one cycle to 632 ms, and its 1.6 Hz repetition is sub-audio).
-ZONE_BASE_CYCLES = (1, 4, 16)         # low key 33 / mid key 54 / base key 73
+# boundary seam-exact (the period is sample-stable) while letting the texture wander.
+#
+# DOUBLED BY docs/175 WP-F, OPTION (a) (2026-11-11). The WP-F A/B measured the streamed-noise
+# row's repetition period at exactly the take loop (the zone takes are 1.004 / 0.752 / 0.632 s at
+# their anchors), so every take's cycle count is doubled: 32 / 8 / 2. That moves the loop period to
+# 2.008 s / 1.504 s / 1.265 s at the anchors and, for the low zone, replaces a FROZEN one-cycle
+# texture (the bandpass/whine coloration) with two consecutive cycles. Cost: the three appended
+# runs grow from 60,176 to 120,352 bytes of SPU-ADPCM (still small against the PS1 512 KiB budget).
+ZONE_BASE_CYCLES = (2, 8, 32)         # low key 33 / mid key 54 / base key 73
 
 # How many rows of each kind the table is expected to carry. Kind 1 (a captured streamed SAMPLE payload) is
 # zero in this corpus; the noise instrument above is not a CAPTURED stream (a snapshot cannot carry one), so
