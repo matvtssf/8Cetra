@@ -237,6 +237,12 @@ int main() {
     const auto effect = driver->decodeRomSoundEffect(rom, 2, options);
     check(effect.ok(), "effect 02 decodes");
     if (effect.ok()) {
+      // THE SYNTHETIC IMAGE CARRIES NO CAPTURED MAIN VOLUME, so the model must keep MVOL at unity: a zero
+      // here makes WP-G's measured `dry *= MVOL/127` law scale the dry path to silence (the regression this
+      // check exists for: pre-fix these recordings rendered with dry peak 0 and every envelope/pitch check
+      // below failed against the oracle). See makeSfxSpc's comment for where unity is written.
+      check(effect.value.snesEcho.present && effect.value.snesEcho.mainVolume == 127,
+            "the synthetic FF4 SFX image keeps S-DSP MVOL at unity (no captured main volume)");
       const std::vector<std::int16_t> pcm = renderEffect(effect.value, bank, 5.0);
       const std::vector<double> windows = rmsWindows(pcm, 50.0);
       const double audible = audibleSeconds(windows, 50.0);

@@ -597,6 +597,16 @@ std::vector<std::uint8_t> makeSfxSpc(std::string_view title) {
   spc[0x24] = 0x1E;
   const std::size_t n = title.size() < 31 ? title.size() : 31;
   std::memcpy(spc.data() + 0x2E, title.data(), n);
+  // THE S-DSP MAIN VOLUME (MVOL, registers $0C/$1C) IS NOT CAPTURED HERE, AND A ZERO READS AS SILENCE
+  // (docs/175 WP-G). This image is SYNTHETIC -- zero-filled apart from the driver, the effect bank and the
+  // pointers the caller writes -- so its DSP block is not a recording of the APU's output stage. WP-G's
+  // measured hardware law makes the Player scale the DRY path by MVOL/127, which read 0 from this image and
+  // silenced every ROM-route FF4/FF5 sound effect (measured: tests/ff4_sfx_oracle went from 21/21 to 8
+  // failures, dry peak 0). A synthetic image has no captured main volume, so it keeps UNITY ($7F = the
+  // register's maximum, and the level every synthetic-route render had before the MVOL law existed).
+  // A caller that owns a real reference capture may overwrite these two bytes from it.
+  spc[kSfxSpcDspOffset + 0x0C] = 0x7F;
+  spc[kSfxSpcDspOffset + 0x1C] = 0x7F;
   return spc;
 }
 
