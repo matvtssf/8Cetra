@@ -8,17 +8,19 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-09** (`git log` is authoritative for the commit). **v0.8.7 is tagged** (tag `v0.8.7` =
-`cd622189`; notes `docs/releases/0.8.7.md`; archive `8Cetra-0.8.7-win64.zip`, sha256
-`bc7bf3a9…d499` — also preserved in `scratch/release-zip-backups/`; 24 commits since v0.8.6): the **N64
-MML/Audioseq family is in the product** (docs/165–170, plan N0–N7 executed: ROM container + Yaz0, the
-byte-exact VADPCM decoder, Zelda64 soundfont/AudioTable parsers, the MML engine, full-set import, the
-in-app open route + Sound Effects tab, and a builtin N64 output driver with its target-capability row; MM
-unmeasured, the 0xA1 ProgramChange bake and O1/O2 output remain), and the **FF4/FF5 `.spc` rounds the owner
-reported** (individual-`.spc` tuning matching the ROM route and the cartridge, the FF5 song loop repaired,
-FF5 resident SFX sustained and de-muffled, the AKAO echo halving law measured and fixed across
-FF4/FF5/FF6). The GitHub release is **not published** (no token in the publishing session; docs/146 records
-how).
+Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.8 is tagged** (tag `v0.8.8` =
+`38d6b516`; notes `docs/releases/0.8.8.md`; archive `8Cetra-0.8.8-win64.zip`, 24.2 MB, sha256
+`47a42473…56cc` — also preserved in `scratch/release-zip-backups/`; 101 commits since v0.8.7): the
+**FF5/FF6/CT driver bug sweep is shipped** (docs/175 WPs A–K: resident-pad loops, FF6 names, `$DB` tuning,
+FF5 vibrato depth ramp, the `$D6` 0.4× law falsified, Slam Shuffle noise takes, S-DSP MVOL echo + ROM-SFX
+unity, loop markers + the Markers-tab follow-loops policy, CT 102's ending decoded and exported as a linear
+pass, PWM pitch + editable PWM settings, CT captured state + Ozzie Scream's SFX, the Ozzie Laugh misroute,
+and the FF5 noise rounds — residuals named in docs/175) and the **N64 user-report rounds continue**
+(USF/miniUSF sets, sample mapping and pitch, loop seams, SFX, the engine-reverb simulation, the N64 driver,
+the VU meter). The one red gate is `driver_fit` (FF4 EXPORT fallback drum naming, outside the sweep's list;
+docs/175 item 5). The GitHub release is **not published** (no `$env:GITHUB_TOKEN` in the publishing session;
+docs/146 records how to create it for the existing tag, and the repository is private so in-app self-update
+stays dormant).
 
 **Post-0.8.7 N64 user-report round (2026-11-10, docs/171):** the three issues the user reported after
 0.8.7 are fixed and verified. A folder of miniUSFs now opens as ONE source: `codec/n64/n64_usf` parses
