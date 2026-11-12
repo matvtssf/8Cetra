@@ -39,6 +39,12 @@ MAPPING = {
         ["tools/make_ff6_sample_library.py"],
     "core/include/akseq/codec/snes/ff6_slot_map_generated.h":
         ["tools/make_ff6_slot_map.py"],
+    # THE FF6 SAMPLE CONTENT IDS (docs/175 WP-B): one (length, FNV-1a 64) key per library row, over the
+    # row's own BRR stream, so the `.spc` name join can recover the library ROW each DIR slot loads when
+    # the ID666 title is empty or the snapshot is a union capture. Generated from the manifest and the
+    # same content cache the manifest was built from, and hard-verified against each row's sha1.
+    "core/include/akseq/codec/snes/ff6_sample_content_ids_generated.h":
+        ["tools/make_ff6_sample_content_ids.py"],
     "core/include/akseq/codec/snes/ff6_tuning_generated.h":
         ["tools/make_ff6_tuning.py"],
     # THE CT ROM TABLES: one generator emits both headers (the slot map and the titles come from the same

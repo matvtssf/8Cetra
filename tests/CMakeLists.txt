@@ -766,6 +766,22 @@ target_compile_options(ff6_loop_player PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permiss
 add_test(NAME ff6_loop_player COMMAND ff6_loop_player)
 set_tests_properties(ff6_loop_player PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE IMPORTED SONG'S LOOP POINTS, SHOWN AND NOT FOLLOWED (docs/175 WP-H). Every `$E2`/`$E3` bracket,
+# `$F5 LoopBreak` volta, `$F6` movement jump and CT `$FA CpuControlledJumpV2` exit in an FF6/CT snapshot
+# becomes a named `Sequence::marker` (the name is the source opcode, so the Markers tab lists every loop
+# marker with its opcode), and `PlayerOptions::followSongLoops` decides whether playback follows the song's
+# own loop -- FALSE for an import, so the whole song plays once PAST the loop point, TRUE is the game's own
+# loop management. Fixtures: CTSNES/102 Chrono Trigger.spc (+ Looped) and FF6SNES/3.15 - Ending theme #2
+# fixed for TSSF.spc, 315a/315b; exits 3 (SKIP) without them.
+add_executable(loop_markers loop_markers.cpp)
+target_link_libraries(loop_markers PRIVATE akseq_core)
+target_compile_options(loop_markers PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(loop_markers PRIVATE
+  "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\""
+  "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME loop_markers COMMAND loop_markers)
+set_tests_properties(loop_markers PROPERTIES SKIP_RETURN_CODE 3)
+
 # BUG #4: the FF6 vibrato law, calibrated against the cartridge on two songs -- the rate scale (kFf6LfoStepHz
 # was 15.4x too low) and the depth mapping (every common depth went to a flat FF7 20, three times too shallow).
 add_executable(ff6_lfo_audit ff6_lfo_audit.cpp)
@@ -826,6 +842,21 @@ target_compile_options(ff6_spc_slot_envelopes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /
 target_compile_definitions(ff6_spc_slot_envelopes PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME ff6_spc_slot_envelopes COMMAND ff6_spc_slot_envelopes)
 set_tests_properties(ff6_spc_slot_envelopes PROPERTIES SKIP_RETURN_CODE 3)
+
+# WP-B (docs/175): the track list's sample names must be the library rows the snapshot's OWN directory
+# loads. Measured on the pre-fix tree: the title join took the FF5 table first, so 9 of the 166 FF6
+# fixtures carried the wrong game's names (106 Fanfare / 124 / 303 / 316 ...), and 14 more had no usable
+# title at all (999 Train has an EMPTY ID666 title, 216 uh is `"??"`, and the union captures
+# 314b/314c, 315b, 3.15, 999 Strong Wind join no single ROM song title), so their lists fell back to the
+# FF7 catalogue. This gate names the cited fixtures' expected ordinals and checks, corpus-wide, that
+# every loaded row's name IS that row's library name (content-keyed from the DIR page). Fixture-backed:
+# exits 3 (CTest SKIP) when FF6SNES/ is absent.
+add_executable(ff6_name_join ff6_name_join.cpp)
+target_link_libraries(ff6_name_join PRIVATE akseq_core)
+target_compile_options(ff6_name_join PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_name_join PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_name_join COMMAND ff6_name_join)
+set_tests_properties(ff6_name_join PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE USER'S "the samples don't load correctly" HALF (2026-10-25): a lone FF5/FF6 `.spc` whose music samples sit
 # behind a gap in ARAM built a slot bank holding ONLY the eight resident SFX slots, because the extractor took
@@ -1779,7 +1810,7 @@ add_test(NAME track_consolidate COMMAND track_consolidate)
 add_executable(snes_echo snes_echo.cpp)
 target_link_libraries(snes_echo PRIVATE akseq_core)
 target_compile_options(snes_echo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-target_compile_definitions(snes_echo PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"" "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+target_compile_definitions(snes_echo PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"" "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"" "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME snes_echo COMMAND snes_echo)
 
 # THE FF4 (AKAO SNES V1) .spc OUTPUT ENCODER. The round-trip gate of docs/87 Section 6: a real FF4
