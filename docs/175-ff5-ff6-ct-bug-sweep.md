@@ -915,6 +915,50 @@ full of them.
    pass, but `akao_seq.cpp` still does not take it at decode (comment "NOT YET FIXED"); that is recorded in
    the table rather than changed here.
 
+### WP-H progress log — 2026-11-12, session 3: CT 102's CONTINUATION IS DECODED (residual 1 above is closed)
+
+**COMMIT `ec04b3dc`.** The session-1 log recorded the shape and stopped in front of it; this lands the
+decode. Every track of `CTSNES/102 Chrono Trigger.spc` carries a CT `$FA CpuControlledJumpV2` whose
+destination is the byte immediately after its `$F6` back-edge — the GAME's own exit into the bridge and
+ending. The walk now follows it.
+
+**WHAT WAS BUILT (measured shape only, so nothing else moves).**
+* `Ff6DecodeOptions::ctContinuation` (OFF by default) and `Ff6Track::ctExitDestinations` /
+  `ctContinuationRomAddress` / `ctLoopEndTick`.
+* The V4 walk: a CT `$FA` records its resolved destination (not taken — its condition is a GAME-CPU value).
+  When a track's `$F6` revisit finds an exit whose destination **equals the `$F6`'s own fall-through byte**,
+  the walk keeps the loop metadata, records `ctLoopEndTick` = the `$F6`'s tick, and CONTINUES at the exit
+  instead of ending the track; the coda's events are appended after the loop body. FF6/BSGAME and every CT
+  song without that exact shape are byte-identical (off by default; the shape is narrow).
+* The converter: a continuation track keeps `hasLoop`, and its in-stream `0xCA LoopAgain` is emitted **at
+  `ctLoopEndTick`** (the game's loop end) with the coda after it, instead of at the track's end.
+* The Player: a loop closed by a FOR-EVER back-edge does not continue into the events after it (the reader
+  returns for ever, so music after the close is unreachable from inside the loop). When any looping track
+  closes with `0xCA`, the loop range ends at that close; `0xC9 LoopUntil` keeps the existing "loop to the
+  music's end" rule. Without this the imported CT loop reported **1584..9456** (over the ending).
+* Enabled on BOTH CT routes — the `.spc`/ARAM decode and the cartridge decode — so they agree.
+
+**MEASURED (2026-11-12).** One pass, still the VGMTrans v1.3 oracle for the loop body: 820 notes, per-track
+72/120/53/52/324/79/52/68, endTick 4656. With the continuation: **1741 notes**, per-track
+**150/191/96/139/467/246/140/312**, endTick **9456**; ALL EIGHT tracks take their own exit (the marker list
+names two because markers dedupe by source byte); every track's loop closes with `0xCA` at tick **4656**;
+the ROM route's song 24 (byte-identical track region) gives the identical **1741/9456**. Player:
+straight-through plays to 9456 and finishes (`loopCount 0`); following ON loops **1584..4657** (the +1 is
+the player's inclusive end; asserted 4656..4657) and never over the ending.
+
+**NO ORACLE FOR THE ENDING, BY CONSTRUCTION.** The exit is a GAME-CPU event, so no capture ever plays the
+coda; the pins are therefore STRUCTURAL — the exit addresses, the decoded per-track counts, and the bounded
+`0xCA` close. A build that stopped at the `$F6` again fails two new `ct_snes` checks (coda present, `0xCA`
+still at 4656) and `loop_markers`' played-length check.
+
+**TESTS.** `ct_snes` re-baselined (3 one-pass pins, ROM song 24's note/tick, and the ROM percussion census
+328→619 hit(s) / 2→3 kit indices — the ending's third index measured): **655 checks / 0 failures**. Affected
+set `loop_markers, ff6_loop_player, loop_render, loop_regions, timeline_expand, ff6_loop_structure,
+ff6_opcode_widths, ff6_loop_break, pause_resume, ff6_spc_export, playback_window` → **11/11 Passed**.
+
+**REMAINING under WP-H.** The Markers-tab control + shell wiring (residual 2), FF4/FF5 marker emission
+(residual 3), native FF7 branch markers (out of scope), and the marker-density filter (residual 6).
+
 
 ## WP-I — CT PWM tuning + editable PWM settings (308 Undersea Palace)
 **Size: medium-large (one measurement + one feature).**
@@ -1282,10 +1326,10 @@ pushed to `origin/main` (HEAD `18717f68` at the time of writing).
    texture tracks give no single f0) — next is a one-note sustain probe per program with a `$C8` slide vs the
    oracle channel; (c) after doubling the take cycles the loop seam is 2 s-periodic at the measured
    9.3 %/cycle drift and no click metric has been run on it.
-3. **WP-H residuals** — the Markers-tab QCheckBox and the shell default-OFF wiring are NOT built (the core
-   `followSongLoops` option exists but the app's behaviour is unchanged); CT 102's continuation decode into the
-   bridge/ending is NOT decoded (measured shape + the exact two-line wiring recorded in the WP-H log);
-   FF4/FF5 marker emission not done; 186 markers on the FF6 ending need an opcode filter in the UI.
+3. **WP-H residuals** — CT 102's CONTINUATION IS DONE (`ec04b3dc`: the walk follows the game's `$FA` exit;
+   1741 notes / endTick 9456; loop stays `0xCA` at 4656; both CT routes; see the session-3 log). Still open:
+   the Markers-tab QCheckBox + shell default-OFF wiring (core `followSongLoops` exists, app behaviour still
+   unchanged), FF4/FF5 marker emission, and an opcode filter for the 186 markers on the FF6 ending.
 4. **WP-J wiring — DONE (session 2).** `decodeFf6SpcToFf7` now routes a CT effect capture through
    `decodeCtSnapshotSoundEffect` (the include + early branch); pinned in `ct_snes` section W [4b] and the
    `999 Ozzie Laugh` section V contract re-pinned to "decodes its own effect $6B". See the WP-J session-2
