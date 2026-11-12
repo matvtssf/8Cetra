@@ -1657,6 +1657,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   loopStartTick_ = 0;
   loopEndTick_ = 0;
   playbackSequence_.reset();
+  playbackSequenceBeforeVelocity_.reset();
   bakedBank_.reset();
   bakeReport_ = akseq::play::TargetBakeReport{};
 
@@ -1942,9 +1943,15 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // BOTH BRANCHES LIVE IN `prepareVelocityForPlayback`, because the Song List's sandbox preview builds its
   // own Player (an `.it` row, docs/148) and must apply the same law. One implementation is what keeps the
   // audition from playing a different mix than the load.
+  //
+  // THE COPY IS KEPT TWICE: the untransformed base is remembered for EXPORTS (`playbackSequenceBeforeVelocity`),
+  // because an export can choose a different output driver from the session's and must re-prepare the velocity
+  // law for ITS writer (docs/138 §4.6; the user's "converted to AKAO drivers it would be summed to the volume").
+  // Preparing from the already-transformed copy would double-apply the velocity when target and writer agree.
   if (noteVelocities_ != nullptr && !noteVelocities_->empty()) {
     const akseq::codec::akao::Sequence& base =
         playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    playbackSequenceBeforeVelocity_ = playbackSequence_;
     const bool velocityLane =
         playbackTargetDriverId_ == "it" || playbackTargetDriverId_ == "ffx";
     playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(

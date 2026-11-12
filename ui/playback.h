@@ -230,7 +230,7 @@ class Playback {
   void setChannelAllocation(akseq::config::ChannelAllocation allocation) { allocation_ = allocation; }
 
   // ===========================================================================================
-  // PER-NOTE VELOCITY (docs/138 §4.6) — the model's MATERIA extension, switched on for IT
+  // PER-NOTE VELOCITY (docs/138 §4.6) — the editor's extension, switched on for IT
   // ===========================================================================================
   //
   // WHY HERE AND NOT AT THE CALL SITES. The shell has ~40 `playback_.load(...)` call sites (open, an edit,
@@ -304,6 +304,15 @@ class Playback {
   // editing model, so "the exported sequence plays like the sequencer" is measured on the same events.
   [[nodiscard]] const akseq::codec::akao::Sequence* playbackSequence() const {
     return playbackSequence_.get();
+  }
+  // THE SAME PREPARED COPY, BEFORE THE PER-NOTE VELOCITY TRANSFORM (docs/138 §4.6). `playbackSequence()`
+  // above is the copy the Player walks, with velocity expanded for the SESSION's output target; an export can
+  // pick a DIFFERENT output driver, and its writer must receive the model prepared for ITS OWN velocity
+  // capability (lane-stamped for ffx, the table alongside for it, merged into volume/expression for every
+  // AKAO-shaped writer). This is the bake/bridge model before that last step; null when no copy was made, in
+  // which case the caller's own sequence is the base.
+  [[nodiscard]] const akseq::codec::akao::Sequence* playbackSequenceBeforeVelocity() const {
+    return playbackSequenceBeforeVelocity_.get();
   }
   // DYNAMIC-ENGAGEMENT STATE for the VU meters, forwarded from the Player: per-voice status (engaged,
   // live level, the track it serves, steals), the voice a track currently holds, and the notes the
@@ -912,6 +921,9 @@ void triggerMetronomeClick(int sound);
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
   std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequence_;
+  // The prepared copy BEFORE the velocity transform (see the getter above): kept so an export whose writer
+  // differs from the session's output target can re-prepare the velocity law for the writer it will use.
+  std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequenceBeforeVelocity_;
   // THE PER-NOTE VELOCITY TABLE THIS SESSION IS PLAYING (docs/138 §4.6). Null or empty means "no velocity
   // extension", so `load` hands the caller's sequence through unchanged. Set by the shell when an IT song
   // is opened and on every velocity edit; the expanded copy is built in `load`, never here, because the

@@ -1476,7 +1476,7 @@ architecture change. The waveform/phase are unmeasured and approximated (P6) [C/
 SSEQ notes carry a **u8 velocity 0..127** (measured ranges: CT 1..127, FF3 28..127, FF4 8..127; there
 are **no velocity-0 notes** in any corpus, and a note ends at its gate, not at a velocity-0 note-off)
 [M: `sseq.md` §8.2]. The AKAO model has **no per-note velocity**: per-note velocity in this project is a
-Materia extension (`NoteVelocities`, render-only), not an AKAO feature — docs/114 §5 and docs/93 §1 both
+editor extension (`NoteVelocities`, render-only), not an AKAO feature — docs/114 §5 and docs/93 §1 both
 record it, and docs/114 §4.1 lists velocity as deliberately not a node [C].
 
 The import therefore **bakes velocity into `0xA8` Expression at every note** (the same law as `D5`):
@@ -1741,7 +1741,7 @@ asking "why is that not a new tab?" must get an answer with a citation.
 | A1 | track volume `0xC1` | `0xA3` | Volume tab level nodes | docs/91; docs/114 §3.4's TOSE/Sony imports bake source volume into `0xA3` |
 | A2 | expression `0xD5` | `0xA8` | Volume tab level nodes | docs/91; docs/114 §3.4 (CC11 squared + velocity → `0xA8`) |
 | A3 | master volume `0xC2` | folded into `0xA3` | Volume tab | docs/114 §5: FF5/FF6 master volume both fold into per-track `0xA3` |
-| A4 | per-note velocity | baked into `0xA8` | Volume tab (ExpressionSet) | §4.6; docs/114 §4.1/§5 (velocity is a Materia extension, not a node) |
+| A4 | per-note velocity | baked into `0xA8` | Volume tab (ExpressionSet) | §4.6; docs/114 §4.1/§5 (velocity is an editor extension, not a node) |
 | A5 | pan `0xC0` | `0xAA` identity | Pan tab, PanSet | docs/77 §1 Pan row; docs/93 §3 |
 | A6 | transpose `0xC3` | `0xC0` identity | Pitch tab, TransposeSet | `f28e180`; docs/118 §12.2; reached only after B0 |
 | A7 | pitch bend `0xC4` (+`0xC5` consumed) | `0xC0`+`0xD8` pair | Pitch tab, TransposeSet + TuningSet | docs/114 §4 rank 2; docs/118 §12.2 (bend → transpose + residual) |
@@ -1843,7 +1843,7 @@ opcode, the law badge and the export sentence); `tests/effect_nodes` green [C: `
 | modulation **range** `0xCD` | folded into the depth operand the model stores; no model field, no honest node |
 | modulation **delay** on the pan LFO | the model's `0xBC` has no delay operand (docs/115 §1: "0xBC carries two operands"); a node would show a number the track does not have — reported D7 |
 | bend **range** `0xC5` | a scale factor consumed by the bend conversion; the model has no register; a node would be a constant with no model event |
-| **velocity** | the model has no per-note velocity; docs/114 §5 and docs/93 §1 record it as a Materia extension. Bake into `0xA8`, do not create a node for a field the export cannot carry |
+| **velocity** | the model has no per-note velocity; docs/114 §5 and docs/93 §1 record it as an editor extension. Bake into `0xA8`, do not create a node for a field the export cannot carry |
 | **master volume** `0xC2` | song-level; docs/114 §5's rule is bake into per-track `0xA3` (VolumeSet already shows it). A song-level node on a per-track tab would be a lie |
 | **priority/notewait/portamento-control/sweep** | no model field / no established law; (d) or n/e (D2/D3/D4) |
 

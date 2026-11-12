@@ -7629,25 +7629,18 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   // sequence slot is where the driver reads the song, an image-less model has no vma of its own, and
   // the prepared copy is const session state — so a local copy takes the address for the export.
   std::optional<akseq::codec::akao::Sequence> anchoredExport;
-  const akseq::codec::akao::Sequence* modelPtr = &exportSequence();
+  // PREPARED FOR THE WRITER, NOT THE SESSION TARGET (docs/138 §4.6): this path writes through ff7, so the
+  // per-note velocity is MERGED into Volume/Expression for this file even when the session auditioned the
+  // song through a velocity-capable driver. The copy is held here because `modelPtr` points into it.
+  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModelCopy =
+      exportSequenceForOutputTarget(psfOutputDriverId_);
+  const akseq::codec::akao::Sequence* modelPtr = exportModelCopy.get();
   if (modelPtr->length == 0 && modelPtr->vma == 0 && seq_.vma != 0) {
     anchoredExport = *modelPtr;
     anchoredExport->vma = seq_.vma;
     modelPtr = &*anchoredExport;
   }
   const akseq::codec::akao::Sequence& exportModel = *modelPtr;
-  {  // TEMP PROBE: per-track event counts and first opcodes of the export model
-    for (std::size_t t = 0; t < exportModel.tracks.size(); ++t) {
-      std::fprintf(stdout, "PROBE track %zu:", t);
-      int n = 0;
-      for (const auto& e : exportModel.tracks[t].events) {
-        std::fprintf(stdout, " %02X", e.opcode);
-        if (++n >= 16) break;
-      }
-      std::fprintf(stdout, " (events=%zu)\n", exportModel.tracks[t].events.size());
-    }
-    std::fflush(stdout);
-  }
   if (exportModel.length == 0) {
     const auto report = akseq::edit::exportSong(
         akseq::ui::songPath(hostPsf), exportModel, flattened_, akseq::ui::songPath(outPath),
@@ -7705,7 +7698,11 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   // sample outputting" (measured: SMRPG 101 bakes 16 samples from the bridged model, 1 from
   // this route's landed one). `exportSequence()` is the same read every other export route
   // takes — the 2026-11-05 PSF-route fix, which never reached this path.
-  request.sequence = &exportSequence();
+  // THE IT WRITER CONSUMES THE SIDE TABLE ITSELF: it must receive the UNTRANSFORMED model, with the table
+  // handed over below, or the accent would be counted twice (the writer also folds baked level events).
+  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+      exportSequenceForOutputTarget("it");
+  request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
   request.velocities = noteVelocities();
   request.instrumentModel = importedInstrumentModel_.get();
@@ -7766,7 +7763,11 @@ bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
     return false;
   }
   akseq::driver::OutputRequest request;
-  request.sequence = &exportSequence();
+  // THE N64 WRITER INVERTS THE MERGED FORM: its note bytes carry no velocity, so the per-note accent is
+  // written as the `0xA8` expression events its import's bake law reads back — the AKAO-shaped "merge" half.
+  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+      exportSequenceForOutputTarget("n64");
+  request.sequence = exportModel.get();
   request.sourceDriverId = currentDriverId_;
   request.title = exportTitleFallback().toStdString();
   // O1: the loaded document's own bytes are the byte-exact anchor when it still has them; the driver
@@ -7950,7 +7951,11 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // model when the session has one, so a headless export and the dialog path write what playback plays.
   // The raw `seq_` here is what shipped the N-SPC dialect to the FF7 writer — the user's "convert to the
   // FF7 output driver and export to PSF" produced files no AKAO decoder could read (measured 2026-11-05).
-  request.sequence = &exportSequence();
+  // THE PLUGIN WRITER'S OWN VELOCITY LAW, not the session target's (docs/138 §4.6): `it` takes the table,
+  // `ffx` the lane-stamped copy, and an AKAO-shaped plugin target the merged copy.
+  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+      exportSequenceForOutputTarget(std::string(driver->id()));
+  request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
   request.driverBase = driverBase;
   request.title = currentSongLabel();
@@ -8199,15 +8204,19 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
     if (close > 0) tagTitle = tagTitle.mid(close + 2);
   }
 
+  const std::string targetId = driverId.toStdString();
   akseq::driver::OutputRequest request;
-  request.sequence = &exportSequence();
+  // THE SNAPSHOT WRITER'S OWN VELOCITY LAW (docs/138 §4.6): the S-DSP format has no per-note velocity, so the
+  // accent is MERGED into the notes' Volume/Expression level for the file — the "summed when converted" half.
+  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+      exportSequenceForOutputTarget(targetId);
+  request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
   // same conversion playback applies, so a converted FF7 song's drums/slurs/legato are not dropped on export.
   request.sourceDriverId = driverId_;
   request.driverBase = baseBytes;
   request.title = tagTitle.toStdString();
-  const std::string targetId = driverId.toStdString();
   const bool sameSystem = driverId_ == targetId;
   const bool sourceIsSnesWriter = akseq::config::isSnesWriterDriverId(driverId_);
   const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(targetId);
@@ -8366,6 +8375,47 @@ const akseq::codec::akao::Sequence& MainWindow::exportSequence() const {
     return *prepared;
   }
   return seq_;
+}
+
+// THE EXPORT MODEL FOR A NAMED OUTPUT DRIVER (docs/138 §4.6). `exportSequence()` answers "what the Player is
+// playing", which is prepared for the SESSION's output target; an export can deliberately write through a
+// DIFFERENT driver from the Export dialog, and the writer must receive the model prepared for ITS OWN velocity
+// handling. The user's 2026-10-24 directive is the split, quoted in docs/138: velocity-capable writers keep it
+// (the IT writer consumes the side table through `OutputRequest::velocities`, the FFX writer's note operand
+// carries it), and every AKAO-shaped writer gets it MERGED into the note's Volume/Expression level - the
+// "summed to the volume when converted to an AKAO driver" half. Preparing from the UNTRANSFORMED copy (not
+// from `playbackSequence()`) also stops a velocity being applied twice when the session and export targets
+// agree.
+std::shared_ptr<const akseq::codec::akao::Sequence> MainWindow::exportSequenceForOutputTarget(
+    const std::string& outputDriverId) const {
+  // A CONSOLIDATED EXPORT IS ALREADY A MODEL COPY, built by the hardware-limit modal. Velocity entries are
+  // keyed by event offsets and a consolidation re-lays the tracks out, so no merge is attempted here - the
+  // writer gets exactly the model the dialog's report describes.
+  if (consolidationRequested_ && !consolidatedExportSeq_.tracks.empty()) {
+    return std::make_shared<const akseq::codec::akao::Sequence>(consolidatedExportSeq_);
+  }
+  // WHICH MODEL IS THE BASE. `playbackSequenceBeforeVelocity()` is the bake/bridge copy BEFORE the velocity
+  // transform; with a velocity table present and no such copy, the base is the caller's own sequence (the
+  // playback copy is already transformed). Without a velocity table the prepared copy IS the base.
+  const akseq::codec::akao::Sequence* base = playback_.playbackSequenceBeforeVelocity();
+  const bool hasVelocities = velocities_ != nullptr && !velocities_->empty();
+  if (base == nullptr && !hasVelocities) base = playback_.playbackSequence();
+  if (base == nullptr || base->tracks.empty()) base = &seq_;
+  if (!hasVelocities) {
+    return std::make_shared<const akseq::codec::akao::Sequence>(*base);
+  }
+  // WHICH FORM THIS WRITER TAKES.
+  //   * `it`  - the writer reads `OutputRequest::velocities` and writes Set Volume itself, so it must get the
+  //             UNTRANSFORMED model: a stamped or merged copy would double-apply the accent.
+  //   * `ffx` - the PS2 writer's note bytes come from the sequence, so stamp the lane exactly as the ffx
+  //             session law does.
+  //   * every other writer (FF7/FF8/FF9/SNES/N64) - MERGE into Volume/Expression, the directive's other half.
+  if (outputDriverId == "it") {
+    return std::make_shared<const akseq::codec::akao::Sequence>(*base);
+  }
+  const bool velocityLane = outputDriverId == "ffx";
+  return std::make_shared<const akseq::codec::akao::Sequence>(
+      akseq::ui::prepareVelocityForPlayback(*base, *velocities_, velocityLane));
 }
 
 bool MainWindow::outputTargetConsolidationRequested() const { return consolidationRequested_; }
@@ -18411,11 +18461,14 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 // loader half (SM64 structural locator / extracted-directory roles), so this file only installs the result
 // and imports the chosen member through the driver with `ImportOptions::sourceSlot`.
 //
-// THE SOURCE'S STATE IS THE SET, NOT ONE SONG. Opening a ROM lists every member in the Song List; clicking
-// another row re-imports that sequence into the same session — the NES/SNES model, with the catalogue
-// (`n64CollectionCatalog`) as the only list. Sequence 0 is the engine's SFX program on both ABIs (docs/165
-// §3.2, docs/166 §9.4), so the automatic first import is member 1 while one exists: a set that opened on
-// its engine program would look broken while being technically correct.
+// THE SOURCE'S STATE IS THE SET, NOT ONE SONG. Opening a ROM or a USF folder installs the set and raises the
+// Song List picker; NO SONG IS IMPORTED UNTIL THE USER ACCEPTS A ROW. That is what every other input driver
+// does — a SNES/NES image or a disc leaves the loaded document alone until a row is chosen — and the user's
+// 2026-11-11 report made the parity explicit: "it should be opening the sequencer tab after a song is
+// opened, it shouldn't open it when a ROM is opened ... all the input drivers must act the same". An earlier
+// round auto-imported the first MUSIC member ("something plays"); Sequence 0 is the engine's SFX program on
+// both ABIs (docs/165 §3.2, docs/166 §9.4), and `defaultN64SongMember` still answers that question for the
+// headless seam, but the interactive open no longer imports anything by itself.
 //
 // ONE SOURCE AT A TIME, INERT-BY-GATE. A source switch cannot leave this set answering for another source's
 // song: every list surface gates on `isN64SetOpen()`, which requires the session's `driverId_` to be "n64".
@@ -18458,11 +18511,12 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   n64SourceName_ = loaded.sourceName.empty() ? akseq::ui::pathUtf8(path.filename())
                                              : std::move(loaded.sourceName);
   n64AbiName_ = std::move(loaded.abiName);
-  // THE SESSION TARGET. `"n64"` is both the input driver id and the registered N64 output driver's id, so
-  // the same-id rule (registry.h) resolves the target without a special case; `applyOutputTarget` also
-  // re-points the Player's allocation policy and VU/budget surfaces.
+  // THE SESSION IDENTITY. `"n64"` is both the input driver id and the registered N64 output driver's id, so
+  // the same-id rule (registry.h) resolves the target without a special case. THE TARGET IS APPLIED WHEN A
+  // SONG LOADS (`loadN64ImportedSong`), not here: installing a source must not re-point the session's output
+  // driver while the previously loaded song is still the document — the SNES/NES/disc open routes leave the
+  // session exactly as it was until a row is accepted.
   driverId_ = "n64";
-  applyOutputTarget(outputTargetForLoadedSong(driverId_));
   // THE DOCUMENT VIEW shows the user's own file for a ROM (the native anchor, docs/167 §167.8.3) and the
   // loader-built set image for an extracted directory, which has no single file.
   setLoadedDocument(std::move(loaded.documentBytes), akseq::ui::pathText(path.filename()),
@@ -18510,7 +18564,6 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
     return;
   }
   const std::size_t songs = loaded.value.songs.size();
-  const std::string sourceName = loaded.value.sourceName;
   QString adoptError;
   if (!adoptN64Source(std::move(loaded.value), romOrSetPath, &adoptError)) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", adoptError.toStdString()}}));
@@ -18521,14 +18574,13 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
                                    {"songs", std::to_string(songs)},
                                    {"file", akseq::ui::pathUtf8(romOrSetPath.filename())}}),
                            8000);
-  // SOMETHING PLAYS. Member 0 is the engine's SFX program on both ABIs and the Zelda64 extraction also
-  // marks its program/macro blobs `.prg`, so the first MUSIC member is what `defaultN64SongMember` names —
-  // a set that opened on its engine program would look broken while being correct.
-  const int firstSong = defaultN64SongMember();
-  QString importError;
-  if (!openN64Song(firstSong, &importError) && !importError.isEmpty()) {
-    statusBar()->showMessage(uiText("status.load.failed", {{"detail", importError.toStdString()}}));
-  }
+  // NO SONG IS LOADED HERE, DELIBERATELY (user report 2026-11-11: "it should be opening the sequencer tab
+  // after a song is opened, it shouldn't open it when a ROM is opened ... all the input drivers must act the
+  // same"). Every other input driver's open route installs the source and raises the picker; the previously
+  // loaded document stays until a row is accepted. The removed alternative imported the first MUSIC member so
+  // "something plays", which replaced the document — and moved the app onto a rail tab — before the user had
+  // chosen anything. The first song (including the first music member, `defaultN64SongMember`) is loaded by
+  // the picker's accept path through `openN64Song`, exactly like a SNES/NES/disc row.
   // THE PICKER OPENS OVER THE SET, the same way a PSF folder's list does (user report 2026-11-10: "opening
   // a folder for MiniUSF and opening a rom doesn't open the open preview modal"). This is the ONE body both
   // the File card and the Open > Folder card reach for an N64 source, so both now raise the modal; the
@@ -18536,8 +18588,11 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   // (`n64SongListModalRequests_`) so a check can prove this path still asks for it.
   ++n64SongListModalRequests_;
   if (!suppressModals_) showSongListDialog(SongListDialog::Mode::N64);
-  // The Songs tab is surfaced by `loadN64ImportedSong`, the ONE adoption body, so the picker and the
-  // headless route land in the same state (and the preview branch makes every row audible).
+  // NO TAB IS OPENED HERE: the picker is the only surface an OPEN raises (the old auto-import also surfaced
+  // the Songs tab; that was the user's "full song list there AND the open preview" report, removed). Accepting
+  // a row lands on the Sequencer the way every other source's first load does — the no-song body is replaced
+  // through `updateLoadedState` — and the Songs tab is there when the user visits it (`previewPlaySong`'s N64
+  // branch makes every row audible).
 }
 
 // THE ONE ADOPTION BODY (docs/167 §167.7 rule 2: a sound effect and a song are the SAME document type). The

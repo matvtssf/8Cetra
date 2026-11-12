@@ -94,7 +94,7 @@ chip-global rather than per-track (SNES echo FIR/feedback, PS1 reverb preset).
 | Tremolo | `0xB8`, `0xB9`, `0xBA`, `0xDE` | arm/depth/slide/off typed nodes |
 | Reverb / Echo | `0xC2`, `0xC3` (switch); `0xEA`/`0xEB` make the row in use but are not drawn | ON/OFF switch; the depth is hidden by the user's 2026-10-19 decision (docs/92 §2) |
 | ADSR (in flight) | `0xAD`–`0xB3`, `0xB7`, `0xBB`, `0xBF` | discrete command rail, one typed node per envelope field |
-| Velocity | `NoteVelocities` side table (Materia extension, not AKAO) | per-note velocity lane |
+| Velocity | `NoteVelocities` side table (editor extension, not AKAO) | per-note velocity lane |
 | Sample Offset | `0xF2` / `0xA1` | switch: start at loop point |
 | Slur | `0xCC`, `0xCD` | switch |
 | Legato | `0xD0`, `0xD1` | switch |
@@ -362,7 +362,7 @@ it.
 | FF8 `FE 1C` key-adjust window (3 events, 2 songs) | FF8 | Semantics not established (docs/63 §63.4.4); not imported; not audio-effective in this Player. |
 | FF5/FF6 master volume (`$F8`, `$F4`) | FF5/FF6 | **song-level**; both converters fold it into per-track `0xA3` volume, which the Volume tab already draws (docs/77 §1). |
 | FF4 per-sample tuning table (ARAM `$FF00`) | FF4 | **instrument data**, uninterpreted (docs/77 §1). |
-| Per-note velocity | none — Materia extension | Already a tab (`EffectKind::Velocity`); not an AKAO feature at all (`effect_lanes.h`'s own note). |
+| Per-note velocity | none — editor extension | Already a tab (`EffectKind::Velocity`); not an AKAO feature at all (`effect_lanes.h`'s own note). |
 
 ---
 

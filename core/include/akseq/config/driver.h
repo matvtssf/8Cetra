@@ -720,7 +720,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // driver, that it carries 64 tracks, that vibrato/tremolo LFOs are translated, that volume/pitch
     // envelopes are baked into the sequence, that every sample lands in the sample list and every
     // instrument that uses them in the instrument list, that per-note Velocity arrives for IT (the model's
-    // Materia velocity extension, already implemented in `edit/effect_lanes.h`), and that it uses no
+    // per-note velocity extension, already implemented in `edit/effect_lanes.h`), and that it uses no
     // reverb.
     //
     // IT IS `Current` AND THE STATUS IS EARNED: this build has an input reader (`codec::it::readItFile` +

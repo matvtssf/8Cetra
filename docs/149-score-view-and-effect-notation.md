@@ -169,7 +169,7 @@ buildScoreLayout(sequence, options)
   ← tempo map (the same events the transport reads: 0xE8 / 0xE9 / FE 00 / FE 01 / SNES $D2/$F3/$F4 / NES tables)
   ← meter events (0xFD / FE 15) or the assumption in §3.2
   ← edit::effectLanes / effectNodes / modulationSpans   // §5, only for annotations
-  ← NoteVelocities (optional; .it/Materia only)
+  ← NoteVelocities (optional; .it only)
 ```
 
 Using the **model** timeline (one pass) rather than the unrolled one is what makes a printed page possible:
@@ -471,7 +471,7 @@ The opcode appears only in the inspector's citation, where being exact is the po
 | Tuning / transpose / octave | B (chip) | Tuning ±cents; transpose semitones; octave = EncodingOnly | Below staff / inspector | FF7 `D8/D9`, `C0/C1`, `A5–A7`; FF4 none; FF5 `E9`, `E7/E8`; FF6 `DB`, `D9/DA`; NES octave only |
 | Rate/pitch side-chains | C | "rate side-chain" chip | Effect strip | FF7 `D4–D7` only |
 | Reserved voices / allocation | C | Header/strip, production only | System state | FF8 `FE 10/11/1D/1E`; FF9 |
-| Velocity (non-AKAO) | A (derived) | Accent/dynamic | On note | `.it`, MIDI; Materia side table only |
+| Velocity (non-AKAO) | A (derived) | Accent/dynamic | On note | `.it`, MIDI; editor side table only |
 
 ### 5.5 Cross-driver normalisation — vibrato as the worked example
 

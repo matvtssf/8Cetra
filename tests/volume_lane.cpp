@@ -1,4 +1,4 @@
-// Akao Sequencer - the volume/expression lane's breakpoints, and the two Materia extensions built on the
+// Akao Sequencer - the volume/expression lane's breakpoints, and the two editor extensions built on the
 // same breakpoint shape: per-note VELOCITY (which AKAO does not have at all) and the PANBRELLO BAND (which
 // it does, as 0xBC/0xBD/0xBE).
 //
@@ -360,7 +360,7 @@ int main() {
             "and so does its end, which lands length ticks later");
     }
   }
-  // --- per-note velocity: a MATERIA EXTENSION, not an AKAO feature ---------------------------------
+  // --- per-note velocity: an EDITOR EXTENSION, not an AKAO feature ---------------------------------
   //
   // The user asked for "a velocity lane for the notation". AKAO has no per-note velocity - a note byte is
   // a pitch class and a duration and nothing else - so this is the editor's own state, and these checks

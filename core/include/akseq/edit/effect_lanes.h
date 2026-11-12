@@ -77,7 +77,7 @@ enum class EffectKind : std::uint8_t {
   // is the articulation's fields, which live in the bank this view does not hold, overridden one field at
   // a time by these commands.
   Adsr,
-  // A MATERIA EXTENSION, NOT AN AKAO FEATURE.
+  // THE EDITOR'S PER-NOTE VELOCITY EXTENSION, NOT AN AKAO FEATURE.
   //
   // There is no per-note velocity in AKAO: a note is one byte carrying a pitch class and a duration, and
   // the reference implementation hard-codes NOTE_VELOCITY = 127. The SPU shapes level with the
@@ -283,7 +283,7 @@ struct EffectLane {
                                                   const NoteVelocities* velocities = nullptr);
 
 // ---------------------------------------------------------------------------
-// Per-note velocity - a MATERIA EXTENSION (see EffectKind::Velocity)
+// Per-note velocity - the editor's extension (see EffectKind::Velocity)
 // ---------------------------------------------------------------------------
 
 // The per-note velocities the user has set, for the whole song.
@@ -365,7 +365,7 @@ class NoteVelocities {
 // only offsets anything looks up are loop points and branch targets, which are inside the sequence.
 //
 // THIS SEQUENCE IS FOR PLAYBACK ONLY. It is not encodable and must never be exported: the appended events
-// are Materia's, not AKAO's. A track with no non-default velocity is copied through UNCHANGED, event for
+// are the editor's, not AKAO's. A track with no non-default velocity is copied through UNCHANGED, event for
 // event, so a song nobody has touched renders exactly as it did before.
 [[nodiscard]] Sequence expandVelocityForPlayback(const Sequence& sequence,
                                                  const NoteVelocities& velocities);

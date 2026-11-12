@@ -12,7 +12,7 @@
 // The stack holds states, not deltas, so `current()` is always exactly what the app should be
 // showing; there is no replay to get out of step with.
 //
-// AND IT HOLDS THE VELOCITY TABLE, which is not part of the Sequence. A per-note velocity is a MATERIA
+// AND IT HOLDS THE VELOCITY TABLE, which is not part of the Sequence. A per-note velocity is the editor's
 // EXTENSION (AKAO has no velocity byte - see effect_lanes.h), so it lives in a side table, and a stack
 // that snapshotted only the sequence would undo a velocity drag by restoring a sequence that never
 // changed: the button would appear to do nothing, which is the "half a feature" this project keeps
@@ -92,7 +92,7 @@ class UndoStack {
  private:
   struct Entry {
     Sequence state;
-    // The Materia extension's per-note velocities, travelling with the state they belong to. Empty for a
+    // The editor's per-note velocity extension values, travelling with the state they belong to. Empty for a
     // front end that has no velocity table, which is every existing caller.
     NoteVelocities velocities;
     std::vector<Shift> shifts;

@@ -136,7 +136,7 @@ it) AND a `config::Sample`; every module instrument becomes a `config::Instrumen
 — the user's "all samples … sample list, all instruments that use those samples … instrument list".
 Full details in docs/142.
 
-### 4.6 The Velocity tab — the model's Materia extension, switched on for IT
+### 4.6 The Velocity tab — the editor's per-note velocity extension, switched on for IT
 
 The per-note velocity table already exists (`edit::NoteVelocities`, `EffectKind::Velocity`) and was
 deliberately left unused: "this front end has no velocity extension" (`ui/effect_lanes_view.cpp`), and the
@@ -146,6 +146,10 @@ note row maps to the note's velocity (→1..127, 127 when absent), and the resul
 snapshots, (b) passes it to `effectLanes`/`effectRack` so a **Velocity tab** appears, (c) applies it at
 render time, and (d) edits it by dragging in that lane. The user's ruling is that this is IT-only for now;
 imported MIDI velocity comes later after the semantics are refined.
+
+The tab was labelled **`Velocity (Materia)`** until 2026-11-11, after the application's old name. The owner
+removed the suffix: *"it's just confusing. If I have to ask what it is then a general user would have more of
+an issue with it"* — the extension is the editor's, and the tab says only what the user edits.
 
 **How the velocity reaches the audio (the user's directive of 2026-10-24, quoted by the driver round:
 "Velocity should be limited to the Impulse Tracker and the FF10 output drivers (all other drivers will
@@ -163,8 +167,13 @@ the OUTPUT target:
   Volume/Expression level on the render copy, exactly the directive's "merge it into the
   volume/expression levels" half.
 
-Both paths act on a playback-only copy: nothing about velocity is exportable. 127 = unity is never
-stamped, so an untouched note sounds bit-identically to a build without this path.
+Both paths act on a playback-only copy, so the DOCUMENT never gains a velocity byte. The side table is also
+never written as a format field — but an EXPORT does carry the result: the writer receives the model prepared
+for the writer that will actually run (`MainWindow::exportSequenceForOutputTarget`, 2026-11-11): `it` takes the
+table, `ffx` the lane-stamped copy, and every AKAO-shaped writer the MERGED Volume/Expression levels — the
+"summed to the volume when converted to an AKAO driver" half of the directive. (The earlier sentence here,
+"nothing about velocity is exportable", was true only of the table's own representation and is superseded.)
+127 = unity is never stamped, so an untouched note sounds bit-identically to a build without this path.
 
 ### 4.7 No reverb
 
@@ -309,7 +318,7 @@ velocity table" and shows no Velocity tab).
 * **Tab presence and drawing.** `refreshExpandedForViews` pushes the table into both lane views after the
   model (`setNoteVelocities`), because a lane is rebuilt from the model and pushing the table first would be
   erased. `refreshEffectRack` passes the table to `edit::effectRack`, whose Velocity row is in use exactly
-  when `hasAny(track)`; the rack then builds the "Velocity (Materia)" page, one bar per note, and its Main
+  when `hasAny(track)`; the rack then builds the "Velocity" page, one bar per note, and its Main
   summary lists it like any other in-use tab.
 * **Editing.** `EffectRackView::setVelocityEditHandler` is wired in `buildUi` to
   `MainWindow::commitVelocityEdit(track, noteEventOffset, velocity)`, which writes the table entry, then
@@ -319,8 +328,9 @@ velocity table" and shows no Velocity tab).
 * **Playback.** `Playback::load` splits by OUTPUT target per the user's 2026-10-24 directive: ffx/it keep
   velocity as the Player's own per-voice lane (`PlayerOptions::noteVelocityLane` +
   `stampNoteVelocityForLane` on the playback copy; 127/unity is not stamped); every other target merges it
-  into Volume/Expression with `edit::expandVelocityForPlayback`. Nothing about velocity is exportable, and
-  the model stays byte-clean.
+  into Volume/Expression with `edit::expandVelocityForPlayback`. The table is never a format field and the
+  model stays byte-clean; the merged result is what an AKAO-shaped export writer receives (§4.6, and
+  `MainWindow::exportSequenceForOutputTarget`, 2026-11-11).
 * **Undo/redo.** `undoEdit`/`redoEdit` restore the table together with the sequence (`undo_.velocities()`),
   so undoing a velocity edit brings back the value it replaced.
 * **Not in this round:** MIDI export's velocity column (the shell still passes no table to it; the user's
@@ -362,7 +372,7 @@ screenshots were looked at.
   own title, the IT driver in force, and reverb type 0 (the user's "No reverb is used in Impulse Tracker").
 * **Samples/Instruments.** `instruments=6 samples=6` with both headings populated (9.3).
 * **Velocity tab.** On the track that carries the volume column's values (track 8, 0-based 7; the importer
-  reports 312 entries there) the rack shows tab `Velocity (Materia)`, one lane, `values='313 notes velocity
+  reports 312 entries there) the rack shows tab `Velocity`, one lane, `values='313 notes velocity
   24..111'`. The shell's own check drives the handler a drag calls: entry 111 -> 32, one undo entry
   (0 -> 1), undo restores 111. Tracks with no velocity entries show no Velocity tab (the model's rule).
   A PSF document reports no table and no tab.

@@ -93,8 +93,12 @@ const char* effectKindName(EffectKind kind, EffectNameFamily family) {
       // by its initials; the pane and the lane labels spell the fields out.
       return "ADSR";
     case EffectKind::Velocity:
-      // The name says what it is rather than how it sounds: there is no AKAO effect here to name.
-      return "Velocity (Materia)";
+      // The name says what it is rather than how it sounds: there is no AKAO effect here to name. The tab used
+      // to read "Velocity (Materia)" after the application's pre-2026-10-06 name; the owner's ruling of
+      // 2026-11-11 removed it — "if I have to ask what it is then a general user would have more of an issue
+      // with it". A tab name must not need its own explanation: the extension is the editor's, the tab says
+      // what the user edits.
+      return "Velocity";
     case EffectKind::SampleOffset:
       return "Sample Offset";
     case EffectKind::Slur:
@@ -167,10 +171,10 @@ const char* effectKindName(EffectKind kind) {
 // can never appear for an N-SPC document, and neither can the AKAO Volume/ADSR command rails, because the
 // snapshot has no such commands: an N-SPC instrument's envelope lives in the bank, not in the stream.
 //
-// THE VELOCITY LANE IS NOT REPORTED for this driver: it is a Materia extension whose playback expansion
-// writes AKAO `0xA3`/`0xA8` events, which cannot go into a source-byte document without changing what the
-// N-SPC writer re-emits. Offering a tab that edits a side table no N-SPC render path applies would be the
-// fiction this model warns against.
+// THE VELOCITY LANE IS NOT REPORTED for this driver: it is the editor's per-note velocity extension whose
+// playback expansion writes AKAO `0xA3`/`0xA8` events, which cannot go into a source-byte document without
+// changing what the N-SPC writer re-emits. Offering a tab that edits a side table no N-SPC render path
+// applies would be the fiction this model warns against.
 
 namespace {
 

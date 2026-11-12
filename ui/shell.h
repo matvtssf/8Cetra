@@ -873,9 +873,11 @@ class MainWindow : public QMainWindow {
   // The N64 source is a ROM or an extracted set, and NEITHER is what the registered `n64` driver reads: a
   // loader builds the family's SET IMAGE first (`ui/n64_preview.h`'s `loadN64SetFromPath`), then the driver
   // imports the chosen song of it (`ImportOptions::sourceSlot`, the member-selection field added for this
-  // family). Open picker and Song List click both land in these shipping entry points; the `ForCheck` twin
-  // runs the identical route and returns the outcome instead of a status message, so a script cannot pass on
-  // a path the user does not take (AGENTS.md section 5's wiring rule).
+  // family). The interactive open (`openN64Rom`) installs the set and raises the picker WITHOUT importing
+  // anything - the other input drivers' open routes leave the loaded song alone until a row is accepted - and
+  // the picker's accept and a Song List click both land in `openN64Song`. The `ForCheck` twin imports a
+  // member directly and returns the outcome instead of a status message, so a script cannot pass on a path
+  // the user does not take (AGENTS.md section 5's wiring rule).
   void openN64Rom(const std::filesystem::path& romOrSetPath);
   bool openN64Song(int songIndex, QString* error = nullptr);
   bool openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
@@ -883,9 +885,11 @@ class MainWindow : public QMainWindow {
   // the same `ImportedSong` a song does, so the session cannot tell them apart). `sfxIndex` is the row's
   // position in `n64SfxRows_`; the decode itself is N7b's `decodeN64SoundEffect`.
   bool openN64SoundEffect(int sfxIndex, QString* error = nullptr);
-  // WHICH MEMBER AN OPEN IMPORTS FIRST: the first MUSIC member of the open set (SM64 member 1; a Zelda64
-  // `.prg` blob is skipped by name, and a ROM-located set — whose names are all `seq_<n>.aseq` — is probed
-  // with the ABI's own walker for the first member that decodes to notes). -1 only for an empty set.
+  // WHICH MEMBER THE HEADLESS OPEN SEAM IMPORTS FIRST: the first MUSIC member of the open set (SM64 member
+  // 1; a Zelda64 `.prg` blob is skipped by name, and a ROM-located set — whose names are all `seq_<n>.aseq` —
+  // is probed with the ABI's own walker for the first member that decodes to notes). -1 only for an empty
+  // set. The INTERACTIVE open no longer uses this: it raises the picker and imports nothing until the user
+  // accepts a row (parity with the other input drivers, user report 2026-11-11).
   [[nodiscard]] int defaultN64SongMember() const;
   // How many songs the opened set offers, which one the session imported, and their titles.
   [[nodiscard]] std::size_t n64SongCount() const { return n64Songs_.size(); }
@@ -1210,6 +1214,13 @@ class MainWindow : public QMainWindow {
   // it can") may replace the model with a consolidated one before a SNES export; this is the one read the
   // writer does, so a consolidation cannot be chosen and then ignored.
   [[nodiscard]] const akseq::codec::akao::Sequence& exportSequence() const;
+  // THE MODEL PREPARED FOR A NAMED EXPORT WRITER (docs/138 §4.6). The session's `exportSequence()` is prepared
+  // for the SESSION's output target, but the export dialog can choose a different one; this returns the
+  // bake/bridge model with the per-note velocity law re-applied for the writer that will actually run (the IT
+  // writer gets the untransformed model plus the table, FFX gets the lane-stamped copy, every AKAO-shaped
+  // writer gets the velocity MERGED into Volume/Expression - "summed to the volume when converted").
+  [[nodiscard]] std::shared_ptr<const akseq::codec::akao::Sequence> exportSequenceForOutputTarget(
+      const std::string& outputDriverId) const;
   [[nodiscard]] bool outputTargetConsolidationRequested() const;
   // WHAT THE HARDWARE-LIMIT MODAL SAID, and the merge report behind a consolidated export. The report names
   // every source track whose notes could not all be placed (docs/87 §3); the summary is the modal's own

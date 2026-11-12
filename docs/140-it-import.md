@@ -192,7 +192,7 @@ Four LFO families exist in IT.
 > `--selftest-ui`: `ff6_troian.it` track 1 reports rack tabs Main, Tempo, Markers, Volume, Pan, **Vibrato**, ADSR
 > (the Vibrato page is the model's own 0xB4/0xB5 rows, not a bake), track 4 adds Slur and Pitch Wheel; `Ff7ad2.it`
 > (the one corpus module with tremolo) reports a **Tremolo** page with its 32 depth nodes; track 8 of ff6_troian
-> shows the Velocity (Materia) tab. That is the user's "their own effects with their own tabs which we should be
+> shows the Velocity tab. That is the user's "their own effects with their own tabs which we should be
 > able to wire to", measured on the file the user runs rather than on the importer's model. Full ctest in
 > build-ui: 170/170; `selftests_all.ps1`: 16 run, 0 failed (en and ja ui-strings resolve).
 >
