@@ -1,5 +1,5 @@
 // GENERATED FILE -- do not edit by hand; edit tools/make_streamed_sample_table.py and re-run it.
-// GENERATED-PROVENANCE generator-sha256=7bc4ba47a14f5224c624fd97bb006b8fd7252f8e450ec51de422f1b4caacecf0 generators=tools/make_streamed_sample_table.py
+// GENERATED-PROVENANCE generator-sha256=7092aa824853b9e6100f3cd0005e717794f127504d80cd3f0671adaf8c86f92b generators=tools/make_streamed_sample_table.py
 //
 // WHAT THIS FILE IS FOR. The user's ruling for the driver-rewritten "pitched noise" instrument
 // is the PWM trade, verbatim: "we do it like we did the pulse width modulation. It only PLAYS in
