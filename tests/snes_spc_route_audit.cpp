@@ -284,7 +284,7 @@ void writeWav(const fs::path& path, const std::vector<std::int16_t>& pcm, std::u
 }
 
 void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int track, const fs::path& out,
-                int seconds = 20) {
+                int seconds = 20, bool ff5DepthRamp = false) {
   // track < 0 renders the FULL mix (nothing muted).
   akseq::play::PlayerOptions options;
   options.sampleRate = 44100;
@@ -328,6 +328,9 @@ void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int t
   }
   options.snesAdditivePitchSlide = true;
   options.snesPitchModulation = true;
+  // THE FF5-CLASS DRIVER'S VIBRATO DEPTH RAMP (docs/175 WP-D): the ff5 routes pass true so the
+  // oracle A/B renders through the same law the app plays. ff4/ff6/ct keep the instant depth.
+  options.ff5VibratoDepthRamp = ff5DepthRamp;
   // AKSEQ_DRY=1 renders with the S-DSP echo and the PS1 reverb both off, so (wet render - dry render) IS the
   // echo's contribution: the instrument for the echo-calibration audit.
   Sequence rendered = seq;
@@ -387,7 +390,7 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
     opts.useSampleIdsAsPrograms = true;
     auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
     if (!converted.ok()) return 8;
-    renderSolo(converted.value, bank, track, outDir / (stem + "_spc.wav"));
+    renderSolo(converted.value, bank, track, outDir / (stem + "_spc.wav"), 20, /*ff5DepthRamp=*/true);
     return 0;
   }
   if (game == "ff6" || game == "ct") {
@@ -507,6 +510,16 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
                     static_cast<int>(static_cast<std::int8_t>(ps.semitoneOperand)));
         if (++ds >= 2000) break;
       }
+      // THE RAW $D7/$D9 TRIPLES (docs/175 WP-D): the LFO operand ORDER question is answered by
+      // the bytes themselves -- which position carries the small delay-like value vs the rate.
+      int vs = 0;
+      for (const auto& ev : dtr.events) {
+        if (ev.opcode == 0xD7 || ev.opcode == 0xD9) {
+          std::printf("  raw $%02X t=%5d aram=%04X op1=%3d op2=%3d op3=%3d\n", ev.opcode, ev.tick,
+                      ev.address, ev.raw[0], ev.raw[1], ev.raw[2]);
+          if (++vs >= 2000) break;
+        }
+      }
     }
     if (t < converted.value.tracks.size()) {
       const auto& tr = converted.value.tracks[t];
@@ -564,7 +577,7 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
       if (!converted.ok()) return 5;
       const char* tag = pass == 0 ? "_rom" : "_spc";
       const std::string name = stem + (track >= 0 ? "_trk" + std::to_string(track) : "") + tag + ".wav";
-      renderSolo(converted.value, bank, track, outDir / name, seconds);
+      renderSolo(converted.value, bank, track, outDir / name, seconds, /*ff5DepthRamp=*/true);
     }
     return 0;
   }

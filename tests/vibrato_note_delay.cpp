@@ -403,6 +403,77 @@ int main() {
           "a seek back past the 0xD8 leaves no tuning applied (resetToFrame clears modulation)");
   }
 
+  // ---------------------------------------------------------------------------------------------
+  std::printf("[5] the FF5 depth RAMP: the swing GROWS in for three LFO cycles (docs/175 WP-D)\n");
+  {
+    // THE DEFECT THIS PINS. The user's report was "FF5 vibrato delay 2x too fast". The delay itself
+    // was already right (docs/58 raw ticks, and the ff5spc.asm handlers agree: `$07b7` stores the
+    // operand raw, `$0462` reloads it at note-on, `$0355` decrements it once per musical tick beside
+    // the note-duration counter). What was wrong is what happens AFTER the delay: the cartridge's
+    // amplitude routine `$0d17` annotates itself "envelope (3 cycles)" with the multipliers 1/4, 1/2,
+    // 3/4 then full, and our player jumped to full depth on the delay's expiry — so the full swing
+    // arrived in about a third of the cartridge's time, which is what the ear reports as "too fast".
+    //
+    // MEASURED on the spcplay oracle before this fix (Sealed Away, rate 20 = 5.3 Hz, delay 24):
+    // the swing reached 1/4 (9 cents) at the delayed onset, 1/2 (18) one period later and full
+    // (36) after three, while ours read 21 cents inside the first 100 ms and full by 0.3 s.
+    //
+    // WHAT THIS CATCHES: two renders of the SAME sequence, one with the flag and one without. With
+    // it the spread is small in the first LFO cycle and large by the fourth; without it every window
+    // measures the same. A build whose ramp is deleted, or whose ramp duration is not 3/rateHz,
+    // fails the ratio check. It does NOT verify the delay (section [1] does) and it does not verify
+    // that the SHELL SETS THE FLAG — that is `--selftest-songlist-preview`'s "ramp=" report.
+    Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 8192;
+    seq.size = 8192 - 0x10;
+    Track track;
+    track.offset = 0x20;
+    g_offset = 0x20;
+    // No delay (0 ticks) so the ramp is the only time-varying thing in the note, rate code 1 ->
+    // 5.3 Hz-ish, deep depth so the swing is easy to measure.
+    track.events.push_back(control(0xB4, 3, 0, 0, 1, 6));
+    track.events.push_back(control(0xB5, 1, 0, kDeepDepth, 0, 0));
+    track.events.push_back(note(0, 2000, 84));
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+
+    const auto renderWith = [&seq](bool ramp) {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = kSampleRate;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      options.loop = false;
+      options.ff5VibratoDepthRamp = ramp;
+      akseq::play::Player player(seq, options);
+      const std::size_t frames = static_cast<std::size_t>(4.0 * kSampleRate);
+      std::vector<std::int16_t> pcm(frames * 2, 0);
+      player.render(pcm.data(), frames);
+      return pcm;
+    };
+    const std::vector<std::int16_t> ramped = renderWith(true);
+    const std::vector<std::int16_t> instant = renderWith(false);
+
+    // One window per LFO cycle. The rate code 1 with shape 6 is 6.25 Hz (docs/82), a 0.16 s period,
+    // so these windows are the driver's four envelope steps.
+    const double w1 = pitchSpread(ramped, 0.10, 0.24);
+    const double w2 = pitchSpread(ramped, 0.28, 0.42);
+    const double w4 = pitchSpread(ramped, 0.62, 0.80);
+    const double i1 = pitchSpread(instant, 0.10, 0.24);
+    const double i4 = pitchSpread(instant, 0.62, 0.80);
+    std::printf("    ramped:  first cycle %.3f, second %.3f, fourth %.3f\n", w1, w2, w4);
+    std::printf("    instant: first cycle %.3f, fourth %.3f\n", i1, i4);
+
+    check(w4 > 3.0 * w1, "the depth grows across the envelope (fourth cycle far wider than the first)");
+    check(w2 > w1, "the second cycle is already wider than the first (the 1/2 step)");
+    // THE A/B THAT MAKES THIS A PIN RATHER THAN A SELF-CONSISTENT CHECK: the SAME early window, with
+    // and without the flag. The ramp must make it measurably flatter; a build that ignores the flag
+    // renders both identical (the old instant-depth render, which is the defect).
+    check(w1 < 0.5 * i1, "the flag makes the first LFO cycle measurably flatter than the instant render");
+    // and by the fourth cycle the two agree, so the flag only changes the GROWTH and not the depth.
+    check(std::fabs(w4 - i4) < 0.35 * i4, "once the envelope completes, the ramp render matches the instant one");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

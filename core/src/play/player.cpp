@@ -1964,22 +1964,25 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       // track's first note, 268 at a note's onset and 23 in a gap, and ZERO strictly inside a sounding
       // note (scratch/vib_census.py).
       m.vibratoDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
-      // THE FF5-CLASS DRIVER'S DEPTH RAMP (docs/175 WP-D): the cartridge brings the depth up
-      // LINEARLY over ~2x(rate+1) RAW ticks after the phase zero — measured 0.53 s (Sealed Away)
-      // and 0.71 s (Lenna's Theme) on the spcplay oracle at rate 20, i.e. 40-45 ticks. The rate
-      // arrives converted to the model's code, so the raw operand is derived back through the law
-      // the conversion used (docs/58: ff5Hz = 111.1/(op+1)); the tick length comes from the tempo
-      // map at this cue, the same conversion every other tick-domain value here takes.
+      // THE FF5-CLASS DRIVER'S DEPTH RAMP (docs/175 WP-D): the envelope is THREE LFO CYCLES long,
+      // in four steps of 1/4, 1/2, 3/4 and full amplitude. That is the driver's own annotation of
+      // `$0d17` ("calculate vibrato/tremolo amplitude") in ff5spc.asm:
+      //
+      //   ; |       delay      envelope (3 cycles)                              |
+      //   ; |   |<--------->|<----->|<----->|<----->|<----->|<----->|<----->|  |
+      //   ; |                  1/4     1/2     3/4     full    full           |
+      //
+      // and the code matches it: `$0d17` takes the low bits of the LFO phase counter in `$34`, and
+      // bit 0 halves twice (`lsr a` twice = x1/4), bit 1 once (x1/2), bit 2 gives x3/4, clearing
+      // each as it goes; `$34 == 0` is the full amplitude. Measured against the spcplay oracle on
+      // Sealed Away and Lenna's Theme: the swing reaches 1/4 at ~0.35 s after the delayed onset,
+      // 1/2 at ~0.5 s, 3/4 at ~0.65 s and full at ~0.85 s — one LFO period per step, 3 periods in
+      // all (0.57 s at the corpus's 5.3 Hz), which is the "3 cycles" above.
+      //
+      // Ours used to jump straight to full depth the moment the delay expired, which reached the
+      // cartridge's full swing in half its time — the user's "FF5 vibrato delay 2x too fast".
       if (ff5VibratoDepthRamp_ && m.vibratoRateHz > 0.0) {
-        const std::int32_t tick = tickAtFrame(cue.frame);
-        const double tickSeconds =
-            std::max(secondsAtTick(tick + 1) - secondsAtTick(tick),
-                     1.0 / static_cast<double>(sampleRate_));
-        constexpr double kFf5LfoBaseHz = 111.1;  // docs/58, the constant ff5LfoRateToFf7 divides by
-        m.vibratoRampSeconds = 2.0 * (kFf5LfoBaseHz / m.vibratoRateHz) * tickSeconds;
-        std::fprintf(stderr, "vib-ramp: flag=%d rateHz=%.3f tick=%.5fs ramp=%.3fs\n",
-                     ff5VibratoDepthRamp_ ? 1 : 0, m.vibratoRateHz, tickSeconds,
-                     m.vibratoRampSeconds);
+        m.vibratoRampSeconds = 3.0 / m.vibratoRateHz;  // three LFO cycles
       }
       break;
     case CueKind::VibratoDepth:
@@ -2261,13 +2264,18 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
           ? baseReg
           : static_cast<double>(static_cast<int>(baseReg * 15.0) >> 8);
       const double depth16 = std::floor(d * factor / 128.0);
-      // THE FF5 DEPTH RAMP (docs/175 WP-D): the cartridge's vibrato GROWS into its swing over
-      // vibratoRampSeconds after the phase zero (measured linear 0.53-0.71 s at rate 20), so the
-      // excursion scales from nothing to full over that window. Every other driver renders 1.0
-      // here — the ramp field stays 0 and the render is byte-identical to before.
-      const double ramp = m.vibratoRampSeconds > 0.0
-                              ? std::clamp(vibratoSince / m.vibratoRampSeconds, 0.0, 1.0)
-                              : 1.0;
+      // THE FF5 DEPTH RAMP (docs/175 WP-D): the cartridge's vibrato GROWS into its swing over the
+      // driver's three-cycle envelope, in the QUANTISED steps `$0d17` produces (1/4, 1/2, 3/4,
+      // full — one step per LFO cycle) rather than as a straight line. Every other driver renders
+      // 1.0 here — the ramp field stays 0 and the render is byte-identical to before.
+      double ramp = 1.0;
+      if (m.vibratoRampSeconds > 0.0) {
+        // One step per LFO cycle: 1/4 during the first, 1/2 during the second, 3/4 during the
+        // third, full from the fourth on. The oracle's swing reaches 1/4 at the delayed onset,
+        // 1/2 one period later (0.19 s at 5.3 Hz), 3/4 the period after that, full after three.
+        const double step = std::floor(std::clamp(vibratoSince / m.vibratoRampSeconds, 0.0, 1.0) * 3.0);
+        ramp = std::clamp((step + 1.0) / 4.0, 0.0, 1.0);
+      }
       const double v = wave * 32768.0;
       double offsetUnits = std::floor(depth16 * v / 65536.0);
       if (offsetUnits >= 0.0) offsetUnits *= 2.0;
