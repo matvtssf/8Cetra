@@ -1109,6 +1109,39 @@ decays — the oracle's envelope — rather than the stale music's crescendo).
   the SNESAPU-vs-chipsynth looped-END-block disagreement (docs/135 section 6) still applies to
   loop-pitch questions.
 
+### WP-J progress log — 2026-11-12, session 2: THE APP WIRING IS LANDED (effect captures decode as their effect)
+
+**THE MODULE'S ROUTE IS NOW THE IMPORT PATH.** `decodeFf6SpcToFf7` (the function every V4 `.spc` open,
+preview and convert-check calls) now reads the captured state first and returns the snapshot's own resident
+effect when `readCtSnapshotCapture` says the capture is an effect capture. The two additions the session-1
+log scoped are exactly what landed: the include, and the early branch before the music decode. Nothing else
+in the function changed; a music capture falls through unchanged.
+
+**FAILING PIN FIRST, THEN GREEN (tests/ct_snes.cpp section W, new [4b]).** On the module-but-no-wiring tree
+the pin measured two failures:
+* `W. THE IMPORT PATH returns the snapshot's resident sound effect...` -- the import's diagnostics did not
+  name effect `$00BD`;
+* `W. the import path's sequence IS the effect decode: 2 track(s) expected, got 6` -- the stale castle
+  theme. After the wiring: `ct_snes: 653 check(s), 0 failure(s)`.
+The same file's section V (`999 Ozzie Laugh`) was RE-PINNED with the new contract: it used to assert "the V4
+reader refuses the pure-SFX capture"; it now asserts the reader decodes the capture's OWN effect `$6B`
+(2 tracks, diagnostics naming it). The corpus count moved from "91 decoded, 1 sound-effect dump" to
+"92 decoded, 0 sound-effect dumps" -- the one dump that had no read path now has a correct one.
+
+**USER-VISIBLE RENDER, MEASURED (audit tool, rebuilt first -- the stale-binary trap again).**
+`snes_spc_route_audit wav ct "CTSNES/999 Ozzie Scream.spc" -1 ... 6` reports **2 track(s)** and its full mix
+per 250 ms is 749/827/853/867/854/761/579/432/320/234/167/124/92/26/3/0 -- the oracle channel-8 shape
+(1548/1747/1752/1817/1797/1627/1304/1032/813/616/478/352/241/66/22/8) i.e. loud at once and decaying to
+silence by ~4.25 s. The stale castle theme rendered the opposite, a 14->300 crescendo. The ~5 dB level and
+the less-noise-like centroid are the session-1 effect-decode residuals, unchanged by the wiring and named,
+not hidden here.
+
+**VERIFIED:** `pwsh tools\devbuild.ps1 -Target ct_snes,... -Test "ct_snes|..."`
+-> 5/5 Passed (`ct_spc_export`, `gate_snes_spc_route_audit`, `ct_sfx_oracle`, `ct_snes`, `ct_sfx_samples`;
+`ct_snes` 653 checks / 0 failures).
+
+**STILL OPEN under WP-J:** the 204 captured-state resume policy and its user-facing import/Markers setting
+(default "play from the song's start"); the effect route already fixes Ozzie Scream without that setting.
 
 ## WP-K — CT 999 Ozzie Laugh "clickclick click"
 **Size: small-medium.** Fixture: CTSNES/999 Ozzie Laugh.spc. Measure first: oracle vs ours;
@@ -1253,9 +1286,10 @@ pushed to `origin/main` (HEAD `18717f68` at the time of writing).
    `followSongLoops` option exists but the app's behaviour is unchanged); CT 102's continuation decode into the
    bridge/ending is NOT decoded (measured shape + the exact two-line wiring recorded in the WP-H log);
    FF4/FF5 marker emission not done; 186 markers on the FF6 ending need an opcode filter in the UI.
-4. **WP-J wiring** — two additions in `core/src/codec/snes/ff6_spc_encode.cpp` (an include, and an early
-   `readCtSnapshotCapture`/`decodeCtSnapshotSoundEffect` return at the top of `decodeFf6SpcToFf7`) plus the
-   user-facing import/Markers setting. The module, pins and measurements are all in.
+4. **WP-J wiring — DONE (session 2).** `decodeFf6SpcToFf7` now routes a CT effect capture through
+   `decodeCtSnapshotSoundEffect` (the include + early branch); pinned in `ct_snes` section W [4b] and the
+   `999 Ozzie Laugh` section V contract re-pinned to "decodes its own effect $6B". See the WP-J session-2
+   log. Still open under WP-J: the 204 captured-state resume POLICY + its import/Markers setting.
 5. **`driver_fit` (the one red gate; NOT on this list)** — root cause, proven by a git-worktree bisect: it
    passed at `6a495ba3` and fails from `7b67a2cc` (WP-B). WP-B correctly stopped FF6/FF4 snapshots from
    joining the wrong-game FF5 sample library; the FF4 EXPORT fallback bank

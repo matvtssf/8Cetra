@@ -3999,11 +3999,30 @@ void ctSfxCaptureIsNotFf4() {
   Check(!snes::ff4DriverImageInAram(aram),
         "the capture does NOT carry FF4's V1 driver image at ARAM $0C71, so it cannot be FF4 music");
 
-  // ---- 5. THE V4 READER ALREADY REFUSES IT BY NAME (the correct half that exists) ---------------------
+  // ---- 5. THE V4 READER DECODES THE CAPTURE'S OWN RESIDENT EFFECT (docs/175 WP-J, the app wiring) ------
+  //
+  // Before the WP-J wiring this image had NO read path: the V4 probe refuses its empty track region, and
+  // the FF4 preview branch misread the SFX data as eight FF4 tracks (the click train this file's header
+  // records). Now `decodeFf6SpcToFf7` -- the path open/preview/convert-check all take -- detects the effect
+  // capture from the CAPTURED STATE and decodes effect $6B from the snapshot's own resident bank; the
+  // file's own ID666 title ("Ozzie Laugh") IS that sound. "No sequence at all" and "a garbage click train"
+  // were the alternatives, so the assertion moved from "must refuse" to "must decode the right sound".
   const auto v4Decoded = snes::decodeFf6SpcToFf7(parsed.value);
-  Check(!v4Decoded.ok(),
-        "the V4 reader refuses the pure-SFX capture rather than decoding it as a song: " +
-            (v4Decoded.ok() ? std::string("it DECODED ").append(std::to_string(convertedNoteCount(v4Decoded.value))).append(" note(s)") : v4Decoded.error.detail));
+  Check(v4Decoded.ok(),
+        "the V4 reader decodes the pure-SFX capture's OWN captured effect, not the empty music region: " +
+            (v4Decoded.ok() ? std::string("ok") : v4Decoded.error.detail));
+  if (v4Decoded.ok()) {
+    bool namesEffect = false;
+    for (const std::string& line : v4Decoded.value.diagnostics) {
+      if (line.find("sound effect $006B") != std::string::npos) namesEffect = true;
+    }
+    Check(namesEffect,
+          "the decoded sequence names the snapshot's resident sound effect $6B (its diagnostics must say "
+          "so; the capture's dp $8E = $A4 is the stale cell)");
+    Check(v4Decoded.value.tracks.size() == 2,
+          "effect $6B decodes to its TWO captured streams (got " +
+              std::to_string(v4Decoded.value.tracks.size()) + " track(s))");
+  }
 
   // ---- 6. THE PIN: the FF4 V1 reader must refuse it too ------------------------------------------------
   //
@@ -4195,6 +4214,33 @@ void ctSnapshotGameState() {
     std::printf("W. effect $BD: %zu track(s), %zu note event(s)\n", effect.value.tracks.size(),
                 notes);
   }
+  // ---- 4b. THE IMPORT PATH RETURNS THE CAPTURE'S EFFECT (the app wiring) ------------------------
+  //
+  // THE MODULE ABOVE IS ONLY USER-VISIBLE IF THE PATH EVERY IMPORT TAKES USES IT. `decodeFf6SpcToFf7`
+  // is that path: ui/shell.cpp's V4 `.spc` open, preview and convert-check all go through it. Before
+  // the wiring this file decoded the snapshot's STALE music region -- measured, the castle theme is 6
+  // tracks / hundreds of events -- while the captured effect $BD is 2 tracks / 2 notes. This pin fails
+  // on a tree that has the module but not the wiring, which is the state docs/175 WP-J landed in.
+  if (effect.ok()) {
+    const auto imported = snes::decodeFf6SpcToFf7(sfxSnapshot.value);
+    Check(imported.ok(), "W. the import path decodes 999 Ozzie Scream" +
+                             (imported.ok() ? std::string() : ": " + imported.error.detail));
+    if (imported.ok()) {
+      bool saysEffect = false;
+      for (const std::string& line : imported.value.diagnostics) {
+        // The module prints the id through the file's own `hex16`, i.e. "$00BD" for effect $BD.
+        if (line.find("sound effect $00BD") != std::string::npos) saysEffect = true;
+      }
+      Check(saysEffect,
+            "W. THE IMPORT PATH returns the snapshot's resident sound effect, not the stale music "
+            "region (its diagnostics must name effect $BD)");
+      Check(imported.value.tracks.size() == effect.value.tracks.size(),
+            "W. the import path's sequence IS the effect decode: " +
+                std::to_string(effect.value.tracks.size()) + " track(s) expected, got " +
+                std::to_string(imported.value.tracks.size()) +
+                " (the stale castle theme decodes as 6 tracks)");
+    }
+  }
   // THE DISCRIMINATOR IS NOT A BLANKET "HAS A BANK": the 204 music snapshot carries the same resident
   // bank, and asking it for an effect must refuse (it was not captured while an SFX played).
   const std::vector<std::uint8_t> musicBytes = readFile(fixturePath("204 People Without Hope.spc"));
@@ -4204,6 +4250,18 @@ void ctSnapshotGameState() {
     Check(!refused.ok(),
           "W. the 204 MUSIC snapshot refuses effect decode by name (it is not an effect capture): " +
               (refused.ok() ? std::string("it DECODED a sequence") : refused.error.detail));
+    // AND THE SAME IMPORT PATH MUST NOT SWALLOW A MUSIC CAPTURE: the effect route is a property of the
+    // CAPTURE, not of this file's filename or of "some CT snapshot decoded".
+    const auto musicImported = snes::decodeFf6SpcToFf7(musicSnapshot.value);
+    bool musicSaysEffect = false;
+    if (musicImported.ok()) {
+      for (const std::string& line : musicImported.value.diagnostics) {
+        if (line.find("sound effect $") != std::string::npos) musicSaysEffect = true;
+      }
+    }
+    Check(musicImported.ok() && !musicSaysEffect,
+          "W. a MUSIC capture still imports as its music through the same path (the effect route must "
+          "not swallow it)");
   }
 
   // ---- 5. THE RENDER: the SFX's own shape, and the oracle A/B WAV when asked for ----------------

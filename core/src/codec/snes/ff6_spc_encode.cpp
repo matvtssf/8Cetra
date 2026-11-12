@@ -38,6 +38,9 @@
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the model tempo <-> BPM law (the CT pan inverse)
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the docs/46 ADSR tables, inverted here
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+// docs/175 WP-J: a CT `.spc` can be an EFFECT capture -- the module that reads that state and decodes the
+// snapshot's own resident effect (the branch this file's `decodeFf6SpcToFf7` runs before the music walk).
+#include "akseq/codec/snes/ct_snapshot_capture.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF6's hardcoded echo (docs/87 section 4)
 #include "akseq/play/lfo_forms.h"  // the model's LFO shape table: its LOOP LENGTH is part of the rate law
@@ -949,6 +952,19 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
 
 base::Result<akao::Sequence> decodeFf6SpcToFf7(const SpcSnapshot& snapshot,
                                                const Ff6ConvertOptions& options) {
+  // WHAT THIS CAPTURE ACTUALLY IS, BEFORE ANY SONG BYTES ARE READ (docs/175 WP-J, the app wiring). A
+  // `.spc` is a live APU, not only a song: `999 Ozzie Scream` was captured while the driver played
+  // resident EFFECT $BD (the ORACLE's whole render is DSP voice 8 only) and had silenced the music
+  // voices, so the music sequence region the file also contains is STALE state. The measured rule
+  // lives in the module (`readCtSnapshotCapture`: the resident effect bank validates, a live effect
+  // cursor lies inside one of a row's streams, the music voices are idle and silenced); this branch
+  // is only the wiring that makes the open/preview/convert-check path -- which all call this function
+  // -- use it. Before this, the same file played the stale castle theme the user reported, and the
+  // ct_snes section W pin measured exactly that (6 tracks of castle theme vs the effect's 2).
+  if (const base::Result<CtSnapshotCapture> capture = readCtSnapshotCapture(snapshot);
+      capture.ok() && capture.value.effectCapture) {
+    return decodeCtSnapshotSoundEffect(snapshot, capture.value.effectId);
+  }
   auto converted = decodeFf6AramSongToFf7(snapshot.aram(), options);
   if (!converted.ok()) return converted;
   // THE SONG'S OWN S-DSP ECHO REGISTERS, from the 128-byte block this container has and the bare-ARAM
