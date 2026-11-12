@@ -855,28 +855,52 @@ silenced state.**
    1404-1840, first audible at 0 ms in its solo render / 500 ms in the full-mix render after the
    pre-roll). The full mix equals the channel-8 solo plus the 0.5 s pre-roll.
 2. The snapshot state says why, in registers: **KON `$C0`** (voices 7,8 keyed), **NON `$80`** (the
-   S-DSP noise generator on voice 8), **ENDX `$2F`** (voices 1,2,3,4,6 ended), voices 1-6 volumes
-   **0/0** (the driver's own suppression), dp `$8E` = **`$BD`** = effect id, and the effect player's
-   cursors dp `$1E/$20` = **`$411C`/`$412F`** — both INSIDE effect `$BD`'s streams
-   (**`$4111`/`$4134`**, verified against the resident effect table at ARAM `$2F00`).
+   S-DSP noise generator on voice 8), **ENDX `$2F`** (voices 1,2,3,4,6 ended), voices 1-7 volumes
+   **0/0** (the driver's own suppression; voice 7 is keyed but silent, so exactly one voice sounds),
+   and the effect player's cursors dp `$1E/$20` = **`$411C`/`$412F`** — both INSIDE a resident effect
+   row's streams: row **`$BD`** = streams **`$4111`/`$4124`**, which the pack names **"Ozzie falling"**
+   (the file's ID666 title is "Ozzie Scream"). `dp $8E` reads `$BD` here, but it is the STALE
+   last-effect cell in general — WP-K measured the same cell stale on `999 Ozzie Laugh.spc` ($A4
+   "Enemy scream 4" while the cursors `$3817`/`$3835` name `$6B` "Evil laugh"; section WP-K below).
+   So the PLAYING row is derived from the live cursors, never from `dp $8E`.
 3. The resident CT effect bank is present in this snapshot at its documented home (table `$2F00`,
    streams `$3300..$46FF`; 183 non-zero rows, every non-zero word inside the stream area — the same
    183 rows docs/130 section 1 measured on the cartridge). So the snapshot can decode its OWN effect
    with the synthetic machine state docs/130 section 5 established for the ROM route.
 4. `decodeCtSnapshotSoundEffect(999 Ozzie Scream)` decodes effect `$BD` from the snapshot's own
-   driver image + bank: **2 tracks** (the row's two streams), note events present, the effect
+   driver image + bank: **2 tracks** (the row's two streams) and **2 note events**, the effect
    player's measured echo (EDL 5, EFB `$41`, EVOL `$14`, FIR `$7F`) and the snapshot's MVOL. Ours
    currently decodes the stale music region instead (**6 tracks, castle theme** — the user's
    report). The detection is not a blanket "has a bank": the three 204 music snapshots carry the
-   same resident bank and must NOT be treated as effect captures; the rule is bank validates AND
-   a playable row under dp `$8E` AND a cursor inside the stream area AND >= 6 voices silenced
-   (<= 2 keyed). Pinned in section W, including the negative (204 refuses effect decode by name).
+   same resident bank and must NOT be treated as effect captures. The measured rule is: resident
+   bank validates AND a live cursors names a row (that row is the id) AND **no music voice is keyed**
+   (`keyOnMask & $3F == 0`; the effect player owns voices 7,8) AND at least one voice is silenced.
+   The cursor half ALONE is not enough and the measurement says why: a music capture's two cursor
+   cells land inside some row's stream by coincidence (204 base `$3F64/$3F77` -> rows `$AE`/`$AF`;
+   `102 Chrono Trigger` -> `$4E`/`$4F`; Voice of Lavos `$46EF` -> `$F4`/`$FE`; Tyran Castle ->
+   `$01`/`$B5`), so the keyed-voice half is what rules those out. Pinned in section W, including the
+   negative (the 204 music snapshots refuse effect decode by name) and the WP-K cross-check
+   (`999 Ozzie Laugh` resolves to `$6B` from cursors, not `$A4` from the stale `dp $8E`).
+5. **A/B render (our decode vs the oracle).** Our decoded effect, rendered through the snapshot's own
+   slot bank (Player, 44.1 kHz, OneToOne, full song): rms per 250 ms **745/849/846/825/886/744/592/
+   434/325/229/176/123/94** — loud at once, decaying, ending at 3.35 s. The oracle channel-8 solo:
+   **1548/1747/1752/1817/1797/1627/1304/1032/813/616/478/352/241/66/22/8/0/0**, ending at 4.25 s,
+   spectral centroid 2219 Hz / flatness 0.254 (noise-like). The castle-theme route that was shipped
+   renders the OPPOSITE envelope: **14/33/41/76/88/87/111/149/172/243/257/300** per 250 ms (a
+   crescendo of music) with centroid 3633 Hz. So the fix's user-visible effect is measured: the
+   opening is now the effect's attack-and-decay on one voice, not music. Named residual: our level is
+   ~-4.9 dB below the oracle (596 vs 1047 overall rms) and the centroid is 1661 Hz vs 2219 Hz — the
+   effect's noise voice is the one thing the sequence decode + slot bank does not fully reproduce yet
+   (the oracle's whole render is the S-DSP noise generator on voice 8, NON `$80`).
 
 **LANDED (this session).** `ct_snapshot_capture.{h,cpp}`: `readCtSnapshotCapture` (per-track
 cursors, delta, DSP voice state, KON/KOFF/ENDX/NON/MVOL, effect bank validation, effect-capture
-decision), `ctSnapshotEffectBankOk` / `ctSnapshotEffectRow`, `decodeCtSnapshotSoundEffect`, and
-`ctCapturedPitchKey` (the captured pitch register -> model key law a resume policy needs). Pinned in
-`tests/ct_snes.cpp` section W; `ct_snes` green (see the WP-E1-style build/run command below).
+decision with the cursor-derived effect id), `ctSnapshotEffectBankOk` / `ctSnapshotEffectRow`,
+`decodeCtSnapshotSoundEffect`, and `ctCapturedPitchKey` (the captured pitch register -> model key law
+a resume policy needs). Pinned in `tests/ct_snes.cpp` section W. Verified: `pwsh -NoProfile -File
+tools\devbuild.ps1 -Target akseq_core,ct_snes -Test "^ct_snes$"` -> **1/1 Passed, ct_snes 647
+checks / 0 failures** (the section also renders the decoded effect and pins that it attacks then
+decays — the oracle's envelope — rather than the stale music's crescendo).
 
 **RESIDUAL / NOT LANDED (named, not hidden).**
 

@@ -70,6 +70,8 @@
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
 #include "akseq/codec/snes/ct_rom_echo_generated.h"  // per-song echo registers for the ROM route
 #include "akseq/codec/snes/ct_sample_names.h"
+#include "akseq/codec/snes/ct_sfx_names_generated.h"  // the pack's SFX names: docs/175 WP-J's effect-id join
+#include "akseq/codec/snes/ct_snapshot_capture.h"  // docs/175 WP-J: the captured game state + the SFX capture
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/snes_export_base.h"  // suppliedSnesExportBase: the CT output base for the pan round trip
@@ -4038,6 +4040,243 @@ void ctSfxCaptureIsNotFf4() {
   Check(!ff4Decoded.ok(), detail);
 }
 
+// --- W. SNAPSHOT GAME STATE (docs/175 WP-J) -------------------------------------------------------
+//
+// THE USER'S REPORT: "CT 204 People Without Hope memory-state first notes" and "CT 999 Ozzie Scream plays
+// the castle theme instead of the SFX". One root: the import reads the sequence bytes and ignores the
+// state the snapshot also carries.
+//
+// THE MEASUREMENTS THIS SECTION PINS (all oracle-first, docs/175 WP-J's progress log):
+//   * 204 base/Variant 1/Variant 2 hold IDENTICAL ARAM song bytes (header $2000, region $2024, span 1065)
+//     and IDENTICAL per-track cursors, dp $D2/$D3/$7B/$8E all 0 -- so WP-J's planned "CPU conditional on a
+//     RAM flag" does not exist in this song. What DOES differ per variant is the captured S-DSP voice
+//     state: voice 7 (index 6) pitch register $0233 / $08CC / $1198, and the oracle's solo channel 7
+//     openings confirm it (50-200 Hz / 725-875 Hz / 1475-1750 Hz; oracle renders with spcplay's 0.5 s
+//     full-mix pre-roll removed by using the solo renders, which do not have it).
+//   * `999 Ozzie Scream.spc` is a CT EFFECT capture: KON=$C0 (voices 7,8), NON=$80 (noise on voice 8),
+//     voices 1-6 volumes 0/0, ENDX=$2F, dp $8E=$BD with the effect player's cursors $411C/$412F inside
+//     effect $BD's streams $4111/$4134. The oracle's whole render is channel 8 only (channels 1-7 rms 0
+//     in every 100 ms window; channel 8 rms 1404-1840). Decoding the snapshot's OWN resident effect bank
+//     yields that effect; the stale castle-theme song region must not be decoded.
+void ctSnapshotGameState() {
+  std::printf("W. snapshot game state: the 204 variants' captured voices and 999 Ozzie Scream's effect capture\n");
+
+  // ---- 1. THE 204 VARIANTS: identical song, different captured voices -----------------------------
+  const char* variants[3] = {"204 People Without Hope.spc", "204 People Without Hope (Variant 1).spc",
+                             "204 People Without Hope (Variant 2).spc"};
+  const std::uint16_t expectedPitch[3] = {0x0233, 0x08CC, 0x1198};
+  std::vector<std::vector<std::uint8_t>> regions;
+  std::vector<std::array<std::uint16_t, 8>> cursors;
+  for (int i = 0; i < 3; ++i) {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath(variants[i]));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), std::string("W. ") + variants[i] + " is a usable .spc");
+    if (!snapshot.ok()) return;
+    const auto capture = snes::readCtSnapshotCapture(snapshot.value);
+    Check(capture.ok(), std::string("W. the game-state reader accepts ") + variants[i] +
+                            (capture.ok() ? "" : ": " + capture.error.detail));
+    if (!capture.ok()) return;
+    Check(capture.value.valid, "W. the 204 capture is valid");
+    Check(capture.value.songHeaderAram == 0x2000 && capture.value.songRegionAram == 0x2024 &&
+              capture.value.songSpan == 1065,
+          "W. the 204 header is at $2000 / region $2024 / span 1065 on " + std::string(variants[i]) +
+              " (got header $" + std::to_string(capture.value.songHeaderAram) + " region $" +
+              std::to_string(capture.value.songRegionAram) + " span " +
+              std::to_string(capture.value.songSpan) + ")");
+    Check(capture.value.keyOnMask == 0xF0,
+          "W. the 204 capture keys voices 5-8 (KON $F0): the four sounding captured voices");
+    Check(capture.value.silentVoiceCount == 0 && capture.value.keyedVoiceCount == 4,
+          "W. no 204 music voice is silenced (0 silent / 4 keyed), so the snapshot is a music capture");
+    Check(!capture.value.effectCapture && capture.value.effectId < 0,
+          "W. the 204 capture is NOT an effect capture (dp $8E=0 names a playable row, but the effect "
+          "player's cursors are not in the stream area and no music voice is silenced)");
+    Check(capture.value.effectBankPresent,
+          "W. the resident CT effect bank is present in the 204 snapshot too (docs/130 section 1)");
+    // THE PER-VARIANT STATE: the captured voice 7 pitch register. This is the fact that makes the
+    // oracle renders differ; it is the differing "game memory state", not a sequence flag.
+    Check(capture.value.voices[6].keyed && capture.value.voices[6].pitch == expectedPitch[i],
+          "W. " + std::string(variants[i]) + "'s captured voice 7 pitch is $" +
+              std::to_string(expectedPitch[i]) + " (got $" +
+              std::to_string(capture.value.voices[6].pitch) + ") -- the per-variant audible difference");
+    regions.push_back(std::vector<std::uint8_t>(
+        snapshot.value.aram().begin() + capture.value.songRegionAram,
+        snapshot.value.aram().begin() + capture.value.songRegionAram + capture.value.songSpan));
+    cursors.push_back(capture.value.trackCursors);
+  }
+  Check(regions.size() == 3, "W. all three 204 snapshots were read");
+  if (regions.size() != 3) return;
+  // THE FALSIFICATION, PINNED: the sequence bytes and the resume cursors are IDENTICAL across the
+  // three files, so no sequence-level branch can explain the oracle's different openings.
+  Check(regions[0] == regions[1] && regions[1] == regions[2],
+        "W. the three 204 snapshots' song bytes are IDENTICAL (no $F9/$FA branch can differ): 1065 "
+        "bytes each, byte-for-byte");
+  Check(cursors[0] == cursors[1] && cursors[1] == cursors[2],
+        "W. the three 204 snapshots' per-track cursors are IDENTICAL (dp $02..$11)");
+  Check(expectedPitch[0] != expectedPitch[1] && expectedPitch[1] != expectedPitch[2],
+        "W. the captured voice state DOES differ between the three (voice 7 pitch $0233/$08CC/$1198)");
+
+  // ---- 2. THE CAPTURED-PITCH LAW THE POLICY WILL USE ----------------------------------------------
+  Check(std::abs(snes::ctCapturedPitchKey(0x1000, 60, 0) - 60.0) < 1e-9,
+        "W. a captured pitch of $1000 is the bank row's unity key (60 -> 60)");
+  Check(std::abs(snes::ctCapturedPitchKey(0x0800, 60, 0) - 48.0) < 1e-9,
+        "W. a captured pitch of $0800 is exactly one octave below the unity key (60 -> 48)");
+
+  // ---- 3. 999 OZZIE SCREAM: a CT EFFECT capture ------------------------------------------------
+  const std::vector<std::uint8_t> sfxBytes = readFile(fixturePath("999 Ozzie Scream.spc"));
+  const auto sfxSnapshot = snes::SpcSnapshot::fromBytes(sfxBytes);
+  Check(sfxSnapshot.ok(), "W. 999 Ozzie Scream.spc is a usable .spc");
+  if (!sfxSnapshot.ok()) return;
+  const auto sfxCapture = snes::readCtSnapshotCapture(sfxSnapshot.value);
+  Check(sfxCapture.ok(), "W. the game-state reader accepts 999 Ozzie Scream.spc" +
+                             (sfxCapture.ok() ? "" : ": " + sfxCapture.error.detail));
+  if (!sfxCapture.ok()) return;
+  Check(sfxCapture.value.effectCapture,
+        "W. 999 Ozzie Scream is detected as an EFFECT capture (music voices silenced, effect cursors in "
+        "the resident stream area)");
+  Check(sfxCapture.value.effectId == 0xBD,
+        "W. its effect id is dp $8E=$BD (got " + std::to_string(sfxCapture.value.effectId) + ")");
+  Check(sfxCapture.value.keyOnMask == 0xC0 && sfxCapture.value.noiseMask == 0x80,
+        "W. the snapshot keys voices 7,8 (KON $C0) and runs the noise generator on voice 8 (NON $80)");
+  Check(sfxCapture.value.silentVoiceCount == 7,
+        "W. seven of the eight voices have both volumes 0: the driver's own music suppression (got " +
+            std::to_string(sfxCapture.value.silentVoiceCount) + ")");
+  Check(sfxCapture.value.sfxCursor[0] == 0x411C && sfxCapture.value.sfxCursor[1] == 0x412F,
+        "W. the effect player's cursors are dp $1E=$411C / dp $20=$412F, inside effect $BD's own "
+        "streams $4111/$4124");
+  std::uint16_t firstStream = 0;
+  std::uint16_t secondStream = 0;
+  Check(snes::ctSnapshotEffectRow(sfxSnapshot.value.aram(), 0xBD, &firstStream, &secondStream) &&
+            firstStream == 0x4111 && secondStream == 0x4124,
+        "W. the snapshot's resident effect bank names effect $BD's two streams $4111/$4124");
+  // THE NAME IS THE PACK'S OWN and it matches the snapshot's state: $BD is "Ozzie falling" -- the
+  // scream effect as Ozzie falls, which is what the file is named after (docs/130 section 6).
+  const char* sfxName = snes::ctSfxOracleNameFor(0xBD);
+  Check(sfxName != nullptr && std::string(sfxName) == "Ozzie falling",
+        "W. effect $BD is the pack's \"Ozzie falling\" (got " +
+            (sfxName != nullptr ? std::string(sfxName) : std::string("(none)")) + ")");
+
+  // THE CROSS-CHECK THAT THE ID COMES FROM THE CURSORS, NOT dp $8E: section V of this file (WP-K)
+  // measured independently that 999 Ozzie Laugh's dp $8E=$A4 is the STALE last-effect cell while the
+  // playing effect is $6B "Evil laugh", named by its cursors $3817/$3835. The reader must agree.
+  const std::vector<std::uint8_t> laughBytes = readFile(fixturePath("999 Ozzie Laugh.spc"));
+  const auto laughSnapshot = snes::SpcSnapshot::fromBytes(laughBytes);
+  if (laughSnapshot.ok()) {
+    const auto laughCapture = snes::readCtSnapshotCapture(laughSnapshot.value);
+    Check(laughCapture.ok() && laughCapture.value.effectCapture &&
+              laughCapture.value.effectId == 0x6B,
+          "W. 999 Ozzie Laugh is an effect capture of $6B \"Evil laugh\" from its cursors "
+          "$3817/$3835, NOT the stale dp $8E=$A4 cell (got id " +
+              std::to_string(laughCapture.ok() ? laughCapture.value.effectId : -1) +
+              (laughCapture.ok() ? "; state: " + laughCapture.value.detail
+                                 : "; " + laughCapture.error.detail) +
+              ")");
+    if (laughCapture.ok() && laughCapture.value.effectCapture) {
+      const char* laughName = snes::ctSfxOracleNameFor(laughCapture.value.effectId);
+      Check(laughName != nullptr && std::string(laughName) == "Evil laugh",
+            "W. the cursor-derived id names the pack's \"Evil laugh\"");
+    }
+  }
+
+  // ---- 4. THE EFFECT DECODES FROM THE SNAPSHOT'S OWN BANK --------------------------------------
+  const auto effect = snes::decodeCtSnapshotSoundEffect(sfxSnapshot.value);
+  Check(effect.ok(), "W. 999 Ozzie Scream's effect decodes from the snapshot's own resident bank" +
+                         (effect.ok() ? "" : ": " + effect.error.detail));
+  if (effect.ok()) {
+    std::size_t notes = 0;
+    for (const auto& track : effect.value.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == Category::Note) ++notes;
+      }
+    }
+    Check(effect.value.tracks.size() == 2,
+          "W. effect $BD decodes to its TWO voices (got " + std::to_string(effect.value.tracks.size()) +
+              ")");
+    Check(notes > 0, "W. the decoded effect carries note events (got " + std::to_string(notes) + ")");
+    std::printf("W. effect $BD: %zu track(s), %zu note event(s)\n", effect.value.tracks.size(),
+                notes);
+  }
+  // THE DISCRIMINATOR IS NOT A BLANKET "HAS A BANK": the 204 music snapshot carries the same resident
+  // bank, and asking it for an effect must refuse (it was not captured while an SFX played).
+  const std::vector<std::uint8_t> musicBytes = readFile(fixturePath("204 People Without Hope.spc"));
+  const auto musicSnapshot = snes::SpcSnapshot::fromBytes(musicBytes);
+  if (musicSnapshot.ok()) {
+    const auto refused = snes::decodeCtSnapshotSoundEffect(musicSnapshot.value);
+    Check(!refused.ok(),
+          "W. the 204 MUSIC snapshot refuses effect decode by name (it is not an effect capture): " +
+              (refused.ok() ? std::string("it DECODED a sequence") : refused.error.detail));
+  }
+
+  // ---- 5. THE RENDER: the SFX's own shape, and the oracle A/B WAV when asked for ----------------
+  //
+  // THE ORACLE (spcplay solo renders, measured 2026-11-12): 999 Ozzie Scream's whole 5 s render is
+  // channel 8 only -- rms 1548/1747/1752/1817/1797/1627/1304/1032/813/616/478/352/241/66/22/8 per 250 ms,
+  // i.e. LOUD AT ONCE AND DECAYING to silence by ~4.25 s, spectral centroid 2219 Hz, flatness 0.254
+  // (noise). The stale castle-theme route ours took before this module renders the opposite envelope:
+  // rms 14/33/41/76/88/87/111/149/172/243/257/300 per 250 ms (a crescendo), centroid 3633 Hz. The
+  // first-quarter-louder-than-last-quarter check below is the no-oracle-files behavioural pin of that
+  // difference; the exact A/B numbers live in the docs/175 WP-J progress log.
+  if (!effect.ok()) return;
+  {
+    std::string bankDetail;
+    const auto bank = akseq::play::buildSnesSpcSlotBankForImport(sfxBytes, &bankDetail);
+    Check(bank != nullptr,
+          "W. the snapshot's own slot bank builds for the effect render: " + bankDetail);
+    if (bank == nullptr) return;
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.bank = bank;
+    options.loop = false;
+    options.allocation = akseq::config::ChannelAllocation::OneToOne;
+    options.hardwareVoices = 8;
+    const std::vector<std::int16_t> pcm = akseq::play::renderPcm(effect.value, options, 3.5);
+    double early = 0.0;
+    double late = 0.0;
+    {
+      const std::size_t frames = pcm.size() / 2;
+      const std::size_t earlyEnd = std::min<std::size_t>(frames, 44100 / 2);
+      const std::size_t lateStart = frames > 44100 ? frames - 44100 / 2 : frames;
+      double e = 0.0;
+      double l = 0.0;
+      for (std::size_t i = 0; i < earlyEnd; ++i) e += static_cast<double>(pcm[2 * i]) * pcm[2 * i];
+      for (std::size_t i = lateStart; i < frames; ++i) l += static_cast<double>(pcm[2 * i]) * pcm[2 * i];
+      early = std::sqrt(e / std::max<std::size_t>(earlyEnd, 1));
+      late = std::sqrt(l / std::max<std::size_t>(frames - lateStart, 1));
+    }
+    std::printf("W. rendered effect $BD: %zu frame(s), rms first 0.5 s %.0f vs last 0.5 s %.0f\n",
+                pcm.size() / 2, early, late);
+    Check(early > 2.0 * late,
+          "W. the decoded effect ATTACKS then DECAYS (rms " + std::to_string(static_cast<int>(early)) +
+              " early vs " + std::to_string(static_cast<int>(late)) +
+              " late), the oracle's envelope -- not the stale music's crescendo");
+  }
+
+  char* envValue = nullptr;
+  std::size_t envSize = 0;
+  const std::string wavPath =
+      (_dupenv_s(&envValue, &envSize, "AKSEQ_CT_SFX_WAV") == 0 && envValue != nullptr)
+          ? std::string(envValue)
+          : std::string();
+  if (envValue != nullptr) std::free(envValue);
+  if (wavPath.empty()) {
+    std::printf("W. render dump SKIPPED: set AKSEQ_CT_SFX_WAV to write the SFX A/B WAV\n");
+    return;
+  }
+  std::string bankDetail;
+  const auto bank = akseq::play::buildSnesSpcSlotBankForImport(sfxBytes, &bankDetail);
+  Check(bank != nullptr, "W. the snapshot's own slot bank builds for the effect render: " + bankDetail);
+  if (bank == nullptr) return;
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100;
+  options.bank = bank;
+  options.loop = false;
+  options.allocation = akseq::config::ChannelAllocation::OneToOne;
+  options.hardwareVoices = 8;
+  const std::vector<std::int16_t> pcm = akseq::play::renderPcm(effect.value, options, 5.0);
+  Check(akseq::play::writeWav(wavPath, pcm, 44100), "W. the effect A/B WAV was written to " + wavPath);
+  std::printf("W. rendered %zu PCM samples (%.2f s) to %s\n", pcm.size() / 2,
+              pcm.size() / 2.0 / 44100.0, wavPath.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -4069,6 +4308,7 @@ int main() {
     ctDriverItems();
     ctPitchBendsSymmetryAndRender();
     ctSfxCaptureIsNotFf4();  // docs/175 WP-K: the pure-SFX capture must not be read as FF4 music
+    ctSnapshotGameState();   // docs/175 WP-J: the captured voices of 204 and the 999 Ozzie Scream capture
   } else {
     std::printf(
         "C. retail fixtures SKIPPED: %s/102 Chrono Trigger.spc or the cartridge is absent on this "

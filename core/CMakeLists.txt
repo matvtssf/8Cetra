@@ -193,6 +193,12 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # minor version: its own driver fingerprint, its own song table and its SFX table, found structurally
   # because the image has no SNES header. Read-only with respect to the FF6/CT paths above.
   src/codec/snes/akao_snes_rd_rom.cpp
+  # THE SNAPSHOT'S OWN GAME STATE (docs/175 WP-J). A `.spc` is a live APU, not only a song: this module
+  # reads the captured per-track cursors and S-DSP voice state, detects a CT EFFECT capture from the
+  # resident effect bank + the driver's effect id/cursors + the silenced music voices, and decodes that
+  # effect from the snapshot's own bank (the same synthetic machine state docs/130 section 5 built from
+  # the ROM). Read-only with respect to every other SNES path.
+  src/codec/snes/ct_snapshot_capture.cpp
   # The FF6 library's NAMES, read at run time from the manifest the user's namer writes. Kept out of the
   # generated table on purpose -- see the header: the table is facts, the names are the user's.
   src/codec/snes/ff6_sample_names.cpp
