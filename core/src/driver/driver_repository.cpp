@@ -8,8 +8,33 @@
 #include <fstream>
 #include <system_error>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace akseq::driver {
 namespace {
+
+std::filesystem::path appDirectory() {
+#ifdef _WIN32
+  std::wstring path;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    path.resize(static_cast<std::size_t>(MAX_PATH) * (attempt + 1));
+    const DWORD written = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (written == 0) break;
+    if (written < path.size()) {
+      path.resize(written);
+      std::filesystem::path exePath(path);
+      return exePath.parent_path();
+    }
+  }
+#endif
+  std::error_code ec;
+  return std::filesystem::current_path(ec);
+}
 
 template <class T>
 base::Result<T> failResult(base::Code code, std::string detail) {
@@ -32,6 +57,13 @@ bool isRegularFile(const std::filesystem::path& p) {
 
 std::filesystem::path libraryRootPath() {
   std::error_code ec;
+  // 1. Check beside executable first
+  const std::filesystem::path exeDir = appDirectory();
+  if (isDirectory(exeDir / "library")) {
+    return exeDir / "library";
+  }
+
+  // 2. Search upward from current working directory
   std::filesystem::path here = std::filesystem::current_path(ec);
   for (int depth = 0; depth < kMaxWalkDepth && !ec && !here.empty(); ++depth) {
     const std::filesystem::path candidate = here / "library";
@@ -40,7 +72,8 @@ std::filesystem::path libraryRootPath() {
     if (parent == here) break;
     here = parent;
   }
-  // Default to a folder beside current working directory
+  // Default to a folder beside executable or current working directory
+  if (!exeDir.empty()) return exeDir / "library";
   return std::filesystem::current_path(ec) / "library";
 }
 
@@ -84,6 +117,18 @@ bool hasGameCache(std::string_view gameId) {
     std::error_code ec;
     auto iter = std::filesystem::directory_iterator(bankDir, ec);
     if (!ec && iter != std::filesystem::directory_iterator()) return true;
+  }
+  // Also check if loose sample library or instrument json exists under library/banks/<gameId>.*
+  const std::filesystem::path rootBanks = libraryRootPath() / "banks";
+  if (isDirectory(rootBanks)) {
+    std::string prefix = std::string(gameId) + ".";
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(rootBanks, ec)) {
+      if (entry.is_regular_file(ec)) {
+        std::string filename = entry.path().filename().string();
+        if (filename.rfind(prefix, 0) == 0) return true;
+      }
+    }
   }
   const std::filesystem::path driverDir = driverDirectory(gameId);
   if (isDirectory(driverDir)) {

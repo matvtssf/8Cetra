@@ -18908,6 +18908,11 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
         activeSnesSongIndex_ = -1;
         activeSnesSfxRow_ = -1;
         driverId_ = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
+        if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+          std::string meta = "disc: " + sntpIsoScan_.volumeLabel;
+          std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
+          (void)akseq::driver::storeSoundBank(driverId_, metaBytes, "disc_manifest.txt");
+        }
         buildSntpIsoOffer(discPath);
         const std::string discName = sntpIsoScan_.volumeLabel.empty()
                                          ? std::string("SNTp disc")
@@ -18963,6 +18968,11 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   activeIsoMusicRow_ = -1;
   activeIsoSfxRow_ = -1;
   driverId_ = "ff7";
+  if (!akseq::driver::hasGameCache("ff7")) {
+    std::string meta = "disc: " + isoScan_.volumeLabel;
+    std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
+    (void)akseq::driver::storeSoundBank("ff7", metaBytes, "disc_manifest.txt");
+  }
 
   std::size_t musicCount = 0;
   std::size_t effectCount = 0;
@@ -33613,7 +33623,6 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
-
 
 
 
