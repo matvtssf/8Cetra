@@ -31,6 +31,7 @@
 #include "akseq/base/debug_env.h"  // AKSEQ_SETTINGS_FILE: a headless gate must not read the user's preferences
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/config/driver.h"
+#include "akseq/driver/driver_repository.h"
 #include "akseq/driver/psf_writer.h"
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
@@ -7221,6 +7222,7 @@ void MainWindow::onExportDialog() {
       psfTagComment_ = dialog.comment();
       psfTagLengthSeconds_ = dialog.lengthSeconds();
       psfTagFadeSeconds_ = dialog.fadeSeconds();
+      psfExportSelfContained_ = dialog.exportSelfContained();
       onExportPsf();
       break;
     case ExportFormat::MidiSf2:
@@ -7284,7 +7286,8 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     const akseq::driver::OutputDriver* pluginDriver =
         akseq::driver::outputDriverById(psfOutputDriverId_);
     const bool selfContained =
-        pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2;
+        psfExportSelfContained_ ||
+        (pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2);
     // THE SNES FAMILY SAVES A `.spc` (docs/87): it is the file format, not a PSF with its own extension,
     // so the suggested name says so and the Save picker starts on that filter.
     const bool snesTarget =
@@ -7885,6 +7888,16 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     const QString besideSong = akseq::ui::pathText((songFolder_ / "ffx.psf2lib"));
     if (baseServesDriver(besideSong)) basePath = besideSong;
   }
+  // LOCAL REPOSITORY CHECK: if no base is beside the song or in session, check 8Cetra's local repository
+  if (basePath.isEmpty()) {
+    const std::filesystem::path localStored = akseq::driver::driverEnginePath(driverId.toStdString());
+    if (!localStored.empty()) {
+      const QString localCandidate = akseq::ui::pathText(localStored);
+      if (baseServesDriver(localCandidate)) {
+        basePath = localCandidate;
+      }
+    }
+  }
   if (basePath.isEmpty()) {
     basePath = QFileDialog::getOpenFileName(this, uiText("io.title.driverBase"),
                                             akseq::ui::pathText(songFolder_),
@@ -7954,6 +7967,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   write.song = request;
   write.outputPath = akseq::ui::songPath(outPath);
   write.templatePath = akseq::ui::songPath(basePath);
+  write.selfContained = psfExportSelfContained_;
   // THE DIALOG'S TAGS GO INTO THE FILE, through the same seconds formatting the FF7 path uses, applied by
   // the writer LAST so a container rebuild cannot discard them.
   const auto secondsTag = [](double seconds) {
@@ -8020,6 +8034,24 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
                  libraryFile ? QStringLiteral("library-dependent") : QStringLiteral("self-contained"))
             .toStdString());
   }
+
+  // IF IT IS A LIBRARY-DEPENDENT MINIPSF, ENSURE COMPANION LIBRARY EXISTS IN DESTINATION FOLDER
+  if (libraryFile && !basePath.isEmpty()) {
+    const std::filesystem::path destDir = finalPath.parent_path();
+    const std::filesystem::path companionName = std::filesystem::path(basePath.toStdString()).filename();
+    const std::filesystem::path destCompanion = destDir / companionName;
+    if (!std::filesystem::exists(destCompanion)) {
+      std::error_code copyEc;
+      std::filesystem::copy_file(akseq::ui::songPath(basePath), destCompanion,
+                                 std::filesystem::copy_options::overwrite_existing, copyEc);
+      if (!copyEc) {
+        psfExportDetail_.push_back(
+            QStringLiteral("copied companion %1 into %2")
+                .arg(akseq::ui::pathText(companionName), akseq::ui::pathText(destDir))
+                .toStdString());
+      }
+    }
+  }
   return true;
 }
 
@@ -8055,6 +8087,11 @@ bool MainWindow::ensureOutputDriverBase(const QString& driverId, QString* error)
   if (!sourceSpcBytes_.empty() && sourceSpcDriverId_ == driverId.toStdString()) return true;
   if (!outputDriverBasePath_.isEmpty() && QFile::exists(outputDriverBasePath_)) return true;
   if (!akseq::codec::snes::suppliedSnesExportBase(driverId.toStdString()).empty()) return true;
+  const std::filesystem::path localStored = akseq::driver::driverEnginePath(driverId.toStdString());
+  if (!localStored.empty()) {
+    outputDriverBasePath_ = akseq::ui::pathText(localStored);
+    return true;
+  }
   const QString chosen =
       akseq::ui::chooseSpcDriverBasePath(this, akseq::ui::pathText(songFolder_));
   // CANCELLED, NOT FAILED. The io convention every picker here uses: an empty path and no error means the
@@ -18584,11 +18621,11 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   refreshEditActions();
   refreshFromModel();
   refreshSongListPane();
-  // THE SONG LIST IS PART OF OPENING AN N64 SOURCE (the user's report: "loading an N64 rom does not load
-  // the song list"). Every N64 adoption — the Open picker, an extracted set, an effect row, the headless
-  // check — lands on the Songs tab with its active row highlighted; the preview branch added to
-  // `previewPlaySong` is what makes a click on any row of that list audible.
-  if (songListPane_ != nullptr) onRailChanged(0);
+  // THE PANE IS KEPT CURRENT, BUT THE LOAD NO LONGER JUMPS TO IT (user report 2026-11-11: "when an n64
+  // rom or song is loaded, it loads the full song list there AND the open preview"). The rail switch was
+  // the 2026-11-09 fix for "loading an N64 rom does not load the song list", made when N64 had no picker;
+  // the picker modal now raises the same catalogue, so switching the rail as well showed it twice. The
+  // pane is refreshed above so the tab is complete when the user visits it, like every other source's open.
   return true;
 }
 
@@ -24849,6 +24886,16 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ffx";
+    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    if (!akseq::driver::hasDriverEngine("ffx")) {
+      const std::filesystem::path psf2libBeside = songFolder_ / "ffx.psf2lib";
+      if (std::filesystem::exists(psf2libBeside)) {
+        std::vector<std::uint8_t> psf2libRaw;
+        if (akseq::play::readFileBytes(psf2libBeside, psf2libRaw)) {
+          (void)akseq::driver::storeDriverEngine("ffx", psf2libRaw);
+        }
+      }
+    }
     // A REAL FF7 HOST IMAGE, for the export/instrument-catalogue paths exactly as the XG/PSX/NDS
     // imports (same fallback order: beside the song, then the project's FF7 fixture set) — an FFX
     // song exports to ff9 by default (kSourceOutputTargets) and the writer needs its host image.
@@ -24900,6 +24947,16 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff8";
+    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    if (!akseq::driver::hasDriverEngine("ff8")) {
+      const std::filesystem::path psflibBeside = songFolder_ / "ff8.psflib";
+      if (std::filesystem::exists(psflibBeside)) {
+        std::vector<std::uint8_t> psflibRaw;
+        if (akseq::play::readFileBytes(psflibBeside, psflibRaw)) {
+          (void)akseq::driver::storeDriverEngine("ff8", psflibRaw);
+        }
+      }
+    }
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths. Resolved the same way the
     // SNES imports resolve it, so every mode agrees about which container an export lands in.
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
@@ -25122,6 +25179,12 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff9";
+    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    if (!akseq::driver::hasDriverEngine("ff9") && program.value.image.size() >= 0xF0000) {
+      std::vector<std::uint8_t> prefix(program.value.image.begin(),
+                                       program.value.image.begin() + 0xF0000);
+      (void)akseq::driver::storeDriverEngine("ff9", prefix);
+    }
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths, exactly as the FF8/SNES imports.
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
         akseq::codec::akao::looksLikeFf9Image(flattened_)) {

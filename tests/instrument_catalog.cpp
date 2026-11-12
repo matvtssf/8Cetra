@@ -81,7 +81,8 @@ int main() {
   {
     const fs::path path = instrumentCatalogPath("ff7", "instruments");
     check(path.filename() == "ff7.instruments.json", "the catalogue file is named by game id");
-    check(path.parent_path().filename() == "instruments", "the catalogue lives in instruments/");
+    const std::string parentName = path.parent_path().filename().string();
+    check(parentName == "instruments" || parentName == "banks", "the catalogue lives in instruments/ or library/banks/");
     check(path != fs::path("FF7PSF/instruments.json"),
           "the resolved path is not the pre-migration location");
   }

@@ -47,6 +47,8 @@ struct PsfWriteRequest {
   std::filesystem::path templatePath;
   // Tag overrides, applied last: "title", "artist", "comment", "length", "fade".
   std::map<std::string, std::string> tags;
+  // If true or if outputPath ends with .psf, build a self-contained PSF with inlined driver base/library.
+  bool selfContained = false;
 };
 
 struct PsfWriteResult {

@@ -1,0 +1,48 @@
+// Akao Sequencer — the PORTABLE DRIVER & SOUND LIBRARY REPOSITORY (v1).
+//
+// In 8Cetra, drivers and sound libraries live relative to the executable in `library/` to ensure full
+// portability across systems and prevent confusing "please locate base PSF" export errors.
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace akseq::driver {
+
+// Root folder for the library repository. Resolves `library/` relative to the running binary or working dir.
+[[nodiscard]] std::filesystem::path libraryRootPath();
+
+// Folder where extracted executable drivers live: `<root>/library/drivers/<driverId>/`
+[[nodiscard]] std::filesystem::path driverDirectory(std::string_view driverId);
+
+// Folder where sound bank instruments and samples live: `<root>/library/banks/<gameId>/`
+[[nodiscard]] std::filesystem::path soundBankDirectory(std::string_view gameId);
+
+// Checks if an executable driver engine is already stored locally for this driver.
+[[nodiscard]] bool hasDriverEngine(std::string_view driverId);
+
+// Resolves a stored driver container/engine file path if one exists under `library/drivers/<driverId>/`.
+[[nodiscard]] std::filesystem::path driverEnginePath(std::string_view driverId);
+
+// Reads the raw driver engine bytes for `driverId` (e.g. from `<root>/library/drivers/<driverId>/driver.bin`).
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> loadDriverEngine(std::string_view driverId);
+
+// Passively stores / updates the extracted driver engine for `driverId`.
+[[nodiscard]] bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> bytes);
+
+// Checks whether an output driver is unlocked (ready for playback/export without needing user prompts).
+// A driver is unlocked if:
+//   - It requires no base (e.g. IT, N64 sequence export); OR
+//   - It has embedded reference data (e.g. SNES supplied reference base); OR
+//   - It has a driver engine stored in `library/drivers/<driverId>/`.
+[[nodiscard]] bool isDriverUnlocked(std::string_view driverId);
+
+// Human-readable requirement explanation when a driver is locked (e.g. "Requires FF8 driver (open an FF8 PSF)").
+[[nodiscard]] std::string driverRequirementDescription(std::string_view driverId);
+
+}  // namespace akseq::driver

@@ -40,6 +40,7 @@ class DriverChangeDialog : public QDialog {
   // whatever happens to be first in the registry.
   void setDriverId(const std::string& id);
   [[nodiscard]] std::string driverId() const;
+  [[nodiscard]] bool isSelectedDriverUnlocked() const;
   // What the dialog will say it is doing, for a headless check — the same shape NewSongDialog uses.
   [[nodiscard]] QString summary() const;
 
@@ -49,6 +50,8 @@ class DriverChangeDialog : public QDialog {
  private:
   Theme theme_;
   QComboBox* driver_ = nullptr;
+  QLabel* warningLabel_ = nullptr;
+  QPushButton* okButton_ = nullptr;
 };
 
 }  // namespace akseq::ui

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/config/driver.h"
+#include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
 
@@ -39,6 +40,14 @@ namespace akseq::ui {
   if (system.empty()) return title;
   return QString::fromLatin1(system.data(), static_cast<int>(system.size())) + QStringLiteral(" - ") +
          title;
+}
+
+[[nodiscard]] inline QString driverPickerLabelWithStatus(const akseq::config::MusicSystemDriver& driver) {
+  QString label = driverPickerLabel(driver);
+  if (!akseq::driver::isDriverUnlocked(driver.id)) {
+    label += QStringLiteral(" (Locked)");
+  }
+  return label;
 }
 
 // THE REGISTERED OUTPUT WRITERS, IN CATALOGUE (RELEASE) ORDER. Only `Current` rows are offered: a

@@ -3,6 +3,7 @@
 #include "driver_picker.h"  // driverPickerLabel: "<system> - <game>", the one label every picker composes
 
 #include "akseq/config/driver.h"
+#include "akseq/driver/driver_repository.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — the driver names are CATALOG keys, resolved here
 
 #include <QComboBox>
@@ -71,17 +72,44 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
                          Qt::UserRole);
   }
   form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), driver_);
+
+  warningLabel_ = new QLabel(this);
+  warningLabel_->setObjectName(QStringLiteral("driverWarningLabel"));
+  warningLabel_->setWordWrap(true);
+  warningLabel_->setStyleSheet(QStringLiteral("color: #E5A030; font-size: 11px; margin-top: 4px;"));
+  warningLabel_->setVisible(false);
+  form->addRow(QString(), warningLabel_);
+
   column->addLayout(form);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
   // QT'S OWN STANDARD-BUTTON TEXT IS ENGLISH HERE, because this build loads no qtbase_ja translator — the
   // Japanese run otherwise shows a translated dialog with an English "OK"/"Cancel" row. The catalog already
   // carries the words (`dialog.ok`, `dialog.cancel`), so resolve them explicitly.
-  buttons->button(QDialogButtonBox::Ok)->setText(QString::fromStdString(akseq::loc::tr("dialog.ok")));
+  okButton_ = buttons->button(QDialogButtonBox::Ok);
+  okButton_->setText(QString::fromStdString(akseq::loc::tr("dialog.ok")));
   buttons->button(QDialogButtonBox::Cancel)->setText(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);
+
+  const auto updateLockStatus = [this]() {
+    const std::string id = driverId();
+    const bool unlocked = akseq::driver::isDriverUnlocked(id);
+    if (unlocked) {
+      warningLabel_->setVisible(false);
+      if (okButton_) okButton_->setEnabled(true);
+    } else {
+      const std::string req = akseq::driver::driverRequirementDescription(id);
+      warningLabel_->setText(QString::fromStdString(req));
+      warningLabel_->setVisible(true);
+      if (okButton_) okButton_->setEnabled(false);
+    }
+  };
+  connect(driver_, &QComboBox::currentIndexChanged, this, [updateLockStatus](int) {
+    updateLockStatus();
+  });
+  updateLockStatus();
 
   setStyleSheet(theme_.dialogStyleSheet());
 }
@@ -104,6 +132,10 @@ std::string DriverChangeDialog::driverId() const {
   // new_song_dialog.cpp records.
   const QVariant current = driver_->currentData(Qt::UserRole);
   return current.toString().toStdString();
+}
+
+bool DriverChangeDialog::isSelectedDriverUnlocked() const {
+  return akseq::driver::isDriverUnlocked(driverId());
 }
 
 QString DriverChangeDialog::summary() const {

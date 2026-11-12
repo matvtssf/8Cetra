@@ -188,6 +188,31 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
         return fail(Code::CorruptHeader,
                     "writePsf: an Overlay output names no library; the file could not play");
       }
+      const bool makeSelf = request.selfContained || request.outputPath.extension() == ".psf";
+      if (makeSelf && !request.templatePath.empty()) {
+        auto chain = psf::loadChain(request.templatePath);
+        if (chain.ok()) {
+          auto flat = psf::flatten(chain.value);
+          if (flat.ok() && flat.value.loadVma <= 0x80100000u) {
+            const std::size_t overlayOffset = static_cast<std::size_t>(0x80100000u - flat.value.loadVma);
+            std::vector<std::uint8_t> fullImage = flat.value.image;
+            if (fullImage.size() < overlayOffset + output.bytes.size()) {
+              fullImage.resize(overlayOffset + output.bytes.size(), 0);
+            }
+            std::copy(output.bytes.begin(), output.bytes.end(),
+                      fullImage.begin() + static_cast<std::ptrdiff_t>(overlayOffset));
+            psf::Psf miniPsf;
+            miniPsf.header.version = psf::kPsf1Version;
+            miniPsf.exe = makeOverlayExe(output.bytes);
+            auto made = psf::makeSelfContained(miniPsf, chain.value.front(), flat.value, fullImage);
+            if (made.ok()) {
+              container = std::move(made.value);
+              output.form = OutputForm::TextImage;
+              break;
+            }
+          }
+        }
+      }
       container.header.version = psf::kPsf1Version;
       container.exe = makeOverlayExe(output.bytes);
       container.tags.set("_lib", output.libraryName);

@@ -2,6 +2,7 @@
 
 #include "akseq/config/driver.h"
 #include "akseq/codec/snes/snes_export_base.h"  // the reference snapshot the app supplies itself
+#include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
@@ -319,6 +320,19 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   system_->setObjectName(QStringLiteral("openCardBadge"));
   form->addRow(text("export.meta.system"), system_);
 
+  selfContainedCheck_ = new QCheckBox(QStringLiteral("Export as self-contained standalone file"), formCard);
+  selfContainedCheck_->setChecked(true);
+  selfContainedCheck_->setToolTip(QStringLiteral(
+      "Embeds driver and custom instruments into a single playable file (no missing _lib errors)"));
+  form->addRow(QString(), selfContainedCheck_);
+
+  lockWarning_ = new QLabel(formCard);
+  lockWarning_->setObjectName(QStringLiteral("exportLockWarning"));
+  lockWarning_->setWordWrap(true);
+  lockWarning_->setStyleSheet(QStringLiteral("color: #E5A030; font-size: 11px; margin-top: 4px;"));
+  lockWarning_->setVisible(false);
+  form->addRow(QString(), lockWarning_);
+
   // NO OUTPUT-DRIVER PICKER. The user's 2026-10-19 report: "in the export window 'Final Fantasy IV' has a
   // drop down. Why is Music System and Output driver listed? that is an artifact I don't want there. The
   // export of this song will be whatever driver is currently loaded." The Music-system row above names the
@@ -394,11 +408,31 @@ void ExportDialog::syncFormatLabels() {
       system_->setText(QString::fromStdString(akseq::loc::tr(row->title)));
     }
   }
+
+  const bool unlocked = isDriverUnlocked();
+  if (lockWarning_ != nullptr) {
+    if (unlocked) {
+      lockWarning_->setVisible(false);
+    } else {
+      const std::string req = akseq::driver::driverRequirementDescription(outputDriverId_.toStdString());
+      lockWarning_->setText(QString::fromStdString(req));
+      lockWarning_->setVisible(true);
+    }
+  }
+  if (okButton_ != nullptr && format() == ExportFormat::Psf) {
+    okButton_->setEnabled(unlocked);
+  }
+}
+
+bool ExportDialog::isDriverUnlocked() const {
+  return akseq::driver::isDriverUnlocked(outputDriverId_.toStdString());
+}
+
+bool ExportDialog::exportSelfContained() const {
+  return selfContainedCheck_ != nullptr && selfContainedCheck_->isChecked();
 }
 
 bool ExportDialog::exportAllowedForCheck() const {
-  // THERE IS NO BASE ROW TO GATE ON ANY MORE: the writers take the loaded snapshot, a remembered/
-  // `--driver-base` file or 8Cetra's supplied reference image, without asking in this modal.
   return true;
 }
 

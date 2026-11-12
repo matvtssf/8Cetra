@@ -2169,6 +2169,7 @@ class MainWindow : public QMainWindow {
   QString psfTagComment_;
   double psfTagLengthSeconds_ = -1.0;
   double psfTagFadeSeconds_ = -1.0;
+  bool psfExportSelfContained_ = false;
   // THE MAPPING-LATCH PROBE. `snesMappingProbe_` makes the mapping step record that it WOULD have asked
   // instead of exec()ing the modal (a script cannot click one), and the two counters are what
   // `snesMappingLatchReport` asserts: how many times it asked, and how many remembered mappings were

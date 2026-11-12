@@ -14,6 +14,7 @@ set(AKSEQ_CORE_SOURCES
   # built-ins register through the same API a third-party plugin uses, so the contract is exercised by
   # the project's own tests (docs/84).
   src/driver/registry.cpp
+  src/driver/driver_repository.cpp
   src/driver/builtin_inputs.cpp
   src/driver/builtin_outputs.cpp
   # THE PSF CONTAINER WRITER for driver output (docs/83 Section 6): a driver returns bytes plus a

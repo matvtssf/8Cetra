@@ -152,6 +152,12 @@ class ExportDialog : public QDialog {
   // base row and no gate; this stays for the checks that assert exactly that.
   [[nodiscard]] bool exportAllowedForCheck() const;
 
+  // Check whether the driver is unlocked for export.
+  [[nodiscard]] bool isDriverUnlocked() const;
+
+  // Whether to export as a self-contained PSF/SPC/USF or minified with companion library.
+  [[nodiscard]] bool exportSelfContained() const;
+
   // One line for `--report` and the headless check: what this dialog would export.
   [[nodiscard]] QString summary() const;
 
@@ -180,6 +186,8 @@ class ExportDialog : public QDialog {
   // id is kept so the format labels and the summary can still name the writer.
   QString outputDriverId_;
   QPushButton* okButton_ = nullptr;  // the OK button the (removed) base row used to gate
+  QLabel* lockWarning_ = nullptr;
+  QCheckBox* selfContainedCheck_ = nullptr;
   QCheckBox* includeSf2_ = nullptr;
   QSpinBox* length_ = nullptr;
   QSpinBox* fade_ = nullptr;

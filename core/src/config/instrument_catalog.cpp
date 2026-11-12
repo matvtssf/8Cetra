@@ -114,10 +114,12 @@ std::filesystem::path instrumentCatalogPath(std::string_view game, std::string_v
     const std::filesystem::path candidate = fileFor(dir, game, kind);
     if (isReadableFile(candidate)) return candidate;
   }
-  // 3. The working directory and its parents: `<ancestor>/instruments/<game>.<kind>.json`.
+  // 3. The library/banks/ or instruments/ directory in working directory and parents.
   std::error_code ec;
   std::filesystem::path here = std::filesystem::current_path(ec);
   for (int depth = 0; depth < kWalkDepth && !ec && !here.empty(); ++depth) {
+    const std::filesystem::path libBank = fileFor(here / "library" / "banks", game, kind);
+    if (isReadableFile(libBank)) return libBank;
     const std::filesystem::path candidate = fileFor(here / "instruments", game, kind);
     if (isReadableFile(candidate)) return candidate;
     const std::filesystem::path parent = here.parent_path();
