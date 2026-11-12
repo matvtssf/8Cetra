@@ -356,6 +356,62 @@ wrong downstream. **Acceptance:** onset delay matches the oracle within ~10 ms o
 at least 2 delay values; a generated table or unit law written down in a docs section.
 **Delegation note:** the user explicitly says ONLY the delay portions — do not retune rate/depth.
 
+### WP-D RESULT (2026-11-11): the delay was already right; the defect is the DEPTH RAMP
+
+**Method.** Solo-track renders both sides: oracle `spcplay.exe -wav -f -q -s 1` (channel 1 = track 0),
+ours `snes_spc_route_audit wav ff5 <spc> 0 <dir> <secs>`. Measurement script
+`scratch/ff5_stream/vib_onset.py` v3 — splits each sounding region at sustained >80-cent pitch steps
+(so a legato melody becomes one segment per note, not one per phrase) and requires a 2.5–10 Hz period
+before calling anything vibrato; a 60 ms gap split alone merged 7 notes into one "0.8 s delay".
+
+**The delay is correct.** Onset from key-on to first sustained deviation, seconds:
+
+| song | `$D7` delay operand | oracle | ours |
+|---|---|---|---|
+| 105 Lenna's Theme | 12 | 0.684–0.712 (5 notes) | 0.718 |
+| 116 Harvest | 12 | 0.408–0.414 (3 notes) | 0.416 |
+| 113 Sealed Away | 24 | ~0.30 (all segments) | ~0.30 |
+
+docs/58's raw-tick law stands, and ff5spc.asm confirms the unit three times: `$07b7` stores the
+operand RAW into `$0160+x`, `$0462` reloads it into `$0100+x` at key-on, and `$0355` decrements it
+once per musical tick beside the note-duration counter (a `setp` at `$0354` makes the direct-page
+`$00+x` accesses hit `$0100+x`). `$ba`/`$bb` gate only SFX channels. Operand order is
+(delay, rate, depth) — `$D7 12 20 201` on Lenna's, so no swap either.
+
+**What was actually wrong: the depth ADDS IN over three LFO cycles.** `$0d17` ("calculate
+vibrato/tremolo amplitude") annotates itself:
+
+```
+; |       delay      envelope (3 cycles)                                    |
+; |   |<--------->|<----->|<----->|<----->|<----->|<----->|<----->|         |
+; |                  1/4     1/2     3/4     full    full                   |
+```
+
+and its code matches: bit 0 of the phase counter halves twice (×1/4), bit 1 once (×1/2), bit 2 gives
+×3/4, each cleared as it is consumed; `$34 == 0` is full. Our player jumped to full depth the moment
+the delay expired, so the full swing arrived in about a third of the cartridge's time — which the ear
+reports as "the vibrato delay is 2× too fast" even though the *delay* was right.
+
+Depth envelope, cents p-p in 200 ms windows, 113 Sealed Away from note-on:
+
+| t (s) | 0.1 | 0.2 | 0.3 | 0.4 | 0.5 | 0.6 | 0.7 | 0.8 | 0.9 |
+|---|---|---|---|---|---|---|---|---|---|
+| oracle | 5 | 8 | 14 | 18 | 21 | 25 | 30 | 36 | 36 |
+| ours BEFORE | 22 | 32 | 33 | 33 | 33 | 33 | 33 | 33 | 33 |
+| ours AFTER | 8 | 9 | 14 | 16 | 24 | 25 | 31 | 33 | 33 |
+
+**Implementation.** `PlayerOptions::ff5VibratoDepthRamp` (default false → every other driver and
+every existing test byte-identical), set from `AkaoVersion::SnesV3` only (ff5/sd2) in
+`ui/playback.cpp::applySourcePitchPolicy` and in the snapshot preview in `ui/shell.cpp`. The player
+derives the ramp as `3.0 / vibratoRateHz` and applies the four quantised steps. Pin:
+`tests/vibrato_note_delay.cpp` section [5] (renders the same sequence with and without the flag;
+fails on a build that ignores it). The preview self-test now reports `ramp=` in its pitch-law line.
+
+**Still open in this area (out of WP-D's scope per the delegation note):** the saturated swing
+measures ~33 cents where the oracle reaches 36 — a residual in the depth LAW (`$0d17`'s
+`(amp*2+1)` magnitude against our bit-7 range law), and the tremolo has the same three-cycle
+envelope by construction from the same routine but was not measured.
+
 ## WP-E — Pitch-slide laws: FF5 $D5/$D6 (Musica octave bug), CT bends (Fall of Zeal)
 **Size: large. Two-linked.**
 **E1. FF5 $D5 as a pitch envelope (the recorded root cause).** The records already hold it: live
