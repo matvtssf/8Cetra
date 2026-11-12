@@ -174,6 +174,7 @@ class InstrumentPanel : public QWidget {
   // (PSX rules; see SampleViewPane::setLoopStartBlock for why the unit is the output mode's). The panel does
   // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
   void sampleLoopStartEdited(int sampleId, int block);
+  void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
 
  private:
   void rebuildList();

@@ -382,6 +382,11 @@ pane.samples = サンプル一覧
 sample.list.hint = サンプルをクリックすると表示します。上の鍵には、その鍵を担当するサンプル番号が出ます
 sample.loopStart = ループ開始
 sample.loopStart.hint = サンプルが繰り返し始める位置。16 バイト単位の SPU ブロック (PSX のリピート レジスタの単位) で指定します。SPC 出力モードでは S-DSP 自身の単位で数えます
+sample.pwm.title = クロノ・トリガー PWM パルス
+sample.pwm.dutyMin = 最小デューティ (%)
+sample.pwm.dutyMax = 最大デューティ (%)
+sample.pwm.lfoHz = LFO 周波数 (Hz)
+sample.pwm.updateHz = 更新周波数 (Hz)
 sample.list.more = さらに {hidden} 件
 sample.number = #{id}
 

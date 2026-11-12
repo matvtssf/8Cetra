@@ -551,6 +551,10 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   connect(sampleView_, &SampleViewPane::loopStartEdited, this, [this](int id, int block) {
     emit sampleLoopStartEdited(id, block);
   });
+  connect(sampleView_, &SampleViewPane::pwmPulseSettingsEdited, this,
+          [this](double minDuty, double maxDuty, double lfoHz, double updateHz) {
+            emit pwmPulseSettingsEdited(minDuty, maxDuty, lfoHz, updateHz);
+          });
 
   // THE PANE'S SLACK BELONGS AT THE BOTTOM. Every section above is sized to its content (the keyboard and
   // the strips by geometry, the key map by its row count); without this stretch the vertical space was

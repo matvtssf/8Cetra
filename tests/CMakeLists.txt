@@ -2155,6 +2155,11 @@ target_compile_definitions(ct_pwm_pitch PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOUR
 add_test(NAME ct_pwm_pitch COMMAND ct_pwm_pitch)
 set_tests_properties(ct_pwm_pitch PROPERTIES SKIP_RETURN_CODE 3)
 
+add_executable(pwm_ui_settings pwm_ui_settings.cpp)
+target_link_libraries(pwm_ui_settings PRIVATE akseq_core)
+target_compile_options(pwm_ui_settings PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME pwm_ui_settings COMMAND pwm_ui_settings)
+
 # NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF + SDAT/SSEQ/SBNK/SWAR input family. The
 # corpus measurement: the container's mapping law (the mini2sf u16 IS the INFO/SEQ record index; FF4's
 # empty record slots are exactly its missing indices), the SDAT/SSEQ decode census of all 724 sequences

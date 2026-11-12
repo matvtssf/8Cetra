@@ -338,6 +338,9 @@ class Playback {
   [[nodiscard]] bool finished() const;
 
   void setLooping(bool on);
+  void setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz);
+  [[nodiscard]] bool hasPwmPulse() const;
+  [[nodiscard]] std::optional<akseq::play::AkaoBank::PwmPulse> pwmPulse() const;
   [[nodiscard]] bool hasLoop() const;
   // THE UNROLLED MUSIC TIMELINE the Player actually schedules on: every counted 0xC8..0xC9 loop expanded
   // into the passes that play. Copied out of the Player at load, because the transport, the playhead and

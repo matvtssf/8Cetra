@@ -2377,6 +2377,31 @@ void Playback::setLooping(bool on) {
   if (player_ != nullptr) player_->setLooping(on);
 }
 
+void Playback::setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz) {
+  if (player_ != nullptr) player_->setPwmPulseSettings(dutyMin, dutyMax, lfoHz, updateHz);
+  if (bank_ != nullptr && bank_->pwmPulse.has_value()) {
+    // Keep the bank in step for project saving and reloads
+    auto mutableBank = std::make_shared<akseq::play::AkaoBank>(*bank_);
+    mutableBank->pwmPulse->dutyMin = dutyMin;
+    mutableBank->pwmPulse->dutyMax = dutyMax;
+    mutableBank->pwmPulse->lfoHz = lfoHz;
+    mutableBank->pwmPulse->updateHz = updateHz;
+    bank_ = std::move(mutableBank);
+    bankOverridden_ = true;
+  }
+}
+
+bool Playback::hasPwmPulse() const {
+  if (player_ != nullptr && player_->pwmPulse().has_value()) return true;
+  return bank_ != nullptr && bank_->pwmPulse.has_value();
+}
+
+std::optional<akseq::play::AkaoBank::PwmPulse> Playback::pwmPulse() const {
+  if (player_ != nullptr && player_->pwmPulse().has_value()) return player_->pwmPulse();
+  if (bank_ != nullptr && bank_->pwmPulse.has_value()) return bank_->pwmPulse;
+  return std::nullopt;
+}
+
 bool Playback::hasLoop() const { return player_ != nullptr && player_->hasLoop(); }
 
 bool Playback::looping() const { return player_ != nullptr && player_->looping(); }
@@ -2479,6 +2504,15 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // S-DSP-authored song's slides were produced by the additive law, so the same SOURCE-family rule decides
   // it; a PSX song keeps the historical ramp byte-identically.
   options.snesAdditivePitchSlide = isSnesAkaoFamily(sourceDriverId);
+  // AND THE FF5-CLASS DRIVER'S VIBRATO DEPTH RAMP (docs/175 WP-D, measured 2026-11-11 on the
+  // spcplay oracle): only the V3 driver (ff5/sd2) is measured to bring its vibrato depth in over
+  // ~2x(rate+1) raw ticks after the delay. V1/V4/N-SPC keep the instant depth until their own
+  // drivers are measured the same way.
+  {
+    const akseq::config::MusicSystemDriver* sourceDriver = akseq::config::driverById(sourceDriverId);
+    options.ff5VibratoDepthRamp = sourceDriver != nullptr &&
+                                  sourceDriver->akaoVersion == akseq::config::AkaoVersion::SnesV3;
+  }
   // AND WHETHER THE MODEL'S S-DSP ECHO IS THE EFFECT FOR THIS SESSION. The echo is the TARGET's
   // effect vocabulary: a SNES target (ff4/ff5/ff6/ct/sd2, and now the N-SPC writers actraiser/
   // actraiser2/smw/smas, whose bridge carries the snapshot's own echo) plays the snapshot's echo; a

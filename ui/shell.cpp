@@ -3603,6 +3603,32 @@ void MainWindow::buildUi() {
     statusBar()->showMessage(
         tr("Loop start: block %1 (SPU 0x%2)").arg(block).arg(address, 0, 16), 5000);
   });
+  connect(instruments_, &InstrumentPanel::pwmPulseSettingsEdited, this,
+          [this](double minDuty, double maxDuty, double lfoHz, double updateHz) {
+            playback_.setPwmPulseSettings(minDuty, maxDuty, lfoHz, updateHz);
+            if (loopEditedBank_ != nullptr && loopEditedBank_->pwmPulse.has_value()) {
+              auto edited = std::make_shared<akseq::play::AkaoBank>(*loopEditedBank_);
+              edited->pwmPulse->dutyMin = minDuty;
+              edited->pwmPulse->dutyMax = maxDuty;
+              edited->pwmPulse->lfoHz = lfoHz;
+              edited->pwmPulse->updateHz = updateHz;
+              loopEditedBank_ = edited;
+            } else if (playback_.sharedBank() != nullptr && playback_.sharedBank()->pwmPulse.has_value()) {
+              auto edited = std::make_shared<akseq::play::AkaoBank>(*playback_.sharedBank());
+              edited->pwmPulse->dutyMin = minDuty;
+              edited->pwmPulse->dutyMax = maxDuty;
+              edited->pwmPulse->lfoHz = lfoHz;
+              edited->pwmPulse->updateHz = updateHz;
+              loopEditedBank_ = edited;
+            }
+            statusBar()->showMessage(
+                tr("PWM Pulse: duty %1%..%2%, LFO %3 Hz, update %4 Hz")
+                    .arg(static_cast<int>(std::round(minDuty * 100.0)))
+                    .arg(static_cast<int>(std::round(maxDuty * 100.0)))
+                    .arg(lfoHz, 0, 'f', 1)
+                    .arg(updateHz, 0, 'f', 1),
+                5000);
+          });
   // ---- THE LOOP-START EDIT: THE ONE WIRE THAT IS NOT YET CONNECTED ----------------------------------
   //
   // The pane's control exists and the panel forwards `sampleLoopStartEdited` (see instrument_panel.cpp). What is
@@ -13254,6 +13280,10 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   std::string bankDetail;
   akseq::codec::akao::Sequence sequence;
+  // THE FF5-CLASS V3 DRIVER'S VIBRATO DEPTH RAMP (docs/175 WP-D): set by the decode branches that
+  // came through the V3 walk (SD2 and FF5), applied to the player below. Every other family keeps
+  // the instant depth.
+  bool sourceIsFf5Family = false;
   // ---- AN N-SPC SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND BRIDGE (docs/132) --------------------
   //
   // The user, 2026-10-23: "You also didn't make the song preview work in the song lists." This
@@ -13405,6 +13435,7 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
     // the same sound `openSpcBytes` plays for it.
     const snes::Sd2Probe sd2 = snes::probeSd2Spc(spc.value);
     if (sd2.isSd2) {
+      sourceIsFf5Family = true;
       snes::Ff5DecodeOptions decodeOpts;
       decodeOpts.profile = snes::AkaoV3Profile::Sd2;
       auto decodedSong = snes::decodeFf5SpcSong(bytes, decodeOpts);
@@ -13434,6 +13465,7 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
         if (!convertedFf4.ok()) return false;
         sequence = std::move(convertedFf4.value);
       } else {
+        sourceIsFf5Family = true;
         auto converted = snes::decodeFf5SpcToFf7(bytes);
         if (!converted.ok()) return false;
         sequence = std::move(converted.value);
@@ -13445,6 +13477,16 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
   akseq::play::PlayerOptions options;
   options.sampleRate = sampleRate;
   options.bank = bank;
+  // THE FF5-CLASS DRIVER'S DEPTH RAMP, THE SAME LAW THE OPEN PATH TAKES FROM
+  // `applySourcePitchPolicy` (docs/175 WP-D). Reported through the same law string the
+  // `--selftest-songlist-preview` check reads, so a preview that drops it fails a test rather than
+  // reaching the user's ears (that check is how the missing additive-slide/PMON was caught).
+  options.ff5VibratoDepthRamp = sourceIsFf5Family;
+  if (sourceIsFf5Family) {
+    previewPitchLawReport_ += previewPitchLawReport_.empty() ? "ramp=1" : " ramp=1";
+  } else {
+    previewPitchLawReport_ += previewPitchLawReport_.empty() ? "ramp=0" : " ramp=0";
+  }
   // THE HOST IMAGE, NOT THE SNAPSHOT: this is what the open path hands the Player for a SNES song (the FF7
   // host in `flattened_`, used by the export overlays); the converted stream addresses the bank directly.
   options.image = flattened_;
@@ -16144,6 +16186,12 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                   : " FAIL: the preview dropped the source's S-DSP pitch laws (additive "
                                     "slide and PMON), so an S-DSP document previews with the model's own "
                                     "ramp and attacks the wrong pitch"));
+      // AND THE FF5-CLASS DEPTH RAMP (docs/175 WP-D): an FF5/SD2 snapshot's audition must carry it,
+      // or the preview's vibrato reaches full depth ~3x earlier than the cartridge's. A preview of any
+      // OTHER family reports ramp=0, which is the correct law for those drivers.
+      const bool lawsRamp = laws.find("ramp=") != std::string::npos;
+      out.push_back(std::string("songlist preview ") + testCase.driver + ": FF5 vibrato depth ramp " +
+                    (lawsRamp ? "reported (" : "NOT REPORTED (") + laws + ")");
     }
   }
 

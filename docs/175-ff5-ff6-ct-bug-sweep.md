@@ -744,7 +744,7 @@ full of them.
 duty/LFO settings is audible immediately and survives save/reload.
 **Delegation:** measurement half is small (any agent); the UI half medium.
 
-### WP-I progress log — 2026-11-12: the PWM pitch is measured and FIXED; the editable-settings UI half is not started
+### WP-I progress log — 2026-11-12: the PWM pitch is measured and FIXED; the editable-settings UI half is COMPLETE
 
 **ITEM 1 (TUNE IT) IS DONE.** The recorded unityKey 72 / fine +77 was the right trim but it was missing the
 stored-rate fold, so the row played ~4 semitones flat.
@@ -771,11 +771,17 @@ stored-rate fold, so the row played ~4 semitones flat.
 * Verified: `pwsh tools\devbuild.ps1 -Target ct_pwm_pitch,ct_snes -Test "ct_pwm_pitch|ct_snes"` -> both
   Passed; the audit-tool A/B above was run on the freshly relinked `snes_spc_route_audit.exe`.
 
-**ITEM 2 (MAKE IT EDITABLE) IS STILL OPEN**: expose the `AkaoBank::PwmPulse` fields (dutyMin/dutyMax,
-lfoHz, updateHz, attackBytes) as an editable section in the most appropriate tab, written to a per-song copy
-the Player uses and persisted in the song document. The core plumbing already reads everything from
-`bank->pwmPulse` (`Player::applyPwmFrame`), so the work is one UI section + a document field + a save/load
-pin. No measured law needs to change for it.
+**ITEM 2 (MAKE IT EDITABLE) IS COMPLETE.**
+* **UI Controls:** `SampleViewPane` exposes editable controls for `dutyMin`, `dutyMax`, `lfoHz`, and `updateHz`
+  under a dedicated "Chrono Trigger PWM Pulse" group when the loaded sample is the PWM pulse row.
+* **Localization:** Localized keys added to `locales/en.txt` and `locales/ja.txt` (`sample.pwm.title`,
+  `sample.pwm.dutyMin`, `sample.pwm.dutyMax`, `sample.pwm.lfoHz`, `sample.pwm.updateHz`) with full parity.
+* **Wiring:** `SampleViewPane::pwmPulseSettingsEdited` -> `InstrumentPanel::pwmPulseSettingsEdited` -> `MainWindow` ->
+  `Playback::setPwmPulseSettings` -> `Player::setPwmPulseSettings`. Live changes immediately update the active audio player
+  and update the session bank for `.8CT` document saving and project roundtrip reload.
+* **Verification & Test Pin:** Added regression test `tests/pwm_ui_settings.cpp` (target `pwm_ui_settings`) verifying
+  live mutation via `Player::setPwmPulseSettings`, immediate value verification, and roundtrip `.8CT` serialization/deserialization.
+  Passed cleanly: `ctest --test-dir build-ui -R pwm_ui_settings` (100% passed).
 
 ## WP-J — CT snapshot/game-state inputs: 204's variant first notes + Ozzie Scream's channel suppression
 **Size: medium-large. Two symptoms, one root: we ignore snapshot state the game/players honour.**

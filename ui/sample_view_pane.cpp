@@ -150,6 +150,85 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
     loopRow->addStretch(1);
     waveColumn->addLayout(loopRow);
   }
+
+  // --- Chrono Trigger PWM Pulse settings (WP-I) ---
+  {
+    pwmBox_ = new QWidget(this);
+    pwmBox_->setObjectName(QStringLiteral("pwmBox"));
+    auto* pwmLayout = new QVBoxLayout(pwmBox_);
+    pwmLayout->setContentsMargins(0, metrics::kPad, 0, 0);
+    pwmLayout->setSpacing(metrics::kPad);
+
+    pwmTitle_ = new QLabel(pwmBox_);
+    pwmTitle_->setObjectName(QStringLiteral("pwmTitle"));
+    pwmTitle_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.title")));
+    pwmTitle_->setFont(theme_.uiFont(0));
+    pwmLayout->addWidget(pwmTitle_);
+
+    auto* grid = new QHBoxLayout();
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setSpacing(metrics::kPad);
+
+    // Duty Min %
+    pwmDutyMinLabel_ = new QLabel(pwmBox_);
+    pwmDutyMinLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.dutyMin")));
+    pwmDutyMinLabel_->setFont(theme_.uiFont(-1));
+    grid->addWidget(pwmDutyMinLabel_);
+    pwmDutyMinSpin_ = new QSpinBox(pwmBox_);
+    pwmDutyMinSpin_->setRange(0, 100);
+    pwmDutyMinSpin_->setKeyboardTracking(false);
+    grid->addWidget(pwmDutyMinSpin_);
+
+    // Duty Max %
+    pwmDutyMaxLabel_ = new QLabel(pwmBox_);
+    pwmDutyMaxLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.dutyMax")));
+    pwmDutyMaxLabel_->setFont(theme_.uiFont(-1));
+    grid->addWidget(pwmDutyMaxLabel_);
+    pwmDutyMaxSpin_ = new QSpinBox(pwmBox_);
+    pwmDutyMaxSpin_->setRange(0, 100);
+    pwmDutyMaxSpin_->setKeyboardTracking(false);
+    grid->addWidget(pwmDutyMaxSpin_);
+
+    // LFO Hz (x10)
+    pwmLfoLabel_ = new QLabel(pwmBox_);
+    pwmLfoLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.lfoHz")));
+    pwmLfoLabel_->setFont(theme_.uiFont(-1));
+    grid->addWidget(pwmLfoLabel_);
+    pwmLfoSpin_ = new QSpinBox(pwmBox_);
+    pwmLfoSpin_->setRange(1, 200);  // 0.1 .. 20.0 Hz
+    pwmLfoSpin_->setKeyboardTracking(false);
+    grid->addWidget(pwmLfoSpin_);
+
+    // Update Hz
+    pwmUpdateLabel_ = new QLabel(pwmBox_);
+    pwmUpdateLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.updateHz")));
+    pwmUpdateLabel_->setFont(theme_.uiFont(-1));
+    grid->addWidget(pwmUpdateLabel_);
+    pwmUpdateSpin_ = new QSpinBox(pwmBox_);
+    pwmUpdateSpin_->setRange(1, 240);  // 1 .. 240 Hz
+    pwmUpdateSpin_->setKeyboardTracking(false);
+    grid->addWidget(pwmUpdateSpin_);
+
+    grid->addStretch(1);
+    pwmLayout->addLayout(grid);
+
+    auto emitPwmChange = [this]() {
+      if (pwmSyncing_ || bank_ == nullptr || !bank_->pwmPulse.has_value()) return;
+      const double minDuty = static_cast<double>(pwmDutyMinSpin_->value()) / 100.0;
+      const double maxDuty = static_cast<double>(pwmDutyMaxSpin_->value()) / 100.0;
+      const double lfoHz = static_cast<double>(pwmLfoSpin_->value()) / 10.0;
+      const double updateHz = static_cast<double>(pwmUpdateSpin_->value());
+      emit pwmPulseSettingsEdited(minDuty, maxDuty, lfoHz, updateHz);
+    };
+
+    connect(pwmDutyMinSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, emitPwmChange);
+    connect(pwmDutyMaxSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, emitPwmChange);
+    connect(pwmLfoSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, emitPwmChange);
+    connect(pwmUpdateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, emitPwmChange);
+
+    pwmBox_->setVisible(false);
+    waveColumn->addWidget(pwmBox_);
+  }
   row->addLayout(waveColumn, 1);
 
   auto* listColumn = new QVBoxLayout();
@@ -203,6 +282,21 @@ void SampleViewPane::retranslate() {
   heading_->setText(QStringLiteral("  %1").arg(QString::fromStdString(akseq::loc::tr("pane.sample"))));
   if (listHeading_ != nullptr) {
     listHeading_->setText(QString::fromStdString(akseq::loc::tr("pane.samples")));
+  }
+  if (pwmTitle_ != nullptr) {
+    pwmTitle_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.title")));
+  }
+  if (pwmDutyMinLabel_ != nullptr) {
+    pwmDutyMinLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.dutyMin")));
+  }
+  if (pwmDutyMaxLabel_ != nullptr) {
+    pwmDutyMaxLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.dutyMax")));
+  }
+  if (pwmLfoLabel_ != nullptr) {
+    pwmLfoLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.lfoHz")));
+  }
+  if (pwmUpdateLabel_ != nullptr) {
+    pwmUpdateLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.updateHz")));
   }
   // The info line and the metadata carry NUMBERS the catalog composes sentences around, so they are rebuilt
   // rather than re-worded: `rebuild` re-resolves every key and re-derives the numbers from the same bank.
@@ -566,6 +660,22 @@ void SampleViewPane::rebuild() {
           .arg(QString::fromStdString(akseq::loc::tr("instrument.finetune")))
           .arg(art.fineTuneCents);
   updateMetadata();
+
+  // PWM Pulse UI visibility & sync: show when this bank has pwmPulse and selected sample is the PWM row
+  if (pwmBox_ != nullptr) {
+    const bool isPwm = bank_ != nullptr && bank_->pwmPulse.has_value() &&
+                       bank_->pwmPulse->startAddress == art.spuStart;
+    pwmBox_->setVisible(isPwm);
+    if (isPwm && bank_->pwmPulse.has_value()) {
+      pwmSyncing_ = true;
+      const auto& pulse = *bank_->pwmPulse;
+      if (pwmDutyMinSpin_ != nullptr) pwmDutyMinSpin_->setValue(static_cast<int>(std::round(pulse.dutyMin * 100.0)));
+      if (pwmDutyMaxSpin_ != nullptr) pwmDutyMaxSpin_->setValue(static_cast<int>(std::round(pulse.dutyMax * 100.0)));
+      if (pwmLfoSpin_ != nullptr) pwmLfoSpin_->setValue(static_cast<int>(std::round(pulse.lfoHz * 10.0)));
+      if (pwmUpdateSpin_ != nullptr) pwmUpdateSpin_->setValue(static_cast<int>(std::round(pulse.updateHz)));
+      pwmSyncing_ = false;
+    }
+  }
 }
 
 void SampleWave::paintEvent(QPaintEvent* event) {

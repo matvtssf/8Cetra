@@ -424,6 +424,11 @@ pane.samples = SAMPLES
 sample.list.hint = click a sample to show it; the keys above show the sample number that serves them
 sample.loopStart = Loop start
 sample.loopStart.hint = where the sample repeats from, in 16-byte SPU blocks (the PSX repeat register's unit; an SPC output mode will count the S-DSP's own unit instead)
+sample.pwm.title = Chrono Trigger PWM Pulse
+sample.pwm.dutyMin = Duty Min (%)
+sample.pwm.dutyMax = Duty Max (%)
+sample.pwm.lfoHz = LFO Rate (Hz)
+sample.pwm.updateHz = Update Rate (Hz)
 sample.list.more = {hidden} more below
 #. Shown when the pane cannot hold every sample the bank has.
 sample.number = #{id}

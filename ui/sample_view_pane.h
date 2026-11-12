@@ -122,6 +122,7 @@ class SampleViewPane : public QWidget {
   // The user moved the loop-start control. `block` is an SPU 16-byte block index. The caller owns the bank,
   // so it applies this and re-keys playback; the pane only reports the intent.
   void loopStartEdited(int articulationId, int block);
+  void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
 
  private:
   void rebuild();
@@ -157,6 +158,19 @@ class SampleViewPane : public QWidget {
   QLabel* heading_ = nullptr;
   QLabel* title_ = nullptr;
   QLabel* metadata_ = nullptr;
+
+  // Chrono Trigger PWM Pulse controls (WP-I)
+  QWidget* pwmBox_ = nullptr;
+  QLabel* pwmTitle_ = nullptr;
+  QLabel* pwmDutyMinLabel_ = nullptr;
+  QSpinBox* pwmDutyMinSpin_ = nullptr;
+  QLabel* pwmDutyMaxLabel_ = nullptr;
+  QSpinBox* pwmDutyMaxSpin_ = nullptr;
+  QLabel* pwmLfoLabel_ = nullptr;
+  QSpinBox* pwmLfoSpin_ = nullptr;
+  QLabel* pwmUpdateLabel_ = nullptr;
+  QSpinBox* pwmUpdateSpin_ = nullptr;
+  bool pwmSyncing_ = false;
   // The RIGHT-hand column, as of the user's request: "the sample list should be on the right". Its rows are
   // the samples the caller handed over, and the highlighted one is the sample the instrument uses.
   QListWidget* list_ = nullptr;
