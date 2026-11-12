@@ -272,6 +272,15 @@ struct SnesEchoState {
   std::array<std::uint8_t, 8> fir{};
   std::uint8_t routingMask = 0;  // EON: bit v = voice v sends to the echo
   bool enabled = false;          // FLG bit 5 SET = echo write DISABLED; enabled == bit clear
+  // THE S-DSP MAIN VOLUME (MVOL, registers $0C/$1C), 0..127. This is NOT an echo register, but it is
+  // the S-DSP's own output-stage gain and it decides the echo's PERCEIVED level: the hardware output
+  // is `out = MVOL * voiceSum + echoReturn` -- the main volume scales the dry path only, while the
+  // echo send is tapped from the voice sum BEFORE it (measured: docs/175 WP-G, 2026-11-11; an oracle
+  // render of FF6 316 The Prelude needs MVOL 63/128 = -6.16 dB to match its echo/dry balance). A model
+  // that applies no main volume therefore renders the echo 6.16 dB too quiet relative to the dry,
+  // which is the "the echoes are the wrong level" class. 127 = unity, the FF5 default and the value
+  // every model that does not come from an S-DSP snapshot keeps.
+  std::uint8_t mainVolume = 127;
   // Where the state came from, for the report ("Ff5Song echo registers"). Untranslated diagnostic text.
   std::string source;
 };

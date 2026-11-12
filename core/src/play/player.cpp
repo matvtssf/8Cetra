@@ -4637,6 +4637,16 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       snesEcho_.setEnabled(echoOn);
       std::int16_t* out = interleaved + done * 2;
       const std::int16_t* send = reverbSendBus_.data();
+      // THE S-DSP MAIN VOLUME LAW (docs/175 WP-G, measured against the oracle 2026-11-11). The hardware's
+      // output stage is `out = MVOL * voiceSum + echoReturn`: MVOL ($0C/$1C, carried on the model) scales
+      // the DRY path only, while the echo send is tapped before it and the wet return is added unscaled.
+      // The chip's main volume here is the USER's trim (`options.masterGain`), never the song's MVOL, so
+      // the dry has to be scaled by the snapshot's own value. That is what puts the echo at the level a
+      // listener hears on the cartridge: FF6 316 The Prelude runs MVOL 63/128 (-6.16 dB), and without this
+      // line its echo/dry balance measured -12.49 dB against the oracle's -6.70 dB. Solo is the wet only
+      // (already unscaled), and bypass only removes the wet: the dry keeps the song's main volume either
+      // way, exactly as the hardware would.
+      const float dryGain = static_cast<float>(snesEcho_.mainVolume()) / 127.0f;
       for (std::size_t f = 0; f < chunk; ++f) {
         const float dryL = static_cast<float>(out[f * 2]) / 32768.0f;
         const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
@@ -4644,8 +4654,8 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         float wetR = 0.0f;
         snesEcho_.process(static_cast<float>(send[f * 2]) / 32768.0f,
                           static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
-        const float mixL = soloed ? wetL : (dryL + wetL);
-        const float mixR = soloed ? wetR : (dryR + wetR);
+        const float mixL = soloed ? wetL : (dryL * dryGain + wetL);
+        const float mixR = soloed ? wetR : (dryR * dryGain + wetR);
         out[f * 2] = static_cast<std::int16_t>(std::clamp(
             static_cast<int>(mixL * 32768.0f), -32768, 32767));
         out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(

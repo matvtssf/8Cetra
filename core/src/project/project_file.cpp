@@ -207,7 +207,16 @@ void writeSequence(Writer& out, const codec::akao::Sequence& seq) {
   out.u32(seq.length);
   out.i32(seq.ppqn);
   out.u8(static_cast<std::uint8_t>(seq.driver));
-  out.i32(seq.snesEcho.present ? 1 : 0);
+  // THE ECHO STATE, WITH THE S-DSP MAIN VOLUME BIT-PACKED INTO THE `present` WORD (no format bump).
+  // `present` used to be the whole i32 (0/1). The upper byte now carries `mainVolume + 1` -- +1 so 0 means
+  // "this file predates the field" and reads back as 127 (unity, exactly the old rendering behaviour),
+  // while an MVOL of 0 (a hard-muted dry path) still survives as 1. A version-1 reader sees any nonzero
+  // word as "echo present", which is right for every file this build writes: the packed word is only
+  // nonzero when `present` is true, so an absent state still writes 0. The chunk size and field count are
+  // unchanged, so old project files load and no version bump is needed (docs/175 WP-G).
+  out.i32(seq.snesEcho.present
+              ? ((static_cast<std::int32_t>(seq.snesEcho.mainVolume) + 1) << 8) | 1
+              : 0);
   out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.delay) : 0);
   out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.feedback) : 0);
   out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.volume) : 0);
@@ -318,7 +327,12 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq) {
     return false;
   }
   seq.driver = static_cast<codec::akao::SourceDriver>(driver);
-  const bool echoPresent = in.i32() != 0;
+  // The packed echo word: bit 0 is `present`, the upper byte is `mainVolume + 1` (0 = the field was not in
+  // the file, i.e. a project written before it existed -> unity, the old behaviour). See writeSequence.
+  const std::int32_t echoWord = in.i32();
+  const bool echoPresent = (echoWord & 0xFF) != 0;
+  const int mainVolumeField = (echoWord >> 8) & 0xFF;
+  seq.snesEcho.mainVolume = static_cast<std::uint8_t>(mainVolumeField == 0 ? 127 : mainVolumeField - 1);
   seq.snesEcho.present = echoPresent;
   seq.snesEcho.delay = static_cast<std::uint8_t>(in.i32());
   seq.snesEcho.feedback = static_cast<std::uint8_t>(in.i32());

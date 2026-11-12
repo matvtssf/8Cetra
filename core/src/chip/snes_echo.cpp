@@ -95,6 +95,7 @@ bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleR
     feedback_ = 0;
     volume_ = 0;
     initialVolume_ = 0;
+    mainVolume_ = 127;
     enabled_ = false;
     return false;
   }
@@ -115,6 +116,7 @@ bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleR
   feedback_ = signedRegister(state.feedback);
   volume_ = signedRegister(state.volume);
   initialVolume_ = volume_;
+  mainVolume_ = std::clamp(static_cast<std::int32_t>(state.mainVolume), 0, 127);
   enabled_ = state.enabled;
 
   // HOST RATE -> 32 kHz. `stepIncrement_` is how many host samples one DSP step spans (hostRate/32000),
@@ -389,6 +391,15 @@ codec::akao::SnesEchoState snesEchoStateFromDsp(std::span<const std::uint8_t> ds
   // FLG bit 5 means "disable echo WRITES"; clear is the playing state, which is what the model's
   // `enabled` means for playback.
   state.enabled = (dsp[0x6C] & 0x20u) == 0u;
+  // THE MAIN VOLUME IS READ BECAUSE THE ECHO'S PERCEIVED LEVEL DEPENDS ON IT, not because this unit applies
+  // it. MVOL is the S-DSP output stage's gain on the DRY path ($0C/$1C, signed, 0..127); the echo send is
+  // tapped before it, so the same EVOL sounds louder relative to the notes when MVOL is small. On the FF6
+  // Prelude snapshot MVOL = $3F = 63, and an oracle render needs exactly 63/128 to explain its wet/dry
+  // balance (docs/175 WP-G). Same "louder (signed) side" rule as EVOL above; a register block too short to
+  // hold $1C leaves the unity default.
+  const std::int32_t mainLeft = signedRegister(dsp[0x0C]);
+  const std::int32_t mainRight = signedRegister(dsp[0x1C]);
+  state.mainVolume = static_cast<std::uint8_t>(std::clamp(std::max(mainLeft, mainRight), 0, 127));
   state.source = std::string(source);
   return state;
 }

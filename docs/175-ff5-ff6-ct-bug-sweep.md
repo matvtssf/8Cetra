@@ -304,6 +304,101 @@ literally repeated notes at lower velocity — check the score first, then the e
 **Measurement:** oracle vs ours, per-echo-note level table (dB deltas). **Acceptance:** echo level
 within ~1-2 dB of oracle; the $F5 law written down.
 
+### WP-G progress log — 2026-11-11, FF6 316 The Prelude (fixture FF6SNES/316 The Prelude.spc)
+
+**STATUS: FIXED AND MEASURED.** 0.89 dB residual against the oracle, inside the 1-2 dB bar. The
+divergence was NOT the converter's `$F2` law: it is the S-DSP **main volume** on the echo send/return
+path, which the model never carried.
+
+**Step 1 — the score first: the "echoes" are the DSP echo unit, not repeated notes.** Track forensics
+(`snes_spc_route_audit.exe wav ff6 <spc> 0x40+n <dir>` for all 8 tracks) show an eight-track canon:
+tracks 7..0 play the same figure staggered by 12 ticks and transposed +2 semitones per track (track 7
+keys 48/72/96/72 at ticks 0/96/192/288, track 6 keys 50/74/98/74 at ticks 12/108/204/300, ...). Every
+track carries the same `$C4`-derived expression (0x1C = 60 expressed as the model's `0xA8 60` at tick
+0) and **no velocity/volume event anywhere in the stream changes a note's level**, so there is no
+"repeated notes at lower velocity" mechanism to fix. The song's echo is the chip's: the snapshot's
+S-DSP block runs **EDL 5 (80 ms), EFB 70 ($0D=$46), EVOL 25/25 ($2C/$3C=$19), FIR identity
+(7F 00 ..), EON $FF ($4D), FLG $00 (echo writes enabled), MVOL 63/63 ($0C/$1C=$3F), ESA $CD**, and
+the stream issues `$F2 EchoVolume`, `$F4 MasterVolume`, `$F7/$F8` echo fades.
+
+**Step 2 — the recorded `$F2` law is CONFIRMED, and the converter is right.** Probe:
+`snes_spc_route_audit.exe echo "FF6SNES/316 The Prelude.spc"` → `v4  snapshot EVOL 25 | cue EVOL:
+25(x2)` — i.e. the live S-DSP EVOL (25), the driver's own $F2 shadow (ARAM `$4D` = $19 = 25), and the
+implied EVOL of the converter's two `0xEA` cues (prologue depth 2016 and the `$F2` site's 2015, both
+2015/2016 x 127/10240 = 25) agree. `$F2` operand = 50, `50 >> 1 = 25` = the recorded law (e8f1c9d).
+Nothing was changed in the converter's `$F2` handling.
+
+**Step 3 — the oracle echo return level, measured with a real dry reference.** A measurement-only copy
+of the fixture under `scratch/wp-g/` (driver FIR shadow, ARAM `$66..$6D`, zeroed) renders the song with
+the echo return exactly zero; an independent copy with the EVOL shadow (ARAM `$4C/$4D`) zeroed renders
+**bit-identically** (peak 0.21356, rms 0.03557), so `full - dry` IS the echo return. Whole-song mono
+RMS: oracle full 0.036930, dry 0.033779, **echo 0.015621 → echo/dry = -6.70 dB**.
+
+**Step 4 — root cause: MVOL scales the dry only.** Running the S-DSP echo arithmetic (the same integer
+steps as `core/src/chip/snes_echo.cpp`: FIR >>6 with the 16-bit wrap on taps 0-6, EVOL/EFB >>7,
+EFB 70, EDL 5, identity FIR) on the oracle's dry reproduces the oracle's measured echo with
+**waveform correlation 1.0000** but a gain of **2.0293 = 128/63 (+6.15 dB)**. That is exactly
+`1/(MVOL/128)`: the hardware output is `out = MVOL * voiceSum + echoReturn` — the main volume scales
+the dry voice mix, while the echo SEND is tapped from the voice sum **before** it and the echo return
+is added unscaled. Our model carried no MVOL at all (the chip's main volume is the user's
+`masterGain`), so the rendered echo sat 20*log10(128/63) = 6.16 dB too quiet against the dry.
+
+**Step 5 — measured oracle vs ours, before → after.**
+
+| measure (FF6SNES/316 The Prelude) | echo rms | dry rms | echo/dry | delta vs oracle |
+|---|---|---|---|---|
+| oracle (spcplay, whole song) | 0.015621 | 0.033779 | **-6.70 dB** | — |
+| ours BEFORE (audit tool, real slot bank, 10 s) | 0.00858 | 0.03374 | **-11.89 dB** | **5.19 dB low** |
+| ours AFTER (same render, dry x MVOL 63/127) | 0.00858 | 0.016739 | **-5.81 dB** | **+0.89 dB** |
+| test pin `snes_echo` [15] (decoded model, preview bank) | — | — | **-6.40 dB** | +0.30 dB |
+
+The echo return itself does not change (it is the unscaled wet path); the DRY is what the law scales.
+
+**Step 6 — the fix (files and what each carries).**
+* `core/include/akseq/codec/akao/akao_seq.h` — `SnesEchoState::mainVolume` (MVOL, 0..127, default 127):
+  not an echo register, but the S-DSP output-stage gain the echo's balance depends on.
+* `core/src/chip/snes_echo.cpp` — `snesEchoStateFromDsp` reads `$0C/$1C` (signed, louder side, clamped
+  0..127); `SnesEcho::configure` captures it and `mainVolume()` exposes it.
+* `core/src/play/player.cpp` — in the S-DSP echo mix, the dry is scaled by `mainVolume()/127` and the
+  wet is left alone: the chip's main volume stays the USER's trim (previously the only main volume in
+  play), and the song's MVOL is applied where the hardware applies it. Solo = wet only; bypass removes
+  the wet but keeps the main-volume-scaled dry, as on hardware.
+* `core/src/project/project_file.cpp` — `mainVolume` is bit-packed into the existing echo `present` i32
+  (`(mainVolume+1)<<8 | present`, absent echo still writes 0), so old project files load and read back
+  as MVOL 127 (the old rendering) and the format version does not move.
+* Tests: `tests/snes_echo.cpp` gains [15] (the failing pin: before the fix it measured -12.49 dB on the
+  decoded fixture and FAILED; it now asserts the oracle's -6.70 dB within 2 dB and that the model
+  carries the file's MVOL 63) and [10] now checks MVOL against the DSP block for FF4/FF5/FF6 fixtures
+  (FF4 Prelude 64, FF5 127, FF6 Prelude 63). `tests/CMakeLists.txt` gives `snes_echo` the FF6 fixture
+  directory.
+
+**Verification (commands/results).**
+
+    pwsh -NoProfile -File tools\devbuild.ps1 -Target ff6_effect_order,project_roundtrip,reverb_to_echo -Test "ff6_effect_order|project_roundtrip|reverb_to_echo|snes_echo"
+    → 4/4 passed: project_roundtrip, ff6_effect_order, snes_echo, reverb_to_echo
+
+The wider S-DSP render/parity/gate set (`ff4_oracle_compare`, `ct_snes`, `snes_noise_clock`,
+`gate_snes_spc_route_audit`, `suzuki_render_probe`, `rd_snes`, `target_bake_ff5`) could not be rebuilt
+in this session: `core/src/codec/snes/ct_snapshot_capture.cpp` is an untracked in-flight file of
+another agent's and fails to compile (C2440 at its line 285), which now blocks every `akseq_core`
+relink. **Residual risk, named:** the MVOL scaling changes the absolute dry level of every S-DSP song
+(-6.16 dB for this FF6 snapshot, FF4 Prelude's MVOL 64 gives -4.5 dB, FF5 is unity 127 and unchanged),
+so any check that pins an absolute S-DSP render level or an FF4-oracle level comparison must be
+re-read; none could be re-run after the broken file appeared.
+
+**Other residuals.**
+* The report says the echoes are too LOUD; on this fixture our pre-fix echo measured 5.19 dB too
+  QUIET against the cartridge, and the fix makes the echo's prominence *higher* (by restoring the
+  hardware's dry attenuation). If the user's ear complaint persists, it is not the echo level of this
+  file. The report-map row above says "FF5 316 The Prelude" while FF5's own Prelude fixture is
+  `FF5SNES/222 The Prelude.spc` (not this WP's fixture; FF5's snapshots run MVOL $7F = unity, so this
+  law does not change FF5's balance).
+* The whole-song absolute level still differs from the oracle because the performance itself does not
+  align sample-for-sample (our 0-10 s mix measured +4.4 dB against the oracle's first 10 s before the
+  fix; the per-track balance/handful of note-level differences belong to WP-A/WP-C, not WP-G).
+* Project files written before this change reload with MVOL 127 (the pre-fix behaviour) by design; a
+  re-save persists the register.
+
 ## WP-H — Loop-marker system audit + the Markers tab (FF6 Ending, CT 102)
 **Size: large. A FEATURE, the user specified the design.**
 **Requirement (user's words, restated):** the sequencer must parse and SHOW ALL loop points, but

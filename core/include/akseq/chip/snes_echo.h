@@ -167,6 +167,12 @@ class SnesEcho {
   [[nodiscard]] std::array<std::int8_t, kSnesEchoFirTaps> fir() const noexcept { return fir_; }
   [[nodiscard]] int feedback() const noexcept { return feedback_; }
   [[nodiscard]] int volume() const noexcept { return volume_; }
+  // THE S-DSP MAIN VOLUME this state was configured with (MVOL, 0..127). The unit itself does NOT apply it:
+  // on the hardware MVOL scales the DRY voice mix only, and this unit is the wet return. The Player reads it
+  // to apply the main-volume law to the dry path, which is what makes the wet/dry BALANCE the hardware's
+  // (docs/175 WP-G: FF6 316 The Prelude runs MVOL 63, so the dry is -6.16 dB and the echo is heard at that
+  // much more prominence; a model applying no MVOL renders the echo 6.16 dB quiet against the dry).
+  [[nodiscard]] int mainVolume() const noexcept { return mainVolume_; }
   // DID THE EFFECT EVER LEAVE SILENCE? `enabled()` says the delay line is written and the wet return is
   // mixed; these counters say whether a non-zero wet sample was ever produced. The difference matters to a
   // check: `present` + `enabled` can both be true while the routing mask feeds nothing or the output volume
@@ -217,6 +223,10 @@ class SnesEcho {
   std::int32_t feedback_ = 0;  // EFB, signed 8-bit
   std::int32_t volume_ = 0;    // EVOL, signed 8-bit
   std::int32_t initialVolume_ = 0;
+  // MVOL, 0..127: captured by `configure` and read by the Player to scale the dry path (never applied by
+  // this unit - see `mainVolume()`). Kept out of `reset()`: the main volume belongs to the song, not to
+  // the position in it.
+  std::int32_t mainVolume_ = 127;
 
   // The model's FLG bit 5 (echo writes enabled), captured by `configure`.
   bool present_ = false;

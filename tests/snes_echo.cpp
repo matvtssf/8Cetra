@@ -42,6 +42,8 @@
 #include "akseq/chip/snes_echo.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"
+#include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -599,6 +601,12 @@ int main() {
       check(echo.routingMask == dsp[0x4D], std::string(driver) + " routing mask is EON ($4D)");
       check(echo.enabled == ((dsp[0x6C] & 0x20u) == 0u),
             std::string(driver) + " enabled is FLG bit 5 clear");
+      // THE MAIN VOLUME IS NOT AN ECHO REGISTER, BUT THE ECHO'S BALANCE DEPENDS ON IT (docs/175 WP-G):
+      // the S-DSP output stage scales the dry voice mix by MVOL and leaves the echo send/return alone, so
+      // a model that drops this number renders every song's echo at the wrong level against the notes.
+      check(echo.mainVolume == std::max(dsp[0x0C] & 0x7Fu, dsp[0x1C] & 0x7Fu),
+            std::string(driver) + " main volume is the snapshot's MVOL ($0C/$1C), got " +
+                std::to_string(echo.mainVolume));
       check(!echo.source.empty(), std::string(driver) + " source string is set");
     };
     const auto ff4 = readFixture(std::string(AKSEQ_FF4_DIR) + "/01 The Prelude.spc");
@@ -629,6 +637,28 @@ int main() {
     } else {
       std::printf("  FF5 fixture unavailable: the snapshot half of [10] is skipped, the rest of this "
                   "test never skips\n");
+    }
+    // THE FF6 PRELUDE, the docs/175 WP-G fixture: its snapshot is where the main-volume law was measured
+    // (MVOL $0C/$1C = $3F = 63, and the echo return is only at the oracle's level once the model carries
+    // it). The register values are read from the file's own DSP block here, not from constants.
+    const auto ff6 = readFixture(std::string(AKSEQ_FF6_DIR) + "/316 The Prelude.spc");
+    if (ff6.size() >= static_cast<std::size_t>(0x10100) + 0x80) {
+      const auto parsed = akseq::codec::snes::SpcSnapshot::fromBytes(ff6);
+      check(parsed.ok(), "the FF6 Prelude snapshot parses");
+      if (parsed.ok()) {
+        const auto decoded = akseq::codec::snes::decodeFf6SpcToFf7(parsed.value);
+        check(decoded.ok(), "decodeFf6SpcToFf7 accepts the FF6 Prelude snapshot");
+        if (decoded.ok()) checkSnapshot("FF6", ff6, decoded.value.snesEcho);
+        if (decoded.ok()) {
+          check(decoded.value.snesEcho.mainVolume == 63,
+                "the FF6 Prelude's snapshot runs MVOL $3F = 63 (the oracle's echo/dry balance needs it)");
+          check(decoded.value.snesEcho.delay == 5 && decoded.value.snesEcho.feedback == 0x46 &&
+                    decoded.value.snesEcho.volume == 25,
+                "its echo state decodes to EDL 5 / EFB 70 / EVOL 25 (the snapshot's own registers)");
+        }
+      }
+    } else {
+      std::printf("  FF6 fixture unavailable: the snapshot half of [10] is skipped\n");
     }
   }
 
@@ -778,6 +808,76 @@ int main() {
                       " Hz is within 6 dB of the 32 kHz path (" + std::to_string(wetRms) +
                       " against " + std::to_string(hardwareWet) + ")");
           }
+        }
+      }
+    }
+  }
+
+  std::printf("[15] FF6 316: the S-DSP main volume (MVOL) sets the wet/dry balance\n");
+  {
+    // THE LAW, MEASURED AGAINST THE ORACLE AND THE HARDWARE (docs/175 WP-G, 2026-11-11). The S-DSP's output
+    // stage is `out = MVOL * voiceSum + echoReturn`: the main volume scales the DRY path only, while the
+    // echo SEND is tapped from the voice sum BEFORE it and the echo return is added unscaled. The FF6
+    // Prelude snapshot runs MVOL $0C/$1C = $3F = 63, i.e. the dry is at 63/128 = -6.16 dB, so its echo is
+    // that much MORE prominent than a model that applies no main volume at all.
+    //
+    // THE ORACLE NUMBER: spcplay renders the snapshot, and a measurement-only copy of the .spc whose driver
+    // FIR shadow (ARAM $66..$6D) is zeroed gives the same song with the echo return exactly zero (the two
+    // independent dry references -- FIR zeroed and EVOL shadow $4C/$4D zeroed -- render identically). On
+    // that pair, echo/dry = 0.015621/0.033779 = -6.70 dB. THIS RENDER measured -11.89 dB before the law was
+    // carried into the model: exactly 20*log10(128/63) = 6.16 dB of it missing, plus the fixture's own
+    // statistical difference.
+    const std::string path = std::string(AKSEQ_FF6_DIR) + "/316 The Prelude.spc";
+    const auto spc = readFixture(path);
+    if (spc.size() < static_cast<std::size_t>(0x10100) + 0x80) {
+      std::printf("  FF6 fixture unavailable: [15] is skipped\n");
+    } else {
+      const auto parsed = akseq::codec::snes::SpcSnapshot::fromBytes(spc);
+      check(parsed.ok(), "[15] the FF6 Prelude snapshot parses");
+      if (parsed.ok()) {
+        const auto decoded = akseq::codec::snes::decodeFf6SpcToFf7(parsed.value);
+        check(decoded.ok(), "[15] decodeFf6SpcToFf7 accepts it");
+        if (decoded.ok()) {
+          const std::size_t frames = static_cast<std::size_t>(kDspRate) * 6;  // 6 s is enough for the ratio
+          const auto render = [&](bool bypass) {
+            akseq::play::PlayerOptions options;
+            options.sampleRate = static_cast<unsigned>(kDspRate);
+            options.playbackSeconds = 0.0;
+            options.fadeSeconds = 0.0;
+            akseq::play::Player player(decoded.value, options);
+            player.setReverbBypassed(bypass);
+            std::vector<std::int16_t> pcm(frames * 2, 0);
+            player.render(pcm.data(), frames);
+            return pcm;
+          };
+          const auto dry = render(/*bypass=*/true);
+          const auto full = render(/*bypass=*/false);
+          double echoEnergy = 0.0;
+          double dryEnergy = 0.0;
+          std::size_t n = 0;
+          for (std::size_t i = 0; i < dry.size(); ++i) {
+            const double d = static_cast<double>(full[i] - dry[i]) / 32768.0;
+            const double r = static_cast<double>(dry[i]) / 32768.0;
+            echoEnergy += d * d;
+            dryEnergy += r * r;
+            ++n;
+          }
+          const double echoRms = std::sqrt(echoEnergy / static_cast<double>(n));
+          const double dryRms = std::sqrt(dryEnergy / static_cast<double>(n));
+          const double ratioDb = 20.0 * std::log10(std::max(echoRms, 1.0e-12) /
+                                                   std::max(dryRms, 1.0e-12));
+          std::printf("  [15] measured: echo rms %.6f, dry rms %.6f, echo/dry %+.2f dB "
+                      "(oracle -6.70 dB, and MVOL 63 predicts the no-MVOL model is 6.16 dB low)\n",
+                      echoRms, dryRms, ratioDb);
+          check(std::fabs(ratioDb - (-6.70)) < 2.0,
+                "[15] the fixture's echo/dry balance is within 2 dB of the oracle's -6.70 dB, got " +
+                    std::to_string(ratioDb));
+          // THE MODEL MUST CARRY THE REGISTER, or the balance is right only by accident of this render
+          // path: the law is the snapshot's MVOL, read from $0C/$1C of the real file.
+          const int mvol = std::max(spc[0x10100 + 0x0C] & 0x7F, spc[0x10100 + 0x1C] & 0x7F);
+          check(mvol == 63 && decoded.value.snesEcho.mainVolume == 63,
+                "[15] the model carries the snapshot's MVOL 63 (decoded " +
+                    std::to_string(decoded.value.snesEcho.mainVolume) + ")");
         }
       }
     }
