@@ -1824,7 +1824,22 @@ void testChronoTriggerExports() {
                 if (event.category == Category::Note) ++rereadNotes;
               }
               if (sourceNotes == rereadNotes) ++noteMatches;
-              if (model.value.tracks[t].loops == reread.value.tracks[t].loops) ++loopMatches;
+              // A CT song decoded WITH its ending (docs/175 WP-H) cannot keep its loop in a standalone .spc:
+              // the export writes the body once and the coda linearly (no game CPU exists to take the `$FA`
+              // exit), so exactly those tracks re-decode without the loop. Every other difference fails.
+              const auto isContinuation = [](const akseq::codec::akao::Track& track) {
+                bool sawForeverClose = false;
+                for (const Event& event : track.events) {
+                  if (sawForeverClose) return true;
+                  if (event.offset == track.loopEnd && event.opcode == 0xCA) sawForeverClose = true;
+                }
+                return false;
+              };
+              const bool loopExpected =
+                  model.value.tracks[t].loops == reread.value.tracks[t].loops ||
+                  (model.value.tracks[t].loops && !reread.value.tracks[t].loops &&
+                   isContinuation(model.value.tracks[t]));
+              if (loopExpected) ++loopMatches;
             }
             check(noteMatches == std::min(sourceTracks, rereadTracks),
                   "the exported CT snapshot re-decodes with a different per-track note count (" +
@@ -1956,11 +1971,12 @@ void testChronoTriggerExports() {
           snes::suppliedSnesExportBase("ff6"), romModel.value, options);
       check(transplant.ok(), direction + ": the transplant behind the driver failed: " + transplant.error);
       if (transplant.ok()) {
-        // SEVEN, NOT FIVE, SINCE THE PERCUSSION KIT BECAME PART OF THE BANK: song 24's five melodic
-        // programs plus the two kit drums its drum track sounds (the CT kit rows are real bank rows with
-        // recorded cartridge offsets now, so a same-game transplant copies them like any other sample).
-        check(transplant.samples.size() == 7,
-              direction + ": the song sounds 7 distinct samples (5 melodic + 2 kit drums); got " +
+        // EIGHT NOW, because docs/175 WP-H decodes CT 102's ending after its loop body: song 24's five
+        // melodic programs plus the THREE kit drums its drum track sounds (two in the loop body, one more in
+        // the decoded ending). The CT kit rows are real bank rows with recorded cartridge offsets, so a
+        // same-game transplant copies them like any other sample.
+        check(transplant.samples.size() == 8,
+              direction + ": the song sounds 8 distinct samples (5 melodic + 3 kit drums); got " +
                   dec(transplant.samples.size()));
         // Every copied range must be one of the bank's recorded CARTRIDGE offsets (the sourceBrrOffset
         // field the CT ROM slot bank fills from its generated plan).

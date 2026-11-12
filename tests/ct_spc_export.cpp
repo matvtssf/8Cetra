@@ -311,6 +311,19 @@ std::vector<std::string> compareModels(const Sequence& source, const Sequence& r
                        std::to_string(redecoded.tracks.size()));
     return failures;
   }
+  // A CT CONTINUATION TRACK CANNOT ROUND-TRIP ITS LOOP, BY CONSTRUCTION (docs/175 WP-H). A song decoded with
+  // `Ff6DecodeOptions::ctContinuation` carries the game's ending after its in-stream `0xCA`, and a standalone
+  // `.spc` has no game CPU to take the `$FA` exit, so the exporter writes the body once and the coda linearly
+  // (no `$F6` back-edge, no loop). The loop state is therefore EXPECTED to differ for exactly those tracks;
+  // every other difference still fails.
+  const auto isContinuationTrack = [](const akseq::codec::akao::Track& track) {
+    bool sawForeverClose = false;
+    for (const auto& event : track.events) {
+      if (sawForeverClose) return true;  // an event AFTER the loop close = the coda
+      if (event.offset == track.loopEnd && event.opcode == 0xCA) sawForeverClose = true;
+    }
+    return false;
+  };
   for (std::size_t t = 0; t < source.tracks.size(); ++t) {
     const std::vector<NoteKey> a = noteKeyList(source.tracks[t]);
     const std::vector<NoteKey> b = noteKeyList(redecoded.tracks[t]);
@@ -333,7 +346,10 @@ std::vector<std::string> compareModels(const Sequence& source, const Sequence& r
                          std::to_string(source.tracks[t].endTick) + " -> " +
                          std::to_string(redecoded.tracks[t].endTick));
     }
-    if (source.tracks[t].loops != redecoded.tracks[t].loops) {
+    const bool loopStateExpected = source.tracks[t].loops == redecoded.tracks[t].loops ||
+                                   (source.tracks[t].loops && !redecoded.tracks[t].loops &&
+                                    isContinuationTrack(source.tracks[t]));
+    if (!loopStateExpected) {
       failures.push_back("track " + std::to_string(t) + " loop state differs");
     }
   }

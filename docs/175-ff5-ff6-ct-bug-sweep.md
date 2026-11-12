@@ -995,6 +995,35 @@ on 102, the ADSR knob on 104, the LFO picker on 308), while the same self-test P
 `.minipsf`. They therefore predate and do not depend on this control; recorded for the next bug-hunt round
 rather than fixed here.
 
+### WP-H progress log — 2026-11-12, session 3c: the EXPORT consequence of the continuation (two round-trip tests went red, and why)
+
+**WHAT THE FULL SUITE FOUND.** Enabling the continuation by default made two EXPORT round-trip tests red,
+both by construction rather than by a broken test:
+* `ct_spc_export`: `102 Chrono Trigger` re-decoded with 124 of track 0's 257 note-like bytes. The model side
+  is right; the WRITER was: a continuation model's `0xCA` was written as the FF6 `$F6` back-edge and the
+  writer marked the rest of the track unreachable ("the driver keeps taking the back-edge"), so the coda
+  never reached the exported .spc.
+* `snes_sample_transplant`: the exported CT snapshot re-decoded with the loop flag differing on all 8 tracks
+  (same cause), and CT ROM song 24 now sounds **8** distinct samples, not 7 — the third kit drum is in the
+  decoded ending (5 melodic + 3 kit drums).
+
+**THE FIX — A CONTINUATION MODEL IS WRITTEN AS A LINEAR PASS.** In `ff6_spc_encode.cpp`'s `case 0xCA`, when
+events follow the closer in the same track, the `$F6` back-edge is now OMITTED (the `0xC8` opener emitted
+nothing for a `LoopAgain` closer, so the body is written once and the coda follows) and the export's
+diagnostics say exactly that: *"a CT continuation loop was written as a LINEAR pass … a standalone .spc
+cannot express the game-CPU exit that starts the ending"*. The exported file therefore plays the WHOLE
+composition once and carries no loop point — which is the honest representation: only the game's CPU can
+take the `$FA` exit, so a loop in the file would make every coda byte unreachable.
+
+**PINS UPDATED, WITH THE REASON IN THE TEST.** `ct_spc_export::compareModels` and
+`snes_sample_transplant`'s CT snapshot check now accept a loop-state difference ONLY for a structurally
+detected continuation track (an event after the `0xCA` close) — every other difference still fails — and the
+transplant's sample count is 7 → 8 with the measured explanation. Verified:
+`ct_spc_export` **105 checks / 0 failures**, `snes_sample_transplant` **Passed**.
+
+**RESIDUAL.** An exported CT import loses its loop point (it plays once); the app's own model keeps it and
+the Markers tab still shows it. That is a property of the format, named rather than papered over.
+
 
 ## WP-I — CT PWM tuning + editable PWM settings (308 Undersea Palace)
 **Size: medium-large (one measurement + one feature).**

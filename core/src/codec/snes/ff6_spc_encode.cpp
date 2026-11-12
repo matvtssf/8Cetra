@@ -2141,6 +2141,21 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           break;
         }
         if (loopDropped[static_cast<std::size_t>(opener[i])] != 0) break;
+        // A CONTINUATION MODEL IS WRITTEN AS A LINEAR PASS (docs/175 WP-H). A CT song decoded with
+        // `Ff6DecodeOptions::ctContinuation` carries the game's ending AFTER its loop close: the in-stream
+        // `0xCA` is the game's loop end and the events after it are the coda. V4 has no "auto-continue":
+        // a `$F6` back-edge is taken for ever, so writing one would make every byte after it unreachable
+        // and the exported .spc would carry only the loop body (MEASURED: `ct_spc_export` re-decoded 124 of
+        // track 0's 257 note-like bytes). The LoopStart emitted nothing for a LoopAgain closer, so omitting
+        // the back-edge here writes the body ONCE and lets the coda follow -- the whole composition plays
+        // straight through, which is exactly what the Markers tab's default policy does in the app. The
+        // exported file has no loop point: a standalone .spc cannot express a GAME-CPU exit.
+        if (i + 1 < events.size()) {
+          drop("a CT continuation loop was written as a LINEAR pass: its $F6 back-edge was omitted so the "
+               "exported file plays the whole composition (body once, then the decoded ending); a "
+               "standalone .spc cannot express the game-CPU exit that starts the ending");
+          break;
+        }
         const std::uint32_t target = events[static_cast<std::size_t>(opener[i])].offset;
         if (branchIsDegraded(target)) {
           drop(kDegradedBranchText);
