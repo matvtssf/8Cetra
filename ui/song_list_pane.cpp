@@ -340,10 +340,10 @@ void SongListPane::setTheme(const Theme& theme) {
 void SongListPane::applyStyles() {
   setStyleSheet(
       QStringLiteral(
-          "QFrame#songListLeftContainer { background: %3; border: 1px solid %4; border-radius: 4px; }"
-          "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 4px; }"
-          "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 4px; }"
-          "QLabel#songListBadge { background: %5; color: %2; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; border-radius: 2px; padding: 2px 6px; }"
+          "QFrame#songListLeftContainer { background: %3; border: 1px solid %4; border-radius: 6px; }"
+          "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 6px; }"
+          "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 6px; }"
+          "QLabel#songListBadge { background: %5; color: %2; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; border-radius: 4px; padding: 2px 6px; }"
           "QLabel#songListCaption { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; text-transform: uppercase; background: transparent; }"
           "QLabel#songListValue { color: %2; font-size: " AKSEQ_QSS_PX_12 "; font-family: monospace; font-weight: 600; background: transparent; }"
           "QLabel#songListHeroTitle { color: %2; font-size: " AKSEQ_QSS_PX_16 "; font-weight: bold; background: transparent; }"
@@ -352,16 +352,16 @@ void SongListPane::applyStyles() {
           "QLabel#songListTileValue { color: %2; font-size: " AKSEQ_QSS_PX_15 "; font-weight: bold; font-family: monospace; background: transparent; }"
           "QFrame#songListHero { background: transparent; border: none; padding: 2px 0px; }"
           "QFrame#songListTileContainer { background: transparent; border: none; }"
-          "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 5px; }"
           "QFrame#songListDetails { background: transparent; border: none; padding: 2px 0px; }"
           "QWidget#songListDetailRow { background: transparent; }"
-          "QListWidget#songListDialogList { background: %6; border: 1px solid %4; border-radius: 3px; color: %2; }"
-          "QListWidget#songListDialogList::item { padding: 4px 6px; border-radius: 2px; }"
+          "QListWidget#songListDialogList { background: %6; border: 1px solid %4; border-radius: 5px; color: %2; }"
+          "QListWidget#songListDialogList::item { padding: 4px 6px; border-radius: 4px; }"
           "QListWidget#songListDialogList::item:hover { background: %7; }"
           "QListWidget#songListDialogList::item:selected { background: %5; color: %8; font-weight: bold; }"
-          "QPushButton#primaryButton { background: %5; color: %8; border: none; border-radius: 3px; padding: 5px 12px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
+          "QPushButton#primaryButton { background: %5; color: %8; border: none; border-radius: 5px; padding: 5px 12px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
           "QPushButton#primaryButton:hover { background: %9; }"
-          "QPushButton#secondaryButton { background: %7; color: %2; border: 1px solid %4; border-radius: 3px; padding: 4px 10px; font-size: " AKSEQ_QSS_PX_11 "; }"
+          "QPushButton#secondaryButton { background: %7; color: %2; border: 1px solid %4; border-radius: 5px; padding: 4px 10px; font-size: " AKSEQ_QSS_PX_11 "; }"
           "QPushButton#secondaryButton:hover { background: %3; }")
           .arg(theme_.textDim.name(),          // %1
                theme_.textPrimary.name(),      // %2

@@ -964,13 +964,13 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       // first in the group and unchanged.
       p.setBrush(muted ? theme_.muted : theme_.controlBg);
       p.setPen(Qt::NoPen);
-      p.drawRoundedRect(parts.mute, 2, 2);
+      p.drawRoundedRect(parts.mute, 4, 4);
       p.setPen(muted ? theme_.windowBg : theme_.textDim);
       p.drawText(parts.mute, Qt::AlignCenter, mutedBadge);
 
       p.setBrush(soloed ? theme_.soloed : theme_.controlBg);
       p.setPen(Qt::NoPen);
-      p.drawRoundedRect(parts.solo, 2, 2);
+      p.drawRoundedRect(parts.solo, 4, 4);
       p.setPen(soloed ? theme_.windowBg : theme_.textDim);
       p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
 
@@ -981,7 +981,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       const bool writing = (writeMask_ >> row.track) & 1ULL;
       p.setBrush(writing ? theme_.soloed : theme_.controlBg);
       p.setPen(Qt::NoPen);
-      p.drawRoundedRect(parts.write, 2, 2);
+      p.drawRoundedRect(parts.write, 4, 4);
       p.setPen(writing ? theme_.windowBg : theme_.textFaint);
       p.drawText(parts.write, Qt::AlignCenter, writeBadge);
     }

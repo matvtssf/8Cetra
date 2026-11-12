@@ -254,7 +254,7 @@ void SnapPane::setTheme(const Theme& theme) {
   // when on; a hover that lifts the border. My first version copied the SFC/PSX/PS2 labels to their right instead —
   // and those are disabled indicators with no border and no fill, which is why the pane read as a row of dead text.
   const QString buttonSheet = QStringLiteral(
-      "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px;"
+      "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 0px;"
       " font-weight: bold; }"
       "QPushButton:hover { background: %4; color: %5; }"
       "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; }")
@@ -267,10 +267,10 @@ void SnapPane::setTheme(const Theme& theme) {
   // rounded, which is what makes it read as one divided switch instead of two buttons that happen to touch.
   const auto halfSheet = [&theme](bool leftHalf) {
     const QString radius = leftHalf
-                               ? QStringLiteral("border-top-left-radius: 2px; border-bottom-left-radius: 2px;"
+                               ? QStringLiteral("border-top-left-radius: 4px; border-bottom-left-radius: 4px;"
                                                 " border-top-right-radius: 0px; border-bottom-right-radius: 0px;")
                                : QStringLiteral("border-top-left-radius: 0px; border-bottom-left-radius: 0px;"
-                                                " border-top-right-radius: 2px; border-bottom-right-radius: 2px;");
+                                                " border-top-right-radius: 4px; border-bottom-right-radius: 4px;");
     const QString openSide = leftHalf ? QStringLiteral("border-right: none;") : QStringLiteral("border-left: none;");
     return QStringLiteral(
                "QPushButton { background: %1; color: %2; border: 1px solid %3; %8 %9 padding: 0px;"
@@ -293,7 +293,7 @@ void SnapPane::setTheme(const Theme& theme) {
   // drop-down box is flattened, because the chevron is a separate button at its right end.
   levelBox_->setStyleSheet(
       QStringLiteral(
-          "QComboBox { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px 2px; }"
+          "QComboBox { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 0px 2px; }"
           "QComboBox:hover { border: 1px solid %4; color: %5; }"
           "QComboBox::drop-down { border: none; width: 0px; }"
           "QComboBox QAbstractItemView { background: %6; color: %5; border: 1px solid %3;"

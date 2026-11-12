@@ -276,11 +276,11 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
           "QLabel#songListHeroSub { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-family: monospace; background: transparent; }"
           "QLabel#songListTileCaption { color: %1; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; text-transform: uppercase; background: transparent; }"
           "QLabel#songListTileValue { color: %2; font-size: " AKSEQ_QSS_PX_15 "; font-weight: bold; font-family: monospace; background: transparent; }"
-          "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 3px; }"
-          "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 5px; }"
+          "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 5px; }"
           "QFrame#songListHero { background: transparent; border: none; padding: 2px 0px; }"
           "QFrame#songListTileContainer { background: transparent; border: none; }"
-          "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 5px; }"
           "QFrame#songListDetails { background: transparent; border: none; padding: 2px 0px; }"
           "QWidget#songListDetailRow { background: transparent; }")
           .arg(theme_.textDim.name(),      // %1
@@ -354,14 +354,14 @@ void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
   cacheBadge_ = new QLabel(heroCard);
   cacheBadge_->setObjectName(QStringLiteral("songListCacheBadge"));
   cacheBadge_->setStyleSheet(
-      QStringLiteral("font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+      QStringLiteral("font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 5px;"));
   cacheBadge_->setVisible(false);
   cacheRow->addWidget(cacheBadge_);
 
   clearCacheBtn_ = new QPushButton(QStringLiteral("Clear Cache"), heroCard);
   clearCacheBtn_->setObjectName(QStringLiteral("songListClearCacheBtn"));
   clearCacheBtn_->setStyleSheet(
-      QStringLiteral("font-size: 11px; padding: 2px 8px; border-radius: 3px;"));
+      QStringLiteral("font-size: 11px; padding: 2px 8px; border-radius: 5px;"));
   clearCacheBtn_->setVisible(false);
   connect(clearCacheBtn_, &QPushButton::clicked, this, &SongListDialog::onClearCacheClicked);
   cacheRow->addWidget(clearCacheBtn_);
@@ -1489,12 +1489,12 @@ void SongListDialog::refreshCacheStatus() {
     cacheBadge_->setText(QStringLiteral("Local Library: Cached"));
     cacheBadge_->setStyleSheet(
         QStringLiteral("background-color: #1e3a1e; color: #73d216; border: 1px solid #4e9a06; "
-                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 5px;"));
   } else {
     cacheBadge_->setText(QStringLiteral("Local Library: None"));
     cacheBadge_->setStyleSheet(
         QStringLiteral("background-color: #2a2a2a; color: #888888; border: 1px solid #444444; "
-                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 5px;"));
   }
 }
 

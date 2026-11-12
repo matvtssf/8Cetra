@@ -72,7 +72,7 @@ void ValueSpin::paintEvent(QPaintEvent* event) {
   const auto button = [&](const QRect& buttonRect, bool hovered, bool isUp) {
     p.setPen(QPen(theme_.borderStrong, 1));
     p.setBrush(hovered ? theme_.controlBgHover : theme_.controlBg);
-    p.drawRoundedRect(QRectF(buttonRect).adjusted(0.5, 0.5, -1.5, -1.5), 2, 2);
+    p.drawRoundedRect(QRectF(buttonRect).adjusted(0.5, 0.5, -1.5, -1.5), 4, 4);
     const QPointF centre = QRectF(buttonRect).center();
     QPolygonF arrow;
     if (isUp) {

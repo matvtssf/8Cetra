@@ -83,7 +83,7 @@ class LfoFormCell : public QWidget {
     QColor bg = selected_ ? theme_.controlBgPressed : (hot_ ? theme_.controlBgHover : theme_.controlBg);
     p.setPen(QPen(selected_ ? theme_.accent : theme_.border, selected_ ? 1.6 : 1.0));
     p.setBrush(bg);
-    p.drawRoundedRect(cell, 3.0, 3.0);
+    p.drawRoundedRect(cell, 5.0, 5.0);
     const QRectF plot = cell.adjusted(6, 8, -6, -8);
     const bool usable = formUsable(form_);
     if (!usable) {
@@ -201,7 +201,7 @@ void LfoShapeButton::paintEvent(QPaintEvent* /*event*/) {
   const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
   p.setPen(QPen(theme_.border, 1.0));
   p.setBrush(theme_.controlBg);
-  p.drawRoundedRect(box, 2.5, 2.5);
+  p.drawRoundedRect(box, 4.5, 4.5);
   // The shape, then its index in the corner: the same two facts as a picker cell, in miniature.
   const QRectF plot = box.adjusted(4, 2, -18, -2);
   paintLfoForm(p, form_, plot, theme_, underMouse());
@@ -259,7 +259,7 @@ QImage renderLfoFormGridForCheck(const Theme& theme, QSize cell, int columns) {
     const QRect box(x, y, cell.width(), cell.height());
     p.setPen(QPen(theme.border, 1.0));
     p.setBrush(theme.controlBg);
-    p.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0);
+    p.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 5.0, 5.0);
     paintLfoForm(p, form, QRectF(box).adjusted(6, 10, -6, -10), theme, false);
     p.setPen(theme.textPrimary);
     p.drawText(box.adjusted(4, 1, -4, -1), Qt::AlignLeft | Qt::AlignTop, QString::number(form));

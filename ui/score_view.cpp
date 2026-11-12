@@ -1823,7 +1823,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         QRectF box(x, chipY, width, 12.0);
         p.setPen(Qt::NoPen);
         p.setBrush(theme_.effectColour(a.laneKind, Theme::EffectSegmentType::FadeOut));
-        p.drawRoundedRect(box, 2.0, 2.0);
+        p.drawRoundedRect(box, 4.0, 4.0);
         p.setPen(theme_.textPrimary);
         p.drawText(box.adjusted(4.0, 0.0, -2.0, 0.0), Qt::AlignLeft | Qt::AlignVCenter, chip);
         chipHits_.emplace_back(box, a);
@@ -2077,7 +2077,7 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
     btn->setCheckable(true);
     btn->setFont(theme.uiFont(-2, true));
     btn->setStyleSheet(QStringLiteral(
-        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 2px 8px; font-weight: bold; }"
         "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
         .arg(theme.controlBg.name(), theme.textPrimary.name(), theme.border.name(), theme.accent.name(),
              theme.textOnAccent.name()));
@@ -2087,7 +2087,7 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   const auto applyPlainButtonStyle = [](QToolButton* btn, const Theme& theme) {
     btn->setFont(theme.uiFont(-2, true));
     btn->setStyleSheet(QStringLiteral(
-        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 2px 8px; font-weight: bold; }"
         "QToolButton:hover { background: %4; }")
         .arg(theme.controlBg.name(), theme.textPrimary.name(), theme.border.name(),
              theme.controlBgHover.name()));
@@ -2235,7 +2235,7 @@ void ScoreView::setTheme(const Theme& theme) {
     if (btn == nullptr) return;
     btn->setFont(th.uiFont(-2, true));
     btn->setStyleSheet(QStringLiteral(
-        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 2px 8px; font-weight: bold; }"
         "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
         .arg(th.controlBg.name(), th.textPrimary.name(), th.border.name(), th.accent.name(),
              th.textOnAccent.name()));

@@ -447,7 +447,7 @@ QString Theme::dialogStyleSheet() const {
   // so that `@text` cannot eat the prefix of `@textDim`, and `@panel` is replaced before `@panelAlt`.
   QString sheet = QStringLiteral(
              "QWidget { background: transparent; }"
-             "QDialog { background: @panel; color: @text; border: 1px solid @border; border-radius: 4px; }"
+             "QDialog { background: @panel; color: @text; border: 1px solid @border; border-radius: 6px; }"
 
              // ---- text and labels (transparent: only the card or dialog behind them carries a surface) ----
              "QLabel { background: transparent; color: @text; border: none; }"
@@ -460,11 +460,11 @@ QString Theme::dialogStyleSheet() const {
              "QLabel#openCardTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; color: @text; }"
              "QLabel#openCardDesc { font-size: " AKSEQ_QSS_PX_11 "; color: @textDim; }"
              "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: @accent; }"
-             "QLabel#openCardBadge { background: @panel; border: 1px solid @border; border-radius: 2px;"
+             "QLabel#openCardBadge { background: @panel; border: 1px solid @border; border-radius: 4px;"
              " padding: 2px 7px; font-weight: bold; font-size: " AKSEQ_QSS_PX_10 "; color: @accent; }"
              "QLabel#openCardArrow { font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: @textDim; }"
              "QFrame#openCard:hover QLabel#openCardArrow { color: @accentHover; }"
-             "QPushButton#modalCloseButton { background: transparent; border: none; color: @textDim; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 2px; }"
+             "QPushButton#modalCloseButton { background: transparent; border: none; color: @textDim; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 4px; }"
              "QPushButton#modalCloseButton:hover { background: @controlHover; color: #ffffff; }"
 
              // ---- popups ----
@@ -477,9 +477,9 @@ QString Theme::dialogStyleSheet() const {
              "QMenu::separator { height: 1px; background: @border; margin: 4px 6px; }"
 
              // ---- inputs: the CONTROL surface, never a near-black well ----
-             "QLineEdit, QComboBox { background: @control; color: @text; border: 1px solid @border; border-radius: 2px;"
+             "QLineEdit, QComboBox { background: @control; color: @text; border: 1px solid @border; border-radius: 4px;"
              " padding: 4px 8px; selection-background-color: @accent; min-height: 22px; }"
-             "QSpinBox { background: @control; color: @text; border: 1px solid @border; border-radius: 2px;"
+             "QSpinBox { background: @control; color: @text; border: 1px solid @border; border-radius: 4px;"
              " padding: 1px 4px; selection-background-color: @accent; min-height: 22px; }"
              "QSpinBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px;"
              " min-height: 0px; color: @text; selection-background-color: @accent; selection-color: #ffffff; }"
@@ -505,7 +505,7 @@ QString Theme::dialogStyleSheet() const {
 
              // ---- buttons and dialog actions ----
              "QPushButton { background: @control; color: @text; border: 1px solid @border;"
-             " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: " AKSEQ_QSS_PX_12 "; }"
+             " border-radius: 4px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: " AKSEQ_QSS_PX_12 "; }"
              "QPushButton:hover { background: @controlHover; border-color: @accent; color: #ffffff; }"
              "QPushButton:pressed { background: @panelAlt; }"
              // A DISABLED BUTTON IS A QUIET CONTROL, not a black hole: the dialog's own surface with faint
@@ -518,7 +518,7 @@ QString Theme::dialogStyleSheet() const {
              // ---- cards and headers ----
              // A PASSIVE CARD — a dialog's header strip. No hover state at all, so a pane the user can
              // only read cannot be mistaken for a control.
-             "QFrame#dialogCard { background: @panelAlt; border: 1px solid @border; border-radius: 2px; }"
+             "QFrame#dialogCard { background: @panelAlt; border: 1px solid @border; border-radius: 4px; }"
              // A DIALOG HEADER IS A TITLE AREA, NOT A PANEL: no face, no rim, so the prompt and its
              // sentence read as the top of the dialog instead of a box sitting inside it. Content cards
              // keep `dialogCard`; only the strip carrying the title and the ✕ is this.
@@ -526,18 +526,18 @@ QString Theme::dialogStyleSheet() const {
              // THE CLICKABLE CHOICE CARD in the Open modal — the ONLY `openCard` left, now that every
              // passive header is a `dialogCard`. This one IS a button, so it keeps its hover lift.
              "QFrame#openCard { background: @panelAlt; border: 1px solid @border;"
-             " border-radius: 3px; padding: 0px; }"
+             " border-radius: 5px; padding: 0px; }"
              "QFrame#openCard:hover { background: @controlHover; border: 1px solid @accent; }"
              "QFrame#openCard:focus { border: 1px solid @accent; }"
 
              // ---- content surfaces: tables and lists are CARDS, so they take panelAlt ----
-             "QTableWidget { background: @panelAlt; border: 1px solid @border; border-radius: 3px;"
+             "QTableWidget { background: @panelAlt; border: 1px solid @border; border-radius: 5px;"
              " gridline-color: @border; selection-background-color: @controlHover; color: @text; }"
              "QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid @border; color: @text; }"
              "QTableWidget::item:selected { background: @controlHover; color: @text; }"
              "QHeaderView::section { background: @panel; color: @textDim; border: none; border-bottom: 1px solid @border;"
              " border-right: 1px solid @border; padding: 7px 10px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
-             "QListWidget { background: @panelAlt; border: 1px solid @border; border-radius: 3px; color: @text; }"
+             "QListWidget { background: @panelAlt; border: 1px solid @border; border-radius: 5px; color: @text; }"
              "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); color: @text; }"
              "QListWidget::item:hover { background: @control; }"
              "QListWidget::item:selected { background: @controlHover; color: #ffffff; }"
@@ -549,25 +549,25 @@ QString Theme::dialogStyleSheet() const {
              // dialog's track is a card surface, its handle a control.
              "QScrollBar:vertical { background: @panelAlt; width: 14px; margin: 14px 0 14px 0; border: none; }"
              "QScrollBar:horizontal { background: @panelAlt; height: 14px; margin: 0 14px 0 14px; border: none; }"
-             "QScrollBar::handle:vertical { background: @controlHover; border-radius: 2px; min-height: 20px; }"
-             "QScrollBar::handle:horizontal { background: @controlHover; border-radius: 2px; min-width: 20px; }"
+             "QScrollBar::handle:vertical { background: @controlHover; border-radius: 4px; min-height: 20px; }"
+             "QScrollBar::handle:horizontal { background: @controlHover; border-radius: 4px; min-width: 20px; }"
              "QScrollBar:vertical:hover QScrollBar::handle:vertical, QScrollBar:horizontal:hover QScrollBar::handle:horizontal { background: #556885; }"
              "QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a6f2ff, stop:0.4 #62d0fa, stop:1 #2a94de); border: 1px solid #c8f5ff; }"
              "QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { background: #3bb3eb; border: 1px solid #ffffff; }"
-             "QScrollBar::sub-line:vertical { subcontrol-position: top; subcontrol-origin: margin; height: 14px; width: 14px; background: @control; border: 1px solid @border; border-radius: 2px; }"
+             "QScrollBar::sub-line:vertical { subcontrol-position: top; subcontrol-origin: margin; height: 14px; width: 14px; background: @control; border: 1px solid @border; border-radius: 4px; }"
              "QScrollBar::sub-line:vertical:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a6f2ff, stop:0.4 #62d0fa, stop:1 #2a94de); border: 1px solid #c8f5ff; }"
              "QScrollBar::sub-line:vertical:pressed { background: #3bb3eb; border: 1px solid #ffffff; }"
-             "QScrollBar::add-line:vertical { subcontrol-position: bottom; subcontrol-origin: margin; height: 14px; width: 14px; background: @control; border: 1px solid @border; border-radius: 2px; }"
+             "QScrollBar::add-line:vertical { subcontrol-position: bottom; subcontrol-origin: margin; height: 14px; width: 14px; background: @control; border: 1px solid @border; border-radius: 4px; }"
              "QScrollBar::add-line:vertical:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a6f2ff, stop:0.4 #62d0fa, stop:1 #2a94de); border: 1px solid #c8f5ff; }"
              "QScrollBar::add-line:vertical:pressed { background: #3bb3eb; border: 1px solid #ffffff; }"
              "QScrollBar::up-arrow:vertical { image: url(:/icons/arrow.up.svg); width: 8px; height: 8px; }"
              "QScrollBar::up-arrow:vertical:hover { image: url(:/icons/arrow.up.hover.svg); width: 9px; height: 9px; }"
              "QScrollBar::down-arrow:vertical { image: url(:/icons/arrow.down.svg); width: 8px; height: 8px; }"
              "QScrollBar::down-arrow:vertical:hover { image: url(:/icons/arrow.down.hover.svg); width: 9px; height: 9px; }"
-             "QScrollBar::sub-line:horizontal { subcontrol-position: left; subcontrol-origin: margin; width: 14px; height: 14px; background: @control; border: 1px solid @border; border-radius: 2px; }"
+             "QScrollBar::sub-line:horizontal { subcontrol-position: left; subcontrol-origin: margin; width: 14px; height: 14px; background: @control; border: 1px solid @border; border-radius: 4px; }"
              "QScrollBar::sub-line:horizontal:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a6f2ff, stop:0.4 #62d0fa, stop:1 #2a94de); border: 1px solid #c8f5ff; }"
              "QScrollBar::sub-line:horizontal:pressed { background: #3bb3eb; border: 1px solid #ffffff; }"
-             "QScrollBar::add-line:horizontal { subcontrol-position: right; subcontrol-origin: margin; width: 14px; height: 14px; background: @control; border: 1px solid @border; border-radius: 2px; }"
+             "QScrollBar::add-line:horizontal { subcontrol-position: right; subcontrol-origin: margin; width: 14px; height: 14px; background: @control; border: 1px solid @border; border-radius: 4px; }"
              "QScrollBar::add-line:horizontal:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a6f2ff, stop:0.4 #62d0fa, stop:1 #2a94de); border: 1px solid #c8f5ff; }"
              "QScrollBar::add-line:horizontal:pressed { background: #3bb3eb; border: 1px solid #ffffff; }"
              "QScrollBar::left-arrow:horizontal { image: url(:/icons/arrow.left.svg); width: 8px; height: 8px; }"
@@ -583,11 +583,11 @@ QString Theme::dialogStyleSheet() const {
              // the page widgets themselves (a direct child of the stack only, so no control inside a page is
              // reached) with the same card surface. Belt and braces on purpose: a page that failed to be
              // found by one selector must not fall back to the shell's windowBg.
-             "QTabWidget::pane { background: @panelAlt; border: 1px solid @border; border-radius: 3px; padding: 8px; }"
+             "QTabWidget::pane { background: @panelAlt; border: 1px solid @border; border-radius: 5px; padding: 8px; }"
              "QTabWidget > QStackedWidget { background: @panelAlt; }"
              "QDialog QTabWidget > QStackedWidget > QWidget { background: @panelAlt; }"
-             "QTabBar::tab { background: @panel; color: @textDim; border: 1px solid @border; border-top-left-radius: 2px;"
-             " border-top-right-radius: 2px; padding: 6px 16px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
+             "QTabBar::tab { background: @panel; color: @textDim; border: 1px solid @border; border-top-left-radius: 4px;"
+             " border-top-right-radius: 4px; padding: 6px 16px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
              "QTabBar::tab:selected { background: @panelAlt; color: @text; border-bottom: 1px solid @panelAlt; }"
              "QTabBar::tab:hover { background: @controlHover; }"
 
@@ -597,7 +597,7 @@ QString Theme::dialogStyleSheet() const {
              // the user's "black backgrounds behind text in check boxes".
              "QCheckBox { background: transparent; color: @text; font-size: " AKSEQ_QSS_PX_12 "; spacing: 8px; }"
              "QCheckBox:disabled { color: @textFaint; }"
-             "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid @border; border-radius: 2px;"
+             "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid @border; border-radius: 4px;"
              " background: @control; }"
              "QCheckBox::indicator:hover { border-color: @accent; }"
              "QCheckBox::indicator:checked { background: @accent; border-color: @accent; }"

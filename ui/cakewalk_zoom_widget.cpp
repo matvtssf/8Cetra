@@ -76,7 +76,7 @@ class ZoomTrackModal : public QWidget {
     // Modal card background and border:
     p.setPen(QPen(theme_.borderStrong, 1.2));
     p.setBrush(theme_.panelAltBg);
-    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 4.0, 4.0);
+    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 6.0, 6.0);
 
     p.setFont(theme_.uiFont(0, true));
 
@@ -118,7 +118,7 @@ class ZoomTrackModal : public QWidget {
 
       p.setPen(QPen(theme_.borderStrong, 1.0));
       p.setBrush(theme_.accent);
-      p.drawRoundedRect(thumb, 3.0, 3.0);
+      p.drawRoundedRect(thumb, 5.0, 5.0);
     } else {
       // Left "-" label, right "+" label. Same rule: assigned SVG for the plus, text character for the minus.
       p.setPen(theme_.textPrimary);
@@ -148,7 +148,7 @@ class ZoomTrackModal : public QWidget {
 
       p.setPen(QPen(theme_.borderStrong, 1.0));
       p.setBrush(theme_.accent);
-      p.drawRoundedRect(thumb, 3.0, 3.0);
+      p.drawRoundedRect(thumb, 5.0, 5.0);
     }
   }
 

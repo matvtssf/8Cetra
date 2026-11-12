@@ -760,7 +760,7 @@ void SongPanel::applyStyle() {
       "QWidget#songContentWidget { background: %1; }"
 
       // Hero Card
-      "QFrame#songHeroCard { background: %2; border: 1px solid %3; border-radius: 4px; }"
+      "QFrame#songHeroCard { background: %2; border: 1px solid %3; border-radius: 6px; }"
       "QLabel#songHeroTitle { color: %6; font-size: " AKSEQ_QSS_PX_20 "; font-weight: bold; }"
       "QLabel#songHeroFileName { color: %7; font-weight: 600; font-family: monospace; }"
       "QLabel#songHeroBankName { color: %8; font-weight: 500; }"
@@ -774,16 +774,16 @@ void SongPanel::applyStyle() {
       "QLabel#songBadgeDim { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; }"
 
       // KPI Metric Tiles
-      "QFrame#songKpiCard { background: %2; border: 1px solid %3; border-radius: 3px; }"
+      "QFrame#songKpiCard { background: %2; border: 1px solid %3; border-radius: 5px; }"
       "QLabel#songKpiCaption { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; letter-spacing: 0.5px; }"
       "QLabel#songKpiValue { color: %6; font-size: " AKSEQ_QSS_PX_22 "; font-weight: bold; font-family: monospace; }"
       "QLabel#songKpiUnit { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: 500; }"
       "QLabel#songKpiSub { color: %11; font-size: " AKSEQ_QSS_PX_11 "; }"
 
       // Cards
-      "QFrame#songCard { background: %2; border: 1px solid %3; border-radius: 3px; }"
+      "QFrame#songCard { background: %2; border: 1px solid %3; border-radius: 5px; }"
       "QFrame#songCardHeader { background: %12; border-bottom: 1px solid %3;"
-      " border-top-left-radius: 3px; border-top-right-radius: 3px; }"
+      " border-top-left-radius: 5px; border-top-right-radius: 5px; }"
       "QLabel#songCardTitle { color: %6; font-size: " AKSEQ_QSS_PX_12 "; font-weight: bold; letter-spacing: 0.5px; }"
 
       // Card Rows
@@ -793,7 +793,7 @@ void SongPanel::applyStyle() {
       "QLabel#songMonoHighlight { color: %6; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; font-family: monospace; }"
 
       // Breakdown Box
-      "QFrame#songBreakdownFrame { background: %12; border: 1px solid %3; border-radius: 2px; }"
+      "QFrame#songBreakdownFrame { background: %12; border: 1px solid %3; border-radius: 4px; }"
       "QLabel#songBreakdownKey { color: %11; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; letter-spacing: 0.4px; }"
       "QLabel#songBreakdownVal { color: %8; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; font-family: monospace; }"
 
@@ -801,7 +801,7 @@ void SongPanel::applyStyle() {
       // reverb button on purpose: they are the same kind of control (a row action that opens a modal), and
       // a second rule would be a second place for their padding to drift apart.
       "QPushButton#songReverbButton, QPushButton#songChangeButton { background: %4; color: %6;"
-      " border: 1px solid %3; border-radius: 2px; padding: 6px 14px; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; }"
+      " border: 1px solid %3; border-radius: 4px; padding: 6px 14px; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; }"
       "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover { background: %13;"
       " border-color: %5; color: %15; }"
       "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed { background: %14; }"

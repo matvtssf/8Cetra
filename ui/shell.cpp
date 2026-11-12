@@ -2018,7 +2018,7 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
     f.setBold(true);
     b->setFont(f);
     b->setStyleSheet(QStringLiteral(
-        "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; font-weight: bold; }"
+        "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 0px; font-weight: bold; }"
         "QPushButton:hover { background: %4; color: %5; }"
         "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; }")
         .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
@@ -2347,7 +2347,7 @@ void TransportBar::setMetronomeState(bool on) {
   metronomeButton_->setIconSize(QSize(12, 12));
   metronomeButton_->setStyleSheet(
       QStringLiteral(
-          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; }"
+          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 0px; }"
           "QPushButton:hover { background: %4; }"
           "QPushButton:checked { background: %5; border: 1px solid %5; }")
           .arg(theme_.windowBg.name(), theme_.textDim.name(), theme_.border.name(),

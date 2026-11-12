@@ -127,7 +127,7 @@ class ChannelStrip : public QWidget {
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     p.setPen(QPen(selected_ ? theme_.accent : theme_.border, 1));
     p.setBrush(selected_ ? theme_.controlBgHover : theme_.panelAltBg);
-    p.drawRoundedRect(box, 3, 3);
+    p.drawRoundedRect(box, 5, 5);
   }
 
  private:
@@ -622,19 +622,19 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid %11; color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %9; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %9; font-weight: bold; }"
-                    "QLineEdit { background: %4; color: %2; border: 1px solid %10; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
+                    "QLineEdit { background: %4; color: %2; border: 1px solid %10; border-radius: 4px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QLineEdit:focus { border: 1px solid %7; background: %4; color: %9; }"
                     // THE STRIP'S AND THE HEADER'S INTEGER FIELDS. `ValueSpin` is a QLineEdit that paints its
                     // own stacked up/down buttons (ui/value_spin.h); this rule only trims the horizontal
                     // padding so its `textMargins` reserve is the space the arrows actually use.
                     "QLineEdit#valueSpin { padding: 1px 2px; }"
                     "QWidget#fieldDivider { background: %10; }"
-                    "QToolButton { background: %8; color: %2; border: 1px solid %10; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
+                    "QToolButton { background: %8; color: %2; border: 1px solid %10; border-radius: 4px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
                     "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
                     "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }"
                     // THE SAMPLE CHOOSER. The colour of the CURRENT sample is set on the widget by the strip
                     // (the `color` here is the fallback); the popup's rows carry their colours as item data.
-                    "QComboBox { background: %4; color: %2; border: 1px solid %10; border-radius: 2px; padding: 3px 8px; min-height: 22px; font-size: " AKSEQ_QSS_PX_12 "; }"
+                    "QComboBox { background: %4; color: %2; border: 1px solid %10; border-radius: 4px; padding: 3px 8px; min-height: 22px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QComboBox:focus { border: 1px solid %7; }"
                     "QComboBox::drop-down { border: none; width: 18px; }"
                     "QComboBox QAbstractItemView { background: %4; color: %2; border: 1px solid %10; selection-background-color: %6; selection-color: %9; }"
@@ -643,7 +643,7 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     // filling with the accent when on. The third, partially-checked state is "-1 = inherit the
                     // track's send", which a melodic region can really carry.
                     "QCheckBox#stripSwitch { color: %2; font-size: " AKSEQ_QSS_PX_11 "; spacing: 6px; background: transparent; }"
-                    "QCheckBox#stripSwitch::indicator { width: 15px; height: 15px; border: 1px solid %10; border-radius: 2px; background: %3; }"
+                    "QCheckBox#stripSwitch::indicator { width: 15px; height: 15px; border: 1px solid %10; border-radius: 4px; background: %3; }"
                     "QCheckBox#stripSwitch::indicator:checked { background: %7; border-color: %7; }"
                     "QCheckBox#stripSwitch::indicator:indeterminate { background: %3; border: 2px solid %7; }")
                     .arg(theme_.textDim.name(),         // %1

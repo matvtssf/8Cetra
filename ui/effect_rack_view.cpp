@@ -637,7 +637,7 @@ class SwitchInfoPanel : public QWidget {
     p.save();
     p.setPen(QPen(theme_.border, 1.0));
     p.setBrush(theme_.controlBg);
-    p.drawRoundedRect(area, 3.0, 3.0);
+    p.drawRoundedRect(area, 5.0, 5.0);
     const QRectF plot = area.adjusted(7, 7, -7, -7);
     const QColor c = theme_.accent;
     p.setPen(QPen(c, 1.4));
@@ -774,7 +774,7 @@ class SwitchInfoPanel : public QWidget {
         QRectF pedal(xMid - plot.width() * 0.10, plot.bottom() - 10, plot.width() * 0.20, 6);
         p.setBrush(QColor(c.red(), c.green(), c.blue(), 60));
         p.setPen(Qt::NoPen);
-        p.drawRoundedRect(pedal, 2.0, 2.0);
+        p.drawRoundedRect(pedal, 4.0, 4.0);
         break;
       }
       case EffectKind::ReverbDepth: {
@@ -4952,7 +4952,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
         const QRect tileRect(tileStartX + i * (tileW + tileGap), tileY, tileW, tileH);
         p.setPen(QPen(theme_.border, 1.0));
         p.setBrush(theme_.controlBg);
-        p.drawRoundedRect(tileRect, 3.0, 3.0);
+        p.drawRoundedRect(tileRect, 5.0, 5.0);
         p.setPen(theme_.textPrimary);
         p.drawText(tileRect, Qt::AlignCenter, tileLabels[i]);
       }
@@ -5391,7 +5391,7 @@ class RackTabBar : public QTabBar {
         QColor bg = col;
         bg.setAlpha(55);
         p.setBrush(bg);
-        p.drawRoundedRect(fillRect, 2.5, 2.5);
+        p.drawRoundedRect(fillRect, 4.5, 4.5);
 
         // Top accent indicator bar in the effect color
         p.fillRect(QRect(fillRect.left() + 2, fillRect.top(), fillRect.width() - 4, 2), col);
@@ -5401,7 +5401,7 @@ class RackTabBar : public QTabBar {
       } else {
         p.setPen(hovered ? theme_.borderStrong : theme_.border);
         p.setBrush(hovered ? theme_.controlBgHover : theme_.windowBg);
-        p.drawRoundedRect(fillRect, 2.0, 2.0);
+        p.drawRoundedRect(fillRect, 4.0, 4.0);
 
         // Top accent indicator bar in the effect color
         p.fillRect(QRect(fillRect.left() + 3, fillRect.top(), fillRect.width() - 6, 2), col);
@@ -5655,7 +5655,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   snapToNoteBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.snap.notes.hint")));
   snapToNoteBtn_->setFont(theme_.uiFont(-3));
   snapToNoteBtn_->setStyleSheet(QStringLiteral(
-      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 1px 6px; font-weight: bold; }"
+      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 1px 6px; font-weight: bold; }"
       "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
       .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
            theme_.textOnAccent.name()));
@@ -5724,7 +5724,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   addTabBtn_->setFixedSize(20, 20);
   addTabBtn_->setFont(theme_.uiFont(-1, true));
   addTabBtn_->setStyleSheet(QStringLiteral(
-      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; font-weight: bold; padding: 0px; }"
+      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; font-weight: bold; padding: 0px; }"
       "QToolButton:hover { background: %4; color: %5; border-color: %4; }")
       .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
            theme_.textOnAccent.name()));

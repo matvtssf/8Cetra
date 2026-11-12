@@ -250,7 +250,7 @@ void UpdateDialog::buildLayout() {
   notes_->setFrameShape(QFrame::NoFrame);
   notes_->setMinimumHeight(300);
   notes_->setStyleSheet(QStringLiteral("QTextBrowser { background: %1; color: %2; border: 1px solid %3; "
-                                       "border-radius: 2px; padding: 8px; }")
+                                       "border-radius: 4px; padding: 8px; }")
                             .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.border.name()));
   cardLayout->addWidget(notes_, 1);
   offerLayout->addWidget(card, 1);
@@ -296,8 +296,8 @@ void UpdateDialog::buildLayout() {
   progress_->setRange(0, 1000);
   progress_->setFixedHeight(10);
   progress_->setStyleSheet(QStringLiteral(
-                               "QProgressBar { background: %1; border: 1px solid %2; border-radius: 2px; }"
-                               "QProgressBar::chunk { background: %3; border-radius: 1px; }")
+                               "QProgressBar { background: %1; border: 1px solid %2; border-radius: 4px; }"
+                               "QProgressBar::chunk { background: %3; border-radius: 3px; }")
                                .arg(theme_.controlBg.name(), theme_.border.name(), theme_.accent.name()));
   progressLayout->addWidget(progress_);
   auto* cancelRow = new QHBoxLayout();

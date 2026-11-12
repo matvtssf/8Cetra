@@ -1345,7 +1345,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
-                               " border: 1px solid %4; border-radius: 2px; padding: 0px 2px; min-height: 22px; }"
+                               " border: 1px solid %4; border-radius: 4px; padding: 0px 2px; min-height: 22px; }"
                                "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }"
                                "QSpinBox#mapTransposeBox::up-button, QSpinBox#mapTransposeBox::down-button { width: 0px; height: 0px; border: none; }"
                                "QSpinBox#mapTransposeBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; }")

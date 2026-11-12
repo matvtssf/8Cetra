@@ -83,8 +83,12 @@ constexpr int kScrollBarThickness = 14;
 constexpr int kDividerThickness = 6;
 constexpr int kPad = 8;
 constexpr int kPadSmall = 4;
-constexpr int kRadius = 2;
-constexpr int kRadiusSmall = 2;
+// Corner rounding. The user, 2026-11-11: "take all rounded squares and round them just by a bit more;
+// everything's just a little too squared." Every chrome corner is 2px larger than it was (these two
+// tokens were 2/2, and every literal in the QSS and in the painted chrome moved by the same 2px), so the
+// whole product rounds by one step rather than the user having to name each widget.
+constexpr int kRadius = 4;
+constexpr int kRadiusSmall = 4;
 constexpr int kMinPaneHeight = 90;
 }  // namespace metrics
 

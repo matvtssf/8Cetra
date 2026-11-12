@@ -370,7 +370,7 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
         } else if (tool == PianoRollTool::Delete) {
           p.setPen(QPen(QColor(235, 75, 90), 2.0));
           p.setBrush(QColor(235, 75, 90, 80));
-          p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
+          p.drawRoundedRect(QRectF(8, 10, 16, 16), 5, 5);
           p.drawLine(6, 10, 26, 10);
           p.drawLine(12, 6, 20, 6);
         }
@@ -382,7 +382,7 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
 
     const bool isCurrent = (currentTool_ == tool);
     btn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: %1; border: 1.5px solid %2; border-radius: 4px; } "
+        "QPushButton { background: %1; border: 1.5px solid %2; border-radius: 6px; } "
         "QPushButton:hover { background: %3; border: 1.5px solid %4; }")
         .arg(isCurrent ? theme_.controlBgHover.name() : theme_.controlBg.name(),
              isCurrent ? theme_.accent.name() : theme_.border.name(),
@@ -410,7 +410,7 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
   layout->addWidget(descLabel_);
 
   setStyleSheet(QStringLiteral(
-      "ToolPopupWidget { background: %1; border: 1.5px solid %2; border-radius: 6px; }")
+      "ToolPopupWidget { background: %1; border: 1.5px solid %2; border-radius: 8px; }")
       .arg(theme_.windowBg.name(), theme_.accent.name()));
 
   std::string initKey = "tool.pencil.desc";

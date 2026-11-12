@@ -423,7 +423,7 @@ class TrackerGrid : public QAbstractScrollArea {
         p.setPen(Qt::NoPen);
         p.setBrush(litColour);
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.drawRoundedRect(r, 2, 2);
+        p.drawRoundedRect(r, 4, 4);
         p.setRenderHint(QPainter::Antialiasing, false);
         // The letter in the window's own background colour, the same contrast rule the arrangement uses
         // (`theme_.windowBg` over the lit panel).
@@ -773,7 +773,7 @@ TrackerView::TrackerView(QWidget* parent) : QWidget(parent) {
   expandChordsBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("tracker.header.expandChords.hint")));
   expandChordsBtn_->setFont(theme_.uiFont(-3));
   expandChordsBtn_->setStyleSheet(QStringLiteral(
-      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 2px 8px; font-weight: bold; }"
       "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
       .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
            theme_.textOnAccent.name()));
@@ -815,7 +815,7 @@ void TrackerView::setTheme(const Theme& theme) {
   }
   if (expandChordsBtn_ != nullptr) {
     expandChordsBtn_->setStyleSheet(QStringLiteral(
-        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 2px 8px; font-weight: bold; }"
         "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
         .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
              theme_.textOnAccent.name()));
