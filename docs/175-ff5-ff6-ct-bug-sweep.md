@@ -231,6 +231,54 @@ The probe: `snes_spc_route_audit wav ff5 <spc> 0x40+<track> <dir>` dumps a track
 (now with the event cap raised to 2000); `spc_oracle_mcp spc_render` + `spc_f0` for the oracle
 trajectories.
 
+### WP-E1 progress log — 2026-11-12, second session: THE 0.4x LAW IS FALSIFIED
+
+**THE PREVIOUS SESSION'S 0.4x "LAW" IS A MID-RAMP SAMPLE, AND THE SCALING MUST NOT LAND.** The
+first session compared a glide START (44.2 Hz, the key-29 note's attack) with a pitch 147 Hz picked
+somewhere in the FIRST THIRD of the same glide. The glide is not instantaneous: 127's first `$D6`
+block is operand +52 with **length operand 192 = 193 driver ticks** (~2.7 s at this song's ~72
+ticks/s), while the note that carries it sounds only 48-96 ticks before the next note retargets the
+voice. The ramp is therefore NEVER sampled at its endpoint by that method. Measured directly:
+
+* **Method.** Oracle `spc_render` channel-4 solo of `FF5SNES/127 Musica Machina.spc` vs our
+  `snes_spc_route_audit.exe wav ff5 <spc> 3` track-3 solo (the app's own path:
+  `snesAdditivePitchSlide=true`). f0 by autocorrelation over 25-1200 Hz
+  (`scratch/wp-e1/f0_analysis.py`, `compare_f0.py`, `side_by_side.py`), same-instant comparison.
+* **Result, same-instant cents (ours - oracle), first glide group (tick 408, key 24, `$D6 +52`,
+  length 193 ticks):** +26.2 (6.10-6.50 s), +27.3 (6.50-7.00 s), +30.3 (7.00-7.50 s), +36.7
+  (7.50-7.90 s); next group (key 29, same glide): +55.5 to +74.6; third: +64.3 to +95.0. Both
+  trajectories rise together in time (oracle 123.5 -> 476 Hz over 6.25-7.90 s; ours 113.1 -> 486 Hz
+  over 6.20-7.90 s). If our emitted +52 were 2.5x the chip's interval, the same-instant pitches
+  would differ by thousands of cents, not tens.
+* **The operand IS literal semitones**, ramped constant-step in the 14-bit pitch register. This
+  agrees with docs/58 section B3's own measurement: a length-0 (one-tick) `$D6 +12` lands at exactly
+  +12.00 (register 2417 -> 4834). The old "ff45 record" (operand +12 -> 5.02 st) is the same
+  mid-ramp artifact on a longer glide.
+* **218 census (the recorded remaining-scope item 1).** 218's "tracks 4/5" are our track indices
+  3/4 (0-based) and carry 52 `$D6` each: **operands are +-1/+-2, length operand 0** -- NOT ">12" as
+  the first log says. Nothing in 218 requires a 0.4x scale, so the slur checks were never at risk
+  from one; the converted output (36 slur spans, 148 retuned notes, `leaps 0`) stays green and needs
+  no re-pin for a scale that does not exist.
+* **Action taken (item 3 of the previous log, inverted):** the `$D6` raw-operand pin in
+  `tests/ff5_convert.cpp` is RELABELLED as a confirmed literal-interval law (it still asserts 52,
+  which is now the correct expectation, not a "known-open defect"); no converter scaling is landed.
+
+**CORRECTIONS TO THIS DOCUMENT'S WP-E1 TEXT.** (a) `$D5` is NOT a pitch envelope in this driver:
+`tools/ff5/driver/ff5_driver.asm` handler `$073C` writes the pan accumulators `$FA41`/`$FA81` -- it
+is PanFade, exactly as the converter imports it. The "duration -> `$FAC1`, target -> `$0120`"
+description in the E1 paragraph matches the **`$D6`** handler at `$0778`. (b) The user's Musica
+symptom therefore still needs its own attribution; it is not the operand scale.
+
+**WHAT IS STILL OPEN, WITH THE NEXT STEP.** A full-song same-instant f0 comparison shows a later
+region (rows 19.5-26 s) where ours is ~+278 cents (median) above the oracle with wide scatter; this
+is NOT yet attributable because the same-instant alignment assumes both renders share a timeline,
+and the two RMS envelopes track to ~40 s then diverge around 41.6 s (likely the loop point, WP-H
+territory). Next measurement: align by note ONSET (not wall clock) and compare ramp shape per note;
+then census the corpus's `$D6` sites whose target note is high enough for `sub_0527`'s octave `ASL`
+on the 16-bit register to WRAP (`$0527`..`$0587` in the driver; target = table[note%12] shifted by
+(note/12-4), 16-bit, then masked to the DSP's 14-bit register) -- that wrap, not the operand scale,
+is where a "stable but wrong" sweep would come from.
+
 ## WP-F — Streamed-noise coloration and sweeps (Slam Shuffle whine, Devil's Lab, Musica "filter")
 **Size: medium, continuation of docs/172 + the capture round.** The user hears the zone takes as
 "filtery with a resonance" / "Q on a filter" / Devil's Lab "sweeps sound off". Two halves:

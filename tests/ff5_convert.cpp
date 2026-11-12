@@ -105,15 +105,17 @@ int main() {
 
   using namespace akseq::codec::snes;
 
-  // THE $D6 SLIDE LAW IS KNOWN-OPEN (docs/175 WP-E1, measured 2026-11-11 against the spcplay
-  // oracle): 127 Musica Machina track 4's first `$D6` (operand +52, base key 29) glides
-  // 44.2 -> 147 Hz = 20.6 st = 0.396x the operand -- OUR emit is RAW +52 st, the user's octave
-  // bug. THE FIX IS SCOPED BUT BLOCKED: scaling the operand corpus-wide changed Silent Beyond's
-  // converted stream materially (+16 events on tracks 4/5, bent keys 74/72/71 -> 178/191/191 --
-  // reproduced A/B), and the 218 slur checks pin that RAW rendering. The gate: the 218 oracle
-  // session (docs/175 WP-E1's recorded remaining scope) must re-measure those spans before the
-  // scale lands. The pin below asserts the chip-true interval and stays RED until then -- the
-  // red is the tracking artifact for the open fix, not a regression of shipped behavior.
+  // THE `$D6` SLIDE'S OPERAND IS A LITERAL SEMITONE COUNT, AND THIS PIN NOW ASSERTS THAT AS THE
+  // CORRECT LAW (re-measured 2026-11-12, docs/175 WP-E1 second progress log). The first session's
+  // "0.4x law" (127 glides 44.2 -> 147 Hz) was a MID-RAMP sample of a 193-tick glide: the note that
+  // carries `$D6 +52` sounds 48-96 ticks and the next note retargets, so that method never sees the
+  // endpoint. Direct same-instant oracle-vs-ours comparison of the 127 channel-4 solo (ours through
+  // the app's `snesAdditivePitchSlide` path) tracks the chip within +26..+37 cents over the first
+  // glide and +55..+95 cents over the next two; a 0.4x emit would differ by thousands of cents. The
+  // driver's `$D6` handler (`$0778`) stores operand 2 as the note-number offset (`$FB41 += operand2`)
+  // and the chip ramps the 14-bit pitch register to it. So RAW is right, NO scaling is landed, and
+  // the 218 slur checks (measured against the RAW rendering) need no re-pin for a scale that does
+  // not exist. This pin stays as the guard: any silent rescale of the operand breaks it.
   {
     bool okSlides = false;
     const auto bytes = readFile(dir + "/127 Musica Machina.spc", &okSlides);
@@ -133,13 +135,12 @@ int main() {
               break;
             }
           }
-          // THE RAW OPERAND IS A DOCUMENTED KNOWN-OPEN DEFECT (docs/175 WP-E1): the chip performs
-          // ~0.4x the operand (oracle-measured 44.2 -> 147 Hz for +52), and the corpus-wide scale
-          // is scoped but blocked on the 218 slur re-measurement. Pinned RAW so any accidental
-          // change here is caught; flip to 21 when the scaled law lands.
+          // THE LITERAL LAW (docs/175 WP-E1, re-measured 2026-11-12): the chip performs the
+          // operand's semitones (the earlier "0.4x" was a mid-ramp sample of a 193-tick glide), so
+          // 52 st is the CORRECT emit. Pinned so any silent rescale of the operand is caught.
           check(firstA4Semitones == 52,
-                "127 trk4's first $D6 slide emits the RAW operand 52 st -- the documented "
-                "known-open octave bug (docs/175 WP-E1); got " +
+                "127 trk4's first $D6 slide emits the operand literally (52 st; docs/175 WP-E1's "
+                "measured literal-interval law); got " +
                     std::to_string(firstA4Semitones) + " st");
         }
       }
