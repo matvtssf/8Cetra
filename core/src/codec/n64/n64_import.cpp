@@ -1676,6 +1676,7 @@ struct SetImportContext {
   const MmlAbi& abi;
   const N64ImportOptions& options;
   int sequenceIndex = 0;
+  int bankSequenceId = 0;
   std::string sequenceLabel;  // for the bank's over-budget/report lines
   N64Import& out;
   BankPhase phase;
@@ -1903,7 +1904,7 @@ void zeldaBankPhase(SetImportContext& ctx) {
     const int sequenceCount =
         sequenceTable != nullptr ? static_cast<int>(sequenceTable->entries.size())
                                  : static_cast<int>(ctx.set.blobCount(N64BlobKind::Sequence));
-    const auto ids = zeldaFontIdsForSequence(fontList->aux, ctx.sequenceIndex, sequenceCount,
+    const auto ids = zeldaFontIdsForSequence(fontList->aux, ctx.bankSequenceId, sequenceCount,
                                              static_cast<int>(soundfontTable->entries.size()));
     if (ids.ok()) {
       fontIds = ids.value;
@@ -1990,7 +1991,7 @@ void zeldaBankPhase(SetImportContext& ctx) {
   // Audiotable bytes - and `parseZelda64BankSet` is the parser that produces exactly that shape (the same one
   // the extracted/ROM route exposes, docs/168 N2b). Re-parse through it rather than reconstructing its four
   // halves here, so the bank can never be built from a different interpretation than a test's.
-  auto fullParse = parseZelda64BankSet(ctx.set, ctx.sequenceIndex);
+  auto fullParse = parseZelda64BankSet(ctx.set, ctx.bankSequenceId);
   if (!fullParse.ok()) {
     phase.label = "N64 Zelda64 bank (EMPTY: the set's Audiobank/Audiotable could not be parsed)";
     phase.lines.push_back(
@@ -2547,6 +2548,7 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                        out.mml,
                        *abiRow,
                        options,
+                       options.sequenceIndex,
                        bankSequenceId,
                        sequenceName.empty() ? std::string("sequence ") + std::to_string(options.sequenceIndex)
                                             : sequenceName,
