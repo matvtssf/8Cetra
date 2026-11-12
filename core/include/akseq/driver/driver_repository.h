@@ -23,6 +23,12 @@ namespace akseq::driver {
 // Folder where sound bank instruments and samples live: `<root>/library/banks/<gameId>/`
 [[nodiscard]] std::filesystem::path soundBankDirectory(std::string_view gameId);
 
+// Folder where centralized audio samples (noise, kick, etc.) live: `<root>/library/samples/`
+[[nodiscard]] std::filesystem::path sampleDirectory();
+
+// Resolves a specific sample file under `<root>/library/samples/<name>` if it exists.
+[[nodiscard]] std::filesystem::path samplePath(std::string_view name);
+
 // Checks if an executable driver engine is already stored locally for this driver.
 [[nodiscard]] bool hasDriverEngine(std::string_view driverId);
 

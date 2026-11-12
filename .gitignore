@@ -49,6 +49,9 @@ CMakeUserPresets.json
 *.flac
 *.ogg
 *.pkf
+# Explicit whitelist for shipped assets in sound/ and centralized samples in library/samples/
+!sound/*.wav
+!library/samples/*.wav
 # Disc images and their sidecars. A CD image is the largest thing in this tree and the one file a
 # `git add -A` must never reach; the .cue/.ccd/.toc sidecars reference it and are equally third-party.
 *.bin

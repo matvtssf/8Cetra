@@ -52,6 +52,16 @@ std::filesystem::path soundBankDirectory(std::string_view gameId) {
   return libraryRootPath() / "banks" / std::string(gameId);
 }
 
+std::filesystem::path sampleDirectory() {
+  return libraryRootPath() / "samples";
+}
+
+std::filesystem::path samplePath(std::string_view name) {
+  const std::filesystem::path candidate = sampleDirectory() / std::string(name);
+  if (isRegularFile(candidate)) return candidate;
+  return {};
+}
+
 std::filesystem::path driverEnginePath(std::string_view driverId) {
   const std::filesystem::path dir = driverDirectory(driverId);
   if (!isDirectory(dir)) return {};

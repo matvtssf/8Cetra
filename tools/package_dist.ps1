@@ -328,6 +328,16 @@ if ($soundFiles.Count -lt 3) {
 }
 Write-Host "  $($soundFiles.Count) metronome sound(s): $(($soundFiles | ForEach-Object { $_.Name }) -join ', ')"
 
+# --- 3d. THE CENTRALIZED LIBRARY AND AUDIO SAMPLES (library/) --------------------------------------
+# Centralized sample folder (noise, kick, etc.) and sound banks repository.
+Step 'Copying the library repository (library/)'
+$librarySrc = Join-Path $repo 'library'
+if (Test-Path -LiteralPath $librarySrc) {
+    Copy-Item -LiteralPath $librarySrc -Destination $pkg -Recurse
+    $sampleFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\samples') -Filter *.wav -File -ErrorAction SilentlyContinue)
+    Write-Host "  $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
+}
+
 # --- 4. Qt runtime + plugins ---------------------------------------------------------------------
 # windeployqt walks the exe's imports and copies the Qt DLLs and the plugin folders it needs
 # (platforms/qwindows.dll is the one that cannot be omitted: without it the app aborts with
