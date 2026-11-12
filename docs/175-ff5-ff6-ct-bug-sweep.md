@@ -956,8 +956,44 @@ still at 4656) and `loop_markers`' played-length check.
 set `loop_markers, ff6_loop_player, loop_render, loop_regions, timeline_expand, ff6_loop_structure,
 ff6_opcode_widths, ff6_loop_break, pause_resume, ff6_spc_export, playback_window` → **11/11 Passed**.
 
-**REMAINING under WP-H.** The Markers-tab control + shell wiring (residual 2), FF4/FF5 marker emission
-(residual 3), native FF7 branch markers (out of scope), and the marker-density filter (residual 6).
+**REMAINING under WP-H.** FF4/FF5 marker emission (residual 3), native FF7 branch markers (out of scope)
+and the marker-density filter (residual 6) — residual 2 below is CLOSED.
+
+### WP-H progress log — 2026-11-12, session 3b: the Markers-tab control + shell wiring LAND (commit `5fe590ad`)
+
+**WHAT LANDED.** The user's requirement — show every loop point, ignore them for playback **by default**,
+with a Markers-tab setting that simulates the game's own loop management — is now in the app, not only in
+the core:
+* `ui/effect_rack_view`: a real `QCheckBox` in the shared header strip, shown **only while the Markers page
+  is selected**; `setFollowSongLoops` mirrors the Player state with the signal **blocked** (a programmatic
+  push must not read as a user click) and `followSongLoopsChanged` reports the user's toggle.
+* `ui/playback`: `Playback::setFollowSongLoops` pushes the Player live (`loopEnabled_ = loopRequested_ &&
+  followSongLoops_ && hasLoop()`, so the song keeps playing and simply starts/stops wrapping),
+  `followSongLoops()`, and `followSongLoopsRequested_` so an explicit choice survives a reload.
+* **The import default** is set where every load passes: `applySourcePitchPolicy` writes
+  `options.followSongLoops = !isSnesAkaoFamily(sourceDriverId)` — OFF for an ff4/ff5/ff6/ct/sd2 source,
+  TRUE otherwise, so native FF7/PSX playback is byte-identical.
+* `ui/shell`: the signal is connected to Playback; `refreshEffectRack` pushes the Player's value back into
+  the box on every load.
+* `locales/en.txt` + `locales/ja.txt`: `effect.markers.followLoops` and `.hint`, full parity.
+
+**SHIPPED-PATH CHECK (in `--selftest-ui`, needs a loaded song: `--spc ... --selftest-ui`).** It clicks the
+REAL checkbox with `QCheckBox::click()` and reads the live Player. CT 102:
+`playerFollow=0 rack=0 unchecked` (the import default), `markersTab: offered=1 visible=1 checked=0`, then
+`click: player 0 -> 1 (wired)`, `otherTab: visible=0`. FF7 `101 The Prelude.minipsf`: `playerFollow=1
+checked` (native default unchanged) and the whole ui self-test **PASSES**. What a broken build says: without
+the policy line the CT import reads 1; without the shell push the box does not mirror; without the
+connection the click leaves the Player at 0; without the header creation there is no box.
+
+**SCREENSHOTS LOOKED AT** (`scratch/wp-h/markers-en.png`, `markers-ja.png`): CT 102 = 8 tracks / 1741 notes /
+tick 0 of 9456; the Markers page lists 24 timeline markers; bottom-right box reads "Follow the song's own
+loop jumps" / 「曲本来のループジャンプに従う」, unchecked. `--ui-strings` exits 0 in both locales.
+
+**RESIDUAL OBSERVED WHILE VERIFYING (pre-existing, NOT this wiring).** With a CT song loaded,
+`--selftest-ui`'s pane-edit checks fail with content-dependent reasons (effect-rack node move + group drag
+on 102, the ADSR knob on 104, the LFO picker on 308), while the same self-test PASSES on an FF7
+`.minipsf`. They therefore predate and do not depend on this control; recorded for the next bug-hunt round
+rather than fixed here.
 
 
 ## WP-I — CT PWM tuning + editable PWM settings (308 Undersea Palace)
@@ -1012,6 +1048,31 @@ stored-rate fold, so the row played ~4 semitones flat.
 * **Verification & Test Pin:** Added regression test `tests/pwm_ui_settings.cpp` (target `pwm_ui_settings`) verifying
   live mutation via `Player::setPwmPulseSettings`, immediate value verification, and roundtrip `.8CT` serialization/deserialization.
   Passed cleanly: `ctest --test-dir build-ui -R pwm_ui_settings` (100% passed).
+
+### WP-I progress log — 2026-11-12, session 2: the PWM settings UI is VISUALLY VERIFIED (en + ja)
+
+**A HEADLESS WAY TO REACH THE ROW.** The PWM Pulse group exists only while the PWM row itself is showing, and
+that row has no model sample (it is a bank articulation appended from the driver's resident payload), so no
+mouse-free path existed to photograph it. Added `--sample N` / `--sample pwm` (with
+`MainWindow::selectSampleForCheck` / `selectPwmSampleForCheck` →
+`InstrumentPanel::selectSampleForCheck` / `selectPwmSampleForCheck`), which selects through the SAME
+`showSample` / `setArticulation` call a list click reaches. `--sample pwm` finds the row by its measured
+`AkaoBank::PwmPulse::startAddress` (0xBE40 on this bank; 80 bytes = the 5-block animated payload).
+
+**LOOKED AT (scratch/wp-h/samples-pwm-en.png, samples-pwm-ja.png).** CT `308 Undersea Palace`, Samples rail,
+the row "018 PWM pulse (instrument 16)" selected: the pane shows the captured 80-byte payload (loop 28..140)
+and the group with its MEASURED defaults — Duty Min **52 %** (33/64), Duty Max **98 %** (63/64), LFO Rate
+**30** in 0.1 Hz units (= 3.048 Hz, the measured 60.0988/19.716), Update Rate **60 Hz** (60.0988, once per
+emulated frame). Japanese renders the same group (「クロノ・トリガー PWM パルス」, 最小/最大デューティ,
+LFO 周波数, 更新周波数). `pwm_ui_settings` still Passes (live mutation + `.8CT` round-trip), and
+`--ui-strings` exits 0 in both locales.
+
+**ONE LABEL BUG FOUND AND FIXED BY THE SCREENSHOT:** the LFO spin is in 0.1 Hz units
+(`pwmLfoSpin_->setValue(pulse.lfoHz * 10)`), but its caption said "LFO Rate (Hz)" — it read **30 Hz** for the
+measured 3.048 Hz. The caption is now "LFO Rate (0.1 Hz)" / 「LFO 周波数 (0.1 Hz)」, which says what the
+number is. Residual: the synthetic row name "PWM pulse (instrument 16)" is English-only in the Japanese UI
+(it is a bank articulation name, not a catalog string), and the spin boxes present the law in integer steps
+(duty 1 %, LFO 0.1 Hz) rather than continuous values — named, not fixed here.
 
 ## WP-J — CT snapshot/game-state inputs: 204's variant first notes + Ozzie Scream's channel suppression
 **Size: medium-large. Two symptoms, one root: we ignore snapshot state the game/players honour.**
@@ -1303,6 +1364,8 @@ pushed to `origin/main` (HEAD `18717f68` at the time of writing).
 | WP-G | S-DSP MVOL scales the DRY path only; echo/dry was 5.19 dB low; MVOL read from the snapshot, project-file packed | `7fc5d33a` |
 | WP-C | FF6 206 Spinach Rag chorusing = `$DB Tuning` register-proportional (per-slot hypothesis refuted); new law + both routes fill the tuning page | `9cc24ed4` |
 | WP-H (core) | loop/branch opcode audit; all FF6/CT loop markers emitted; `PlayerOptions::followSongLoops` | `5db8faee` |
+| WP-H (CT ending) | CT 102's continuation decoded: the walk follows the game's `$FA` exit; 1741 notes / endTick 9456, loop still closes `0xCA` at 4656; both CT routes | `ec04b3dc` |
+| WP-H (UI) | Markers-tab follow-loops checkbox + shell wiring; import default OFF, native unchanged; selftest + en/ja screenshots | `5fe590ad` |
 | WP-I (UI) | PWM duty/LFO settings panel (localized, live, persisted) — antigravity's row | `366a2185` |
 | WP-J | CT 204's CPU-conditional hypothesis FALSIFIED (captured voice state instead); Ozzie Scream = effect `$BD` capture; `ct_snapshot_capture` module + pins (no app wiring yet) | `14c7be7a` |
 | WP-F | Slam Shuffle noise A/B inside the bar (0.21 octave centroid, no take-loop period); option (a): zone takes doubled 1→2 / 4→8 / 16→32 cycles | `12c92537` |
@@ -1327,9 +1390,11 @@ pushed to `origin/main` (HEAD `18717f68` at the time of writing).
    oracle channel; (c) after doubling the take cycles the loop seam is 2 s-periodic at the measured
    9.3 %/cycle drift and no click metric has been run on it.
 3. **WP-H residuals** — CT 102's CONTINUATION IS DONE (`ec04b3dc`: the walk follows the game's `$FA` exit;
-   1741 notes / endTick 9456; loop stays `0xCA` at 4656; both CT routes; see the session-3 log). Still open:
-   the Markers-tab QCheckBox + shell default-OFF wiring (core `followSongLoops` exists, app behaviour still
-   unchanged), FF4/FF5 marker emission, and an opcode filter for the 186 markers on the FF6 ending.
+   1741 notes / endTick 9456; loop stays `0xCA` at 4656; both CT routes; see session 3). The MARKERS-TAB
+   CONTROL + SHELL WIRING are DONE (`5fe590ad`: a real checkbox on the Markers page, import default OFF for
+   an AKAO SNES source, live while playing, selftest-pinned and screenshotted en/ja; see session 3b). Still
+   open: FF4/FF5 marker emission, an opcode filter for the 186 markers on the FF6 ending, and the
+   pre-existing content-dependent `--selftest-ui` pane-edit failures on CT songs (recorded in session 3b).
 4. **WP-J wiring — DONE (session 2).** `decodeFf6SpcToFf7` now routes a CT effect capture through
    `decodeCtSnapshotSoundEffect` (the include + early branch); pinned in `ct_snes` section W [4b] and the
    `999 Ozzie Laugh` section V contract re-pinned to "decodes its own effect $6B". See the WP-J session-2
