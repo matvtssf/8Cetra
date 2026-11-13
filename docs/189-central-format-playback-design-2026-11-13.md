@@ -810,7 +810,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `gate_song_info` **92/92 PASS**, `selftests_all` 20/20 PASS, build exit 0 with zero ui warnings. **NOT done, named:**
   effect-tab ADD, value edits inside an existing lane, and undo recording HUB state (undo today restores the native
   document and the carrier re-projects from it); the mixer/knob edits still edit the native model directly.
-  **Next: effect ADD through the hub, or undo recording hub state; then a writer consuming the planned score.**
+  **Next: effect ADD through the hub, or undo recording hub state; then a writer consuming the planned score. Packaged:**
+  `dist\8Cetra-bf84ee55-win64.zip` SHA256
+  `744F04E4AFBFA3257FB24D9B858ECE2FBC0F29785B549EDFD5C905C35C061F7A`; packaged exe verified by `--selftest-n64`
+  PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
