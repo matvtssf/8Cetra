@@ -36,8 +36,15 @@ RIFF <size> 8CT  (form type: 8CT )
   NVEL  NoteVelocities entries
   SIDE  side tables (JSON: snesEcho, reverb type, driver ids, marker list if not in SEQ0)
   SF2F  embedded SoundFont bytes, when present (the user's full-bank decision)
+  HUB0  neutral hub score JSON (docs/156 H4; written FROM the project's hub document since docs/189 E)
+  SPC0  the S-DSP session's source snapshot bytes (docs/189 E: re-derives ARAM/DIR/DSP material on load)
   END  0 bytes (lets a truncation check see a complete file)
 ```
+
+`HUB0` and `SPC0` were added after this design was written (2026-11-14): both are OPTIONAL chunks, an older reader
+ignores an unknown chunk id and a file without them still loads. `HUB0` lets a project's hub document be authoritative
+(docs/189 E) and `SPC0` lets a saved S-DSP session re-open with its native engine material and its same-driver SPC
+export base instead of refusing "no SPC material" (`project_roundtrip` covers both round trips).
 
 `MANF` carries `chunk_table: [{id, offset, size, crc32}]` (offsets relative to the file start) so a load can
 validate a file without trusting chunk order, and a CRC32 mismatch fails the load rather than half-reading. The

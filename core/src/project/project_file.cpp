@@ -973,6 +973,9 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
         reinterpret_cast<const std::uint8_t*>(project.hubJson.data()), project.hubJson.size());
     chunks.push_back(ChunkData{"HUB0", std::vector<std::uint8_t>(bytes.begin(), bytes.end())});
   }
+  if (!project.sourceSnapshot.empty()) {
+    chunks.push_back(ChunkData{"SPC0", project.sourceSnapshot});
+  }
   if (!project.soundFont.empty()) {
     chunks.push_back(ChunkData{"SF2F", project.soundFont});
   }
@@ -988,7 +991,8 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   Writer manf;
   manf.u32(kProjectVersion);
   manf.u32((project.nativeAnchor ? 1u : 0u) | (project.nativeImage.empty() ? 0u : 2u) |
-           (project.soundFont.empty() ? 0u : 4u) | (project.hubJson.empty() ? 0u : 8u));
+           (project.soundFont.empty() ? 0u : 4u) | (project.hubJson.empty() ? 0u : 8u) |
+           (project.sourceSnapshot.empty() ? 0u : 16u));
   manf.str(project.sourceDriver);
   manf.str(project.targetDriver);
   manf.str(project.sourceName);
@@ -1201,6 +1205,11 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
     project.soundFont.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
                              bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
                                                                          it->second.second));
+  }
+  if (const auto it = spans.find("SPC0"); it != spans.end()) {
+    project.sourceSnapshot.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
+                                  bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
+                                                                              it->second.second));
   }
   return project;
 }

@@ -6975,6 +6975,45 @@ QString MainWindow::hubAuthorityPlaybackReportForCheck() {
              .arg(divergent ? 1 : 0)
              .arg(sessionHubReportForCheck().left(360));
 }
+QString MainWindow::projectSnapshotPlaybackReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  const std::string target = setOutputDriverForCheck(QStringLiteral("smrpg"));
+  if (target != "smrpg") return QStringLiteral("project snapshot playback: the S-DSP target could not be selected");
+  if (sourceSpcBytes_.empty()) return QStringLiteral("<none> (this session carries no SPC snapshot)");
+  // Diverge the hub from the document (a level-lane family removed from the HUB only), so the reload exercises BOTH the
+  // SPC0 material and the divergent-hub engine plan.
+  akseq::hub::HubScore edited = sessionHubScore_;
+  std::size_t removed = 0;
+  for (int track = 0; track < static_cast<int>(edited.tracks.size()) && removed == 0; ++track) {
+    removed += akseq::hub::removeControlFamily(edited, track, akseq::hub::HubLevelParam::Volume);
+  }
+  if (removed > 0) {
+    sessionHubScore_ = std::move(edited);
+    sessionHubSignature_ = sessionHubDocumentSignature();
+  }
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("project snapshot playback: scratch is not writable");
+  const QString path = folder + QStringLiteral("/snapshot-playback.8ct");
+  std::string error;
+  if (!saveSessionProject(path, &error)) {
+    return QStringLiteral("project snapshot playback: save FAILED - ") + QString::fromStdString(error);
+  }
+  if (!loadSessionProject(path, &error)) {
+    return QStringLiteral("project snapshot playback: reload FAILED - ") + QString::fromStdString(error);
+  }
+  const QString probe = sdspEngineReportForCheck(800);
+  const QString sessionReport = sessionHubReportForCheck();
+  const bool dirSamples = probe.contains(QStringLiteral("DIR sample(s)"));
+  const bool planFromHub = probe.contains(QStringLiteral("plan source: session hub carrier"));
+  const bool divergent = sessionReport.contains(QStringLiteral("DIVERGENCE"));
+  return QStringLiteral("project snapshot playback: snapshot=%1 dir=%2 plan-from-hub=%3 divergence=%4 | %5")
+      .arg(static_cast<qulonglong>(sourceSpcBytes_.size()))
+      .arg(dirSamples ? 1 : 0)
+      .arg(planFromHub ? 1 : 0)
+      .arg(divergent ? 1 : 0)
+      .arg(probe.left(220));
+}
+
 QString MainWindow::sessionHubRealizeReportForCheck() {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
@@ -7391,6 +7430,9 @@ akseq::project::Project MainWindow::sessionProject() const {
     project.soundFontName = sf2Library_->file.name;
   }
   project.sourceDriver = driverId_;
+  // SPC0 (docs/189 E): the S-DSP session's source snapshot travels with the project, so a reload can re-derive the
+  // ARAM/DIR/DSP material (and the same-driver export base) instead of refusing "no SPC material".
+  if (!sourceSpcBytes_.empty()) project.sourceSnapshot = sourceSpcBytes_;
   project.targetDriver = playback_.playbackTargetDriver();
   project.sourceName = songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
   project.sourceContainer = akseq::ui::songPathString(songPath_);
@@ -7438,8 +7480,23 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   }
   seq_ = std::move(project.sequence);
   driverId_ = project.sourceDriver.empty() ? std::string("ff7") : project.sourceDriver;
+  // THE SAVED OUTPUT TARGET IS APPLIED BEFORE THE PLAYBACK LOAD (docs/189 E): `applyOutputTarget` is what sets the
+  // Player's allocation policy and the playback profile; without this call a loaded project played through whatever
+  // target the previous session had, so a saved S-DSP project was loaded onto a PS1 target (measured: the divergent-hub
+  // S-DSP branch never ran because the profile still said PS1 SPU).
+  applyOutputTarget(project.targetDriver.empty() ? driverId_ : project.targetDriver);
   flattened_ = std::move(project.nativeImage);
   hexSequenceMatchesImage_ = project.nativeAnchor && !flattened_.empty();
+  // SPC0: restore the snapshot material the project carries (docs/189 E), so project saves/loads preserve the native
+  // S-DSP engine path and the same-driver SPC export base.
+  sourceSpcBytes_.clear();
+  sourceSpcDriverId_.clear();
+  sourceSpcFromRom_ = false;
+  if (!project.sourceSnapshot.empty()) {
+    sourceSpcBytes_ = std::move(project.sourceSnapshot);
+    sourceSpcDriverId_ = project.sourceDriver;
+    (void)captureSdspMaterialFromSnapshot(sourceSpcBytes_);
+  }
   instrumentModel_ = std::move(project.instrumentModel);
   importedInstrumentModel_.reset();
   sf2Library_.reset();
@@ -7538,7 +7595,14 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
     const akseq::config::PlaybackEngine targetEngine =
         akseq::config::playbackProfileForDriver(targetId).engine;
     akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
-    if (targetEngine == akseq::config::PlaybackEngine::PsxSpu && realized.ok) {
+    if (targetEngine == akseq::config::PlaybackEngine::Sdsp) {
+      // THE S-DSP ENGINE PLANS THE HUB CARRIER (docs/189 E+D): the engine is built inside the load below, so the
+      // override is handed to Playback for exactly that load and its build summary says which source it used.
+      playback_.setHubOverrideForNextLoad(sessionHubScore_);
+      hubPlaybackReport_ =
+          QStringLiteral("hub-authoritative playback: the S-DSP engine plans the stored HUB0 (%1 note(s))")
+              .arg(static_cast<qulonglong>(realized.notes));
+    } else if (targetEngine == akseq::config::PlaybackEngine::PsxSpu && realized.ok) {
       realizedHubModel = std::move(realized.sequence);
       playbackModel = &realizedHubModel;
       hubPlaybackReport_ =
@@ -20806,6 +20870,16 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
 // and calls this directly. THE FIRST ATTEMPT WROTE A TEMPORARY FILE instead, which failed with "cannot
 // write the temporary snapshot" -- an unnecessary dependency on a writable directory, and a second code
 // path that could drift. There is no file involved now.
+bool MainWindow::captureSdspMaterialFromSnapshot(std::span<const std::uint8_t> bytes) {
+  const auto loaded = akseq::codec::snes::loadSpc(bytes);
+  if (!loaded.ok()) return false;
+  const akseq::codec::snes::SpcFile& spc = loaded.value;
+  playback_.setSdspMaterial(std::vector<std::uint8_t>(spc.aram.begin(), spc.aram.end()),
+                            static_cast<int>(spc.dsp[0x5D]),
+                            std::vector<std::uint8_t>(spc.dsp.begin(), spc.dsp.end()));
+  return true;
+}
+
 bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
                               const QString& label, bool replaceBank, bool fromRom) {
   // THE ROUTE A `--replace-bank` OR A ROM IMPORT TAKES HAS NO IT VELOCITY EXTENSION (docs/138 §4.6).
@@ -20839,11 +20913,9 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   const akseq::codec::snes::SpcFile& spc = loaded.value;
   // THE NATIVE S-DSP ENGINE'S MATERIAL (docs/189 P3c-3): the snapshot's OWN ARAM and DIR register are what the
   // S-DSP renderer needs, and they are captured here, before any family route consumes the bytes, so the probe
-  // exercises exactly the material this session opened. The live audio path still renders through the Player
-  // until the engine is wired into the callback.
-  playback_.setSdspMaterial(std::vector<std::uint8_t>(spc.aram.begin(), spc.aram.end()),
-                            static_cast<int>(spc.dsp[0x5D]),
-                            std::vector<std::uint8_t>(spc.dsp.begin(), spc.dsp.end()));
+  // exercises exactly the material this session opened. The ONE helper derives it, so the .spc route and the
+  // project-load route (SPC0, docs/189 E) cannot disagree about the material.
+  (void)captureSdspMaterialFromSnapshot(bytes);
   // EVERY SUB-FAMILY ROUTE BELOW ENDS WITH THE SAME OFFER (the user's 2026-11-12 rule: EVERY input driver to
   // EVERY output driver, Impulse Tracker excepted). Each family's own open returns a bool; the cross-system
   // mapping ask happens once, here, after that open has put its target in force and loaded playback. It is

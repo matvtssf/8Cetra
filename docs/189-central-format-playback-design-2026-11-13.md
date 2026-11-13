@@ -1001,6 +1001,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `CE366B5C7D556287A622F9FC1C06654CA17BB31A834FE44A665FDE657C5C2221`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 14:55 — E: the SPC snapshot now travels in the project (`SPC0`), so a saved S-DSP session re-opens with
+  its native engine material and its same-driver export base.** `Project::sourceSnapshot` + the optional `SPC0` chunk
+  (older readers ignore an unknown chunk; a file without it still loads) carry the session's source snapshot bytes.
+  `sessionProject` writes them, `loadSessionProject` restores them and re-derives the ARAM/DIR/DSP material through the
+  ONE helper (`captureSdspMaterialFromSnapshot`, now shared with the `.spc` open route). **Measured through the gate on a
+  real SMRPG save/load:** `snapshot=66156 dir=1 plan-from-hub=1 divergence=1` — the recovered snapshot's 17 DIR samples
+  build the native engine, and with a divergent hub the engine PLANS THE HUB CARRIER (the previous entry's S-DSP branch)
+  instead of refusing "no SPC material". **A second defect found on the way:** `loadSessionProject` never applied the
+  project's SAVED OUTPUT TARGET before loading playback, so a loaded project played through whatever target the previous
+  session had (measured: a saved S-DSP project loaded onto a PS1 target and the S-DSP branch never ran); it now calls
+  `applyOutputTarget` with the saved target. **Evidence:** `gate_song_info` **97/97 PASS**, `project_roundtrip` 17/17
+  (the SPC0 round trip is part of `sameProject`), `selftests_all` 20/20, build exit 0 with zero ui warnings.
+  **Next: consume the realization in the PS1 writers, or the source-byte native re-encoder (Phase C).**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

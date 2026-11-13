@@ -84,6 +84,11 @@ Project makeProject() {
   for (std::size_t i = 0; i < project.nativeImage.size(); ++i) {
     project.nativeImage[i] = static_cast<std::uint8_t>(255 - i);
   }
+  // SPC0 (docs/189 E): the S-DSP session's source snapshot rides with the project so a reload can re-derive its material.
+  project.sourceSnapshot.assign(64, 0);
+  for (std::size_t i = 0; i < project.sourceSnapshot.size(); ++i) {
+    project.sourceSnapshot[i] = static_cast<std::uint8_t>(i * 13 + 5);
+  }
 
   Sequence& seq = project.sequence;
   seq.offset = 0x40;
@@ -309,7 +314,8 @@ bool sameProject(const Project& a, const Project& b) {
   if (a.sourceDriver != b.sourceDriver || a.targetDriver != b.targetDriver ||
       a.sourceName != b.sourceName || a.sourceContainer != b.sourceContainer ||
       a.soundFontName != b.soundFontName || a.nativeAnchor != b.nativeAnchor ||
-      a.nativeImage != b.nativeImage || a.soundFont != b.soundFont) {
+      a.nativeImage != b.nativeImage || a.soundFont != b.soundFont ||
+      a.sourceSnapshot != b.sourceSnapshot) {
     return false;
   }
   const Sequence& x = a.sequence;

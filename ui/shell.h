@@ -1356,6 +1356,9 @@ class MainWindow : public QMainWindow {
   // DRIVE THE HUB-FIRST PLAYBACK DECISION on the open document: make the hub diverge from the document, save a project,
   // load it, and report whether the PS1 Player was handed the realized HUB0. A check seam, not a UI action.
   QString hubAuthorityPlaybackReportForCheck();
+  // PROVE SPC0 SURVIVES SAVE/LOAD AND DRIVES THE ENGINE (docs/189 E): save this S-DSP session, load the project back, and
+  // report whether the recovered snapshot material built the engine and whether the (divergent) hub planned it.
+  QString projectSnapshotPlaybackReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
@@ -1629,6 +1632,10 @@ class MainWindow : public QMainWindow {
   // KEEP THE SESSION HUB CARRIER CURRENT (docs/189 item A): projected from the current document + its bank whenever the
   // model's shape or the source driver changed. One funnel, so open/edit/undo all update it without 15 call sites.
   void refreshSessionHubProjection();
+  // CAPTURE THE NATIVE S-DSP ENGINE'S MATERIAL FROM SNAPSHOT BYTES (docs/189 E): the one place that derives the
+  // ARAM/DIR/DSP-register material, used by the .spc open route AND by a project load that carries SPC0. Returns false
+  // when the bytes are not a snapshot this build can read.
+  bool captureSdspMaterialFromSnapshot(std::span<const std::uint8_t> bytes);
   // THE SESSION HUB SIGNATURE: model revision, undo/redo depths, song path and shape counts. Used by the refresh to
   // decide whether the carrier is current, and by the project loader to ADOPT a stored HUB0 without an immediate
   // re-projection overwriting it (docs/189 item E).

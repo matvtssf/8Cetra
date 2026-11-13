@@ -47,6 +47,10 @@ struct Project {
   // OPTIONAL HUB0 PAYLOAD (docs/156 H4): the neutral hub score as JSON (docs/154 schema v0). Empty = the file
   // predates the hub chunk or was saved by a build that had none; the loader must accept both.
   std::string hubJson;
+  // SPC0: THE SOURCE SNAPSHOT BYTES for an S-DSP document (docs/189 E). Empty = not an S-DSP session, or a file that
+  // predates the chunk. It is what lets a saved project re-open with its ARAM/DIR/echo material, so the native S-DSP
+  // engine (and the same-driver SPC export) survive save/load instead of refusing "no SPC material".
+  std::vector<std::uint8_t> sourceSnapshot;
 };
 
 struct SaveReport {

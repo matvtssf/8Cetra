@@ -396,6 +396,16 @@ int main(int argc, char** argv) {
             "handed the hub realization",
             authorityReport.toStdString());
     }
+    // SPC0 SURVIVES SAVE/LOAD (docs/189 E): a saved S-DSP project must re-open its snapshot material, so the native
+    // engine builds and (with the divergent hub) plans the hub carrier instead of refusing "no SPC material".
+    {
+      const QString snapshotReport = window.projectSnapshotPlaybackReportForCheck();
+      std::printf("  B project snapshot playback: %s\n", qPrintable(snapshotReport));
+      check(contains(snapshotReport, "dir=1") && contains(snapshotReport, "plan-from-hub=1") &&
+                contains(snapshotReport, "divergence=1") && !contains(snapshotReport, "%1"),
+            "B: a saved project re-opens its SPC snapshot and the S-DSP engine plans the hub carrier",
+            snapshotReport.toStdString());
+    }
     // ---- [C] MULTI-FAMILY ENGINE COVERAGE (docs/189 P3/P4) --------------------------------------
     // The native S-DSP engine must sound every S-DSP family whose hub sample identities ARE DIR slots (the Suzuki/N-SPC
     // families), and every other S-DSP family must be REFUSED BY NAME - never "0 notes started, N missing" silently.
