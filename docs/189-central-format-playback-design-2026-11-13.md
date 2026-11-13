@@ -1173,7 +1173,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   **So the remaining unknown is narrowed:** header candidate and load loop now agree on `$1A`, and the missing piece is
   SD2’s **start-song body** (distinct from FF5’s) — to be located by measurement or refused by name, never guessed. Gate
   **103/103 PASS**, zero ui warnings. **Next: locate the SD2 start-song body by disassembly/measurement, then write the
-  profile-aware placement + encoder.**
+  profile-aware placement + encoder. **Packaged:** `dist\8Cetra-62d4f4c9-win64.zip` SHA256
+  `14143B26354561ACEF2EAAA653E60C14011545CE9FEB71D5B7789EA3FFF345F0`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
