@@ -960,6 +960,26 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `F23AC60238FC962A4B33E90E34F7FEF9DEE65B0B0085533F5AC9FAC2F9A7467A`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 13:50 — E+D integrated: the HUB IS WHAT SOUNDS when a project's stored HUB0 diverges from the document.**
+  `loadSessionProject` now decides what the Player GETS from the hub authority, not only what the report says: it
+  compares the adopted HUB0 against the document's own projection; when they DIVERGE and the project's target driver
+  declares the PS1 SPU engine, it realizes the stored hub with `hub::realizePsxSequence` and hands THAT sequence to the
+  Player — the central format is what sounds. When the target's engine is not the PS1 SPU it refuses **by name** (this
+  realization IS the AKAO-PSX projection; pretending otherwise would be a lie) and the native document plays.
+  `hubPlaybackReportForCheck` names which model was handed over. **Measured through the gate on the real SMRPG document**,
+  driven through the shipping functions (a level lane removed from the HUB only, no bake; save then load): 
+  `hub-authoritative playback: REALIZED the stored HUB0 (188) for the PSX Player` and
+  `DIVERGENCE - the stored HUB0 (8 track(s), 188 note(s), 113 control point(s)) differs from the document's projection
+  (8 track(s), 188 note(s), 7 control point(s))` — the divergent hub's 188-note realization is the Player's model.
+  **A DEFECT FIXED ALONG THE WAY:** adoption pinned its refresh signature BEFORE the load reset the undo stack, so the
+  load's final refresh re-projected over the stored hub and the authority was lost; the signature is now pinned AGAIN
+  after that reset (and the gate proves the stored hub survives the load). **Evidence:** build exit 0 with zero ui
+  warnings, `gate_song_info` **96/96 PASS**, `selftests_all` 20/20, `hub_planner` 206/206. **NOT done, named:** only the
+  PS1 SPU engine consumes the realization today; the S-DSP targets keep rendering from the plan of the NATIVE document,
+  so a divergent hub does not yet drive their engine — that is the next engine-boundary step.
+  **Next: let a divergent hub drive the S-DSP engine too (plan the hub carrier rather than the document), or consume the
+  realization in the PS1 writers.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

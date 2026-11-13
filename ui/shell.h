@@ -1351,6 +1351,11 @@ class MainWindow : public QMainWindow {
   // sequence, project it BACK into the hub and report whether every note survives. The realization is not wired into
   // playback or a writer yet; this check proves the artifact on a real document and names what it does not carry.
   QString sessionHubRealizeReportForCheck();
+  // WHICH MODEL IS SOUNDING after a project load: the native document, or (when the stored HUB0 diverges) its realization.
+  [[nodiscard]] QString hubPlaybackReportForCheck() const { return hubPlaybackReport_; }
+  // DRIVE THE HUB-FIRST PLAYBACK DECISION on the open document: make the hub diverge from the document, save a project,
+  // load it, and report whether the PS1 Player was handed the realized HUB0. A check seam, not a UI action.
+  QString hubAuthorityPlaybackReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
@@ -1677,6 +1682,13 @@ class MainWindow : public QMainWindow {
   // change then, and a counts-only signature would leave the carrier stale) and after undo/redo. New documents are
   // separated by the song path mixed into the signature.
   std::uint64_t modelRevision_ = 0;
+  // HUB-FIRST PLAYBACK (docs/189 E+D): true when the project's stored HUB0 DISAGREES with the document's projection.
+  // The PS1 Player is then handed the hub's own realization, and `hubPlaybackReport_` names which model is sounding.
+  bool sessionHubDivergent_ = false;
+  QString hubPlaybackReport_;
+  // TRUE while the session hub came from a loaded project's HUB0 (docs/189 E): the signature is pinned AGAIN after the
+  // load's undo/transport state settles, so the refresh at the end of the load cannot re-project over the stored hub.
+  bool sessionHubAdoptedFromProject_ = false;
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits
   // (0xEC) and because an export has to preserve the bytes the model does not determine.
   std::vector<std::uint8_t> flattened_;

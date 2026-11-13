@@ -283,6 +283,7 @@ int main(int argc, char** argv) {
             "bake)",
             exportReport.toStdString());
     }
+
     // THE SHIPPED DELETE HANDLER, HUB-FIRST (docs/158 D158-4, docs/159 increment 3): deleting an in-use effect tab on
     // a source-byte document must remove the tab, change the native commands through the differential bake, and the hub
     // carrier must re-project afterwards - the edit is a hub edit, the native dialect follows.
@@ -383,6 +384,16 @@ int main(int argc, char** argv) {
               contains(convertedEquivalence, "smrpg") && contains(convertedEquivalence, "ff7"),
           "B: a converted session's plan-equivalence is refused by name", convertedEquivalence.toStdString());
 
+    // HUB-FIRST PLAYBACK (docs/189 E+D): when a loaded project's stored HUB0 DIVERGES from the document and the target
+    // is a PS1 SPU driver, the PS1 Player must be handed the HUB'S OWN realization - the central format is what sounds.
+    {
+      const QString authorityReport = window.hubAuthorityPlaybackReportForCheck();
+      std::printf("  B hub-authority playback: %s\n", qPrintable(authorityReport));
+      check(contains(authorityReport, "REALIZED the stored HUB0") &&
+                contains(authorityReport, "divergence-in-session-report=1"),
+            "B: a divergent stored HUB0 is what the PS1 Player is handed (hub-first playback)",
+            authorityReport.toStdString());
+    }
     // ---- [C] MULTI-FAMILY ENGINE COVERAGE (docs/189 P3/P4) --------------------------------------
     // The native S-DSP engine must sound every S-DSP family whose hub sample identities ARE DIR slots (the Suzuki/N-SPC
     // families), and every other S-DSP family must be REFUSED BY NAME - never "0 notes started, N missing" silently.

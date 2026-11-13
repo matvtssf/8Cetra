@@ -6928,6 +6928,37 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
 }
 
+QString MainWindow::hubAuthorityPlaybackReportForCheck() {
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  // MAKE THE HUB DIVERGE FROM THE DOCUMENT the way a future hub editor would: remove a level-lane family from the HUB
+  // state only (no bake, so the native document keeps its commands), then persist the project and load it back.
+  akseq::hub::HubScore edited = sessionHubScore_;
+  std::size_t removed = 0;
+  for (int track = 0; track < static_cast<int>(edited.tracks.size()) && removed == 0; ++track) {
+    removed += akseq::hub::removeControlFamily(edited, track, akseq::hub::HubLevelParam::Volume);
+  }
+  if (removed == 0) return QStringLiteral("<none> (the hub carries no level lane to diverge with)");
+  sessionHubScore_ = std::move(edited);
+  sessionHubSignature_ = sessionHubDocumentSignature();
+  const std::string target = setOutputDriverForCheck(QStringLiteral("ff7"));
+  if (target != "ff7") return QStringLiteral("hub-authority playback: the PS1 target could not be selected");
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("hub-authority playback: scratch is not writable");
+  const QString path = folder + QStringLiteral("/hub-authority.8ct");
+  std::string error;
+  if (!saveSessionProject(path, &error)) {
+    return QStringLiteral("hub-authority playback: save FAILED - ") + QString::fromStdString(error);
+  }
+  if (!loadSessionProject(path, &error)) {
+    return QStringLiteral("hub-authority playback: reload FAILED - ") + QString::fromStdString(error);
+  }
+  const bool divergent = sessionHubReportForCheck().contains(QStringLiteral("DIVERGENCE"));
+  return hubPlaybackReportForCheck() +
+         QStringLiteral(" | divergence-in-session-report=%1 | report: %2")
+             .arg(divergent ? 1 : 0)
+             .arg(sessionHubReportForCheck().left(400));
+}
+
 QString MainWindow::sessionHubRealizeReportForCheck() {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
@@ -7432,6 +7463,7 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
       sessionHubScore_ = std::move(*stored);
       sessionHubAttempted_ = true;
       sessionHubReport_.push_back("hub: adopted from the project's HUB0 (authoritative; docs/189 item E)");
+      sessionHubAdoptedFromProject_ = true;
       sessionHubSignature_ = sessionHubDocumentSignature();
     } else {
       sessionHubReport_.push_back("hub: the project's HUB0 could not be parsed, falling back to a projection: " +
@@ -7451,8 +7483,64 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   mutedMask_ = 0;
   soloMask_ = 0;
   playheadTick_ = 0;
+  // HUB-FIRST PLAYBACK (docs/189 E+D): when the project's stored HUB0 DISAGREES with what the document projects, the
+  // hub is authoritative - so the PS1 Player is handed the hub's OWN realization (`realizePsxSequence`), not the
+  // native document. The reconciliation below reports the divergence; this decides what SOUNDS, and
+  // `hubPlaybackReport_` names which model it was. A target whose engine is not the PS1 SPU gets a NAMED refusal
+  // instead: this realization is the AKAO-PSX projection, and pretending it is an S-DSP renderer would be a lie.
+  sessionHubDivergent_ = false;
+  hubPlaybackReport_ = QStringLiteral("hub-authoritative playback: the native document plays (no divergent HUB0)");
+  akseq::codec::akao::Sequence realizedHubModel;
+  const akseq::codec::akao::Sequence* playbackModel = &seq_;
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    const akseq::play::AkaoBank* projectBank = bankOverride ? bankOverride.get() : loadedSourceBank_.get();
+    const akseq::driver::HubCarrierResult documentProjection =
+        akseq::driver::projectToHub(seq_, projectBank, driverId_, songPathString(songPath_));
+    if (documentProjection.projected) {
+      const auto totalsOf = [](const akseq::hub::HubScore& score, std::size_t* notes,
+                               std::size_t* controls) {
+        *notes = 0;
+        *controls = 0;
+        for (const akseq::hub::HubTrack& track : score.tracks) {
+          *notes += track.notes.size();
+          *controls += track.controls.size();
+        }
+      };
+      std::size_t storedNotes = 0;
+      std::size_t storedControls = 0;
+      std::size_t projectedNotes = 0;
+      std::size_t projectedControls = 0;
+      totalsOf(sessionHubScore_, &storedNotes, &storedControls);
+      totalsOf(documentProjection.score, &projectedNotes, &projectedControls);
+      sessionHubDivergent_ =
+          !(sessionHubScore_.tracks.size() == documentProjection.score.tracks.size() &&
+            storedNotes == projectedNotes && storedControls == projectedControls);
+    }
+  }
+  if (sessionHubDivergent_) {
+    const std::string targetId = project.targetDriver.empty() ? driverId_ : project.targetDriver;
+    const akseq::config::PlaybackEngine targetEngine =
+        akseq::config::playbackProfileForDriver(targetId).engine;
+    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+    if (targetEngine == akseq::config::PlaybackEngine::PsxSpu && realized.ok) {
+      realizedHubModel = std::move(realized.sequence);
+      playbackModel = &realizedHubModel;
+      hubPlaybackReport_ =
+          QStringLiteral("hub-authoritative playback: REALIZED the stored HUB0 (%1) for the PSX Player")
+              .arg(static_cast<qulonglong>(realized.notes));
+    } else if (!realized.ok) {
+      hubPlaybackReport_ = QStringLiteral("hub-authoritative playback: NOT realized - the hub could not be projected");
+    } else {
+      hubPlaybackReport_ = QStringLiteral(
+                               "hub-authoritative playback: NOT realized - target '%1' declares the '%2' engine; this "
+                               "realization is the AKAO-PSX projection, so the native document plays instead")
+                               .arg(QString::fromStdString(targetId))
+                               .arg(QString::fromStdString(std::string(
+                                   akseq::config::playbackProfileForDriver(targetId).engineLabel)));
+    }
+  }
   std::string ignored;
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, bankOverride);
+  playback_.load(*playbackModel, flattened_, 0.0, 0.0, &ignored, bankOverride);
   playback_.setNoteVelocities(velocities_);
   applyMixer();
   applyMuteSolo();
@@ -7503,6 +7591,10 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
     }
   }
   undo_.reset(seq_, velocities_ != nullptr ? *velocities_ : akseq::edit::NoteVelocities{});
+  // THE STORED HUB STAYS AUTHORITATIVE THROUGH THE LOAD'S LAST REFRESH: the undo reset above changed the undo depth, so
+  // the signature pinned at adoption no longer matches; pin it again (the stored score is still in place) so the
+  // refresh does not replace the project's hub with a re-projection of the document.
+  if (sessionHubAdoptedFromProject_) sessionHubSignature_ = sessionHubDocumentSignature();
   refreshEditActions();
   refreshFromModel();
   return true;
