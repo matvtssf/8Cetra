@@ -1353,6 +1353,28 @@ writer is pending and never falls back to FF7.
    and assert notes/tracks/bank + the NAMED gaps, and only then let the shell's hub carrier be filled for Lufia. Until
    this lands, the named refusal is the correct answer.
 
+
+## 189.11 Live todo list (the durable copy; updated as work lands)
+
+**Done, shipped and verified:** central `hub::HubScore`; `play::scheduleFromHub` -> `play::Renderer` with all six
+S-DSP families native; PS1 anchors plan-equal; every input adapter incl. the new Lufia one (L1/L2, and Lufia now renders
+on its own S-DSP engine with declared==running); HUB0 authoritative + SPC0 persistence; divergent hub drives both
+engines; PS1 writers bake from the hub realization with named approximations; the SD2 edited-song re-encoder is LIVE
+(1056/1056 notes round-trip); P2b lanes complete in both directions (level, typed, envelope, echo, counted+infinite
+loops, byte-level tick-exact); honest surfaces (named gap counts, declared-vs-running gates, named refusals).
+
+**In progress:** full ctest + a fresh package for the current HEAD (last clean ctest: 251/252, only the pre-existing
+`driver_fit`; the suite-only `spc_slot_bank_completeness` flake is re-run and documented when it appears).
+
+**Next, in order:**
+1. Suzuki (sd3/smrpg) edited-song writer - a non-V3 event encoder; the last source-byte writer gap.
+2. Lufia output writer (an edited Lufia export is still refused by name).
+3. Lufia adapter named gaps: ADSR commands, the `$F6` detune law as a lane, Lufia II LFO points.
+4. Editor gestures: in-lane hub-first value edit for AKAO documents; undo recording hub state (ADD is already hub-first).
+5. P5 engines behind `play::Renderer`: NES APU / N64 RSP / software mixer / native SPU2.
+
+The detailed plans are 189.10.1 (SD2, shipped) and 189.10.2 (Lufia adapter, shipped in part).
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
