@@ -6,6 +6,8 @@
 
 #include "akseq/hub/planner.h"
 
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/document.h"
 #include "akseq/play/hub_schedule.h"
 
 #include <cstdio>
@@ -290,6 +292,64 @@ int main() {
     check(!akseq::play::validateHubSchedule(bad, &error) &&
               error.find("start-tick order") != std::string::npos,
           "schedule: an out-of-order plan is refused by name, not silently sorted");
+  }
+
+  // ---- THE ONE DOCUMENT DISPATCH (docs/189 P2d) -------------------------------------------------
+  // The project save, the playback plan and any future caller must route a session document through ONE family
+  // dispatch. Pinned: AKAO-tagged -> the generic PSX walk; an AKAO SNES source id -> the SNES walk (echo lane);
+  // N-SPC -> the source-byte walk; NES -> the NES walk; an uncovered family (Lufia) is REFUSED by name, never
+  // half-projected.
+  std::printf("== hub document dispatch: one routing for every family (docs/189 P2d) ==\n");
+  {
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    const auto reportText = [](const akseq::hub::DocumentProjectionResult& projection) {
+      std::string text;
+      for (const std::string& line : projection.report) text += line + "\n";
+      return text;
+    };
+    akseq::hub::DocumentProjectionOptions options;
+    options.sourceDriver = "ff7";
+    Sequence psx;
+    const akseq::hub::DocumentProjectionResult psxDocument =
+        akseq::hub::projectDocument(psx, nullptr, options);
+    check(psxDocument.projected && reportText(psxDocument).find("psx projection") != std::string::npos,
+          "dispatch: an AKAO-tagged document routes to the generic PSX/neutral adapter");
+
+    akseq::hub::DocumentProjectionOptions snesOptions = options;
+    snesOptions.sourceDriver = "ff4";
+    Sequence snes;
+    const akseq::hub::DocumentProjectionResult snesDocument =
+        akseq::hub::projectDocument(snes, nullptr, snesOptions);
+    check(snesDocument.projected && reportText(snesDocument).find("snes projection") != std::string::npos,
+          "dispatch: an AKAO SNES source id routes to the SNES adapter (S-DSP echo lane)");
+
+    akseq::hub::DocumentProjectionOptions nspcOptions = options;
+    nspcOptions.sourceDriver = "actraiser";
+    Sequence nspc;
+    nspc.driver = SourceDriver::NinSnes;
+    const akseq::hub::DocumentProjectionResult nspcDocument =
+        akseq::hub::projectDocument(nspc, nullptr, nspcOptions);
+    check(nspcDocument.projected && reportText(nspcDocument).find("n-spc projection") != std::string::npos,
+          "dispatch: a source-byte N-SPC document routes to the source-byte adapter");
+
+    akseq::hub::DocumentProjectionOptions nesOptions = options;
+    nesOptions.sourceDriver = "ff1";
+    Sequence nes;
+    nes.driver = SourceDriver::Nes;
+    const akseq::hub::DocumentProjectionResult nesDocument =
+        akseq::hub::projectDocument(nes, nullptr, nesOptions);
+    check(nesDocument.projected && reportText(nesDocument).find("nes projection") != std::string::npos,
+          "dispatch: a NES document routes to the NES walk");
+
+    akseq::hub::DocumentProjectionOptions lufiaOptions = options;
+    lufiaOptions.sourceDriver = "lufia1";
+    Sequence lufia;
+    lufia.driver = SourceDriver::LufiaSnes;
+    const akseq::hub::DocumentProjectionResult lufiaDocument =
+        akseq::hub::projectDocument(lufia, nullptr, lufiaOptions);
+    check(!lufiaDocument.projected && lufiaDocument.reason.find("Lufia") != std::string::npos,
+          "dispatch: an uncovered family is refused by name, not half-projected");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

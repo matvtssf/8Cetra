@@ -2,8 +2,9 @@
 //
 // Pinned: a project without a hub payload still encodes/decodes unchanged (v1 compatibility); a project WITH one
 // round-trips it byte-for-byte; the regenerator produces identical JSON on repeated calls (no clock), handles
-// the PSX and SNES source families, includes the S-DSP echo for a SNES source, and REFUSES a source whose
-// adapter needs import-time analysis a project does not store instead of emitting an incomplete hub score.
+// the PSX and SNES source families, includes the S-DSP echo for a SNES source, projects the source-byte and NES
+// families through their adapters, regenerates the previously-refused evaluated families (MIDI) from the stored
+// converted model with its import-time gaps named, and REFUSES a family with no hub adapter (Lufia).
 
 #include "akseq/hub/project_hub.h"
 
@@ -299,11 +300,24 @@ int main() {
 
   std::printf("== hub chunk: refusals are named ==\n");
   {
-    const akseq::project::Project midi = makeProject("midi");
-    const HubRegeneration refused = regenerateProjectHub(midi);
-    check(!refused.ok && !refused.reason.empty(), "refusal: a MIDI project is refused");
-    check(refused.reason.find("no hub adapter") != std::string::npos,
-          "refusal: the reason names the missing adapter (" + refused.reason + ")");
+    // A MIDI PROJECT NO LONGER REFUSES (docs/189 P2d / item F: the HUB0 dispatch refusals are the migration's
+    // target). A project stores the converted Sequence, so the generic walk projects it; the import-time
+    // analysis that the document does not carry is NAMED by the dispatch, not silently dropped. The refusal that
+    // remains is a family with no hub adapter at all.
+    akseq::project::Project midiProject = makeProject("midi");
+    const HubRegeneration midiRegeneration = regenerateProjectHub(midiProject);
+    check(midiRegeneration.ok,
+          "midi: a MIDI project regenerates from its stored converted model: " + midiRegeneration.reason);
+    if (midiRegeneration.ok) {
+      const auto decoded = hubScoreFromJson(midiRegeneration.json);
+      check(decoded.has_value(), "midi: the payload parses through the hub reader");
+    }
+
+    akseq::project::Project lufia = makeProject("lufia1");
+    lufia.sequence.driver = akseq::codec::akao::SourceDriver::LufiaSnes;
+    const HubRegeneration refused = regenerateProjectHub(lufia);
+    check(!refused.ok && refused.reason.find("Lufia") != std::string::npos,
+          "refusal: a family with no hub adapter is refused by name (" + refused.reason + ")");
 
     akseq::project::Project empty;
     empty.sourceDriver = "ff7";

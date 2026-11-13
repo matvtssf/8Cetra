@@ -249,6 +249,16 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   **Next: P2d** — a core `hub::projectDocument` dispatch (the same family routing `project_hub.cpp` owns) so the
   load funnel can build the hub plan from the session document, then hand the plan to the renderer and keep the
   P1 `play::Renderer` boundary as the consumer.
+- **2026-11-13 09:20** — **P2d landed**: `hub::projectDocument` (`hub/document.h/.cpp`) is the ONE document→hub
+  dispatch; `regenerateProjectHub` now calls it, so the project save and the playback plan cannot route a family
+  differently. At the same time the stale HUB0 refusals this run's item F named are corrected: evaluated families
+  whose project stores only the converted model (MIDI/IT) now regenerate, with their unavailable import-time
+  analysis side tables NAMED by the dispatch instead of refused; the one remaining refusal is a family with no hub
+  adapter at all (Lufia — docs/179 — named). Tests: the whole hub suite **8/8** (`hub_planner` gained the dispatch
+  section; `hub_chunk`'s refusal contract updated deliberately: MIDI now regenerates and parses, Lufia is the
+  pinned refusal). **Next: P2e** — build the plan on the report/load path from the session document
+  (`projectDocument` → `scheduleFromHub`) and expose its counts, then hand it to the `play::Renderer` boundary
+  (P1) so the PSX renderer consumes the plan instead of a baked Sequence.
 
 ## 189.8 Files / insertion points
 

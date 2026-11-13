@@ -1,0 +1,122 @@
+// Akao Sequencer — the one session-document -> hub dispatch (docs/189 P2d). See document.h.
+
+#include "akseq/hub/document.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/psx_projection.h"
+#include "akseq/hub/snes_projection.h"
+#include "akseq/hub/source_byte_projection.h"
+
+#include <string_view>
+#include <utility>
+
+namespace akseq::hub {
+namespace {
+
+// The AKAO SNES generations keep their own S-DSP material lane (the echo state), so they use the SNES adapter;
+// every other AKAO-tagged document uses the generic walk. This is the same fact `project_hub.cpp` used to spell
+// as a local id list (docs/156 H4); it is here now so a caller cannot drift from it.
+bool isSnesAkaoSourceDriver(std::string_view id) noexcept {
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
+}
+
+SourceByteProjectionOptions sourceByteOptions(const DocumentProjectionOptions& options) {
+  SourceByteProjectionOptions out;
+  out.sourceDriver = options.sourceDriver;
+  out.sourceName = options.sourceName;
+  out.sourceContainer = options.sourceContainer;
+  out.decodedAt = options.decodedAt;
+  out.nativeAnchor = options.nativeAnchor;
+  out.loopStartTick = options.loopStartTick;
+  out.loopEndTick = options.loopEndTick;
+  out.loopKind = options.loopKind;
+  out.loopExecutions = options.loopExecutions;
+  return out;
+}
+
+SnesProjectionOptions snesOptions(const DocumentProjectionOptions& options) {
+  SnesProjectionOptions out;
+  out.sourceDriver = options.sourceDriver;
+  out.sourceName = options.sourceName;
+  out.sourceContainer = options.sourceContainer;
+  out.decodedAt = options.decodedAt;
+  out.nativeAnchor = options.nativeAnchor;
+  return out;
+}
+
+NesProjectionOptions nesOptions(const DocumentProjectionOptions& options) {
+  NesProjectionOptions out;
+  out.sourceDriver = options.sourceDriver;
+  out.sourceName = options.sourceName;
+  out.sourceContainer = options.sourceContainer;
+  out.decodedAt = options.decodedAt;
+  out.nativeAnchor = options.nativeAnchor;
+  return out;
+}
+
+PsxProjectionOptions psxOptions(const DocumentProjectionOptions& options) {
+  PsxProjectionOptions out;
+  out.sourceDriver = options.sourceDriver;
+  out.sourceName = options.sourceName;
+  out.sourceContainer = options.sourceContainer;
+  out.decodedAt = options.decodedAt;
+  out.nativeAnchor = options.nativeAnchor;
+  return out;
+}
+
+}  // namespace
+
+DocumentProjectionResult projectDocument(const codec::akao::Sequence& sequence,
+                                         const play::AkaoBank* bank,
+                                         const DocumentProjectionOptions& options) {
+  DocumentProjectionResult result;
+  switch (sequence.driver) {
+    case codec::akao::SourceDriver::NinSnes:
+    case codec::akao::SourceDriver::SuzukiSnes: {
+      SourceByteProjectionResult projection =
+          projectSourceByteSequence(sequence, bank, sourceByteOptions(options));
+      result.score = std::move(projection.score);
+      result.report = std::move(projection.report);
+      result.projected = true;
+      return result;
+    }
+    case codec::akao::SourceDriver::Nes: {
+      NesProjectionResult projection = projectNesSequence(sequence, bank, nesOptions(options));
+      result.score = std::move(projection.score);
+      result.report = std::move(projection.report);
+      result.projected = true;
+      return result;
+    }
+    case codec::akao::SourceDriver::LufiaSnes:
+      result.reason =
+          "no hub adapter covers the Lufia (Neverland SPC700) driver yet (docs/179); the document can be played "
+          "and exported in its own dialect, but it has no neutral-hub projection";
+      return result;
+    case codec::akao::SourceDriver::Akao:
+      break;
+  }
+  if (isSnesAkaoSourceDriver(options.sourceDriver)) {
+    SnesProjectionResult projection = projectSnesSequence(sequence, bank, snesOptions(options));
+    result.score = std::move(projection.score);
+    result.report = std::move(projection.report);
+    result.projected = true;
+    return result;
+  }
+  PsxProjectionResult projection = projectPsxSequence(sequence, bank, psxOptions(options));
+  result.score = std::move(projection.score);
+  result.report = std::move(projection.report);
+  result.projected = true;
+  // NAMED GAPS FOR THE EVALUATED MODEL (docs/189 P2d): a MIDI or IT document stored in a project is the
+  // CONVERTED `Sequence`; the import-time analysis (MIDI format/division/dropped features, IT's per-note
+  // velocity side table and module stats) is not part of it, and the generic walk cannot restore it. Those
+  // callers keep their own adapters (`projectMidiImport`/`projectItImport`); this payload says what it is.
+  if (options.sourceDriver == "midi" || options.sourceDriver == "it") {
+    result.report.push_back(
+        "document projection: the " + options.sourceDriver +
+        " import's analysis side tables are not stored in the document; this payload carries the converted model "
+        "only (per-note velocity for IT / the MIDI analysis facts are NOT in it - named, not silently dropped)");
+  }
+  return result;
+}
+
+}  // namespace akseq::hub
