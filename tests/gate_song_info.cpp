@@ -171,6 +171,28 @@ int main(int argc, char** argv) {
     const std::string backToFf4 = window.setOutputDriverForCheck(QStringLiteral("ff4"));
     check(backToFf4 == "ff4", "A: the FF4 output driver is restored before [B]", backToFf4);
 
+    // HUB-FIRST EDITED EXPORT (docs/189 C/D): when the session hub diverges from the document, the FF7 host route must
+    // hand the WRITER the hub's realization - the central format is what gets baked, named in the export detail.
+    {
+      const std::filesystem::path exportFixture = "FF7PSF/104 Anxious Heart.minipsf";
+      if (std::filesystem::exists(exportFixture, ec)) {
+        const std::string exportTarget = window.setOutputDriverForCheck(QStringLiteral("ff7"));
+        check(exportTarget == "ff7", "B0x: the FF7 export target is selected", exportTarget);
+        QString exportOpenError;
+        const bool exportOpened = window.openSong(QString::fromStdString(exportFixture.string()),
+                                                  &exportOpenError);
+        check(exportOpened, "B0x: the FF7 export fixture opens", exportOpenError.toStdString());
+        if (exportOpened) {
+          const QString exportReport = window.hubRealizationExportReportForCheck();
+          std::printf("  B0x hub realization export: %s\n", qPrintable(exportReport));
+          check(contains(exportReport, "hub-detail=1") && contains(exportReport, "ok=1"),
+                "B0x: the edited export is written from the hub's realization, not the stale document",
+                exportReport.toStdString());
+        }
+      } else {
+        std::printf("  B0x SKIP: no FF7 export fixture\n");
+      }
+    }
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
     std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
     if (!haveFixture) {

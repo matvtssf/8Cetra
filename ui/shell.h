@@ -1359,6 +1359,9 @@ class MainWindow : public QMainWindow {
   // PROVE SPC0 SURVIVES SAVE/LOAD AND DRIVES THE ENGINE (docs/189 E): save this S-DSP session, load the project back, and
   // report whether the recovered snapshot material built the engine and whether the (divergent) hub planned it.
   QString projectSnapshotPlaybackReportForCheck();
+  // PROVE THE HUB-FIRST EDITED EXPORT (docs/189 C/D): diverge the hub (one note transposed), then export through the
+  // ff7 host route and report whether the writer was handed the HUB'S REALIZATION rather than the document.
+  QString hubRealizationExportReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
@@ -1696,6 +1699,9 @@ class MainWindow : public QMainWindow {
   // TRUE while the session hub came from a loaded project's HUB0 (docs/189 E): the signature is pinned AGAIN after the
   // load's undo/transport state settles, so the refresh at the end of the load cannot re-project over the stored hub.
   bool sessionHubAdoptedFromProject_ = false;
+  // TRUE when the session hub carrier disagrees with the document's own projection (note-for-note, including pitch and
+  // duration, so an edit that only moves a note is seen). Used by the hub-first EDITED EXPORT (docs/189 C/D).
+  [[nodiscard]] bool sessionHubDisagreesWithDocument() const;
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits
   // (0xEC) and because an export has to preserve the bytes the model does not determine.
   std::vector<std::uint8_t> flattened_;

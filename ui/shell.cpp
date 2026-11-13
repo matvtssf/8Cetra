@@ -6928,6 +6928,33 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
 }
 
+bool MainWindow::sessionHubDisagreesWithDocument() const {
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
+  const akseq::driver::HubCarrierResult documentProjection =
+      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+  if (!documentProjection.projected) return false;
+  const akseq::hub::HubScore& stored = sessionHubScore_;
+  const akseq::hub::HubScore& doc = documentProjection.score;
+  if (stored.tracks.size() != doc.tracks.size()) return true;
+  for (std::size_t t = 0; t < stored.tracks.size(); ++t) {
+    const akseq::hub::HubTrack& a = stored.tracks[t];
+    const akseq::hub::HubTrack& b = doc.tracks[t];
+    if (a.notes.size() != b.notes.size() || a.controls.size() != b.controls.size() ||
+        a.programs.size() != b.programs.size()) {
+      return true;
+    }
+    for (std::size_t n = 0; n < a.notes.size(); ++n) {
+      const akseq::hub::HubNote& x = a.notes[n];
+      const akseq::hub::HubNote& y = b.notes[n];
+      if (x.startTick != y.startTick || x.durationTicks != y.durationTicks || x.pitch != y.pitch ||
+          x.velocity != y.velocity) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 QString MainWindow::hubAuthorityPlaybackReportForCheck() {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   const auto divergeHub = [this]() -> std::size_t {
@@ -6975,6 +7002,38 @@ QString MainWindow::hubAuthorityPlaybackReportForCheck() {
              .arg(divergent ? 1 : 0)
              .arg(sessionHubReportForCheck().left(360));
 }
+QString MainWindow::hubRealizationExportReportForCheck() {
+  if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  if (sessionHubScore_.tracks.front().notes.empty()) return QStringLiteral("<none> (no notes to diverge with)");
+  akseq::hub::HubScore edited = sessionHubScore_;
+  const double pitch = edited.tracks.front().notes.front().pitch;
+  const akseq::hub::HubEditResult edit = akseq::hub::setNotePitch(edited, 0, 0, pitch + 1.0);
+  if (!edit.ok) {
+    return QStringLiteral("<none> (hub note edit refused: ") + QString::fromStdString(edit.reason) + ")";
+  }
+  sessionHubScore_ = std::move(edited);
+  sessionHubSignature_ = sessionHubDocumentSignature();
+  if (!sessionHubDisagreesWithDocument()) {
+    return QStringLiteral("hub export: the hub edit did not diverge from the document");
+  }
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("hub export: scratch is not writable");
+  const QString path = folder + QStringLiteral("/hub-realization-export.minipsf");
+  const std::vector<std::string> lines = psfExportForCheck(path);
+  bool hubDetail = false;
+  bool ok = false;
+  QString text;
+  for (const std::string& line : lines) {
+    if (line.find("HUB0 realization") != std::string::npos) hubDetail = true;
+    if (line.rfind("psf export: OK", 0) == 0 || line.rfind("psf export: wrote", 0) == 0) ok = true;
+    text += QString::fromStdString(line) + QStringLiteral(" | ");
+  }
+  return QStringLiteral("hub export: diverges=1 hub-detail=%1 ok=%2 | %3")
+      .arg(hubDetail ? 1 : 0)
+      .arg(ok ? 1 : 0)
+      .arg(text.left(320));
+}
+
 QString MainWindow::projectSnapshotPlaybackReportForCheck() {
   if (!hasSong()) return QStringLiteral("<none>");
   const std::string target = setOutputDriverForCheck(QStringLiteral("smrpg"));
@@ -8628,8 +8687,21 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   // PREPARED FOR THE WRITER, NOT THE SESSION TARGET (docs/138 §4.6): this path writes through ff7, so the
   // per-note velocity is MERGED into Volume/Expression for this file even when the session auditioned the
   // song through a velocity-capable driver. The copy is held here because `modelPtr` points into it.
-  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModelCopy =
-      exportSequenceForOutputTarget(psfOutputDriverId_);
+  // HUB-FIRST EXPORT (docs/189 C/D): when the session's hub carrier DISAGREES with the document, the FF7 host route is
+  // handed the HUB'S OWN realization - the central format is what gets baked. The detail names it.
+  std::shared_ptr<const akseq::codec::akao::Sequence> exportModelCopy;
+  if (psfOutputDriverId_ == "ff7" && sessionHubDisagreesWithDocument()) {
+    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+    if (realized.ok) {
+      exportModelCopy =
+          std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
+      psfExportDetail_.push_back(
+          "export: the writer was handed the session HUB0 realization (" +
+          std::to_string(realized.notes) +
+          " note(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
+    }
+  }
+  if (exportModelCopy == nullptr) exportModelCopy = exportSequenceForOutputTarget(psfOutputDriverId_);
   const akseq::codec::akao::Sequence* modelPtr = exportModelCopy.get();
   if (modelPtr->length == 0 && modelPtr->vma == 0 && seq_.vma != 0) {
     anchoredExport = *modelPtr;
@@ -8982,14 +9054,26 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   }
 
   akseq::driver::OutputRequest request;
-  // THE EXPORT'S ONE SEQUENCE READ: `exportSequence()` is the prepared (bridged / velocity-expanded)
-  // model when the session has one, so a headless export and the dialog path write what playback plays.
-  // The raw `seq_` here is what shipped the N-SPC dialect to the FF7 writer — the user's "convert to the
-  // FF7 output driver and export to PSF" produced files no AKAO decoder could read (measured 2026-11-05).
-  // THE PLUGIN WRITER'S OWN VELOCITY LAW, not the session target's (docs/138 §4.6): `it` takes the table,
-  // `ffx` the lane-stamped copy, and an AKAO-shaped plugin target the merged copy.
-  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
-      exportSequenceForOutputTarget(std::string(driver->id()));
+  std::shared_ptr<const akseq::codec::akao::Sequence> exportModel;
+  // HUB-FIRST EXPORT (docs/189 C/D): when the session's hub carrier DISAGREES with the document and the target declares
+  // the PS1 SPU engine, the writer is handed the HUB'S OWN realization - the central format is what gets baked. The
+  // detail names it, so a file cannot be silently written from a model the hub says is stale.
+  if (akseq::config::playbackProfileForDriver(std::string(driver->id())).engine ==
+          akseq::config::PlaybackEngine::PsxSpu &&
+      sessionHubDisagreesWithDocument()) {
+    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+    if (realized.ok) {
+      exportModel =
+          std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
+      psfExportDetail_.push_back(
+          "export: the writer was handed the session HUB0 realization (" +
+          std::to_string(realized.notes) +
+          " note(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
+    } else {
+      psfExportDetail_.push_back("export: the session hub could not be realized; the document model is used");
+    }
+  }
+  if (exportModel == nullptr) exportModel = exportSequenceForOutputTarget(std::string(driver->id()));
   request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
   request.driverBase = driverBase;

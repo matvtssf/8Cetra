@@ -1018,6 +1018,26 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `1BE71CB9D9C228FB8A2C66B47BAE5675292D2A8C4BC105ED8A64230E03DFC103`; the packaged exe ran `--selftest-project`
   PASS including the SPC0 checks, and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 15:35 — C/D: the hub-first EDITED EXPORT is live — a divergent hub is what the PS1 writer is handed.**
+  The export routes now consume the hub realization: when the session's hub carrier DISAGREES with the document
+  (note-for-note, pitch/duration included) and the target declares the PS1 SPU engine, the writer is handed
+  `hub::realizePsxSequence`'s output instead of the stale document — in **both** the FF7 host route (`exportPsfTo`) and
+  the generic plugin-writer route (`exportPsfWithOutputDriver` for the PS1-family writers) — and each pushes a NAMED
+  detail line: *“the writer was handed the session HUB0 realization (N note(s)) — the stored hub disagrees with the
+  document and is authoritative (docs/189 E)”*. A hub that cannot be realized falls back to the document model with a
+  named line, never a silent swap. `MainWindow::sessionHubDisagreesWithDocument` is the predicate: it projects the
+  document and compares tracks, notes (tick/duration/pitch/velocity), controls and programs, so an edit that only
+  transposes one note is seen. **Measured through the gate on the FF7 fixture, driven through the shipping functions:**
+  transpose one hub note by a semitone, export through the FF7 host route →
+  `hub export: diverges=1 hub-detail=1 ok=1 | psf export: host 104 Anxious Heart.minipsf | … | export: the writer was
+  handed the session HUB0 realization (286 note(s)) — … | psf export: wrote …` — the file came from the HUB and the
+  report says so; gate **100/100 PASS**. **Evidence:** build exit 0 with zero ui warnings, `selftests_all` 20/20.
+  **NOT done, named:** the realization bakes only notes/programs/tempo — the control/effect lanes, S-DSP echo and loop
+  structure remain NOT realized (named in its report), so an edited PS1 export is note/tempo-accurate but not
+  effect-complete yet; and the SPC (source-byte) writers still refuse an edited document by name (Phase C re-encoder
+  pending). **Next: extend the realization with the level/echo lanes (so an edited PS1 export is effect-complete), or the
+  Phase C re-encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
