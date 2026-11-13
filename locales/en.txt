@@ -2584,3 +2584,8 @@ library.cache.title = Save Local Library Cache
 library.cache.ask.full = Save a local cache of {game} in the library?\n\nThe cache holds this load's sound data (from {file}), so future sessions open without rebuilding it and exports can find the driver later.
 #. The question for an INDIVIDUAL-SONG cache that is thinner than the full library's (one .miniusf, one extracted song): the warning the user asked for.
 library.cache.ask.single = Save a local cache of {game} in the library?\n\nThis cache is built from one song ({file}). Loading the full library instead — the whole folder, ROM or disc rather than an individual song — gives a fuller cache.
+
+# --- the FF8 export's instrument trade (the user's 2026-11-12 Zelda report) -----------------
+#. Shown when a NON-FF8 song exports through the FF8 writer: the file plays the ff8.psflib library's
+#. instruments; the FF9 target is the one that embeds the song's own converted samples.
+export.trade.ff8.foreignSource = FF8 export: this file plays the ff8.psflib library's own instruments — the song's converted samples are not embedded. To carry this song's own samples, export with the FF9 target.

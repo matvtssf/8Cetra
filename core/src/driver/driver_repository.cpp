@@ -139,9 +139,21 @@ std::filesystem::path samplePath(std::string_view name) {
 std::filesystem::path driverEnginePath(std::string_view driverId) {
   const std::filesystem::path dir = driverDirectory(driverId);
   if (dir.empty() || !isDirectory(dir)) return {};
+  // FF9's container store wins over an older raw driver.bin the moment it exists (the FF9 load
+  // migrates the raw store; see the ff9 naming note in storeDriverEngine).
+  if (driverId == "ff9") {
+    const std::filesystem::path container = dir / "ff9.psf";
+    if (isRegularFile(container)) return container;
+  }
   const std::filesystem::path bin = dir / "driver.bin";
   if (isRegularFile(bin)) return bin;
   if (driverId == "ff8" && isRegularFile(dir / "ff8.psflib")) return dir / "ff8.psflib";
+  // THE FF9 STORE IS THE USER'S OWN .psf CONTAINER since the 2026-11-12 Zelda round: the export's
+  // base check and the FF9 writer's self-contained compose both need a parseable FF9 document (the
+  // PS-X EXE boot header is the user's own file's), and the older raw 0xF0000 prefix store could
+  // serve neither. `driver.bin` stays first so an old raw store still answers (the FF9 load migrates
+  // it to the container shape on its next store decision).
+  if (driverId == "ff9" && isRegularFile(dir / "ff9.psf")) return dir / "ff9.psf";
   if (driverId == "ffx" && isRegularFile(dir / "ffx.psf2lib")) return dir / "ffx.psf2lib";
   return {};
 }
@@ -245,6 +257,10 @@ bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> 
 
   std::string filename = "driver.bin";
   if (driverId == "ff8") filename = "ff8.psflib";
+  // FF9's store is the user's own .psf CONTAINER since the 2026-11-12 Zelda round — the FF9 export's
+  // base check and the writer's self-contained compose both need a parseable FF9 document (the boot
+  // header is the user's own file's), and the older raw 0xF0000 prefix could serve neither.
+  else if (driverId == "ff9") filename = "ff9.psf";
   else if (driverId == "ffx") filename = "ffx.psf2lib";
 
   return writeFileAtomic(dir / filename, bytes);

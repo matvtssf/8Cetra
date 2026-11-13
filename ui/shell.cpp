@@ -7944,14 +7944,22 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     const QString besideSong = akseq::ui::pathText((songFolder_ / "ffx.psf2lib"));
     if (baseServesDriver(besideSong)) basePath = besideSong;
   }
-  // LOCAL REPOSITORY CHECK: if no base is beside the song or in session, check 8Cetra's local repository
+  // LOCAL REPOSITORY CHECK: if no base is beside the song or in session, check 8Cetra's local repository.
+  // THE STORE MUST BE A PARSEABLE CONTAINER (the user's 2026-11-12 Zelda report: "it is trying to use the
+  // driver base probably because FF8 and 9's sample libraries and drivers haven't been cached yet" — they
+  // WERE cached, but the ff9 store held the RAW 0xF0000 prefix, which `baseServesDriver` rightly refused
+  // (a raw prefix fails `psf::loadChain`) while the FF8 store's ff8.psflib — a real container — served).
+  // The fix is at the ff9 STORE: since this round it holds the user's own .psf container (see the FF9
+  // load's store note, which also migrates an older raw store), so this check serves it like FF8's. A
+  // raw store that has not been migrated yet falls to the picker below, which now names what to choose.
   if (basePath.isEmpty()) {
     const std::filesystem::path localStored = akseq::driver::driverEnginePath(driverId.toStdString());
-    if (!localStored.empty()) {
-      const QString localCandidate = akseq::ui::pathText(localStored);
-      if (baseServesDriver(localCandidate)) {
-        basePath = localCandidate;
-      }
+    if (!localStored.empty() && baseServesDriver(akseq::ui::pathText(localStored))) {
+      basePath = akseq::ui::pathText(localStored);
+      psfExportDetail_.push_back(
+          QStringLiteral("driver base: the locally stored %1 engine (%2)")
+              .arg(driverId, QFileInfo(basePath).fileName())
+              .toStdString());
     }
   }
   if (basePath.isEmpty()) {
@@ -7959,7 +7967,17 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
                                             akseq::ui::pathText(songFolder_),
                                             uiText("io.filter.driverBase"));
     if (basePath.isEmpty()) {
-      if (error != nullptr) *error = QStringLiteral("no driver-base document was chosen");
+      // NAME WHAT THE PICKER WANTS (the user's 2026-11-12 Zelda report read this refusal as "the cache
+      // is missing"). FF8's stored psflib and FF9's stored .psf usually answer before this dialog opens;
+      // reaching it means neither store serves this driver yet — the FF9 writer composes around a real
+      // FF9 document (its PS-X EXE boot header is the user's own file's, which this build never emits).
+      QString detail = QStringLiteral("no driver-base document was chosen");
+      if (driver->version() == akseq::config::AkaoVersion::V3_2) {
+        detail = QStringLiteral(
+            "no driver-base document was chosen: the FF9 export composes around your own FF9 song's "
+            "driver prefix — pick any FF9 .psf once and it is remembered (and cached for next time)");
+      }
+      if (error != nullptr) *error = detail;
       return false;
     }
   }
@@ -7980,25 +7998,38 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     }
   } else {
     auto chain = akseq::psf::loadChain(akseq::ui::songPath(basePath));
-    if (!chain.ok()) {
+    if (chain.ok()) {
+      auto flat = akseq::psf::flatten(chain.value);
+      if (!flat.ok()) {
+        if (error != nullptr) {
+          *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(flat.error.detail));
+        }
+        return false;
+      }
+      driverBase = std::move(flat.value.image);
+    } else if (driver->version() == akseq::config::AkaoVersion::V3_2) {
+      // THE STORED FF9 ENGINE IS THE RAW PREFIX (see the local-repository note above): a file that is not
+      // a PSF container serves a V3_2 driver by its first 0xF0000 bytes — the same span the flattened path
+      // below would carve out of a real FF9 document. A truncated store still refuses through canEncode.
+      QFile storedRaw(basePath);
+      if (!storedRaw.open(QIODevice::ReadOnly) ||
+          static_cast<qint64>(storedRaw.size()) < static_cast<qint64>(0xF0000)) {
+        if (error != nullptr) {
+          *error = QStringLiteral("driver base: %1")
+                       .arg(QString::fromStdString(chain.error.detail));
+        }
+        return false;
+      }
+      // THE FIRST 0xF0000 BYTES ARE THE PREFIX — the same span `storeDriverEngine` saved from the
+      // flattened image at load, and the same span the flattened path carves out of a real FF9 document.
+      const QByteArray raw = storedRaw.read(0xF0000);
+      driverBase.assign(raw.begin(), raw.end());
+    } else {
       if (error != nullptr) {
         *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(chain.error.detail));
       }
       return false;
     }
-    auto flat = akseq::psf::flatten(chain.value);
-    if (!flat.ok()) {
-      if (error != nullptr) {
-        *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(flat.error.detail));
-      }
-      return false;
-    }
-    driverBase = std::move(flat.value.image);
-  }
-  // FF9 wants the 0xF0000 driver prefix; FF8 wants the flattened psflib image it validates against. The
-  // driver validates its own requirement through canEncode() below.
-  if (driver->version() == akseq::config::AkaoVersion::V3_2 && driverBase.size() > 0xF0000) {
-    driverBase.resize(0xF0000);
   }
 
   akseq::driver::OutputRequest request;
@@ -8047,6 +8078,19 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   if (!psfTagComment_.isEmpty()) write.tags["comment"] = psfTagComment_.toStdString();
 
   psfExportDetail_.clear();
+  // THE FF8 TARGET'S OWN INSTRUMENTS, SAID WHERE THE USER IS LOOKING (the user's 2026-11-12 Zelda
+  // report: their FF8 self-contained export of an OoT song carried FF8's own bank — measured on the
+  // reopened file: 37 FF8 sample(s), 393232 byte(s), "FF8 sample bank (15 channels, 8 programs)" —
+  // while the FF9 target embeds the song's own converted collection, verified 8 art(s) / 270416
+  // byte(s) of the source's PSX-ADPCM payload). FF8's writer is data-only by design (docs/85): the
+  // sequence composes around the user's ff8.psflib, so a FOREIGN song's notes play the library's
+  // instruments. Name that trade here — the detail list and the status bar — and name the target
+  // that does embed the samples, so the user's next export is an informed one rather than a surprise.
+  if (driver->version() == akseq::config::AkaoVersion::V3_1 && driverId_ != "ff8") {
+    const QString trade = uiText("export.trade.ff8.foreignSource");
+    psfExportDetail_.push_back(trade.toStdString());
+    statusBar()->showMessage(trade, 12000);
+  }
   auto written = akseq::driver::writePsf(write);
   if (!written.ok()) {
     if (error != nullptr) *error = QString::fromStdString(written.error.detail);
@@ -25789,11 +25833,39 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff9";
-    // THE DRIVER-ENGINE CACHE QUESTION (was a passive store; see the FFX route's note).
-    if (!akseq::driver::hasDriverEngine("ff9") && program.value.image.size() >= 0xF0000) {
-      std::vector<std::uint8_t> prefix(program.value.image.begin(),
-                                       program.value.image.begin() + 0xF0000);
-      (void)akseq::ui::maybeStoreDriverEngine(this, "ff9", prefix, suppressModals_);
+    // THE DRIVER-ENGINE CACHE QUESTION — AND THE STORE'S SHAPE (the user's 2026-11-12 Zelda report:
+    // "FF8 and 9's sample libraries and drivers haven't been cached yet" — they WERE cached, but the
+    // ff9 store held the RAW 0xF0000 prefix, which no export can wrap: the FF9 writer's self-contained
+    // compose needs the user's own document's PS-X EXE boot header, and a raw prefix has none, so every
+    // store-only FF9 export fell to the base picker while the FF8 store (a real ff8.psflib container)
+    // served. When the loaded song has its own .psf file, STORE THOSE BYTES (ff9.psf — the FF8 store's
+    // shape), and MIGRATE an older raw store on the same terms: same provenance (the user's own file,
+    // cached locally), strictly more usable, so the migration is silent where the first cache asks.
+    // The raw-prefix fallback remains for a flattened-only load (no source file on disk).
+    {
+      std::vector<std::uint8_t> containerBytes;
+      const bool haveContainer =
+          !songPath_.isEmpty() && QFile::exists(songPath_) &&
+          akseq::play::readFileBytes(akseq::ui::songPath(songPath_), containerBytes) &&
+          !containerBytes.empty();
+      if (haveContainer) {
+        const std::filesystem::path storedPath = akseq::driver::driverEnginePath("ff9");
+        bool migrate = false;
+        if (!storedPath.empty()) {
+          auto storedChain =
+              akseq::psf::loadChain(akseq::ui::songPath(akseq::ui::pathText(storedPath)));
+          migrate = !storedChain.ok();  // the old raw-prefix store: not a parseable container
+        }
+        if (migrate) {
+          (void)akseq::driver::storeDriverEngine("ff9", containerBytes);
+        } else {
+          (void)akseq::ui::maybeStoreDriverEngine(this, "ff9", containerBytes, suppressModals_);
+        }
+      } else if (!akseq::driver::hasDriverEngine("ff9") && program.value.image.size() >= 0xF0000) {
+        std::vector<std::uint8_t> prefix(program.value.image.begin(),
+                                         program.value.image.begin() + 0xF0000);
+        (void)akseq::ui::maybeStoreDriverEngine(this, "ff9", prefix, suppressModals_);
+      }
     }
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths, exactly as the FF8/SNES imports.
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
