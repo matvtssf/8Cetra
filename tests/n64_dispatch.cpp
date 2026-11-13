@@ -204,6 +204,67 @@ int main() {
     }
   }
 
+  // ---- 4. A PICKED `.miniusf` NAMES ITS OWN SONG (user report 2026-11-12, second round) ------------
+  // "getting this error when loading USFs ... Names sequence -1 ..." Two defects: (a) the catalogue dropped
+  // the selector-resolved identity when the sparse bytes were absent, so the ordinal was -1; (b) the message
+  // blamed the companion ROM. Correct behaviour: a picked USF song opens as ONE row, and '06 Kokiri Forest' -
+  // whose bytes the rip genuinely lacks - plays the companion ROM's copy of sequence 60 with that provenance
+  // named. Both opens are refused on the pre-fix code, so these checks are falsifying.
+  {
+    std::error_code ec;
+    const std::filesystem::path titleUsf = root / "Zelda64N64" / "01 Title Theme.miniusf";
+    const std::filesystem::path kokiriUsf = root / "Zelda64N64" / "06 Kokiri Forest.miniusf";
+    if (std::filesystem::is_regular_file(titleUsf, ec)) {
+      auto loaded = akseq::ui::loadN64SetFromPath(titleUsf);
+      check(loaded.ok() && loaded.value.singleSong && loaded.value.songs.size() == 1,
+            "picked .miniusf opens as ONE song through the shipping route" +
+                (loaded.ok() ? std::string()
+                             : " (" + std::string(akseq::base::codeName(loaded.error.code)) + ": " +
+                                   loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        check(loaded.value.songs.front().sequenceIndex == 30,
+              "picked '01 Title Theme' names sequence ordinal 30 (its USF selector id)");
+        check(loaded.value.songs.front().title.find("Title Theme") != std::string::npos,
+              "the row is titled from the USF rip's own tags ('" + loaded.value.songs.front().title + "')");
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: USF single-file section (no 01 Title Theme.miniusf)\n");
+    }
+    if (std::filesystem::is_regular_file(kokiriUsf, ec)) {
+      auto loaded = akseq::ui::loadN64SetFromPath(kokiriUsf);
+      check(loaded.ok() && loaded.value.singleSong && loaded.value.songs.size() == 1,
+            "Kokiri Forest (bytes absent from the sparse rip) still opens through the companion ROM" +
+                (loaded.ok() ? std::string()
+                             : " (old code: " + std::string(akseq::base::codeName(loaded.error.code)) + ": " +
+                                   loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        check(loaded.value.songs.front().sequenceIndex == 60,
+              "Kokiri Forest names ordinal 60, not -1 (the reported 'names sequence -1')");
+        check(loaded.value.locatorNote.find("NOT carried by the USF rip") != std::string::npos,
+              "the open NAMES the ROM-supplied sequence provenance instead of blaming the ROM");
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: USF single-file section (no 06 Kokiri Forest.miniusf)\n");
+    }
+    // THE FOLDER ROUTE LISTS THE SAME SONG (109 rows: the catalogue's 109 minis, Kokiri's sequence taken from
+    // the companion ROM). Before this round Kokiri's ordinal was -1, so it was silently unaddressed and the
+    // folder listed 108.
+    {
+      auto loaded = akseq::ui::loadN64SetFromPath(root / "Zelda64N64");
+      check(loaded.ok() && loaded.value.songs.size() == 109,
+            "the Zelda64 USF FOLDER lists all 109 songs (Kokiri included, not silently skipped); got " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        bool kokiriListed = false;
+        for (const auto& song : loaded.value.songs) {
+          if (song.title.find("Kokiri Forest") != std::string::npos) kokiriListed = true;
+        }
+        check(kokiriListed, "the folder's Kokiri Forest row is titled from the USF rip");
+      }
+    }
+  }
+
   std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
   return gFailures == 0 ? 0 : 1;
 }

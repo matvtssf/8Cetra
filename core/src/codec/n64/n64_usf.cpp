@@ -1254,51 +1254,124 @@ struct SongPlan {
   std::string failureDetail;
 };
 
-Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library, const UsfLoadOptions& options,
-                          std::span<const Chunk> miniRomChunks) {
-  SongPlan plan;
+// WHAT THE USF NAMES, BEFORE ANY BYTES ARE READ. A miniUSF's selector resolves to a sequence id, and the
+// game's own tables turn that id into the set's Sequence-blob ordinal (the ordinal `locateOotSet` /
+// `locateSm64Set` produce) and the ROM span. This is a measured fact even when the SPARSE ROM does not carry
+// the song's bytes: "06 Kokiri Forest" names sequence 60 (measured) while its bytes are absent from the
+// user's rip. It is a separate step from `planSong` because a failed Result carries no value, and the
+// catalogue/app used to lose exactly this fact - the picked `.miniusf` loaded as "names sequence -1" (user
+// report 2026-11-12: "why are the USFs relying on the N64 rom to play?"). Both callers now share ONE resolver,
+// so the identity and the extractor cannot drift apart.
+struct SongSelection {
+  MmlAbiId abi = MmlAbiId::Unknown;
+  Selector selector;
+  int sequenceId = -1;   // the id the save-state selector names
+  int tableIndex = -1;   // ordinal among the set's Sequence blobs
+  int sourceIndex = -1;  // the game table entry (Zelda64 pointer aliases already followed)
+  std::uint32_t sequenceOffset = 0;
+  std::uint32_t expectedSize = 0;
+};
+
+Result<SongSelection> resolveSongSelection(const Payload& payload, const LibraryContext& library,
+                                           const UsfLoadOptions& options) {
+  SongSelection selection;
   std::string why;
-  plan.abi = resolveAbi(payload.mini, library, options.abi, &why);
-  if (plan.abi == MmlAbiId::Unknown)
-    return fail<SongPlan>(options.abi != MmlAbiId::Unknown ? Code::UnsupportedValue : Code::BadSignature,
-                          "USF: " + payload.miniPath.string() + ": " + why);
+  selection.abi = resolveAbi(payload.mini, library, options.abi, &why);
+  if (selection.abi == MmlAbiId::Unknown)
+    return fail<SongSelection>(options.abi != MmlAbiId::Unknown ? Code::UnsupportedValue : Code::BadSignature,
+                               "USF: " + payload.miniPath.string() + ": " + why);
 
   const int sequenceCount =
-      plan.abi == MmlAbiId::Sm64 ? library.sm64.count : library.oot.sequences.count;
+      selection.abi == MmlAbiId::Sm64 ? library.sm64.count : library.oot.sequences.count;
   if (sequenceCount <= 0)
-    return fail<SongPlan>(Code::CorruptHeader, "USF: the located sequence table is empty");
+    return fail<SongSelection>(Code::CorruptHeader, "USF: the located sequence table is empty");
 
-  if (plan.abi == MmlAbiId::Mm) {
+  if (selection.abi == MmlAbiId::Mm) {
     // MM's selector is a save-state DWORD (see kMmSelectorStateOffset), never the OoT 4-byte addiu override:
     // a mini that does not carry it (measured: the alternate Staff Roll) legitimately selects the base state's
     // sequence. Any unusable state is a NAMED refusal, never a guess.
-    if (!findMmSelector(payload, sequenceCount, &plan.selector, &why)) {
-      plan.failureCode = Code::UnsupportedValue;
-      plan.failureDetail = "USF: " + payload.miniPath.string() + ": no sequence selector: " + why;
-      plan.note = plan.failureDetail;
-      return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-    }
+    if (!findMmSelector(payload, sequenceCount, &selection.selector, &why))
+      return fail<SongSelection>(Code::UnsupportedValue,
+                                 "USF: " + payload.miniPath.string() + ": no sequence selector: " + why);
   } else {
-    plan.selector = findSelectorInMini(payload.mini, sequenceCount, &why);
-    if (plan.selector.sequenceId < 0) {
+    selection.selector = findSelectorInMini(payload.mini, sequenceCount, &why);
+    if (selection.selector.sequenceId < 0) {
       Selector base;
-      if (!readBaseStateSelector(payload, sequenceCount, &base, &why)) {
-        plan.failureCode = Code::UnsupportedValue;
-        plan.failureDetail = "USF: " + payload.miniPath.string() + ": no sequence selector: " + why;
-        plan.note = plan.failureDetail;
-        return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-      }
-      plan.selector = std::move(base);
+      if (!readBaseStateSelector(payload, sequenceCount, &base, &why))
+        return fail<SongSelection>(Code::UnsupportedValue,
+                                   "USF: " + payload.miniPath.string() + ": no sequence selector: " + why);
+      selection.selector = std::move(base);
     }
   }
-  plan.sequenceId = plan.selector.sequenceId;
-  if (plan.sequenceId < 0 || plan.sequenceId >= sequenceCount) {
-    plan.failureCode = Code::UnsupportedValue;
-    plan.failureDetail = "USF: sequence id " + std::to_string(plan.sequenceId) + " is outside the table's " +
-                         std::to_string(sequenceCount) + " entries";
-    plan.note = plan.failureDetail;
-    return fail<SongPlan>(plan.failureCode, plan.failureDetail);
+  selection.sequenceId = selection.selector.sequenceId;
+  if (selection.sequenceId < 0 || selection.sequenceId >= sequenceCount)
+    return fail<SongSelection>(Code::UnsupportedValue,
+                               "USF: sequence id " + std::to_string(selection.sequenceId) +
+                                   " is outside the table's " + std::to_string(sequenceCount) + " entries");
+
+  if (selection.abi == MmlAbiId::Sm64) {
+    if (selection.sequenceId == 0)
+      return fail<SongSelection>(Code::NoSequence,
+                                 "USF: SM64 sequence 0 is the SFX sound-player program, not a song "
+                                 "(docs/165 §8.4)");
+    selection.sourceIndex = selection.sequenceId;
+    selection.tableIndex = selection.sequenceId;  // locateSm64Set adds every gMusicData entry in order
+    const AlEntry& entry = library.sm64.entries[static_cast<std::size_t>(selection.sourceIndex)];
+    selection.sequenceOffset = library.sm64.base + entry.offset;
+    selection.expectedSize = entry.size;
+    return ok(std::move(selection));
   }
+
+  int index = selection.sequenceId;
+  for (int hop = 0; hop < 8; ++hop) {
+    if (index < 0 || index >= library.oot.sequences.count)
+      return fail<SongSelection>(Code::CorruptHeader,
+                                 "USF: sequence pointer chain from id " +
+                                     std::to_string(selection.sequenceId) + " leaves the table");
+    const AudioEntry& entry = library.oot.sequences.entries[static_cast<std::size_t>(index)];
+    if (entry.size != 0) break;
+    index = static_cast<int>(entry.romAddr);
+  }
+  selection.sourceIndex = index;
+  // locateOotSet adds one Sequence blob per REAL entry in table order, skipping zero-size pointer entries, so
+  // the set's blob index is the ordinal among real entries - not the raw table index (the retail table has its
+  // pointer at 87, which shifts every id after it down by one).
+  selection.tableIndex = 0;
+  for (int i = 0; i < index; ++i)
+    if (library.oot.sequences.entries[static_cast<std::size_t>(i)].size != 0) ++selection.tableIndex;
+  const AudioEntry& entry = library.oot.sequences.entries[static_cast<std::size_t>(index)];
+  if (entry.size == 0)
+    return fail<SongSelection>(Code::NoSequence,
+                               "USF: sequence id " + std::to_string(selection.sequenceId) +
+                                   " resolves to a table pointer with no real entry");
+  if (selection.abi == MmlAbiId::Mm && entry.size <= kMmControlStubBytes) {
+    // Measured MM delta: three 16-byte table rows are control stubs (New Wave Bossa Nova saxophone/vocal
+    // variants, NA_BGM_SEQ_122) that `runseq` the real song; the local sparse ROM does not carry them, and
+    // importing one would be an empty song. Refuse BY NAME — never guess a different id.
+    return fail<SongSelection>(
+        Code::NoSequence,
+        "USF: sequence id " + std::to_string(selection.sequenceId) + " (table entry " +
+            std::to_string(index) + ") is a " + std::to_string(entry.size) +
+            "-byte MM control stub (a sequence variant switch that runseq's its real song), not a song; the "
+            "sparse ROM does not carry it, so it is refused rather than imported empty");
+  }
+  selection.sequenceOffset = sequenceRomOffset(library.oot.sequences, entry);
+  selection.expectedSize = entry.size;
+  return ok(std::move(selection));
+}
+
+Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library, const UsfLoadOptions& options,
+                          std::span<const Chunk> miniRomChunks) {
+  const Result<SongSelection> resolved = resolveSongSelection(payload, library, options);
+  if (!resolved.ok()) return fail<SongPlan>(resolved.error.code, resolved.error.detail);
+  SongPlan plan;
+  plan.abi = resolved.value.abi;
+  plan.selector = resolved.value.selector;
+  plan.sequenceId = resolved.value.sequenceId;
+  plan.tableIndex = resolved.value.tableIndex;
+  plan.sourceIndex = resolved.value.sourceIndex;
+  plan.sequenceOffset = resolved.value.sequenceOffset;
+  const std::uint32_t expectedSize = resolved.value.expectedSize;
 
   // Apply the miniUSF's own ROM overrides (some members of a set carry a per-song ROM delta) on top of the
   // library image for this song only. The copy is avoided for the common case (no per-song ROM chunks).
@@ -1313,73 +1386,10 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
     }
     effective.bytes = std::move(rom);
   }
+  if (static_cast<std::uint64_t>(plan.sequenceOffset) + expectedSize <= effective.bytes.size())
+    plan.sequenceBytes.assign(effective.bytes.begin() + plan.sequenceOffset,
+                              effective.bytes.begin() + plan.sequenceOffset + expectedSize);
 
-  if (plan.abi == MmlAbiId::Sm64) {
-    if (plan.sequenceId == 0) {
-      plan.failureCode = Code::NoSequence;
-      plan.failureDetail = "USF: SM64 sequence 0 is the SFX sound-player program, not a song (docs/165 §8.4)";
-      plan.note = plan.failureDetail;
-      return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-    }
-    plan.sourceIndex = plan.sequenceId;
-    plan.tableIndex = plan.sequenceId;  // locateSm64Set adds every gMusicData entry in order
-    const AlEntry& entry = library.sm64.entries[static_cast<std::size_t>(plan.sourceIndex)];
-    plan.sequenceOffset = library.sm64.base + entry.offset;
-    if (static_cast<std::uint64_t>(plan.sequenceOffset) + entry.size <= effective.bytes.size())
-      plan.sequenceBytes.assign(effective.bytes.begin() + plan.sequenceOffset,
-                                effective.bytes.begin() + plan.sequenceOffset + entry.size);
-  } else {
-    int index = plan.sequenceId;
-    for (int hop = 0; hop < 8; ++hop) {
-      if (index < 0 || index >= library.oot.sequences.count) {
-        plan.failureCode = Code::CorruptHeader;
-        plan.failureDetail = "USF: sequence pointer chain from id " + std::to_string(plan.sequenceId) +
-                             " leaves the table";
-        plan.note = plan.failureDetail;
-        return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-      }
-      const AudioEntry& entry = library.oot.sequences.entries[static_cast<std::size_t>(index)];
-      if (entry.size != 0) break;
-      index = static_cast<int>(entry.romAddr);
-    }
-    plan.sourceIndex = index;
-    // locateOotSet adds one Sequence blob per REAL entry in table order, skipping zero-size pointer
-    // entries, so the set's blob index is the ordinal among real entries - not the raw table index (the
-    // retail table has its pointer at 87, which shifts every id after it down by one).
-    plan.tableIndex = 0;
-    for (int i = 0; i < index; ++i)
-      if (library.oot.sequences.entries[static_cast<std::size_t>(i)].size != 0) ++plan.tableIndex;
-    const AudioEntry& entry = library.oot.sequences.entries[static_cast<std::size_t>(index)];
-    if (entry.size == 0) {
-      plan.failureCode = Code::NoSequence;
-      plan.failureDetail = "USF: sequence id " + std::to_string(plan.sequenceId) +
-                           " resolves to a table pointer with no real entry";
-      plan.note = plan.failureDetail;
-      return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-    }
-    if (plan.abi == MmlAbiId::Mm && entry.size <= kMmControlStubBytes) {
-      // Measured MM delta: three 16-byte table rows are control stubs (New Wave Bossa Nova saxophone/vocal
-      // variants, NA_BGM_SEQ_122) that `runseq` the real song; the local sparse ROM does not carry them, and
-      // importing one would be an empty song. Refuse BY NAME — never guess a different id.
-      plan.failureCode = Code::NoSequence;
-      plan.failureDetail = "USF: sequence id " + std::to_string(plan.sequenceId) + " (table entry " +
-                           std::to_string(index) + ") is a " + std::to_string(entry.size) +
-                           "-byte MM control stub (a sequence variant switch that runseq's its real song), not "
-                           "a song; the sparse ROM does not carry it, so it is refused rather than imported "
-                           "empty";
-      plan.note = plan.failureDetail;
-      return fail<SongPlan>(plan.failureCode, plan.failureDetail);
-    }
-    plan.sequenceOffset = sequenceRomOffset(library.oot.sequences, entry);
-    if (static_cast<std::uint64_t>(plan.sequenceOffset) + entry.size <= effective.bytes.size())
-      plan.sequenceBytes.assign(effective.bytes.begin() + plan.sequenceOffset,
-                                effective.bytes.begin() + plan.sequenceOffset + entry.size);
-  }
-
-  const std::uint32_t expectedSize =
-      plan.abi == MmlAbiId::Sm64
-          ? library.sm64.entries[static_cast<std::size_t>(plan.sourceIndex)].size
-          : library.oot.sequences.entries[static_cast<std::size_t>(plan.sourceIndex)].size;
   if (plan.sequenceBytes.size() != expectedSize || plan.sequenceBytes.empty()) {
     plan.failureCode = Code::NoSequence;
     plan.failureDetail = "USF: sequence " + std::to_string(plan.sequenceId) + " bytes leave the ROM image (offset " +
@@ -1705,9 +1715,19 @@ Result<UsfCatalogue> scanUsfFolder(const std::filesystem::path& folder, const Us
       if (!plan.ok()) {
         std::string ignored;
         info.abi = resolveAbi(entry.mini, self.value, options.abi, &ignored);
-        info.sequenceId = -1;
         info.sequenceExtractable = false;
         info.note = plan.error.detail;
+        // THE SONG'S IDENTITY SURVIVES A MISSING-BYTES REFUSAL (user report 2026-11-12): the selector
+        // resolution is measured before the sparse-ROM carry check, and the app's companion-ROM route picks
+        // the song by this ordinal. Reporting -1 made a picked `.miniusf` fail as "names sequence -1".
+        const Result<SongSelection> selection = resolveSongSelection(entry.payload, self.value, options);
+        if (selection.ok()) {
+          info.abi = selection.value.abi;
+          info.sequenceId = selection.value.sequenceId;
+          info.sequenceTableIndex = selection.value.tableIndex;
+        } else {
+          info.sequenceId = -1;
+        }
       } else {
         info.abi = plan.value.abi;
         info.sequenceId = plan.value.sequenceId;
@@ -1722,9 +1742,17 @@ Result<UsfCatalogue> scanUsfFolder(const std::filesystem::path& folder, const Us
     if (!plan.ok()) {
       std::string ignored;
       info.abi = resolveAbi(entry.mini, context, options.abi, &ignored);
-      info.sequenceId = -1;
       info.sequenceExtractable = false;
       info.note = plan.error.detail;
+      // THE IDENTITY SURVIVES THE MISSING-BYTES REFUSAL - see the self-contained branch above.
+      const Result<SongSelection> selection = resolveSongSelection(entry.payload, context, options);
+      if (selection.ok()) {
+        info.abi = selection.value.abi;
+        info.sequenceId = selection.value.sequenceId;
+        info.sequenceTableIndex = selection.value.tableIndex;
+      } else {
+        info.sequenceId = -1;
+      }
     } else {
       info.abi = plan.value.abi;
       info.sequenceId = plan.value.sequenceId;
@@ -1777,6 +1805,15 @@ Result<UsfSongInfo> inspectUsfSong(const std::filesystem::path& miniUsf, const U
     std::string ignored;
     info.abi = resolveAbi(payload.value.mini, library.value, options.abi, &ignored);
     info.note = plan.error.detail;
+    // THE PICKED FILE KNOWS WHICH SEQUENCE IT NAMES EVEN WHEN ITS SPARSE BYTES ARE MISSING (user report
+    // 2026-11-12): keep the resolved id/ordinal so the app's companion-ROM route can play the song instead of
+    // failing with "names sequence -1".
+    const Result<SongSelection> selection = resolveSongSelection(payload.value, library.value, options);
+    if (selection.ok()) {
+      info.abi = selection.value.abi;
+      info.sequenceId = selection.value.sequenceId;
+      info.sequenceTableIndex = selection.value.tableIndex;
+    }
   }
   if (detail != nullptr) *detail = library.value.detail + "\n" + info.note;
   return ok(info);

@@ -391,12 +391,18 @@ struct N64RomLocation {
     loaded.abiName = n64AbiName(loaded.set.abiHint);
     const std::size_t sequenceCount = loaded.set.blobCount(N64BlobKind::Sequence);
     int unaddressed = 0;
+    int fromCompanionRom = 0;
     for (const akseq::codec::n64::UsfSongInfo& song : catalogue.value.songs) {
       const int index = song.sequenceTableIndex;
       if (index < 0 || static_cast<std::size_t>(index) >= sequenceCount) {
         ++unaddressed;
         continue;
       }
+      // A song whose SPARSE bytes the rip does not carry is still identified by its selector (measured:
+      // OoT "Kokiri Forest" names sequence 60), and the companion ROM carries that sequence - so the row
+      // opens and the note below says where those bytes came from. This is what the 2026-11-12 report asked
+      // for: a picked USF song must not fail as "names sequence -1".
+      if (!song.sequenceExtractable) ++fromCompanionRom;
       N64SongEntry entry;
       entry.sequenceIndex = index;
       entry.title = usfSongTitle(song);
@@ -412,6 +418,11 @@ struct N64RomLocation {
     if (unaddressed > 0) {
       note += "\n" + std::to_string(unaddressed) +
               " USF song(s) name a sequence entry this ROM does not carry and were not listed";
+    }
+    if (fromCompanionRom > 0) {
+      note += "\n" + std::to_string(fromCompanionRom) +
+              " row(s) play the companion ROM's copy of their sequence because the sparse USF does not carry "
+              "those bytes";
     }
     note += "\n" + std::to_string(loaded.songs.size()) +
             " USF track(s) listed; rows that differ only by save-state patch share a sequence, so the "
@@ -549,10 +560,15 @@ struct N64RomLocation {
     const int ordinal = song.sequenceTableIndex;
     const std::size_t sequenceCount = loaded.set.blobCount(N64BlobKind::Sequence);
     if (ordinal < 0 || static_cast<std::size_t>(ordinal) >= sequenceCount) {
-      return n64Failure(Code::NoSequence,
-                        "the picked USF song '" + usfSongTitle(song) + "' names sequence " +
-                            std::to_string(ordinal) + ", which the companion ROM's set does not carry (" +
-                            std::to_string(sequenceCount) + " sequence(s))");
+      // The USF's own reason first: a song whose sparse bytes are absent is NOT a companion-ROM mapping
+      // failure, and the old message ("names sequence -1") read like the ROM was required to identify it.
+      std::string detail = "the picked USF song '" + usfSongTitle(song) + "' names sequence " +
+                           std::to_string(ordinal) + ", which the companion ROM's set does not carry (" +
+                           std::to_string(sequenceCount) + " sequence(s))";
+      if (!song.sequenceExtractable) {
+        detail += "; the USF rip itself does not carry this song's sequence bytes: " + song.note;
+      }
+      return n64Failure(Code::NoSequence, detail);
     }
     N64SongEntry entry;
     entry.sequenceIndex = ordinal;
@@ -563,6 +579,12 @@ struct N64RomLocation {
     std::string note = songDetail;
     if (!note.empty()) note += "\n";
     note += companionNote;
+    if (!song.sequenceExtractable) {
+      // HONEST PROVENANCE FOR THE ONE MEASURED CASE (OoT "Kokiri Forest"): the sparse rip does not carry this
+      // song's bytes, so playback uses the companion ROM's copy of that sequence. Named, never silent.
+      note += "\nthis song's sequence bytes are NOT carried by the USF rip (" + song.note +
+              "); the companion ROM supplies that sequence, so the song plays its ROM copy";
+    }
     note += "\n1 track listed: this open is the one .miniusf picked, not the folder's catalogue";
     loaded.locatorNote = note;
     return {.value = std::move(loaded), .error = {}};

@@ -820,6 +820,19 @@ void testRealFixtures(const std::filesystem::path& root) {
     const UsfSongInfo* kokiri = findSong(ootCatalogue.value, "Kokiri Forest");
     check(kokiri != nullptr, "oot fixtures: Kokiri Forest listed");
     if (kokiri != nullptr) {
+      // THE IDENTITY SURVIVES THE MISSING-BYTES REFUSAL (user report 2026-11-12, second round): the sparse
+      // rip does not carry Kokiri Forest's sequence, but the miniUSF still NAMES it (selector id 60, measured
+      // from the file's [id,0,5,0x24] immediate), and the app's companion-ROM route picks the song by that
+      // ordinal. Before this round the catalogue reported -1 for exactly this song and a picked
+      // `06 Kokiri Forest.miniusf` failed with "names sequence -1".
+      check(kokiri->sequenceId == 60,
+            "oot fixtures: Kokiri Forest still names sequence id 60 (its bytes are absent, its selector is not)");
+      check(kokiri->sequenceTableIndex == 60,
+            "oot fixtures: Kokiri Forest maps to set blob ordinal 60 even though its bytes are absent");
+      check(!kokiri->sequenceExtractable,
+            "oot fixtures: Kokiri Forest stays non-extractable (the sparse bytes really are absent)");
+      check(kokiri->note.find("not carried") != std::string::npos,
+            "oot fixtures: Kokiri Forest's note names the absent sparse-ROM bytes");
       const auto refusedImage = akseq::codec::n64::buildUsfSet(kokiri->path, options, &detail);
       check(!refusedImage.ok() && refusedImage.error.code == Code::NoSequence,
             "oot fixtures: Kokiri Forest is refused by name (NoSequence), never zero-filled");
