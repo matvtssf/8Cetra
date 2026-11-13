@@ -1205,3 +1205,33 @@ snes/sd2_suzuki_spc_encode.h`, `core/src/codec/snes/suzuki_spc.cpp` (decode spec
 **Verification recipe for the next session:** `pwsh -File tools/ninja_locked.ps1` (no target), then ctest, the gate
 tests, `tools/selftests_all.ps1`, `--ui-strings` en+ja, zero ui warnings, then `tools/package_dist.ps1 -BuildDir
 build-ui` and verify the PACKAGED exe. Do not redo the playback work: it is committed, tested, packaged and recorded.
+
+### 189.10.1 Phase C first target: the SD2 (AKAO SNES V3-SD2) encoder — the exact shape
+
+The SD2 family is the smallest remaining gap because its stream is the VERSION-3 dialect the FF5 writer already
+encodes; only the PROFILE differs. The FF5 writer is `core/src/codec/snes/ff5_spc_encode.cpp` (`struct Ff5Encoder`,
+`Ff5Encoder::run()`, `exportFf5Spc`). The work is to make that writer profile-aware and add an `exportSd2SpcSequence`
+entry, reusing the FF5 event encoder unchanged:
+
+1. **Tables** — `locateFf5Tables(spc, profile)` and `readFf5InstrumentTables(spc, profile)` ALREADY take an
+   `AkaoV3Profile` (default `Ff5`); the writer's `exportFf5Spc` calls them without a profile. Pass the profile through
+   and use the base's OWN widths/durations (the encoder already reads them from the base, so SD2's one-entry difference
+   in the 46-byte table, `$FD` = 1 instead of 0, comes for free).
+2. **Probe** — replace the hardcoded `probeFf5Spc` with a profile switch (`probeFf5Spc` for FF5, `probeSd2Spc` for
+   SD2; both exist and their reasons are already user-facing).
+3. **Song placement** — `kFf5SongHeaderAddress` ($1C00), `kFf5AramSongHigh`, `kFf5SongRegionLow` and the song-start
+   loader search (`findFf5SongStartLoader`) are FF5 addresses. SD2's measured values are already in the decoder:
+   song region low `$19B0` (`kSd2SongRegionLow`), data start floor `$1A00`, header at `$1A00`, sample directory
+   `$1900`, tables `$1800/$1880/$18C0` (docs/133 §2.2–§2.3; constants in `akao_snes_v3.cpp`). Add an
+   `Ff5ProfileAddresses` struct (header address, song low/high bounds, loader-search bounds) and select it by profile.
+   If SD2's start-song loader cannot be located by the FF5 matcher, that is a REFUSAL by name until the matcher is
+   measured — never a guessed redirect.
+4. **Ops that differ** — `$FC` is LoopRestart on SD2 (not End) and `$FD` is IgnoreMasterVolumeByProgram (1 operand);
+   `$F2/$FE/$FF` are End. `$F5/$F6/$F7` are no-ops in SD2. The encoder's command writer must branch on the profile for
+   these; the decoder side already documents each (`akao_snes_v3.cpp`, `akao_snes_v3_convert.cpp`).
+5. **Tests** — `tests/ff5_spc_export.cpp` is the template: open an SD2 fixture from `SD2SNES/` in the gate/ui test
+   layer (core tests are fixture-free, so the gate is the place; or read the fixture through the existing
+   `--selftest`/gate fixture convention), export unedited (verbatim, byte-exact) and edited (transpose one note), then
+   `decodeFf5SpcSong(..., profile=Sd2)` the result and assert the same note count and the transposed pitch. Also assert
+   the refusal sentence for a base that is not SD2. The Suzuki family (`sd2_suzuki_spc_encode.cpp`) is the SECOND
+   target and needs its own event-dialect encoder (its driver is not V3-shaped); it stays refused by name until then.
