@@ -1362,6 +1362,9 @@ class MainWindow : public QMainWindow {
   // PROVE THE HUB-FIRST EDITED EXPORT (docs/189 C/D): diverge the hub (one note transposed), then export through the
   // ff7 host route and report whether the writer was handed the HUB'S REALIZATION rather than the document.
   QString hubRealizationExportReportForCheck();
+  // PHASE C READINESS (docs/189 189.10.1): on an SD2 session, prove the profile-aware table API the SD2 encoder will
+  // reuse (probe + locateFf5Tables/readFf5InstrumentTables with AkaoV3Profile::Sd2) works on a REAL fixture.
+  QString sd2ProfileReadinessReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

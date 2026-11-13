@@ -7002,6 +7002,38 @@ QString MainWindow::hubAuthorityPlaybackReportForCheck() {
              .arg(divergent ? 1 : 0)
              .arg(sessionHubReportForCheck().left(360));
 }
+QString MainWindow::sd2ProfileReadinessReportForCheck() {
+  if (sourceSpcBytes_.empty()) return QStringLiteral("<none> (no SPC snapshot on this session)");
+  const auto loaded = akseq::codec::snes::loadSpc(sourceSpcBytes_);
+  if (!loaded.ok()) return QStringLiteral("sd2 readiness: the snapshot cannot be loaded");
+  const akseq::codec::snes::SpcFile& spc = loaded.value;
+  const akseq::codec::snes::Sd2Probe probe = akseq::codec::snes::probeSd2Spc(spc);
+  if (!probe.isSd2) return QStringLiteral("sd2 readiness: this session is not an SD2 snapshot");
+  const akseq::codec::snes::Ff5Tables tables =
+      akseq::codec::snes::locateFf5Tables(spc, akseq::codec::snes::AkaoV3Profile::Sd2);
+  const akseq::codec::snes::Ff5InstrumentTables instruments =
+      akseq::codec::snes::readFf5InstrumentTables(spc, akseq::codec::snes::AkaoV3Profile::Sd2);
+  const auto aramWord = [&spc](std::size_t at) -> std::uint32_t {
+    return static_cast<std::uint32_t>(spc.aram[at]) |
+           (static_cast<std::uint32_t>(spc.aram[at + 1]) << 8);
+  };
+  return QStringLiteral(
+             "sd2 readiness: lengths=%1 widths=%2 length-addr=%3 cmd-addr=%4 tuning=%5 adsr=%6 slot-adsr=%7 "
+             "hdr-1a00=%8,%9 hdr-1c00=%10,%11 | %12")
+      .arg(static_cast<qulonglong>(tables.noteLengths.size()))
+      .arg(static_cast<qulonglong>(tables.commandLengths.size()))
+      .arg(tables.noteLengthAddress)
+      .arg(tables.commandLengthAddress)
+      .arg(static_cast<qulonglong>(instruments.tuning.size()))
+      .arg(static_cast<qulonglong>(instruments.adsr.size()))
+      .arg(static_cast<qulonglong>(instruments.slotAdsr.size()))
+      .arg(aramWord(0x1A00))
+      .arg(aramWord(0x1A02))
+      .arg(aramWord(0x1C00))
+      .arg(aramWord(0x1C02))
+      .arg(QString::fromStdString(probe.reason).left(140));
+}
+
 QString MainWindow::hubRealizationExportReportForCheck() {
   if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   if (sessionHubScore_.tracks.front().notes.empty()) return QStringLiteral("<none> (no notes to diverge with)");

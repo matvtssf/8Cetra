@@ -1132,6 +1132,19 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   SHA256 `C256289CBE218C5D43270152147A8DB757A2A9707C09D2690C055A0BB05E7D9B`; packaged exe verified by
   `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 19:40 — Phase C readiness MEASURED for SD2.** A new gate check (B0y) opens the real
+  `SD2SNES/01 Fear of the Heavens.spc`, selects the `sd2` output target, and proves through the SHIPPING functions that
+  the API the SD2 encoder will reuse already resolves SD2: `probeSd2Spc` reports isSd2 with its own reason (vcmd length
+  table at ARAM `$1484`, differing from FF5’s in the `$FD` entry only, plus the V3 zero-page track array);
+  `locateFf5Tables(spc, AkaoV3Profile::Sd2)` gives lengths=15, widths=46 (note-length table `$152C`, command table
+  `$1484`); `readFf5InstrumentTables(..., Sd2)` gives tuning=8, adsr=8, slot-adsr=10; and the check MEASURES the two
+  song-header candidates for the next step — ARAM `$1A00` → words `0xAEAB,0xAEAB`, `$1C00` → words `0x9375,0x9375`
+  (both equal-word, plausibly relocatable header shapes like FF5’s). **So the first of Phase C’s three unknowns (driver/
+  instrument tables) is resolved by shipping code on a real fixture; the second (song placement) now has measured
+  candidates; the third (start-song loader) is still unknown and must be located or refused by name.** Gate
+  **103/103 PASS**, zero ui warnings. **Next: the profile-aware FF5 writer + `exportSd2SpcSequence` + the edited
+  round-trip test.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

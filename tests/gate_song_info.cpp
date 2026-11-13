@@ -193,6 +193,29 @@ int main(int argc, char** argv) {
         std::printf("  B0x SKIP: no FF7 export fixture\n");
       }
     }
+    // PHASE C READINESS (docs/189 189.10.1): the SD2 encoder will reuse the profile-aware table API. Prove on a REAL
+    // SD2 fixture that the SD2 probe locates the driver tables and the instrument tables through `AkaoV3Profile::Sd2`
+    // - the first of the three unknowns (tables, song placement, loader) is then resolved.
+    {
+      const std::filesystem::path sd2Fixture = "SD2SNES/01 Fear of the Heavens.spc";
+      if (std::filesystem::exists(sd2Fixture, ec)) {
+        const std::string sd2Target = window.setOutputDriverForCheck(QStringLiteral("sd2"));
+        check(sd2Target == "sd2", "B0y: the SD2 output target is selected", sd2Target);
+        QString sd2Error;
+        const bool sd2Opened = window.openSong(QString::fromStdString(sd2Fixture.string()), &sd2Error);
+        check(sd2Opened, "B0y: the SD2 fixture opens", sd2Error.toStdString());
+        if (sd2Opened) {
+          const QString readiness = window.sd2ProfileReadinessReportForCheck();
+          std::printf("  B0y sd2 readiness: %s\n", qPrintable(readiness));
+          check(contains(readiness, "lengths=15") && contains(readiness, "widths=46") &&
+                    contains(readiness, "tuning=8") && contains(readiness, "slot-adsr=10"),
+                "B0y: the SD2 profile locates the driver and instrument tables on a real fixture",
+                readiness.toStdString());
+        }
+      } else {
+        std::printf("  B0y SKIP: no SD2 fixture\n");
+      }
+    }
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
     std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
     if (!haveFixture) {
