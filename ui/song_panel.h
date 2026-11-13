@@ -69,6 +69,13 @@ struct SongFacts {
   // THE CHIP THAT LIMIT BELONGS TO, from the registry's own `driverChipLabel` ("PSX" / "SNES/SFC"). The card's
   // title names it, so a 64 KiB budget is visibly the S-DSP's rather than a PlayStation figure that shrank.
   QString aramChipLabel;
+  // THE PLAYBACK UNIT (docs/189 D189-5/D189-6, 2026-11-13): the engine the selected output driver declares,
+  // the engine ACTUALLY sounding the session in this build (the PS1 SPU fallback while a target's renderer is
+  // unbuilt), and whether that fallback is in force. The memory card's title and its owner are filled from
+  // these, so the pane cannot present the PS1 SPU's 512 KiB as another machine's own budget (docs/188 M4).
+  QString playbackEngine;
+  QString playbackDeclaredEngine;
+  bool playbackFallback = false;
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;

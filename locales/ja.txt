@@ -2117,6 +2117,7 @@ song.breakdown.opcodes.hint = シーケンス自体のバイト数（`Sequence::
 song.breakdown.samples = 曲のサンプル
 song.breakdown.samples.hint = この曲が使うサンプルのみの値です。ドライバー自身のプログラムマップで解決し、バンク配置の末尾まで合計します（取り込んだライブラリ全体でも、曲で未使用のサンプルでもありません）。更新のたびに再計算されるため、スロットを割り当て直すと変化します。
 song.budget.owner.hint = 上の上限は、このドライバー自身のサンプル RAM です。シーケンサーが実行しているドライバーであり、再生と書き出しに使われるハードウェアです。プレイステーションのターゲットでは 512 KiB、FF4/FF5/FF6 のターゲットではスーパーファミコンの 64 KiB になります。
+song.playback.ownerFallback = {running} — {declared} の代替再生（レンダラーは未実装）
 song.card.driver.title = サウンドエンジンドライバー
 song.card.loop.title = 再生とループの構成
 song.card.memory.hint = 読み込んだ曲の使用量 — この曲が使うサンプル、シーケンス、ドライバーの常駐分、エコーバッファ — を、バッジに表示されたドライバーの上限と比較します。取り込んだライブラリの合計はセルの下に表示されます。

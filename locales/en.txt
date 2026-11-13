@@ -2346,6 +2346,7 @@ song.breakdown.opcodes.hint = The sequence's own bytes (`Sequence::size`), so a 
 song.breakdown.samples = SONG SAMPLES
 song.breakdown.samples.hint = The samples THIS SONG uses, resolved through the driver's own program map and summed to the end of the bank's layout — not the whole imported library, and not the unused samples in the song. Re-evaluated on every refresh, so re-mapping a slot moves it.
 song.budget.owner.hint = The limit above is this driver's own sample RAM — the driver the sequencer is running, which is the hardware the music is played through and exported to. It is 512 KiB for a PlayStation target and the Super Famicom's 64 KiB for an FF4/FF5/FF6 target.
+song.playback.ownerFallback = {running} — fallback for {declared} (renderer not built)
 song.card.driver.title = SOUND ENGINE DRIVER
 song.card.loop.title = PLAYBACK & LOOP STRUCTURE
 song.card.memory.hint = The loaded song's working set — the samples this song uses, its sequence, the driver's runtime and the echo buffer — against the maximum of the driver the badge names. The imported library's total is named under the cells.

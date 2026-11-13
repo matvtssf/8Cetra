@@ -185,9 +185,16 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   engine/sample-format/reverb enums, six profile constants (PS1 SPU, SPU2, S-DSP, 2A03 APU, N64 audio, software
   mixer), `playbackProfileForVersion`/`playbackProfileForDriver`, and `runningPlaybackFor` (declared vs running
   with the named PS1 fallback). `tests/driver_registry` pins every output family's declared engine, the fallback
-  for unbuilt engines, and the no-fixed-ceiling rule for N64/IT/2A03. No audio or UI change yet. **Next: P0b** —
-  point the Song Info/ARAM/transport surfaces at `runningPlaybackFor(selected output driver)`, and split the N64/IT
-  budget rows' pre-split PSX figures from the source capacity they are supposed to carry.
+  for unbuilt engines, and the no-fixed-ceiling rule for N64/IT/2A03. No audio or UI change yet.
+- **2026-11-13 04:40** — **P0b landed**: the Song Info memory card answers "whose number is this?". Shell fills
+  `SongFacts::playbackEngine/playbackDeclaredEngine/playbackFallback` from
+  `runningPlaybackFor(playbackProfileForDriver(selected output driver))`; the card title and owner now name the
+  RUNNING engine, and when it is the PS1 SPU fallback the owner reads "PS1 SPU — fallback for <declared> (renderer
+  not built)" (locale key `song.playback.ownerFallback`, en+ja). `SongPanel::summary` reports
+  `playbackEngine/playbackDeclaredEngine/playbackFallback/memoryTitle/memoryOwner` as rendered; `gate_song_info`
+  pins that an N64 target names both engines and no longer renders an N64-labelled sample-memory total.
+  **Next: P0c** — the transport/ribbon ARAM pane and the Song List tiles read the same running-playback answer
+  (they still read `MusicSystemDriver::budget`), then **P1** (renderer wrapper).
 
 ## 189.8 Files / insertion points
 

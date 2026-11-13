@@ -111,6 +111,31 @@ int main(int argc, char** argv) {
           n64Info.toStdString());
     check(!contains(n64Info, "chip=\"PS1 SPU\"") && !contains(n64Info, "arch=\"PlayStation 1\""),
           "A: no PlayStation badge survives on an N64 target", n64Info.toStdString());
+
+    // ---- THE PLAYBACK UNIT (docs/189 D189-5/D189-6, 2026-11-13) ----------------------------------
+    // The user's 2026-11-12 direction (docs/188): playback must relay to the OUTPUT driver's engine, and no
+    // pane may present one machine's budget as another's. The N64 target declares the N64 audio engine; this
+    // build has no N64 renderer yet, so the session runs the PS1 SPU fallback and the pane must say BOTH. The
+    // falsifier is exactly the defect docs/188 M4 measured: "N64 SAMPLE MEMORY (ARAM)" over the PS1's 512 KiB
+    // with nothing saying the number was the PlayStation's.
+    check(contains(n64Info, "playbackEngine=\"PS1 SPU\"") &&
+              contains(n64Info, "playbackDeclaredEngine=\"N64 RSP audio engine\"") &&
+              contains(n64Info, "playbackFallback=1"),
+          "A: an N64 target names its declared engine AND the PS1 SPU fallback that is running (docs/189 D189-6)",
+          n64Info.toStdString());
+    check(contains(n64Info, "memoryTitle=\"PS1 SPU SAMPLE MEMORY (ARAM)\"") &&
+              contains(n64Info, "memoryOwner=\"(PS1 SPU ") &&
+              contains(n64Info, "fallback for N64 RSP audio engine"),
+          "A: the memory card's number belongs to the RUNNING engine, not to the N64 badge (docs/188 M4)",
+          n64Info.toStdString());
+    check(!contains(n64Info, "memoryTitle=\"N64 RSP SAMPLE MEMORY"),
+          "A: no N64-labelled sample-memory total is rendered for a machine that is not sounding the song",
+          n64Info.toStdString());
+    // A SESSION WITH NO FALLBACK: the FF7 summary captured before the switches above declares and runs the
+    // PS1 SPU, so the same fields must be present and the fallback flag false. This is what stops the new
+    // sentence from becoming a permanent "fallback" warning on every PlayStation session.
+    check(contains(ff7, "playbackEngine=\"PS1 SPU\"") && contains(ff7, "playbackFallback=0"),
+          "A: an FF7 session runs its declared PS1 SPU with no fallback", ff7.toStdString());
     // RESTORE THE SESSION for [B]: the N64 target above must not leak into the SMRPG scenario. [A] leaves the
     // FF4 output driver in force at its end (that is the state [B] has always started from), so this restores
     // exactly that instead of a generic ff7.

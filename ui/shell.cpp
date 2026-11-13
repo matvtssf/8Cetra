@@ -5812,6 +5812,30 @@ void MainWindow::refreshSongPanel() {
       facts.aramChipLabel =
           QString::fromLatin1(akseq::config::driverChipLabel(*owner));
     }
+    // WHOSE ENGINE IS SOUNDING THIS, AND WHOSE NUMBERS THE CARD SHOWS (docs/189 D189-5/D189-6, 2026-11-13).
+    // The selected output driver declares the playback engine; while that engine's renderer is not built the
+    // session runs the PS1 SPU fallback, and the card must name BOTH. The defect docs/188 M4 measured was the
+    // N64 pane presenting the PS1's 512 KiB as the Nintendo 64's own budget — the number and its owner now come
+    // from `runningPlaybackFor(...)`, and the declared engine is named whenever it differs from the running one.
+    {
+      const akseq::config::MusicSystemDriver& running = runningDriver();
+      const akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(
+          akseq::config::playbackProfileForDriver(std::string(running.id)));
+      facts.playbackEngine = QString::fromUtf8(playback.running.engineLabel.data(),
+                                               static_cast<int>(playback.running.engineLabel.size()));
+      facts.playbackDeclaredEngine =
+          QString::fromUtf8(playback.declared.engineLabel.data(),
+                            static_cast<int>(playback.declared.engineLabel.size()));
+      facts.playbackFallback = playback.fallback;
+      facts.aramChipLabel = facts.playbackEngine;
+      facts.aramBudgetOwner =
+          playback.fallback
+              ? QString::fromStdString(akseq::loc::tr(
+                    "song.playback.ownerFallback",
+                    {{"running", std::string(playback.running.engineLabel)},
+                     {"declared", std::string(playback.declared.engineLabel)}}))
+              : facts.playbackEngine;
+    }
   }
 
   // The tempo and the loop, from the same two places the ribbon reads — so the panel cannot disagree with

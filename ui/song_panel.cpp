@@ -1498,6 +1498,18 @@ QString SongPanel::summary() const {
   const QString channelWord =
       QStringLiteral(" channelWord=\"%1\"")
           .arg(kpiTracksSub_ != nullptr ? kpiTracksSub_->text() : QStringLiteral("-"));
+  // THE PLAYBACK UNIT AS RENDERED (docs/189 D189-5/D189-6): the running engine, the declared engine the
+  // selected output driver names, and whether the PS1 SPU fallback is sounding it. Plus the memory card's own
+  // title and owner text, so a gate reads what the pane SAYS rather than what a fact field holds. The falsifier
+  // is the old rendering: "N64 SAMPLE MEMORY (ARAM)" over the PS1's 512 KiB with no fallback sentence.
+  const QString playback =
+      QStringLiteral(" playbackEngine=\"%1\" playbackDeclaredEngine=\"%2\" playbackFallback=%3")
+          .arg(facts_.playbackEngine, facts_.playbackDeclaredEngine)
+          .arg(facts_.playbackFallback ? 1 : 0);
+  const QString memoryCard =
+      QStringLiteral(" memoryTitle=\"%1\" memoryOwner=\"%2\"")
+          .arg(aramCardTitle_ != nullptr ? aramCardTitle_->text() : QString())
+          .arg(aramBudgetOwnerVal_ != nullptr ? aramBudgetOwnerVal_->text() : QString());
   const QString derived =
       QStringLiteral(" lengthSeconds=%1 bpm=%2 loop=%3 dirty=%4 title=\"%5\"")
           .arg(QString::number(facts_.lengthSeconds, 'f', 2))
@@ -1526,7 +1538,7 @@ QString SongPanel::summary() const {
           .arg((importNoteRow_ != nullptr && importNoteRow_->isVisibleTo(const_cast<SongPanel*>(this)))
                    ? 1
                    : 0);
-  return counts + chip + memory + reverb + derived + importNote;
+  return counts + chip + memory + playback + memoryCard + reverb + derived + importNote;
 }
 
 }  // namespace akseq::ui
