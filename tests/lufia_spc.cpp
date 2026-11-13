@@ -3,9 +3,11 @@
 #include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/target_effects.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -323,6 +325,52 @@ int main() {
                    path.string().c_str());
       return 1;
     }
+    // ---- THE ROM ROUTE'S SYNTHETIC IMAGE HAS NO DRIVER STATE (the 2026-11-12 "Lufia 1 is now silent") -----
+    //
+    // `buildLufiaSpcFromRom` assembles ARAM from the cartridge but never runs the driver's init, so the echo
+    // shadow block ($039x / $08Cx) is all zero in the image. A decoder that trusted it read MVOL 0 and the
+    // Player's dry gain (MVOL/127) turned the whole song SILENT on the ROM route. The decode must fall back to
+    // the drivers' song-start constants and the render must be audible.
+    {
+      const std::uint8_t expectedMvol = expectedVer == akseq::codec::snes::LufiaVersion::Lufia1
+                                            ? std::uint8_t{0x48}
+                                            : std::uint8_t{0x70};
+      if (dec.value.sequence.snesEcho.mainVolume != expectedMvol ||
+          dec.value.sequence.snesEcho.source.find("synthesized image") == std::string::npos) {
+        std::fprintf(stderr,
+                     "FAIL: ROM-route synthesized image did not take the song-start echo constants for %s "
+                     "(mvol=%u expected %u, source='%s')\n",
+                     path.string().c_str(), dec.value.sequence.snesEcho.mainVolume, expectedMvol,
+                     dec.value.sequence.snesEcho.source.c_str());
+        return 1;
+      }
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.programMap = &maps.programMap;
+      opt.percussion = &dec.value.percussion;
+      opt.percRow = &maps.percRow;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      akseq::play::PlayerOptions pOpts;
+      pOpts.bank = bank;
+      pOpts.snesEchoFromModel = true;
+      akseq::play::Player player(bridged.sequence, pOpts);
+      std::vector<std::int16_t> pcm(44100 * 2, 0);
+      player.render(pcm.data(), 44100);
+      double energy = 0.0;
+      int peak = 0;
+      for (std::int16_t sample : pcm) {
+        energy += static_cast<double>(sample) * sample;
+        peak = std::max<int>(peak, sample < 0 ? -sample : sample);
+      }
+      if (energy <= 0.0 || peak == 0) {
+        std::fprintf(stderr, "FAIL: ROM-route render is SILENT for %s (the synthesized-image regression)\n",
+                     path.string().c_str());
+        return 1;
+      }
+    }
     const auto sfx = akseq::codec::snes::listLufiaRomSoundEffects(rom);
     if (!sfx.ok() || sfx->empty()) {
       std::fprintf(stderr, "FAIL: listLufiaRomSoundEffects failed for %s\n", path.string().c_str());
@@ -596,6 +644,87 @@ int main() {
         std::fprintf(stderr, "FAIL: 27 Underground Market bank/percussion mapping failed\n");
         return 1;
       }
+    }
+  }
+
+  // ---- THE AKAO BYTE EDITOR REFUSES SOURCE-BYTE DOCUMENTS (2026-11-12, the effect-rack lane-drag hole) ----
+  //
+  // `MainWindow::applyRackNodeEdit` - the effect rack's node drags / value edits / deletes - calls these four
+  // primitives directly. On a source-byte document the event's `opcode` is the SOURCE driver's own byte
+  // (Lufia's `$F2` is pan, N-SPC's `$F4` is tuning, a short note is `0x80|note`), so the old code spliced and
+  // rewrote the .spc's own stream as if it were AKAO. The guard lives in the primitives so Lufia, N-SPC,
+  // Suzuki and NES documents all get an honest refusal without the shell needing a per-driver branch.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    const auto makeSequence = [](SourceDriver driver) {
+      Sequence seq;
+      seq.driver = driver;
+      seq.ppqn = 48;
+      seq.length = 8192;
+      seq.size = 8192 - 0x10;
+      seq.tracks.resize(1);
+      Event control;
+      control.offset = 0x20;
+      control.opcode = 0xA3;
+      control.operandBytes = 1;
+      control.raw = {64, 0, 0};
+      control.category = Category::Control;
+      seq.tracks[0].events.push_back(control);
+      return seq;
+    };
+    const std::uint8_t operands[1] = {9};
+    const auto mentionsDriverGuard = [](const auto& result) {
+      return !result.ok() && result.error.detail.find("source driver's own bytes") != std::string::npos;
+    };
+    for (const SourceDriver source : {SourceDriver::LufiaSnes, SourceDriver::NinSnes,
+                                      SourceDriver::SuzukiSnes, SourceDriver::Nes}) {
+      Sequence seq = makeSequence(source);
+      std::vector<akseq::edit::Shift> shifts;
+      const auto set = akseq::edit::setControlEventOperand(seq, 0, 0x20, 0, 42);
+      const auto insert =
+          akseq::edit::insertControlEventBytes(seq, 0, 0, 0xA8, operands, "volume", &shifts);
+      const auto drop = akseq::edit::deleteControlEvent(seq, 0, 0x20, &shifts);
+      const auto move = akseq::edit::moveControlEventToTick(seq, 0, 0x20, 0);
+      if (!mentionsDriverGuard(set) || !mentionsDriverGuard(insert) || !mentionsDriverGuard(drop) ||
+          !mentionsDriverGuard(move)) {
+        std::fprintf(stderr,
+                     "FAIL: an AKAO byte edit was not refused for a source-byte document "
+                     "(driver=%d set=%d insert=%d delete=%d move=%d)\n",
+                     static_cast<int>(source), set.ok() ? 1 : 0, insert.ok() ? 1 : 0,
+                     drop.ok() ? 1 : 0, move.ok() ? 1 : 0);
+        return 1;
+      }
+      if (seq.tracks[0].events.size() != 1 || seq.tracks[0].events[0].raw[0] != 64) {
+        std::fprintf(stderr, "FAIL: a refused AKAO edit still mutated the source-byte document\n");
+        return 1;
+      }
+    }
+    // REGRESSION PIN: the same gestures still work on an AKAO document (the effect rack's own format).
+    Sequence akao = makeSequence(SourceDriver::Akao);
+    std::vector<akseq::edit::Shift> shifts;
+    const auto set = akseq::edit::setControlEventOperand(akao, 0, 0x20, 0, 42);
+    if (!set.ok() || akao.tracks[0].events[0].raw[0] != 42) {
+      std::fprintf(stderr, "FAIL: setControlEventOperand no longer works on an AKAO document\n");
+      return 1;
+    }
+    const auto insert =
+        akseq::edit::insertControlEventBytes(akao, 0, 0, 0xA8, operands, "volume", &shifts);
+    if (!insert.ok()) {
+      std::fprintf(stderr, "FAIL: insertControlEventBytes no longer works on an AKAO document\n");
+      return 1;
+    }
+    const auto drop = akseq::edit::deleteControlEvent(akao, 0, insert.value.offset, &shifts);
+    if (!drop.ok()) {
+      std::fprintf(stderr, "FAIL: deleteControlEvent no longer works on an AKAO document\n");
+      return 1;
+    }
+    const auto move = akseq::edit::moveControlEventToTick(akao, 0, 0x20, 0);
+    if (!move.ok() && move.error.detail.find("source driver's own bytes") != std::string::npos) {
+      std::fprintf(stderr, "FAIL: an AKAO document hit the source-byte driver guard\n");
+      return 1;
     }
   }
 

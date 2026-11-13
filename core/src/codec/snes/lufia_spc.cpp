@@ -259,6 +259,16 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
   // EVOL L/R (already `arg * MVOL / 128`), $08C8 EFB, $08C9 EDL (header +$19 at load), $08C7 FIR preset (table
   // $3FDD, same bytes as Lufia 1's), $08CE FLG, EON = `$A3 & $A7` for the eight music tracks ($A4 is the SFX
   // half), and the service scales EVOL by `$08CA/256`.
+  //
+  // A SYNTHESIZED IMAGE HAS NO DRIVER STATE. The ROM route (`buildLufiaSpcFromRom` / `buildLufiaSfxSpcFromRom`)
+  // assembles ARAM from the cartridge but NEVER RUNS the driver's init, so this shadow block is all zero there.
+  // Reading that as "MVOL 0, EVOL 0" made the ROM route render SILENT - the user's 2026-11-12 "Lufia 1 is now
+  // silent" - because the Player's dry gain is MVOL/127. A real snapshot always has the block populated (the
+  // load routine writes MVOL $48/$70 and EVOL $40/$49 before the game can run), so an all-zero block is the
+  // synthesized-image case and takes the drivers' own song-start constants instead:
+  //   L1 ($1664-$16C2): MVOL $48, EVOL $40/$40, EFB $30, EDL 4, FIR preset 3, FLG enabled, EON = $FF minus every
+  //                     bit-7 header entry;
+  //   L2 ($42C4 + $35E2): MVOL $70, EVOL base $49, EFB $50, EDL header+$19, FIR preset 0, FLG enabled, EON 0.
   static constexpr std::uint16_t kL2FirPresetTable = 0x3FDD;
   const std::uint16_t firTableAram = probe.firPresetTableAram != 0
                                          ? probe.firPresetTableAram
@@ -269,37 +279,68 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
     for (std::size_t i = 0; i < 8 && base + i < aram.size(); ++i) taps[i] = aram[base + i];
     return taps;
   };
+  bool shadowsInitialized = false;
+  if (isL2) {
+    for (std::uint16_t a = 0x08C3; a <= 0x08CE && !shadowsInitialized; ++a) {
+      shadowsInitialized = aram[a] != 0;
+    }
+  } else {
+    for (std::uint16_t a = 0x0390; a <= 0x03A3 && !shadowsInitialized; ++a) {
+      shadowsInitialized = aram[a] != 0;
+    }
+  }
   {
     seq.snesEcho.present = true;
     if (isL2) {
-      const std::uint8_t mvol = static_cast<std::uint8_t>(aram[0x08C3] & 0x7F);
-      const std::uint8_t eon = static_cast<std::uint8_t>(aram[0x00A3] & aram[0x00A7]);
+      const std::uint8_t mvol =
+          shadowsInitialized ? static_cast<std::uint8_t>(aram[0x08C3] & 0x7F) : std::uint8_t{0x70};
+      const std::uint8_t eon =
+          shadowsInitialized ? static_cast<std::uint8_t>(aram[0x00A3] & aram[0x00A7]) : std::uint8_t{0};
       const std::uint8_t scale = aram[0x08CA];
       const std::uint8_t evolL =
-          static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C5]) * scale) >> 8);
+          shadowsInitialized
+              ? static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C5]) * scale) >> 8)
+              : std::uint8_t{0x49};
       const std::uint8_t evolR =
-          static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C6]) * scale) >> 8);
-      seq.snesEcho.delay = static_cast<std::uint8_t>(aram[0x08C9] & 0x0F);
-      seq.snesEcho.feedback = aram[0x08C8];
-      seq.snesEcho.fir = firPreset(firTableAram, aram[0x08C7]);
+          shadowsInitialized
+              ? static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C6]) * scale) >> 8)
+              : std::uint8_t{0x49};
+      seq.snesEcho.delay = shadowsInitialized
+                               ? static_cast<std::uint8_t>(aram[0x08C9] & 0x0F)
+                               : static_cast<std::uint8_t>(aram[hdr + 0x19] & 0x0F);
+      seq.snesEcho.feedback = shadowsInitialized ? aram[0x08C8] : std::uint8_t{0x50};
+      seq.snesEcho.fir = firPreset(firTableAram, shadowsInitialized ? aram[0x08C7] : std::uint8_t{0});
       seq.snesEcho.routingMask = eon;
       seq.snesEcho.volume = static_cast<std::uint8_t>(std::min<int>(std::max(evolL, evolR), 127));
       seq.snesEcho.mainVolume = mvol;
-      seq.snesEcho.enabled = (aram[0x08CE] & 0x20) == 0;
-      seq.snesEcho.source = "Lufia2 driver echo shadows";
+      seq.snesEcho.enabled = shadowsInitialized ? (aram[0x08CE] & 0x20) == 0 : true;
+      seq.snesEcho.source = shadowsInitialized ? "Lufia2 driver echo shadows"
+                                               : "Lufia2 song-start constants (synthesized image)";
     } else {
-      const std::uint8_t eon = aram[0x039A];
-      seq.snesEcho.delay = static_cast<std::uint8_t>(aram[0x039D] & 0x0F);
-      seq.snesEcho.feedback = aram[0x039B];
-      seq.snesEcho.fir = firPreset(firTableAram, aram[0x03A3]);
+      // EON's init value is the driver's own loop over the header entry bytes: every entry with bit 7 set
+      // (percussion tracks AND the disabled 0xFF slots) has its voice cleared from 0xFF via the $1F99 table.
+      std::uint8_t eon = 0xFF;
+      for (int i = 0; i < 8; ++i) {
+        if ((song.trackEntryBytes[i] & 0x80) != 0) {
+          eon = static_cast<std::uint8_t>(eon & ~(1u << i));
+        }
+      }
+      if (shadowsInitialized) eon = aram[0x039A];
+      seq.snesEcho.delay =
+          shadowsInitialized ? static_cast<std::uint8_t>(aram[0x039D] & 0x0F) : std::uint8_t{4};
+      seq.snesEcho.feedback = shadowsInitialized ? aram[0x039B] : std::uint8_t{0x30};
+      seq.snesEcho.fir = firPreset(firTableAram, shadowsInitialized ? aram[0x03A3] : std::uint8_t{3});
       seq.snesEcho.routingMask = eon;
       // THE EVOL SHADOW TRAVELS EVEN WHEN NO TRACK ROUTES TO THE ECHO YET: the driver's service keeps
       // $0392/$0393 at 0x40 and writes it the first tick an EON bit appears, so an eon_on later in the
       // stream must find the level already in place.
-      seq.snesEcho.volume = static_cast<std::uint8_t>(aram[0x0392] & 0x7F);
-      seq.snesEcho.mainVolume = static_cast<std::uint8_t>(aram[0x0390] & 0x7F);
-      seq.snesEcho.enabled = (aram[0x039E] & 0x20) == 0;
-      seq.snesEcho.source = "Lufia1 driver echo shadows";
+      seq.snesEcho.volume =
+          shadowsInitialized ? static_cast<std::uint8_t>(aram[0x0392] & 0x7F) : std::uint8_t{0x40};
+      seq.snesEcho.mainVolume =
+          shadowsInitialized ? static_cast<std::uint8_t>(aram[0x0390] & 0x7F) : std::uint8_t{0x48};
+      seq.snesEcho.enabled = shadowsInitialized ? (aram[0x039E] & 0x20) == 0 : true;
+      seq.snesEcho.source = shadowsInitialized ? "Lufia1 driver echo shadows"
+                                               : "Lufia1 song-start constants (synthesized image)";
     }
   }
 

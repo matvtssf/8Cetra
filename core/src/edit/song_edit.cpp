@@ -11,12 +11,33 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 namespace akseq::edit {
 namespace {
+
+// THE AKAO BYTE EDITOR'S DRIVER GUARD (2026-11-12: the effect-rack lane-drag hole).
+//
+// Four public primitives below splice or alter AKAO OPCODE BYTES: `insertControlEventBytes`,
+// `moveControlEventToTick`, `deleteControlEvent`, `setControlEventOperand`. They assume an event's `opcode`
+// is an AKAO VERSION_1_0 opcode with an AKAO width and that a byte offset names an AKAO byte. A
+// SOURCE-BYTE document is different: its `Event::opcode` is the source driver's own byte (Lufia's `$F2` is
+// pan, not ProgramChangeNoAttack; N-SPC's `$F4` is tuning, not OverlayVoiceOn; a short note is `0x80|note`,
+// not a command), so using these on one rewrites the song's own stream as if it were AKAO. The effect
+// rack's node gestures reach them directly (`MainWindow::applyRackNodeEdit`), which is how a drag on a
+// Lufia effect lane could corrupt the .spc bytes; N-SPC and Suzuki documents had the same hole. The refusal
+// is named so the status bar can say why: editing a source-byte document belongs to its own dialect
+// (`addSourceEffect` / `deleteSourceEffect` / `moveSourceNote`), never to this editor.
+[[nodiscard]] std::optional<Error> akaoByteEditRefusal(const Sequence& seq, std::string_view what) {
+  if (seq.driver == codec::akao::SourceDriver::Akao) return std::nullopt;
+  return Error{Code::UnsupportedValue,
+               std::string(what) + ": this document is written in its source driver's own bytes, not " +
+                   "AKAO's, so the AKAO byte editor cannot edit it"};
+}
 
 using codec::akao::ByteRange;
 using codec::akao::Category;
@@ -1454,6 +1475,9 @@ Result<NoteEdit> insertControlEvent(Sequence& seq, std::size_t track, std::size_
 Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                          std::uint8_t opcode, std::span<const std::uint8_t> operands,
                                          const char* mnemonic, std::vector<Shift>* shifts) {
+  if (const auto refused = akaoByteEditRefusal(seq, "insertControlEventBytes")) {
+    return Result<NoteEdit>{NoteEdit{}, *refused};
+  }
   if (track >= seq.tracks.size()) {
     return Result<NoteEdit>{
         NoteEdit{}, Error{Code::TrackOutOfRange, "insertControlEventBytes: no such track"}};
@@ -1640,6 +1664,9 @@ Result<ControlEventEdit> controlEditError(Code code, std::string detail) {
 
 Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track, std::uint32_t offset,
                                                 std::int32_t newTick) {
+  if (const auto refused = akaoByteEditRefusal(seq, "moveControlEvent")) {
+    return controlEditError(refused->code, refused->detail);
+  }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "moveControlEvent: no such track");
   Track& t = seq.tracks[track];
   const std::size_t index = indexOfOffset(t, offset);
@@ -1745,6 +1772,9 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
 
 Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, std::uint32_t offset,
                                             std::vector<Shift>* shifts) {
+  if (const auto refused = akaoByteEditRefusal(seq, "deleteControlEvent")) {
+    return controlEditError(refused->code, refused->detail);
+  }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "deleteControlEvent: no such track");
   Track& t = seq.tracks[track];
   const std::size_t index = indexOfOffset(t, offset);
@@ -1792,6 +1822,9 @@ Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, st
 
 Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track, std::uint32_t offset,
                                                 int operandIndex, int value) {
+  if (const auto refused = akaoByteEditRefusal(seq, "setControlEventOperand")) {
+    return controlEditError(refused->code, refused->detail);
+  }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "setControlEventOperand: no such track");
   Track& t = seq.tracks[track];
   const std::size_t index = indexOfOffset(t, offset);

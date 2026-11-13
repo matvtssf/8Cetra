@@ -119,5 +119,67 @@ tracks after (tests/lufia_lanes_audit.cpp).
   round does not repeat that trap.
 - Lufia 2's percussion miss behaviour (`$3721` KON-before-scan, docs/183 §8 item 2) is not audio-isolated; the
   corpus never hits it.
-- UI holes reported by docs/182 §7 (effect-lane drag on source-byte documents, L2 `$F4` tempo row) remain ui/
-  work, outside the driver fix.
+- Docs/182's remaining UI items: Lufia 2 `$F4` tempo is not read by the Tempo page (`findTempo`), the bridge
+  emits no ADSR/noise commands so those tabs stay unoffered by decision, and Lufia loop regions are honestly
+  empty pending a `Category::Loop` derive. (The lane-drag hole is fixed — §9.)
+- `core/src/edit/source_notes.cpp:isSourceByteDocument()` still does not list `LufiaSnes`, so a PIANO-ROLL note
+  drag on a Lufia document routes through the AKAO note-edit path rather than a Neverland one. It is a separate
+  ticket from the effect-lane hole fixed in §9: Lufia has no encoder yet, so "editable" there should not be
+  claimed until a Neverland writer exists — but no AKAO-byte primitive can be reached for a Lufia document any
+  more (§9 covers the control-event editor the effect rack uses).
+
+## 8. Architecture note — the central model vs the neutral hub score (2026-11-12 question)
+
+The user asked why a "Lufia → AKAO" converter exists when 8Cetra should own a central format. Answer, stated so
+the next round does not re-litigate it:
+
+* **8Cetra does have a central model, and playback/editing already goes through it.** docs/137 §5 defines it:
+  "the central model is AVOID-CANON: the FF7-shaped `codec::akao::Sequence` every importer produces". The one
+  `Player`, the effect system, project save and the exporters consume it. `lufiaToAkao` is the Lufia→central-
+  model adapter, the same role `ninspcToAkao` (N-SPC), `suzukiToAkao` (SD3/SMRPG), the FF4/5/6/CT/FF7/8/9
+  converters and the MIDI/N64/IT paths play. It lands a PLAYBACK COPY only: the loaded document keeps
+  `SourceDriver::LufiaSnes` and its own Neverland bytes for display/export, the effect vocabulary is the
+  Neverland dialect (docs/182), and the user-visible driver identity is NEVERLAND SPC700.
+* **The neutral hub score is a second, different thing.** `akseq::hub` (the `.8CT` HUB0 chunk,
+  `core/src/hub/hub_score.cpp` + `project_hub.cpp`) is a neutral JSON score used for project persistence and
+  cross-format projection (`hub/psx_projection`, `hub/snes_projection`) — not the Player's model. A source with
+  no adapter is refused by `regenerateProjectHub`; Lufia has no hub adapter yet, so a Lufia session gets no
+  regenerated HUB0 payload. Adding `hub/neverland_projection` (+ a playback path that can consume the hub score,
+  or a documented "hub is persistence-only" rule) is the clean architectural follow-up if the hub is to become
+  the single centre. That is feature-scale and independent of the fixes above.
+* **The real wart is naming, not direction.** `SourceDriver::Akao` on the landed copy means "the central model's
+  AKAO-shaped vocabulary", not "the Lufia driver is Akao". A follow-up can add a model-vocabulary enum (e.g.
+  `LandedModel::Akao`) or rename the file to `lufia_to_central_model.cpp`; both are mechanical and touch nearly
+  every driver/UI file, so they are not part of this round.
+
+## 9. UI hole closed the same day: the AKAO byte editor refuses source-byte documents
+
+The effect rack's node gestures (`MainWindow::applyRackNodeEdit`) call four AKAO byte primitives directly:
+`insertControlEventBytes`, `moveControlEventToTick`, `deleteControlEvent`, `setControlEventOperand`. On a
+source-byte document those bytes are the SOURCE driver's own (Lufia `$F2` = pan, not ProgramChangeNoAttack;
+N-SPC `$F4` = tuning; a short note is `0x80|note`), so a lane drag / value edit / delete could rewrite the .spc
+stream as if it were AKAO. The primitives now refuse any document whose `Sequence::driver` is not
+`SourceDriver::Akao`, with the named reason ("this document is written in its source driver's own bytes…"), so
+the status bar shows an honest refusal instead of corrupting the source. This covers Lufia, N-SPC, Suzuki and
+NES documents and needs no `ui/shell.cpp` branch. Pinned in `tests/lufia_spc.cpp` for all four source drivers
+(refusal + document unchanged) and against AKAO (same gestures still succeed).
+
+
+## 10. Regression found and fixed the same day: the ROM route went SILENT
+
+After commit `0f1695a8` the user reported "Lufia 1 is now silent". Root cause (mine, not GLM's): the ROM open
+path synthesizes the SPC image with `buildLufiaSpcFromRom`, which copies the cartridge's driver/song data but
+never RUNS the driver — so the ARAM echo-shadow block (`$039x` L1 / `$08Cx` L2) is **all zero** in that image.
+The new decode read `MVOL = 0` from it, and the Player's dry gain is `MVOL/127`, so every ROM-loaded Lufia song
+rendered absolutely silent while plain `.spc` files stayed fine (measured: disk `.spc` render rms 0.040+, ROM
+route rms 0.000000, peak 0 with the committed build).
+
+Fix: `decodeLufiaSpc` treats an all-zero shadow block as the synthesized-image case and takes the drivers'
+song-start constants (L1: MVOL 0x48, EVOL 0x40, EFB 0x30, EDL 4, FIR preset 3, FLG enabled, EON = 0xFF minus
+every bit-7 header entry; L2: MVOL 0x70, EVOL base 0x49, EFB 0x50, EDL header+$19, FIR preset 0, EON 0), and
+names the source `"LufiaN song-start constants (synthesized image)"`. A real snapshot always has the block
+populated (the load routine writes MVOL/EVOL before the game can run) so its behaviour is unchanged. Measured
+after: ROM route rms 1430 / peak 7358 (audible), disk `.spc` unchanged.
+
+Pinned in `tests/lufia_spc.cpp`'s ROM section: the decoded `mainVolume` must be 0x48/0x70 and the ROM-route
+render's energy/peak must be non-zero — both fail on the silent build.
