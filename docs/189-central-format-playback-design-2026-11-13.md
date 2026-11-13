@@ -586,6 +586,18 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   → **OK** (6 files, paths, symbols, enumerators and pure virtuals all agree with the tree) — the kit's own tripwire
   for exactly this class of drift. docs/README already carries the 189 row and the hub lines; no contradiction remains
   between the kit and the shipped playback state.**
+- **2026-11-14 02:00 — P1 landed: the `play::Renderer` boundary.** New `core/include/akseq/play/renderer.h` + an
+  `SdspRenderer` adapter (`core/src/play/renderer.cpp`): the shape every output engine shares — configure from the
+  target-neutral plan, reset, key off (`releaseAll`, the ring-out), render, answer the transport in plan units
+  (frames <-> ticks), report voices/status for the VU strip. **Playback now holds a `unique_ptr<play::Renderer>`**, not
+  the concrete S-DSP engine, so the audio path does not name this machine: adding the NES APU / N64 RSP / software
+  mixer engines becomes an adapter, not another edit to Playback (docs/189 P4/P5). The engine-specific material is
+  captured at construction, keeping the interface free of a union of registers. **Verified:** a new `hub_planner`
+  check proves the boundary renders EXACTLY the engine's PCM (float equality with the direct engine on the same plan
+  and config) and reports the same counters/tick mapping — **`hub_planner` 194/194**, `gate_song_info` **37/37**,
+  `tools/selftests_all.ps1` **20/20**. **Named gap:** the Player/PS1 path is the native anchor and is deliberately NOT
+  behind this interface yet (docs/189 D189-1: the anchor keeps its own byte-exact path); today only the S-DSP engine
+  has an adapter. **Next: P4/P5 engines behind the boundary; the commission's remaining A/B/C/E/F items.**
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

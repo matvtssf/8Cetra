@@ -192,7 +192,8 @@ int main(int argc, char** argv) {
       if (std::filesystem::exists(ff7Fixture, ec)) {
         // [A] left the session targeting ff4; the native anchor for an FF7 song is ff7, and the check seam's choice
         // must be set before the load so the opened song plays through its own driver.
-        window.setOutputDriverForCheck(QStringLiteral("ff7"));
+        const std::string resetTarget = window.setOutputDriverForCheck(QStringLiteral("ff7"));
+        check(resetTarget == "ff7", "B0: the native-anchor target is ff7 before the fixture loads", resetTarget);
         QString ff7Error;
         const bool ff7Opened = window.openSong(QString::fromStdString(ff7Fixture.string()), &ff7Error);
         check(ff7Opened, "B0: the FF7 fixture opens", ff7Error.toStdString());

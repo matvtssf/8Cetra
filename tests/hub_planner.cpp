@@ -10,6 +10,7 @@
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/renderer.h"
 #include "akseq/play/sdsp_engine.h"
 
 #include <algorithm>
@@ -670,6 +671,22 @@ int main() {
     check(noiseEngine.status().notesStarted == 1 && noisePeak > 0.01 && noiseDifference > 0.01,
           "sdsp: NON voice 0 outputs the shared noise generator (peak " + std::to_string(noisePeak) +
               ", delta " + std::to_string(noiseDifference) + ")");
+
+    // THE RENDERER BOUNDARY (docs/189 P1): the S-DSP engine behind `play::Renderer` must produce EXACTLY the engine's
+    // PCM and expose the same counters, so Playback's audio path can depend on the interface rather than the machine.
+    akseq::play::SdspRenderer renderer(config);
+    std::string rendererError;
+    check(renderer.configureFromPlan(akseq::play::scheduleFromHub(centreHub), &rendererError),
+          "renderer: the S-DSP renderer configures from the plan: " + rendererError);
+    std::vector<float> rendererLeft(4410, 0.0f);
+    std::vector<float> rendererRight(rendererLeft.size(), 0.0f);
+    renderer.render(rendererLeft.data(), rendererRight.data(), rendererLeft.size());
+    check(rendererLeft == centreLeft && rendererRight == centreRight,
+          "renderer: the boundary renders exactly the engine's PCM (no divergent path)");
+    check(renderer.status().notesStarted == 1 && renderer.status().activeVoices == 1 &&
+              renderer.frameAtTick(48) > 0 && renderer.lengthTicks() == 48 &&
+              renderer.tickAtFrame(renderer.frameAtTick(24)) >= 23,
+          "renderer: the boundary reports the plan's counters and tick mapping");
     SdspEngineConfig hotConfig = config;
     hotConfig.masterVolume = 8.0;  // deliberately far past full scale: the stage must SATURATE, not overshoot
     SdspEngine hotEngine;

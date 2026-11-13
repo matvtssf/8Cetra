@@ -2702,7 +2702,6 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
   }
   if (resolved == 0) return;
-  auto engine = std::make_unique<akseq::play::SdspEngine>();
   akseq::play::SdspEngineConfig config;
   config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
   config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
@@ -2710,8 +2709,11 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   config.noiseMask = sdspNoiseMask();                        // NON: which voices output the shared noise generator
   config.noiseRate = sdspNoiseRate();                        // FLG bits 0..4: the one noise clock (docs/189 P3c-7)
   config.samples = std::move(samples);
+  // THE RENDERER BOUNDARY (docs/189 P1): Playback holds a play::Renderer, not the concrete S-DSP engine, so the
+  // audio path does not name this machine and a second engine becomes an adapter rather than an edit here.
+  auto engine = std::make_unique<akseq::play::SdspRenderer>(config);
   std::string engineError;
-  if (!engine->configure(config, plan, &engineError)) return;
+  if (!engine->configureFromPlan(plan, &engineError)) return;
   sdspEngine_ = std::move(engine);
   // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved DIR rows' BRR bytes plus the echo
   // delay line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when

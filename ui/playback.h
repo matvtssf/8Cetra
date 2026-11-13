@@ -26,6 +26,7 @@
 #include "akseq/edit/effect_lanes.h"  // NoteVelocities / expandVelocityForPlayback (docs/138 §4.6)
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/renderer.h"  // the renderer boundary Playback relays the plan through (docs/189 P1)
 #include "akseq/play/sdsp_engine.h"  // the native S-DSP renderer (docs/189 P3c-3)
 #include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
 
@@ -938,7 +939,7 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
   std::vector<std::uint8_t> sdspDspRegisters_;  // the snapshot's 128 DSP registers (PMON lives at $2D)
-  std::unique_ptr<akseq::play::SdspEngine> sdspEngine_;  // built at load when the session has SPC material
+  std::unique_ptr<akseq::play::Renderer> sdspEngine_;  // built at load when the session has SPC material
   std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it (render thread only)
   std::atomic<bool> sdspRendererActive_{false};         // the live callback renders the engine, not the Player
   std::atomic<std::int64_t> sdspFrames_{0};             // UI-thread mirror of sdspEngineFrames_
