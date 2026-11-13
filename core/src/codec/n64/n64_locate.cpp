@@ -752,7 +752,10 @@ Result<N64SetImage> locateSm64Set(std::span<const std::uint8_t> normalisedRom,
 
 namespace {
 
-constexpr std::uint32_t kOotSymsWord = 0xFFFFFFFFu;  // dmadata SYMS marker value (docs/166 §2.2)
+// dmadata's zero-fill (SYMS) marker: a row whose romStart == romEnd == 0xFFFFFFFF owns no ROM bytes. Its VROM
+// range is real (the decompressed image is zeros there) and it may appear in the MIDDLE of the table, not only
+// at the end — measured on Majora's Mask n64-us (17 such rows: idx 8/9/21 plus 14 small subfile markers).
+constexpr std::uint32_t kOotSymsWord = 0xFFFFFFFFu;
 constexpr std::uint8_t kOotSequenceFirstCommand = 0xD3;  // every real OoT/MM sequence starts `mutebhv` (§1)
 constexpr int kOotCartMedium = 2;  // MEDIUM_CART, measured for every real OoT AudioTable entry (§3.1)
 constexpr std::uint32_t kOotMaxAudioTableEntries = 4096;
@@ -816,10 +819,13 @@ struct OotDmaEntry {
   std::uint32_t vromEnd = 0;
   std::uint32_t romStart = 0;
   std::uint32_t romEnd = 0;  // != 0 => the ROM span [romStart, romEnd) is a Yaz0 stream
-  bool syms = false;         // romStart == romEnd == 0xFFFFFFFF: a zero-fill marker, no bytes of its own
+  // romStart == romEnd == 0xFFFFFFFF: a zero-fill (SYMS) row. It occupies its VROM range in the decompressed
+  // image (filled with zeros) and owns NO ROM bytes, so it advances the VROM cursor but never the ROM cursor
+  // (docs/166 §2.2; MM n64-us has 17 of them, in the middle of the table as well as at the end).
+  bool zeroFill = false;
 
   [[nodiscard]] std::uint32_t decompressedSize() const noexcept { return vromEnd - vromStart; }
-  [[nodiscard]] bool compressed() const noexcept { return !syms && romEnd != 0; }
+  [[nodiscard]] bool compressed() const noexcept { return !zeroFill && romEnd != 0; }
 };
 
 struct OotDmadata {
@@ -827,6 +833,7 @@ struct OotDmadata {
   std::vector<OotDmaEntry> entries;
   int yaz0Entries = 0;
   int rawEntries = 0;
+  int zeroFillEntries = 0;
   std::uint32_t decompressedBytes = 0;
 };
 
@@ -861,9 +868,11 @@ bool validateOotDmadataChain(std::span<const std::uint8_t> rom, std::uint32_t at
       out->entries = std::move(entries);
       out->yaz0Entries = 0;
       out->rawEntries = 0;
+      out->zeroFillEntries = 0;
       for (const OotDmaEntry& entry : out->entries) {
-        if (entry.syms) continue;
-        if (entry.compressed()) {
+        if (entry.zeroFill) {
+          ++out->zeroFillEntries;
+        } else if (entry.compressed()) {
           ++out->yaz0Entries;
         } else {
           ++out->rawEntries;
@@ -877,7 +886,26 @@ bool validateOotDmadataChain(std::span<const std::uint8_t> rom, std::uint32_t at
       return true;
     }
     if (romStart == kOotSymsWord && romEnd == kOotSymsWord) {
+      // A zero-fill (SYMS) row (docs/166 §2.2; measured on MM n64-us, 18 rows). Rules, both measured:
+      //   * it owns no ROM bytes: the ROM cursor is NOT advanced and NOT compared;
+      //   * its VROM range is real, so the decompressed image is zero-filled there and the image cursor is
+      //     extended to vromEnd — but never compared: the decomp describes these rows as subfile boundaries
+      //     INSIDE other (compressed-archive) files, so an overlapping VROM range is legal;
+      //   * a reversed/absurd VROM range is still a named refusal.
+      if (vromEnd < vromStart) {
+        *attempted = static_cast<int>(i);
+        *why = "zero-fill entry " + std::to_string(i) + ": VROM end " + hexText(vromEnd) +
+               " is before its start " + hexText(vromStart);
+        return false;
+      }
+      if (static_cast<std::uint64_t>(vromEnd) > options.maxDecompressedImageBytes) {
+        *attempted = static_cast<int>(i);
+        *why = "zero-fill entry " + std::to_string(i) + ": VROM end " + hexText(vromEnd) +
+               " exceeds the decompressed-image bound";
+        return false;
+      }
       entries.push_back(OotDmaEntry{vromStart, vromEnd, romStart, romEnd, true});
+      vromCursor = std::max<std::uint64_t>(vromCursor, vromEnd);
       continue;
     }
     if (i == 0) {
@@ -1045,6 +1073,7 @@ struct OotResolution {
   int score = 0;
   int decoded = 0;
   int decodeFailed = 0;
+  int controlStubs = 0;  // Mm only: short entries that begin with another SEQ command (not songs)
   std::string decodeDetail;
 };
 
@@ -1079,7 +1108,10 @@ struct OotWalk {
     }
     OotSegment& segment = segments[static_cast<std::size_t>(index)];
     if (segment.loaded) return true;
-    if (segment.dma.syms) {
+    if (segment.dma.zeroFill) {
+      // A zero-fill row's VROM range is zeros in the decompressed image: materialise them so every segment's
+      // bytes are addressed at the SAME offset its VROM range says (the image-offset bookkeeping stays exact).
+      segment.bytes.assign(static_cast<std::size_t>(segment.dma.decompressedSize()), 0);
       segment.loaded = true;
       return true;
     }
@@ -1265,9 +1297,17 @@ bool ootDeriveFontList(std::span<const std::uint8_t> code, const OotTableCandida
 
 // Validate a sequence-table candidate against the segment it tiles: every real blob inside the segment,
 // starting with the measured mutebhv command, and decodable with the resolved ABI (docs/166 §1/§168.8).
+// `Mm` delta, measured on MM n64-us: the table carries three 16-byte CONTROL STUBS (seq 103/104 New Wave
+// Bossa Nova saxophone/vocal variants and seq 122) that begin with another legal SEQ command (`ldi 0xCC` /
+// `ldio 0x82`) and `runseq` the real song; a stub is a legal sequence, so the first-command law is relaxed for
+// short entries on the Mm ABI only, counted, and named in the report. OoT's path is unchanged: every OoT real
+// sequence must start 0xD3.
+constexpr std::uint32_t kMmControlStubBytes = 0x20;  // measured stubs are 16 B; 32 leaves one version's slack
+
 bool ootResolveSequenceTable(const OotWalk& walk, const OotTableCandidate& table, int tableIndex,
                              int segment, OotResolution* out, std::string* why) {
   const std::span<const std::uint8_t> target = walk.bytes(segment);
+  int controlStubs = 0;
   for (std::size_t i = 0; i < table.entries.size(); ++i) {
     const OotTableEntry& entry = table.entries[i];
     if (entry.size == 0) continue;
@@ -1280,6 +1320,10 @@ bool ootResolveSequenceTable(const OotWalk& walk, const OotTableCandidate& table
     if (walk.options->validateSequenceFirstCommand) {
       const std::uint8_t first = target[static_cast<std::size_t>(start)];
       if (first != kOotSequenceFirstCommand) {
+        if (walk.abi == MmlAbiId::Mm && entry.size <= kMmControlStubBytes) {
+          ++controlStubs;
+          continue;
+        }
         *why = "sequence " + std::to_string(i) + " starts " + hexByte(first) +
                ", not the mutebhv command 0xD3";
         return false;
@@ -1323,10 +1367,15 @@ bool ootResolveSequenceTable(const OotWalk& walk, const OotTableCandidate& table
   out->segment = segment;
   out->decoded = decoded;
   out->decodeFailed = failed;
+  out->controlStubs = controlStubs;
   out->decodeDetail = "decoded " + std::to_string(decoded) + "/" + std::to_string(table.realEntries) +
                       " sequence(s)";
   if (failed > 0) {
     out->decodeDetail += ", " + std::to_string(failed) + " refused (first: " + firstFailure + ")";
+  }
+  if (controlStubs > 0) {
+    out->decodeDetail += ", " + std::to_string(controlStubs) +
+                         " short control stub(s) not songs (first commands other than mutebhv)";
   }
   out->score = 100 + (table.realEntries > 0 ? 40 : 0) + std::min(decoded, 64) * 2;
   return true;
@@ -1422,7 +1471,7 @@ bool ootTryResolveQuad(OotWalk& walk, int codeSegment, const std::vector<OotTabl
     for (int segment = 0; segment < static_cast<int>(walk.segments.size()); ++segment) {
       if (segment == codeSegment) continue;
       const OotDmaEntry& dma = walk.segments[static_cast<std::size_t>(segment)].dma;
-      if (dma.syms) continue;
+      if (dma.zeroFill) continue;
       if (dma.decompressedSize() != table.realSizeSum) continue;
       if (!walk.loadSegment(segment)) {
         noteValidationFailure("a target segment that the tables tile cannot be read: " + walk.loadFailure);
@@ -1541,7 +1590,7 @@ bool ootTryResolveQuad(OotWalk& walk, int codeSegment, const std::vector<OotTabl
   for (const OotTableCandidate& table : tables) {
     bool tiles = false;
     for (const OotSegment& segment : walk.segments) {
-      if (segment.dma.syms) continue;
+      if (segment.dma.zeroFill) continue;
       if (segment.dma.decompressedSize() == table.realSizeSum) {
         tiles = true;
         break;
@@ -1608,7 +1657,8 @@ std::string ootProvenanceText(const OotWalk& walk, const OotQuad& quad, const N6
   text += "rom_version=" + std::to_string(static_cast<int>(probe.version)) + "\n";
   text += "dmadata=" + hexText(dmadata.offset) + " (" + std::to_string(dmadata.entries.size()) +
           " entries: " + std::to_string(dmadata.yaz0Entries) + " Yaz0, " +
-          std::to_string(dmadata.rawEntries) + " raw; decompressed image " +
+          std::to_string(dmadata.rawEntries) + " raw, " +
+          std::to_string(dmadata.zeroFillEntries) + " zero-fill; decompressed image " +
           std::to_string(dmadata.decompressedBytes) + " bytes = " +
           hexText(dmadata.decompressedBytes) + ")\n";
   text += "yaz0_segments=" + ootJoinInts(walk.yaz0SegmentIds) + " (" +
@@ -1635,6 +1685,14 @@ std::string ootProvenanceText(const OotWalk& walk, const OotQuad& quad, const N6
           (aliases.empty() ? std::string("none") : aliases) +
           " (size-0 pointer entries are not packed as songs)\n";
   text += "sequence_decode=" + quad.sequence.decodeDetail + "\n";
+  // The discovery evidence: the three tables were found by STRUCTURE (header/entry shape, tiling and content),
+  // and the discriminator is the exact size-sum law — the soundfont entries' sizes sum to the Audiobank
+  // segment's size, the sequence entries' to Audioseq's, the sample-bank entries' to Audiotable's. No per-game
+  // symbol address is used, so an unrecognised cartridge carrying this music system locates the same way.
+  text += "audio_tables_discovery=structural: entry-size sums equal the segment sizes (" +
+          std::to_string(soundfontTable.realSizeSum) + " = Audiobank, " +
+          std::to_string(sequenceTable.realSizeSum) + " = Audioseq, " +
+          std::to_string(sampleBankTable.realSizeSum) + " = Audiotable); font list is the validated code gap\n";
   text += "score=" + std::to_string(quad.score) + "\n";
   return text;
 }
@@ -1725,6 +1783,7 @@ Result<N64SetImage> ootBuildSetImage(const OotWalk& walk, const OotQuad& quad, c
     info.dmadataEntries = static_cast<int>(walk.dmadata.entries.size());
     info.dmadataYaz0Entries = walk.dmadata.yaz0Entries;
     info.dmadataRawEntries = walk.dmadata.rawEntries;
+    info.dmadataZeroFillEntries = walk.dmadata.zeroFillEntries;
     info.decompressedImageBytes = walk.dmadata.decompressedBytes;
     const auto fillSegment = [&walk](int id, int* outId, std::uint32_t* vrom, std::uint32_t* size) {
       *outId = id;
@@ -1825,7 +1884,7 @@ Result<N64SetImage> locateOotSet(std::span<const std::uint8_t> normalisedRom,
   OotQuad quad;
   std::string quadFailure;
   for (int segment = 0; segment < static_cast<int>(walk.segments.size()); ++segment) {
-    if (walk.segments[static_cast<std::size_t>(segment)].dma.syms) continue;
+    if (walk.segments[static_cast<std::size_t>(segment)].dma.zeroFill) continue;
     if (!walk.loadSegment(segment)) {
       return ootFail<N64SetImage>(Code::CorruptHeader, "audio data: " + walk.loadFailure);
     }

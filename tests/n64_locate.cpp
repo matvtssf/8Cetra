@@ -1969,6 +1969,164 @@ int runOotRealRomSection() {
   return gFailures == 0 ? 0 : 1;
 }
 
+// ---- the fixture-gated real MAJORA'S MASK ROM section (AKSEQ_N64_DIR = the repository root) ---------------
+//
+// MM's dmadata carries 17 zero-fill (SYMS) rows in the MIDDLE of the table (idx 8/9/21 plus 14 small subfile
+// markers) whose romStart == romEnd == 0xFFFFFFFF and whose VROM ranges are real (zeros in the decompressed
+// image). The previous walk skipped such a row WITHOUT advancing the VROM cursor, so the next entry looked
+// 647,776 bytes away and the whole cartridge was refused ("entry 10: a VROM gap of 647776 bytes ..."). This
+// section pins the fixed walk end to end: 1552-entry table, 17 zero-fill rows, audio segments idx 3/4/5, code
+// idx 31, the 41/128/3 AudioTables and the 528-byte font list, and an import of a real MM song.
+int runMmRealRomSection() {
+  const std::string directory = fixtureDirectory();
+  if (directory.empty()) {
+    std::printf("SKIP real-MM-ROM: AKSEQ_N64_DIR is not set\n");
+    return 3;
+  }
+  std::error_code ec;
+  const std::filesystem::path mmDir = std::filesystem::path(directory) / "zelda64_mm_n64";
+  if (!std::filesystem::is_directory(mmDir, ec) || ec) {
+    std::printf("SKIP real-MM-ROM: no zelda64_mm_n64 folder under %s\n", directory.c_str());
+    return 3;
+  }
+  std::filesystem::path romPath;
+  for (std::filesystem::directory_iterator it(mmDir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = it->path().extension().string();
+    if (extension == ".z64" || extension == ".v64" || extension == ".n64") {
+      romPath = it->path();
+      break;
+    }
+  }
+  if (romPath.empty()) {
+    std::printf("SKIP real-MM-ROM: no .z64/.v64/.n64 under %s\n", mmDir.string().c_str());
+    return 3;
+  }
+  const std::vector<std::uint8_t> raw = readWholeFile(romPath.string());
+  if (raw.empty()) {
+    check(false, "real MM ROM: cannot read " + romPath.string());
+    return 1;
+  }
+  const n64::N64RomProbe probe = n64::probeN64Rom(raw);
+  if (probe.order == n64::N64RomOrder::Unknown) {
+    check(false, "real MM ROM: not an N64 image");
+    return 1;
+  }
+  const std::vector<std::uint8_t> normalised = n64::normaliseN64Rom(raw, probe.order);
+  std::printf("  fixture: %s (%zu bytes, dump order %d, game code %s, version %d)\n",
+              romPath.filename().string().c_str(), raw.size(),
+              static_cast<int>(probe.order), probe.gameCode.c_str(),
+              static_cast<int>(probe.version));
+  const n64::N64OotLocateOptions options;  // PRODUCTION DEFAULTS: no retail offset, no tuned count
+  std::string detail;
+  n64::N64OotLocatedBlobs located;
+  const auto result = n64::locateOotSet(normalised, options, &detail, &located);
+  if (!result.ok()) {
+    check(false, "real MM ROM: locateOotSet refused (" + std::string(base::codeName(result.error.code)) +
+                     ": " + result.error.detail + ")");
+    return gFailures == 0 ? 0 : 1;
+  }
+  check(true, "real MM ROM: locateOotSet located the audio set (dmadata zero-fill rows accepted)");
+  check(result.value.abiHint == n64::MmlAbiId::Mm,
+        "real MM ROM: the NZS* game code selects the Mm ABI");
+  std::printf("  dmadata: offset=0x%X entries=%d yaz0=%d raw=%d zero-fill=%d decompressed=0x%X\n",
+              static_cast<unsigned>(located.dmadataOffset), located.dmadataEntries,
+              located.dmadataYaz0Entries, located.dmadataRawEntries, located.dmadataZeroFillEntries,
+              static_cast<unsigned>(located.decompressedImageBytes));
+  std::printf(
+      "  segments: Audiobank id=%d vrom=0x%X+%u; Audioseq id=%d vrom=0x%X+%u; Audiotable id=%d "
+      "vrom=0x%X+%u; code id=%d vrom=0x%X+%u (Yaz0=%d rom=0x%X)\n",
+      located.audiobankId, static_cast<unsigned>(located.audiobankVromStart),
+      static_cast<unsigned>(located.audiobankSize), located.audioseqId,
+      static_cast<unsigned>(located.audioseqVromStart), static_cast<unsigned>(located.audioseqSize),
+      located.audiotableId, static_cast<unsigned>(located.audiotableVromStart),
+      static_cast<unsigned>(located.audiotableSize), located.codeId,
+      static_cast<unsigned>(located.codeVromStart), static_cast<unsigned>(located.codeSize),
+      located.codeIsYaz0 ? 1 : 0, static_cast<unsigned>(located.codeRomStart));
+  std::printf(
+      "  audio tables: soundfont code+0x%X [%d], sequence code+0x%X [%d], samplebank code+0x%X [%d], "
+      "font list code+0x%X [%u bytes]\n",
+      static_cast<unsigned>(located.soundfontTableCodeOffset), located.soundfontTableEntries,
+      static_cast<unsigned>(located.sequenceTableCodeOffset), located.sequenceTableEntries,
+      static_cast<unsigned>(located.sampleBankTableCodeOffset), located.sampleBankTableEntries,
+      static_cast<unsigned>(located.sequenceFontListCodeOffset),
+      static_cast<unsigned>(located.sequenceFontListSize));
+  std::printf("  sequences: %d real of %d entries (%d size-0 aliases), %d blobs, decode %d/%d\n",
+              located.sequenceRealEntries, located.sequenceTableEntries,
+              located.sequencePointerEntries, located.sequenceBlobCount, located.sequenceDecoded,
+              located.sequenceRealEntries);
+  std::printf("  report:\n%s", detail.c_str());
+
+  // PIN THE MEASURED BUILD: MM n64-us (USA), game code NZSE, 32 MiB. These are VERSION DATA (docs/166 §2.4's
+  // MM column plus this round's measurements of the user's cartridge), so a different revision only prints
+  // the delta instead of failing.
+  const bool isMeasuredN64Us = probe.gameCode == "NZSE" && normalised.size() == 33554432u;
+  if (isMeasuredN64Us) {
+    check(located.dmadataOffset == 0x1A500u && located.dmadataEntries == 1552 &&
+              located.dmadataYaz0Entries == 1513 && located.dmadataRawEntries == 22 &&
+              located.dmadataZeroFillEntries == 17 &&
+              located.decompressedImageBytes == 0x2EE8000u,
+          "real MM n64-us: dmadata 0x1A500, 1552 entries, 1513 Yaz0, 22 raw, 17 zero-fill, image 0x2EE8000");
+    check(located.audiobankId == 3 && located.audioseqId == 4 && located.audiotableId == 5 &&
+              located.codeId == 31,
+          "real MM n64-us: audio segment dmadata ids 3(Audiobank)/4(Audioseq)/5(Audiotable)/31(code)");
+    check(located.audiobankVromStart == 0x020700u && located.audiobankSize == 156656u &&
+              located.audioseqVromStart == 0x046AF0u && located.audioseqSize == 332928u &&
+              located.audiotableVromStart == 0x097F70u && located.audiotableSize == 5539696u &&
+              located.codeVromStart == 0xB3C000u && located.codeSize == 1303776u,
+          "real MM n64-us: segment sizes/offsets match docs/166 §2.4 (156656/332928/5539696/1303776)");
+    check(located.soundfontTableCodeOffset == 0x13B6C0u && located.soundfontTableEntries == 41 &&
+              located.sequenceTableCodeOffset == 0x13BB70u && located.sequenceTableEntries == 128 &&
+              located.sampleBankTableCodeOffset == 0x13C380u && located.sampleBankTableEntries == 3 &&
+              located.sequenceFontListCodeOffset == 0x13B960u &&
+              located.sequenceFontListSize == 528u,
+          "real MM n64-us: AudioTable code offsets/counts and the 528-byte font list match docs/166 §2.4");
+    check(located.sequenceRealEntries == 123 && located.sequencePointerEntries == 5 &&
+              located.sequenceBlobCount == 123,
+          "real MM n64-us: 123 real sequences + 5 pointer aliases (not packed as songs)");
+    check(detail.find("aliases=35->22,40->24,86->60,96->87,97->81") != std::string::npos,
+          "real MM n64-us: the report names the five MM sequence aliases");
+    check(detail.find("17 zero-fill") != std::string::npos,
+          "real MM n64-us: the report names the 17 dmadata zero-fill rows");
+    check(detail.find("audio_tables_discovery=structural: entry-size sums equal the segment sizes") !=
+              std::string::npos,
+          "real MM n64-us: the report names the STRUCTURAL AudioTable discovery and its size-sum evidence");
+    check(located.sequenceDecoded >= 1 &&
+              located.sequenceDecodeFailed == located.sequenceRealEntries - located.sequenceDecoded,
+          "real MM n64-us: the decode tally accounts for every real sequence (no silent drop)");
+  } else {
+    std::printf("  note: ROM is not the measured MM n64-us (USA) build; the measured values above are "
+                "printed, not pinned (version data, docs/166 §2.4)\n");
+  }
+
+  // ---- end to end: an MM song imports through importN64Set --------------------------------------------
+  const n64::N64SetImage& set = result.value;
+  int importedCount = 0;
+  int firstMusicIndex = -1;
+  int firstTracks = 0;
+  int firstNotes = 0;
+  for (int index = 0; index < located.sequenceBlobCount; ++index) {
+    n64::N64ImportOptions importOptions;
+    importOptions.sequenceIndex = index;
+    const auto imported = n64::importN64Set(set, importOptions);
+    if (!imported.ok()) continue;
+    ++importedCount;
+    const n64::N64Import& value = imported.value;
+    if (firstMusicIndex < 0 && !value.sequence.tracks.empty() && value.stats.notes > 0) {
+      firstMusicIndex = index;
+      firstTracks = static_cast<int>(value.sequence.tracks.size());
+      firstNotes = value.stats.notes;
+      check(value.abi == n64::MmlAbiId::Mm, "real MM import: the resolved ABI is mm");
+      std::printf("  import: first non-empty music sequence is set blob %d (%d track(s), %d note(s))\n",
+                  index, firstTracks, firstNotes);
+    }
+  }
+  check(importedCount > 0, "real MM import: located sequences import through importN64Set");
+  check(firstMusicIndex >= 0 && firstTracks > 0 && firstNotes > 0,
+        "real MM import: the first non-empty music sequence imports to a non-empty model");
+  return gFailures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -1996,11 +2154,12 @@ int main() {
   }
   const int sm64Real = runRealRomSection();
   const int ootReal = runOotRealRomSection();
-  if (sm64Real == 1 || ootReal == 1 || gFailures != 0) {
+  const int mmReal = runMmRealRomSection();
+  if (sm64Real == 1 || ootReal == 1 || mmReal == 1 || gFailures != 0) {
     std::printf("n64_locate: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
   }
-  if (sm64Real == 3 && ootReal == 3) {
+  if (sm64Real == 3 && ootReal == 3 && mmReal == 3) {
     std::printf(
         "n64_locate: PASS - %d synthetic check(s); real-ROM sections SKIPPED (no fixture ROM under %s)\n",
         gChecks, fixture.c_str());

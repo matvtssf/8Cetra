@@ -758,15 +758,17 @@ void runN64ReverbSection() {
 // Re-pinned 2026-11-11 after N64 sample loop seam crossfade and synthetic wave pitch fixes:
 // loop fallback (a) now passes looped=true to resamplePcm (eliminating 0-sample padding) and crossfades
 // the tail seam into the loop start precursor, removing clicks across loop repeats.
-// Re-pinned 2026-11-12 (round 2 adds the exact-zero-sustain fade ramp: EC C release fix): the release-envelope fix (the PSX candidate release ladder is now fitted from the
+// Re-pinned 2026-11-12 (round 3 memory-first ranking: the stored rate of every looped row changed; the tuning-dedupe fix stores one payload per sample and folds each TunedSample
+// tuning into the articulation unity key, and the general-law planner is quality-first, so every stored rate and
+// pitch fold changed; round 2 added the exact-zero-sustain fade ramp): the release-envelope fix (the PSX candidate release ladder is now fitted from the
 // key-off LEVEL, so a half-level hold releases over the script's own time instead of half of it) and the
 // general exact-loop rate law change every sustained row's tail and many looped samples' bytes.
-constexpr std::uint64_t kUsRomSequence1Checksum = 0xD66B57F8132B5A7Full;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0xB6F9AF2EFC970290ull;  // blob 2, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence1Checksum = 0xD2C6A438F3BCA42Aull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0xBF0352C8DF0F5836ull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
 // Re-pinned 2026-11-12 for the release-envelope level fix + the general exact-loop rate law (see the SM64 pins).
-constexpr std::uint64_t kOotMusicChecksum = 0x685FE41C308A2B56ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+constexpr std::uint64_t kOotMusicChecksum = 0xF9DC6ED13CE122F5ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 // (was 0xD307BD56AF9B8A15 pre docs/173's envelope fixes; moved for the same reason as the SM64 pins)
 
 struct SongRender {
@@ -1333,4 +1335,7 @@ int main() {
               gChecks);
   return 0;
 }
+
+
+
 

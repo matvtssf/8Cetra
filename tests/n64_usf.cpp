@@ -827,6 +827,127 @@ void testRealFixtures(const std::filesystem::path& root) {
   } else {
     std::printf("  scan detail: %s\n", ootCatalogue.error.detail.c_str());
   }
+
+  // ---- Majora's Mask (the 118-track set the user added 2026-11-12) ----
+  //
+  // MM's minis carry a save-state DWORD selector at file offset 0x2004C4 (0x00008000 | gSequenceTable id), not
+  // OoT's 4-byte addiu code patch, so the OoT rule refused all 118 of them with "no sequence selector". This
+  // section pins the measured outcome: 118 rows listed, every song resolves an id (the one that does not
+  // override the word inherits the base state's id 127), 117 extract, and the single refusal is MM's 16-byte
+  // New Wave Bossa Nova vocal-variant control stub (id 104) named as such — never imported empty, never
+  // guessed. All ids below were cross-checked against the oracle player's rendered SequencePlayer.seqId.
+  const std::filesystem::path mmDir = root / "zelda64_mm_n64";
+  std::error_code mmEc;
+  if (!std::filesystem::is_directory(mmDir, mmEc) || mmEc) {
+    std::printf("SKIP mm fixtures: no zelda64_mm_n64 folder under %s\n", root.string().c_str());
+  } else {
+    const auto mmCatalogue = akseq::codec::n64::scanUsfFolder(mmDir, options, &detail);
+    check(mmCatalogue.ok(), "mm fixtures: folder scan succeeds");
+    if (mmCatalogue.ok()) {
+      check(mmCatalogue.value.songs.size() == 118, "mm fixtures: 118 miniUSFs parsed");
+      check(mmCatalogue.value.abi == MmlAbiId::Mm, "mm fixtures: set ABI resolves to mm");
+      int extractable = 0;
+      int refused = 0;
+      std::string refusedNote;
+      std::string refusedTitle;
+      std::vector<std::string> missingSelector;
+      for (const UsfSongInfo& song : mmCatalogue.value.songs) {
+        if (song.abi != MmlAbiId::Mm) missingSelector.push_back(song.title + " (abi)");
+        if (song.sequenceId < 0) {
+          // The catalogue reports -1 for a song whose plan was refused; the one measured MM refusal is the
+          // New Wave vocal-variant control stub, whose selector DOES resolve (id 104) but which is not a song.
+          if (song.title != "New Wave Bossa Nova with Lulu")
+            missingSelector.push_back(song.title + ": selector not resolved");
+        }
+        if (song.sequenceExtractable) {
+          ++extractable;
+        } else {
+          ++refused;
+          refusedTitle = song.title;
+          refusedNote = song.note;
+          if (refused > 1) std::printf("  extra MM refusal: %s: %s\n", song.title.c_str(), song.note.c_str());
+        }
+      }
+      check(missingSelector.empty(),
+            "mm fixtures: every one of the 118 minis resolves a sequence id (no 'no selector' rows)");
+      for (const std::string& missing : missingSelector) std::printf("  no selector: %s\n", missing.c_str());
+      check(extractable == 117, "mm fixtures: 117 of 118 songs extract (measured)");
+      check(refused == 1 && refusedTitle == "New Wave Bossa Nova with Lulu" &&
+                refusedNote.find("control stub") != std::string::npos,
+            "mm fixtures: the one refusal is the New Wave vocal-variant control stub, named as such");
+      // Pinned ids, each measured from the save-state word and cross-checked against the oracle's playing id.
+      const auto checkMmId = [&mmCatalogue](const char* title, int id, int blobIndex, const char* what) {
+        const UsfSongInfo* song = findSong(mmCatalogue.value, title);
+        check(song != nullptr && song->sequenceId == id && song->sequenceTableIndex == blobIndex, what);
+        if (song == nullptr) std::printf("  missing MM song: %s\n", title);
+      };
+      checkMmId("Title Demo", 118, 113, "mm fixtures: Title Demo -> id 118 (NA_BGM_TITLE_THEME), blob 113");
+      checkMmId("Majora's Theme", 4, 4, "mm fixtures: Majora's Theme -> id 4 (NA_BGM_MAJORAS_THEME), blob 4");
+      checkMmId("Clock Town - Day 1", 21, 21, "mm fixtures: Clock Town Day 1 -> id 21");
+      checkMmId("Ocarina (Song of Time)", 52, 50,
+                "mm fixtures: the ocarina capture reads its id from the same word (Song of Time -> 52)");
+      checkMmId("Ocarina (The Elder's Song)", 81, 79,
+                "mm fixtures: ocarina capture The Elder's Song -> id 81");
+      checkMmId("Staff Roll (alternate)", 127, 122,
+                "mm fixtures: the one mini with no override inherits the base state's id 127");
+      // A normal song and an ocarina capture both build/import; the control-stub selection is refused.
+      const auto checkMmImport = [&options, &detail](const std::filesystem::path& path, std::size_t bytes,
+                                                     const char* what) {
+        akseq::codec::n64::Result<N64SetImage> image =
+            akseq::codec::n64::buildUsfSet(path, options, &detail);
+        check(image.ok(), what);
+        if (!image.ok()) {
+          std::printf("  mm build refusal: %s\n", image.error.detail.c_str());
+          return;
+        }
+        const auto seq = image.value.blob(akseq::codec::n64::N64BlobKind::Sequence, 0);
+        check(seq.size() == bytes, std::string(what) + ": sequence byte length pinned");
+        check(!seq.empty() && seq[0] == 0xD3, std::string(what) + ": sequence starts with mutebhv 0xD3");
+        const auto imported = akseq::codec::n64::importN64Set(image.value);
+        check(imported.ok(), std::string(what) + ": imports through importN64Set");
+        if (imported.ok()) {
+          check(imported.value.abi == MmlAbiId::Mm, std::string(what) + ": imported ABI is mm");
+          check(imported.value.sequence.tracks.size() > 0 && imported.value.stats.decode.notes > 0,
+                std::string(what) + ": imported model has tracks and notes");
+          std::printf("  %s: %zu track(s), %d note(s)\n", what,
+                      imported.value.sequence.tracks.size(), imported.value.stats.decode.notes);
+        }
+      };
+      const UsfSongInfo* title = findSong(mmCatalogue.value, "Title Demo");
+      const UsfSongInfo* ocarina = findSong(mmCatalogue.value, "Ocarina (Song of Time)");
+      if (title != nullptr) checkMmImport(title->path, 6976, "mm fixtures: Title Demo buildUsfSet");
+      if (ocarina != nullptr) {
+        checkMmImport(ocarina->path, 368, "mm fixtures: Ocarina (Song of Time) buildUsfSet");
+      }
+      // The first three rows of the folder (file-name order), with the note count each imports to: this is the
+      // "MM USF folder open" headline the round record quotes.
+      {
+        int shown = 0;
+        for (const UsfSongInfo& song : mmCatalogue.value.songs) {
+          if (!song.sequenceExtractable || shown >= 3) continue;
+          const auto image = akseq::codec::n64::buildUsfSet(song.path, options, &detail);
+          if (!image.ok()) continue;
+          const auto imported = akseq::codec::n64::importN64Set(image.value);
+          if (!imported.ok()) continue;
+          std::printf("  mm row %d: \"%s\" (%s) -> id %d, blob %d, %zu track(s), %d note(s)\n",
+                      shown + 1, song.title.c_str(), song.path.filename().string().c_str(),
+                      song.sequenceId, song.sequenceTableIndex, imported.value.sequence.tracks.size(),
+                      imported.value.stats.decode.notes);
+          ++shown;
+        }
+        check(shown == 3, "mm fixtures: the first three folder rows import with notes");
+      }
+      const UsfSongInfo* stub = findSong(mmCatalogue.value, "New Wave Bossa Nova with Lulu");
+      check(stub != nullptr, "mm fixtures: the control-stub song is still LISTED (118 rows)");
+      if (stub != nullptr) {
+        const auto refusedImage = akseq::codec::n64::buildUsfSet(stub->path, options, &detail);
+        check(!refusedImage.ok() && refusedImage.error.code == Code::NoSequence,
+              "mm fixtures: the New Wave vocal variant is refused by name (NoSequence), never zero-filled");
+      }
+    } else {
+      std::printf("  scan detail: %s\n", mmCatalogue.error.detail.c_str());
+    }
+  }
 }
 
 }  // namespace

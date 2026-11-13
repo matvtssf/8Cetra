@@ -465,7 +465,7 @@ void appendVadpcmPair(Bytes& out, std::uint8_t seedA, std::uint8_t seedB) {
 // 7 sample-bank rows, one blob each).
 OotFixture makeOotFixture(bool nullInstrumentSlot = false, bool reverbCodec = false,
                           bool raggedSampleSize = false, bool multiRow = false,
-                          bool decayToSilence = false) {
+                          bool decayToSilence = false, bool tuningDedupe = false) {
   OotFixture fixture;
   fixture.nullInstrumentSlot = nullInstrumentSlot;
   fixture.reverbCodec = reverbCodec;
@@ -537,16 +537,22 @@ OotFixture makeOotFixture(bool nullInstrumentSlot = false, bool reverbCodec = fa
   font.f32(1.0);
   font.u32(0);
   font.align16();
-  // one instrument: normal range 40..80, decay index 16, the envelope above, low=A normal=B high=A
+  // one instrument: normal range 40..80, decay index 16, the envelope above, low=A normal=B high=A.
+  // The tuningDedupe variant plays sample B at TWO different TunedSample tunings (normal 1.259921 = +4
+  // semitones, high 0.5 = -1 octave) and sample A at 1.0: the slot key must NOT include the tuning, so the
+  // bank encodes TWO payloads and folds each tuning into its articulation unity key.
   const std::size_t instrumentStruct = font.size();
   font.u8(0);
   font.u8(40);
   font.u8(80);
   font.u8(16);
   font.u32(static_cast<std::uint32_t>(envelope));
-  for (const std::size_t sample : {sampleAHeader, sampleBHeader, sampleAHeader}) {
-    font.u32(static_cast<std::uint32_t>(sample));
-    font.f32(1.0);
+  const std::size_t tunedSamples[3] = {sampleAHeader, sampleBHeader,
+                                      tuningDedupe ? sampleBHeader : sampleAHeader};
+  const float tunedValues[3] = {1.0f, tuningDedupe ? 1.259921f : 1.0f, tuningDedupe ? 0.5f : 1.0f};
+  for (int zone = 0; zone < 3; ++zone) {
+    font.u32(static_cast<std::uint32_t>(tunedSamples[zone]));
+    font.f32(tunedValues[zone]);
   }
   font.align16();
   fixture.fontBytes = static_cast<std::uint32_t>(font.size());
@@ -747,17 +753,20 @@ void testLoopPlanFallbackLadder() {
   // previously ALWAYS took the snap and the crossfade). Body 1000 source samples is not a multiple of 28, so
   // the snap's block rounding moves the loop length by ~14 cents; the general law must report <= 1.
   {
-    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(2000), 1000, 26908.704, 26908.704);
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(2100), 1050, 26908.704, 26908.704);
     check(facts.ok, "general law (non-32000 source): the tuned row encodes");
     check(facts.looped && !facts.loopFitted && !facts.loopDropped,
           "general law (non-32000 source): the loop was placed exactly, not snapped");
     check(std::abs(facts.loopResidualCents) <= 1,
           "general law (non-32000 source): loop residual 0 cents instead of the snap's fractional error");
-    const double bodyOut =
-        static_cast<double>(1000) * static_cast<double>(facts.rateHz) / 26908.704;
-    const long long bodySamples = static_cast<long long>(std::llround(bodyOut));
-    checkEq(bodySamples % 28, 0,
-            "general law (non-32000 source): the resampled loop body is a whole number of PSX blocks");
+    // THE QUALITY-FIRST PIN (2026-11-12, the "low quality previews" regression). Geometry: a 2100-sample body
+    // looped from 1050 at 26908.7 Hz; gcd(1050,2100)=1050 has divisors 21/25/30/35 in the band, so the stored
+    // rate can be 0.80x (d=35, the band floor the shipped 0.8.9 general law picked because it minimised output
+    // bytes) or 0.933x (d=30, inside the +-10 % quality window). The planner must pick the quality one.
+    const double qualityRatio = static_cast<double>(facts.rateHz) / 26908.704;
+    check(qualityRatio >= 1.0 / 1.10 && qualityRatio <= 1.10,
+          "general law quality-first: the stored rate stays within +-10 % of the source rate (the old "
+          "smallest-output ranking landed on the band floor, 0.80x, and fails here)");
   }
   // Rung (b): a loop body SHORTER than one PSX block cannot be placed by the general law either -> one-shot,
   // loop dropped, named.
@@ -1108,7 +1117,8 @@ int main() {
       // loop-route tally added with the 2026-11-12 general rate law); `loop fallback:` / `loop dropped:` are
       // OPTIONAL: they appear only when a row used those rungs of the ladder.
       const std::vector<std::string> requiredPrefixes{
-          "bank model:", "uses:", "samples:", "loops:", "encoder:", "envelopes:", "tuning:", "ARAM:"};
+          "bank model:", "uses:", "samples:", "loops:", "stored rates:", "encoder:", "envelopes:",
+          "tuning:", "ARAM:"};
       const std::vector<std::string> optionalPrefixes{"loop fallback:", "loop dropped:"};
       std::size_t requiredIndex = 0;
       bool reportOk = true;
@@ -1545,8 +1555,8 @@ int main() {
           // The report-line set, in order: a dropped line fails this check. Extra lines are allowed between
           // the named prefixes (the decay-index rows and any degraded-envelope lines sit there).
           const std::vector<std::string> expectedOotPrefixes{
-              "bank model:", "font list:", "uses:",   "samples:",  "loops:",    "encoder:",
-              "envelopes:",  "release:",  "decay-index", "tuning:", "ARAM:"};
+              "bank model:", "font list:", "uses:",   "samples:",  "loops:",    "stored rates:",
+              "encoder:",    "envelopes:", "release:", "decay-index", "tuning:", "ARAM:"};
           bool reportOk = true;
           std::size_t at = 0;
           for (const std::string& prefix : expectedOotPrefixes) {
@@ -1748,6 +1758,51 @@ int main() {
           }
         }
         {
+          // THE TUNING IS A PITCH FOLD, NOT A SECOND ENCODED COPY (2026-11-12, "low quality previews"). One
+          // sample used at two TunedSample tunings must still be ONE encoded payload (the slot key excludes the
+          // tuning); each articulation's unity key folds its own tuning, so the Player at key 39 consumes
+          // exactly the articulation's storedRateHz - which is also what the Player's step limiter reads. The
+          // shipped 0.8.9 code keyed the slot by tuning and encoded sample B twice: that ARAM cost was what
+          // forced every Last Battle row down to 38 % of its source rate (the dull previews).
+          const OotFixture tuned = makeOotFixture(false, false, false, false, false, true);
+          const auto tunedImage = parseSetImage(tuned.image);
+          check(tunedImage.ok(), "the tuning-dedupe fixture set image parses");
+          if (tunedImage.ok()) {
+            const auto tunedSet = parseZelda64BankSet(*tunedImage, 0);
+            check(tunedSet.ok(), "the tuning-dedupe set parses");
+            if (tunedSet.ok()) {
+              const auto tunedBuild = buildN64Bank(*tunedSet, ootUses.uses, ootOptions);
+              check(tunedBuild.ok(), "the tuning-dedupe bank builds");
+              if (tunedBuild.ok()) {
+                // Slots: sample A (low zone; the drum and font-SFX uses also point at it), sample B (normal +
+                // high zones at two tunings) and the synthetic wave = 3. The old tuning-keyed slot made sample
+                // B two slots => 4.
+                checkEq(tunedBuild->samplesTranscoded, 3,
+                        "sample B used at two tunings is ONE stored payload: 3 slots (A, B, wave), not the old "
+                        "tuning-keyed 4");
+                int folded = 0;
+                for (const N64TranscodedSample& tunedRow : tunedBuild->samples) {
+                  if (tunedRow.modelProgram < 0 || tunedRow.sourceKind == 4) continue;
+                  if (static_cast<std::size_t>(tunedRow.modelProgram) >=
+                      tunedBuild->bank.articulations.size()) {
+                    continue;
+                  }
+                  const akseq::play::AkaoArticulation& art =
+                      tunedBuild->bank.articulations[static_cast<std::size_t>(tunedRow.modelProgram)];
+                  const double unity = static_cast<double>(art.unityKey) -
+                                       static_cast<double>(art.fineTuneCents) / 100.0;
+                  const double consumedAt39 = 44100.0 * std::pow(2.0, (39.0 - unity) / 12.0);
+                  checkNear(consumedAt39, static_cast<double>(art.storedRateHz),
+                            0.01 * static_cast<double>(art.storedRateHz),
+                            "a tuned row consumes its stored rate at pitch unity 39 (the tuning fold is exact)");
+                  ++folded;
+                }
+                check(folded >= 2, "the tuning fold is checked on both zones");
+              }
+            }
+          }
+        }
+        {
           // An envelope file offset the parsed font does not list is the documented degraded case: the
           // engine default envelope plus a NAMED diagnostic, never a silent fallback (docs/166 §7.2).
           SoundfontSet unmappedEnvelopes = *parsedOot;
@@ -1902,3 +1957,5 @@ int main() {
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
+
+

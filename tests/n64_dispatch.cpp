@@ -1,0 +1,209 @@
+// Akao Sequencer — the N64 ROM open route's STRUCTURAL dispatch tests (2026-11-12).
+//
+// MSVC's C4996 ("fopen/getenv may be unsafe") is silenced for this file only: the test writes throwaway
+// synthetic cartridges into scratch and reads one environment variable, and the portable std:: versions are
+// exactly what it wants. No other warning is suppressed.
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+//
+// The user's instruction this pins: "we need to remove any gates.. if these sound drivers are in other N64
+// games we need to be able to automatically be able to play them even though they're not technically supported
+// ... we should be allowing 'joeblow 64' if it supports the same music system Mario 64 or Zelda uses".
+//
+// THE CLAIM UNDER TEST is that the ROM route's decision is the ROM's STRUCTURE, not the cartridge header. The
+// test proves it the only way that can falsify the old code: it takes the two fixture cartridges, rewrites the
+// header TITLE and GAME CODE to a game this build has never heard of ("JOEBLOW 64" / NXJE and NZJE), and opens
+// the result through the SHIPPING route (`akseq::ui::loadN64SetFromPath`). The old code refused exactly these
+// files with "no audio locator for this title is wired"; this build must list their songs.
+//
+// Fixture-gated like the other n64 tests: no AKSEQ_N64_DIR, no fixtures -> exit 3 (ctest SKIP). The synthetic
+// copies are written under `<AKSEQ_N64_DIR>/scratch/n64/work/gate-test` (scratch is ours; the user's fixture
+// files are only READ).
+//
+// What a deliberate break does:
+//   * restoring the title gate in ui/n64_preview.h -> the JOEBLOW checks fail with the old refusal (this is the
+//     regression this file exists for);
+//   * an order handling that forgets to normalise before patching -> the v64 synthetic keeps its old code and
+//     the "unknown title" assertion fails (it would pass by accident as a NAMED game);
+//   * a structural trial that returns a set from the wrong system -> the ABI assertions fail (sm64 vs oot).
+
+#include "akseq/codec/n64/n64_rom.h"
+#include "akseq/play/akao_bank.h"
+#include "n64_preview.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+int gFailures = 0;
+
+void check(bool ok, const std::string& what) {
+  if (ok) {
+    std::printf("PASS %s\n", what.c_str());
+  } else {
+    std::printf("FAIL %s\n", what.c_str());
+    ++gFailures;
+  }
+}
+
+constexpr const char* kUnknownTitle = "JOEBLOW 64";
+constexpr const char* kUnknownCodeSm64 = "NXJE";  // 'NXJE': N64, publisher X, Japan/USA, E = USA
+constexpr const char* kUnknownCodeZelda = "NZJE";
+
+// A cartridge with a header this build has never seen: same bytes otherwise. `canonical` is a normalised
+// (big-endian) image; the file is written as a .z64.
+bool writeRenamedRom(const std::vector<std::uint8_t>& canonical, const std::filesystem::path& out,
+                     const char* title, const char* gameCode) {
+  if (canonical.size() < 0x40) return false;
+  std::vector<std::uint8_t> bytes = canonical;
+  std::memset(bytes.data() + 0x20, ' ', 0x14);
+  std::memcpy(bytes.data() + 0x20, title, std::min<std::size_t>(std::strlen(title), 0x14));
+  std::memcpy(bytes.data() + 0x3B, gameCode, 4);
+  std::error_code ec;
+  std::filesystem::create_directories(out.parent_path(), ec);
+  std::FILE* file = std::fopen(out.string().c_str(), "wb");
+  if (file == nullptr) return false;
+  const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), file);
+  std::fclose(file);
+  return written == bytes.size();
+}
+
+// The one fixture of a folder with the given extension, or empty.
+std::filesystem::path findFixture(const std::filesystem::path& folder, const std::string& extension) {
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+    if (ec) break;
+    if (!it->is_regular_file(ec)) continue;
+    std::string candidate = it->path().extension().string();
+    for (char& c : candidate) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (candidate == extension) return it->path();
+  }
+  return {};
+}
+
+bool readCanonical(const std::filesystem::path& path, std::vector<std::uint8_t>* out) {
+  std::vector<std::uint8_t> raw;
+  if (!akseq::play::readFileBytes(path, raw) || raw.empty()) return false;
+  const akseq::codec::n64::N64RomProbe probe = akseq::codec::n64::probeN64Rom(raw);
+  if (probe.order == akseq::codec::n64::N64RomOrder::Unknown) return false;
+  *out = akseq::codec::n64::normaliseN64Rom(raw, probe.order);
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  const char* fixtureDir = std::getenv("AKSEQ_N64_DIR");
+  if (fixtureDir == nullptr || *fixtureDir == '\0') {
+    std::printf("SKIP n64_dispatch: AKSEQ_N64_DIR is not set (fixtures absent)\n");
+    return 3;
+  }
+  const std::filesystem::path root(fixtureDir);
+  const std::filesystem::path sm64Rom = findFixture(root / "Mario64N64", ".z64");
+  const std::filesystem::path ootRom = findFixture(root / "Zelda64N64", ".n64");
+  if (sm64Rom.empty() || ootRom.empty()) {
+    std::printf("SKIP n64_dispatch: fixtures absent under %s\n", fixtureDir);
+    return 3;
+  }
+  const std::filesystem::path scratch = root / "scratch" / "n64" / "work" / "gate-test";
+
+  // ---- 0. THE NAMED GAMES STILL OPEN (nothing below may have broken them) -------------------------
+  {
+    auto loaded = akseq::ui::loadN64SetFromPath(sm64Rom);
+    check(loaded.ok() && loaded.value.abiName == "sm64" && loaded.value.songs.size() > 30,
+          "named SM64 ROM still opens through the shipping route (abi sm64, "
+              + std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)");
+  }
+  {
+    auto loaded = akseq::ui::loadN64SetFromPath(ootRom);
+    check(loaded.ok() && loaded.value.abiName == "oot" && loaded.value.songs.size() > 100,
+          "named Zelda64 ROM still opens (abi " + std::string(loaded.ok() ? loaded.value.abiName : "?") +
+              ", " + std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)");
+  }
+
+  // ---- 1. AN UNKNOWN TITLE USING THE SM64 SYSTEM OPENS --------------------------------------------
+  std::vector<std::uint8_t> sm64Canonical;
+  if (readCanonical(sm64Rom, &sm64Canonical)) {
+    const std::filesystem::path jbSm64 = scratch / "JOEBLOW64-sm64.z64";
+    check(writeRenamedRom(sm64Canonical, jbSm64, kUnknownTitle, kUnknownCodeSm64),
+          "wrote the renamed SM64 cartridge");
+    const auto probe = akseq::codec::n64::probeN64Rom([&] {
+      std::vector<std::uint8_t> raw;
+      (void)akseq::play::readFileBytes(jbSm64, raw);
+      return raw;
+    }());
+    check(probe.title == kUnknownTitle && probe.gameCode == kUnknownCodeSm64,
+          "the renamed cartridge's header really says JOEBLOW 64 / NXJE (" + probe.title + " / " +
+              probe.gameCode + ")");
+    auto loaded = akseq::ui::loadN64SetFromPath(jbSm64);
+    check(loaded.ok() && loaded.value.abiName == "sm64" && loaded.value.songs.size() > 30,
+          "UNKNOWN-TITLE SM64-SYSTEM ROM opens (old code refused: 'no audio locator for this title is "
+          "wired'); abi " +
+              std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+              std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs");
+    if (loaded.ok()) {
+      check(loaded.value.sourceName.find(kUnknownTitle) != std::string::npos,
+            "the located source keeps the real cartridge title rather than a catalogued game name");
+      check(!loaded.value.songs.empty() && !loaded.value.songs.front().title.empty(),
+            "the rows are named (first row '" +
+                (loaded.value.songs.empty() ? std::string() : loaded.value.songs.front().title) + "')");
+    }
+  } else {
+    check(false, "read the SM64 fixture as a canonical ROM");
+  }
+
+  // ---- 2. AN UNKNOWN TITLE USING THE ZELDA64 SYSTEM OPENS -----------------------------------------
+  std::vector<std::uint8_t> ootCanonical;
+  if (readCanonical(ootRom, &ootCanonical)) {
+    const std::filesystem::path jbOot = scratch / "JOEBLOW64-zelda.z64";
+    check(writeRenamedRom(ootCanonical, jbOot, kUnknownTitle, kUnknownCodeZelda),
+          "wrote the renamed Zelda64 cartridge");
+    auto loaded = akseq::ui::loadN64SetFromPath(jbOot);
+    check(loaded.ok() && loaded.value.abiName == "oot" && loaded.value.songs.size() > 100,
+          "UNKNOWN-TITLE ZELDA64-SYSTEM ROM opens through the dmadata/AudioTable walk; abi " +
+              std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+              std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs" +
+              (loaded.ok() ? "" : " (" + std::string(akseq::base::codeName(loaded.error.code)) + ": " +
+                                       loaded.error.detail + ")"));
+  } else {
+    check(false, "read the Zelda64 fixture as a canonical ROM");
+  }
+
+  // ---- 3. A ROM WITH NEITHER SYSTEM IS REFUSED, AND THE REFUSAL NAMES BOTH TRIALS -----------------
+  {
+    // Zero the whole image except the header: structurally it is still "a cartridge" (magic/title) but no
+    // SM64 ALSeqFile chain and no dmadata/AudioTables can be found, so the open must refuse with both reasons.
+    std::vector<std::uint8_t> empty = sm64Canonical;
+    for (std::size_t i = 0x40; i < empty.size(); ++i) empty[i] = 0;
+    const std::filesystem::path barren = scratch / "no-audio.z64";
+    std::error_code ec;
+    std::filesystem::create_directories(scratch, ec);
+    std::FILE* file = std::fopen(barren.string().c_str(), "wb");
+    bool written = false;
+    if (file != nullptr) {
+      written = std::fwrite(empty.data(), 1, empty.size(), file) == empty.size();
+      std::fclose(file);
+    }
+    check(written, "wrote a cartridge with no audio data");
+    auto loaded = akseq::ui::loadN64SetFromPath(barren);
+    check(!loaded.ok(), "a ROM with neither music system is refused (never a half set)");
+    if (!loaded.ok()) {
+      const std::string detail = std::string(akseq::base::codeName(loaded.error.code)) + ": " +
+                                 loaded.error.detail;
+      check(detail.find("sm64:") != std::string::npos && detail.find("zelda64:") != std::string::npos,
+            "the refusal names BOTH structural trials (first 160 chars: " + detail.substr(0, 160) + ")");
+    }
+  }
+
+  std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
+  return gFailures == 0 ? 0 : 1;
+}

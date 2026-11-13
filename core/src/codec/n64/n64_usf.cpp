@@ -48,6 +48,21 @@ constexpr std::uint32_t kMaxSm64TableBytes = 0x400000u;    // .tbl is 2,216,704 
 constexpr std::uint32_t kMaxBankSetsBytes = 0x1000u;
 constexpr std::uint32_t kMaxAudioTables = 256;
 constexpr std::uint32_t kSelectorWordHigh = 0x24050000u;  // addiu a1,zero,imm (see n64_usf.h)
+// MM selector (measured 2026-11-12 on the 118-track local set and cross-checked against the oracle's rendered
+// SequencePlayer.seqId for every song): a save-state DWORD at file offset 0x2004C4 (RDRAM 0x1FFD68, VA
+// 0x801FFD68) whose value is 0x00008000 | gSequenceTable id. The P64 v1.4 state stores dwords in the order a
+// little-endian u32 read returns the CPU value, so `readLe32` is exact. The library's base value is
+// 0x0000807F (id 127 — the capture the .usflib was taken from), so the one mini that does not override the
+// word names 127 and that is its real song. The u32 at 0x1FA280 the oracle measured FIRST agrees with this on
+// 102 minis but holds a heap pointer on the 16 ocarina-interface captures, so 0x2004C4 is the parser rule.
+constexpr std::uint32_t kMmSelectorStateOffset = 0x2004C4;
+constexpr std::uint32_t kMmSelectorWordHigh = 0x00008000u;  // measured flag bits above the id byte
+constexpr std::uint32_t kMmSelectorIdMask = 0xFFu;
+// MM's sequence table also carries three 16-byte CONTROL STUBS (seq 103/104/122) that begin with another legal
+// SEQ command and `runseq` a real song. Selecting one is not selecting a song; the sparse ROM of the local set
+// does not carry them, so such a selection is refused BY NAME rather than imported empty. The discriminator is
+// the sequence table entry's own size (measured stubs: 16 B), not an id list.
+constexpr std::uint32_t kMmControlStubBytes = 0x20u;
 
 // ---- tiny helpers ------------------------------------------------------------------------------
 
@@ -1041,6 +1056,54 @@ bool readBaseStateSelector(const Payload& payload, int sequenceCount, Selector* 
   return true;
 }
 
+// MM (the Zelda64 sibling): the selector is a save-state DWORD, not an instruction immediate. See
+// kMmSelectorStateOffset for the measured address/shape and the 117/118 oracle cross-check.
+bool findMmSelector(const Payload& payload, int sequenceCount, Selector* selector, std::string* why) {
+  constexpr std::uint32_t kNeeded = kMmSelectorStateOffset + 4;
+  const Bytes state = reconstructState(payload.stateChunks);
+  if (state.size() < kNeeded) {
+    *why = "MM: the save state is " + std::to_string(state.size()) +
+           " bytes, shorter than the selector dword at offset " + hexText(kMmSelectorStateOffset);
+    return false;
+  }
+  const std::uint32_t word = readLe32(state, kMmSelectorStateOffset);
+  if ((word & 0xFFFFFF00u) != kMmSelectorWordHigh) {
+    *why = "MM: the save-state dword at offset " + hexText(kMmSelectorStateOffset) + " is " + hexText(word) +
+           ", not the measured 0x00008000|sequence-id shape (a miniUSF that is not a Zelda64 MM capture?)";
+    return false;
+  }
+  const int id = static_cast<int>(word & kMmSelectorIdMask);
+  if (id < 0 || id >= sequenceCount) {
+    *why = "MM: the save-state sequence id " + std::to_string(id) + " is outside the located table's " +
+           std::to_string(sequenceCount) + " entries";
+    return false;
+  }
+  // Did the miniUSF itself override the word, or is this the library's base value?
+  bool fromMini = false;
+  Result<Sections> sections = parseSections(payload.mini.reserved);
+  if (sections.ok()) {
+    for (const Chunk& chunk : sections.value.state) {
+      if (chunk.offset <= kMmSelectorStateOffset &&
+          kMmSelectorStateOffset < static_cast<std::uint64_t>(chunk.offset) + chunk.bytes.size()) {
+        fromMini = true;
+        break;
+      }
+    }
+  }
+  selector->sequenceId = id;
+  selector->stateOffset = kMmSelectorStateOffset;
+  selector->raw = {state[kMmSelectorStateOffset], state[kMmSelectorStateOffset + 1],
+                   state[kMmSelectorStateOffset + 2], state[kMmSelectorStateOffset + 3]};
+  selector->fromBaseState = !fromMini;
+  selector->evidence = "MM save-state dword at offset " + hexText(kMmSelectorStateOffset) + " = " +
+                       hexText(word) + " -> sequence id " + std::to_string(id) +
+                       (fromMini ? " (the miniUSF's own override)"
+                                 : " (not overridden: the base save state's value; the library was captured on "
+                                   "id 127 = NA_BGM_END_CREDITS_SECOND_HALF)");
+  return true;
+}
+
+
 // ---- library context ---------------------------------------------------------------------------
 
 struct LibraryContext {
@@ -1205,16 +1268,28 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
   if (sequenceCount <= 0)
     return fail<SongPlan>(Code::CorruptHeader, "USF: the located sequence table is empty");
 
-  plan.selector = findSelectorInMini(payload.mini, sequenceCount, &why);
-  if (plan.selector.sequenceId < 0) {
-    Selector base;
-    if (!readBaseStateSelector(payload, sequenceCount, &base, &why)) {
+  if (plan.abi == MmlAbiId::Mm) {
+    // MM's selector is a save-state DWORD (see kMmSelectorStateOffset), never the OoT 4-byte addiu override:
+    // a mini that does not carry it (measured: the alternate Staff Roll) legitimately selects the base state's
+    // sequence. Any unusable state is a NAMED refusal, never a guess.
+    if (!findMmSelector(payload, sequenceCount, &plan.selector, &why)) {
       plan.failureCode = Code::UnsupportedValue;
       plan.failureDetail = "USF: " + payload.miniPath.string() + ": no sequence selector: " + why;
       plan.note = plan.failureDetail;
       return fail<SongPlan>(plan.failureCode, plan.failureDetail);
     }
-    plan.selector = std::move(base);
+  } else {
+    plan.selector = findSelectorInMini(payload.mini, sequenceCount, &why);
+    if (plan.selector.sequenceId < 0) {
+      Selector base;
+      if (!readBaseStateSelector(payload, sequenceCount, &base, &why)) {
+        plan.failureCode = Code::UnsupportedValue;
+        plan.failureDetail = "USF: " + payload.miniPath.string() + ": no sequence selector: " + why;
+        plan.note = plan.failureDetail;
+        return fail<SongPlan>(plan.failureCode, plan.failureDetail);
+      }
+      plan.selector = std::move(base);
+    }
   }
   plan.sequenceId = plan.selector.sequenceId;
   if (plan.sequenceId < 0 || plan.sequenceId >= sequenceCount) {
@@ -1279,6 +1354,19 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
       plan.failureCode = Code::NoSequence;
       plan.failureDetail = "USF: sequence id " + std::to_string(plan.sequenceId) +
                            " resolves to a table pointer with no real entry";
+      plan.note = plan.failureDetail;
+      return fail<SongPlan>(plan.failureCode, plan.failureDetail);
+    }
+    if (plan.abi == MmlAbiId::Mm && entry.size <= kMmControlStubBytes) {
+      // Measured MM delta: three 16-byte table rows are control stubs (New Wave Bossa Nova saxophone/vocal
+      // variants, NA_BGM_SEQ_122) that `runseq` the real song; the local sparse ROM does not carry them, and
+      // importing one would be an empty song. Refuse BY NAME — never guess a different id.
+      plan.failureCode = Code::NoSequence;
+      plan.failureDetail = "USF: sequence id " + std::to_string(plan.sequenceId) + " (table entry " +
+                           std::to_string(index) + ") is a " + std::to_string(entry.size) +
+                           "-byte MM control stub (a sequence variant switch that runseq's its real song), not "
+                           "a song; the sparse ROM does not carry it, so it is refused rather than imported "
+                           "empty";
       plan.note = plan.failureDetail;
       return fail<SongPlan>(plan.failureCode, plan.failureDetail);
     }

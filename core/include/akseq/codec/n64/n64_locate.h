@@ -139,18 +139,24 @@ struct N64Sm64LocatedBlobs {
 //     list ends at the first all-zero entry. A normal entry's decompressed image range is
 //     [vromStart, vromEnd); its ROM bytes are [romStart, romEnd) when romEnd != 0 (a Yaz0 stream that
 //     decompresses to vromEnd-vromStart bytes) or [romStart, romStart + vromEnd-vromStart) when it is raw.
-//     romStart == romEnd == 0xFFFFFFFF is a SYMS zero-fill marker (no local OoT fixture has one). THE
-//     FIXTURE'S MEASURED TABLE (version data): OoT ntsc-1.1 at 0x7430, 1510 entries, 1456 Yaz0-compressed,
-//     decompressed image 0x347F000 bytes; the compressed span is [romStart, romEnd), so the entry's
-//     DECOMPRESSED size is vromEnd-vromStart (the task text's "romEnd-romStart" would be the compressed
-//     size; the doc is the authority and the real code segment measures 645,168 compressed -> 1,064,688
-//     decompressed = its vromEnd-vromStart). MM: dmadata at 0x1A500 / 0x1C050 (§2.4).
+//     romStart == romEnd == 0xFFFFFFFF is a ZERO-FILL ("SYMS") row: it owns no ROM bytes and its real VROM
+//     range is zeros in the decompressed image. Such rows may appear in the MIDDLE of the table, more than
+//     one of them, and their VROM range is not compared against the previous entry's end (the decomp
+//     describes them as subfile boundaries inside other compressed files) — docs/166 §2.2, docs/170's MM
+//     deltas. Measured tables (version data): OoT ntsc-1.1 at 0x7430, 1510 entries, 1456 Yaz0, decompressed
+//     image 0x347F000 bytes, NO zero-fill row; MM n64-us (USA) at 0x1A500, 1552 entries, 1513 Yaz0, 22 raw,
+//     17 zero-fill (idx 8/9/21 and 14 small subfile markers), decompressed image 0x2EE8000, last VROM end
+//     0x2EE7040. The compressed span is [romStart, romEnd), so the entry's DECOMPRESSED size is
+//     vromEnd-vromStart (the task text's "romEnd-romStart" would be the compressed size; the doc is the
+//     authority and the OoT code segment measures 645,168 compressed -> 1,064,688 decompressed = its
+//     vromEnd-vromStart). MM: dmadata at 0x1A500 / 0x1C050 (§2.4).
 //   * the four audio segments (§2.3): `Audiobank`, `Audioseq`, `Audiotable` (the three data segments) and
 //     `code` (executable + the AudioTables). Measured OoT ntsc-1.1 sizes 117,328 / 325,264 / 4,590,288 /
-//     1,064,688, and the three AudioTables' real record sizes tile the three data segments EXACTLY (the
-//     cheapest extraction sanity check there is, §3.5). The locator does not trust segment ORDER, name or
-//     index: it discovers the AudioTables first, then reads which dmadata entry each table's record sizes
-//     tile exactly.
+//     1,064,688; measured MM n64-us sizes 156,656 (idx 3, vrom 0x020700) / 332,928 (idx 4, vrom 0x046AF0) /
+//     5,539,696 (idx 5, vrom 0x097F70) / 1,303,776 (idx 31, vrom 0xB3C000, code VRAM 0x800A5AC0); in both
+//     titles the three AudioTables' real record sizes tile the three data segments EXACTLY (the cheapest
+//     extraction sanity check there is, §3.5). The locator does not trust segment ORDER, name or index: it
+//     discovers the AudioTables first, then reads which dmadata entry each table's record sizes tile exactly.
 //   * the three AudioTables live in the code segment (§2.4): each is a 16-byte header {s16 numEntries;
 //     s16 unkMediumParam; u32 romAddr; 8 zero pad bytes} followed by 16-byte entries {u32 romAddr; u32 size;
 //     s8 medium; s8 cachePolicy; s16 shortData1; s16 shortData2; s16 shortData3} (§3.1/§3.2). Every real
@@ -158,15 +164,23 @@ struct N64Sm64LocatedBlobs {
 //     size == 0 entry is a POINTER whose romAddr is an INDEX of another entry in the same table (§3.3).
 //     The fourth table, `gSequenceFontTable`, is not an AudioTable: it is the flat per-sequence font list in
 //     the code gap between the end of the soundfont table and the start of the sequence table (§3.4), and
-//     its length is defined by that gap (448 bytes on the measured build). The locator therefore identifies
-//     a QUAD: the three AudioTables + a validated font list between the soundfont and sequence tables.
-//   * measured per-table counts (version data, §3.5): sequence 110 entries (109 real + one pointer alias at
-//     87 -> 40, docs/166 §3.3), soundfont 38, sample bank 7 (entry 1 pointer -> 0), font list 448 B.
-//   * all 109 real sequences start with the SEQ command byte 0xD3 (`mutebhv`, §1/§10.6) and every located
-//     sequence is decoded through the N1 walker before the set is accepted (§168.8 acceptance 2). A
-//     sequence that does not decode is counted and reported, never silently dropped; a candidate whose
-//     sequences decode is preferred, and at least one real sequence must decode (unless the table has no
-//     real entries at all, which is a `NoSequence` refusal).
+//     its length is defined by that gap (448 bytes on the measured OoT build, 528 on MM n64-us). The locator
+//     therefore identifies a QUAD: the three AudioTables + a validated font list between the soundfont and
+//     sequence tables.
+//   * measured per-table counts (version data, §3.5; MM from the same §2.4 symbol table + measured tables):
+//     sequence OoT 110 entries (109 real + one pointer alias at 87 -> 40), MM 128 (123 real + 5 pointer
+//     aliases at 35/40/86/96/97); soundfont OoT 38, MM 41; sample bank OoT 7 (entry 1 pointer -> 0), MM 3
+//     (entry 1 pointer -> 0); font list OoT 448 B, MM 528 B. MM's tables are at code+0x13B6C0 (soundfont) /
+//     code+0x13B960 (font list) / code+0x13BB70 (sequence) / code+0x13C380 (sample bank) — version data that
+//     is printed by the report and pinned by the fixture test, never used to find the tables.
+//   * all real OoT sequences start with the SEQ command byte 0xD3 (`mutebhv`, §1/§10.6) and so do all MM
+//     sequences a song selector names (1,295 of the measured MM corpus's real entries begin 0xD3; the three
+//     exceptions are MM's two 16-byte New Wave Bossa Nova variant control stubs and NA_BGM_SEQ_122, which are
+//     control scripts that `runseq` the real song — they are sequences, just not songs). Every located
+//     sequence is decoded through the N1 walker before the set is accepted (§168.8 acceptance 2). A sequence
+//     that does not decode is counted and reported, never silently dropped; a candidate whose sequences decode
+//     is preferred, and at least one real sequence must decode (unless the table has no real entries at all,
+//     which is a `NoSequence` refusal).
 //
 // OUTPUT ON SUCCESS (exactly the shape `buildSetFromExtractedFiles` builds for a Zelda64 extraction, so the
 // importer sees one input type — docs/167 §167.2.8, §168.11.1):
@@ -192,11 +206,13 @@ struct N64Sm64LocatedBlobs {
 //   NoSequence      a consistent quad was located but its sequence table has zero real entries (never
 //                   return a set of fabricated empty songs).
 //
-// The measured OoT ntsc-1.1 numbers above are VERSION DATA (the ROM is a shipped artifact, not a format
-// constant): the tests pin them for the local fixture and explicitly print/pin the measured values when the
-// fixture's build name says ntsc-1.1, so a different revision shows up as a named delta rather than a wrong
-// answer (docs/166 §2.4's version table; docs/168 §168.11.1's acceptance). MM is code-complete (game code
-// NZS* selects the Mm ABI) but unmeasured locally: there is no MM cartridge in this checkout.
+// The measured OoT ntsc-1.1 and MM n64-us numbers above are VERSION DATA (the ROM is a shipped artifact, not
+// a format constant): the tests pin them for the local fixtures and explicitly print/pin the measured values
+// when the fixture's build is the measured one, so a different revision shows up as a named delta rather than
+// a wrong answer (docs/166 §2.4's version table; docs/168 §168.11.1's acceptance). Both measured builds are
+// fixture-gated in tests/n64_locate.cpp; the locator itself finds the dmadata table and the AudioTable QUAD by
+// structure, so a cartridge it has never seen locates as long as it carries the same format (no retail offset
+// and no per-game table address appears in this module).
 //
 // This is a pure function of its bytes: no file I/O, no UI, no globals (docs/83 §2). The caller reads the
 // user's ROM, probes/normalises it with n64_rom.h, and keeps those bytes as the native anchor.
@@ -241,11 +257,13 @@ struct N64OotLocateOptions {
 struct N64OotLocatedBlobs {
   // ---- dmadata (docs/166 §2.2) ----
   std::uint32_t dmadataOffset = 0;   // ROM offset of the table
-  int dmadataEntries = 0;            // real entries (SYMS markers excluded)
+  int dmadataEntries = 0;            // real entries (zero-fill markers included)
   int dmadataYaz0Entries = 0;        // compressed entries (romEnd != 0)
   int dmadataRawEntries = 0;
+  int dmadataZeroFillEntries = 0;   // romStart == romEnd == 0xFFFFFFFF: VROM-only zero-fill rows (MM: 17)
   std::uint32_t decompressedImageBytes = 0;  // the decompressed-image buffer: last VROM end rounded up to
-                                             // the next 0x1000 (docs/166 §2.2/§2.5; 0x347F000 measured)
+                                             // the next 0x1000 (docs/166 §2.2/§2.5; 0x347F000 measured for
+                                             // OoT, 0x2EE8000 for MM n64-us)
 
   // ---- the four audio segments, by dmadata entry id and VROM range (docs/166 §2.3) ----
   int audiobankId = -1;

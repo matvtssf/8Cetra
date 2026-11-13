@@ -24,8 +24,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1357,6 +1355,12 @@ constexpr double kN64SourcePitchUnity = 39.0;
 // is the widest a grid snap can be and still be the same loop; the measured real-ROM residuals are <= 30c.
 constexpr int kMaxLoopSnapCents = 100;
 
+// THE QUALITY WINDOW for a stored rate: within +-10 % of the preferred rate. The N64 engine's samples are
+// 32000 Hz material and 4-bit ADPCM above that is inaudible, so a rate inside this window keeps the audible
+// bandwidth; a larger divisor (the band floor) throws ~30 % of it away and an accidental upsampling copy
+// costs memory for nothing. `log2(1.10)`.
+constexpr double kQualityBandLog2 = 0.1375;
+
 // THE GENERAL EXACT-GRID RATE LAW (2026-11-12, the Zelda loop-click fix). `play::planExactLoop`'s route B
 // solves the PSX grid with one fixed rate law, `R = 896000/divisor = 28*32000/divisor`, which is only valid
 // for a 32000 Hz source: it is what makes `outputSamples = 28*total/d` the resampled length. The same algebra
@@ -1381,9 +1385,17 @@ constexpr int kMaxLoopSnapCents = 100;
 // before the chosen start is the body's own PREVIOUS period: that is what makes the ADPCM encoder's predictor
 // history entering the loop-start block match the history the wrap produces (the decoder does not reset at the
 // repeat address), which removes the second click source rather than masking it.
+//
+// QUALITY-FIRST CANDIDATE ORDER (2026-11-12, the "low quality previews" regression): the stored rate IS the
+// audible bandwidth, so among solved plans the caller's report wants the rate CLOSEST to the source's own.
+// This function therefore ranks candidates by |log2(R/sourceRate)| first, then by output size (fewer body
+// copies), then by the earlier loop start - and it only stops early at an exact source-rate solve. The rate
+// band remains a guard; ARAM is fitted afterwards by the builders' downshift ladder, which names every row it
+// degrades. (An earlier version ranked by smallest output, which for `R = 28*sourceRate/d` is the LARGEST
+// divisor = the band floor: every general-law row stored at 0.70x its source rate, losing ~30 % of bandwidth.)
 [[nodiscard]] play::ExactLoopPlan planGeneralExactLoop(std::size_t totalSource, std::size_t loopStartSource,
                                                        double periodSource, double sourceRate,
-                                                       double minRate, double maxRate,
+                                                       double minRate, double maxRate, double preferredRate,
                                                        std::size_t maxCopies) {
   play::ExactLoopPlan best;
   if (totalSource == 0 || loopStartSource >= totalSource || !(sourceRate > 0.0)) return best;
@@ -1414,13 +1426,58 @@ constexpr int kMaxLoopSnapCents = 100;
         candidate.copies = copies;
         candidate.startSource = start;
         candidate.periodsInLoop = periods - k;
-        const bool better = !best.solved || candidate.outputSamples < best.outputSamples ||
-                            (candidate.outputSamples == best.outputSamples &&
-                             candidate.startSource < best.startSource);
+        // QUALITY-FIRST (2026-11-12, user report: "some of the output previews are low quality ... is it a
+        // resampling thing?"). The stored rate IS the audible bandwidth. The first version preferred the
+        // candidate with the SMALLEST output, and with R = 28*sourceRate/d that means the LARGEST divisor -
+        // i.e. always the band floor: a 32 kHz sample stored at 22.4 kHz, a 20.16 kHz row at 14.1 kHz. Every
+        // general-law row lost ~30 % of its bandwidth (measured on The Last Battle: oracle spectrum centroid
+        // 707 Hz, the old build 677 Hz, the rate-floor build 372 Hz).
+        //
+        // Ranking, cheapest key first:
+        //   1. MEMORY TIER - within the SPU-friendly extension budget (output <= 1.25x the decoded source
+        //      length) before beyond it. Body copies exist to buy an exact-rate divisor, but a row that needs
+        //      several copies costs multiples of its decoded size; the ARAM window is hard, and when the plan
+        //      says "no memory candidate" for a row the builder's downshift ladder then degrades EVERY row of
+        //      the song (measured: 75 % downshift on The Last Battle / End Credits A, undoing the quality fix).
+        //   2. RATE DISTANCE to the preferred rate (the source's own 32000 Hz base at ARAM scale 1.0; the scaled
+        //      target after a downshift) - the Lead's quality-first rule, applied among the affordable plans.
+        //   3. smaller output, then the earlier loop start.
+        // If NO candidate fits the memory budget (rare), prefer the in-quality-band one (+-10 % of the preferred
+        // rate), then the closest rate: least-bad rather than unbounded memory.
+        const double rateTarget = preferredRate > 0.0 ? preferredRate : sourceRate;
+        const bool withinMemory = static_cast<double>(candidate.outputSamples) <=
+                                  1.25 * static_cast<double>(totalSource);
+        const double rateDistance = std::fabs(std::log2(candidate.rate / rateTarget));
+        bool better = !best.solved;
+        if (!better) {
+          const bool bestWithinMemory =
+              static_cast<double>(best.outputSamples) <= 1.25 * static_cast<double>(totalSource);
+          const double bestDistance = std::fabs(std::log2(best.rate / rateTarget));
+          if (withinMemory != bestWithinMemory) {
+            better = withinMemory;
+          } else if (withinMemory) {
+            better = rateDistance < bestDistance - 1e-12 ||
+                     (std::fabs(rateDistance - bestDistance) <= 1e-12 &&
+                      (candidate.outputSamples < best.outputSamples ||
+                       (candidate.outputSamples == best.outputSamples &&
+                        candidate.startSource < best.startSource)));
+          } else {
+            const bool inQualityBand = rateDistance <= kQualityBandLog2;
+            const bool bestInQualityBand = bestDistance <= kQualityBandLog2;
+            if (inQualityBand != bestInQualityBand) {
+              better = inQualityBand;
+            } else {
+              better = rateDistance < bestDistance - 1e-12 ||
+                       (std::fabs(rateDistance - bestDistance) <= 1e-12 &&
+                        candidate.outputSamples < best.outputSamples);
+            }
+          }
+        }
         if (better) best = std::move(candidate);
       };
       // QUICK ROUTE: both endpoints already sit on the 28-sample grid at the source rate - no resampling.
-      if (start % play::kPsxSamplesPerBlock == 0 && total % play::kPsxSamplesPerBlock == 0) {
+      if (start % play::kPsxSamplesPerBlock == 0 && total % play::kPsxSamplesPerBlock == 0 &&
+          std::fabs(preferredRate - sourceRate) < 0.5) {  // no-resample route only when the budget allows the source rate
         play::ExactLoopPlan candidate;
         candidate.solved = true;
         candidate.sourceRate = true;
@@ -1447,8 +1504,8 @@ constexpr int kMaxLoopSnapCents = 100;
         }
       }
     }
-    // A larger extension only adds material, so it cannot beat a solved smaller output.
-    if (best.solved) break;
+    // Full search over every copy count: a larger extension can offer a different divisor, and the ranking
+    // above may prefer a within-memory candidate at a slightly worse rate to an exact-rate multi-body one.
   }
   return best;
 }
@@ -1540,24 +1597,33 @@ constexpr int kMaxLoopSnapCents = 100;
     // start placement this round's measured route counts name.)
     const double period = static_cast<double>(play::measureLoopPeriodSource(
         pcm.subspan(loopStart), static_cast<std::size_t>(2), options.loopPeriodMinCorrelation));
-    // (1a) THE 32000 Hz SOLVER: route B's `R = 896000/divisor` law is only duration-exact at a 32000 Hz
-    // source, so a plan it solves for any other rate is refused rather than accepted with a wrong loop length
-    // (the measured +300-cent Title Theme defect this guard was added for).
-    const play::ExactLoopPlan plan = play::planExactLoop(
-        pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, maxCopies);
-    const bool exactRateLawApplies = std::abs(sourceRate - 32000.0) < 0.5;
-    if (plan.solved && exactRateLawApplies) {
-      EncodedRow exact;
-      if (acceptPlan(plan, exact)) row = std::move(exact);
-    }
-    // (1b) THE GENERAL RATE LAW (the loop-click fix): R = 28*sourceRate/d keeps the loop's duration exact at
-    // ANY source rate. Every rate the 32000 Hz solver cannot serve lands here before the snap.
+    // (1a) THE GENERAL RATE LAW, QUALITY-FIRST (2026-11-12, the low-quality-previews regression fix): R =
+    // 28*sourceRate/d keeps the loop's duration exact at ANY source rate, and the planner now prefers the d
+    // closest to 28 - i.e. the stored rate closest to the source's own - instead of the smallest output (which
+    // was always the band floor, d=40, 0.70x). It is run FIRST for every rate: for a 32000 Hz source its law is
+    // the same `R = 896000/d` arithmetic, with the extra freedom that d need not divide 896000, and it carries
+    // the same no-resampling "source rate" route. The shared solver below is kept as a fallback for any geometry
+    // the general search does not reach.
     if (!row.ok) {
       const play::ExactLoopPlan general = planGeneralExactLoop(
-          pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, maxCopies);
+          pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, targetRate,
+          maxCopies);
       if (general.solved) {
         EncodedRow generalRow;
         if (acceptPlan(general, generalRow)) row = std::move(generalRow);
+      }
+    }
+    // (1b) THE SHARED 32000 Hz SOLVER as a fallback: route B's `R = 896000/divisor` law is only duration-exact
+    // at a 32000 Hz source, so a plan it solves for any other rate is refused rather than accepted with a wrong
+    // loop length (the measured +300-cent Title Theme defect this guard was added for). Its own candidate
+    // preference is smallest-output, hence it stays a fallback: the general planner above is quality-first.
+    if (!row.ok && std::abs(sourceRate - 32000.0) < 0.5 &&
+        std::fabs(targetRate - sourceRate) < 0.5) {  // the shared solver only knows the source-rate route
+      const play::ExactLoopPlan plan = play::planExactLoop(
+          pcm.size(), loopStart, period, sourceRate, targetRate * 0.70, targetRate * 1.40, maxCopies);
+      if (plan.solved) {
+        EncodedRow exact;
+        if (acceptPlan(plan, exact)) row = std::move(exact);
       }
     }
     if (!row.ok && exactFailure.empty()) {
@@ -1722,6 +1788,53 @@ std::string n64SnrReportText(double worstSnrDb, bool anySampleMeasured, bool cap
   return std::to_string(worstSnrDb) + " dB";
 }
 
+namespace {
+
+// THE STORED-RATE DISTRIBUTION (2026-11-12, the low-quality-previews fix): the stored rate is the audible
+// bandwidth, so the report states how much of each row's source bandwidth survived rather than leaving a
+// silent band-floor. `sourceScale` < 1 means the ARAM ladder had to shrink every row's target rate.
+[[nodiscard]] std::string storedRateDistributionLine(std::vector<std::pair<double, int>> rows,
+                                                     double sourceScale) {
+  if (rows.empty()) return {};
+  int exact = 0;
+  int atLeast90 = 0;
+  int below90 = 0;
+  int below75 = 0;
+  double minRate = 0.0;
+  double minSource = 0.0;
+  for (const auto& [sourceHz, encodedHz] : rows) {
+    if (!(sourceHz > 0.0) || encodedHz <= 0) continue;
+    const double ratio = static_cast<double>(encodedHz) / sourceHz;
+    if (ratio >= 0.995) {
+      ++exact;
+    } else if (ratio >= 0.90) {
+      ++atLeast90;
+    } else {
+      ++below90;
+      if (ratio < 0.75) ++below75;
+    }
+    if (minRate == 0.0 || static_cast<double>(encodedHz) < minRate) {
+      minRate = static_cast<double>(encodedHz);
+      minSource = sourceHz;
+    }
+  }
+  std::string line = "stored rates: " + std::to_string(rows.size()) + " row(s): " + std::to_string(exact) +
+                     " == source rate, " + std::to_string(atLeast90) + " >= 90 %" +
+                     (below90 > 0 ? ", " + std::to_string(below90) + " < 90 % (" +
+                                        std::to_string(below75) + " below 75 %)" : std::string()) +
+                     "; min " + std::to_string(static_cast<int>(std::lround(minRate))) + " Hz";
+  if (minSource > 0.0) {
+    line += " = " + std::to_string(static_cast<int>(std::lround(100.0 * minRate / minSource))) + " % of its source";
+  }
+  if (sourceScale < 0.999) {
+    line += "; ARAM downshift: every row stored at " +
+            std::to_string(static_cast<int>(std::lround(sourceScale * 100.0))) +
+            " % of its own source rate to fit the SPU window (named, not silent)";
+  }
+  return line;
+}
+
+}  // namespace
 N64RowEncodeFacts encodeN64RowForTest(std::span<const std::int16_t> pcm,
                                       std::int64_t loopStartSource, double sourceRate,
                                       double targetRate) {
@@ -2436,6 +2549,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     build.rows.push_back(std::move(instrument));
   }
 
+  std::vector<std::pair<double, int>> storedRateRows;
+  for (const auto& [slotKey, slot] : slots) {
+    (void)slotKey;
+    if (!slot.ok || !slot.encoded.ok) continue;
+    storedRateRows.emplace_back(slot.sourceRateHz, slot.encoded.rateHz);
+  }
   // ---- 6. diagnostics: one deterministic line per class of fact or approximation ----------------
   const std::string songName = options.songLabel.empty() ? "this song" : ("'" + options.songLabel + "'");
   build.diagnostics.push_back("bank model: sm64 .ctl/.tbl (" + std::to_string(set.banks.size()) +
@@ -2460,6 +2579,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       " placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact "
       "to 0 cents), " + std::to_string(build.loopFitSamples) + " snapped, " +
       std::to_string(build.loopDroppedSamples) + " dropped");
+  build.diagnostics.push_back(storedRateDistributionLine(storedRateRows, aramScale));
   // THE LOOP-PLAN FALLBACK LADDER's report (docs/167 §167.5.5): the exact grid is the default; a snapped
   // loop names its worst residual and a dropped loop is named per reason. A use is never left unresolved by
   // this ladder, so these lines describe the samples that DO resolve.
@@ -2518,7 +2638,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
                                 std::to_string(options.spuBase) + " = " +
                                 std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
-                                std::to_string(options.aramBudget) + " bytes: fits");
+                                std::to_string(options.aramBudget) + " bytes: fits" +
+                                (aramScale < 0.999
+                                     ? " (fitted at " +
+                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
+                                           " % of each row's source rate)"
+                                     : std::string()));
   } else {
     const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
     const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
@@ -3346,18 +3471,23 @@ std::vector<std::int16_t> synthesiseN64Wave(int wave) {
 // ---------------------------------------------------------------------------------------------------
 namespace {
 
-// The Zelda64 sample identity: a font's sample record at a given TunedSample tuning (the same record can
-// be used at different tunings by different instruments, so the tuning belongs in the key).
+// The Zelda64 SAMPLE identity: (font, sampled record index) or (font, synthetic wave id). The TunedSample
+// tuning is deliberately NOT part of the key (2026-11-12, the "low quality previews" regression): the tuning
+// is a per-use PITCH multiplier on the engine's 32000 Hz sample, not a different sample. Keying the slot by
+// tuning made the builder decode and encode one full copy per tuning - measured on The Last Battle, one
+// 60k-sample record was encoded THIRTEEN times (445 KB of a 516 KB ARAM window) because the song uses it at
+// thirteen semitone tunings. Every copy then pushed the ARAM ladder down until it stored ALL rows at 38 % of
+// their source rate. With the tuning folded into each articulation's unity key (see the articulation bake) one
+// encoded copy serves every tuning: bandwidth preserved, ARAM cost divided by the tuning multiplicity, and the
+// import no longer re-encodes the same payload. The tuning lives in `OotResolved::tuningPpm`.
 struct OotSlotKey {
   int font = 0;
   int kind = 0;  // 0 sampled record, 1 synthetic wave
   int sample = -1;
   int wave = -1;
-  long long tuningPpm = 0;
 
   [[nodiscard]] bool operator<(const OotSlotKey& other) const noexcept {
-    return std::tie(kind, font, sample, wave, tuningPpm) <
-           std::tie(other.kind, other.font, other.sample, other.wave, other.tuningPpm);
+    return std::tie(kind, font, sample, wave) < std::tie(other.kind, other.font, other.sample, other.wave);
   }
 };
 
@@ -3398,6 +3528,10 @@ struct OotResolved {
   bool envelopeUnmapped = false;
   int decayIndex = 0;
   OotSlotKey slot;
+  // THE PER-USE TUNING, as the engine's TunedSample carries it (`tuning` is a pitch multiplier on the sample's
+  // 32000 Hz base rate). It is NOT part of the slot key: one encoded payload serves every tuning, and the
+  // articulation bake folds `12*log2(tuning)` semitones into the unity key (with the residual in fineTuneCents).
+  long long tuningPpm = 1000000;
   std::string label;
 };
 
@@ -3495,8 +3629,9 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     resolved.pan = pan;
     resolved.envelope = envelope;
     resolved.decayIndex = decayIndex;
-    resolved.slot = OotSlotKey{use.soundfont, 0, tuned.sample, -1,
-                               static_cast<long long>(std::llround(tuned.tuning * 1e6))};
+    resolved.slot = OotSlotKey{use.soundfont, 0, tuned.sample, -1};
+    resolved.tuningPpm = static_cast<long long>(std::llround(tuned.tuning * 1e6));
+    if (resolved.tuningPpm <= 0) resolved.tuningPpm = 1000000;
     resolved.label = std::move(label);
     return resolved;
   };
@@ -3575,7 +3710,8 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
       resolved.ok = true;
       resolved.sourceKind = 4;
       resolved.key = use.key >= 0 ? std::clamp(use.key, 0, 127) : 60;
-      resolved.slot = OotSlotKey{use.soundfont, 1, -1, use.operand, 0};
+      resolved.slot = OotSlotKey{use.soundfont, 1, -1, use.operand};
+    resolved.tuningPpm = 1000000;  // a synthetic wave is generated on the 44100 grid: no tuning fold
       resolved.label = std::string("synthetic wave ") + hex8(static_cast<std::uint32_t>(use.operand));
       return resolved;
     }
@@ -3709,8 +3845,12 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     slot.pcm.resize(sample.loopNumFrames);
   }
   slot.sourceBytes = static_cast<std::uint32_t>(span->bytes);
-  slot.sourceRateHz = kOotSampleBaseRate * static_cast<double>(key.tuningPpm) / 1e6;
-  if (!(slot.sourceRateHz > 0.0)) slot.sourceRateHz = kOotSampleBaseRate;
+  // THE STORED MATERIAL IS AT THE ENGINE'S OWN 32000 Hz BASE (2026-11-12, the tuning-dedupe fix). The decoded
+  // VADPCM bytes are identical for every TunedSample tuning of this record, so the tuning cannot be a storage
+  // rate: it is folded into each articulation's unity key (see the bake) and one encoded copy serves every
+  // tuning. Previously the slot key carried the tuning and this line set sourceRateHz = 32000*tuning, which
+  // encoded one full copy per tuning (13 copies of one Last Battle sample = 445 KB of a 516 KB window).
+  slot.sourceRateHz = kOotSampleBaseRate;
   // THE OoT/ZELDA64 MUSIC ANCHOR IS UNIT 39, THE SAME AS SM64 (oracle measurement 2026-11-10: the matched
   // per-note pitch implied A = 39.00 median over Fairy Flying/Kokiri/Boss Battle). The old hardcoded 60 in
   // `buildZelda64Bank`'s encode call was the whole defect: every OoT music note rendered exactly 2100 cents
@@ -3818,10 +3958,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   std::size_t encodedTotal = encodeAll(1.0);
   bool fitted = encodedTotal <= usableAram;
   bool policyExhausted = false;
+  double aramScale = 1.0;  // < 1 when the ARAM ladder had to shrink every row's target rate (named in the report)
+
   if (!fitted && options.fitAram) {
     for (const double scale : kAramDownshifts) {
       if (std::fabs(scale - 1.0) < 1e-9) continue;
+      aramScale = scale;
       encodedTotal = encodeAll(scale);
+
       if (encodedTotal <= usableAram) {
         fitted = true;
         break;
@@ -3830,6 +3974,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     policyExhausted = !fitted;
   }
   build.fitsAram = fitted;
+
   for (std::size_t i = 0; i < uses.size(); ++i) {
     OotResolved& use = resolved[i];
     if (!use.ok) continue;
@@ -3849,10 +3994,11 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     int envelope = -1;
     int decayIndex = 0;
     int key = -1;  // drums only
+    long long tuningPpm = 1000000;  // the per-use pitch fold lives in the articulation's unity key
 
     [[nodiscard]] bool operator<(const ArtKey& other) const noexcept {
-      return std::tie(slot, envelope, decayIndex, key) <
-             std::tie(other.slot, other.envelope, other.decayIndex, other.key);
+      return std::tie(slot, envelope, decayIndex, key, tuningPpm) <
+             std::tie(other.slot, other.envelope, other.decayIndex, other.key, other.tuningPpm);
     }
   };
   struct ArtRow {
@@ -3908,7 +4054,8 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     }
     if (use.envelopeUnmapped) ++unmappedEnvelopeRows[{use.font, use.envelopeOffset}];
     ++decayIndexRowCount[use.decayIndex];
-    const ArtKey artKey{use.slot, use.envelope, use.decayIndex, use.drumIndex >= 0 ? use.key : -1};
+    const ArtKey artKey{use.slot, use.envelope, use.decayIndex, use.drumIndex >= 0 ? use.key : -1,
+                        use.tuningPpm};
     auto artIt = articulationByKey.find(artKey);
     if (artIt == articulationByKey.end()) {
       const int artIndex = static_cast<int>(build.bank.articulations.size());
@@ -3922,7 +4069,26 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       art.adsr = play::adsrFromFields(choice.fields.data());
       art.unityKey = slot.encoded.unityKey;
       art.fineTuneCents = slot.encoded.fineTuneCents;
-      art.storedRateHz = static_cast<std::uint32_t>(slot.encoded.rateHz);
+      // THE STEP LIMITER'S RATE IS THE RATE THE PLAYER CONSUMES AT KEY 39, i.e. the storage rate times the
+      // row's tuning - the same quantity the old per-tuning slots stored as their source rate. It is not the
+      // shared payload's storage rate: the Player's `applyVoiceStepLimit` caps the pitch step at
+      // storedRateHz/outputRate, so a tuned row that reports the untuned rate would be clamped at ~1.0x and
+      // play flat. (docs/167 §167.5.4 fold; the sfx pitch-law gate pins U = 39 + 12*log2(44100/this).)
+      art.storedRateHz = static_cast<std::uint32_t>(std::max<long long>(
+          1, static_cast<long long>(std::llround(static_cast<double>(slot.encoded.rateHz) *
+                                                 static_cast<double>(use.tuningPpm) / 1e6))));
+      // THE PER-USE TUNING FOLD (2026-11-12, the low-quality-previews fix). The slot key no longer carries the
+      // TunedSample tuning, so one encoded payload serves every tuning. The tuning is a pitch multiplier on the
+      // engine's own sample rate, and the storage-rate fold already turned the encoded rate into a unity key, so
+      // the tuning is one more semitone offset on top: unityKey -= 12*log2(tuning), with the sub-semitone
+      // residue in fineTuneCents (an int-cent field). The synthetic-wave rows carry tuningPpm 1000000 (no fold).
+      const double tuningSemitones =
+          use.tuningPpm > 0 ? 12.0 * std::log2(static_cast<double>(use.tuningPpm) / 1e6) : 0.0;
+      const int tuningWholeSemitones = static_cast<int>(std::lround(tuningSemitones));
+      const int tuningCents = static_cast<int>(
+          std::lround((tuningSemitones - static_cast<double>(tuningWholeSemitones)) * 100.0));
+      art.unityKey -= tuningWholeSemitones;
+      art.fineTuneCents += tuningCents;
       if (use.drumIndex >= 0) {
         if (use.drumIndex >= static_cast<int>(kMelodicProgramLimit)) {
           return fail("drum semitone " + std::to_string(use.drumIndex) +
@@ -3976,8 +4142,10 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     sample.looped = slot.encoded.looped;
     sample.sourceLoopSample = slot.loopStart < 0 ? 0 : static_cast<std::uint32_t>(slot.loopStart);
     sample.encodedRateHz = slot.encoded.rateHz;
-    sample.unityKey = slot.encoded.unityKey;
-    sample.fineTuneCents = slot.encoded.fineTuneCents;
+    // The row's pitch facts are the ARTICULATION's, so the tuning fold applied above is what a reader sees
+    // (the slot fields are the shared, pre-tune encoding facts).
+    sample.unityKey = build.bank.articulations[static_cast<std::size_t>(artIndex)].unityKey;
+    sample.fineTuneCents = build.bank.articulations[static_cast<std::size_t>(artIndex)].fineTuneCents;
     sample.snrDb = slot.encoded.snrDb;
     sample.label = use.label;
     build.samples.push_back(std::move(sample));
@@ -4096,6 +4264,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     build.rows.push_back(std::move(instrument));
   }
 
+  std::vector<std::pair<double, int>> storedRateRows;
+  for (const auto& [slotKey, slot] : slots) {
+    (void)slotKey;
+    if (!slot.ok || !slot.encoded.ok) continue;
+    storedRateRows.emplace_back(slot.sourceRateHz, slot.encoded.rateHz);
+  }
   const std::string songName = options.songLabel.empty() ? "this song" : ("'" + options.songLabel + "'");
   std::string fontList;
   for (std::size_t i = 0; i < set.sequenceFontList.size(); ++i) {
@@ -4128,6 +4302,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       " placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact "
       "to 0 cents), " + std::to_string(build.loopFitSamples) + " snapped, " +
       std::to_string(build.loopDroppedSamples) + " dropped");
+  build.diagnostics.push_back(storedRateDistributionLine(storedRateRows, aramScale));
   if (build.loopFitSamples > 0) {
     build.diagnostics.push_back(
         "loop fallback: " + std::to_string(build.loopFitSamples) +
@@ -4203,7 +4378,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
                                 std::to_string(options.spuBase) + " = " +
                                 std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
-                                std::to_string(options.aramBudget) + " bytes: fits");
+                                std::to_string(options.aramBudget) + " bytes: fits" +
+                                (aramScale < 0.999
+                                     ? " (fitted at " +
+                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
+                                           " % of each row's source rate)"
+                                     : std::string()));
   } else {
     const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
     const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
@@ -4219,6 +4399,26 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
 }
 
 }  // namespace akseq::codec::n64
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

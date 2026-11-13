@@ -16,6 +16,19 @@
 // miniUSF with no override (SM64 "16 Powerful Mario") the base state's immediate names the track. `imm`
 // values are [V] measured from the local fixture sets 2026-11-09 (scratch/n64/work/usf/registry.json).
 //
+// MAJORA'S MASK IS DIFFERENT, AND MEASURED (2026-11-12, the 118-track local set, every value cross-checked
+// against the oracle player's rendered SequencePlayer.seqId): an MM miniUSF's save-state section is a
+// 2-6 KB override, not a 4-byte code patch, and the selector is a save-state DWORD at file offset 0x2004C4
+// (RDRAM 0x1FFD68 / VA 0x801FFD68) of the shape 0x00008000 | gSequenceTable id. 117 of the 118 minis carry
+// it; the base .usflib's value is 0x0000807F (id 127) and the one mini that does not override it
+// ("905 Staff Roll (alternate)") really is id 127, so the base value is used and the report says so. This
+// word covers the 16 "ocarina-interface" captures that the earlier-candidate word at 0x1FA280 (an oracle
+// FIRST measurement) misses — that one holds a heap pointer in those captures. ONE measured limitation:
+// "903 New Wave Bossa Nova with Lulu" selects id 104, one of MM's three 16-byte CONTROL STUB sequences
+// (`ldi`/`stio`/`runseq <song>`) — a sequence variant switch, not a song, and the local sparse ROM does not
+// carry it, so that song is refused BY NAME (Code::NoSequence) rather than imported empty and never silently
+// substituted with another id. 117 of 118 MM songs therefore resolve; the ROM route is unaffected.
+//
 // WHERE THE BYTES COME FROM. The sparse ROM is reconstructed by dword-swapping every stored range back into
 // the console's big-endian order (min/max/other ranges are zero — that is legal: zero is the real value).
 // Then:

@@ -210,36 +210,76 @@ struct N64RomLocation {
   std::vector<std::uint8_t> normalised = normaliseN64Rom(bytes, probe.order);
   N64RomLocation located;
   located.title = probe.title.empty() ? probe.gameCode : probe.title;
-  const bool sm64 = probe.gameCode == "NSME" || probe.gameCode == "NSMP" ||
-                    probe.gameCode == "NSMJ" ||
-                    probe.title.find("SUPER MARIO 64") != std::string::npos;
-  const bool zelda = probe.gameCode == "CZLE" || probe.gameCode == "NZLE" ||
-                     probe.gameCode == "CZME" || probe.gameCode == "NZME" ||
-                     probe.title.find("ZELDA") != std::string::npos;
-  std::string detail;
-  akseq::base::Result<N64SetImage> result;
-  if (sm64) {
-    result = locateSm64Set(normalised, {}, &detail);
-    located.abiName = "sm64";
-  } else if (zelda) {
-    result = locateOotSet(normalised, {}, &detail);
-    located.abiName = "oot";
+  // THE GAME'S IDENTITY IS A HINT, NOT A GATE (user, 2026-11-12: "we need to remove any gates.. if these
+  // sound drivers are in other N64 games we need to be able to automatically be able to play them even though
+  // they're not technically supported ... we should be allowing 'joeblow 64' if it supports the same music
+  // system Mario 64 or Zelda uses"). The two locators are STRUCTURAL - the SM64 one walks a gMusicData ALSeqFile
+  // chain, the Zelda64 one walks dmadata -> Yaz0 -> the AudioTable segments - so neither needs to know the
+  // game's name. What the header buys is the ORDER: the named title's system is tried first because it is the
+  // cheaper and less ambiguous attempt, and the other system is then tried as a fallback. An unknown title (any
+  // other N64 game) tries both. Only when NEITHER system recognises the ROM is it refused, and that refusal
+  // names both attempts.
+  const bool sm64Named = probe.gameCode == "NSME" || probe.gameCode == "NSMP" ||
+                         probe.gameCode == "NSMJ" ||
+                         probe.title.find("SUPER MARIO 64") != std::string::npos;
+  const bool zeldaNamed = probe.gameCode == "CZLE" || probe.gameCode == "NZLE" ||
+                          probe.gameCode == "CZME" || probe.gameCode == "NZME" ||
+                          probe.title.find("ZELDA") != std::string::npos;
+  struct SystemAttempt {
+    const char* system;  // "sm64" / "zelda64"
+    akseq::base::Result<N64SetImage> result;
+    std::string detail;
+  };
+  std::vector<SystemAttempt> attempts;
+  const auto attempt = [&](const char* system) -> bool {
+    std::string detail;
+    auto result = std::string_view(system) == "sm64" ? locateSm64Set(normalised, {}, &detail)
+                                                     : locateOotSet(normalised, {}, &detail);
+    if (!result.ok()) {
+      attempts.push_back({system, std::move(result), std::move(detail)});
+      return false;
+    }
+    located.set = std::move(result.value);
+    located.detail = std::move(detail);
+    return true;
+  };
+  const bool firstSm64 = sm64Named || !zeldaNamed;  // unknown title: SM64's chain is the cheaper probe
+  bool recognised = attempt(firstSm64 ? "sm64" : "zelda64");
+  if (recognised) {
+    located.abiName = firstSm64 ? "sm64" : "oot";
   } else {
+    recognised = attempt(firstSm64 ? "zelda64" : "sm64");
+    if (recognised) located.abiName = firstSm64 ? "oot" : "sm64";
+  }
+  if (!recognised) {
+    std::string reasons;
+    for (const SystemAttempt& failed : attempts) {
+      if (!reasons.empty()) reasons += "; ";
+      reasons += std::string(failed.system) + ": " +
+                 std::string(akseq::base::codeName(failed.result.error.code)) + ": " +
+                 failed.result.error.detail;
+    }
     const char* order = probe.order == N64RomOrder::Z64   ? "z64"
                         : probe.order == N64RomOrder::V64 ? "v64"
                                                           : "n64";
     answer.error = {Code::UnsupportedValue,
                     "N64 ROM recognised (game code '" + probe.gameCode + "', title '" + located.title +
-                        "', order " + order + "), but no audio locator for this title is wired; no "
-                        "half set was built."};
+                        "', order " + order +
+                        ") but neither known N64 audio system was found in it, so no half set was built (" +
+                        reasons + ")"};
     return answer;
   }
-  if (!result.ok()) {
-    answer.error = result.error;
-    return answer;
-  }
-  located.set = std::move(result.value);
-  located.detail = std::move(detail);
+  // THE ABI COMES FROM THE SET THE LOCATOR BUILT. MM is an Oot-family set whose hint says Mm.
+  located.abiName = std::string(n64AbiName(located.set.abiHint));
+  // SAY WHICH SYSTEM ANSWERED, AND WHETHER THE TITLE NAMED IT - the honesty line a later reader needs when a
+  // game we have never catalogued opens.
+  const bool named = sm64Named || zeldaNamed;
+  std::string head = named ? "audio system: " + located.abiName + " (named by the cartridge header)"
+                           : "audio system: " + located.abiName +
+                                 " (NOT named by this build - recognised structurally from the ROM's own "
+                                 "tables; game code '" + probe.gameCode + "', title '" + located.title + "')";
+  if (!located.detail.empty()) head += "\n" + located.detail;
+  located.detail = std::move(head);
   answer.value = std::move(located);
   return answer;
 }
@@ -835,76 +875,31 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
   }
   const N64RomProbe probe = probeN64Rom(bytes);
   if (probe.order != N64RomOrder::Unknown) {
-    // A RAW ROM. The locator gets a NEW normalised buffer; the file's own bytes stay the document/anchor.
-    std::vector<std::uint8_t> normalised = normaliseN64Rom(bytes, probe.order);
-    const std::string title = probe.title.empty() ? probe.gameCode : probe.title;
-    // THE TITLE'S STRUCTURAL LOCATOR (docs/167 §167.8.2). SM64 is the measured, wired route. Zelda64 is
-    // this build's open increment: until the OoT locator lands, a Zelda64 ROM is refused BY NAME with the
-    // increment that owns it — the same honesty the old status-bar placeholder asked for, but now reported
-    // as an error the caller can print.
-    if (probe.gameCode == "NSME" || probe.gameCode == "NSMP" || probe.gameCode == "NSMJ" ||
-        probe.title.find("SUPER MARIO 64") != std::string::npos) {
-      std::string detail;
-      auto located = locateSm64Set(normalised, {}, &detail);
-      if (!located.ok()) {
-        return n64_detail::n64Failure(located.error.code,
-                                      "SM64 audio locator: " + located.error.detail);
-      }
-      N64LoadedSet loaded;
-      loaded.set = std::move(located.value);
-      loaded.sourceKind = "rom";
-      loaded.sourceName = title;
-      loaded.documentBytes = std::move(bytes);
-      loaded.documentKind = "n64-rom";
-      loaded.abiName = "sm64";
-      loaded.locatorNote = loaded.set.locatorNote.empty() ? std::move(detail) : loaded.set.locatorNote;
-      n64_detail::fillN64Songs(loaded);
-      if (loaded.songs.empty()) {
-        return n64_detail::n64Failure(Code::NoSequence,
-                                      "the SM64 set located no sequence blob: " + path.string());
-      }
-      // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): the sequence table stores no
-      // names, so without this the list is "seq_<n>.aseq" and nothing else.
-      n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
-      return {.value = std::move(loaded), .error = {}};
+    // A RAW ROM. `locateRomBytes` owns BOTH the named-title fast path and the structural trial of either music
+    // system (the user's 2026-11-12 "no gates for other games using the same system" request), so this is the
+    // ONE place that decides how a ROM is read - the open route no longer carries a second copy of that law.
+    auto located = n64_detail::locateRomBytes(bytes, path.string());
+    if (!located.ok()) {
+      return n64_detail::n64Failure(located.error.code, located.error.detail);
     }
-    if (probe.gameCode == "CZLE" || probe.gameCode == "NZLE" || probe.gameCode == "CZME" ||
-        probe.gameCode == "NZME" || probe.title.find("ZELDA") != std::string::npos) {
-      // THE ZELDA64 ROUTE (docs/166 §2.2-§2.4): dmadata -> Yaz0 -> segment tiling -> AudioTable walk, then
-      // the same `N64SetImage` the extracted path builds. A version the locator does not recognise is its
-      // named refusal, never a half set.
-      std::string detail;
-      auto located = locateOotSet(normalised, {}, &detail);
-      if (!located.ok()) {
-        return n64_detail::n64Failure(located.error.code,
-                                      "Zelda64 audio locator: " + located.error.detail);
-      }
-      N64LoadedSet loaded;
-      loaded.set = std::move(located.value);
-      loaded.sourceKind = "rom";
-      loaded.sourceName = title;
-      loaded.documentBytes = std::move(bytes);
-      loaded.documentKind = "n64-rom";
-      loaded.abiName = n64AbiName(loaded.set.abiHint);
-      loaded.locatorNote = loaded.set.locatorNote.empty() ? std::move(detail) : loaded.set.locatorNote;
-      n64_detail::fillN64Songs(loaded);
-      if (loaded.songs.empty()) {
-        return n64_detail::n64Failure(Code::NoSequence,
-                                      "the Zelda64 set located no sequence blob: " + path.string());
-      }
-      // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): matched by the USF catalogue's
-      // sequence-table ordinal, which is this set's own dense Sequence-blob ordinal.
-      n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
-      return {.value = std::move(loaded), .error = {}};
+    N64LoadedSet loaded;
+    loaded.set = std::move(located.value.set);
+    loaded.sourceKind = "rom";
+    loaded.sourceName = std::move(located.value.title);
+    loaded.documentBytes = std::move(bytes);
+    loaded.documentKind = "n64-rom";
+    loaded.abiName = std::move(located.value.abiName);
+    loaded.locatorNote =
+        loaded.set.locatorNote.empty() ? std::move(located.value.detail) : loaded.set.locatorNote;
+    n64_detail::fillN64Songs(loaded);
+    if (loaded.songs.empty()) {
+      return n64_detail::n64Failure(Code::NoSequence,
+                                    "the located N64 set carries no sequence blob: " + path.string());
     }
-    return n64_detail::n64Failure(Code::UnsupportedValue,
-                                  "N64 ROM recognised (game code '" + probe.gameCode + "', title '" +
-                                      title + "', order " +
-                                      (probe.order == N64RomOrder::Z64   ? "z64"
-                                       : probe.order == N64RomOrder::V64 ? "v64"
-                                                                         : "n64") +
-                                      "), but no audio locator for this title is wired; no half set "
-                                      "was built.");
+    // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): the sequence table stores no
+    // names, so without this the list is "seq_<n>.aseq" and nothing else.
+    n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
+    return {.value = std::move(loaded), .error = {}};
   }
 
   // NOT A ROM: a set image written by a builder/anchor is accepted directly (the same span the driver reads).
