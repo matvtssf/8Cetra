@@ -128,6 +128,7 @@ struct SongFacts {
   bool hubRefused = false;
   int hubTracks = 0;
   int hubNotes = 0;
+  int hubGaps = 0;  // named approximations / not-realized facts the hub realization reports
   QString hubDetail;
 };
 

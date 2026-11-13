@@ -1022,6 +1022,11 @@ void SongPanel::refresh() {
       hubText = QString::fromStdString(akseq::loc::tr(
           "song.hub.projected", {{"tracks", std::to_string(facts_.hubTracks)},
                                  {"notes", std::to_string(facts_.hubNotes)}}));
+      if (facts_.hubGaps > 0) {
+        hubText += QStringLiteral(" · ") + QString::fromStdString(akseq::loc::tr(
+                                            "song.hub.namedGaps",
+                                            {{"gaps", std::to_string(facts_.hubGaps)}}));
+      }
     } else if (facts_.hubRefused) {
       hubText = QString::fromStdString(akseq::loc::tr("song.hub.refused"));
     }
@@ -1498,10 +1503,11 @@ QString SongPanel::summary() const {
           .arg(facts_.channelsBudget);
   // THE CENTRAL FORMAT AS RENDERED (docs/189 item A/B): the counts the hub row shows, so a check can prove the pane is
   // reading the session carrier rather than only that the carrier exists.
-  const QString hub = QStringLiteral(" hubProjected=%1 hubTracks=%2 hubNotes=%3")
+  const QString hub = QStringLiteral(" hubProjected=%1 hubTracks=%2 hubNotes=%3 hubGaps=%4")
                           .arg(facts_.hubProjected ? 1 : 0)
                           .arg(facts_.hubTracks)
-                          .arg(facts_.hubNotes);
+                          .arg(facts_.hubNotes)
+                          .arg(facts_.hubGaps);
   // THE CHIP BADGE AS RENDERED. `--report`/`--selftest-ui` read this line, and the chip is the one row that
   // must not disagree with the hardware the budget belongs to: a PS2 song badged "PS1 SPU" is the defect
   // plan 122 §122.2.6's "PS2 chip label" exists to prevent. Read from the LABEL, not from the driver id, so

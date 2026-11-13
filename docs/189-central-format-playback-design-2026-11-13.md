@@ -1147,6 +1147,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `B1B5D9876E966F8FD0AE57F5878CC6BA73BBB921B25B860EEA1FD5D45549771D`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 20:05 — the honest surface now shows the NAMED GAPS, not just counts.** The Song Info "Central Format
+  (Hub)" row now appends "· N named gap(s)" when the hub realization reports approximations or not-realized facts, so a
+  user cannot read the tracks/notes counts as a claim of exactness. `SongFacts.hubGaps` is filled by realizing the
+  session hub once (`hub::realizePsxSequence`) and counting the report lines that name an APPROXIMATED or NOT-realized
+  fact; the localized value uses the new `song.hub.namedGaps` key (en/ja, catalog generated and `loc_catalog` 14616
+  checks PASS) and the pane summary carries `hubGaps=` so the gate asserts it. **Measured:** gate_song_info **103/103**
+  (SMRPG: `hubProjected=1 hubTracks=8 hubNotes=188 hubGaps=1` - the S-DSP echo approximation), `selftests_all` 20/20,
+  zero ui warnings. A full-window screenshot was taken but the Song Info pane is not reachable from the CLI flags, so
+  the row value itself is pinned by the pane rendered-strings path (the gate); the search path change is textual and the
+  locale files were reviewed. **Next: Phase C SD2 encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

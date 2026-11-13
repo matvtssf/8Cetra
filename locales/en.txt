@@ -2372,6 +2372,7 @@ song.hub = Central Format (Hub)
 song.hub.hint = tracks / notes
 song.hub.projected = {tracks} / {notes}
 song.hub.refused = no adapter
+song.hub.namedGaps = {gaps} named gap(s)
 song.kpi.length.sub = Total playback duration
 song.kpi.notes.sub = Across all sequence events
 song.kpi.tempo.sub = Master sequence tempo

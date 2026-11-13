@@ -289,8 +289,10 @@ int main(int argc, char** argv) {
       const QString hubFacts = window.songInfoForCheck();
       std::printf("  B hub row: %s\n",
                   qPrintable(hubFacts.mid(hubFacts.indexOf(QStringLiteral("hubProjected=")), 96)));
-      check(contains(hubFacts, "hubProjected=1") && !contains(hubFacts, "hubTracks=0"),
-            "B: the Song Info pane shows the session hub projection's counts", hubFacts.toStdString());
+      check(contains(hubFacts, "hubProjected=1") && !contains(hubFacts, "hubTracks=0") &&
+                contains(hubFacts, "hubGaps=") && !contains(hubFacts, "hubGaps=0"),
+            "B: the Song Info pane shows the session hub projection's counts AND its named gaps",
+            hubFacts.toStdString());
     }
     // THE HUB -> AKAO-PSX PROJECTION on the open document (docs/189 item D): realize the hub into an AKAO Sequence,
     // project it back, and require every note to survive the round trip (the parts with no measured inverse are named).

@@ -5766,6 +5766,15 @@ void MainWindow::refreshSongPanel() {
       for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) {
         facts.hubNotes += static_cast<int>(track.notes.size());
       }
+      // THE NAMED GAPS AS RENDERED (docs/189): realize the hub once and count the report lines that name an
+      // APPROXIMATION or a NOT-realized fact, so the pane says "N named gap(s)" instead of implying exactness.
+      const akseq::hub::PsxRealizeResult realization = akseq::hub::realizePsxSequence(sessionHubScore_);
+      for (const std::string& line : realization.report) {
+        if (line.find("APPROXIMATED (named)") != std::string::npos ||
+            line.find("NOT realized (named)") != std::string::npos) {
+          ++facts.hubGaps;
+        }
+      }
       const QString planner = sessionHubPlannerReportForCheck();
       if (!planner.isEmpty() && planner != QStringLiteral("<none>")) {
         facts.hubDetail += QStringLiteral("\n\n") + planner;
