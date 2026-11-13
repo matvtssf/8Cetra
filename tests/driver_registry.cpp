@@ -859,6 +859,14 @@ int main() {
       Check(namesTarget && audit.complete,
             (std::string("writer '") + id + "' is plannable through the hub planner with a complete ledger").c_str());
     }
+    std::string writerIds;
+    for (const akseq::driver::OutputDriver* driver : outputDrivers) {
+      if (driver == nullptr || driver->id().empty()) continue;
+      if (!writerIds.empty()) writerIds += ", ";
+      writerIds += std::string(driver->id()) + " [" +
+                   std::string(akseq::config::playbackProfileForDriver(driver->id()).engineLabel) + "]";
+    }
+    std::printf("  writers: %s\n", writerIds.c_str());
     std::printf("  hub planner coverage: %zu of %zu writer(s) plannable, %zu loss(es) named\n", plannable,
                 outputDrivers.size(), lossesNamed);
     Check(plannable == outputDrivers.size(), "every registered writer is plannable through the hub planner");

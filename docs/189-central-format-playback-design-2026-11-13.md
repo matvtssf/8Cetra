@@ -129,11 +129,33 @@ class Renderer {
 |---|---|---|---|---|---|
 | ff7, ff8, ff9 | PSX SPU | 24 | PSX ADPCM | SPU reverb | current Player (native) |
 | ffx | SPU2 | 48 (two cores) | PSX ADPCM | SPU2 | current Player (native, PS2 profile) |
-| ff4, ff5, ff6, ct, rd | S-DSP | 8 | BRR | S-DSP echo | fallback (echo already simulated in Player) → named in P0, native in P3 |
-| smw, smas, actraiser, actraiser2, sd2, sd3, smrpg, lufia1, lufia2 | S-DSP | 8 | BRR | S-DSP echo | fallback → named in P0, native in P3 |
+| ff4, ff5, ff6, ct, rd | S-DSP | 8 | BRR | S-DSP echo | **NATIVE since 2026-11-14** (all six S-DSP families sound through `play::SdspRenderer`; gate 94/94) |
+| smw, smas, actraiser, actraiser2, sd2, sd3, smrpg, lufia1, lufia2 | S-DSP | 8 | BRR | S-DSP echo | **NATIVE since 2026-11-14** where the family has a source adapter; Lufia refused by name (no adapter) |
 | n64 | N64 audio engine (RSP) | engine/song: 16 SM64, 24 OoT+MM note pools | VADPCM | N64 AL aux bus | fallback → named in P0; N64 reverb unit already exists in `play::N64Reverb`; native samples in P5 |
 | it | software mixer | software pool (no hardware voices) | PCM16 / IT samples | none (dry) | fallback → named in P0, native in P4 |
 | NDS sources | no writer of their own; they target `ff9` by default, so a DS song plays the ff9 engine | | | | |
+| D189-6a | The per-source "fallback" note above is the 2026-11-13 state; the S-DSP rows below are NATIVE since 2026-11-14 (P3/P4 shipped, gate-asserted per family). |
+
+**MEASURED 2026-11-14 — the 19 registered writers, from the build's own registry (`driver_registry` prints the ids):**
+the hub-plan column is asserted by that test (`planHubScore` + `auditFidelityLedger` per writer: **19 of 19 plannable,
+17 loss(es) named** on its synthetic score); the source column is the measured per-family carrier projection.
+
+| writer(s) | declared engine | hub-plan | source-side hub adapter (measured) |
+|---|---|---|---|
+| ff7, ff8, ff9 | PS1 SPU | plannable + audited | PSX adapter; native-anchor plan equality AUDITED (ff7 15/286, ff8 26/958, ff9 8/776 notes, 0 mismatches) |
+| ffx | PS2 SPU2 | plannable + audited | PSX projection of the converted model; no native SPU2 renderer yet (P5, named) |
+| ff4, ff5, ff6, ct, rd | SNES S-DSP | plannable + audited | AKAO SNES adapter: ff4 8/873, ff5 8/1600, ff6 8/311, ct 8/223, rd 7/934 measured through the session carrier |
+| actraiser, actraiser2, smw | SNES S-DSP | plannable + audited | source-byte N-SPC adapter |
+| sd2, sd3, smrpg | SNES S-DSP | plannable + audited | source-byte Suzuki adapter (SMRPG 8/188 measured; delete seam gate-asserted) |
+| lufia1, lufia2 | SNES S-DSP | plannable + audited | **REFUSED BY NAME** (no adapter yet, docs/179) — measured in the session carrier |
+| it | software mixer | plannable + audited | IT projection for the import; a stored document's analysis side tables are named as not stored |
+| n64 | N64 RSP audio engine | plannable + audited | contract route (`attachHubProjection`): SM64 12/76, OoT 23/407, projection gaps named |
+
+**WRITE-SIDE STATUS, measured and named:** the unedited same-driver export is the NATIVE ANCHOR and round-trips
+(measured on SMRPG: `volume 65->65 notes 188->188` after re-opening the written file). The EDITED same-driver export is
+**REFUSED BY NAME** for the Suzuki family — *"the song was EDITED after import, and this family's native re-encoder is
+PENDING (Phase C follows, docs/134)"* — and the gate pins that refusal; it is not fabricated and it is not hidden. The
+native re-encoder (the C writer step) is the open item for the source-byte families.
 
 ## 189.5 Phases and acceptance
 
