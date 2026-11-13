@@ -178,9 +178,44 @@ refusal that never claims the FF7 catalogue. **138 checks, PASS.**
   auto-map guard, 184.2.5) and `selftest-n64` (its Zelda64 row/slot pin used a hard-coded row index; the
   fixture folder legitimately gains files — the Zelda's Theme PSF exports — so the check now finds the
   "Item Catch" row by TITLE and asserts the same divergence).
-* Full `ctest` and the packaged `dist\8Cetra\8Cetra.exe` re-check are recorded in the round's commit body
-  (the shared tree was building another agent's objects at the time of this file; see the commit message
-  for the exact binary/check pair used).
+* Full `ctest` on `build-ui`: **249 tests, 247 pass.** The two reds are proven pre-existing, not this round:
+  `driver_fit` is the documented known-red gate (docs/175 item 5, docs/STATE, docs/176/178/181/185), and
+  `gate_ui` failed on this host's saved `audioDeviceId` (a valid pane state the check did not accept — fixed
+  in `c2cd872a`, after which the package's own `--selftest-ui` passes; see 184.4.1).
+* The two red rows found on the first selftest run and fixed in this round: `selftest-nes-import` (the
+  headless auto-map guard, 184.2.5) and `selftest-n64` (its Zelda64 row/slot pin used a hard-coded row
+  index; the fixture folder legitimately gained files, so the check now finds the "Item Catch" row by TITLE —
+  independently landed as `5a4e46a6` by another session).
+
+### 184.4.1 The packaged build — the binary the user runs
+
+`tools/package_dist.ps1` packaged `dist\8Cetra` from a detached worktree at `c2cd872a` (the shared
+`build-ui\ui\akseq-qt.exe` was held by another session's running window, so the docs/86 precedent was used:
+build and package from a checked-out commit, never copy an exe over a busy link). The package script's own
+isolation verification passed every stage:
+
+```
+[1] launch + screenshot: exit 0
+[2] --selftest-edit on 901 The Special Pose!.minipsf: PASS
+[3] --selftest-ui: PASS
+[4] --locale en --ui-strings: 344 of 344 resolved PASS
+[4] --locale ja --ui-strings: 344 of 344 resolved PASS
+[5] instrument catalogue from the package: [0] 000  Sine Wave Mid
+=== Writing README-FIRST.txt / third-party notices
+=== Zipping -> dist\8Cetra-7d11d966-win64.zip  31.4 MB
+    sha256 EFAD2026DF50002E1A1F0AB8AB5FBBA56CC775526176EC4D55EA5825A17397BD
+```
+
+And the SHIPPED `dist\8Cetra\8Cetra.exe` was then measured directly:
+
+* `--selftest-mapping-matrix` on the packaged exe: **456 pairs, 415 mapped, 18 same-system skips, 23 IT
+  exceptions, 0 no-target-data skips, 0 failed** -> `mapping matrix: PASS`;
+* the packaged exe's N64 -> ff9 mapping-modal capture is **byte-identical** (sha256 `71d6e6ba…054418`) to the
+  build-tree capture shown above, so the shipped binary's dialog is the dialog that was looked at.
+
+The two `gate_ui`/`--selftest-ui` fixes are in this package. Environment note for the next round: the
+`--selftest-ui` preferences check is sensitive to the machine's saved audio endpoint; the fixed check
+accepts a saved explicit device (pane rows = devices) as well as the system-default choice (devices + 1).
 
 ![The mapping modal with an FF9 target: an N64 source's programs on the left, FINAL FANTASY IX's own collection in the OUTPUT column, and no "Convert Original" button for a target with no source-sample path](images/184-map-ff9-target.png)
 
