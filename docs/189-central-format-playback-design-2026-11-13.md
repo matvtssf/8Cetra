@@ -480,6 +480,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   the packaged exe verified directly (ui-strings PASS en/ja; its Song Info screenshot is byte-identical
   (file sha256 `615289EA…`) to the previous package's — the tail changes sound, not the pane). **Next: the 4-point
   Gaussian interpolation table, then pitch modulation/noise, then the PSX plan wiring and P4/P5.**
+- **2026-11-13 21:30 — P3c-5 landed: the S-DSP's 4-point GAUSSIAN resampler replaces the linear approximation.**
+  `chip::snes::SdspGaussian` implements the chip's documented resampler from its 512-entry 12-bit coefficient table:
+  the four samples `[i-1, i, i+1, i+2]` are weighted by `(table[255-p], table[511-p], table[256+p], table[p])` and
+  summed `>> 11` (the weights sum to 2048, so DC is preserved), with `p = round(fraction*256)`. The table is DATA
+  copied verbatim from documented hardware material — SnesLab's "S-DSP/Gaussian Filter" page
+  (<https://sneslab.net/wiki/S-DSP/Gaussian_Filter>), attributed there to the fullsnes S-DSP chapter
+  (<https://problemkaputt.de/fullsnes.htm#snesapudspbrrpitch>) — and its own printed sample values are pinned by the
+  test (0, 58, 370, 374, 969, 1305), together with monotonicity, DC unity at every phase, the phase-to-sample
+  assignment (p=0 peaks on the current sample at ~0.637, p=255 on the next), symmetry, and the smoothing behaviour.
+  The engine reads the four samples through its loop wrap (clamped at a one-shot's ends), so the filter is continuous
+  across the loop seam. **Measured effect in the gate:** the SMRPG plan's PCM peak moved 31083 → **29711** and the
+  callback peak 24500 → **23433** (smoother and still inside full scale). **Verification:** `test_sdsp_gaussian`
+  **14/14**, `hub_planner` **186/186**, `gate_song_info` **31/31**, `tools/selftests_all.ps1` **20/20**.
+  **Named gap:** the kernel is evaluated on the host sample clock at the fractional position rather than reproducing
+  the chip's 32 kHz sample pipeline (the chip's counter phase is approximated); that is stated in the chip header.
+  **Next: pitch modulation/noise (the remaining S-DSP sound features), then the PSX plan-equivalence audit and the
+  other non-PSX engines (P4/P5).**
 
 ## 189.8 Files / insertion points
 

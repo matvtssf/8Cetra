@@ -3,6 +3,7 @@
 #include "akseq/play/sdsp_engine.h"
 
 #include "akseq/chip/snes_gain.h"
+#include "akseq/chip/snes_gaussian.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
@@ -445,13 +446,30 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     if (voice.position < start) voice.position = start;
   }
   const std::size_t index = static_cast<std::size_t>(voice.position);
-  std::size_t next = index + 1;
-  if (next >= sample.pcm.size()) {
-    next = sample.looping ? std::min(sample.loopStart, sample.pcm.size() - 1) : sample.pcm.size() - 1;
-  }
   const double fraction = voice.position - static_cast<double>(index);
-  const double interpolated = static_cast<double>(sample.pcm[index]) * (1.0 - fraction) +
-                              static_cast<double>(sample.pcm[next]) * fraction;
+  // THE S-DSP'S 4-POINT GAUSSIAN RESAMPLER (docs/189 P3c-5), replacing the stated linear approximation. The four
+  // samples are [i-1, i, i+1, i+2], read through the loop wrap (or clamped at a one-shot's ends), and the phase is
+  // the fractional position. It SMOOTHS rather than passing through the points, and it preserves DC - that is the
+  // hardware's own character, pinned by test_sdsp_gaussian.
+  const auto sampleAt = [&sample](std::ptrdiff_t at) -> double {
+    if (sample.pcm.empty()) return 0.0;
+    std::ptrdiff_t indexAt = at;
+    if (sample.looping) {
+      const std::ptrdiff_t regionStart = static_cast<std::ptrdiff_t>(sample.loopStart);
+      const std::ptrdiff_t regionLength = static_cast<std::ptrdiff_t>(sample.loopEnd - sample.loopStart);
+      if (regionLength <= 0) return static_cast<double>(sample.pcm[0]);
+      if (indexAt < regionStart) indexAt = regionStart;  // a one-shot prefix before the loop
+      const std::ptrdiff_t offset = (indexAt - regionStart) % regionLength;
+      indexAt = regionStart + (offset < 0 ? offset + regionLength : offset);
+    } else {
+      indexAt = std::clamp<std::ptrdiff_t>(indexAt, 0, static_cast<std::ptrdiff_t>(sample.pcm.size()) - 1);
+    }
+    return static_cast<double>(sample.pcm[static_cast<std::size_t>(indexAt)]);
+  };
+  const double interpolated = akseq::chip::snes::SdspGaussian::interpolate(
+      sampleAt(static_cast<std::ptrdiff_t>(index) - 1), sampleAt(static_cast<std::ptrdiff_t>(index)),
+      sampleAt(static_cast<std::ptrdiff_t>(index) + 1), sampleAt(static_cast<std::ptrdiff_t>(index) + 2),
+      fraction);
   *value = static_cast<float>(interpolated / 32768.0);
   return true;
 }
