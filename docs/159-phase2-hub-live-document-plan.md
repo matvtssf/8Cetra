@@ -1,6 +1,17 @@
 # 159 — Phase 2 plan: the hub becomes the live document (first seam)
 
-Date: 2026-11-07. Status: **PLAN + foundation.** This document is the Phase 2 deliverable of
+**STATUS 2026-11-14 (read this before the 2026-11-07 plan below).** This document is still a PLAN: the editor does
+NOT yet edit hub state as its document. What changed since it was written is the PLAYBACK half of the same migration,
+which is shipped and verified per [docs/189](189-central-format-playback-design-2026-11-13.md) §189.9: the
+target-neutral plan (`hub::HubScore` → `scheduleFromHub`) is what the runtime sounds through the selected output
+driver's own engine (all six S-DSP families; the PS1 native anchors are proven note-for-note equal), behind the
+`play::Renderer` boundary, with the packaged build verified on the shipped exe. The Phase 2 effect seam described
+below is unchanged in status: `hub_editor` and `source_byte_effect_bake` exist and pass, the shell wiring (increment
+3) has NOT landed, notes remain native, and the source-byte edit entry points still refuse as a stop-gap. The per-item
+A–I table in docs/189 §189.9 is authoritative for what is and is not migrated.
+
+Date: 2026-11-07. Status: **PLAN + foundation** (see the dated status block below — the playback half of the
+migration has since shipped, this Phase 2 editor seam has not). This document is the Phase 2 deliverable of
 [docs/158](158-hub-is-the-editor-decision.md) §158.4. The `hub/editor` foundation **and** the same-driver
 effect bake land with it (increments 1–2 below; ctest `hub_editor` 41 checks, `source_byte_effect_bake` 19
 checks). The shell wiring (increment 3) is the next change and is the first editor-facing one; nothing

@@ -20,7 +20,10 @@ same change that creates it — an index that lags is worse than no index, becau
   edit-model decision and the central-format/playback design of record: the neutral hub is the one central
   document (the shipped editor still edits the decoded model until docs/158 §158.9's migration lands), input
   drivers are adapters into it, and the selected output driver relays from it — playback to that driver's own
-  playback engine, not to the PlayStation layer (docs/189).
+  playback engine, not to the PlayStation layer (docs/189). **SHIPPED 2026-11-14:** the playback half — the hub plan
+  is what sounds through each S-DSP family's native engine (ff4/ff5/ff6/ct/rd/Suzuki), and the PS1 native anchors are
+  proven note-for-note equal to the plan; the EDITOR and WRITER halves are NOT migrated yet (docs/189 §189.9 tables
+  exactly what is and is not).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).

@@ -383,7 +383,16 @@ This closes the ambiguity §158.8 left in the record (and that the driver kit re
   P0–P6 with falsifiable acceptance, and a running execution log. The playback half is the answer to docs/188:
   playback is the OUTPUT driver's engine, not the source's, and an engine that is not built yet is a NAMED PSX
   fallback — never a silent relabel.
-* **Documents that move with the code:** the kit's new home `drivers/README.md` §185.1 and `drivers/standards.md`
-  (they still state the hub-as-editor decision as shipped behaviour), `docs/159` phase status, `docs/README.md`'s
-  hub lines and `docs/STATE.md`. The migration's status lives in docs/189 §189.7 and is updated in the same commit
-  as the code.
+* **Documents that move with the code:** the kit's new home `library/drivers/README.md` §185.1 and
+  `library/drivers/standards.md` (their hub bullets were reconciled on 2026-11-14 to separate the DECISION from the
+  SHIPPED state — `python tools/check_driver_kit.py` passes), `docs/159` phase status, `docs/README.md`'s hub lines
+  and `docs/STATE.md`. The migration's status lives in docs/189 §189.7 and is updated in the same commit as the code.
+
+**Status 2026-11-14 (the authoritative per-item table is docs/189 §189.9):** the PLAYBACK half of this migration is
+shipped and verified — the target-neutral plan is what the runtime sounds through the output driver's own engine (all
+six S-DSP families active, `play::Renderer` boundary, declared-vs-running surfaces flip only when the engine really
+renders), and the PS1 native anchors are proven note-for-note equal to the plan (ff7/ff8/ff9) with the packaged build
+verified on the shipped exe. The EDITOR and WRITER halves are NOT migrated and are not claimed: the editor still
+edits the decoded model for most views, `ImportedSong` does not yet carry a hub score, and every `OutputDriver::encode`
+still takes the native anchor. This paragraph exists so a reader of §158.9 cannot mistake the destination for the
+shipped state.
