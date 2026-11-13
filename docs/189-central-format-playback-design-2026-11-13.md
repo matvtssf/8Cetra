@@ -1401,6 +1401,20 @@ literal yet. Without a measured entry (or an audio oracle to validate a redirect
 routine that sets SP itself and enters the player loop — the FF5 criterion), NOT writer code. Until that lands, edited
 SD3/SMRPG exports stay refused **by name**, which is the honest state.
 
+**DISASSEMBLY OF THE TWO CAPTURE POPULATIONS (2026-11-15, hand-decoded SPC700):**
+- The idle-loop captures are at the driver's main-loop entry: SMRPG PC `$0BCE` is `5F 22 0C` = **JMP `$0C22`**, and
+  `$0C22` reads flag bits (`E4 27 / 28 09 / F0 37 / 13 27 12`), indexes a table at `$19BC`, and `CALL`s `$0D21`; SD3 is
+  the same shape with its own addresses (`JMP $0C26`, table `$1951`). So `$0BCE`/`$0BD2` are *loop entries*, not
+  song-start routines.
+- The init-region captures (`$0264-$029D`) sit in the driver's **uploader** code (`$0250-$02B0`): it reads the SPC ports
+  (`$F4-$F7` / `$FD-$FE`), calls `$158A`/`$0B7D` block routines, and writes ARAM while checking bit flags — i.e. those
+  captures were taken while the driver was **receiving song data**. That explains the population split and says the
+  scripted song start is reached through the port/command protocol, which a standalone `.spc` cannot reproduce by itself.
+- **Consequence:** a Suzuki re-encoder still needs a start entry that is *self-contained* (the FF5/SD2 criterion: an entry
+  that sets SP itself and reaches the player without host ports). The two populations above do not provide one, so the
+  next step is to look for the *called* routine that runs after a successful upload (the block routines' return path) —
+  or to accept that without an oracle this family stays refused by name.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
