@@ -585,6 +585,26 @@ int main() {
     check(centrePeak > 0.01 && centrePeak < 0.2 && balance < 1e-6,
           "sdsp: a centred voice uses half of each side and keeps headroom (peak " +
               std::to_string(centrePeak) + ")");
+
+    // THE RING-OUT TAIL (docs/189 P3c-3 part 4): `releaseAll` keys every voice off; the release law decays them and
+    // they end, which is what makes pause/stop a musical decay instead of a cut.
+    SdspEngine tailEngine;
+    std::string tailError;
+    check(tailEngine.configure(config, akseq::play::scheduleFromHub(centreHub), &tailError),
+          "sdsp: the tail plan configures");
+    std::vector<float> tailLeft(2205, 0.0f);
+    std::vector<float> tailRight(tailLeft.size(), 0.0f);
+    tailEngine.render(tailLeft.data(), tailRight.data(), tailLeft.size());
+    check(tailEngine.status().notesStarted == 1 && tailEngine.soundingVoiceCount() == 1,
+          "sdsp: the tail's note is sounding before the key-off");
+    tailEngine.releaseAll();
+    std::vector<float> ringLeft(44100, 0.0f);
+    std::vector<float> ringRight(ringLeft.size(), 0.0f);
+    tailEngine.render(ringLeft.data(), ringRight.data(), ringLeft.size());
+    double ringEnergy = 0.0;
+    for (const float value : ringLeft) ringEnergy += std::abs(static_cast<double>(value));
+    check(tailEngine.soundingVoiceCount() == 0 && tailEngine.status().notesEnded >= 1 && ringEnergy > 0.0,
+          "sdsp: releaseAll rings the voices out through their release and ends them");
     SdspEngineConfig hotConfig = config;
     hotConfig.masterVolume = 8.0;  // deliberately far past full scale: the stage must SATURATE, not overshoot
     SdspEngine hotEngine;

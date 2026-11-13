@@ -220,8 +220,9 @@ int main(int argc, char** argv) {
     std::printf("  %s\n", qPrintable(sdspCallback));
     check(contains(sdspCallback, "sdsp callback:") && !contains(sdspCallback, "not active") &&
               !contains(sdspCallback, "no engine") && !contains(sdspCallback, "peak 0,") &&
+              !contains(sdspCallback, "pause tail peak 0,") &&
               contains(sdspCallback, "tick after stop 0"),
-          "B: the live callback renders the S-DSP engine, the playhead moves and stop lands at zero",
+          "B: the live callback renders the S-DSP engine, rings out on pause, and stop lands at zero",
           sdspCallback.toStdString());
 
     const QString smrpg = window.songInfoForCheck();

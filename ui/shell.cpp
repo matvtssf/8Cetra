@@ -6796,14 +6796,23 @@ QString MainWindow::sdspCallbackReportForCheck() {
   for (const std::int16_t value : pcm) peak = std::max(peak, std::abs(static_cast<int>(value)));
   const std::int32_t tickAfterPlay = playback_.currentTick();
   playback_.pause();
+  // THE PAUSE'S RING-OUT (docs/189 P3c-3 part 4): the pause keys the voices off and keeps rendering their release;
+  // one block after the pause must still carry the decaying music, not silence.
+  std::vector<std::int16_t> pauseTailPcm(kFrames * 2, 0);
+  playback_.renderForDevice(pauseTailPcm.data(), kFrames);
+  int pauseTailPeak = 0;
+  for (const std::int16_t value : pauseTailPcm) {
+    pauseTailPeak = std::max(pauseTailPeak, std::abs(static_cast<int>(value)));
+  }
   playback_.stop();
   std::vector<std::int16_t> stoppedPcm(kFrames * 2, 0);
   playback_.renderForDevice(stoppedPcm.data(), kFrames);
   const std::int32_t tickAfterStop = playback_.currentTick();
-  return QStringLiteral("sdsp callback: peak %1, tick %2, tick after stop %3")
+  return QStringLiteral("sdsp callback: peak %1, tick %2, pause tail peak %4, tick after stop %3")
       .arg(peak)
       .arg(tickAfterPlay)
-      .arg(tickAfterStop);
+      .arg(tickAfterStop)
+      .arg(pauseTailPeak);
 }
 
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the

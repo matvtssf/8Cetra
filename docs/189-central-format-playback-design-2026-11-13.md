@@ -465,6 +465,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   tree's — "ARAM SNES S-DSP 57K / 64K (89%)" over "SNES S-DSP SAMPLE MEMORY (ARAM)". Full ctest after the flip:
   **249/250**, the one red the pre-existing `driver_fit` (docs/175 item 5). **Next: engine ring-out tail, the 4-point
   Gaussian table, then the PSX plan wiring and P4/P5.**
+- **2026-11-13 20:30 — P3c-3 (part 4) landed: the engine RINGS OUT on pause and stop.** The last transport gap is
+  closed the way the Player path closes it: `SdspEngine::releaseAll` keys every sounding voice off through its own
+  release envelope, and Playback keeps the callback rendering engine blocks for the same `kTailSeconds` window the
+  Player path uses, so a pause/stop decays the music instead of cutting it dead. A stop's rewind lands only when the
+  tail window closes (the playhead does not jump under the decaying music), and a stop pressed during a pause's
+  ring-out cancels it and rewinds immediately. The tail bypasses the loop brackets and the seek request path by
+  construction (`renderSdspBlock(..., allowLoop=false)`). **Evidence: `gate_song_info` 31/31 PASS** with the new
+  line `sdsp callback: peak 24500, tick 19, pause tail peak 18600, tick after stop 0` (the pause's ring-out is
+  audibly non-silent, and the stop still lands at zero); `hub_planner` **186/186** (new: releaseAll decays and ends
+  the voices; the note is sounding before the key-off); `tools/selftests_all.ps1` **20/20 PASS**. **Next: the 4-point
+  Gaussian interpolation table, then pitch modulation/noise, then the PSX plan wiring and P4/P5.**
 
 ## 189.8 Files / insertion points
 

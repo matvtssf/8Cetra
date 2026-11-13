@@ -280,6 +280,21 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   }
 
   // PAUSED OR STOPPED: ring the tail into the OUTPUT, and stop when the window closes.
+  // THE ENGINE'S OWN TAIL (docs/189 P3c-3 part 4): the voices were keyed off, so keep rendering their release through
+  // the engine for the same window the Player path uses. A stop's rewind lands when the window closes, not before.
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspTailActive_.load(std::memory_order_relaxed)) {
+    const std::int64_t tailLeft = sdspTailFramesLeft_.load(std::memory_order_relaxed);
+    if (tailLeft > 0) {
+      sdspTailFramesLeft_.store(tailLeft - static_cast<std::int64_t>(frames), std::memory_order_relaxed);
+      if (renderSdspBlock(interleaved, frames, /*allowLoop=*/false)) return;
+    }
+    sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+    sdspTailActive_.store(false, std::memory_order_relaxed);
+    if (sdspTailRewind_.exchange(false, std::memory_order_relaxed)) {
+      sdspSeekToFrame(0);
+    }
+    // The window is closed: fall through to the silence branch, which writes the buffer and mixes auditions.
+  }
   if (tailActive_.load(std::memory_order_relaxed)) {
     const auto left = tailFramesLeft_.load(std::memory_order_relaxed);
     if (left > 0) {
@@ -1692,6 +1707,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   sdspEngineFrames_ = 0;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
   sdspSeekTick_.store(-1, std::memory_order_relaxed);
+  sdspTailActive_.store(false, std::memory_order_relaxed);
+  sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+  sdspTailRewind_.store(false, std::memory_order_relaxed);
 
   bank_.reset();
   image_ = image;
@@ -2171,6 +2189,9 @@ void Playback::play() {
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
     tailActive_.store(false, std::memory_order_relaxed);
     tailFramesLeft_.store(0, std::memory_order_relaxed);
+    sdspTailActive_.store(false, std::memory_order_relaxed);
+    sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+    sdspTailRewind_.store(false, std::memory_order_relaxed);
     if (sdspEngine_ != nullptr) {
       const std::int32_t length = sdspEngine_->lengthTicks();
       const std::int64_t published = sdspFrames_.load(std::memory_order_relaxed);
@@ -2216,6 +2237,7 @@ void Playback::pause() {
     heldTick_ = currentTick();
     stopped_ = false;
     playing_.store(false, std::memory_order_relaxed);
+    beginSdspTail(/*rewind=*/false);
     return;
   }
   heldTick_ = currentTick();
@@ -2232,14 +2254,23 @@ void Playback::stop() {
   // that is 0, not wherever playback happened to be. Setting `heldTick_ = 0` AFTER the capture left the
   // playhead showing the stop point for the whole ring-out (the check caught it: "transport stop: tick=78
   // FAIL: did not rewind"), so the zeroing comes first.
-  // ENGINE PATH: stop lands at zero immediately (no ring-out tail yet), and the engine is rewound so the next play
-  // starts from the beginning. Named gap: no tail.
+  // ENGINE PATH: stop rings out through the engine's own release envelopes and lands at zero when the tail window
+  // closes (a stop already stopped rewinds immediately, like the Player path).
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    const bool wasPlayingEngine = playing_.load(std::memory_order_relaxed);
     stopped_ = true;
     heldTick_ = 0;
     landedTick_ = 0;
     playing_.store(false, std::memory_order_relaxed);
-    sdspSeekToFrame(0);
+    if (wasPlayingEngine) {
+      beginSdspTail(/*rewind=*/true);
+    } else {
+      // A STOP DURING A PAUSE'S RING-OUT CANCELS IT: the tail belongs to the pause the user has now overridden.
+      sdspTailActive_.store(false, std::memory_order_relaxed);
+      sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+      sdspTailRewind_.store(false, std::memory_order_relaxed);
+      sdspSeekToFrame(0);
+    }
     return;
   }
   const bool wasPlaying = playing_.load(std::memory_order_relaxed);
@@ -2537,6 +2568,9 @@ void Playback::clearSdspMaterial() {
   sdspEngineFrames_ = 0;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
   sdspSeekTick_.store(-1, std::memory_order_relaxed);
+  sdspTailActive_.store(false, std::memory_order_relaxed);
+  sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+  sdspTailRewind_.store(false, std::memory_order_relaxed);
   sdspScratchLeft_.clear();
   sdspScratchRight_.clear();
   sdspScratchInterleaved_.clear();
@@ -2637,11 +2671,23 @@ void Playback::sdspSeekToFrame(std::uint64_t frame) {
   sdspFrames_.store(static_cast<std::int64_t>(frame), std::memory_order_relaxed);
 }
 
+void Playback::beginSdspTail(bool rewind) {
+  // THE RING-OUT TAIL (docs/189 P3c-3 part 4): key off every sounding voice and let each release through its own
+  // envelope while the callback keeps rendering for the same window the Player path uses (`kTailSeconds`). A stop's
+  // rewind is deferred to the window's end, so the playhead does not jump under the decaying music.
+  if (sdspEngine_ == nullptr) return;
+  sdspEngine_->releaseAll();
+  const double rate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
+  sdspTailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * rate), std::memory_order_relaxed);
+  sdspTailRewind_.store(rewind, std::memory_order_relaxed);
+  sdspTailActive_.store(true, std::memory_order_relaxed);
+}
+
 std::uint64_t Playback::sdspFrameAtTick(std::int32_t tick) const {
   return sdspEngine_ == nullptr ? 0 : sdspEngine_->frameAtTick(tick);
 }
 
-bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames) {
+bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop) {
   if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
   if (frames > sdspScratchLeft_.size()) return false;  // NAMED fall-through: bigger than the callback scratch
   const std::int32_t seekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
@@ -2649,7 +2695,7 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames) {
   // THE LOOP BRACKETS, APPLIED BY THE ENGINE PATH (docs/189 P3c-3 part 3): when looping is requested the engine
   // wraps at the marked loop end back to the marked start (the whole song's length when there is no marked range).
   // A wrap re-pre-rolls the plan, so a loop start far from zero costs what a seek costs - named, not hidden.
-  if (sdspLoopRequested_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+  if (allowLoop && sdspLoopRequested_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
     const bool marked = loopEndTick_ > loopStartTick_;
     const std::int32_t startTick = marked ? loopStartTick_ : 0;
     const std::int32_t endTick = marked ? loopEndTick_ : sdspEngine_->lengthTicks();

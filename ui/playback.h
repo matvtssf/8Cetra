@@ -803,7 +803,8 @@ void triggerMetronomeClick(int sound);
   // THE LIVE ENGINE BLOCK (docs/189 P3c-3 part 2b): render one device period through the engine, applying the
   // pending seek request and the loop wrap, and mixing the metronome/audition the Player path mixes. Returns
   // false only for a buffer larger than the engine scratch (a NAMED fall-through to the Player for that buffer).
-  bool renderSdspBlock(std::int16_t* interleaved, std::size_t frames);
+  bool renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop = true);
+  void beginSdspTail(bool rewind);
   void sdspSeekToFrame(std::uint64_t frame);
   [[nodiscard]] std::uint64_t sdspFrameAtTick(std::int32_t tick) const;
   void stopAudio();
@@ -921,6 +922,12 @@ void triggerMetronomeClick(int sound);
   std::array<std::atomic<std::uint8_t>, 8> sdspVoiceTracks_{};
   std::atomic<bool> sdspLoopRequested_{true};
   std::atomic<std::uint32_t> sdspDropped_{0};
+  // THE RING-OUT TAIL (docs/189 P3c-3 part 4): pause/stop key off every engine voice and keep rendering the release
+  // for kTailSeconds, exactly the window the Player path rings its reverb out for. A stop's rewind is deferred until
+  // the tail window closes, as the Player path does.
+  std::atomic<bool> sdspTailActive_{false};
+  std::atomic<std::int64_t> sdspTailFramesLeft_{0};
+  std::atomic<bool> sdspTailRewind_{false};
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

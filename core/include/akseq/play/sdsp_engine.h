@@ -104,6 +104,10 @@ class SdspEngine {
 
   // Rewind to tick 0 with every voice released. The schedule/sample references stay.
   void reset() noexcept;
+  // KEY-OFF EVERY SOUNDING VOICE (docs/189 P3c-3 part 4): the renderer's ring-out tail. Each voice releases through
+  // its own envelope (the hub's release law), so a pause/stop decays the music instead of cutting it dead.
+  void releaseAll() noexcept;
+  [[nodiscard]] std::size_t soundingVoiceCount() const noexcept;
 
   // Render `frames` stereo frames, ADDING into the buffers (the caller mixes stages). Deterministic.
   void render(float* left, float* right, std::size_t frames) noexcept;

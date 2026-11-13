@@ -295,6 +295,23 @@ void SdspEngine::reset() noexcept {
   if (echoConfigured_) echo_.reset();
 }
 
+void SdspEngine::releaseAll() noexcept {
+  for (Voice& voice : voices_) {
+    if (!voice.active) continue;
+    if (voice.stage == Voice::Stage::Release || voice.stage == Voice::Stage::Done) continue;
+    voice.stage = Voice::Stage::Release;
+    voice.stageSeconds = 0.0;
+  }
+}
+
+std::size_t SdspEngine::soundingVoiceCount() const noexcept {
+  std::size_t active = 0;
+  for (const Voice& voice : voices_) {
+    if (voice.active) ++active;
+  }
+  return active;
+}
+
 void SdspEngine::startNote(const NoteOn& note) noexcept {
   if (note.sampleIndex < 0) {
     ++status_.missingSamples;

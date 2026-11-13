@@ -53,7 +53,11 @@ flips the declared S-DSP profile to the RUNNING unit when the engine built: the 
 DEFAULT ON for S-DSP targets carrying snapshot material (`AKSEQ_SDSP_RENDER_OFF` opts out); PSX targets keep the
 Player path, an engine path can never outlive its target, and `gate_song_info` 31/31 PASS, selftests 20/20 PASS.
 Named gaps: no ring-out tail on pause/stop, linear interpolation (no Gaussian), no pitch modulation/noise, loop wrap
-re-pre-rolls. **Next: engine ring-out tail, the 4-point Gaussian table, then the PSX plan wiring and P4/P5.**
+re-pre-rolls. **2026-11-13 20:30:** the ring-out tail is landed — `releaseAll` + a `kTailSeconds` engine tail makes
+pause/stop a musical decay, the stop's rewind lands when the window closes, and a stop during a pause's ring-out
+cancels it. `gate_song_info` 31/31 PASS (`sdsp callback: peak 24500, tick 19, pause tail peak 18600, tick after stop
+0`), `hub_planner` 186/186, selftests 20/20. **Next: the 4-point Gaussian table, pitch modulation/noise, then the PSX
+plan wiring and P4/P5.**
 Packaged: `dist\8Cetra-49d44d6b-win64.zip` SHA256 `29638C60…0FE0B5E`; the packaged exe verified directly (ui-strings
 PASS, Song Info screenshot byte-identical to the build tree's, "ARAM SNES S-DSP 57K / 64K (89%)"); full ctest
 249/250 with only the pre-existing `driver_fit` red.
