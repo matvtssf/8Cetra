@@ -920,6 +920,31 @@ int main() {
       }
       check(typedNamed, "realize: the typed lanes are NAMED as not realized");
     }
+    // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop becomes the per-track 0xC8/0xC9 pair with the repeat count; an
+    // INFINITE loop is a jump the inline model does not express and stays NAMED as not realized.
+    {
+      bool sawLoopStart = false;
+      bool sawLoopUntil = false;
+      for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
+        if (event.opcode == 0xC8) sawLoopStart = event.tick == 0;
+        if (event.opcode == 0xC9) sawLoopUntil = event.tick == 960 && event.operand == 2;
+      }
+      check(sawLoopStart && sawLoopUntil,
+            "realize: a counted loop becomes 0xC8/0xC9 with the repeat count");
+      bool loopRealized = false;
+      for (const std::string& line : realized.report) {
+        if (line.find("counted loop") != std::string::npos) loopRealized = true;
+      }
+      check(loopRealized, "realize: the counted loop is reported as realized");
+      HubScore infinite = makeSource();
+      infinite.timing.loop = HubLoop{HubLoopKind::Infinite, 0, 960, 1};
+      const akseq::hub::PsxRealizeResult infiniteRealized = akseq::hub::realizePsxSequence(infinite);
+      bool infiniteNamed = false;
+      for (const std::string& line : infiniteRealized.report) {
+        if (line.find("infinite loop") != std::string::npos) infiniteNamed = true;
+      }
+      check(infiniteNamed, "realize: an infinite loop is NAMED as not realized");
+    }
     akseq::hub::DocumentProjectionOptions options;
     options.sourceDriver = "ff7";
     options.nativeAnchor = true;

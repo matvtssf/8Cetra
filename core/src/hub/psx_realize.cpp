@@ -81,6 +81,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   }
 
   std::size_t fractionalPitches = 0;
+  bool loopRealizedAny = false;
   // ---- tracks: notes + program changes (control/effect lanes are COUNTED and NAMED, never invented) ---------------
   for (const HubTrack& hubTrack : score.tracks) {
     Track& track = sequence.tracks.emplace_back();
@@ -161,6 +162,32 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       track.events.push_back(event);
       ++result.controlPointsRealized;
     }
+    // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop is AKAO's `0xC8 LoopStart` .. `0xC9 LoopUntil(count)` pair, per
+    // track; the operand is the repeat count (the decoder's own law, and the Player's: "LoopStart (0xC8) .. LoopUntil
+    // (0xC9, count) repeats its body count times, PER TRACK"). An INFINITE loop is a whole-song loop the decoder
+    // expresses as a jump back to a visited address - not an inline pair - so it stays NAMED as not realized.
+    bool loopRealized = false;
+    if (score.timing.loop.kind == HubLoopKind::Counted && score.timing.loop.endTick > score.timing.loop.startTick) {
+      Event loopStart;
+      loopStart.category = Category::Loop;
+      loopStart.opcode = 0xC8;
+      loopStart.mnemonic = "LoopStart";
+      loopStart.tick = score.timing.loop.startTick;
+      loopStart.operandBytes = 0;
+      Event loopUntil;
+      loopUntil.category = Category::Loop;
+      loopUntil.opcode = 0xC9;
+      loopUntil.mnemonic = "LoopUntil";
+      loopUntil.tick = score.timing.loop.endTick;
+      loopUntil.operandBytes = 1;
+      const long long count = std::clamp<long long>(score.timing.loop.executions, 1, 255);
+      loopUntil.raw[0] = static_cast<std::uint8_t>(count);
+      loopUntil.operand = static_cast<std::uint8_t>(count);
+      track.events.push_back(loopStart);
+      track.events.push_back(loopUntil);
+      loopRealized = true;
+      loopRealizedAny = true;
+    }
     for (const HubNote& hubNote : hubTrack.notes) {
       Event event;
       event.category = Category::Note;
@@ -217,11 +244,17 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     result.report.push_back("psx realize: NOT realized (named): the hub carries an S-DSP echo state; the PS1 model's "
                             "song-level effect is the SPU reverb preset, not this state");
   }
-  if (score.timing.loop.kind != HubLoopKind::None) {
+  if (score.timing.loop.kind == HubLoopKind::Counted && loopRealizedAny) {
+    result.report.push_back("psx realize: the counted loop (" +
+                            std::to_string(score.timing.loop.executions) + " execution(s), ticks " +
+                            std::to_string(score.timing.loop.startTick) + ".." +
+                            std::to_string(score.timing.loop.endTick) + ") is realized as 0xC8/0xC9 per track");
+  } else if (score.timing.loop.kind != HubLoopKind::None) {
     result.report.push_back("psx realize: NOT realized (named): the hub's loop structure (kind " +
                             std::string(hubLoopKindName(score.timing.loop.kind)) + ", ticks " +
                             std::to_string(score.timing.loop.startTick) + ".." +
-                            std::to_string(score.timing.loop.endTick) + ")");
+                            std::to_string(score.timing.loop.endTick) +
+                            ") - an infinite loop is a jump the inline event model does not express");
   }
   result.report.push_back("psx realize: " + std::to_string(sequence.tracks.size()) + " track(s), " +
                           std::to_string(result.notes) + " note(s), " +

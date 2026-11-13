@@ -1057,6 +1057,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   SHA256 `168F16C3118CF5D3555C8867BC434402F3C07AA2637B6F51DFB49E040CE25C3B`; packaged exe verified by
   `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 16:30 — C/D: COUNTED loops are realized; infinite loops stay named.** `hub::realizePsxSequence` now carries
+  a counted loop: per track it emits `0xC8 LoopStart` at the hub's loop start tick and `0xC9 LoopUntil` with the repeat
+  count at the loop end, using the decoder's/Player's own law (“LoopStart .. LoopUntil(count) repeats its body count
+  times, PER TRACK”). An INFINITE loop is a whole-song jump the inline event model does not express, so it is **NAMED**
+  as not realized instead of being approximated by a pair with a guessed count; the report says which case happened.
+  **Measured:** hub_planner's realization fixture (counted loop, 2 executions, ticks 0..960) asserts the pair — 0xC8 at
+  tick 0, 0xC9 at tick 960 with operand 2, report naming it realized — and a copy with an Infinite loop asserts the
+  NAMED refusal; **hub_planner 214/214 checks**. The gate's whole-document realization/export checks stay green
+  (`hub realize: notes 188/188 projected-back 188, tracks 8, named-drops 1, projected 1`; the hub-first export still
+  names the realization it handed the writer). **Evidence:** build exit 0 with zero ui warnings, `gate_song_info`
+  **100/100**, `selftests_all` 20/20. **NOT done, named:** infinite/whole-song loops, the TYPED lanes
+  (vibrato/slide/envelope), and the SPC (source-byte) writers’ edited-document refusal (Phase C re-encoder pending).
+  **Next: realize the typed lanes, or the Phase C re-encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
