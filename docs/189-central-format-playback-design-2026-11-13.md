@@ -855,7 +855,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   PASS, `selftests_all` 20/20, `gate_song_info` 92/92, build exit 0 with zero ui warnings. **NOT done, named:**
   hub-first EDITED export (re-baked from the hub with a loss ledger) is still C's writer step — the writer still
   consumes the native anchor; effect-tab ADD through the hub is also future. **Next: effect ADD through the hub, or
-  start the writer step (a writer consuming the planned score with its loss ledger).**
+  start the writer step (a writer consuming the planned score with its loss ledger). **Packaged:**
+  `dist\8Cetra-f5e9a217-win64.zip` SHA256
+  `EDF8DB53F7D86AAA6F95A901638FE1B3F974D0D25061328D162B17E95C995EAE`; packaged exe ran `--selftest-project`
+  PASS (including the reconciliation check) and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
