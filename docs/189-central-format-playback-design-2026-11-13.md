@@ -1445,7 +1445,12 @@ on real fixtures:** `sd3` → `exported=1 notes=49/49 first-key=59 (edited from 
 behaviour is not oracle-verified here; loops are written UNROLLED; the base kit blocks and sample bank are kept; and a
 SEPARATE named defect found by this work: `edit::transposeSourceNotes` is AKAO-opcode-shaped (it skips Suzuki note bytes
 below `$80`), so the whole-song transpose GESTURE does not transpose a Suzuki document correctly — the writer proof edits
-the model directly plus `applyModelChange`, and the gesture gap is queued as its own fix.
+the model directly plus `applyModelChange`, and the gesture gap is queued as its own fix. A CORE-LEVEL test now proves the
+writer independently of the shell plumbing (`sd2_suzuki_export`: decode -> edit landed key -> `exportSuzukiSequence` -> PC
+equals the measured pattern + 9 -> re-decode -> note count preserved and the key advanced; both versions pass). One limit
+measured there and named: SMRPG `101 Happy Adventure` is TOO LARGE for the unrolled encoding (5094 bytes needed vs 4193
+free above the header) and the writer REFUSES BY NAME rather than truncating; the fitting `103 In the Flower Garden` is
+the proven fixture.
 
 ## 189.8 Files / insertion points
 

@@ -9,6 +9,7 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
 #include "akseq/codec/snes/suzuki_spc.h"
+#include "akseq/codec/snes/suzuki_spc_encode.h"
 #include "akseq/codec/snes/suzuki_to_akao.h"
 #include "akseq/play/akao_bank.h"
 
@@ -157,7 +158,7 @@ int main() {
     // ---- SD3 / SMRPG: the Suzuki writer ----------------------------------------------------------
     const std::tuple<fs::path, std::string, std::string, std::string> suzukiCases[] = {
         {sd3Dir, "sd3", "SD3", "101 Not Awaken.spc"},
-        {smrpgDir, "smrpg", "SMRPG", "101 Happy Adventure, Delightful Adventure.spc"},
+        {smrpgDir, "smrpg", "SMRPG", "103 In the Flower Garden.spc"},
     };
     for (const auto& [dir, id, name, song] : suzukiCases) {
         if (dir.empty() || !fs::exists(dir)) {
@@ -299,6 +300,70 @@ int main() {
         base::Result<codec::snes::SpcExportResult> refused =
             codec::snes::exportSuzukiSpc(id, edited, bytes, noTitle);
         check(!refused.ok(), "an edited " + name + " song is refused by name");
+
+        // ---- THE LIVE RE-ENCODER (docs/189 189.10.3): an EDITED LANDED model must write a file that decodes back with
+        // the SAME note count and the edit applied, and whose container resumes at the measured start section
+        // (the driver's song-load pattern + 9). This proof is independent of the shell's prepared-copy plumbing.
+        Sequence sourceEdited = decodedSuzuki.value.sequence;
+        const auto countNotes = [](const Sequence& sequence) {
+            std::size_t count = 0;
+            for (const auto& track : sequence.tracks) {
+                for (const auto& e : track.events) {
+                    if (e.category == codec::akao::Category::Note) ++count;
+                }
+            }
+            return count;
+        };
+        const auto firstKey = [](const Sequence& sequence) {
+            for (const auto& track : sequence.tracks) {
+                for (const auto& e : track.events) {
+                    if (e.category == codec::akao::Category::Note) return e.key;
+                }
+            }
+            return -1;
+        };
+        const std::size_t notesBefore = countNotes(sourceEdited);
+        const int keyBefore = firstKey(sourceEdited);
+        bool sourceTouched = false;
+        for (auto& track : sourceEdited.tracks) {
+            for (auto& e : track.events) {
+                if (e.category != codec::akao::Category::Note || e.key < 0) continue;
+                e.key += 1;
+                sourceTouched = true;
+                break;
+            }
+            if (sourceTouched) break;
+        }
+        check(sourceTouched && keyBefore >= 0, name + ": the landed model has a note to edit");
+        if (sourceTouched && keyBefore >= 0) {
+            auto reEncoded = codec::snes::exportSuzukiSequence(id, sourceEdited, bytes);
+            check(reEncoded.ok(), name + " re-encodes an EDITED song: " +
+                                      (reEncoded.ok() ? std::string() : reEncoded.error.detail));
+            if (reEncoded.ok()) {
+                check(!reEncoded.value.spc.empty(), name + " re-encode returns a snapshot");
+                check(reEncoded.value.notesWritten > 0, name + " re-encode reports notes written");
+                check(!reEncoded.value.diagnostics.empty(),
+                      name + " re-encode NAMES its limits (start/loops/kit)");
+                const std::size_t pc = static_cast<std::size_t>(reEncoded.value.spc[0x25]) |
+                                       (static_cast<std::size_t>(reEncoded.value.spc[0x26]) << 8);
+                check(pc == static_cast<std::size_t>(decodedSuzuki.value.probe.songLoadPatternOffset) + 9,
+                      name + " re-encode redirects the PC at the measured start section (pattern + 9)");
+                auto decodedAgain = codec::snes::decodeSuzukiSpc(reEncoded.value.spc);
+                check(decodedAgain.ok(), name + " re-encoded file decodes back: " +
+                                             (decodedAgain.ok() ? std::string()
+                                                                : decodedAgain.error.detail));
+                if (decodedAgain.ok()) {
+                    check(countNotes(decodedAgain.value.sequence) == notesBefore,
+                          name + " re-encoded file keeps the note count (" +
+                              std::to_string(countNotes(decodedAgain.value.sequence)) + "/" +
+                              std::to_string(notesBefore) + ")");
+                    check(firstKey(decodedAgain.value.sequence) == keyBefore + 1,
+                          name + " re-encoded file carries the edit (first key " +
+                              std::to_string(firstKey(decodedAgain.value.sequence)) + " from " +
+                              std::to_string(keyBefore) + ")");
+                }
+            }
+        }
     }
 
     if (failures != 0) {
