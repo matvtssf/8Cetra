@@ -271,6 +271,18 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   into its own exe) is the shipped-path-equivalent check until the lock clears. **Next: P2f/P1** — realize the
   plan back into the PSX engine's input (`play::realizePsxSequence`) and prove it round-trips the source's
   notes/programs, which is the first real "renderer consumes the central plan" step.
+  notes/programs, which is the first real "renderer consumes the central plan" step.
+- **2026-11-13 10:40 — measured while scoping P3, recorded before writing the renderer:** hub samples for the
+  SNES AKAO rows declare `encoding = "brr"` (from `AkaoArticulation::sourceBrrBytes > 0`) but
+  `play::AkaoBank::samples` carries the **transcoded PSX ADPCM** the bridge plays
+  (`play/snes_auto_bank.cpp`: "ONE BRR SAMPLE, TRANSCODED INTO THE FORM THE PSX BANK PLAYS"). The source BRR
+  bytes are NOT retained, so the hub's label is currently ahead of the bytes it describes. A native S-DSP
+  renderer therefore needs the BRR source delivered separately: the `.spc` ARAM (a 64 KiB image + DIR) for an
+  SPC session, or the extracted `SnesBrrSample` records for a ROM route. That input contract, not the mixer, is
+  P3's first design decision (D189-4 says material keeps its source encoding; the hub needs a way to carry or
+  reference those bytes for real). **Next: P3a** — `chip::snes` S-DSP voice/mixer core (BRR streaming from an
+  ARAM/DIR or record source, pitch stepping, GAIN envelope from `snes_gain.h`; ADSR/interpolation/echo named as
+  the following increments) with its own unit tests, then the engine boundary that consumes the hub plan.
 
 ## 189.8 Files / insertion points
 
