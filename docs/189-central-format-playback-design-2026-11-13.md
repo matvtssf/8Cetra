@@ -1378,9 +1378,12 @@ The detailed plans are 189.10.1 (SD2, shipped) and 189.10.2 (Lufia adapter, ship
 ### 189.10.3 Suzuki (sd3/smrpg) writer — research status and its exact blocker
 
 **MEASURED FACTS (2026-11-15, this round):**
-- **Captured PC is `$0053` in 79/79 SD3 fixtures and 103/103 SMRPG fixtures** — same class as FF5/SD2: the snapshot is
-  taken while the driver is in its idle/main loop, so an edited export CANNOT start by merely rewriting pointers; it needs
-  the driver's own start-song path, exactly as SD2 did.
+- **Captured PC (CORRECTED 2026-11-15; an earlier version of this section read the signature bytes instead of the SPC
+  header's PC field and wrongly claimed `$0053`):** FF5 `$02A1` in 61/71 (and 3 captures exactly at `$0DA8`, the FF5
+  start-body entry); SD2 `$028E` in 39/69; SD3 `$0BD2` in 56/79; SMRPG `$0BCE` in 40/103 plus init-region clusters
+  `$0266` ×16, `$0268` ×12, `$0264` ×9, `$029D` ×8. So every capture is inside real driver code, and the Suzuki captures
+  split into an **idle/main loop** (`$0BCE`/`$0BD2`) and an **init/song-load region** (`$0264-$029D`) — the region a
+  start-song path would live in. An edited export still needs that measured start path; pointers alone are not enough.
 - **Placement is measured** (docs/134 §3): the sequence header is at ARAM **`$2000`** — SD3 layout is eight LE16 track
   pointers then the drum-kit block at header+16; BL/SMRPG is the kit block FIRST, then the eight pointers.
 - **The event format is fully specified** (docs/134 §4): one operand-width law for every status byte and the fixed
@@ -1391,7 +1394,7 @@ The detailed plans are 189.10.1 (SD2, shipped) and 189.10.2 (Lufia adapter, ship
 - Known driver anchors for the research: SD3 dispatcher `$0FEC`, handler table `$16ED`; SMRPG dispatcher `$1010`, length
   table `$17B9`, handler table `$173F`; song-load patterns both at `$038B`; SMRPG main loop `$0DD0-$0F10` (docs/134).
 
-**THE BLOCKER:** the Suzuki **start-song routine entry** is not measured. SD2's equivalent was found as a byte-identical
+**THE BLOCKER:** the Suzuki **start-song routine entry** is not measured yet (the corrected PC census narrows the search to the idle loop `$0BCE`/`$0BD2` and the init region `$0264-$029D`; the next step is disassembling those). SD2's equivalent was found as a byte-identical
 start body with a single differing CALL operand (measured across 69 fixtures); the Suzuki driver has no such known
 literal yet. Without a measured entry (or an audio oracle to validate a redirect), writing one would be a guess.
 **The next step is disassembly-based measurement** (a minimal SPC700 disassembler over the known anchors, looking for a
