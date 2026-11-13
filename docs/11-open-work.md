@@ -19,9 +19,9 @@ Still current and living in the archive file rather than here:
 Current-round open work is tracked in `docs/STATE.md` (current sections), in
 `docs/handoff-deepseek-song-info.md` (the Song Info round's remaining item: the sequence-side reverb
 conversion), and in the audit trackers `docs/STATE.md` names. **The PLAYBACK architecture rework** — the
-user's 2026-11-12 direction to replace the PlayStation-centred playback layer with a central format that
-relays to the non-PlayStation output drivers — is mapped for the session doing it in
-`docs/188-playback-central-format-handoff-2026-11-12.md` (seams, blast radius, tests that must not regress).
+user's 2026-11-12 direction to replace the PlayStation-centred playback layer with a central format relayed
+to the non-PlayStation output drivers — has its current-mechanism confirmation in
+`docs/188-playback-psx-coupling-2026-11-12.md`; the rework session leads the design.
 
 ## 0. CURRENT OPEN WORK (updated 2026-11-07; originally written 2026-10-25)
 

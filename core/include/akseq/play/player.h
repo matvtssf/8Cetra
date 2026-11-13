@@ -170,8 +170,8 @@ struct PlayerOptions {
   // THE PLAYER IS STILL A PLAYSTATION MODEL, AND THE USER HAS ASKED FOR THAT TO CHANGE. Their 2026-11-12
   // words: "everything outputting through a playstation layer is bad … it should be using a central format
   // and then relaying to the output drivers which are not all playstation." The per-architecture switches
-  // below (`useSpu2Reverb`, `useN64Reverb`, the S-DSP echo in the document) are the current state of that
-  // coupling; the handoff map — seams, blast radius, and the tests that must stay green — is docs/188.
+  // below (`useSpu2Reverb`, `useN64Reverb`, the S-DSP echo in the document) are part of the current coupling;
+  // docs/188 confirms the mechanisms that route playback through this layer. The rework session leads.
   unsigned sampleRate = 44100;  // the SPU's native rate
   // WHICH OF THE TWO RENDERING PATHS THIS PLAYER USES. Faithful by default, so a caller that does not
   // ask keeps the byte-identical hardware behaviour; the app sets High from the Preferences quality
