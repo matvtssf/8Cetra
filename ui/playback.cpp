@@ -1925,6 +1925,21 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     }
   }
 
+  // ---- THE LUFIA PLAYBACK BRIDGE (docs/179) --------------------------------------------------------
+  if (lufiaBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+      akseq::codec::snes::LufiaTargetSong bridged =
+          akseq::codec::snes::lufiaToAkao(source, *lufiaBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        lufiaBridgeTally_ = std::move(bridged.tally);
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
   // ---- PER-NOTE VELOCITY: THE RENDER-ONLY EXPANSION (docs/138 §4.6) --------------------------------
   //
   // AKAO has no velocity byte, so the model keeps per-note velocity in a SIDE TABLE

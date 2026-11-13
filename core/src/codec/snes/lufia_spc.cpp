@@ -224,11 +224,30 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
   seq.offset = hdr;
   seq.tracks.resize(8);
 
+  if (dsp.size() >= 0x80) {
+    seq.snesEcho.present = true;
+    seq.snesEcho.delay = static_cast<std::uint8_t>(dsp[0x7D] & 0x0F);
+    seq.snesEcho.feedback = dsp[0x0D];
+    seq.snesEcho.volume = static_cast<std::uint8_t>(std::min<int>(dsp[0x2C] & 0x7F, 127));
+    for (int i = 0; i < 8; ++i) seq.snesEcho.fir[i] = dsp[0x0F + i * 0x10];
+    seq.snesEcho.routingMask = dsp[0x4D];
+    seq.snesEcho.enabled = (dsp[0x6C] & 0x20) == 0;
+    seq.snesEcho.mainVolume = static_cast<std::uint8_t>(dsp[0x0C] & 0x7F);
+    seq.snesEcho.source = isL2 ? "Lufia2 S-DSP echo" : "Lufia1 S-DSP echo";
+  }
+  if (isL2 && aram[hdr + 0x19] > 0) {
+    seq.snesEcho.present = true;
+    seq.snesEcho.delay = static_cast<std::uint8_t>(aram[hdr + 0x19] & 0x0F);
+  }
+
   for (int tr = 0; tr < 8; ++tr) {
     if (song.trackEntryBytes[tr] == 0xFF) continue;
     seq.trackBits |= (1ull << tr);
     auto& track = seq.tracks[tr];
     track.offset = readLe16(aram, hdr + 0x20 + tr * 2);
+    if ((song.trackEntryBytes[tr] & 0x80) != 0) {
+      track.voiceKind = akao::VoiceKind::Percussion;
+    }
 
     const std::uint16_t rawPl = readLe16(aram, hdr + 0x20 + tr * 2);
     std::uint32_t pl = isL2 ? (hdr + rawPl) : rawPl;

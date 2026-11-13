@@ -113,6 +113,7 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
   out.sequence.ppqn = landed.ppqn;
   out.sequence.offset = landed.offset;
   out.sequence.trackBits = landed.trackBits;
+  out.sequence.snesEcho = landed.snesEcho;
   out.sequence.tracks.resize(landed.tracks.size());
 
   const bool isL2 = (options.version == LufiaVersion::Lufia2);

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/suzuki_to_akao.h"
 #include "akseq/config/driver.h"
@@ -293,6 +294,13 @@ class Playback {
   void clearSuzukiBridge() { suzukiBridge_.reset(); }
   [[nodiscard]] const std::vector<std::string>& suzukiBridgeTally() const {
     return suzukiBridgeTally_;
+  }
+  void setLufiaBridge(const akseq::codec::snes::LufiaTargetOptions& options) {
+    lufiaBridge_ = options;
+  }
+  void clearLufiaBridge() { lufiaBridge_.reset(); }
+  [[nodiscard]] const std::vector<std::string>& lufiaBridgeTally() const {
+    return lufiaBridgeTally_;
   }
   // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
   // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
@@ -929,6 +937,8 @@ void triggerMetronomeClick(int sound);
   std::vector<std::string> ninspcBridgeTally_;
   std::optional<akseq::codec::snes::SuzukiTargetOptions> suzukiBridge_;
   std::vector<std::string> suzukiBridgeTally_;
+  std::optional<akseq::codec::snes::LufiaTargetOptions> lufiaBridge_;
+  std::vector<std::string> lufiaBridgeTally_;
   // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
