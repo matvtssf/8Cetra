@@ -1,0 +1,149 @@
+// Akao Sequencer — the first native S-DSP renderer slice (docs/189 P3a).
+//
+// WHAT THIS IS. An ENGINE that sounds a `play::HubSchedule` with the Super Famicom S-DSP's own shape: eight
+// voices, BRR samples read from their source bytes, a 32 kHz sample domain resampled to the host rate, and a
+// per-voice envelope. It does NOT go through the PlayStation SPU core — the point of docs/188's M1/M2 and
+// docs/189 D189-2: the target engine owns its voice pool and sample format.
+//
+// WHY THE CALLER SUPPLIES THE BRR BYTES. Measured 2026-11-13 (docs/189 §189.7): the hub's SNES rows label their
+// samples `encoding = "brr"`, but `play::AkaoBank` carries the TRANSCODED PSX ADPCM the bridge plays — the source
+// BRR is not retained. An honest engine therefore takes the source bytes explicitly: a `.spc` ARAM record stream
+// for an SPC session, the extracted `SnesBrrSample` records for a ROM. Decoding the PSX bank back to BRR would be
+// a second conversion, exactly what the user objected to.
+//
+// WHAT THIS SLICE IMPLEMENTS (the next increments named rather than faked):
+//   * eight voices, note-on/note-off scheduling from the plan's tick grid and tempo map;
+//   * BRR decoding through the validated `play::decodeBrr`, with the caller's loop block wrapping the position;
+//   * pitch as the S-DSP's rate: `sourceRate/hostRate * 2^((note - rootKey)/12)`;
+//   * a SECONDS-BASED ADSR envelope from the hub's own ADSR lane (the hub's unit), NOT the S-DSP's rate tables —
+//     the chip-rate envelope is the next increment; a track with no ADSR lane gets a documented default;
+//   * linear interpolation between decoded samples (the DSP's 4-point Gaussian table is the next increment);
+//   * the eight-voice cap: a note with no free voice is COUNTED as dropped (the hardware steals by envelope
+//     priority; the steal policy is the next increment).
+//   * NOT here yet: echo send (`chip::snes::SnesEcho` wiring), noise, pitch modulation, the per-voice volume
+//     registers, pan (a note plays centred; the hub's pan lane is not consumed yet), and the DIR/ARAM reader
+//     (the caller's record set is the seam).
+//
+// The engine is deterministic: same schedule + same sample set -> identical PCM, twice (pinned by its test).
+
+#ifndef AKSEQ_PLAY_SDSP_ENGINE_H
+#define AKSEQ_PLAY_SDSP_ENGINE_H
+
+#include "akseq/hub/hub_score.h"
+#include "akseq/play/hub_schedule.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::play {
+
+// ONE BRR SAMPLE THE ENGINE CAN SOUND, in the caller's numbering: `samples[i]` answers the hub's
+// "psx:smp:i" identity (the projections' sample namespace).
+struct SdspSampleSource {
+  std::span<const std::uint8_t> brr{};  // 9-byte BRR blocks, the end-flagged block last
+  std::size_t loopBlock = 0;            // the DIR loop address, in blocks from brr[0] (ignored when !looped)
+  bool looped = false;
+};
+
+struct SdspEngineConfig {
+  unsigned sampleRate = 44100;  // the host's output rate; the S-DSP's own rate is 32000
+  int maxVoices = 8;            // the S-DSP's eight; configurable so a check can prove the cap
+  std::vector<SdspSampleSource> samples;
+  double masterVolume = 0.5;
+};
+
+struct SdspEngineStatus {
+  std::size_t notesStarted = 0;
+  std::size_t notesDropped = 0;  // no free voice: counted, never silently lost
+  std::size_t notesEnded = 0;
+  std::size_t missingSamples = 0;  // a note whose sample the caller did not supply (counted)
+  std::size_t activeVoices = 0;
+};
+
+class SdspEngine {
+ public:
+  SdspEngine();
+  ~SdspEngine();
+  SdspEngine(const SdspEngine&) = delete;
+  SdspEngine& operator=(const SdspEngine&) = delete;
+
+  // Copies the plan's scheduling data (the caller's HubSchedule may die); the sample spans stay borrowed for the
+  // engine's lifetime, as documented on SdspSampleSource. A named refusal for an unusable plan/config.
+  [[nodiscard]] bool configure(const SdspEngineConfig& config, const HubSchedule& schedule,
+                               std::string* error = nullptr);
+
+  // Rewind to tick 0 with every voice released. The schedule/sample references stay.
+  void reset() noexcept;
+
+  // Render `frames` stereo frames, ADDING into the buffers (the caller mixes stages). Deterministic.
+  void render(float* left, float* right, std::size_t frames) noexcept;
+
+  [[nodiscard]] const SdspEngineStatus& status() const noexcept { return status_; }
+  [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
+  [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
+  [[nodiscard]] std::uint64_t framesRendered() const noexcept { return renderedFrames_; }
+  [[nodiscard]] std::size_t voiceCount() const noexcept;
+
+ private:
+  struct DecodedSample {
+    std::vector<std::int16_t> pcm;
+    std::size_t loopStart = 0;
+    std::size_t loopEnd = 0;
+    bool looping = false;
+    double sourceRate = 32000.0;
+    int rootKey = 60;
+  };
+  struct Voice {
+    bool active = false;
+    std::uint64_t noteId = 0;
+    int sampleIndex = -1;
+    double position = 0.0;  // in decoded samples
+    double step = 1.0;
+    double envelope = 0.0;  // 0..1
+    double gain = 1.0;      // velocity x the track's volume control
+    enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
+    double attackSeconds = 0.001;
+    double decaySeconds = 0.05;
+    double sustainLevel = 0.8;
+    double releaseSeconds = 0.1;
+    double stageSeconds = 0.0;
+  };
+  struct NoteOn {
+    std::uint64_t frame = 0;
+    std::uint64_t noteId = 0;
+    int sampleIndex = -1;
+    double pitch = 60.0;
+    double gain = 1.0;
+    double attackSeconds = 0.001;
+    double decaySeconds = 0.05;
+    double sustainLevel = 0.8;
+    double releaseSeconds = 0.1;
+  };
+  struct NoteOff {
+    std::uint64_t frame = 0;
+    std::uint64_t noteId = 0;
+  };
+
+  void applyEvents(std::uint64_t frameLimit) noexcept;
+  void startNote(const NoteOn& note) noexcept;
+  void releaseNote(std::uint64_t noteId) noexcept;
+  void renderVoice(Voice& voice, float* left, float* right) noexcept;
+
+  SdspEngineConfig config_{};
+  HubSchedule schedule_{};
+  std::vector<DecodedSample> samples_;
+  std::vector<NoteOn> noteOns_;
+  std::vector<NoteOff> noteOffs_;
+  std::vector<Voice> voices_;
+  std::size_t nextNoteOn_ = 0;
+  std::size_t nextNoteOff_ = 0;
+  std::uint64_t renderedFrames_ = 0;
+  SdspEngineStatus status_{};
+};
+
+}  // namespace akseq::play
+
+#endif  // AKSEQ_PLAY_SDSP_ENGINE_H

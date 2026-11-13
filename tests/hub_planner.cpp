@@ -8,9 +8,14 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/hub/document.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/sdsp_engine.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -350,6 +355,134 @@ int main() {
         akseq::hub::projectDocument(lufia, nullptr, lufiaOptions);
     check(!lufiaDocument.projected && lufiaDocument.reason.find("Lufia") != std::string::npos,
           "dispatch: an uncovered family is refused by name, not half-projected");
+  }
+
+  // ---- THE FIRST NATIVE S-DSP RENDERER SLICE (docs/189 P3a) -------------------------------------
+  // The plan's first non-PlayStation consumer: a schedule in, stereo PCM out, with the S-DSP's eight-voice shape.
+  // Pinned: every planned note starts on the sample its instrument region names; the output is finite and
+  // non-silent; the same plan renders identical PCM twice; the eight-voice cap DROPS the ninth note and counts it
+  // (the steal policy is a later increment); a looped BRR sample keeps sounding past its one-shot length.
+  std::printf("== sdsp engine: the plan's first native renderer slice (docs/189 P3a) ==\n");
+  {
+    using akseq::play::SdspEngine;
+    using akseq::play::SdspEngineConfig;
+    using akseq::play::SdspSampleSource;
+
+    std::vector<std::int16_t> pcm(512);
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
+      pcm[i] = static_cast<std::int16_t>(std::lround(
+          12000.0 * std::sin(6.283185307179586 * 220.0 * static_cast<double>(i) / 32000.0)));
+    }
+    const akseq::play::BrrEncodeResult oneShot = akseq::play::encodeBrr(pcm, -1, false);
+    const akseq::play::BrrEncodeResult looped = akseq::play::encodeBrr(pcm, 0, true);
+
+    SdspSampleSource oneShotSource;
+    oneShotSource.brr = oneShot.blocks;
+    SdspEngineConfig engineConfig;
+    engineConfig.sampleRate = 44100;
+    engineConfig.maxVoices = 8;
+    engineConfig.masterVolume = 0.5;
+    engineConfig.samples.push_back(oneShotSource);
+
+    // A small hub: one track, one instrument, one sample, three sequential notes.
+    HubScore hub;
+    hub.timing.ticksPerQuarter = 48;
+    hub.timing.lengthTicks = 96;
+    hub.timing.tempoMap = {{0, 120.0}};
+    HubTrack track;
+    track.id = 0;
+    track.endTick = 96;
+    track.programs = {{0, 0, "psx:art:0"}};
+    track.notes = {{0, 12, 60.0, 1.0}, {24, 12, 60.0, 1.0}, {48, 12, 60.0, 1.0}};
+    hub.tracks.push_back(track);
+    HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+    hub.instruments.push_back(instrument);
+    hub.samples.push_back(
+        HubSample{"psx:smp:0", "ramp", "brr", 32000, 60, 0, 512, HubSampleLoop{0, 0, false}, ""});
+
+    const akseq::play::HubSchedule schedule = akseq::play::scheduleFromHub(hub);
+    SdspEngine engine;
+    std::string engineError;
+    check(engine.configure(engineConfig, schedule, &engineError),
+          "sdsp: the engine configures from a plan: " + engineError);
+    std::vector<float> left(66150, 0.0f);  // 1.5 s at 44.1 kHz
+    std::vector<float> right(left.size(), 0.0f);
+    engine.render(left.data(), right.data(), left.size());
+    check(engine.status().notesStarted == 3 && engine.status().missingSamples == 0,
+          "sdsp: every planned note starts on its resolved sample");
+    double peak = 0.0;
+    bool finiteAll = true;
+    for (const float value : left) {
+      if (!std::isfinite(value)) finiteAll = false;
+      peak = std::max(peak, std::abs(static_cast<double>(value)));
+    }
+    check(finiteAll && peak > 0.001, "sdsp: the engine renders finite, non-silent audio (peak " +
+                                         std::to_string(peak) + ")");
+
+    SdspEngine second;
+    std::string secondError;
+    check(second.configure(engineConfig, schedule, &secondError), "sdsp: a second engine configures");
+    std::vector<float> left2(left.size(), 0.0f);
+    std::vector<float> right2(left.size(), 0.0f);
+    second.render(left2.data(), right2.data(), left2.size());
+    check(left == left2 && right == right2, "sdsp: the same plan renders identical PCM twice (deterministic)");
+
+    // THE EIGHT-VOICE CAP: ten notes at tick 0 -> eight start, two are counted as dropped (no silent loss).
+    HubTrack dense;
+    dense.id = 0;
+    dense.endTick = 48;
+    dense.programs = {{0, 0, "psx:art:0"}};
+    for (int i = 0; i < 10; ++i) dense.notes.push_back(HubNote{0, 48, 60.0, 1.0});
+    HubScore denseHub = hub;
+    denseHub.tracks = {dense};
+    const akseq::play::HubSchedule denseSchedule = akseq::play::scheduleFromHub(denseHub);
+    SdspEngine denseEngine;
+    std::string denseError;
+    check(denseEngine.configure(engineConfig, denseSchedule, &denseError),
+          "sdsp: the dense plan configures");
+    std::vector<float> denseLeft(4410, 0.0f);
+    std::vector<float> denseRight(denseLeft.size(), 0.0f);
+    denseEngine.render(denseLeft.data(), denseRight.data(), denseLeft.size());
+    check(denseEngine.status().notesStarted == 8 && denseEngine.status().notesDropped == 2,
+          "sdsp: the S-DSP's eight-voice cap starts eight and counts the two dropped notes");
+
+    // A LOOPED BRR SAMPLE KEEPS SOUNDING: the one-shot's 512 samples end after ~16 ms, while the looped source
+    // still has energy in the last half-second of the render.
+    SdspSampleSource loopedSource;
+    loopedSource.brr = looped.blocks;
+    loopedSource.looped = true;
+    loopedSource.loopBlock = looped.loopBlock;
+    SdspEngineConfig loopConfig = engineConfig;
+    loopConfig.samples = {loopedSource};
+    HubScore longHub = hub;
+    longHub.tracks[0].notes = {{0, 96, 60.0, 1.0}};
+    SdspEngine loopEngine;
+    std::string loopError;
+    check(loopEngine.configure(loopConfig, akseq::play::scheduleFromHub(longHub), &loopError),
+          "sdsp: the looped-source plan configures");
+    std::vector<float> loopLeft(66150, 0.0f);
+    std::vector<float> loopRight(loopLeft.size(), 0.0f);
+    loopEngine.render(loopLeft.data(), loopRight.data(), loopLeft.size());
+    double lateEnergy = 0.0;
+    double earlyEnergy = 0.0;
+    std::size_t nonzero = 0;
+    for (std::size_t i = 0; i < loopLeft.size(); ++i) {
+      const double magnitude = std::abs(static_cast<double>(loopLeft[i]));
+      if (magnitude > 0.0) ++nonzero;
+      if (i < 2000) earlyEnergy += magnitude;
+      if (i >= loopLeft.size() / 2) lateEnergy += magnitude;
+    }
+    check(lateEnergy > 0.0,
+          "sdsp: a looped BRR sample keeps sounding past its one-shot length (earlyEnergy " +
+              std::to_string(earlyEnergy) + ", lateEnergy " + std::to_string(lateEnergy) + ", nonzero " +
+              std::to_string(nonzero) + ", started " +
+              std::to_string(loopEngine.status().notesStarted) + ", dropped " +
+              std::to_string(loopEngine.status().notesDropped) + ", missing " +
+              std::to_string(loopEngine.status().missingSamples) + ", ended " +
+              std::to_string(loopEngine.status().notesEnded) + ", active " +
+              std::to_string(loopEngine.status().activeVoices) + ")");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

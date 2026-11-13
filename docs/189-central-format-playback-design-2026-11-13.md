@@ -283,6 +283,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   reference those bytes for real). **Next: P3a** — `chip::snes` S-DSP voice/mixer core (BRR streaming from an
   ARAM/DIR or record source, pitch stepping, GAIN envelope from `snes_gain.h`; ADSR/interpolation/echo named as
   the following increments) with its own unit tests, then the engine boundary that consumes the hub plan.
+- **2026-11-13 11:20 — P3a landed: the first NATIVE (non-PlayStation) renderer slice.** `play::SdspEngine`
+  (`core/include|src/play/sdsp_engine.{h,cpp}`, wired into core CMake) sounds a `HubSchedule` with the S-DSP's
+  shape: eight voices, BRR decoding through the validated `play::decodeBrr`, the caller's loop block wrapped in
+  the decoded PCM, pitch `sourceRate/hostRate * 2^((note-rootKey)/12)`, a seconds-based ADSR from the hub's own
+  lane (documented default when a track has none), linear interpolation, tempo-map tick→frame scheduling, and
+  the eight-voice cap with DROPPED notes COUNTED rather than silently lost. The caller supplies the BRR bytes
+  per sample ordinal — the measured input contract from the previous log line. **Verification: `hub_planner`
+  161/161 checks**, including: every planned note starts on its resolved sample; the PCM is finite and
+  non-silent; the same plan renders identical PCM twice; ten simultaneous notes start eight and count two
+  dropped; a looped BRR source keeps sounding past its one-shot length. The energy assertion caught a REAL
+  defect in the first version (the render loop passed the buffer base to every frame, so every sample was added
+  at index 0 — the check's early/late energy split found it; fixed to `left + frame`). **Named gaps for P3b:**
+  the chip-rate envelope tables (ADSR/GAIN modes), the 4-point Gaussian table, echo send via
+  `chip::snes::SnesEcho`, voice stealing by envelope priority, pan, the DIR/ARAM reader, and the session wiring
+  that chooses this engine for SFC output targets (docs/189 D189-2/D189-6).
 
 ## 189.8 Files / insertion points
 
