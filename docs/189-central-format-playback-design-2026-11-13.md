@@ -1420,3 +1420,14 @@ entry, reusing the FF5 event encoder unchanged:
    `decodeFf5SpcSong(..., profile=Sd2)` the result and assert the same note count and the transposed pitch. Also assert
    the refusal sentence for a base that is not SD2. The Suzuki family (`sd2_suzuki_spc_encode.cpp`) is the SECOND
    target and needs its own event-dialect encoder (its driver is not V3-shaped); it stays refused by name until then.
+
+**MEASURED STATUS OF THE PLAN (2026-11-15):** steps 1–2 are CONFIRMED through the shipping API on a real fixture (gate
+B0y: `lengths=15 widths=46` at `$152C`/`$1484`, `tuning=8/adsr=8/slot-adsr=10`, `probeSd2Spc` isSd2), step 3’s header
+is the measured `$1A00` with equal-word candidates, and the start-song pair is now MEASURED over all 69 SD2 fixtures —
+body at ARAM **$0CF1**, loader at **$0D76** (body+**$0x85**), call operand **$061B**, header operand **$1A** — and is
+exposed as `codec::snes::probeSd2SongStart`, gate-asserted. **Remaining measurements before the writer can claim a
+start:** (a) whether `forceFf5StartPath`’s zero-page flags (`dp $C1/$04/$EB/$EC`) have SD2 equivalents (measure on
+fixtures; do not patch unmeasured); (b) the writer’s exact SD2 free-ARAM bounds/capacity (the `$1900` DIR and the echo
+buffer position); (c) whether the SD2 start body has the same SP/register prerequisites as FF5’s (measure by comparing
+the captured state across the corpus). With the pair measured, the redirect decision is now data-backed rather than
+guessed — the writer work is code, not research.
