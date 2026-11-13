@@ -903,6 +903,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   without the re-encoder landing (no silent fabricated export) and fails if the unedited round trip stops preserving the
   commands/notes. **Evidence:** build exit 0 with zero ui warnings, `gate_song_info` **94/94 PASS**, `selftests_all` 20/20.
   **Next: the C writer step (a native re-encoder for the source-byte families), or effect ADD through the hub.**
+  **Packaged:** `dist\8Cetra-337ee803-win64.zip` SHA256
+  `8942C0B39CCE1E2CDC45495D83085EA1787DF9CC194457903CABFD05E952F0AC`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
