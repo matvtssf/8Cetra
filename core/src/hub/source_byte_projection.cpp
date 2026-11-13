@@ -171,6 +171,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int tempoPoints = 0;
   int tempoUnprojected = 0;
   int controlPoints = 0;
+  int programChanges = 0;
   int vibratoPoints = 0;
   int tremoloPoints = 0;
   int pitchPoints = 0;
@@ -204,6 +205,21 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
         case Category::Tie:
           ++ties;
           break;
+        case Category::Control: {
+          // PROGRAM TIMELINE (schema v1, docs/189 P2): these families DO carry an instrument-select command
+          // (N-SPC's vcmd 0x00 is decoded as "ProgramChange"; the other families name their equivalent the
+          // same way when the decoder models it), and its operand byte is the source's own program number.
+          // The program→bank-articulation identity is the playback bridge's mapping, so NO instrument id is
+          // invented here — the report names that resolution gap instead.
+          if (mnemonicOf(event) == "ProgramChange" && event.operandBytes >= 1) {
+            HubProgramChange change;
+            change.tick = event.tick;
+            change.program = event.raw[0];
+            track.programs.push_back(std::move(change));
+            ++programChanges;
+          }
+          break;
+        }
         case Category::Tempo: {
           const std::string_view mnemonic = mnemonicOf(event);
           if (mnemonic == "Tempo") {
@@ -326,7 +342,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   // ---- the report: every projected fact and every named gap ----------------------------------------
   result.report.push_back(label + " projection: " + std::to_string(score.tracks.size()) + " track(s), " +
                           std::to_string(notes) + " note(s), " + std::to_string(tempoPoints) +
-                          " tempo point(s), " + std::to_string(controlPoints) + " control point(s)");
+                          " tempo point(s), " + std::to_string(controlPoints) + " control point(s), " +
+                          std::to_string(programChanges) + " program change(s)");
   if (ties > 0) {
     result.report.push_back(label + " projection: " + std::to_string(ties) +
                             " tie(s) are folded into the preceding note's audible length");
@@ -357,6 +374,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                             " bank articulation(s) projected as instruments/samples; the source BRR bytes are "
                             "transcoded to the PS1 ADPCM the bridge plays (psx_adpcm / 44.1 kHz), and "
                             "encodedBytes carries the recorded source BRR size (0 = unknown)");
+  }
+  if (programChanges > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(programChanges) +
+                            " program change(s) carry the source's own program number; the family's "
+                            "program-to-bank-articulation identity is NOT resolved here (the playback bridge "
+                            "owns that mapping) - named, not fabricated");
   }
   if (percussionNotes > 0) {
     result.report.push_back(label + " projection: " + std::to_string(percussionNotes) +

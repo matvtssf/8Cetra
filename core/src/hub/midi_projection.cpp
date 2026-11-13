@@ -139,6 +139,42 @@ MidiProjectionResult projectMidiImport(const midi::MidiAnalysis& analysis,
       result.score.instruments.push_back(std::move(instrument));
     }
   }
+
+  // ---- the program timeline's identities ------------------------------------------------------
+  // The shared walk fills `programs` from the converted model's 0xA1 events with the PS1 bank namespace. A MIDI
+  // document's instruments are the SoundFont presets projected above, so each change is resolved to the preset
+  // its program names (melodic bank 0 first, then any matching bank) and the id is CLEARED where nothing
+  // matches — a consumer must never follow "psx:art:N" into a bank this document does not have. A program with
+  // no identity keeps its GM number, which is data rather than a fabricated id.
+  int resolvedPrograms = 0;
+  int unresolvedPrograms = 0;
+  for (HubTrack& track : result.score.tracks) {
+    for (HubProgramChange& change : track.programs) {
+      change.instrumentId.clear();
+      if (options.library != nullptr) {
+        const sf2::Sf2File& file = options.library->file;
+        std::size_t match = file.presets.size();
+        for (std::size_t i = 0; i < file.presets.size(); ++i) {
+          if (file.presets[i].program != change.program) continue;
+          if (file.presets[i].bank == 0) {
+            match = i;
+            break;
+          }
+          if (match == file.presets.size()) match = i;
+        }
+        if (match < file.presets.size()) change.instrumentId = presetId(match);
+      }
+      if (change.instrumentId.empty()) {
+        ++unresolvedPrograms;
+      } else {
+        ++resolvedPrograms;
+      }
+    }
+  }
+  result.report.push_back("midi projection: " + std::to_string(resolvedPrograms) +
+                          " program change(s) resolved to a SoundFont preset; " +
+                          std::to_string(unresolvedPrograms) +
+                          " keep their GM program number without an instrument identity");
   return result;
 }
 

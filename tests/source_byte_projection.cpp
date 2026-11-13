@@ -110,6 +110,10 @@ Sequence makeNinSpcSequence() {
     percussion.duration = 8;
     percussion.deltaTime = 8;
     lead.events.push_back(percussion);
+    // PROGRAM TIMELINE (schema v1, docs/189 P2): N-SPC's vcmd 0x00 decodes as "ProgramChange" with the
+    // source's program number in its operand byte. Appended at the end so the note-index expectations above
+    // keep their event positions.
+    lead.events.push_back(makeControl(0, "ProgramChange", 0xE4, 3));
   }
   Track backing;
   backing.endTick = 48;
@@ -275,6 +279,12 @@ int main() {
         "notes: the following tie extends the first note's audible length");
   check(score.tracks[0].notes[0].velocity == 1.0,
         "notes: velocity is the stated hub default, not a fabricated value");
+  // PROGRAM TIMELINE (schema v1, docs/189 P2): the source's own program number reaches the hub; no
+  // instrument id is invented because the family's program→bank mapping belongs to the playback bridge.
+  check(score.tracks[0].programs.size() == 1 && score.tracks[0].programs[0].tick == 0 &&
+            score.tracks[0].programs[0].program == 3 && score.tracks[0].programs[0].instrumentId.empty(),
+        "programs: the N-SPC program change keeps its number and invents no instrument id");
+  check(score.tracks[1].programs.empty(), "programs: a track with no program command gets no assignment");
   check(score.timing.lengthTicks == 96, "timing: the song length covers the longest track end tick");
 
   std::printf("== n-spc projection: effect lanes and echo ==\n");
@@ -326,6 +336,8 @@ int main() {
         "report: the unmeasured vibrato lane is named, not fabricated");
   check(report.find("no per-note velocity") != std::string::npos,
         "report: the missing per-note velocity is stated");
+  check(report.find("program change(s) carry the source's own program number") != std::string::npos,
+        "report: the program→instrument resolution gap is named, not fabricated");
   check(report.find("percussion note") != std::string::npos,
         "report: the percussion notes' schema gap is named");
   check(report.find("hub loop is None") != std::string::npos,

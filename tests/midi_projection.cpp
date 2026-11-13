@@ -99,6 +99,16 @@ akseq::codec::akao::Sequence makeSequence() {
   loopUntil.operand = 2;
   loopUntil.raw = {2, 0, 0};
   lead.events.push_back(loopUntil);
+  // PROGRAM TIMELINE (schema v1, docs/189 P2): the MIDI import writes its Program Changes as 0xA1 events.
+  // Appended at the end so the note-index expectations above keep their event positions.
+  Event programChange;
+  programChange.opcode = 0xA1;
+  programChange.category = Category::Control;
+  programChange.tick = 0;
+  programChange.operandBytes = 1;
+  programChange.raw = {0, 0, 0};
+  programChange.operand = 0;
+  lead.events.push_back(programChange);
   sequence.tracks = {lead};
   sequence.noteCount = 2;
   return sequence;
@@ -220,6 +230,13 @@ int main() {
             score.instruments[1].drumRecords.size() == 1 &&
             score.instruments[1].drumRecords[0].key == 36,
         "library: a bank-128 preset becomes a drum instrument with its keyed record");
+  // PROGRAM TIMELINE (schema v1, docs/189 P2): the base walk's PS1-namespaced id is remapped to the SoundFont
+  // preset the GM program names; the test's preset 0 is the melodic piano preset (bank 0), not the drum preset.
+  check(score.tracks[0].programs.size() == 1 && score.tracks[0].programs[0].program == 0 &&
+            score.tracks[0].programs[0].instrumentId == "sf2:preset:0",
+        "programs: the MIDI program change resolves to the SoundFont preset identity");
+  check(reportText.find("program change(s) resolved to a SoundFont preset") != std::string::npos,
+        "report: the program-identity resolution count is stated");
 
   std::printf("== midi projection: schema round-trip and no-library case ==\n");
   {
@@ -238,6 +255,12 @@ int main() {
     const MidiProjectionResult bare = projectMidiImport(analysis, imported, noLibrary);
     check(bare.score.samples.empty() && bare.score.instruments.empty(),
           "no library: no sample/instrument identities are invented");
+    // WITHOUT A LIBRARY the program change keeps its GM number and carries NO instrument id — the base
+    // projection's bank namespace would point at a bank this document does not have.
+    check(bare.score.tracks[0].programs.size() == 1 &&
+              bare.score.tracks[0].programs[0].program == 0 &&
+              bare.score.tracks[0].programs[0].instrumentId.empty(),
+          "no library: the program change keeps its GM number without an invented instrument identity");
     std::string bareText;
     for (const std::string& line : bare.report) bareText += line + "\n";
     check(bareText.find("no SoundFont library loaded") != std::string::npos,
