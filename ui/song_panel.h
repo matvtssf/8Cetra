@@ -121,6 +121,14 @@ struct SongFacts {
   // `Sequence::diagnostics`, which nothing user-visible read, and the truncation was invisible in the
   // running app.
   QString importNote;
+  // THE CENTRAL FORMAT, VISIBLE (docs/189 item A/B): the session's hub projection for this song - the document the
+  // migration is converging on. `hubRefused` means the family has no adapter yet and is refused by NAME; `hubDetail`
+  // is the English diagnostic report (hub projection + the selected output driver's ledger) on the tooltip.
+  bool hubProjected = false;
+  bool hubRefused = false;
+  int hubTracks = 0;
+  int hubNotes = 0;
+  QString hubDetail;
 };
 
 class SongPanel : public QWidget {
@@ -214,6 +222,10 @@ class SongPanel : public QWidget {
   // reads as a blank field rather than as "nothing to report".
   QLabel* importNote_ = nullptr;
   QWidget* importNoteRow_ = nullptr;
+  // THE CENTRAL FORMAT ROW (docs/189 A/B): the song's hub projection, or the NAMED refusal for a family without an
+  // adapter. Hidden when the session has no hub at all, so an unprojected session is unchanged.
+  QLabel* hub_ = nullptr;
+  QWidget* hubRow_ = nullptr;
 
   // SPU Sample Memory (ARAM) Card
   QFrame* aramCard_ = nullptr;

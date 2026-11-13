@@ -5753,6 +5753,27 @@ void MainWindow::refreshSongPanel() {
     facts.importNote = note;
   }
 
+  // THE CENTRAL FORMAT (docs/189 item A/B): what the session's hub carrier says, with the selected output driver's
+  // fidelity ledger on the tooltip. Shown only when the session attempted a projection: a projected score states its
+  // counts, a family without an adapter says it is refused by name. This is the row that makes the migration visible
+  // to the user (docs/189's whole claim is ONE neutral document between inputs and outputs).
+  if (sessionHubAttempted_) {
+    facts.hubDetail = sessionHubReportForCheck();
+    if (!sessionHubScore_.tracks.empty()) {
+      facts.hubProjected = true;
+      facts.hubTracks = static_cast<int>(sessionHubScore_.tracks.size());
+      for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) {
+        facts.hubNotes += static_cast<int>(track.notes.size());
+      }
+      const QString planner = sessionHubPlannerReportForCheck();
+      if (!planner.isEmpty() && planner != QStringLiteral("<none>")) {
+        facts.hubDetail += QStringLiteral("\n\n") + planner;
+      }
+    } else {
+      facts.hubRefused = true;
+    }
+  }
+
   // THE DRIVER IN FORCE, which is a different fact from `driverId_` above: a ROM import stamps its
   // provenance there ("ff1"/"ff4"), and the Song Info pane's driver row must not show a music system this
   // build cannot play as the one it is in.

@@ -860,6 +860,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `EDF8DB53F7D86AAA6F95A901638FE1B3F974D0D25061328D162B17E95C995EAE`; packaged exe ran `--selftest-project`
   PASS (including the reconciliation check) and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 11:40 — item A/B: the central format is now VISIBLE in Song Info.** The "Sound engine driver" card gains a
+  **"Central Format (Hub)"** row: the session hub carrier's projection counts (`8 / 188`, hint `tracks / notes`), or
+  `no adapter`/`未対応` for a family the hub refuses by name (Lufia). The English diagnostic report — the projection's
+  named gaps plus the SELECTED output driver's fidelity ledger — rides on the tooltip (same rule as the Import Note row),
+  and the row hides when the session has no hub at all. Label, hint and value are catalog entries in BOTH locales
+  (`song.hub`, `song.hub.hint`, `song.hub.projected`, `song.hub.refused`), generated into the catalog at build time.
+  Until now the one neutral document existed only in checks and tooltips; this makes it something the user can SEE for
+  the open song. **Measured:** the gate's new Song Info check reads the pane's own summary line on the SMRPG fixture —
+  `hubProjected=1 hubTracks=8 hubNotes=188` — proving the pane reads the session carrier; the row was **LOOKED AT** in
+  screenshots for both locales (`scratch/hub-rework/hub-row-en2.png` "Central Format (Hub)" 8 / 188, `hub-row-ja2.png`
+  「中央フォーマット（ハブ）」8 / 188); the first version's long localized value wrapped into a narrow column and was
+  shortened before commit — the screenshots are what caught it. **Evidence:** `gate_song_info` **93/93 PASS**,
+  `selftests_all` 20/20, `--ui-strings` PASS en+ja over the regenerated catalog, build exit 0 with zero ui warnings.
+  **Next: effect ADD through the hub, or hub-first edited export (a writer consuming the planned score).**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

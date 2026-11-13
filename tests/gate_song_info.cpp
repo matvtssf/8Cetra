@@ -238,7 +238,15 @@ int main(int argc, char** argv) {
       std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
       return 1;
     }
-    // THE DOCS/159 SEAM ON A REAL DOCUMENT (docs/158 D158-4): project -> hub/editor edit -> SAME-DRIVER effect bake.
+    // THE CENTRAL FORMAT ROW IN SONG INFO (docs/189 item A/B): the pane must show the session carrier's projection
+    // counts, so the migration is visible to the user - not only in a check report.
+    {
+      const QString hubFacts = window.songInfoForCheck();
+      std::printf("  B hub row: %s\n",
+                  qPrintable(hubFacts.mid(hubFacts.indexOf(QStringLiteral("hubProjected=")), 96)));
+      check(contains(hubFacts, "hubProjected=1") && !contains(hubFacts, "hubTracks=0"),
+            "B: the Song Info pane shows the session hub projection's counts", hubFacts.toStdString());
+    }
     // The unedited projection must bake to NO CHANGE (the native anchor must never normalise itself), and the edited
     // projection must change the native effect commands. This is the pipeline the effect-rack tabs will drive.
     {

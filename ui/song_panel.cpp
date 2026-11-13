@@ -623,6 +623,23 @@ void SongPanel::build() {
     importNoteRow_->setVisible(false);
   }
 
+  // ---- THE CENTRAL FORMAT (docs/189 item A/B) ------------------------------------------------------
+  //
+  // The migration's whole claim is that ONE neutral document sits between the inputs and the outputs; this row is where
+  // a user can see it, per song: "projected: N tracks, M notes" for a family the hub covers, or a refusal BY NAME for
+  // one it does not (Lufia today). The English diagnostic report - the projection gaps and the selected output
+  // driver's fidelity ledger - rides on the tooltip, exactly like the import note, and the row disappears when the
+  // session has no hub at all.
+  hub_ = new QLabel(driverBody);
+  hub_->setObjectName(QStringLiteral("songMonoValue"));
+  hub_->setWordWrap(true);
+  hub_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  hubRow_ = addCardDetailRow(driverBodyLayout, "song.hub", hub_, "song.hub.hint");
+  hub_->setVisible(false);
+  if (hubRow_ != nullptr) {
+    hubRow_->setVisible(false);
+  }
+
   // Channel allocation rule
   auto* allocRule = new QLabel(QString::fromStdString(akseq::loc::tr("song.value.allocRule.direct")),
                                driverBody);
@@ -994,6 +1011,24 @@ void SongPanel::refresh() {
     // without reading the sentence.
     importNote_->setStyleSheet(hasNote ? QStringLiteral("color: %1;").arg(caution(theme_).name())
                                        : QString());
+  }
+
+  // 1b2. THE CENTRAL FORMAT ROW: the song's hub projection, or the named refusal. The value is localized and the
+  // counts come from the session's carrier; the English report rides on the tooltip (same rule as the import note).
+  if (hub_ != nullptr) {
+    const bool showHub = facts_.hubProjected || facts_.hubRefused;
+    QString hubText;
+    if (facts_.hubProjected) {
+      hubText = QString::fromStdString(akseq::loc::tr(
+          "song.hub.projected", {{"tracks", std::to_string(facts_.hubTracks)},
+                                 {"notes", std::to_string(facts_.hubNotes)}}));
+    } else if (facts_.hubRefused) {
+      hubText = QString::fromStdString(akseq::loc::tr("song.hub.refused"));
+    }
+    hub_->setText(hubText);
+    hub_->setToolTip(facts_.hubDetail);
+    hub_->setVisible(showHub);
+    if (hubRow_ != nullptr) hubRow_->setVisible(showHub);
   }
 
   // 2. KPI Metrics
@@ -1461,6 +1496,12 @@ QString SongPanel::summary() const {
           .arg(facts_.noteCount)
           .arg(facts_.channelsUsed)
           .arg(facts_.channelsBudget);
+  // THE CENTRAL FORMAT AS RENDERED (docs/189 item A/B): the counts the hub row shows, so a check can prove the pane is
+  // reading the session carrier rather than only that the carrier exists.
+  const QString hub = QStringLiteral(" hubProjected=%1 hubTracks=%2 hubNotes=%3")
+                          .arg(facts_.hubProjected ? 1 : 0)
+                          .arg(facts_.hubTracks)
+                          .arg(facts_.hubNotes);
   // THE CHIP BADGE AS RENDERED. `--report`/`--selftest-ui` read this line, and the chip is the one row that
   // must not disagree with the hardware the budget belongs to: a PS2 song badged "PS1 SPU" is the defect
   // plan 122 §122.2.6's "PS2 chip label" exists to prevent. Read from the LABEL, not from the driver id, so
@@ -1538,7 +1579,7 @@ QString SongPanel::summary() const {
           .arg((importNoteRow_ != nullptr && importNoteRow_->isVisibleTo(const_cast<SongPanel*>(this)))
                    ? 1
                    : 0);
-  return counts + chip + memory + playback + memoryCard + reverb + derived + importNote;
+  return counts + hub + chip + memory + playback + memoryCard + reverb + derived + importNote;
 }
 
 }  // namespace akseq::ui
