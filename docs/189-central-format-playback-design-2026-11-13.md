@@ -956,7 +956,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   anchor still plays, and the plan-equivalence audit proves it is the same document); wiring it into the PS1 Player for
   hub-only documents and into the PS1 writers is the next C/D step. **Evidence:** build exit 0 with zero ui warnings,
   `selftests_all` 20/20. **Next: consume the realized sequence (PS1 writer / Player for hub-only documents), or the
-  source-byte native re-encoder (Phase C).**
+  source-byte native re-encoder (Phase C). **Packaged:** `dist\8Cetra-30ff192a-win64.zip` SHA256
+  `F23AC60238FC962A4B33E90E34F7FEF9DEE65B0B0085533F5AC9FAC2F9A7467A`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
