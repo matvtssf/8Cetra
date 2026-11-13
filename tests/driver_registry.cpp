@@ -14,6 +14,9 @@
 // For the SPC-writer check: every id `isSnesWriterDriverId` names must register a real writer, read
 // from the output registry itself.
 #include "akseq/driver/registry.h"
+// For the per-writer HUB PLANNER coverage: every registered writer must be plannable through the one target planner
+// (docs/189 item C/F) with a complete fidelity ledger.
+#include "akseq/hub/planner.h"
 
 #include <cstdio>
 #include <string>
@@ -809,6 +812,57 @@ int main() {
   Check(akseq::driver::outputDriverById("ff9") != nullptr &&
             akseq::driver::outputDriverById("ff9")->wantsDriverBase(),
         "the FF9 writer declares that it needs a driver base");
+
+  // ---- EVERY WRITER IS PLANNABLE THROUGH THE ONE HUB PLANNER (docs/189 item C/F) -----------------------------
+  // The migration's output half is "the hub plan reaches the writer's target". The planner is target-table driven, so
+  // the first cross-module proof is that EVERY registered writer id can be planned from a hub score: the plan names
+  // that target and its fidelity ledger passes `auditFidelityLedger`. A writer that cannot even be planned is a
+  // coverage hole in F's table, and this prints which ones.
+  {
+    akseq::hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 48;
+    akseq::hub::HubTempoPoint tempo;
+    tempo.tick = 0;
+    tempo.bpm = 120.0;
+    score.timing.tempoMap.push_back(tempo);
+    akseq::hub::HubMeterPoint meter;
+    meter.tick = 0;
+    meter.numerator = 4;
+    meter.denominator = 4;
+    score.timing.meterMap.push_back(meter);
+    akseq::hub::HubTrack track;
+    track.id = 0;
+    track.endTick = 48;
+    akseq::hub::HubNote note;
+    note.startTick = 0;
+    note.durationTicks = 24;
+    note.pitch = 60.0;
+    note.velocity = 1.0;
+    track.notes.push_back(note);
+    score.tracks.push_back(track);
+    std::size_t plannable = 0;
+    std::size_t lossesNamed = 0;
+    for (const akseq::driver::OutputDriver* driver : outputDrivers) {
+      if (driver == nullptr || driver->id().empty()) continue;
+      const std::string id(driver->id());
+      const akseq::hub::PlannedScore planned = akseq::hub::planHubScore(score, id);
+      const akseq::hub::LedgerAudit audit = akseq::hub::auditFidelityLedger(score, planned);
+      bool namesTarget = false;
+      for (const std::string& line : planned.report) {
+        if (line.find("target '" + id + "'") != std::string::npos) namesTarget = true;
+      }
+      plannable += namesTarget ? 1 : 0;
+      for (const akseq::hub::PlannerEntry& entry : planned.ledger) {
+        if (entry.support != "native" && entry.support != "translated") ++lossesNamed;
+      }
+      Check(namesTarget && audit.complete,
+            (std::string("writer '") + id + "' is plannable through the hub planner with a complete ledger").c_str());
+    }
+    std::printf("  hub planner coverage: %zu of %zu writer(s) plannable, %zu loss(es) named\n", plannable,
+                outputDrivers.size(), lossesNamed);
+    Check(plannable == outputDrivers.size(), "every registered writer is plannable through the hub planner");
+  }
 
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");

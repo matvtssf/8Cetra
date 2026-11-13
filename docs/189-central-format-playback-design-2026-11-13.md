@@ -879,6 +879,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   screenshotted and LOOKED AT (`scratch/hub-rework/dist-hub-row.png`, "Central Format (Hub)" 8 / 188) and
   `--ui-strings` PASSED in en and ja.
 
+- **2026-11-14 11:55 — item C/F: every registered writer is proven PLANNABLE through the one hub planner.** `driver_registry`
+  now builds a minimal hub score (tempo, meter, one track with one note) and plans it through `hub::planHubScore` for
+  **every registered output driver**, then runs `auditFidelityLedger` on each: every writer must produce a plan whose
+  report names that target and whose audit is complete, and the test prints
+  `hub planner coverage: 19 of 19 writer(s) plannable, 17 loss(es) named`. This pins the output half's contract for the
+  FULL 19-writer registry in a fixture-free ctest — the planner was previously exercised only on the S-DSP families in
+  `gate_song_info` — so a newly registered writer cannot silently be un-plannable. Lufia is a useful case: refused by the
+  hub ADAPTER (source side) but still plannable as an OUTPUT target. **Evidence:** `driver_registry` all checks passed,
+  build exit 0 with zero ui warnings. **Next: a writer CONSUMING the planned score (the edited-export step), or effect
+  ADD through the hub.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
