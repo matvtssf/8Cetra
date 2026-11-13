@@ -1036,7 +1036,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   structure remain NOT realized (named in its report), so an edited PS1 export is note/tempo-accurate but not
   effect-complete yet; and the SPC (source-byte) writers still refuse an edited document by name (Phase C re-encoder
   pending). **Next: extend the realization with the level/echo lanes (so an edited PS1 export is effect-complete), or the
-  Phase C re-encoder.**
+  Phase C re-encoder. **Packaged:** `dist\8Cetra-1e1706cd-win64.zip` SHA256
+  `76AE520E79F2A117890CDE61C1A3740EFED0DB616E4B6DC5889B303FA15DA522`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
