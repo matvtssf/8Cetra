@@ -57,6 +57,13 @@ class SongListDialog : public QDialog {
   // (docs/124 D1).
   enum class Mode { Folder, Rom, Nes, Iso, N64 };
 
+  // WHICH SOURCE THIS LIST'S ROWS COME FROM. The shell's preview dispatch asks THIS and not the loaded
+  // session: a folder list raised over an N64/SNES-ROM/disc session carries that folder's own files, and
+  // auditioning the session's catalogue instead is the 2026-11-13 report ("when I load the folder for
+  // XGPSX, I'm hearing zelda music") — the same click previewed the right file after a restart, when no
+  // N64 session was loaded. The mode is fixed at construction, so this accessor cannot go stale.
+  [[nodiscard]] Mode mode() const noexcept { return mode_; }
+
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
   // FOLDER MODE. `currentRow` selects the row matching the loaded song (-1 for none).

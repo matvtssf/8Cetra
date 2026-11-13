@@ -541,9 +541,11 @@ Notes that the table alone hides (all [C], addresses in the round artefact):
   that bank by id (`T+0x25`/`T+0x2C`); `0xFC` does both (2 bytes); the default bank comes from the
   SMD header. `0x9C`/`0x9D`/`0x9E` are game-side bank load/stop/cross-jump (resident game module,
   zero-filled in many images; unused by the corpus).
-* **Percussion** `0xAE`/`0xAF` toggle `T+0x00` bit 4; in percussion mode a note's velocity indexes
-  the 4-byte drum entry table (`S+0x0C`), whose entry is `[program, pitch key, pan/?, volume]`
-  (§6.3). `0xB2`/`0xB3` manual key-on/off; `0xFF` waits for ENVX to reach zero before stopping.
+* **Percussion** `0xAE`/`0xAF` toggle `T+0x00` bit 4; in percussion mode the note's **KEY**
+  (`octave*12 + d/19`, the value the note handler passes the voice path in `$a2`) indexes the 4-byte drum
+  entry table (`S+0x0C`), whose entry is `[program, pitch key, pan/?, volume]` (§6.3, §7.10 — the status
+  byte is a plain velocity and is NOT the selector; a key with no kit entry reads a zeroed slot, i.e. a
+  silent key-on). `0xB2`/`0xB3` manual key-on/off; `0xFF` waits for ENVX to reach zero before stopping.
 
 ### 6.3 WDS sample banks, instruments, samples and percussion
 
@@ -592,12 +594,15 @@ own bank in one song (measured: 209 and 125 play both; 103/104 use one). Traces 
 embedded" does **not** mean 2 banks played — 103 (banks 38+50) plays only 50 in 20 s [M].
 
 **Percussion table** [M]/[C]: 23 files, 147 records; count at SMD `+0x15`, pointer at `+0x20`,
-5-byte records, track data begins at `ptr + count*5`. Record = `[note selector, instrument
+5-byte records, track data begins at `ptr + count*5`. Record = `[note answered, instrument
 index, pitch/key byte (60 = unity), pan (0x78 in all 147), volume 0..127]`; the driver's loader
-(`0x8003b0ac`) packs bytes 1–4 into a u32 indexed by the MIDI note, and the percussion note-on
-(`0x8003cc84`) reads instrument, pitch-key and volume from it (**the pan byte is not read in
-note-on**). Kit notes span 44..60; **kits may reference bank-38 articulations regardless of the
-track's default bank** (measured in 114, 125, 209), so a model must keep the kit→bank association.
+(`0x8003b0ac`) packs bytes 1–4 into a u32 at `runtime_table + record.note*4`, and the percussion note-on
+(`0x8003cc84`) reads instrument, pitch-key and volume from `runtime_table + key*4`, where `key` is the
+note's KEY (`octave*12 + d/19`, computed at `0x8003c79c-0x8003c7d0`) — the status byte is stored as
+velocity and is not the index; a key with no record reads the zeroed slot (instrument 0, volume 0, a silent
+key-on) (**the pan byte is not read in note-on**). Kit notes span 44..60; **kits may reference bank-38
+articulations regardless of the track's default bank** (measured in 114, 125, 209), so a model must keep
+the kit→bank association.
 
 **Flattening for the model** [D]: keep the source identity `(bank id, instrument index)` with a
 per-track bank-state cell (this is exactly what `0xAC`/`0xFE`/`0xFC` update); build one model
@@ -805,14 +810,26 @@ same mechanism as AKAO's slur (`0xCC`/`0xCD`), so the conversion is direct for F
 
 ### 7.10 Percussion `0xAE`/`0xAF`
 
-In percussion mode a note's **status byte (velocity) indexes the drum table**, and the note's key
-and program are ignored; one drum entry = one instrument record + written pitch + written
-velocity. Measured on 119 (percussion count 4): notes with a constant status byte all give
-**SSA 9216, PITCH 5424** regardless of key 60..67 or `ac` program change; `af` restores the
-melodic program [M]. The kit table is decoded in §6.3 (record `[note, instrument, pitch key, pan,
-volume]`; the driver reads instrument/pitch/volume, not the pan byte). **AKAO:** `0xEC`/`0xED` or
-`FE 04/05` cannot carry a per-key kit from another engine; bake drums as `A1` programs (audibly
-correct) and report the drum-mode events.
+In percussion mode the note's **KEY** (`octave*12 + d/19`) indexes the drum table and the note's program is
+ignored; one entry = one instrument record + written pitch + written velocity, read from the record's bytes
+1–4. The **status byte is a plain velocity** and is not the selector: the note handler stores it as velocity
+(`T+0x6C`/`0x76`) and hands the computed KEY in `$a2` to the percussion note-on (`0x8003CC84`), which masks
+it and indexes `runtime_table + key*4`; the loader (`0x8003B0AC`) wrote each record at
+`runtime_table + record.note*4`. A key with no record reads the zeroed slot: instrument 0, pitch 0,
+volume 0 — a silent key-on.
+
+**[Correction, 2026-11-13]** This section previously claimed the *status byte* selects the drum, citing the
+measurement quoted below. That measurement used synthetic percussion notes whose KEYS were 60..67, which
+119's four-entry kit (records at notes 50/52/53/55) does not contain: every one of them read the same
+zeroed slot, so the constant **SSA 9216, PITCH 5424** output is evidence of the zeroed slot, not of
+velocity selection. Re-measured on the corpus: **749/749** of 119's percussion notes have a KEY equal to a
+kit record's note byte (50×121, 52×561, 53×56, 55×11), and matching by status byte instead coincides with a
+record in only 56/749; across all 23 kits the key match is complete except one note each in 108a/108b (key
+76, no record — silent). Consequence for the importer: select the record whose `note` equals the note's
+KEY; a key with no record is a silent key-on, counted, never clamped onto another record.
+
+**AKAO:** `0xEC`/`0xED` or `FE 04/05` cannot carry a per-key kit from another engine; bake drums as `A1`
+programs (audibly correct) and report the drum-mode events.
 
 ### 7.11 Loops and control flow
 
@@ -1275,7 +1292,7 @@ the model without a row in §12.2 would be an incomplete deliverable — there i
 | U-3 | **`0xD6` key-slide duration/step law** — the PITCH sweep is measured, its duration source is not located. | §7.5 [M]/[U] | disassembly of the flag-bit-2 post-processing path, or a sweep of the follow-on note lengths |
 | U-4 | **`0xC9`/`0xCA` musical meaning** (the two "mode" ADSR operations) — register deltas are exact; which envelope parameter they name is inferred. | §7.6 [M]/[U] | the same trace against an instrument whose envelope fields are all distinct |
 | U-5 | **The musical tempo constant.** `BPM = 1.2236·t` with `C ≈ 45,050 ± 350`; the driver-side base at `seq+0x66` is not in the SMD header. The VGMTrans constant (`1.1743·t`) is 4% low. | §7.8 [M] | a long very-slow trace (t = 32) to tighten C; then state C exactly |
-| U-6 | **Percussion table → drum mapping.** The WDS workstream decoded the 5-byte records and the loader, and the tracer proved key/program are ignored and the *status byte* selects the drum; the exact entry→(SSA,PITCH,ADSR,level) law across all 23 kits is not fully traced. | §6.3, §7.10 [M]/[U] | one trace per kit on a song that uses it (104/111/216) |
+| U-6 | **Percussion table → drum mapping.** **CLOSED 2026-11-13** (the only correction needed was the selector): the loader (`0x8003B0AC`) writes `runtime_table[record.note]` and the note-on (`0x8003CC84`) indexes it with the note's KEY; the "status byte" claim in §7.10 was a zeroed-slot misread and is corrected there. The entry→(SSA,PITCH,ADSR,level) law is the record's own bytes (instrument/pitch/volume; pan unread). | §6.3, §7.10 [M] | — |
 | U-7 | **`0xA9 SET62` and `0xAD DETUNE`** write track bytes with no consumer found in the driver region; `0xB8` writes sequence bytes then calls the game's SE manager. | §6.2 [C]/[U] | a wider xref search (the game-side module is not in the PSF image) |
 | U-8 | **Loop-replay convention.** Our decoder stops at the first infinite-loop wrap; VGMTrans emits one more iteration (10 songs differ in total count, all tails; every onset matches). 202 track 1 goes one short repeat *further* than VGMTrans. | §9 [M] | one synthetic infinite-loop probe traced through the real driver to a stop, defining the model's unroll rule |
 | U-9 | **Two songs have 25 tracks and the SPU has 24 voices.** How the driver maps 25 track structs onto voices (voice number = track index in `0xAA`/allocator path) is not fully traced; the model does not need it, bit-exact voice assignment would. | §4, §8 [M]/[U] | the allocator path `0x8003EF04` traced with a 25-track synthetic song |

@@ -186,6 +186,28 @@ struct PercussionTable {
   std::vector<Record> records;
 };
 
+// THE PERCUSSION KIT IS INDEXED BY THE NOTE, NOT BY THE RECORD'S POSITION IN THE TABLE.
+//
+// The driver's loader (0x8003B0AC) stores each 5-byte record at `runtime_table + record.note*4`, and the
+// percussion note-on (0x8003CC84) reads `runtime_table + note*4`, where `note` is the note's KEY: the
+// note handler computes `octave*12 + data/19` (0x8003C79C-0x8003C7D0) and passes it to the percussion
+// path in `$a2` (0x8003CC90 masks it and shifts by 2). Byte 0 of a record is therefore the MIDI note the
+// drum answers to, and the records are NOT stored in note order (measured: 104's kit is
+// 52,51,55,53,50,49,47,45; docs/118 §6.3). A positional lookup (the first version used
+// `min(velocity, count-1)`) collapses many keys onto one record — measured on XGPSX/119 Stage of Death:
+// all 749 percussion notes became the kit's LAST record (note 55 = bank 38 program 10), which is the
+// user's "bank 38 program 10 is playing for all the drums".
+//
+// A key the kit has no record for reads the zeroed runtime slot: instrument 0, pitch byte 0, volume 0 —
+// a key-on at volume 0, i.e. silence (measured: docs/118 §7.10's constant-status synthetic notes all
+// produced the same SSA and an inaudible level).
+const PercussionTable::Record* percussionRecordFor(const PercussionTable& kit, int noteKey) {
+  for (const PercussionTable::Record& record : kit.records) {
+    if (record.note == noteKey) return &record;
+  }
+  return nullptr;
+}
+
 void composeAdsr(WdsInstrument& instrument) {
   const std::uint8_t ar = static_cast<std::uint8_t>(instrument.rateWord & 0x7F);
   const std::uint8_t dr = static_cast<std::uint8_t>((instrument.rateWord >> 8) & 0x0F);
@@ -963,7 +985,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       }
       out.stats.note("percussion: " + std::to_string(percussion.count) +
                      "-record kit decoded (record = note, instrument, pitch key, pan, volume; the driver "
-                     "selects the record by the note's velocity byte)");
+                     "keys the kit by the record's NOTE byte, which is matched against the note's KEY)");
     }
   }
 
@@ -1077,9 +1099,13 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     for (const RawEvent& event : track.events) {
       if (event.kind == RawKind::Note) {
         if (percussionOn && !percussion.records.empty()) {
-          const std::size_t entry = std::min<std::size_t>(
-              event.velocity, percussion.records.size() - 1);
-          const int instrument = percussion.records[entry].instrument;
+          // THE NOTE KEY SELECTS THE KIT RECORD WHOSE NOTE BYTE IT EQUALS: the driver's loader (0x8003B0AC)
+          // writes `runtime_table[record.note]` and the percussion note-on (0x8003CC84) reads
+          // `runtime_table[key]`. The clamped ordinal read here was the bug: every kit hit folded onto the
+          // last record, so one instrument sounded for all drums (119: all 749 notes = bank 38 program 10).
+          const PercussionTable::Record* record = percussionRecordFor(percussion, event.key);
+          if (record == nullptr) continue;  // zeroed runtime slot = a silent key-on; no program to add
+          const int instrument = record->instrument;
           std::uint32_t kitBank = bankId;
           if (instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
               banks.count(kSharedBankId) != 0) {
@@ -1200,7 +1226,9 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       }
       const auto it = programIndex.find(ProgramKey{kitBank, record.instrument});
       codec::akao::SourceDrumRecord drum;
-      drum.key = static_cast<int>(i);
+      // THE KEY THE SEQUENCE WRITES TO PLAY THIS PIECE — the record's own note byte, matched against the
+      // note KEY by the driver (not a position in the table, and not its index in this vector).
+      drum.key = static_cast<int>(record.note);
       drum.art = it == programIndex.end() ? -1 : static_cast<int>(it->second);
       drum.relUnity = record.pitchKey;
       drum.attenuation = 127 - std::min(127, static_cast<int>(record.volume));
@@ -1222,6 +1250,10 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   // ---- convert every track ----------------------------------------------------------------------
   std::map<std::uint8_t, int> unknownOpcodeCounts;
   int percussionKitsUsed = 0;
+  // WHICH BAKED PROGRAMS THE KIT NOTES SELECTED (distinct arts). The defect this counts: reading the kit as
+  // a position table made every drum select the LAST record, so this stayed 1 for every kit song (119 has
+  // 4 records and must select 4 distinct programs; it reported 1 before the 2026-11-13 fix).
+  std::vector<int> percussionArtsSeen;
   for (std::uint8_t ti = 0; ti < trackCount; ++ti) {
     const RawTrack& raw = tracks[ti];
     codec::akao::Track modelTrack;
@@ -1268,22 +1300,37 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         int key = event.key;
         int velocity = event.velocity;
         if (percussionOn && !percussion.records.empty()) {
-          const std::size_t entry = std::min<std::size_t>(event.velocity, percussion.records.size() - 1);
-          const PercussionTable::Record& record = percussion.records[entry];
-          std::uint32_t kitBank = bankId;
-          if (record.instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
-              banks.count(kSharedBankId) != 0) {
-            kitBank = kSharedBankId;
+          // THE NOTE KEY IS THE KIT SELECTOR, matched against the record's note byte. A key the kit has no
+          // record for reads the driver's ZEROED runtime slot (instrument 0, pitch byte 0, volume 0): the
+          // note is still emitted — the model's note count is a contract — but silent, and counted rather
+          // than folded onto another drum.
+          const PercussionTable::Record* record = percussionRecordFor(percussion, event.key);
+          if (record == nullptr) {
+            ++out.stats.percussionUnmatched;
+            ++out.stats.percussionNotes;
+            key = 0;
+            velocity = 0;
+            art = lastArt >= 0 ? lastArt : 0;
+          } else {
+            std::uint32_t kitBank = bankId;
+            if (record->instrument >= static_cast<int>(banks.at(kitBank).instruments.size()) &&
+                banks.count(kSharedBankId) != 0) {
+              kitBank = kSharedBankId;
+            }
+            const auto it = programIndex.find(ProgramKey{kitBank, record->instrument});
+            art = it == programIndex.end()
+                      ? 0
+                      : static_cast<int>(std::distance(
+                            programOrder.begin(),
+                            std::find(programOrder.begin(), programOrder.end(), it->first)));
+            key = static_cast<int>(record->pitchKey);
+            velocity = static_cast<int>(record->volume);
+            ++out.stats.percussionNotes;
+            if (std::find(percussionArtsSeen.begin(), percussionArtsSeen.end(), art) ==
+                percussionArtsSeen.end()) {
+              percussionArtsSeen.push_back(art);
+            }
           }
-          const auto it = programIndex.find(ProgramKey{kitBank, record.instrument});
-          art = it == programIndex.end()
-                    ? 0
-                    : static_cast<int>(std::distance(
-                          programOrder.begin(),
-                          std::find(programOrder.begin(), programOrder.end(), it->first)));
-          key = static_cast<int>(record.pitchKey);
-          velocity = static_cast<int>(record.volume);
-          ++out.stats.percussionNotes;
         } else {
           const auto it = programIndex.find(ProgramKey{bankId, std::clamp(program, 0, 255)});
           art = it == programIndex.end() ? 0 : static_cast<int>(std::distance(
@@ -1730,6 +1777,11 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                      });
   }
 
+  // THE KIT'S OWN TALLY, before the report is written: how many distinct programs the drum notes selected
+  // (the number the old position-indexed read collapsed to 1) and how many note keys the kit had no record
+  // for.
+  out.stats.percussionPrograms = static_cast<int>(percussionArtsSeen.size());
+
   // ---- sequence identity and report --------------------------------------------------------------
   out.sequence.offset = smd.offset;
   out.sequence.vma = smd.vma;
@@ -1800,6 +1852,26 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                  std::to_string(out.stats.sampleBytes) + " bytes), " +
                  std::to_string(out.stats.programSwitches) + " baked program changes, " +
                  std::to_string(out.stats.bankSwitches) + " bank selections folded into the program map");
+  if (!percussion.records.empty()) {
+    // THE KIT'S SELECTOR TABLE AND WHAT EACH DRUM SOUNDED, printed because the per-note mapping is the
+    // thing that went wrong and was invisible: reading the kit as a position-indexed table made every drum
+    // play the last record's instrument (2026-11-13: "bank 38 program 10 is playing for all the drums").
+    // "note->instrument" is the record's own two selector bytes; a reader can check a render against it
+    // without decoding the SMD again.
+    std::string kitSelectors;
+    for (const PercussionTable::Record& record : percussion.records) {
+      if (!kitSelectors.empty()) kitSelectors += ", ";
+      kitSelectors += std::to_string(record.note) + "->" + std::to_string(record.instrument);
+    }
+    out.stats.note("percussion: " + std::to_string(percussion.records.size()) +
+                   "-record kit keyed by note [" + kitSelectors + "]; " +
+                   std::to_string(out.stats.percussionNotes) + " note(s) selected " +
+                   std::to_string(out.stats.percussionPrograms) + " distinct baked program(s)" +
+                   (out.stats.percussionUnmatched > 0
+                        ? ", " + std::to_string(out.stats.percussionUnmatched) +
+                              " note key(s) had no kit record (silent key-on, named, not clamped)"
+                        : ""));
+  }
   if (out.stats.loops > 0) {
     out.stats.note("loops: " + std::to_string(out.stats.loops) +
                    " infinite loop pair(s) emitted as C8/CA (the source's finite repeats were unrolled)");

@@ -81,6 +81,15 @@ struct XgImportStats {
   int tremoloCommands = 0;
   int panLfoCommands = 0;
   int percussionNotes = 0;
+  // THE KIT's SELECTOR IS THE RECORD'S NOTE BYTE, MATCHED TO THE NOTE'S KEY — NOT THE RECORD'S POSITION IN
+  // THE TABLE (driver loader 0x8003B0AC / percussion note-on 0x8003CC84; docs/118 §6.3). `percussionPrograms`
+  // is how many DISTINCT baked programs those notes selected, and `percussionUnmatched` counts notes whose
+  // KEY has no kit record (the driver's table reads a zeroed slot: a silent key-on, named in the report
+  // rather than clamped onto the last record). On 119 Stage of Death the kit is notes 50/52/53/55 -> bank 38
+  // instruments 7/9/6/10, so a correct import uses 4 programs; the old position-indexed code used 1 for
+  // every drum (the user's 2026-11-13 "bank 38 program 10 is playing for all the drums").
+  int percussionPrograms = 0;
+  int percussionUnmatched = 0;
 
   int droppedEvents = 0;
   int unknownCommands = 0;

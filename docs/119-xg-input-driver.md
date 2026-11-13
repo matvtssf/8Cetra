@@ -46,7 +46,21 @@ sample start, fine/semitone tuning, ADSR rate word, mode word). Sample bodies ar
 PSX ADPCM through the existing `codec::psx::buildPsxBank`, so the bank keeps the source's loop flags and
 loop offsets. The shared bank (id 38) is resolved when a song's own bank does not hold the instrument
 (percussion kits in particular). Percussion is the 5-byte record table: the kit is selected by the note's
-velocity byte, and the records are baked as programs (`A1`), including the shared-bank fallback.
+**KEY** (`octave*12 + d/19`) matched against the record's `note` byte, and the records are baked as
+programs (`A1`), including the shared-bank fallback.
+
+**[Correction, 2026-11-13]** This paragraph said the kit was "selected by the note's velocity byte". That
+was the docs/118 §7.10 misreading of a zeroed-slot trace (§7.10 now carries the correction and the
+disassembly addresses: loader `0x8003B0AC` writes `runtime_table[record.note]`, note-on `0x8003CC84` reads
+`runtime_table[key]`). The implemented importer had followed the wrong wording and used the status byte as
+an ORDINAL into the record vector, so every drum hit clamped onto the last record — on
+`119 Stage of Death` all 749 drum notes played bank 38 instrument 10 (record 4 of 4), the user's
+2026-11-13 report "#6 bank 38 program 10 is playing for all the drums". The importer now matches the
+record's `note` byte against the note KEY; a key with no record reads the driver's zeroed slot and becomes
+a named silent key-on (counted, never clamped). Measured after the fix: 119 reports 11 articulations /
+11 samples / 149,008 bytes and `percussion: 4-record kit keyed by note [50->7, 52->9, 53->6, 55->10];
+749 note(s) selected 4 distinct baked program(s)`; `tests/xg_import.cpp` pins the selector table, the
+distinct-program counts and the two corpus keys that have no kit record (108a/108b, key 76).
 
 ## 3. What each source family becomes in the model
 

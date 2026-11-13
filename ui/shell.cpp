@@ -14005,8 +14005,25 @@ void MainWindow::previewPlaySong(int row) {
   // number: an Effects-tab row 3 and a Music-tab row 3 are different songs and both say so.
   const akseq::collection::CatalogSong* picked = selectedCatalogSong();
 
+  // WHICH FAMILY'S ROWS THIS PREVIEW CAME FROM — THE DIALOG'S OWN MODE, NOT WHATEVER SESSION IS LOADED.
+  //
+  // The branches below each build their sandbox Player from a DIFFERENT catalogue (the NES ROM's tracks,
+  // the N64 set's Sequence blobs, a SNES ROM's songs, a disc's catalogue). Which catalogue the ROW INDEX
+  // belongs to is decided by the list the user clicked in, and while a Song List dialog is open that list is
+  // the dialog's: a Folder list raised over an N64 session carries .psf/.spc files, not set rows. The old
+  // dispatch keyed those branches on `isN64SetOpen()`/`snesSongs_`/`isIsoDiscOpen()` alone, so with a Zelda
+  // N64 source loaded, clicking an XGPSX row auditioned `n64Songs_[row]` — the user's 2026-11-13 report
+  // ("when I load the folder for XGPSX, I'm hearing zelda music"), and the same click previewed the XGPSX
+  // file correctly after a restart, when no N64 session was loaded. The row's own family decides; the
+  // session only answers when no dialog is open (the Songs tab, which lists the session's own catalogue).
+  const bool rowsFromDialog = activeSongListDialog_ != nullptr;
+  const SongListDialog::Mode rowMode =
+      rowsFromDialog ? activeSongListDialog_->mode() : SongListDialog::Mode::Folder;
+  // A branch may run when no dialog is open (the Songs tab) or when the open dialog lists that family.
+  const auto rowsAre = [&](SongListDialog::Mode mode) { return !rowsFromDialog || rowMode == mode; };
+
   // 1. NES ROM mode
-  if (isNesRomOpen()) {
+  if (isNesRomOpen() && rowsAre(SongListDialog::Mode::Nes)) {
     const int nesIndex = picked != nullptr ? picked->sourceIndex : row;
     const bool nesEffect =
         picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
@@ -14068,7 +14085,7 @@ void MainWindow::previewPlaySong(int row) {
   // fallback when the set's bank did not build). WITHOUT THIS BRANCH a single click on an N64 row fell
   // through to the folder-file preview, whose row number names a different file — the user's "when I go to
   // the song list, no song plays". This is the preview twin of `openN64Song`/`openN64SoundEffect`.
-  if (isN64SetOpen()) {
+  if (isN64SetOpen() && rowsAre(SongListDialog::Mode::N64)) {
     const int n64Index = picked != nullptr ? picked->sourceIndex : row;
     const bool n64Effect =
         picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
@@ -14134,7 +14151,7 @@ void MainWindow::previewPlaySong(int row) {
   }
 
   // 2. SNES ROM mode
-  if (!snesSongs_.empty()) {
+  if (!snesSongs_.empty() && rowsAre(SongListDialog::Mode::Rom)) {
     const int snesIndex = picked != nullptr ? picked->sourceIndex : row;
     const bool snesEffect =
         picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
@@ -14272,7 +14289,7 @@ void MainWindow::previewPlaySong(int row) {
   //     (sequence in the 0x801d0000 slot, the disc's own INSTR tables at their measured offsets), so the
   //     preview runs the ordinary FF7 path: `AkaoBank::find` on the image, the session's target rules, the
   //     same sandbox Player. A disc row therefore previews exactly what opening it plays.
-  if (isIsoDiscOpen()) {
+  if (isIsoDiscOpen() && rowsAre(SongListDialog::Mode::Iso)) {
     // THE SECOND DISC FAMILY (FF6 PSX / Chrono Trigger PSX): its catalogue rows are refs into the SNTp
     // scan, so they must never reach the FF7 decode below. A PSX row previews through the SAME import the
     // open path runs; a SNES row previews through the embedded cartridge's own driver, the same recipe the
@@ -15876,6 +15893,74 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                           : " FAIL: the preview dropped the source's pitch laws (an S-DSP source must "
                             "preview with the driver's additive slide and PMON, and a non-S-DSP source must "
                             "not claim them)"));
+  }
+
+  // ---- A FOLDER LIST RAISED OVER A SPECIAL SESSION PREVIEWS THE FOLDER'S ROWS (2026-11-13) ----------
+  //
+  // The user's report: "I loaded the Zelda N64 rom ... and when I load the folder for XGPSX, I'm hearing
+  // zelda music ... If I close and reopen it plays the XGPSX music." `previewPlaySong` used to key its
+  // branches on the loaded SESSION (`isN64SetOpen()` and friends), so a Folder dialog opened over the N64
+  // source auditioned `n64Songs_[row]`; after a restart, with no N64 session, the same click previewed the
+  // clicked XGPSX file. This reconstructs that state — an N64 source loaded, a Folder-mode SongListDialog
+  // over XGPSX, that dialog active while the row is previewed — and pins the sandbox Player's OWN tempo:
+  // the row must sound the XG file, not the N64 song the old dispatch played. The XG tempo is measured
+  // through the shipping open path first, so the pin is not a constant copied from a document; the N64
+  // catalogue's row of the same index is auditioned too (no dialog: the Songs-tab path, which must keep
+  // using the session) and its measured tempo is printed so a reader can see the two answers differ.
+  if (std::filesystem::exists("Zelda64N64/01 Title Theme.miniusf") &&
+      std::filesystem::exists("XGPSX/119 Stage of Death.psf")) {
+    const std::filesystem::path xgPath("XGPSX/119 Stage of Death.psf");
+    QString openError;
+    const bool xgOpened = openSong(akseq::ui::pathText(xgPath), &openError);
+    const double xgBpm = xgOpened ? playback_.bpmAtPlayhead() : 0.0;
+    const bool n64Opened =
+        openN64FileForCheck(std::filesystem::path("Zelda64N64/01 Title Theme.miniusf"), -1, &openError);
+    setSongFolder(std::filesystem::path("XGPSX"));
+    const auto sessionFolderRows = folderSongPaths();
+    int xgRow = -1;
+    for (std::size_t i = 0; i < sessionFolderRows.size(); ++i) {
+      if (sessionFolderRows[i].filename() == xgPath.filename()) {
+        xgRow = static_cast<int>(i);
+        break;
+      }
+    }
+    // THE CONTROL (no dialog open): the Songs tab of the N64 session lists that session's catalogue, so this
+    // preview must stay on the N64 branch. Its tempo is the wrong answer the old dialog dispatch produced.
+    double n64RowBpm = 0.0;
+    if (n64Opened && xgRow >= 0) {
+      previewPlaySong(xgRow);
+      n64RowBpm = playback_.debugSandboxBpm();
+      stopSongListPreview();
+    }
+    // THE REPORTED CLICK: a Folder-mode list is the active list while the row is previewed, exactly as
+    // `showSongListDialog` has it when its `songSelected` signal reaches `previewPlaySong`.
+    double folderRowBpm = 0.0;
+    if (n64Opened && xgRow >= 0) {
+      SongListDialog folderDialog(theme_, SongListDialog::Mode::Folder, this);
+      activeSongListDialog_ = &folderDialog;
+      folderDialog.setFolderSongs(sessionFolderRows, -1);
+      previewPlaySong(xgRow);
+      folderRowBpm = playback_.debugSandboxBpm();
+      activeSongListDialog_ = nullptr;
+      stopSongListPreview();
+    }
+    const auto sameTempo = [](double a, double b) {
+      return a > 0.0 && b > 0.0 && std::abs(a - b) <= 0.01 * std::max(a, b);
+    };
+    const bool pass = xgOpened && n64Opened && xgRow >= 0 && sameTempo(folderRowBpm, xgBpm);
+    char folderPreviewLine[512];
+    std::snprintf(folderPreviewLine, sizeof(folderPreviewLine),
+                  "songlist preview n64-session-folder: row=%d xgBpm=%.3f n64RowBpm=%.3f "
+                  "folderRowBpm=%.3f %s",
+                  xgRow, xgBpm, n64RowBpm, folderRowBpm,
+                  !xgOpened || !n64Opened
+                      ? "FAIL: a fixture did not open (XG file / N64 source)"
+                      : xgRow < 0
+                            ? "FAIL: the XGPSX row was not in the folder list the preview indexes"
+                            : pass ? "PASS: a folder row over an N64 session previews the XGPSX file"
+                                   : "FAIL: the folder row previewed the N64 session's song instead of the "
+                                     "XGPSX file (the dialog's own rows must decide the preview family)");
+    out.push_back(folderPreviewLine);
   }
 
   // ---- A STANDALONE EFFECT ROW'S PREVIEW RATE (2026-10-25 follow-up) -------------------------------
@@ -26404,6 +26489,13 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     return false;
   }
+  // THE TITLE BELONGS TO THE DOCUMENT BEING INSTALLED. `songDisplayTitle_` is written by the routes that
+  // know a title (an N64 set row's title, an `.spc`/ROM table title); the PSF family has none, so it must be
+  // emptied here or the PREVIOUS source's title outlives the load. MEASURED 2026-11-13: after a Zelda N64
+  // source, opening XGPSX/119 Stage of Death left `akseq_status.display_name` at "01 Title Theme" while
+  // path/format/driver/bank were all XG; a fresh XG load names its own path. Empty = currentSongLabel()
+  // falls back to the loaded path, which is what a fresh PSF load shows.
+  songDisplayTitle_.clear();
   songPath_ = resolvedPath;
   if (fsPath.has_parent_path()) {
     songFolder_ = fsPath.parent_path();

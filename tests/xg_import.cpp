@@ -59,6 +59,13 @@ void put32(std::vector<std::uint8_t>& image, std::size_t at, std::uint32_t value
 
 // A minimal flattened text image at 0x80010000: one SMD bank at text 0xF0000 and one real WDS bank at
 // text 0x170000 (plus the driver's own template header at 0x40940, which the importer must ignore).
+//
+// FOUR tracks and a THREE-record percussion kit. The kit is what pins the driver's kit law: the runtime
+// table is indexed by the record's own first byte (the MIDI note the drum answers to), and a percussion
+// note's KEY selects it — NOT its status/velocity byte, and never the record's POSITION in the table
+// (docs/118 §6.3; the note-on at 0x8003CC84 indexes `runtime_table + key*4`). The three records point at
+// three DIFFERENT programs (bank 7 instrument 0/1/2) so a positional or velocity-keyed lookup cannot
+// produce the expected four-note art/keys sequence below.
 std::vector<std::uint8_t> syntheticImage() {
   constexpr std::size_t kText = 0x180000;
   std::vector<std::uint8_t> image(kText, 0);
@@ -76,14 +83,16 @@ std::vector<std::uint8_t> syntheticImage() {
   put32(image, kTemplate + 0x20, 251);
   put32(image, kTemplate + 0x28, 0x12000);
 
-  // ---- the SMD bank: 3 tracks. Track 0: conductor (tempo 0x44, 4/4) then end. Track 1: loop point,
-  // one note, rest, end. Track 2: the OCTAVE-IN-REPEAT regression (see below). ----
-  const std::size_t headerBytes = 0x22 + 3 * 2;  // pointer table for 3 tracks
+  // ---- the SMD bank: 4 tracks + a 3-record percussion kit. Track 0: conductor (tempo 0x44, 4/4) then
+  // end. Track 1: loop point, one note, rest, end. Track 2: the OCTAVE-IN-REPEAT regression. Track 3: the
+  // PERCUSSION regression (0xAE on; keys 48/50/52 select kit records, key 51 has none). ----
+  const std::size_t headerBytes = 0x22 + 4 * 2;  // pointer table for 4 tracks
   const std::size_t titlePtr = headerBytes + 2;
   const char* title = "test";
   const std::size_t titleBytes = 5;
   const std::size_t percPtr = titlePtr + titleBytes;
-  const std::size_t track0 = percPtr;
+  const std::size_t kitBytes = 3 * 5;
+  const std::size_t track0 = percPtr + kitBytes;
   const std::uint8_t track0Bytes[] = {0xA0, 0x44, 0x97, 0x04, 0x04, 0x90};
   const std::size_t track1 = track0 + sizeof(track0Bytes);
   const std::uint8_t track1Bytes[] = {
@@ -107,7 +116,21 @@ std::vector<std::uint8_t> syntheticImage() {
       0x64, 0x00, 0x0C,  // post-loop note: octave 4 in force -> key 48
       0x90,              // end
   };
-  const std::size_t length = track2 + sizeof(track2Bytes);
+  // THE PERCUSSION TRACK. The kit's records are notes 48/50/52 (below) with different programs; the four
+  // notes' velocities are deliberately unrelated to the kit notes (100/60/127/50) so a status-byte lookup
+  // selects nothing a key lookup selects. Data byte d -> key = octave*12 + d/19: d = 0/38/76 give 48/50/52,
+  // d = 57 gives 51 (no record: the driver reads the zeroed slot = a silent key-on).
+  const std::size_t track3 = track2 + sizeof(track2Bytes);
+  const std::uint8_t track3Bytes[] = {
+      0x94, 0x04,        // octave 4
+      0xAE,              // percussion mode on
+      0x64, 0x00, 0x0C,  // velocity 100, key 48 -> record 0 (bank 7 program 1, pitch 60, vol 74)
+      0x3C, 0x26, 0x0C,  // velocity 60,  key 50 -> record 1 (bank 7 program 2, pitch 60, vol 64)
+      0x7F, 0x4C, 0x0C,  // velocity 127, key 52 -> record 2 (bank 7 program 1, pitch 57, vol 50)
+      0x32, 0x39, 0x0C,  // velocity 50,  key 51 -> NO record (silent key-on)
+      0x90,              // end
+  };
+  const std::size_t length = track3 + sizeof(track3Bytes);
   std::memcpy(image.data() + kSmd, "smds", 4);
   put16(image, kSmd + 0x04, 0x1234);
   put16(image, kSmd + 0x08, static_cast<std::uint16_t>(length));
@@ -115,31 +138,44 @@ std::vector<std::uint8_t> syntheticImage() {
   put16(image, kSmd + 0x0C, 0x0101);
   put16(image, kSmd + 0x10, 0);
   put16(image, kSmd + 0x12, 0x0102);
-  image[kSmd + 0x14] = 3;  // tracks
-  image[kSmd + 0x15] = 0;  // percussion count
+  image[kSmd + 0x14] = 4;  // tracks
+  image[kSmd + 0x15] = 3;  // percussion record count
   put16(image, kSmd + 0x16, 7);  // associated bank id
   put16(image, kSmd + 0x1E, static_cast<std::uint16_t>(titlePtr));
   put16(image, kSmd + 0x20, static_cast<std::uint16_t>(percPtr));
   put16(image, kSmd + 0x22, static_cast<std::uint16_t>(track0));
   put16(image, kSmd + 0x24, static_cast<std::uint16_t>(track1));
   put16(image, kSmd + 0x26, static_cast<std::uint16_t>(track2));
+  put16(image, kSmd + 0x28, static_cast<std::uint16_t>(track3));
   // Title sits after the pointer table (two pad bytes first, as the real files do).
   std::memcpy(image.data() + kSmd + titlePtr, title, titleBytes);
+  // The percussion kit: [note, instrument, pitch key, pan, volume]. Record order is NOT note order, which
+  // is exactly the shape the driver's table-indexed loader allows (docs/118 §6.3).
+  const std::uint8_t kitBytesArr[] = {
+      48, 1, 60, 120, 74,  // record 0: note 48 -> bank 7 program 1
+      50, 2, 60, 120, 64,  // record 1: note 50 -> bank 7 program 2
+      52, 1, 57, 120, 50,  // record 2: note 52 -> bank 7 program 1, written pitch 57
+  };
+  std::memcpy(image.data() + kSmd + percPtr, kitBytesArr, sizeof(kitBytesArr));
   std::memcpy(image.data() + kSmd + track0, track0Bytes, sizeof(track0Bytes));
   std::memcpy(image.data() + kSmd + track1, track1Bytes, sizeof(track1Bytes));
   std::memcpy(image.data() + kSmd + track2, track2Bytes, sizeof(track2Bytes));
+  std::memcpy(image.data() + kSmd + track3, track3Bytes, sizeof(track3Bytes));
 
-  // ---- the WDS bank: id 7, last instrument 0, one 16-byte record, one 3-block sample ----
+  // ---- the WDS bank: id 7, last instrument 2, three 16-byte records, three 0x30-byte sample bodies.
+  // Three instruments (not one) so the kit's three records resolve to distinct model programs, which is
+  // what makes the percussion regression able to fail on a positional/velocity-keyed lookup. ----
   std::memcpy(image.data() + kWds, wds, 4);
-  put32(image, kWds + 0x08, 0x40);
-  put32(image, kWds + 0x10, 0x40);
-  put32(image, kWds + 0x14, 0x30);
-  put32(image, kWds + 0x18, 0x40);
-  put32(image, kWds + 0x1C, 0);
+  put32(image, kWds + 0x08, 0x60);
+  put32(image, kWds + 0x10, 0x60);
+  put32(image, kWds + 0x14, 0x90);
+  put32(image, kWds + 0x18, 0x60);
+  put32(image, kWds + 0x1C, 2);
   put32(image, kWds + 0x20, 7);
   put32(image, kWds + 0x28, 0x18000);
+  // Instrument 0 (the original record, measured ADSR pinned below).
   std::size_t rec = kWds + 0x30;
-  put32(image, rec + 0x00, 0);       // ptBody
+  put32(image, rec + 0x00, 0);       // ptBody -> body at 0x60
   put16(image, rec + 0x04, 2);       // ptLoop -> byte 16 (the second block)
   image[rec + 0x06] = 0x80;          // fine tune
   image[rec + 0x07] = 0xF8;          // semitone -8 -> unity key 68
@@ -147,10 +183,22 @@ std::vector<std::uint8_t> syntheticImage() {
   put16(image, rec + 0x0C, 0x0731);       // Am 1, Sm 3, Rm 7
   image[rec + 0x0E] = 0x7F;
   image[rec + 0x0F] = 0x00;
-  // Sample body: 16 zero marker bytes, then two ADPCM blocks; block 1 sets LOOP START (0x04).
-  const std::size_t body = kWds + 0x40;
-  image[body + 16 + 1] = 0x04;
-  image[body + 32 + 1] = 0x03;
+  // Instrument 1 (ptBody 6 -> body at 0x90) and instrument 2 (ptBody 12 -> body at 0xC0).
+  for (std::size_t i = 1; i <= 2; ++i) {
+    rec = kWds + 0x30 + i * 0x10;
+    put32(image, rec + 0x00, static_cast<std::uint32_t>(6 * i));
+    put16(image, rec + 0x04, 2);
+    put32(image, rec + 0x08, 0x0A7FFF00u);
+    put16(image, rec + 0x0C, 0x0731);
+    image[rec + 0x0E] = 0x7F;
+    image[rec + 0x0F] = 0x00;
+  }
+  // Sample bodies: 16 zero marker bytes, then two ADPCM blocks; block 1 sets LOOP START (0x04).
+  for (std::size_t i = 0; i < 3; ++i) {
+    const std::size_t body = kWds + 0x60 + i * 0x30;
+    image[body + 16 + 1] = 0x04;
+    image[body + 32 + 1] = 0x03;
+  }
   return image;
 }
 
@@ -228,9 +276,10 @@ void fixtureFree() {
   check(imported.ok(), "the synthetic image imports");
   if (!imported.ok()) return;
   const XgImport& song = imported.value;
-  check(song.stats.sourceTracks == 3, "three source tracks");
-  check(song.sequence.tracks.size() == 3, "three model tracks");
-  check(countNotes(song.sequence) == 5, "five notes (one looper, three repeated, one post-loop)");
+  check(song.stats.sourceTracks == 4, "four source tracks");
+  check(song.sequence.tracks.size() == 4, "four model tracks");
+  check(countNotes(song.sequence) == 9,
+        "nine notes (one looper, three repeated, one post-loop, four percussion)");
   check(song.stats.loops == 1, "one infinite loop pair");
   check(song.sequence.reverbType == akseq::codec::psx::kPsxAkaoDefaultReverbType,
         "the synthetic image has no preset block, so the model takes the AKAO default template");
@@ -238,8 +287,10 @@ void fixtureFree() {
     const auto profile = akseq::codec::smd::xgReverbProfile(image);
     check(!profile.found, "the preset probe reports no match for the synthetic image");
   }
-  check(song.hasBank && song.bank.articulations.size() == 1, "one synthesised articulation");
-  check(song.samples.size() == 1 && song.samples.front().bytes == 0x30, "the sample body is copied");
+  check(song.hasBank && song.bank.articulations.size() == 3,
+        "three synthesised articulations (the song program plus the kit's two instruments)");
+  check(song.samples.size() == 3 && song.samples.front().bytes == 0x30,
+        "the three sample bodies are copied");
   check(song.samples.front().loops && song.samples.front().loopOffset == 16,
         "ptLoop is an 8-byte-unit offset from the sample start");
   check(song.samples.front().unityKey == 68 && song.samples.front().adsr1 == 0x00FF &&
@@ -255,7 +306,7 @@ void fixtureFree() {
   const akseq::codec::akao::Event* loop = firstEvent(song.sequence, 0xC8);
   check(loop != nullptr, "the loop start is a 0xC8");
   check(countEvents(song.sequence, 0xCA) == 1, "the loop end is a 0xCA");
-  check(countEvents(song.sequence, 0xA0) == 3, "all three tracks end with 0xA0");
+  check(countEvents(song.sequence, 0xA0) == 4, "all four tracks end with 0xA0");
 
   // ---- the octave-in-repeat regression: all three body passes and the post-loop note are key 48 ----
   {
@@ -270,13 +321,59 @@ void fixtureFree() {
   // The note's velocity is baked as A8 and the key as a note event (octave 4 + data 0).
   const akseq::codec::akao::Event* expression = firstEvent(song.sequence, 0xA8);
   check(expression != nullptr && expression->operand == 100, "velocity 100 becomes an A8 expression");
-  const akseq::codec::akao::Event* note = nullptr;
-  for (const auto& track : song.sequence.tracks) {
-    for (const auto& event : track.events) {
+  {
+    const akseq::codec::akao::Event* note = nullptr;
+    for (const auto& event : song.sequence.tracks[1].events) {
       if (event.category == Category::Note) note = &event;
     }
+    check(note != nullptr && note->key == 48, "the melodic note key is octave*12 + data/19");
   }
-  check(note != nullptr && note->key == 48, "the note key is octave*12 + data/19");
+
+  // ---- THE PERCUSSION KIT: KEYED BY NOTE, NOT BY POSITION OR VELOCITY --------------------------------
+  // The driver loads the 5-byte records into a runtime table indexed by the record's own note byte and the
+  // percussion note-on reads `table + key*4` (0x8003CC84). The kit here is [48->instr 1, 50->instr 2,
+  // 52->instr 1], and the track plays keys 48/50/52 plus one key (51) with no record. The velocities
+  // (100/60/127/50) deliberately equal neither the note numbers nor the record positions: the shipped
+  // bug (`min(velocity, count-1)`) would select the LAST record for all four notes — one program, written
+  // pitch 57 on every hit — so these pins fail on that build.
+  {
+    const std::vector<akseq::codec::akao::SourceDrumRecord>& kit = song.sourceInstruments.drums;
+    check(song.sourceInstruments.hasDrumKit, "the synthetic kit is exposed in the source instrument set");
+    check(kit.size() == 3, "the three kit records are exposed");
+    if (kit.size() == 3) {
+      check(kit[0].key == 48 && kit[1].key == 50 && kit[2].key == 52,
+            "SourceDrumRecord.key is the record's NOTE byte, not its table position");
+      check(kit[0].relUnity == 60 && kit[1].relUnity == 60 && kit[2].relUnity == 57,
+            "the kit's written pitch bytes are carried per record");
+      check(kit[0].attenuation == 53 && kit[1].attenuation == 63 && kit[2].attenuation == 77,
+            "the kit's volume byte becomes attenuation (127 - volume)");
+      check(kit[0].panReverb == 120 && kit[1].panReverb == 120 && kit[2].panReverb == 120,
+            "the kit's pan byte is carried");
+      // Program order: the looper's (7, 0) is art 0; the kit's instruments add (7, 1) = art 1 and
+      // (7, 2) = art 2. Records 0 and 2 share instrument 1.
+      check(kit[0].art == 1 && kit[1].art == 2 && kit[2].art == 1,
+            "each kit record's art is the model program of its (bank, program) pair");
+    }
+    // Distinct model programs the MATCHED kit records select: (7,1) and (7,2) = 2, not 1.
+    check(song.stats.percussionNotes == 4, "all four percussion-mode notes are counted");
+    check(song.stats.percussionUnmatched == 1, "the key with no kit record is counted, not folded onto one");
+    check(song.stats.percussionPrograms == 2, "the matched kit records select two distinct programs");
+    check(song.stats.programs == 3, "the model program map holds the song program and the kit's two");
+    std::vector<int> drumKeys;
+    std::vector<int> drumExpressions;
+    int drumProgramChanges = 0;
+    for (const auto& event : song.sequence.tracks[3].events) {
+      if (event.category == Category::Note) drumKeys.push_back(event.key);
+      if (event.opcode == 0xA8) drumExpressions.push_back(event.operand);
+      if (event.opcode == 0xA1) ++drumProgramChanges;
+    }
+    check(drumKeys == std::vector<int>({60, 60, 57, 0}),
+          "a matched drum note plays its record's pitch byte; the unrecorded key is the silent slot");
+    check(drumExpressions == std::vector<int>({74, 64, 50, 0}),
+          "a matched drum note plays its record's volume; the unrecorded key is silent (expression 0)");
+    check(drumProgramChanges == 3,
+          "A1 switches 1 -> 2 -> 1 across the matched hits; the silent note adds no program change");
+  }
 }
 
 struct CorpusCase {
@@ -307,6 +404,11 @@ void corpus() {
   int totalNotes = 0;
   int totalTracks = 0;
   int silentBanks = 0;
+  int percussionSongs = 0;
+  int totalDrumRecords = 0;
+  int totalPercussionNotes = 0;
+  int totalPercussionUnmatched = 0;
+  int totalPercussionPrograms = 0;
   std::vector<int> corpusWalkKeys;
   std::vector<fs::path> filesToCheck;
   for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
@@ -339,12 +441,33 @@ void corpus() {
     totalNotes += countNotes(song.sequence);
     totalTracks += static_cast<int>(song.sequence.tracks.size());
     if (song.bank.articulations.empty()) ++silentBanks;
+    totalPercussionNotes += song.stats.percussionNotes;
+    totalPercussionUnmatched += song.stats.percussionUnmatched;
+    totalPercussionPrograms += song.stats.percussionPrograms;
+    if (song.sourceInstruments.hasDrumKit) {
+      ++percussionSongs;
+      totalDrumRecords += static_cast<int>(song.sourceInstruments.drums.size());
+    }
     if (song.sequence.tracks.empty()) check(false, "tracks exist: " + file.filename().string());
   }
   check(files == 46, "46 files decoded");
   check(totalNotes == 71956, "census total: 71,956 notes");
   check(totalTracks == 892, "census total: 892 tracks");
   check(silentBanks == 0, "no song has an empty synthesized bank");
+  // THE PERCUSSION CENSUS, and the user report it answers (2026-11-13: "drums are not playing ...
+  // #6 bank 38 program 10 is playing for all the drums"). Before the fix the importer read the
+  // status/velocity byte as an ORDINAL into the kit, so every hit in every song clamped onto that song's
+  // LAST record. The measured totals below are the shipping importer's after the fix (the kit-index law
+  // is exactly the driver's `runtime_table + key*4`).
+  check(percussionSongs == 23, "23 corpus songs carry a non-empty percussion kit");
+  check(totalDrumRecords == 147, "the corpus kit census is 147 five-byte records (docs/118 §6.3)");
+  check(totalPercussionNotes == 19425, "census total: 19,425 percussion-mode notes");
+  check(totalPercussionUnmatched == 2,
+        "exactly two percussion notes have no kit record (one each in 108a/108b)");
+  check(totalPercussionPrograms > 0, "the kits select baked programs, not silence");
+  std::printf("  percussion: %d song(s), %d record(s), %d note(s), %d unmatched, %d program use(s)\n",
+              percussionSongs, totalDrumRecords, totalPercussionNotes, totalPercussionUnmatched,
+              totalPercussionPrograms);
   // THE OCTAVE-IN-REPEAT REGRESSION, across the whole corpus. 38 of the 46 songs step the octave inside
   // a counted repeat, so a walker that carries the octave across repeats changes thousands of note keys;
   // this digest is the driver-faithful key sequence (octave saved at 0x98, restored on every 0x99
@@ -378,6 +501,95 @@ void corpus() {
           std::string("track count: ") + expected.file);
     check(countNotes(imported.value.sequence) == expected.notes,
           std::string("note count: ") + expected.file);
+  }
+
+  // ---- THE PERCUSSION REGRESSION ON THE REAL SONGS (user report, 2026-11-13) --------------------------
+  // "It sounds like drums are not playing ... #6 bank 38 program 10 is playing for all the drums". The
+  // shipped bug read the status/velocity byte as an ORDINAL into the kit; XGPSX/119's kit is notes
+  // 50/52/53/55 -> bank 38 instruments 7/9/6/10, so every one of its 749 drum notes sounded bank 38
+  // program 10 (the kit's last record) instead of the four the kit names. The per-song numbers below were
+  // measured through the shipping importer after the fix.
+  {
+    struct DrumCase {
+      const char* file;
+      int percussionNotes;
+      int percussionUnmatched;
+      int percussionPrograms;
+      int programs;  // -1 = not pinned for this song
+    };
+    const DrumCase kDrumCases[] = {
+        {"119 Stage of Death.psf", 749, 0, 4, 11},
+        {"104 My Village is Number One.psf", 931, 0, 6, -1},
+        {"209 Flight.psf", 1373, 0, 4, -1},
+        {"125 The Blue Traveler.psf", 1459, 0, 5, -1},
+        {"216 Awakening.psf", 2307, 0, 9, -1},
+        {"108a Forest of the Black Moon.psf", 382, 1, 3, -1},
+        {"108b Forest of the Black Moon (No Ambience).psf", 382, 1, 3, -1},
+    };
+    for (const DrumCase& expected : kDrumCases) {
+      auto chain = akseq::psf::loadChain(dir / expected.file);
+      check(chain.ok(), std::string("drum case chain: ") + expected.file);
+      if (!chain.ok()) continue;
+      auto program = akseq::psf::flatten(chain.value);
+      auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma);
+      check(imported.ok(), std::string("drum case imports: ") + expected.file);
+      if (!imported.ok()) continue;
+      const XgImport& song = imported.value;
+      const std::string name = expected.file;
+      check(song.stats.percussionNotes == expected.percussionNotes,
+            "percussion note count: " + name);
+      check(song.stats.percussionUnmatched == expected.percussionUnmatched,
+            "percussion notes with no kit record: " + name);
+      check(song.stats.percussionPrograms == expected.percussionPrograms,
+            "distinct kit-record programs (not one for every drum): " + name);
+      if (expected.programs >= 0) {
+        check(song.stats.programs == expected.programs, "model program count: " + name);
+      }
+    }
+    // 119's kit in full: the record note bytes, and the (bank 38, program) row each record resolves to.
+    // The model programs are named "bank <id> program <n>" by the WSD bank builder, so this is a pinned
+    // identity rather than an index that a program-order change could silently renumber.
+    auto chain = akseq::psf::loadChain(dir / "119 Stage of Death.psf");
+    if (chain.ok()) {
+      auto program = akseq::psf::flatten(chain.value);
+      auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma);
+      if (imported.ok()) {
+        const XgImport& song = imported.value;
+        check(song.stats.programs == 11 && song.stats.samples == 11 &&
+                  song.stats.sampleBytes == 149008,
+              "119's synthesized bank is the measured 11-program / 149,008-byte bank");
+        const auto& kit = song.sourceInstruments.drums;
+        check(kit.size() == 4, "119's source instrument set exposes its four kit records");
+        if (kit.size() == 4) {
+          check(kit[0].key == 50 && kit[1].key == 52 && kit[2].key == 53 && kit[3].key == 55,
+                "119's kit keys are the records' note bytes (50/52/53/55), not table positions");
+          const char* const expectedRows[4] = {"bank 38 program 7", "bank 38 program 9",
+                                               "bank 38 program 6", "bank 38 program 10"};
+          const std::vector<std::string>& names = song.bank.articulationNames;
+          bool rowsAgree = true;
+          for (std::size_t i = 0; i < 4; ++i) {
+            if (kit[i].art < 0 || static_cast<std::size_t>(kit[i].art) >= names.size() ||
+                names[static_cast<std::size_t>(kit[i].art)] != expectedRows[i]) {
+              rowsAgree = false;
+            }
+          }
+          check(rowsAgree, "119's four kit records resolve to bank 38 programs 7/9/6/10");
+          check(kit[0].relUnity == 60 && kit[1].relUnity == 60 && kit[2].relUnity == 60 &&
+                    kit[3].relUnity == 60,
+                "119's per-record written pitch bytes are carried");
+          check(kit[0].attenuation == 53 && kit[1].attenuation == 63 && kit[2].attenuation == 77 &&
+                    kit[3].attenuation == 77,
+                "119's per-record volumes become attenuations");
+        }
+        // The report line the fix adds: the old import could not name a kit selection at all.
+        std::string diagnostics;
+        for (const std::string& line : song.stats.diagnostics) diagnostics += line + "\n";
+        check(diagnostics.find("keyed by note [50->7, 52->9, 53->6, 55->10]") != std::string::npos,
+              "119's report names the kit keyed by note");
+        check(diagnostics.find("749 note(s) selected 4 distinct baked program(s)") != std::string::npos,
+              "119's report says its 749 drum notes selected four programs");
+      }
+    }
   }
 
   // ---- laws on a real song (103): every measured family must leave model events ----
