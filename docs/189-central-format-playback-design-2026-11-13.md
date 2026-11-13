@@ -929,6 +929,16 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `8942C0B39CCE1E2CDC45495D83085EA1787DF9CC194457903CABFD05E952F0AC`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 12:45 - FINAL verification for the session: every target rebuilt, full ctest 251/252, only the pre-existing
+  `driver_fit` red.** The rebuild was needed because the locale additions made one TEST BINARY stale: `loc_catalog`
+  first failed with `table 2080 vs en 2084` although the catalog generated into the app and the app's `--ui-strings`
+  both had the new keys; `ninja_locked.ps1` with no target rebuilt every binary and the test went green. That is
+  recorded rather than skipped: a stale-binary red is a real observation, and the fix was a rebuild, not a test edit.
+  Full ctest after the rebuild: **251/252** (`driver_fit` only, pre-existing); `gate_song_info` 94/94;
+  `selftests_all` 20/20; `--ui-strings` PASS en+ja; zero `ui/` warnings; screenshots looked at for the ARAM/Song
+  Info panes and the new hub row in both locales, and the packaged exe verified directly. **Next: the C writer step (the
+  native re-encoder for the source-byte families), effect ADD through the hub, or P5 engines.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
@@ -959,8 +969,8 @@ and writer halves of the commission (A, B, C) are NOT migrated, and this documen
 | **E** hub-authoritative persistence | **HUB0 IS HUB-FIRST NOW; one step remains** | `.8CT` HUB0 is WRITTEN FROM the session hub carrier (`hubScoreToJson`) when one exists (regeneration is the fallback for a session that never projected) and on load it is ADOPTED back as the session's hub document (`hubScoreFromJson`), then RECONCILED against the document's own projection: agreement is stated, a DIVERGENCE is named with both counts and what happens next. Pinned by `--selftest-project` (HUB0 45840 bytes on the CT fixture, byte-for-byte round-trip, adopted authoritative + agrees) and verified on the PACKAGED exe. NOT done: hub-first EDITED EXPORT (re-baked from the hub with a loss ledger) - that is C's writer step. |
 | **F** coverage / HUB0 refusals | **PARTIAL, shipped part is real** | `hub::projectDocument` is the one dispatch; Lufia is refused by name (tested, and now also in the session carrier); n64/midi/it/ffx/psx-non-akao regenerate or refuse by name (hub_chunk/n64_playback gates). NEW 2026-11-14: the writer contract is measured — 19 writers registered, every one catalogued and declaring a documented engine (psx 3, spu2 1, s-dsp 13, nes 0, n64 1, software 1), with FF7's allocation TODO named. Remaining: the per-writer hub projection/refusal table lands with C's writer step (and **no writer declares the NES APU engine yet** — P5). |
 | **G** docs contradictions | **DONE in this window** | docs/158 §158.9; docs/185's moved home (`library/drivers/README.md`) §185.1/§185.5 now distinguish DECISION from SHIPPED state; `python tools/check_driver_kit.py` → OK; docs/README 189 row + STATE true. |
-| **H** verification bar | **MET except one pre-existing red (re-run at this state)** | Full ctest **251/252** re-run after the A/B/E increments — the only red is `driver_fit` (docs/175 item 5, pre-existing and unrelated); `gate_song_info` **92/92**; `selftests_all` **20/20**; `--ui-strings` **344/344 en+ja**; zero `ui/` warnings; screenshots taken AND looked at (ARAM/Song Info panes, packaged exe on SMRPG/FF4/CT). Two suite-only SEGFAULT flakes were seen in earlier full runs and did not reproduce; recorded, not hidden. |
-| **I** ship | **DONE (latest package verified)** | `dist\8Cetra-f5e9a217-win64.zip` SHA256 `EDF8DB53…C995EAE`; the packaged exe was verified directly by running `--selftest-project` (adopted HUB0 authoritative + reconciled and agreeing) and `--ui-strings` 344/344 en+ja; earlier packaged builds were verified on the SMRPG/FF4/CT panes (screenshots looked at). |
+| **H** verification bar | **MET except one pre-existing red (final re-run, all targets rebuilt)** | Full ctest **251/252** after rebuilding EVERY target — the only red is `driver_fit` (docs/175 item 5, pre-existing and unrelated). A first full run after the locale additions showed `loc_catalog` red because that TEST BINARY was stale against the regenerated catalog (`table 2080 vs en 2084`); `ninja_locked.ps1` with no target rebuilt it and the test is green — recorded here because a stale-binary red is exactly the kind of failure that must be diagnosed rather than waved away. `gate_song_info` **94/94**; `selftests_all` **20/20**; `--ui-strings` PASS en+ja; zero `ui/` warnings; screenshots taken AND looked at (ARAM/Song Info panes, packaged exe on SMRPG/FF4/CT, the new hub row in both locales). |
+| **I** ship | **DONE (latest package verified)** | `dist\8Cetra-337ee803-win64.zip` SHA256 `8942C0B3…E952F0AC`; every increment this session was packaged and the PACKAGED exe verified (hub carrier via `--selftest-n64`, HUB0 authority via `--selftest-project`, the visible hub row screenshotted and LOOKED AT, ui-strings PASS en+ja). Earlier packaged builds were verified on the SMRPG/FF4/CT panes. |
 
 **Phases:** P0 (a–c), P1, P2a–P2e, P3a–P3c (engine: voices, echo/pan/release/steal, measured envelope, DIR reader,
 VU, loop, ring-out, Gaussian, PMON, noise), P4 (Renderer boundary + all S-DSP families + named refusals) are landed
