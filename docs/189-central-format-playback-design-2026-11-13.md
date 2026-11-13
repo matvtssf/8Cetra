@@ -474,7 +474,11 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   construction (`renderSdspBlock(..., allowLoop=false)`). **Evidence: `gate_song_info` 31/31 PASS** with the new
   line `sdsp callback: peak 24500, tick 19, pause tail peak 18600, tick after stop 0` (the pause's ring-out is
   audibly non-silent, and the stop still lands at zero); `hub_planner` **186/186** (new: releaseAll decays and ends
-  the voices; the note is sounding before the key-off); `tools/selftests_all.ps1` **20/20 PASS**. **Next: the 4-point
+  the voices; the note is sounding before the key-off); `tools/selftests_all.ps1` **20/20 PASS**. **Packaged:**
+  `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/", isolated verification),
+  **`dist\8Cetra-60e32fd3-win64.zip`** SHA256 `D642867C6FE6F8BA47258DC0B14C90950E6C3301450CA4C5CC0EADA6E55FFE4C`;
+  the packaged exe verified directly (ui-strings PASS en/ja; its Song Info screenshot is byte-identical
+  (file sha256 `615289EA…`) to the previous package's — the tail changes sound, not the pane). **Next: the 4-point
   Gaussian interpolation table, then pitch modulation/noise, then the PSX plan wiring and P4/P5.**
 
 ## 189.8 Files / insertion points
