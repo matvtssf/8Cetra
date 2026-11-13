@@ -81,6 +81,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int expressionDecays = 0;
   int programChanges = 0;
   int noAttackProgramChanges = 0;
+  int projectedLevelPoints = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -149,6 +150,40 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             ++programChanges;
           } else if (event.opcode == 0xF2) {
             ++noAttackProgramChanges;
+          }
+          // THE LEVEL LANES ARE PROJECTED (docs/189 P2b): the AKAO model's own level commands become hub control
+          // points, in the same units the realization writes back - volume/expression 0..127, pan 0..127 with 64 as the
+          // centre, and a fade's target plus its length from 0xA9/0xAB. The typed lanes stay NAMED below.
+          {
+            const auto pushLevel = [&](HubLevelParam param, double value, std::int32_t fadeTicks) {
+              HubControlPoint point;
+              point.tick = event.tick;
+              point.param = param;
+              point.value = value;
+              point.fadeTicks = fadeTicks;
+              track.controls.push_back(point);
+              ++projectedLevelPoints;
+            };
+            const auto unit = [](std::uint8_t raw) {
+              return std::clamp(static_cast<double>(raw) / 127.0, 0.0, 1.0);
+            };
+            const auto panUnit = [](std::uint8_t raw) {
+              return std::clamp((static_cast<double>(raw) - 64.0) / 64.0, -1.0, 1.0);
+            };
+            switch (event.opcode) {
+              case 0xA3: pushLevel(HubLevelParam::Volume, unit(event.raw[0]), 0); break;
+              case 0xA8: pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0); break;
+              case 0xAA: pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), 0); break;
+              case 0xA9:
+                pushLevel(HubLevelParam::Volume, unit(event.raw[0]), event.raw[1]);
+                break;
+              case 0xAB:
+                pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), event.raw[1]);
+                break;
+              case 0xC2: pushLevel(HubLevelParam::ReverbSend, 1.0, 0); break;
+              case 0xC3: pushLevel(HubLevelParam::ReverbSend, 0.0, 0); break;
+              default: break;
+            }
           }
           const std::string name = event.mnemonic != nullptr ? event.mnemonic : "";
           if (name.rfind("Vibrato", 0) == 0 || name.rfind("Tremolo", 0) == 0) ++vibratoEvents;
@@ -289,12 +324,22 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                        std::to_string(expressionDecays) + " driver expression-decay envelope(s)");
     }
   }
-  report.push_back(std::string(profile.label) +
-                   " projection: NOT projected in this increment (no hub mapping yet, named rather than "
-                   "silently dropped): control/effect lanes; this document carries " +
-                   std::to_string(controls) + " control event(s), of which " +
-                   std::to_string(pitchEvents) + " pitch/slide, " + std::to_string(vibratoEvents) +
-                   " vibrato/tremolo and " + std::to_string(adsrEvents) + " ADSR");
+  if (projectedLevelPoints == 0) {
+    report.push_back(std::string(profile.label) +
+                     " projection: NOT projected in this increment (no hub mapping yet, named rather than "
+                     "silently dropped): control/effect lanes; this document carries " +
+                     std::to_string(controls) + " control event(s), of which " +
+                     std::to_string(pitchEvents) + " pitch/slide, " + std::to_string(vibratoEvents) +
+                     " vibrato/tremolo and " + std::to_string(adsrEvents) + " ADSR");
+  } else {
+    report.push_back(std::string(profile.label) + " projection: the LEVEL lanes ARE projected (" +
+                     std::to_string(projectedLevelPoints) +
+                     " point(s): volume/expression/pan with fade lengths, and the per-track reverb send); the "
+                     "typed lanes are NOT projected in this increment (named rather than silently dropped): this "
+                     "document carries " + std::to_string(pitchEvents) + " pitch/slide, " +
+                     std::to_string(vibratoEvents) + " vibrato/tremolo and " + std::to_string(adsrEvents) +
+                     " ADSR control event(s)");
+  }
   if (!bankAvailable(bank)) {
     report.push_back(std::string(profile.label) +
                      " projection: no bank supplied; no instruments or samples projected");

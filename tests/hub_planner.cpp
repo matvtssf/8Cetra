@@ -1070,6 +1070,27 @@ int main() {
     check(!back.score.timing.tempoMap.empty() &&
               back.score.timing.tempoMap.front().bpm > 119.9 && back.score.timing.tempoMap.front().bpm < 120.1,
           "realize: the tempo round-trips through the FF7 tempo law");
+    // THE LEVEL LANES ROUND-TRIP (docs/189 P2b): the projection now reads the AKAO model's own level commands, so
+    // every level point the realization wrote comes back as a hub control point with the same units and fade length.
+    if (!back.score.tracks.empty() && !source.tracks.empty()) {
+      const auto& before = source.tracks.front().controls;
+      const auto& after = back.score.tracks.front().controls;
+      bool sameControls = before.size() == after.size();
+      if (sameControls) {
+        for (std::size_t i = 0; i < before.size(); ++i) {
+          sameControls = sameControls && before[i].tick == after[i].tick &&
+                         before[i].param == after[i].param &&
+                         before[i].fadeTicks == after[i].fadeTicks &&
+                         std::abs(before[i].value - after[i].value) < 0.01;
+        }
+      }
+      check(sameControls, "realize: the level lanes survive the hub -> AKAO -> hub round trip (unit-quantized)");
+      bool levelProjected = false;
+      for (const std::string& line : back.report) {
+        if (line.find("LEVEL lanes ARE projected") != std::string::npos) levelProjected = true;
+      }
+      check(levelProjected, "project: the level lanes are reported as projected, not as a named gap");
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

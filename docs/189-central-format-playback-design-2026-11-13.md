@@ -1177,6 +1177,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `14143B26354561ACEF2EAAA653E60C14011545CE9FEB71D5B7789EA3FFF345F0`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 21:30 — P2b: the AKAO projection now carries the LEVEL LANES.** `hub::projectDocument`'s AKAO adapter (the
+  route every PS1 and SNES AKAO document takes, and the route the hub → AKAO → hub round trip uses) now projects the
+  model’s own level commands into hub control points, in the SAME units the realization writes back: `0xA3`/`0xA8` →
+  Volume/Expression (raw/127 clamped 0..1), `0xAA` → Pan ((raw−64)/64), `0xA9`/`0xAB` fades → the same params with the
+  fade LENGTH carried in `fadeTicks`, `0xC2`/`0xC3` → ReverbSend 1.0/0.0. The TYPED lanes (vibrato/tremolo,
+  pitch-slide, ADSR) stay NAMED as not projected in this increment; the report says which happened. When a document
+  carries no level commands at all, the report keeps the EXACT old gap sentence and line order (so `n64_playback`’s
+  exact-report test passes unchanged); when level points are projected, the line says so. **Measured:** hub_planner’s
+  hub → AKAO → hub round trip now asserts the level points survive with equal tick/param/fade length and values within
+  0.01 (unit quantization), and that the projection reports “LEVEL lanes ARE projected” — **226/226 checks**;
+  `psx_projection` 34/34, `snes_projection` 26/26, `n64_playback` 133 checks PASS (exact report byte-identical for its
+  0-control document); gate **103/103**; selftests **20/20** (one transient selftest-ui FAIL on the first run, PASS on
+  the immediate re-run and a full re-run — recorded as transient). **Evidence:** build exit 0 with zero ui warnings.
+  **NOT done, named:** typed lanes remain not projected; the source-byte N-SPC projection already carried level lanes.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
