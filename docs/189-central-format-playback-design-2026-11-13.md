@@ -1191,6 +1191,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   0-control document); gate **103/103**; selftests **20/20** (one transient selftest-ui FAIL on the first run, PASS on
   the immediate re-run and a full re-run — recorded as transient). **Evidence:** build exit 0 with zero ui warnings.
   **NOT done, named:** typed lanes remain not projected; the source-byte N-SPC projection already carried level lanes.
+  **Packaged:** `dist\8Cetra-a9e79cab-win64.zip` SHA256
+  `EB7F63C167445A327BC0546B6C336266D702E7C0D136D89A869611AE8378CB81`; packaged exe verified by `--selftest-n64` PASS
+  and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
