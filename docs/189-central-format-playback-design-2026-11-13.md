@@ -1099,6 +1099,22 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   typed lanes as NAMED approximations, and the SPC writers' edited-document refusal is the one named pending item (the
   Phase C re-encoder). **Next: the Phase C re-encoder, or the ADSR envelope lane.**
 
+- **2026-11-14 18:15 — C/D: the ADSR ENVELOPE lane is realized too, with rate fields chosen by SIMULATING the chip
+  model.** `hub::realizePsxSequence` now carries the hub's envelope lane as the four AKAO ADSR commands at the lane's
+  tick — `0xAD AdsrAttackRate`, `0xAE AdsrDecayRate`, `0xAF AdsrSustainLevel`, `0xB2 AdsrReleaseRate`. The rate FIELDS
+  are not guessed: every candidate field is SIMULATED through the chip's own measured generator (`chip::spu::Ramp` from
+  `chip/spu_adsr.h`) and the field whose segment time is nearest in RATIO to the hub's seconds is chosen — attack honours
+  the lane's exponential/linear flag, decay uses the exponential-decrease law toward the sustain level derived from the
+  lane's level, release is modelled linear. The table is built once per process and skips the hardware “never ticks”
+  fields as infinite rather than approximating them; the report says APPROXIMATED and why (quantized fields, linear
+  release, no mode command — the articulation's modes stay). **Measured:** hub_planner's realization fixture asserts the
+  ADSR events AND that the chosen attack field, re-simulated with the same chip Ramp, lands near the hub's 0.01 s attack
+  (2.5–40 ms acceptance — a wrong field misses by orders of magnitude); the sustain nibble is exactly 3 for level 0.25;
+  decay/release operands are in range; **hub_planner 219/219**. The gate's realization/export checks stay green
+  (**100/100**). **Evidence:** build exit 0 with zero ui warnings, `selftests_all` 20/20. **NOT done, named:** the S-DSP
+  echo state and infinite/whole-song loops are still named as not realized; the SPC (source-byte) writers still refuse an
+  edited document by name (Phase C). **Next: the Phase C re-encoder (the last named writer gap), or the echo state.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

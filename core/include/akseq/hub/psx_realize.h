@@ -9,11 +9,13 @@
 // WHAT IT CARRIES, AND WHAT IT NAMES. This projection realizes the parts whose laws are established in the model:
 // notes (tick/key/duration), program changes (the hub's `psx:art:N` instrument ids), tempo, each track's end, and the
 // LEVEL lanes (volume/expression/pan, including their fades, and the per-track reverb send as `0xC2`/`0xC3`), the
-// counted loop, and the TYPED lanes as APPROXIMATIONS (vibrato as `0xB4`+`0xB5` with the rate code derived from the
-// measured 6.25/Hz law and the depth byte as cents; pitch slide as `0xA4` with integer semitones). It does NOT invent
-// what has no measured inverse: the FF7 depth law is pitch-relative, the `0xA4` byte carries no cents, the ADSR envelope
-// lane, the S-DSP echo state and the infinite loop are COUNTED and NAMED in `report`. That is docs/158's rule - a
-// projection that cannot carry something exactly says so; it never fabricates exactness.
+// counted loop, the TYPED lanes as APPROXIMATIONS (vibrato as `0xB4`+`0xB5` with the rate code derived from the measured
+// 6.25/Hz law and the depth byte as cents; pitch slide as `0xA4` with integer semitones), and the ADSR ENVELOPE lane as
+// an APPROXIMATION whose rate fields are chosen by SIMULATING the chip's own `chip::spu::Ramp` generator (nearest time to
+// the hub's seconds; release modelled linear, mode commands not emitted). It does NOT invent what has no measured
+// inverse: the FF7 vibrato depth law is pitch-relative, the `0xA4` byte carries no cents, the envelope's rate choices are
+// quantized and named, the S-DSP echo state and the infinite loop are COUNTED and NAMED in `report`. That is docs/158's
+// rule - a projection that cannot carry something exactly says so; it never fabricates exactness.
 //
 // IT IS NOT YET WIRED INTO PLAYBACK OR A WRITER. This header is the artifact; the next step that consumes it is named in
 // docs/189's log, and the test proves the round trip: realize(project(score)) carries the same notes note-for-note.
@@ -42,6 +44,7 @@ struct PsxRealizeResult {
   std::size_t controlPointsRealized = 0;   // level lanes that became AKAO commands
   std::size_t vibratoPointsApproximated = 0;  // 0xB4/0xB5 emitted from the hub rate/depth (depth law is pitch-relative)
   std::size_t slidePointsApproximated = 0;    // 0xA4 emitted with integer semitones (the byte carries no cents)
+  std::size_t envelopePointsApproximated = 0;  // 0xAD/0xAE/0xAF/0xB2 chosen by simulating the chip Ramp
   std::size_t controlPointsDropped = 0;   // typed lanes with no measured inverse yet
   std::vector<std::string> report;  // English diagnostic lines; names everything NOT realized
 };

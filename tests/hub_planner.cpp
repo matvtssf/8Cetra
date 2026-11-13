@@ -935,13 +935,48 @@ int main() {
             "realize: vibrato becomes 0xB4 (delay/rate-code/shape) + 0xB5 (depth)");
       check(sawPitchSlide, "realize: a pitch slide becomes 0xA4 with integer semitones");
       bool approximatedNamed = false;
-      bool envelopeNamed = false;
       for (const std::string& line : realized.report) {
         if (line.find("APPROXIMATED") != std::string::npos) approximatedNamed = true;
-        if (line.find("envelope lane point(s) NOT realized") != std::string::npos) envelopeNamed = true;
       }
       check(approximatedNamed, "realize: the typed lanes are NAMED as approximated");
-      check(envelopeNamed, "realize: the envelope lane is NAMED as not realized");
+      // THE ADSR ENVELOPE LANE (docs/189 C/D): the four ADSR commands are emitted, with the sustain nibble from the hub's
+      // level and rates chosen by SIMULATING the chip Ramp generator (so the attack's simulated time must be close to
+      // the hub's 0.01 s - the quantization tolerance is generous but a wrong field would miss by orders of magnitude).
+      bool sawAttack = false;
+      bool sawDecay = false;
+      bool sawSustain = false;
+      bool sawRelease = false;
+      for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
+        if (event.opcode == 0xAD) {
+          akseq::chip::spu::Ramp ramp;
+          ramp.reset(event.raw[0], 0x7F, false, false);
+          std::int32_t level = 0;
+          long long samples = 0;
+          while (level < akseq::chip::spu::kEnvelopeMax && samples < 2'000'000) {
+            ramp.tick(level);
+            ++samples;
+          }
+          const double seconds = static_cast<double>(samples) / 44100.0;
+          sawAttack = seconds > 0.0025 && seconds < 0.04;
+        } else if (event.opcode == 0xAE) {
+          sawDecay = event.raw[0] <= 15;
+        } else if (event.opcode == 0xAF) {
+          sawSustain = event.raw[0] == 3;  // 0.25 -> (3+1)/16
+        } else if (event.opcode == 0xB2) {
+          sawRelease = event.raw[0] <= 31;
+        }
+      }
+      check(sawAttack, "realize: the attack rate is chosen by simulating the chip Ramp (time near 0.01 s)");
+      check(sawDecay && sawSustain && sawRelease,
+            "realize: decay/sustain/release become 0xAE/0xAF/0xB2 with the hub's level");
+      bool envelopeApproximated = false;
+      for (const std::string& line : realized.report) {
+        if (line.find("envelope point(s)") != std::string::npos &&
+            line.find("APPROXIMATED") != std::string::npos) {
+          envelopeApproximated = true;
+        }
+      }
+      check(envelopeApproximated, "realize: the envelope lane is NAMED as approximated");
     }
     // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop becomes the per-track 0xC8/0xC9 pair with the repeat count; an
     // INFINITE loop is a jump the inline model does not express and stays NAMED as not realized.
