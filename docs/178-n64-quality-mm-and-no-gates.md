@@ -223,6 +223,20 @@ regression line). `--ui-strings` **344/344 in both `en` and `ja`**.
 `n64_locate`'s real-MM-ROM section and `n64_usf`'s MM fixtures section fail on the old code at the exact
 reproduced errors.
 
+**Packaged build (the binary the user runs).** `tools/package_dist.ps1 -BuildDir build-ui` produced
+`dist\8Cetra` (8Cetra 0.8.9) and `dist\8Cetra-be8c53f5-win64.zip` (sha256
+`CCC626A4D8891FAC960FDF8F9A520EB7460D2B848665FA536F80720BC96C20B6`). Verified on that packaged exe
+[M]: MM ROM opens (123 members, rip titles such as `member 110: 120 Keaton Quiz`), MM USF folder reports
+`member 0 of 117` with source `The Legend Of Zelda: Majora's Mask (mm, member 0 "101 Title Demo", … sequence
+113)`, both JOEBLOW 64 synthesics open (`member 1 of 35` sm64, `member 30 of 109` oot), and
+`--selftest-n64` exits 0 with `n64 import self-test: PASS`.
+
+**Provenance note (shared tree).** While this round finished, another agent was mid-edit in
+`ui/shell.cpp` + `locales/{en,ja}.txt` for a Zelda's Theme PSF-export report: for a few minutes the tree did
+not compile, so the source commit (`be8c53f5`) deliberately left those files dirty and the dist package was
+built only after that edit settled. The package therefore also carries that agent's uncommitted shell/locale
+change; it is named here rather than swept into this round's commit.
+
 ## 178.5 Open (`[?]`)
 
 1. **MM row 903 "New Wave Bossa Nova with Lulu"**: its state selects sequence id 104, one of MM's three
