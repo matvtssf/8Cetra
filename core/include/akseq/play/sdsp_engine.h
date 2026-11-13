@@ -35,6 +35,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -48,6 +49,15 @@ struct SdspSampleSource {
   std::size_t loopBlock = 0;            // the DIR loop address, in blocks from brr[0] (ignored when !looped)
   bool looped = false;
 };
+
+// READ ONE S-DSP DIR ENTRY OUT OF A SAMPLE-MEMORY IMAGE (docs/189 P3c-2). The S-DSP's DIR register points at a
+// page of 256-byte units; each entry is four bytes: start address lo/hi, loop address lo/hi. The sample runs
+// from the start address to the block carrying the END flag (9-byte BRR blocks), and the loop address names the
+// loop block when the END block's loop flag is set. `aram` is the image (a `.spc` snapshot's 64 KiB ARAM for an
+// SPC session, an extracted record image for a ROM). A refusal (`nullopt`) means the entry or its stream leaves
+// the image, or no END block exists — the caller reports it by name rather than sounding a truncated sample.
+[[nodiscard]] std::optional<SdspSampleSource> sdspSampleFromAram(std::span<const std::uint8_t> aram,
+                                                                int directoryPage, int entry) noexcept;
 
 struct SdspEngineConfig {
   unsigned sampleRate = 44100;  // the host's output rate; the S-DSP's own rate is 32000

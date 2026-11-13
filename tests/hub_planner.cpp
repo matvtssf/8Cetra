@@ -614,6 +614,95 @@ int main() {
               std::to_string(dryTail) + ", wet " + std::to_string(wetTail) + ")");
   }
 
+  // ---- P3c-2: the DIR/ARAM reader — a sample-memory image becomes playable samples ------------------
+  // The seam the SFC session will use: the .spc snapshot's ARAM + the DSP DIR register, read into the engine's
+  // own SdspSampleSource. Pinned: the entry's span decodes to the encoder's PCM; the END block's loop flag and
+  // the loop address become the source's loop; a bad entry / directory page / an unterminated stream is REFUSED
+  // (nullopt) rather than sounded truncated; and the extracted sample really renders through the engine.
+  std::printf("== sdsp DIR/ARAM reader (docs/189 P3c-2) ==\n");
+  {
+    using akseq::play::SdspEngine;
+    using akseq::play::SdspEngineConfig;
+    using akseq::play::SdspSampleSource;
+
+    std::vector<std::int16_t> pcm(1024);
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
+      pcm[i] = static_cast<std::int16_t>(std::lround(
+          12000.0 * std::sin(6.283185307179586 * 220.0 * static_cast<double>(i) / 32000.0)));
+    }
+    const akseq::play::BrrEncodeResult encoded = akseq::play::encodeBrr(pcm, 0, true);
+    std::vector<std::uint8_t> aram(0x10000, 0);
+    std::copy(encoded.blocks.begin(), encoded.blocks.end(), aram.begin() + 0x1000);
+    const std::size_t dirAddress = 0x20 * 256;
+    aram[dirAddress + 0] = 0x00;  // start 0x1000, little endian
+    aram[dirAddress + 1] = 0x10;
+    const std::size_t loopAddress = 0x1000 + encoded.loopBlock * 9;
+    aram[dirAddress + 2] = static_cast<std::uint8_t>(loopAddress & 0xFF);
+    aram[dirAddress + 3] = static_cast<std::uint8_t>((loopAddress >> 8) & 0xFF);
+
+    const std::optional<SdspSampleSource> fromAram = akseq::play::sdspSampleFromAram(aram, 0x20, 0);
+    check(fromAram.has_value(), "dir: the entry is read from a 64 KiB image");
+    if (fromAram.has_value()) {
+      const akseq::play::BrrStream direct = akseq::play::decodeBrr(encoded.blocks);
+      const akseq::play::BrrStream viaAram = akseq::play::decodeBrr(fromAram->brr);
+      check(direct.pcm == viaAram.pcm, "dir: the entry's span decodes to the encoder's own PCM");
+      check(fromAram->looped && fromAram->loopBlock == encoded.loopBlock,
+            "dir: the END block's loop flag and the loop address become the source's loop");
+
+      // THE ENGINE PATH: the extracted sample through the normal engine/schedule.
+      SdspEngineConfig config;
+      config.sampleRate = 44100;
+      config.masterVolume = 0.5;
+      config.samples.push_back(*fromAram);
+      HubScore hub;
+      hub.timing.ticksPerQuarter = 48;
+      hub.timing.lengthTicks = 48;
+      hub.timing.tempoMap = {{0, 120.0}};
+      HubTrack track;
+      track.id = 0;
+      track.endTick = 48;
+      track.programs = {{0, 0, "psx:art:0"}};
+      track.notes = {{0, 24, 60.0, 1.0}};
+      hub.tracks.push_back(track);
+      HubInstrument instrument;
+      instrument.id = "psx:art:0";
+      instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+      hub.instruments.push_back(instrument);
+      hub.samples.push_back(
+          HubSample{"psx:smp:0", "", "brr", 32000, 60, 0, 1024, HubSampleLoop{0, 0, false}, ""});
+      SdspEngine engine;
+      std::string engineError;
+      check(engine.configure(config, akseq::play::scheduleFromHub(hub), &engineError),
+            "dir: the engine configures from the ARAM-extracted sample: " + engineError);
+      std::vector<float> left(4410, 0.0f);
+      std::vector<float> right(left.size(), 0.0f);
+      engine.render(left.data(), right.data(), left.size());
+      double peak = 0.0;
+      for (const float value : left) peak = std::max(peak, std::abs(static_cast<double>(value)));
+      check(peak > 0.001 && engine.status().notesStarted == 1,
+            "dir: the ARAM-extracted sample sounds through the engine (peak " + std::to_string(peak) + ")");
+    }
+    // A REFUSED ENTRY: entry 1 points past the end of the image (0xFFFF can never hold a 9-byte block).
+    aram[dirAddress + 4] = 0xFF;
+    aram[dirAddress + 5] = 0xFF;
+    check(!akseq::play::sdspSampleFromAram(aram, 0x20, 1).has_value(),
+          "dir: an entry whose start address leaves the image is refused");
+    // THE DIRECTORY PAGE IS THE S-DSP'S 8-BIT PAGE: 0x120 masks to 0x20 and finds the same sample.
+    const std::optional<SdspSampleSource> maskedPage = akseq::play::sdspSampleFromAram(aram, 0x120, 0);
+    check(maskedPage.has_value() && fromAram.has_value() &&
+              maskedPage->brr.data() == fromAram->brr.data() &&
+              maskedPage->brr.size() == fromAram->brr.size(),
+          "dir: the directory page is masked to its 8-bit register value");
+    // AN ENTRY OUTSIDE THE DIRECTORY AREA, BUT INSIDE THE IMAGE, IS NOT INVENTED: entry 20000's directory
+    // address is past the 64 KiB image, so there is nothing to read.
+    check(!akseq::play::sdspSampleFromAram(aram, 0x20, 20000).has_value(),
+          "dir: an entry past the image is refused");
+    std::vector<std::uint8_t> truncated = aram;
+    truncated[0x1000 + encoded.blocks.size() - 9] &= 0xFE;  // clear the END flag: no terminator remains
+    check(!akseq::play::sdspSampleFromAram(truncated, 0x20, 0).has_value(),
+          "dir: a stream with no END block is refused, not sounded truncated");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

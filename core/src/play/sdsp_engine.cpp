@@ -72,6 +72,43 @@ codec::akao::SnesEchoState echoStateOf(const hub::HubEchoState& hub) noexcept {
 
 }  // namespace
 
+std::optional<SdspSampleSource> sdspSampleFromAram(std::span<const std::uint8_t> aram, int directoryPage,
+                                                   int entry) noexcept {
+  if (entry < 0) return std::nullopt;
+  const std::size_t directoryAddress =
+      (static_cast<std::size_t>(directoryPage & 0xFF) << 8) + static_cast<std::size_t>(entry) * 4;
+  if (directoryAddress + 4 > aram.size()) return std::nullopt;
+  const std::size_t start = static_cast<std::size_t>(aram[directoryAddress]) |
+                            (static_cast<std::size_t>(aram[directoryAddress + 1]) << 8);
+  const std::size_t loop = static_cast<std::size_t>(aram[directoryAddress + 2]) |
+                           (static_cast<std::size_t>(aram[directoryAddress + 3]) << 8);
+  if (start + 9 > aram.size()) return std::nullopt;
+  // Walk the 9-byte blocks to the END flag; the loop flag is read from the END block only (the same law
+  // `decodeBrr` documents: FF4's looped instruments set bit 1 on every block, the one-shots on none).
+  std::size_t endBlock = 0;
+  bool endFlag = false;
+  bool loopFlag = false;
+  for (std::size_t address = start; address + 9 <= aram.size(); address += 9) {
+    const std::uint8_t header = aram[address];
+    endBlock = address;
+    if ((header & 0x01) != 0) {
+      endFlag = true;
+      loopFlag = (header & 0x02) != 0;
+      break;
+    }
+  }
+  if (!endFlag) return std::nullopt;
+  SdspSampleSource source;
+  source.brr = aram.subspan(start, endBlock - start + 9);
+  source.looped = false;
+  source.loopBlock = 0;
+  if (loopFlag && loop >= start && loop < endBlock + 9 && (loop - start) % 9 == 0) {
+    source.looped = true;
+    source.loopBlock = (loop - start) / 9;
+  }
+  return source;
+}
+
 std::uint64_t SdspEngine::frameAtTick(std::int32_t tick) const noexcept {
   if (tick <= 0) return 0;
   const double ppqn = static_cast<double>(schedule_.ticksPerQuarter > 0 ? schedule_.ticksPerQuarter : 48);

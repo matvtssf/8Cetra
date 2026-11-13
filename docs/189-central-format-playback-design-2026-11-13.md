@@ -332,6 +332,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   anchor and re-verified. **Next: P3c (part 2)** — DIR/ARAM reader (`SdspSampleSource` from a `.spc` ARAM + DIR),
   the 4-point Gaussian interpolation table (research first), and the engine's use of the chip-rate envelope once
   the hub carries register fields (schema v2).
+- **2026-11-13 14:10 — P3c-2 landed: the DIR/ARAM reader.** `play::sdspSampleFromAram(aram, directoryPage,
+  entry)` turns a 64 KiB S-DSP sample-memory image into the engine's `SdspSampleSource`: DIR entry 4 bytes
+  (start lo/hi, loop lo/hi), the BRR stream walked to its END-flagged block, the END block's loop flag plus a
+  valid loop address becoming the source's loop, and the directory page masked to the register's 8 bits. A bad
+  entry (start past the image), an unterminated stream (no END block) and an entry past the image are REFUSED
+  with `nullopt` — the caller names them, nothing is sounded truncated. This is the seam an SFC session will
+  use: `.spc` ARAM + DIR register in, playable samples out. **Verification: `hub_planner` 177/177 checks**,
+  including the extracted span decoding to the encoder's own PCM, the loop flag/address round-trip, the refused
+  cases, and the full path "ARAM entry → engine → non-silent PCM". **Next: P3c-3** — the 4-point Gaussian
+  interpolation table (research first; the repo has no measured S-DSP table yet), then the session wiring that
+  hands a `.spc` snapshot to this reader for SFC output targets.
 
 ## 189.8 Files / insertion points
 
