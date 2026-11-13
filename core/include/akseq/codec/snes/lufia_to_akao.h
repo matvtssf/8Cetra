@@ -14,6 +14,8 @@ namespace akseq::codec::snes {
 struct LufiaTargetOptions {
   LufiaVersion version = LufiaVersion::Lufia1;
   const std::vector<std::int32_t>* programMap = nullptr;
+  const std::vector<LufiaSong::PercEntry>* percussion = nullptr;
+  const std::vector<std::int32_t>* percRow = nullptr;
   std::int32_t loopStartTick = -1;
   std::int32_t loopEndTick = -1;
   std::uint16_t headTempoPeriod = 0;

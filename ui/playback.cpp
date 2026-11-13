@@ -2497,6 +2497,7 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
       case akseq::config::AkaoVersion::SnesV4:
       case akseq::config::AkaoVersion::NinSpcSpc700:
       case akseq::config::AkaoVersion::SuzukiSnes:
+      case akseq::config::AkaoVersion::LufiaSnes:
         // THE SUZUKI ENGINES JOINED 2026-11-07, the round that measured their laws (docs/134
         // follow-up): the drivers' own SPC700 code shows the same physical S-DSP everywhere —
         // the $FC handler writes EDL/ESA/EFB/EVOL directly and $FA/$FB write EON, so the

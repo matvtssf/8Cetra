@@ -66,6 +66,7 @@ struct LufiaSong {
     std::uint8_t note = 0;
     std::uint8_t prog = 0;
     std::uint8_t pan = 0x40;
+    std::uint16_t pitch = 0x1000;
     bool valid = false;
   };
   std::vector<PercEntry> percussion;

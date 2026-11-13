@@ -246,6 +246,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/suzuki_spc.cpp
   src/codec/snes/suzuki_to_akao.cpp
   src/codec/snes/lufia_spc.cpp
+  src/codec/snes/lufia_rom.cpp
   src/codec/snes/lufia_to_akao.cpp
   # THE DRIVER BASE THE APPLICATION SUPPLIES ITSELF (2026-10-18, the user's "why aren't we supplying it for
   # them?"). The embedded full snapshots are generated headers; this source is the one translation unit that

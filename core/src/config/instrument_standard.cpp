@@ -447,6 +447,10 @@ constexpr Methods kMelodicSuzukiSnes = {
 constexpr DriverInstrumentProfile kSd3 = makeProfile("sd3", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
 constexpr DriverInstrumentProfile kSmrpg =
     makeProfile("smrpg", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
+constexpr DriverInstrumentProfile kLufia1 =
+    makeProfile("lufia1", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
+constexpr DriverInstrumentProfile kLufia2 =
+    makeProfile("lufia2", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
 
 // ---- IMPULSE TRACKER: THE PC TRACKER (2026-10-24, docs/138) ---------------------------------------
 //
@@ -519,7 +523,7 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kActraiser, kActraiser2, kSmw,
-                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kIt};
+                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

@@ -74,6 +74,7 @@
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
+#include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
@@ -13620,6 +13621,8 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       snes::LufiaTargetOptions bridge;
       bridge.version = song.version;
       bridge.programMap = &maps.programMap;
+      bridge.percussion = &song.percussion;
+      bridge.percRow = &maps.percRow;
       bridge.loopStartTick = song.loopStartTick;
       bridge.loopEndTick = song.loopEndTick;
       bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(song.initialTimer0);
@@ -14009,6 +14012,16 @@ void MainWindow::previewPlaySong(int row) {
                              game, static_cast<std::size_t>(snesIndex), romBytes_);
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
                                                snesEffect)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    if (lufiaRomVersion_ >= 0 && !snesEffect) {
+      auto image = akseq::codec::snes::buildLufiaSpcFromRom(
+          romBytes_, snesSongs_[static_cast<std::size_t>(snesIndex)].index);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
+                                               false)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -18423,6 +18436,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   ff5RomMode_ = false;
   snescartRomGame_ = -1;
+  lufiaRomVersion_ = -1;
   rdRomMode_ = false;
   ninspcCart_ = {};
   ninspcSmasRom_ = {};
@@ -18555,6 +18569,38 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
           9000);
       if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
       return;
+    }
+  }
+
+  // ---- NEVERLAND SNES CARTRIDGES (LUFIA 1 / LUFIA 2 / ESTPOLIS DENKI 1 / 2) (docs/179) ------------
+  {
+    const akseq::codec::snes::LufiaRomInfo lufiaInfo = akseq::codec::snes::probeLufiaRom(romBytes_);
+    if (lufiaInfo.version != akseq::codec::snes::LufiaVersion::Unknown) {
+      auto songs = akseq::codec::snes::listLufiaRomSongs(romBytes_);
+      if (songs.ok() && !songs->empty()) {
+        lufiaRomVersion_ = static_cast<int>(lufiaInfo.version);
+        snesSongs_.clear();
+        for (const auto& s : *songs) {
+          akseq::codec::snes::SnesSongEntry entry;
+          entry.index = s.index;
+          entry.title = s.title;
+          entry.romOffset = s.romOffset;
+          entry.addressIsAram = false;
+          snesSongs_.push_back(std::move(entry));
+        }
+        driverId_ = akseq::codec::snes::lufiaVersionId(lufiaInfo.version);
+        (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, romBytes_,
+                                                akseq::ui::pathUtf8(romPath.filename()),
+                                                /*fullLibrary=*/true, suppressModals_);
+        romRefusal_.clear();
+        statusBar()->showMessage(
+            uiText("status.rom.cartLoaded",
+                   {{"game", std::string(akseq::codec::snes::lufiaVersionName(lufiaInfo.version))},
+                    {"songs", std::to_string(snesSongs_.size())}}),
+            9000);
+        if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+        return;
+      }
     }
   }
 
@@ -19538,6 +19584,7 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
     driverId_ = sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_;
     ff5RomMode_ = false;
     snescartRomGame_ = -1;
+    lufiaRomVersion_ = -1;
     rdRomMode_ = false;
     ninspcCart_ = {};
     ninspcSmasRom_ = {};
@@ -20763,7 +20810,11 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
   snes::LufiaTargetOptions bridge;
   bridge.version = song.version;
   snesLufiaProgramMap_ = std::move(bankMaps.programMap);
+  snesLufiaPercussion_ = std::move(song.percussion);
+  snesLufiaPercRow_ = std::move(bankMaps.percRow);
   bridge.programMap = &snesLufiaProgramMap_;
+  bridge.percussion = &snesLufiaPercussion_;
+  bridge.percRow = &snesLufiaPercRow_;
   bridge.loopStartTick = song.loopStartTick;
   bridge.loopEndTick = song.loopEndTick;
   bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(song.initialTimer0);
@@ -22014,6 +22065,22 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         *error = QStringLiteral("%1 ROM image: %2")
                      .arg(QString::fromUtf8(akseq::codec::snes::snescartGameName(game)))
                      .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
+
+  if (lufiaRomVersion_ >= 0) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    auto image = akseq::codec::snes::buildLufiaSpcFromRom(romBytes_, snesEntry.index);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Lufia ROM image: %1").arg(QString::fromStdString(image.error.detail));
       }
       return false;
     }

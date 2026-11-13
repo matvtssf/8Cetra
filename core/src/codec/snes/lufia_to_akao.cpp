@@ -1,5 +1,6 @@
 #include "akseq/codec/snes/lufia_to_akao.h"
 
+#include "akseq/chip/psx_reverb.h"
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
 
@@ -129,8 +130,11 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
 
     std::int32_t tick = 0;
     int currentOctave = -1;
+    int detuneSemitones = 0;
     bool loopStartEmitted = false;
     bool loopEndEmitted = false;
+    const bool hasLoop =
+        (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick);
     std::uint8_t prevDur = 24;
     std::uint8_t prevGate = 24;
     std::int16_t prevNote = -1;
@@ -139,14 +143,23 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
     if (tr == 0 && options.headTempoPeriod > 0) {
       emitTempo(dst, 0, options.headTempoPeriod);
     }
+    if (landed.snesEcho.present && landed.snesEcho.enabled &&
+        ((landed.snesEcho.routingMask >> tr) & 1u) != 0) {
+      Event rev;
+      rev.tick = 0;
+      rev.opcode = 0xC2;
+      rev.category = Category::Control;
+      rev.mnemonic = "ReverbOn";
+      dst.events.push_back(std::move(rev));
+    }
 
     for (const Event& ev : src.events) {
-      if (options.loopStartTick >= 0 && !loopStartEmitted && ev.tick >= options.loopStartTick) {
+      if (hasLoop && !loopStartEmitted && ev.tick >= options.loopStartTick) {
         Event ls;
         ls.tick = tick;
         ls.opcode = 0xC8;
         ls.category = Category::Loop;
-        ls.mnemonic = "loop_start";
+        ls.mnemonic = "LoopStart";
         dst.events.push_back(std::move(ls));
         loopStartEmitted = true;
       }
@@ -166,6 +179,12 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           note = static_cast<std::uint8_t>(op & 0x7F);
         }
 
+        const bool isPerc = (src.voiceKind == akao::VoiceKind::Percussion);
+        if (!isPerc && detuneSemitones != 0) {
+          note = static_cast<std::uint8_t>(
+              std::clamp<int>(static_cast<int>(note) + detuneSemitones, 0, 127));
+        }
+
         if (gate == 0) {
           pushSplitSpan(dst, tick, dur, note, true, false, currentOctave);
           ++restsEmitted;
@@ -181,6 +200,36 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           }
           prevTiedOut = (gate > dur);
         } else {
+          if (isPerc && options.percussion != nullptr && options.percRow != nullptr) {
+            for (std::size_t k = 0;
+                 k < options.percussion->size() && k < options.percRow->size(); ++k) {
+              const auto& p = (*options.percussion)[k];
+              if (p.note == note && (*options.percRow)[k] >= 0) {
+                Event pc;
+                pc.tick = tick;
+                pc.opcode = 0xA1;
+                pc.operandBytes = 1;
+                const std::uint8_t row = static_cast<std::uint8_t>(
+                    std::clamp<std::int32_t>((*options.percRow)[k], 0, 255));
+                pc.raw = {row, 0, 0};
+                pc.operand = row;
+                pc.category = Category::Control;
+                pc.mnemonic = "program";
+                dst.events.push_back(std::move(pc));
+
+                Event panEv;
+                panEv.tick = tick;
+                panEv.opcode = 0xAA;
+                panEv.operandBytes = 1;
+                panEv.raw = {p.pan, 0, 0};
+                panEv.operand = p.pan;
+                panEv.category = Category::Control;
+                panEv.mnemonic = "pan";
+                dst.events.push_back(std::move(panEv));
+                break;
+              }
+            }
+          }
           const int activeDur = (gate >= dur) ? dur : gate;
           pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave);
           ++notesEmitted;
@@ -262,6 +311,25 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           }
           break;
         }
+        case 0xF6: {
+          if (ev.operandBytes >= 2) {
+            const std::uint8_t dur = ev.raw[0];
+            const std::uint8_t det = ev.raw[1];
+            if (det == 0x80) {
+              detuneSemitones = 0;
+            } else if (det == 0x00) {
+              detuneSemitones = 12;
+            } else {
+              detuneSemitones = static_cast<int>(
+                  std::lround(12.0 * std::log2(static_cast<double>(det) / 128.0)));
+            }
+            if (dur > 0) {
+              pushSplitSpan(dst, tick, dur, 0, true, false, currentOctave);
+              ++restsEmitted;
+            }
+          }
+          break;
+        }
         case 0xF7: {
           if (ev.operandBytes >= 2) {
             const std::uint8_t dur = ev.raw[0];
@@ -289,13 +357,35 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           }
           break;
         }
+        case 0xFF: {
+          if (ev.operandBytes >= 2) {
+            const std::uint8_t dur = ev.raw[0];
+            const std::uint8_t sub = ev.raw[1];
+            if (sub == 0x03 || sub == 0x04) {
+              Event rev;
+              rev.tick = tick;
+              rev.opcode = (sub == 0x03) ? 0xC2 : 0xC3;
+              rev.category = Category::Control;
+              rev.mnemonic = (sub == 0x03) ? "ReverbOn" : "ReverbOff";
+              dst.events.push_back(std::move(rev));
+            }
+            if (dur > 0) {
+              pushSplitSpan(dst, tick, dur, 0, true, false, currentOctave);
+              ++restsEmitted;
+            }
+          }
+          break;
+        }
         case 0xFE: {
-          if (options.loopEndTick >= 0 && loopStartEmitted && !loopEndEmitted) {
+          if (hasLoop && loopStartEmitted && !loopEndEmitted) {
             Event le;
             le.tick = tick;
             le.opcode = 0xC9;
+            le.operandBytes = 1;
+            le.raw = {1, 0, 0};
+            le.operand = 1;
             le.category = Category::Loop;
-            le.mnemonic = "loop_end";
+            le.mnemonic = "LoopUntil";
             dst.events.push_back(std::move(le));
             loopEndEmitted = true;
           }
@@ -313,13 +403,17 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
       }
     }
 
-    if (options.loopEndTick >= 0 && loopStartEmitted && !loopEndEmitted) {
+    if (hasLoop && loopStartEmitted && !loopEndEmitted) {
       Event le;
       le.tick = tick;
       le.opcode = 0xC9;
+      le.operandBytes = 1;
+      le.raw = {1, 0, 0};
+      le.operand = 1;
       le.category = Category::Loop;
-      le.mnemonic = "loop_end";
+      le.mnemonic = "LoopUntil";
       dst.events.push_back(std::move(le));
+      loopEndEmitted = true;
     }
     if (dst.events.empty() || dst.events.back().category != Category::End) {
       Event endEv;
@@ -329,7 +423,24 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
       endEv.mnemonic = "end";
       dst.events.push_back(std::move(endEv));
     }
+    for (std::size_t i = 0; i < dst.events.size(); ++i) {
+      dst.events[i].offset = static_cast<std::uint32_t>(i);
+    }
+    if (hasLoop && loopStartEmitted && loopEndEmitted) {
+      for (std::size_t i = 0; i < dst.events.size(); ++i) {
+        if (dst.events[i].opcode == 0xC8) dst.loopPoint = static_cast<std::uint32_t>(i + 1);
+        if (dst.events[i].opcode == 0xC9) dst.loopEnd = static_cast<std::uint32_t>(i);
+      }
+      dst.loops = true;
+    }
+    dst.voiceKind = src.voiceKind;
     dst.endTick = tick;
+  }
+
+  if (landed.snesEcho.present && landed.snesEcho.enabled && landed.snesEcho.delay > 0) {
+    const chip::PsxReverbChoice choice =
+        chip::psxReverbFromEchoDelay(0, static_cast<double>(landed.snesEcho.delay) * 16.0);
+    out.sequence.reverbType = static_cast<std::uint16_t>(choice.reverbType);
   }
 
   out.tally.push_back("lufiaToAkao: notes=" + std::to_string(notesEmitted) +

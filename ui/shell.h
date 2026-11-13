@@ -2151,6 +2151,8 @@ class MainWindow : public QMainWindow {
   // rule as the N-SPC pair above.
   std::vector<std::int32_t> snesSuzukiProgramMap_;
   std::vector<std::int32_t> snesLufiaProgramMap_;
+  std::vector<akseq::codec::snes::LufiaSong::PercEntry> snesLufiaPercussion_;
+  std::vector<std::int32_t> snesLufiaPercRow_;
   std::vector<std::int32_t> snesSuzukiKitMap_;
   // THE MEASURED KIT STATE the bridge reads per hit (SuzukiBankMaps' zero-page kit).
   std::vector<std::int32_t> snesSuzukiKitKey_;
@@ -2335,6 +2337,9 @@ class MainWindow : public QMainWindow {
   // synthesises the chosen song's SPC and hands it to the ONE snapshot path, exactly as
   // ff5RomMode_ does with buildFf5SpcFromRom. Kept as an int so shell.h needs no codec include.
   int snescartRomGame_ = -1;
+  // NEVERLAND SNES (LUFIA 1 / LUFIA 2 / ESTPOLIS DENKI 1 / 2) CARTRIDGE MODE (docs/179):
+  // -1 = not in this mode; 1 = Lufia 1; 2 = Lufia 2.
+  int lufiaRomVersion_ = -1;
   // RADICAL DREAMERS' HEADERLESS CARTRIDGE (docs/137): true when openRom identified the image structurally
   // (the BSGAME driver's own command-length table). Its songs are the game's 24 records listed in fixture
   // order; openSnesSong synthesises the chosen song's `.spc` from the cartridge and hands it to the ONE

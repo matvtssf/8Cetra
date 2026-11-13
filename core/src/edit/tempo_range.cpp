@@ -66,6 +66,8 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
     case AkaoVersion::SuzukiSnes:
       // SuzukiSnes sessions play the bridged model the same way (docs/134): the landed source
       // bytes are reinterpreted for the Player, and the editor's ceiling is the model's period.
+    case AkaoVersion::LufiaSnes:
+      // LufiaSnes sessions play the bridged model the same way (docs/179).
     case AkaoVersion::ImpulseTracker:
       // An Impulse Tracker session plays the imported model through the Player (docs/138): the editor
       // edits the model's 0xE8 period, so the ceiling is the model's own — not IT's u8 BPM field. The

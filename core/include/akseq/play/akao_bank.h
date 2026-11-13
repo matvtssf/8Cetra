@@ -1090,6 +1090,7 @@ struct SuzukiBankMaps {
 
 struct LufiaBankMaps {
   std::vector<std::int32_t> programMap;  // prog -> articulation index (-1 = none)
+  std::vector<std::int32_t> percRow;     // percussion table index -> articulation index (-1 = none)
 };
 
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(

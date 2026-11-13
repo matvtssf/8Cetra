@@ -4450,20 +4450,21 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
   LufiaBankMaps mapsStorage;
   LufiaBankMaps* maps = mapsOut != nullptr ? mapsOut : &mapsStorage;
   maps->programMap.assign(song.instruments.size(), -1);
+  maps->percRow.assign(song.percussion.size(), -1);
   std::size_t skipped = 0;
 
-  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
-    const auto& ins = song.instruments[prog];
-    if (!ins.valid) continue;
+  auto appendLufiaRow = [&](const snes::LufiaSong::Instrument& ins, double ratioAtKey,
+                            int referenceKey, const std::string& name, bool drum,
+                            int percIndex, int percPan) -> std::int32_t {
     std::uint32_t start = 0, loop = 0, bound = 0;
     if (!dirEntry(ins.srcn, &start, &loop, &bound) || bound <= start) {
       ++skipped;
-      continue;
+      return -1;
     }
     const BrrStream decoded = decodeBrr(aram.subspan(start, bound - start));
     if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
       ++skipped;
-      continue;
+      return -1;
     }
     const bool isLooped = decoded.looped;
     const std::size_t sourceLoop =
@@ -4472,7 +4473,7 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
         transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
     if (transcoded.status != SnesTranscodeStatus::ok) {
       ++skipped;
-      continue;
+      return -1;
     }
     AkaoArticulation art;
     art.spuStart = cursor;
@@ -4489,18 +4490,47 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
       art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
-    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    art.unityKey = 60 - shift.semitones;
-    art.fineTuneCents = static_cast<int>(std::lround(ins.tuneFrac * 100.0 / 256.0)) +
-                        shift.cents + transcoded.loopPitchCorrectionCents;
+    const double lufiaSt = (ratioAtKey > 0.0) ? (12.0 * std::log2(ratioAtKey)) : 0.0;
+    const double totalSt = 12.0 * std::log2(transcoded.storedRateHz / 44100.0) + lufiaSt;
+    const int totalInt = static_cast<int>(std::lround(totalSt));
+    const int totalCents =
+        static_cast<int>(std::lround((totalSt - static_cast<double>(totalInt)) * 100.0));
+    art.unityKey = std::clamp(referenceKey - totalInt, 0, 127);
+    art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
+    art.percussionIndex = static_cast<std::int16_t>(percIndex);
+    art.percussionPan = percPan;
 
-    const std::string name = "Instrument " + std::to_string(prog);
-    maps->programMap[prog] = static_cast<std::int32_t>(bank.articulations.size());
-    appendSingleSampleInstrument(bank, name, /*drum=*/false, 64, -1);
+    const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());
+    appendSingleSampleInstrument(bank, name, drum, percPan >= 0 ? percPan : 64,
+                                 drum ? referenceKey : -1);
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    return rowIdx;
+  };
+
+  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    const auto& ins = song.instruments[prog];
+    if (!ins.valid) continue;
+    // Lufia 1/2 pitch law ($1D9D/$41C5): VxPITCH(60) = (0x217D >> 3) * (tuneInt + tuneFrac / 256).
+    const double mult =
+        static_cast<double>(ins.tuneInt) + static_cast<double>(ins.tuneFrac) / 256.0;
+    const double ratio60 = (8573.0 / 8.0 / 4096.0) * (mult > 0.0 ? mult : 1.0);
+    maps->programMap[prog] = appendLufiaRow(
+        ins, ratio60, 60, "Instrument " + std::to_string(prog), false, -1, -1);
+  }
+
+  for (std::size_t k = 0; k < song.percussion.size(); ++k) {
+    const auto& p = song.percussion[k];
+    if (!p.valid || p.prog >= song.instruments.size()) continue;
+    const auto& ins = song.instruments[p.prog];
+    const double percRatio =
+        static_cast<double>(p.pitch > 0 ? p.pitch : 0x1000) / 4096.0;
+    maps->percRow[k] = appendLufiaRow(
+        ins, percRatio, static_cast<int>(p.note),
+        "Percussion " + std::to_string(k) + " (note " + std::to_string(p.note) + ")",
+        true, static_cast<int>(k), static_cast<int>(p.pan));
   }
 
   if (bank.articulations.empty()) {

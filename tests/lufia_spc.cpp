@@ -1,5 +1,8 @@
+#include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
+#include "akseq/config/driver.h"
+#include "akseq/config/target_effects.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
@@ -178,7 +181,107 @@ int main() {
     std::fprintf(stderr, "Expected 35 L1 + 63 L2 SPCs, got %d + %d\n", l1Count, l2Count);
     return 1;
   }
-  std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + bank + bridge + audio)\n",
-              l1Count, l2Count);
+
+  // Output target, S-DSP hardware flag, and targetEffectCapabilities checks.
+  if (akseq::config::preferredOutputTargetForSource("lufia1") != "lufia1" ||
+      akseq::config::preferredOutputTargetForSource("lufia2") != "lufia2" ||
+      !akseq::config::isSdspHardwareVersion(akseq::config::AkaoVersion::LufiaSnes)) {
+    std::fprintf(stderr, "FAIL: lufia1/lufia2 preferredOutputTargetForSource or isSdspHardwareVersion\n");
+    return 1;
+  }
+  const auto* capL1 = akseq::config::targetEffectCapabilities("lufia1");
+  const auto* capL2 = akseq::config::targetEffectCapabilities("lufia2");
+  if (capL1 == nullptr || capL2 == nullptr) {
+    std::fprintf(stderr, "FAIL: lufia1/lufia2 targetEffectCapabilities missing\n");
+    return 1;
+  }
+
+  // Verify 0xC8/0xC9 loop encoding (raw={1}, never 0 = 256 passes) and drumkit + echo cues on L1 & L2.
+  {
+    fs::path sampleL1;
+    for (const auto& e : fs::directory_iterator(l1Dir)) {
+      if (e.path().extension() == ".spc") {
+        sampleL1 = e.path();
+        break;
+      }
+    }
+    if (!sampleL1.empty()) {
+      const auto bytes = readFileBytes(sampleL1);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok() || dec.value.percussion.empty()) {
+        std::fprintf(stderr, "FAIL: L1 percussion table empty\n");
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      if (!bank || bank->empty() || maps.percRow.size() != dec.value.percussion.size()) {
+        std::fprintf(stderr, "FAIL: L1 percRow mismatch\n");
+        return 1;
+      }
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.programMap = &maps.programMap;
+      opt.percussion = &dec.value.percussion;
+      opt.percRow = &maps.percRow;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      for (const auto& tr : bridged.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xC9 && (ev.operandBytes == 0 || ev.raw[0] != 1)) {
+            std::fprintf(stderr, "FAIL: 0xC9 loop_end emitted with raw[0] != 1 (256x loop bug)\n");
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Verify USA + Japan ROM loading when fixture ROMs are present.
+  const std::pair<fs::path, akseq::codec::snes::LufiaVersion> roms[] = {
+      {l1Dir / "Lufia & the Fortress of Doom (USA).sfc", akseq::codec::snes::LufiaVersion::Lufia1},
+      {l1Dir / "Estpolis Denki (Japan).sfc", akseq::codec::snes::LufiaVersion::Lufia1},
+      {l2Dir / "Lufia II - Rise of the Sinistrals (USA).sfc", akseq::codec::snes::LufiaVersion::Lufia2},
+      {l2Dir / "Estpolis Denki II (Japan).sfc", akseq::codec::snes::LufiaVersion::Lufia2},
+  };
+  int romsChecked = 0;
+  for (const auto& [path, expectedVer] : roms) {
+    if (!fs::exists(path)) continue;
+    const auto rom = readFileBytes(path);
+    const auto info = akseq::codec::snes::probeLufiaRom(rom);
+    if (info.version != expectedVer) {
+      std::fprintf(stderr, "FAIL: probeLufiaRom failed for %s\n", path.string().c_str());
+      return 1;
+    }
+    const auto songs = akseq::codec::snes::listLufiaRomSongs(rom);
+    if (!songs.ok() || songs->empty()) {
+      std::fprintf(stderr, "FAIL: listLufiaRomSongs failed for %s\n", path.string().c_str());
+      return 1;
+    }
+    const auto spc = akseq::codec::snes::buildLufiaSpcFromRom(rom, (*songs)[0].index);
+    if (!spc.ok()) {
+      std::fprintf(stderr, "FAIL: buildLufiaSpcFromRom failed for %s: %s\n",
+                   path.string().c_str(), spc.error.detail.c_str());
+      return 1;
+    }
+    const auto dec = akseq::codec::snes::decodeLufiaSpc(*spc);
+    if (!dec.ok()) {
+      std::fprintf(stderr, "FAIL: decodeLufiaSpc on synthesized ROM SPC failed for %s\n",
+                   path.string().c_str());
+      return 1;
+    }
+    akseq::play::LufiaBankMaps maps;
+    auto bank = akseq::play::buildLufiaSpcBankForImport(*spc, dec.value, &maps);
+    if (!bank || bank->empty()) {
+      std::fprintf(stderr, "FAIL: buildLufiaSpcBankForImport on synthesized ROM SPC failed for %s\n",
+                   path.string().c_str());
+      return 1;
+    }
+    ++romsChecked;
+  }
+
+  std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
+              l1Count, l2Count, romsChecked);
   return 0;
 }

@@ -521,6 +521,8 @@ driver.title.actraiser2 = ACTRAISER 2 (N-SPC)
 driver.title.sd2 = SEIKEN DENSETSU 2 (SECRET OF MANA)
 driver.title.sd3 = SEIKEN DENSETSU 3
 driver.title.smrpg = SUPER MARIO RPG
+driver.title.lufia1 = LUFIA & THE FORTRESS OF DOOM
+driver.title.lufia2 = LUFIA II: RISE OF THE SINISTRALS
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
 #. SUPER MARIO ALL-STARS (2026-10-25 audit round): the other Nintendo N-SPC cartridge of the same
 #. family (the SnesLab prototype variant's SMAS copy). Same Earlier dialect, its own cartridge

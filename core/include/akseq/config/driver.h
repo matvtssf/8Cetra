@@ -165,6 +165,11 @@ enum class AkaoVersion : std::uint8_t {
   // passthrough anchor as output drivers, so the same-id target rule points an N64 session at its own
   // writer. NOT an AKAO version in either series — family None, no capability comparison leaks.
   N64Mml = 45,
+  // NEVERLAND SNES (2026-11-12, docs/179): Lufia & the Fortress of Doom / Estpolis Denki
+  // (`SFC`) and Lufia II: Rise of the Sinistrals / Estpolis Denki II (`S2C`). Not AKAO (family
+  // None); imported songs carry `SourceDriver::LufiaSnes` and target `lufia1`/`lufia2` rather
+  // than falling back to FF7.
+  LufiaSnes = 46,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -200,6 +205,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SquarePs2:
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
+    case AkaoVersion::LufiaSnes:
     case AkaoVersion::ImpulseTracker:
     case AkaoVersion::N64Mml:
       // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138): their
@@ -229,6 +235,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SnesV4:
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
+    case AkaoVersion::LufiaSnes:
       return true;
     default:
       // The PlayStation/PS2/N64/IT/2A03 rows and Unknown.
@@ -598,6 +605,11 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-03-09
 
+    {"lufia1", "driver.title.lufia1", AkaoVersion::LufiaSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-06-25
+    {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-02-24
+
     // =============================================================================================
     // PLAYSTATION
     // =============================================================================================
@@ -832,7 +844,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SnesV3:
     case AkaoVersion::SnesV4:
     case AkaoVersion::NinSpcSpc700:
-    case AkaoVersion::SuzukiSnes: return "SFC/SNES";
+    case AkaoVersion::SuzukiSnes:
+    case AkaoVersion::LufiaSnes: return "SFC/SNES";
     case AkaoVersion::V1_0:
     case AkaoVersion::V1_2:
     case AkaoVersion::V2:
@@ -930,6 +943,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
+    case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
@@ -966,6 +980,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
+    case AkaoVersion::LufiaSnes: return "NEVERLAND SPC700";
     case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
@@ -1020,6 +1035,8 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"sd2", "sd2"},
     {"sd3", "sd3"},
     {"smrpg", "smrpg"},
+    {"lufia1", "lufia1"},
+    {"lufia2", "lufia2"},
     // RADICAL DREAMERS (docs/137): same-id already answers from the registered `rd` writer; the row
     // makes the "an RD session never falls back to ff7" contract visible as DATA in this table too.
     {"rd", "rd"},

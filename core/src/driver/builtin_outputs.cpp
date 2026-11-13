@@ -1345,6 +1345,10 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
 const Sd2SuzukiOutputDriver kSd2Output{"sd2", config::AkaoVersion::SnesV3};
 const Sd2SuzukiOutputDriver kSd3Output{"sd3", config::AkaoVersion::SuzukiSnes};
 const Sd2SuzukiOutputDriver kSmrpgOutput{"smrpg", config::AkaoVersion::SuzukiSnes};
+const PendingSnesOutputDriver kLufia1Output{"lufia1", "Lufia & the Fortress of Doom",
+                                            config::AkaoVersion::LufiaSnes};
+const PendingSnesOutputDriver kLufia2Output{"lufia2", "Lufia II: Rise of the Sinistrals",
+                                            config::AkaoVersion::LufiaSnes};
 
 }  // namespace
 
@@ -1366,7 +1370,8 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
-                                                 &kSmrpgOutput, builtinItOutputDriver(),
+                                                 &kSmrpgOutput, &kLufia1Output, &kLufia2Output,
+                                                 builtinItOutputDriver(),
                                                  // NINTENDO 64 (docs/165-170): the sequence writer + anchor
                                                  // passthrough. Appended last, so the lowest-target fallback
                                                  // (kOutputs[0] = ff7) is untouched; an `n64` session resolves
