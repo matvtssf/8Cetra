@@ -1342,6 +1342,11 @@ class MainWindow : public QMainWindow {
   // removed the tab AND whether the hub carrier re-projected afterwards (docs/158 D158-4: the edit is a hub edit, the
   // native commands follow). "<none>" when the document has no mappable in-use tab.
   QString hubEffectDeleteReportForCheck();
+  // THE HUB-FIRST EDITED EXPORT, END TO END (docs/158 D158-4, docs/189 item C): export the open source-byte document
+  // through its own writer, RE-OPEN the exported file, and prove the round trip (volume commands/notes preserved);
+  // then perform the shipped hub-first Volume-tab delete and export AGAIN, proving the exported file no longer carries
+  // the deleted commands while the notes are untouched. Returns a one-line report with the counts and pass flags.
+  QString editedExportRoundTripReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

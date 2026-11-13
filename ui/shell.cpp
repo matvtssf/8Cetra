@@ -6927,6 +6927,92 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
 }
 
+QString MainWindow::editedExportRoundTripReportForCheck() {
+  if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
+  const auto countMnemonic = [this](const char* mnemonic) {
+    std::size_t count = 0;
+    for (const akseq::codec::akao::Track& track : seq_.tracks) {
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.mnemonic != nullptr && std::string(event.mnemonic) == mnemonic) ++count;
+      }
+    }
+    return count;
+  };
+  const auto countNotes = [this]() {
+    std::size_t count = 0;
+    for (const akseq::codec::akao::Track& track : seq_.tracks) {
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++count;
+      }
+    }
+    return count;
+  };
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("edit-export: FAIL - not writable");
+  const auto exportAndReopen = [this](const QString& path, QString* error) {
+    return exportSpcWithOutputDriver(QString::fromStdString(driverId_), path, error) &&
+           openSong(path, error);
+  };
+  const std::size_t volumeBefore = countMnemonic("Volume");
+  const std::size_t notesBefore = countNotes();
+  QString error;
+  if (!exportAndReopen(folder + QStringLiteral("/edit-export-before.spc"), &error)) {
+    return QStringLiteral("edit-export: FAIL - unedited export/reopen: ") + error;
+  }
+  const std::size_t volumeRoundTrip = countMnemonic("Volume");
+  const std::size_t notesRoundTrip = countNotes();
+  // THE SHIPPED HUB-FIRST DELETE (the same handler the delete dialog calls): edit the hub, bake the difference into the
+  // native document - then the SAME-DRIVER EXPORT of the edited document is attempted. What happens next is the writer
+  // contract speaking: a family whose native re-encoder is pending REFUSES BY NAME instead of faking a bake (docs/133,
+  // docs/134), and that named refusal is the honest half of C that exists today - while the unedited export above is the
+  // byte-exact native anchor.
+  int deletedTrack = -1;
+  for (int track = 0; track < static_cast<int>(seq_.tracks.size()) && deletedTrack < 0; ++track) {
+    for (const akseq::edit::EffectRackEntry& row :
+         akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track), noteVelocities())) {
+      if (row.kind != akseq::edit::EffectKind::Volume || !row.inUse) continue;
+      deletedTrack = track;
+      deleteEffectFromTrack(track, row.kind);
+      break;
+    }
+  }
+  if (deletedTrack < 0) {
+    return QStringLiteral("edit-export: unedited-roundtrip volume=") + QString::number(volumeRoundTrip) +
+           QStringLiteral("/") + QString::number(volumeBefore) + QStringLiteral(" notes=") +
+           QString::number(notesRoundTrip) + QStringLiteral("/") + QString::number(notesBefore) +
+           QStringLiteral(" - SKIP: no in-use Volume tab on this document");
+  }
+  QCoreApplication::processEvents();
+  const std::size_t volumeEdited = countMnemonic("Volume");
+  const std::size_t notesEdited = countNotes();
+  QString editedExportError;
+  const bool editedExported =
+      exportSpcWithOutputDriver(QString::fromStdString(driverId_),
+                                folder + QStringLiteral("/edit-export-after.spc"), &editedExportError);
+  const bool refusalNamed =
+      !editedExported &&
+      (editedExportError.contains(QStringLiteral("EDITED after import")) ||
+       editedExportError.contains(QStringLiteral("PENDING")) ||
+       editedExportError.contains(QStringLiteral("Phase C")));
+  const bool uneditedRoundTrip = volumeRoundTrip == volumeBefore && notesRoundTrip == notesBefore;
+  const bool editLoweredVolume = volumeEdited < volumeBefore;
+  const bool notesKept = notesEdited > 0;
+  return QStringLiteral(
+             "edit-export: unedited-roundtrip=%1 volume %2->%3 notes %4->%5 | hub-delete volume %6 (lowered=%7, "
+             "notes-kept=%8) | edited-export=%9 refusal-named=%10 (%11)")
+      .arg(uneditedRoundTrip ? 1 : 0)
+      .arg(volumeBefore)
+      .arg(volumeRoundTrip)
+      .arg(notesBefore)
+      .arg(notesRoundTrip)
+      .arg(volumeEdited)
+      .arg(editLoweredVolume ? 1 : 0)
+      .arg(notesKept ? 1 : 0)
+      .arg(editedExported ? QStringLiteral("OK") : QStringLiteral("REFUSED"))
+      .arg(refusalNamed ? 1 : 0)
+      .arg(editedExportError.isEmpty() ? QStringLiteral("exported") : editedExportError.left(160));
+}
+
 QString MainWindow::hubEffectDeleteReportForCheck() {
   if (seq_.tracks.empty()) return QStringLiteral("<none>");
   const auto mappable = [](akseq::edit::EffectKind kind) {

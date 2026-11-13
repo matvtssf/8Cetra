@@ -890,6 +890,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   build exit 0 with zero ui warnings. **Next: a writer CONSUMING the planned score (the edited-export step), or effect
   ADD through the hub.**
 
+- **2026-11-14 12:25 — item C evidence: the hub-first edit pipeline is proven END TO END on real bytes, and the writer's
+  NAMED REFUSAL for the edited same-driver export is now pinned.** A new gate check drives the shipping functions: export
+  the open SMRPG (Suzuki) document through its own writer → **re-open the exported file** → perform the shipped hub-first
+  Volume-tab delete → export the edited document again. **Measured on the actual bytes:** the UNEDITED same-driver export
+  is the native anchor — `unedited-roundtrip=1 volume 65->65 notes 188->188`; the hub-first delete lowers the native
+  command count through the differential bake — `hub-delete volume 48 (lowered=1, notes-kept=1)`; and the SAME-DRIVER
+  export of the EDITED document is **REFUSED BY NAME**: `edited-export=REFUSED refusal-named=1` — *"the song was EDITED
+  after import, and this family's native re-encoder is PENDING (Phase C follows, docs/134)"*. That refusal is the honest
+  half of C that exists today: the writer cannot re-encode an edited Suzuki document yet, so it NAMES the pending
+  re-encoder instead of fabricating a bake. The gate now pins the exact boundary — it fails if the refusal disappears
+  without the re-encoder landing (no silent fabricated export) and fails if the unedited round trip stops preserving the
+  commands/notes. **Evidence:** build exit 0 with zero ui warnings, `gate_song_info` **94/94 PASS**, `selftests_all` 20/20.
+  **Next: the C writer step (a native re-encoder for the source-byte families), or effect ADD through the hub.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

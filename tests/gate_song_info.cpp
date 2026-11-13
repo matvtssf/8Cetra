@@ -257,6 +257,22 @@ int main(int argc, char** argv) {
         "B: the hub-edit -> same-driver effect bake seam works on the open document (no-op unedited, changed edited)",
         bakeReport.toStdString());
     }
+    // THE HUB-FIRST EDITED EXPORT, END TO END (docs/189 item C). Two halves, both MEASURED on real bytes:
+    //  (a) the UNEDITED same-driver export is the native anchor: write the open document through its own writer, re-open
+    //      the file, and find the same volume commands and notes (byte-exact native path preserved);
+    //  (b) after the shipped hub-first delete, the SAME-DRIVER export of the edited document is REFUSED BY NAME by the
+    //      writer ("EDITED after import ... native re-encoder is PENDING") - the writer cannot re-encode this family yet,
+    //      and the commission's hard rule is to NAME that, never fake a bake. The session itself did lose the commands
+    //      (lowered=1) through the differential bake, which is the hub-first half that works today.
+    {
+      const QString exportReport = window.editedExportRoundTripReportForCheck();
+      std::printf("  B hub-first export: %s\n", qPrintable(exportReport));
+      check(contains(exportReport, "unedited-roundtrip=1") && contains(exportReport, "lowered=1") &&
+                contains(exportReport, "edited-export=REFUSED") && contains(exportReport, "refusal-named=1"),
+            "B: the unedited export round-trips the native bytes; the edited export is refused BY NAME (no fabricated "
+            "bake)",
+            exportReport.toStdString());
+    }
     // THE SHIPPED DELETE HANDLER, HUB-FIRST (docs/158 D158-4, docs/159 increment 3): deleting an in-use effect tab on
     // a source-byte document must remove the tab, change the native commands through the differential bake, and the hub
     // carrier must re-project afterwards - the edit is a hub edit, the native dialect follows.
@@ -267,6 +283,7 @@ int main(int argc, char** argv) {
                 !contains(hubDelete, "FAIL"),
             "B: deleting an effect tab goes through the hub edit and re-projects the carrier", hubDelete.toStdString());
     }
+
     // THE PLAN ON A REAL DOCUMENT: the SMRPG .spc is the source-byte (Suzuki) family, so this exercises the
     // song's own notes through the source-byte adapter -> hub -> scheduleFromHub (docs/189 P2e). The falsifier is
     // a plan that stops reaching the notes or fails validation. Only the SUMMARY line is inspected for the note
