@@ -1,0 +1,382 @@
+
+=== L1 $1FA1-$2000 (Timer 1 update) ($1FA1-$2000) ===
+1FA1  E5 99 03    MOV A,$0399
+1FA4  F0 03       BEQ $1FA9
+1FA6  5F 42 20    JMP $2042
+1FA9  3F AD 1F    CALL $1FAD
+1FAC  6F          RET
+1FAD  E5 6C 00    MOV A,$006C
+1FB0  F0 06       BEQ $1FB8
+1FB2  3F 39 20    CALL $2039
+1FB5  5F 15 20    JMP $2015
+1FB8  8F 7D F2    MOV $F2,#$7D
+1FBB  E5 9D 03    MOV A,$039D
+1FBE  64 F3       CMP $F3
+1FC0  F0 06       BEQ $1FC8
+1FC2  3F 16 20    CALL $2016
+1FC5  5F 15 20    JMP $2015
+1FC8  33 74 12    BBC $74.1,$1FDD
+1FCB  42 74       SET1 $74.2
+1FCD  E5 9B 03    MOV A,$039B
+1FD0  8F 0D F2    MOV $F2,#$0D
+1FD3  C4 F3       MOV $F3,A
+1FD5  E5 A3 03    MOV A,$03A3
+1FD8  3F 0B 1F    CALL $1F0B
+1FDB  32 74       CLR1 $74.1
+1FDD  53 74 28    BBC $74.2,$2008
+1FE0  E5 9A 03    MOV A,$039A
+1FE3  8F 4D F2    MOV $F2,#$4D
+1FE6  C4 F3       MOV $F3,A
+1FE8  F0 12       BEQ $1FFC
+1FEA  E5 93 03    MOV A,$0393
+1FED  8F 3C F2    MOV $F2,#$3C
+1FF0  C4 F3       MOV $F3,A
+1FF2  E5 92 03    MOV A,$0392
+1FF5  8F 2C F2    MOV $F2,#$2C
+1FF8  C4 F3       MOV $F3,A
+1FFA  2F 0A       BRA $2006
+1FFC  8F 3C F2    MOV $F2,#$3C
+1FFF  C4 F3       MOV $F3,A
+
+=== L1 $22B4-$2310 (SFX vol/pan) ($22B4-$2310) ===
+22B4  F8 73       MOV X,$73
+22B6  2D          PUSH A
+22B7  E8 FB       MOV A,#$FB
+22B9  FD          MOV Y,A
+22BA  AE          POP A
+22BB  CF          MUL
+22BC  6D          PUSH Y
+22BD  F5 48 03    MOV A,$0348+X
+22C0  68 FF       CMP #$FF
+22C2  F0 01       BEQ $22C5
+22C4  CF          MUL
+22C5  F5 44 03    MOV A,$0344+X
+22C8  3F BC 1E    CALL $1EBC
+22CB  68 40       CMP #$40
+22CD  B0 0C       BCS $22DB
+22CF  3D          INC X
+22D0  D8 F2       MOV $F2,X
+22D2  CB F3       MOV $F3,Y
+22D4  EE          POP Y
+22D5  1D          DEC X
+22D6  D8 F2       MOV $F2,X
+22D8  CB F3       MOV $F3,Y
+22DA  6F          RET
+22DB  D8 F2       MOV $F2,X
+22DD  CB F3       MOV $F3,Y
+22DF  EE          POP Y
+22E0  3D          INC X
+22E1  D8 F2       MOV $F2,X
+22E3  CB F3       MOV $F3,Y
+22E5  6F          RET
+22E6  6D          PUSH Y
+22E7  F8 73       MOV X,$73
+22E9  13 6D 04    BBC $6D.0,$22F0
+22EC  E8 40       MOV A,#$40
+22EE  2F 03       BRA $22F3
+22F0  D5 44 03    MOV $0344+X,A
+22F3  68 3F       CMP #$3F
+22F5  90 06       BCC $22FD
+22F7  80          SETC
+22F8  A8 7F       SBC #$7F
+22FA  48 FF       EOR #$FF
+22FC  BC          INC A
+22FD  FD          MOV Y,A
+22FE  E8 00       MOV A,#$00
+2300  CD 3F       MOV X,#$3F
+2302  9E          DIV
+2303  50 02       BVC $2307
+2305  E8 FF       MOV A,#$FF
+2307  F8 73       MOV X,$73
+2309  D5 48 03    MOV $0348+X,A
+230C  EE          POP Y
+230D  6F          RET
+230E  FF          SLEEP
+230F  FF          SLEEP
+
+=== L2 $41CA-$42F0 (Pitch calc, prog change, init) ($41CA-$42F0) ===
+41CA  2D          PUSH A
+41CB  F6 62 43    MOV A,$4362+Y
+41CE  C4 10       MOV $10,A
+41D0  F6 6E 43    MOV A,$436E+Y
+41D3  EE          POP Y
+41D4  F0 08       BEQ $41DE
+41D6  5C          LSR A
+41D7  6B 10       ROR $10
+41D9  FC          INC Y
+41DA  AD 08       CMP Y,#$08
+41DC  D0 F8       BNE $41D6
+41DE  F8 11       MOV X,$11
+41E0  D4 5D       MOV $5D+X,A
+41E2  E4 10       MOV A,$10
+41E4  D4 4D       MOV $4D+X,A
+41E6  F5 A3 08    MOV A,$08A3+X
+41E9  FB 5D       MOV Y,$5D+X
+41EB  CF          MUL
+41EC  DA 12       MOVW $12,YA
+41EE  F5 A3 08    MOV A,$08A3+X
+41F1  FB 4D       MOV Y,$4D+X
+41F3  CF          MUL
+41F4  6D          PUSH Y
+41F5  F5 93 08    MOV A,$0893+X
+41F8  FB 4D       MOV Y,$4D+X
+41FA  CF          MUL
+41FB  7A 12       ADDW $12
+41FD  DA 12       MOVW $12,YA
+41FF  F5 93 08    MOV A,$0893+X
+4202  FB 5D       MOV Y,$5D+X
+4204  CF          MUL
+4205  FD          MOV Y,A
+4206  AE          POP A
+4207  7A 12       ADDW $12
+4209  D4 4D       MOV $4D+X,A
+420B  DB 5D       MOV $5D+X,Y
+420D  CE          POP X
+420E  6F          RET
+420F  C4 10       MOV $10,A
+4211  7D          MOV A,X
+4212  68 08       CMP #$08
+4214  90 03       BCC $4219
+4216  80          SETC
+4217  A8 08       SBC #$08
+4219  9F          XCN
+421A  60          CLRC
+421B  88 04       ADC #$04
+421D  C4 F2       MOV $F2,A
+421F  E4 10       MOV A,$10
+4221  FA 10 F3    MOV $F3,$10
+4224  1C          ASL A
+4225  1C          ASL A
+4226  FD          MOV Y,A
+4227  F6 D2 08    MOV A,$08D2+Y
+422A  AB F2       INC $F2
+422C  C4 F3       MOV $F3,A
+422E  F6 D3 08    MOV A,$08D3+Y
+4231  AB F2       INC $F2
+4233  C4 F3       MOV $F3,A
+4235  F6 D4 08    MOV A,$08D4+Y
+4238  D5 93 08    MOV $0893+X,A
+423B  F6 D5 08    MOV A,$08D5+Y
+423E  D5 A3 08    MOV $08A3+X,A
+4241  6F          RET
+4242  E8 00       MOV A,#$00
+4244  C4 F1       MOV $F1,A
+4246  8F 6C F2    MOV $F2,#$6C
+4249  8F E0 F3    MOV $F3,#$E0
+424C  CD 00       MOV X,#$00
+424E  F5 2B 43    MOV A,$432B+X
+4251  68 FF       CMP #$FF
+4253  F0 0B       BEQ $4260
+4255  C4 F2       MOV $F2,A
+4257  3D          INC X
+4258  F5 2B 43    MOV A,$432B+X
+425B  C4 F3       MOV $F3,A
+425D  3D          INC X
+425E  2F EE       BRA $424E
+4260  8F 6D F2    MOV $F2,#$6D
+4263  8F 00 F3    MOV $F3,#$00
+4266  8F 7D F2    MOV $F2,#$7D
+4269  8F 00 F3    MOV $F3,#$00
+426C  CD 00       MOV X,#$00
+426E  8D 00       MOV Y,#$00
+4270  D8 F2       MOV $F2,X
+4272  F6 23 43    MOV A,$4323+Y
+4275  C4 F3       MOV $F3,A
+4277  FC          INC Y
+4278  3D          INC X
+4279  AD 08       CMP Y,#$08
+427B  D0 F3       BNE $4270
+427D  7D          MOV A,X
+427E  28 F0       AND #$F0
+4280  60          CLRC
+4281  88 10       ADC #$10
+4283  5D          MOV X,A
+4284  68 80       CMP #$80
+4286  D0 E6       BNE $426E
+4288  8F 80 FA    MOV $FA,#$80
+428B  8F 01 F1    MOV $F1,#$01
+428E  CD 0F       MOV X,#$0F
+4290  E4 FD       MOV A,$FD
+4292  F0 FC       BEQ $4290
+4294  1D          DEC X
+4295  D0 F9       BNE $4290
+4297  8F 00 F1    MOV $F1,#$00
+429A  8F 6C F2    MOV $F2,#$6C
+429D  E8 20       MOV A,#$20
+429F  C4 F3       MOV $F3,A
+42A1  C5 CE 08    MOV $08CE,A
+42A4  E8 70       MOV A,#$70
+42A6  C5 C3 08    MOV $08C3,A
+42A9  3F B4 3F    CALL $3FB4
+42AC  E8 54       MOV A,#$54
+42AE  3F 0A 3A    CALL $3A0A
+42B1  E8 50       MOV A,#$50
+42B3  C5 C8 08    MOV $08C8,A
+42B6  E8 00       MOV A,#$00
+42B8  C5 C7 08    MOV $08C7,A
+42BB  E8 00       MOV A,#$00
+42BD  C5 C9 08    MOV $08C9,A
+42C0  3F C2 3F    CALL $3FC2
+42C3  6F          RET
+42C4  E8 00       MOV A,#$00
+42C6  8F 4D F2    MOV $F2,#$4D
+42C9  C4 F3       MOV $F3,A
+42CB  8F 3C F2    MOV $F2,#$3C
+42CE  C4 F3       MOV $F3,A
+42D0  8F 2C F2    MOV $F2,#$2C
+42D3  C4 F3       MOV $F3,A
+42D5  E5 CE 08    MOV A,$08CE
+42D8  08 20       OR #$20
+42DA  8F 6C F2    MOV $F2,#$6C
+42DD  C4 F3       MOV $F3,A
+42DF  8F 7D F2    MOV $F2,#$7D
+42E2  E5 C9 08    MOV A,$08C9
+42E5  C4 F3       MOV $F3,A
+42E7  8F 6D F2    MOV $F2,#$6D
+42EA  E5 C9 08    MOV A,$08C9
+42ED  D0 04       BNE $42F3
+42EF  8F 00 F3    MOV $F3,#$00
+
+=== L2 $0388-$0470 (Main loop / port dispatch) ($0388-$0470) ===
+0388  13 9B 14    BBC $9B.0,$039F
+038B  E4 FD       MOV A,$FD
+038D  F0 10       BEQ $039F
+038F  C4 1C       MOV $1C,A
+0391  E9 D0 08    MOV X,$08D0
+0394  F0 02       BEQ $0398
+0396  0B 1C       ASL $1C
+0398  3F FB 35    CALL $35FB
+039B  8B 1C       DEC $1C
+039D  D0 F9       BNE $0398
+039F  E4 FE       MOV A,$FE
+03A1  F0 03       BEQ $03A6
+03A3  3F 3E 3C    CALL $3C3E
+03A6  E4 F6       MOV A,$F6
+03A8  F0 DE       BEQ $0388
+03AA  64 F7       CMP $F7
+03AC  D0 DA       BNE $0388
+03AE  68 22       CMP #$22
+03B0  B0 E6       BCS $0398
+03B2  9C          DEC A
+03B3  1C          ASL A
+03B4  5D          MOV X,A
+03B5  1F B8 03    JMP [$03B8+X]
+03B8  B3 05 FA    BBC $05.5,$03B5
+03BB  03 06 04    BBS $06.0,$03C2
+03BE  04 3D       OR $3D
+03C0  33 3E 19    BBC $3E.1,$03DC
+03C3  04 20       OR $20
+03C5  04 2C       OR $2C
+03C7  04 35       OR $35
+03C9  04 0C       OR $0C
+03CB  04 40       OR $40
+03CD  04 48       OR $48
+03CF  04 50       OR $50
+03D1  04 7C       OR $7C
+03D3  04 82       OR $82
+03D5  04 88       OR $88
+03D7  04 8E       OR $8E
+03D9  04 4D       OR $4D
+03DB  05 95 04    OR $0495
+03DE  A9 04 9E    SBC $9E,$04
+03E1  04 54       OR $54
+03E3  05 5E 05    OR $055E
+03E6  57 04       EOR A,[$04]+Y
+03E8  57 3E       EOR A,[$3E]+Y
+03EA  5E 04 6B    CMP Y,$6B04
+03ED  04 95       OR $95
+03EF  05 B2 04    OR $04B2
+03F2  27 05       AND A,[$05+X]
+03F4  2D          PUSH A
+03F5  05 38 05    OR $0538
+03F8  45 05 72    EOR $7205
+03FB  9B 52       DEC $52+X
+03FD  9B E8       DEC $E8+X
+03FF  FF          SLEEP
+0400  C5 CA 08    MOV $08CA,A
+0403  5F 60 35    JMP $3560
+0406  3F 45 36    CALL $3645
+0409  5F 85 03    JMP $0385
+040C  8D 01       MOV Y,#$01
+040E  E8 00       MOV A,#$00
+0410  F8 F4       MOV X,$F4
+0412  9E          DIV
+0413  C5 CB 08    MOV $08CB,A
+0416  5F 85 03    JMP $0385
+0419  42 9B       SET1 $9B.2
+041B  72 9B       CLR1 $9B.3
+041D  5F 85 03    JMP $0385
+0420  62 9B       SET1 $9B.3
+0422  52 9B       CLR1 $9B.2
+0424  E8 00       MOV A,#$00
+0426  C5 CA 08    MOV $08CA,A
+0429  5F 60 35    JMP $3560
+042C  FA 8D F4    MOV $F4,$8D
+042F  FA A0 F5    MOV $F5,$A0
+0432  5F 85 03    JMP $0385
+0435  E4 F4       MOV A,$F4
+0437  C5 C3 08    MOV $08C3,A
+043A  3F B4 3F    CALL $3FB4
+043D  5F 85 03    JMP $0385
+0440  E4 F4       MOV A,$F4
+0442  C5 CC 08    MOV $08CC,A
+0445  5F 85 03    JMP $0385
+0448  E4 F4       MOV A,$F4
+044A  C5 CD 08    MOV $08CD,A
+044D  5F 85 03    JMP $0385
+0450  E4 F4       MOV A,$F4
+0452  C4 99       MOV $99,A
+0454  5F 85 03    JMP $0385
+0457  E4 99       MOV A,$99
+0459  C4 F4       MOV $F4,A
+045B  5F 85 03    JMP $0385
+045E  E4 F4       MOV A,$F4
+0460  F8 F5       MOV X,$F5
+0462  D5 23 07    MOV $0723+X,A
+0465  3F FD 3F    CALL $3FFD
+0468  5F 88 03    JMP $0388
+046B  E4 F5       MOV A,$F5
+046D  60          CLRC
+046E  88 08       ADC #$08
+
+--- L2 $3BC8 full table (up to 40 entries) ---
+  [ 0 / $00] $3BC8: $38E0
+  [ 1 / $01] $3BCA: $38EB
+  [ 2 / $02] $3BCC: $38FB
+  [ 3 / $03] $3BCE: $390B
+  [ 4 / $04] $3BD0: $3925
+  [ 5 / $05] $3BD2: $393F
+  [ 6 / $06] $3BD4: $3945
+  [ 7 / $07] $3BD6: $394B
+  [ 8 / $08] $3BD8: $3951
+  [ 9 / $09] $3BDA: $3965
+  [10 / $0A] $3BDC: $397F
+  [11 / $0B] $3BDE: $399A
+  [12 / $0C] $3BE0: $39B3
+  [13 / $0D] $3BE2: $39D5
+  [14 / $0E] $3BE4: $39E6
+  [15 / $0F] $3BE6: $39F8
+  [16 / $10] $3BE8: $3A18
+  [17 / $11] $3BEA: $3A33
+  [18 / $12] $3BEC: $3A4D
+  [19 / $13] $3BEE: $3A67
+  [20 / $14] $3BF0: $3A81
+  [21 / $15] $3BF2: $3A9B
+  [22 / $16] $3BF4: $3AA6
+  [23 / $17] $3BF6: $3AB1
+  [24 / $18] $3BF8: $3ABC
+  [25 / $19] $3BFA: $3AC7
+  [26 / $1A] $3BFC: $3AD3
+  [27 / $1B] $3BFE: $3ADF
+  [28 / $1C] $3C00: $3AED
+  [29 / $1D] $3C02: $3AF5
+  [30 / $1E] $3C04: $3AFD
+  [31 / $1F] $3C06: $3C08
+  [32 / $20] $3C08: $03E8
+  [33 / $21] $3C0A: $1A3F
+  [34 / $22] $3C0C: $5F3B
+  [35 / $23] $3C0E: $3691
+  [36 / $24] $3C10: $2624
+  [37 / $25] $3C12: $2E2A
+  [38 / $26] $3C14: $2D30
+  [39 / $27] $3C16: $3129

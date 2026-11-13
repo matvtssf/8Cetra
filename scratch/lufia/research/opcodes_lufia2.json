@@ -1,0 +1,3226 @@
+{
+  "game": "Lufia II: Rise of the Sinistrals (USA)",
+  "header_sig": "S2C",
+  "header_addr": "$4400",
+  "opcodes": {
+    "0x00": {
+      "byte": 0,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x01": {
+      "byte": 1,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x02": {
+      "byte": 2,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x03": {
+      "byte": 3,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x04": {
+      "byte": 4,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x05": {
+      "byte": 5,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x06": {
+      "byte": 6,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x07": {
+      "byte": 7,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x08": {
+      "byte": 8,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x09": {
+      "byte": 9,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0A": {
+      "byte": 10,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0B": {
+      "byte": 11,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0C": {
+      "byte": 12,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0D": {
+      "byte": 13,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0E": {
+      "byte": 14,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x0F": {
+      "byte": 15,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x10": {
+      "byte": 16,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x11": {
+      "byte": 17,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x12": {
+      "byte": 18,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x13": {
+      "byte": 19,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x14": {
+      "byte": 20,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x15": {
+      "byte": 21,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x16": {
+      "byte": 22,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x17": {
+      "byte": 23,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x18": {
+      "byte": 24,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x19": {
+      "byte": 25,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1A": {
+      "byte": 26,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1B": {
+      "byte": 27,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1C": {
+      "byte": 28,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1D": {
+      "byte": 29,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1E": {
+      "byte": 30,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x1F": {
+      "byte": 31,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x20": {
+      "byte": 32,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x21": {
+      "byte": 33,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x22": {
+      "byte": 34,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x23": {
+      "byte": 35,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x24": {
+      "byte": 36,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x25": {
+      "byte": 37,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x26": {
+      "byte": 38,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x27": {
+      "byte": 39,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x28": {
+      "byte": 40,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x29": {
+      "byte": 41,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2A": {
+      "byte": 42,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2B": {
+      "byte": 43,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2C": {
+      "byte": 44,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2D": {
+      "byte": 45,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2E": {
+      "byte": 46,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x2F": {
+      "byte": 47,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x30": {
+      "byte": 48,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x31": {
+      "byte": 49,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x32": {
+      "byte": 50,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x33": {
+      "byte": 51,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x34": {
+      "byte": 52,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x35": {
+      "byte": 53,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x36": {
+      "byte": 54,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x37": {
+      "byte": 55,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x38": {
+      "byte": 56,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x39": {
+      "byte": 57,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3A": {
+      "byte": 58,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3B": {
+      "byte": 59,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3C": {
+      "byte": 60,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3D": {
+      "byte": 61,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3E": {
+      "byte": 62,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x3F": {
+      "byte": 63,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x40": {
+      "byte": 64,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x41": {
+      "byte": 65,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x42": {
+      "byte": 66,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x43": {
+      "byte": 67,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x44": {
+      "byte": 68,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x45": {
+      "byte": 69,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x46": {
+      "byte": 70,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x47": {
+      "byte": 71,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x48": {
+      "byte": 72,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x49": {
+      "byte": 73,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4A": {
+      "byte": 74,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4B": {
+      "byte": 75,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4C": {
+      "byte": 76,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4D": {
+      "byte": 77,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4E": {
+      "byte": 78,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x4F": {
+      "byte": 79,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x50": {
+      "byte": 80,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x51": {
+      "byte": 81,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x52": {
+      "byte": 82,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x53": {
+      "byte": 83,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x54": {
+      "byte": 84,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x55": {
+      "byte": 85,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x56": {
+      "byte": 86,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x57": {
+      "byte": 87,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x58": {
+      "byte": 88,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x59": {
+      "byte": 89,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5A": {
+      "byte": 90,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5B": {
+      "byte": 91,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5C": {
+      "byte": 92,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5D": {
+      "byte": 93,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5E": {
+      "byte": 94,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x5F": {
+      "byte": 95,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x60": {
+      "byte": 96,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x61": {
+      "byte": 97,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x62": {
+      "byte": 98,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x63": {
+      "byte": 99,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x64": {
+      "byte": 100,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x65": {
+      "byte": 101,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x66": {
+      "byte": 102,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x67": {
+      "byte": 103,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x68": {
+      "byte": 104,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x69": {
+      "byte": 105,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6A": {
+      "byte": 106,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6B": {
+      "byte": 107,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6C": {
+      "byte": 108,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6D": {
+      "byte": 109,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6E": {
+      "byte": 110,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x6F": {
+      "byte": 111,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x70": {
+      "byte": 112,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x71": {
+      "byte": 113,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x72": {
+      "byte": 114,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x73": {
+      "byte": 115,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x74": {
+      "byte": 116,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x75": {
+      "byte": 117,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x76": {
+      "byte": 118,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x77": {
+      "byte": 119,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x78": {
+      "byte": 120,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x79": {
+      "byte": 121,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7A": {
+      "byte": 122,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7B": {
+      "byte": 123,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7C": {
+      "byte": 124,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7D": {
+      "byte": 125,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7E": {
+      "byte": 126,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x7F": {
+      "byte": 127,
+      "name": "note",
+      "len": 4,
+      "operands": [
+        "note(0..7F)",
+        "dur(u8)",
+        "gate(u8)",
+        "vel(u8)"
+      ],
+      "handler": "$37B0",
+      "status": "[M]",
+      "notes": "gate==0 is rest; gate>dur ties if next note has same pitch"
+    },
+    "0x80": {
+      "byte": 128,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x81": {
+      "byte": 129,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x82": {
+      "byte": 130,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x83": {
+      "byte": 131,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x84": {
+      "byte": 132,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x85": {
+      "byte": 133,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x86": {
+      "byte": 134,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x87": {
+      "byte": 135,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x88": {
+      "byte": 136,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x89": {
+      "byte": 137,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8A": {
+      "byte": 138,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8B": {
+      "byte": 139,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8C": {
+      "byte": 140,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8D": {
+      "byte": 141,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8E": {
+      "byte": 142,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x8F": {
+      "byte": 143,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x90": {
+      "byte": 144,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x91": {
+      "byte": 145,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x92": {
+      "byte": 146,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x93": {
+      "byte": 147,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x94": {
+      "byte": 148,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x95": {
+      "byte": 149,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x96": {
+      "byte": 150,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x97": {
+      "byte": 151,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x98": {
+      "byte": 152,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x99": {
+      "byte": 153,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9A": {
+      "byte": 154,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9B": {
+      "byte": 155,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9C": {
+      "byte": 156,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9D": {
+      "byte": 157,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9E": {
+      "byte": 158,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0x9F": {
+      "byte": 159,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA0": {
+      "byte": 160,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA1": {
+      "byte": 161,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA2": {
+      "byte": 162,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA3": {
+      "byte": 163,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA4": {
+      "byte": 164,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA5": {
+      "byte": 165,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA6": {
+      "byte": 166,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA7": {
+      "byte": 167,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA8": {
+      "byte": 168,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xA9": {
+      "byte": 169,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAA": {
+      "byte": 170,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAB": {
+      "byte": 171,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAC": {
+      "byte": 172,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAD": {
+      "byte": 173,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAE": {
+      "byte": 174,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xAF": {
+      "byte": 175,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB0": {
+      "byte": 176,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB1": {
+      "byte": 177,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB2": {
+      "byte": 178,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB3": {
+      "byte": 179,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB4": {
+      "byte": 180,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB5": {
+      "byte": 181,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB6": {
+      "byte": 182,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB7": {
+      "byte": 183,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB8": {
+      "byte": 184,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xB9": {
+      "byte": 185,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBA": {
+      "byte": 186,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBB": {
+      "byte": 187,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBC": {
+      "byte": 188,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBD": {
+      "byte": 189,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBE": {
+      "byte": 190,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xBF": {
+      "byte": 191,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC0": {
+      "byte": 192,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC1": {
+      "byte": 193,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC2": {
+      "byte": 194,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC3": {
+      "byte": 195,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC4": {
+      "byte": 196,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC5": {
+      "byte": 197,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC6": {
+      "byte": 198,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC7": {
+      "byte": 199,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC8": {
+      "byte": 200,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xC9": {
+      "byte": 201,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCA": {
+      "byte": 202,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCB": {
+      "byte": 203,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCC": {
+      "byte": 204,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCD": {
+      "byte": 205,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCE": {
+      "byte": 206,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xCF": {
+      "byte": 207,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD0": {
+      "byte": 208,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD1": {
+      "byte": 209,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD2": {
+      "byte": 210,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD3": {
+      "byte": 211,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD4": {
+      "byte": 212,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD5": {
+      "byte": 213,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD6": {
+      "byte": 214,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD7": {
+      "byte": 215,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD8": {
+      "byte": 216,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xD9": {
+      "byte": 217,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDA": {
+      "byte": 218,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDB": {
+      "byte": 219,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDC": {
+      "byte": 220,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDD": {
+      "byte": 221,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDE": {
+      "byte": 222,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xDF": {
+      "byte": 223,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE0": {
+      "byte": 224,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE1": {
+      "byte": 225,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE2": {
+      "byte": 226,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE3": {
+      "byte": 227,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE4": {
+      "byte": 228,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE5": {
+      "byte": 229,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE6": {
+      "byte": 230,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE7": {
+      "byte": 231,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE8": {
+      "byte": 232,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xE9": {
+      "byte": 233,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xEA": {
+      "byte": 234,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xEB": {
+      "byte": 235,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xEC": {
+      "byte": 236,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xED": {
+      "byte": 237,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xEE": {
+      "byte": 238,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xEF": {
+      "byte": 239,
+      "name": "short_note",
+      "len": 1,
+      "operands": [],
+      "handler": "$37A7",
+      "status": "[M]",
+      "notes": "note = b & 0x7F; reuses previous dur, gate, vel"
+    },
+    "0xF0": {
+      "byte": 240,
+      "name": "lfo_depth",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "depth(u8)"
+      ],
+      "handler": "$38C0",
+      "status": "[M]",
+      "notes": "Master LFO depth scale (affects vibrato & tremolo)"
+    },
+    "0xF1": {
+      "byte": 241,
+      "name": "vol",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "vol(u8)"
+      ],
+      "handler": "$38D0",
+      "status": "[M]",
+      "notes": "Channel volume"
+    },
+    "0xF2": {
+      "byte": 242,
+      "name": "pan",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "pan(u8)"
+      ],
+      "handler": "$38E0",
+      "status": "[M]",
+      "notes": "Channel pan (0x00=L, 0x40=center, 0x7F=R)"
+    },
+    "0xF3": {
+      "byte": 243,
+      "name": "rest",
+      "len": 2,
+      "operands": [
+        "dur(u8)"
+      ],
+      "handler": "$3791",
+      "status": "[M]",
+      "notes": "KOFF voice and wait dur ticks"
+    },
+    "0xF4": {
+      "byte": 244,
+      "name": "tempo",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "timer0_reload(u8)"
+      ],
+      "handler": "$379A",
+      "status": "[M]",
+      "notes": "Set Timer 0 ($FA) reload; tick = val * 0.125 ms"
+    },
+    "0xF5": {
+      "byte": 245,
+      "name": "nop_f5",
+      "len": 1,
+      "operands": [],
+      "handler": "$3BC0",
+      "status": "[S]",
+      "notes": "1-byte NOP"
+    },
+    "0xF6": {
+      "byte": 246,
+      "name": "detune",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "detune(u8)"
+      ],
+      "handler": "$38F0",
+      "status": "[M]",
+      "notes": "3-byte detune (1 byte shorter than L1's 4-byte $F6)"
+    },
+    "0xF7": {
+      "byte": 247,
+      "name": "prog",
+      "len": 3,
+      "operands": [
+        "dur(u8)",
+        "prog(u8)"
+      ],
+      "handler": "$3900",
+      "status": "[M]",
+      "notes": "Select instrument from $08D2 + prog*4"
+    },
+    "0xF8": {
+      "byte": 248,
+      "name": "nop_f8",
+      "len": 1,
+      "operands": [],
+      "handler": "$3BC0",
+      "status": "[S]",
+      "notes": "1-byte NOP"
+    },
+    "0xF9": {
+      "byte": 249,
+      "name": "nop_f9",
+      "len": 1,
+      "operands": [],
+      "handler": "$3BC0",
+      "status": "[S]",
+      "notes": "1-byte NOP"
+    },
+    "0xFA": {
+      "byte": 250,
+      "name": "nop_fa",
+      "len": 1,
+      "operands": [],
+      "handler": "$3BC0",
+      "status": "[S]",
+      "notes": "1-byte NOP"
+    },
+    "0xFB": {
+      "byte": 251,
+      "name": "loop_start",
+      "len": 1,
+      "operands": [],
+      "handler": "$3860",
+      "status": "[M]",
+      "notes": "Push loop return address (2-level stack)"
+    },
+    "0xFC": {
+      "byte": 252,
+      "name": "loop_end",
+      "len": 2,
+      "operands": [
+        "count(u8)"
+      ],
+      "handler": "$3878",
+      "status": "[M]",
+      "notes": "Loop count times (0 = infinite)"
+    },
+    "0xFD": {
+      "byte": 253,
+      "name": "end_section",
+      "len": 1,
+      "operands": [],
+      "handler": "$389A",
+      "status": "[M]",
+      "notes": "End section, advance playlist"
+    },
+    "0xFE": {
+      "byte": 254,
+      "name": "end_track",
+      "len": 1,
+      "operands": [],
+      "handler": "$38A8",
+      "status": "[M]",
+      "notes": "Halt track, KOFF voice"
+    },
+    "0xFF": {
+      "byte": 255,
+      "name": "ext_subop",
+      "len": 3,
+      "operands": [
+        "subop(u8)",
+        "arg(u8)"
+      ],
+      "handler": "$3930",
+      "status": "[M]",
+      "notes": "Extended sub-opcode 0x00..0x1E"
+    }
+  },
+  "ff_subops": {
+    "0x00": {
+      "subop": 0,
+      "name": "edl",
+      "len": 3,
+      "handler": "$3BC8[0]",
+      "status": "[S]",
+      "notes": "Echo delay (0..15)"
+    },
+    "0x01": {
+      "subop": 1,
+      "name": "efb",
+      "len": 3,
+      "handler": "$3BC8[1]",
+      "status": "[S]",
+      "notes": "Echo feedback"
+    },
+    "0x02": {
+      "subop": 2,
+      "name": "fir_preset",
+      "len": 3,
+      "handler": "$3BC8[2]",
+      "status": "[S]",
+      "notes": "FIR preset 0..3 from $3FDD"
+    },
+    "0x03": {
+      "subop": 3,
+      "name": "eon_on",
+      "len": 3,
+      "handler": "$3BC8[3]",
+      "status": "[S]",
+      "notes": "Enable echo on current channel"
+    },
+    "0x04": {
+      "subop": 4,
+      "name": "eon_off",
+      "len": 3,
+      "handler": "$3BC8[4]",
+      "status": "[S]",
+      "notes": "Disable echo on current channel"
+    },
+    "0x05": {
+      "subop": 5,
+      "name": "nop_05",
+      "len": 3,
+      "handler": "$3BC8[5]",
+      "status": "[S]",
+      "notes": "NOP"
+    },
+    "0x06": {
+      "subop": 6,
+      "name": "nop_06",
+      "len": 3,
+      "handler": "$3BC8[6]",
+      "status": "[S]",
+      "notes": "NOP"
+    },
+    "0x07": {
+      "subop": 7,
+      "name": "nop_07",
+      "len": 3,
+      "handler": "$3BC8[7]",
+      "status": "[S]",
+      "notes": "NOP"
+    },
+    "0x08": {
+      "subop": 8,
+      "name": "adsr_ar",
+      "len": 3,
+      "handler": "$3BC8[8]",
+      "status": "[S]",
+      "notes": "Attack rate (0..15)"
+    },
+    "0x09": {
+      "subop": 9,
+      "name": "adsr_dr",
+      "len": 3,
+      "handler": "$3BC8[9]",
+      "status": "[S]",
+      "notes": "Decay rate (0..7)"
+    },
+    "0x0A": {
+      "subop": 10,
+      "name": "adsr_sl",
+      "len": 3,
+      "handler": "$3BC8[A]",
+      "status": "[S]",
+      "notes": "Sustain level (0..7)"
+    },
+    "0x0B": {
+      "subop": 11,
+      "name": "adsr_sr",
+      "len": 3,
+      "handler": "$3BC8[B]",
+      "status": "[S]",
+      "notes": "Sustain rate (0..31)"
+    },
+    "0x0C": {
+      "subop": 12,
+      "name": "write_07d3",
+      "len": 3,
+      "handler": "$39BA",
+      "status": "[S]",
+      "notes": "Write-only legacy field $07D3+X (never read)"
+    },
+    "0x0D": {
+      "subop": 13,
+      "name": "evol_lr",
+      "len": 3,
+      "handler": "$3BC8[D]",
+      "status": "[S]",
+      "notes": "Set both EVOL_L and EVOL_R"
+    },
+    "0x0E": {
+      "subop": 14,
+      "name": "evol_l",
+      "len": 3,
+      "handler": "$3BC8[E]",
+      "status": "[S]",
+      "notes": "Echo volume L"
+    },
+    "0x0F": {
+      "subop": 15,
+      "name": "evol_r",
+      "len": 3,
+      "handler": "$3BC8[F]",
+      "status": "[S]",
+      "notes": "Echo volume R"
+    },
+    "0x10": {
+      "subop": 16,
+      "name": "noise_clk",
+      "len": 3,
+      "handler": "$3BC8[10]",
+      "status": "[S]",
+      "notes": "Set noise clock (0..31)"
+    },
+    "0x11": {
+      "subop": 17,
+      "name": "non_on",
+      "len": 3,
+      "handler": "$3BC8[11]",
+      "status": "[S]",
+      "notes": "Enable noise on current channel"
+    },
+    "0x12": {
+      "subop": 18,
+      "name": "non_off",
+      "len": 3,
+      "handler": "$3BC8[12]",
+      "status": "[S]",
+      "notes": "Disable noise on current channel"
+    },
+    "0x13": {
+      "subop": 19,
+      "name": "pmon_on",
+      "len": 3,
+      "handler": "$3BC8[13]",
+      "status": "[S]",
+      "notes": "Enable PMON on current channel"
+    },
+    "0x14": {
+      "subop": 20,
+      "name": "pmon_off",
+      "len": 3,
+      "handler": "$3BC8[14]",
+      "status": "[S]",
+      "notes": "Disable PMON on current channel"
+    },
+    "0x15": {
+      "subop": 21,
+      "name": "trem_depth",
+      "len": 3,
+      "handler": "$3BC8[15]",
+      "status": "[M]",
+      "notes": "Tremolo depth (0x7F clamp quirk at $4064)"
+    },
+    "0x16": {
+      "subop": 22,
+      "name": "vib_depth",
+      "len": 3,
+      "handler": "$3BC8[16]",
+      "status": "[M]",
+      "notes": "Vibrato depth"
+    },
+    "0x17": {
+      "subop": 23,
+      "name": "trem_rate",
+      "len": 3,
+      "handler": "$3BC8[17]",
+      "status": "[M]",
+      "notes": "Tremolo rate (64 Hz LFO; 16 = 2.00 Hz)"
+    },
+    "0x18": {
+      "subop": 24,
+      "name": "vib_rate",
+      "len": 3,
+      "handler": "$3BC8[18]",
+      "status": "[M]",
+      "notes": "Vibrato rate (64 Hz LFO; 16 = 2.00 Hz)"
+    },
+    "0x19": {
+      "subop": 25,
+      "name": "vphase_inv_l",
+      "len": 3,
+      "handler": "$3BC8[19]",
+      "status": "[M]",
+      "notes": "Invert voice L channel phase"
+    },
+    "0x1A": {
+      "subop": 26,
+      "name": "vphase_inv_r",
+      "len": 3,
+      "handler": "$3BC8[1A]",
+      "status": "[S]",
+      "notes": "Invert voice R channel phase"
+    },
+    "0x1B": {
+      "subop": 27,
+      "name": "vphase_normal",
+      "len": 3,
+      "handler": "$3BC8[1B]",
+      "status": "[S]",
+      "notes": "Normal voice L/R phase"
+    },
+    "0x1C": {
+      "subop": 28,
+      "name": "ephase_inv_l",
+      "len": 3,
+      "handler": "$3BC8[1C]",
+      "status": "[S]",
+      "notes": "Invert echo L channel phase"
+    },
+    "0x1D": {
+      "subop": 29,
+      "name": "ephase_inv_r",
+      "len": 3,
+      "handler": "$3BC8[1D]",
+      "status": "[S]",
+      "notes": "Invert echo R channel phase"
+    },
+    "0x1E": {
+      "subop": 30,
+      "name": "ephase_normal",
+      "len": 3,
+      "handler": "$3BC8[1E]",
+      "status": "[S]",
+      "notes": "Normal echo L/R phase"
+    }
+  }
+}
