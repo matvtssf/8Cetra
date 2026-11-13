@@ -12,6 +12,11 @@ the acceptance bar. Nothing in this document is a fix — every WP starts with a
    `solo_channels`/`mute_channels`, `spc_info`, `spc_f0`, `spc_f0_compare`). SNESAPU caveat (known
    disagreement, docs/135 §6): it plays a 2-block loop body as 32 samples where chipsynth plays 31 —
    loop-PITCH questions carry that caveat, everything else is unambiguous.
+   **CHANNEL INDEXING (measured 2026-11-12, docs/179 §9): spcplay `-s`/`-m` channel numbers are 1-BASED**
+   (channel N = 0-based DSP voice N−1 = 8Cetra track N−1), and `--solo 0` mutes *everything* (a silent
+   1.0 s wav, no error). 8Cetra mute masks are 0-based bits. An oracle-vs-ours A/B must therefore pair
+   `--solo N` with 8Cetra `mute_mask = 255 & ~(1 << (N-1))`; the Lufia round's "+290 cents" was exactly
+   this off-by-one (oracle `--mute 239` soloed track 3, ours soloed track 4, a written-in harmony third).
 2. **8Cetra renders come from the audit tool or the in-app MCP**, never hand-patched WAVs:
    `snes_spc_route_audit.exe wav ff5|ff6 <spc> <track> <outdir> <seconds>` (track solo, both routes),
    `... sustain <spc> <program> <key> <seconds> <out.wav>` (one note), `... dump/inspect/brr` for

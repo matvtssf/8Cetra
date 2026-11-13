@@ -384,6 +384,41 @@ int main() {
     }
   }
 
+  // Verify L1 18 Battle #2.spc multi-section $FB/$FC loops, one-shot playlist transpose, and no false 0xA4 octaves.
+  {
+    const fs::path b2 = l1Dir / "18 Battle #2.spc";
+    if (fs::exists(b2)) {
+      const auto bytes = readFileBytes(b2);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok() || dec.value.loopStartTick != 384 || dec.value.loopEndTick != 9600) {
+        std::fprintf(stderr, "FAIL: 18 Battle #2.spc loop range [%d, %d] != [384, 9600]\n",
+                     dec.value.loopStartTick, dec.value.loopEndTick);
+        return 1;
+      }
+      for (std::size_t t = 0; t < dec.value.sequence.tracks.size(); ++t) {
+        if (dec.value.sequence.tracks[t].endTick != 9600) {
+          std::fprintf(stderr, "FAIL: 18 Battle #2.spc track %zu endTick %d != 9600\n",
+                       t, dec.value.sequence.tracks[t].endTick);
+          return 1;
+        }
+      }
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      for (const auto& tr : bridged.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xA4) {
+            std::fprintf(stderr, "FAIL: 18 Battle #2.spc emitted false 0xA4 octave/PitchSlide\n");
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
   std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
               l1Count, l2Count, romsChecked);
   return 0;

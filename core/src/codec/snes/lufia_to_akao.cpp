@@ -29,21 +29,10 @@ using akseq::codec::akao::Track;
 void pushSplitSpan(Track& dst, std::int32_t& tick, int ticks, std::uint8_t baseNote,
                    bool isRest, bool isTie, int& currentOctave) {
   if (ticks <= 0) return;
-  if (!isRest && !isTie) {
-    const int targetOctave = std::clamp(static_cast<int>(baseNote) / 12, 0, 10);
-    if (currentOctave != targetOctave) {
-      Event oct;
-      oct.tick = tick;
-      oct.opcode = 0xA4;
-      oct.operandBytes = 1;
-      oct.raw = {static_cast<std::uint8_t>(targetOctave), 0, 0};
-      oct.operand = targetOctave;
-      oct.category = Category::Control;
-      oct.mnemonic = "octave";
-      dst.events.push_back(std::move(oct));
-      currentOctave = targetOctave;
-    }
-  }
+  // NO OCTAVE EVENT IS EMITTED. Each note event carries its absolute `key` and the Player reads that key
+  // directly; the former 0xA4 "octave" event was, to the Player, a PitchSlide (length = octave, 0 semitones)
+  // that dirtied every track's slide state and made the octave appear to be "missed" after loops/bends.
+  (void)currentOctave;
 
   int rem = ticks;
   bool first = true;
@@ -180,6 +169,22 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         ls.mnemonic = "LoopStart";
         dst.events.push_back(std::move(ls));
         loopStartEmitted = true;
+        // THE PLAYER KEEPS A TRACK'S TRANSPOSE ACROSS THE LOOP JUMP, so the body must re-assert the pitch state
+        // it was entered with; otherwise a bend made late in the body leaks into the next pass.
+        if (src.voiceKind != akao::VoiceKind::Percussion) {
+          const int whole = (detuneSemitones >= 0) ? detuneSemitones / 16
+                                                   : -((-detuneSemitones + 15) / 16);
+          Event tp;
+          tp.tick = tick;
+          tp.opcode = 0xC0;
+          tp.operandBytes = 2;
+          const std::uint8_t s8 = static_cast<std::uint8_t>(static_cast<std::int8_t>(whole));
+          tp.raw = {s8, static_cast<std::uint8_t>(detuneSemitones - whole * 16), 0};
+          tp.operand = s8;
+          tp.category = Category::Control;
+          tp.mnemonic = "Transpose";
+          dst.events.push_back(std::move(tp));
+        }
       }
 
       const std::uint8_t op = ev.opcode;
@@ -356,24 +361,26 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           if (ev.operandBytes >= 2) {
             const std::uint8_t dur = ev.raw[0];
             const std::uint8_t det = ev.raw[1];
-            int nextDetune = 0;
+            int nextDetune = 0;  // sixteenths of a semitone
             if (det == 0x80) {
               nextDetune = 0;
             } else if (det == 0x00) {
-              nextDetune = 12;
+              nextDetune = 12 * 16;
             } else {
               nextDetune = static_cast<int>(
-                  std::lround(12.0 * std::log2(static_cast<double>(det) / 128.0)));
+                  std::lround(16.0 * 12.0 * std::log2(static_cast<double>(det) / 128.0)));
             }
-            nextDetune = std::clamp(nextDetune, -128, 127);
-            if (nextDetune != detuneSemitones) {
+            nextDetune = std::clamp(nextDetune, -127 * 16, 127 * 16);
+            if (nextDetune != detuneSemitones && src.voiceKind != akao::VoiceKind::Percussion) {
               detuneSemitones = nextDetune;
+              const int whole = (nextDetune >= 0) ? nextDetune / 16 : -((-nextDetune + 15) / 16);
+              const int frac = nextDetune - whole * 16;  // 0..15
               Event tp;
               tp.tick = tick;
               tp.opcode = 0xC0;
-              tp.operandBytes = 1;
-              const std::uint8_t s8 = static_cast<std::uint8_t>(static_cast<std::int8_t>(detuneSemitones));
-              tp.raw = {s8, 0, 0};
+              tp.operandBytes = 2;
+              const std::uint8_t s8 = static_cast<std::uint8_t>(static_cast<std::int8_t>(whole));
+              tp.raw = {s8, static_cast<std::uint8_t>(frac), 0};
               tp.operand = s8;
               tp.category = Category::Control;
               tp.mnemonic = "Transpose";

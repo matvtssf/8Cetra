@@ -530,6 +530,13 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff5", "driver.title.ff5", AkaoVersion::SnesV3, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1992-12-06
 
+    // LUFIA & THE FORTRESS OF DOOM / LUFIA II — the Neverland SPC700 drivers (2026-11-11, docs/179).
+    // One AkaoVersion for both (LufiaSnes); the rows sit apart because the registry is in release
+    // order and the games shipped two years on either side of SMAS. `Current` for both: Lufia 1
+    // plays its 35-snapshot corpus and Lufia II its 63 (docs/179 §9 verifies the playlist law).
+    {"lufia1", "driver.title.lufia1", AkaoVersion::LufiaSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-06-25
+
     // SUPER MARIO ALL-STARS (2026-10-25 audit round): the OTHER Nintendo N-SPC cartridge of the same
     // family — the SnesLab prototype variant's SMAS copy, an Earlier-dialect driver with its own
     // cartridge reader (`ninspc_smas_rom`). A row of its own because the id is what the Song List and
@@ -565,6 +572,9 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1994-04-02
+
+    {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-02-24
 
     // CHRONO TRIGGER RUNS A REARRANGED COPY OF THE SAME AKAO SNES V4 DRIVER ("V4-CT", docs/94), and its own
     // output writer is now a first-class target rather than a second face of FF6's. The user's decision
@@ -604,11 +614,6 @@ inline constexpr MusicSystemDriver kDrivers[] = {
 
     {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-03-09
-
-    {"lufia1", "driver.title.lufia1", AkaoVersion::LufiaSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-06-25
-    {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-02-24
 
     // =============================================================================================
     // PLAYSTATION

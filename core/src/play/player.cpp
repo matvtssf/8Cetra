@@ -1332,7 +1332,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // glides BY its operand, `0xC0` jumps TO its own, and both write the same accumulated offset.
         case 0xC0:
         {
-          const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[0])) * 16;
+          // A SECOND OPERAND BYTE, WHEN PRESENT, IS A FRACTION in sixteenths of a semitone (0..15) added to the
+          // whole-semitone byte. Only the Lufia bridge emits it (its `$F6` detune is a ratio, not a semitone
+          // count); every AKAO source carries one operand, so their transpose is unchanged.
+          const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[0])) * 16 +
+                             (e.operandBytes >= 2 ? static_cast<int>(e.raw[1] & 0x0F) : 0);
           // Recorded SEPARATELY as well as in the slide state. Both are the same absolute quantity, so
           // 0xA4 and 0xC0 share `pitchSlideOfTrack` at the moment they are applied - but a note-on has
           // to know which of the two put the offset there. A slide belongs to one note and is cleared

@@ -194,3 +194,35 @@ Both games run **two revisions of the same Neverland SPC700 driver** `[M]`.
   1. `27 Underground Market.spc` has load-song at `$16B1` (`-0x12` shift vs `$16C3` in 34/35); exact removed/shortened routine in `$0544..$16B1` not diffed.
   2. ROM LZ compression format for non-literal blocks after byte ~42–47 in `$8C:` (L1) and `$A7:` (L2) not decoded (all 35+63 SPCs already provide decompressed ARAM).
   3. Exact percussion note→pitch/prog mapping behavior on `0x80`-bit tracks (`$1F62` / `$3C10`) was inspected statically, not isolated in a dedicated Mesen probe.
+
+---
+
+## 9. Playlist Transpose Verification Round (2026-11-12)
+
+The `0x80`-bit playlist tokens and multi-section `$FB`/`$FC` loops are now **audio-oracle verified**; the
+"+290 cents on track 4" finding that started the round was **not a decoder defect**.
+
+- **Token law measured directly** (`scratch/lufia/research/probe_playlist_transpose.py`, `probe_tr4_structure.py`,
+  rendered through the spcplay oracle): a track-0 playlist `[secA][83][secB][secC]` with identical notes gives
+  secA = base pitch, secB = **+3 semitones** (257 → 304 Hz), secC/secD = **back to base** — `0x83` = +3,
+  applied to the immediately following section only, no persistence. This is exactly what
+  `decodeLufiaSpc` implements (one-shot `plTranspose`, reset per `$FD`).
+- **Multi-section `$FB`/`$FC`**: static L1 disassembly (`$1A56`/`$1ABD`) and the corrected decode agree —
+  both loop frames save playlist pointer + section resume address + transpose, and restore all three on
+  loop-back. `"18 Battle #2.spc"` decodes `loop=[384, 9600]` with all 8 tracks reaching 9600.
+- **The "+290 cents" was a channel-index mix-up.** spcplay's `-s`/`-m` channel numbers are **1-based**, while
+  8Cetra's mute masks are **0-based bit masks**. The round's oracle invocation `--mute 239` soloed
+  **track 3** (1-based channel 4), not track 4; 8Cetra's `mute_mask 239` soloed track 4. Tracks 3 and 4 play
+  the same section bytes a minor third apart (tr4's playlist carries the `0x83` tokens precisely to lift its
+  copies by +3 — the harmony third). Corrected A/B (`--solo 5` vs `mute_mask 239`): 62/63 voiced windows
+  within 80 cents, **median +5.7 cents** (residual = `$F6` law rounding, −25 vs −27 cents, plus FFT slop).
+  L2 `113 Battle #2` solo pairs: median **0.8–2.8 cents**. Full mixes align equally (full-mix outliers are
+  window-level voice dominance, not pitch).
+- **spcplay oracle usage note:** `--solo 0` mutes *everything* (channels are 1..8) and yields a silent 1.0 s
+  wav; `--mute N` masks are 1-based channel bits. Record this next to the render recipes in docs/175.
+- **Footnote (`[U]`):** L1 `$F3/$F4/$F5/$F8/$F9/$FA` all dispatch to the stub at `$19FD` (`INC Y; JMP $1D6D`).
+  Reading the dispatch as `SETC/SBC #$F1` (bytes at `$19D5`) implies a 3-byte consume; the compiled opcode
+  table (`opcodes_lufia1.json`) records 1-byte NOPs, and a timing probe (`probe_f3_len.py`) was inconclusive
+  (an extra low artifact note appears either way). **All 35 L1 songs contain zero occurrences of these
+  opcodes**, so the decode length cannot affect playback of the corpus; left as-is.
+

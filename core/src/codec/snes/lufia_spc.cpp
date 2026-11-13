@@ -277,6 +277,10 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
       const std::uint16_t rawSec = static_cast<std::uint16_t>((b0 << 8) | aram[pl + 1]);
       const std::uint16_t sec = isL2 ? static_cast<std::uint16_t>((hdr + rawSec) & 0xFFFF) : rawSec;
       sections.push_back(SectionRef{sec, plTranspose});
+      // THE PLAYLIST TRANSPOSE IS ONE-SHOT (measured statically in both drivers: L1 $1B54 and L2 $386F
+      // run `MOV A,#0 / MOV transpose[X],A` before reading each playlist entry, so a $80+ byte applies to
+      // the NEXT section only and the track returns to 0 afterwards).
+      plTranspose = 0;
       pl += 2;
     }
 
@@ -286,18 +290,22 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
     std::uint8_t prevVel = 0x7F;
     bool trackHalted = false;
 
-    for (const SectionRef& secRef : sections) {
-      if (trackHalted) break;
-      std::uint32_t pc = secRef.addr;
-      struct LoopFrame {
-        std::uint32_t addr = 0;
-        std::int32_t tick = 0;
-        std::uint8_t remaining = 0;
-        bool active = false;
-      };
-      std::array<LoopFrame, 2> loopStack{};
-      int loopSp = 0;
-      std::size_t steps = 0;
+    struct LoopFrame {
+      std::size_t secIdx = 0;
+      std::uint32_t addr = 0;
+      std::int32_t tick = 0;
+      std::uint8_t transpose = 0;
+      std::uint8_t remaining = 0;
+      bool active = false;
+    };
+    std::array<LoopFrame, 2> loopStack{};
+    int loopSp = 0;
+    std::size_t steps = 0;
+
+    for (std::size_t secIdx = 0;
+         secIdx < sections.size() && !trackHalted && steps < akao::kMaxEventsPerTrack; ++secIdx) {
+      std::uint32_t pc = sections[secIdx].addr;
+      std::uint8_t curTranspose = sections[secIdx].transpose;
 
       while (pc < 0x10000 && steps < akao::kMaxEventsPerTrack) {
         ++steps;
@@ -309,7 +317,7 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
 
         if (op < 0x80) {
           if (pc + 3 >= 0x10000) break;
-          const std::uint8_t note = static_cast<std::uint8_t>((op + secRef.transpose) & 0x7F);
+          const std::uint8_t note = static_cast<std::uint8_t>((op + curTranspose) & 0x7F);
           const std::uint8_t dur = aram[pc + 1];
           const std::uint8_t gate = aram[pc + 2];
           const std::uint8_t vel = aram[pc + 3];
@@ -332,7 +340,7 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
           tick += dur;
           pc += 4;
         } else if (op < 0xF0) {
-          const std::uint8_t note = static_cast<std::uint8_t>(((op & 0x7F) + secRef.transpose) & 0x7F);
+          const std::uint8_t note = static_cast<std::uint8_t>(((op & 0x7F) + curTranspose) & 0x7F);
           ev.opcode = static_cast<std::uint8_t>(0x80 | note);
           ev.key = note;
           ev.duration = prevDur;
@@ -486,7 +494,7 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
               ev.mnemonic = "loop_start";
               track.events.push_back(std::move(ev));
               if (loopSp < 2) {
-                loopStack[loopSp] = LoopFrame{pc + 1, tick, 0, false};
+                loopStack[loopSp] = LoopFrame{secIdx, pc + 1, tick, curTranspose, 0, false};
                 ++loopSp;
               }
               pc += 1;
@@ -502,9 +510,11 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
               ev.mnemonic = (cnt == 0) ? "loop_inf" : "loop_end";
               track.events.push_back(std::move(ev));
               if (cnt == 0) {
-                if (loopSp > 0 && song.loopStartTick < 0) {
-                  song.loopStartTick = loopStack[loopSp - 1].tick;
-                  song.loopEndTick = tick;
+                if (loopSp > 0) {
+                  if (song.loopStartTick < 0) {
+                    song.loopStartTick = loopStack[loopSp - 1].tick;
+                  }
+                  song.loopEndTick = std::max(song.loopEndTick, tick);
                 }
                 trackHalted = true;
                 track.reachedEnd = true;
@@ -519,8 +529,10 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
                 }
                 if (frame.remaining > 1) {
                   --frame.remaining;
+                  secIdx = frame.secIdx;
                   pc = frame.addr;
-                  break;
+                  curTranspose = frame.transpose;
+                  continue;
                 }
                 --loopSp;
               }
