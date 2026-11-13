@@ -390,8 +390,10 @@ int main(int argc, char** argv) {
       const QString authorityReport = window.hubAuthorityPlaybackReportForCheck();
       std::printf("  B hub-authority playback: %s\n", qPrintable(authorityReport));
       check(contains(authorityReport, "REALIZED the stored HUB0") &&
+                contains(authorityReport, "sdsp-plan-source=1") &&
                 contains(authorityReport, "divergence-in-session-report=1"),
-            "B: a divergent stored HUB0 is what the PS1 Player is handed (hub-first playback)",
+            "B: a divergent hub drives BOTH engines - the S-DSP engine plans the hub carrier and the PS1 Player is "
+            "handed the hub realization",
             authorityReport.toStdString());
     }
     // ---- [C] MULTI-FAMILY ENGINE COVERAGE (docs/189 P3/P4) --------------------------------------

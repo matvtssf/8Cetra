@@ -2061,7 +2061,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // THE BANK IS FINAL - the SNES-target block above can replace `bank_` with the target's derived/baked bank, and an
   // engine built before that point would map the hub's sample ordinals through the WRONG bank (measured: CT's engine
   // silent for 1.2 s while the same mapping from the final bank started its notes).
+  hubOverride_ = std::move(pendingHubOverride_);
+  pendingHubOverride_.reset();
   buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
+  hubOverride_.reset();
   if (sdspRenderRequested && sdspEngine_ != nullptr) {
     sdspRendererActive_.store(true, std::memory_order_relaxed);
   }
@@ -2705,6 +2708,10 @@ std::vector<akseq::play::SdspSampleSource> Playback::sdspSampleSources() const {
   return samples;
 }
 
+void Playback::setHubOverrideForNextLoad(akseq::hub::HubScore score) noexcept {
+  pendingHubOverride_ = std::move(score);
+}
+
 void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
   // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
@@ -2724,16 +2731,26 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineRefusal_ = "the selected output driver does not declare the S-DSP engine";
     return;
   }
-  akseq::hub::DocumentProjectionOptions options;
-  options.sourceDriver = playbackSourceDriverId_;
-  options.nativeAnchor = true;
-  const akseq::hub::DocumentProjectionResult document =
-      akseq::hub::projectDocument(seq, bank_.get(), options);
-  if (!document.projected) {
-    sdspEngineRefusal_ = "the document has no hub projection: " + document.reason;
-    return;
+  // THE PLAN'S SOURCE (docs/189 E+D): normally the document's own projection. When the shell has declared the session's
+  // HUB0 authoritative because it DIVERGES from the document, the engine plans THE HUB CARRIER instead - the central
+  // format is what sounds, not the stale native document. The report names which source was used.
+  akseq::play::HubSchedule plan;
+  std::string planSource = "document projection";
+  if (hubOverride_.has_value()) {
+    plan = akseq::play::scheduleFromHub(*hubOverride_);
+    planSource = "session hub carrier (HUB0 authoritative)";
+  } else {
+    akseq::hub::DocumentProjectionOptions options;
+    options.sourceDriver = playbackSourceDriverId_;
+    options.nativeAnchor = true;
+    const akseq::hub::DocumentProjectionResult document =
+        akseq::hub::projectDocument(seq, bank_.get(), options);
+    if (!document.projected) {
+      sdspEngineRefusal_ = "the document has no hub projection: " + document.reason;
+      return;
+    }
+    plan = akseq::play::scheduleFromHub(document.score);
   }
-  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
   // THE SAMPLE SET: the hub's ordinal (the bank's row order) joined to the snapshot's DIR entries - see
   // sdspSampleSources() for the rule and the named fallback.
   std::vector<akseq::play::SdspSampleSource> samples = sdspSampleSources();
@@ -2761,7 +2778,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineRefusal_ = engineError;
     return;
   }
-  sdspEngineBuildSummary_ = "plan " + std::to_string(engine->plannedNotes()) + " note(s), " +
+  sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(engine->plannedNotes()) + " note(s), " +
                             std::to_string(engine->plannedNotesWithSample()) + " with a resolved sample, first note tick " +
                             std::to_string([&plan] { for (const auto& track : plan.tracks) if (!track.notes.empty()) return track.notes.front().startTick; return std::int32_t{-1}; }()) +
                             ", length " + std::to_string(plan.lengthTicks) + ", bpm " + std::to_string(plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm) + "; " +

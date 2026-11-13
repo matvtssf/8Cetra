@@ -6930,16 +6930,32 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
 
 QString MainWindow::hubAuthorityPlaybackReportForCheck() {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
-  // MAKE THE HUB DIVERGE FROM THE DOCUMENT the way a future hub editor would: remove a level-lane family from the HUB
-  // state only (no bake, so the native document keeps its commands), then persist the project and load it back.
-  akseq::hub::HubScore edited = sessionHubScore_;
-  std::size_t removed = 0;
-  for (int track = 0; track < static_cast<int>(edited.tracks.size()) && removed == 0; ++track) {
-    removed += akseq::hub::removeControlFamily(edited, track, akseq::hub::HubLevelParam::Volume);
+  const auto divergeHub = [this]() -> std::size_t {
+    akseq::hub::HubScore edited = sessionHubScore_;
+    std::size_t removed = 0;
+    for (int track = 0; track < static_cast<int>(edited.tracks.size()) && removed == 0; ++track) {
+      removed += akseq::hub::removeControlFamily(edited, track, akseq::hub::HubLevelParam::Volume);
+    }
+    if (removed > 0) {
+      sessionHubScore_ = std::move(edited);
+      sessionHubSignature_ = sessionHubDocumentSignature();
+    }
+    return removed;
+  };
+  // (a) THE S-DSP BRANCH on THIS session, which carries its SPC material: a divergent hub handed to Playback for the
+  // reload must make the ENGINE plan the hub carrier, not the stale document.
+  bool sdspPlanSource = false;
+  if (divergeHub() > 0) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+    const std::string sdspTarget = setOutputDriverForCheck(QStringLiteral("smrpg"));
+    if (sdspTarget == "smrpg") {
+      const QString probe = sdspEngineReportForCheck(800);
+      sdspPlanSource = probe.contains(QStringLiteral("plan source: session hub carrier"));
+    }
   }
-  if (removed == 0) return QStringLiteral("<none> (the hub carries no level lane to diverge with)");
-  sessionHubScore_ = std::move(edited);
-  sessionHubSignature_ = sessionHubDocumentSignature();
+  // (b) THE PS1 BRANCH through the SHIPPING save/load: make the hub diverge again, select the PS1 target, persist the
+  // project and load it back; the PS1 Player must be handed the hub's realization.
+  if (divergeHub() == 0) return QStringLiteral("<none> (the hub carries no level lane to diverge with)");
   const std::string target = setOutputDriverForCheck(QStringLiteral("ff7"));
   if (target != "ff7") return QStringLiteral("hub-authority playback: the PS1 target could not be selected");
   const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
@@ -6954,11 +6970,11 @@ QString MainWindow::hubAuthorityPlaybackReportForCheck() {
   }
   const bool divergent = sessionHubReportForCheck().contains(QStringLiteral("DIVERGENCE"));
   return hubPlaybackReportForCheck() +
-         QStringLiteral(" | divergence-in-session-report=%1 | report: %2")
+         QStringLiteral(" | sdsp-plan-source=%1 | divergence-in-session-report=%2 | report: %3")
+             .arg(sdspPlanSource ? 1 : 0)
              .arg(divergent ? 1 : 0)
-             .arg(sessionHubReportForCheck().left(400));
+             .arg(sessionHubReportForCheck().left(360));
 }
-
 QString MainWindow::sessionHubRealizeReportForCheck() {
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
@@ -36142,6 +36158,7 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
+
 
 
 

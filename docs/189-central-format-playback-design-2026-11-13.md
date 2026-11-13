@@ -982,6 +982,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `6131E083CA11C1B4585EC9D56CFBB63F8F10FB0A64234EE527AB6853AE8F20D2`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 14:20 — E+D across the engine boundary: a divergent hub now drives BOTH engines.** The previous entry
+  reached only the PS1 Player. `Playback` now has a ONE-LOAD hub override (`setHubOverrideForNextLoad`, consumed and
+  cleared by that load), and `loadSessionProject` hands it the session's HUB CARRIER when a project's stored HUB0
+  DIVERGES from the document AND the target declares the S-DSP engine. `buildSdspEngine` then plans
+  `hub::HubScore → scheduleFromHub` directly instead of projecting the stale document, and its build summary starts with
+  `plan source: session hub carrier (HUB0 authoritative)` so the probe shows which source the engine used. No session can
+  inherit the override: it is a one-load slot, moved in at the top of `load` and cleared right after the engine build.
+  **Measured through the gate, driven through the shipping functions:** the S-DSP branch on the LIVE SMRPG session (SPC
+  material present) reports `sdsp-plan-source=1` — “plan source: session hub carrier” — and the PS1 branch through
+  save/load reports `REALIZED the stored HUB0 (188) for the PSX Player` plus the DIVERGENCE line; the gate asserts all of
+  it (**96/96**). **Evidence:** build exit 0 with zero ui warnings, `selftests_all` 20/20. **NOT done, named:** a project
+  load does not persist the SPC snapshot, so a project-loaded S-DSP session still refuses its engine by name (“no SPC
+  material”) — the divergent-hub S-DSP path is proven on a live session but not on a reloaded project; persisting the
+  snapshot in the project is the next E step, and the writers still do not consume the realization.
+  **Next: persist the SPC snapshot in the project (so S-DSP playback survives save/load), or consume the realization in
+  the PS1 writers.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

@@ -624,6 +624,10 @@ void triggerMetronomeClick(int sound);
     [[nodiscard]] std::size_t total() const noexcept { return brrBytes + echoBytes; }
   };
   [[nodiscard]] SdspAramUsage sdspAramUsage() const noexcept { return sdspAramUsage_; }
+  // THE AUTHORITATIVE HUB FOR THE NEXT LOAD (docs/189 E+D): set by the shell when a loaded project's HUB0 diverges from
+  // its document AND the target declares the S-DSP engine, so `buildSdspEngine` plans the HUB CARRIER instead of the
+  // document. Consumed by the next `load` and cleared, so it can never leak into a later session.
+  void setHubOverrideForNextLoad(akseq::hub::HubScore score) noexcept;
   // THE HUB SAMPLE ORDINALS -> THE SNAPSHOT'S DIR ENTRIES (docs/189 P4's named next step). The bank's articulations
   // carry `sourceDirSlot` when the bank was built from a `.spc` snapshot, so hub ordinal i (the hub's "psx:smp:i", the
   // bank's row order) maps to ITS DIR entry; a row with no recorded slot falls back to its own ordinal only when that
@@ -954,6 +958,10 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> sdspDspRegisters_;  // the snapshot's 128 DSP registers (PMON lives at $2D)
   std::string sdspEngineRefusal_;  // named reason the engine path is inactive (docs/189 P4)
   std::string sdspEngineBuildSummary_;  // what the LOAD-BUILT engine resolved, for the probe's diagnostics
+  // THE HUB AUTHORITY FOR ONE LOAD (docs/189 E+D): `pendingHubOverride_` is set by the shell before a load;
+  // `hubOverride_` holds it while `buildSdspEngine` runs, then both are cleared so it cannot leak into a later session.
+  std::optional<akseq::hub::HubScore> pendingHubOverride_;
+  std::optional<akseq::hub::HubScore> hubOverride_;
   std::unique_ptr<akseq::play::Renderer> sdspEngine_;  // built at load when the session has SPC material
   std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it (render thread only)
   std::atomic<bool> sdspRendererActive_{false};         // the live callback renders the engine, not the Player
