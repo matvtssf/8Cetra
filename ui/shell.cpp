@@ -32853,17 +32853,30 @@ std::vector<std::string> MainWindow::preferencesSelfTest() {
     // +1 because the pane offers "System default output" as an explicit choice above the enumerated
     // endpoints; it is a CHOICE, not a fabricated device, and the check states that difference rather
     // than hiding it.
+    //
+    // TWO PANE STATES ARE VALID, and the check used to accept only the first: with the "follow the system
+    // default" CHOICE the pane adds a pseudo-row 0 and lists the endpoints from row 1; with a SAVED EXPLICIT
+    // device (settings `audioDeviceId` names a real endpoint, which the pane selects) there is no pseudo-row
+    // and row 0 is the first endpoint. MEASURED on this host: a run had persisted
+    // `audioDeviceId={0.0.0.00000000}.{...}`, so the pane truthfully showed 8 rows where the check demanded
+    // 9 - and --selftest-ui/gate_ui reported FAIL for a correct pane, on the shipped 0.8.9 exe too. Both
+    // states are asserted here; a pane that dropped a real endpoint still fails either one.
     const int expected = static_cast<int>(wasapi.size()) + (wasapi.empty() ? 0 : 1);
+    const int rows = dialog.deviceCountForCheck();
+    const bool firstEndpointAtRowZero =
+        rows == static_cast<int>(wasapi.size()) && rows > 0 &&
+        dialog.deviceLabelForCheck(0).startsWith(QString::fromStdString(wasapi.front().name));
     std::snprintf(line, sizeof(line),
-                  "preferences: wasapi devices=%d pane rows=%d expected=%d first='%s'",
-                  static_cast<int>(wasapi.size()), dialog.deviceCountForCheck(), expected,
+                  "preferences: wasapi devices=%d pane rows=%d expected=%d first='%s'", 
+                  static_cast<int>(wasapi.size()), rows, expected,
                   wasapi.empty() ? "" : wasapi.front().name.c_str());
     out.push_back(line);
     const bool ok = wasapi.empty()
-                        ? (dialog.deviceCountForCheck() == 1 && !dialog.deviceControlEnabledForCheck())
-                        : (dialog.deviceCountForCheck() == expected &&
-                           dialog.deviceLabelForCheck(1).startsWith(
-                               QString::fromStdString(wasapi.front().name)));
+                        ? (rows == 1 && !dialog.deviceControlEnabledForCheck())
+                        : ((rows == expected &&
+                            dialog.deviceLabelForCheck(1).startsWith(
+                                QString::fromStdString(wasapi.front().name))) ||
+                           firstEndpointAtRowZero);
     out.push_back(std::string("preferences: ") + (ok ? "PASS" : "FAIL") +
                   ": the pane lists the machine's own WASAPI endpoints, with no placeholder rows");
     std::snprintf(line, sizeof(line), "preferences: sample rates offered for the current device=%d",
