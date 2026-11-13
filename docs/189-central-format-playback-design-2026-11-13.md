@@ -1,0 +1,197 @@
+# 189 — The central format and the playback rework: design of record (2026-11-13)
+
+**Status: DESIGN OF RECORD + EXECUTION LOG.** This is the design the user's 2026-11-12 direction asked the rework
+session to lead; [docs/188](188-playback-psx-coupling-2026-11-12.md) confirms the mechanisms and deliberately
+proposes none. It implements [docs/120](120-universal-hub-project-and-batch-plan.md) §120.3 and
+[docs/158](158-hub-is-the-editor-decision.md) §158.9. Every phase in §189.5 has a falsifiable acceptance line; the
+execution log in §189.7 records what has actually landed and the next step, so any session can resume.
+
+## 189.0 The requirement (verbatim, docs/188 §188.0)
+
+> "everything outputting through a playstation layer is bad. because it should be using a central format and then
+> relaying to the output drivers which are not all playstation, this causes multiple conversions which confuses
+> things."
+
+> "In the future, N64 and other software-based output drivers won't have memory limits (well, sorta.. I am assuming
+> the memory limit will be the system hardware that's playing it back. Like N64 won't show an ARAM limit except for
+> what's on the system output, or whatever the driver intentionally limits if it has one)"
+
+Two acceptance tests, taken literally:
+
+1. **The path is central format → output driver.** No source-specific conversion chain before the target is known,
+   and no second machine's numbers describing the first machine's pane.
+2. **A playback budget belongs to the engine that is actually sounding the song.** A software engine has no
+   artificial sample-RAM ceiling; it may declare its own limit.
+
+## 189.1 Decisions
+
+**D189-1 — The one central model is the neutral hub.** `hub::HubScore` is the document: notes on a tick grid in
+MIDI units, typed effects in physical units, instruments/samples with their SOURCE encoding, and a fidelity map.
+The decoded native stream (`codec::akao::Sequence` + `play::AkaoBank`) stays beside it as the **native anchor** for
+byte-exact same-driver export and provenance ([docs/158](158-hub-is-the-editor-decision.md) §158.3, docs/120
+§120.4.3). The FF7-shaped `Sequence` is the AKAO-PSX projection of the hub, never the centre (docs/120 §120.3,
+docs/158 D158-1 and §158.9).
+
+**D189-2 — Playback is the OUTPUT driver's property.** The selected output driver names its **PlaybackEngine**
+(PSX SPU, SPU2, S-DSP, 2A03 APU, N64 audio engine, software mixer), and the engine owns: the voice pool and
+allocator, the sample format it can sound natively, its envelope/pitch laws, its reverb/echo output stage, and its
+playback budget. The source contributes **material** (notes, effect state, instruments, samples in source
+encodings); the target bake converts material into the engine's vocabulary. Playback never selects a machine by
+source.
+
+**D189-3 — One renderer interface, one implementation at a time.** `play::Renderer` (§189.3) is the engine boundary:
+configure(profile + material), consume scheduled events, render two channels, expose the reverb stage and the budget.
+Today's `Player` becomes the sequencer/host plus the PSX renderer. New engines are added behind the same interface;
+while the wrapper lands, the Player's public behaviour and render pins are unchanged.
+
+**D189-4 — Material keeps its source encoding until an engine needs it.** `HubSample::encoding` already records
+`psx_adpcm` / `pcm_s16` / `brr` / `it_sample` (and gains `vadpcm`). A target engine decodes the encodings it can
+sound (S-DSP: BRR; N64: VADPCM; software: PCM16 / IT samples; PSX: PSX ADPCM) and converts only what the TARGET
+cannot sound. "Source samples → PSX ADPCM" happens only when the target is a PSX engine.
+
+**D189-5 — Two budgets, two owners.** `MusicSystemDriver::budget` keeps its current meaning: the SOURCE format's own
+capacity (the S-DSP's 8 voices, the SPU's 24, the format's track mask). A new `config::PlaybackProfile` carries the
+PLAYBACK unit's figures (engine, voices, sample bytes or NO CEILING, reverb unit). Every surface that prints a
+machine's numbers asks the playback profile and names that engine as the owner; no surface may present one
+machine's ceiling as another's.
+
+**D189-6 — An unimplemented engine is a NAMED fallback, never a silent relabel.** Until an engine's renderer exists,
+that target plays through the PSX renderer, and every surface that describes playback says both facts: the declared
+engine and the engine actually running ("declared: N64 audio engine; running: PS1 SPU fallback — renderer not built
+yet"). The budget card prints the RUNNING unit's real numbers, not the declared engine's aspiration. This is the
+honesty half of D189-2 and is what makes the phase order safe: the UI is corrected in P0 without claiming an engine
+that does not exist.
+
+**D189-7 — Reverb/echo is an output stage.** The target engine owns its unit (SPU reverb, SPU2, S-DSP echo, N64 AL
+aux bus, or dry). The source's reverb/echo state is material converted by the target bake. No `PlayerOptions`
+switch may be set from the source to choose the unit.
+
+**D189-8 — Invariants that do not move.**
+* Same-driver export of an unedited document stays byte-exact (native anchor).
+* An edit or effect a target cannot carry is a NAMED fidelity-ledger line, never a silent drop.
+* Fixtures are read-only; no driver embeds game data.
+* The bar is AGENTS.md §7: full ctest including every `gate_`, every `--selftest-*` exits 0, `--ui-strings` en+ja,
+  zero `ui/` warnings, screenshots looked at.
+
+## 189.2 The target architecture
+
+```
+container bytes
+   │  InputDriver::read()  (pure function)
+   ▼
+HubScore (central document)   ── native anchor: Sequence + AkaoBank (byte-exact same-driver export)
+   │
+   ├── editor: piano roll / effect rack / score view / undo  edit the hub
+   │
+   ├── OutputDriver::encode(hub)  →  hub → target material → writer bytes (export)
+   │
+   └── selected output driver's PlaybackEngine:
+           play::Renderer  (PSX SPU | SPU2 | S-DSP | 2A03 APU | N64 audio | software)
+              ├─ voices: the engine's own pool/allocator
+              ├─ samples: engine-native decode (no PSX transcode unless the target is PSX)
+              ├─ envelopes/pitch: the engine's measured laws
+              ├─ reverb/echo: the engine's own output stage
+              └─ budget: the engine's real ceiling, or NO CEILING declared
+```
+
+Today (2026-11-13) the hub-as-document half and the renderer split are **partial**; §189.7 says exactly where.
+
+## 189.3 The renderer boundary (interface sketch — signatures land in P1)
+
+```cpp
+namespace akseq::play {
+
+struct RendererConfig {
+  config::PlaybackProfile profile;    // engine, sample format, voices, budget, reverb unit
+  unsigned sampleRate = 44100;
+  std::uint64_t maxFrames = 0;        // the host's buffer bound
+  // material slices in the hub's own units: tracks/notes/controls/effect lanes, instruments,
+  // samples with their source encoding, echo state.
+};
+
+class Renderer {
+ public:
+  virtual ~Renderer() = default;
+  [[nodiscard]] virtual std::string_view engineId() const noexcept = 0;   // "psx-spu" / "sfc-sdsp" / ...
+  [[nodiscard]] virtual config::PlaybackProfile profile() const noexcept = 0;
+  virtual bool configure(const RendererConfig& config, std::string* reason) = 0;  // NAMED refusal
+  virtual void schedule(const ScheduleView& events) = 0;                   // per-frame events from the host
+  virtual void render(float* outLeft, float* outRight, std::size_t frames) = 0;
+  [[nodiscard]] virtual RendererStatus status() const = 0;                 // drops, voices used, running reverb
+  [[nodiscard]] virtual std::uint32_t sampleBytesUsed() const noexcept = 0;  // the budget surface
+};
+}  // namespace akseq::play
+```
+
+## 189.4 Coverage matrix
+
+| output driver(s) | declared engine | voices | native samples | reverb stage | renderer status 2026-11-13 |
+|---|---|---|---|---|---|
+| ff7, ff8, ff9 | PSX SPU | 24 | PSX ADPCM | SPU reverb | current Player (native) |
+| ffx | SPU2 | 48 (two cores) | PSX ADPCM | SPU2 | current Player (native, PS2 profile) |
+| ff4, ff5, ff6, ct, rd | S-DSP | 8 | BRR | S-DSP echo | fallback (echo already simulated in Player) → named in P0, native in P3 |
+| smw, smas, actraiser, actraiser2, sd2, sd3, smrpg, lufia1, lufia2 | S-DSP | 8 | BRR | S-DSP echo | fallback → named in P0, native in P3 |
+| n64 | N64 audio engine (RSP) | engine/song: 16 SM64, 24 OoT+MM note pools | VADPCM | N64 AL aux bus | fallback → named in P0; N64 reverb unit already exists in `play::N64Reverb`; native samples in P5 |
+| it | software mixer | software pool (no hardware voices) | PCM16 / IT samples | none (dry) | fallback → named in P0, native in P4 |
+| NDS sources | no writer of their own; they target `ff9` by default, so a DS song plays the ff9 engine | | | | |
+
+## 189.5 Phases and acceptance
+
+**P0 — playback profile catalogue + honest surfaces.** Add `config::PlaybackProfile` (+ profile rows keyed by output
+driver id and a family fallback), `playbackProfileForDriver(...)`, and the two-budget split. Song Info / Song List /
+transport surfaces ask the playback profile: the budget owner is the RUNNING engine, the declared engine is named, a
+software engine shows "no fixed sample ceiling", and an unimplemented engine is named as a PSX fallback. No audio
+change. *Acceptance:* `gate_song_info` updated deliberately (N64 target no longer claims an ARAM ceiling; owner is
+the running engine); `driver_registry` pins that every registered output driver resolves a profile; full suite green.
+
+**P1 — renderer wrapper.** Extract the PSX renderer behind `play::Renderer`; the Player becomes sequencer + host.
+*Acceptance:* the existing render pins (FNV/WAV checks in player/n64/snes/ffx tests) are byte-identical.
+
+**P2 — hub playback plan.** Hub schema v1 carries per-note instrument/program references (projections fill them);
+`play::scheduleFromHub(HubScore)` produces the host schedule; the PSX renderer consumes it while the native anchor
+still exports. *Acceptance:* a fixture song's plan and the current baked-Sequence playback agree note-for-note;
+hub round-trip; no product path projects from `Sequence` for the editor.
+
+**P3 — S-DSP renderer** (BRR native, 8 voices, GAIN/ADSR, echo) for SFC targets. *Acceptance:* a SNES song renders
+without any PSX-sample transcode, measured against the existing pinned renders/oracles within the documented
+tolerance.
+
+**P4 — software-mixer renderer** for IT (and any future software target): PCM16, no ceiling. *Acceptance:* an IT
+song renders with zero PSX stage in the path; the budget surface says "no fixed ceiling".
+
+**P5 — N64 audio renderer** (VADPCM native, per-ABI note pools, AL aux bus) — removes the last non-PSX transcode.
+*Acceptance:* an N64 song renders without PSX ADPCM bytes in the bank; the N64 voice-length/reverb pins stay green.
+
+**P6 — hub is the session document** (docs/158 Phases 2-4): the editor edits the hub, `.8CT` HUB0 is authoritative,
+playback and export plan from it. *Acceptance:* docs/158's Phase 2/3/4 lines, with the native anchor intact.
+
+Every phase: docs updated in the same commit, tests added, all selftests, screenshots for UI changes, commit+push
+with evidence, package when the user-visible build must carry it.
+
+## 189.6 Non-regression ledger (docs/188 §188.3, taken as written)
+
+1. N64 voice-length fix (docs/181: OoT `FONT_SFX_1_023` = 529 ticks, falsifier 211).
+2. N64 reverb data in Song Info + the `--selftest-n64` rendered-label checks (docs/187 §187.1-§187.2).
+3. N64/IT software-channel wording and the virtual-channel facts (docs/187 §187.3).
+4. USF picked-file identity (docs/186) — shares `ui/playback.cpp`/`ui/shell.cpp`; not swept up.
+5. `gate_song_info` chip/budget laws — changed deliberately in P0, not deleted.
+Plus: native byte-exact export, every existing render pin for PSX targets, the fixture-read-only rule.
+
+## 189.7 Execution log (append one line per session; keep short; the next step is mandatory)
+
+- **2026-11-13 03:40** — design written (this file); P0 starting. Next: `config::PlaybackProfile` + profile rows +
+  `playbackProfileForDriver`, then the Song Info/ARAM surfaces.
+
+## 189.8 Files / insertion points
+
+- `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
+  `playbackProfileForDriver`; `MusicSystemDriver::budget` stays the source capacity (comment updated).
+- `ui/playback.cpp` / `ui/playback.h` — `loadPlaybackSequence(...)`: the one place the playback machine is chosen;
+  rework it to ask the OUTPUT driver's profile (P0: reporting fields only; P1: renderer selection).
+- `ui/shell.cpp` — `aramFigures()` / `SongFacts` fill; `ui/song_panel.*` — the ARAM card title/owner/value.
+- `core/include/akseq/play/player.h` — `PlayerOptions` (P1 shrink to the generic knobs; source-selected
+  reverb/echo switches go).
+- `tests/gate_song_info.cpp`, `tests/driver_registry.cpp` — the two gates that pin the budget/owner laws.
+- Deferred by another active row: the driver kit's new home `drivers/README.md` §185.1 and `drivers/standards.md`
+  still state the hub-as-editor decision as shipped behaviour; their owner session must reconcile them (recorded
+  here, not edited from this session — AGENTS §11c).

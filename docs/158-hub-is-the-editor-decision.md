@@ -347,3 +347,43 @@ Package: `dist\8Cetra-651c137-win64.zip`, SHA256
 7E48BFA82B966295E7F3DE5AC0D88BB2271946059C8010580F735CDFD745531C. Full bar: build exit 0 (only pre-existing
 test-source C4267/C4996 warnings in tests/ffx_export.cpp and tests/sd2_suzuki_export.cpp; ui/ clean), ctest
 222/222, selftests 17 run 0 failed 0 skipped, ui-strings en+ja.
+
+## 158.9 2026-11-12/13: the owner reaffirms the hub as the ONE central format — §158.8 is a stop-gap, and docs/189 carries the design
+
+The owner's decision, given after reading the driver architecture:
+
+> "the scope of this project is so large that any additions will make it too hard to migrate to. We need that one
+> central format and it can't be FF7's..."
+
+and, on the playback half of the same architecture (2026-11-12):
+
+> "everything outputting through a playstation layer is bad. because it should be using a central format and then
+> relaying to the output drivers which are not all playstation, this causes multiple conversions which confuses
+> things."
+
+This closes the ambiguity §158.8 left in the record (and that the driver kit repeated as if it were current state):
+
+* **D158-1 stands and is the destination.** `hub::HubScore` is the one central model; `codec::akao::Sequence` is
+  the AKAO-PSX projection of the hub (docs/120 §120.3), never the universal centre. A new input or output family
+  is an adapter into or out of the hub, not another translator into the FF7-shaped model.
+* **§158.8 is an interim rule, scoped to the shipped editor.** Its sentence "the decoded model is the editable
+  output document" describes what the editor does *today* (source-byte and AKAO documents edited through
+  `edit/source_notes.h` / `edit/source_effects.h`), not the design; it retires family by family as the hub-live
+  path lands, and it does not override D158-1, D158-3 or D158-5.
+* **The measured gap (2026-11-12), so the record does not flatter the tree.** `InputDriver::read()` still returns
+  `ImportedSong{codec::akao::Sequence, play::AkaoBank}`; `ui/shell.cpp`'s only hub use is the project-save HUB0
+  regeneration; `hub/editor.h`'s edit primitives have no product caller; no output driver consumes a `HubScore`
+  (the only hub→native path is the effects-only `source_byte_effect_bake`); and the HUB0 regeneration dispatch
+  refuses every family without an adapter (`core/src/hub/project_hub.cpp`; the N64 refusal is pinned by
+  `tests/n64_playback.cpp`). On the playback side, docs/188 records the PSX coupling: non-PSX samples transcoded
+  to PSX ADPCM into SPU ARAM, the PS1 voice model for every source, a source-selected reverb branch, and one
+  `MusicSystemDriver::budget` serving both source capacity and playback ceiling.
+* **The design of record for the whole rework is [docs/189](189-central-format-playback-design-2026-11-13.md)**
+  (2026-11-13): decisions D189-1…D189-8, the target architecture, the per-output-driver coverage matrix, phases
+  P0–P6 with falsifiable acceptance, and a running execution log. The playback half is the answer to docs/188:
+  playback is the OUTPUT driver's engine, not the source's, and an engine that is not built yet is a NAMED PSX
+  fallback — never a silent relabel.
+* **Documents that move with the code:** the kit's new home `drivers/README.md` §185.1 and `drivers/standards.md`
+  (they still state the hub-as-editor decision as shipped behaviour), `docs/159` phase status, `docs/README.md`'s
+  hub lines and `docs/STATE.md`. The migration's status lives in docs/189 §189.7 and is updated in the same commit
+  as the code.
