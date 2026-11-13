@@ -445,8 +445,9 @@ int main() {
     std::vector<float> denseLeft(4410, 0.0f);
     std::vector<float> denseRight(denseLeft.size(), 0.0f);
     denseEngine.render(denseLeft.data(), denseRight.data(), denseLeft.size());
-    check(denseEngine.status().notesStarted == 8 && denseEngine.status().notesDropped == 2,
-          "sdsp: the S-DSP's eight-voice cap starts eight and counts the two dropped notes");
+    check(denseEngine.status().notesStarted == 10 && denseEngine.status().notesStolen == 2 &&
+              denseEngine.status().notesDropped == 0,
+          "sdsp: the eight-voice cap STEALS the lowest-envelope voices and counts the two steals");
 
     // A LOOPED BRR SAMPLE KEEPS SOUNDING: the one-shot's 512 samples end after ~16 ms, while the looped source
     // still has energy in the last half-second of the render.
@@ -474,15 +475,143 @@ int main() {
       if (i < 2000) earlyEnergy += magnitude;
       if (i >= loopLeft.size() / 2) lateEnergy += magnitude;
     }
+    const akseq::play::BrrStream loopedDecoded = akseq::play::decodeBrr(looped.blocks);
     check(lateEnergy > 0.0,
           "sdsp: a looped BRR sample keeps sounding past its one-shot length (earlyEnergy " +
               std::to_string(earlyEnergy) + ", lateEnergy " + std::to_string(lateEnergy) + ", nonzero " +
-              std::to_string(nonzero) + ", started " +
-              std::to_string(loopEngine.status().notesStarted) + ", dropped " +
-              std::to_string(loopEngine.status().notesDropped) + ", missing " +
-              std::to_string(loopEngine.status().missingSamples) + ", ended " +
-              std::to_string(loopEngine.status().notesEnded) + ", active " +
-              std::to_string(loopEngine.status().activeVoices) + ")");
+              std::to_string(nonzero) + ", ended " + std::to_string(loopEngine.status().notesEnded) +
+              ", active " + std::to_string(loopEngine.status().activeVoices) + ", brr ended " +
+              std::to_string(loopedDecoded.ended ? 1 : 0) + ", brr looped " +
+              std::to_string(loopedDecoded.looped ? 1 : 0) + ", pcm " +
+              std::to_string(loopedDecoded.pcm.size()) + ", loopBlock " +
+              std::to_string(looped.loopBlock) + ", source looped " +
+              std::to_string(loopedSource.looped ? 1 : 0) + ")");
+  }
+
+  // ---- P3b: the output stage, pan and the measured release law (docs/189 P3b) --------------------------
+  std::printf("== sdsp engine P3b: echo stage, pan, measured GAIN release ==\n");
+  {
+    using akseq::play::SdspEngine;
+    using akseq::play::SdspEngineConfig;
+    using akseq::play::SdspSampleSource;
+
+    std::vector<std::int16_t> pcm(2048);
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
+      pcm[i] = static_cast<std::int16_t>(std::lround(
+          12000.0 * std::sin(6.283185307179586 * 220.0 * static_cast<double>(i) / 32000.0)));
+    }
+    const akseq::play::BrrEncodeResult encoded = akseq::play::encodeBrr(pcm, 0, true);
+    SdspSampleSource source;
+    source.brr = encoded.blocks;
+    source.looped = true;
+    source.loopBlock = encoded.loopBlock;
+    SdspEngineConfig config;
+    config.sampleRate = 44100;
+    config.masterVolume = 0.5;
+    config.samples.push_back(source);
+
+    // ---- PAN: the hub's Pan control in force at the note becomes the two per-voice volumes ----------
+    HubScore panHub;
+    panHub.timing.ticksPerQuarter = 48;
+    panHub.timing.lengthTicks = 48;
+    panHub.timing.tempoMap = {{0, 120.0}};
+    HubTrack panTrack;
+    panTrack.id = 0;
+    panTrack.endTick = 48;
+    panTrack.programs = {{0, 0, "psx:art:0"}};
+    panTrack.controls = {{0, HubLevelParam::Pan, -1.0, 0}};  // hard left
+    panTrack.notes = {{0, 48, 60.0, 1.0}};
+    panHub.tracks.push_back(panTrack);
+    HubInstrument instr;
+    instr.id = "psx:art:0";
+    instr.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+    panHub.instruments.push_back(instr);
+    panHub.samples.push_back(
+        HubSample{"psx:smp:0", "", "brr", 32000, 60, 0, 2048, HubSampleLoop{0, 0, false}, ""});
+    SdspEngine panEngine;
+    std::string panError;
+    check(panEngine.configure(config, akseq::play::scheduleFromHub(panHub), &panError),
+          "sdsp: the hard-left plan configures: " + panError);
+    std::vector<float> panL(8820, 0.0f);
+    std::vector<float> panR(panL.size(), 0.0f);
+    panEngine.render(panL.data(), panR.data(), panL.size());
+    double leftEnergy = 0.0;
+    double rightEnergy = 0.0;
+    for (std::size_t i = 0; i < panL.size(); ++i) {
+      leftEnergy += std::abs(static_cast<double>(panL[i]));
+      rightEnergy += std::abs(static_cast<double>(panR[i]));
+    }
+    check(leftEnergy > 0.0 && rightEnergy == 0.0,
+          "sdsp: a hard-left Pan control puts the note on the left voice only (L " +
+              std::to_string(leftEnergy) + ", R " + std::to_string(rightEnergy) + ")");
+
+    // ---- THE MEASURED RELEASE LAW: the hub's release seconds select the closest docs/45 GAIN rate ---
+    HubScore releaseHub = panHub;
+    releaseHub.tracks[0].controls.clear();  // centre
+    releaseHub.tracks[0].envelopes = {{0, 0.001, 0.0, 1.0, 0.2, false}};
+    releaseHub.tracks[0].notes = {{0, 6, 60.0, 1.0}};
+    SdspEngine releaseEngine;
+    std::string releaseError;
+    check(releaseEngine.configure(config, akseq::play::scheduleFromHub(releaseHub), &releaseError),
+          "sdsp: the release-law plan configures: " + releaseError);
+    const std::uint64_t noteOffFrame = releaseEngine.frameAtTick(6);
+    std::uint64_t silenceFrame = 0;
+    for (std::uint64_t frame = 0; frame < 44100 * 3; ++frame) {
+      float oneLeft = 0.0f;
+      float oneRight = 0.0f;
+      releaseEngine.render(&oneLeft, &oneRight, 1);
+      if (releaseEngine.status().activeVoices == 0) {
+        silenceFrame = frame + 1;
+        break;
+      }
+    }
+    const double measuredSeconds =
+        static_cast<double>(silenceFrame > noteOffFrame ? silenceFrame - noteOffFrame : 0) / 44100.0;
+    const double ratio = measuredSeconds / 0.2;
+    check(measuredSeconds > 0.05 && ratio > 0.5 && ratio < 2.0,
+          "sdsp: the release follows the measured GAIN rate near the hub's 0.2 s (measured " +
+              std::to_string(measuredSeconds) + " s, ratio " + std::to_string(ratio) + ")");
+
+    // ---- THE ECHO OUTPUT STAGE: the hub's S-DSP echo state produces a wet tail after the dry path is silent ---
+    HubScore dryHub = releaseHub;
+    dryHub.tracks[0].envelopes.clear();   // default short release
+    dryHub.tracks[0].notes = {{0, 6, 60.0, 1.0}};
+    HubScore echoHub = dryHub;
+    HubEchoState echo;
+    echo.enabled = true;
+    echo.delayUnits16Ms = 8;      // 128 ms
+    echo.feedbackSigned = 100;    // a long tail
+    echo.volume = 1.0;
+    echo.fir = {127, 0, 0, 0, 0, 0, 0, 0};
+    echo.routingMask = 0xFF;      // every voice sends
+    echo.source = "fixture registers";
+    echoHub.echo = echo;
+    const auto lateEnergy = [](const std::vector<float>& left, const std::vector<float>& right) {
+      double energy = 0.0;
+      for (std::size_t i = left.size() * 2 / 3; i < left.size(); ++i) {
+        energy += std::abs(static_cast<double>(left[i])) + std::abs(static_cast<double>(right[i]));
+      }
+      return energy;
+    };
+    std::vector<float> dryLeft(66150, 0.0f);
+    std::vector<float> dryRight(dryLeft.size(), 0.0f);
+    std::vector<float> wetLeft(dryLeft.size(), 0.0f);
+    std::vector<float> wetRight(dryLeft.size(), 0.0f);
+    SdspEngine dryEngine;
+    std::string dryError;
+    check(dryEngine.configure(config, akseq::play::scheduleFromHub(dryHub), &dryError),
+          "sdsp: the dry comparison plan configures");
+    dryEngine.render(dryLeft.data(), dryRight.data(), dryLeft.size());
+    SdspEngine echoEngine;
+    std::string echoError;
+    check(echoEngine.configure(config, akseq::play::scheduleFromHub(echoHub), &echoError),
+          "sdsp: the echo plan configures: " + echoError);
+    echoEngine.render(wetLeft.data(), wetRight.data(), wetLeft.size());
+    const double dryTail = lateEnergy(dryLeft, dryRight);
+    const double wetTail = lateEnergy(wetLeft, wetRight);
+    check(wetTail > dryTail * 4.0 && wetTail > 0.01,
+          "sdsp: the S-DSP echo stage leaves a wet tail after the dry path is silent (dry " +
+              std::to_string(dryTail) + ", wet " + std::to_string(wetTail) + ")");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

@@ -1,10 +1,12 @@
-// Akao Sequencer — the first native S-DSP renderer slice (docs/189 P3a). See sdsp_engine.h.
+// Akao Sequencer — the first native S-DSP renderer slice (docs/189 P3a/P3b). See sdsp_engine.h.
 
 #include "akseq/play/sdsp_engine.h"
 
+#include "akseq/chip/snes_gain.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -13,8 +15,6 @@
 namespace akseq::play {
 namespace {
 
-// The hub sample's own rate/key are the pitch reference when the projection carried them; otherwise the S-DSP's
-// documented 32 kHz / key 60 (the engine's default is stated, never silently guessed from the BRR bytes).
 constexpr double kSdspRate = 32000.0;
 constexpr int kDefaultRootKey = 60;
 
@@ -30,10 +30,48 @@ std::optional<int> ordinalOfSampleId(const std::string& id) {
   return value;
 }
 
+// THE S-DSP's GAIN exponential-decrease release: the closest measured rate to the hub's release seconds (docs/45's
+// table through chip::snes::gainDecayToSilenceMs), turned into a per-host-sample multiplier. Using the MEASURED
+// rate table rather than a seconds formula keeps the release shape the cartridge's, which is what the note-off
+// law is: FF4 fades every note with GAIN = $B1 (exp decrease, rate 17) instead of keying off.
+double releaseFactorFor(double releaseSeconds, double hostRate) noexcept {
+  double bestDiff = 1e18;
+  unsigned bestRate = 17;  // FF4's and this project's documented note-off default when nothing else fits
+  for (unsigned rate = 1; rate < chip::snes::kGainPeriodSamples.size(); ++rate) {
+    const double seconds = chip::snes::gainDecayToSilenceMs(rate) / 1000.0;
+    const double diff = std::abs(seconds - releaseSeconds);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestRate = rate;
+    }
+  }
+  const double tauSeconds =
+      256.0 * static_cast<double>(chip::snes::kGainPeriodSamples[bestRate]) / 32000.0;
+  return std::exp(-1.0 / (tauSeconds * hostRate));
+}
+
+// The hub echo -> the chip's register state. The hub's fields are the hardware units (EDL 16 ms, signed EFB,
+// EVOL 0..1, signed FIR); MVOL has no hub home yet, so the output stage runs at unity and the gap is named.
+codec::akao::SnesEchoState echoStateOf(const hub::HubEchoState& hub) noexcept {
+  codec::akao::SnesEchoState state;
+  state.present = true;
+  state.delay = static_cast<std::uint8_t>(std::clamp(hub.delayUnits16Ms, 0, 15));
+  state.feedback = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(hub.feedbackSigned, -128, 127)));
+  state.volume = static_cast<std::uint8_t>(
+      std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(std::clamp(hub.volume, 0.0, 1.0) * 127.0)),
+                               0, 127));
+  for (std::size_t i = 0; i < state.fir.size() && i < hub.fir.size(); ++i) {
+    state.fir[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(hub.fir[i], -128, 127)));
+  }
+  state.routingMask = hub.routingMask;
+  state.enabled = hub.enabled;
+  state.mainVolume = 127;  // unity; the hub has no MVOL field (named gap in docs/189 P3b)
+  state.source = hub.source;
+  return state;
+}
+
 }  // namespace
 
-// TEMPO MAP (plan ticks -> host frames). One piecewise-constant BPM segment per tempo point; the tick grid is the
-// schedule's own (docs/154 D-hub-1: keep the source's base). Defined here so both directions use one walk.
 std::uint64_t SdspEngine::frameAtTick(std::int32_t tick) const noexcept {
   if (tick <= 0) return 0;
   const double ppqn = static_cast<double>(schedule_.ticksPerQuarter > 0 ? schedule_.ticksPerQuarter : 48);
@@ -62,7 +100,6 @@ std::uint64_t SdspEngine::frameAtTick(std::int32_t tick) const noexcept {
 std::int32_t SdspEngine::tickAtFrame(std::uint64_t frame) const noexcept {
   std::int32_t lo = 0;
   std::int32_t hi = schedule_.lengthTicks > 0 ? schedule_.lengthTicks : 1;
-  // A bounded binary search over the monotone tick->frame map; the plan's length is the upper bound.
   while (lo < hi) {
     const std::int32_t mid = lo + (hi - lo + 1) / 2;
     if (frameAtTick(mid) <= frame) {
@@ -116,7 +153,6 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     decoded.rootKey = kDefaultRootKey;
     samples_.push_back(std::move(decoded));
   }
-  // The hub's own sample rows are the pitch/rate reference when they exist for this ordinal.
   for (const hub::HubSample& sample : schedule_.samples) {
     const std::optional<int> ordinal = ordinalOfSampleId(sample.id);
     if (!ordinal.has_value() || *ordinal < 0 || static_cast<std::size_t>(*ordinal) >= samples_.size()) continue;
@@ -125,7 +161,19 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     decoded.rootKey = sample.rootKey;
   }
 
-  // ---- schedule the notes: resolve the sample, the track's ADSR lane and its volume control --------------
+  // ---- the echo output stage: the hub's S-DSP state -> the chip unit -------------------------------------
+  echoConfigured_ = false;
+  dryGain_ = 1.0;
+  echoRoutingMask_ = 0;
+  if (schedule_.echo.has_value()) {
+    echoConfigured_ = echo_.configure(echoStateOf(*schedule_.echo), static_cast<double>(config_.sampleRate));
+    echoRoutingMask_ = schedule_.echo->routingMask;
+    // MVOL is the DRY path's gain on the hardware (`out = MVOL*voiceSum + echoReturn`, docs/175 WP-G); the hub
+    // carries no MVOL field yet, so the stage runs at unity and the gap is named rather than invented.
+    dryGain_ = 1.0;
+  }
+
+  // ---- schedule the notes: resolve the sample, the track's volume/pan, its ADSR lane ----------------------
   std::uint64_t nextNoteId = 1;
   for (const ScheduleTrack& track : schedule_.tracks) {
     for (const ScheduleNote& note : track.notes) {
@@ -134,14 +182,17 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       on.noteId = nextNoteId++;
       on.pitch = note.pitch;
       on.gain = std::clamp(note.velocity, 0.0, 1.0);
-      // The track's volume control in force at the note (the hub's 0..1 unit); a percussion/melodic distinction
-      // does not change the sample resolution here — the instrument region does that.
+      double pan = 0.0;
       for (const hub::HubControlPoint& control : track.controls) {
         if (control.tick > note.startTick) break;
         if (control.param == hub::HubLevelParam::Volume) on.gain *= std::clamp(control.value, 0.0, 1.0);
+        if (control.param == hub::HubLevelParam::Pan) pan = std::clamp(control.value, -1.0, 1.0);
       }
-      // The ADSR lane in force at the note: the latest lane entry at or before its tick; a track with none gets
-      // the engine's documented default (a short attack, a small decay to 0.8, a short release).
+      // The S-DSP's two per-voice volumes as a linear balance: the centre is 1/1 (the pre-pan level on both
+      // sides), hard left is 2/0, hard right 0/2. The chip's own law is two independent VOL registers; the
+      // pan-to-pair mapping here is stated, not claimed as measured.
+      on.panLeft = 1.0 - pan;
+      on.panRight = 1.0 + pan;
       for (const hub::HubAdsrLane& lane : track.envelopes) {
         if (lane.tick > note.startTick) break;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
@@ -149,7 +200,6 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         on.sustainLevel = std::clamp(lane.sustainLevel, 0.0, 1.0);
         on.releaseSeconds = std::max(0.0, lane.releaseSeconds);
       }
-      // The instrument's region for the note's key -> its sample identity -> the caller's ordinal.
       on.sampleIndex = -1;
       const int key = static_cast<int>(std::lround(note.pitch));
       for (const hub::HubInstrument& instrument : schedule_.instruments) {
@@ -187,6 +237,7 @@ void SdspEngine::reset() noexcept {
   nextNoteOff_ = 0;
   renderedFrames_ = 0;
   status_ = SdspEngineStatus{};
+  if (echoConfigured_) echo_.reset();
 }
 
 void SdspEngine::startNote(const NoteOn& note) noexcept {
@@ -194,30 +245,43 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
     ++status_.missingSamples;
     return;
   }
+  Voice* target = nullptr;
   for (Voice& voice : voices_) {
-    if (voice.active) continue;
-    const DecodedSample& sample = samples_[static_cast<std::size_t>(note.sampleIndex)];
-    voice = Voice{};
-    voice.active = true;
-    voice.noteId = note.noteId;
-    voice.sampleIndex = note.sampleIndex;
-    voice.gain = note.gain;
-    voice.attackSeconds = note.attackSeconds;
-    voice.decaySeconds = note.decaySeconds;
-    voice.sustainLevel = note.sustainLevel;
-    voice.releaseSeconds = note.releaseSeconds;
-    voice.stage = Voice::Stage::Attack;
-    voice.stageSeconds = 0.0;
-    voice.envelope = 0.0;
-    voice.position = 0.0;
-    // The S-DSP's rate law: a sample plays at 2^((note-root)/12) of its own rate, resampled to the host.
-    voice.step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
-                 std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0);
-    voice.step = std::clamp(voice.step, 1.0 / 64.0, 64.0);
-    ++status_.notesStarted;
-    return;
+    if (!voice.active) {
+      target = &voice;
+      break;
+    }
   }
-  ++status_.notesDropped;
+  if (target == nullptr) {
+    // THE S-DSP'S STEAL RULE: take the voice with the lowest live envelope (the hardware steals the lowest
+    // priority, which IS ENVX; docs/78/82 measured it for the PS1 allocator, and the S-DSP's 8-slot pool is the
+    // same idea). A steal is COUNTED, never silent.
+    for (Voice& voice : voices_) {
+      if (target == nullptr || voice.envelope < target->envelope) target = &voice;
+    }
+    ++status_.notesStolen;
+  }
+  const DecodedSample& sample = samples_[static_cast<std::size_t>(note.sampleIndex)];
+  *target = Voice{};
+  target->active = true;
+  target->noteId = note.noteId;
+  target->sampleIndex = note.sampleIndex;
+  target->gain = note.gain;
+  target->panLeft = note.panLeft;
+  target->panRight = note.panRight;
+  target->attackSeconds = note.attackSeconds;
+  target->decaySeconds = note.decaySeconds;
+  target->sustainLevel = note.sustainLevel;
+  target->releaseSeconds = note.releaseSeconds;
+  target->releaseFactor = releaseFactorFor(note.releaseSeconds, static_cast<double>(config_.sampleRate));
+  target->stage = Voice::Stage::Attack;
+  target->stageSeconds = 0.0;
+  target->envelope = 0.0;
+  target->position = 0.0;
+  target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
+                 std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0);
+  target->step = std::clamp(target->step, 1.0 / 64.0, 64.0);
+  ++status_.notesStarted;
 }
 
 void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
@@ -241,82 +305,122 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
   }
 }
 
-void SdspEngine::renderVoice(Voice& voice, float* left, float* right) noexcept {
+void SdspEngine::updateEnvelope(Voice& voice) noexcept {
+  const double dt = 1.0 / static_cast<double>(config_.sampleRate);
+  switch (voice.stage) {
+    case Voice::Stage::Attack:
+      voice.envelope =
+          voice.attackSeconds <= 0.0 ? 1.0 : std::min(1.0, voice.envelope + dt / voice.attackSeconds);
+      if (voice.envelope >= 1.0) {
+        voice.stage = Voice::Stage::Decay;
+        voice.stageSeconds = 0.0;
+      }
+      break;
+    case Voice::Stage::Decay: {
+      const double span = std::max(1e-4, voice.decaySeconds);
+      voice.envelope =
+          std::max(voice.sustainLevel, 1.0 - (1.0 - voice.sustainLevel) * (voice.stageSeconds / span));
+      voice.stageSeconds += dt;
+      if (voice.stageSeconds >= span) voice.stage = Voice::Stage::Sustain;
+      break;
+    }
+    case Voice::Stage::Sustain:
+      voice.envelope = voice.sustainLevel;
+      break;
+    case Voice::Stage::Release:
+      // THE MEASURED GAIN EXPONENTIAL-DECREASE LAW: one multiplier per host sample, chosen from docs/45's
+      // measured rate table (not a free-form seconds formula).
+      voice.envelope *= voice.releaseFactor;
+      if (voice.envelope <= 0.001) {
+        voice.active = false;
+        ++status_.notesEnded;
+      }
+      break;
+    default:
+      voice.active = false;
+      ++status_.notesEnded;
+      break;
+  }
+}
+
+bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   const DecodedSample& sample = samples_[static_cast<std::size_t>(voice.sampleIndex)];
   if (sample.pcm.size() < 2) {
     voice.active = false;
     ++status_.notesEnded;
-    return;
+    return false;
+  }
+  if (voice.position < 0.0) voice.position = 0.0;
+  const double end = static_cast<double>(sample.pcm.size());
+  if (voice.position >= end) {
+    if (!sample.looping) {
+      voice.active = false;
+      ++status_.notesEnded;
+      return false;
+    }
+    const double start = static_cast<double>(sample.loopStart);
+    const double length = static_cast<double>(sample.loopEnd - sample.loopStart);
+    if (length <= 0.0) {
+      voice.active = false;
+      ++status_.notesEnded;
+      return false;
+    }
+    // WRAP AND KEEP RENDERING: the earlier version returned on the wrap frame before advancing the position, so a
+    // looping voice stuck at the seam and fell silent while staying active — the looped-source assertion caught it.
+    voice.position = start + std::fmod(voice.position - start, length);
+    if (voice.position < start) voice.position = start;
   }
   const std::size_t index = static_cast<std::size_t>(voice.position);
-  if (index + 1 >= sample.pcm.size()) {
-    if (sample.looping) {
-      const double length = static_cast<double>(sample.loopEnd - sample.loopStart);
-      voice.position = static_cast<double>(sample.loopStart) +
-                       std::fmod(voice.position - static_cast<double>(sample.loopStart), length);
-      return;
-    }
-    voice.active = false;
-    ++status_.notesEnded;
-    return;
+  std::size_t next = index + 1;
+  if (next >= sample.pcm.size()) {
+    next = sample.looping ? std::min(sample.loopStart, sample.pcm.size() - 1) : sample.pcm.size() - 1;
   }
-  const std::size_t next = index + 1 < sample.pcm.size() ? index + 1 : index;
   const double fraction = voice.position - static_cast<double>(index);
   const double interpolated = static_cast<double>(sample.pcm[index]) * (1.0 - fraction) +
                               static_cast<double>(sample.pcm[next]) * fraction;
-  const double value = (interpolated / 32768.0) * voice.envelope * voice.gain * config_.masterVolume;
-  *left += static_cast<float>(value);
-  *right += static_cast<float>(value);
+  *value = static_cast<float>(interpolated / 32768.0);
+  return true;
 }
 
 void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept {
   if (left == nullptr || right == nullptr) return;
-  const double hostRate = static_cast<double>(config_.sampleRate);
+  const std::uint8_t routing = echoRoutingMask_;
   for (std::size_t frame = 0; frame < frames; ++frame) {
     applyEvents(renderedFrames_);
-    for (Voice& voice : voices_) {
+    float dryLeft = 0.0f;
+    float dryRight = 0.0f;
+    float sendLeft = 0.0f;
+    float sendRight = 0.0f;
+    for (std::size_t slot = 0; slot < voices_.size(); ++slot) {
+      Voice& voice = voices_[slot];
       if (!voice.active) continue;
-      // ---- the envelope, advanced one host sample (seconds-based; the chip-rate law is the next increment) ----
-      const double dt = 1.0 / hostRate;
-      switch (voice.stage) {
-        case Voice::Stage::Attack:
-          voice.envelope = voice.attackSeconds <= 0.0 ? 1.0
-                                                      : std::min(1.0, voice.envelope + dt / voice.attackSeconds);
-          if (voice.envelope >= 1.0) {
-            voice.stage = Voice::Stage::Decay;
-            voice.stageSeconds = 0.0;
-          }
-          break;
-        case Voice::Stage::Decay: {
-          const double span = std::max(1e-4, voice.decaySeconds);
-          voice.envelope = std::max(voice.sustainLevel, 1.0 - (1.0 - voice.sustainLevel) * (voice.stageSeconds / span));
-          voice.stageSeconds += dt;
-          if (voice.stageSeconds >= span) voice.stage = Voice::Stage::Sustain;
-          break;
-        }
-        case Voice::Stage::Sustain:
-          voice.envelope = voice.sustainLevel;
-          break;
-        case Voice::Stage::Release: {
-          const double span = std::max(1e-4, voice.releaseSeconds);
-          // A released note decays exponentially over its release time (reachable to silence, unlike a linear ramp
-          // that would either stop early or never reach zero in fixed point).
-          voice.envelope *= std::max(0.0, 1.0 - dt / span);
-          if (voice.envelope <= 0.001) {
-            voice.active = false;
-            ++status_.notesEnded;
-            continue;
-          }
-          break;
-        }
-        default:
-          voice.active = false;
-          ++status_.notesEnded;
-          continue;
+      updateEnvelope(voice);
+      if (!voice.active) continue;
+      float value = 0.0f;
+      if (!renderSample(voice, &value)) continue;
+      const float level = static_cast<float>(voice.envelope * voice.gain);
+      const float leftValue = value * level * static_cast<float>(voice.panLeft);
+      const float rightValue = value * level * static_cast<float>(voice.panRight);
+      dryLeft += leftValue;
+      dryRight += rightValue;
+      if (echoConfigured_ && ((routing >> slot) & 1u) != 0u) {
+        // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
+        sendLeft += leftValue;
+        sendRight += rightValue;
       }
-      renderVoice(voice, left + frame, right + frame);
       voice.position += voice.step;
     }
+    float outLeft = dryLeft * static_cast<float>(dryGain_);
+    float outRight = dryRight * static_cast<float>(dryGain_);
+    if (echoConfigured_) {
+      float wetLeft = 0.0f;
+      float wetRight = 0.0f;
+      echo_.process(sendLeft, sendRight, &wetLeft, &wetRight);
+      outLeft += wetLeft;
+      outRight += wetRight;
+    }
+    left[frame] += outLeft;
+    right[frame] += outRight;
     ++renderedFrames_;
   }
   std::size_t active = 0;
@@ -327,3 +431,4 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
 }
 
 }  // namespace akseq::play
+

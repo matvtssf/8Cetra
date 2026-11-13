@@ -29,6 +29,7 @@
 #ifndef AKSEQ_PLAY_SDSP_ENGINE_H
 #define AKSEQ_PLAY_SDSP_ENGINE_H
 
+#include "akseq/chip/snes_echo.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -60,6 +61,7 @@ struct SdspEngineStatus {
   std::size_t notesDropped = 0;  // no free voice: counted, never silently lost
   std::size_t notesEnded = 0;
   std::size_t missingSamples = 0;  // a note whose sample the caller did not supply (counted)
+  std::size_t notesStolen = 0;     // no free voice: the lowest-envelope voice was taken (the hardware's rule)
   std::size_t activeVoices = 0;
 };
 
@@ -104,11 +106,14 @@ class SdspEngine {
     double step = 1.0;
     double envelope = 0.0;  // 0..1
     double gain = 1.0;      // velocity x the track's volume control
+    double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)
+    double panRight = 1.0;
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
     double attackSeconds = 0.001;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
     double releaseSeconds = 0.1;
+    double releaseFactor = 0.995;  // the measured GAIN exponential-decay law, per host sample
     double stageSeconds = 0.0;
   };
   struct NoteOn {
@@ -121,6 +126,8 @@ class SdspEngine {
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
     double releaseSeconds = 0.1;
+    double panLeft = 1.0;
+    double panRight = 1.0;
   };
   struct NoteOff {
     std::uint64_t frame = 0;
@@ -130,7 +137,8 @@ class SdspEngine {
   void applyEvents(std::uint64_t frameLimit) noexcept;
   void startNote(const NoteOn& note) noexcept;
   void releaseNote(std::uint64_t noteId) noexcept;
-  void renderVoice(Voice& voice, float* left, float* right) noexcept;
+  [[nodiscard]] bool renderSample(Voice& voice, float* value) noexcept;
+  void updateEnvelope(Voice& voice) noexcept;
 
   SdspEngineConfig config_{};
   HubSchedule schedule_{};
@@ -141,9 +149,14 @@ class SdspEngine {
   std::size_t nextNoteOn_ = 0;
   std::size_t nextNoteOff_ = 0;
   std::uint64_t renderedFrames_ = 0;
+  chip::SnesEcho echo_{};
+  bool echoConfigured_ = false;
+  std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
+  double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity
   SdspEngineStatus status_{};
 };
 
 }  // namespace akseq::play
 
 #endif  // AKSEQ_PLAY_SDSP_ENGINE_H
+

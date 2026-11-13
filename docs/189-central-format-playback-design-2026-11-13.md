@@ -298,6 +298,26 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   the chip-rate envelope tables (ADSR/GAIN modes), the 4-point Gaussian table, echo send via
   `chip::snes::SnesEcho`, voice stealing by envelope priority, pan, the DIR/ARAM reader, and the session wiring
   that chooses this engine for SFC output targets (docs/189 D189-2/D189-6).
+- **2026-11-13 12:30 — P3b landed**: the S-DSP engine's output stage, pan, release law and steal rule.
+  * **Echo send**: the plan's `HubEchoState` is mapped to the chip's register state and run through
+    `chip::SnesEcho`; the send is tapped from the voice sum BEFORE the main volume (the hardware order,
+    docs/175 WP-G) and the wet return is added to the dry path. The hub has no MVOL field, so the output runs at
+    unity and the gap is named (`dryGain_`).
+  * **Pan**: the hub's Pan control in force at the note becomes the chip's two per-voice volumes as a stated
+    linear balance (centre 1/1, hard left 2/0); the chip's independent VOL registers are the shape, the
+    pan-to-pair mapping is stated rather than claimed as measured.
+  * **Release**: the seconds-based release is replaced by the MEASURED GAIN exponential-decrease law — the hub's
+    release seconds select the closest rate from docs/45's table (`chip::snes::gainDecayToSilenceMs`), stored as
+    a per-host-sample multiplier. FF4's GAIN=$B1 = rate 17 remains the default when nothing closer exists.
+  * **Stealing**: a note with no free voice now takes the LOWEST-ENVELOPE voice (the hardware's lowest-priority
+    rule) and counts the steal — the drop path only remains for a note whose sample the caller did not supply.
+  * The looped-source assertion caught a SECOND real defect this round: the wrap returned before advancing the
+    position, so a looping voice stuck at the seam and fell silent while still "active" — fixed to wrap and keep
+    rendering. Tests: `hub_planner` **168/168** (new: hard-left pan puts the note on the left voice only; the
+    measured release lands within tolerance of the hub's 0.2 s; the echo stage leaves a wet tail after the dry
+    path is silent; stealing replaces dropping). **Next: P3c** — the chip-rate ADSR mode tables and the 4-point
+    Gaussian table (research + implementation), the DIR/ARAM reader that produces `SdspSampleSource` from a
+    `.spc` snapshot, and the session wiring that chooses this engine for SFC output targets.
 
 ## 189.8 Files / insertion points
 
