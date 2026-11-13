@@ -1431,3 +1431,16 @@ fixtures; do not patch unmeasured); (b) the writer’s exact SD2 free-ARAM bound
 buffer position); (c) whether the SD2 start body has the same SP/register prerequisites as FF5’s (measure by comparing
 the captured state across the corpus). With the pair measured, the redirect decision is now data-backed rather than
 guessed — the writer work is code, not research.
+
+**SECOND MEASUREMENT (2026-11-15, all 69 fixtures): the start STATE, and the honest limit it imposes.** The captured
+APU state across the SD2 corpus is: **PC = $0053 in 69/69** (the driver's main loop), **`dp $C1` = $00 in 67/69 and $80
+in 2** (never the FF5 “resume” value $03), **`dp $EB` == `dp $EC` (both $00) in 69/69**, and **`dp $04` varies freely
+($00–$D1)**. The start body and loader are byte-identical to FF5's except the CALL operand and the header high byte, which
+says the start MACHINERY is the same driver logic relocated — but the FF5 writer's `forceFf5StartPath` patches (`dp $C1 =
+$01`, clear `dp $04` bit 3, split `dp $EB/$EC`) are FF5-routine measurements and have **no SD2 oracle here** (no SD2
+emulator/audio oracle is available in this environment; the available checks are decoder round-trips and structural
+probes). **Decision, stated before any code:** the SD2 writer will redirect the PC at the MEASURED start body and will NOT
+patch zero-page flags it has not measured for SD2; the export report must say that “the exported file starts through the
+measured SD2 body” while “hardware start behaviour is not oracle-verified for SD2 (the FF5 flag patches are not
+applied)”. That is the honest bar this environment can prove, and it is recorded now so the implementation cannot
+quietly overclaim.
