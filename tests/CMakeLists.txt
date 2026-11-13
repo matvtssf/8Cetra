@@ -637,6 +637,15 @@ target_compile_definitions(suzuki_spc PRIVATE
 add_test(NAME suzuki_spc COMMAND suzuki_spc)
 set_tests_properties(suzuki_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+add_executable(lufia_spc lufia_spc.cpp)
+target_link_libraries(lufia_spc PRIVATE akseq_core)
+target_compile_options(lufia_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(lufia_spc PRIVATE
+  "AKSEQ_LUFIA1_DIR=\"${CMAKE_SOURCE_DIR}/Lufia1SNES\""
+  "AKSEQ_LUFIA2_DIR=\"${CMAKE_SOURCE_DIR}/Lufia2SNES\"")
+add_test(NAME lufia_spc COMMAND lufia_spc)
+set_tests_properties(lufia_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE SUZUKI CORPUS AUDIT (the input-accuracy round's measurement instrument): per-mnemonic
 # landings, early-stop causes, unroll/loop-end truncations and bridge drops over every fixture.
 add_executable(suzuki_audit suzuki_audit.cpp)

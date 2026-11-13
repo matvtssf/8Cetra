@@ -4401,4 +4401,119 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
+
+std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
+    std::span<const std::uint8_t> spc, const akseq::codec::snes::LufiaSong& song,
+    LufiaBankMaps* mapsOut, std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "Lufia bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const std::uint32_t dirPage = song.probe.dirPage;
+  if (dirPage == 0) {
+    if (detail != nullptr) *detail = "Lufia bank: DIR page is zero";
+    return nullptr;
+  }
+
+  std::vector<std::uint32_t> dirStarts;
+  for (int slot = 0; slot < 0x40; ++slot) {
+    const std::uint32_t at = dirPage + 4u * slot;
+    if (at + 4 > aram.size()) break;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    if (s >= 0x0100 && s < aram.size()) dirStarts.push_back(s);
+  }
+  std::sort(dirStarts.begin(), dirStarts.end());
+  dirStarts.erase(std::unique(dirStarts.begin(), dirStarts.end()), dirStarts.end());
+
+  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop,
+                      std::uint32_t* bound) -> bool {
+    const std::uint32_t at = dirPage + 4u * srcn;
+    if (at + 4 > aram.size()) return false;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    const std::uint32_t l = aram[at + 2] | (aram[at + 3] << 8);
+    if (s < 0x0100 || l > aram.size()) return false;
+    if (l > s && (l - s) % 9 != 0) return false;
+    *start = s;
+    *loop = l;
+    *bound = static_cast<std::uint32_t>(aram.size());
+    const auto above = std::upper_bound(dirStarts.begin(), dirStarts.end(), s);
+    if (above != dirStarts.end()) *bound = *above;
+    return true;
+  };
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  std::uint32_t cursor = bank.spuDest;
+  LufiaBankMaps mapsStorage;
+  LufiaBankMaps* maps = mapsOut != nullptr ? mapsOut : &mapsStorage;
+  maps->programMap.assign(song.instruments.size(), -1);
+  std::size_t skipped = 0;
+
+  for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
+    const auto& ins = song.instruments[prog];
+    if (!ins.valid) continue;
+    std::uint32_t start = 0, loop = 0, bound = 0;
+    if (!dirEntry(ins.srcn, &start, &loop, &bound) || bound <= start) {
+      ++skipped;
+      continue;
+    }
+    const BrrStream decoded = decodeBrr(aram.subspan(start, bound - start));
+    if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skipped;
+      continue;
+    }
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size() : (loop > start ? (loop - start) / 9u * 16u : 0u);
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status != SnesTranscodeStatus::ok) {
+      ++skipped;
+      continue;
+    }
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = transcoded.looped
+                      ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+                      : cursor;
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
+    art.sourceBrrOffset = 0x100u + start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if ((ins.adsr1 & 0x80) != 0) {
+      art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);
+    } else {
+      art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
+    }
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = 60 - shift.semitones;
+    art.fineTuneCents = static_cast<int>(std::lround(ins.tuneFrac * 100.0 / 256.0)) +
+                        shift.cents + transcoded.loopPitchCorrectionCents;
+
+    const std::string name = "Instrument " + std::to_string(prog);
+    maps->programMap[prog] = static_cast<std::int32_t>(bank.articulations.size());
+    appendSingleSampleInstrument(bank, name, /*drum=*/false, 64, -1);
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+  }
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) {
+      *detail = "Lufia bank: no playable BRR samples decoded (DIR $" + std::to_string(dirPage) + ")";
+    }
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    *detail = "Lufia bank (" + std::string(snes::lufiaVersionName(song.version)) + "): " +
+              std::to_string(bank.articulations.size()) + " row(s), " + std::to_string(skipped) +
+              " skipped, " + std::to_string(bank.samples.size()) + " bytes SPU-ADPCM";
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
 }  // namespace akseq::play

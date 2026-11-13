@@ -36,6 +36,7 @@ const char* familyLabel(SourceDriver driver) noexcept {
   switch (driver) {
     case SourceDriver::NinSnes: return "n-spc";
     case SourceDriver::SuzukiSnes: return "suzuki";
+    case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -47,6 +48,7 @@ const char* familyNamespace(SourceDriver driver) noexcept {
   switch (driver) {
     case SourceDriver::NinSnes: return "n-spc";
     case SourceDriver::SuzukiSnes: return "suzuki";
+    case SourceDriver::LufiaSnes: return "lufia";
     case SourceDriver::Nes: return "nes";
     case SourceDriver::Akao: return "akao";
   }
@@ -65,6 +67,11 @@ double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) no
       return kNinSpcBpmNumerator * static_cast<double>(event.raw[0]) / kNinSpcBpmDenominator;
     case SourceDriver::SuzukiSnes:
       return event.raw[0] == 0 ? 0.0 : kSuzukiBpmNumerator / static_cast<double>(event.raw[0]);
+    case SourceDriver::LufiaSnes:
+      if (event.operandBytes >= 2 && event.raw[1] != 0) {
+        return 10000.0 / static_cast<double>(event.raw[1]);
+      }
+      return 0.0;
     default:
       return 0.0;
   }

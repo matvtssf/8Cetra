@@ -34,6 +34,7 @@
 
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/config/instrument_layout.h"
 
@@ -1086,6 +1087,14 @@ struct SuzukiBankMaps {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(
     std::span<const std::uint8_t> spc, const codec::snes::SuzukiSong& song,
     SuzukiBankMaps* mapsOut, std::string* detail = nullptr);
+
+struct LufiaBankMaps {
+  std::vector<std::int32_t> programMap;  // prog -> articulation index (-1 = none)
+};
+
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::LufiaSong& song,
+    LufiaBankMaps* mapsOut = nullptr, std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //

@@ -212,6 +212,11 @@ enum class SourceDriver : std::uint8_t {
   // `category` is the canonical classification; the playback bridge (`suzuki_to_akao.h`) is the
   // only reinterpretation.
   SuzukiSnes = 3,
+  // NEVERLAND SNES DRIVER (docs/179, 2026-11-12): Lufia & the Fortress of Doom (SFC) and
+  // Lufia II: Rise of the Sinistrals (S2C). Same contract: `Event::opcode` is the snapshot's
+  // own status byte and `category` is the canonical classification; `lufiaToAkao` is the
+  // playback bridge.
+  LufiaSnes = 4,
 };
 
 struct SequenceMarker {
