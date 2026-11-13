@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <string>
 #include <utility>
 #include <algorithm>
@@ -731,7 +732,15 @@ struct SnesEncodeJob {
 struct SnesEncodeTrampoline {
   static unsigned __stdcall run(void* raw) {
     auto* work = static_cast<SnesEncodeJob*>(raw);
-    work->result = encodeSnesSnapshotBody(*work->request, work->driverId, work->form);
+    try {
+      work->result = encodeSnesSnapshotBody(*work->request, work->driverId, work->form);
+    } catch (const std::exception& ex) {
+      work->result.error = base::Error{base::Code::UnsupportedValue,
+                                       std::string(work->driverId) + " output threw: " + ex.what(), 0};
+    } catch (...) {
+      work->result.error = base::Error{base::Code::UnsupportedValue,
+                                       std::string(work->driverId) + " output threw an unknown exception", 0};
+    }
     return 0u;
   }
 };
@@ -748,13 +757,26 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   constexpr unsigned kSnesEncodeStackBytes = 16u * 1024u * 1024u;
   const std::uintptr_t handle =
       _beginthreadex(nullptr, kSnesEncodeStackBytes, &SnesEncodeTrampoline::run, &job, 0, nullptr);
-  if (handle == 0) return encodeSnesSnapshotBody(request, driverId, form);
+  if (handle == 0) {
+    return base::Result<OutputResult>{
+        OutputResult{},
+        base::Error{base::Code::Io,
+                    std::string(driverId) + " output: failed to create 16 MiB encoder worker thread", 0}};
+  }
   WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
   CloseHandle(reinterpret_cast<HANDLE>(handle));
 #else
   // POSIX threads get 8 MiB by default, which is the headroom this chain needs.
   std::thread worker([&job] {
-    job.result = encodeSnesSnapshotBody(*job.request, job.driverId, job.form);
+    try {
+      job.result = encodeSnesSnapshotBody(*job.request, job.driverId, job.form);
+    } catch (const std::exception& ex) {
+      job.result.error = base::Error{base::Code::UnsupportedValue,
+                                       std::string(job.driverId) + " output threw: " + ex.what(), 0};
+    } catch (...) {
+      job.result.error = base::Error{base::Code::UnsupportedValue,
+                                       std::string(job.driverId) + " output threw an unknown exception", 0};
+    }
   });
   worker.join();
 #endif
@@ -956,45 +978,51 @@ base::Result<OutputResult> encodeNinSpcSnapshot(const OutputRequest& request,
   struct NinSpcEncodeTrampoline {
     static unsigned __stdcall run(void* raw) {
       auto* work = static_cast<Job*>(raw);
-      const OutputRequest& req = *work->request;
-      OutputResult& out = work->outcome.result;
-      if (req.sequence == nullptr ||
-          req.sequence->driver != codec::akao::SourceDriver::NinSnes) {
-        work->outcome.error =
-            std::string(work->driverId) +
-            " output: the model must be an N-SPC landing (its own driver's bytes, docs/132 section "
-            "1); this build does not convert another family's song into an N-SPC driver";
-        return 0u;
+      try {
+        const OutputRequest& req = *work->request;
+        OutputResult& out = work->outcome.result;
+        if (req.sequence == nullptr ||
+            req.sequence->driver != codec::akao::SourceDriver::NinSnes) {
+          work->outcome.error =
+              std::string(work->driverId) +
+              " output: the model must be an N-SPC landing (its own driver's bytes, docs/132 section "
+              "1); this build does not convert another family's song into an N-SPC driver";
+          return 0u;
+        }
+        if (req.driverBase.empty()) {
+          work->outcome.error =
+              std::string(work->driverId) +
+              " output: this target follows the user's own unedited snapshot of the same game, and "
+              "none was supplied";
+          return 0u;
+        }
+        codec::snes::SpcExportOptions options;
+        options.title = req.title;
+        auto exported =
+            codec::snes::exportNinSpcSpc(work->driverId, *req.sequence, req.driverBase, options);
+        if (!exported.ok()) {
+          work->outcome.error = std::string(work->driverId) + " output: " + exported.error.detail;
+          return 0u;
+        }
+        out.form = OutputForm::SpcSnapshot;
+        out.bytes = std::move(exported.value.spc);
+        out.report.converted += exported.value.eventsWritten;
+        out.report.dropped += exported.value.droppedEvents;
+        for (std::string& line : exported.value.diagnostics) {
+          out.report.diagnostics.push_back(std::move(line));
+        }
+        out.report.diagnostics.push_back(
+            std::string(work->driverId) + " snapshot: " +
+            std::to_string(exported.value.tracksWritten) + " track(s), " +
+            std::to_string(exported.value.notesWritten) + " note(s), " +
+            std::to_string(out.bytes.size()) + " byte(s), built on the " +
+            std::to_string(req.driverBase.size()) +
+            "-byte unedited snapshot (driver and samples kept)");
+      } catch (const std::exception& ex) {
+        work->outcome.error = std::string(work->driverId) + " output threw: " + ex.what();
+      } catch (...) {
+        work->outcome.error = std::string(work->driverId) + " output threw an unknown exception";
       }
-      if (req.driverBase.empty()) {
-        work->outcome.error =
-            std::string(work->driverId) +
-            " output: this target follows the user's own unedited snapshot of the same game, and "
-            "none was supplied";
-        return 0u;
-      }
-      codec::snes::SpcExportOptions options;
-      options.title = req.title;
-      auto exported =
-          codec::snes::exportNinSpcSpc(work->driverId, *req.sequence, req.driverBase, options);
-      if (!exported.ok()) {
-        work->outcome.error = std::string(work->driverId) + " output: " + exported.error.detail;
-        return 0u;
-      }
-      out.form = OutputForm::SpcSnapshot;
-      out.bytes = std::move(exported.value.spc);
-      out.report.converted += exported.value.eventsWritten;
-      out.report.dropped += exported.value.droppedEvents;
-      for (std::string& line : exported.value.diagnostics) {
-        out.report.diagnostics.push_back(std::move(line));
-      }
-      out.report.diagnostics.push_back(
-          std::string(work->driverId) + " snapshot: " +
-          std::to_string(exported.value.tracksWritten) + " track(s), " +
-          std::to_string(exported.value.notesWritten) + " note(s), " +
-          std::to_string(out.bytes.size()) + " byte(s), built on the " +
-          std::to_string(req.driverBase.size()) +
-          "-byte unedited snapshot (driver and samples kept)");
       return 0u;
     }
   };
@@ -1003,7 +1031,8 @@ base::Result<OutputResult> encodeNinSpcSnapshot(const OutputRequest& request,
   const std::uintptr_t handle =
       _beginthreadex(nullptr, kSnesEncodeStackBytes, &NinSpcEncodeTrampoline::run, &job, 0, nullptr);
   if (handle == 0) {
-    NinSpcEncodeTrampoline::run(&job);  // inline, same answer
+    job.outcome.error =
+        std::string(driverId) + " output: failed to create 16 MiB encoder worker thread";
   } else {
     WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
     CloseHandle(reinterpret_cast<HANDLE>(handle));
@@ -1253,30 +1282,36 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
     struct Trampoline {
       static unsigned __stdcall run(void* raw) {
         auto* work = static_cast<Job*>(raw);
-        const OutputRequest& req = *work->request;
-        codec::snes::SpcExportOptions options;
-        options.title = req.title;
-        auto exported = work->driverId == "sd2"
-                            ? codec::snes::exportSd2Spc(*req.sequence, req.driverBase, options)
-                            : codec::snes::exportSuzukiSpc(work->driverId, *req.sequence,
-                                                           req.driverBase, options);
-        if (!exported.ok()) {
-          work->error = std::string(work->driverId) + " output: " + exported.error.detail;
-          return 0u;
+        try {
+          const OutputRequest& req = *work->request;
+          codec::snes::SpcExportOptions options;
+          options.title = req.title;
+          auto exported = work->driverId == "sd2"
+                              ? codec::snes::exportSd2Spc(*req.sequence, req.driverBase, options)
+                              : codec::snes::exportSuzukiSpc(work->driverId, *req.sequence,
+                                                             req.driverBase, options);
+          if (!exported.ok()) {
+            work->error = std::string(work->driverId) + " output: " + exported.error.detail;
+            return 0u;
+          }
+          work->result.form = OutputForm::SpcSnapshot;
+          work->result.bytes = std::move(exported.value.spc);
+          work->result.report.converted += exported.value.eventsWritten;
+          work->result.report.dropped += exported.value.droppedEvents;
+          for (std::string& line : exported.value.diagnostics) {
+            work->result.report.diagnostics.push_back(std::move(line));
+          }
+          work->result.report.diagnostics.push_back(
+              std::string(work->driverId) + " snapshot: " +
+              std::to_string(exported.value.tracksWritten) + " track(s), " +
+              std::to_string(exported.value.notesWritten) + " note(s), " +
+              std::to_string(work->result.bytes.size()) +
+              " byte(s), built on the user's own unedited snapshot (driver and samples kept)");
+        } catch (const std::exception& ex) {
+          work->error = std::string(work->driverId) + " output threw: " + ex.what();
+        } catch (...) {
+          work->error = std::string(work->driverId) + " output threw an unknown exception";
         }
-        work->result.form = OutputForm::SpcSnapshot;
-        work->result.bytes = std::move(exported.value.spc);
-        work->result.report.converted += exported.value.eventsWritten;
-        work->result.report.dropped += exported.value.droppedEvents;
-        for (std::string& line : exported.value.diagnostics) {
-          work->result.report.diagnostics.push_back(std::move(line));
-        }
-        work->result.report.diagnostics.push_back(
-            std::string(work->driverId) + " snapshot: " +
-            std::to_string(exported.value.tracksWritten) + " track(s), " +
-            std::to_string(exported.value.notesWritten) + " note(s), " +
-            std::to_string(work->result.bytes.size()) +
-            " byte(s), built on the user's own unedited snapshot (driver and samples kept)");
         return 0u;
       }
     };
@@ -1285,7 +1320,7 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
     const std::uintptr_t handle = _beginthreadex(nullptr, kSnesEncodeStackBytes,
                                                  &Trampoline::run, &job, 0, nullptr);
     if (handle == 0) {
-      Trampoline::run(&job);
+      job.error = std::string(id_) + " output: failed to create 16 MiB encoder worker thread";
     } else {
       WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
       CloseHandle(reinterpret_cast<HANDLE>(handle));

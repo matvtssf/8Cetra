@@ -114,7 +114,10 @@ Result<std::vector<std::uint8_t>> yaz0Decompress(std::span<const std::uint8_t> b
     return result;
   }
   std::vector<std::uint8_t> out;
-  out.reserve(declared);
+  // Cap the initial reservation by a generous expansion factor of the input so a tiny corrupt
+  // header cannot force a multi-megabyte allocation before the stream is even read.
+  const std::size_t initialReserve = std::min<std::size_t>(declared, blob.size() * 128u);
+  out.reserve(initialReserve);
   std::size_t in = 0x10;
   int copies = 0;
   int literals = 0;

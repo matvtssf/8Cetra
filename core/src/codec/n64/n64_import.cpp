@@ -1631,7 +1631,18 @@ Result<std::vector<int>> zeldaFontIdsForSequence(std::span<const std::uint8_t> a
                                  " byte(s), shorter than the offset table for " + std::to_string(sequenceCount) +
                                  " sequence(s)");
   }
+  if (sequenceIndex < 0 || sequenceIndex >= sequenceCount) {
+    return failValue<std::vector<int>>(
+        Code::CorruptHeader, "sequence index " + std::to_string(sequenceIndex) +
+                                 " is outside the " + std::to_string(sequenceCount) +
+                                 "-entry SequenceFontList");
+  }
   const std::size_t at = 2u * static_cast<std::size_t>(sequenceIndex);
+  if (at + 1u >= aux.size()) {
+    return failValue<std::vector<int>>(
+        Code::CorruptHeader, "the SequenceFontList offset entry for sequence " +
+                                 std::to_string(sequenceIndex) + " is past the aux end");
+  }
   const std::uint32_t offset =
       (static_cast<std::uint32_t>(aux[at]) << 8) | static_cast<std::uint32_t>(aux[at + 1]);
   if (static_cast<std::uint64_t>(offset) + 1u > aux.size()) {
@@ -2609,7 +2620,20 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   int bankSequenceId = options.sequenceIndex;
   std::string bankSequenceIdNote;
   if (parsedSequenceId.has_value()) {
-    bankSequenceId = static_cast<int>(*parsedSequenceId);
+    const N64DescriptorKind seqKind = abiRow->bankModel == MmlAbi::BankModel::Sm64Ctl
+                                          ? N64DescriptorKind::Sm64SequenceTable
+                                          : N64DescriptorKind::SequenceTable;
+    const N64DescriptorTable* seqTable =
+        haveTables ? findDescriptorTable(tables, seqKind) : nullptr;
+    if (seqTable != nullptr &&
+        static_cast<std::size_t>(*parsedSequenceId) >= seqTable->entries.size()) {
+      bankSequenceIdNote = "blob name sequence id " + std::to_string(*parsedSequenceId) +
+                           " is outside the " + std::to_string(seqTable->entries.size()) +
+                           "-entry sequence table; falling back to dense ordinal " +
+                           std::to_string(options.sequenceIndex);
+    } else {
+      bankSequenceId = static_cast<int>(*parsedSequenceId);
+    }
   } else if (haveTables && abiRow->bankModel == MmlAbi::BankModel::OotSoundfont) {
     const RecoveredBankSequenceId recovered = recoverZeldaBankSequenceId(set, tables, options.sequenceIndex);
     if (recovered.id >= 0) bankSequenceId = recovered.id;
@@ -2692,6 +2716,8 @@ Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
 }
 
 }  // namespace akseq::codec::n64
+
+
 
 
 

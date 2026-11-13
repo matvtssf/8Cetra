@@ -2463,3 +2463,19 @@ foreach(n64_target n64_abi n64_seq n64_vadpcm n64_import n64_rom n64_set n64_sou
   add_test(NAME ${n64_target} COMMAND ${n64_target})
   set_tests_properties(${n64_target} PROPERTIES SKIP_RETURN_CODE 3)
 endforeach()
+
+# THE N64 ROM OPEN ROUTE'S STRUCTURAL DISPATCH (2026-11-12, docs/177). This one test compiles the header-only
+# `ui/n64_preview.h` (the route the shell itself calls), because the claim under test is a UI-route law: a
+# cartridge whose header names a game this build has never seen must still open when its ROM carries one of the
+# two known audio systems. Kept out of the foreach above only because it needs the `ui/` include directory.
+add_executable(n64_dispatch n64_dispatch.cpp)
+target_link_libraries(n64_dispatch PRIVATE akseq_core)
+target_include_directories(n64_dispatch PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+target_compile_options(n64_dispatch PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME n64_dispatch COMMAND n64_dispatch)
+set_tests_properties(n64_dispatch PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(driver_repository driver_repository.cpp)
+target_link_libraries(driver_repository PRIVATE akseq_core)
+target_compile_options(driver_repository PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME driver_repository COMMAND driver_repository)

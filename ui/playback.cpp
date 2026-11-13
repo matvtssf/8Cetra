@@ -574,9 +574,10 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
 
   // PUBLISH THE WHOLE NOTE AND THEN ITS CURSOR, both inside the lock, so the device thread can never read
   // a half-written slot: it sees either the previous note or this one complete.
+  std::future<std::vector<std::int16_t>> staleKeyOff;
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
-    auditionKeyOffPending_ = {};  // a new note supersedes any key-off render still in flight
+    staleKeyOff = std::move(auditionKeyOffPending_);  // a new note supersedes any key-off render still in flight
     auditionKeyOffRewind_ = 0;
     auditionPcm_ = std::move(pcm);
     auditionPos_ = 0;
@@ -743,9 +744,10 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   int peak = 0;
   for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
 
+  std::future<std::vector<std::int16_t>> staleKeyOff;
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
-    auditionKeyOffPending_ = {};  // a new audition supersedes any key-off render still in flight
+    staleKeyOff = std::move(auditionKeyOffPending_);  // a new audition supersedes any key-off render still in flight
     auditionKeyOffRewind_ = 0;
     auditionPcm_ = std::move(pcm);
     auditionPos_ = 0;
@@ -833,8 +835,9 @@ void Playback::stopAudition() {
     // pending future is published under the lock so the mixer never sees a half-assigned one.
     const std::size_t rewind = static_cast<std::size_t>(audioRate_) / 32;  // ~31 ms, offsets render-ahead
     const std::size_t auditionFrames = static_cast<std::size_t>(options.sampleRate) * 8;
-    auditionKeyOffPending_ = {};  // discard a previous key-off render before starting another
+    auto staleKeyOff = std::move(auditionKeyOffPending_);  // discard any previous key-off render outside the lock
     lock.unlock();
+    staleKeyOff = {};  // never block auditionMutex_ waiting for an old std::async future
     auto future = std::async(std::launch::async,
                              [released = std::move(released), options, pos, auditionFrames]() {
                                akseq::play::Player player(released, options);

@@ -1878,43 +1878,29 @@ void testSetDeliberateBreaks() {
 // ---- [10a] the SM64 full set: the bank is really built, and the ordered report is the contract -------
 std::vector<std::string> sm64FullSetReport() {
   return {
-      "set: SM64 synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, "
-      "SfxTable x0, EngineTable x0",
+      "set: SM64 synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, SfxTable x0, EngineTable x0",
       "abi: sm64 (from the descriptor tables' SM64 shape)",
       "sequence: blob 0 'sm64-seq' (25 byte(s))",
-      "decode: 12 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown "
-      "command(s), 0 truncated read(s), 0 depth refusal(s)",
+      "decode: 12 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown command(s), 0 truncated read(s), 0 depth refusal(s)",
       "bank: SM64 .ctl/.tbl: 1 ALSeqFile bank record(s) parsed",
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); gBankSetsData bank set [0]",
-      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
-      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop/tuning "
-      "14 cent",
-      "bank: sm64 banks: 1 bank, 1 instrument slot(s) (1 used), 1 drum slot(s), 2 distinct sample record(s), "
-      "1 envelope block(s)",
+      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop/tuning 14 cent",
+      "bank: sm64 banks: 1 bank, 1 instrument slot(s) (1 used), 1 drum slot(s), 2 distinct sample record(s), 1 envelope block(s)",
       "bank: .tbl: 1 distinct sample-bank blob(s) shared by 1 bank(s)",
       "bank: bank model: sm64 .ctl/.tbl (1 bank(s), 1 used by the song)",
       "bank: uses: 1 of 1 resolved (banks 1); kinds sample 0, key-split 1, drum 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block "
-      "rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
-      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into "
-      "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
-      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated); worst segment "
-      "decay 4.049x wanted (script 4.1708 s vs chosen 1.0298 s)",
-      "bank: tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the "
-      "model keeps the source's own key, and each row's unity key folds its STORAGE rate against the "
-      "Player's 44100 Hz reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)",
+      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
+      "bank: stored rates: 1 row(s): 0 == source rate, 0 >= 90 %, 1 < 90 % (0 below 75 %); min 28000 Hz = 88 % of its source",
+      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
+      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated); worst segment decay 4.049x wanted (script 4.1708 s vs chosen 1.0298 s)",
+      "bank: tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the model keeps the source's own key, and each row's unity key folds its STORAGE rate against the Player's 44100 Hz reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)",
       "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
-      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
-      "channel(s)",
-      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
-      "driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
-      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
-      "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
-      "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
-      "music lane (G11)",
-      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the "
-      "resolved uses (docs/167 §167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
+      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 channel(s)",
+      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
+      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
+      "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a music lane (G11)",
+      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the resolved uses (docs/167 \u00a7167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
   };
 }
 
@@ -2105,54 +2091,35 @@ const char* zeldaDegradedNoUsesLine() {
 
 std::vector<std::string> zeldaBuiltReport() {
   return {
-      "set: OoT synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, "
-      "SfxTable x0, EngineTable x0",
+      "set: OoT synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, SfxTable x0, EngineTable x0",
       "abi: oot (from the set image's hint)",
       "sequence: blob 0 'oot-seq' (27 byte(s))",
-      "decode: 13 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown "
-      "command(s), 0 truncated read(s), 0 depth refusal(s)",
-      "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), "
-      "2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
-      "bank: sequence table id 0 recovered from the AudioTables descriptor's non-empty rows and their sizes "
-      "(the set image carries no blob names, so the dense blob index 0 is not used as a table id)",
+      "decode: 13 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown command(s), 0 truncated read(s), 0 depth refusal(s)",
+      "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), 2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
+      "bank: sequence table id 0 recovered from the AudioTables descriptor's non-empty rows and their sizes (the set image carries no blob names, so the dense blob index 0 is not used as a table id)",
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); sequence font list [0]",
-      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
-      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop/tuning "
-      "14 cent",
+      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop/tuning 14 cent",
       "bank: zelda64 banks: 1 soundfont row(s) (1 real); sequence 0 font list [0] (reverse operand law)",
-      "bank: soundfont records: 2 instrument slot(s)/2 real, 3 drum slot(s)/2 real, 2 sample header(s), 2 font "
-      "SFX entr(ies)",
-      "bank: sample payloads: 2 resolved/2, 28 bytes, 4 VADPCM frame(s), 64 decoded sample(s), 0 ragged "
-      "tail(s)",
-      "bank: envelopes: 2 EnvelopePoint list(s) parsed, 2 record(s) use the engine default envelope (decomp "
-      "data.c:548-553 [V])",
+      "bank: soundfont records: 2 instrument slot(s)/2 real, 3 drum slot(s)/2 real, 2 sample header(s), 2 font SFX entr(ies)",
+      "bank: sample payloads: 2 resolved/2, 28 bytes, 4 VADPCM frame(s), 64 decoded sample(s), 0 ragged tail(s)",
+      "bank: envelopes: 2 EnvelopePoint list(s) parsed, 2 record(s) use the engine default envelope (decomp data.c:548-553 [V])",
       "bank: bank model: zelda64 AudioTables/Audiobank/Audiotable (1 font row(s), 1 used by the song)",
       "bank: font list: sequence 0 [0] reverse operand law (docs/166 \u00a77.4)",
       "bank: uses: 1 of 1 resolved; kinds sample 0, key-split 1, drum 0, font-SFX 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block "
-      "rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
-      "bank: encoder: worst SNR 100.000000 dB; worst tuning residual 14 cents (folded into "
-      "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
-      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use "
-      "the 240 Hz envelope-delay unit derived in n64_bank.cpp",
-      "bank: release: 1 distinct adsrDecayIndex row(s) [? docs/166 does not state the rate table; applied the "
-      "decomp's own law (heap.c:25-56): t = level * scaleInv/60 s]",
+      "bank: loops: 1 looped use(s): 0 exact at the source rate, 1 placed by the general integer-block rate law (stored rate = 28*sourceRate/divisor, loop length exact to 0 cents), 0 snapped, 0 dropped",
+      "bank: stored rates: 1 row(s): 0 == source rate, 0 >= 90 %, 1 < 90 % (0 below 75 %); min 28000 Hz = 88 % of its source",
+      "bank: encoder: worst SNR 100.000000 dB; worst tuning residual 14 cents (folded into fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
+      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use the 240 Hz envelope-delay unit derived in n64_bank.cpp",
+      "bank: release: 1 distinct adsrDecayIndex row(s) [? docs/166 does not state the rate table; applied the decomp's own law (heap.c:25-56): t = level * scaleInv/60 s]",
       "bank: decay-index 17: 1 use row(s)",
-      "bank: tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x "
-      "the 32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds "
-      "its storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)",
+      "bank: tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x the 32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds its storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)",
       "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
-      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
-      "channel(s)",
-      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
-      "driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
-      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
-      "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
-      "engine IO: 2 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
-      "music lane (G11)",
-      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the "
-      "resolved uses (docs/167 §167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
+      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 channel(s)",
+      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
+      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
+      "engine IO: 2 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a music lane (G11)",
+      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the resolved uses (docs/167 \u00a7167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
   };
 }
 
@@ -2685,11 +2652,26 @@ void testVolumeScaleFold() {
   check(named, "volscale: the report names the carried sites");
 }
 
+void testSetZeldaOutOfRangeSequenceName() {
+  std::printf("[10b-2] Zelda64 out-of-range seq_NNN.aseq name falls back to dense ordinal without OOB\n");
+  auto built = buildZeldaSyntheticSet(MmlAbiId::Oot, true);
+  check(built.ok(), "oot-seq900: the set image builds");
+  if (!built.ok()) return;
+  for (auto& blob : built.value.blobs) {
+    if (blob.kind == N64BlobKind::Sequence) blob.name = "seq_900.aseq";
+  }
+  const auto imported = importN64Set(built.value);
+  check(imported.ok(), "oot-seq900: importN64Set succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.hasBank, "oot-seq900: falls back to ordinal 0 and builds bank");
+}
+
 // ---- [10] driver ----------------------------------------------------------------------------------
 void testSetImport() {
   std::printf("[10] the N1c full set-image import: bank built, bank degraded, refusals, driver route\n");
   testSetSm64FullSet();
   testSetZeldaBuilt();
+  testSetZeldaOutOfRangeSequenceName();
   testSetZeldaDegradedNoUses();
   testSetRefusals();
   testSetDriverRoute();
@@ -2722,5 +2704,6 @@ int main() {
   std::printf("n64_import: PASS\n");
   return 0;
 }
+
 
 

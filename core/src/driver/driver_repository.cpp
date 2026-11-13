@@ -53,6 +53,44 @@ bool isRegularFile(const std::filesystem::path& p) {
   return std::filesystem::is_regular_file(p, ec);
 }
 
+bool isSafePathSegment(std::string_view segment) noexcept {
+  if (segment.empty() || segment == "." || segment == "..") return false;
+  for (const char c : segment) {
+    if (c == '/' || c == '\\' || c == ':' || c == '\0') return false;
+  }
+  return true;
+}
+
+bool writeFileAtomic(const std::filesystem::path& target,
+                     std::span<const std::uint8_t> bytes) {
+  std::error_code ec;
+  std::filesystem::path tmp = target;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+    out.close();
+    if (!out) {
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+  }
+  std::filesystem::rename(tmp, target, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 std::filesystem::path libraryRootPath() {
@@ -78,10 +116,12 @@ std::filesystem::path libraryRootPath() {
 }
 
 std::filesystem::path driverDirectory(std::string_view driverId) {
+  if (!isSafePathSegment(driverId)) return {};
   return libraryRootPath() / "drivers" / std::string(driverId);
 }
 
 std::filesystem::path soundBankDirectory(std::string_view gameId) {
+  if (!isSafePathSegment(gameId)) return {};
   return libraryRootPath() / "banks" / std::string(gameId);
 }
 
@@ -90,6 +130,7 @@ std::filesystem::path sampleDirectory() {
 }
 
 std::filesystem::path samplePath(std::string_view name) {
+  if (!isSafePathSegment(name)) return {};
   const std::filesystem::path candidate = sampleDirectory() / std::string(name);
   if (isRegularFile(candidate)) return candidate;
   return {};
@@ -97,7 +138,7 @@ std::filesystem::path samplePath(std::string_view name) {
 
 std::filesystem::path driverEnginePath(std::string_view driverId) {
   const std::filesystem::path dir = driverDirectory(driverId);
-  if (!isDirectory(dir)) return {};
+  if (dir.empty() || !isDirectory(dir)) return {};
   const std::filesystem::path bin = dir / "driver.bin";
   if (isRegularFile(bin)) return bin;
   if (driverId == "ff8" && isRegularFile(dir / "ff8.psflib")) return dir / "ff8.psflib";
@@ -110,7 +151,7 @@ bool hasDriverEngine(std::string_view driverId) {
 }
 
 bool hasGameCache(std::string_view gameId) {
-  if (gameId.empty()) return false;
+  if (!isSafePathSegment(gameId)) return false;
   if (hasDriverEngine(gameId)) return true;
   const std::filesystem::path bankDir = soundBankDirectory(gameId);
   if (isDirectory(bankDir)) {
@@ -140,17 +181,33 @@ bool hasGameCache(std::string_view gameId) {
 }
 
 bool clearGameCache(std::string_view gameId) {
-  if (gameId.empty()) return false;
+  if (!isSafePathSegment(gameId)) return false;
   std::error_code ec;
   bool removedAny = false;
   const std::filesystem::path bankDir = soundBankDirectory(gameId);
-  if (std::filesystem::exists(bankDir, ec)) {
+  if (!bankDir.empty() && std::filesystem::exists(bankDir, ec)) {
     ec.clear();
     if (std::filesystem::remove_all(bankDir, ec) > 0) removedAny = true;
   }
   ec.clear();
+  const std::filesystem::path rootBanks = libraryRootPath() / "banks";
+  if (isDirectory(rootBanks)) {
+    const std::string prefix = std::string(gameId) + ".";
+    std::vector<std::filesystem::path> looseToRemove;
+    for (const auto& entry : std::filesystem::directory_iterator(rootBanks, ec)) {
+      if (entry.is_regular_file(ec)) {
+        const std::string filename = entry.path().filename().string();
+        if (filename.rfind(prefix, 0) == 0) looseToRemove.push_back(entry.path());
+      }
+    }
+    for (const auto& path : looseToRemove) {
+      ec.clear();
+      if (std::filesystem::remove(path, ec)) removedAny = true;
+    }
+  }
+  ec.clear();
   const std::filesystem::path driverDir = driverDirectory(gameId);
-  if (std::filesystem::exists(driverDir, ec)) {
+  if (!driverDir.empty() && std::filesystem::exists(driverDir, ec)) {
     ec.clear();
     if (std::filesystem::remove_all(driverDir, ec) > 0) removedAny = true;
   }
@@ -171,13 +228,18 @@ base::Result<std::vector<std::uint8_t>> loadDriverEngine(std::string_view driver
   }
   std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                   std::istreambuf_iterator<char>());
+  if (in.bad()) {
+    return failResult<std::vector<std::uint8_t>>(
+        base::Code::Io, "I/O error reading " + akseq::base::pathText(target));
+  }
   return base::Result<std::vector<std::uint8_t>>{std::move(bytes), base::Error{}};
 }
 
 bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> bytes) {
-  if (bytes.empty() || driverId.empty()) return false;
+  if (bytes.empty() || !isSafePathSegment(driverId)) return false;
   std::error_code ec;
   const std::filesystem::path dir = driverDirectory(driverId);
+  if (dir.empty()) return false;
   std::filesystem::create_directories(dir, ec);
   if (ec) return false;
 
@@ -185,28 +247,19 @@ bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> 
   if (driverId == "ff8") filename = "ff8.psflib";
   else if (driverId == "ffx") filename = "ffx.psf2lib";
 
-  const std::filesystem::path target = dir / filename;
-  std::ofstream out(target, std::ios::binary | std::ios::trunc);
-  if (!out) return false;
-  out.write(reinterpret_cast<const char*>(bytes.data()),
-            static_cast<std::streamsize>(bytes.size()));
-  return out.good();
+  return writeFileAtomic(dir / filename, bytes);
 }
 
 bool storeSoundBank(std::string_view gameId, std::span<const std::uint8_t> data,
                     std::string_view filename) {
-  if (data.empty() || gameId.empty() || filename.empty()) return false;
+  if (data.empty() || !isSafePathSegment(gameId) || !isSafePathSegment(filename)) return false;
   std::error_code ec;
   const std::filesystem::path dir = soundBankDirectory(gameId);
+  if (dir.empty()) return false;
   std::filesystem::create_directories(dir, ec);
   if (ec) return false;
 
-  const std::filesystem::path target = dir / std::string(filename);
-  std::ofstream out(target, std::ios::binary | std::ios::trunc);
-  if (!out) return false;
-  out.write(reinterpret_cast<const char*>(data.data()),
-            static_cast<std::streamsize>(data.size()));
-  return out.good();
+  return writeFileAtomic(dir / std::string(filename), data);
 }
 
 bool isDriverUnlocked(std::string_view driverId) {
