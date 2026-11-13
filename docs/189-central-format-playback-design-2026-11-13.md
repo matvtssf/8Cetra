@@ -815,6 +815,14 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `744F04E4AFBFA3257FB24D9B858ECE2FBC0F29785B549EDFD5C905C35C061F7A`; packaged exe verified by `--selftest-n64`
   PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 10:15 - the session hub carrier cannot go stale any more (docs/189 item A/B bridge).** Its refresh was
+  guarded by a COUNTS-ONLY signature, so a VALUE edit (an event's operand changing without changing any event count),
+  or an undo/redo that lands on the same shape, would have left the carrier describing the previous state. The
+  signature now mixes the model revision (bumped in the one pplyModelChange funnel), the undo/redo depths (every
+  commit, undo and redo changes at least one), the song path (separates one document from the next) and the shape
+  counts as a cross-check. The hub-first effect delete already forces a re-projection; this closes the general case.
+  **Evidence: gate_song_info 92/92 PASS, selftests_all 20/20 PASS, build exit 0 with zero ui warnings.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

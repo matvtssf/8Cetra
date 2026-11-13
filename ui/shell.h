@@ -1660,6 +1660,10 @@ class MainWindow : public QMainWindow {
   std::vector<std::string> sessionHubReport_;
   bool sessionHubAttempted_ = false;
   std::uint64_t sessionHubSignature_ = 0;
+  // Every model mutation bumps this, so the session hub carrier re-projects after a VALUE edit (event counts do not
+  // change then, and a counts-only signature would leave the carrier stale) and after undo/redo. New documents are
+  // separated by the song path mixed into the signature.
+  std::uint64_t modelRevision_ = 0;
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits
   // (0xEC) and because an export has to preserve the bytes the model does not determine.
   std::vector<std::uint8_t> flattened_;

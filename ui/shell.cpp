@@ -5987,6 +5987,7 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   // here covers insertNote/deleteNote/setNoteKeyAcrossOctaves/insertControlEventBytes/deleteControlEvent.
   if (velocities_ != nullptr) velocities_->applyShifts(shifts);
   undo_.commit(seq_, std::move(shifts), label, undoVelocities());
+  ++modelRevision_;  // the session hub carrier must re-project after this edit (docs/189 item A)
 
   // `Sequence::noteCount` is filled in at DECODE time and no edit routine maintains it, so after a
   // delete it still reports the pre-edit figure. The core does not recompute anything from it, but the
@@ -28222,6 +28223,13 @@ void MainWindow::refreshSessionHubProjection() {
   // editor half rather than a one-shot snapshot. The hash is over counts only: cheap enough for every refresh.
   std::uint64_t signature = 1469598103934665603ull;
   const auto mix = [&signature](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
+  // EDITS, UNDO AND REDO ALL CHANGE THESE, so a value edit (which leaves every event COUNT unchanged) cannot leave the
+  // carrier stale; the song path separates one document from the next. Counts stay in the mix as a cheap cross-check.
+  mix(modelRevision_);
+  mix(undo_.undoDepth());
+  mix(undo_.redoDepth());
+  mix(songPath_.size());
+  for (const QChar character : songPath_) mix(static_cast<std::uint64_t>(character.unicode()));
   mix(seq_.tracks.size());
   mix(driverId_.size());
   for (const char character : driverId_) mix(static_cast<std::uint64_t>(static_cast<unsigned char>(character)));
