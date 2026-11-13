@@ -7,9 +7,10 @@
 // that did not come from a PS1 import could not be handed to a PS1 target at all.
 //
 // WHAT IT CARRIES, AND WHAT IT NAMES. This projection realizes the parts whose laws are established in the model:
-// notes (tick/key/duration), program changes (the hub's `psx:art:N` instrument ids), tempo, and each track's end. It
-// does NOT invent what has no measured inverse here: the control/effect lanes, the S-DSP echo state and the loop
-// structure are COUNTED and NAMED in `report` as not realized. That is docs/158's rule - a projection that cannot
+// notes (tick/key/duration), program changes (the hub's `psx:art:N` instrument ids), tempo, each track's end, and the
+// LEVEL lanes (volume/expression/pan, including their fades, and the per-track reverb send as `0xC2`/`0xC3`). It does
+// NOT invent what has no measured inverse here: the TYPED lanes (vibrato/slide/envelope), the S-DSP echo state and the
+// loop structure are COUNTED and NAMED in `report` as not realized. That is docs/158's rule - a projection that cannot
 // carry something says so; it never fabricates a command.
 //
 // IT IS NOT YET WIRED INTO PLAYBACK OR A WRITER. This header is the artifact; the next step that consumes it is named in
@@ -36,7 +37,8 @@ struct PsxRealizeResult {
   std::size_t notes = 0;
   std::size_t programChanges = 0;
   std::size_t tempoPoints = 0;
-  std::size_t controlPointsDropped = 0;
+  std::size_t controlPointsRealized = 0;  // level lanes that became AKAO commands
+  std::size_t controlPointsDropped = 0;   // typed lanes with no measured inverse yet
   std::vector<std::string> report;  // English diagnostic lines; names everything NOT realized
 };
 

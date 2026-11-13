@@ -105,6 +105,62 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
                               " program change(s) dropped on track " + std::to_string(hubTrack.id) +
                               ": the hub instrument id was not in the 'psx:art:<N>' form");
     }
+    // THE LEVEL LANES (docs/189 C/D): volume/expression/pan and their fades become the AKAO model's own level commands,
+    // and the per-track reverb send becomes `0xC2`/`0xC3`. The operands are the model's units (volume/expression 0..127,
+    // pan 0..127 with 64 centre). TYPED lanes have no measured inverse here and stay NAMED at the end.
+    for (const HubControlPoint& control : hubTrack.controls) {
+      Event event;
+      event.category = Category::Control;
+      event.tick = std::max<std::int32_t>(0, control.tick);
+      const auto level = [](double value) {
+        return static_cast<std::uint8_t>(
+            std::clamp<long long>(static_cast<long long>(std::llround(value * 127.0)), 0, 127));
+      };
+      const auto pan = [](double value) {
+        return static_cast<std::uint8_t>(std::clamp<long long>(
+            static_cast<long long>(std::llround((std::clamp(value, -1.0, 1.0) + 1.0) * 63.5)), 0,
+            127));
+      };
+      switch (control.param) {
+        case HubLevelParam::Volume:
+          event.opcode = control.fadeTicks > 0 ? 0xA9 : 0xA3;
+          event.mnemonic = control.fadeTicks > 0 ? "VolumeFade" : "Volume";
+          event.raw[0] = level(control.value);
+          event.operand = event.raw[0];
+          event.operandBytes = 1;
+          if (control.fadeTicks > 0) {
+            event.raw[1] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.operandBytes = 2;
+          }
+          break;
+        case HubLevelParam::Expression:
+          event.opcode = 0xA8;
+          event.mnemonic = "Expression";
+          event.raw[0] = level(control.value);
+          event.operand = event.raw[0];
+          event.operandBytes = 1;
+          break;
+        case HubLevelParam::Pan:
+          event.opcode = control.fadeTicks > 0 ? 0xAB : 0xAA;
+          event.mnemonic = control.fadeTicks > 0 ? "PanFade" : "Pan";
+          event.raw[0] = pan(control.value);
+          event.operand = event.raw[0];
+          event.operandBytes = 1;
+          if (control.fadeTicks > 0) {
+            event.raw[1] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.operandBytes = 2;
+          }
+          break;
+        case HubLevelParam::ReverbSend:
+          event.opcode = control.value > 0.5 ? 0xC2 : 0xC3;
+          event.mnemonic = control.value > 0.5 ? "ReverbOn" : "ReverbOff";
+          event.operandBytes = 0;
+          event.operand = 0;
+          break;
+      }
+      track.events.push_back(event);
+      ++result.controlPointsRealized;
+    }
     for (const HubNote& hubNote : hubTrack.notes) {
       Event event;
       event.category = Category::Note;
@@ -131,8 +187,9 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     track.events.push_back(end);
     (void)lastArticulation;
     (void)hasArticulation;
-    result.controlPointsDropped += hubTrack.controls.size() + hubTrack.vibratos.size() +
-                                   hubTrack.slides.size() + hubTrack.envelopes.size();
+    // TYPED lanes: no measured inverse in this projection yet - counted and named below.
+    result.controlPointsDropped += hubTrack.vibratos.size() + hubTrack.slides.size() +
+                                   hubTrack.envelopes.size();
   }
   if (sequence.tracks.empty()) sequence.tracks.emplace_back();  // a tempo-only score still needs a track
   {
@@ -151,10 +208,10 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
         "residual would have to ride in the articulation's fine tune)");
   }
   if (result.controlPointsDropped > 0) {
-    result.report.push_back("psx realize: NOT realized (named): control/effect lane points (" +
+    result.report.push_back("psx realize: " + std::to_string(result.controlPointsRealized) +
+                            " level lane point(s) realized; NOT realized (named): typed lane points (" +
                             std::to_string(result.controlPointsDropped) +
-                            "), the S-DSP echo state and the loop structure have no measured inverse in this "
-                            "projection yet");
+                            " - vibrato/slide/envelope), the S-DSP echo state and the loop structure");
   }
   if (score.echo.has_value()) {
     result.report.push_back("psx realize: NOT realized (named): the hub carries an S-DSP echo state; the PS1 model's "

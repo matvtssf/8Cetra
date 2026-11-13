@@ -1040,6 +1040,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `76AE520E79F2A117890CDE61C1A3740EFED0DB616E4B6DC5889B303FA15DA522`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 16:05 — C/D: the hub → AKAO-PSX projection now carries the LEVEL LANES, not only notes/programs/tempo.**
+  `hub::realizePsxSequence` bakes the hub's level lanes into the AKAO model's own commands, so a hub-first edited PS1
+  export carries more than notes: volume → `0xA3` (fade: `0xA9`, target + length), expression → `0xA8`, pan → `0xAA`
+  (fade: `0xAB`), all in the model's units (volume/expression 0..127, pan 0..127 with 64 centre); the per-track reverb
+  send → `0xC2` ReverbOn / `0xC3` ReverbOff; every realized point is COUNTED (`controlPointsRealized`) and the report
+  says how many. The TYPED lanes (vibrato/slide/envelope), the S-DSP echo state and the loop structure still have no
+  measured inverse and stay NAMED as not realized — never fabricated. **Measured:** hub_planner's realization fixture
+  asserts the exact operands — `0xA3` operand 102 (0.8 × 127), `0xA9` target 64 + fade length 24, `0xAA` operand 48
+  ((−0.25 + 1) × 63.5), every level point counted, typed lanes named — **211/211 checks**; the export detail line now
+  also names the realized level points (measured on the FF7 fixture: “286 note(s), 0 level lane point(s)” — that hub
+  projection carries no level lanes, and the zero is stated rather than implied). **Evidence:** build exit 0 with zero
+  ui warnings, `gate_song_info` **100/100**, `selftests_all` 20/20. **NOT done, named:** the typed lanes and the loop
+  structure are still not realized; the SPC (source-byte) writers still refuse an edited document by name (Phase C).
+  **Next: realize the typed lanes / loop structure, or the Phase C re-encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

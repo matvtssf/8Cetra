@@ -890,6 +890,36 @@ int main() {
                 static_cast<double>(realizedNotes[0].key) - 60.5 >= -0.5,
             "realize: pitch is quantized to the nearest key");
     }
+    // THE LEVEL LANES are realized as the AKAO model's own commands (docs/189 C/D): volume 0xA3, a volume fade 0xA9,
+    // pan 0xAA - with the model's units (0..127, pan 64 centre). The TYPED lanes stay named as not realized.
+    {
+      std::vector<akseq::codec::akao::Event> levelEvents;
+      for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
+        if (event.category == akseq::codec::akao::Category::Control) levelEvents.push_back(event);
+      }
+      bool sawVolume = false;
+      bool sawVolumeFade = false;
+      bool sawPan = false;
+      for (const akseq::codec::akao::Event& event : levelEvents) {
+        if (event.opcode == 0xA3) {
+          sawVolume = event.operandBytes == 1 && event.operand == 102;  // 0.8 * 127
+        } else if (event.opcode == 0xA9) {
+          sawVolumeFade = event.operandBytes == 2 && event.operand == 64 && event.raw[1] == 24;
+        } else if (event.opcode == 0xAA) {
+          sawPan = event.operandBytes == 1 && event.operand == 48;  // (-0.25 + 1) * 63.5
+        }
+      }
+      check(sawVolume, "realize: a volume lane becomes 0xA3 with the model's 0..127 unit");
+      check(sawVolumeFade, "realize: a volume fade becomes 0xA9 with the target and the fade length");
+      check(sawPan, "realize: a pan lane becomes 0xAA with 64 as the centre");
+      check(realized.controlPointsRealized == source.tracks.front().controls.size(),
+            "realize: every level lane point is counted as realized");
+      bool typedNamed = false;
+      for (const std::string& line : realized.report) {
+        if (line.find("typed lane") != std::string::npos) typedNamed = true;
+      }
+      check(typedNamed, "realize: the typed lanes are NAMED as not realized");
+    }
     akseq::hub::DocumentProjectionOptions options;
     options.sourceDriver = "ff7";
     options.nativeAnchor = true;

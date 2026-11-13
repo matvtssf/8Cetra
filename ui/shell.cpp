@@ -8697,8 +8697,9 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
           std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
       psfExportDetail_.push_back(
           "export: the writer was handed the session HUB0 realization (" +
-          std::to_string(realized.notes) +
-          " note(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
+          std::to_string(realized.notes) + " note(s), " +
+          std::to_string(realized.controlPointsRealized) +
+          " level lane point(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
     }
   }
   if (exportModelCopy == nullptr) exportModelCopy = exportSequenceForOutputTarget(psfOutputDriverId_);
@@ -9067,8 +9068,9 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
           std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
       psfExportDetail_.push_back(
           "export: the writer was handed the session HUB0 realization (" +
-          std::to_string(realized.notes) +
-          " note(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
+          std::to_string(realized.notes) + " note(s), " +
+          std::to_string(realized.controlPointsRealized) +
+          " level lane point(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
     } else {
       psfExportDetail_.push_back("export: the session hub could not be realized; the document model is used");
     }
