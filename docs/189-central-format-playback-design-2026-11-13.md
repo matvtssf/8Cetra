@@ -838,6 +838,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   writer still exports the native anchor — hub-first EDITED export (re-baked from the hub with a loss ledger) is C's
   writer step. **Next: effect ADD through the hub, or reconcile a stored-HUB0 divergence; then a writer consuming the
   planned score.**
+  **Packaged:** `dist\8Cetra-46a37614-win64.zip` SHA256
+  `0302F1707E1463B640D01DA17742CF6EABD9954011C4434AB55140461E853D5D`; the packaged exe ran `--selftest-project`
+  on the CT fixture: PASS, HUB0 present (45840 bytes) and the adopted session takes its hub from the project;
+  `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
