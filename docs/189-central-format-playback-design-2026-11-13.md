@@ -1160,6 +1160,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `67635E08BDBAADD7156BDDA596288CD5073A2CD8B1F02EDF851568615D52FC86`; packaged exe verified by `--selftest-n64`
   PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 20:30 — measured SD2’s start-up landscape (Phase C de-risking).** The SD2 readiness check now probes the two
+  driver routines the encoder must redirect the APU into (a standalone `.spc` resumes mid-song, so the writer must point
+  the PC at the driver’s start-song path, as the FF5 writer does). On the real `SD2SNES/01 Fear of the Heavens.spc`:
+  - `start-bodies=0` — the 16-byte **FF5** start-song body does **NOT** occur in an SD2 snapshot; SD2’s body is a
+    different measured block, not the FF5 one.
+  - `load-loops=1 loop@0D76[10 F5 01 1A]` — a **header-load-loop-shaped** block DOES occur at ARAM `$0D76`, and its
+    operand window ends in **`1A`**, matching the measured song-header candidate at ARAM **`$1A00`**. That is a strong
+    lead for SD2’s header-load loop (FF5’s equivalent sits at entry+`$0x9F` and consumes its `$1C` header).
+  - The earlier measures stand: probe isSd2; tables lengths=15/widths=46 at `$152C`/`$1484`; instrument tables tuning=8/
+    adsr=8/slot-adsr=10; header candidates `$1A00 → 0xAEAB,0xAEAB`, `$1C00 → 0x9375,0x9375`.
+  **So the remaining unknown is narrowed:** header candidate and load loop now agree on `$1A`, and the missing piece is
+  SD2’s **start-song body** (distinct from FF5’s) — to be located by measurement or refused by name, never guessed. Gate
+  **103/103 PASS**, zero ui warnings. **Next: locate the SD2 start-song body by disassembly/measurement, then write the
+  profile-aware placement + encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
