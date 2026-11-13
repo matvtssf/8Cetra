@@ -259,6 +259,15 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   pinned refusal). **Next: P2e** — build the plan on the report/load path from the session document
   (`projectDocument` → `scheduleFromHub`) and expose its counts, then hand it to the `play::Renderer` boundary
   (P1) so the PSX renderer consumes the plan instead of a baked Sequence.
+- **2026-11-13 09:55** — **P2e code landed**: `--report` now builds the target-neutral plan from the session
+  document through the one dispatch (`hub::projectDocument` → `play::scheduleFromHub`), validates it, and prints
+  `hub-plan: <tracks> track(s), <notes> note(s), <instruments> instrument(s), <samples> sample(s); validator PASS`
+  plus the plan's own resolution lines. No audio change; the renderer consumes it in P1. **Verification status:
+  `ui/shell.cpp` compiles (the `akseq-qt` build reaches the link step and the object is current); the binary run
+  of `--report` is PENDING because another session's `akseq-qt.exe` (PID 68156, started 07:20) holds the link
+  (LNK1104) and AGENTS §7 forbids killing it — retried at the start of the next round.** Hub suite 8/8 green.
+  **Next: P1** — `play::Renderer` boundary (PSX renderer as the first engine, the plan as its input), then P3
+  (S-DSP renderer) as the first genuinely non-PSX path.
 
 ## 189.8 Files / insertion points
 
