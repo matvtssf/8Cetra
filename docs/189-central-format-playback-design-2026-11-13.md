@@ -697,6 +697,13 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   1 KiB opcodes and a 12 KiB echo buffer — the CT session that was the recorded open defect now shows and sounds the
   S-DSP on the shipped build (`scratch/hub-rework/dist-ct-running.png`).
 
+- **2026-11-14 06:20 - the plan-equivalence audit now covers ALL THREE PS1 native anchors.** The gate's [B0] section
+  loops over real fixtures for ff7, ff8 and ff9 (each with its own importer and plan projection) and asserts the
+  target-neutral plan equals the Player's own sequence note-for-note: **ff7 15/15 tracks, 286/286 notes; ff8 26/26,
+  958/958; ff9 8/8, 776/776** - every one with tick/pitch/duration mismatches at 0 and the validator passing. A
+  converted session still refuses by name (SMRPG -> ff7: "different path"). **`gate_song_info` 74/74 PASS**,
+  `tools/selftests_all.ps1` 20/20 PASS. **Next: A/B/C migration or P5 engines; do not redo playback.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

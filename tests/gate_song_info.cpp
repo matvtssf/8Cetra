@@ -184,33 +184,45 @@ int main(int argc, char** argv) {
       }
       return 3;
     }
-    // ---- [B0] THE NATIVE ANCHOR ON A REAL PS1 SONG (docs/189 P3c-8) ---------------------------
-    // FF7 source with the ff7 target IS the native anchor: the plan is projected from the same document the Player
-    // is built from, so every note must agree. Fixture-gated on the FF7 PSF only for this check.
+    // ---- [B0] THE NATIVE ANCHOR ON REAL PS1 SONGS (docs/189 P3c-8) ---------------------------
+    // A same-driver PS1 session IS the native anchor: the plan is projected from the same document the Player is built
+    // from, so every note must agree. Fixture-gated per driver; all three PS1 targets are checked because each has its
+    // own importer and its own plan projection.
     {
-      const std::filesystem::path ff7Fixture = "FF7PSF/104 Anxious Heart.minipsf";
-      if (std::filesystem::exists(ff7Fixture, ec)) {
-        // [A] left the session targeting ff4; the native anchor for an FF7 song is ff7, and the check seam's choice
-        // must be set before the load so the opened song plays through its own driver.
-        const std::string resetTarget = window.setOutputDriverForCheck(QStringLiteral("ff7"));
-        check(resetTarget == "ff7", "B0: the native-anchor target is ff7 before the fixture loads", resetTarget);
-        QString ff7Error;
-        const bool ff7Opened = window.openSong(QString::fromStdString(ff7Fixture.string()), &ff7Error);
-        check(ff7Opened, "B0: the FF7 fixture opens", ff7Error.toStdString());
-        if (ff7Opened) {
-          const QString nativeEquivalence = window.psxPlanEquivalenceReportForCheck();
-          std::printf("  %s\n", qPrintable(nativeEquivalence));
-          check(contains(nativeEquivalence, "plan-equivalence: PASS") &&
-                    contains(nativeEquivalence, "validator PASS") &&
-                    !contains(nativeEquivalence, "notes 0/") &&
-                    contains(nativeEquivalence, "tick-mismatch 0") &&
-                    contains(nativeEquivalence, "pitch-mismatch 0") &&
-                    contains(nativeEquivalence, "duration-mismatch 0"),
-                "B0: on the native anchor the plan matches the Player's sequence note-for-note",
-                nativeEquivalence.toStdString());
+      struct NativeAnchorFixture {
+        const char* label;
+        const char* targetId;
+        const char* path;
+      };
+      const NativeAnchorFixture anchors[] = {
+          {"B0 ff7", "ff7", "FF7PSF/104 Anxious Heart.minipsf"},
+          {"B0 ff8", "ff8", "FF8PSF/102 Balamb Garden.psf"},
+          {"B0 ff9", "ff9", "FF9PSF/101 The Place I'll Return to Someday.psf"},
+      };
+      for (const NativeAnchorFixture& anchor : anchors) {
+        if (!std::filesystem::exists(anchor.path, ec)) {
+          std::printf("  %s SKIP: no fixture at %s\n", anchor.label, anchor.path);
+          continue;
         }
-      } else {
-        std::printf("  B0 SKIP: no FF7 fixture at %s\n", ff7Fixture.string().c_str());
+        // [A] left the session targeting ff4; the check seam's choice must be set before the load so the opened song
+        // plays through its own driver.
+        const std::string anchorTarget = window.setOutputDriverForCheck(QString::fromStdString(anchor.targetId));
+        check(anchorTarget == anchor.targetId,
+              std::string(anchor.label) + ": the native-anchor target is selected before the load", anchorTarget);
+        QString anchorError;
+        const bool anchorOpened = window.openSong(QString::fromStdString(anchor.path), &anchorError);
+        check(anchorOpened, std::string(anchor.label) + ": the fixture opens", anchorError.toStdString());
+        if (!anchorOpened) continue;
+        const QString nativeEquivalence = window.psxPlanEquivalenceReportForCheck();
+        std::printf("  %s\n", qPrintable(nativeEquivalence));
+        check(contains(nativeEquivalence, "plan-equivalence: PASS") &&
+                  contains(nativeEquivalence, "validator PASS") &&
+                  !contains(nativeEquivalence, "notes 0/") &&
+                  contains(nativeEquivalence, "tick-mismatch 0") &&
+                  contains(nativeEquivalence, "pitch-mismatch 0") &&
+                  contains(nativeEquivalence, "duration-mismatch 0"),
+              std::string(anchor.label) + ": on the native anchor the plan matches the Player's sequence note-for-note",
+              nativeEquivalence.toStdString());
       }
     }
     QString openError;
