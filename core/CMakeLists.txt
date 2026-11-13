@@ -335,7 +335,8 @@ if(NOT AKSEQ_NO_CHIP)
   list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp src/play/loop_alignment.cpp
        src/play/snes_auto_bank.cpp src/play/snes_sample_transplant.cpp src/play/song_drum_bank.cpp
        src/play/streamed_sample_animation.cpp
-       src/play/ps1_sample_transcode.cpp)
+       src/play/ps1_sample_transcode.cpp
+    src/play/hub_schedule.cpp)
   # THE TARGET-DRIVER BAKE (2026-10-18): the loaded model is always the FF7-shaped editing model; choosing
   # FF4/FF5/FF6 as the output driver bakes the model + bank into that driver's own expectations
   # (play/target_bake.h). `target_bake.cpp` is the dispatcher and the rules shared by the three SNES

@@ -6,6 +6,8 @@
 
 #include "akseq/hub/planner.h"
 
+#include "akseq/play/hub_schedule.h"
+
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -227,6 +229,67 @@ int main() {
     const LedgerAudit liarAudit = auditFidelityLedger(source, liar);
     check(!liarAudit.complete && !liarAudit.falseClaims.empty(),
           "audit: a ledger claim contradicted by the projection is caught");
+  }
+
+  // ---- THE TARGET-NEUTRAL PLAYBACK PLAN (docs/189 P2c) -----------------------------------------
+  // The plan is what an ENGINE reads: notes in hub units with the program/instrument assignment resolved, the
+  // effect lanes, timing and echo — no AKAO opcode anywhere. Pinned: the program timeline applies at its own
+  // tick (a change at the note's tick already applies), a track with no program yields program -1 and an empty
+  // id (never a fabricated one), the percussion voice kind travels as a track flag, the report counts the
+  // resolutions, and the validator refuses an out-of-order plan instead of silently re-ordering the music.
+  std::printf("== hub schedule: the target-neutral playback plan (docs/189 P2c) ==\n");
+  {
+    HubScore planSource;
+    planSource.provenance.sourceDriver = "ff7";
+    planSource.timing.ticksPerQuarter = 48;
+    planSource.timing.lengthTicks = 192;
+    planSource.timing.tempoMap = {{0, 120.0}};
+    planSource.timing.loop = HubLoop{HubLoopKind::Infinite, 0, 192, 1};
+    HubTrack lead;
+    lead.id = 0;
+    lead.endTick = 192;
+    lead.programs = {{0, 5, "ff7:art:5"}, {96, 7, "ff7:art:7"}};
+    lead.notes = {{0, 24, 60.0, 1.0}, {48, 24, 62.0, 1.0}, {96, 24, 64.0, 1.0}};
+    lead.controls = {{0, HubLevelParam::Volume, 0.8, 0}};
+    lead.vibratos = {{24, 12, 6.25, 40.0, 6}};
+    planSource.tracks.push_back(lead);
+    HubTrack drums;
+    drums.id = 1;
+    drums.voiceKind = "percussion";
+    drums.endTick = 192;
+    drums.notes = {{0, 24, 36.0, 1.0}};
+    planSource.tracks.push_back(drums);
+
+    const akseq::play::HubSchedule schedule = akseq::play::scheduleFromHub(planSource);
+    check(schedule.tracks.size() == 2 && schedule.tracks[0].notes.size() == 3,
+          "schedule: every track and note is carried");
+    check(schedule.tracks[0].notes[0].program == 5 &&
+              schedule.tracks[0].notes[0].instrumentId == "ff7:art:5" &&
+              schedule.tracks[0].notes[1].program == 5,
+          "schedule: the program in force applies at the note's tick and stays until the next change");
+    check(schedule.tracks[0].notes[2].program == 7 &&
+              schedule.tracks[0].notes[2].instrumentId == "ff7:art:7",
+          "schedule: a program change at the note's own tick already applies");
+    check(schedule.tracks[1].notes[0].percussion && schedule.tracks[1].notes[0].program == -1 &&
+              schedule.tracks[1].notes[0].instrumentId.empty(),
+          "schedule: a percussion track is flagged and an unassigned note invents no program or id");
+    check(schedule.tracks[0].controls.size() == 1 && schedule.tracks[0].vibratos.size() == 1,
+          "schedule: the level controls and typed effect lanes travel in hub units");
+    std::string reportText;
+    for (const std::string& line : schedule.report) reportText += line + "\n";
+    check(reportText.find("3 note(s) resolve to an instrument id") != std::string::npos,
+          "schedule: the report counts the notes resolved to an instrument id");
+    check(reportText.find("1 note(s) state no program") != std::string::npos,
+          "schedule: the report names the notes with no program assignment");
+    std::string error;
+    check(akseq::play::validateHubSchedule(schedule, &error),
+          "schedule: a well-formed plan passes validation: " + error);
+    akseq::play::HubSchedule bad = schedule;
+    bad.tracks[0].notes[0].startTick = 100;
+    bad.tracks[0].notes[1].startTick = 50;
+    check(!akseq::play::validateHubSchedule(bad, &error) &&
+              error.find("start-tick order") != std::string::npos,
+          "schedule: an out-of-order plan is refused by name, not silently sorted");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
