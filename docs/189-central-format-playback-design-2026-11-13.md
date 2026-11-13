@@ -680,6 +680,16 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `dist\8Cetra-65538481-win64.zip` SHA256
   `EC130FE40618F2D5DD5C721A4538B9B6FC0A57C40D67EB3340AA20509E20CDC6`; packaged exe verified directly
   (ui-strings PASS en/ja).
+- **2026-11-14 05:55 — the CT defect is FIXED: it was CROSS-SONG ENGINE-POSITION CARRY-OVER, not a renderer bug.** The
+  root cause: `Playback::load` captured the outgoing S-DSP engine's frame position and pre-rolled the new engine to it
+  whenever the previous engine had been active — including when the user SWITCHED SONGS. CT's new engine therefore
+  started mid-song (at the previous session's frame count), its early notes were consumed by the silent pre-roll, and
+  the first 1.2 s measured as silence; the probe engine, built after the load at frame 0, sounded normally. That is
+  why the build summary showed a correct plan/samples/rate and the PCM was still silent. **Fix:** carry the position
+  ONLY for a reload while the transport is actually PLAYING (`previousSdspActive = active && playing_`), which is the
+  one case it exists for; a new open starts at zero. **CT now asserts like every other family:** `sdsp pcm: 105840
+  frame(s), peak 4408, rms 0.0155`, and the gate's `OPEN DEFECT` branch is gone. `gate_song_info` 68/68,
+  `selftests_all` 20/20. **Next: A/B/C migration or P5 engines; do not redo playback.**
 
 ## 189.8 Files / insertion points
 

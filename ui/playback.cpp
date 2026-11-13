@@ -1702,8 +1702,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   bakeReport_ = akseq::play::TargetBakeReport{};
   // KEEP THE OUTGOING ENGINE'S POSITION BEFORE IT IS REPLACED: a reload while playing continues the engine where it
   // was (pre-rolled), and a fresh load starts at zero. The active flag is cleared until THIS load's engine builds.
-  const std::uint64_t previousSdspFrames = sdspEngineFrames_;
-  const bool previousSdspActive = sdspRendererActive_.load(std::memory_order_relaxed);
+  // KEEP THE OUTGOING ENGINE'S POSITION ONLY FOR A RELOAD OF A SONG THAT IS ACTUALLY PLAYING. Carrying it across a
+  // SWITCH to a different song made the new engine start mid-song: measured through the gate's family audit, CT's
+  // load-built engine began at the previous session's frame count, its early notes were consumed by the silent
+  // pre-roll, and the first 1.2 s measured as silence. A new open (transport stopped) must start at zero.
+  const bool previousSdspActive =
+      sdspRendererActive_.load(std::memory_order_relaxed) && playing_.load(std::memory_order_relaxed);
+  const std::uint64_t previousSdspFrames = previousSdspActive ? sdspEngineFrames_ : 0;
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
@@ -2757,7 +2762,9 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     return;
   }
   sdspEngineBuildSummary_ = "plan " + std::to_string(engine->plannedNotes()) + " note(s), " +
-                            std::to_string(engine->plannedNotesWithSample()) + " with a resolved sample; " +
+                            std::to_string(engine->plannedNotesWithSample()) + " with a resolved sample, first note tick " +
+                            std::to_string([&plan] { for (const auto& track : plan.tracks) if (!track.notes.empty()) return track.notes.front().startTick; return std::int32_t{-1}; }()) +
+                            ", length " + std::to_string(plan.lengthTicks) + ", bpm " + std::to_string(plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm) + "; " +
                             std::to_string(sampleRows) + " sample row(s), " + std::to_string(resolved) +
                             " resolved; bank " + std::to_string(bank_ != nullptr ? bank_->articulations.size() : 0) +
                             " row(s); audioRate " + std::to_string(audioRate_);
