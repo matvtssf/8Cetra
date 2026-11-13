@@ -1657,7 +1657,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // THE NATIVE S-DSP RENDERER'S EXPERIMENT FLAG (docs/189 P3c-3 part 2b). Opt-in, never a silent default: the
   // engine path is enabled per load from `AKSEQ_SDSP_RENDER`, and only when the engine actually builds. A check
   // (and, later, the user) turns it on; until then every surface keeps saying the declared engine is a fallback.
-  const bool sdspRenderRequested = akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER");
+  // DEFAULT ON FOR S-DSP SESSIONS (docs/189 P3c-3 part 3): the native S-DSP engine IS the S-DSP profile's renderer
+  // now, so an S-DSP-target session that carries its snapshot's ARAM plays through it. `AKSEQ_SDSP_RENDER_OFF=1` is
+  // the escape hatch; a PSX target or a session with no snapshot material keeps the Player path untouched (which is
+  // also why the seamless edit reload stays available for every non-S-DSP song).
+  const bool sdspRenderRequested =
+      !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") && hasSdspMaterial() &&
+      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine ==
+          akseq::config::PlaybackEngine::Sdsp;
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -2225,7 +2232,6 @@ void Playback::stop() {
   // that is 0, not wherever playback happened to be. Setting `heldTick_ = 0` AFTER the capture left the
   // playhead showing the stop point for the whole ring-out (the check caught it: "transport stop: tick=78
   // FAIL: did not rewind"), so the zeroing comes first.
-  const bool wasPlaying = playing_.load(std::memory_order_relaxed);
   // ENGINE PATH: stop lands at zero immediately (no ring-out tail yet), and the engine is rewound so the next play
   // starts from the beginning. Named gap: no tail.
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
@@ -2236,6 +2242,7 @@ void Playback::stop() {
     sdspSeekToFrame(0);
     return;
   }
+  const bool wasPlaying = playing_.load(std::memory_order_relaxed);
   stopped_ = true;  // a stopped transport is at zero by definition
   heldTick_ = 0;
   // `stop()` lands at ZERO, so the recorded landing position is zero too — `stopAt` restates it immediately
@@ -2419,34 +2426,70 @@ double Playback::displayTickSmoothF() {
 }
 
 std::uint32_t Playback::soundingVoices() const {
+  // ENGINE PATH: the strip reads the engine's published mask (docs/189 P3c-3 part 3) - the same contract
+  // `Player::soundingVoices` provides for the PlayStation path.
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return static_cast<std::uint32_t>(sdspSoundingMask_.load(std::memory_order_relaxed));
+  }
   // Forwarded, not cached: the Player publishes it atomically once per render, so there is nothing to
   // synchronise here and a cache would only add a way for the display to be stale.
   return player_ == nullptr ? 0u : player_->soundingVoices();
 }
 
 std::uint16_t Playback::voiceLevel(std::size_t voice) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return voice < sdspVoiceLevels_.size() ? sdspVoiceLevels_[voice].load(std::memory_order_relaxed) : 0;
+  }
   return player_ == nullptr ? 0 : player_->voiceLevel(voice);
 }
 
 std::uint16_t Playback::voiceVolLevel(std::size_t voice) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return voiceLevel(voice);  // the engine's one envelope; named, not a fabricated second level
+  }
   return player_ == nullptr ? 0 : player_->voiceVolLevel(voice);
 }
 
 std::uint16_t Playback::voiceFullLevel(std::size_t voice) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return voiceLevel(voice);
+  }
   return player_ == nullptr ? 0 : player_->voiceFullLevel(voice);
 }
 
 akseq::play::Player::VoiceStatus Playback::voiceStatus(std::size_t voice) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    akseq::play::Player::VoiceStatus status;
+    if (voice >= sdspVoiceLevels_.size()) return status;
+    const std::uint16_t level = sdspVoiceLevels_[voice].load(std::memory_order_relaxed);
+    const std::uint8_t track = sdspVoiceTracks_[voice].load(std::memory_order_relaxed);
+    status.engaged = (sdspSoundingMask_.load(std::memory_order_relaxed) & (std::uint64_t{1} << voice)) != 0;
+    status.level = level;
+    status.track = track;
+    status.steals = 0;
+    return status;
+  }
   // Forwarded like the levels: the Player publishes the allocator's state once per render, so a cache
   // here would only be a second, staler answer to the same question (docs/83 §4).
   return player_ == nullptr ? akseq::play::Player::VoiceStatus{} : player_->voiceStatus(voice);
 }
 
 std::uint8_t Playback::voiceOfTrack(std::size_t track) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    for (std::size_t slot = 0; slot < sdspVoiceTracks_.size(); ++slot) {
+      if (sdspVoiceTracks_[slot].load(std::memory_order_relaxed) == track) {
+        return static_cast<std::uint8_t>(slot);
+      }
+    }
+    return 0xFF;
+  }
   return player_ == nullptr ? 0xFF : player_->voiceOfTrack(track);
 }
 
 std::uint32_t Playback::dynamicDrops() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return sdspDropped_.load(std::memory_order_relaxed);
+  }
   return player_ == nullptr ? 0u : player_->dynamicDrops();
 }
 
@@ -2497,6 +2540,12 @@ void Playback::clearSdspMaterial() {
   sdspScratchLeft_.clear();
   sdspScratchRight_.clear();
   sdspScratchInterleaved_.clear();
+  sdspSoundingMask_.store(0, std::memory_order_relaxed);
+  sdspAramUsage_ = SdspAramUsage{};
+  for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+    sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+    sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+  }
 }
 
 void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
@@ -2506,6 +2555,13 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   if (!hasSdspMaterial()) return;
+  // THE ENGINE IS THE S-DSP'S, SO IT MAY ONLY RUN WHEN THE SELECTED OUTPUT DRIVER DECLARES THE S-DSP (docs/189
+  // P3c-3 part 3). An ff7 target after a driver change keeps the Player path and the surfaces keep reporting the
+  // PS1 SPU as running, because that is what is sounding the song; the engine path must never outlive its target.
+  if (akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine !=
+      akseq::config::PlaybackEngine::Sdsp) {
+    return;
+  }
   akseq::hub::DocumentProjectionOptions options;
   options.sourceDriver = playbackSourceDriverId_;
   options.nativeAnchor = true;
@@ -2534,6 +2590,26 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   std::string engineError;
   if (!engine->configure(config, plan, &engineError)) return;
   sdspEngine_ = std::move(engine);
+  // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved DIR rows' BRR bytes plus the echo
+  // delay line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when
+  // this engine is the running unit, instead of the PS1 SPU's 512 KiB.
+  sdspAramUsage_ = SdspAramUsage{};
+  for (const akseq::play::SdspSampleSource& sample : config.samples) {
+    if (!sample.brr.empty()) {
+      sdspAramUsage_.brrBytes += sample.brr.size();
+      ++sdspAramUsage_.dirSamples;
+    }
+  }
+  if (plan.echo.has_value() && plan.echo->enabled) {
+    const std::size_t units = std::min<std::size_t>(plan.echo->delayUnits16Ms, 15);
+    sdspAramUsage_.echoBytes = units * 2048u;
+  }
+  sdspSoundingMask_.store(0, std::memory_order_relaxed);
+  for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+    sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+    sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+  }
+  sdspDropped_.store(0, std::memory_order_relaxed);
   // THE CALLBACK'S SCRATCH, allocated HERE and never in the device callback. 8192 frames is far above any
   // shipped device period; a bigger buffer makes renderSdspBlock fall through to the Player for that buffer.
   sdspScratchLeft_.assign(8192, 0.0f);
@@ -2570,6 +2646,20 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames) {
   if (frames > sdspScratchLeft_.size()) return false;  // NAMED fall-through: bigger than the callback scratch
   const std::int32_t seekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
   if (seekTick >= 0) sdspSeekToFrame(sdspFrameAtTick(seekTick));
+  // THE LOOP BRACKETS, APPLIED BY THE ENGINE PATH (docs/189 P3c-3 part 3): when looping is requested the engine
+  // wraps at the marked loop end back to the marked start (the whole song's length when there is no marked range).
+  // A wrap re-pre-rolls the plan, so a loop start far from zero costs what a seek costs - named, not hidden.
+  if (sdspLoopRequested_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    const bool marked = loopEndTick_ > loopStartTick_;
+    const std::int32_t startTick = marked ? loopStartTick_ : 0;
+    const std::int32_t endTick = marked ? loopEndTick_ : sdspEngine_->lengthTicks();
+    if (endTick > startTick) {
+      const std::uint64_t endFrame = sdspFrameAtTick(endTick);
+      if (endFrame > 0 && sdspEngineFrames_ >= endFrame) {
+        sdspSeekToFrame(sdspFrameAtTick(startTick));
+      }
+    }
+  }
   std::fill(sdspScratchLeft_.begin(), sdspScratchLeft_.begin() + static_cast<std::ptrdiff_t>(frames), 0.0f);
   std::fill(sdspScratchRight_.begin(), sdspScratchRight_.begin() + static_cast<std::ptrdiff_t>(frames), 0.0f);
   // THE CLICK IS PLACED FROM THE ENGINE'S OWN CURSOR, so the metronome and the music agree.
@@ -2585,6 +2675,29 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames) {
   }
   sdspEngineFrames_ += static_cast<std::uint64_t>(frames);
   sdspFrames_.store(static_cast<std::int64_t>(sdspEngineFrames_), std::memory_order_relaxed);
+  // PUBLISH THE VU STATE (UI thread reads these atomics; the engine's own voices never race the strip).
+  {
+    std::uint64_t mask = 0;
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      const akseq::play::SdspVoiceView view = sdspEngine_->voiceView(slot);
+      if (view.active) {
+        mask |= (std::uint64_t{1} << slot);
+        sdspVoiceLevels_[slot].store(
+            static_cast<std::uint16_t>(std::clamp(view.envelope, 0.0, 1.0) * 32767.0),
+            std::memory_order_relaxed);
+        sdspVoiceTracks_[slot].store(
+            static_cast<std::uint8_t>(view.track >= 0 && view.track < 255 ? view.track : 0xFF),
+            std::memory_order_relaxed);
+      } else {
+        sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+        sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+      }
+    }
+    sdspSoundingMask_.store(mask, std::memory_order_relaxed);
+    sdspDropped_.store(static_cast<std::uint32_t>(sdspEngine_->status().notesStolen +
+                                                  sdspEngine_->status().missingSamples),
+                       std::memory_order_relaxed);
+  }
   mixMetronome(interleaved, frames);
   mixAudition(interleaved, frames);
   return true;
@@ -2611,6 +2724,7 @@ bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames)
 void Playback::setLooping(bool on) {
   // Pushed, never rebuilt: a loop toggle that restarted the song would be indistinguishable from a
   // stop.
+  sdspLoopRequested_.store(on, std::memory_order_relaxed);  // the engine path applies the brackets itself
   if (player_ != nullptr) player_->setLooping(on);
 }
 

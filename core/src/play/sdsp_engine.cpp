@@ -153,6 +153,16 @@ SdspEngine::~SdspEngine() = default;
 
 std::size_t SdspEngine::voiceCount() const noexcept { return voices_.size(); }
 
+SdspVoiceView SdspEngine::voiceView(std::size_t slot) const noexcept {
+  SdspVoiceView view;
+  if (slot >= voices_.size()) return view;
+  const Voice& voice = voices_[slot];
+  view.active = voice.active;
+  view.envelope = voice.active ? std::clamp(voice.envelope, 0.0, 1.0) : 0.0;
+  view.track = voice.track;
+  return view;
+}
+
 bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& schedule,
                            std::string* error) {
   const auto fail = [&](const std::string& sentence) {
@@ -217,6 +227,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       NoteOn on;
       on.frame = frameAtTick(note.startTick);
       on.noteId = nextNoteId++;
+      on.track = note.track;
       on.pitch = note.pitch;
       on.gain = std::clamp(note.velocity, 0.0, 1.0);
       double pan = 0.0;
@@ -310,6 +321,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->active = true;
   target->noteId = note.noteId;
   target->sampleIndex = note.sampleIndex;
+  target->track = note.track;
   target->gain = note.gain;
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;

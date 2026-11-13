@@ -1456,6 +1456,12 @@ class MainWindow : public QMainWindow {
     int unmappedPrograms = 0;
   };
   [[nodiscard]] AramFigures aramFigures() const;
+  // THE RUNNING PLAYBACK UNIT FOR *THIS SESSION* (docs/189 P3c-3 part 3). `runningPlaybackFor` is a PROFILE answer:
+  // it cannot see that this session's native S-DSP engine actually built and is rendering. This is the ONE place
+  // the session's real engine is folded into the declared-vs-running answer, so the ARAM pane, the Songs card and
+  // the SongFacts readback cannot disagree about which machine is sounding the song.
+  [[nodiscard]] akseq::config::RunningPlayback runningPlaybackForSession(
+      const akseq::config::PlaybackProfile& declared) const;
   // THE SAMPLE HALF OF THE FIGURES, filled from the bank and the sequence as they are RIGHT NOW. Separate
   // because it is the half with the rule in it (see `AramFigures`), and because `aramFigures()` must stay a
   // small, obvious function: this is called on every refresh, so a re-map in the import modal is reflected

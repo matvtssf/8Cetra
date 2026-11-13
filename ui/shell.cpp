@@ -5825,7 +5825,7 @@ void MainWindow::refreshSongPanel() {
     // from `runningPlaybackFor(...)`, and the declared engine is named whenever it differs from the running one.
     {
       const akseq::config::MusicSystemDriver& running = runningDriver();
-      const akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(
+      const akseq::config::RunningPlayback playback = runningPlaybackForSession(
           akseq::config::playbackProfileForDriver(std::string(running.id)));
       facts.playbackEngine = QString::fromUtf8(playback.running.engineLabel.data(),
                                                static_cast<int>(playback.running.engineLabel.size()));
@@ -29664,9 +29664,25 @@ void MainWindow::layoutPlayheadOverlay() {
 // own per-song load data (FF5's slot table / FF6's per-song program map), a per-song bank kept beside the
 // library, or the sequence's referenced set (measured 10/15/34 on FF5 songs 0/1/2 — NOT the resident set, so it
 // would have to be labelled an approximation).
+// THE RUNNING PLAYBACK UNIT FOR *THIS SESSION* (docs/189 P3c-3 part 3). The profile answer is the floor; the
+// session's native S-DSP engine, when it built and is rendering, is the truth: the declared S-DSP profile becomes
+// the RUNNING one with its renderer built (8 voices, 64 KiB, the S-DSP echo) instead of the PS1 SPU fallback. This
+// is what lets the ARAM pane and the Songs card say "SNES S-DSP" without relabelling anything: the engine really is
+// in the callback when this returns the S-DSP profile.
+akseq::config::RunningPlayback MainWindow::runningPlaybackForSession(
+    const akseq::config::PlaybackProfile& declared) const {
+  akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(declared);
+  if (playback.fallback && declared.engine == akseq::config::PlaybackEngine::Sdsp &&
+      playback_.sdspRendererActive()) {
+    playback.running = declared;
+    playback.running.rendererBuilt = true;  // the engine IS this build's S-DSP renderer
+    playback.fallback = false;
+  }
+  return playback;
+}
+
 MainWindow::AramFigures MainWindow::aramFigures() const {
-  AramFigures figures;
-  // 1. THE LIMIT IS THE SELECTED OUTPUT TARGET'S MAXIMUM, with the running driver as the fallback — see the
+  AramFigures figures;  // 1. THE LIMIT IS THE SELECTED OUTPUT TARGET'S MAXIMUM, with the running driver as the fallback — see the
   //    block comment above. `runningDriver()` answers the driver `applyOutputTarget`/`onDriverChange` put in
   //    force and refuses a `Future` row, so the resolved target and the fallback are one answer here; the id
   //    travels with the number so the chip label cannot be read from a second, differently-resolved driver.
@@ -29680,7 +29696,7 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   // exported to ff9 plays, and budgets, on the ff9 engine. 0 means "no fixed ceiling"; the ARAM meters already
   // render that as an empty trough (AramMeter's documented zero-limit state) rather than as "0 KiB free".
   {
-    const akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(
+    const akseq::config::RunningPlayback playback = runningPlaybackForSession(
         akseq::config::playbackProfileForDriver(std::string(driver.id)));
     figures.limit = static_cast<long long>(playback.running.sampleBytes);
     figures.playbackEngine = std::string(playback.running.engineLabel);
@@ -29693,6 +29709,19 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   figures.opcodes = static_cast<long long>(seq_.size);
   figures.echo = static_cast<long long>(
       akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
+  // THE ENGINE'S OWN ARAM WHEN IT IS THE RUNNING UNIT (docs/189 P3c-3 part 3): the parts are the BRR bytes of the
+  // snapshot's resolved DIR rows and the S-DSP echo delay line the plan asked for - the numbers the engine actually
+  // occupies, not a PS1 SPU reverb buffer's. The driver-runtime row stays 0 (nothing has measured it).
+  if (playback_.sdspRendererActive()) {
+    const Playback::SdspAramUsage usage = playback_.sdspAramUsage();
+    if (usage.dirSamples > 0) {
+      figures.samples = static_cast<long long>(usage.brrBytes);
+      figures.libraryBytes = static_cast<long long>(usage.brrBytes);
+      figures.echo = static_cast<long long>(usage.echoBytes);
+      figures.songArticulations = static_cast<int>(usage.dirSamples);
+      figures.bankArticulations = static_cast<int>(usage.dirSamples);
+    }
+  }
   // `driverRuntime` is zero until something measures it — an estimated member of the sum, not a number invented
   // to fill a row, and zero is the honest value while nothing has measured it.
   figures.driverRuntime = 0;

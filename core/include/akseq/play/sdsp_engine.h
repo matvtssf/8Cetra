@@ -42,6 +42,14 @@
 
 namespace akseq::play {
 
+// ONE VOICE'S PUBLISHED STATE, for the VU strip (docs/189 P3c-3 part 3): the render thread reads it after each
+// block and the UI reads the copy Playback publishes atomically, so the display cannot race the audio.
+struct SdspVoiceView {
+  bool active = false;
+  double envelope = 0.0;  // 0..1, the S-DSP level E / 2047
+  int track = -1;         // the plan track the voice is sounding (-1 = none)
+};
+
 // ONE BRR SAMPLE THE ENGINE CAN SOUND, in the caller's numbering: `samples[i]` answers the hub's
 // "psx:smp:i" identity (the projections' sample namespace).
 struct SdspSampleSource {
@@ -106,6 +114,8 @@ class SdspEngine {
   // song restarts, exactly as the Player's own `finished()` does for the PlayStation path.
   [[nodiscard]] std::int32_t lengthTicks() const noexcept { return schedule_.lengthTicks; }
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
+  // One voice slot's live state (render thread only; Playback publishes the atomic copy for the UI).
+  [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept;
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return renderedFrames_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept;
 
@@ -122,6 +132,7 @@ class SdspEngine {
     bool active = false;
     std::uint64_t noteId = 0;
     int sampleIndex = -1;
+    int track = -1;  // the plan track this voice is sounding (for the VU strip)
     double position = 0.0;  // in decoded samples
     double step = 1.0;
     double envelope = 0.0;  // 0..1
@@ -140,6 +151,7 @@ class SdspEngine {
     std::uint64_t frame = 0;
     std::uint64_t noteId = 0;
     int sampleIndex = -1;
+    int track = -1;  // copied into Voice::track for the VU strip
     double pitch = 60.0;
     double gain = 1.0;
     double attackSeconds = 0.001;

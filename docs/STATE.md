@@ -45,8 +45,17 @@ landed and checked — `renderForDevice` renders the engine when `AKSEQ_SDSP_REN
 30/30 PASS with `sdsp callback: peak 24500, tick 19, tick after stop 0` (audible PCM, moving playhead, stop at zero).
 Opt-in for named reasons: the VU strip still reads the Player, the loop brackets are not applied by the engine path,
 and the declared-vs-running surfaces still say "fallback" because `runningPlaybackFor` is profile-based — those three
-are P3c-3 part 3, which then flips the default ON with a screenshot. **Next: P3c-3 part 3** — VU, loop, running-state
-flip/default, then the 4-point Gaussian table, the PSX plan wiring and P4/P5.Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
+are P3c-3 part 3, which then flips the default ON with a screenshot. **2026-11-13 19:30:** part 3 is landed —
+VU published from the engine's voices, loop brackets applied by the engine block, and `runningPlaybackForSession`
+flips the declared S-DSP profile to the RUNNING unit when the engine built: the ARAM pane/Song Info now read
+**"ARAM SNES S-DSP 57K / 64K (89%)"** and **"SNES S-DSP SAMPLE MEMORY (ARAM)" / "Allocation Budget (SNES S-DSP)"**
+(screenshots `scratch/hub-rework/sdsp-running-aram.png`, `sdsp-running-songinfo.png` looked at). The engine path is
+DEFAULT ON for S-DSP targets carrying snapshot material (`AKSEQ_SDSP_RENDER_OFF` opts out); PSX targets keep the
+Player path, an engine path can never outlive its target, and `gate_song_info` 31/31 PASS, selftests 20/20 PASS.
+Named gaps: no ring-out tail on pause/stop, linear interpolation (no Gaussian), no pitch modulation/noise, loop wrap
+re-pre-rolls. **Next: engine ring-out tail, the 4-point Gaussian table, then the PSX plan wiring and P4/P5.**
+
+Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9>; archive `8Cetra-0.8.9-win64.zip`, 24.2 MB, sha256
 `0f6e6e4d…a5f77` — also preserved in `scratch/release-zip-backups/`; 3 commits since v0.8.8): the **N64

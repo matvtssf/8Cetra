@@ -30,6 +30,7 @@
 #include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
 
 #include <cstdint>
+#include <array>
 #include <future>
 #include <memory>
 #include <span>
@@ -591,6 +592,17 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] bool sdspRendererActiveForCheck() const noexcept {
     return sdspRendererActive_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] bool sdspRendererActive() const noexcept { return sdspRendererActiveForCheck(); }
+  // WHAT THE ENGINE LOADED FROM THE SNAPSHOT'S OWN SAMPLE MEMORY (docs/189 P3c-3 part 3): the BRR bytes of the
+  // DIR rows it resolved plus the S-DSP echo delay line the plan's echo state needs. The ARAM pane prints THESE
+  // numbers when the engine is the running unit, instead of the PS1 SPU's 512 KiB.
+  struct SdspAramUsage {
+    std::size_t brrBytes = 0;
+    std::size_t echoBytes = 0;
+    std::size_t dirSamples = 0;
+    [[nodiscard]] std::size_t total() const noexcept { return brrBytes + echoBytes; }
+  };
+  [[nodiscard]] SdspAramUsage sdspAramUsage() const noexcept { return sdspAramUsage_; }
 
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)
@@ -901,6 +913,14 @@ void triggerMetronomeClick(int sound);
   std::vector<float> sdspScratchLeft_;                  // scratch for one device period (no allocation in the callback)
   std::vector<float> sdspScratchRight_;
   std::vector<std::int16_t> sdspScratchInterleaved_;
+  SdspAramUsage sdspAramUsage_{};
+  // THE VU STRIP'S ENGINE-PATH STATE (docs/189 P3c-3 part 3): published from the render thread after each block,
+  // so `voiceStatus`/`voiceLevel`/`soundingVoices` answer with the engine's own voices while it is the renderer.
+  std::atomic<std::uint64_t> sdspSoundingMask_{0};
+  std::array<std::atomic<std::uint16_t>, 8> sdspVoiceLevels_{};
+  std::array<std::atomic<std::uint8_t>, 8> sdspVoiceTracks_{};
+  std::atomic<bool> sdspLoopRequested_{true};
+  std::atomic<std::uint32_t> sdspDropped_{0};
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

@@ -428,6 +428,36 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   brackets in the engine block, then flip the session's running state to "SNES S-DSP" from the engine actually
   being active and default the flag ON (with a screenshot of the flipped ARAM pane/Song Info); then the Gaussian
   table and the PSX plan wiring.**
+- **2026-11-13 19:30 — P3c-3 (part 3) landed: the native S-DSP engine is the RUNNING unit for S-DSP sessions, and
+  the surfaces now say so.** With the engine in the callback (part 2b), this part closes the three things that kept
+  it opt-in:
+  * **VU FROM THE ENGINE**: `play::SdspVoiceView` (active / envelope / track) is published by the render thread into
+    Playback's atomics once per block, and `soundingVoices`/`voiceLevel`/`voiceVolLevel`/`voiceFullLevel`/
+    `voiceStatus`/`voiceOfTrack`/`dynamicDrops` answer from the engine's own voices while it is the renderer. The
+    channel strip moves with the music instead of reading a dead Player.
+  * **LOOP BRACKETS** are applied by the engine block: at the marked loop end it wraps to the marked start (the whole
+    song's length when no range is marked) by re-pre-rolling the plan — the same cost a seek pays, stated in the code.
+  * **RUNNING STATE FLIPPED, per session**: `MainWindow::runningPlaybackForSession` folds the session's ACTUAL engine
+    into `runningPlaybackFor`: when the engine built and is rendering, the declared S-DSP profile becomes the
+    running one with `rendererBuilt` true and no fallback. The ARAM pane and Song Info now read **"ARAM SNES S-DSP
+    57K / 64K (89%)"** and **"SNES S-DSP SAMPLE MEMORY (ARAM)" / "Allocation Budget (SNES S-DSP)"**, with the parts
+    coming from what the engine actually occupies (45 KiB samples + 12 KiB echo delay line). The engine path is
+    **default ON for S-DSP targets that carry snapshot material** (`AKSEQ_SDSP_RENDER_OFF` is the escape hatch); a
+    PSX target or a session without material keeps the untouched Player path — and the seamless edit reload stays
+    available for every non-S-DSP song (the edit seam's selftest caught the first, too-broad condition).
+  * An engine path may never outlive its target: `buildSdspEngine` refuses unless the SELECTED output driver declares
+    the S-DSP, so changing the target to ff7 returns to the Player AND the PS1 SPU surfaces in the same load.
+  **EVIDENCE**: `gate_song_info` **31/31 PASS** — the new check asserts the flipped surfaces
+  (`playbackEngine="SNES S-DSP"`, `playbackFallback=0`, no "fallback for", `memoryTitle="SNES S-DSP SAMPLE MEMORY
+  (ARAM)"`), the callback still renders (`sdsp callback: peak 24500, tick 19, tick after stop 0`) and the PCM stays
+  inside full scale. `tools/selftests_all.ps1`: **20 run, 0 failed, 0 skipped** with the engine path default-on
+  (including the edit-audio seam on the shipped WASAPI backend). Screenshots looked at:
+  `scratch/hub-rework/sdsp-running-aram.png` and `scratch/hub-rework/sdsp-running-songinfo.png`.
+  **Remaining named gaps:** no ring-out tail on pause/stop (the engine releases instantly); no Gaussian
+  interpolation yet (linear); no pitch modulation/noise; the loop wrap re-pre-rolls (a loop start far from zero
+  costs a seek); the surfaces flip only where the engine built (a `.spc` whose family has no projected plan keeps
+  the fallback, and says so). **Next: build the ring-out tail from the engine's own release envelopes, the 4-point
+  Gaussian table, then the PSX plan wiring and P4/P5.**
 
 ## 189.8 Files / insertion points
 

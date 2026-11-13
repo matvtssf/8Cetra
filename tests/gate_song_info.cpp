@@ -231,6 +231,15 @@ int main(int argc, char** argv) {
           "B: an SMRPG song badges S-DSP hardware (the id-list branch badged PS1)", smrpg.toStdString());
     check(contains(smrpg, "title='DSP ECHO'"),
           "B: the card is the echo card while the session is on the S-DSP", smrpg.toStdString());
+    // THE RUNNING UNIT IS THE S-DSP NOW (docs/189 P3c-3 part 3): the native engine built and it IS the callback, so
+    // the card must name the S-DSP as RUNNING - no PS1 fallback sentence - and its own 64 KiB budget rather than
+    // the PlayStation's 512 KiB. The falsifier is the old state this gate used to pin: playbackEngine="PS1 SPU"
+    // with playbackFallback=1 over a "PS1 SPU SAMPLE MEMORY (ARAM)" card.
+    check(contains(smrpg, "playbackEngine=\"SNES S-DSP\"") && contains(smrpg, "playbackFallback=0") &&
+              !contains(smrpg, "fallback for") &&
+              contains(smrpg, "memoryTitle=\"SNES S-DSP SAMPLE MEMORY (ARAM)\""),
+          "B: the S-DSP engine makes the S-DSP the RUNNING unit, with no PS1 fallback in the card",
+          smrpg.toStdString());
 
     const std::string toFf7 = window.setOutputDriverForCheck(QStringLiteral("ff7"));
     check(toFf7 == "ff7", "B: the FF7 output driver is accepted", toFf7);
