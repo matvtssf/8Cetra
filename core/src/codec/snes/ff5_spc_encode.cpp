@@ -89,6 +89,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc, FF5 tables/classes/constants
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the documented lengths and the tempo law
 #include "akseq/codec/snes/akao_snes_v3_rom.h"  // kFf5RomSongs: the fixed ARAM song base
+#include "akseq/codec/snes/sd2_suzuki_spc_encode.h"  // probeSd2SongStart: the MEASURED SD2 start pair
 #include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF5's hardcoded echo (docs/87 section 4)
 
 #include <algorithm>
@@ -121,7 +122,22 @@ using akseq::codec::akao::Track;
 // `aramBase + 0x14`. docs/44 section 2.4 proves the track pointers in the header are real by the shift
 // test; docs/44 section 2.5 names `$1C00`-`$2400` as the sequence data. `run()` confirms the ROM table at
 // run time rather than trusting this comment.
-constexpr std::uint16_t kFf5SongHeaderAddress = 0x1C00;
+// THE SD2 VARIANT (docs/189 189.10.1): the V3-SD2 driver is the same AKAO V3 machinery at different ARAM
+// addresses. Every measured number below is in docs/133 and docs/189: header at $1A00 (data at $1A14, the
+// relocation header's own 20-byte shape), song region floor $19B0, and the start-song pair at $0CF1/$0D76
+// (body+$0x85) - found by `probeSd2SongStart`, not by the FF5 literal. The FF5 start-path FLAG patches are
+// deliberately NOT applied for SD2 (no SD2 oracle here); the export says so.
+struct Ff5Variant {
+  AkaoV3Profile v3 = AkaoV3Profile::Ff5;
+  const char* game = "FF5";
+  std::uint16_t headerAddress = 0x1C00;
+  std::uint16_t dataAddress = 0x1C14;
+  bool deriveSongHighFromEsa = false;
+  bool patchStartFlags = true;
+};
+
+constexpr Ff5Variant kFf5Variant{};
+constexpr Ff5Variant kSd2Variant{AkaoV3Profile::Sd2, "SD2", 0x1A00, 0x1A14, true, false};
 constexpr std::uint16_t kFf5SongDataAddress = 0x1C14;
 constexpr std::uint16_t kFf5HeaderPointerOffset = 0x02;  // h+0x02: eight u16 track starts, ROM side
 constexpr std::uint16_t kFf5HeaderEndOffset = 0x12;      // h+0x12: u16 end, ROM side
@@ -439,6 +455,7 @@ struct Ff5Encoder {
   int notesWritten = 0;
   int eventsWritten = 0;
   int maxTracks = kFf5TrackCount;
+  Ff5Variant variant = kFf5Variant;
   int headTempoOperand = -1;
   std::int64_t gapFillTicks = 0;
   // True when the last byte written so far is an infinite-loop `$F1` the decoder stops on, so an `$F2`
@@ -1815,8 +1832,8 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   // 1. THE BASE MUST BE THIS DRIVER. The probe is the FF5-specific one (the zero-page track array and its
   //    shift test); a base whose shape is FF4's is named as such rather than silently encoded with the
   //    wrong command vocabulary.
-  const Ff5Probe probe = probeFf5Spc(spc);
-  if (!probe.isFf5) {
+  const Ff5Probe probe = variant.v3 == AkaoV3Profile::Sd2 ? Ff5Probe{} : probeFf5Spc(spc);
+  if (variant.v3 != AkaoV3Profile::Sd2 && !probe.isFf5) {
     const std::string what =
         probe.looksLikeFf4Header
             ? "an FF4 (AKAO SNES V1) snapshot (eight pointer-shaped words at ARAM $2000 and no FF5 "
@@ -1862,8 +1879,20 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   //     redirects the container's PC into the driver's own start-song command body. The routine is
   //     located from its own bytes and the export REFUSES if it is absent rather than redirecting into
   //     whatever a different snapshot happens to contain at $0DA8.
-  const base::Result<Ff5SongStart> songStart =
-      findFf5SongStartLoader(std::span<const std::uint8_t>(spc.aram));
+  base::Result<Ff5SongStart> songStart;
+  if (variant.v3 == AkaoV3Profile::Sd2) {
+    const Sd2SongStart measured = probeSd2SongStart(std::span<const std::uint8_t>(spc.aram));
+    if (!measured.found) {
+      return {SpcExportResult{}, base::Error{base::Code::UnsupportedVersion,
+                                             std::string("exportSd2SpcSequence: ") + measured.detail}};
+    }
+    Ff5SongStart start;
+    start.entry = measured.entry;
+    start.loader = measured.loader;
+    songStart = base::Result<Ff5SongStart>{start, {}};
+  } else {
+    songStart = findFf5SongStartLoader(std::span<const std::uint8_t>(spc.aram));
+  }
   if (!songStart.ok()) return {SpcExportResult{}, songStart.error};
 
   int tracksWritten = 0;
@@ -1909,14 +1938,16 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   // of the data start (and equals the first track pointer), h+2..h+0x11 are the eight track starts, h+0x12
   // is the end. Only DIFFERENCES are meaningful, which is why a base whose header does not validate can
   // still be written correctly: the eight starts are written relative to h+0.
+  const std::uint16_t songHeaderAddress = variant.headerAddress;
+  const std::uint16_t songDataAddress = variant.dataAddress;
   const std::uint16_t romBase = static_cast<std::uint16_t>(
-      spc.aram[kFf5SongHeaderAddress] | (spc.aram[kFf5SongHeaderAddress + 1] << 8));
+      spc.aram[songHeaderAddress] | (spc.aram[songHeaderAddress + 1] << 8));
   const std::uint16_t storedPointerZero = static_cast<std::uint16_t>(
-      spc.aram[kFf5SongHeaderAddress + kFf5HeaderPointerOffset] |
-      (spc.aram[kFf5SongHeaderAddress + kFf5HeaderPointerOffset + 1] << 8));
+      spc.aram[songHeaderAddress + kFf5HeaderPointerOffset] |
+      (spc.aram[songHeaderAddress + kFf5HeaderPointerOffset + 1] << 8));
   const std::uint16_t storedEnd = static_cast<std::uint16_t>(
-      spc.aram[kFf5SongHeaderAddress + kFf5HeaderEndOffset] |
-      (spc.aram[kFf5SongHeaderAddress + kFf5HeaderEndOffset + 1] << 8));
+      spc.aram[songHeaderAddress + kFf5HeaderEndOffset] |
+      (spc.aram[songHeaderAddress + kFf5HeaderEndOffset + 1] << 8));
   const bool headerValid = romBase != 0 && storedPointerZero == romBase;
   const std::int32_t originalLength =
       headerValid ? static_cast<std::int32_t>((storedEnd - romBase) & 0xFFFFu) : -1;
@@ -1925,20 +1956,24 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   // overwrite a sample" bound; the wide song band's end is a second ceiling because the echo buffer above
   // it is constant (docs/44 section 2.5).
   std::uint32_t capacityEnd = kFf5AramSongHigh;
+  if (variant.deriveSongHighFromEsa) {
+    const std::uint32_t esa = static_cast<std::uint32_t>(spc.dsp[0x6D]) << 8;
+    if (esa > songDataAddress) capacityEnd = esa;  // the echo buffer start is the hard ceiling
+  }
   const std::vector<Ff5SampleDirectoryEntry> directory = readFf5SampleDirectory(spc);
   for (const Ff5SampleDirectoryEntry& entry : directory) {
     if (!entry.present) continue;
-    if (entry.start < kFf5SongDataAddress) continue;
+    if (entry.start < songDataAddress) continue;
     if (entry.start < capacityEnd) capacityEnd = entry.start;
   }
   const std::uint32_t available =
-      capacityEnd > kFf5SongDataAddress ? capacityEnd - kFf5SongDataAddress : 0u;
+      capacityEnd > songDataAddress ? capacityEnd - songDataAddress : 0u;
 
   // The canonical layout: each track's stream one after another from $1C14. Every stream is at least
   // kMinTrackRegionBytes long (unreachable padding after its terminator), so the probe's shift test holds
   // for even a one-byte track.
   std::vector<std::uint16_t> trackStarts(static_cast<std::size_t>(writable), 0);
-  std::uint32_t cursor = kFf5SongDataAddress;
+  std::uint32_t cursor = songDataAddress;
   for (int track = 0; track < writable; ++track) {
     trackStarts[static_cast<std::size_t>(track)] = static_cast<std::uint16_t>(cursor);
     cursor += static_cast<std::uint32_t>(trackBytes[static_cast<std::size_t>(track)].size());
@@ -1946,8 +1981,8 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
       return {SpcExportResult{},
               base::Error{base::Code::EventLimit,
                           "exportFf5Spc: the encoded song needs " +
-                              std::to_string(cursor - kFf5SongDataAddress) + " byte(s) at ARAM " +
-                              hex4(kFf5SongDataAddress) + ", but the base snapshot's first sample "
+                              std::to_string(cursor - songDataAddress) + " byte(s) at ARAM " +
+                              hex4(songDataAddress) + ", but the base snapshot's first sample "
                               "starts at " + hex4(capacityEnd) + ": only " + std::to_string(available) +
                               " byte(s) are available, so writing it would overwrite the sample bank"}};
     }
@@ -1962,13 +1997,13 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
       return {SpcExportResult{},
               base::Error{base::Code::EventLimit,
                           "exportFf5Spc: the encoded song plus its unused-track terminator needs " +
-                              std::to_string(end - kFf5SongDataAddress) + " byte(s) at ARAM " +
-                              hex4(kFf5SongDataAddress) + " but only " + std::to_string(available) +
+                              std::to_string(end - songDataAddress) + " byte(s) at ARAM " +
+                              hex4(songDataAddress) + " but only " + std::to_string(available) +
                               " byte(s) are available before the sample bank"}};
     }
     cursor = end;
   }
-  const std::uint32_t encodedLength = cursor - kFf5SongDataAddress;
+  const std::uint32_t encodedLength = cursor - songDataAddress;
 
   // 5. WRITE THE SNAPSHOT. Only the song's own bytes, its header, its cursors, its tempo state, its echo
   //    registers and the titles are touched; `SpcSnapshot` is a value copy of everything else.
@@ -1994,25 +2029,25 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   }
 
   // The header names the new streams (differences only; the ROM base word is kept).
-  out.writeAramWord(kFf5SongHeaderAddress, romBase);
+  out.writeAramWord(songHeaderAddress, romBase);
   std::vector<std::uint16_t> headerPointers(static_cast<std::size_t>(kFf5TrackCount), romBase);
   for (int track = 0; track < writable; ++track) {
     headerPointers[static_cast<std::size_t>(track)] = static_cast<std::uint16_t>(
-        romBase + (trackStarts[static_cast<std::size_t>(track)] - kFf5SongDataAddress));
+        romBase + (trackStarts[static_cast<std::size_t>(track)] - songDataAddress));
   }
   if (writable < kFf5TrackCount) {
     const std::uint16_t empty =
-        static_cast<std::uint16_t>(romBase + (unusedTrackPointer - kFf5SongDataAddress));
+        static_cast<std::uint16_t>(romBase + (unusedTrackPointer - songDataAddress));
     for (int track = writable; track < kFf5TrackCount; ++track) {
       headerPointers[static_cast<std::size_t>(track)] = empty;
     }
   }
   for (int track = 0; track < kFf5TrackCount; ++track) {
-    out.writeAramWord(static_cast<std::uint16_t>(kFf5SongHeaderAddress + kFf5HeaderPointerOffset +
+    out.writeAramWord(static_cast<std::uint16_t>(songHeaderAddress + kFf5HeaderPointerOffset +
                                                  2 * static_cast<std::uint32_t>(track)),
                       headerPointers[static_cast<std::size_t>(track)]);
   }
-  out.writeAramWord(static_cast<std::uint16_t>(kFf5SongHeaderAddress + kFf5HeaderEndOffset),
+  out.writeAramWord(static_cast<std::uint16_t>(songHeaderAddress + kFf5HeaderEndOffset),
                     static_cast<std::uint16_t>(romBase + encodedLength));
 
   // The eight zero-page cursors. The driver's interpreter reads its track positions from here
@@ -2044,11 +2079,12 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
   //     change; SP, the other captured registers, the stack, the driver image and every sample byte are
   //     the base's (the loader sets SP = $FF itself, so - unlike FF4 - no captured continuation is needed).
   out.setPc(songStart.value.entry);
-  const Ff5StartStatePatch startPatch = forceFf5StartPath(out);
+  const Ff5StartStatePatch startPatch =
+      variant.patchStartFlags ? forceFf5StartPath(out) : Ff5StartStatePatch{};
   std::vector<std::string> startDiagnostics;
   {
     std::string startLine =
-        "FF5 song start: the driver's own start-song command body is at ARAM " +
+        std::string(variant.game) + " song start: the driver's own start-song command body is at ARAM " +
         hex4(songStart.value.entry) + " (its header-load loop is at " + hex4(songStart.value.loader) +
         "). The exported container's SPC700 PC (SPC header offsets 0x25/0x26) is set to it, was " +
         hex4(spc.pc) + ", so the driver resets its mid-song state and starts the exported song from tick "
@@ -2174,9 +2210,9 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
 
   result.diagnostics.push_back(
       "FF5 output: the base snapshot's driver (probe: " + probe.reason +
-      ") is kept byte for byte; the song is written at ARAM " + hex4(kFf5SongDataAddress) + " (" +
+      ") is kept byte for byte; the song is written at ARAM " + hex4(songDataAddress) + " (" +
       dec(static_cast<long long>(kFf5RomSongs.size())) +
-      " songs in kFf5RomSongs[] all name ARAM " + hex4(kFf5SongHeaderAddress) + " as their base)");
+      " songs in kFf5RomSongs[] all name ARAM " + hex4(songHeaderAddress) + " as their base)");
   result.diagnostics.push_back(
       "FF5 output: note lengths from the base driver's own " +
       std::string(tables.noteLengthFromDriver
@@ -2207,7 +2243,7 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
     const std::span<const std::uint8_t> baseAram = base.aram();
     const std::span<const std::uint8_t> outAram = out.aram();
     for (std::uint32_t offset = 0; offset < encodedLength; ++offset) {
-      const std::uint32_t address = kFf5SongDataAddress + offset;
+      const std::uint32_t address = songDataAddress + offset;
       if (baseAram[address] != outAram[address]) ++differing;
     }
     result.diagnostics.push_back(
@@ -2284,6 +2320,51 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
 
 }  // namespace
 
+namespace {
+
+// THE SD2 ENTRY (docs/189 189.10.1). Same V3 encoder, the SD2 variant's measured addresses/start pair, and the
+// honest limit stated in the diagnostics: the FF5 start-path flag patches are NOT applied because they are FF5-routine
+// measurements and this environment has no SD2 oracle to validate them.
+base::Result<SpcExportResult> runVariant(const codec::akao::Sequence& sequence,
+                                         const SpcSnapshot& base,
+                                         const SpcExportOptions& options, const Ff5Variant& variant) {
+  Ff5Encoder encoder(sequence, base, options);
+  encoder.variant = variant;
+  encoder.maxTracks = std::min(options.maxTracks, kFf5TrackCount);
+  const std::vector<std::uint8_t> baseBytes = base.toBytes();
+  auto loaded = loadSpc(baseBytes);
+  if (loaded.ok()) {
+    const SpcFile& spc = loaded.value;
+    encoder.tables = locateFf5Tables(spc, variant.v3);
+    encoder.instruments = readFf5InstrumentTables(spc, variant.v3);
+  }
+  return encoder.run();
+}
+
+}  // namespace
+
+base::Result<SpcExportResult> exportSd2SpcSequence(const codec::akao::Sequence& sequence,
+                                                   const SpcSnapshot& base,
+                                                   const SpcExportOptions& options) {
+  auto encoded = runVariant(sequence, base, options, kSd2Variant);
+  if (!encoded.ok()) {
+    std::string detail = encoded.error.detail;
+    if (detail.rfind("exportFf5Spc", 0) == 0) {
+      detail.replace(0, 12, "exportSd2SpcSequence");
+    }
+    encoded.error.detail = std::move(detail);
+    return encoded;
+  }
+  for (std::string& line : encoded.value.diagnostics) {
+    if (line.rfind("FF5 ", 0) == 0) line.replace(0, 4, "SD2 ");
+  }
+  encoded.value.diagnostics.push_back(
+      "SD2 output: the exported container's PC is redirected at the MEASURED SD2 start-song body ($0CF1/$0D76); "
+      "the FF5 start-path zero-page flag patches were NOT applied - they are FF5-routine measurements and hardware "
+      "start behaviour is not oracle-verified for SD2 in this environment");
+  return encoded;
+}
+
 base::Result<SpcExportResult> exportFf5Spc(const codec::akao::Sequence& sequence,
                                            const SpcSnapshot& base,
                                            const SpcExportOptions& options) {
@@ -2302,3 +2383,4 @@ base::Result<SpcExportResult> exportFf5Spc(const codec::akao::Sequence& sequence
 }
 
 }  // namespace akseq::codec::snes
+

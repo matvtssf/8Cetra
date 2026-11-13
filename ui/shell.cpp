@@ -7141,6 +7141,53 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 
+QString MainWindow::sd2EditedExportReportForCheck() {
+  if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
+  if (driverId_ != "sd2") return QStringLiteral("sd2-edited-export: this session is not an SD2 document");
+  // TRANSPOSE THE FIRST NOTE: the fingerprint then differs, so the writer must take the re-encoder path.
+  std::size_t notesBefore = 0;
+  int firstKey = -1;
+  for (auto& track : seq_.tracks) {
+    for (auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      if (firstKey < 0) {
+        firstKey = event.key;
+        event.key += 1;
+      }
+      ++notesBefore;
+    }
+  }
+  if (firstKey < 0) return QStringLiteral("sd2-edited-export: no note to transpose");
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("sd2-edited-export: scratch is not writable");
+  const QString path = folder + QStringLiteral("/sd2-edited-export.spc");
+  QString error;
+  const bool exported = exportSpcWithOutputDriver(QStringLiteral("sd2"), path, &error);
+  if (!exported) {
+    return QStringLiteral("sd2-edited-export: export FAILED - ") + error;
+  }
+  // READ THE WRITTEN FILE BACK THROUGH THE APP'S OWN OPEN PATH: that is the strongest check available here (it
+  // decodes the re-encoded snapshot with the SD2 profile and builds the session model from it).
+  QString reopenError;
+  if (!openSong(path, &reopenError)) {
+    return QStringLiteral("sd2-edited-export: the written file does not reopen - ") + reopenError;
+  }
+  std::size_t notesAfter = 0;
+  int decodedFirstKey = -1;
+  for (const auto& track : seq_.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      if (decodedFirstKey < 0) decodedFirstKey = event.key;
+      ++notesAfter;
+    }
+  }
+  return QStringLiteral("sd2-edited-export: exported=1 notes=%1/%2 first-key=%3 (edited from %4) profile-ready=1")
+      .arg(static_cast<qulonglong>(notesAfter))
+      .arg(static_cast<qulonglong>(notesBefore))
+      .arg(decodedFirstKey)
+      .arg(firstKey);
+}
+
 QString MainWindow::hubRealizationExportReportForCheck() {
   if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
   if (sessionHubScore_.tracks.front().notes.empty()) return QStringLiteral("<none> (no notes to diverge with)");

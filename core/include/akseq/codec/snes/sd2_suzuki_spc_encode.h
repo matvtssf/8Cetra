@@ -34,6 +34,14 @@ namespace akseq::codec::snes {
     std::string_view driverId, const codec::akao::Sequence& sequence,
     std::span<const std::uint8_t> baseSpc, const SpcExportOptions& options);
 
+// THE SD2 RE-ENCODER (docs/189 189.10.1, Phase C): the SAME V3 encoder as FF5 with the SD2 variant's measured
+// addresses ($1A00 header / $1A14 data / $1A00-header load loop), the SD2 probe, and the MEASURED start-song pair
+// ($0CF1 body, $0D76 loader = body+$0x85). Unedited songs keep the verbatim path (`exportSd2Spc`); an edited song can
+// now be re-encoded. The report states that the FF5 start-path flag patches are NOT applied and SD2 hardware start is
+// not oracle-verified here.
+[[nodiscard]] base::Result<SpcExportResult> exportSd2SpcSequence(
+    const codec::akao::Sequence& sequence, const SpcSnapshot& base, const SpcExportOptions& options);
+
 // ---- the SD2 start-song path (docs/189 189.10.1, Phase C prerequisite) -------------------------------
 //
 // A `.spc` resumes the APU at its stored PC, which in a capture is mid-song, so a writer that re-encodes a song

@@ -1290,6 +1290,18 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
                               ? codec::snes::exportSd2Spc(*req.sequence, req.driverBase, options)
                               : codec::snes::exportSuzukiSpc(work->driverId, *req.sequence,
                                                              req.driverBase, options);
+          // THE SD2 RE-ENCODER (docs/189 189.10.1, Phase C): an EDITED SD2 song no longer needs to be refused by
+          // name - the writer has the measured start pair and placement now, so it falls back to the V3-SD2 encoder.
+          // The unedited path above stays first, so the byte-exact verbatim export is unchanged.
+          bool sd2ReEncoded = false;
+          if (!exported.ok() && work->driverId == "sd2" &&
+              exported.error.detail.find("EDITED after import") != std::string::npos) {
+            auto snapshot = codec::snes::SpcSnapshot::fromBytes(req.driverBase);
+            if (snapshot.ok()) {
+              exported = codec::snes::exportSd2SpcSequence(*req.sequence, snapshot.value, options);
+              sd2ReEncoded = exported.ok();
+            }
+          }
           if (!exported.ok()) {
             work->error = std::string(work->driverId) + " output: " + exported.error.detail;
             return 0u;
@@ -1306,7 +1318,10 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
               std::to_string(exported.value.tracksWritten) + " track(s), " +
               std::to_string(exported.value.notesWritten) + " note(s), " +
               std::to_string(work->result.bytes.size()) +
-              " byte(s), built on the user's own unedited snapshot (driver and samples kept)");
+              (sd2ReEncoded ? std::string(" byte(s), RE-ENCODED from the edited model (the base snapshot's driver and "
+                                          "samples are kept; the report above names the start-path limitation)")
+                            : std::string(" byte(s), built on the user's own unedited snapshot (driver and samples "
+                                          "kept)")));
         } catch (const std::exception& ex) {
           work->error = std::string(work->driverId) + " output threw: " + ex.what();
         } catch (...) {

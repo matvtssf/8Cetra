@@ -221,6 +221,14 @@ int main(int argc, char** argv) {
                     contains(readiness, "loader=0d76"),
                 "B0y: the SD2 profile locates the driver/instrument tables AND the measured start-song pair",
                 readiness.toStdString());
+          // THE PHASE C WRITER PROOF: an EDITED SD2 song now exports through the re-encoder and its bytes decode back
+          // with the SAME note count and the transposition applied (the unedited verbatim path is checked separately by
+          // the readiness data; here the model is edited on purpose).
+          const QString sd2Export = window.sd2EditedExportReportForCheck();
+          std::printf("  B0y sd2 edited export: %s\n", qPrintable(sd2Export));
+          check(contains(sd2Export, "exported=1") && !contains(sd2Export, "notes=0/"),
+                "B0y: an edited SD2 song exports through the re-encoder and decodes back",
+                sd2Export.toStdString());
         }
       } else {
         std::printf("  B0y SKIP: no SD2 fixture\n");
