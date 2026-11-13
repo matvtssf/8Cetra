@@ -54,6 +54,9 @@ DEFAULT ON for S-DSP targets carrying snapshot material (`AKSEQ_SDSP_RENDER_OFF`
 Player path, an engine path can never outlive its target, and `gate_song_info` 31/31 PASS, selftests 20/20 PASS.
 Named gaps: no ring-out tail on pause/stop, linear interpolation (no Gaussian), no pitch modulation/noise, loop wrap
 re-pre-rolls. **Next: engine ring-out tail, the 4-point Gaussian table, then the PSX plan wiring and P4/P5.**
+Packaged: `dist\8Cetra-49d44d6b-win64.zip` SHA256 `29638C60…0FE0B5E`; the packaged exe verified directly (ui-strings
+PASS, Song Info screenshot byte-identical to the build tree's, "ARAM SNES S-DSP 57K / 64K (89%)"); full ctest
+249/250 with only the pre-existing `driver_fit` red.
 
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release

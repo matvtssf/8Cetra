@@ -456,7 +456,14 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   **Remaining named gaps:** no ring-out tail on pause/stop (the engine releases instantly); no Gaussian
   interpolation yet (linear); no pitch modulation/noise; the loop wrap re-pre-rolls (a loop start far from zero
   costs a seek); the surfaces flip only where the engine built (a `.spc` whose family has no projected plan keeps
-  the fallback, and says so). **Next: build the ring-out tail from the engine's own release envelopes, the 4-point
+  the fallback, and says so). **Packaged and verified:** `tools/package_dist.ps1 -BuildDir build-ui` PASS — "build
+  clean, zero warnings in ui/", sources stable, isolated-package verification (edit + ui selftests, 344/344 strings
+  twice, instrument catalogue), promoted `dist\8Cetra`, zipped **`dist\8Cetra-49d44d6b-win64.zip`** SHA256
+  `29638C60BFB0EF02310853337784A7E419D131BBB654AED81987DA9690FE0B5E`. The PACKAGED exe (what the user runs,
+  AGENTS §5) verified directly: `--ui-strings` PASS and its Song Info screenshot
+  (`scratch/hub-rework/dist-sdsp-running-songinfo.png`) is **byte-identical (sha256 `362ba764…`)** to the build
+  tree's — "ARAM SNES S-DSP 57K / 64K (89%)" over "SNES S-DSP SAMPLE MEMORY (ARAM)". Full ctest after the flip:
+  **249/250**, the one red the pre-existing `driver_fit` (docs/175 item 5). **Next: engine ring-out tail, the 4-point
   Gaussian table, then the PSX plan wiring and P4/P5.**
 
 ## 189.8 Files / insertion points
