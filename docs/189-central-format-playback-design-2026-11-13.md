@@ -318,6 +318,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
     path is silent; stealing replaces dropping). **Next: P3c** — the chip-rate ADSR mode tables and the 4-point
     Gaussian table (research + implementation), the DIR/ARAM reader that produces `SdspSampleSource` from a
     `.spc` snapshot, and the session wiring that chooses this engine for SFC output targets.
+- **2026-11-13 13:20 — P3c (part 1) landed: the S-DSP envelope GENERATOR, pinned to docs/46's measured law.**
+  `chip::SdspEnvelope` (`snes_sdsp_envelope.h/.cpp`, built into `akseq_chip` with its own registered test) is the
+  chip's own 11-bit level E (0..2047) clocked at 32 kHz: the 32-entry rate table (§2.2), AR 15 = +1024/sample
+  instant peak and AR 0..14 = rate `(AR<<1)|1` with +32 per update (measured: AR0 = 131,072 samples ≈ 4096 ms),
+  decay at rate `(DR<<1)|0x10` with `E -= ((E-1)>>8)+1` ending when `(E>>8) == SL` (measured: DR7 = 880 samples;
+  SL7 = zero-length decay), sustain at rate SR (SR0 = hold), and the hardware KOFF release of exactly 256 samples
+  (8.00 ms) from the peak. GAIN mode stays in `chip/snes_gain.h` — a different measured law. The measured SR
+  timing column is deliberately NOT pinned yet (pinning our own arithmetic would prove nothing); the sustain
+  test pins hold-vs-decay qualitatively until a measured vector set lands. **Verification: `test_sdsp_envelope`
+  17/17 checks passed via ctest.** The first version's phase cadence was off by one period (it triggered on
+  sample 0 instead of on the period boundary), which the measured AR0 duration caught — fixed to the boundary
+  anchor and re-verified. **Next: P3c (part 2)** — DIR/ARAM reader (`SdspSampleSource` from a `.spc` ARAM + DIR),
+  the 4-point Gaussian interpolation table (research first), and the engine's use of the chip-rate envelope once
+  the hub carries register fields (schema v2).
 
 ## 189.8 Files / insertion points
 

@@ -18,6 +18,9 @@ add_library(akseq_chip STATIC
   # THE SNES S-DSP ECHO (docs/87 Section 4): the effect FF4/FF5/FF6 songs carry, played in place of the
   # PS1 reverb when `Sequence::snesEcho` is present. Header + source, arithmetic from the hardware docs.
   snes_echo.cpp
+  # THE S-DSP ENVELOPE GENERATOR (docs/46 measured law, docs/189 P3c): attack/decay/sustain/release
+  # in the chip's own 11-bit level and 32 kHz clock.
+  snes_sdsp_envelope.cpp
 )
 
 # Source layout does not mirror the include layout: headers are core/include/akseq/chip/ and sources
@@ -51,6 +54,7 @@ set(AKSEQ_CHIP_TESTS
   test_spu_mixer
   test_spu_determinism
   test_spu_quality
+  test_sdsp_envelope
 )
 
 foreach(test_name IN LISTS AKSEQ_CHIP_TESTS)
