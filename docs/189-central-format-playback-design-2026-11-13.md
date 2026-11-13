@@ -568,8 +568,13 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   "different path: source 'smrpg' target 'ff7'" and [B0] proves the native anchor end to end.
   **Verification:** `gate_song_info` **36/36 PASS** (new: [B0] fixture-based native-anchor note-for-note check,
   engine-rendered refusal, converted-path refusal, and the honest zero-note degenerate case in [A]); selftests
-  **20/20**; targeted ctest green. **Next: full-bar re-run, then P4/P5 (the other non-PSX engines) and the remaining
-  doc/coverage items.**
+  **20/20**; targeted ctest green. **Full bar:** ctest **251/252** — only the pre-existing `driver_fit` red (the
+  suite-only SEGFAULT flakes of the two previous runs did NOT reproduce). **Packaged:**
+  `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"),
+  **`dist\8Cetra-a2e2c9da-win64.zip`** SHA256
+  `5FAB21837866CA08F0A37130525963A7A487354287F4347A6EDB6AEFD72BF693`; packaged exe verified directly (ui-strings
+  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Next: P4/P5 (the other non-PSX engines) and the
+  remaining doc/coverage items.**
 
 ## 189.8 Files / insertion points
 
