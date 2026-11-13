@@ -63,6 +63,9 @@ struct SdspEngineConfig {
   unsigned sampleRate = 44100;  // the host's output rate; the S-DSP's own rate is 32000
   int maxVoices = 8;            // the S-DSP's eight; configurable so a check can prove the cap
   std::vector<SdspSampleSource> samples;
+  // THE MAIN VOLUME (the engine's MVOL stand-in, applied to the dry voice sum only; the echo return is added
+  // after it, as the hardware does). The final output SATURATES at ±1: a real eight-voice plan peaked at 3.79
+  // before the output stage existed (docs/189 P3c-3).
   double masterVolume = 0.5;
 };
 

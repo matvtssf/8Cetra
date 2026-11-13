@@ -225,11 +225,12 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         if (control.param == hub::HubLevelParam::Volume) on.gain *= std::clamp(control.value, 0.0, 1.0);
         if (control.param == hub::HubLevelParam::Pan) pan = std::clamp(control.value, -1.0, 1.0);
       }
-      // The S-DSP's two per-voice volumes as a linear balance: the centre is 1/1 (the pre-pan level on both
-      // sides), hard left is 2/0, hard right 0/2. The chip's own law is two independent VOL registers; the
-      // pan-to-pair mapping here is stated, not claimed as measured.
-      on.panLeft = 1.0 - pan;
-      on.panRight = 1.0 + pan;
+      // The S-DSP's two per-voice volumes as a linear balance in the chip's own scale: the centre is 0.5/0.5 (a
+      // voice at centre uses HALF of each side, as the hardware's typical 64/127 VOL pair does), hard left is
+      // 1.0/0, hard right 0/1.0. This is the headroom the additive eight-voice mix needs (docs/189 P3c-3); the
+      // mapping is stated, not claimed as measured.
+      on.panLeft = 0.5 * (1.0 - pan);
+      on.panRight = 0.5 * (1.0 + pan);
       for (const hub::HubAdsrLane& lane : track.envelopes) {
         if (lane.tick > note.startTick) break;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
@@ -454,8 +455,12 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
       }
       voice.position += voice.step;
     }
-    float outLeft = dryLeft * static_cast<float>(dryGain_);
-    float outRight = dryRight * static_cast<float>(dryGain_);
+    // THE OUTPUT STAGE (docs/189 P3c-3): the voice sum passes the main-volume gain (the engine's MVOL stand-in)
+    // and the S-DSP's output SATURATES at full scale; the echo return is added after the main volume, as the
+    // hardware does, and the summed output clips. Without this the real eight-voice SMRPG plan peaked at 3.79.
+    const float mainVolume = static_cast<float>(config_.masterVolume);
+    float outLeft = dryLeft * static_cast<float>(dryGain_) * mainVolume;
+    float outRight = dryRight * static_cast<float>(dryGain_) * mainVolume;
     if (echoConfigured_) {
       float wetLeft = 0.0f;
       float wetRight = 0.0f;
@@ -463,8 +468,8 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
       outLeft += wetLeft;
       outRight += wetRight;
     }
-    left[frame] += outLeft;
-    right[frame] += outRight;
+    left[frame] += std::clamp(outLeft, -1.0f, 1.0f);
+    right[frame] += std::clamp(outRight, -1.0f, 1.0f);
     ++renderedFrames_;
   }
   std::size_t active = 0;

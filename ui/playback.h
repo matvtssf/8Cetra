@@ -26,6 +26,7 @@
 #include "akseq/edit/effect_lanes.h"  // NoteVelocities / expandVelocityForPlayback (docs/138 §4.6)
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/sdsp_engine.h"  // the native S-DSP renderer (docs/189 P3c-3)
 #include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
 
 #include <cstdint>
@@ -579,6 +580,13 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] const std::vector<std::uint8_t>& sdspAram() const noexcept { return sdspAram_; }
   [[nodiscard]] int sdspDirectoryPage() const noexcept { return sdspDirectoryPage_; }
 
+  // THE NATIVE S-DSP ENGINE, BUILT AT LOAD FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3). No PlayStation SPU
+  // in the route: the document -> the one hub dispatch -> the target-neutral plan -> play::SdspEngine fed by the
+  // snapshot's own ARAM/DIR. `renderSdspForCheck` renders through the SAME engine the live callback will use, so
+  // the route is verified on the real song before it is made audible.
+  [[nodiscard]] bool hasSdspEngineForCheck() const noexcept { return sdspEngine_ != nullptr; }
+  bool renderSdspForCheck(std::int16_t* interleaved, std::size_t frames);
+
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)
   // ---------------------------------------------------------------------------
@@ -772,6 +780,9 @@ void triggerMetronomeClick(int sound);
 
  private:
   void startAudio();
+  // THE ENGINE IS BUILT FROM THE DOCUMENT ARGUMENT (the caller's own sequence), not from the bridged playback
+  // copy: the hub projection dispatches on the DOCUMENT's source family, exactly as the session probe does.
+  void buildSdspEngine(const akseq::codec::akao::Sequence& seq);
   void stopAudio();
   // True when a real device callback is running. The UI-side request methods must NOT call
   // Player::render when it is: the callback is already inside render on the device thread and Player is
@@ -871,6 +882,8 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> image_;
   std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
+  std::unique_ptr<akseq::play::SdspEngine> sdspEngine_;  // built at load when the session has SPC material
+  std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it since the last load/seek
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

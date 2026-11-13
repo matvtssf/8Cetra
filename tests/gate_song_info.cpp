@@ -198,10 +198,18 @@ int main(int argc, char** argv) {
     check(contains(sdspReport, "sdsp engine:") && !contains(sdspReport, "no SPC material") &&
               !contains(sdspReport, "not an S-DSP target session") &&
               !contains(sdspReport, "NOT projected") && !contains(sdspReport, "0 note(s) started") &&
-              !contains(sdspReport, "peak 0"),
+              !contains(sdspReport, "peak 0 ["),
           "B: the SMRPG snapshot's own ARAM sounds through the native S-DSP engine (plan -> engine -> PCM)",
           sdspReport.toStdString());
     std::printf("  sdsp probe: %s\n", qPrintable(sdspReport));
+    // AND THE ENGINE THE *LOAD* BUILT RENDERS IT, INSIDE FULL SCALE (docs/189 P3c-3): the same engine object the
+    // live callback will read, through the same ARAM/DIR/plan route, with the headroom/saturation output stage.
+    const QString sdspPcm = window.renderSdspPcmForCheck();
+    std::printf("  %s\n", qPrintable(sdspPcm));
+    check(contains(sdspPcm, "sdsp pcm:") && !contains(sdspPcm, "no engine built") &&
+              !contains(sdspPcm, "refused") && !contains(sdspPcm, "peak 0,"),
+          "B: the loaded engine's PCM is non-silent and inside full scale (the headroom stage)",
+          sdspPcm.toStdString());
 
     const QString smrpg = window.songInfoForCheck();
     check(contains(smrpg, "driver=smrpg"),

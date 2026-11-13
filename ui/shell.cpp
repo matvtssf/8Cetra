@@ -6760,6 +6760,28 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
       .arg(programLine);
 }
 
+// THE NATIVE S-DSP ENGINE'S PCM, FROM THE ENGINE THE LOAD BUILT (docs/189 P3c-3). The check renders 0.1 s of the
+// real document's plan and reports peak/RMS, so the route is verified on the song rather than on a synthetic plan.
+QString MainWindow::renderSdspPcmForCheck() {
+  if (!playback_.hasSdspEngineForCheck()) return QStringLiteral("sdsp pcm: no engine built for this session");
+  constexpr std::size_t kFrames = 4410;  // 0.1 s at 44.1 kHz
+  std::vector<std::int16_t> pcm(kFrames * 2, 0);
+  if (!playback_.renderSdspForCheck(pcm.data(), kFrames)) {
+    return QStringLiteral("sdsp pcm: the engine refused to render");
+  }
+  int peak = 0;
+  double energy = 0.0;
+  for (const std::int16_t value : pcm) {
+    peak = std::max(peak, std::abs(static_cast<int>(value)));
+    energy += static_cast<double>(value) * static_cast<double>(value);
+  }
+  const double rms = std::sqrt(energy / static_cast<double>(pcm.size())) / 32768.0;
+  return QStringLiteral("sdsp pcm: %1 frame(s), peak %2, rms %3")
+      .arg(kFrames)
+      .arg(peak)
+      .arg(rms);
+}
+
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
 //

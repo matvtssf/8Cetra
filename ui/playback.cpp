@@ -7,6 +7,8 @@
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
+#include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
+#include "akseq/play/hub_schedule.h"  // the target-neutral plan
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -1663,6 +1665,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   playbackSequenceBeforeVelocity_.reset();
   bakedBank_.reset();
   bakeReport_ = akseq::play::TargetBakeReport{};
+  sdspEngine_.reset();
+  sdspEngineFrames_ = 0;
 
   bank_.reset();
   image_ = image;
@@ -1988,6 +1992,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
         prepareVelocityForPlayback(base, *noteVelocities_, velocityLane));
   }
+
+  // THE NATIVE S-DSP ENGINE, FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3): built at the same funnel as the
+  // Player so every load path (open, reverb reload, target change, edit) gives the engine the same material.
+  buildSdspEngine(seq);
 
   player_ = std::make_unique<akseq::play::Player>(
       playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
@@ -2412,6 +2420,62 @@ void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage
 void Playback::clearSdspMaterial() {
   sdspAram_.clear();
   sdspDirectoryPage_ = -1;
+  sdspEngine_.reset();
+  sdspEngineFrames_ = 0;
+}
+
+void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq) {
+  // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
+  // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
+  // silent relabel: the surfaces keep reporting the declared engine as a fallback when this returns early.
+  sdspEngine_.reset();
+  sdspEngineFrames_ = 0;
+  if (!hasSdspMaterial()) return;
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = playbackSourceDriverId_;
+  options.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult document =
+      akseq::hub::projectDocument(seq, bank_.get(), options);
+  if (!document.projected) return;
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
+  // THE SNAPSHOT'S SAMPLE SET: DIR entries 0..255 in their own slots, so a hub sample ordinal and the DIR entry
+  // the driver loaded stay the same number; a refused entry keeps an empty slot (counted as missing, not shifted).
+  std::vector<akseq::play::SdspSampleSource> samples(256);
+  std::size_t resolved = 0;
+  for (int entry = 0; entry < 256; ++entry) {
+    if (const std::optional<akseq::play::SdspSampleSource> source =
+            akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_, entry);
+        source.has_value()) {
+      samples[static_cast<std::size_t>(entry)] = *source;
+      ++resolved;
+    }
+  }
+  if (resolved == 0) return;
+  auto engine = std::make_unique<akseq::play::SdspEngine>();
+  akseq::play::SdspEngineConfig config;
+  config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
+  config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
+  config.samples = std::move(samples);
+  std::string engineError;
+  if (!engine->configure(config, plan, &engineError)) return;
+  sdspEngine_ = std::move(engine);
+}
+
+bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {
+  if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  sdspEngine_->render(left.data(), right.data(), frames);
+  sdspEngineFrames_ += static_cast<std::uint64_t>(frames);
+  const auto toPcm = [](float value) {
+    const double scaled = std::clamp(static_cast<double>(value), -1.0, 1.0) * 32767.0;
+    return static_cast<std::int16_t>(std::lround(scaled));
+  };
+  for (std::size_t i = 0; i < frames; ++i) {
+    interleaved[i * 2] = toPcm(left[i]);
+    interleaved[i * 2 + 1] = toPcm(right[i]);
+  }
+  return true;
 }
 
 void Playback::setLooping(bool on) {

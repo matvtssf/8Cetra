@@ -563,6 +563,42 @@ int main() {
               defaultEngine.status().missingSamples == 0,
           "sdsp: a note with no program sounds the engine's own default instrument (counted, not missing)");
 
+    // HEADROOM AND SATURATION (docs/189 P3c-3): a centred voice uses HALF of each side, so one voice at
+    // masterVolume 0.5 stays well below full scale; and the output stage SATURATES at ±1 instead of overshooting
+    // (the real eight-voice SMRPG plan peaked at 3.79 before the stage existed).
+    HubScore centreHub = panHub;
+    centreHub.tracks[0].controls.clear();
+    centreHub.tracks[0].notes = {{0, 48, 60.0, 1.0}};
+    SdspEngine centreEngine;
+    std::string centreError;
+    check(centreEngine.configure(config, akseq::play::scheduleFromHub(centreHub), &centreError),
+          "sdsp: the centred plan configures: " + centreError);
+    std::vector<float> centreLeft(4410, 0.0f);
+    std::vector<float> centreRight(centreLeft.size(), 0.0f);
+    centreEngine.render(centreLeft.data(), centreRight.data(), centreLeft.size());
+    double centrePeak = 0.0;
+    double balance = 0.0;
+    for (std::size_t i = 0; i < centreLeft.size(); ++i) {
+      centrePeak = std::max(centrePeak, std::abs(static_cast<double>(centreLeft[i])));
+      balance = std::max(balance, std::abs(static_cast<double>(centreLeft[i] - centreRight[i])));
+    }
+    check(centrePeak > 0.01 && centrePeak < 0.2 && balance < 1e-6,
+          "sdsp: a centred voice uses half of each side and keeps headroom (peak " +
+              std::to_string(centrePeak) + ")");
+    SdspEngineConfig hotConfig = config;
+    hotConfig.masterVolume = 8.0;  // deliberately far past full scale: the stage must SATURATE, not overshoot
+    SdspEngine hotEngine;
+    std::string hotError;
+    check(hotEngine.configure(hotConfig, akseq::play::scheduleFromHub(centreHub), &hotError),
+          "sdsp: the hot plan configures");
+    std::vector<float> hotLeft(4410, 0.0f);
+    std::vector<float> hotRight(hotLeft.size(), 0.0f);
+    hotEngine.render(hotLeft.data(), hotRight.data(), hotLeft.size());
+    double hotPeak = 0.0;
+    for (const float value : hotLeft) hotPeak = std::max(hotPeak, std::abs(static_cast<double>(value)));
+    check(hotPeak <= 1.0 && hotPeak > 0.9,
+          "sdsp: the output stage saturates at full scale (peak " + std::to_string(hotPeak) + ")");
+
     // ---- THE MEASURED RELEASE LAW: the hub's release seconds select the closest docs/45 GAIN rate ---
     HubScore releaseHub = panHub;
     releaseHub.tracks[0].controls.clear();  // centre

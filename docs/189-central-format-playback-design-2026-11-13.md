@@ -390,6 +390,24 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `source_byte_projection` PASS (new: in-range program resolves to the row id, past-the-rows stays unresolved and
   named). The live audio callback still renders through the Player: wiring the engine into it, plus the headroom
   fix, is the next increment (P3c-3 part 2).
+- **2026-11-13 17:30 — P3c-3 (part 2a) landed: the engine's output stage and its build at the load funnel.**
+  * **HEADROOM + SATURATION, measured**: the pan law now uses the chip's own scale (a centred voice takes HALF of
+    each side, 0.5/0.5, instead of 1/1), the master volume is applied to the dry voice sum (the engine's MVOL
+    stand-in), the echo return is added after it and the summed output **saturates at ±1** as the hardware DAC
+    does. **The real SMRPG plan's peak went from 3.79447 to 0.948617** — same notes, same plan, now inside full
+    scale. Pinned by tests: a centred voice keeps headroom (peak < 0.2, L == R), a deliberately hot
+    `masterVolume = 8` saturates at full scale instead of overshooting.
+  * **BUILT AT THE LOAD FUNNEL**: `Playback::buildSdspEngine` runs on every load (open, reverb reload, target
+    change, edit) and routes the session's own document through the one hub dispatch -> plan -> S-DSP engine fed
+    by the snapshot's ARAM/DIR; every early return is a NAMED no-engine state, never a relabel of the Player path.
+    `Playback::renderSdspForCheck` renders through THAT engine object — the same one the live callback will read.
+  * **EVIDENCE**: `gate_song_info` **29/29 PASS** — the loaded engine's PCM on the SMRPG fixture reads
+    `sdsp pcm: 4410 frame(s), peak 31083, rms 0.198959` (−0.5 dBFS peak, well inside full scale), plus the 187
+    DIR samples / 15 notes started / peak 0.949 probe line; `hub_planner` **183/183**.
+  **NOT YET AUDIBLE — named**: the live `renderForDevice` callback still renders through the Player. Wiring it
+  needs the transport that the Player currently owns (playhead, seek, rewind, stop-tail, loop, VU, edit reload)
+  to be answered from the engine's own frame counter; that is P3c-3 part 2b, and it must land with a check that
+  drives the callback, not with the engine merely existing.
 
 ## 189.8 Files / insertion points
 

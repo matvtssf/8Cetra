@@ -1315,6 +1315,10 @@ class MainWindow : public QMainWindow {
   // path. The LIVE audio path still uses the Player until the engine is wired into the callback; this readback
   // proves the whole route (snapshot ARAM -> DIR -> plan -> engine -> PCM) on a real document.
   [[nodiscard]] QString sdspEngineReportForCheck(int milliseconds = 250) const;
+  // RENDER THE BUILT NATIVE S-DSP ENGINE'S PCM for the gate (docs/189 P3c-3). This is the same engine object the
+  // live callback will read, built at load through the one hub dispatch; the check proves the route on the real
+  // document and that the output stays inside full scale (the headroom/saturation stage).
+  QString renderSdspPcmForCheck();
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;
