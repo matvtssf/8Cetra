@@ -664,7 +664,11 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   first window). (c) **OPEN DEFECT, RECORDED NOT HIDDEN:** CT still reports `peak 0, rms 0` from the LOAD-BUILT
   engine over 1.2 s even after the ordering fix, while its probe engine sounds. The gate keeps CT's ACTIVE checks and
   prints `OPEN DEFECT recorded` for the PCM line; the root cause is open. **Evidence: `gate_song_info` 68/68
-  PASS; `tools/selftests_all.ps1` 20/20 PASS; build exit 0 with zero ui warnings.**
+  PASS; `tools/selftests_all.ps1` 20/20 PASS; build exit 0 with zero ui warnings. **Packaged:**
+  `dist\8Cetra-f077b885-win64.zip` SHA256
+  `BF3B230C77FA1C5D9E437319A274A8DA1E1970E0DE46A494C6FAD1466548887C`; packaged exe verified directly
+  (ui-strings PASS en/ja) and the FF4 pane looked at again (unchanged: "ARAM SNES S-DSP 12K / 64K (19%)",
+  loop Tick 0..6144).
 
 ## 189.8 Files / insertion points
 
