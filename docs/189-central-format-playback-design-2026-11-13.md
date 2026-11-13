@@ -1317,6 +1317,42 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   done:** the writer itself (profile-aware placement + `exportSd2SpcSequence` + the edited round-trip test) — that is the
   next increment, and it now has every measurement it needs.
 
+### 189.10.2 The Lufia (Neverland SPC700) hub adapter — why it is refused today and the exact plan
+
+**WHY THE REFUSAL EXISTS.** `hub::projectDocument` refuses `SourceDriver::LufiaSnes` by name (`document.cpp`): the
+Neverland SPC700 stream is a THIRD dialect (not AKAO, not N-SPC), its `Event::opcode` is the driver's own status byte,
+and several byte values that mean loop/volume commands to an AKAO reader are ordinary SHORT NOTES in this stream
+(`edit/loop_regions.cpp`, `edit/volume_lane.cpp`, `edit/slur_spans.cpp` all carry that warning). Projecting it with an
+AKAO walk would produce a confident, wrong score — exactly the class of defect this migration exists to remove. So the
+refusal is not an exception to "all inputs convert to the centre": it is the honest state of an INPUT ADAPTER that has
+not been written yet, and it names the missing piece instead of faking one.
+
+**WHAT ALREADY EXISTS (all measured, in-tree):** `codec::snes::decodeLufiaSpc` (SFC/S2C probes, canonical event
+categories and mnemonics, captured driver echo constants); `codec::snes::lufiaToAkao` (the playback bridge with the
+per-command laws: `$F1` volume, `$F2` pan, `$F6` detune, tempo law, LFO for L2); `play::buildLufiaSpcBankForImport`
+(a real AkaoBank: program map, perc rows, DIR/BRR samples); `edit::effectLanes`' Lufia walk (`deriveLufiaLanes`:
+volume/pan/echo/pitch and L2 vibrato); `LufiaSong::loopStartTick/loopEndTick` (the playlist loop law). There is also an
+honest OUTPUT story already: `lufia1`/`lufia2` are `PendingSnesOutputDriver` stubs, so a Lufia export says its native
+writer is pending and never falls back to FF7.
+
+**THE ADAPTER, AS A CHECKLIST (the next work item after the SD2 writer):**
+1. `core/src/hub/lufia_projection.cpp` + `core/include/akseq/hub/lufia_projection.h`, mirroring
+   `source_byte_projection.h`'s result shape (`HubScore`, `report`, `projected`).
+2. Notes/programs: canonical `Category::Note` events → `HubNote` (tick/key/duration); the Lufia bank's
+   `programMap` → `HubProgramChange` with the `psx:art:<N>` ids the planner expects (the bank is the SAME object the
+   player uses, so the plan and the audio agree).
+3. Tempo/meter: the bridge's own tempo law (`lufiaTempoPeriodFor`) rather than a second derivation.
+4. Level lanes: `edit::effectLanes`' Lufia walk → `HubControlPoint`s (volume/pan/reverb send) and, for L2,
+   `HubVibrato`; the same laws the bridge applies, so the lane cannot disagree with the audio.
+5. Loop: `LufiaSong::loopStartTick/loopEndTick` → `HubLoop` (kind from the playlist law), carried through
+   `DocumentProjectionOptions` when the caller has them.
+6. Echo: `sequence.snesEcho` (the decoder's captured driver constants) → `HubEchoState`, with its provenance string.
+7. NAMED GAPS (must be in the report, not omitted): ADSR commands are not converted by the bridge, so the envelope
+   lane is NOT projected; any `$FF`-family command the bridge drops stays named; the writer is pending by name.
+8. Wire `hub::projectDocument`'s Lufia case to the adapter, update the gate to open a `Lufia1SNES`/`Lufia2SNES` fixture
+   and assert notes/tracks/bank + the NAMED gaps, and only then let the shell's hub carrier be filled for Lufia. Until
+   this lands, the named refusal is the correct answer.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
