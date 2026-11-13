@@ -481,18 +481,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   (file sha256 `615289EA…`) to the previous package's — the tail changes sound, not the pane). **Next: the 4-point
   Gaussian interpolation table, then pitch modulation/noise, then the PSX plan wiring and P4/P5.**
 - **2026-11-13 21:30 — P3c-5 landed: the S-DSP's 4-point GAUSSIAN resampler replaces the linear approximation.**
-  `chip::snes::SdspGaussian` implements the chip's documented resampler from its 512-entry 12-bit coefficient table:
-  the four samples `[i-1, i, i+1, i+2]` are weighted by `(table[255-p], table[511-p], table[256+p], table[p])` and
-  summed `>> 11` (the weights sum to 2048, so DC is preserved), with `p = round(fraction*256)`. The table is DATA
-  copied verbatim from documented hardware material — SnesLab's "S-DSP/Gaussian Filter" page
-  (<https://sneslab.net/wiki/S-DSP/Gaussian_Filter>), attributed there to the fullsnes S-DSP chapter
-  (<https://problemkaputt.de/fullsnes.htm#snesapudspbrrpitch>) — and its own printed sample values are pinned by the
-  test (0, 58, 370, 374, 969, 1305), together with monotonicity, DC unity at every phase, the phase-to-sample
-  assignment (p=0 peaks on the current sample at ~0.637, p=255 on the next), symmetry, and the smoothing behaviour.
-  The engine reads the four samples through its loop wrap (clamped at a one-shot's ends), so the filter is continuous
-  across the loop seam. **Measured effect in the gate:** the SMRPG plan's PCM peak moved 31083 → **29711** and the
-  callback peak 24500 → **23433** (smoother and still inside full scale). **Verification:** `test_sdsp_gaussian`
-  **14/14**, `hub_planner` **186/186**, `gate_song_info` **31/31**, `tools/selftests_all.ps1` **20/20**.
+  `chip::snes::SdspGaussian` implements the chip's documented resampler from its 512-entry 12-bit coefficient table.
+  **The first version's kernel assignment was derived from the table's shape; the same day's fullsnes read
+  (docs/189 P3c-6) replaced it with the documented law and the exact arithmetic:** the four most recent 15-bit
+  samples `(new, old, older, oldest)` with `i` = bits 4..11 of the pitch counter, each product shifted `SAR 10`
+  individually, the sum shifted once more (`SAR 1`, 16→15 bit), and the window `[i-2, i-1, i, i+1]` (the chip's
+  one-sample group delay). The table remains DATA copied from documented hardware material — fullsnes's S-DSP
+  BRR/pitch chapter (<https://problemkaputt.de/fullsnes.htm#snesapudspbrrpitch>) and SnesLab's "S-DSP/Gaussian
+  Filter" page (<https://sneslab.net/wiki/S-DSP/Gaussian_Filter>) — and its own printed sample values are pinned by
+  the test (0, 58, 370, 374, 969, 1305), together with monotonicity, DC unity, the exact documented arithmetic
+  (`(100,200,300,400)` at phase 0 is exactly **199**, at phase 255 exactly **299**), the phase-to-sample assignment
+  and the smoothing behaviour. The engine reads the four samples through its loop wrap (clamped at a one-shot's
+  ends), so the filter is continuous across the loop seam. **Measured effect in the gate:** the SMRPG plan's PCM
+  peak 31083 → **28172** (rms 0.183) and the callback peak 24500 → **22003** (smoother and still inside full scale).
+  **Verification:** `test_sdsp_gaussian` **15/15**, `hub_planner` **189/189**, `gate_song_info` **31/31**,
+  `tools/selftests_all.ps1` **20/20**.
   **Named gap:** the kernel is evaluated on the host sample clock at the fractional position rather than reproducing
   the chip's 32 kHz sample pipeline (the chip's counter phase is approximated); that is stated in the chip header.
   **Next: pitch modulation/noise (the remaining S-DSP sound features), then the PSX plan-equivalence audit and the
@@ -502,6 +505,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `8B7ED3467DA96963B4C717709F14B1F993573137E69B14C9DE942EE5EA94F73E`; the packaged exe verified directly
   (ui-strings PASS en/ja; its Song Info screenshot is byte-identical (`615289EA…`) to the previous package's — the
   resampler changes sound, not the pane).
+- **2026-11-13 22:30 — P3c-6 landed: PMON (pitch modulation) and the exact documented Gaussian arithmetic.**
+  * **PMON**: S-DSP register `$2D` bits 1..7 modulate voice v's pitch by voice v-1's output. The law, from fullsnes
+    ("Pitch Modulation"): `Factor = OUTX(x-1)` (signed 16-bit), `Factor = (Factor SAR 4) + 0x400` (0.00..1.99),
+    `Step = (Step * Factor) SAR 10`, with `Step` in the chip's 14-bit pitch domain. The engine implements that,
+    per hardware slot order, using this frame's already-rendered OUTX(x-1). **Voice numbers now mean something:**
+    a note PREFERS its own plan track's slot (an S-DSP source's eight tracks are its eight voices), falling back to
+    any free slot and then to the steal rule — so `pmon` routing from the snapshot arrives at the right voices.
+    The snapshot's 128 DSP registers are now carried in the session material (`setSdspMaterial(aram, dirPage,
+    dspRegs)`), and `Playback::sdspPitchModulationMask()` hands `$2D & 0xFE` to the engine config. The gate's probe
+    now reports it (SMRPG measures **pmon 0x00** — that snapshot uses none; the feature is exercised by the
+    synthetic test instead of pretended on a song that does not use it). `hub_planner`'s PMON check proves the
+    SAME plan renders differently with the mask on (delta asserted non-trivial) and both notes still start.
+  * **Exact Gaussian arithmetic** per the same fullsnes chapter (see the P3c-5 correction above): documented window
+    and per-term `SAR 10` + final `SAR 1`, pinned on known inputs (199 / 299).
+  **Verification:** `test_sdsp_gaussian` **15/15**, `hub_planner` **189/189**, `gate_song_info` **31/31**,
+  `tools/selftests_all.ps1` **20/20**. **Next: the noise generator (NON/$3D) and the remaining S-DSP details, then
+  the PSX plan-equivalence audit and P4/P5.**
 
 ## 189.8 Files / insertion points
 

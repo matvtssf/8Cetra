@@ -75,6 +75,9 @@ struct SdspEngineConfig {
   // after it, as the hardware does). The final output SATURATES at ±1: a real eight-voice plan peaked at 3.79
   // before the output stage existed (docs/189 P3c-3).
   double masterVolume = 0.5;
+  // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's
+  // documented law (factor = (OUTX SAR 4) + 0x400; step = (step * factor) SAR 10). 0/bit0 are unused by the chip.
+  std::uint8_t pitchModulationMask = 0;
 };
 
 struct SdspEngineStatus {
@@ -139,6 +142,8 @@ class SdspEngine {
     int track = -1;  // the plan track this voice is sounding (for the VU strip)
     double position = 0.0;  // in decoded samples
     double step = 1.0;
+    double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
+    int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)
     double envelope = 0.0;  // 0..1
     double gain = 1.0;      // velocity x the track's volume control
     double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)

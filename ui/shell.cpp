@@ -6729,6 +6729,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   akseq::play::SdspEngineConfig config;
   config.sampleRate = 44100;
   config.masterVolume = 0.5;
+  config.pitchModulationMask = playback_.sdspPitchModulationMask();
   config.samples = std::move(samples);
   akseq::play::SdspEngine engine;
   std::string engineError;
@@ -6745,7 +6746,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   for (const float value : right) peak = std::max(peak, std::abs(static_cast<double>(value)));
   return QStringLiteral(
              "sdsp engine: %1 DIR sample(s), plan %2 track(s)/%3 note(s); %4 note(s) started, %5 missing, "
-             "%6 steal(s), peak %7 [%8]")
+             "%6 steal(s), peak %7, pmon 0x%8 [%9]")
       .arg(resolved)
       .arg(plan.tracks.size())
       .arg([&plan] {
@@ -6757,6 +6758,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
       .arg(engine.status().missingSamples)
       .arg(engine.status().notesStolen)
       .arg(peak)
+      .arg(QStringLiteral("%1").arg(static_cast<int>(playback_.sdspPitchModulationMask()), 2, 16, QLatin1Char('0')))
       .arg(programLine);
 }
 
@@ -20220,7 +20222,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // exercises exactly the material this session opened. The live audio path still renders through the Player
   // until the engine is wired into the callback.
   playback_.setSdspMaterial(std::vector<std::uint8_t>(spc.aram.begin(), spc.aram.end()),
-                            static_cast<int>(spc.dsp[0x5D]));
+                            static_cast<int>(spc.dsp[0x5D]),
+                            std::vector<std::uint8_t>(spc.dsp.begin(), spc.dsp.end()));
   // EVERY SUB-FAMILY ROUTE BELOW ENDS WITH THE SAME OFFER (the user's 2026-11-12 rule: EVERY input driver to
   // EVERY output driver, Impulse Tracker excepted). Each family's own open returns a bool; the cross-system
   // mapping ask happens once, here, after that open has put its target in force and loaded playback. It is

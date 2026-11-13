@@ -573,13 +573,18 @@ void triggerMetronomeClick(int sound);
   // by the shell at open so the S-DSP renderer can sound the session's own BRR samples. The LIVE audio path still
   // renders through the Player until the engine is wired into the callback; these accessors feed the check
   // readback that proves the route on a real document.
-  void setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage);
+  void setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage,
+                       std::vector<std::uint8_t> dspRegisters = {});
   void clearSdspMaterial();
   [[nodiscard]] bool hasSdspMaterial() const noexcept {
     return !sdspAram_.empty() && sdspDirectoryPage_ >= 0;
   }
   [[nodiscard]] const std::vector<std::uint8_t>& sdspAram() const noexcept { return sdspAram_; }
   [[nodiscard]] int sdspDirectoryPage() const noexcept { return sdspDirectoryPage_; }
+  // PMON (S-DSP $2D, bits 1..7): the snapshot's own pitch-modulation routing, handed to the engine's config.
+  [[nodiscard]] std::uint8_t sdspPitchModulationMask() const noexcept {
+    return sdspDspRegisters_.size() > 0x2D ? static_cast<std::uint8_t>(sdspDspRegisters_[0x2D] & 0xFE) : 0;
+  }
 
   // THE NATIVE S-DSP ENGINE, BUILT AT LOAD FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3). No PlayStation SPU
   // in the route: the document -> the one hub dispatch -> the target-neutral plan -> play::SdspEngine fed by the
@@ -906,6 +911,7 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> image_;
   std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
+  std::vector<std::uint8_t> sdspDspRegisters_;  // the snapshot's 128 DSP registers (PMON lives at $2D)
   std::unique_ptr<akseq::play::SdspEngine> sdspEngine_;  // built at load when the session has SPC material
   std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it (render thread only)
   std::atomic<bool> sdspRendererActive_{false};         // the live callback renders the engine, not the Player

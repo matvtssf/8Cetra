@@ -14,26 +14,29 @@ int SdspGaussian::table(int index) noexcept {
   return kSdspGaussianTable[static_cast<std::size_t>(std::clamp(index, 0, 511))];
 }
 
-std::int16_t SdspGaussian::interpolatePcm(int y0, int y1, int y2, int y3, int phase) noexcept {
-  const int p = std::clamp(phase, 0, kPhaseCount - 1);
-  const std::int64_t sum = static_cast<std::int64_t>(table(255 - p)) * y0 +
-                           static_cast<std::int64_t>(table(511 - p)) * y1 +
-                           static_cast<std::int64_t>(table(256 + p)) * y2 +
-                           static_cast<std::int64_t>(table(p)) * y3;
-  // The four weights sum to 2048 +- 1 (the table's ends reconstruct DC to within one count), so >>11 is the
-  // hardware's scaling. Clamp to the signed 16-bit output range.
-  const std::int64_t scaled = sum >> 11;
-  return static_cast<std::int16_t>(std::clamp<std::int64_t>(scaled, -32768, 32767));
+std::int16_t SdspGaussian::interpolatePcm(int oldest, int older, int old, int newest, int phase) noexcept {
+  const int i = std::clamp(phase, 0, kPhaseCount - 1);
+  // THE HARDWARE'S ARITHMETIC, term by term: each product is shifted right by 10 (SAR), the sum is shifted once
+  // more by 1 to convert the 16-bit result to the chip's 15-bit sample.
+  const std::int64_t sum = (static_cast<std::int64_t>(table(0xFF - i)) * oldest >> 10) +
+                           (static_cast<std::int64_t>(table(0x1FF - i)) * older >> 10) +
+                           (static_cast<std::int64_t>(table(0x100 + i)) * old >> 10) +
+                           (static_cast<std::int64_t>(table(i)) * newest >> 10);
+  const std::int64_t out = sum >> 1;
+  return static_cast<std::int16_t>(std::clamp<std::int64_t>(out, -16384, 16383));
 }
 
-double SdspGaussian::interpolate(double y0, double y1, double y2, double y3, double fraction) noexcept {
-  const double clampedFraction = std::clamp(fraction, 0.0, 1.0);
-  const int p = std::clamp(static_cast<int>(std::lround(clampedFraction * 256.0)), 0, kPhaseCount - 1);
-  const double weighted = static_cast<double>(table(255 - p)) * y0 +
-                          static_cast<double>(table(511 - p)) * y1 +
-                          static_cast<double>(table(256 + p)) * y2 +
-                          static_cast<double>(table(p)) * y3;
-  return weighted / 2048.0;
+double SdspGaussian::interpolate(double oldest, double older, double old, double newest,
+                                 double fraction) noexcept {
+  // The same kernel on the same integer window: round each sample to the chip's 15-bit domain, run the exact law,
+  // and convert back. Using one implementation guarantees the engine and the unit test cannot disagree.
+  const int i = std::clamp(static_cast<int>(std::floor(std::clamp(fraction, 0.0, 1.0) * 256.0)), 0,
+                           kPhaseCount - 1);
+  const auto quantise = [](double sample) {
+    return static_cast<int>(std::clamp(std::lround(sample), -16384L, 16383L));
+  };
+  return static_cast<double>(interpolatePcm(quantise(oldest), quantise(older), quantise(old),
+                                            quantise(newest), i));
 }
 
 }  // namespace akseq::chip::snes

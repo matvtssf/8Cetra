@@ -605,6 +605,49 @@ int main() {
     for (const float value : ringLeft) ringEnergy += std::abs(static_cast<double>(value));
     check(tailEngine.soundingVoiceCount() == 0 && tailEngine.status().notesEnded >= 1 && ringEnergy > 0.0,
           "sdsp: releaseAll rings the voices out through their release and ends them");
+
+    // PMON (docs/189 P3c-6): an S-DSP source's track N is voice N, so a note prefers its own track's slot and PMON
+    // bit 1 modulates voice 1 by voice 0's output. The mask must make an audible difference on the same plan.
+    HubScore pmonHub;
+    pmonHub.timing.ticksPerQuarter = 48;
+    pmonHub.timing.lengthTicks = 48;
+    pmonHub.timing.tempoMap = {{0, 120.0}};
+    HubTrack pmonTrack0;
+    pmonTrack0.id = 0;
+    pmonTrack0.endTick = 48;
+    pmonTrack0.programs = {{0, 0, "psx:art:0"}};
+    pmonTrack0.notes = {{0, 48, 60.0, 1.0}};
+    HubTrack pmonTrack1 = pmonTrack0;
+    pmonTrack1.id = 1;
+    pmonTrack1.notes = {{0, 48, 67.0, 1.0}};
+    pmonHub.tracks = {pmonTrack0, pmonTrack1};
+    pmonHub.instruments.push_back(instr);
+    pmonHub.samples.push_back(
+        HubSample{"psx:smp:0", "", "brr", 32000, 60, 0, 2048, HubSampleLoop{0, 0, false}, ""});
+    const akseq::play::HubSchedule pmonSchedule = akseq::play::scheduleFromHub(pmonHub);
+    SdspEngineConfig pmonConfig = config;
+    pmonConfig.pitchModulationMask = 0;
+    SdspEngine pmonOff;
+    std::string pmonOffError;
+    check(pmonOff.configure(pmonConfig, pmonSchedule, &pmonOffError), "sdsp: the unmodulated plan configures");
+    std::vector<float> offLeft(4410, 0.0f);
+    std::vector<float> offRight(offLeft.size(), 0.0f);
+    pmonOff.render(offLeft.data(), offRight.data(), offLeft.size());
+    pmonConfig.pitchModulationMask = 0x02;  // PMON bit 1: voice 1 modulated by voice 0
+    SdspEngine pmonOn;
+    std::string pmonOnError;
+    check(pmonOn.configure(pmonConfig, pmonSchedule, &pmonOnError), "sdsp: the PMON plan configures");
+    std::vector<float> onLeft(4410, 0.0f);
+    std::vector<float> onRight(onLeft.size(), 0.0f);
+    pmonOn.render(onLeft.data(), onRight.data(), onLeft.size());
+    double pmonDifference = 0.0;
+    for (std::size_t i = 0; i < onLeft.size(); ++i) {
+      pmonDifference = std::max(pmonDifference, std::abs(static_cast<double>(onLeft[i] - offLeft[i])));
+    }
+    check(pmonOff.status().notesStarted == 2 && pmonOn.status().notesStarted == 2 &&
+              pmonOn.status().missingSamples == 0 && pmonDifference > 0.001,
+          "sdsp: PMON bit 1 modulates voice 1 (the same plan's PCM changes; delta " +
+              std::to_string(pmonDifference) + ")");
     SdspEngineConfig hotConfig = config;
     hotConfig.masterVolume = 8.0;  // deliberately far past full scale: the stage must SATURATE, not overshoot
     SdspEngine hotEngine;

@@ -2554,16 +2554,19 @@ double Playback::bpmAtPlayhead() const {
 
 bool Playback::finished() const { return player_ != nullptr && player_->finished(); }
 
-void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage) {
+void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage,
+                              std::vector<std::uint8_t> dspRegisters) {
   // THE MATERIAL IS THE SNAPSHOT'S, NOT A DERIVED BANK (docs/189 P3c-3): ARAM and the DIR register travel
   // together, so a later open can never pair one snapshot's samples with another's directory page.
   sdspAram_ = std::move(aram);
   sdspDirectoryPage_ = directoryPage & 0xFF;
+  sdspDspRegisters_ = std::move(dspRegisters);
 }
 
 void Playback::clearSdspMaterial() {
   sdspAram_.clear();
   sdspDirectoryPage_ = -1;
+  sdspDspRegisters_.clear();
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
@@ -2620,6 +2623,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   akseq::play::SdspEngineConfig config;
   config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
   config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
+  config.pitchModulationMask = sdspPitchModulationMask();  // the snapshot's own PMON routing (docs/189 P3c-6)
   config.samples = std::move(samples);
   std::string engineError;
   if (!engine->configure(config, plan, &engineError)) return;

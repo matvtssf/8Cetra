@@ -318,11 +318,19 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
     ++status_.missingSamples;
     return;
   }
+  // PMON NEEDS VOICE NUMBERS, SO A NOTE PREFERS THE SLOT OF ITS OWN PLAN TRACK (an S-DSP source's eight tracks ARE
+  // its eight voices, docs/189 P3c-6); a dynamic target still falls back to any free slot, and then to the steal rule.
   Voice* target = nullptr;
-  for (Voice& voice : voices_) {
-    if (!voice.active) {
-      target = &voice;
-      break;
+  if (note.track >= 0 && static_cast<std::size_t>(note.track) < voices_.size() &&
+      !voices_[static_cast<std::size_t>(note.track)].active) {
+    target = &voices_[static_cast<std::size_t>(note.track)];
+  }
+  if (target == nullptr) {
+    for (Voice& voice : voices_) {
+      if (!voice.active) {
+        target = &voice;
+        break;
+      }
     }
   }
   if (target == nullptr) {
@@ -355,6 +363,9 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0);
   target->step = std::clamp(target->step, 1.0 / 64.0, 64.0);
+  // THE PMON BASE: samples advanced per S-DSP 32 kHz tick before modulation (the hardware's 14-bit pitch register).
+  target->baseStep32k = target->step * (config_.sampleRate / 32000.0);
+  target->slot = static_cast<int>(target - voices_.data());
   ++status_.notesStarted;
   if (note.defaultInstrument) ++status_.notesDefaultInstrument;
 }
@@ -448,9 +459,10 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   const std::size_t index = static_cast<std::size_t>(voice.position);
   const double fraction = voice.position - static_cast<double>(index);
   // THE S-DSP'S 4-POINT GAUSSIAN RESAMPLER (docs/189 P3c-5), replacing the stated linear approximation. The four
-  // samples are [i-1, i, i+1, i+2], read through the loop wrap (or clamped at a one-shot's ends), and the phase is
-  // the fractional position. It SMOOTHS rather than passing through the points, and it preserves DC - that is the
-  // hardware's own character, pinned by test_sdsp_gaussian.
+  // most recent samples are (oldest, older, old, newest) = [i-2, i-1, i, i+1] - the chip applies the kernel to the
+  // sample it is about to leave and the one arriving, with a one-sample group delay - read through the loop wrap
+  // (or clamped at a one-shot's ends). The phase is the fractional position; SdspGaussian performs the hardware's
+  // exact per-term shifted arithmetic.
   const auto sampleAt = [&sample](std::ptrdiff_t at) -> double {
     if (sample.pcm.empty()) return 0.0;
     std::ptrdiff_t indexAt = at;
@@ -466,10 +478,9 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     }
     return static_cast<double>(sample.pcm[static_cast<std::size_t>(indexAt)]);
   };
+  const std::ptrdiff_t at = static_cast<std::ptrdiff_t>(index);
   const double interpolated = akseq::chip::snes::SdspGaussian::interpolate(
-      sampleAt(static_cast<std::ptrdiff_t>(index) - 1), sampleAt(static_cast<std::ptrdiff_t>(index)),
-      sampleAt(static_cast<std::ptrdiff_t>(index) + 1), sampleAt(static_cast<std::ptrdiff_t>(index) + 2),
-      fraction);
+      sampleAt(at - 2), sampleAt(at - 1), sampleAt(at), sampleAt(at + 1), fraction);
   *value = static_cast<float>(interpolated / 32768.0);
   return true;
 }
@@ -483,14 +494,31 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
     float dryRight = 0.0f;
     float sendLeft = 0.0f;
     float sendRight = 0.0f;
-    for (std::size_t slot = 0; slot < voices_.size(); ++slot) {
+    // THE EIGHT VOICE OUTPUTS OF THIS FRAME, for PMON's OUTX(x-1) input (documents: fullsnes "Pitch Modulation"):
+    // voice v (PMON bit v) is pitched by voice v-1's output. Slots are processed in hardware voice order.
+    std::array<float, 8> outx{};
+    for (std::size_t slot = 0; slot < voices_.size() && slot < outx.size(); ++slot) {
       Voice& voice = voices_[slot];
       if (!voice.active) continue;
       updateEnvelope(voice);
       if (!voice.active) continue;
+      // PMON: Step' = (Step * ((OUTX(x-1) SAR 4) + 0x400)) SAR 10, with Step in the chip's 14-bit pitch domain.
+      // The previous voice's OUTX is this frame's already-rendered output, as the hardware's signal path shows.
+      double step = voice.step;
+      if ((config_.pitchModulationMask & (1u << slot)) != 0u && slot > 0) {
+        const int outxPrev = static_cast<int>(std::clamp(outx[slot - 1], -1.0f, 1.0f) * 16384.0f);
+        // SAR 4 on a signed value floors toward negative infinity, which is what an arithmetic shift does.
+        const int shifted = outxPrev >= 0 ? (outxPrev >> 4) : -(((-outxPrev) + 15) >> 4);
+        const int factor = std::clamp(shifted + 0x400, 0, 0x7FF);  // 0.00 .. 1.99
+        const int pitchRegister = std::clamp(
+            static_cast<int>(std::llround(voice.baseStep32k * 16384.0)), 0, 0x3FFF);
+        const int modulated = (pitchRegister * factor) >> 10;
+        step = (static_cast<double>(modulated) / 16384.0) * (32000.0 / config_.sampleRate);
+      }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;
       const float level = static_cast<float>(voice.envelope * voice.gain);
+      outx[slot] = level;
       const float leftValue = value * level * static_cast<float>(voice.panLeft);
       const float rightValue = value * level * static_cast<float>(voice.panRight);
       dryLeft += leftValue;
@@ -500,7 +528,7 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
         sendLeft += leftValue;
         sendRight += rightValue;
       }
-      voice.position += voice.step;
+      voice.position += step;
     }
     // THE OUTPUT STAGE (docs/189 P3c-3): the voice sum passes the main-volume gain (the engine's MVOL stand-in)
     // and the S-DSP's output SATURATES at full scale; the echo return is added after the main volume, as the

@@ -1,15 +1,21 @@
 // THE S-DSP 4-POINT GAUSSIAN COEFFICIENT TABLE, copied verbatim from the documented hardware table.
 //
-// SOURCE: SnesLab, "S-DSP/Gaussian Filter" (https://sneslab.net/wiki/S-DSP/Gaussian_Filter), a 512-entry table
-// of 12-bit unsigned values (0..1305), which that page attributes to the fullsnes S-DSP BRR/pitch chapter
-// (https://problemkaputt.de/fullsnes.htm#snesapudspbrrpitch). Copied as DATA, not as code; the table is a hardware
-// constant and this repository does not regenerate it from the documentation site at build time. Verified by
-// test_sdsp_gaussian against the page's own sampled values (0, 58, 370, 374, 969, 1305).
+// SOURCE: fullsnes, "4-Point Gaussian Interpolation" in the S-DSP BRR/pitch chapter
+// (https://problemkaputt.de/fullsnes.htm#snesapudspbrrpitch), whose 512-entry table of 12-bit unsigned values
+// (0..1305) this file reproduces; the same values are tabulated by SnesLab's "S-DSP/Gaussian Filter" page
+// (https://sneslab.net/wiki/S-DSP/Gaussian_Filter). Copied as DATA, not as code: the table is a hardware constant
+// and is not regenerated from the documentation at build time. Verified by test_sdsp_gaussian against the values
+// the documentation prints (0, 58, 370, 374, 969, 1305).
 //
-// INDEX USE (the kernel, SdspGaussian): with p in 0..255 and samples [i-1, i, i+1, i+2] the weights are
-// (table[255-p], table[511-p], table[256+p], table[p]) and the result is the weighted sum >> 11. That assignment
-// is SYMMETRIC (p <-> 255-p swaps the outer and inner pairs), sums to 2048 +- 1 (DC-unity), peaks on sample i
-// at p=0 and on sample i+1 at p=255, and is pinned by the test.
+// THE LAW (fullsnes, verbatim meaning): interpolation is applied to the 4 most recent 15-bit BRR samples
+// (new, old, older, oldest) with i = bits 4..11 of the pitch counter:
+//   out  = (gauss[0FFh-i] * oldest) SAR 10
+//   out += (gauss[1FFh-i] * older)  SAR 10
+//   out += (gauss[100h+i] * old)    SAR 10
+//   out += (gauss[000h+i] * new)    SAR 10
+//   out  = out SAR 1                    (16-bit result -> 15-bit sample)
+// That is the exact kernel SdspGaussian implements; the per-term shifts are part of the hardware arithmetic.
+
 #ifndef AKSEQ_CHIP_SNES_GAUSSIAN_TABLE_H
 #define AKSEQ_CHIP_SNES_GAUSSIAN_TABLE_H
 
