@@ -96,6 +96,15 @@ int main(int argc, char** argv) {
           "A: the badges follow the OUTPUT driver's chip, not the song's source", ff4.toStdString());
     check(contains(ff4, "title='DSP ECHO'"),
           "A: the reverb card names the S-DSP's effect under a SNES target", ff4.toStdString());
+    // THE ARAM FIGURES ARE THE PLAYBACK UNIT'S (docs/189 D189-5/D189-6): the ff4 target's declared engine (the
+    // S-DSP) has no renderer yet, so the session runs the PS1 SPU fallback and the budget number is that
+    // engine's real 512 KiB — not the S-DSP's 64 KiB destination figure. The declared engine and the fallback
+    // are named beside it, so the number stays attributable. The falsifier is the pre-split card: 64 KiB
+    // labelled with the target's chip while the Player was actually a 512 KiB PS1 SPU.
+    check(contains(ff4, "/512 ") && contains(ff4, "playbackDeclaredEngine=\"SNES S-DSP\"") &&
+              contains(ff4, "playbackFallback=1"),
+          "A: an ff4 target budgets the RUNNING PS1 SPU fallback (512 KiB) and names the declared S-DSP engine",
+          ff4.toStdString());
 
     // ---- THE N64 TARGET (user report 2026-11-12: "the Song Info tab is saying that the N64 drivers are
     // PlayStation 1 drivers (they're not)"). The badge branch knew SNES and the PS2 only, so the registry's

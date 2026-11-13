@@ -5218,12 +5218,15 @@ std::vector<std::string> MainWindow::transportReport() const {
     char limit[832];
     std::snprintf(limit, sizeof(limit),
                   "hardware limits: output target '%s' (chip %s, %d channel(s), %lld KiB ARAM); song %zu "
-                  "track(s); %s; ARAM figure %lld/%lld KiB; pane \"%s\"; state=%s",
-                  std::string(target.id).c_str(), std::string(akseq::config::driverChipLabel(target)).c_str(),
+                  "track(s); %s; ARAM figure %lld/%lld KiB; pane \"%s\"; state=%s; playback '%s' (declared "
+                  "'%s'%s)",
+                  std::string(target.id).c_str(), figures.playbackEngine.c_str(),
                   target.budget.channels,
-                  static_cast<long long>(target.budget.aramBytes) / 1024, seq_.tracks.size(), vu,
+                  static_cast<long long>(figures.limit) / 1024, seq_.tracks.size(), vu,
                   figures.used / 1024, figures.limit / 1024, readout.c_str(),
-                  state == 2 ? "OVER-LIMIT-RED" : state == 1 ? "NEAR-LIMIT-YELLOW" : "NORMAL");
+                  state == 2 ? "OVER-LIMIT-RED" : state == 1 ? "NEAR-LIMIT-YELLOW" : "NORMAL",
+                  figures.playbackEngine.c_str(), figures.playbackDeclaredEngine.c_str(),
+                  figures.playbackFallback ? ", PS1 SPU fallback" : "");
     out.push_back(limit);
     // AND WHAT THE EXPORT MODAL SAID, if an export has run this session (docs/87 §3). The merge report's own
     // per-track drop lines travel in `snesImportReport`; this is the modal's answer.
@@ -10351,18 +10354,11 @@ void MainWindow::refreshAramPane() {
   // copies these figures into `SongFacts` rather than deriving them — so the two cannot disagree, and the four
   // parts are the parts the pane draws.
   const AramFigures figures = aramFigures();
-  // THE CHIP LABEL COMES FROM THE DRIVER THE LIMIT CAME FROM. The budget and the chip label must agree with
-  // each other and with the driver, and `driverChipLabel` is the registry's single authority for the chip
-  // name — so both are taken from the one driver `aramFigures` used, never resolved a second time.
-  const akseq::config::MusicSystemDriver& driver = runningDriver();
-  // THE CHIP WORD FOLLOWS THE SESSION PROFILE WHEN ONE IS IN FORCE (an FFX song's ARAM pane must
-  // say PS2, the user's 2026-10-22 report — the limit above is the profile's 2 MB, so the label
-  // and the limit stay one computation).
-  const QString chip =
-      sessionProfile_
-          ? QString::fromUtf8(akseq::config::hardwareProfileLabel(*sessionProfile_).data(),
-                              static_cast<int>(akseq::config::hardwareProfileLabel(*sessionProfile_).size()))
-          : QString::fromLatin1(akseq::config::driverChipLabel(driver));
+  // THE PANE'S LABEL IS THE RUNNING PLAYBACK ENGINE (docs/189 D189-5/D189-6): the limit beside it is that
+  // engine's sample memory, so the two cannot describe different machines. It used to come from the output
+  // driver's chip word (or the session profile), which is how a 512 KiB playback window could be labelled as
+  // the Nintendo 64's own budget (docs/188 M4).
+  const QString chip = QString::fromStdString(figures.playbackEngine);
   transport_->setAramUsage(figures.used, figures.limit, figures.samples, figures.opcodes,
                            figures.driverRuntime, figures.echo, chip);
   // THE LIBRARY TOTAL AND WHAT THE SAMPLE FIGURE IS MADE OF go to the pane's hint, so the two figures are
@@ -23522,7 +23518,10 @@ std::vector<std::string> MainWindow::snesImportReport() const {
     // The registry's id and chip label are `string_view`s, so they are materialised before `snprintf` --
     // `%s` on a view is a wrong-argument warning here, and warnings are the bar.
     const std::string budgetId(budget.id);
-    const std::string chip(akseq::config::driverChipLabel(budget));
+    // THE ENGINE THE LIMIT BELONGS TO IS THE PLAYBACK UNIT, not the output row's chip word (docs/189
+    // D189-5/D189-6): `fig.playbackEngine` is the RUNNING engine, and the declared engine + fallback flag travel
+    // in the sentence below so a reader can see when the running engine stands in for an unbuilt one.
+    const std::string chip(fig.playbackEngine);
     std::string bankLabel("none");
     if (const auto bank = playback_.bank(); bank != nullptr && !bank->empty()) {
       bankLabel = playback_.bankName();
@@ -23530,11 +23529,12 @@ std::vector<std::string> MainWindow::snesImportReport() const {
     std::snprintf(buf, sizeof(buf),
                   "snes-aram: %lld KiB used of %lld KiB limit (songSamples %lld + opcodes %lld + driver %lld "
                   "+ echo %lld); limit from '%s' (%s), %d channel(s), %d track(s); session driver '%s', song "
-                  "driver '%s'",
+                  "driver '%s'; playback '%s' (declared '%s'%s)",
                   (fig.used + 512) / 1024, (fig.limit + 512) / 1024, (fig.samples + 512) / 1024,
                   (fig.opcodes + 512) / 1024, (fig.driverRuntime + 512) / 1024, (fig.echo + 512) / 1024,
                   budgetId.c_str(), chip.c_str(), budget.budget.channels, budget.budget.maxTracks,
-                  currentDriverId_.c_str(), driverId_.c_str());
+                  currentDriverId_.c_str(), driverId_.c_str(), fig.playbackEngine.c_str(),
+                  fig.playbackDeclaredEngine.c_str(), fig.playbackFallback ? ", PS1 SPU fallback" : "");
     out.push_back(buf);
     // THE SAMPLE TERM IN FULL, because this is the figure the user's rule is about and a single KiB number
     // cannot show whether it is the song's set or the library's: the bank's total, the whole bank's articulation
@@ -29411,11 +29411,21 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   //    travels with the number so the chip label cannot be read from a second, differently-resolved driver.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   figures.outputDriverId = driver.id;
-  // THE LIMIT FOLLOWS THE SESSION PROFILE WHEN ONE IS IN FORCE (an FFX song plays on the PS2
-  // profile's 2 MB, and the pane must show that budget rather than the export target's 512 KiB —
-  // the user's 2026-10-22 ARAM report).
-  figures.limit = static_cast<long long>(sessionProfile_ ? sessionProfile_->aramBytes
-                                                        : driver.budget.aramBytes);
+  // THE LIMIT IS THE PLAYBACK UNIT'S SAMPLE MEMORY (docs/189 D189-5/D189-6, 2026-11-13). The selected output
+  // driver DECLARES an engine; while that engine's renderer is not built the session runs the PS1 SPU fallback,
+  // and the ceiling that actually constrains the resident samples is the RUNNING engine's. Reading the target
+  // row's `budget.aramBytes` here let the N64 pane print the PS1's 512 KiB as Nintendo's own number (docs/188
+  // M4). The session profile is no longer consulted either: playback follows the OUTPUT driver, so an FFX song
+  // exported to ff9 plays, and budgets, on the ff9 engine. 0 means "no fixed ceiling"; the ARAM meters already
+  // render that as an empty trough (AramMeter's documented zero-limit state) rather than as "0 KiB free".
+  {
+    const akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(
+        akseq::config::playbackProfileForDriver(std::string(driver.id)));
+    figures.limit = static_cast<long long>(playback.running.sampleBytes);
+    figures.playbackEngine = std::string(playback.running.engineLabel);
+    figures.playbackDeclaredEngine = std::string(playback.declared.engineLabel);
+    figures.playbackFallback = playback.fallback;
+  }
   // 2. THE SAMPLES THE LOADED SONG USES, resolved live through the driver's own table.
   aramFillSamples(figures);
   // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.

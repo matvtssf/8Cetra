@@ -1420,6 +1420,14 @@ class MainWindow : public QMainWindow {
     // cannot be taken from a second, differently-resolved driver and describe a different machine from the
     // number beside it.
     std::string outputDriverId;
+    // THE PLAYBACK UNIT THESE FIGURES BELONG TO (docs/189 D189-5/D189-6, 2026-11-13): the engine ACTUALLY
+    // sounding the session in this build, the engine the selected output driver declares, and whether the
+    // running one is the PS1 SPU fallback. `limit` is the RUNNING engine's sample memory (0 = no fixed
+    // ceiling), so no surface can show one machine's ceiling as another's — the N64 pane printing the PS1's
+    // 512 KiB (docs/188 M4) is the defect this field exists to make impossible. Untranslated engine names.
+    std::string playbackEngine;
+    std::string playbackDeclaredEngine;
+    bool playbackFallback = false;
     // WHAT THE SAMPLE FIGURE IS MADE OF, so the report can show which quantity it is rather than a bare number:
     // the distinct articulations the song's programs select, the bank's own articulation count, how many
     // distinct programs the sequence changes to, and how many of those select nothing (percussion and noise

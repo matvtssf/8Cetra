@@ -195,6 +195,19 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   pins that an N64 target names both engines and no longer renders an N64-labelled sample-memory total.
   **Next: P0c** — the transport/ribbon ARAM pane and the Song List tiles read the same running-playback answer
   (they still read `MusicSystemDriver::budget`), then **P1** (renderer wrapper).
+- **2026-11-13 05:25** — **P0c landed**: `aramFigures()` is now the single source of the playback budget — it
+  takes the limit from `runningPlaybackFor(playbackProfileForDriver(runningDriver().id))` (the RUNNING engine's
+  `sampleBytes`; 0 means no fixed ceiling) and carries `playbackEngine`/`playbackDeclaredEngine`/
+  `playbackFallback`. The ribbon ARAM pane's label and the `hardware limits` / `snes-aram` report lines name the
+  running engine (the session-profile/`driverChipLabel` coupling is gone from this path). Visible consequence:
+  an SFC/N64/IT target session now shows the PS1 SPU fallback's real 512 KiB with the label **"PS1 SPU"**
+  (screenshot `scratch/hub-rework/aram-pane2.png`, SMRPG session: "ARAM PS1 SPU 10K / 512K (2%)", previously
+  "SNES/SFC … 10K / 64K") until that engine's renderer exists; `gate_song_info` pins the ff4 target at `/512`
+  with `playbackDeclaredEngine="SNES S-DSP"` and `playbackFallback=1`. Affected tests re-run and green:
+  `gate_song_info`, `ffx_hardening`, `driver_registry`, `player_dynamic_alloc`. **Next: P1** — the
+  `play::Renderer` boundary: lift the PS1 SPU core out of the Player behind an interface with byte-identical
+  render pins, and make `loadPlaybackSequence` select the engine from the OUTPUT driver's profile (the
+  source-selected reverb switches are the M3 coupling docs/188 measured).
 
 ## 189.8 Files / insertion points
 
