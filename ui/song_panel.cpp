@@ -407,7 +407,10 @@ void SongPanel::build() {
   // "{value} bpm" above the value the code sets separately (`kpiTempoValue_->setText(number)`). The
   // catalog's plain-text tempo caption is the right key, and it already exists.
   makeKpiTile("insert.tempo.bpm", &kpiTempoValue_, &kpiTempoUnit_, "song.kpi.tempo.sub");
-  makeKpiTile("driver.score.tracks", &kpiTracksValue_, nullptr, "song.kpi.tracks.sub");
+  if (QFrame* tracksTile =
+          makeKpiTile("driver.score.tracks", &kpiTracksValue_, nullptr, "song.kpi.tracks.sub")) {
+    kpiTracksSub_ = tracksTile->findChild<QLabel*>(QStringLiteral("songKpiSub"));
+  }
   makeKpiTile("song.tracks", &kpiNotesValue_, nullptr, "song.kpi.notes.sub");
 
   mainCol->addLayout(kpiRow);
@@ -740,7 +743,7 @@ void SongPanel::build() {
   polyphonyVal_ = new QLabel(loopBody);
   polyphonyVal_->setObjectName(QStringLiteral("songMonoValue"));
   polyphonyVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(loopBodyLayout, "song.row.polyphony", polyphonyVal_);
+  addCardDetailRow(loopBodyLayout, "song.row.polyphony", polyphonyVal_, {}, &polyphonyRowLabel_);
 
   docStateVal_ = new QLabel(loopBody);
   docStateVal_->setObjectName(QStringLiteral("songMonoValue"));
@@ -1114,21 +1117,30 @@ void SongPanel::refresh() {
   // from. The Player configures the SPU2 from the TARGET (`useSpu2Reverb`, keyed on the playback
   // target id), so the card keys on the same id.
   if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
-    // THE NINTENDO 64 SESSION RUNS THE SOURCE ENGINE'S OWN REVERB (docs/171 §171.3): a cleanroom simulation
-    // of the AL aux bus (SM64's 17 session presets, Zelda64's sReverbSettings table), with the preset derived
-    // from the song's own ReverbType commands. Naming the PS1 SPU preset here - which is what the generic
-    // branch below did - described a machine that is not making the sound; the card says which unit IS, and
-    // the preset dropdown is disabled because the N64 preset is the song's, not a global choice.
+    // THE NINTENDO 64 SESSION RUNS THE SOURCE ENGINE'S OWN REVERB (docs/171 §171.3, docs/187): a cleanroom
+    // simulation of the AL aux bus whose rows come from the game's own tables (SM64 `gAudioSessionPresets`,
+    // Zelda64 `sReverbSettings`), not the PS1 SPU preset the generic branch below would name. The user,
+    // 2026-11-12: the two rows said "—", "not very informative" — they now carry the engine's actual delay
+    // line and ring buffer, the algorithm facts, and what the loaded song's STREAM asks for. The preset
+    // control is disabled because which scene preset the game selects is game state, not a user choice here;
+    // its tooltip names the decompiled table the numbers came from.
     reverbButton_->setText(facts_.n64ReverbText);
-    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("song.row.reverb.preset.hint")));
-    reverbDelayVal_->setText(QStringLiteral("—"));
-    reverbBufferVal_->setText(QStringLiteral("—"));
+    reverbButton_->setToolTip(facts_.n64ReverbCitation.isEmpty()
+                                  ? QString::fromStdString(akseq::loc::tr("song.row.reverb.preset.hint"))
+                                  : facts_.n64ReverbCitation);
+    reverbDelayVal_->setText(facts_.n64ReverbDelayText.isEmpty() ? QStringLiteral("—")
+                                                                : facts_.n64ReverbDelayText);
+    reverbBufferVal_->setText(facts_.n64ReverbBufferText.isEmpty() ? QStringLiteral("—")
+                                                                  : facts_.n64ReverbBufferText);
     reverbButton_->setEnabled(false);
     if (reverbModeLabel_ != nullptr) {
       // THE UNIT THAT IS SOUNDING, not the SPU2's word: the N64 session runs the source engine's AL aux
       // bus, so the processing-mode row must not say "Per-core SPU2 Hardware Reverb" (which is what the
-      // generic branch wrote here before).
-      reverbModeLabel_->setText(QStringLiteral("N64 AL aux-bus reverb (source engine simulation)"));
+      // generic branch wrote here before). It now carries the real feedback/leak/filter numbers and the
+      // song's carried sends.
+      reverbModeLabel_->setText(facts_.n64ReverbModeText.isEmpty()
+                                    ? QStringLiteral("N64 AL aux-bus reverb (source engine simulation)")
+                                    : facts_.n64ReverbModeText);
     }
   } else if (facts_.currentDriverId == QStringLiteral("ffx")) {
     // THE SONG'S OWN ROOM, not one fixed room for every FFX song: the driver selects a preset per song
@@ -1245,6 +1257,27 @@ void SongPanel::refresh() {
 
   docStateVal_->setText(QString::fromStdString(
       akseq::loc::tr(facts_.dirty ? "song.value.doc.modified" : "song.value.doc.clean")));
+
+  // THE CHANNEL-MODEL WORDS LAST, after every value is in: the user's 2026-11-12 point was that the N64 has
+  // two hardware output channels and mixes in software, so this pane must not caption a software-channel
+  // budget "Hardware channels allocated".
+  applyChannelModelWords();
+}
+
+// Two static catalogue labels are worded by the DRIVER, not by the song: the Tracks tile's subtitle and the
+// Playback card's polyphony row. The console rows keep the catalogue's hardware words; the N64 and Impulse
+// Tracker rows name software channels (registry: `driverChannelsAreSoftware`). Called from `refresh()` so a
+// driver change, a language switch and a load all settle to the same words.
+void SongPanel::applyChannelModelWords() {
+  const bool software = facts_.softwareChannels;
+  if (kpiTracksSub_ != nullptr) {
+    kpiTracksSub_->setText(QString::fromStdString(
+        akseq::loc::tr(software ? "song.kpi.tracks.sub.software" : "song.kpi.tracks.sub")));
+  }
+  if (polyphonyRowLabel_ != nullptr) {
+    polyphonyRowLabel_->setText(QString::fromStdString(
+        akseq::loc::tr(software ? "song.row.polyphony.software" : "song.row.polyphony")));
+  }
 }
 
 // THE S-DSP ECHO ROWS' CONTENT AND VISIBILITY, ONE PLACE.
@@ -1452,7 +1485,19 @@ QString SongPanel::summary() const {
           .arg(facts_.aramSongArticulations)
           .arg(facts_.aramBankArticulations) +
       QStringLiteral(" unmappedPrograms=%1").arg(facts_.aramUnmappedPrograms);
-  const QString reverb = QStringLiteral(" reverbType=%1").arg(facts_.reverbType);
+  // THE N64 REVERB'S RENDERED NUMBERS ride in the readback too (user report 2026-11-12: the delay/buffer
+  // rows were dashes). Rows, not facts: the strings below are what `setFacts` actually put on the labels.
+  const QString reverb =
+      facts_.n64ReverbText.isEmpty()
+          ? QStringLiteral(" reverbType=%1").arg(facts_.reverbType)
+          : QStringLiteral(" reverbType=%1 n64Reverb=\"%2\" n64Delay=\"%3\" n64Buffer=\"%4\"")
+                .arg(facts_.reverbType)
+                .arg(facts_.n64ReverbText, facts_.n64ReverbDelayText, facts_.n64ReverbBufferText);
+  // THE CHANNEL-MODEL WORD AS RENDERED, so `--selftest-n64` can prove the N64 pane says software channels
+  // (user, 2026-11-12) rather than only that the fact was set: read from the built tile's subtitle label.
+  const QString channelWord =
+      QStringLiteral(" channelWord=\"%1\"")
+          .arg(kpiTracksSub_ != nullptr ? kpiTracksSub_->text() : QStringLiteral("-"));
   const QString derived =
       QStringLiteral(" lengthSeconds=%1 bpm=%2 loop=%3 dirty=%4 title=\"%5\"")
           .arg(QString::number(facts_.lengthSeconds, 'f', 2))
@@ -1460,7 +1505,8 @@ QString SongPanel::summary() const {
           .arg(facts_.hasLoop ? QStringLiteral("%1..%2").arg(facts_.loopStart).arg(facts_.loopEnd)
                               : QStringLiteral("-"))
           .arg(facts_.dirty ? 1 : 0)
-          .arg(facts_.title);
+          .arg(facts_.title) +
+      channelWord;
   // ---- THE IMPORT NOTE, REPORTED BY ITS RENDERED STATE RATHER THAN BY ITS MODEL ---------------------
   //
   // `--report` is how a script reads this pane, and for the import note the question is not "was the

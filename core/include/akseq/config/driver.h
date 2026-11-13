@@ -718,11 +718,20 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // hardware, not a game, because the ABI is detected structurally from the set/ROM tables. Playback is
     // the PlayStation SPU model like every non-PSX source (the used VADPCM samples are transcoded to PSX
     // ADPCM and uploaded to SPU ARAM), so the budget carries the PSX playback figures — the NDS rows'
-    // precedent; the source's own sample bytes are reported by the import's diagnostics. 16 channels x 4
-    // layers flatten to at most 64 model tracks; the source engine has 16 fixed channels and no AKAO
-    // legato/multisample/priority mechanisms, so those flags stay false. It is BOTH a source and a target
-    // (sequence writer + anchor passthrough output drivers), so the same-id rule points an N64 session at
-    // its own writer.
+    // precedent; the source's own sample bytes are reported by the import's diagnostics.
+    //
+    // WHAT THE SOURCE ENGINE'S "CHANNELS" REALLY ARE (measured, docs/166 §4.1/§4.2/§4.4 and the game
+    // session_config.c tables; docs/187): each sequence player has 16 channels x up to 4 layers, so a player
+    // addresses 64 monophonic /virtual/ lanes, and the layer policy imports all of them (maxModelTracks 64).
+    // The number of SIMULTANEOUS sounding notes is the engine's note pool: SM64's default audio spec is 16
+    // notes, OoT/MM's is 24 (a few OoT specs 22/23/16). The sequence players differ too: 3 in SM64, 4 in
+    // OoT, 5 in MM (gAudioSpecs). 16 here is therefore the SOURCE's per-player channel count and the N64
+    // WRITER's track ceiling (its writer emits one channel + one layer per model track), NOT the import's
+    // lane count — the Song Info row notes that difference rather than pretending 16 is a track total. The
+    // engine mixes in software and feeds one stereo pair (2 hardware output channels), so this row is a
+    // software-channel model (`driverChannelsAreSoftware`). No AKAO legato/multisample/priority mechanisms
+    // exist, so those flags stay false. It is BOTH a source and a target (sequence writer + anchor
+    // passthrough output drivers), so the same-id rule points an N64 session at its own writer.
     //
     // PROMOTED Future -> Current (2026-11-10, docs/171 §171.6): the condition this comment used to set —
     // "until the shipped open path plays a user ROM/extracted set end to end" — is met and measured. The
@@ -818,6 +827,30 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"it", "driver.title.it", AkaoVersion::ImpulseTracker, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {64, 512u * 1024u, 64}, false, false, false, false, false},
 };
+
+// =============================================================================
+// SOFTWARE-MIXED CHANNELS vs HARDWARE VOICES
+// =============================================================================
+//
+// WHICH DRIVERS OWN THEIR "CHANNELS" IN SOFTWARE, with only a stereo pair of hardware outputs. The console
+// rows name hardware VOICES (the SPU's 24, the S-DSP's 8, the 2A03's 5); the N64's AudioSeq engine and
+// Impulse Tracker both mix in software, so their channel count is a software-channel budget and the machine
+// itself has two output channels. The user, 2026-11-12: *"technically the N64 has only 2 hardware output
+// channels and everything's software processed so should we update that?"* — the UI's "16 hardware
+// channels" was wrong on both halves of that sentence. This is a fact about the DRIVER's channel model, not
+// about a song, and it lives here so every surface that prints it asks one question instead of writing an id
+// list (the drift docs/177 measured).
+[[nodiscard]] constexpr bool driverChannelsAreSoftware(const MusicSystemDriver& driver) noexcept {
+  return driver.akaoVersion == AkaoVersion::N64Mml || driver.akaoVersion == AkaoVersion::ImpulseTracker;
+}
+
+// THE HARDWARE OUTPUT CHANNELS a driver's unit feeds. 2 for the software mixers above (one stereo pair);
+// 0 for the console rows, where the number the UI quotes is a hardware VOICE count — calling that an output
+// channel would be a different lie. A caller that prints "2 hardware output channels" asks this, never a
+// literal.
+[[nodiscard]] constexpr int driverHardwareOutputChannels(const MusicSystemDriver& driver) noexcept {
+  return driverChannelsAreSoftware(driver) ? 2 : 0;
+}
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
 // dialog, the Song tab and a settings file that names a driver that no longer exists.

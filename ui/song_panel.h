@@ -72,11 +72,21 @@ struct SongFacts {
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;
-  // THE N64 SESSION'S OWN REVERB (docs/171 §171.3): the Player runs a cleanroom simulation of the source
-  // engine's AL aux bus (SM64's 17 session presets / Zelda64's sReverbSettings), not the PS1 SPU preset. The
-  // card names that unit and where its preset comes from; a PS1 preset number would name a machine that is
-  // not making the sound. Empty for every non-N64 session, so no other row changes.
+  // THE N64 SESSION'S OWN REVERB (docs/171 §171.3, filled with the engine's real table numbers per the
+  // user's 2026-11-12 report: "it says reverb delay line - and delay line buffer size - (not very
+  // informative)"). The Player runs a cleanroom simulation of the source engine's AL aux bus (SM64's 17
+  // session presets / Zelda64's sReverbSettings), not the PS1 SPU preset; these strings carry that unit's
+  // preset name, its delay line, its ring-buffer size and the algorithm facts (feedback/leak/low-pass) plus
+  // what the SONG's own stream carries (per-channel reverb sends). Empty for every non-N64 session, so no
+  // other row changes.
   QString n64ReverbText;
+  QString n64ReverbDelayText;
+  QString n64ReverbBufferText;
+  QString n64ReverbModeText;
+  // THE DECOMPILED TABLE the numbers came from (play::N64ReverbPreset::citation), shown as the preset
+  // control's tooltip: the user asked WHERE the reverb data comes from, and a tooltip that names
+  // `sReverbSettings[N]` in the game's session_config.c answers it without cluttering the card.
+  QString n64ReverbCitation;
   // THE S-NES S-DSP ECHO STATE (docs/132 §2.6a), carried straight off the loaded document. The PS1 reverb is
   // one preset index (`reverbType` above); the Super Famicom echo is a different unit with its own EDL/EFB/
   // EVOL/EON/FIR registers. `present == false` for every PlayStation source, so nothing in the PS1 rows
@@ -84,6 +94,11 @@ struct SongFacts {
   // number would name a machine that is not making the sound.
   akseq::codec::akao::SnesEchoState snesEcho;
   int maxTracks = 0;               // the driver's limit
+  // THE RUNNING DRIVER'S CHANNEL MODEL (config/driver.h `driverChannelsAreSoftware`): true for the N64/IT
+  // software mixers, whose channel budget is software voices over a stereo pair. Words the Tracks tile's
+  // subtitle and the Playback card's polyphony row (user, 2026-11-12: the N64 pane said "Hardware channels
+  // allocated" and "Hardware Polyphony" while showing a software-channel budget).
+  bool softwareChannels = false;
   double lengthSeconds = 0.0;
   double bpm = 0.0;
   bool hasLoop = false;
@@ -133,6 +148,10 @@ class SongPanel : public QWidget {
   void build();
   void applyStyle();
   void refresh();
+  // Re-word the two rows whose WORD depends on the running driver's channel model (the Tracks tile's
+  // subtitle and the Playback card's polyphony row): called at the end of `refresh`, after every other row is
+  // filled, so a software mixer says "Software channels" where a console row says "Hardware channels".
+  void applyChannelModelWords();
   // Re-word the four labels that carry the song-level effect's name (card title, preset row, delay-line row,
   // processing-mode row) and the preset button's tooltip. Separate from `setEffectName` because `retranslate`
   // must re-apply them after the locale-keyed labels are re-resolved.
@@ -166,6 +185,13 @@ class SongPanel : public QWidget {
   QLabel* kpiTempoValue_ = nullptr;
   QLabel* kpiTempoUnit_ = nullptr;
   QLabel* kpiTracksValue_ = nullptr;
+  // THE TRACKS TILE'S SUBTITLE AND THE PLAYBACK CARD'S POLYPHONY ROW ARE WORDED FROM THE DRIVER'S CHANNEL
+  // MODEL (`SongFacts::softwareChannels`): a software mixer shows "Software channels allocated" / "Software
+  // Polyphony", the console rows keep the hardware words. Stored so `applyChannelModelWords` (run from
+  // refresh() and again from retranslate() after its catalog walk) can re-word them without a second
+  // catalogue key map.
+  QLabel* kpiTracksSub_ = nullptr;
+  QLabel* polyphonyRowLabel_ = nullptr;
   QLabel* kpiNotesValue_ = nullptr;
 
   // Sound Engine Driver Card

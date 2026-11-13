@@ -715,6 +715,12 @@ void SongListDialog::updateCatalogInfoRow(int row) {
             .arg(driver->budget.channels)
             .arg(QString::fromStdString(akseq::loc::tr(
                 "song.channels.of", {{"count", std::to_string(driver->budget.channels)}}))));
+    // THE TILE'S WORD FOLLOWS THE DRIVER'S CHANNEL MODEL (config/driver.h): the N64 and Impulse Tracker rows
+    // mix in software and feed one stereo pair, so "HARDWARE CHANNELS 16" would repeat the user's 2026-11-12
+    // complaint in a second surface. The console rows keep the hardware-voice caption.
+    infoRow(Field::Channels).caption->setText(QString::fromStdString(akseq::loc::tr(
+        akseq::config::driverChannelsAreSoftware(*driver) ? "driver.score.channels.software"
+                                                          : "driver.score.channels")));
     // A SOURCE THAT COULD ONLY NAME ITS DRIVER ID (a probe that read no title) would otherwise print
     // "ff5" as the GAME. The registry's localized title is the same game, so it is the honest label.
     if (catalog_.sourceName == driverId) {
@@ -725,6 +731,8 @@ void SongListDialog::updateCatalogInfoRow(int row) {
     infoRow(Field::Akao).value->setText(QString());
     infoRow(Field::Tracks).value->setText(QString());
     infoRow(Field::Channels).value->setText(QString());
+    infoRow(Field::Channels).caption->setText(
+        QString::fromStdString(akseq::loc::tr("driver.score.channels")));
   }
 
   // THE ADDRESS ROWS ARE LABELLED BY WHAT THE NUMBER IS (the ROM modes' own rule): a cartridge offset
@@ -914,11 +922,16 @@ void SongListDialog::onRowChanged(int row) {
               .arg(driver->budget.channels)
               .arg(QString::fromStdString(akseq::loc::tr(
                   "song.channels.of", {{"count", std::to_string(driver->budget.channels)}}))));
+      infoRow(Field::Channels).caption->setText(QString::fromStdString(akseq::loc::tr(
+          akseq::config::driverChannelsAreSoftware(*driver) ? "driver.score.channels.software"
+                                                            : "driver.score.channels")));
     } else {
       infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr("driver.unknown")));
       infoRow(Field::Akao).value->setText(QString());
       infoRow(Field::Tracks).value->setText(QString());
       infoRow(Field::Channels).value->setText(QString());
+      infoRow(Field::Channels).caption->setText(
+          QString::fromStdString(akseq::loc::tr("driver.score.channels")));
     }
     // THE ECHO READOUT STAYS ENGLISH BY DECISION, and it is the qualified kind of "English": EDL, EFB and
     // EVOL are the S-DSP's own echo register names (echo delay, echo feedback, echo volume), the same
@@ -977,6 +990,9 @@ void SongListDialog::onRowChanged(int row) {
                 QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
             infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
             infoRow(Field::Channels).value->setText(QString::number(driver->budget.channels));
+            infoRow(Field::Channels).caption->setText(QString::fromStdString(akseq::loc::tr(
+                akseq::config::driverChannelsAreSoftware(*driver) ? "driver.score.channels.software"
+                                                                  : "driver.score.channels")));
           }
           // NO 2A03 OUTPUT DRIVER EXISTS YET, so an NES cartridge's own default target is the lowest one,
           // ff7 — the same rule `Mode::Nes` rows apply above, kept here so a folder row and a ROM-mode row
@@ -1054,6 +1070,9 @@ void SongListDialog::onRowChanged(int row) {
                         .arg(sourceRow->budget.channels)
                         .arg(QString::fromStdString(akseq::loc::tr(
                             "song.channels.of", {{"count", std::to_string(sourceRow->budget.channels)}}))));
+                infoRow(Field::Channels).caption->setText(QString::fromStdString(akseq::loc::tr(
+                    akseq::config::driverChannelsAreSoftware(*sourceRow) ? "driver.score.channels.software"
+                                                                         : "driver.score.channels")));
               }
               if (const auto* target = akseq::driver::outputTargetForSource(sourceId);
                   target != nullptr) {
@@ -1435,12 +1454,24 @@ void SongListDialog::refreshDriverNote() {
     return;
   }
   const int channels = d->budget.channels;
-  const std::string version(akseq::config::akaoVersionName(d->akaoVersion));
+  // THE VERSION STRING CARRIES ITS OWN NAMING (`akaoVersionDisplayName`): "AKAO VERSION_3_2" for the PS1
+  // generations, "SNES AKAO V3" / "NES 2A03" / "N64 MML (AUDIOSEQ)" / "IMPULSE TRACKER IT2" for the rest.
+  // The old template prefixed "AKAO " to the BARE name, so an N64 row read "AKAO N64 MML (AUDIOSEQ)" — the
+  // user, 2026-11-12: "Akao should not be used." (The N64's engine is Nintendo's Audioseq interpreter; it is
+  // not an AKAO driver in either series, and the registry's own comment says so.)
+  const std::string version(akseq::config::akaoVersionDisplayName(d->akaoVersion));
+  // AND THE CHANNEL WORD FOLLOWS THE DRIVER'S CHANNEL MODEL (config/driver.h): the N64 and Impulse Tracker
+  // rows own their channels in software and feed one stereo pair (2 hardware output channels); the console
+  // rows count hardware voices. The user's second half, 2026-11-12: "technically the N64 has only 2 hardware
+  // output channels and everything's software processed so should we update that?"
+  const bool softwareChannels = akseq::config::driverChannelsAreSoftware(*d);
   driverNote_->setText(
       d->status == akseq::config::DriverStatus::Current
           ? QString::fromStdString(akseq::loc::tr(
-                "newsong.driver.playable",
-                {{"channels", std::to_string(channels)}, {"version", version}}))
+                softwareChannels ? "newsong.driver.playable.sw" : "newsong.driver.playable.hw",
+                {{"channels", std::to_string(channels)},
+                 {"outputs", std::to_string(akseq::config::driverHardwareOutputChannels(*d))},
+                 {"version", version}}))
           : QString::fromStdString(akseq::loc::tr(
                 "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
 

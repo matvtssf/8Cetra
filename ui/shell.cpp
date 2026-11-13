@@ -5781,6 +5781,9 @@ void MainWindow::refreshSongPanel() {
     const akseq::config::MusicSystemDriver& running = runningDriver();
     facts.channelsBudget = running.budget.channels;
     facts.maxTracks = running.budget.maxTracks;
+    // Which WORD the channel figures take: the console rows count hardware voices, the N64/IT rows own their
+    // channels in software over a stereo pair (user, 2026-11-12; `driverChannelsAreSoftware` in the registry).
+    facts.softwareChannels = akseq::config::driverChannelsAreSoftware(running);
   }
 
   // THE ARAM FIGURES ARE THE ONES THE RIBBON PRINTS, copied in rather than recomputed. They used to be derived
@@ -5842,15 +5845,90 @@ void MainWindow::refreshSongPanel() {
   // N-SPC family the decoder applies the song's own $F5/$F6/$F7/$F8 to that state, so the card and
   // the playback describe the same echo.
   facts.snesEcho = seq_.snesEcho;
-  // THE N64 REVERB, NAMED WHERE THE USER READS IT (user, 2026-11-10: "it does sound like it's using Super
-  // Mario 64's reverb but that information should be in the song info tab"). An N64 session's Player runs
-  // the source engine's cleanroom AL aux bus (docs/171 §171.3, SM64's 17 presets / Zelda64's
-  // sReverbSettings), with the preset derived from the song's own ReverbType commands. The card says that
-  // instead of a PS1 SPU preset number, which named a machine that is not making the sound.
+  // THE N64 REVERB, IN THE ENGINE'S OWN NUMBERS (user, 2026-11-12: the card said "reverb delay line -" and
+  // "delay line buffer size -", "not very informative"). WHERE THE DATA LIVES, measured (docs/187):
+  //   * the SONG STREAM carries the per-channel wet send (SM64 `chan_setreverb`, 0xD4; Zelda64 `reverb`,
+  //     0xD4) — imported as the model's 0xC2/0xC3/0xEA events — and Zelda64's `reverbidx` unit selector;
+  //   * the DELAY/FEEDBACK/FILTER parameters are NOT in the sequence: they are the game's audio-session
+  //     tables (SM64 `gAudioSessionPresets` 17 rows; Zelda64 `sReverbSettings` 13 rows + `gAudioSpecs`), which
+  //     this build catalogues as `play::N64ReverbPreset`, and the Player runs the engine's own cleanroom
+  //     simulation of that AL aux bus (docs/171 §171.3).
+  // So the card shows the preset the Player is ACTUALLY running (the default row: which scene preset a game
+  // chooses is game state, not sequence data) with its real delay line, buffer, feedback/leak/low-pass, and
+  // then what the loaded song's stream itself asks for.
   if (driverId_ == "n64") {
-    const std::string system = n64AbiName_ == "sm64" ? "SM64" : "Zelda64";
-    facts.n64ReverbText = QString::fromStdString(
-        "N64 " + system + " reverb (AL aux bus; preset derived from the song's ReverbType commands)");
+    const akseq::play::N64ReverbSystem system = n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64
+                                                                     : akseq::play::N64ReverbSystem::Zelda64;
+    // THE PRESET THE PLAYER RUNS: `loadN64ImportedSong` passes -1, which the Player resolves with this same
+    // catalogue call, so the pane cannot name a different row from the one making the sound.
+    const int presetIndex = akseq::play::n64ReverbDefaultPresetIndex(system);
+    const akseq::play::N64ReverbPreset* preset = akseq::play::n64ReverbPreset(system, presetIndex);
+    const char* systemName = akseq::play::n64ReverbSystemName(system);
+    if (preset != nullptr) {
+      const akseq::play::N64ReverbParameters& p = preset->parameters;
+      facts.n64ReverbText = QString::fromStdString(preset->name);
+      facts.n64ReverbCitation = QString::fromStdString(preset->citation);
+      // THE DELAY LINE: the engine ring length converted to time at the engine's native rate. The
+      // downsample rate is the engine's reverb-tick divisor and is shown beside it, because "3060 samples"
+      // alone does not say 95.6 ms.
+      const double delayMs = 1000.0 * static_cast<double>(p.windowSamples) /
+                             static_cast<double>(p.nativeSampleRate);
+      facts.n64ReverbDelayText =
+          QStringLiteral("%1 ms (%2 samples @ %3 Hz%4)")
+              .arg(QString::number(delayMs, 'f', 1))
+              .arg(p.windowSamples)
+              .arg(p.nativeSampleRate)
+              .arg(p.downsampleRate > 1 ? QStringLiteral("; engine decimates /%1").arg(p.downsampleRate)
+                                        : QString());
+      // THE BUFFER: the ring is stereo 16-bit (2 channels x 2 bytes per frame).
+      const long long ringBytes = static_cast<long long>(p.windowSamples) * 2 * 2;
+      facts.n64ReverbBufferText =
+          QStringLiteral("%1 KiB (%2 frames, stereo 16-bit)")
+              .arg(QString::number(static_cast<double>(ringBytes) / 1024.0, 'f', 1))
+              .arg(p.windowSamples);
+      // THE ALGORITHM FACTS, then WHAT THE SONG ITSELF CARRIES (the model's carried send events).
+      QString mode = QStringLiteral("%1 AL aux bus: feedback %2 (%3 dB/pass)")
+                         .arg(QString::fromLatin1(systemName))
+                         .arg(QString::number(p.feedbackGain, 'f', 3))
+                         .arg(QString::number(20.0 * std::log10(std::max(1e-6f, p.feedbackGain)), 'f', 1));
+      if (p.lowpassCutoff > 0) mode += QStringLiteral(", low-pass row %1").arg(p.lowpassCutoff);
+      if (p.leakLeftToRight != 0.0f || p.leakRightToLeft != 0.0f) {
+        mode += QStringLiteral(", leak L→R %1 / R→L %2")
+                    .arg(QString::number(p.leakLeftToRight, 'f', 3),
+                         QString::number(p.leakRightToLeft, 'f', 3));
+      }
+      int sendSites = 0;
+      int depthMin = 0;
+      int depthMax = 0;
+      for (const akseq::codec::akao::Track& track : seq_.tracks) {
+        for (const akseq::codec::akao::Event& event : track.events) {
+          if (event.category != akseq::codec::akao::Category::Control || event.opcode != 0xEA) continue;
+          // The importer writes ReverbDepth as the model's little-endian 16-bit operand `{low, high}`; the
+          // whole operand is the depth (0..10240), not its low byte (reading only `& 0xFF` printed an
+          // impossible "depth 10..1" range on the first screenshot of this card).
+          const int depth = event.operand & 0xFFFF;
+          if (sendSites == 0) {
+            depthMin = depth;
+            depthMax = depth;
+          } else {
+            depthMin = std::min(depthMin, depth);
+            depthMax = std::max(depthMax, depth);
+          }
+          ++sendSites;
+        }
+      }
+      if (sendSites > 0) {
+        mode += QStringLiteral("; song stream: %1 send change(s), model depth %2..%3")
+                    .arg(sendSites)
+                    .arg(depthMin)
+                    .arg(depthMax);
+      } else {
+        mode += QStringLiteral("; song stream: no reverb send (dry)");
+      }
+      facts.n64ReverbModeText = mode;
+    } else {
+      facts.n64ReverbText = QString::fromStdString(std::string("N64 ") + systemName + " reverb");
+    }
   }
 
   songPanel_->setFacts(facts);
@@ -23816,6 +23894,39 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     " member(s), imported member " + std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("OoT model"));
       out.push_back(cacheLine("OoT"));
+      // THE N64 REVERB ROWS (user report 2026-11-12: "reverb delay line -" and "delay line buffer size -",
+      // "not very informative"). Read off the RENDERED Song Info readback, so a branch that stops filling
+      // them (or fills them with a dash) fails here: the delay and buffer must carry the engine table's own
+      // numbers, and the processing-mode row must name the AL aux bus unit that is making the sound.
+      {
+        const QString info = songInfoForCheck();
+        bool delayFilled = false;
+        bool bufferFilled = false;
+        bool modeNamed = false;
+        for (const QString& line : info.split(QLatin1Char('\n'))) {
+          if (line.contains(QStringLiteral("n64Reverb="))) {
+            delayFilled = line.contains(QStringLiteral("n64Delay=\"")) &&
+                          !line.contains(QStringLiteral("n64Delay=\"—\""));
+            bufferFilled = line.contains(QStringLiteral("n64Buffer=\"")) &&
+                           !line.contains(QStringLiteral("n64Buffer=\"—\""));
+          }
+          if (line.startsWith(QStringLiteral("title='DSP REVERB'"))) {
+            modeNamed = line.contains(QStringLiteral("AL aux bus"));
+          }
+        }
+        out.push_back("OoT reverb: the Song Info delay/buffer rows are filled from the engine table [" +
+                      std::string(delayFilled && bufferFilled ? "PASS" : "FAIL") + "]");
+        out.push_back("OoT reverb: the processing-mode row names the AL aux bus [" +
+                      std::string(modeNamed ? "PASS" : "FAIL") + "]");
+        // THE CHANNEL-MODEL WORD (user, 2026-11-12: the N64's channels are software over 2 hardware output
+        // channels): the Tracks tile's subtitle must read "Software channels allocated", not "Hardware
+        // channels allocated". Read from the rendered label through the pane readback.
+        out.push_back("OoT channels: the Tracks tile says software channels [" +
+                      std::string(info.contains(QStringLiteral("channelWord=\"Software channels allocated\""))
+                                      ? "PASS"
+                                      : "FAIL") +
+                      "]");
+      }
       for (const std::string& line : n64ImportReport_) out.push_back("OoT " + line);
       // THE ZELDA64 EFFECTS TAB (N7b): font-SFX-list rows from the set's soundfonts (the measured retail OoT
       // census is 177: fonts 0/1 = 136+41) plus the one honest engine-only summary row.

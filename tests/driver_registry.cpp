@@ -641,6 +641,30 @@ int main() {
         "the family predicate still answers None for N-SPC/Suzuki: the hardware widening must not "
         "make them AKAO");
 
+  // ---- the SOFTWARE-MIXED channel model (user, 2026-11-12) ---------------------------------------
+  //
+  // "technically the N64 has only 2 hardware output channels and everything's software processed so should
+  // we update that?" The console rows count hardware VOICES; the N64's AudioSeq engine and Impulse Tracker
+  // own their channels in software and feed one stereo pair, so the open-preview note must say
+  // "software channels over 2 hardware output channels" rather than "16 hardware channels".
+  Check(driverChannelsAreSoftware(*driverById("n64")) && driverChannelsAreSoftware(*driverById("it")),
+        "the N64 and Impulse Tracker rows are software-mixed channel models");
+  Check(!driverChannelsAreSoftware(*driverById("ff7")) && !driverChannelsAreSoftware(*driverById("ff4")) &&
+            !driverChannelsAreSoftware(*driverById("ff1")),
+        "the PlayStation, S-DSP and 2A03 rows count hardware voices, not software channels");
+  Check(driverHardwareOutputChannels(*driverById("n64")) == 2 &&
+            driverHardwareOutputChannels(*driverById("it")) == 2 &&
+            driverHardwareOutputChannels(*driverById("ff7")) == 0,
+        "the software mixers name their 2 hardware output channels; the console rows have no such figure");
+  // THE VERSION STRING NAMES ITS OWN FAMILY, so no caller may prepend AKAO — the open-preview note read
+  // "AKAO N64 MML (AUDIOSEQ)" and the user, 2026-11-12: "Akao should not be used."
+  Check(akaoVersionDisplayName(driverById("n64")->akaoVersion) == "N64 MML (AUDIOSEQ)" &&
+            akaoVersionDisplayName(driverById("it")->akaoVersion) == "IMPULSE TRACKER IT2" &&
+            akaoVersionDisplayName(driverById("ff1")->akaoVersion) == "NES 2A03",
+        "the display name of a non-AKAO generation does not start with AKAO");
+  Check(akaoVersionDisplayName(driverById("ff7")->akaoVersion) == "AKAO VERSION_1_0",
+        "the display name of an AKAO generation keeps its AKAO prefix");
+
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");
     return 0;

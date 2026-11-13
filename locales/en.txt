@@ -548,6 +548,9 @@ driver.alloc.lowest = no mapping: the lowest-priority free channel is used, whic
 #. just finds the lowest channel priority and utilizes that, it doesn't matter what channel it is."
 driver.version = {version}
 driver.score.channels = HARDWARE CHANNELS
+#. The same tile for a SOFTWARE-MIXED driver (N64 AudioSeq, Impulse Tracker): its channels are software
+#. voices over a stereo output, not hardware channels (user, 2026-11-12).
+driver.score.channels.software = SOFTWARE CHANNELS
 driver.score.tracks = TRACKS
 driver.score.aram = ARAM
 driver.score.memory = MEMORY
@@ -761,7 +764,14 @@ sample.repeat = repeat
 newsong.title = New Song
 newsong.driver = Music system driver
 newsong.tracks = Track count
-newsong.driver.playable = Playable. {channels} hardware channels; AKAO {version}.
+#. The driver note under the session-target picker. The version string already names its own family
+#. ("AKAO VERSION_3_2", "SNES AKAO V3", "N64 MML (AUDIOSEQ)"), so the template must NOT prefix AKAO — the
+#. user, 2026-11-12: an N64 row read "AKAO N64 MML (AUDIOSEQ)" and "Akao should not be used". The channel
+#. word follows the driver's channel model: console rows count hardware voices (.hw); the N64 and Impulse
+#. Tracker mix in software and feed one stereo pair, so they name software channels and their 2 hardware
+#. output channels (.sw). {outputs} is the hardware output pair (2).
+newsong.driver.playable.hw = Playable. {channels} hardware channels; {version}.
+newsong.driver.playable.sw = Playable. {channels} software channels over {outputs} hardware output channels; {version}.
 newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
 #. THE TWO CARDS OF THE OPEN MODAL (2026-10-21). The modal used to offer four choices — FC/NES, SFC/SNES,
 #. PSX and File — and now offers exactly two: FILE, which opens one file of any type this build can read
@@ -2354,6 +2364,9 @@ song.kpi.length.sub = Total playback duration
 song.kpi.notes.sub = Across all sequence events
 song.kpi.tempo.sub = Master sequence tempo
 song.kpi.tracks.sub = Hardware channels allocated
+#. The same subtitle for a SOFTWARE-MIXED driver's session (N64 AudioSeq, Impulse Tracker): its channel
+#. figures are software voices over a stereo output (user, 2026-11-12).
+song.kpi.tracks.sub.software = Software channels allocated
 song.row.allocBudget = Allocation Budget
 song.row.allocRule = Channel Allocation Rule
 song.row.allocRule.hint = Track to voice mapping
@@ -2363,6 +2376,7 @@ song.row.driverArch.hint = Sound sequence instruction set
 song.row.loopRange = Loop Range
 song.row.loopState = Looping State
 song.row.polyphony = Hardware Polyphony
+song.row.polyphony.software = Software Polyphony
 song.row.reverb.buffer = Delay Line Buffer Size
 song.row.reverb.delay = {effect} Delay Line
 song.row.reverb.mode = Processing Mode
