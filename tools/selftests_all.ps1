@@ -129,6 +129,11 @@ $cases = @(
   # reload it, adopt it, compare the HUB0/native payloads. Needs a song; writes only under %TEMP%.
   @{ flag = "selftest-project";      args = @($psf);                                                    needs = "a song" },
   @{ flag = "selftest-snes-modal";   args = @("--rom", $ff6);                                           needs = "the FF6 ROM" },
+  # EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER (the user's 2026-11-12 rule). Loads one fixture per input
+  # family and maps it onto EVERY registered output driver, Impulse Tracker's output excepted. It is the
+  # longest check here by design (456 pairs), so it carries its own timeout.
+  @{ flag = "selftest-mapping-matrix"; args = @(); exitAfterMs = 300000;
+     needs = "one fixture per input family (a missing family is a SKIP line)" },
   @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },
   @{ flag = "selftest-songlist-preview"; args = @();                                                    needs = "the FF7/FF8/FF9 fixture folders";
@@ -202,7 +207,10 @@ foreach ($case in $cases) {
     continue
   }
 
-  $argv = @($case.args) + @("--$($case.flag)", "--exit-after", "$ExitAfterMs")
+  # PER-CASE TIMEOUT: most flags are quick and keep the global default, but the mapping matrix sweeps every
+  # input family against every output driver and needs its own budget.
+  $ms = if ($case.ContainsKey("exitAfterMs")) { $case.exitAfterMs } else { $ExitAfterMs }
+  $argv = @($case.args) + @("--$($case.flag)", "--exit-after", "$ms")
   $out = & $exe @argv 2>&1 | Out-String
   $code = $LASTEXITCODE
   if ($code -ne 0) { $failed++ }

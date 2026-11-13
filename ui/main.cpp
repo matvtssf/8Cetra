@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("mml-spans")) ||
                         parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
                         parser.isSet(QStringLiteral("selftest-snes-modal")) ||
+                        parser.isSet(QStringLiteral("selftest-mapping-matrix")) ||
                         parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
@@ -1291,6 +1292,22 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("snes modal self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER (the user's 2026-11-12 rule). The matrix is long-running
+  // (every family's load, then every registered output driver), so it runs from a single-shot after the
+  // window exists - the same seam the other check flags use.
+  if (parser.isSet(QStringLiteral("selftest-mapping-matrix"))) {
+    QTimer::singleShot(800, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.mappingMatrixReport()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::printf("mapping matrix self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

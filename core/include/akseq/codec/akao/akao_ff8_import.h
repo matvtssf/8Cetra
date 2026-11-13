@@ -262,6 +262,38 @@ struct Ff8Import {
 std::size_t arrangeFf8SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
                                     const std::map<int, int>& mapping);
 
+// THE FF8 RESIDENT SOUND LIBRARY: the driver's own global instruments, built from the BASE IMAGE ALONE.
+//
+// WHY THIS EXISTS. The local library cache keeps the user's `ff8.psflib` (the driver base: game program plus
+// the two resident sample collections) but no per-song overlay. The instrument-mapping modal needs a TARGET
+// bank for the ff8 writer whenever the loaded song came from another game (`an N64 song mapped onto FF8's
+// instruments`), and `importFf8` cannot build one: its bank is synthesized from the SONG's program walk, and
+// a base image has no sequence. The two RESIDENT collections are global by construction - the driver loads
+// them at boot for every song - so they ARE an FF8 sound library on their own: shared id 0 (arts 0..17 real,
+// the general set) and shared id 5 (arts 32..43, the global strings the import's own comment names).
+//
+// WHAT IT IS NOT. It is not the whole FF8 library: a song's own collection is per-song overlay data that no
+// base image carries. A caller that HAS a full FF8 document should use `importFf8`'s bank instead; this is
+// the cached-driver case, and the mapping modal's TARGET column lists exactly these rows.
+//
+// THE MAPPING CONTRACT. `bank.articulationNames[i]` names row i ("FF8 shared art 3"), and `artIds[i]` is the
+// FF8 art id it was built from. `bank.programMap` maps row i to row i (so the modal's OUTPUT audition, which
+// plays an articulation index, resolves to the row it names) and additionally maps each source art id to its
+// row where that cannot collide with a row index - FF8's `A1` operand IS the art id, so a caller that plays
+// this bank with a source sequence's art numbers addresses the same sample the real driver would.
+struct Ff8LibraryBank {
+  play::AkaoBank bank;
+  std::vector<int> artIds;       // row -> the source art id the row was built from
+  std::vector<int> collections;  // row -> 0 = shared id 0, 1 = shared id 5
+  std::string detail;            // one printable provenance line
+};
+
+// Build the resident library from a flattened FF8 base image and its load address (`Program::loadVma`,
+// normally 0x80010000). Refuses a non-FF8 image by name; a base image with no resident collection is
+// `UnsupportedValue` rather than an empty bank.
+[[nodiscard]] Result<Ff8LibraryBank> buildFf8ResidentBank(std::span<const std::uint8_t> image,
+                                                          std::uint32_t imageVma);
+
 struct Ff8ImportOptions {
   // CONSOLIDATE TRACKS THAT ARE NOT PLAYING AT THE SAME TIME. FF8 supports more tracks than the PS1 has
   // voices because its driver allocates them dynamically; a static conversion (one channel per track)

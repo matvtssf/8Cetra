@@ -1,0 +1,93 @@
+// Akao Sequencer — ONE TARGET SOUND LIBRARY PER OUTPUT DRIVER, for the instrument-mapping modal.
+//
+// THE USER'S RULE, 2026-11-12, verbatim: "when one input driver is used (ie: open Zelda 64) and another
+// output driver is used (ie: FF7, or FF9, these are examples and not limited to) .. that the mapping
+// function should happen with EVERY CACHED DRIVER AND SOUND LIBRARY. EVERY ONE. ... it NEEDS TO HAPPEN FOR
+// EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER. The obvious exception is Impulse Tracker's output because that
+// isn't technically a game."
+//
+// WHY THIS FILE EXISTS. `MainWindow::targetBankForMapping` (2026-10-18) built a target bank for exactly
+// three writers - ff4/ff5/ff6 - from three fixture folders, refused `ct`, and answered "not a SNES writer"
+// for every other registered id. That is the "only works for a few cross FF drivers" the user reported: the
+// ff7/ff8/ff9/ffx/n64/ct/rd/actraiser/actraiser2/smw/sd2/sd3/smrpg/lufia1/lufia2 writers had no target
+// library at all, so a song from another input driver could never be mapped onto them.
+//
+// THIS MODULE OWNS THE ANSWER for every registered output driver except `it`. For a driver id it answers
+// with the driver's own playable bank plus one printable row name per articulation, resolved from the best
+// data the app has, in this order:
+//
+//   1. THE LOADED DOCUMENT ITSELF, when it is the target's own game (`search.loadedSourceBank`), and the
+//      project image for ff7 (`search.projectImage`, the FF7 host every import keeps in `flattened_`);
+//   2. THE LOCAL LIBRARY CACHE (`library/drivers/<id>/`, `library/banks/<id>/`) - the user's own cached
+//      driver engine and sound library, which is what the user's phrase "EVERY CACHED DRIVER AND SOUND
+//      LIBRARY" names;
+//   3. THE APP'S GAME-DATA FOLDERS (`FF4SNES/`, `FF9PSF/`, `Zelda64N64/`, ... under the search roots) -
+//      the same relative folders the existing FF4/FF5/FF6 target-bank path already hunted, extended to
+//      every family whose builder reads a cartridge, snapshot, set image or PSF;
+//   4. A NAMED REFUSAL. Never a silent FF7 listing: the user's 2026-10-18 report was exactly that fallback
+//      ("all music that's imported maps to FF7 samples only for the FF4 5 and 6 drivers ... I expect the
+//      FF4 samples to be playing as the output to be mapped to").
+//
+// WHAT IT IS NOT. It runs no conversion. The modal's accepted answer is applied by the shell as a
+// `programMap` on this bank plus a `Playback::load` with it as the override; every writer's own export
+// trade is unchanged and documented where that writer lives. In particular the Impulse Tracker writer is
+// REFUSED BY NAME here: its "library" is the module's own samples, not a game's, so the mapping has no
+// target catalogue to offer (the user's stated exception).
+//
+// NAMES. The mapping modal lists one row per articulation; a bank's own `articulationNames` are used where
+// the builder fills them, a builder that leaves them empty is named from its game's catalogue where one
+// exists (`instrumentModelFromDriverCatalogue`), and the rest fall back to the bank's "Sample N" wording.
+// That is why this type carries `rowNames` rather than making every caller re-derive a label.
+
+#pragma once
+
+#include "akseq/config/driver.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace akseq::ui {
+
+// ONE OUTPUT DRIVER'S SOUND LIBRARY, ready for the mapping modal's OUTPUT column.
+struct TargetLibraryChoice {
+  // The target driver's playable bank, null when it could not be built (see `detail`).
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  // One printable label per articulation. Empty means "use the bank's own names"; the dialog falls back
+  // to its "Sample N" wording for an unnamed row.
+  std::vector<std::string> rowNames;
+  // The driver's catalogue title key (`driver.title.ff9`), for the modal's column heading.
+  std::string titleKey;
+  // WHY it was built or refused, in one printable sentence. Always non-empty.
+  std::string detail;
+  bool built = false;
+  // Whether the modal should offer "Convert Original" beside the mapping. Today only the SNES AKAO
+  // writers have a source-sample conversion path (`convertLoadedSongToTarget`); every other target is
+  // offered as a mapping only rather than with a second button that would have to refuse.
+  bool offerConvertOriginal = false;
+};
+
+// WHERE TO LOOK. The shell fills this from the session: the FF7 host image every import keeps, the loaded
+// document's own bank (when it is the target's game), and the roots the app resolves game data from
+// (normally the working directory - where the fixture folders live - and the opened song's folder).
+struct TargetLibrarySearch {
+  const std::vector<std::uint8_t>* projectImage = nullptr;  // `flattened_`: an FF7 host image
+  std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank;  // the document's own bank, if any
+  // Folders to resolve the app's game-data folders under, in order. Empty = the current directory only.
+  std::vector<std::filesystem::path> roots;
+  // The folder the loaded song came from (tried after `roots`), for a per-game file beside the song.
+  std::filesystem::path songFolder;
+};
+
+// Resolve the target driver's own sound library. `targetDriverId` is a registered output driver id
+// (ff7, ff8, ff9, ff4, ff5, ff6, ct, rd, ffx, actraiser, actraiser2, smw, sd2, sd3, smrpg, lufia1,
+// lufia2, n64); `it` is refused by name. An unknown id is refused by name too, never answered with FF7.
+[[nodiscard]] TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
+                                                       const TargetLibrarySearch& search);
+
+}  // namespace akseq::ui

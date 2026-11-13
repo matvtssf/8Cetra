@@ -1261,11 +1261,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     bool mergeTracksDefault,
     bool targetBankOutput,
     const std::string& targetDriverTitle,
-    int consolidateBudget)
+    int consolidateBudget,
+    const std::vector<std::string>& targetRowNames,
+    bool offerConvertOriginal)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
       noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
       reverbChoice_(reverbChoice), targetBankOutput_(targetBankOutput),
-      targetDriverTitle_(targetDriverTitle), consolidateBudget_(consolidateBudget) {
+      targetDriverTitle_(targetDriverTitle), targetRowNames_(targetRowNames),
+      offerConvertOriginal_(offerConvertOriginal), consolidateBudget_(consolidateBudget) {
   result_.mergeEmptyParts = mergeTracksDefault;
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
@@ -1383,7 +1386,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       new QLabel(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank.desc")), headerFrame);
   subprompt->setObjectName(QStringLiteral("openCardDesc"));
   subprompt->setWordWrap(true);
-  headerLayout->addWidget(subprompt);
+  // THE HEADER SENTENCE DESCRIBES THE "CONVERT ORIGINAL" ANSWER (transcode and keep the native input
+  // samples), so a target that is offered the mapping alone hides it rather than describing a button that
+  // is not there.
+  if (offerConvertOriginal_) headerLayout->addWidget(subprompt);
+  else subprompt->hide();
 
   col->addWidget(headerFrame);
 
@@ -1455,7 +1462,13 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   ff7ProgValues.push_back(-1);
   if (targetBankOutput_) {
     for (std::size_t art = 0; art < targetBank_->articulationCount(); ++art) {
-      std::string name = targetBank_->nameForArticulation(art);
+      std::string name;
+      // THE CALLER'S ROW LABELS WIN: the target-library resolver names a bank's rows from its game's
+      // catalogue where the builder left them empty (FF7's image bank carries none at all, and FF5's
+      // whole-library builder names only its first rows). A bank that names itself leaves `targetRowNames_`
+      // empty and its own names are used, so no caller loses a name it already had.
+      if (art < targetRowNames_.size()) name = targetRowNames_[art];
+      if (name.empty()) name = targetBank_->nameForArticulation(art);
       if (name.empty()) name = akseq::loc::tr("map.unnamedInstrument", {{"id", std::to_string(art)}});
       ff7Options.push_back(QStringLiteral("%1: %2")
                                .arg(static_cast<int>(art))
@@ -1904,21 +1917,26 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // Bottom action bar
   auto* btnRow = new QHBoxLayout();
 
-  auto* replaceBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank")), this);
-  replaceBtn->setToolTip(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank.desc")));
-  replaceBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
-  replaceBtn->setDefault(true);
-  connect(replaceBtn, &QPushButton::clicked, this, [this, collect]() {
-    result_.accepted = true;
-    result_.replaceSoundbank = true;
-    // CONVERT. The label is "Convert Original", and for a source with its own LFO that is exactly what the
-    // user described: "translates over the music from the FF6 music system into the current driver's
-    // (including LFO)". So the source's own modulators are CARRIED, not replaced.
-    result_.arrange = false;
-    collect();
-    accept();
-  });
-  btnRow->addWidget(replaceBtn);
+  // "CONVERT ORIGINAL" IS THE SOURCE-SAMPLE PATH and exists only for the SNES AKAO writers. Every other
+  // output driver is offered the target-library mapping alone (`offerConvertOriginal_` false), so the modal
+  // never presents a button whose answer the shell would have to refuse by name.
+  if (offerConvertOriginal_) {
+    auto* replaceBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank")), this);
+    replaceBtn->setToolTip(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank.desc")));
+    replaceBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    replaceBtn->setDefault(true);
+    connect(replaceBtn, &QPushButton::clicked, this, [this, collect]() {
+      result_.accepted = true;
+      result_.replaceSoundbank = true;
+      // CONVERT. The label is "Convert Original", and for a source with its own LFO that is exactly what the
+      // user described: "translates over the music from the FF6 music system into the current driver's
+      // (including LFO)". So the source's own modulators are CARRIED, not replaced.
+      result_.arrange = false;
+      collect();
+      accept();
+    });
+    btnRow->addWidget(replaceBtn);
+  }
 
   btnRow->addStretch(1);
 
@@ -1929,6 +1947,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   auto* applyBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.apply")), this);
   applyBtn->setToolTip(QString::fromStdString(akseq::loc::tr("map.apply.desc")));
   applyBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
+  // With no "Convert Original" the mapping IS the answer, so this is the default button: Enter must not be
+  // a no-op or cancel.
+  if (!offerConvertOriginal_) applyBtn->setDefault(true);
   connect(applyBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;
     result_.replaceSoundbank = false;

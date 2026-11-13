@@ -173,6 +173,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("selftest-dividers"),
       QStringLiteral("Check every divider handle moves and both positions persist, then exit."));
   parser.addOption(opts.dividersOption);
+  // EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER (the user's 2026-11-12 rule). Loads one representative
+  // fixture per input family through the shipping open path, then runs the target-library mapping for
+  // EVERY registered output driver (Impulse Tracker output is the user's stated exception). The counts and
+  // one line per pair are printed; FAIL is reserved for a pair whose mapping did not apply.
+  parser.addOption(QCommandLineOption(
+      QStringLiteral("selftest-mapping-matrix"),
+      QStringLiteral("Load one fixture per input family and run the instrument mapping for every "
+                     "registered output driver, then exit.")));
   // THE NES IMPORT'S OWN CROSS-ENGINE CHECK. The user's report is about the ORDER — a song was already
   // loaded when the NES ROM was imported — so this loads another driver's song first and then re-imports
   // the NES song through the same entry point the FC/NES picker uses, and compares the track rows against

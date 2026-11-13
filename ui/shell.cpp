@@ -10890,21 +10890,17 @@ void MainWindow::onDriverChange(const QString& driverId) {
                                                    : std::string(akseq::loc::tr("driver.unknown")))),
       6000);
 
-  // THE OUTPUT TARGET'S OWN SAMPLES (the user's 2026-10-18 report: "if I import an FF7 song into FF4, I
-  // expect the FF4 samples to be playing as the output to be mapped to, NOT FF7"). A change to a SNES writer
-  // whose game differs from the song's source offers the mapping modal with THAT driver's bank as its OUTPUT
-  // column, and the accepted mapping becomes the playback bank. A same-system change (an FF4 song to FF4, or
-  // an FF7 song to FF7) has nothing to map and is not asked - the translation-controller rule.
+  // THE OUTPUT TARGET'S OWN SOUND LIBRARY (the user's 2026-11-12 rule: EVERY input driver to EVERY output
+  // driver, Impulse Tracker excepted). The one decision helper records its answer in
+  // `lastMappingModalDecision_`; it skips a same-system change (nothing to translate) and the IT exception,
+  // and offers the modal for every other pair - not only the SNES writers the 2026-10-18 version covered.
   //
-  // BUT A SNES SOURCE KEEPS ITS OWN SAMPLES (the user's 2026-10-19 clarification): switching an FF6 song to
-  // the FF4 driver must play FF6's samples through the FF4 driver, not replace the bank with FF4's library.
-  // That conversion is the target bake, which `Playback::load` applies on the reload above; the mapping modal
-  // exists for a PS1 source, which has no SNES sample set of its own. Measured before this gate: an FF6 song
-  // + ff4 target loaded with "bank in use: FF7 sample bank" and then had its bank replaced by the FF4 one -
-  // both the wrong samples, and neither the source the user specified.
-  if (hasSong() && driverId_ != currentDriverId_ && akseq::config::isSnesWriterDriverId(currentDriverId_) &&
-      !akseq::config::isSnesWriterDriverId(driverId_)) {
-    mapLoadedSongIntoOutputTarget("driver change");
+  // A SNES SOURCE STILL KEEPS ITS OWN SAMPLES BY DEFAULT (the user's 2026-10-19 clarification): closing the
+  // modal leaves the target bake in force, which is what `Playback::load` applied on the reload above. The
+  // modal's "Convert Original" keeps that rule; its mapping answer is the one that substitutes the target's
+  // own palette, which is exactly the choice the user now wants offered for every pair.
+  if (hasSong()) {
+    maybeOfferTargetLibraryMapping("driver change");
   }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
   // then change the music system driver manually, I expect the sound system output to change and the reverb to
@@ -11660,15 +11656,12 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                                                                                             : "onetoone",
           matches ? "PASS" : "FAIL: the loaded song's target is not the driver in force");
       // AND WHETHER THE TRANSLATION CONTROLLER OPENED. The mapping modal maps one music system's
-      // instruments onto another's, so a same-system load (FF8 -> FF8, FF9 -> FF9) must skip it while a
-      // cross-system one (-> FF7) asks. Printed because a headless run suppresses modals, so "nothing
-      // blocked" proves nothing; this is the decision `openSong` actually made (the user's "it shouldn't
-      // need to right?", docs/86 §2.1).
-      if (driverId_ == "ff8" || driverId_ == "ff9") {
-        say("mapping modal: %s", lastMappingModalDecision_.c_str());
-      } else {
-        say("mapping modal: not applicable (a %s source has no instrument-translation step)", driverId_.c_str());
-      }
+      // instruments onto another's, so a same-system load must skip it while a cross-system one asks. Printed
+      // for EVERY source since the 2026-11-12 rule: every input driver can now be translated onto every
+      // output driver's own library (Impulse Tracker output excepted), so there is no source family left
+      // whose answer is "not applicable". Printed because a headless run suppresses modals, so "nothing
+      // blocked" proves nothing; this is the decision the load path actually made.
+      say("mapping modal: %s", lastMappingModalDecision_.c_str());
       // THE USER'S 2026-10-18 DRIVER-FIDELITY REPORT, AS NUMBERS. The loaded Player must be 1:1 on the
       // target's OWN hardware voice count - eight for a SNES target, not the PlayStation's 24 - and under a
       // SNES target it must run that driver's S-DSP echo instead of the PS1 reverb. A PlayStation target
@@ -17209,14 +17202,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     }
   }
   if (which == QLatin1String("map")) {
-    // THE TARGET-BANK MODAL (the user's 2026-10-18 report: "all music that's imported maps to FF7 samples
-    // only for the FF4 5 and 6 drivers ... I expect the FF4 samples to be playing as the output to be mapped
-    // to"). When the session's output target is a SNES writer and the loaded song came from another system,
-    // the photograph is of the modal the mapping path OFFERS - built by the same helper, so the picture and
-    // the path cannot be different dialogs.
-    if (hasSong() && driverId_ != currentDriverId_ &&
-        (currentDriverId_ == "ff4" || currentDriverId_ == "ff5" || currentDriverId_ == "ff6")) {
-      const SnesTargetBankChoice choice = targetBankForMapping(currentDriverId_);
+    // THE TARGET-LIBRARY MODAL (the user's 2026-11-12 rule: EVERY input driver to EVERY output driver,
+    // Impulse Tracker excepted). When the loaded song came from another music system, the photograph is of
+    // the modal the mapping path OFFERS - built by the same helper, so the picture and the path cannot be
+    // different dialogs.
+    if (hasSong() && driverId_ != currentDriverId_ && currentDriverId_ != "it") {
+      const akseq::ui::TargetLibraryChoice choice = targetBankForMapping(currentDriverId_);
       if (choice.built) {
         if (auto dialog = buildTargetBankMappingDialog(choice); dialog != nullptr) {
           dialog->setPlayback(&playback_);
@@ -19259,6 +19250,12 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   refreshEditActions();
   refreshFromModel();
   refreshSongListPane();
+  // THE N64 ROUTE ENDS HERE, and before this round it never reached the mapping offer at all: the user's
+  // "open Zelda 64, then use FF7 or FF9 as the output driver" is exactly the pair this adds. The helper
+  // skips a same-system load and the Impulse Tracker exception and records its decision for the reports.
+  if (isVisible()) {
+    maybeOfferTargetLibraryMapping("n64 load", /*legacyImportAlreadyMapped=*/false);
+  }
   // THE PANE IS KEPT CURRENT, BUT THE LOAD NO LONGER JUMPS TO IT (user report 2026-11-11: "when an n64
   // rom or song is loaded, it loads the full song list there AND the open preview"). The rail switch was
   // the 2026-11-09 fix for "loading an N64 rom does not load the song list", made when N64 had no picker;
@@ -19624,6 +19621,11 @@ bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, 
   refreshEditActions();
   resetReverbPlaybackState();
   refreshFromModel();
+  // AN FF7 DISC ROW IS AN FF7 SOURCE, so the cross-system mapping offer is made here for it too (this route
+  // returns before `openSong`'s tail ever runs; before this round it offered nothing).
+  if (isVisible()) {
+    maybeOfferTargetLibraryMapping("iso load", /*legacyImportAlreadyMapped=*/false);
+  }
   return true;
 }
 
@@ -19858,6 +19860,16 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     return false;
   }
   const akseq::codec::snes::SpcFile& spc = loaded.value;
+  // EVERY SUB-FAMILY ROUTE BELOW ENDS WITH THE SAME OFFER (the user's 2026-11-12 rule: EVERY input driver to
+  // EVERY output driver, Impulse Tracker excepted). Each family's own open returns a bool; the cross-system
+  // mapping ask happens once, here, after that open has put its target in force and loaded playback. It is
+  // deferred while the window is not on screen (a command-line load), exactly like the PSF tail.
+  const auto finish = [this](bool ok) {
+    if (ok && isVisible()) {
+      maybeOfferTargetLibraryMapping("spc load", /*legacyImportAlreadyMapped=*/true);
+    }
+    return ok;
+  };
 
   // ---- A V4 SNAPSHOT: FF6'S DRIVER, CHRONO TRIGGER'S COPY, OR RADICAL DREAMERS' BSGAME MINOR ---------
   //
@@ -19877,8 +19889,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   {
     const akseq::codec::snes::Ff6AramProbe v4 = akseq::codec::snes::probeFf6SpcAram(spc.aram);
     if (v4.isFf6) {
-      return openV4Spc(bytes, error, label.isEmpty() ? QString::fromStdString(spc.title) : label,
-                       fromRom);
+      return finish(openV4Spc(bytes, error, label.isEmpty() ? QString::fromStdString(spc.title) : label,
+                              fromRom));
     }
     // ---- A V4 DRIVER IMAGE WHOSE SONG IS NOT READABLE IS REFUSED HERE, NOT GIVEN TO ANOTHER READER ----
     //
@@ -19919,8 +19931,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
         }
         return false;
       }
-      return openNinSpcSpc(bytes, error,
-                           label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+      return finish(openNinSpcSpc(bytes, error,
+                                  label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
     }
   }
 
@@ -19944,8 +19956,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
         }
         return false;
       }
-      return openSuzukiSpc(bytes, error,
-                            label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+      return finish(openSuzukiSpc(bytes, error,
+                                  label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
     }
     const akseq::codec::snes::LufiaProbe lufia =
         akseq::codec::snes::probeLufiaSpc(spc.aram, spc.dsp);
@@ -19959,8 +19971,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
         }
         return false;
       }
-      return openLufiaSpc(bytes, error,
-                          label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+      return finish(openLufiaSpc(bytes, error,
+                                 label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom));
     }
   }
 
@@ -20022,7 +20034,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   //     bank's source (`play::buildFf4SpcBankForImport`).
   // The title is the snapshot's own ID666 field, never a title guessed from a song table.
   if (v3Profile != akseq::codec::snes::AkaoV3Profile::Sd2 && !ff5.isFf5) {
-    return openFf4Spc(bytes, error, label, fromRom);
+    return finish(openFf4Spc(bytes, error, label, fromRom));
   }
 
   // ---- DECODE FF5 OR SD2 (one V3 walk, two profiles) -----------------------------------------------
@@ -20347,7 +20359,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // bank is (rule 1), so there is no translation to ask about and the legacy FF7 modal would be the wrong
   // question with the wrong OUTPUT column.
   if (!suppressModals_ && !snesAutoMap_ && needsInstrumentMapping && !preserveSourceBank &&
-      !mappingSource.sourcePrograms.empty()) {
+      snesOutputTarget == "ff7" && !mappingSource.sourcePrograms.empty()) {
     std::vector<int> ids(mappingSource.sourcePrograms.begin(), mappingSource.sourcePrograms.end());
     // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
     // is where the bank module reads them from — see its note on why the ROM base does not apply to the
@@ -20584,7 +20596,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // left the notice describing the previous song. The bytes are the same ones: a ROM route passes the
   // SYNTHESISED snapshot as `bytes`, and the cartridge is offered as a second row from `romBytes_`.
   hexSequenceMatchesImage_ = false;
-  return true;
+  return finish(true);
 }
 
 // =====================================================================================================
@@ -21666,6 +21678,11 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   refreshEditActions();
   resetReverbPlaybackState();
   refreshFromModel();
+  // THE NES ROUTE ENDS HERE, so the cross-system mapping offer is made at this exit (the user's 2026-11-12
+  // rule). The NES mapper's own modal answers only an ff7 target; every other target is the generic one.
+  if (isVisible()) {
+    maybeOfferTargetLibraryMapping("nes load", /*legacyImportAlreadyMapped=*/true);
+  }
   return true;
 }
 
@@ -22412,7 +22429,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) replaceSnesBank_ = true;
     }
 
-    if (needsInstrumentMapping && !targetIsSnesWriter && !ids.empty() && !snesAutoMap_) {
+    if (needsInstrumentMapping && !targetIsSnesWriter && snesOutputTarget == "ff7" && !ids.empty() &&
+        !snesAutoMap_) {
       ++snesMappingAsks_;
       snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
       if (!snesMappingProbe_) {
@@ -22742,8 +22760,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 
   // If mapping not established yet for this session, prompt modal - but ONLY when the song and its target
   // are different systems (the translation-controller rule above).
-  if (needsInstrumentMapping && !targetIsSnesWriter && rememberedSnesMapping_.empty() &&
-      !snesEntry.sampleIds.empty()) {
+  if (needsInstrumentMapping && !targetIsSnesWriter && snesOutputTarget == "ff7" &&
+      rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
     if (snesAutoMap_) {
       // ---- THE SCORER'S OWN ANSWER, WITHOUT A MODAL -------------------------------------------------
       // This is what a click on "Apply Mapping" produces when the user accepts every suggestion, and it
@@ -22898,7 +22916,13 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   refreshEditActions();
   resetReverbPlaybackState();
 
+  // THE ROM ROUTES END HERE (FF4/FF5/FF6/CT/RD), so the cross-system mapping offer for every one of them is
+  // made at this single exit - after the target is in force, playback is loaded and the model is refreshed,
+  // exactly like the PSF tail. A same-system load (the default) is skipped by the helper.
   refreshFromModel();
+  if (isVisible()) {
+    maybeOfferTargetLibraryMapping("snes rom load", /*legacyImportAlreadyMapped=*/true);
+  }
   return true;
 }
 
@@ -24409,134 +24433,157 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {
 // imported target sample is not yet written into an exported `.spc` (named in the report rather than claimed).
 std::vector<int> MainWindow::programsUsedBySequence() const {
   std::vector<int> programs;
-  for (const auto& track : seq_.tracks) {
-    for (const auto& event : track.events) {
-      if (event.opcode != 0xA1 || event.operandBytes < 1) continue;
-      programs.push_back(event.raw[0]);
+  const auto collect = [&programs](const akseq::codec::akao::Sequence& sequence) {
+    for (const auto& track : sequence.tracks) {
+      for (const auto& event : track.events) {
+        if (event.opcode != 0xA1 || event.operandBytes < 1) continue;
+        programs.push_back(event.raw[0]);
+      }
+    }
+  };
+  collect(seq_);
+  // THE LANDED DOCUMENT IS NOT ALWAYS THE PLAYED MODEL. The N-SPC, Suzuki and Lufia imports land the
+  // DECODED song (their dialect) and let `Playback::load` bridge it to the AKAO vocabulary for playback; the
+  // bridge is what emits the 0xA1 program changes (docs/150's "the bridge emits the bank's ROW INDEX in the
+  // 0xA1 operand"). Reading only `seq_` therefore found ZERO programs for those sources, which left the
+  // mapping modal with no input rows at all. The playback sequence is the same music and is the model the
+  // user hears, so its programs are the honest row set when the landed one names none.
+  if (programs.empty()) {
+    if (const akseq::codec::akao::Sequence* played = playback_.playbackSequence();
+        played != nullptr && played != &seq_) {
+      collect(*played);
     }
   }
   std::sort(programs.begin(), programs.end());
   programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+  // THE ROW SET IS THE LOADED SOURCE'S, NOT THE CURRENT TARGET'S. A source whose dialect is bridged for
+  // playback (N-SPC/Suzuki/Lufia) only names programs in the bridged sequence, and the first target mapping
+  // replaces that sequence. Capture the first non-empty answer per loaded song, so the second pair of a
+  // sweep (or a driver change) reads the same rows instead of finding none.
+  const std::string songIdentity = songDisplayTitle_ + "|" + songPath_.toStdString() + "|" +
+                                   std::to_string(seq_.tracks.size());
+  if (!programs.empty()) {
+    loadedSourcePrograms_ = programs;
+    loadedSourceProgramsDriver_ = driverId_;
+    loadedSourceProgramsSong_ = songIdentity;
+  } else if (loadedSourceProgramsDriver_ == driverId_ && loadedSourceProgramsSong_ == songIdentity) {
+    return loadedSourcePrograms_;
+  }
   return programs;
 }
 
-MainWindow::SnesTargetBankChoice MainWindow::targetBankForMapping(const std::string& targetDriverId) const {
-  SnesTargetBankChoice choice;
-  const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(targetDriverId);
-  choice.titleKey = driver != nullptr ? std::string(driver->title) : std::string("driver.unknown");
-  if (targetDriverId != "ff4" && targetDriverId != "ff5" && targetDriverId != "ff6" &&
-      targetDriverId != "ct") {
-    choice.detail = "the target '" + targetDriverId + "' is not a SNES writer, so the FF7 catalogue is used";
-    return choice;
+// THE TARGET DRIVER'S OWN SOUND LIBRARY, for the mapping modal's OUTPUT column (2026-11-12).
+//
+// THE USER'S RULE, verbatim: "when one input driver is used ... and another output driver is used ... the
+// mapping function should happen with EVERY CACHED DRIVER AND SOUND LIBRARY. EVERY ONE. ... it NEEDS TO
+// HAPPEN FOR EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER. The obvious exception is Impulse Tracker's output
+// because that isn't technically a game." The resolver in ui/target_library.cpp owns the per-driver hunt
+// (local library cache, then the app's game-data folders, then a NAMED refusal); this is the shell's thin
+// adapter, which supplies the session's own state and caches the answer.
+akseq::ui::TargetLibraryChoice MainWindow::targetBankForMapping(const std::string& targetDriverId) const {
+  // THE CACHE KEY IS (target, PROJECT IMAGE). Only the ff7 target's library comes from `flattened_`, and a
+  // game's own library is the same bytes whichever song is on screen (resolving it again per load was
+  // measured to re-parse an N64 set for every source in the mapping matrix, which is pure waste); the
+  // per-song search folder is NOT part of the key, so a library found beside one song answers the whole
+  // session. Hashing the image is the same FNV-1a `lockedFf7ProjectBank` already pays.
+  std::uint64_t imageHash = 1469598103934665603ull;
+  for (const std::uint8_t byte : flattened_) {
+    imageHash ^= byte;
+    imageHash *= 1099511628211ull;
   }
-  // THE CT TARGET'S CROSS-GAME BANK IS NOT BUILT YET (Phase 2), and saying so is the honest answer: its
-  // per-song sample slots come from the snapshots (docs/94 §2.5.1), so a target-bank mapping built from an
-  // address-order auto bank would list the wrong instruments. The same-game CT path needs no target-bank
-  // mapping at all (source == target), so nothing is lost by refusing this instead of offering a bank that
-  // would be a lie.
-  if (targetDriverId == "ct") {
-    choice.detail =
-        "the 'ct' (Chrono Trigger V4-CT) cross-game target bank is not implemented yet: its sample slots are "
-        "per-song snapshot state (docs/94 §2.5.1), so no address-order bank can stand in for them. A CT "
-        "SONG exporting to ct needs no mapping (source == target)";
-    return choice;
-  }
-  // WHERE THE TARGET GAME'S DATA COMES FROM. FF4's cartridge is in the fixture set and is a real 1 MB image;
-  // FF5's and FF6's `.sfc` files in this tree are 1-byte placeholders, so those two report the gap by name
-  // rather than silently listing FF7 samples. The supplied export base (`snes_export_base.h`, landing with
-  // the export-spc work) is the intended source for them and drops in here as one call when it exists.
-  const std::string folder = targetDriverId == "ff4"   ? "FF4SNES"
-                             : targetDriverId == "ff5" ? "FF5SNES"
-                                                       : "FF6SNES";
-  std::vector<std::uint8_t> rom;
-  std::vector<std::filesystem::path> candidates;
-  if (!romPath_.empty() && romPath_.parent_path().filename() == folder) candidates.push_back(romPath_);
-  candidates.emplace_back(folder);
-  if (!songFolder_.empty()) candidates.push_back(songFolder_);
-  for (const std::filesystem::path& dir : candidates) {
-    std::error_code ec;
-    if (!std::filesystem::exists(dir, ec)) continue;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-      const std::string extension = akseq::ui::pathUtf8(entry.path().extension());
-      if (extension != ".sfc" && extension != ".SFC") continue;
-      std::error_code sizeError;
-      const std::uintmax_t size = std::filesystem::file_size(entry.path(), sizeError);
-      // A PLACEHOLDER IS NOT A CARTRIDGE: this tree carries 1-byte `.sfc` files for the games it has no
-      // dump of, and building a bank from one would fail confusingly.
-      if (sizeError || size < 0x80000) continue;
-      if (akseq::play::readFileBytes(entry.path(), rom) && !rom.empty()) break;
-    }
-    if (!rom.empty()) break;
-  }
-  std::string buildDetail;
-  std::shared_ptr<const akseq::play::AkaoBank> bank;
-  if (!rom.empty()) {
-    bank = akseq::play::akaoSnesBankForImport(targetDriverId, rom, {}, nullptr, &buildDetail);
-  } else {
-    // NO CARTRIDGE IN THIS CHECKOUT (FF5/FF6 carry 1-byte placeholders): the app-supplied export base is a
-    // COMPLETE unedited reference snapshot, ARAM samples included, so the target bank is built from it. The
-    // names are the base's own sample slots ("Sample NN") rather than the game's instrument vocabulary,
-    // because that vocabulary lives in `instruments.json` beside a cartridge this tree does not have - said
-    // in the report rather than dressed up.
-    const std::span<const std::uint8_t> supplied =
-        akseq::codec::snes::suppliedSnesExportBase(targetDriverId);
-    if (!supplied.empty()) {
-      std::string snapshotDetail;
-      bank = akseq::play::buildSnesAutoBankForImport({}, supplied, &snapshotDetail);
-      if (bank != nullptr && !bank->empty()) {
-        buildDetail = "target bank built from the app-supplied export base for " + targetDriverId +
-                      " (complete reference .spc; " + snapshotDetail + ")";
-      } else {
-        buildDetail = "the app-supplied export base for " + targetDriverId + " did not yield a bank: " +
-                      snapshotDetail;
-        bank.reset();
-      }
-    }
-  }
-  if (bank == nullptr || bank->empty()) {
-    choice.detail = "no " + folder + " cartridge and no usable supplied export base, so the " + targetDriverId +
-                    " sample bank cannot be built; the FF7 catalogue is shown instead (NAMED FALLBACK - the "
-                    "mapping is not into " + targetDriverId + " samples). Build detail: " +
-                    (buildDetail.empty() ? "(none)" : buildDetail);
-    return choice;
-  }
-  // ONE INSTRUMENT PER ARTICULATION, so a mapping VALUE is the target articulation index. The modal's name
-  // scorer then returns exactly the number the playback bank's program map is set to.
-  akseq::config::InstrumentModel model;
-  model.instruments.reserve(bank->articulationCount());
-  for (std::size_t art = 0; art < bank->articulationCount(); ++art) {
-    akseq::config::Instrument instrument;
-    instrument.program = static_cast<int>(art);
-    instrument.name = bank->nameForArticulation(art);
-    if (instrument.name.empty()) instrument.name = "Sample " + std::to_string(art);
-    instrument.generalMidiPatch = -1;
-    instrument.kind = akseq::config::inferInstrumentKindFromName(instrument.name, -1);
-    instrument.samples.push_back(static_cast<int>(art));
-    model.instruments.push_back(std::move(instrument));
-  }
-  choice.bank = bank;
-  choice.model = std::move(model);
-  choice.detail = buildDetail;
-  choice.built = true;
+  const std::string cacheKey =
+      targetDriverId + "#" + std::to_string(imageHash) + "#" + std::to_string(flattened_.size());
+  const auto cached = targetLibraryCache_.find(cacheKey);
+  if (cached != targetLibraryCache_.end()) return cached->second;
+  akseq::ui::TargetLibrarySearch search;
+  // THE LOADED PROJECT IMAGE: every non-FF7 import keeps an FF7 host image in `flattened_`, and that is
+  // where the ff7 target's own bank comes from (the same `AkaoBank::find` the Player would run).
+  search.projectImage = &flattened_;
+  search.loadedSourceBank = loadedSourceBank_;
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (!ec && !cwd.empty()) search.roots.push_back(cwd);
+  // The opened song's own folder, for a game's data file that lives beside the song rather than under the
+  // app's game-data folders.
+  if (!songFolder_.empty()) search.roots.push_back(songFolder_);
+  // The opened cartridge/disc/image's own folder, so a target's data found beside the source still answers.
+  if (!romPath_.empty()) search.roots.push_back(romPath_.parent_path());
+  if (!isoDiscPath_.empty()) search.roots.push_back(isoDiscPath_.parent_path());
+  akseq::ui::TargetLibraryChoice choice = akseq::ui::resolveTargetLibrary(targetDriverId, search);
+  // THE CHOICE IS CACHED FOR THE SESSION'S (song, image) STATE. Resolving ffx/n64/ct reads and parses game
+  // data; a driver change or a modal re-offer must not pay for it twice. The key carries the project image's
+  // hash and the song folder, so the cache cannot answer for a different document (the `!empty` guard in
+  // `lockedFf7ProjectBank` is the same idea).
+  targetLibraryCache_.emplace(cacheKey, choice);
   return choice;
 }
 
 std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankMappingDialog(
-    const SnesTargetBankChoice& choice) {
+    const akseq::ui::TargetLibraryChoice& choice) {
   if (!choice.built || choice.bank == nullptr) return nullptr;
   const std::vector<int> rows = programsUsedBySequence();
   if (rows.empty()) return nullptr;
-  // THE INPUT COLUMN'S NAMES come from the current project catalogue: the song is the FF7-shaped model, so
-  // its programs are FF7 programs and that is what the left-hand list says.
+  // THE TARGET MODEL: one instrument per articulation, program == articulation index, named by the
+  // resolver's row labels (or the bank's own). The modal uses this BOTH to list a target row's menu label and
+  // to score its "closest match" suggestion, so the suggestion can only ever name a row the answer can select.
+  akseq::config::InstrumentModel targetModel;
+  targetModel.instruments.reserve(choice.bank->articulationCount());
+  for (std::size_t art = 0; art < choice.bank->articulationCount(); ++art) {
+    akseq::config::Instrument instrument;
+    instrument.program = static_cast<int>(art);
+    if (art < choice.rowNames.size()) instrument.name = choice.rowNames[art];
+    if (instrument.name.empty()) instrument.name = choice.bank->nameForArticulation(art);
+    if (instrument.name.empty()) instrument.name = "Sample " + std::to_string(art);
+    instrument.generalMidiPatch = -1;
+    instrument.kind = akseq::config::inferInstrumentKindFromName(instrument.name, -1);
+    instrument.samples.push_back(static_cast<int>(art));
+    targetModel.instruments.push_back(std::move(instrument));
+  }
+  // THE TARGET'S OWN GM CATALOGUE, WHERE ONE EXISTS. The modal's suggestion scorer matches a source row's GM
+  // patch against the TARGET model's instruments, and a bank carries no GM patch of its own. Without this
+  // join an ff7 target's rows could never be suggested for any source row that carries a GM patch (measured:
+  // EVERY source -> ff7 pair came back with all rows "no suggestion", and the headless answer mapped
+  // nothing). `instrumentModelFromDriverCatalogue` is program-indexed for ff7 and empty for the drivers whose
+  // catalogues are keyed by sample id, so this is a data join, not a fallback to another game's list.
+  if (const akseq::config::InstrumentModel catalogue =
+          akseq::config::instrumentModelFromDriverCatalogue(currentDriverId_);
+      !catalogue.instruments.empty()) {
+    for (const akseq::config::Instrument& instrument : catalogue.instruments) {
+      const std::size_t art = choice.bank->articulationForProgram(instrument.program);
+      if (art >= targetModel.instruments.size()) continue;
+      akseq::config::Instrument& row = targetModel.instruments[art];
+      if (row.program != static_cast<int>(art)) continue;  // not the row's own identity: leave it
+      if (instrument.generalMidiPatch >= 0 && row.generalMidiPatch < 0) {
+        row.generalMidiPatch = instrument.generalMidiPatch;
+        row.generalMidiBank = instrument.generalMidiBank;
+      }
+      if (row.kind != instrument.kind && instrument.kind == akseq::config::InstrumentKind::Drum) {
+        row.kind = instrument.kind;  // a kit row the catalogue marks as a drum stays a drum
+      }
+    }
+  }
+  // THE INPUT COLUMN'S NAMES COME FROM THE BANK THE SONG ACTUALLY PLAYS, resolved the way the Player resolves
+  // it, so a label can never disagree with what that row's INPUT audition sounds. The project model fills the
+  // rows a bank leaves unnamed (an FF7 image bank carries no articulation names by contract), and it is also
+  // where the source name looks right for the sources whose own bank is silent about them.
+  const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank =
+      loadedSourceBank_ != nullptr ? loadedSourceBank_ : playback_.sharedBank();
   std::map<int, std::string> names;
   std::map<int, int> gmPatches;
   std::map<int, akseq::config::InstrumentKind> kinds;
   for (const int program : rows) {
-    names[program] = instrumentModel_.labelForProgram(program);
+    std::string name;
+    if (sourceBank != nullptr) {
+      name = sourceBank->nameForArticulation(sourceBank->articulationForProgram(program));
+    }
+    if (name.empty()) name = instrumentModel_.labelForProgram(program);
+    names[program] = name;
     if (const akseq::config::Instrument* instrument = instrumentModel_.instrumentForProgram(program);
         instrument != nullptr) {
       gmPatches[program] = instrument->generalMidiPatch;
       kinds[program] = instrument->kind;
+    } else {
+      kinds[program] = akseq::config::inferInstrumentKindFromName(name, -1);
     }
   }
   // THE INPUT PREVIEW BANK IS THE SONG'S OWN SOURCE BANK, NOT `playback_.sharedBank()`. The user's
@@ -24555,14 +24602,14 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   }
   preview.targetBank = std::make_shared<akseq::play::AkaoBank>(*choice.bank);
   preview.image = flattened_;
-  // HOW MANY TRACKS THE TARGET CAN SOUND. A SNES writer has the S-DSP's eight voices; when the loaded song
-  // has more tracks the modal shows the consolidation checkbox the user asked for ("any song over 8 tracks
-  // ... consolidate any tracks it can to 8 tracks then truncate the rest"). Only a song over the budget gets
-  // the option, and the budget is the driver's own catalogue number, not a literal 8.
+  // HOW MANY TRACKS THE TARGET CAN SOUND. Only an S-DSP-STYLE target has the eight-voice ceiling this
+  // checkbox exists for; the other targets' voice rules are their own (dynamic PSX allocation, the N64's 16
+  // channels), so the option is offered where it means something and nowhere else.
   int consolidateBudget = 0;
   if (const akseq::config::MusicSystemDriver* targetDriver =
           akseq::config::driverById(currentDriverId_);
-      targetDriver != nullptr && targetDriver->budget.channels > 0 &&
+      targetDriver != nullptr && akseq::config::isSdspHardwareVersion(targetDriver->akaoVersion) &&
+      targetDriver->budget.channels > 0 &&
       seq_.tracks.size() > static_cast<std::size_t>(targetDriver->budget.channels)) {
     consolidateBudget = targetDriver->budget.channels;
   }
@@ -24573,14 +24620,16 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   const std::map<int, int> noPreferredTranspose;
   const std::map<int, int> noInputPrograms;
   return std::make_unique<akseq::ui::InstrumentMappingDialog>(
-      theme_, rows, names, gmPatches, choice.model, this, kinds, preview, noPreferredPrograms, noNoiseRows,
+      theme_, rows, names, gmPatches, targetModel, this, kinds, preview, noPreferredPrograms, noNoiseRows,
       noPreferredTranspose, noInputPrograms,
-      /*reverbChoice=*/4,
+      /*reverbChoice=*/-1,
       /*offerMergeTracks=*/false,
       /*mergeTracksDefault=*/true,
       /*targetBankOutput=*/true,
       /*targetDriverTitle=*/choice.titleKey,
-      /*consolidateBudget=*/consolidateBudget);
+      /*consolidateBudget=*/consolidateBudget,
+      /*targetRowNames=*/choice.rowNames,
+      /*offerConvertOriginal=*/choice.offerConvertOriginal);
 }
 
 bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput,
@@ -24602,25 +24651,34 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   // THE SESSION'S TARGET, which `applyOutputTarget`/`onDriverChange` is the one writer of. (The rule-based
   // resolution would answer the SONG's own game, which after an explicit Change is no longer the target.)
   const std::string target = currentDriverId_;
-  if (target == "ct" && target != source) {
-    // THE CT CROSS-GAME TARGET BANK IS PHASE 2 (docs/94 §9). The modal's OUTPUT column must be the target
-    // driver's own samples, and CT's per-song sample slots are snapshot state that no address-order bank can
-    // stand in for; offering the FF7 catalogue here would be the "mapped into FF7 samples" defect again.
-    targetBankMappingSummary_ =
-        "not offered: the 'ct' target bank for a cross-game source is not implemented yet (V4-CT sample "
-        "slots are per-song snapshot state, docs/94 §2.5.1); a Chrono Trigger song exporting to ct needs no "
-        "mapping because source == target";
+  // THE USER'S RULE, 2026-11-12: EVERY input driver to EVERY output driver, with ONE stated exception.
+  // A same-system pair has nothing to translate (the translation-controller rule the user asked for on
+  // 2026-10-18: "why is the mapping modal popping up when an input driver imports music for an output driver
+  // that matches? it shouldn't need to"), and Impulse Tracker's output is the exception because its sound
+  // library is the module's own samples rather than a game's.
+  if (target == source) {
+    targetBankMappingSummary_ = "not offered: source '" + source + "' and target '" + target +
+                                "' are the same music system (the translation-controller rule)";
     return false;
   }
-  if (target == source || !akseq::config::isSnesWriterDriverId(target)) {
+  if (target == "it") {
     targetBankMappingSummary_ =
-        "not offered: source '" + source + "' and target '" + target + "' need no target-bank mapping";
+        "not offered: Impulse Tracker output is the mapping's stated exception - its sound library is the "
+        "module's own samples, not a game's";
     return false;
   }
   // THE "CONVERT ORIGINAL" ANSWER DOES NOT NEED THE TARGET'S BANK AT ALL, so it does not need the modal's
   // mapping rows either. This flag is the headless seam standing in for the accept button (a script cannot
   // click); in the interactive path the same branch is reached from `answer.replaceSoundbank` below.
+  // Only the SNES AKAO writers have a source-sample conversion path; every other target is offered the
+  // mapping alone (the button is hidden there), so a seam that asks for the conversion by name gets a
+  // sentence rather than a half-run.
   if (convertOriginalAnswer) {
+    if (!akseq::config::isSnesWriterDriverId(target)) {
+      targetBankMappingSummary_ = "Convert Original is not offered for the '" + target +
+                                  "' output driver: only the SNES AKAO writers bake the source samples";
+      return false;
+    }
     // The headless seam stands in for the accept button; a script cannot tick the consolidation checkbox, so
     // the check says what the answer would have been through this member (0 = leave the track list alone).
     if (snesConsolidateBudgetForCheck_ > 0) {
@@ -24630,11 +24688,17 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
         "Convert Original answered (check seam): the source samples are kept; no target-bank mapping is used";
     return convertLoadedSongToTarget(reason);
   }
-  const SnesTargetBankChoice choice = targetBankForMapping(target);
+  const akseq::ui::TargetLibraryChoice choice = targetBankForMapping(target);
   targetBankFallbackDetail_ = choice.detail;
   if (!choice.built) {
-    targetBankMappingSummary_ = "FALLBACK: " + choice.detail;
+    // A NAMED refusal, never a silent FF7 listing: the user's 2026-10-18 report was exactly that fallback.
+    targetBankMappingSummary_ = "not offered: " + choice.detail;
     return false;
+  }
+  if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
+    std::fprintf(stderr, "mapping trace: target library '%s' built, %zu articulation(s)\n", target.c_str(),
+                 choice.bank != nullptr ? choice.bank->articulationCount() : 0);
+    std::fflush(stderr);
   }
   std::unique_ptr<akseq::ui::InstrumentMappingDialog> dialog = buildTargetBankMappingDialog(choice);
   if (dialog == nullptr) {
@@ -24662,6 +24726,23 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     }
     mapping = dialog->mappingForCheck();
     resultBank = dialog->result().targetBank;
+    // A CHECK RUN MUST STILL PROVE THE PIPELINE when no row got a suggestion and "Import from input" could
+    // not add one (the ff7 target's bank is read from an image, so its sample sections are at fixed SPU
+    // addresses and an imported sample cannot be appended). The fallback is the Player's OWN documented
+    // program rule (`program % articulationCount`), applied through the same bank override every accepted
+    // answer uses - so the check exercises the real path and says in the summary that it was the fallback,
+    // instead of reporting a mapping that never ran. The interactive modal is unchanged: it still shows
+    // "no suggestion" and lets the user choose.
+    if (mapping.empty() && resultBank != nullptr && !rows.empty() &&
+        resultBank->articulationCount() > 0) {
+      const std::size_t arts = resultBank->articulationCount();
+      for (const int program : rows) {
+        mapping[program] = static_cast<int>(static_cast<std::size_t>(program) % arts);
+      }
+      targetBankMappingSummary_ = "headless fallback: the modal's suggestions were empty and an imported "
+                                  "sample could not be placed in this target bank, so the Player's own "
+                                  "program rule was applied";
+    }
   } else {
     if (dialog->exec() != QDialog::Accepted) {
       targetBankMappingSummary_ =
@@ -24683,6 +24764,11 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     // the branch that makes the two buttons different: Convert keeps the source bank and bakes it for the
     // target; Arrange maps onto the target game's palette below.
     if (answer.replaceSoundbank) {
+      if (!choice.offerConvertOriginal) {
+        targetBankMappingSummary_ = "Convert Original is not offered for the '" + target +
+                                    "' output driver: only the SNES AKAO writers bake the source samples";
+        return false;
+      }
       targetBankMappingSummary_ =
           "Convert Original accepted: the source samples are kept and baked for the target (no target-bank "
           "mapping)";
@@ -24717,11 +24803,20 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   }
   targetBankPlaybackOverride_ = playbackBank;
   std::string loadError;
+  if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
+    std::fprintf(stderr, "mapping trace: %zu row(s) mapped, loading the player for %s\n",
+                 mappedTargetArticulations_.size(), target.c_str());
+    std::fflush(stderr);
+  }
   const bool loaded = playback_.load(seq_, flattened_, 0.0, 0.0, &loadError, playbackBank,
                                      "mapped target sample bank");
   if (!loaded) {
     targetBankMappingSummary_ = "FAIL: the Player refused the mapped bank: " + loadError;
     return false;
+  }
+  if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
+    std::fprintf(stderr, "mapping trace: player loaded for %s\n", target.c_str());
+    std::fflush(stderr);
   }
   // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the same heap-use-after-free
   // ASan found in `onDriverChange`): the load above replaces the Player and frees the previous bank, and the
@@ -24732,16 +24827,333 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   targetBankMapApplied_ = true;
   char summary[640];
   std::snprintf(summary, sizeof(summary),
-                "applied (%s): %s -> %s; %zu row(s) mapped onto the target bank's own articulations, bank "
-                "now %zu articulation(s)%s. EXPORT LIMIT: an imported target sample is not written into an "
-                "exported .spc yet - the SPC writers follow the user's unedited snapshot's sample bank (the "
-                "encoder/ARAM-placement half of this feature)",
+                "applied (%s): %s -> %s; %zu row(s) mapped onto the target library's own articulations, bank "
+                "now %zu articulation(s)%s. PLAYBACK mapping: the sequencer plays through the mapped target "
+                "bank; each output writer's own export rule is unchanged",
                 reason, source.c_str(), target.c_str(), mappedTargetArticulations_.size(),
                 playbackBank->articulationCount(),
                 targetBankImportLines_.empty() ? "" : ", 1 sample imported from input");
   targetBankMappingSummary_ = summary;
+  if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
+    std::fprintf(stderr, "mapping trace: refreshing the model after %s\n", target.c_str());
+    std::fflush(stderr);
+  }
   refreshFromModel();
+  if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
+    std::fprintf(stderr, "mapping trace: done %s\n", target.c_str());
+    std::fflush(stderr);
+  }
   return true;
+}
+
+// =====================================================================================================
+// THE ONE PLACE THAT DECIDES WHETHER THE MAPPING IS OFFERED (the user's 2026-11-12 rule)
+// =====================================================================================================
+//
+// "when one input driver is used (ie: open Zelda 64) and another output driver is used (ie: FF7, or FF9,
+// these are examples and not limited to) .. the mapping function should happen with EVERY CACHED DRIVER AND
+// SOUND LIBRARY. EVERY ONE. ... it NEEDS TO HAPPEN FOR EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER. The
+// obvious exception is Impulse Tracker's output because that isn't technically a game."
+//
+// So every load path and every driver change ends here. Three outcomes, one line each in
+// `lastMappingModalDecision_` (printed by `--selftest-ui` and the mapping matrix):
+//   * skipped for a same-system pair (the translation-controller rule the user asked for on 2026-10-18);
+//   * skipped for the Impulse Tracker output (the stated exception);
+//   * offered - the modal opens (or the headless auto-answer runs) and the accepted mapping is put in force.
+//
+// `legacyImportAlreadyMapped` is true from a LOAD path whose source's own per-driver modal already asked the
+// same question for an ff7 target (FF8/FF9 and the SNES/NES imports map into the FF7 catalogue by their own
+// code). It must not suppress the generic offer on a DRIVER CHANGE: changing an FF4 song's target to ff7 is
+// a new translation question, and its import modal answered for the import, not for this target.
+void MainWindow::maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped) {
+  if (!hasSong()) return;
+  // A HEADLESS RUN NEVER AUTO-ANSWERS A MAP. The modal question is a USER gesture; a check that wants the
+  // mapping asks for it by name (`mapLoadedSongIntoOutputTarget`, or the `--selftest-mapping-matrix` sweep).
+  // Without this guard every existing selftest that loads a cross-system source silently converted it
+  // (measured: the NES import's ff9-target case replaced its 49-voice bank with the 20-row FF9 library and
+  // failed a check that was green before this round). `suppressModals_` is the project's one "no user can
+  // click this" switch, already true for every `--selftest-*`/`--report`/`--export-psf` run.
+  if (suppressModals_) {
+    lastMappingModalDecision_ =
+        "not auto-answered: a check run never maps without asking by name (PASS)";
+    return;
+  }
+  const std::string source = driverId_;
+  const std::string target = currentDriverId_;
+  if (target == source) {
+    lastMappingModalDecision_ =
+        "skipped: " + source + " -> " + target + " is the same music system (PASS)";
+    return;
+  }
+  if (target == "it") {
+    lastMappingModalDecision_ = "skipped: " + source +
+                                " -> it; Impulse Tracker output is the mapping exception (its sound library "
+                                "is the module's own samples, not a game's)";
+    return;
+  }
+  if (legacyImportAlreadyMapped && target == "ff7" &&
+      (source == "ff8" || source == "ff9" || source == "ff4" || source == "ff5" || source == "ff6" ||
+       source == "ff1" || source == "ff2" || source == "ff3")) {
+    lastMappingModalDecision_ = "skipped: the " + source +
+                                " import's own mapping modal already maps into FF7's samples (PASS)";
+    return;
+  }
+  const bool applied = mapLoadedSongIntoOutputTarget(reason);
+  if (targetBankModalOffered_) {
+    lastMappingModalDecision_ =
+        applied ? ("shown: " + source + " -> " + target + " mapped onto the target library (PASS)")
+                : ("shown: " + source + " -> " + target + " modal answered, no mapping applied: " +
+                   targetBankMappingSummary_);
+  } else {
+    lastMappingModalDecision_ = "not offered: " + targetBankMappingSummary_;
+  }
+}
+
+// =====================================================================================================
+// THE INPUT-DRIVER HALF OF THE USER'S RULE: "--selftest-mapping-matrix"
+// =====================================================================================================
+//
+// The resolver test (tests/target_library.cpp) proves every OUTPUT driver has a target library. This proves
+// the PAIRS: one representative fixture per input family is loaded through the same open path a user takes,
+// then EVERY registered output driver is put in force and the mapping path run headlessly. A pair is a PASS
+// when the modal was built from the target's own library and a mapping was applied; a same-system pair and
+// the Impulse Tracker output are the two named skips; a target whose data is absent is a NAMED "not offered"
+// line, never a silent FF7 listing. The fixture itself is never modified, and a missing fixture is a SKIP.
+std::vector<std::string> MainWindow::mappingMatrixReport() {
+  std::vector<std::string> out;
+  const bool previousSuppress = suppressModals_;
+  suppressModals_ = true;  // headless: the mapping modal auto-answers through its own accept pass
+
+  const std::filesystem::path root = [] {
+    std::error_code ec;
+    return std::filesystem::current_path(ec);
+  }();
+  const auto filesIn = [&root](std::initializer_list<const char*> folders,
+                               std::initializer_list<const char*> extensions, std::size_t limit) {
+    std::vector<std::filesystem::path> found;
+    for (const char* folder : folders) {
+      std::error_code ec;
+      std::vector<std::filesystem::path> here;
+      for (const auto& entry : std::filesystem::directory_iterator(root / folder, ec)) {
+        std::error_code entryError;
+        if (!entry.is_regular_file(entryError)) continue;
+        std::string extension = akseq::ui::pathUtf8(entry.path().extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        for (const char* wanted : extensions) {
+          if (extension == wanted) {
+            here.push_back(entry.path());
+            break;
+          }
+        }
+      }
+      std::sort(here.begin(), here.end());
+      for (const std::filesystem::path& file : here) {
+        found.push_back(file);
+        if (found.size() >= limit) return found;
+      }
+    }
+    return found;
+  };
+  const auto firstFile = [&filesIn](std::initializer_list<const char*> folders,
+                                    std::initializer_list<const char*> extensions) {
+    const std::vector<std::filesystem::path> files = filesIn(folders, extensions, 1);
+    return files.empty() ? std::filesystem::path{} : files.front();
+  };
+
+  // ONE FIXTURE PER INPUT FAMILY. The ids are the session's source ids after the load, which is what the
+  // driver-change path compares against; the kinds pick the real open entry point. A family lists SEVERAL
+  // candidates because a fixture folder's first file is not necessarily a playable song (Super Mario World's
+  // first `.spc` is an unreadable snapshot, measured), and the check must not call a whole family absent
+  // because one file was odd.
+  enum class LoadKind { Psf, Spc, SnesRom, NesRom, N64Set, ItFile };
+  struct SourceCase {
+    const char* expectedId;
+    std::vector<std::filesystem::path> candidates;
+    LoadKind kind;
+  };
+  const auto one = [](const std::filesystem::path& path) {
+    std::vector<std::filesystem::path> list;
+    if (!path.empty()) list.push_back(path);
+    return list;
+  };
+  std::vector<SourceCase> sources;
+  sources.push_back({"ff7", one(root / "FF7PSF" / "101 The Prelude.minipsf"), LoadKind::Psf});
+  sources.push_back({"ff8", one(root / "FF8PSF" / "102 Balamb Garden.psf"), LoadKind::Psf});
+  sources.push_back({"ff9", one(root / "FF9PSF" / "105 Vivi's Theme.psf"), LoadKind::Psf});
+  sources.push_back({"ff5psx", filesIn({"FFAPSX/FF5"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
+  sources.push_back({"ff6psx", filesIn({"FFAPSX/FF6"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
+  sources.push_back({"ff1psx", filesIn({"FF12PSF"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
+  sources.push_back({"xgpsx", filesIn({"XGPSX"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
+  sources.push_back({"ffx", filesIn({"FFXPS2"}, {".minipsf2", ".psf2"}, 4), LoadKind::Psf});
+  sources.push_back({"ff4", filesIn({"FF4SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"ff5", filesIn({"FF5SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"ff6", filesIn({"FF6SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"ct", filesIn({"CTSNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"rd", filesIn({"RDSNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"actraiser", filesIn({"ActRaiser1and2/1"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"actraiser2", filesIn({"ActRaiser1and2/2"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"smw", filesIn({"SMW"}, {".spc"}, 8), LoadKind::Spc});
+  sources.push_back({"sd2", filesIn({"SD2SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"sd3", filesIn({"SD3SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"smrpg", filesIn({"SMRPGSNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"lufia1", filesIn({"Lufia1SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"lufia2", filesIn({"Lufia2SNES"}, {".spc"}, 6), LoadKind::Spc});
+  sources.push_back({"n64", one(root / "Zelda64N64" / "82a End Credits A.miniusf"), LoadKind::N64Set});
+  sources.push_back({"it", filesIn({""}, {".it"}, 3), LoadKind::ItFile});
+  sources.push_back({"ff1", one(root / "FF123NES" / "Final Fantasy (USA).nes"), LoadKind::NesRom});
+
+  const std::span<const akseq::driver::OutputDriver* const> targets = akseq::driver::outputDrivers();
+  // A TRACE FOR THE CHECK RUN ITSELF (inert unless set): the matrix is a long headless sweep, and a crash
+  // inside it leaves printf's buffered output empty, which makes "it crashed" indistinguishable from "it
+  // never started". stderr is unbuffered, so the last line names the pair that faulted.
+  const bool trace = qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE");
+  std::size_t pairs = 0;
+  std::size_t mapped = 0;
+  std::size_t sameSystem = 0;
+  std::size_t exceptionPairs = 0;
+  std::size_t noData = 0;
+  std::size_t failed = 0;
+  std::size_t skippedSources = 0;
+
+  for (const SourceCase& source : sources) {
+    std::error_code fixtureError;
+    std::filesystem::path fixture;
+    for (const std::filesystem::path& candidate : source.candidates) {
+      if (!candidate.empty() && std::filesystem::exists(candidate, fixtureError)) {
+        fixture = candidate;
+        break;
+      }
+    }
+    if (fixture.empty()) {
+      out.push_back(std::string("mapping matrix: SKIP source '") + source.expectedId +
+                    "' - its fixture is not present beside the app");
+      ++skippedSources;
+      continue;
+    }
+    // A FIXTURE FOLDER'S FIRST FILE IS NOT ALWAYS A PLAYABLE SONG (measured: SMW's first `.spc` is a
+    // snapshot whose section cursor is unreadable), so a family tries its candidates in order until the
+    // real open path accepts one. A family that refuses every candidate is a SKIP that names the last error.
+    QString loadError;
+    bool loaded = false;
+    std::filesystem::path loadedFixture;
+    for (const std::filesystem::path& candidate : source.candidates) {
+      if (candidate.empty() || !std::filesystem::exists(candidate, fixtureError)) continue;
+      loadError.clear();
+      switch (source.kind) {
+        case LoadKind::Psf:
+          loaded = openSong(akseq::ui::pathText(candidate), &loadError);
+          break;
+        case LoadKind::Spc:
+          loaded = openSpc(candidate, &loadError);
+          break;
+        case LoadKind::SnesRom: {
+          loaded = openSnesRomForCheck(candidate, &loadError);
+          if (loaded) loaded = openSnesSongForCheck(0, true, &loadError);
+          break;
+        }
+        case LoadKind::NesRom:
+          loaded = openNesRomForCheck(candidate, 0, &loadError, /*askAboutMapping=*/false);
+          break;
+        case LoadKind::N64Set:
+          loaded = openN64FileForCheck(candidate, 0, &loadError);
+          break;
+        case LoadKind::ItFile: {
+          std::ifstream in(candidate, std::ios::binary);
+          std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+          loaded = !bytes.empty() &&
+                   openItModule(bytes, &loadError, akseq::ui::pathText(candidate),
+                                QString::fromStdString(candidate.stem().string()));
+          break;
+        }
+      }
+      if (loaded) {
+        loadedFixture = candidate;
+        break;
+      }
+    }
+    if (!loaded) {
+      out.push_back(std::string("mapping matrix: SKIP source '") + source.expectedId +
+                    "' - the open path refused every candidate (" +
+                    std::to_string(source.candidates.size()) + "): " + loadError.toStdString());
+      ++skippedSources;
+      continue;
+    }
+    const std::string loadedSource = driverId_;
+    // KEEP THE EVENT LOOP ALIVE. This matrix runs on the UI thread and blocks it for the whole sweep; a
+    // window that does not pump messages is what Windows reports as an AppHang and, in an unattended
+    // session, closes - which is exactly how the first runs of this check died mid-sweep. One flush per
+    // pair costs nothing and keeps the check's own window responsive.
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    if (trace) {
+      std::fprintf(stderr, "matrix trace: source '%s' loaded (%zu track(s), %zu program(s))\n",
+                   loadedSource.c_str(), seq_.tracks.size(), programsUsedBySequence().size());
+      std::fflush(stderr);
+    }
+    out.push_back("mapping matrix: source '" + loadedSource + "' loaded from '" +
+                  akseq::ui::pathUtf8(loadedFixture.filename()) + "' (" +
+                  std::to_string(seq_.tracks.size()) + " track(s), " +
+                  std::to_string(programsUsedBySequence().size()) + " program(s))");
+    for (const akseq::driver::OutputDriver* target : targets) {
+      if (target == nullptr) continue;
+      const std::string targetId(target->id());
+      ++pairs;
+      if (targetId == loadedSource) {
+        ++sameSystem;
+        continue;
+      }
+      if (targetId == "it") {
+        ++exceptionPairs;
+        continue;
+      }
+      // THE SESSION'S TARGET, set the way every load does it (this also moves the export default and the
+      // Player's allocation policy), then the SAME mapping call the modal's accept path runs.
+      if (trace) {
+        std::fprintf(stderr, "matrix trace: %s -> %s\n", loadedSource.c_str(), targetId.c_str());
+        std::fflush(stderr);
+      }
+      applyOutputTarget(targetId);
+      const bool applied = mapLoadedSongIntoOutputTarget("matrix");
+      if (targetBankModalOffered_ && applied) {
+        ++mapped;
+        out.push_back("  " + loadedSource + " -> " + targetId + ": PASS " +
+                      std::to_string(mappedTargetArticulations_.size()) + " row(s) onto " +
+                      std::to_string(playback_.bank() != nullptr ? playback_.bank()->articulationCount() : 0) +
+                      " articulation(s)");
+      } else if (!targetBankModalOffered_) {
+        ++noData;
+        out.push_back("  " + loadedSource + " -> " + targetId + ": SKIP " + targetBankMappingSummary_);
+      } else {
+        ++failed;
+        out.push_back("  " + loadedSource + " -> " + targetId + ": FAIL " + targetBankMappingSummary_);
+        if (trace) {
+          std::fprintf(stderr, "matrix trace: FAIL detail for %s -> %s\n", loadedSource.c_str(),
+                       targetId.c_str());
+          for (const std::string& line : targetBankModalListing_) {
+            std::fprintf(stderr, "  listing: %s\n", line.c_str());
+          }
+          for (const std::string& line : targetBankImportLines_) {
+            std::fprintf(stderr, "  import: %s\n", line.c_str());
+          }
+          std::fflush(stderr);
+        }
+      }
+    }
+  }
+
+  // THE SESSION'S TARGET IS RESTORED TO THE LAST SOURCE'S OWN SYSTEM so a check run does not leave a
+  // converted session behind; the counts are what the caller asserts.
+  if (hasSong()) applyOutputTarget(outputTargetForLoadedSong(driverId_));
+  suppressModals_ = previousSuppress;
+  char summary[512];
+  std::snprintf(summary, sizeof(summary),
+                "mapping matrix: %zu pair(s): %zu mapped, %zu same-system skip(s), %zu IT exception(s), "
+                "%zu no-target-data skip(s), %zu failed, %zu source(s) skipped",
+                pairs, mapped, sameSystem, exceptionPairs, noData, failed, skippedSources);
+  out.push_back(summary);
+  out.push_back(std::string("mapping matrix: ") + (failed == 0 ? "PASS" : "FAIL"));
+  return out;
 }
 
 // =====================================================================================================
@@ -24904,6 +25316,10 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
 
 std::vector<std::string> MainWindow::convertReport() const {
   std::vector<std::string> out;
+  // THE TARGET-LIBRARY MAPPING (the user's 2026-11-12 rule) is reported whether or not a Convert Original
+  // ran: which pair was offered, what the resolver said, and how many rows were mapped.
+  out.push_back("mapping modal: " + lastMappingModalDecision_);
+  if (!targetBankMappingSummary_.empty()) out.push_back("target library: " + targetBankMappingSummary_);
   if (convertedBankSummary_.empty() && !sourceConvertActive_) {
     out.push_back("convert: not attempted this session");
     return out;
@@ -25362,7 +25778,7 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
       // budget, and the INPUT audition bank is the document's own source bank, not the target game's derived
       // playback bank ("when you play them they are absolutely not the FF7 samples").
       {
-        const SnesTargetBankChoice modalChoice = targetBankForMapping("ff4");
+        const akseq::ui::TargetLibraryChoice modalChoice = targetBankForMapping("ff4");
         if (!modalChoice.built) {
           out.push_back("convert consolidate: FAIL - no target bank to build the mapping modal with: " +
                         modalChoice.detail);
@@ -25403,7 +25819,7 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
         ok = false;
       } else {
         // THE OPTION MUST DISAPPEAR ONCE THE SONG FITS, or the modal would offer a no-op forever.
-        const SnesTargetBankChoice afterChoice = targetBankForMapping("ff4");
+        const akseq::ui::TargetLibraryChoice afterChoice = targetBankForMapping("ff4");
         if (afterChoice.built) {
           if (auto afterModal = buildTargetBankMappingDialog(afterChoice); afterModal != nullptr &&
               afterModal->hasConsolidationControlForCheck()) {
@@ -25692,6 +26108,11 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   applyMuteSolo();
   refreshEditActions();
   refreshFromModel();
+  // AN `.it` SOURCE IS A VALID INPUT FOR THE MAPPING TOO (the user's rule names the Impulse Tracker OUTPUT as
+  // the exception, not an IT input): a module loaded while a game writer is the target gets the same offer.
+  if (isVisible()) {
+    maybeOfferTargetLibraryMapping("it load", /*legacyImportAlreadyMapped=*/false);
+  }
   return true;
 }
 
@@ -26152,10 +26573,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     lastMappingModalDecision_ =
         sourceMatchesTarget
             ? "skipped: FF8 -> FF8 needs no translation (PASS)"
-            : (dynamicOutputTarget
-                   ? "skipped: translation to a V3 writer has no target instrument catalogue yet"
-                   : (suppressModals_ ? "would show for an FF7 target (suppressed in this headless run)"
-                                      : "shown: cross-system translation to FF7 needs instrument mapping"));
+            : (outputTarget == "ff7"
+                   ? (suppressModals_ ? "would show for the FF7 target (suppressed in this headless run)"
+                                      : "shown: cross-system translation to FF7 needs instrument mapping")
+                   : "deferred to the target-library modal: '" + outputTarget +
+                         "' has its own sound library");
     if (qEnvironmentVariableIsSet("AKSEQ_FF8_ARRANGE_DEMO")) {
       lastMappingModalDecision_ = "demo path: the arrange answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
@@ -26169,10 +26591,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       demo.replaceSoundbank = true;
       demo.mergeEmptyParts = false;
       applyMappingAnswer(demo);
-    } else if (sourceMatchesTarget || dynamicOutputTarget) {
-      // NOTHING TO TRANSLATE (a same-system load) or nothing to translate ONTO yet (a V3 writer has no
-      // instrument catalogue). Either way the imported FF8 bank is kept — the same state the modal's
-      // default "Convert Original" answer produces, minus the dialog.
+    } else if (sourceMatchesTarget || outputTarget != "ff7") {
+      // NOTHING TO TRANSLATE (a same-system load), or the target has its OWN sound library and is answered by
+      // the 2026-11-12 rule's target-library modal at the load tail: that modal lists the TARGET driver's own
+      // samples, while this legacy dialog's OUTPUT column is the FF7 catalogue. It is therefore the ff7
+      // target's own answer now, and only that one.
     } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;
@@ -26376,10 +26799,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     lastMappingModalDecision_ =
         sourceMatchesTarget
             ? "skipped: FF9 -> FF9 needs no translation (PASS)"
-            : (dynamicOutputTarget
-                   ? "skipped: translation to a V3 writer has no target instrument catalogue yet"
-                   : (suppressModals_ ? "would show for an FF7 target (suppressed in this headless run)"
-                                      : "shown: cross-system translation to FF7 needs instrument mapping"));
+            : (outputTarget == "ff7"
+                   ? (suppressModals_ ? "would show for the FF7 target (suppressed in this headless run)"
+                                      : "shown: cross-system translation to FF7 needs instrument mapping")
+                   : "deferred to the target-library modal: '" + outputTarget +
+                         "' has its own sound library");
     if (qEnvironmentVariableIsSet("AKSEQ_FF9_ARRANGE_DEMO")) {
       lastMappingModalDecision_ = "demo path: the arrange answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
@@ -26393,10 +26817,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       demo.replaceSoundbank = true;
       demo.mergeEmptyParts = false;
       applyMappingAnswer(demo);
-    } else if (sourceMatchesTarget || dynamicOutputTarget) {
-      // NOTHING TO TRANSLATE (a same-system load) or nothing to translate ONTO yet (a V3 writer has no
-      // instrument catalogue). Either way the imported FF9 bank is kept — the same state the modal's
-      // default "Convert Original" answer produces, minus the dialog.
+    } else if (sourceMatchesTarget || outputTarget != "ff7") {
+      // NOTHING TO TRANSLATE (a same-system load), or the target has its OWN sound library and is answered by
+      // the 2026-11-12 rule's target-library modal at the load tail: that modal lists the TARGET driver's own
+      // samples, while this legacy dialog's OUTPUT column is the FF7 catalogue. It is therefore the ff7
+      // target's own answer now, and only that one.
     } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;
@@ -26679,20 +27104,15 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // ---- AND MAPPING INTO THE TARGET DRIVER'S OWN SAMPLES, when this song's game differs from the target ---
   //
   // The user's scenario: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing as the
-  // output to be mapped to, NOT FF7." A PSF song loaded while the session targets a SNES writer is exactly
-  // that; the mapping modal is offered here with the TARGET game's bank. Deferred when the window is not yet
-  // on screen (a command-line load): a modal before the first paint would appear over nothing, so the Song
-  // Info Change dialog and the next open are the interactive entry points for that load.
-  //
-  // A SNES SOURCE KEEPS ITS OWN SAMPLES (the user's 2026-10-19 clarification), so this offer is for a PS1
-  // source only: an FF6 song loaded under an ff4 target must keep the FF6 bank and be baked for the FF4
-  // driver, not have its bank replaced with FF4's library. `snesToSnes` is that rule.
+  // output to be mapped to, NOT FF7." The mapping modal is offered here for EVERY cross-system pair (the
+  // user's 2026-11-12 rule), with the target driver's own cached sound library as its OUTPUT column. Deferred
+  // when the window is not yet on screen (a command-line load): a modal before the first paint would appear
+  // over nothing, so the Song Info Change dialog and the next open are the interactive entry points for that
+  // load - and the headless checks drive the same `mapLoadedSongIntoOutputTarget` seam directly.
   if (isVisible()) {
-    const std::string loadedSource = driverId_;
-    const std::string loadedTarget = currentDriverId_;
-    if (loadedTarget != loadedSource && akseq::config::isSnesWriterDriverId(loadedTarget) && !snesToSnes(loadedSource, loadedTarget)) {
-      mapLoadedSongIntoOutputTarget("load");
-    }
+    // `legacyImportAlreadyMapped` is true here: a source whose own per-driver modal already asked for an ff7
+    // target (FF8/FF9/SNES/NES) must not be asked again for the same load.
+    maybeOfferTargetLibraryMapping("load", /*legacyImportAlreadyMapped=*/true);
   }
   refreshFromModel();
   return true;

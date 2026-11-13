@@ -513,7 +513,18 @@ class InstrumentMappingDialog : public QDialog {
       // THE CHANNEL BUDGET FOR A CONSOLIDATION CHECKBOX, or 0 to show none. A SNES output target has eight
       // voices; a song with more tracks gets the user's requested option here ("consolidate any tracks it
       // can to 8 tracks then truncate the rest"). Last so every existing call site is unchanged.
-      int consolidateBudget = 0);
+      int consolidateBudget = 0,
+      // THE TARGET BANK'S OWN ROW LABELS, parallel to its articulations. The target-library resolver names
+      // a bank's rows from its game's catalogue where the builder left them empty (the FF7 and FF5 joins are
+      // the measured cases); a bank that names itself leaves this empty and the dialog uses its own
+      // `nameForArticulation`. Defaulted, so every existing caller keeps compiling and behaving the same.
+      const std::vector<std::string>& targetRowNames = {},
+      // WHETHER THE "CONVERT ORIGINAL" BUTTON IS OFFERED. The target-library mapping is the general answer
+      // for EVERY output driver; the source-sample conversion path (`convertLoadedSongToTarget`) exists only
+      // for the SNES AKAO writers, so a caller for any other target passes false and the modal offers the
+      // mapping alone rather than a button whose only outcome would be a refusal sentence. Defaulted true,
+      // so every existing caller is unchanged.
+      bool offerConvertOriginal = true);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -561,6 +572,10 @@ class InstrumentMappingDialog : public QDialog {
   // column actually listed, whether the "Import from input" choice is there, and what one import did to the
   // bank and to the row. They read the WIDGETS and the bank the modal owns, not a re-derivation.
   [[nodiscard]] bool targetBankMode() const noexcept { return targetBankOutput_; }
+  // WHETHER THE MODAL OFFERS "CONVERT ORIGINAL". False for an output driver with no source-sample conversion
+  // path (every non-SNES target): the mapping is still offered, the second button is not. A check asserts the
+  // presence matches the target, so "mapping for every drive" cannot hide a button that would only refuse.
+  [[nodiscard]] bool convertOriginalOfferedForCheck() const noexcept { return offerConvertOriginal_; }
   // The number of articulation(s) in the modal's target bank RIGHT NOW (after any imports).
   [[nodiscard]] int targetBankArticulationCount() const;
   // One line per row: its input label, its selected output option and the mapping value the accept pass
@@ -705,6 +720,12 @@ class InstrumentMappingDialog : public QDialog {
   // back to the caller for playback.
   bool targetBankOutput_ = false;
   std::string targetDriverTitle_;
+  // The target bank's row labels from the caller's resolver, parallel to its articulations (empty = use the
+  // bank's own names). See the constructor's `targetRowNames` parameter.
+  std::vector<std::string> targetRowNames_;
+  // Whether the "Convert Original" button exists. False for an output driver with no source-sample
+  // conversion path, so the modal offers the mapping alone instead of a button that would only refuse.
+  bool offerConvertOriginal_ = true;
   std::shared_ptr<akseq::play::AkaoBank> editableTargetBank_;
   int importedSampleCount_ = 0;
   // The last import's failure, when there was one: shown in the row's tooltip and reported by the check rather

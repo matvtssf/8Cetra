@@ -1615,6 +1615,32 @@ target_compile_definitions(ff8_import PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff8_import COMMAND ff8_import)
 set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF8 RESIDENT SOUND LIBRARY — the mapping modal's target bank for the ff8 OUTPUT driver when the
+# loaded song came from another game. The local library cache keeps the user's ff8.psflib (driver base,
+# no overlay), so `importFf8` cannot build a target bank; `buildFf8ResidentBank` builds one from the two
+# resident AKAO collections. Pins the row/tuning contracts and the row->row program map the modal's
+# OUTPUT audition resolves. Fixture-gated on FF8PSF/ and exits 3 (SKIP) without it.
+add_executable(ff8_library ff8_library.cpp)
+target_link_libraries(ff8_library PRIVATE akseq_core)
+target_compile_options(ff8_library PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff8_library PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\"")
+add_test(NAME ff8_library COMMAND ff8_library)
+set_tests_properties(ff8_library PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE PER-OUTPUT-DRIVER TARGET SOUND LIBRARY — the mapping modal's OUTPUT column for EVERY registered
+# output driver (Impulse Tracker excepted, the user's stated exception). Enumerates the registry and asserts
+# each driver resolves a playable bank from this tree's cache/fixtures, and that a data-less driver is a
+# NAMED refusal rather than an FF7 listing. This test compiles the resolver directly (it is Qt-free), so
+# the core-only link is enough. Exits 3 (SKIP) when the fixture root is absent.
+add_executable(target_library target_library.cpp ${CMAKE_SOURCE_DIR}/ui/target_library.cpp)
+target_include_directories(target_library PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+target_link_libraries(target_library PRIVATE akseq_core)
+target_compile_options(target_library PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(target_library PRIVATE
+    "AKSEQ_TARGET_LIBRARY_ROOT=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME target_library COMMAND target_library)
+set_tests_properties(target_library PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 600)
+
 # THE FF9 (VERSION_3_2) INPUT DRIVER. Fixture-backed: opens 105 field by field (including a 2-second
 # render), then every FF9PSF document, the 32-track/32-art corner documents, and the corpus-wide
 # sound-library census of docs/75. Exits 3 (SKIP) without the fixture set, like ff8_import.

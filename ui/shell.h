@@ -19,6 +19,7 @@
 #include "mml_view.h"
 #include "hex_view.h"  // `HexPane`: the hex viewer that shares the MML tab (docs/89)
 #include "n64_preview.h"  // the N64 loader-built set image + driver import (docs/165-170)
+#include "target_library.h"  // one target sound library per registered output driver (the 2026-11-12 rule)
 #include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
@@ -868,6 +869,11 @@ class MainWindow : public QMainWindow {
   // exec()d from a script, so the probe records the ask instead of showing the dialog - which is exactly
   // the fact under test. Two asks for two imports and no leaked mapping is the pass.
   [[nodiscard]] std::vector<std::string> snesMappingLatchReport();
+  // EVERY INPUT DRIVER -> EVERY OUTPUT DRIVER: the headless matrix (`--selftest-mapping-matrix`). Loads one
+  // representative fixture per input family, then for each registered output driver sets it in force and
+  // records whether the modal was built and applied, or the resolver's NAMED refusal. This is the evidence
+  // for the user's "EVERY ONE" - the resolver test proves the target libraries, this proves the PAIRS.
+  [[nodiscard]] std::vector<std::string> mappingMatrixReport();
   // THE NES IMPORT ACROSS TWO ENGINES. The user's report — "when an NES song is imported the instrument
   // list doesn't get purged and replaced before hand properly" — is about the ORDER of two loads, so this
   // loads a song from another driver first and then re-imports the NES song through the same entry point
@@ -2227,33 +2233,41 @@ class MainWindow : public QMainWindow {
   // mapped to, NOT FF7. If samples don't exist then we need to add to the drop down list 'Import from
   // input'..."
   //
-  // So when a session song's output target is a SNES writer whose game differs from the song's source, the
-  // modal is offered with THAT driver's bank as its OUTPUT column, and the accepted mapping is turned into a
-  // playback bank whose program map points each source program at the chosen target articulation. The bank
-  // and the mapping are kept for the export seam too; the SPC writers still follow the user's unedited
-  // snapshot (a named limit - see `targetBankMappingReport_`).
-  struct SnesTargetBankChoice {
-    std::shared_ptr<const akseq::play::AkaoBank> bank;  // the target game's bank, null when it could not be built
-    akseq::config::InstrumentModel model;              // one instrument per articulation (program == index)
-    std::string titleKey;                              // the driver's catalogue title key ("driver.title.ff4")
-    std::string detail;                                // why it was or was not built, for the report
-    bool built = false;
-  };
-  // Build the target game's bank for the mapping modal. FF4 comes from its ROM; FF5/FF6 use the supplied
-  // export base when this build has it, otherwise their cartridge. A game whose data is absent is a NAMED
-  // fallback (empty bank + detail), never a silent FF7 listing.
-  [[nodiscard]] SnesTargetBankChoice targetBankForMapping(const std::string& targetDriverId) const;
-  // Offer the mapping modal for the LOADED song against the OUTPUT TARGET's own bank, then put the accepted
-  // mapping in force for playback: the bank's program map points each mapped source program at its chosen
-  // target articulation, and the Player is reloaded with it. Returns true when a mapping was applied. When
-  // modals are suppressed (a headless check) the modal is CONSTRUCTED, its suggestions (plus one "Import from
-  // input" on the first row) are applied, and the evidence is stored in `targetBankModalListing_` /
-  // `targetBankImportLines_` - so the check drives the real path instead of a hand-built dialog.
+  // So when a session song's output target is another music system, the modal is offered with THAT driver's
+  // bank as its OUTPUT column, and the accepted mapping is turned into a playback bank whose program map
+  // points each source program at the chosen target articulation.
+  //
+  // THE USER'S 2026-11-12 RULE: this is not a SNES-writer feature any more. EVERY registered output driver
+  // except Impulse Tracker ("that isn't technically a game") resolves its own target library through
+  // `akseq::ui::resolveTargetLibrary` (ui/target_library.h) - the local library cache, then the app's
+  // game-data folders, then a NAMED refusal - so every input driver can be mapped onto every output driver.
+  // `targetBankForMapping` is the shell's thin adapter over that resolver.
+  [[nodiscard]] akseq::ui::TargetLibraryChoice targetBankForMapping(const std::string& targetDriverId) const;
+  // THE RESOLVED TARGET LIBRARY, cached for the session's (song, image) state: resolving ffx/n64/ct reads
+  // and parses game data, and a driver change or a modal re-offer must not pay for it twice. The cache key
+  // carries the project image's hash and the song folder (see `targetBankForMapping`), so it cannot answer
+  // for a different document; `mutable` because the adapter is a const question ("what IS this target's
+  // library?") whose memoisation is not a visible state change.
+  mutable std::map<std::string, akseq::ui::TargetLibraryChoice> targetLibraryCache_;
+  // Offer the mapping modal for the LOADED song against the OUTPUT TARGET's own library, then put the
+  // accepted mapping in force for playback: the bank's program map points each mapped source program at its
+  // chosen target articulation, and the Player is reloaded with it. Returns true when a mapping was applied.
+  // When modals are suppressed (a headless check) the modal is CONSTRUCTED, its suggestions (plus one
+  // "Import from input" on the first row) are applied, and the evidence is stored in
+  // `targetBankModalListing_` / `targetBankImportLines_` - so the check drives the real path instead of a
+  // hand-built dialog.
   // `importSampleFromInput` is false for an AUTOMATIC (non-user) binding: the modal's suggestion pass is
   // used to choose the rows, but the imported-sample action is a user gesture and its transcode stalled a
   // headless auto-bind (2026-10-18), so the automatic path skips it and maps onto the target bank's own rows.
   bool mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput = true,
                                      bool convertOriginalAnswer = false);
+  // THE ONE PLACE THAT DECIDES WHETHER THE MAPPING IS OFFERED, called at the end of every load path and by
+  // `onDriverChange`. It records its decision in `lastMappingModalDecision_` (printed by `--selftest-ui`
+  // and the mapping matrix) and does nothing for a same-system pair (the translation-controller rule) or the
+  // Impulse Tracker output (the user's stated exception). `legacyImportAlreadyMapped` is true on a load
+  // whose source's own modal already mapped into an ff7 target, so the user is not asked twice; a driver
+  // change passes false because changing the target is a new translation question.
+  void maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped = false);
   // ---- THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule) -------------------------
   //
   // "When opening an FF7 song in FF4's driver ... EXPECTED: the song should open up in the sequencer, and
@@ -2312,7 +2326,18 @@ class MainWindow : public QMainWindow {
   // Build the TARGET-BANK modal for the loaded song against `choice`, shared by the mapping path and the
   // `--shot-dialog map` photograph so the two cannot show different dialogs. Null when nothing can be built.
   std::unique_ptr<class InstrumentMappingDialog> buildTargetBankMappingDialog(
-      const SnesTargetBankChoice& choice);
+      const akseq::ui::TargetLibraryChoice& choice);
+  /// THE SOURCE SONG'S MAPPING ROWS, captured once per load. The landed model of an N-SPC/Suzuki/Lufia
+  /// import carries no 0xA1 events (its dialect is bridged for playback), so the rows can only be read from
+  /// the playback sequence BEFORE the first target mapping replaces it. `programsUsedBySequence` caches the
+  /// first non-empty answer for the loaded source here, keyed by source id, so every later pair in a matrix
+  /// sweep sees the same rows. Mutable because the row question is a const one whose memoisation is not a
+  /// visible state change.
+  mutable std::vector<int> loadedSourcePrograms_;
+  mutable std::string loadedSourceProgramsDriver_;
+  // The song identity the rows above were captured for, so a second song from the same driver cannot reuse
+  // the previous song's row set.
+  mutable std::string loadedSourceProgramsSong_;
   // The programs the loaded sequence changes to, which are the modal's rows for an FF7-source song.
   [[nodiscard]] std::vector<int> programsUsedBySequence() const;
   // One line per fact about the last target-bank mapping attempt, for `snesMappingLatchReport`/`--report`.

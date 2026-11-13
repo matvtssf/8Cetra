@@ -1783,6 +1783,135 @@ std::map<int, int> rowFallbackTargets(const std::vector<int>& programRow) {
 
 }  // namespace
 
+Result<Ff8LibraryBank> buildFf8ResidentBank(std::span<const std::uint8_t> image, std::uint32_t imageVma) {
+  Ff8LibraryBank out;
+  if (image.empty()) {
+    return Result<Ff8LibraryBank>{
+        Ff8LibraryBank{}, Error{Code::TooSmall, "empty FF8 library image", 0}};
+  }
+  if (imageVma == 0 || imageVma > kSharedColl0Vma) {
+    return Result<Ff8LibraryBank>{Ff8LibraryBank{},
+                                  Error{Code::UnsupportedValue,
+                                        "the FF8 library image's load address is above its resident "
+                                        "collections (0x800C0000/0x800D0000)",
+                                        0}};
+  }
+  SongData song;
+  song.image = Image{image, imageVma};
+  if (!readDriverTables(song.image, song.tables)) {
+    return Result<Ff8LibraryBank>{
+        Ff8LibraryBank{},
+        Error{Code::NoSequence,
+              "the image has no FF8 driver length tables, so it is not an ff8.psflib (a base program)",
+              0}};
+  }
+  // THE TWO RESIDENT COLLECTIONS. Their absence is a refusal rather than an empty library: a base image
+  // that parses but carries no resident art table has nothing a mapping row could name.
+  const bool hasShared0 = parseCollection(song, 0, kSharedColl0Vma - imageVma);
+  const bool hasShared5 = parseCollection(song, 1, kSharedColl5Vma - imageVma);
+  if (!hasShared0 && !hasShared5) {
+    return Result<Ff8LibraryBank>{Ff8LibraryBank{},
+                                  Error{Code::UnsupportedValue,
+                                        "the FF8 base image carries neither resident AKAO collection "
+                                        "(shared id 0 at 0x800C0000, shared id 5 at 0x800D0000)",
+                                        0}};
+  }
+
+  play::AkaoBank& bank = out.bank;
+  std::vector<std::uint8_t>& buffer = bank.samples;
+  buffer.clear();
+  for (int c = 0; c < 2; ++c) {
+    const Collection& coll = song.collections[static_cast<std::size_t>(c)];
+    if (!coll.present) continue;
+    // The unique sample START offsets the driver's art table names in this collection. Filler arts alias
+    // the last real sample, so collapsing by start offset is what makes the collection fit the SPU budget.
+    std::vector<std::uint32_t> offsets;
+    for (int artId = 0; artId < 128; ++artId) {
+      const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+      if (!art.valid || art.collection != c) continue;
+      offsets.push_back(art.sampleRel);
+    }
+    std::sort(offsets.begin(), offsets.end());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    if (offsets.empty()) continue;
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      const std::uint32_t start = offsets[i];
+      if (start >= coll.sampleSize) continue;
+      const std::uint32_t end =
+          i + 1 < offsets.size() ? std::min(offsets[i + 1], coll.sampleSize) : coll.sampleSize;
+      const std::uint32_t length = end - start;
+      if (length == 0) continue;
+      const std::uint32_t at = align16(static_cast<std::uint32_t>(buffer.size()));
+      if (buffer.size() < at) buffer.resize(at, 0);
+      const auto src = song.image.spanAt(song.image.vma + coll.sampleDataOffset + start, length);
+      if (src.size() != length) continue;
+      buffer.insert(buffer.end(), src.begin(), src.end());
+      // THE CANONICAL ART: the lowest art id of this collection that starts at this span. Its tuning,
+      // envelope and loop are the row's properties, exactly as `buildBank` reads them for a song program.
+      const ArtInfo* canonical = nullptr;
+      int canonicalId = -1;
+      for (int artId = 0; artId < 128; ++artId) {
+        const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+        if (!art.valid || art.collection != c || art.sampleRel != start) continue;
+        canonical = &art;
+        canonicalId = artId;
+        break;
+      }
+      if (canonical == nullptr) continue;
+      play::AkaoArticulation articulation;
+      articulation.spuStart = kBankSpuBase + at;
+      const std::uint32_t loopDelta =
+          canonical->loopRel >= canonical->sampleRel ? canonical->loopRel - canonical->sampleRel : 0;
+      articulation.spuLoop = articulation.spuStart + loopDelta;
+      articulation.unityKey = static_cast<int>(canonical->unityKey);
+      articulation.fineTuneCents = pitchMultiplierCents(canonical->pitchMultiplier);
+      articulation.adsr = chip::spu::EnvelopeRegister::fromRegister(
+          (static_cast<std::uint32_t>(canonical->adsr2) << 16) | canonical->adsr1);
+      articulation.adsrFields = play::fieldsFromRegister(articulation.adsr);
+      articulation.storedRateHz = 44100;
+      bank.articulations.push_back(articulation);
+      bank.articulationNames.push_back(
+          std::string("FF8 shared art ") + std::to_string(canonicalId) +
+          (c == 0 ? " (global)" : " (global strings)"));
+      out.artIds.push_back(canonicalId);
+      out.collections.push_back(c);
+    }
+    if (buffer.size() > kMaxBankBytes) break;  // keep the rows that fit; the detail line states the cap
+  }
+  if (bank.articulations.empty()) {
+    return Result<Ff8LibraryBank>{
+        Ff8LibraryBank{},
+        Error{Code::UnsupportedValue,
+              "the FF8 resident collections parsed but hold no sample the driver can address", 0}};
+  }
+
+  if (buffer.size() % 16 != 0) buffer.resize(align16(static_cast<std::uint32_t>(buffer.size())), 0);
+  bank.spuDest = kBankSpuBase;
+  bank.sampleOffsetInImage = 0;
+  bank.sampleSize = static_cast<std::uint32_t>(buffer.size());
+  bank.articulationTableOffsetInImage = 0;
+  bank.programMapIsPerSong = false;
+  // THE ROW INDEX IS PLAYABLE AND THE ART ID IS ADDRESSABLE. The modal's OUTPUT audition plays an
+  // articulation index, so `programMap[row] = row`; FF8's own `A1` operand is an art id, so each row's
+  // source art is mapped to it too wherever that cannot clobber a row identity (art id >= row count).
+  const std::size_t rows = bank.articulations.size();
+  bank.programMap.assign(std::max<std::size_t>(128, rows), -1);
+  for (std::size_t row = 0; row < rows; ++row) {
+    bank.programMap[row] = static_cast<std::int32_t>(row);
+  }
+  for (std::size_t row = 0; row < rows; ++row) {
+    const int artId = out.artIds[row];
+    if (artId < 0 || static_cast<std::size_t>(artId) >= bank.programMap.size()) continue;
+    if (static_cast<std::size_t>(artId) < rows) continue;  // already names a row of its own
+    bank.programMap[static_cast<std::size_t>(artId)] = static_cast<std::int32_t>(row);
+  }
+
+  out.detail = "FF8 resident library: " + std::to_string(rows) + " row(s) from shared collection " +
+               (hasShared0 && hasShared5 ? "0 and 5" : (hasShared0 ? "0" : "5")) + ", " +
+               std::to_string(buffer.size()) + " sample byte(s) copied from the base image";
+  return Result<Ff8LibraryBank>{std::move(out), Error{}};
+}
+
 void Ff8ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
 
 std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(

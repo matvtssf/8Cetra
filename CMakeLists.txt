@@ -222,6 +222,12 @@ set(AKSEQ_UI_SOURCES
   # THE DRIVER PICKERS' ONE LABEL AND ONE ORDER (the user, 2026-11-08): "<system> - <game>", in the
   # catalogue's release order. Header-only so a picker and a check compile the same rule.
   driver_picker.h
+  # ONE TARGET SOUND LIBRARY PER OUTPUT DRIVER (the user's 2026-11-12 rule: the instrument mapping must work
+  # for EVERY input driver to EVERY output driver, Impulse Tracker's output excepted). Header + Qt-free cpp,
+  # shared by the shell and by the `target_library` test, so the mapping modal and its check cannot disagree
+  # about what a target driver's library is.
+  target_library.h
+  target_library.cpp
   new_song_dialog.h
   new_song_dialog.cpp
   insert_dialogs.h
