@@ -762,6 +762,54 @@ int main() {
   Check(inputDrivers.size() >= 15, "the build registers the commission's 15 input families (at least)");
   Check(outputDrivers.size() >= 19, "the build registers the commission's 19 writers (at least)");
 
+  // ---- WRITER CONTRACT COVERAGE (docs/189 items C/F): every writer's OWN answers must agree with its catalogue row,
+  // and the declared engines must account for every writer. A writer whose `allocation()` disagrees with its row would
+  // let the UI promise one voice rule while the encoder implements another.
+  int engineCounts[6] = {0, 0, 0, 0, 0, 0};
+  for (const akseq::driver::OutputDriver* driver : outputDrivers) {
+    if (driver == nullptr || driver->id().empty()) continue;
+    const std::string id(driver->id());
+    const MusicSystemDriver* row = driverById(id);
+    if (row != nullptr) {
+      // THE ONE DOCUMENTED EXCEPTION: FF7's row states the driver's real 1:1-with-release-alternation law, while the
+      // encoder implements plain OneToOne today (the alternation is a named TODO, docs/21/22). Every OTHER writer must
+      // agree with its row, so a new disagreement is caught by id.
+      const bool documentedFf7Gap = id == "ff7" && driver->allocation() == ChannelAllocation::OneToOne &&
+                                    row->allocation == ChannelAllocation::OneToOneWithReleaseAlternation;
+      Check(driver->allocation() == row->allocation || documentedFf7Gap,
+            (std::string("writer '") + id +
+             "' agrees with its catalogue row on channel allocation (or is FF7's named TODO)")
+                .c_str());
+    }
+    Check(akseq::driver::outputDriverById(id) == driver,
+          (std::string("writer '") + id + "' is found by id in the registry").c_str());
+    const PlaybackProfile profile = playbackProfileForDriver(id);
+    const auto engineIndex = static_cast<std::size_t>(profile.engine);
+    if (engineIndex < 6) ++engineCounts[engineIndex];
+  }
+  int engineTotal = 0;
+  for (const int count : engineCounts) engineTotal += count;
+  Check(engineTotal == static_cast<int>(outputDrivers.size()),
+        "every registered writer declares one of the documented playback engines");
+  std::printf("  declared engines: psx %d, spu2 %d, s-dsp %d, nes %d, n64 %d, software %d\n", engineCounts[0],
+              engineCounts[1], engineCounts[2], engineCounts[3], engineCounts[4], engineCounts[5]);
+  for (const akseq::driver::InputDriver* driver : inputDrivers) {
+    if (driver == nullptr || driver->id().empty()) continue;
+    Check(akseq::driver::inputDriverById(driver->id()) == driver,
+          (std::string("input driver '") + std::string(driver->id()) + "' is found by id in the registry").c_str());
+  }
+  // The three PS1 writers' declared base-image contract is fixed law (docs/78/82/85): FF7 patches a host image, FF8
+  // and FF9 need the caller's driver base.
+  Check(akseq::driver::outputDriverById("ff7") != nullptr &&
+            !akseq::driver::outputDriverById("ff7")->wantsDriverBase(),
+        "the FF7 writer declares that it does NOT need a driver base");
+  Check(akseq::driver::outputDriverById("ff8") != nullptr &&
+            akseq::driver::outputDriverById("ff8")->wantsDriverBase(),
+        "the FF8 writer declares that it needs a driver base");
+  Check(akseq::driver::outputDriverById("ff9") != nullptr &&
+            akseq::driver::outputDriverById("ff9")->wantsDriverBase(),
+        "the FF9 writer declares that it needs a driver base");
+
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");
     return 0;

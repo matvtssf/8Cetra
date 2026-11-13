@@ -713,6 +713,18 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   scope without the number being seen. **Remaining for F:** the per-writer hub projection/refusal table (each writer
   either bakes from the hub or refuses by name) still belongs to the C migration. **Next: A/B/C migration or P5.**
 
+- **2026-11-14 07:00 - writer contract coverage measured (items C/F), with two honest findings.** `driver_registry`
+  now also enumerates the writers' OWN answers: every writer's `allocation()` must agree with its catalogue row, and
+  every writer must be found by id in the registry and declare one documented playback engine. The measured
+  distribution across the 19 writers is **psx 3, spu2 1, s-dsp 13, nes 0, n64 1, software 1**. Two findings, both
+  recorded rather than smoothed over:
+  * **No output writer declares the NES APU engine yet** (nes 0), although the NES input families are registered - the
+    APU engine is P5 work, and F's per-writer table must keep saying so.
+  * **FF7's writer implements plain `OneToOne` while its catalogue row states the driver's real
+    `OneToOneWithReleaseAlternation` law.** The test allows that single documented TODO by id (docs/21/22) and fails
+    for any other disagreement, so a new divergence cannot slip in. **Next: A/B/C migration or P5 (NES/N64/software
+    engines).**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
