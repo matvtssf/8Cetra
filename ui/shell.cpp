@@ -7745,6 +7745,7 @@ std::vector<std::string> MainWindow::projectSelfTest() {
     return out;
   }
   check(loaded->hubJson == original.hubJson, "the HUB0 payload round-trips byte-for-byte");
+  check(loaded->sourceSnapshot == original.sourceSnapshot, "the SPC snapshot (SPC0) round-trips byte-for-byte");
   check(loaded->nativeImage == original.nativeImage, "the native anchor image round-trips");
   check(loaded->sourceDriver == original.sourceDriver && loaded->targetDriver == original.targetDriver,
         "the source and target drivers round-trip");
@@ -7768,6 +7769,12 @@ std::vector<std::string> MainWindow::projectSelfTest() {
   check(seq_.tracks.size() == loaded->sequence.tracks.size(),
         "the adopted session has the project's tracks");
   check(projectPath_ == path, "the adopted session remembers the project path");
+  // THE ADOPTED SESSION RESTORED ITS SNAPSHOT (docs/189 E): the SPC0 bytes become the session's S-DSP material, which is
+  // what lets the native engine and the same-driver export work after a project load.
+  if (!original.sourceSnapshot.empty()) {
+    check(sourceSpcBytes_.size() == original.sourceSnapshot.size() && !sourceSpcBytes_.empty(),
+          "the adopted session restored its SPC snapshot bytes (SPC0)");
+  }
   // THE ADOPTED HUB DOCUMENT COMES FROM THE PROJECT, not from a re-projection (docs/189 item E), and it is RECONCILED:
   // an agreeing stored hub says so; a divergent one is named (never silently replaced).
   if (!original.hubJson.empty()) {

@@ -1013,7 +1013,7 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   session had (measured: a saved S-DSP project loaded onto a PS1 target and the S-DSP branch never ran); it now calls
   `applyOutputTarget` with the saved target. **Evidence:** `gate_song_info` **97/97 PASS**, `project_roundtrip` 17/17
   (the SPC0 round trip is part of `sameProject`), `selftests_all` 20/20, build exit 0 with zero ui warnings.
-  **Next: consume the realization in the PS1 writers, or the source-byte native re-encoder (Phase C).**
+  `--selftest-project` also asserts it directly (`the SPC snapshot (SPC0) round-trips byte-for-byte`, `the adopted session restored its SPC snapshot bytes`). **Next: consume the realization in the PS1 writers, or the source-byte native re-encoder (Phase C).**
 
 ## 189.8 Files / insertion points
 
