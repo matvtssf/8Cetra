@@ -7,6 +7,9 @@
 // is, which is exactly the class of bug the hub exists to prevent.
 
 #include "akseq/hub/psx_projection.h"
+#include "akseq/hub/adsr_time_law.h"
+
+#include <map>
 #include "akseq/hub/snes_projection.h"
 
 #include "akseq/codec/akao/akao_seq.h"
@@ -82,6 +85,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int programChanges = 0;
   int noAttackProgramChanges = 0;
   int projectedLevelPoints = 0;
+  int projectedVibratos = 0;
+  int projectedSlides = 0;
+  int projectedEnvelopes = 0;
+  int projectedTypedPoints = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -91,6 +98,17 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
+    double lastNotePitch = 60.0;
+    std::map<std::int32_t, std::uint8_t> attackRates;
+    std::map<std::int32_t, std::uint8_t> decayShifts;
+    const auto envelopeAt = [&track](std::int32_t tick) -> HubAdsrLane& {
+      for (HubAdsrLane& lane : track.envelopes) {
+        if (lane.tick == tick) return lane;
+      }
+      track.envelopes.push_back(HubAdsrLane{});
+      track.envelopes.back().tick = tick;
+      return track.envelopes.back();
+    };
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
       lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
@@ -102,6 +120,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
           note.pitch = static_cast<double>(event.key);
           note.velocity = 1.0;  // the AKAO model has no per-note velocity; the default is stated
+          lastNotePitch = note.pitch;
           track.notes.push_back(note);
           ++notes;
           break;
@@ -184,6 +203,92 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               case 0xC3: pushLevel(HubLevelParam::ReverbSend, 0.0, 0); break;
               default: break;
             }
+          }
+          // THE TYPED LANES ARE PROJECTED TOO (docs/189 P2b): the measured AKAO commands become hub vibrato/slide/
+          // envelope points. The inverse laws are the realization's own: the vibrato RATE code maps through the measured
+          // 6.25/Hz law, a slide's signed semitones are applied to the last projected note's pitch, and the envelope
+          // rate fields map to seconds through `adsr_time_law` (the chip Ramp simulation). Tremolo has no hub lane in
+          // schema v1 and the mode commands are not carried - both stay NAMED in the report.
+          switch (event.opcode) {
+            case 0xB4: {
+              HubVibrato vibrato;
+              vibrato.tick = event.tick;
+              vibrato.delayTicks = event.raw[0];
+              const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
+              vibrato.rateHz = 6.25 / static_cast<double>(code);  // Player::kAkaoVibratoRate1Hz
+              vibrato.shape = event.raw[2];
+              track.vibratos.push_back(vibrato);
+              ++projectedVibratos;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xB5: {
+              if (!track.vibratos.empty() && track.vibratos.back().tick <= event.tick) {
+                track.vibratos.back().depthCents = static_cast<double>(event.raw[0]);
+              } else {
+                HubVibrato vibrato;
+                vibrato.tick = event.tick;
+                vibrato.depthCents = static_cast<double>(event.raw[0]);
+                track.vibratos.push_back(vibrato);
+                ++projectedTypedPoints;
+              }
+              break;
+            }
+            case 0xA4: {
+              HubPitchSlide slide;
+              slide.tick = event.tick;
+              slide.durationTicks = event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]);
+              slide.endPitch = lastNotePitch + static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
+              track.slides.push_back(slide);
+              ++projectedSlides;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xAD: {
+              attackRates[event.tick] = event.raw[0];
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.attackSeconds = spuAttackSeconds(event.raw[0], lane.exponentialAttack);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xB7: {  // attack mode: only the exponential/linear bit is carried by schema v1
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.exponentialAttack = event.raw[0] != 0;
+              const auto rate = attackRates.find(event.tick);
+              if (rate != attackRates.end()) {
+                lane.attackSeconds = spuAttackSeconds(rate->second, lane.exponentialAttack);
+              }
+              break;
+            }
+            case 0xAE: {
+              decayShifts[event.tick] = event.raw[0];
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              const auto nibble = static_cast<std::uint8_t>(std::clamp<int>(
+                  static_cast<int>(std::lround(lane.sustainLevel * 16.0)) - 1, 0, 15));
+              lane.decaySeconds = spuDecaySeconds(event.raw[0], nibble);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xAF: {
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              const auto nibble = static_cast<std::uint8_t>(event.raw[0] & 0x0F);
+              lane.sustainLevel = (static_cast<double>(nibble) + 1.0) / 16.0;
+              const auto shift = decayShifts.find(event.tick);
+              if (shift != decayShifts.end()) lane.decaySeconds = spuDecaySeconds(shift->second, nibble);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xB2: {
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.releaseSeconds = spuReleaseSeconds(event.raw[0]);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            default: break;
           }
           const std::string name = event.mnemonic != nullptr ? event.mnemonic : "";
           if (name.rfind("Vibrato", 0) == 0 || name.rfind("Tremolo", 0) == 0) ++vibratoEvents;
@@ -324,7 +429,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                        std::to_string(expressionDecays) + " driver expression-decay envelope(s)");
     }
   }
-  if (projectedLevelPoints == 0) {
+  if (projectedLevelPoints == 0 && projectedTypedPoints == 0) {
     report.push_back(std::string(profile.label) +
                      " projection: NOT projected in this increment (no hub mapping yet, named rather than "
                      "silently dropped): control/effect lanes; this document carries " +
@@ -332,13 +437,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                      std::to_string(pitchEvents) + " pitch/slide, " + std::to_string(vibratoEvents) +
                      " vibrato/tremolo and " + std::to_string(adsrEvents) + " ADSR");
   } else {
-    report.push_back(std::string(profile.label) + " projection: the LEVEL lanes ARE projected (" +
+    report.push_back(std::string(profile.label) + " projection: LEVEL lanes projected (" +
                      std::to_string(projectedLevelPoints) +
-                     " point(s): volume/expression/pan with fade lengths, and the per-track reverb send); the "
-                     "typed lanes are NOT projected in this increment (named rather than silently dropped): this "
-                     "document carries " + std::to_string(pitchEvents) + " pitch/slide, " +
-                     std::to_string(vibratoEvents) + " vibrato/tremolo and " + std::to_string(adsrEvents) +
-                     " ADSR control event(s)");
+                     " point(s): volume/expression/pan with fade lengths, per-track reverb send) and TYPED lanes "
+                     "projected (" + std::to_string(projectedVibratos) + " vibrato, " +
+                     std::to_string(projectedSlides) + " pitch-slide, " +
+                     std::to_string(projectedEnvelopes) + " envelope point(s)); NOT projected in this increment "
+                     "(named): tremolo (no hub lane in schema v1), the typed mode commands and a slide's "
+                     "sub-semitone part");
   }
   if (!bankAvailable(bank)) {
     report.push_back(std::string(profile.label) +

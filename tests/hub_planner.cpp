@@ -1086,10 +1086,49 @@ int main() {
       }
       check(sameControls, "realize: the level lanes survive the hub -> AKAO -> hub round trip (unit-quantized)");
       bool levelProjected = false;
+      bool typedProjected = false;
       for (const std::string& line : back.report) {
-        if (line.find("LEVEL lanes ARE projected") != std::string::npos) levelProjected = true;
+        if (line.find("LEVEL lanes projected") != std::string::npos) levelProjected = true;
+        if (line.find("TYPED lanes projected") != std::string::npos) typedProjected = true;
       }
       check(levelProjected, "project: the level lanes are reported as projected, not as a named gap");
+      check(typedProjected, "project: the typed lanes are reported as projected too");
+      // THE TYPED LANES ROUND-TRIP (docs/189 P2b): vibrato keeps its measured rate code and delay/shape, a slide
+      // keeps its length and lands within the integer-semitone quantization of its end pitch, and the envelope keeps
+      // its sustain LEVEL exactly with rate times inside the chip-quantization tolerance.
+      const auto& vibratos = back.score.tracks.front().vibratos;
+      check(vibratos.size() == source.tracks.front().vibratos.size(),
+            "realize: the vibrato lane survives the round trip");
+      if (!vibratos.empty() && !source.tracks.front().vibratos.empty()) {
+        const HubVibrato& vibBefore = source.tracks.front().vibratos.front();
+        const HubVibrato& vibAfter = vibratos.front();
+        check(vibAfter.delayTicks == vibBefore.delayTicks && vibAfter.shape == vibBefore.shape &&
+                  std::abs(vibAfter.rateHz - vibBefore.rateHz) < 0.01 &&
+                  std::abs(vibAfter.depthCents - vibBefore.depthCents) < 1.0,
+              "realize: vibrato delay/rate/shape/depth round-trip");
+      }
+      const auto& slides = back.score.tracks.front().slides;
+      check(slides.size() == source.tracks.front().slides.size() &&
+                !slides.empty() && !source.tracks.front().slides.empty(),
+            "realize: the pitch-slide lane survives the round trip");
+      if (!slides.empty() && !source.tracks.front().slides.empty()) {
+        check(std::abs(slides.front().endPitch - source.tracks.front().slides.front().endPitch) <= 0.5 &&
+                  slides.front().durationTicks == source.tracks.front().slides.front().durationTicks,
+              "realize: a slide keeps its length and its end pitch within one semitone");
+      }
+      const auto& envelopes = back.score.tracks.front().envelopes;
+      check(envelopes.size() == source.tracks.front().envelopes.size() && !envelopes.empty(),
+            "realize: the envelope lane survives the round trip");
+      if (!envelopes.empty() && !source.tracks.front().envelopes.empty()) {
+        const auto ratio = [](double a, double b) { return b > 0.0 ? a / b : 1.0; };
+        const double attackRatio = ratio(envelopes.front().attackSeconds,
+                                          source.tracks.front().envelopes.front().attackSeconds);
+        const double releaseRatio = ratio(envelopes.front().releaseSeconds,
+                                           source.tracks.front().envelopes.front().releaseSeconds);
+        check(std::abs(envelopes.front().sustainLevel - source.tracks.front().envelopes.front().sustainLevel) < 0.01 &&
+                  attackRatio > 0.2 && attackRatio < 5.0 && releaseRatio > 0.2 && releaseRatio < 5.0,
+              "realize: the envelope keeps its sustain level and its rates within chip quantization");
+      }
     }
   }
 

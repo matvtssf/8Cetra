@@ -1195,6 +1195,25 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `EB7F63C167445A327BC0546B6C336266D702E7C0D136D89A869611AE8378CB81`; packaged exe verified by `--selftest-n64` PASS
   and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 22:00 — P2b complete: the TYPED lanes are projected too, through one shared measured rate/time law.** The
+  AKAO projection now carries the typed lanes with the inverse laws the realization already uses: `0xB4` vibrato →
+  HubVibrato with delay/shape and `rateHz` from the MEASURED 6.25/code law, with the following `0xB5` attaching its depth
+  in cents; `0xA4` pitch slide → HubPitchSlide with length and `endPitch` = the last projected note’s pitch + the signed
+  semitones (the one-semitone quantization is named); `0xAD`/`0xAE`/`0xAF`/`0xB2` ADSR + `0xB7` attack mode → HubAdsrLane
+  at that tick, rate fields mapped to SECONDS through the shared chip-Ramp-simulation law and sustain level =
+  (nibble+1)/16. The rate↔time law was **EXTRACTED** into `core/include/akseq/hub/adsr_time_law.h` +
+  `core/src/hub/adsr_time_law.cpp` (simulates `chip::spu::Ramp`, tables built once, hardware “never ticks” = INF), and
+  `realizePsxSequence` now CALLS the same functions — projection and realization cannot drift apart on the envelope law.
+  Tremolo has no hub lane in schema v1 and the typed MODE commands beyond the attack exponential bit are not carried;
+  the report names them. A document with no level and no typed events keeps the EXACT old gap sentence and line order
+  (`n64_playback`’s exact psx report is unchanged). **Measured:** hub_planner’s hub → AKAO → hub round trip now also
+  asserts vibrato count and delay/rate/shape/depth (rate exact through the 6.25 law, depth within 1 cent), slide count
+  and length and end pitch within one semitone, and envelope count, sustain level within 0.01 and attack/release times
+  within chip quantization — **hub_planner 233/233**; `psx_projection` 34/34, `snes_projection` 26/26, `n64_playback` 133
+  checks PASS, gate **103/103**, selftests **20/20**, zero ui warnings (the two shadowing warnings the first version
+  produced were fixed, not tolerated). **NOT done, named:** tremolo, typed mode commands beyond the attack exponential
+  bit, the sub-semitone part of slides.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

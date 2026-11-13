@@ -10,6 +10,7 @@
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/chip/psx_reverb.h"
+#include "akseq/hub/adsr_time_law.h"
 #include "akseq/chip/spu_adsr.h"
 
 #include <array>
@@ -53,90 +54,6 @@ bool articulationOf(const std::string& instrumentId, std::uint8_t* out) {
   return true;
 }
 
-// ---- ADSR TIME INVERSION (docs/189 C/D) -------------------------------------------------------------------------
-// The hub's envelope lane states SECONDS; the AKAO model's ADSR commands state RATE FIELDS. The nearest-field choice is
-// made by SIMULATING the chip's own generator (`chip::spu::Ramp`, the measured model in spu_adsr) for every candidate
-// field and comparing the resulting segment time with the hub's - no guessed byte law. The tables are built once per
-// process; a candidate whose first update lands past the cap is INFinite and skipped (that is the hardware "never
-// ticks" direction, not an approximation). Release is modelled LINEAR (the mode command is not emitted, so the
-// articulation's mode stays) and that is named in the report.
-namespace {
-
-struct EnvelopeTimeTable {
-  std::array<double, 128> attackLinear{};
-  std::array<double, 128> attackExponential{};
-  std::array<std::array<double, 16>, 16> decayExponential{};  // [shift][sustain nibble]
-  std::array<double, 32> releaseLinear{};
-  bool ready = false;
-};
-
-constexpr double kRampSampleRate = 44100.0;
-
-double simulateRampSeconds(std::uint8_t rateField, std::uint8_t rateMask, bool decreasing, bool exponential,
-                           std::int32_t startLevel, std::int32_t targetLevel) {
-  constexpr long long kCapSamples = 2'000'000;  // ~45 s: longer segments are "never" for this purpose
-  akseq::chip::spu::Ramp ramp;
-  ramp.reset(rateField, rateMask, decreasing, exponential);
-  if (ramp.cycles == 0) return std::numeric_limits<double>::infinity();
-  // A first update later than the cap can never contribute a useful timing.
-  if (static_cast<long long>(ramp.cycles) > kCapSamples) return std::numeric_limits<double>::infinity();
-  std::int32_t level = startLevel;
-  for (long long sample = 1; sample <= kCapSamples; ++sample) {
-    ramp.tick(level);
-    const bool done = decreasing ? level <= targetLevel : level >= akseq::chip::spu::kEnvelopeMax;
-    if (done) return static_cast<double>(sample) / kRampSampleRate;
-  }
-  return std::numeric_limits<double>::infinity();
-}
-
-const EnvelopeTimeTable& envelopeTimeTable() {
-  static EnvelopeTimeTable table;
-  if (table.ready) return table;
-  constexpr std::uint8_t kMask7 = 0x7F;                 // spu_adsr: 7-bit rate fields (attack, sustain)
-  constexpr std::uint8_t kMask5 = static_cast<std::uint8_t>(0x1Fu << 2);  // 5-bit fields (decay, release)
-  for (std::uint8_t rate = 0; rate < 127; ++rate) {
-    table.attackLinear[rate] =
-        simulateRampSeconds(rate, kMask7, false, false, 0, akseq::chip::spu::kEnvelopeMax);
-    table.attackExponential[rate] =
-        simulateRampSeconds(rate, kMask7, false, true, 0, akseq::chip::spu::kEnvelopeMax);
-  }
-  table.attackLinear[127] = std::numeric_limits<double>::infinity();
-  table.attackExponential[127] = std::numeric_limits<double>::infinity();
-  for (std::uint8_t shift = 0; shift < 16; ++shift) {
-    const std::uint8_t rateField = static_cast<std::uint8_t>(shift << 2);
-    for (int nibble = 0; nibble < 16; ++nibble) {
-      table.decayExponential[shift][static_cast<std::size_t>(nibble)] =
-          simulateRampSeconds(rateField, kMask5, true, true, akseq::chip::spu::kEnvelopeMax,
-                              akseq::chip::spu::sustainLevelOf(static_cast<std::uint8_t>(nibble)));
-    }
-  }
-  for (std::uint8_t shift = 0; shift < 32; ++shift) {
-    const std::uint8_t rateField = static_cast<std::uint8_t>(shift << 2);
-    table.releaseLinear[shift] =
-        simulateRampSeconds(rateField, kMask5, true, false, akseq::chip::spu::sustainLevelOf(15), 0);
-  }
-  table.ready = true;
-  return table;
-}
-
-// The nearest simulated time, compared as a RATIO (a 10x-too-slow rate is as wrong as 10x-too-fast).
-template <std::size_t N>
-std::uint8_t nearestField(const std::array<double, N>& times, double seconds) {
-  const double wanted = std::max(seconds, 1.0e-6);
-  std::size_t best = 0;
-  double bestScore = std::numeric_limits<double>::infinity();
-  for (std::size_t field = 0; field < N; ++field) {
-    if (!std::isfinite(times[field]) || times[field] <= 0.0) continue;
-    const double score = std::abs(std::log(times[field] / wanted));
-    if (score < bestScore) {
-      bestScore = score;
-      best = field;
-    }
-  }
-  return static_cast<std::uint8_t>(best);
-}
-
-}  // namespace
 }  // namespace
 
 PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptions& options) {
@@ -334,26 +251,20 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       ++result.slidePointsApproximated;
     }
     // THE ADSR ENVELOPE LANE (docs/189 C/D): the four AKAO ADSR commands carry RATE FIELDS, and each field is chosen by
-    // SIMULATING the chip's own `chip::spu::Ramp` generator (see envelopeTimeTable above) so the segment's time is as
-    // close to the hub's seconds as a quantized field allows. This is NAMED as an approximation: the fields are
-    // quantized, the release is modelled linear, and no mode command is emitted (the articulation's modes stay).
+    // the shared measured law (`adsr_time_law`: it SIMULATES the chip's own `chip::spu::Ramp` generator), so the
+    // segment's time is as close to the hub's seconds as a quantized field allows. This is NAMED as an approximation:
+    // the fields are quantized, the release is modelled linear, and no mode command is emitted (the articulation's
+    // modes stay).
     for (const HubAdsrLane& lane : hubTrack.envelopes) {
-      const EnvelopeTimeTable& times = envelopeTimeTable();
-      const int nibble = std::clamp<int>(
-          static_cast<int>(std::lround(std::clamp(lane.sustainLevel, 0.0, 1.0) * 16.0)) - 1, 0, 15);
-      std::array<double, 16> decayTimes{};
-      for (std::size_t shift = 0; shift < decayTimes.size(); ++shift) {
-        decayTimes[shift] = times.decayExponential[shift][static_cast<std::size_t>(nibble)];
-      }
-      const std::uint8_t attack = lane.exponentialAttack
-                                      ? nearestField(times.attackExponential, lane.attackSeconds)
-                                      : nearestField(times.attackLinear, lane.attackSeconds);
-      const std::uint8_t decay = nearestField(decayTimes, lane.decaySeconds);
-      const std::uint8_t release = nearestField(times.releaseLinear, lane.releaseSeconds);
       const std::int32_t tick = std::max<std::int32_t>(0, lane.tick);
+      const auto nibble = static_cast<std::uint8_t>(std::clamp<int>(
+          static_cast<int>(std::lround(std::clamp(lane.sustainLevel, 0.0, 1.0) * 16.0)) - 1, 0, 15));
+      const std::uint8_t attack = nearestSpuAttackField(lane.attackSeconds, lane.exponentialAttack);
+      const std::uint8_t decay = nearestSpuDecayShift(lane.decaySeconds, nibble);
+      const std::uint8_t release = nearestSpuReleaseShift(lane.releaseSeconds);
       track.events.push_back(makeControl(tick, 0xAD, "AdsrAttackRate", attack));
       track.events.push_back(makeControl(tick, 0xAE, "AdsrDecayRate", decay));
-      track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", static_cast<std::uint8_t>(nibble)));
+      track.events.push_back(makeControl(tick, 0xAF, "AdsrSustainLevel", nibble));
       track.events.push_back(makeControl(tick, 0xB2, "AdsrReleaseRate", release));
       ++result.envelopePointsApproximated;
     }
