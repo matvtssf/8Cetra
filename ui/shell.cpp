@@ -12898,7 +12898,9 @@ void MainWindow::refreshSongListPane() {
   if (!snesSongs_.empty()) {
     songListPane_->setCatalogSongs(snesCollectionCatalog(), SongListPane::Mode::Rom, romInfo_,
                                    driverId_, songListPane_->musicRow(), activeSnesSongIndex_,
-                                   songListPane_->soundEffectRow(), activeSnesSfxRow_);
+                                   songListPane_->soundEffectRow(), activeSnesSfxRow_,
+                                   lufiaRomVersion_ >= 0 ? lufiaSongSubtitles_
+                                                         : std::vector<std::string>{});
     return;
   }
 
@@ -13304,6 +13306,7 @@ void MainWindow::applyPreviewOutputTarget(
       case akseq::config::AkaoVersion::SnesV4:
       case akseq::config::AkaoVersion::NinSpcSpc700:
       case akseq::config::AkaoVersion::SuzukiSnes:
+      case akseq::config::AkaoVersion::LufiaSnes:
         // JOINED 2026-11-07: the Suzuki drivers' own code carries the S-DSP echo (the $FC
         // handler writes EDL/ESA/EFB/EVOL; $FA/$FB write EON) and the 14-bit pitch register
         // (ui/playback.cpp has the measured facts). An sd3/smrpg target plays the snapshot's
@@ -18450,6 +18453,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   ff5RomMode_ = false;
   snescartRomGame_ = -1;
   lufiaRomVersion_ = -1;
+  lufiaSongSubtitles_.clear();
   rdRomMode_ = false;
   ninspcCart_ = {};
   ninspcSmasRom_ = {};
@@ -18592,11 +18596,54 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       auto songs = akseq::codec::snes::listLufiaRomSongs(romBytes_);
       if (songs.ok() && !songs->empty()) {
         lufiaRomVersion_ = static_cast<int>(lufiaInfo.version);
+        lufiaSongSubtitles_.clear();
+        std::unordered_map<std::string, std::string> spcTitlesByInternal;
+        std::error_code dirEc;
+        std::vector<std::filesystem::path> scanDirs;
+        if (!romPath.parent_path().empty()) scanDirs.push_back(romPath.parent_path());
+        const std::filesystem::path fallbackDir =
+            (lufiaInfo.version == akseq::codec::snes::LufiaVersion::Lufia1) ? "Lufia1SNES"
+                                                                            : "Lufia2SNES";
+        if (std::filesystem::exists(fallbackDir, dirEc) && fallbackDir != romPath.parent_path()) {
+          scanDirs.push_back(fallbackDir);
+        }
+        for (const auto& dir : scanDirs) {
+          for (const auto& entry : std::filesystem::directory_iterator(dir, dirEc)) {
+            if (!entry.is_regular_file(dirEc) || entry.path().extension() != ".spc") continue;
+            std::vector<std::uint8_t> spcBytes;
+            if (!akseq::play::readFileBytes(entry.path(), spcBytes)) continue;
+            const auto spc = akseq::codec::snes::loadSpc(spcBytes);
+            if (!spc.ok() || spc.value.title.empty()) continue;
+            const auto probe = akseq::codec::snes::probeLufiaSpc(spc.value.aram, spc.value.dsp);
+            if (!probe.isLufia || probe.version != lufiaInfo.version) continue;
+            const std::uint16_t hdrAram =
+                (lufiaInfo.version == akseq::codec::snes::LufiaVersion::Lufia2) ? 0x4400u : 0x2800u;
+            std::string internal;
+            for (int k = 0; k < 12; ++k) {
+              const std::uint8_t b = spc.value.aram[hdrAram + 4 + k];
+              if (b == 0) break;
+              internal.push_back((b >= 0x20 && b < 0x7F) ? static_cast<char>(b) : ' ');
+            }
+            while (!internal.empty() && internal.back() == ' ') internal.pop_back();
+            if (!internal.empty() && spcTitlesByInternal.find(internal) == spcTitlesByInternal.end()) {
+              spcTitlesByInternal.emplace(std::move(internal), spc.value.title);
+            }
+          }
+          if (!spcTitlesByInternal.empty()) break;
+        }
+
         snesSongs_.clear();
         for (const auto& s : *songs) {
           akseq::codec::snes::SnesSongEntry entry;
           entry.index = s.index;
-          entry.title = s.title;
+          const auto it = spcTitlesByInternal.find(s.title);
+          if (it != spcTitlesByInternal.end()) {
+            entry.title = it->second;
+            lufiaSongSubtitles_.push_back(s.title);
+          } else {
+            entry.title = s.title;
+            lufiaSongSubtitles_.push_back({});
+          }
           entry.romOffset = s.romOffset;
           entry.addressIsAram = false;
           snesSongs_.push_back(std::move(entry));
@@ -19598,6 +19645,7 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
     ff5RomMode_ = false;
     snescartRomGame_ = -1;
     lufiaRomVersion_ = -1;
+  lufiaSongSubtitles_.clear();
     rdRomMode_ = false;
     ninspcCart_ = {};
     ninspcSmasRom_ = {};
@@ -21810,7 +21858,9 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
                            activeN64SongIndex_, activeN64SfxRow_, n64SongSubtitles());
   } else {
     dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
-                           activeSnesSongIndex_, activeSnesSfxRow_);
+                           activeSnesSongIndex_, activeSnesSfxRow_,
+                           lufiaRomVersion_ >= 0 ? lufiaSongSubtitles_
+                                                 : std::vector<std::string>{});
   }
 
   const int dialogRes = dialog.exec();

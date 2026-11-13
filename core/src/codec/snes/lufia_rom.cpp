@@ -40,6 +40,11 @@ void writeLe16(std::uint8_t* dst, std::uint16_t v) noexcept {
   dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
 }
 
+void writeBe16(std::uint8_t* dst, std::uint16_t v) noexcept {
+  dst[0] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+  dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
+}
+
 // Shared Lufia 1 / Lufia 2 65816 LZSS decompressor.
 std::vector<std::uint8_t> decompressLufiaLzss(std::span<const std::uint8_t> rom,
                                               std::size_t off) {
@@ -444,9 +449,12 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
     const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
     std::memcpy(aram.data() + 0x1000, rom.data() + info.driverRomOffset, 0x1000);
 
-    // Copy SFX stream to $2850 and wrap in a minimal SFC header at $2800.
+    // Lufia 1 SFX entry layout: +0..+3 = 4 voice bytes (0xFF = unused), +4..+11 = 4 LE16 relative offsets.
     const std::size_t srcOff = sfxRomBase + (targetAram - kSfxAramBase);
     const std::size_t copyLen = std::min<std::size_t>(0x0A00u, (info.driverRomOffset + 0x1000u) - srcOff);
+    if (copyLen < 12) {
+      return {{}, {base::Code::CorruptHeader, "Lufia 1 SFX entry truncated"}};
+    }
     std::memcpy(aram.data() + 0x2850, rom.data() + srcOff, copyLen);
 
     aram[0x2800] = 'S';
@@ -455,10 +463,23 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
     aram[0x2803] = 0x3C;
     std::memcpy(aram.data() + 0x2804, "SFX         ", 12);
     std::memset(aram.data() + 0x2810, 0xFF, 8);
-    aram[0x2810] = 0x00;
-    writeLe16(aram.data() + 0x2820, 0x2840);  // playlist at $2840
-    writeLe16(aram.data() + 0x2840, 0x2850);  // section 0 -> $2850
-    writeLe16(aram.data() + 0x2842, 0x0000);  // end of playlist
+
+    std::uint16_t plCursor = 0x2830u;
+    int activeTracks = 0;
+    for (int v = 0; v < 4; ++v) {
+      const std::uint8_t voice = rom[srcOff + v];
+      const std::uint16_t rel = readLe16(rom, srcOff + 4 + static_cast<std::size_t>(v) * 2u);
+      if (voice == 0xFFu || rel == 0xFFFFu || rel >= copyLen) continue;
+      aram[0x2810 + activeTracks] = 0x00;
+      writeLe16(aram.data() + 0x2820 + activeTracks * 2, plCursor);
+      writeBe16(aram.data() + plCursor, static_cast<std::uint16_t>(0x2850u + rel));
+      aram[plCursor + 2] = 0xFF;
+      plCursor = static_cast<std::uint16_t>(plCursor + 3);
+      ++activeTracks;
+    }
+    if (activeTracks == 0) {
+      return {{}, {base::Code::CorruptHeader, "Lufia 1 SFX entry has no active voices"}};
+    }
 
     std::uint16_t aramCursor = 0x6200;
     for (int s = 0; s < 64; ++s) {
@@ -485,7 +506,7 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
     return {buildSpcContainer(aram, dsp, 0x16C3), {}};
   }
 
-  // Lufia 2 SFX
+  // Lufia 2 SFX entry layout: +0 = trackCount (1..8), +1..+N = voice bytes, +1+N.. = N LE16 relative offsets.
   constexpr std::uint32_t kSfxAramBase = 0x09D2u;
   constexpr std::uint32_t kDelta = 0x3500u - kSfxAramBase;
   const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
@@ -493,7 +514,15 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
 
   const std::size_t srcOff = sfxRomBase + (targetAram - kSfxAramBase);
   const std::size_t copyLen = std::min<std::size_t>(0x1000u, info.driverRomOffset - srcOff);
-  std::memcpy(aram.data() + 0x4460, rom.data() + srcOff, copyLen);
+  if (copyLen < 4) {
+    return {{}, {base::Code::CorruptHeader, "Lufia 2 SFX entry truncated"}};
+  }
+  const int trackCount = std::clamp<int>(rom[srcOff], 1, 8);
+  const std::size_t headerLen = 1u + static_cast<std::size_t>(trackCount) * 3u;
+  if (copyLen < headerLen) {
+    return {{}, {base::Code::CorruptHeader, "Lufia 2 SFX header truncated"}};
+  }
+  std::memcpy(aram.data() + 0x4480, rom.data() + srcOff, copyLen);
 
   aram[0x4400] = 'S';
   aram[0x4401] = '2';
@@ -501,10 +530,24 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
   aram[0x4403] = 0x3C;
   std::memcpy(aram.data() + 0x4404, "SFX         ", 12);
   std::memset(aram.data() + 0x4410, 0xFF, 8);
-  aram[0x4410] = 0x00;
-  writeLe16(aram.data() + 0x4420, 0x0050);  // playlist at $4450
-  writeLe16(aram.data() + 0x4450, 0x0060);  // section 0 -> $4460
-  writeLe16(aram.data() + 0x4452, 0x0000);  // end of playlist
+
+  std::uint16_t plCursor = 0x4450u;
+  int activeTracks = 0;
+  for (int v = 0; v < trackCount; ++v) {
+    const std::uint16_t rel = readLe16(
+        rom, srcOff + 1u + static_cast<std::size_t>(trackCount) + static_cast<std::size_t>(v) * 2u);
+    if (rel == 0xFFFFu || rel >= copyLen) continue;
+    aram[0x4410 + activeTracks] = 0x00;
+    writeLe16(aram.data() + 0x4420 + activeTracks * 2,
+              static_cast<std::uint16_t>(plCursor - 0x4400u));
+    writeBe16(aram.data() + plCursor, static_cast<std::uint16_t>(0x0080u + rel));
+    aram[plCursor + 2] = 0xFF;
+    plCursor = static_cast<std::uint16_t>(plCursor + 3);
+    ++activeTracks;
+  }
+  if (activeTracks == 0) {
+    return {{}, {base::Code::CorruptHeader, "Lufia 2 SFX entry has no active tracks"}};
+  }
 
   std::uint16_t aramCursor = 0x5800u;
   for (std::uint8_t sid = 0; sid < 32; ++sid) {

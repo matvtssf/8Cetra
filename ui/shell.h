@@ -2340,6 +2340,7 @@ class MainWindow : public QMainWindow {
   // NEVERLAND SNES (LUFIA 1 / LUFIA 2 / ESTPOLIS DENKI 1 / 2) CARTRIDGE MODE (docs/179):
   // -1 = not in this mode; 1 = Lufia 1; 2 = Lufia 2.
   int lufiaRomVersion_ = -1;
+  std::vector<std::string> lufiaSongSubtitles_;
   // RADICAL DREAMERS' HEADERLESS CARTRIDGE (docs/137): true when openRom identified the image structurally
   // (the BSGAME driver's own command-length table). Its songs are the game's 24 records listed in fixture
   // order; openSnesSong synthesises the chosen song's `.spc` from the cartridge and hands it to the ONE

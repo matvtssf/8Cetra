@@ -335,12 +335,53 @@ int main() {
       return 1;
     }
     const auto sfxDec = akseq::codec::snes::decodeLufiaSpc(*sfxSpc);
-    if (!sfxDec.ok()) {
-      std::fprintf(stderr, "FAIL: decodeLufiaSpc on synthesized ROM SFX failed for %s: %s\n",
+    if (!sfxDec.ok() || sfxDec.value.sequence.tracks[0].events.empty() ||
+        sfxDec.value.sequence.tracks[0].endTick == 0) {
+      std::fprintf(stderr, "FAIL: decodeLufiaSpc on synthesized ROM SFX failed/empty for %s: %s\n",
                    path.string().c_str(), sfxDec.error.detail.c_str());
       return 1;
     }
     ++romsChecked;
+  }
+
+  // Verify $F6 pitch bend emits 0xC0 Transpose and preserves ties on held notes.
+  {
+    akseq::codec::akao::Sequence seq;
+    seq.driver = akseq::codec::akao::SourceDriver::LufiaSnes;
+    seq.ppqn = 48;
+    seq.tracks.resize(1);
+    akseq::codec::akao::Event n;
+    n.opcode = 0x3C;
+    n.operandBytes = 3;
+    n.raw = {12, 24, 0x7F};
+    n.duration = 12;
+    seq.tracks[0].events.push_back(n);
+    akseq::codec::akao::Event bend;
+    bend.tick = 12;
+    bend.opcode = 0xF6;
+    bend.operandBytes = 2;
+    bend.raw = {12, 0x90, 0};
+    bend.duration = 12;
+    seq.tracks[0].events.push_back(bend);
+    akseq::codec::akao::Event end;
+    end.tick = 24;
+    end.opcode = 0xFE;
+    seq.tracks[0].events.push_back(end);
+
+    akseq::codec::snes::LufiaTargetOptions opt;
+    opt.version = akseq::codec::snes::LufiaVersion::Lufia2;
+    const auto bridged = akseq::codec::snes::lufiaToAkao(seq, opt);
+    bool sawTranspose = false;
+    bool sawTie = false;
+    for (const auto& ev : bridged.sequence.tracks[0].events) {
+      if (ev.opcode == 0xC0) sawTranspose = true;
+      if (ev.category == akseq::codec::akao::Category::Tie) sawTie = true;
+    }
+    if (!sawTranspose || !sawTie) {
+      std::fprintf(stderr, "FAIL: $F6 pitch bend missing 0xC0 (%d) or tie (%d)\n",
+                   sawTranspose ? 1 : 0, sawTie ? 1 : 0);
+      return 1;
+    }
   }
 
   std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
