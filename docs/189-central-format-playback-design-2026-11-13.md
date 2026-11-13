@@ -1264,6 +1264,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   the model tick 960**, so its assertion was **TIGHTENED** from “does not precede the model loop end” to equality — the
   boundary is **FIXED, not merely named**. hub_planner **239/239**; full rebuild exit 0 with zero warnings; gate
   **103/103**; selftests 20/20. The FF7 hub-first export path now encodes **real note durations**, not one-tick notes.
+  **Packaged:** `dist\8Cetra-5cf092fd-win64.zip` SHA256
+  `CF8FCA61F5438182E0087AE490AB9D37DDA564C5529E9DD71E0843E105BC5CD7`; packaged exe verified by `--selftest-n64` PASS
+  and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
