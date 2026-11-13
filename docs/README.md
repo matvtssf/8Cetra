@@ -22,7 +22,13 @@ same change that creates it — an index that lags is worse than no index, becau
   drivers are adapters into it, and the selected output driver relays from it — playback to that driver's own
   playback engine, not to the PlayStation layer (docs/189). **SHIPPED 2026-11-14:** the playback half — the hub plan
   is what sounds through each S-DSP family's native engine (ff4/ff5/ff6/ct/rd/Suzuki), and the PS1 native anchors are
-  proven note-for-note equal to the plan; the EDITOR and WRITER halves are NOT migrated yet (docs/189 §189.9 tables
+  proven note-for-note equal to the plan; when a project's stored hub diverges from the document it is authoritative for
+  BOTH engines (the S-DSP engine plans the hub carrier, the PS1 Player is handed the hub's realization). **The WRITER
+  half now consumes the hub too:** an edited export through a PS1 writer is baked from `hub::realizePsxSequence` (notes,
+  programs, tempo, level lanes, counted loop, typed lanes and the ADSR envelope as NAMED approximations, the S-DSP echo
+  mapped onto the PS1 reverb by the measured law), and the report names the realization it used; the remaining writer gap
+  is the SPC (source-byte) families' Phase C re-encoder, which still refuses an edited same-driver document BY NAME. The
+  EDITOR half is live via hub-backed views/undo/rack but not every gesture is hub-first yet (docs/189 §189.9 tables
   exactly what is and is not).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
