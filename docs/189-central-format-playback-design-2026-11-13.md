@@ -821,7 +821,7 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   signature now mixes the model revision (bumped in the one pplyModelChange funnel), the undo/redo depths (every
   commit, undo and redo changes at least one), the song path (separates one document from the next) and the shape
   counts as a cross-check. The hub-first effect delete already forces a re-projection; this closes the general case.
-  **Evidence: gate_song_info 92/92 PASS, selftests_all 20/20 PASS, build exit 0 with zero ui warnings.**
+  **Evidence: gate_song_info 92/92 PASS, selftests_all 20/20 PASS, build exit 0 with zero ui warnings.**  **Packaged:** `dist\8Cetra-77de1b39-win64.zip` SHA256 `6FFA901D00B9451ADE412619469482A7E6594593471A0A947A39E9FABFE2EFE9`; packaged exe verified by `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
