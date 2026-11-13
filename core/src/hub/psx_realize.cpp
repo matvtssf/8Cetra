@@ -188,6 +188,62 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       loopRealized = true;
       loopRealizedAny = true;
     }
+    // THE TYPED LANES, AS APPROXIMATIONS THAT NAME THEMSELVES (docs/189 C/D): vibrato becomes `0xB4` (delay, rate code,
+    // shape) + `0xB5` (depth) at its tick. The rate code uses the measured law (`rateHz = 6.25 / code`, so
+    // `code = round(6.25 / rateHz)`); the depth byte is the hub's cents as written, and the FF7 render law is
+    // PITCH-RELATIVE, so the excursion is not exactly the hub's - the report says "approximated". A pitch slide becomes
+    // `0xA4` (length, signed semitones) relative to the nearest preceding note's pitch; the byte carries no cents, so the
+    // report says "approximated". The ADSR envelope lane stays NOT realized (no measured hub -> ADSR-byte inverse).
+    std::int32_t referencePitchTick = -1;
+    double referencePitch = 60.0;
+    for (const HubNote& hubNote : hubTrack.notes) {
+      if (referencePitchTick < 0 || hubNote.startTick <= referencePitchTick) {
+        referencePitchTick = hubNote.startTick;
+        referencePitch = hubNote.pitch;
+      }
+    }
+    for (const HubVibrato& vibrato : hubTrack.vibratos) {
+      Event arm;
+      arm.category = Category::Control;
+      arm.opcode = 0xB4;
+      arm.mnemonic = "Vibrato";
+      arm.tick = std::max<std::int32_t>(0, vibrato.tick);
+      arm.operandBytes = 3;
+      arm.raw[0] = static_cast<std::uint8_t>(std::clamp(vibrato.delayTicks, 0, 255));
+      const long long rateCode =
+          vibrato.rateHz > 0.0 ? std::llround(6.25 / vibrato.rateHz) : 1;  // Player::kAkaoVibratoRate1Hz = 6.25
+      arm.raw[1] = static_cast<std::uint8_t>(std::clamp<long long>(rateCode, 1, 255));
+      arm.raw[2] = static_cast<std::uint8_t>(std::clamp(vibrato.shape, 0, 255));
+      arm.operand = arm.raw[0];
+      track.events.push_back(arm);
+      Event depth;
+      depth.category = Category::Control;
+      depth.opcode = 0xB5;
+      depth.mnemonic = "VibratoDepth";
+      depth.tick = arm.tick;
+      depth.operandBytes = 1;
+      depth.raw[0] = static_cast<std::uint8_t>(
+          std::clamp<long long>(static_cast<long long>(std::llround(vibrato.depthCents)), 0, 255));
+      depth.operand = depth.raw[0];
+      track.events.push_back(depth);
+      ++result.vibratoPointsApproximated;
+    }
+    for (const HubPitchSlide& slide : hubTrack.slides) {
+      Event event;
+      event.category = Category::Control;
+      event.opcode = 0xA4;
+      event.mnemonic = "PitchSlide";
+      event.tick = std::max<std::int32_t>(0, slide.tick);
+      event.operandBytes = 2;
+      const long long length = slide.durationTicks == 256 ? 0 : std::clamp<long long>(slide.durationTicks, 1, 255);
+      event.raw[0] = static_cast<std::uint8_t>(length);
+      const long long semitones =
+          std::clamp<long long>(static_cast<long long>(std::llround(slide.endPitch - referencePitch)), -128, 127);
+      event.raw[1] = static_cast<std::uint8_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones)));
+      event.operand = event.raw[0];
+      track.events.push_back(event);
+      ++result.slidePointsApproximated;
+    }
     for (const HubNote& hubNote : hubTrack.notes) {
       Event event;
       event.category = Category::Note;
@@ -214,9 +270,8 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     track.events.push_back(end);
     (void)lastArticulation;
     (void)hasArticulation;
-    // TYPED lanes: no measured inverse in this projection yet - counted and named below.
-    result.controlPointsDropped += hubTrack.vibratos.size() + hubTrack.slides.size() +
-                                   hubTrack.envelopes.size();
+    // THE ADSR ENVELOPE LANE has no measured hub -> ADSR-byte inverse yet: counted and named below.
+    result.controlPointsDropped += hubTrack.envelopes.size();
   }
   if (sequence.tracks.empty()) sequence.tracks.emplace_back();  // a tempo-only score still needs a track
   {
@@ -234,11 +289,20 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
         " note pitch(es) carried cents and were quantized to the nearest key (the AKAO note byte is a key; the "
         "residual would have to ride in the articulation's fine tune)");
   }
+  if (result.vibratoPointsApproximated > 0 || result.slidePointsApproximated > 0) {
+    result.report.push_back(
+        "psx realize: APPROXIMATED (named): " + std::to_string(result.vibratoPointsApproximated) +
+        " vibrato point(s) (the FF7 depth law is pitch-relative, so the cents are not exact) and " +
+        std::to_string(result.slidePointsApproximated) +
+        " pitch-slide point(s) ('0xA4' carries integer semitones, not the hub's cents)");
+  }
   if (result.controlPointsDropped > 0) {
     result.report.push_back("psx realize: " + std::to_string(result.controlPointsRealized) +
-                            " level lane point(s) realized; NOT realized (named): typed lane points (" +
-                            std::to_string(result.controlPointsDropped) +
-                            " - vibrato/slide/envelope), the S-DSP echo state and the loop structure");
+                            " level lane point(s) realized; " + std::to_string(result.controlPointsDropped) +
+                            " envelope lane point(s) NOT realized (named): no measured hub -> ADSR-byte inverse");
+  } else if (result.controlPointsRealized > 0) {
+    result.report.push_back("psx realize: " + std::to_string(result.controlPointsRealized) +
+                            " level lane point(s) realized; the envelope lane is empty");
   }
   if (score.echo.has_value()) {
     result.report.push_back("psx realize: NOT realized (named): the hub carries an S-DSP echo state; the PS1 model's "

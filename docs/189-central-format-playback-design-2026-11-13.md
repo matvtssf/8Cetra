@@ -1073,6 +1073,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   SHA256 `8AEF724C52C75623F7AF3F09B74275CEF828575912F9AF56ABCCEE56CFFAA092`; packaged exe verified by
   `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 17:25 — C/D: the TYPED lanes are realized as NAMED approximations.** `hub::realizePsxSequence` now carries
+  them: **vibrato** → `0xB4` (delay, rate code, shape) + `0xB5` (depth) at its tick, with the rate code from the MEASURED
+  law (`rateHz = 6.25 / code` → `code = round(6.25 / rateHz)`, `Player::kAkaoVibratoRate1Hz`); the depth byte is the hub's
+  cents as written, but the FF7 render law is PITCH-RELATIVE, so the report says **APPROXIMATED**. **Pitch slide** →
+  `0xA4` (length, signed semitones) relative to the nearest preceding note's pitch — the byte carries no cents, so the
+  report says **APPROXIMATED**. The **ADSR envelope lane** stays NOT realized (no measured hub → ADSR-byte inverse) and is
+  named separately. Every approximation is counted (`vibratoPointsApproximated`, `slidePointsApproximated`); nothing is
+  silently made “exact”. **Measured:** hub_planner's realization fixture asserts the exact events — `0xB4` raw
+  (12, 1, 6), `0xB5` depth 40, `0xA4` length 48 with semitones +4 — plus both NAMED lines; **hub_planner 217/217**. The
+  gate's realization/export checks stay green (**100/100**). **Evidence:** build exit 0 with zero ui warnings,
+  `selftests_all` 20/20. **NOT done, named:** the ADSR envelope lane and the S-DSP echo state are still not realized;
+  infinite loops remain named; the SPC writers still refuse an edited document by name (Phase C). **Next: the Phase C
+  source-byte re-encoder, or the envelope lane.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

@@ -914,11 +914,34 @@ int main() {
       check(sawPan, "realize: a pan lane becomes 0xAA with 64 as the centre");
       check(realized.controlPointsRealized == source.tracks.front().controls.size(),
             "realize: every level lane point is counted as realized");
-      bool typedNamed = false;
-      for (const std::string& line : realized.report) {
-        if (line.find("typed lane") != std::string::npos) typedNamed = true;
+      // THE TYPED LANES ARE APPROXIMATED AND NAMED (docs/189 C/D): vibrato becomes 0xB4/0xB5 with the measured rate-code
+      // law (code = round(6.25 / Hz)); a pitch slide becomes 0xA4 with integer semitones relative to the preceding note.
+      // The envelope lane has no inverse yet and stays NOT realized.
+      bool sawVibratoArm = false;
+      bool sawVibratoDepth = false;
+      bool sawPitchSlide = false;
+      for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
+        if (event.opcode == 0xB4) {
+          sawVibratoArm = event.operandBytes == 3 && event.raw[0] == 12 && event.raw[1] == 1 &&
+                          event.raw[2] == 6;
+        } else if (event.opcode == 0xB5) {
+          sawVibratoDepth = event.operandBytes == 1 && event.raw[0] == 40;
+        } else if (event.opcode == 0xA4) {
+          sawPitchSlide = event.operandBytes == 2 && event.raw[0] == 48 &&
+                          static_cast<std::int8_t>(event.raw[1]) == 4;  // 64.0 - 60.5 rounded
+        }
       }
-      check(typedNamed, "realize: the typed lanes are NAMED as not realized");
+      check(sawVibratoArm && sawVibratoDepth,
+            "realize: vibrato becomes 0xB4 (delay/rate-code/shape) + 0xB5 (depth)");
+      check(sawPitchSlide, "realize: a pitch slide becomes 0xA4 with integer semitones");
+      bool approximatedNamed = false;
+      bool envelopeNamed = false;
+      for (const std::string& line : realized.report) {
+        if (line.find("APPROXIMATED") != std::string::npos) approximatedNamed = true;
+        if (line.find("envelope lane point(s) NOT realized") != std::string::npos) envelopeNamed = true;
+      }
+      check(approximatedNamed, "realize: the typed lanes are NAMED as approximated");
+      check(envelopeNamed, "realize: the envelope lane is NAMED as not realized");
     }
     // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop becomes the per-track 0xC8/0xC9 pair with the repeat count; an
     // INFINITE loop is a jump the inline model does not express and stays NAMED as not realized.
