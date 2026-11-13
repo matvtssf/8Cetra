@@ -73,6 +73,8 @@
 // command, not in AKAO 0xE8 — see snesImportReport).
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
+#include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
+#include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
 // driver (the probe answers by CONTENT -- the driver's own tables -- never by the cartridge's name).
@@ -13418,6 +13420,10 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   if (suzuki.isSuzuki && suzuki.version != snes::SuzukiVersion::Unknown) {
     return snes::suzukiVersionId(suzuki.version);
   }
+  const auto lufia = snes::probeLufiaSpc(spc.value.aram, spc.value.dsp);
+  if (lufia.isLufia && lufia.version != snes::LufiaVersion::Unknown) {
+    return snes::lufiaVersionId(lufia.version);
+  }
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
@@ -13585,6 +13591,54 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
         }
       }
       snes::SuzukiTargetSong bridged = snes::suzukiToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
+  // ---- A NEVERLAND SNES SNAPSHOT (LUFIA 1 / LUFIA 2) PREVIEWS THROUGH ITS OWN READER AND BRIDGE (docs/179)
+  {
+    const snes::LufiaProbe lufia = snes::probeLufiaSpc(spc.value.aram, spc.value.dsp);
+    if (lufia.isLufia && lufia.version != snes::LufiaVersion::Unknown) {
+      base::Result<snes::LufiaSong> decoded = snes::decodeLufiaSpc(bytes);
+      if (!decoded.ok()) return false;
+      snes::LufiaSong song = std::move(decoded.value);
+      akseq::play::LufiaBankMaps maps;
+      bank = akseq::play::buildLufiaSpcBankForImport(bytes, song, &maps, &bankDetail);
+      snes::LufiaTargetOptions bridge;
+      bridge.version = song.version;
+      bridge.programMap = &maps.programMap;
+      bridge.loopStartTick = song.loopStartTick;
+      bridge.loopEndTick = song.loopEndTick;
+      bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(song.initialTimer0);
+      {
+        const akseq::codec::akao::Event* head = nullptr;
+        for (const auto& track : song.sequence.tracks) {
+          for (const auto& e : track.events) {
+            if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+                std::string_view(e.mnemonic) == "Tempo" && e.raw.size() >= 2 &&
+                (head == nullptr || e.tick < head->tick)) {
+              head = &e;
+            }
+          }
+        }
+        if (head != nullptr) {
+          bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(static_cast<std::uint8_t>(head->raw[1]));
+        }
+      }
+      snes::LufiaTargetSong bridged = snes::lufiaToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
       sequence = std::move(bridged.sequence);
       akseq::play::PlayerOptions options;
@@ -19765,6 +19819,21 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
       return openSuzukiSpc(bytes, error,
                             label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
     }
+    const akseq::codec::snes::LufiaProbe lufia =
+        akseq::codec::snes::probeLufiaSpc(spc.aram, spc.dsp);
+    if (lufia.isLufia) {
+      if (lufia.version != akseq::codec::snes::LufiaVersion::Lufia1 &&
+          lufia.version != akseq::codec::snes::LufiaVersion::Lufia2) {
+        if (error) {
+          *error = QStringLiteral("%1: %2")
+                       .arg(label.isEmpty() ? QStringLiteral("this image") : label,
+                            QString::fromStdString(lufia.reason));
+        }
+        return false;
+      }
+      return openLufiaSpc(bytes, error,
+                          label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+    }
   }
 
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
@@ -20632,6 +20701,109 @@ bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error,
   std::string bankLabel;
   if (bank != nullptr && !bank->empty()) {
     bankLabel = "Suzuki sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  return true;
+}
+
+bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                              bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeLufiaSpc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("Lufia decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::LufiaSong song = std::move(decoded.value);
+  const std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  const std::string driverId = snes::lufiaVersionId(song.version);
+
+  // ---- THE BANK, from the snapshot's DIR page and DSP/header registers (docs/179) -------------------
+  std::string bankDetail;
+  akseq::play::LufiaBankMaps bankMaps;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildLufiaSpcBankForImport(bytes, song, &bankMaps, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: Lufia -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE PLAYBACK BRIDGE OPTIONS, from the BANK's program map and the decode's loop/tempo --------
+  snes::LufiaTargetOptions bridge;
+  bridge.version = song.version;
+  snesLufiaProgramMap_ = std::move(bankMaps.programMap);
+  bridge.programMap = &snesLufiaProgramMap_;
+  bridge.loopStartTick = song.loopStartTick;
+  bridge.loopEndTick = song.loopEndTick;
+  bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(song.initialTimer0);
+  {
+    const akseq::codec::akao::Event* head = nullptr;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Tempo" && e.raw.size() >= 2 &&
+            (head == nullptr || e.tick < head->tick)) {
+          head = &e;
+        }
+      }
+    }
+    if (head != nullptr) {
+      bridge.headTempoPeriod = snes::lufiaTempoPeriodFor(static_cast<std::uint8_t>(head->raw[1]));
+    }
+  }
+  playback_.setLufiaBridge(bridge);
+
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "Lufia sample bank (" + std::to_string(bank->articulationCount()) +
                 " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
                 ", from this snapshot)";
   }

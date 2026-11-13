@@ -776,6 +776,8 @@ class MainWindow : public QMainWindow {
   // same-id pending stub (`sd3`/`smrpg`) until the Phase C native writers land.
   bool openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                      bool fromRom);
+  bool openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                    bool fromRom);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
@@ -2148,6 +2150,7 @@ class MainWindow : public QMainWindow {
   // note indices), which the Suzuki playback bridge's stored options point at — same ownership
   // rule as the N-SPC pair above.
   std::vector<std::int32_t> snesSuzukiProgramMap_;
+  std::vector<std::int32_t> snesLufiaProgramMap_;
   std::vector<std::int32_t> snesSuzukiKitMap_;
   // THE MEASURED KIT STATE the bridge reads per hit (SuzukiBankMaps' zero-page kit).
   std::vector<std::int32_t> snesSuzukiKitKey_;
