@@ -134,7 +134,17 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             HubProgramChange change;
             change.tick = event.tick;
             change.program = event.raw[0];
-            change.instrumentId = "psx:art:" + std::to_string(event.raw[0]);
+            // THE PLAYER'S OWN DERIVATION, not the raw operand (docs/189 P4): a `ProgramChange` selects an
+            // articulation through the bank (`programMap`, else `program % articulationCount`). Naming the raw
+            // operand as "psx:art:<operand>" was wrong for every SNES family whose program numbers exceed the
+            // bank's rows - the plan then pointed at instrument ids that do not exist, and an engine could resolve
+            // no note. The id is the articulation the Player would sound, so the plan and the audio agree.
+            if (bank != nullptr && !bank->empty()) {
+              change.instrumentId =
+                  "psx:art:" + std::to_string(bank->articulationForProgram(change.program));
+            } else {
+              change.instrumentId = "psx:art:" + std::to_string(change.program);
+            }
             track.programs.push_back(std::move(change));
             ++programChanges;
           } else if (event.opcode == 0xF2) {

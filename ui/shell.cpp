@@ -6726,18 +6726,12 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   for (const std::string& line : plan.report) {
     if (line.find("program resolution") != std::string::npos) programLine = QString::fromStdString(line);
   }
-  // THE SNAPSHOT'S SAMPLE SET: DIR entries 0..255 in their own slots, so a hub sample ordinal and the DIR entry
-  // the driver loaded stay the same number. A refused entry keeps its empty slot (the engine then reports the
-  // note's sample as missing rather than shifting another sample into its place).
-  std::vector<akseq::play::SdspSampleSource> samples(256);
+  // THE SNAPSHOT'S SAMPLE SET, by the same ordinal -> DIR-slot join Playback uses (docs/189 P4): the probe must not
+  // measure a different mapping than the live path.
+  const std::vector<akseq::play::SdspSampleSource> samples = playback_.sdspSampleSources();
   std::size_t resolved = 0;
-  for (int entry = 0; entry < 256; ++entry) {
-    if (const std::optional<akseq::play::SdspSampleSource> source = akseq::play::sdspSampleFromAram(
-            playback_.sdspAram(), playback_.sdspDirectoryPage(), entry);
-        source.has_value()) {
-      samples[static_cast<std::size_t>(entry)] = *source;
-      ++resolved;
-    }
+  for (const akseq::play::SdspSampleSource& sample : samples) {
+    if (!sample.brr.empty()) ++resolved;
   }
   if (resolved == 0) return noEngine("no DIR sample could be read from the snapshot");
   akseq::play::SdspEngineConfig config;

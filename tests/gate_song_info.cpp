@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
     const QString sdspReport = window.sdspEngineReportForCheck(1200);
     check(contains(sdspReport, "sdsp engine:") && !contains(sdspReport, "no SPC material") &&
               !contains(sdspReport, "not an S-DSP target session") &&
-              !contains(sdspReport, "NOT projected") && !contains(sdspReport, "0 note(s) started") &&
+              !contains(sdspReport, "NOT projected") && !contains(sdspReport, " 0 note(s) started") &&
               !contains(sdspReport, "peak 0 ["),
           "B: the SMRPG snapshot's own ARAM sounds through the native S-DSP engine (plan -> engine -> PCM)",
           sdspReport.toStdString());
@@ -332,9 +332,14 @@ int main(int argc, char** argv) {
       std::printf("  %s probe: %s\n", label, qPrintable(familyProbe));
       std::printf("  %s refusal: %s\n", label, qPrintable(familyRefusal));
       const QString familyInfo = window.songInfoForCheck();
+      // THE BANK-ROW -> DIR-SLOT JOIN IS THE ACCEPTANCE (docs/189 P4): after it, a snapshot-built bank's rows name
+      // their own DIR entries and the projection resolves programs through the bank, so these families MUST be active.
+      check(familyRefusal == QStringLiteral("<none>"),
+            std::string(label) + ": the bank-row -> DIR-slot join makes the engine ACTIVE for this family",
+            familyRefusal.toStdString());
       if (familyRefusal == QStringLiteral("<none>")) {
         check(contains(familyProbe, "sdsp engine:") && !contains(familyProbe, "not an S-DSP target session") &&
-                  !contains(familyProbe, "no SPC material") && !contains(familyProbe, "0 note(s) started"),
+                  !contains(familyProbe, "no SPC material") && !contains(familyProbe, " 0 note(s) started"),
               std::string(label) + ": the native S-DSP engine sounds this family's snapshot",
               familyProbe.toStdString());
         const QString familyPcm = window.renderSdspPcmForCheck();
@@ -345,20 +350,13 @@ int main(int argc, char** argv) {
         check(contains(familyInfo, "playbackEngine=\"SNES S-DSP\"") && contains(familyInfo, "playbackFallback=0"),
               std::string(label) + ": the S-DSP engine is the RUNNING unit for this family",
               familyInfo.toStdString());
-      } else {
-        check(contains(familyRefusal, "DIR"),
-              std::string(label) + ": the S-DSP refusal names the DIR-slot reason", familyRefusal.toStdString());
-        check(contains(familyProbe, "no engine built:"),
-              std::string(label) + ": the probe repeats the named refusal instead of a silent engine",
-              familyProbe.toStdString());
-        check(contains(familyInfo, "playbackDeclaredEngine=\"SNES S-DSP\"") &&
-                  contains(familyInfo, "playbackFallback=1"),
-              std::string(label) + ": the surfaces name the declared S-DSP engine and the PS1 fallback",
-              familyInfo.toStdString());
       }
     };
     auditFamily("C ff4", "ff4", "FF4SNES/01 The Prelude.spc");
     auditFamily("C ff5", "ff5", "FF5SNES/101 Ahead on our Way.spc");
+    auditFamily("C ff6", "ff6", "FF6SNES/101a Opening Theme (part 1).spc");
+    auditFamily("C ct", "ct", "CTSNES/101 Presentiment.spc");
+    auditFamily("C rd", "rd", "RDSNES/01 Summer Day.spc");
   }
 
   std::printf("\n");

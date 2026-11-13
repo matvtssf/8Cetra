@@ -2670,6 +2670,34 @@ Playback::PlanEquivalence Playback::auditPlanAgainstPlayer(const akseq::codec::a
   return out;
 }
 
+std::vector<akseq::play::SdspSampleSource> Playback::sdspSampleSources() const {
+  // THE JOB NAMED AT docs/189 P4: hub sample identities are BANK ROW ORDERS, while the engine's material is DIR
+  // ENTRIES. A bank built from a `.spc` snapshot records each row's DIR slot in `sourceDirSlot`, which is the join;
+  // the older rows (a cartridge-built bank, a synthesized bank) have no slot and fall back to their own ordinal only
+  // when such an entry resolves (the Suzuki/N-SPC case). Anything unknown stays empty so the engine reports it missing.
+  std::vector<akseq::play::SdspSampleSource> samples;
+  if (!hasSdspMaterial()) return samples;
+  const akseq::play::AkaoBank* bank = bank_.get();
+  const std::size_t rows = (bank != nullptr && !bank->articulations.empty()) ? bank->articulations.size() : 256u;
+  samples.resize(rows);
+  for (std::size_t row = 0; row < rows; ++row) {
+    std::optional<akseq::play::SdspSampleSource> source;
+    if (bank != nullptr && !bank->articulations.empty()) {
+      const akseq::play::AkaoArticulation& articulation = bank->articulations[row];
+      if (articulation.sourceDirSlot != 0xFFFF) {
+        source = akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_,
+                                                 static_cast<int>(articulation.sourceDirSlot));
+      }
+    }
+    if (!source) {
+      // THE LEGACY ORDINAL, when the row's own number is a valid DIR entry (the Suzuki/N-SPC builds).
+      if (row < 256) source = akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_, static_cast<int>(row));
+    }
+    if (source.has_value()) samples[row] = *source;
+  }
+  return samples;
+}
+
 void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
   // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
@@ -2699,17 +2727,12 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     return;
   }
   const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
-  // THE SNAPSHOT'S SAMPLE SET: DIR entries 0..255 in their own slots, so a hub sample ordinal and the DIR entry
-  // the driver loaded stay the same number; a refused entry keeps an empty slot (counted as missing, not shifted).
-  std::vector<akseq::play::SdspSampleSource> samples(256);
+  // THE SAMPLE SET: the hub's ordinal (the bank's row order) joined to the snapshot's DIR entries - see
+  // sdspSampleSources() for the rule and the named fallback.
+  std::vector<akseq::play::SdspSampleSource> samples = sdspSampleSources();
   std::size_t resolved = 0;
-  for (int entry = 0; entry < 256; ++entry) {
-    if (const std::optional<akseq::play::SdspSampleSource> source =
-            akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_, entry);
-        source.has_value()) {
-      samples[static_cast<std::size_t>(entry)] = *source;
-      ++resolved;
-    }
+  for (const akseq::play::SdspSampleSource& sample : samples) {
+    if (!sample.brr.empty()) ++resolved;
   }
   if (resolved == 0) {
     sdspEngineRefusal_ = "no DIR sample could be read from the snapshot";
@@ -2735,8 +2758,18 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // families) can be handed to this engine unchanged. Starting zero notes and counting them "missing" is a silent
   // failure, so the engine path is not activated and the reason is reported instead.
   if (engine->plannedNotes() > 0 && engine->plannedNotesWithSample() == 0) {
+    std::size_t knownSlots = 0;
+    const akseq::play::AkaoBank* mappedBank = bank_.get();
+    if (mappedBank != nullptr) {
+      for (const akseq::play::AkaoArticulation& articulation : mappedBank->articulations) {
+        if (articulation.sourceDirSlot != 0xFFFF) ++knownSlots;
+      }
+    }
     sdspEngineRefusal_ = "the plan's sample identities do not resolve to the snapshot's DIR entries for this family (measured: " +
-                         std::to_string(engine->plannedNotes()) + " planned note(s), none resolve)";
+                         std::to_string(engine->plannedNotes()) + " planned note(s), none resolve; sample rows " +
+                         std::to_string(samples.size()) + ", resolved " + std::to_string(resolved) +
+                         ", bank rows " + std::to_string(mappedBank != nullptr ? mappedBank->articulations.size() : 0) +
+                         ", known DIR slots " + std::to_string(knownSlots) + ")";
     return;
   }
   sdspEngine_ = std::move(engine);

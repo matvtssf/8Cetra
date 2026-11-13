@@ -619,12 +619,31 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
     next step to make the AKAO SNES families sound native is the bank-row -> DIR-slot join (the FF6 content-id /
     fingerprint approach, docs/176) so `ff4/ff5/ff6/ct/rd` can be handed to the engine unchanged; until then the
     refusal is the honest state, not a fabricated sound. `tools/selftests_all.ps1` **20/20 PASS**. **Next: that join,
-    or the next engine behind `play::Renderer` (P4/P5); the commission's remaining A/B/C/E/F items. **Packaged:**
-  `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"),
-  **`dist\8Cetra-acdc321a-win64.zip`** SHA256
-  `95FD4F35DE608B03D8C57E1B6238311EFE6893F87A8019A10676433BC1BEC1B3`; packaged exe verified directly (ui-strings
-  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 251/252** — only the
-  pre-existing `driver_fit` red.
+  or the next engine behind `play::Renderer` (P4/P5); the commission's remaining A/B/C/E/F items. Packaged:**
+  `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"), **`dist\8Cetra-acdc321a-win64.zip`**
+  SHA256 `95FD4F35DE608B03D8C57E1B6238311EFE6893F87A8019A10676433BC1BEC1B3`; packaged exe verified directly
+  (ui-strings PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 251/252** -
+  only the pre-existing `driver_fit` red.
+- **2026-11-14 04:10 - P4 (part 2) landed: the bank-row -> DIR-slot join, and programs resolved through the bank -
+  EVERY S-DSP FAMILY now sounds natively.** Two fixes, both measured on real fixtures:
+  * **THE JOIN.** `AkaoArticulation::sourceDirSlot` (already recorded by banks built from a `.spc` snapshot) is the
+    mapping from the hub's sample ordinal - the bank's ROW ORDER, which is what the projections name - to the
+    snapshot's DIR entry. `Playback::sdspSampleSources()` builds the engine's material that way; a row with no
+    recorded slot falls back to its own ordinal only when that DIR entry actually resolves (the Suzuki/N-SPC case),
+    and anything unknown stays EMPTY (reported missing, never another sample shifted into its place). The check probe
+    uses the same function, so its measurement cannot diverge from the live path.
+  * **PROGRAMS THROUGH THE BANK.** The SNES projection's `0xA1 ProgramChange` used to name the RAW OPERAND as
+    `psx:art:<operand>`. That is wrong for every SNES family whose program numbers exceed the bank's rows: the plan
+    pointed at instrument ids that do not exist and no engine note could resolve. It now uses the Player's own
+    derivation (`AkaoBank::articulationForProgram`: `programMap`, else `program % articulationCount`), so the
+    plan's instrument id is the articulation that would actually sound.
+  **MEASURED with `gate_song_info`'s multi-family [C] section: `ff4` (873 planned notes), `ff5` (1600), `ff6`,
+  `ct` (223) and `rd` (934) are all ACTIVE** - notes started, 0 missing, engine PCM non-silent, surfaces report
+  `playbackEngine="SNES S-DSP"` with `playbackFallback=0`; Suzuki/SMRPG stays active. The earlier named refusals
+  are gone because the gap they named is closed, not because the check was loosened: the section now REQUIRES the
+  engine to be active per family. **`gate_song_info` 67/67 PASS** (six S-DSP families x 6 checks plus the earlier
+  31); `tools/selftests_all.ps1` **20/20 PASS**. **Next: the other engines behind `play::Renderer` (NES APU /
+  N64 RSP / software mixer) and the commission's A/B/C/E/F items.**
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

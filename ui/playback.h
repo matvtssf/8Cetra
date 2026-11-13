@@ -619,6 +619,11 @@ void triggerMetronomeClick(int sound);
     [[nodiscard]] std::size_t total() const noexcept { return brrBytes + echoBytes; }
   };
   [[nodiscard]] SdspAramUsage sdspAramUsage() const noexcept { return sdspAramUsage_; }
+  // THE HUB SAMPLE ORDINALS -> THE SNAPSHOT'S DIR ENTRIES (docs/189 P4's named next step). The bank's articulations
+  // carry `sourceDirSlot` when the bank was built from a `.spc` snapshot, so hub ordinal i (the hub's "psx:smp:i", the
+  // bank's row order) maps to ITS DIR entry; a row with no recorded slot falls back to its own ordinal only when that
+  // entry exists (the Suzuki/N-SPC case), and otherwise stays EMPTY - never another sample shifted into its place.
+  [[nodiscard]] std::vector<akseq::play::SdspSampleSource> sdspSampleSources() const;
 
   // THE PLAN-EQUIVALENCE AUDIT (docs/189 P3c-8). On the NATIVE ANCHOR (a same-driver PS1 session, where the Player
   // is built from the very sequence the plan is projected from) the two must agree note-for-note: same track count,
