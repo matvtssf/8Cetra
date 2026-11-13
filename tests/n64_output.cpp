@@ -30,6 +30,7 @@
 //
 // No fixtures, no game data, no CMake assumptions; exit 0 = pass, exit 1 = a named failure.
 
+#include "akseq/config/output_driver_voices.h"  // virtualVoicesForDriver: the measured engine voice capability
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_output.h"
@@ -545,6 +546,25 @@ void checkOotPath(const Sequence& model) {
   check(again.ok() && again.value.bytes == encoded.value.bytes, "the OoT writer path is deterministic");
 }
 
+// THE VIRTUAL-VOICE DECLARATION (user, 2026-11-13: "we need to support it saying how many virtual voices can
+// play at once"). The target note quotes these numbers, so the measured facts are pinned here:
+//   * N64: the per-game note pool is 16 notes in SM64 (its US audio spec) and 24 in OoT/MM (gAudioSpecs);
+//     a released note keeps its voice (note-pool allocation), so the pool length IS the virtual-voice count.
+//   * IT: 64 channels, and IT2's player sounds up to 256 virtual voices.
+//   * a hardware-voice row (ff7) answers empty facts — the console rows keep the hardware wording.
+void checkVirtualVoices() {
+  const auto n64 = akseq::config::virtualVoicesForDriver("n64");
+  checkEq(n64.simultaneousNotesMin, 16, "the N64 note-pool floor is Super Mario 64's 16 notes");
+  checkEq(n64.simultaneousNotesMax, 24, "the N64 note-pool ceiling is OoT/MM's 24 notes");
+  checkEq(n64.virtualVoices, 24, "the N64 released note keeps a voice, so the pool is the virtual-voice count");
+  const auto it = akseq::config::virtualVoicesForDriver("it");
+  checkEq(it.simultaneousNotesMin, 64, "Impulse Tracker has 64 channels");
+  checkEq(it.virtualVoices, 256, "Impulse Tracker's IT2 player sounds up to 256 virtual voices");
+  const auto psx = akseq::config::virtualVoicesForDriver("ff7");
+  checkEq(psx.simultaneousNotesMax, 0, "a hardware-voice row reports no software virtual-voice fact");
+  checkEq(psx.virtualVoices, 0, "a hardware-voice row claims no virtual voices");
+}
+
 }  // namespace
 
 int main() {
@@ -558,6 +578,7 @@ int main() {
   checkAnchorAccept(model);
   checkAnchorRefusals();
   checkOotPath(model);
+  checkVirtualVoices();
 
   std::printf("n64_output: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

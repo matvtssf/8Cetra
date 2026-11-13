@@ -771,7 +771,14 @@ newsong.tracks = Track count
 #. Tracker mix in software and feed one stereo pair, so they name software channels and their 2 hardware
 #. output channels (.sw). {outputs} is the hardware output pair (2).
 newsong.driver.playable.hw = Playable. {channels} hardware channels; {version}.
-newsong.driver.playable.sw = Playable. {channels} software channels over {outputs} hardware output channels; {version}.
+newsong.driver.playable.sw = Playable. {channels} software channels over {outputs} hardware output channels; {voices}; {version}.
+#. HOW MANY SOUNDS THE SOFTWARE ENGINE CAN HAVE SOUNDING AT ONCE (user, 2026-11-13: "we need to support it
+#. saying how many virtual voices can play at once"). Measured facts live in config/output_driver_voices.h:
+#. N64 = the per-game note pool — 16 in Super Mario 64, 24 in OoT/MM (docs/187 §187.3), and a released note
+#. keeps its voice, so the pool is the virtual-voice count; IT = up to 256 IT2 virtual voices.
+newsong.driver.virtualVoices.n64 = {min}-{max} virtual voices (the game's note pool)
+newsong.driver.virtualVoices.it = up to {max} virtual voices
+newsong.driver.virtualVoices.unknown = the engine's own voice pool
 newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
 #. THE TWO CARDS OF THE OPEN MODAL (2026-10-21). The modal used to offer four choices — FC/NES, SFC/SNES,
 #. PSX and File — and now offers exactly two: FILE, which opens one file of any type this build can read

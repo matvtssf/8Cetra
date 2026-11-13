@@ -1,0 +1,122 @@
+# 190 — N64/IT virtual voices and release tails: the measured capability, and the target note (2026-11-13)
+
+**Status: measured capability + the target-note declaration landed; the release-tail PLAYBACK belongs to the
+active central-format rework.** The user's 2026-11-13 follow-up to [docs/187](187-n64-reverb-data-and-virtual-channels-2026-11-12.md),
+after confirming where they hear the problem: **in-app playback with the N64 output driver selected** — "there
+are some sounds clicking because they're getting cut off, possibly because notes playing back from the same
+channel (especially Majora's mask)".
+
+Two asks, verbatim:
+
+> "based on document 187, we should configure our output driver to work the same way as the measured outputs
+> as the N64 game capabilities. … we need to support it saying how many virtual voices can play at once."
+
+> "just like impulse tracker and what not, I am wondering if Zelda has the ability to play more than one sound
+> (ie: the ADSR release) on the same channel that another note is playing because it sounds like that's how it
+> plays on real hardware. You can measure the driver to be sure, but we need to support that on the N64 output
+> drivers and the IT output driver."
+
+## 190.1 The measurement: yes, the engines sound more than one note per channel [V]
+
+Read from the decompiled drivers in `scratch/n64/decomp/`, with the note-pool figures from the game audio
+specs (the same sources as docs/187 §187.3):
+
+* **OoT/MM — a new note RELEASES the previous one, it does not cut it.** `oot/src/audio/internal/seqplayer.c`
+  `AudioSeq_SeqLayerProcessScriptStep1` (the original `__Stop_Note`) calls `Audio_SeqLayerNoteDecay(layer)`
+  when the next command runs; `AudioSeq_SeqLayerProcessScriptStep5` (the original `__SetChannel`) calls
+  `Audio_SeqLayerNoteDecay` if the sound changed and then `layer->note = Audio_AllocNote(layer)`. The decayed
+  note stays in the note pool and keeps sounding its release while the new note plays. Same shape in SM64:
+  `seq_channel_layer_note_decay(layer)` followed by `layer->note = alloc_note(layer)`.
+* **How many can sound at once is the NOTE POOL, not the channel count.** OoT `gAudioSpecs[18]`:
+  `{32000, 1, 24, 4, …}` — 24 notes, 4 sequence players. MM `gAudioSpecs[21]`: mostly
+  `{32000, 1, 24, 5, …}` — 24 notes, 5 players (a few specs state 28/22/16). SM64's US audio spec: 16 notes,
+  3 players (`data.c:63`). Each player has 16 channels × up to 4 layers, so the script-side capacity is 64
+  monophonic lanes per player, while the release-inclusive sounding limit is the pool (16 / 24).
+* **IT:** 64 channels; IT2's player sounds up to 256 virtual voices. A retriggered channel keeps the previous
+  note when the instrument's New Note Action is **note off** (instrument byte 0x11 = 2 per
+  `core/include/akseq/codec/it/it_module.h`: 0 cut, 1 continue, 2 note off, 3 note fade).
+
+So the user's ear is right: on real hardware a released note continues under the next note. Our PSX-fallback
+playback cuts it — that is the click.
+
+## 190.2 Why the click happens today in-app
+
+The selected output driver declares its playback engine (`config::PlaybackProfile`, docs/189 D189-2), but the
+N64 profile's renderer is **not built** (`kN64Playback.rendererBuilt == false`), so the session plays the
+documented PSX SPU fallback (docs/189 D189-6). That fallback maps the model's **one track → one voice** and a
+retrigger resets the voice, so the previous note's release tail is destroyed at the exact moment the next
+note starts — precisely on the dense Majora's Mask material, where a channel's layers carry overlapping
+phrases. The real engine would have kept the released note in the pool.
+
+This is therefore a **playback-engine** capability, not a writer one (the exported N64 stream already gets
+release overlap from the hardware's own note allocation when it is played by the game). The release-tail
+playback lands with the central-format rework's engines:
+
+* docs/189 **P4** (software-mixer renderer, IT): the NNA note-off path above, virtual voices.
+* docs/189 **P5** (N64 audio renderer): per-ABI note pools (16 SM64 / 24 OoT+MM) allocating a note per
+  trigger, released notes kept until their release ends, the pool's priority/steal rule applied.
+
+**Requirement to those phases, in the user's terms:** a note that starts while another note on the same
+channel is still sounding must *release* the earlier note and allocate a further voice from the engine's own
+pool; a released note keeps sounding until its ADSR release ends; the engine's declared simultaneous-voice
+figure is the pool, and the target driver says that figure to the user (below).
+
+The playback files are held by the active `hub-playback-rework` row; this round changed nothing under
+`core/src/play/`, `core/include/akseq/play/`, `ui/playback.*` or `ui/shell.cpp`.
+
+## 190.3 What landed in this round [M]
+
+1. **The target-driver note now states the virtual-voice count.** The same note the user read on 2026-11-12
+   ("16 software channels over 2 hardware output channels") now continues with the measured engine limit:
+   * N64: `PLAYABLE. 16 SOFTWARE CHANNELS OVER 2 HARDWARE OUTPUT CHANNELS; 16-24 VIRTUAL VOICES (THE GAME'S
+     NOTE POOL); N64 MML (AUDIOSEQ).`
+   * IT: `PLAYABLE. 64 SOFTWARE CHANNELS OVER 2 HARDWARE OUTPUT CHANNELS; UP TO 256 VIRTUAL VOICES;
+     IMPULSE TRACKER IT2.`
+   The numbers live in the new `core/include/akseq/config/output_driver_voices.h` (`virtualVoicesForDriver`),
+   measured facts commented with their decomp sources; the note is catalogued in en+ja
+   (`newsong.driver.virtualVoices.*`) so a language switch cannot leave it half-translated.
+2. **The measured capability is pinned.** `tests/n64_output.cpp` `checkVirtualVoices()` asserts the N64 pool
+   floor/ceiling (16/24), the IT 64 channels / 256 virtual voices, and that a hardware-voice row (ff7) claims
+   no software fact. A drift in the numbers the target note prints fails this test.
+3. The decomp evidence, the fallback explanation and the two renderer-phase requirements are recorded here for
+   the rework session; the `PlaybackProfile` will own the per-ABI pools once it grows them (docs/189 D189-5),
+   at which point `output_driver_voices.h` folds into it and goes away.
+
+## 190.4 Verification
+
+**Build [M].** `build-ui` `akseq-qt` target exit 0, no warnings in `ui/` (the new header is exercised by the
+test TU and the dialog; the app relinked after the previous session's app released the exe).
+
+**Tests [M].**
+
+* `n64_output` — **101 checks, 0 failures**, including the new `checkVirtualVoices()`: N64 pool floor 16 /
+  ceiling 24 / virtual-voice count 24; IT 64 channels and 256 virtual voices; `ff7` answers empty facts.
+  (The test run is `build-ui\tests\n64_output.exe` from the fresh build.)
+* `--selftest-n64` on `build-ui\ui\akseq-qt.exe` with `AKSEQ_N64_DIR`/`AKSEQ_LIBRARY_DIR` redirected to
+  scratch: exit 0, `n64 import self-test: PASS`, and the docs/181 voice-length line plus all three docs/187
+  rendered-readback PASS lines (reverb delay/buffer filled, AL aux bus named, Tracks tile says software
+  channels) unchanged.
+* `--locale en --ui-strings` and `--locale ja --ui-strings`: **344 of 344 resolved PASS** in each language, so
+  the three new catalogue keys resolve.
+
+**What the user sees [M, screenshots `scratch/n64/work/voicegate/rev_modal_voices.png` and
+`rev_modal_voices_ja.png`].** The open-preview modal's target note for the N64 row, rendered:
+
+* en — `PLAYABLE. 16 SOFTWARE CHANNELS OVER 2 HARDWARE OUTPUT CHANNELS; 16-24 VIRTUAL VOICES (THE GAME'S NOTE
+  POOL); N64 MML (AUDIOSEQ).`
+* ja — 「再生可能。ソフトウェアチャンネル 16（ハードウェア出力 2）、仮想ボイス 16～24（ゲームのノートプール）、
+  N64 MML (AUDIOSEQ)。」
+
+(The IT row takes the same path: 64 software channels, up to 256 virtual voices.)
+
+**Package.** `tools/package_dist.ps1 -BuildDir build-ui` after the tree's app lock released; deployed
+`dist\8Cetra` + `dist\8Cetra-<sha>-win64.zip` — hashes in the round's commit message; the deployed exe
+re-ran `--selftest-n64` (exit 0) and the modal note was re-read on it.
+
+## 190.5 Open
+
+1. **The release-tail PLAYBACK itself** is the rework's P4/P5, as stated above; until then the PSX fallback
+   still cuts released notes at a retrigger, and this note does not claim otherwise.
+2. **Per-ABI voices in the target note:** the N64 row quotes the measured 16-24 range because one `n64` row
+   covers SM64/OoT/MM. Once the N64 renderer selects its pool from the song's ABI, the note can state the
+   song's exact pool instead of the range.

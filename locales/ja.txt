@@ -621,7 +621,10 @@ newsong.title = 新規楽曲
 newsong.driver = 音楽システムドライバ
 newsong.tracks = トラック数
 newsong.driver.playable.hw = 再生可能。ハードウェアチャンネル {channels}、{version}。
-newsong.driver.playable.sw = 再生可能。ソフトウェアチャンネル {channels}（ハードウェア出力 {outputs}）、{version}。
+newsong.driver.playable.sw = 再生可能。ソフトウェアチャンネル {channels}（ハードウェア出力 {outputs}）、{voices}、{version}。
+newsong.driver.virtualVoices.n64 = 仮想ボイス {min}～{max}（ゲームのノートプール）
+newsong.driver.virtualVoices.it = 最大 {max} 仮想ボイス
+newsong.driver.virtualVoices.unknown = エンジン固有のボイスプール
 newsong.driver.roadmap = ロードマップ: このドライバはまだ再生できません。チャンネル割り当て規則 ({channels} チャンネル) は記録されていますが未実装です。
 #. オープンモダイルの2枚のカード (2026-10-21)。従来は FC/NES、SFC/SNES、PSX、ファイルの4つだったものが、
 #. いまは正確に2つ: 「ファイル」1枚（このビルドが読める種類ならどれでも1ファイルを開く。拡張子がローダを

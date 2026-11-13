@@ -20,6 +20,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/config/driver.h"
+#include "akseq/config/output_driver_voices.h"  // virtualVoicesForDriver: the target note's virtual-voice fact
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
@@ -1465,12 +1466,30 @@ void SongListDialog::refreshDriverNote() {
   // rows count hardware voices. The user's second half, 2026-11-12: "technically the N64 has only 2 hardware
   // output channels and everything's software processed so should we update that?"
   const bool softwareChannels = akseq::config::driverChannelsAreSoftware(*d);
+  // AND HOW MANY SOUNDS THE ENGINE CAN HAVE SOUNDING AT ONCE (user, 2026-11-13: "we need to support it saying
+  // how many virtual voices can play at once"). The measured facts are in config/output_driver_voices.h:
+  // N64 = the per-game note pool (16 SM64, 24 OoT/MM; docs/187 §187.3 — a released note keeps its voice, so
+  // the pool IS the virtual-voice count), IT = up to 256 IT2 virtual voices. The console rows count hardware
+  // voices and keep the hardware template, which has no {voices} placeholder.
+  std::string voices;
+  if (softwareChannels) {
+    const akseq::config::VirtualVoiceFacts facts = akseq::config::virtualVoicesForDriver(id.toStdString());
+    if (facts.simultaneousNotesMax > 0) {
+      voices = akseq::loc::tr(
+          id == QStringLiteral("it") ? "newsong.driver.virtualVoices.it" : "newsong.driver.virtualVoices.n64",
+          {{"min", std::to_string(facts.simultaneousNotesMin)},
+           {"max", std::to_string(facts.simultaneousNotesMax)}});
+    } else {
+      voices = akseq::loc::tr("newsong.driver.virtualVoices.unknown");
+    }
+  }
   driverNote_->setText(
       d->status == akseq::config::DriverStatus::Current
           ? QString::fromStdString(akseq::loc::tr(
                 softwareChannels ? "newsong.driver.playable.sw" : "newsong.driver.playable.hw",
                 {{"channels", std::to_string(channels)},
                  {"outputs", std::to_string(akseq::config::driverHardwareOutputChannels(*d))},
+                 {"voices", voices},
                  {"version", version}}))
           : QString::fromStdString(akseq::loc::tr(
                 "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
