@@ -181,6 +181,13 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
 
 - **2026-11-13 03:40** — design written (this file); P0 starting. Next: `config::PlaybackProfile` + profile rows +
   `playbackProfileForDriver`, then the Song Info/ARAM surfaces.
+- **2026-11-13 04:10** — **P0a landed** (`82aabd1b` design, this increment): `config::PlaybackProfile` with the
+  engine/sample-format/reverb enums, six profile constants (PS1 SPU, SPU2, S-DSP, 2A03 APU, N64 audio, software
+  mixer), `playbackProfileForVersion`/`playbackProfileForDriver`, and `runningPlaybackFor` (declared vs running
+  with the named PS1 fallback). `tests/driver_registry` pins every output family's declared engine, the fallback
+  for unbuilt engines, and the no-fixed-ceiling rule for N64/IT/2A03. No audio or UI change yet. **Next: P0b** —
+  point the Song Info/ARAM/transport surfaces at `runningPlaybackFor(selected output driver)`, and split the N64/IT
+  budget rows' pre-split PSX figures from the source capacity they are supposed to carry.
 
 ## 189.8 Files / insertion points
 

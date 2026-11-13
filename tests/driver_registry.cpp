@@ -665,6 +665,61 @@ int main() {
   Check(akaoVersionDisplayName(driverById("ff7")->akaoVersion) == "AKAO VERSION_1_0",
         "the display name of an AKAO generation keeps its AKAO prefix");
 
+  // ---- THE PLAYBACK UNIT (docs/189 D189-2 / D189-5 / D189-6) ---------------------------------------
+  //
+  // The user, 2026-11-12: "everything outputting through a playstation layer is bad. because it should be
+  // using a central format and then relaying to the output drivers which are not all playstation, this
+  // causes multiple conversions which confuses things." Three things are pinned here, in order of blast
+  // radius: (1) each output driver's DECLARED engine is the hardware its format really runs on; (2) an
+  // engine whose renderer is not built reports the PS1 SPU FALLBACK by name instead of pretending; (3) the
+  // software engines declare NO fixed sample-memory ceiling — the "N64 SAMPLE MEMORY (ARAM) 402/512 KiB"
+  // card (docs/188 M4) must be impossible to reconstruct from this data.
+  Check(playbackProfileForDriver("ff7").engine == PlaybackEngine::PsxSpu &&
+            playbackProfileForDriver("ff8").engine == PlaybackEngine::PsxSpu &&
+            playbackProfileForDriver("ff9").engine == PlaybackEngine::PsxSpu,
+        "the PS1 output rows declare the PS1 SPU engine");
+  Check(playbackProfileForDriver("ffx").engine == PlaybackEngine::Spu2 &&
+            playbackProfileForDriver("ffx").voices == 48,
+        "the FFX row declares the two-core 48-voice SPU2 engine (docs/122/123)");
+  Check(playbackProfileForDriver("ff4").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("ff5").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("ff6").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("ct").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("rd").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("smw").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("sd3").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("smrpg").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("sd2").engine == PlaybackEngine::Sdsp &&
+            playbackProfileForDriver("lufia1").engine == PlaybackEngine::Sdsp,
+        "every S-DSP writer family (AKAO SNES, N-SPC, Suzuki, Lufia) declares the 8-voice S-DSP engine");
+  Check(playbackProfileForDriver("n64").engine == PlaybackEngine::N64Audio &&
+            playbackProfileForDriver("n64").sampleFormat == PlaybackSampleFormat::Vadpcm &&
+            playbackProfileForDriver("n64").sampleBytes == 0,
+        "the N64 row declares the RSP audio engine, VADPCM samples, and NO fixed sample ceiling");
+  Check(playbackProfileForDriver("it").engine == PlaybackEngine::SoftwareMixer &&
+            playbackProfileForDriver("it").sampleBytes == 0,
+        "the Impulse Tracker row declares the software mixer with no fixed sample ceiling");
+  Check(playbackProfileForDriver("a-driver-with-no-catalogue-row").engine == PlaybackEngine::PsxSpu,
+        "an unknown driver id keeps the historical PS1 playback default, never a fabricated machine");
+  // DECLARED vs RUNNING: the renderer split lands in docs/189 P1-P5, so today every non-PSX engine must
+  // report the PS1 SPU fallback by name; a surface that prints only the declaration would lie.
+  const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
+  Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
+            n64Run.running.engine == PlaybackEngine::PsxSpu &&
+            n64Run.running.sampleBytes == 512u * 1024u,
+        "an unbuilt engine reports BOTH its declared engine and the PS1 SPU fallback that is running");
+  const RunningPlayback ff7Run = runningPlaybackFor(playbackProfileForDriver("ff7"));
+  Check(!ff7Run.fallback && ff7Run.running.engine == PlaybackEngine::PsxSpu,
+        "a built engine (PS1 SPU) runs as declared with no fallback");
+  const RunningPlayback sfcRun = runningPlaybackFor(playbackProfileForDriver("ff4"));
+  Check(sfcRun.fallback && sfcRun.declared.voices == 8 && sfcRun.declared.sampleBytes == 64u * 1024u &&
+            sfcRun.running.voices == 24,
+        "the S-DSP declaration keeps its own 8 voices / 64 KiB while the fallback runs 24 / 512 KiB");
+  Check(playbackProfileForDriver("n64").engineLabel == "N64 RSP audio engine" &&
+            playbackProfileForDriver("ff4").reverbLabel == "S-DSP echo" &&
+            playbackProfileForDriver("it").reverb == PlaybackReverb::None,
+        "the profile carries the engine and reverb names the surfaces print");
+
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");
     return 0;
