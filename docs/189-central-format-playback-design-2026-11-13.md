@@ -676,7 +676,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   engine sounds. The remaining suspect is the render path/state on the load-built instance, not configuration. The
   gate keeps CT's ACTIVE checks and prints `OPEN DEFECT recorded`; the root cause is still open and is NOT claimed
   fixed. `gate_song_info` 68/68, `selftests_all` 20/20. **Next: find the render-path divergence on the load-built
-  engine (compare its first-block state with the probe engine's), or move on to A/B/C/P5.**
+  engine (compare its first-block state with the probe engine's), or move on to A/B/C/P5. **Packaged:**
+  `dist\8Cetra-65538481-win64.zip` SHA256
+  `EC130FE40618F2D5DD5C721A4538B9B6FC0A57C40D67EB3340AA20509E20CDC6`; packaged exe verified directly
+  (ui-strings PASS en/ja).
 
 ## 189.8 Files / insertion points
 
