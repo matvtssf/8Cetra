@@ -1212,7 +1212,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   within chip quantization — **hub_planner 233/233**; `psx_projection` 34/34, `snes_projection` 26/26, `n64_playback` 133
   checks PASS, gate **103/103**, selftests **20/20**, zero ui warnings (the two shadowing warnings the first version
   produced were fixed, not tolerated). **NOT done, named:** tremolo, typed mode commands beyond the attack exponential
-  bit, the sub-semitone part of slides.
+  bit, the sub-semitone part of slides. **Packaged:** `dist\8Cetra-a4a3fe12-win64.zip` SHA256
+  `CD7D9F2D6FC41A35722184E446C92A60DC5C078CCC4CBC70D69CFFEEC48C0A2F`; packaged exe verified by `--selftest-n64` PASS
+  and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
