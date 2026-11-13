@@ -1156,7 +1156,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   (SMRPG: `hubProjected=1 hubTracks=8 hubNotes=188 hubGaps=1` - the S-DSP echo approximation), `selftests_all` 20/20,
   zero ui warnings. A full-window screenshot was taken but the Song Info pane is not reachable from the CLI flags, so
   the row value itself is pinned by the pane rendered-strings path (the gate); the search path change is textual and the
-  locale files were reviewed. **Next: Phase C SD2 encoder.**
+  locale files were reviewed. **Next: Phase C SD2 encoder. Packaged:** `dist\8Cetra-b639f253-win64.zip` SHA256
+  `67635E08BDBAADD7156BDDA596288CD5073A2CD8B1F02EDF851568615D52FC86`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
