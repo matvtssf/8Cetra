@@ -616,6 +616,25 @@ void triggerMetronomeClick(int sound);
   };
   [[nodiscard]] SdspAramUsage sdspAramUsage() const noexcept { return sdspAramUsage_; }
 
+  // THE PLAN-EQUIVALENCE AUDIT (docs/189 P3c-8). On the NATIVE ANCHOR (a same-driver PS1 session, where the Player
+  // is built from the very sequence the plan is projected from) the two must agree note-for-note: same track count,
+  // same note count, same start ticks, pitches and audible durations. A converted/bridged session, or a session
+  // where the native S-DSP engine is the renderer, is REFUSED by name instead of comparing different models.
+  struct PlanEquivalence {
+    bool comparable = false;
+    std::string reason;
+    std::size_t planTracks = 0;
+    std::size_t playerTracks = 0;
+    int planNotes = 0;
+    int playerNotes = 0;
+    int matchedNotes = 0;
+    int tickMismatches = 0;
+    int pitchMismatches = 0;
+    int durationMismatches = 0;
+    bool validatorPassed = false;
+  };
+  [[nodiscard]] PlanEquivalence auditPlanAgainstPlayer(const akseq::codec::akao::Sequence& document);
+
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)
   // ---------------------------------------------------------------------------

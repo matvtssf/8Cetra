@@ -88,6 +88,14 @@ int main(int argc, char** argv) {
           "A: an unconverted FF7 song names ff7 for both provenance and driver in force", ff7.toStdString());
     check(contains(ff7, "chip=\"PS1 SPU\"") && contains(ff7, "arch=\"PlayStation 1\""),
           "A: an FF7 session badges PS1 hardware", ff7.toStdString());
+    // THE PLAN-EQUIVALENCE AUDIT (docs/189 P3c-8). An EMPTY new song is a degenerate case: both sides are empty,
+    // which is equality but proves nothing. The real native-anchor assertion is [B0] on the FF7 fixture below; this
+    // check only pins that the degenerate case is reported honestly instead of being dressed up as a match.
+    const QString emptyEquivalence = window.psxPlanEquivalenceReportForCheck();
+    std::printf("  %s\n", qPrintable(emptyEquivalence));
+    check(contains(emptyEquivalence, "plan-equivalence: PASS") && contains(emptyEquivalence, "notes 0/0"),
+          "A: an empty native session's plan and sequence agree at zero notes (the real check is [B0])",
+          emptyEquivalence.toStdString());
 
     const std::string applied = window.setOutputDriverForCheck(QStringLiteral("ff4"));
     check(applied == "ff4", "A: the FF4 output driver is accepted", applied);
@@ -176,6 +184,34 @@ int main(int argc, char** argv) {
       }
       return 3;
     }
+    // ---- [B0] THE NATIVE ANCHOR ON A REAL PS1 SONG (docs/189 P3c-8) ---------------------------
+    // FF7 source with the ff7 target IS the native anchor: the plan is projected from the same document the Player
+    // is built from, so every note must agree. Fixture-gated on the FF7 PSF only for this check.
+    {
+      const std::filesystem::path ff7Fixture = "FF7PSF/104 Anxious Heart.minipsf";
+      if (std::filesystem::exists(ff7Fixture, ec)) {
+        // [A] left the session targeting ff4; the native anchor for an FF7 song is ff7, and the check seam's choice
+        // must be set before the load so the opened song plays through its own driver.
+        window.setOutputDriverForCheck(QStringLiteral("ff7"));
+        QString ff7Error;
+        const bool ff7Opened = window.openSong(QString::fromStdString(ff7Fixture.string()), &ff7Error);
+        check(ff7Opened, "B0: the FF7 fixture opens", ff7Error.toStdString());
+        if (ff7Opened) {
+          const QString nativeEquivalence = window.psxPlanEquivalenceReportForCheck();
+          std::printf("  %s\n", qPrintable(nativeEquivalence));
+          check(contains(nativeEquivalence, "plan-equivalence: PASS") &&
+                    contains(nativeEquivalence, "validator PASS") &&
+                    !contains(nativeEquivalence, "notes 0/") &&
+                    contains(nativeEquivalence, "tick-mismatch 0") &&
+                    contains(nativeEquivalence, "pitch-mismatch 0") &&
+                    contains(nativeEquivalence, "duration-mismatch 0"),
+                "B0: on the native anchor the plan matches the Player's sequence note-for-note",
+                nativeEquivalence.toStdString());
+        }
+      } else {
+        std::printf("  B0 SKIP: no FF7 fixture at %s\n", ff7Fixture.string().c_str());
+      }
+    }
     QString openError;
     const bool opened = window.openSong(QString::fromStdString(fixture), &openError);
     check(opened, "B: the SMRPG fixture opens", openError.toStdString());
@@ -193,6 +229,12 @@ int main(int argc, char** argv) {
               contains(smrpgPlanSummary, "note(s)") && !contains(smrpgPlanSummary, "0 note(s)"),
           "B: the SMRPG document's plan carries its notes through the source-byte adapter",
           smrpgPlan.toStdString());
+    // THE AUDIT REFUSES A NATIVE-ENGINE SESSION BY NAME (docs/189 P3c-8): with the S-DSP engine rendering, the
+    // Player's sequence is not what sounds, so a plan/Player comparison would be meaningless - and it says so.
+    const QString engineRefused = window.psxPlanEquivalenceReportForCheck();
+    std::printf("  %s\n", qPrintable(engineRefused));
+    check(contains(engineRefused, "native S-DSP engine is the renderer"),
+          "B: plan-equivalence refuses an engine-rendered session by name", engineRefused.toStdString());
     // AND THE NATIVE S-DSP ENGINE SOUNDS IT FROM THE SNAPSHOT'S OWN ARAM (docs/189 P3c-3): the whole route the
     // live path will use — document -> one hub dispatch -> plan -> S-DSP engine fed by ARAM/DIR -> PCM — with
     // no PlayStation SPU code in it. The falsifiers: no material captured, not projected, no notes started, or
@@ -258,6 +300,13 @@ int main(int argc, char** argv) {
     // "still showing echo info" of the report. Case-sensitive: "None (Bypassed)" carries no "ON".
     check(!contains(converted, "preset='ON'") && !contains(converted, "preset='OFF'"),
           "B: the card's body is the PS1 preset row, not the echo registers", converted.toStdString());
+    // AND THE PLAN-EQUIVALENCE AUDIT REFUSES A CONVERTED SESSION BY NAME (docs/189 P3c-8): the Player is reading the
+    // Suzuki bridge's model, not the document, so comparing them as one music would be a lie.
+    const QString convertedEquivalence = window.psxPlanEquivalenceReportForCheck();
+    std::printf("  %s\n", qPrintable(convertedEquivalence));
+    check(contains(convertedEquivalence, "plan-equivalence: different path") &&
+              contains(convertedEquivalence, "smrpg") && contains(convertedEquivalence, "ff7"),
+          "B: a converted session's plan-equivalence is refused by name", convertedEquivalence.toStdString());
   }
 
   std::printf("\n");

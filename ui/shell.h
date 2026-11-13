@@ -1319,6 +1319,9 @@ class MainWindow : public QMainWindow {
   // live callback will read, built at load through the one hub dispatch; the check proves the route on the real
   // document and that the output stays inside full scale (the headroom/saturation stage).
   QString renderSdspPcmForCheck();
+  // THE PLAN-EQUIVALENCE AUDIT'S READBACK (docs/189 P3c-8): on the native anchor, the target-neutral plan must carry
+  // exactly what the Player's own sequence plays; a converted/bridged or engine-rendered session is refused by name.
+  QString psxPlanEquivalenceReportForCheck();
   // DRIVE THE LIVE CALLBACK'S ENGINE PATH (docs/189 P3c-3 part 2b): play, render one device period through
   // `Playback::renderForDevice`, report peak/tick, then pause/stop and report the landing tick. The `AKSEQ_SDSP_RENDER`
   // experiment flag is set by the check BEFORE it loads the fixture.

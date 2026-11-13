@@ -6819,6 +6819,29 @@ QString MainWindow::sdspCallbackReportForCheck() {
       .arg(pauseTailPeak);
 }
 
+// THE PLAN-EQUIVALENCE AUDIT'S READBACK (docs/189 P3c-8). On the native anchor the target-neutral plan and the
+// Player's own sequence are the same music, so their notes must agree exactly; anything else is a real projection
+// defect. A converted/bridged session or a native-engine-rendered session is refused by name - never compared as if
+// the two models were the same.
+QString MainWindow::psxPlanEquivalenceReportForCheck() {
+  const Playback::PlanEquivalence equivalence = playback_.auditPlanAgainstPlayer(seq_);
+  if (!equivalence.comparable) {
+    return QStringLiteral("plan-equivalence: ") + QString::fromStdString(equivalence.reason);
+  }
+  return QStringLiteral(
+             "plan-equivalence: PASS tracks %1/%2 notes %3/%4 matched %5 tick-mismatch %6 pitch-mismatch %7 "
+             "duration-mismatch %8 validator %9")
+      .arg(equivalence.planTracks)
+      .arg(equivalence.playerTracks)
+      .arg(equivalence.planNotes)
+      .arg(equivalence.playerNotes)
+      .arg(equivalence.matchedNotes)
+      .arg(equivalence.tickMismatches)
+      .arg(equivalence.pitchMismatches)
+      .arg(equivalence.durationMismatches)
+      .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
 //
@@ -11055,6 +11078,21 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
     // The check seam changes the session's target too, so the hardware-limit displays follow it here exactly
     // as they do after a load (`applyOutputTarget`) and after the Change modal (`onDriverChange`).
     pushOutputTargetToDisplays();
+    // THE PLAYBACK MUST MOVE WITH THE TARGET. Until the plan-equivalence audit (docs/189 P3c-8) this branch changed
+    // the driver ids and the labels but never reloaded the session's playback, so switching a S-DSP session to ff7
+    // left the native S-DSP engine RENDERING while every surface said PS1. These are the same two writes and the
+    // same reload `onDriverChange` performs.
+    playback_.setPlaybackTarget(currentDriverId_, driverId_);
+    if (hasSong()) {
+      const auto keepBank = playback_.bankWasOverridden()
+                                ? playback_.sharedBank()
+                                : std::shared_ptr<const akseq::play::AkaoBank>();
+      std::string ignored;
+      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+      if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+      applyMixer();
+      applyMuteSolo();
+    }
     // AND THE SONG INFO PANE, which this branch used to skip: `pushOutputTargetToDisplays` re-words the
     // effect vocabulary, but `SongFacts::currentDriverId` is filled by `refreshSongPanel`, so the pane
     // kept describing the PREVIOUS driver while the session played the new one — and `onDriverChange`

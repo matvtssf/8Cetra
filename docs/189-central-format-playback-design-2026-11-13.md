@@ -553,6 +553,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   Two different tests crashing once each under the full suite, each fine alone, is recorded as an ENVIRONMENTAL
   flake (this machine runs several agents' test suites) rather than hidden or attributed to the code without
   evidence. **Next: the PSX plan-equivalence audit, then P4/P5.**
+- **2026-11-14 00:30 — P3c-8 landed: the PSX PLAN-EQUIVALENCE AUDIT (and the real defect it found).**
+  `Playback::auditPlanAgainstPlayer` compares the target-neutral plan with the Player's own sequence **on the native
+  anchor** — a same-driver PS1 session, where both are the same music: track count, note count, start ticks, pitches
+  and audible durations, plus `validateHubSchedule`. A converted/bridged session (bake, N-SPC/Suzuki/Lufia bridge,
+  velocity expansion) and a session where the native S-DSP engine renders are REFUSED BY NAME, never compared as if
+  the models were one. **Measured on the FF7 fixture:** `plan-equivalence: PASS tracks 15/15 notes 286/286 matched
+  286 tick-mismatch 0 pitch-mismatch 0 duration-mismatch 0 validator PASS` — the plan really is the Player's music.
+  **THE AUDIT FOUND A REAL DEFECT:** the check seam's `setOutputDriverForCheck` changed the driver ids and every
+  label but never reloaded the session's playback, so switching an S-DSP session to ff7 left the **native S-DSP
+  engine still rendering** while every surface said PS1 (the audit reported "the native S-DSP engine is the
+  renderer" on a session whose target was ff7). Fixed by performing the same `setPlaybackTarget` + `Playback::load`
+  the interactive driver change (`onDriverChange`) performs; after the fix the same session correctly reports
+  "different path: source 'smrpg' target 'ff7'" and [B0] proves the native anchor end to end.
+  **Verification:** `gate_song_info` **36/36 PASS** (new: [B0] fixture-based native-anchor note-for-note check,
+  engine-rendered refusal, converted-path refusal, and the honest zero-note degenerate case in [A]); selftests
+  **20/20**; targeted ctest green. **Next: full-bar re-run, then P4/P5 (the other non-PSX engines) and the remaining
+  doc/coverage items.**
 
 ## 189.8 Files / insertion points
 

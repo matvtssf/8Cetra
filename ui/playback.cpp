@@ -8,6 +8,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
+#include <tuple>  // the plan-equivalence audit's per-note triples
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
@@ -2585,8 +2586,90 @@ void Playback::clearSdspMaterial() {
   }
 }
 
-void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
-  // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
+Playback::PlanEquivalence Playback::auditPlanAgainstPlayer(const akseq::codec::akao::Sequence& document) {
+  // THE NATIVE ANCHOR IS THE ONLY PLACE THIS COMPARISON IS HONEST. A same-driver PS1 session builds the Player from
+  // the very sequence the plan is projected from, so a note-for-note disagreement would be a real projection defect.
+  // A converted/bridged session has the Player reading a DIFFERENT model (bake, N-SPC/Suzuki/Lufia bridge, velocity
+  // expansion), and a session where the native S-DSP engine renders has the Player out of the signal path entirely:
+  // both are refused by name rather than compared as if the models were the same.
+  PlanEquivalence out;
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    out.reason =
+        "the native S-DSP engine is the renderer, so the Player's sequence is not what sounds; this audit applies "
+        "to PS1-target sessions";
+    return out;
+  }
+  if (playbackSourceDriverId_ != playbackTargetDriverId_) {
+    out.reason = "different path: source '" + playbackSourceDriverId_ + "' target '" + playbackTargetDriverId_ +
+                 "' - the Player plays a converted/bridged copy, so a plan-vs-Player comparison would be comparing "
+                 "different models";
+    return out;
+  }
+  const akseq::codec::akao::Sequence& playerSequence =
+      playbackSequence_ != nullptr ? *playbackSequence_ : document;
+  if (playbackSequence_ != nullptr) {
+    out.reason = "different path: the Player is built from a prepared copy (bake/bridge/velocity expansion), so "
+                 "the plan and the Player's model are not the same document";
+    return out;
+  }
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = playbackSourceDriverId_;
+  options.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult projection =
+      akseq::hub::projectDocument(playerSequence, bank_.get(), options);
+  if (!projection.projected) {
+    out.reason = "plan not projected: " + projection.reason;
+    return out;
+  }
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
+  std::string validatorError;
+  out.validatorPassed = akseq::play::validateHubSchedule(plan, &validatorError);
+  if (!out.validatorPassed) {
+    out.reason = "plan failed validateHubSchedule: " + validatorError;
+    return out;
+  }
+  out.comparable = true;
+  out.planTracks = plan.tracks.size();
+  out.playerTracks = playerSequence.tracks.size();
+  const std::size_t commonTracks = std::min(plan.tracks.size(), playerSequence.tracks.size());
+  for (std::size_t trackIndex = 0; trackIndex < commonTracks; ++trackIndex) {
+    const akseq::play::ScheduleTrack& planTrack = plan.tracks[trackIndex];
+    const akseq::codec::akao::Track& playerTrack = playerSequence.tracks[trackIndex];
+    // THE PLAYER'S NOTES, from the same walk the projection uses: every Note event with the driver's own audible
+    // length (ties folded), in event order.
+    std::vector<std::tuple<std::int32_t, int, std::int32_t>> playerNotes;
+    for (std::size_t eventIndex = 0; eventIndex < playerTrack.events.size(); ++eventIndex) {
+      const akseq::codec::akao::Event& event = playerTrack.events[eventIndex];
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      playerNotes.emplace_back(event.tick, static_cast<int>(event.key),
+                               akseq::codec::akao::audibleTicksOfNote(playerTrack, eventIndex));
+    }
+    out.planNotes += static_cast<int>(planTrack.notes.size());
+    out.playerNotes += static_cast<int>(playerNotes.size());
+    const std::size_t commonNotes = std::min(planTrack.notes.size(), playerNotes.size());
+    for (std::size_t noteIndex = 0; noteIndex < commonNotes; ++noteIndex) {
+      const akseq::play::ScheduleNote& planNote = planTrack.notes[noteIndex];
+      const auto& [tick, key, duration] = playerNotes[noteIndex];
+      bool matched = true;
+      if (planNote.startTick != tick) {
+        ++out.tickMismatches;
+        matched = false;
+      }
+      if (static_cast<int>(std::lround(planNote.pitch)) != key) {
+        ++out.pitchMismatches;
+        matched = false;
+      }
+      if (planNote.durationTicks != duration) {
+        ++out.durationMismatches;
+        matched = false;
+      }
+      if (matched) ++out.matchedNotes;
+    }
+  }
+  return out;
+}
+
+void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {  // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
   // silent relabel: the surfaces keep reporting the declared engine as a fallback when this returns early.
   sdspEngine_.reset();
