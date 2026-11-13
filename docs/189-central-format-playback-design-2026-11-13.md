@@ -573,7 +573,8 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"),
   **`dist\8Cetra-a2e2c9da-win64.zip`** SHA256
   `5FAB21837866CA08F0A37130525963A7A487354287F4347A6EDB6AEFD72BF693`; packaged exe verified directly (ui-strings
-  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Next: P4/P5 (the other non-PSX engines) and the
+  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 251/252** — only the
+  pre-existing `driver_fit` red. **Next: P4/P5 (the other non-PSX engines) and the
   remaining doc/coverage items.**
 - **2026-11-14 01:10 — the driver kit's pipeline now separates DECISION from SHIPPED state (commission item G; docs/185
   moved to `library/drivers/`).** `library/drivers/README.md` §185.1's "Editing does not read source bytes" bullet and
@@ -600,7 +601,8 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   has an adapter. **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in
   ui/"), **`dist\8Cetra-572e2a1f-win64.zip`** SHA256
   `5CF5F1372349B9B74DAAD2FA186F66A81CD1459E01B6C8D8D804ACFD3C66F0C2`; packaged exe verified directly (ui-strings
-  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest: 251/252** — only the pre-existing
+  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 251/252** — only the
+  pre-existing `driver_fit` red. **Full ctest: 251/252** — only the pre-existing
   `driver_fit` red. **Next: P4/P5 engines behind the boundary; the
   commission's remaining A/B/C/E/F items.**
 - **2026-11-14 03:20 — P4 (part 1) landed: multi-family engine coverage, and the honest boundary it exposes.** The
@@ -617,7 +619,12 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
     next step to make the AKAO SNES families sound native is the bank-row -> DIR-slot join (the FF6 content-id /
     fingerprint approach, docs/176) so `ff4/ff5/ff6/ct/rd` can be handed to the engine unchanged; until then the
     refusal is the honest state, not a fabricated sound. `tools/selftests_all.ps1` **20/20 PASS**. **Next: that join,
-    or the next engine behind `play::Renderer` (P4/P5); the commission's remaining A/B/C/E/F items.**
+    or the next engine behind `play::Renderer` (P4/P5); the commission's remaining A/B/C/E/F items. **Packaged:**
+  `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"),
+  **`dist\8Cetra-acdc321a-win64.zip`** SHA256
+  `95FD4F35DE608B03D8C57E1B6238311EFE6893F87A8019A10676433BC1BEC1B3`; packaged exe verified directly (ui-strings
+  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 251/252** — only the
+  pre-existing `driver_fit` red.
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
