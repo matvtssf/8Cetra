@@ -1735,14 +1735,23 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // the SOURCE driver: the polyphony is a property of the material, not of
   // whichever output driver is playing it.
   options.polyphonicTracks = (playbackSourceDriverId_ == "ffx");
-  // THE SPU2 REVERB UNIT (item 5): the session's effects hardware follows the SOURCE
-  // (cec3e48's rule) — an FFX import runs the SPU2 per-core reverb with the driver's
-  // measured area window, not the PS1 preset unit. PS1 sources keep SpuReverb.
-  options.useSpu2Reverb = (playbackSourceDriverId_ == "ffx");
-  // THE N64 ENGINE'S OWN REVERB (2026-11-10, docs/167 §167.5.9): the caller selects it by ABI (-1 keeps
-  // the PSX/SPU2 unit and every other source byte-identical). The system value is the N64ReverbSystem
-  // enumerator (0 SM64 / 1 Zelda64); the preset is the engine's own index or -1 for its default.
-  if (n64ReverbSystem >= 0) {
+  // THE REVERB/ECHO UNIT IS AN OUTPUT STAGE, NOT A SOURCE PROPERTY (docs/189 D189-7; docs/188 M3 measured the
+  // source-selected switches this replaces). The selected output driver DECLARES the playback engine and its
+  // reverb stage; the stage's data must also exist in the material — the N64 AL aux bus needs the game's preset
+  // catalogue, which only an N64 import carries — so a foreign source keeps the PS1 unit until the target's
+  // renderer owns its own stage (docs/189 D189-6's named fallback). Same-id defaults are unchanged: an ffx
+  // target runs SPU2, an n64 target carries the AL aux bus, every PSX target keeps the PS1 SPU reverb.
+  const akseq::config::PlaybackProfile declaredPlayback =
+      akseq::config::playbackProfileForDriver(playbackTargetDriverId_);
+  const akseq::config::RunningPlayback playbackUnit =
+      akseq::config::runningPlaybackFor(declaredPlayback);
+  // THE SPU2 UNIT: the target's engine owns it (and that renderer is built — `runningPlaybackFor` resolves it).
+  options.useSpu2Reverb = playbackUnit.running.reverb == akseq::config::PlaybackReverb::Spu2;
+  // THE N64 AL AUX BUS: the target owns that stage AND the loaded material carries the engine preset
+  // (`n64ReverbSystem` is set from an N64 import). A non-N64 song re-targeted to n64 has no preset catalogue,
+  // so it keeps the PS1 unit — the honest state while the N64 engine has no renderer of its own. `unboundedPitch`
+  // follows the same rule: it is the N64 ENGINE's wide pitch range, not a property of the file.
+  if (declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus && n64ReverbSystem >= 0) {
     options.useN64Reverb = true;
     options.unboundedPitch = true;  // N64 sessions: the source pitch range, not the PSX register geometry
     options.n64ReverbSystem = n64ReverbSystem;

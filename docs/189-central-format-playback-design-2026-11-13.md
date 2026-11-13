@@ -208,6 +208,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `play::Renderer` boundary: lift the PS1 SPU core out of the Player behind an interface with byte-identical
   render pins, and make `loadPlaybackSequence` select the engine from the OUTPUT driver's profile (the
   source-selected reverb switches are the M3 coupling docs/188 measured).
+- **2026-11-13 06:05** — **P1a (the docs/188 M3 coupling) landed**: the reverb/echo unit is now chosen by the
+  OUTPUT driver's declared playback engine, not the source. `loadPlaybackSequence` asks
+  `playbackProfileForDriver(targetDriver)` + `runningPlaybackFor`: SPU2 only when the running engine owns it; the
+  N64 AL aux bus only when the target declares that stage AND the material carries the engine preset
+  (`n64ReverbSystem >= 0`), with `unboundedPitch` following the N64 engine; every other target keeps the PS1 SPU
+  unit. Same-id defaults are unchanged. Verified: full `--selftest-n64` with fixtures (`AKSEQ_N64_DIR`) PASS,
+  including the AL aux-bus processing-mode rows and the 529-tick voice length; `--selftest-ui` PASS;
+  `spu_reverb`, `ffx_hardening`, `gate_song_info` green. Remaining M3 edge, named: the S-DSP echo stays
+  material-owned (document register state / target bake) until the S-DSP renderer owns its stage (P3).
+  **Next: P1 proper** — extract the PS1 SPU core behind `play::Renderer`, hand it the selected
+  `PlaybackProfile`, and keep every render pin byte-identical; then P3 (S-DSP renderer).
 
 ## 189.8 Files / insertion points
 

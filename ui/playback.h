@@ -144,11 +144,13 @@ class Playback {
             // `bankOverrideLabel + " (preview bank)"`, so the transport says which bank is heard. Default
             // false: every existing caller keeps the "no Akao bank in this image" refusal.
             bool allowPreviewBankWhenNoBank = false,
-            // THE N64 ENGINE'S OWN REVERB (2026-11-10, docs/167 §167.5.9, docs/168 N3): -1 keeps every
-            // non-N64 session's PSX/SPU2/S-DSP unit byte-identical. A value >= 0 selects `play::N64Reverb`,
-            // read as `N64ReverbSystem` (0 = SM64, 1 = Zelda64); `n64ReverbPreset` is the engine's preset
-            // index or -1 for the engine default. The shell passes both from the set's ABI, so an N64
-            // import hears the source engine's reverb instead of a chosen PSX preset.
+            // THE N64 ENGINE'S OWN REVERB (docs/167 §167.5.9, docs/168 N3; docs/189 D189-7): -1 keeps every
+            // non-N64 session byte-identical. A value >= 0 makes the AL aux bus AVAILABLE, read as
+            // `N64ReverbSystem` (0 = SM64, 1 = Zelda64); `n64ReverbPreset` is the engine's preset index or -1
+            // for the engine default. Since docs/189 the unit is chosen by the OUTPUT driver's declared
+            // playback engine, not by the source: the shell passes both from the set's ABI, and a load whose
+            // selected target does not own the AL aux bus keeps that target's own stage (the PS1 SPU reverb
+            // while the engine is a fallback).
             int n64ReverbSystem = -1, int n64ReverbPreset = -1);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
