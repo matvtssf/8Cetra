@@ -1243,7 +1243,11 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `0xCA` close at tick **960**, but after the image-less layout/encoder round trip the decoded close lands at tick
   **1104** (a 144-tick shift — the accumulated note span). The loop **KIND survives exactly**; the exact tick does
   **not**, so the test asserts the kind and only that the close does not precede the model loop end, and the discrepancy
-  is recorded here as the follow-up (not claimed as exact). **Measured:** hub_planner **239/239**; full rebuild exit 0
+  is recorded here as the follow-up (not claimed as exact). **The follow-up is now narrowed by measurement:** the
+  laid-out model still carries the close at tick 960 (printed and removed from the test), so the shift is inside the
+  encoder/decode path — the written stream makes the decoder reach 1104 before the close (144 + 960), i.e. the close is
+  written with the model's absolute tick after the decoder's clock has already advanced by the note spans. Cause
+  narrowed, not yet fixed. **Measured:** hub_planner **239/239**; full rebuild exit 0
   with zero warnings; gate **103/103**; selftests 20/20.
 
 ## 189.8 Files / insertion points
