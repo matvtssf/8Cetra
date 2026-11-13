@@ -1247,7 +1247,7 @@ project_roundtrip 17/17, selftests 20/20, zero ui warnings, packaged build `dist
 snes/sd2_suzuki_spc_encode.h`, `core/src/codec/snes/suzuki_spc.cpp` (decode spec), `core/src/hub/psx_realize.cpp`
 (loop/echo naming), `ui/shell.cpp` + `ui/playback.cpp` (editor/engine seams), `core/src/play/*` (P5 renderers).
 
-**Verification recipe for the next session:** `pwsh -File tools/ninja_locked.ps1` (no target), then ctest, the gate
+**Where the remaining work stands after this session:** the writer half is complete for the PS1 targets (hub realization consumed, report-named, approximations named), the S-DSP engine renders all six families natively, and HUB0/SPC0 persistence is hub-first. The ONE named writer gap is the SD2/Suzuki source-byte family; its tables and header/loader landscape are now MEASURED (tables resolve; SD2 lacks the FF5 start-song body; a header-load loop candidate sits at ARAM $0D76 with $1A header operands; header candidates at $1A00 equate their two words), and the missing piece is SD2's own start-song body. **Verification recipe for the next session:** `pwsh -File tools/ninja_locked.ps1` (no target), then ctest, the gate
 tests, `tools/selftests_all.ps1`, `--ui-strings` en+ja, zero ui warnings, then `tools/package_dist.ps1 -BuildDir
 build-ui` and verify the PACKAGED exe. Do not redo the playback work: it is committed, tested, packaged and recorded.
 
