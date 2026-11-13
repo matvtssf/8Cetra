@@ -79,6 +79,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int adsrEvents = 0;
   int pitchSlides = 0;
   int expressionDecays = 0;
+  int programChanges = 0;
+  int noAttackProgramChanges = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -124,6 +126,20 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
         }
         case codec::akao::Category::Control: {
           ++controls;
+          // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
+          // articulation/program number, and the id matches the instrument namespace this projection builds
+          // below. 0xF2 (ProgramChangeNoAttack) selects an instrument too but its no-attack semantic is not
+          // carried yet, so it is counted and named instead of being silently treated as an ordinary change.
+          if (event.opcode == 0xA1) {
+            HubProgramChange change;
+            change.tick = event.tick;
+            change.program = event.raw[0];
+            change.instrumentId = "psx:art:" + std::to_string(event.raw[0]);
+            track.programs.push_back(std::move(change));
+            ++programChanges;
+          } else if (event.opcode == 0xF2) {
+            ++noAttackProgramChanges;
+          }
           const std::string name = event.mnemonic != nullptr ? event.mnemonic : "";
           if (name.rfind("Vibrato", 0) == 0 || name.rfind("Tremolo", 0) == 0) ++vibratoEvents;
           if (name.rfind("Pitch", 0) == 0 || name.rfind("Slide", 0) == 0) ++pitchEvents;
@@ -230,7 +246,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   report.push_back(std::string(profile.label) + " projection: " + std::to_string(score.tracks.size()) +
                    " track(s), " + std::to_string(notes) + " note(s), " +
                    std::to_string(score.timing.tempoMap.size()) + " tempo point(s), " +
-                   std::to_string(score.timing.meterMap.size()) + " meter point(s)");
+                   std::to_string(score.timing.meterMap.size()) + " meter point(s), " +
+                   std::to_string(programChanges) + " program change(s)");
   if (ties > 0) {
     report.push_back(std::string(profile.label) + " projection: " + std::to_string(ties) +
                      " tie(s) are folded into the preceding note's audible length");
@@ -238,6 +255,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   report.push_back(std::string(profile.label) +
                    " projection: the AKAO source has no per-note velocity; every note carries the hub "
                    "default 1.0");
+  if (noAttackProgramChanges > 0) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(noAttackProgramChanges) +
+                     " 0xF2 ProgramChangeNoAttack event(s) select an instrument; their no-attack semantic is "
+                     "NOT carried by schema v1 (named, not silently treated as an ordinary change)");
+  }
   report.push_back(std::string(profile.label) + " projection: " + std::to_string(projected) +
                    " bank articulation(s) projected as instruments/samples");
   if (projected > 0) {

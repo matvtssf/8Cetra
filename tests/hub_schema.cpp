@@ -46,6 +46,9 @@ HubScore makeScore() {
   track.name = "lead";
   track.endTick = 5760;
   track.notes = {{0, 24, 60.5, 0.75}, {48, 96, 67.25, 1.0}};
+  // SCHEMA V1 (docs/189 P2): the program timeline is what tells a hub-driven renderer which instrument a note
+  // uses. A tick, a source program number and the namespaced instrument id the projection resolved.
+  track.programs = {{0, 12, "ff7:art:12"}, {480, 13, "ff7:art:13"}};
   track.controls = {{0, HubLevelParam::Volume, 0.8, 0}, {96, HubLevelParam::Pan, -0.25, 48}};
   track.vibratos = {{96, 24, 6.25, 39.5, 6}};
   track.slides = {{48, 96, 72.5}};
@@ -112,6 +115,10 @@ void testRoundTrip() {
   check(decoded->tracks.size() == 1 && decoded->tracks[0].notes.size() == 2 &&
             decoded->tracks[0].notes[0].pitch == 60.5,
         "round-trip: notes keep MIDI-note+cents pitch");
+  check(decoded->tracks[0].programs.size() == 2 && decoded->tracks[0].programs[0].tick == 0 &&
+            decoded->tracks[0].programs[0].program == 12 &&
+            decoded->tracks[0].programs[0].instrumentId == "ff7:art:12",
+        "round-trip: the schema-v1 program timeline (tick, program, instrument id) survives");
   check(decoded->tracks[0].vibratos.size() == 1 && decoded->tracks[0].vibratos[0].rateHz == 6.25,
         "round-trip: the vibrato lane survives");
   check(decoded->tracks[0].envelopes.size() == 1 &&
@@ -177,12 +184,27 @@ void testFailures() {
   }
   {
     std::string bad = *json;
-    const std::string from = "\"hub_version\": 0";
+    const std::string from = "\"hub_version\": 1";
     const std::size_t at = bad.find(from);
     check(at != std::string::npos, "corrupt: the version field is where the writer put it");
     if (at != std::string::npos) {
-      bad.replace(at, from.size(), "\"hub_version\": 1");
+      bad.replace(at, from.size(), "\"hub_version\": 2");
       expectFailure(bad, "unsupported schema version", "corrupt: an unknown schema version is refused");
+    }
+  }
+  {
+    // SCHEMA-v0 COMPATIBILITY (docs/189 P2 bumped the writer to v1): a `.8CT` file written before the bump has
+    // no program lists and must still open. The readable floor is kHubOldestReadableSchemaVersion = 0.
+    std::string old = *json;
+    const std::string from = "\"hub_version\": 1";
+    const std::size_t at = old.find(from);
+    check(at != std::string::npos, "compat: the version field is where the writer put it");
+    if (at != std::string::npos) {
+      old.replace(at, from.size(), "\"hub_version\": 0");
+      std::string compatError;
+      const auto decoded = hubScoreFromJson(old, &compatError);
+      check(decoded.has_value() && decoded->schemaVersion == 0,
+            "compat: a schema-v0 document still loads (v0 is the readable floor): " + compatError);
     }
   }
   {

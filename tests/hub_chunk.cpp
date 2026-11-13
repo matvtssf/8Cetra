@@ -161,7 +161,7 @@ int main() {
     const auto decoded = hubScoreFromJson(first.json);
     check(decoded.has_value(), "psx: the payload parses through the hub reader");
     if (decoded.has_value()) {
-      check(decoded->schemaVersion == kHubSchemaVersion, "psx: the payload carries schema version 0");
+      check(decoded->schemaVersion == kHubSchemaVersion, "psx: the payload carries the current schema version");
       check(decoded->provenance.sourceDriver == "ff7", "psx: the payload names its source driver");
       check(decoded->tracks.size() == 1 && decoded->tracks[0].notes.size() == 1,
             "psx: the payload carries the project's note");

@@ -219,6 +219,18 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   material-owned (document register state / target bake) until the S-DSP renderer owns its stage (P3).
   **Next: P1 proper** — extract the PS1 SPU core behind `play::Renderer`, hand it the selected
   `PlaybackProfile`, and keep every render pin byte-identical; then P3 (S-DSP renderer).
+- **2026-11-13 07:25** — **P2a landed (hub schema v1: program identity)**: schema v0 carried the instrument
+  LIBRARY but no assignment, so a hub could not say which instrument a note uses — the missing link for
+  hub-driven playback. Schema v1 adds `HubProgramChange{tick, program, instrumentId}` per track (`programs` in
+  JSON), bumps `kHubSchemaVersion` to 1 while the reader keeps a readable floor of 0 (`.8CT` files written
+  before the bump still open; `tests/hub_schema` pins both the v1 round-trip and the v0 compatibility), and the
+  AKAO projection (`akao_projection.cpp`, shared by the PSX and SNES adapters) fills the timeline from `0xA1`
+  events with the projection's own `psx:art:N` instrument namespace. `0xF2` ProgramChangeNoAttack selects an
+  instrument too; its no-attack semantic is NOT carried yet and is named in the projection report rather than
+  folded in. Tests: `hub_schema`, `psx_projection`, `snes_projection`, `hub_chunk`, `hub_editor`, `hub_planner`,
+  `hub_structure` — 7/7 passed. **Next: P2b** — fill the program timeline in the non-AKAO projections
+  (source-byte N-SPC/Suzuki/NES, IT, MIDI), then `play::scheduleFromHub` (the target-neutral playback plan) and
+  the planner's program family.
 
 ## 189.8 Files / insertion points
 

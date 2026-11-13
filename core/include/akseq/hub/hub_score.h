@@ -22,7 +22,11 @@
 
 namespace akseq::hub {
 
-inline constexpr int kHubSchemaVersion = 0;
+// SCHEMA V1 (docs/189 P2, 2026-11-13) added hub PROGRAM IDENTITY: `HubProgramChange` on every track. The
+// writer emits v1; the reader keeps accepting v0, because a `.8CT` file written before the bump must still
+// open — a v0 document simply has no program list.
+inline constexpr int kHubSchemaVersion = 1;
+inline constexpr int kHubOldestReadableSchemaVersion = 0;
 
 struct HubProvenance {
   std::string sourceDriver;     // "ff7", "ff5", "midi", "it", ... ("" when unknown)
@@ -69,6 +73,18 @@ struct HubNote {
   double velocity = 1.0;  // 0..1; 1 = the source's default
 };
 
+// A PROGRAM CHANGE (schema v1, docs/189 P2): the track switches to `program`'s instrument at `tick`. The AKAO
+// model already carries this as a `0xA1` Control event with one operand byte; the hub stored NO assignment at
+// all in v0, only the instrument LIBRARY (`HubInstrument`), which is why a hub could not yet drive playback's
+// instrument choice. `instrumentId` matches a `HubInstrument::id` when the projection could resolve it (empty
+// when the bank was not supplied); `program` is the source model's own number (-1 = only the id is known, e.g.
+// a source that has ids but no numeric program).
+struct HubProgramChange {
+  std::int32_t tick = 0;
+  int program = -1;
+  std::string instrumentId;
+};
+
 enum class HubLevelParam : std::uint8_t { Volume = 0, Expression = 1, Pan = 2, ReverbSend = 3 };
 [[nodiscard]] const char* hubLevelParamName(HubLevelParam param) noexcept;
 [[nodiscard]] std::optional<HubLevelParam> hubLevelParamFromName(const std::string& name);
@@ -111,6 +127,10 @@ struct HubTrack {
   // model's own VoiceKind), so a target projection must not transpose or re-pitch them as melodic notes.
   std::string voiceKind = "melodic";
   std::vector<HubNote> notes;
+  // THE TRACK'S PROGRAM TIMELINE (schema v1, docs/189 P2): which instrument the track is sounding at which
+  // tick. Schema v0 carried the instrument library but no assignment, so a hub could not say which instrument
+  // a note uses — the missing link for hub-driven playback and for a target renderer's instrument choice.
+  std::vector<HubProgramChange> programs;
   std::vector<HubControlPoint> controls;
   std::vector<HubVibrato> vibratos;
   std::vector<HubPitchSlide> slides;

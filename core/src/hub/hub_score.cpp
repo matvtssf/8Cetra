@@ -158,6 +158,12 @@ Json writeTrack(const HubTrack& track) {
                                        {"pitch", number(note.pitch)},
                                        {"velocity", number(note.velocity)}}));
   }
+  std::vector<Json> programs;
+  for (const HubProgramChange& change : track.programs) {
+    programs.push_back(Json::objectValue({{"tick", integer(change.tick)},
+                                          {"program", integer(change.program)},
+                                          {"instrument_id", text(change.instrumentId)}}));
+  }
   std::vector<Json> controls;
   for (const HubControlPoint& control : track.controls) {
     controls.push_back(Json::objectValue({{"tick", integer(control.tick)},
@@ -200,6 +206,7 @@ Json writeTrack(const HubTrack& track) {
       {"voice_kind", text(track.voiceKind)},
       {"end_tick", integer(track.endTick)},
       {"notes", Json::arrayValue(std::move(notes))},
+      {"programs", Json::arrayValue(std::move(programs))},
       {"controls", Json::arrayValue(std::move(controls))},
       {"effects", std::move(effects)},
   });
@@ -470,6 +477,30 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
     }
     note.durationTicks = static_cast<std::int32_t>(integerValue);
     out->notes.push_back(note);
+  }
+  // `programs` IS OPTIONAL ON READ (schema v1 added it; docs/189 P2): a v0 document has no such key and must
+  // keep loading, so absence is "the source stated no program assignment", never a parse failure.
+  if (const Json* programs = object.find("programs"); programs != nullptr) {
+    if (!readArray(programs, path + ".programs", error)) return false;
+    for (std::size_t i = 0; i < programs->array.size(); ++i) {
+      const std::string itemPath = path + ".programs[" + std::to_string(i) + "]";
+      HubProgramChange change;
+      if (!readInt(member(programs->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                   error, 0, (1ll << 40))) {
+        return false;
+      }
+      change.tick = static_cast<std::int32_t>(integerValue);
+      if (!readInt(member(programs->array[i], "program", itemPath, error), itemPath + ".program",
+                   &integerValue, error, -1, 128)) {
+        return false;
+      }
+      change.program = static_cast<int>(integerValue);
+      if (!readString(member(programs->array[i], "instrument_id", itemPath, error),
+                      itemPath + ".instrument_id", &change.instrumentId, error)) {
+        return false;
+      }
+      out->programs.push_back(std::move(change));
+    }
   }
   const Json* controls = member(object, "controls", path, error);
   if (!readArray(controls, path + ".controls", error)) return false;
@@ -793,10 +824,11 @@ std::optional<HubScore> hubScoreFromJson(const std::string& json, std::string* e
   if (!readInt(parsed->find("hub_version"), "hub_version", &version, error, 0, 1000)) {
     return std::nullopt;
   }
-  if (version != kHubSchemaVersion) {
+  if (version < kHubOldestReadableSchemaVersion || version > kHubSchemaVersion) {
     if (error != nullptr) {
       *error = "Hub JSON: unsupported schema version " + std::to_string(version) + " (this build reads " +
-               std::to_string(kHubSchemaVersion) + ")";
+               std::to_string(kHubOldestReadableSchemaVersion) + ".." + std::to_string(kHubSchemaVersion) +
+               ")";
     }
     return std::nullopt;
   }

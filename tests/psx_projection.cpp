@@ -1,8 +1,9 @@
-// Tests for the PSX -> hub projection (docs/156 increment 4).
+// Tests for the PSX -> hub projection (docs/156 increment 4, docs/189 P2).
 //
 // The adapter's contract: tempo/meter/loop and every note's tick, pitch and AUDIBLE length (ties included)
-// reach the hub; the track voice kind survives; the bank becomes instrument/sample identities; and everything
-// it does not project is named in the report. The projection must also serialise through the hub schema.
+// reach the hub; the track voice kind survives; the bank becomes instrument/sample identities; the AKAO
+// program timeline (0xA1) becomes the hub's schema-v1 program assignment; and everything it does not project
+// is named in the report. The projection must also serialise through the hub schema.
 
 #include "akseq/hub/psx_projection.h"
 
@@ -69,6 +70,20 @@ akseq::codec::akao::Sequence makeSequence() {
     meter.operandBytes = 2;
     meter.raw = {48, 4, 0};
     lead.events.push_back(meter);
+
+    // THE PROGRAM TIMELINE (schema v1, docs/189 P2): two 0xA1 changes, one at tick 0 and one at tick 48. The
+    // instrument ids name the projection's own articulation namespace ("psx:art:N"), which is also how the
+    // bank becomes HubInstrument ids below.
+    Event program0 = makeEvent(0xA1, Category::Control, 0);
+    program0.operandBytes = 1;
+    program0.raw = {0, 0, 0};
+    program0.operand = 0;
+    lead.events.push_back(program0);
+    Event program1 = makeEvent(0xA1, Category::Control, 48);
+    program1.operandBytes = 1;
+    program1.raw = {1, 0, 0};
+    program1.operand = 1;
+    lead.events.push_back(program1);
 
     lead.events.push_back(makeEvent(0xC8, Category::Loop, 0));  // loop start
 
@@ -163,15 +178,25 @@ int main() {
   check(lead.notes.size() == 2, "notes: two notes, not one per tie");
   check(std::abs(lead.notes[0].pitch - 60.0) < 1e-9, "notes: the first key is carried as pitch 60");
   const std::int32_t expectedFirst =
-      akseq::codec::akao::audibleTicksOfNote(sequence.tracks[0], 3);  // index of the first Note event
+      akseq::codec::akao::audibleTicksOfNote(sequence.tracks[0], 5);  // index of the first Note event
   check(lead.notes[0].durationTicks == expectedFirst,
         "notes: the first note carries the model's audible length (expected " +
             std::to_string(expectedFirst) + ", got " + std::to_string(lead.notes[0].durationTicks) + ")");
-  check(expectedFirst > static_cast<std::int32_t>(sequence.tracks[0].events[3].duration),
+  check(expectedFirst > static_cast<std::int32_t>(sequence.tracks[0].events[5].duration),
         "notes: the following tie extends the first note's audible length");
   check(lead.notes[1].pitch == 67.0, "notes: the second key is carried");
   check(lead.notes[0].velocity == 1.0, "notes: velocity is the stated hub default, not a fabricated value");
   check(score.tracks[1].voiceKind == "percussion", "tracks: the percussion voice kind survives");
+
+  std::printf("== psx projection: program timeline (schema v1, docs/189 P2) ==\n");
+  check(lead.programs.size() == 2, "programs: both 0xA1 events reach the hub");
+  check(lead.programs[0].tick == 0 && lead.programs[0].program == 0 &&
+            lead.programs[0].instrumentId == "psx:art:0",
+        "programs: the first change keeps tick, program and the namespaced instrument id");
+  check(lead.programs[1].tick == 48 && lead.programs[1].program == 1 &&
+            lead.programs[1].instrumentId == "psx:art:1",
+        "programs: the second change keeps its tick and program");
+  check(score.tracks[1].programs.empty(), "programs: a track with no 0xA1 event gets no invented assignment");
 
   std::printf("== psx projection: bank identities ==\n");
   check(score.instruments.size() == 2, "bank: one instrument per articulation");
@@ -199,6 +224,8 @@ int main() {
         "report: the undecoded sample extents are stated");
   check(reportText.find("tie(s) are folded") != std::string::npos,
         "report: the tie fold is stated");
+  check(reportText.find("2 program change(s)") != std::string::npos,
+        "report: the program-change count is stated");
 
   std::string error;
   const auto json = hubScoreToJson(score, &error);
