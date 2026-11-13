@@ -1355,6 +1355,19 @@ writer is pending and never falls back to FF7.
 
 ## 189.8 Files / insertion points
 
+- **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
+  real Neverland document.** Once the Lufia input adapter existed, the engine path had a projection to plan. A new gate
+  assertion on the real `Lufia1SNES/01 Departure.spc` session proves the DECLARED engine actually RUNS (not just
+  claimed): Song Info reports `playbackEngine="SNES S-DSP" playbackDeclaredEngine="SNES S-DSP" playbackFallback=0`, and
+  the engine probe reports **`sdsp engine: 21 DIR sample(s), plan 8 track(s)/1399 note(s); 12 note(s) started, 0 missing,
+  3 steal(s), peak 0.876076`** with the hub schedule’s program resolution **`1162 note(s) resolve to an instrument id, 0
+  carry only a program id`** (through the Lufia bank the player uses). So the Lufia session is no longer rendered through
+  the AKAO bridge’s Player alone — the output driver’s OWN S-DSP engine plans the Lufia hub projection and renders it from
+  the snapshot’s ARAM/DIR material, and the declared-vs-running surfaces agree (`fallback=0`). **gate_song_info 110/110**,
+  full rebuild exit 0 with zero ui warnings. **NAMED:** the engine renders what the hub carries — the adapter’s named gaps
+  (ADSR, `$F6` detune as a lane, L2 LFO) are therefore not heard, and they are reported; the Lufia writer is still pending
+  by name.
+
 - **2026-11-15 05:10 — THE LUFIA INPUT ADAPTER IS LIVE: Neverland SPC700 documents now project INTO the central hub.** The
   named refusal is gone. New `hub::projectLufiaSequence` reads the document through the Lufia decoder’s **canonical
   events** and the **dialect-aware `edit::effectLanes` Lufia walk** — never the AKAO walk (in this stream `0xC8/0xC9/0xCA`

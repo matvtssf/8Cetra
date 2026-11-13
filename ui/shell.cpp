@@ -7158,11 +7158,17 @@ QString MainWindow::lufiaHubProjectionReportForCheck() {
     controls += track.controls.size();
   }
   const QString report = sessionHubReportForCheck();
-  return QStringLiteral("lufia-hub: projected=1 tracks=%1 notes=%2 controls=%3 lufia-line=%4")
+  // THE DECLARED-VS-RUNNING FACTS, so the check can prove the Lufia session does not claim an engine it does not run.
+  const QString facts = songInfoForCheck();
+  // THE DECLARED ENGINE MUST ACTUALLY RENDER: probe the S-DSP engine on this session and report its own line.
+  const QString engine = sdspEngineReportForCheck(800);
+  return QStringLiteral("lufia-hub: projected=1 tracks=%1 notes=%2 controls=%3 lufia-line=%4 | %5 | engine: %6")
       .arg(static_cast<qulonglong>(sessionHubScore_.tracks.size()))
       .arg(static_cast<qulonglong>(notes))
       .arg(static_cast<qulonglong>(controls))
-      .arg(report.contains(QStringLiteral("lufia projection")) ? 1 : 0);
+      .arg(report.contains(QStringLiteral("lufia projection")) ? 1 : 0)
+      .arg(facts.mid(facts.indexOf(QStringLiteral("playbackEngine=")), 120))
+      .arg(engine.left(220));
 }
 
 QString MainWindow::sd2EditedExportReportForCheck() {

@@ -249,6 +249,10 @@ int main(int argc, char** argv) {
           check(contains(lufiaReport, "projected=1") && !contains(lufiaReport, "notes=0") &&
                     contains(lufiaReport, "lufia-line=1"),
                 "B0z: a Lufia document projects into the hub with its own adapter", lufiaReport.toStdString());
+          check(contains(lufiaReport, "DIR sample(s)") &&
+                    (contains(lufiaReport, "note(s) started") && !contains(lufiaReport, " 0 note(s) started")),
+                "B0z: the Lufia session's S-DSP engine actually renders (DIR samples + notes started)",
+                lufiaReport.toStdString());
         }
       } else {
         std::printf("  B0z SKIP: no Lufia fixture\n");
