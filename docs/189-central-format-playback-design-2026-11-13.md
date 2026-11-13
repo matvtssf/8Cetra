@@ -665,3 +665,30 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
 - Deferred by another active row: the driver kit's new home `drivers/README.md` §185.1 and `drivers/standards.md`
   still state the hub-as-editor decision as shipped behaviour; their owner session must reconcile them (recorded
   here, not edited from this session — AGENTS §11c).
+
+## 189.9 Window-close status (2026-11-14, the overnight commission window)
+
+**What this window shipped, in one sentence:** the playback half of the neutral-hub migration is LIVE — the central
+plan (`hub::HubScore` → `play::scheduleFromHub`) is what the runtime sounds through the OUTPUT driver's own engine,
+with the native byte-exact anchor proven equivalent, and all six S-DSP families sounding natively — but the editor
+and writer halves of the commission (A, B, C) are NOT migrated, and this document does not claim they are.
+
+| commission item | status | evidence / what remains |
+|---|---|---|
+| **A** input contract carries the hub | **NOT DONE** | `ImportedSong` still carries `Sequence` + bank; no hub carrier field. `library/drivers/README.md` now SAYS so (docs §185.1/§185.5): a new driver must implement the projection adapter as an extra step and must not assume the contract hands it a hub. Next: add the carrier, fill it in the open funnel, then make the drivers produce it. |
+| **B** editor document is the hub | **NOT DONE (decision stands)** | The shell still edits the AKAO-shaped model for most views; hub projections are computed on demand for the plan/audit. docs/158 §158.8 remains the interim; §158.9's destination is unchanged. Next: `hub/editor` primitives + hub-backed undo, one view at a time, each verified. |
+| **C** writers bake from the hub | **NOT DONE** | Every `OutputDriver::encode` still takes the native `Sequence` (the native anchor). The planner exists and names its gaps, but no writer consumes a plan. Next: hub→target projection per writer with a named loss ledger; the native-anchor same-driver export stays byte-exact throughout. |
+| **D** playback relays from the plan | **DONE for S-DSP targets; PSX anchor audited** | Hub → plan → `play::Renderer` (`SdspRenderer`) in the WASAPI callback; all six S-DSP families active (gate 67/67); run state flips to "SNES S-DSP" only when the engine actually renders; PSX native anchor proven note-for-note equal to the plan (FF7 15/15 tracks, 286/286 notes, 0 mismatches). Other engines (NES APU/N64/software mixer) are P4/P5 and not started. |
+| **E** hub-authoritative persistence | **PARTIAL, shipped part is real** | `.8CT` HUB0 is read/written (project_file.cpp) and `--selftest-project` passes; hub JSON round-trips (`hub_schema` tests). Project save/load use HUB0. NOT done: making HUB0 the sole authority for every open/edit cycle. |
+| **F** coverage / HUB0 refusals | **PARTIAL, shipped part is real** | `hub::projectDocument` is the one dispatch; Lufia is refused by name (tested); n64/midi/it/ffx/psx-non-akao regenerate or refuse by name (hub_chunk/n64_playback gates). A full per-writer coverage table (all 19 writers × hub) has not been written. |
+| **G** docs contradictions | **DONE in this window** | docs/158 §158.9; docs/185's moved home (`library/drivers/README.md`) §185.1/§185.5 now distinguish DECISION from SHIPPED state; `python tools/check_driver_kit.py` → OK; docs/README 189 row + STATE true. |
+| **H** verification bar | **MET except one pre-existing red** | Full ctest **251/252** — the red is `driver_fit` (docs/175 item 5, pre-existing and unrelated); all `gate_` green; `selftests_all` **20/20**; `--ui-strings` **344/344 en+ja**; zero `ui/` warnings; screenshots taken AND looked at (ARAM/Song Info panes, packaged exe on SMRPG + FF4). Two suite-only SEGFAULT flakes were seen in earlier full runs and did not reproduce; recorded, not hidden. |
+| **I** ship | **DONE** | `dist\8Cetra-76f87753-win64.zip` SHA256 `F52B0461…6114967F`; packaged exe verified directly (ui-strings, screenshot byte-identical on SMRPG; FF4 pane looked at: "ARAM SNES S-DSP 12K / 64K (19%)", loop Tick 0..6144). Later commits in this window are docs-only, so the packaged code is current. |
+
+**Phases:** P0 (a–c), P1, P2a–P2e, P3a–P3c (engine: voices, echo/pan/release/steal, measured envelope, DIR reader,
+VU, loop, ring-out, Gaussian, PMON, noise), P4 (Renderer boundary + all S-DSP families + named refusals) are landed
+and verified. P5 (other engines) and the editor/writer migration are not started.
+
+**The honest next step, for any next session:** either (i) the A/B/C migration, which is the large remaining piece
+(input contract carrier → hub-backed editor → hub-baking writers, each with its own gate), or (ii) P5 engines behind
+`play::Renderer`. Do not re-do the playback work: it is committed, tested, packaged and recorded above.
