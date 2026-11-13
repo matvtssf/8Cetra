@@ -978,7 +978,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   PS1 SPU engine consumes the realization today; the S-DSP targets keep rendering from the plan of the NATIVE document,
   so a divergent hub does not yet drive their engine — that is the next engine-boundary step.
   **Next: let a divergent hub drive the S-DSP engine too (plan the hub carrier rather than the document), or consume the
-  realization in the PS1 writers.**
+  realization in the PS1 writers. **Packaged:** `dist\8Cetra-2a55521e-win64.zip` SHA256
+  `6131E083CA11C1B4585EC9D56CFBB63F8F10FB0A64234EE527AB6853AE8F20D2`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
