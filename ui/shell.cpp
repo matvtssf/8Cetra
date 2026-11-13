@@ -74,6 +74,7 @@
 // extension cannot tell the two games apart and `probeFf5Spc` is what does.
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
+#include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/ninspc_cart.h"  // the N-SPC cartridges: music + SFX (docs/132 section 9)
@@ -7111,45 +7112,18 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       akseq::codec::snes::locateFf5Tables(spc, akseq::codec::snes::AkaoV3Profile::Sd2);
   const akseq::codec::snes::Ff5InstrumentTables instruments =
       akseq::codec::snes::readFf5InstrumentTables(spc, akseq::codec::snes::AkaoV3Profile::Sd2);
-  // PHASE C MEASUREMENT (docs/189 189.10.1): does an SD2 snapshot carry the FF5-style start-song body and the
-  // header-load loop? The FF5 writer requires BOTH (its finder: 16-byte body, then +0x9F the load loop). These are the
-  // FF5 writer's measured patterns, probed here (not asserted) so the next increment can place SD2 songs or refuse.
-  constexpr std::array<std::uint8_t, 16> kFf5StartBody = {0xE8, 0xFF, 0x8D, 0x5C, 0x3F, 0x55, 0x06,
-                                                         0x8F, 0x00, 0xF1, 0x8F, 0x40, 0xFA, 0x8F,
-                                                         0x01, 0xF1};
-  std::vector<std::size_t> startBodies;
-  for (std::size_t at = 0x0200; at + kFf5StartBody.size() <= 0x10000; ++at) {
-    if (std::equal(kFf5StartBody.begin(), kFf5StartBody.end(), spc.aram.begin() + at)) {
-      startBodies.push_back(at);
-    }
-  }
-  std::vector<std::pair<std::size_t, std::array<std::uint8_t, 4>>> loadLoops;
-  for (std::size_t at = 0x0200; at + 10 <= 0x10000; ++at) {
-    if (spc.aram[at] != 0xCD) continue;
-    if (spc.aram[at + 5] == 0xD4 && spc.aram[at + 6] == 0x0B && spc.aram[at + 7] == 0x1D &&
-        spc.aram[at + 8] == 0xD0 && spc.aram[at + 9] == 0xF8) {
-      loadLoops.push_back({at, {spc.aram[at + 1], spc.aram[at + 2], spc.aram[at + 3], spc.aram[at + 4]}});
-    }
-  }
-  QString probeText;
-  for (std::size_t i = 0; i < startBodies.size() && i < 3; ++i) {
-    probeText += QStringLiteral(" body@%1").arg(startBodies[i], 4, 16, QLatin1Char('0'));
-  }
-  for (std::size_t i = 0; i < loadLoops.size() && i < 3; ++i) {
-    probeText += QStringLiteral(" loop@%1[%2%3%4%5]")
-                     .arg(loadLoops[i].first, 4, 16, QLatin1Char('0'))
-                     .arg(loadLoops[i].second[0], 2, 16, QLatin1Char('0'))
-                     .arg(loadLoops[i].second[1], 2, 16, QLatin1Char('0'))
-                     .arg(loadLoops[i].second[2], 2, 16, QLatin1Char('0'))
-                     .arg(loadLoops[i].second[3], 2, 16, QLatin1Char('0'));
-  }
+  // PHASE C MEASUREMENT, now a CORE PROBE (docs/189 189.10.1): the SD2 writer must redirect the APU PC at the driver's
+  // own start-song body. The probe is the MEASURED pair (body + its +$0x85 header-load loop) - verified over all 69 SD2
+  // fixtures on 2026-11-15 - and reports found/entry/loader or a named reason, never a guessed redirect.
+  const akseq::codec::snes::Sd2SongStart songStart =
+      akseq::codec::snes::probeSd2SongStart(std::span<const std::uint8_t>(spc.aram));
   const auto aramWord = [&spc](std::size_t at) -> std::uint32_t {
     return static_cast<std::uint32_t>(spc.aram[at]) |
            (static_cast<std::uint32_t>(spc.aram[at + 1]) << 8);
   };
   return QStringLiteral(
              "sd2 readiness: lengths=%1 widths=%2 length-addr=%3 cmd-addr=%4 tuning=%5 adsr=%6 slot-adsr=%7 "
-             "hdr-1a00=%8,%9 hdr-1c00=%10,%11 start-bodies=%12 load-loops=%13 %14 | %15")
+             "hdr-1a00=%8,%9 hdr-1c00=%10,%11 start-found=%12 entry=%13 loader=%14 | %15")
       .arg(static_cast<qulonglong>(tables.noteLengths.size()))
       .arg(static_cast<qulonglong>(tables.commandLengths.size()))
       .arg(tables.noteLengthAddress)
@@ -7161,9 +7135,9 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(aramWord(0x1A02))
       .arg(aramWord(0x1C00))
       .arg(aramWord(0x1C02))
-      .arg(static_cast<qulonglong>(startBodies.size()))
-      .arg(static_cast<qulonglong>(loadLoops.size()))
-      .arg(probeText)
+      .arg(songStart.found ? 1 : 0)
+      .arg(songStart.entry, 4, 16, QLatin1Char('0'))
+      .arg(songStart.loader, 4, 16, QLatin1Char('0'))
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 

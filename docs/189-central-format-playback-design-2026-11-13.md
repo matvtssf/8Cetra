@@ -1302,6 +1302,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   hub_planner **239/239**, gate **104/104**, selftests 20/20, full rebuild zero warnings. **NOT done, named:**
   value edits inside a lane still go through the native editor for AKAO documents; the 5-command normalization follow-up.
 
+- **2026-11-15 03:00 — Phase C’s last unknown RESOLVED: the SD2 start-song pair is measured and probed.** A `.spc`
+  resumes the APU at its stored PC (mid-song in a capture), so a re-encoding writer must redirect the PC at the driver’s
+  own start-song routine; the FF5 writer finds its block by two 16-byte literals at +$0x9F reading the $1C00 header. SD2’s
+  driver is the SAME SHAPE at different addresses, now measured **over all 69 SD2 fixtures**: the start-song body sits at
+  ARAM **$0CF1** and its header-load loop at **$0D76** (body + **$0x85**); the body differs from FF5’s only in the CALL
+  target operand ($061B here, $0655 on FF5), and the loop’s header operand is **$1A** (the measured `$1A00` header) where
+  FF5’s is `$1C`. New `codec::snes::probeSd2SongStart(aram)` finds exactly that pair (prefix + wildcarded call operand +
+  the `$1A00` load loop at +$0x85) and returns entry/loader, or `found=false` with a one-sentence reason — never a guessed
+  redirect. The shell’s SD2 readiness check calls it and **the gate asserts the result on a real fixture**:
+  `start-found=1 entry=0cf1 loader=0d76`, alongside the measured tables. **All three Phase C unknowns are now resolved by
+  measurement** — driver/instrument tables (earlier), song placement (`$1A00` header with the equal-word candidates), and
+  the start-song pair (69/69 fixtures, this round). Gate **104/104**, full rebuild exit 0 with zero warnings. **NOT
+  done:** the writer itself (profile-aware placement + `exportSd2SpcSequence` + the edited round-trip test) — that is the
+  next increment, and it now has every measurement it needs.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

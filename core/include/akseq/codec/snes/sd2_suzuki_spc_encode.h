@@ -34,4 +34,21 @@ namespace akseq::codec::snes {
     std::string_view driverId, const codec::akao::Sequence& sequence,
     std::span<const std::uint8_t> baseSpc, const SpcExportOptions& options);
 
+// ---- the SD2 start-song path (docs/189 189.10.1, Phase C prerequisite) -------------------------------
+//
+// A `.spc` resumes the APU at its stored PC, which in a capture is mid-song, so a writer that re-encodes a song
+// must redirect the PC at the driver's own start-song routine. The FF5 writer finds its block by two 16-byte
+// literals at a fixed distance; SD2's driver is the same shape at DIFFERENT addresses. MEASURED over all 69 SD2
+// fixtures (2026-11-15): the body sits at ARAM $0CF1 and its header-load loop at $0D76 (body+$0x85); the body
+// differs from FF5's only in the CALL target operand ($061B here, $0655 on FF5). This probe finds exactly that
+// pair and returns both addresses; a snapshot without the pair is REPORTED (found=false with a reason), never
+// redirected into a guess.
+struct Sd2SongStart {
+  bool found = false;
+  std::uint16_t entry = 0;   // the start-song command body (ARAM)
+  std::uint16_t loader = 0;  // the header-load loop it reaches
+  std::string detail;
+};
+[[nodiscard]] Sd2SongStart probeSd2SongStart(std::span<const std::uint8_t> aram);
+
 }  // namespace akseq::codec::snes

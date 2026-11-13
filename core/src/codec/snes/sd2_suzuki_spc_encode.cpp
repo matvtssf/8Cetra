@@ -104,6 +104,64 @@ constexpr std::size_t kAramSize = 0x10000;
 
 }  // namespace
 
+namespace {
+
+// THE SD2 START-SONG PAIR, measured over all 69 SD2 fixtures (2026-11-15, docs/189 189.10.1): the FF5 writer's
+// 16-byte start-body literal with SD2's own CALL operand at index 5 (wildcard, measured $061B in every fixture), and
+// the header-load loop at body+$0x85 reading the $1A00 header. The FF5 constants are $0DA8/$0E47 (+$0x9F) with a $1C
+// header; SD2's driver sits $0x200 lower and its header is $1A00.
+constexpr std::uint8_t kSd2StartPrefix[] = {0xE8, 0xFF, 0x8D, 0x5C, 0x3F};
+constexpr std::uint8_t kSd2StartRest[] = {0x06, 0x8F, 0x00, 0xF1, 0x8F, 0x40, 0xFA, 0x8F, 0x01, 0xF1};
+constexpr std::uint16_t kSd2StartToLoader = 0x85;
+constexpr std::uint8_t kSd2LoadPattern[] = {0xCD, 0x10, 0xF5, 0x01, 0x1A, 0xD4, 0x0B, 0x1D, 0xD0, 0xF8};
+
+}  // namespace
+
+Sd2SongStart probeSd2SongStart(std::span<const std::uint8_t> aram) {
+  Sd2SongStart result;
+  if (aram.size() < 0x10000) {
+    result.detail = "the ARAM image is not a full 64 KiB, so the driver cannot be searched";
+    return result;
+  }
+  for (std::size_t at = 0x0200; at + 16 + kSd2StartToLoader + sizeof(kSd2LoadPattern) <= 0x10000; ++at) {
+    bool prefixOk = true;
+    for (std::size_t i = 0; i < sizeof(kSd2StartPrefix); ++i) {
+      if (aram[at + i] != kSd2StartPrefix[i]) {
+        prefixOk = false;
+        break;
+      }
+    }
+    if (!prefixOk) continue;
+    bool restOk = true;
+    for (std::size_t i = 0; i < sizeof(kSd2StartRest); ++i) {
+      if (aram[at + 6 + i] != kSd2StartRest[i]) {
+        restOk = false;
+        break;
+      }
+    }
+    if (!restOk) continue;
+    const std::size_t loader = at + kSd2StartToLoader;
+    bool loaderOk = true;
+    for (std::size_t i = 0; i < sizeof(kSd2LoadPattern); ++i) {
+      if (aram[loader + i] != kSd2LoadPattern[i]) {
+        loaderOk = false;
+        break;
+      }
+    }
+    if (!loaderOk) continue;
+    result.found = true;
+    result.entry = static_cast<std::uint16_t>(at);
+    result.loader = static_cast<std::uint16_t>(loader);
+    result.detail = "SD2 start-song body at ARAM " + std::to_string(at) + " and header-load loop at " +
+                    std::to_string(loader) + " (body+" + std::to_string(kSd2StartToLoader) + ")";
+    return result;
+  }
+  result.detail =
+      "the base does not carry the SD2 start-song pair (the 16-byte start body with its call operand, followed at "
+      "+$0x85 by the $1A00 header-load loop); this writer will not redirect the APU into a guess";
+  return result;
+}
+
 base::Result<SpcExportResult> exportSd2Spc(const Sequence& sequence,
                                            std::span<const std::uint8_t> baseSpc,
                                            const SpcExportOptions& options) {

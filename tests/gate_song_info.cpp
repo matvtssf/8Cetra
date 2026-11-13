@@ -216,8 +216,10 @@ int main(int argc, char** argv) {
           const QString readiness = window.sd2ProfileReadinessReportForCheck();
           std::printf("  B0y sd2 readiness: %s\n", qPrintable(readiness));
           check(contains(readiness, "lengths=15") && contains(readiness, "widths=46") &&
-                    contains(readiness, "tuning=8") && contains(readiness, "slot-adsr=10"),
-                "B0y: the SD2 profile locates the driver and instrument tables on a real fixture",
+                    contains(readiness, "tuning=8") && contains(readiness, "slot-adsr=10") &&
+                    contains(readiness, "start-found=1") && contains(readiness, "entry=0cf1") &&
+                    contains(readiness, "loader=0d76"),
+                "B0y: the SD2 profile locates the driver/instrument tables AND the measured start-song pair",
                 readiness.toStdString());
         }
       } else {
