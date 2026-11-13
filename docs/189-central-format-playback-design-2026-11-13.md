@@ -520,8 +520,13 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   * **Exact Gaussian arithmetic** per the same fullsnes chapter (see the P3c-5 correction above): documented window
     and per-term `SAR 10` + final `SAR 1`, pinned on known inputs (199 / 299).
   **Verification:** `test_sdsp_gaussian` **15/15**, `hub_planner` **189/189**, `gate_song_info` **31/31**,
-  `tools/selftests_all.ps1` **20/20**. **Next: the noise generator (NON/$3D) and the remaining S-DSP details, then
-  the PSX plan-equivalence audit and P4/P5.**
+  `tools/selftests_all.ps1` **20/20**. **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean,
+  zero warnings in ui/"), **`dist\8Cetra-dea36e5a-win64.zip`** SHA256
+  `161379F1C89B5A79A5838473BA1E4DC771E20DE604D28228B3E3C05D438A2BAD`; the packaged exe verified directly
+  (ui-strings PASS en/ja; Song Info screenshot byte-identical (`615289EA…`) to the previous package's). **Full ctest
+  after the increment: 250/251** — `driver_fit` (the pre-existing red) plus `target_library`, which **SEGFAULTed once
+  during the suite and then PASSED when rerun alone (16.31 s)**; it is a one-off in the suite, not reproduced, and is
+  recorded here rather than hidden. **Next: noise (NON/$3D), then the PSX plan-equivalence audit and P4/P5.**
 
 ## 189.8 Files / insertion points
 
