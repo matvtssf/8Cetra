@@ -131,6 +131,31 @@ from the articulation's playback rate themselves, so the storage-base divisor fa
 old code was a default "not asked: the set image carried no bytes" because the guard tested the moved-from
 vector — the `[FAIL]` is visible in the selftest output.
 
+**Packaged build (the binary the user runs) [M].** The shared checkout was mid-edit by other sessions while this
+round finished (two parallel agents writing `ui/shell.cpp` mapping code and the Lufia drivers; the tree did not
+compile at package time), so the package was built from the committed source of this round in a clean export
+(`git archive 2571812d`) — nothing uncommitted from any session is in it. `tools/package_dist.ps1` there
+verified the package in isolation (import audit, launch+screenshot, `--selftest-ui`, `--ui-strings` en+ja
+344/344) and produced `dist\8Cetra` + `dist\8Cetra-2571812d-win64.zip` (sha256
+`0030A6CCF5668F901644E6783D98A6C386B071C972CFC337EF7815EC7662103F`), deployed to this checkout's `dist\8Cetra`
+(`8Cetra.exe` sha256 `11C05A6F3FCD8CC088F61D2A8B52F89C09D052BAE677706BDF526A36A6764D94`).
+
+Verified ON the deployed `dist\8Cetra\8Cetra.exe` (the file the user launches) [M]:
+
+* `--selftest-n64` exit 0, `n64 import self-test: PASS`, with
+  `SM64 library cache: asked (silent store in this check run): saved [PASS]` and
+  `OoT voice length: FONT_SFX_1_023 gate 529 tick(s) covers 5.4795 s at its 12699 Hz key-39 playback rate
+  (storage base 32000 Hz would read 211 tick(s) = the 2026-11-12 truncation) [PASS]`;
+* `--ui-strings en` 344/344 PASS; the Song Info screenshot of an OoT session shows the N64 badges and no
+  PlayStation word (`scratch/n64/work/voicegate/songinfo_n64_pkg.png`).
+
+**Cache hygiene [M].** Verification runs in a check run silently STORE the library cache; two runs during this
+round (a check-run app launched with an OoT `.miniusf` by a parallel session, and this round's own packaged-exe
+screenshot run) had written `library/banks/n64/82a End Credits A.miniusf` (5,038,761 B) into the repo library
+and the deployed package's library. Both copies were moved out to
+`scratch/n64/work/voicegate/n64-cache-quarantine-{repo,dist}/` before this is reported, so the user's next N64
+open still asks (an existing cache is left alone by design). No other library file was touched.
+
 ## 181.4 The user's two follow-up reports (same evening)
 
 The user, after hearing the voice fix: *"1. please fix the fact that the Song Info tab is saying that the N64
