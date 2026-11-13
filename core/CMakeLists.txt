@@ -146,6 +146,7 @@ set(AKSEQ_CORE_SOURCES
   # deterministic JSON writer and strict reader, with a minimal JSON subset kept internal to the module.
   src/hub/hub_score.cpp
   src/hub/document.cpp
+  src/hub/psx_realize.cpp
   src/hub/json_lite.cpp
   # THE AKAO-MODEL -> HUB ADAPTERS (docs/156 increments 4-5): one shared projection walk behind the PSX and
   # SNES entry points, so the two families cannot drift on what a note/timing point is.

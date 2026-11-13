@@ -939,6 +939,25 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   Info panes and the new hub row in both locales, and the packaged exe verified directly. **Next: the C writer step (the
   native re-encoder for the source-byte families), effect ADD through the hub, or P5 engines.**
 
+- **2026-11-14 13:20 — item D: the missing DIRECTION now exists — a hub → AKAO-PSX projection.**
+  `hub::realizePsxSequence` (`core/include/akseq/hub/psx_realize.h`) turns an arbitrary hub score into the AKAO-PSX
+  `Sequence` that the PS1 Player and the PS1 writers consume. Until now the migration had only Sequence → hub
+  projections, so a hub document that did not come from a PS1 import could not be handed to a PS1 target at all; this
+  is the artifact docs/189 D names ("a hub→AKAO projection for AKAO targets") and the foundation C's PS1 writer step
+  needs. **Carries:** notes (tick/key/duration), program changes from the hub's `psx:art:<N>` instrument ids, tempo
+  through the measured FF7 law (BPM = tempo / 214.998204, clamped to the 16-bit operand), per-track end. **Names:**
+  control/effect lane points, the S-DSP echo state and the loop structure have no measured inverse here, so they are
+  COUNTED and refused in `report` ("NOT realized (named) …") — never fabricated; fractional note pitches are quantized
+  to the nearest key and named. **Measured, two layers:** hub_planner (fixture) realize → project back keeps every note
+  (ticks 0/96, durations 48/48, pitch within a semitone), the tempo round-trips, the track count is preserved, the
+  un-invertible parts appear as named — `hub_planner` **206/206** (12 new checks); gate_song_info on the open SMRPG
+  document reports `hub realize: notes 188/188 projected-back 188, tracks 8, named-drops 2, projected 1` and the gate is
+  **95/95**. **NOT done, named:** the realized sequence is NOT yet consumed by playback or a writer (the PS1 native
+  anchor still plays, and the plan-equivalence audit proves it is the same document); wiring it into the PS1 Player for
+  hub-only documents and into the PS1 writers is the next C/D step. **Evidence:** build exit 0 with zero ui warnings,
+  `selftests_all` 20/20. **Next: consume the realized sequence (PS1 writer / Player for hub-only documents), or the
+  source-byte native re-encoder (Phase C).**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

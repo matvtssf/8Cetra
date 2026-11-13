@@ -1347,6 +1347,10 @@ class MainWindow : public QMainWindow {
   // then perform the shipped hub-first Volume-tab delete and export AGAIN, proving the exported file no longer carries
   // the deleted commands while the notes are untouched. Returns a one-line report with the counts and pass flags.
   QString editedExportRoundTripReportForCheck();
+  // THE HUB -> AKAO-PSX PROJECTION on the open session (docs/189 item D): realize the session's hub carrier into an AKAO
+  // sequence, project it BACK into the hub and report whether every note survives. The realization is not wired into
+  // playback or a writer yet; this check proves the artifact on a real document and names what it does not carry.
+  QString sessionHubRealizeReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

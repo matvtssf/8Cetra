@@ -247,6 +247,16 @@ int main(int argc, char** argv) {
       check(contains(hubFacts, "hubProjected=1") && !contains(hubFacts, "hubTracks=0"),
             "B: the Song Info pane shows the session hub projection's counts", hubFacts.toStdString());
     }
+    // THE HUB -> AKAO-PSX PROJECTION on the open document (docs/189 item D): realize the hub into an AKAO Sequence,
+    // project it back, and require every note to survive the round trip (the parts with no measured inverse are named).
+    {
+      const QString realizeReport = window.sessionHubRealizeReportForCheck();
+      std::printf("  B hub realize: %s\n", qPrintable(realizeReport));
+      check(contains(realizeReport, "hub realize:") && contains(realizeReport, "notes 188/188") &&
+                contains(realizeReport, "projected 1"),
+            "B: the hub realizes into an AKAO-PSX sequence and projects back note-for-note",
+            realizeReport.toStdString());
+    }
     // The unedited projection must bake to NO CHANGE (the native anchor must never normalise itself), and the edited
     // projection must change the native effect commands. This is the pipeline the effect-rack tabs will drive.
     {

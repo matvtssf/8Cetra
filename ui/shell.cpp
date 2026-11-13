@@ -42,6 +42,7 @@
 #include "akseq/hub/document.h"
 #include "akseq/hub/editor.h"
 #include "akseq/hub/planner.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/hub/source_byte_effect_bake.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/play/hub_schedule.h"
@@ -6925,6 +6926,38 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.pitchMismatches)
       .arg(equivalence.durationMismatches)
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
+QString MainWindow::sessionHubRealizeReportForCheck() {
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+  if (!realized.ok) return QStringLiteral("hub realize: FAIL - the hub could not be realized");
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "ff7";  // the realized sequence is the AKAO-PSX projection
+  options.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult back =
+      akseq::hub::projectDocument(realized.sequence, nullptr, options);
+  std::size_t roundTripNotes = 0;
+  for (const akseq::hub::HubTrack& track : back.score.tracks) roundTripNotes += track.notes.size();
+  std::size_t namedDrops = 0;
+  for (const std::string& line : realized.report) {
+    if (line.find("NOT realized") != std::string::npos) ++namedDrops;
+  }
+  return QStringLiteral("hub realize: notes %1/%2 projected-back %3, tracks %4, named-drops %5, projected %6")
+      .arg(static_cast<qulonglong>(realized.notes))
+      .arg(static_cast<qulonglong>(sessionHubScore_.tracks.empty()
+                                       ? 0
+                                       : [this] {
+                                           std::size_t total = 0;
+                                           for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) {
+                                             total += track.notes.size();
+                                           }
+                                           return total;
+                                         }()))
+      .arg(static_cast<qulonglong>(roundTripNotes))
+      .arg(static_cast<qulonglong>(realized.sequence.tracks.size()))
+      .arg(static_cast<qulonglong>(namedDrops))
+      .arg(back.projected ? 1 : 0);
 }
 
 QString MainWindow::editedExportRoundTripReportForCheck() {

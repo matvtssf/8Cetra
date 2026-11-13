@@ -5,6 +5,8 @@
 // and the notes/timing/provenance the planner is not allowed to touch survive exactly.
 
 #include "akseq/hub/planner.h"
+#include "akseq/hub/document.h"
+#include "akseq/hub/psx_realize.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/hub/document.h"
@@ -857,6 +859,61 @@ int main() {
     truncated[0x1000 + encoded.blocks.size() - 9] &= 0xFE;  // clear the END flag: no terminator remains
     check(!akseq::play::sdspSampleFromAram(truncated, 0x20, 0).has_value(),
           "dir: a stream with no END block is refused, not sounded truncated");
+  }
+
+  // ---- the hub -> AKAO PSX projection (docs/189 item D: "a hub->AKAO projection for AKAO targets") ----------------
+  // The realized sequence is projected BACK into the hub and compared note-for-note: tick and duration exact, pitch
+  // within a semitone (the AKAO note byte is a key, so cents are named as quantized). The parts with no measured
+  // inverse - control/effect lanes, the S-DSP echo, the loop structure - must be NAMED as not realized, never invented.
+  std::printf("== hub -> AKAO PSX realization ==\n");
+  {
+    const HubScore source = makeSource();
+    const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(source);
+    check(realized.ok, "realize: the hub becomes an AKAO sequence");
+    check(realized.notes == 2, "realize: every hub note is carried");
+    bool namesDrops = false;
+    for (const std::string& line : realized.report) {
+      if (line.find("NOT realized") != std::string::npos) namesDrops = true;
+    }
+    check(namesDrops, "realize: the parts with no measured inverse are NAMED as not realized");
+    check(realized.sequence.tracks.size() == source.tracks.size(), "realize: one realized track per hub track");
+    std::vector<akseq::codec::akao::Event> realizedNotes;
+    for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
+      if (event.category == akseq::codec::akao::Category::Note) realizedNotes.push_back(event);
+    }
+    check(realizedNotes.size() == 2, "realize: the note events are in the realized track");
+    if (realizedNotes.size() == 2) {
+      check(realizedNotes[0].tick == 0 && realizedNotes[1].tick == 96, "realize: note ticks are carried");
+      check(realizedNotes[0].duration == 48 && realizedNotes[1].duration == 48,
+            "realize: note durations are carried");
+      check(static_cast<double>(realizedNotes[0].key) - 60.5 <= 0.5 &&
+                static_cast<double>(realizedNotes[0].key) - 60.5 >= -0.5,
+            "realize: pitch is quantized to the nearest key");
+    }
+    akseq::hub::DocumentProjectionOptions options;
+    options.sourceDriver = "ff7";
+    options.nativeAnchor = true;
+    const akseq::hub::DocumentProjectionResult back =
+        akseq::hub::projectDocument(realized.sequence, nullptr, options);
+    check(back.projected, "realize: the realized sequence projects back into the hub");
+    check(back.score.tracks.size() == source.tracks.size(), "realize: the round trip keeps the track count");
+    if (!back.score.tracks.empty() && !source.tracks.empty()) {
+      const auto& before = source.tracks.front().notes;
+      const auto& after = back.score.tracks.front().notes;
+      bool same = before.size() == after.size();
+      if (same) {
+        for (std::size_t i = 0; i < before.size(); ++i) {
+          const double pitchDelta = before[i].pitch - after[i].pitch;
+          same = same && before[i].startTick == after[i].startTick &&
+                 before[i].durationTicks == after[i].durationTicks && pitchDelta <= 0.5 && pitchDelta >= -0.5;
+        }
+      }
+      check(same,
+            "realize: notes survive the hub -> AKAO -> hub round trip (tick/duration exact, pitch within a semitone)");
+    }
+    check(!back.score.timing.tempoMap.empty() &&
+              back.score.timing.tempoMap.front().bpm > 119.9 && back.score.timing.tempoMap.front().bpm < 120.1,
+          "realize: the tempo round-trips through the FF7 tempo law");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
