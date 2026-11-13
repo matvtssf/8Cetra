@@ -324,6 +324,34 @@ int main() {
     }
     check(panGone, "akao bake: the deleted pan command is gone");
 
+    // UNEDITED: a hub that IS the document's own projection bakes to ZERO changes (the promise the source-byte bake
+    // also makes) - the value equality skip is what makes that true.
+    {
+      akseq::hub::HubScore sameValues;
+      akseq::hub::HubTrack sameTrack;
+      akseq::hub::HubControlPoint sameVolume;
+      sameVolume.tick = 0;
+      sameVolume.param = akseq::hub::HubLevelParam::Volume;
+      sameVolume.value = 100.0 / 127.0;
+      akseq::hub::HubControlPoint samePan;
+      samePan.tick = 0;
+      samePan.param = akseq::hub::HubLevelParam::Pan;
+      samePan.value = (40.0 - 64.0) / 64.0;
+      sameTrack.controls = {sameVolume, samePan};
+      sameValues.tracks.push_back(sameTrack);
+      Sequence unchanged;
+      unchanged.driver = SourceDriver::Akao;
+      unchanged.ppqn = 48;
+      Track unchangedTrack;
+      unchangedTrack.events.push_back(makeControl(0, "Volume", 0xA3, 100));
+      unchangedTrack.events.push_back(makeControl(0, "Pan", 0xAA, 40));
+      unchangedTrack.endTick = 96;
+      unchanged.tracks.push_back(unchangedTrack);
+      const akseq::hub::AkaoEffectBakeResult zero = akseq::hub::bakeAkaoLevelLanes(unchanged, sameValues);
+      check(zero.ok && zero.insertedEvents == 0 && zero.updatedEvents == 0 && zero.removedEvents == 0,
+            "akao bake: an unedited hub bakes to zero changes: " + zero.detail);
+    }
+
     // REFUSAL: not an AKAO-model document.
     Sequence foreign = model;
     foreign.driver = SourceDriver::NinSnes;

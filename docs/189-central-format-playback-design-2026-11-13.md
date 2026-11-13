@@ -1285,6 +1285,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   **103/103**, selftests 20/20, full rebuild zero warnings. **NOT done, named:** the editor UI gesture still calls the
   native editor for AKAO documents — wiring the bake into the ADD/value-edit handlers plus a gate check is the next step.
 
+- **2026-11-15 02:10 — C/D: the shipped ADD gesture is now HUB-FIRST for AKAO-model documents.** `addEffectToTrack` tries
+  the hub first for AKAO documents: Volume/Pan/ReverbDepth become a hub lane point (`hub::setControl`) and
+  `hub::bakeAkaoLevelLanes` writes the command into the document before falling back to the native path; the helper
+  invalidates the session hub signature so the next refresh re-projects from the baked document. A gate check drives the
+  whole path on the real FF7 fixture: a hub-ONLY volume point at a free tick must INSERT an `0xA3` command with the value
+  the hub asked for. **Measured (gate):** `akao-effect-add: inserted=1 updated=5 free-tick=1 volume-raw=102 commands=2` —
+  the point at tick 1 became a new `0xA3` raw 102 (0.8×127) and the gate asserts inserted=1 and volume-raw=102 (gate now
+  **104/104**). While wiring this, **two quantization defects were found and fixed**: the pan projection used
+  `(raw−64)/64` instead of the realization’s own `raw/63.5 − 1` (raw-127 pan commands round-tripped as 126, making an
+  unedited hub look edited), and the bake’s family match admitted `0xA9` for both Volume and Expression (a volume point
+  could claim an expression command). The bake now also SKIPS writing when the encoded command equals the stored one
+  (the unedited-projection promise is real: the bake test asserts zero changes) and matches by the opcode the
+  realization would write. **The remaining 5 updates are recorded as a NAMED follow-up** (commands whose stored operand
+  the projection laws normalize on the first bake), not claimed as zero. **Evidence:** `source_byte_effect_bake` 31/31,
+  hub_planner **239/239**, gate **104/104**, selftests 20/20, full rebuild zero warnings. **NOT done, named:**
+  value edits inside a lane still go through the native editor for AKAO documents; the 5-command normalization follow-up.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

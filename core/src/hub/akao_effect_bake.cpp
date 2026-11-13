@@ -65,14 +65,17 @@ struct Wanted {
   int fadeTicks = 0;
 };
 
+// MATCHING IS BY THE OPCODE THE REALIZATION WOULD WRITE, not by a loose family: `0xA9` is ExpressionFade, and a
+// volume fade is APPROXIMATED with it, so a family that admitted both 0xA3 and 0xA9 would let a volume point claim an
+// expression command (and then insert a duplicate on the next bake). The encoded opcode is the identity.
 bool sameFamily(const Event& event, const Wanted& wanted) noexcept {
   switch (wanted.param) {
     case HubLevelParam::Volume:
-      return event.opcode == 0xA3 || event.opcode == 0xA9;
+      return wanted.fadeTicks > 0 ? event.opcode == 0xA9 : event.opcode == 0xA3;
     case HubLevelParam::Expression:
-      return event.opcode == 0xA8 || event.opcode == 0xA9;
+      return wanted.fadeTicks > 0 ? event.opcode == 0xA9 : event.opcode == 0xA8;
     case HubLevelParam::Pan:
-      return event.opcode == 0xAA || event.opcode == 0xAB;
+      return wanted.fadeTicks > 0 ? event.opcode == 0xAB : event.opcode == 0xAA;
     case HubLevelParam::ReverbSend:
       return event.opcode == 0xC2 || event.opcode == 0xC3;
   }
@@ -185,18 +188,22 @@ AkaoEffectBakeResult bakeAkaoLevelLanes(Sequence& sequence, const HubScore& scor
       // A reverb-send point whose family is already matched still needs its value applied (On vs Off).
       Event encoded = encodeLevel(point);
       bool updated = false;
+      bool changed = false;
       for (Event& event : kept) {
         if (event.category != Category::Control || !isLevelOpcode(event.opcode)) continue;
         if (event.tick != point.tick || !sameFamily(event, point)) continue;
         // Keep the family's existing opcode when it is the same shape; apply the value/length.
-        event.raw[0] = encoded.raw[0];
-        event.raw[1] = encoded.raw[1];
-        event.operandBytes = encoded.operandBytes;
-        event.operand = encoded.operand;
-        if (point.param == HubLevelParam::ReverbSend ||
-            (point.fadeTicks > 0) != (event.opcode == 0xA9 || event.opcode == 0xAB)) {
+        const bool same = event.opcode == encoded.opcode && event.raw[0] == encoded.raw[0] &&
+                          event.raw[1] == encoded.raw[1] &&
+                          event.operandBytes == encoded.operandBytes;
+        if (!same) {
           event.opcode = encoded.opcode;
           event.mnemonic = encoded.mnemonic;
+          event.raw[0] = encoded.raw[0];
+          event.raw[1] = encoded.raw[1];
+          event.operandBytes = encoded.operandBytes;
+          event.operand = encoded.operand;
+          changed = true;
         }
         updated = true;
         break;
@@ -204,7 +211,7 @@ AkaoEffectBakeResult bakeAkaoLevelLanes(Sequence& sequence, const HubScore& scor
       if (!updated) {
         kept.push_back(encoded);
         ++result.insertedEvents;
-      } else {
+      } else if (changed) {
         ++result.updatedEvents;
       }
     }

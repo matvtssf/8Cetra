@@ -186,8 +186,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             const auto unit = [](std::uint8_t raw) {
               return std::clamp(static_cast<double>(raw) / 127.0, 0.0, 1.0);
             };
+            // THE REALIZATION'S OWN PAN LAW, INVERTED: realize writes round((value+1)*63.5), so raw/63.5 - 1 is the
+            // exact inverse (centre 64 -> ~0.00787, which rounds straight back to 64). A symmetric /64 centre made
+            // raw 127 round-trip as 126, which made an unedited hub bake look edited.
             const auto panUnit = [](std::uint8_t raw) {
-              return std::clamp((static_cast<double>(raw) - 64.0) / 64.0, -1.0, 1.0);
+              return std::clamp(static_cast<double>(raw) / 63.5 - 1.0, -1.0, 1.0);
             };
             switch (event.opcode) {
               case 0xA3: pushLevel(HubLevelParam::Volume, unit(event.raw[0]), 0); break;

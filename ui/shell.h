@@ -1365,6 +1365,12 @@ class MainWindow : public QMainWindow {
   // PHASE C READINESS (docs/189 189.10.1): on an SD2 session, prove the profile-aware table API the SD2 encoder will
   // reuse (probe + locateFf5Tables/readFf5InstrumentTables with AkaoV3Profile::Sd2) works on a REAL fixture.
   QString sd2ProfileReadinessReportForCheck();
+  // HUB-FIRST EFFECT ADD ON AN AKAO-MODEL DOCUMENT (docs/189 C/D): the hub gains a lane point and the new AKAO-model bake
+  // writes the command into the document - the ADD gesture's hub-first half, gate-verified before the UI handler uses it.
+  QString akaoEffectAddThroughHubReportForCheck();
+  // THE SHIPPED ADD HANDLER'S HUB-FIRST PATH (docs/189 C/D): add a level point through the hub and bake it into an
+  // AKAO-model document. Returns false when the hub cannot carry the edit (the caller then uses the native path).
+  bool addEffectThroughHub(int track, akseq::hub::HubLevelParam param);
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

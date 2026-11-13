@@ -188,6 +188,14 @@ int main(int argc, char** argv) {
           check(contains(exportReport, "hub-detail=1") && contains(exportReport, "ok=1"),
                 "B0x: the edited export is written from the hub's realization, not the stale document",
                 exportReport.toStdString());
+          // HUB-FIRST EFFECT ADD on the same AKAO-model document (docs/189 C/D): the hub gains a volume point and the
+          // new AKAO-model bake writes the command into the document before the UI handler uses that path.
+          const QString addReport = window.akaoEffectAddThroughHubReportForCheck();
+          std::printf("  B0x akau effect add: %s\n", qPrintable(addReport));
+          check(contains(addReport, "akao-effect-add:") && contains(addReport, "inserted=1") &&
+                    contains(addReport, "volume-raw=102"),
+                "B0x: a hub-only volume point INSERTS an AKAO command (the ADD gesture's hub-first half)",
+                addReport.toStdString());
         }
       } else {
         std::printf("  B0x SKIP: no FF7 export fixture\n");

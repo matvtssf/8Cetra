@@ -44,6 +44,7 @@
 #include "akseq/hub/planner.h"
 #include "akseq/hub/psx_realize.h"
 #include "akseq/hub/source_byte_effect_bake.h"
+#include "akseq/hub/akao_effect_bake.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/sdsp_engine.h"
@@ -6232,6 +6233,24 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   const QString effectName = effectDisplayName(kind, effectNameFamily());
 
+  // THE HUB-FIRST ADD FOR AKAO-MODEL DOCUMENTS (docs/189 C/D): the tab gesture becomes a hub lane point, and the
+  // AKAO-model bake writes the command into the document. Families the hub cannot carry fall through to the native path.
+  if (seq_.driver == akseq::codec::akao::SourceDriver::Akao) {
+    switch (kind) {
+      case akseq::edit::EffectKind::Volume:
+        if (addEffectThroughHub(track, akseq::hub::HubLevelParam::Volume)) return;
+        break;
+      case akseq::edit::EffectKind::Pan:
+        if (addEffectThroughHub(track, akseq::hub::HubLevelParam::Pan)) return;
+        break;
+      case akseq::edit::EffectKind::ReverbDepth:
+        if (addEffectThroughHub(track, akseq::hub::HubLevelParam::ReverbSend)) return;
+        break;
+      default:
+        break;
+    }
+  }
+
   // SOURCE-BYTE DOCUMENTS ARE EDITABLE IN THEIR OWN DIALECT (docs/158 §158.8; the owner: imported music is
   // always editable as the output music, and editing it is not changing the source). The add lands in the
   // decoded model - the editable output document - and the same-driver writer re-encodes from it.
@@ -7011,6 +7030,76 @@ QString MainWindow::hubAuthorityPlaybackReportForCheck() {
              .arg(divergent ? 1 : 0)
              .arg(sessionHubReportForCheck().left(360));
 }
+bool MainWindow::addEffectThroughHub(int track, akseq::hub::HubLevelParam param) {
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
+  if (track < 0 || track >= static_cast<int>(sessionHubScore_.tracks.size())) return false;
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) return false;
+  // THE ADD LANDS AT THE SELECTED EVENT'S TICK (or the track start), like the native insert.
+  std::int32_t tick = 0;
+  if (selectedEditTrack_ == track && selectedEditIndex_ < seq_.tracks[static_cast<std::size_t>(track)].events.size()) {
+    tick = seq_.tracks[static_cast<std::size_t>(track)].events[selectedEditIndex_].tick;
+  }
+  double value = 1.0;  // volume/expression/reverb full, pan centre
+  if (param == akseq::hub::HubLevelParam::Pan) value = 0.0;
+  akseq::hub::HubScore edited = sessionHubScore_;
+  const akseq::hub::HubEditResult set = akseq::hub::setControl(edited, track, param, tick, value);
+  if (!set.ok) return false;
+  codec::akao::Sequence cooked = seq_;
+  const akseq::hub::AkaoEffectBakeResult baked = akseq::hub::bakeAkaoLevelLanes(cooked, edited);
+  if (!baked.ok) return false;
+  if (baked.insertedEvents == 0 && baked.updatedEvents == 0) return false;
+  seq_ = std::move(cooked);
+  sessionHubSignature_ = 0;  // re-project from the baked document on the next refresh
+  applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str());
+  return true;
+}
+
+QString MainWindow::akaoEffectAddThroughHubReportForCheck() {
+  if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    return QStringLiteral("akao-effect-add: not an AKAO-model document");
+  }
+  const int track = 0;
+  // A HUB-ONLY POINT: pick a tick where the hub lane has NO volume point, so the bake has to INSERT a command (that is
+  // the ADD gesture; setting an existing tick would be a value edit).
+  std::int32_t tick = -1;
+  for (std::int32_t candidate = 0; candidate < 4096 && tick < 0; ++candidate) {
+    bool occupied = false;
+    for (const auto& control : sessionHubScore_.tracks.front().controls) {
+      if (control.param == akseq::hub::HubLevelParam::Volume && control.tick == candidate) occupied = true;
+    }
+    if (!occupied) tick = candidate;
+  }
+  if (tick < 0) return QStringLiteral("akao-effect-add: the hub lane has no free tick to add at");
+  akseq::hub::HubScore edited = sessionHubScore_;
+  const akseq::hub::HubEditResult set = akseq::hub::setControl(
+      edited, track, akseq::hub::HubLevelParam::Volume, tick, 0.8);
+  if (!set.ok) {
+    return QStringLiteral("akao-effect-add: the hub refused the point: ") + QString::fromStdString(set.reason);
+  }
+  codec::akao::Sequence cooked = seq_;
+  const akseq::hub::AkaoEffectBakeResult baked = akseq::hub::bakeAkaoLevelLanes(cooked, edited);
+  if (!baked.ok) {
+    return QStringLiteral("akao-effect-add: the bake refused: ") + QString::fromStdString(baked.detail);
+  }
+  seq_ = std::move(cooked);
+  sessionHubSignature_ = 0;  // force the next refresh to re-project from the baked document
+  int volumeRaw = -1;
+  int volumeCommands = 0;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.category == akseq::codec::akao::Category::Control && event.opcode == 0xA3) {
+      ++volumeCommands;
+      if (event.tick == tick) volumeRaw = event.raw[0];
+    }
+  }
+  return QStringLiteral("akao-effect-add: inserted=%1 updated=%2 free-tick=%3 volume-raw=%4 commands=%5")
+      .arg(baked.insertedEvents)
+      .arg(baked.updatedEvents)
+      .arg(tick)
+      .arg(volumeRaw)
+      .arg(volumeCommands);
+}
+
 QString MainWindow::sd2ProfileReadinessReportForCheck() {
   if (sourceSpcBytes_.empty()) return QStringLiteral("<none> (no SPC snapshot on this session)");
   const auto loaded = akseq::codec::snes::loadSpc(sourceSpcBytes_);
