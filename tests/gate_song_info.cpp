@@ -308,6 +308,57 @@ int main(int argc, char** argv) {
     check(contains(convertedEquivalence, "plan-equivalence: different path") &&
               contains(convertedEquivalence, "smrpg") && contains(convertedEquivalence, "ff7"),
           "B: a converted session's plan-equivalence is refused by name", convertedEquivalence.toStdString());
+
+    // ---- [C] MULTI-FAMILY ENGINE COVERAGE (docs/189 P3/P4) --------------------------------------
+    // The native S-DSP engine must sound every S-DSP family whose hub sample identities ARE DIR slots (the Suzuki/N-SPC
+    // families), and every other S-DSP family must be REFUSED BY NAME - never "0 notes started, N missing" silently.
+    // Each fixture is optional; the check reaches a conclusion either way, and the target is forced to the family's own
+    // driver first (a session otherwise inherits the previous one's target).
+    const auto auditFamily = [&window, &ec](const char* label, const std::string& targetId,
+                                            const std::filesystem::path& path) {
+      if (!std::filesystem::exists(path, ec)) {
+        std::printf("  %s SKIP: no fixture at %s\n", label, path.string().c_str());
+        return;
+      }
+      const std::string familyTarget = window.setOutputDriverForCheck(QString::fromStdString(targetId));
+      check(familyTarget == targetId, std::string(label) + ": the family's own output driver is selected",
+            familyTarget);
+      QString familyOpenError;
+      const bool familyOpened = window.openSong(QString::fromStdString(path.string()), &familyOpenError);
+      check(familyOpened, std::string(label) + ": the fixture opens", familyOpenError.toStdString());
+      if (!familyOpened) return;
+      const QString familyRefusal = window.sdspEngineRefusalForCheck();
+      const QString familyProbe = window.sdspEngineReportForCheck(1200);
+      std::printf("  %s probe: %s\n", label, qPrintable(familyProbe));
+      std::printf("  %s refusal: %s\n", label, qPrintable(familyRefusal));
+      const QString familyInfo = window.songInfoForCheck();
+      if (familyRefusal == QStringLiteral("<none>")) {
+        check(contains(familyProbe, "sdsp engine:") && !contains(familyProbe, "not an S-DSP target session") &&
+                  !contains(familyProbe, "no SPC material") && !contains(familyProbe, "0 note(s) started"),
+              std::string(label) + ": the native S-DSP engine sounds this family's snapshot",
+              familyProbe.toStdString());
+        const QString familyPcm = window.renderSdspPcmForCheck();
+        std::printf("  %s pcm: %s\n", label, qPrintable(familyPcm));
+        check(contains(familyPcm, "sdsp pcm:") && !contains(familyPcm, "no engine built") &&
+                  !contains(familyPcm, "peak 0,"),
+              std::string(label) + ": the loaded engine renders PCM for this family", familyPcm.toStdString());
+        check(contains(familyInfo, "playbackEngine=\"SNES S-DSP\"") && contains(familyInfo, "playbackFallback=0"),
+              std::string(label) + ": the S-DSP engine is the RUNNING unit for this family",
+              familyInfo.toStdString());
+      } else {
+        check(contains(familyRefusal, "DIR"),
+              std::string(label) + ": the S-DSP refusal names the DIR-slot reason", familyRefusal.toStdString());
+        check(contains(familyProbe, "no engine built:"),
+              std::string(label) + ": the probe repeats the named refusal instead of a silent engine",
+              familyProbe.toStdString());
+        check(contains(familyInfo, "playbackDeclaredEngine=\"SNES S-DSP\"") &&
+                  contains(familyInfo, "playbackFallback=1"),
+              std::string(label) + ": the surfaces name the declared S-DSP engine and the PS1 fallback",
+              familyInfo.toStdString());
+      }
+    };
+    auditFamily("C ff4", "ff4", "FF4SNES/01 The Prelude.spc");
+    auditFamily("C ff5", "ff5", "FF5SNES/101 Ahead on our Way.spc");
   }
 
   std::printf("\n");

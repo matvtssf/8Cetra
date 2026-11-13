@@ -121,6 +121,12 @@ class SdspEngine {
   void render(float* left, float* right, std::size_t frames) noexcept;
 
   [[nodiscard]] const SdspEngineStatus& status() const noexcept { return status_; }
+  // THE CONFIGURE-TIME RESOLUTION COUNTS (docs/189 P4): how many planned notes there are, and how many of them the
+  // plan's sample identities + the caller's material actually resolve to a sample. A caller uses the pair to REFUSE
+  // the engine path by name when a family's hub sample ordinals are not DIR slots (rather than shipping a silent
+  // "0 started / N missing" session).
+  [[nodiscard]] std::size_t plannedNotes() const noexcept { return plannedNotes_; }
+  [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept { return plannedNotesWithSample_; }
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
   // The plan's song length in ticks (0 when the plan states none): Playback uses it to decide when a finished
   // song restarts, exactly as the Player's own `finished()` does for the PlayStation path.
@@ -202,6 +208,8 @@ class SdspEngine {
   bool echoConfigured_ = false;
   std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
   double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity
+  std::size_t plannedNotes_ = 0;
+  std::size_t plannedNotesWithSample_ = 0;
   SdspEngineStatus status_{};
 };
 

@@ -1322,6 +1322,9 @@ class MainWindow : public QMainWindow {
   // THE PLAN-EQUIVALENCE AUDIT'S READBACK (docs/189 P3c-8): on the native anchor, the target-neutral plan must carry
   // exactly what the Player's own sequence plays; a converted/bridged or engine-rendered session is refused by name.
   QString psxPlanEquivalenceReportForCheck();
+  // WHY THE NATIVE S-DSP ENGINE PATH IS INACTIVE for this session, or "<none>" (docs/189 P4): the named refusal the
+  // surfaces/probe report instead of a silent zero-note engine session.
+  QString sdspEngineRefusalForCheck() const;
   // DRIVE THE LIVE CALLBACK'S ENGINE PATH (docs/189 P3c-3 part 2b): play, render one device period through
   // `Playback::renderForDevice`, report peak/tick, then pause/stop and report the landing tick. The `AKSEQ_SDSP_RENDER`
   // experiment flag is set by the check BEFORE it loads the fixture.

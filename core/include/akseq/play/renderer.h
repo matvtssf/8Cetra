@@ -74,6 +74,10 @@ class SdspRenderer final : public Renderer {
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept override;
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept override;
   [[nodiscard]] RendererStatus status() const noexcept override;
+  // The configure-time resolution counts (docs/189 P4): a caller refuses the engine path by name when a family's hub
+  // sample identities resolve to none of the caller's samples.
+  [[nodiscard]] std::size_t plannedNotes() const noexcept { return engine_.plannedNotes(); }
+  [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept { return engine_.plannedNotesWithSample(); }
 
   // The engine itself, for a caller that must reach an S-DSP-only facility (and for the check that proves the
   // adapter and the engine render the same PCM).

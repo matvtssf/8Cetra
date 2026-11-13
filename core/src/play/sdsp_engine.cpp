@@ -177,6 +177,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   config_ = config;
   schedule_ = schedule;
   status_ = SdspEngineStatus{};
+  plannedNotes_ = 0;
+  plannedNotesWithSample_ = 0;
   renderedFrames_ = 0;
   noteOns_.clear();
   noteOffs_.clear();
@@ -276,6 +278,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         on.defaultInstrument = true;
       }
       // (a note that DOES name an instrument whose sample the caller did not supply stays missing and counted)
+      ++plannedNotes_;
+      if (on.sampleIndex >= 0) ++plannedNotesWithSample_;
       noteOns_.push_back(on);
       noteOffs_.push_back(NoteOff{frameAtTick(note.startTick + std::max<std::int32_t>(1, note.durationTicks)),
                                   on.noteId});

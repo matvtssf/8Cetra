@@ -6684,6 +6684,13 @@ QString MainWindow::hubPlanReportForCheck() const {
 // the snapshot's own ARAM/DIR -> PCM. No PlayStation SPU code is in this route.
 QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   if (!hasSong()) return QStringLiteral("sdsp engine: no song");
+  // A REASON IS ALWAYS REPORTED WHEN THE ENGINE PATH IS INACTIVE (docs/189 P4): "no engine built" alone would hide
+  // WHY - no material, wrong target, or a family whose sample identities are not DIR slots.
+  const auto noEngine = [this](const char* why) {
+    const std::string reason = playback_.sdspEngineRefusalReason();
+    return QStringLiteral("sdsp engine: no engine built: ") + QString::fromUtf8(why) +
+           (reason.empty() ? QString() : QStringLiteral(" - ") + QString::fromStdString(reason));
+  };
   const QStringList sdspDrivers = {QStringLiteral("ff4"),   QStringLiteral("ff5"),
                                    QStringLiteral("ff6"),   QStringLiteral("ct"),
                                    QStringLiteral("rd"),    QStringLiteral("smw"),
@@ -6694,8 +6701,15 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   if (!sdspDrivers.contains(QString::fromStdString(driverId_))) {
     return QStringLiteral("sdsp engine: not an S-DSP target session");
   }
+  // WHEN THE PLAYBACK PATH REFUSED ITS ENGINE, THE PROBE MUST AGREE - and say WHY (docs/189 P4): this is the family
+  // whose hub sample identities are not DIR slots case, where the old probe would have started zero notes and left the
+  // refusal to the counters alone.
+  if (!playback_.sdspRendererActive()) {
+    const std::string refusal = playback_.sdspEngineRefusalReason();
+    if (!refusal.empty()) return noEngine("the session's engine path is inactive");
+  }
   if (!playback_.hasSdspMaterial()) {
-    return QStringLiteral("sdsp engine: no SPC material captured for this session");
+    return noEngine("no SPC material captured for this session");
   }
   akseq::hub::DocumentProjectionOptions options;
   options.sourceDriver = driverId_;
@@ -6705,7 +6719,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   const akseq::hub::DocumentProjectionResult document =
       akseq::hub::projectDocument(seq_, playback_.bank(), options);
   if (!document.projected) {
-    return QStringLiteral("sdsp engine: NOT projected: ") + QString::fromStdString(document.reason);
+    return noEngine("the document is not projected");
   }
   const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
   QString programLine;
@@ -6725,7 +6739,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
       ++resolved;
     }
   }
-  if (resolved == 0) return QStringLiteral("sdsp engine: no DIR sample could be read from the snapshot");
+  if (resolved == 0) return noEngine("no DIR sample could be read from the snapshot");
   akseq::play::SdspEngineConfig config;
   config.sampleRate = 44100;
   config.masterVolume = 0.5;
@@ -6840,6 +6854,11 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.pitchMismatches)
       .arg(equivalence.durationMismatches)
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
+QString MainWindow::sdspEngineRefusalForCheck() const {
+  const std::string& reason = playback_.sdspEngineRefusalReason();
+  return reason.empty() ? QStringLiteral("<none>") : QString::fromStdString(reason);
 }
 
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the

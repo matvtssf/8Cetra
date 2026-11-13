@@ -2568,6 +2568,7 @@ void Playback::clearSdspMaterial() {
   sdspAram_.clear();
   sdspDirectoryPage_ = -1;
   sdspDspRegisters_.clear();
+  sdspEngineRefusal_.clear();
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
@@ -2669,17 +2670,23 @@ Playback::PlanEquivalence Playback::auditPlanAgainstPlayer(const akseq::codec::a
   return out;
 }
 
-void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {  // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
+void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
+  // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
   // silent relabel: the surfaces keep reporting the declared engine as a fallback when this returns early.
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
-  if (!hasSdspMaterial()) return;
+  sdspEngineRefusal_.clear();
+  if (!hasSdspMaterial()) {
+    sdspEngineRefusal_ = "the session carries no SPC material (no ARAM/DIR snapshot to sound)";
+    return;
+  }
   // THE ENGINE IS THE S-DSP'S, SO IT MAY ONLY RUN WHEN THE SELECTED OUTPUT DRIVER DECLARES THE S-DSP (docs/189
   // P3c-3 part 3). An ff7 target after a driver change keeps the Player path and the surfaces keep reporting the
   // PS1 SPU as running, because that is what is sounding the song; the engine path must never outlive its target.
   if (akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine !=
       akseq::config::PlaybackEngine::Sdsp) {
+    sdspEngineRefusal_ = "the selected output driver does not declare the S-DSP engine";
     return;
   }
   akseq::hub::DocumentProjectionOptions options;
@@ -2687,7 +2694,10 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   options.nativeAnchor = true;
   const akseq::hub::DocumentProjectionResult document =
       akseq::hub::projectDocument(seq, bank_.get(), options);
-  if (!document.projected) return;
+  if (!document.projected) {
+    sdspEngineRefusal_ = "the document has no hub projection: " + document.reason;
+    return;
+  }
   const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
   // THE SNAPSHOT'S SAMPLE SET: DIR entries 0..255 in their own slots, so a hub sample ordinal and the DIR entry
   // the driver loaded stay the same number; a refused entry keeps an empty slot (counted as missing, not shifted).
@@ -2701,7 +2711,10 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       ++resolved;
     }
   }
-  if (resolved == 0) return;
+  if (resolved == 0) {
+    sdspEngineRefusal_ = "no DIR sample could be read from the snapshot";
+    return;
+  }
   akseq::play::SdspEngineConfig config;
   config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
   config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
@@ -2713,7 +2726,19 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // audio path does not name this machine and a second engine becomes an adapter rather than an edit here.
   auto engine = std::make_unique<akseq::play::SdspRenderer>(config);
   std::string engineError;
-  if (!engine->configureFromPlan(plan, &engineError)) return;
+  if (!engine->configureFromPlan(plan, &engineError)) {
+    sdspEngineRefusal_ = engineError;
+    return;
+  }
+  // A FAMILY WHOSE HUB SAMPLE ORDINALS ARE NOT DIR SLOTS MUST BE REFUSED BY NAME (docs/189 P4). The AKAO SNES
+  // adapters identify samples by the bank's row order; only a snapshot whose rows ARE the DIR slots (the Suzuki/N-SPC
+  // families) can be handed to this engine unchanged. Starting zero notes and counting them "missing" is a silent
+  // failure, so the engine path is not activated and the reason is reported instead.
+  if (engine->plannedNotes() > 0 && engine->plannedNotesWithSample() == 0) {
+    sdspEngineRefusal_ = "the plan's sample identities do not resolve to the snapshot's DIR entries for this family (measured: " +
+                         std::to_string(engine->plannedNotes()) + " planned note(s), none resolve)";
+    return;
+  }
   sdspEngine_ = std::move(engine);
   // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved DIR rows' BRR bytes plus the echo
   // delay line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when

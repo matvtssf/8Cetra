@@ -603,6 +603,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest: 251/252** — only the pre-existing
   `driver_fit` red. **Next: P4/P5 engines behind the boundary; the
   commission's remaining A/B/C/E/F items.**
+- **2026-11-14 03:20 — P4 (part 1) landed: multi-family engine coverage, and the honest boundary it exposes.** The
+  engine now reports CONFIGURE-TIME resolution counts (`plannedNotes` / `plannedNotesWithSample`), and Playback REFUSES
+  the engine path BY NAME when the plan's sample identities resolve to none of the snapshot's samples, instead of
+  activating a session that would start zero notes and count them "missing". `gate_song_info`'s new [C] section
+  proves both sides on real fixtures:
+  * **Suzuki (SMRPG) is ACTIVE**: the engine is the running unit and sounds the snapshot (already covered by [B]).
+  * **AKAO SNES V1/V3 (`ff4`/`ff5`) are REFUSED BY NAME**: their hub sample identities are the bank's ROW ORDER, not
+    DIR slot ordinals, so the engine says so: "the plan's sample identities do not resolve to the snapshot's DIR
+    entries for this family (measured: 873 planned note(s), none resolve)" (ff4) / "1600 ..." (ff5), and the probe and
+    the surfaces agree (`playbackDeclaredEngine="SNES S-DSP"` with `playbackFallback=1`; the PS1 SPU is the named
+    fallback). Before this, those sessions were a SILENT zero-note engine. **`gate_song_info` 47/47 PASS.** The named
+    next step to make the AKAO SNES families sound native is the bank-row -> DIR-slot join (the FF6 content-id /
+    fingerprint approach, docs/176) so `ff4/ff5/ff6/ct/rd` can be handed to the engine unchanged; until then the
+    refusal is the honest state, not a fabricated sound. `tools/selftests_all.ps1` **20/20 PASS**. **Next: that join,
+    or the next engine behind `play::Renderer` (P4/P5); the commission's remaining A/B/C/E/F items.**
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
