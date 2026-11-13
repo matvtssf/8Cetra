@@ -2747,6 +2747,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   config.noiseMask = sdspNoiseMask();                        // NON: which voices output the shared noise generator
   config.noiseRate = sdspNoiseRate();                        // FLG bits 0..4: the one noise clock (docs/189 P3c-7)
   config.samples = std::move(samples);
+  const std::size_t sampleRows = config.samples.size();
   // THE RENDERER BOUNDARY (docs/189 P1): Playback holds a play::Renderer, not the concrete S-DSP engine, so the
   // audio path does not name this machine and a second engine becomes an adapter rather than an edit here.
   auto engine = std::make_unique<akseq::play::SdspRenderer>(config);
@@ -2755,6 +2756,11 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineRefusal_ = engineError;
     return;
   }
+  sdspEngineBuildSummary_ = "plan " + std::to_string(engine->plannedNotes()) + " note(s), " +
+                            std::to_string(engine->plannedNotesWithSample()) + " with a resolved sample; " +
+                            std::to_string(sampleRows) + " sample row(s), " + std::to_string(resolved) +
+                            " resolved; bank " + std::to_string(bank_ != nullptr ? bank_->articulations.size() : 0) +
+                            " row(s); audioRate " + std::to_string(audioRate_);
   // A FAMILY WHOSE HUB SAMPLE ORDINALS ARE NOT DIR SLOTS MUST BE REFUSED BY NAME (docs/189 P4). The AKAO SNES
   // adapters identify samples by the bank's row order; only a snapshot whose rows ARE the DIR slots (the Suzuki/N-SPC
   // families) can be handed to this engine unchanged. Starting zero notes and counting them "missing" is a silent
@@ -2769,7 +2775,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     sdspEngineRefusal_ = "the plan's sample identities do not resolve to the snapshot's DIR entries for this family (measured: " +
                          std::to_string(engine->plannedNotes()) + " planned note(s), none resolve; sample rows " +
-                         std::to_string(samples.size()) + ", resolved " + std::to_string(resolved) +
+                         std::to_string(sampleRows) + ", resolved " + std::to_string(resolved) +
                          ", bank rows " + std::to_string(mappedBank != nullptr ? mappedBank->articulations.size() : 0) +
                          ", known DIR slots " + std::to_string(knownSlots) + ")";
     return;

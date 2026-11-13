@@ -669,6 +669,14 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `BF3B230C77FA1C5D9E437319A274A8DA1E1970E0DE46A494C6FAD1466548887C`; packaged exe verified directly
   (ui-strings PASS en/ja) and the FF4 pane looked at again (unchanged: "ARAM SNES S-DSP 12K / 64K (19%)",
   loop Tick 0..6144).
+- **2026-11-14 05:40 — the CT open defect is NARROWED (still open).** The load-built engine now reports its own
+  configuration through the probe (`build(plan 223 note(s), 223 with a resolved sample; 18 sample row(s), 18 resolved;
+  bank 18 row(s); audioRate 44100)` for CT), so the defect is NOT the bank/sample mapping: the engine has the right
+  plan, the right samples and the right rate, yet its render yields silence while an identically configured probe
+  engine sounds. The remaining suspect is the render path/state on the load-built instance, not configuration. The
+  gate keeps CT's ACTIVE checks and prints `OPEN DEFECT recorded`; the root cause is still open and is NOT claimed
+  fixed. `gate_song_info` 68/68, `selftests_all` 20/20. **Next: find the render-path divergence on the load-built
+  engine (compare its first-block state with the probe engine's), or move on to A/B/C/P5.**
 
 ## 189.8 Files / insertion points
 

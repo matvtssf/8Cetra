@@ -6756,7 +6756,7 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   for (const float value : right) peak = std::max(peak, std::abs(static_cast<double>(value)));
   return QStringLiteral(
              "sdsp engine: %1 DIR sample(s), plan %2 track(s)/%3 note(s); %4 note(s) started, %5 missing, "
-             "%6 steal(s), peak %7, pmon 0x%8 [%9]")
+             "%6 steal(s), peak %7, pmon 0x%8 [%9] build(%10)")
       .arg(resolved)
       .arg(plan.tracks.size())
       .arg([&plan] {
@@ -6769,7 +6769,8 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
       .arg(engine.status().notesStolen)
       .arg(peak)
       .arg(QStringLiteral("%1").arg(static_cast<int>(playback_.sdspPitchModulationMask()), 2, 16, QLatin1Char('0')))
-      .arg(programLine);
+      .arg(programLine)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()));
 }
 
 // THE NATIVE S-DSP ENGINE'S PCM, FROM THE ENGINE THE LOAD BUILT (docs/189 P3c-3). The check renders 0.1 s of the

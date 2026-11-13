@@ -593,6 +593,7 @@ void triggerMetronomeClick(int sound);
   // WHY THE ENGINE PATH IS NOT ACTIVE, when it is not (docs/189 P4): a NAMED refusal for the probe/surfaces, never a
   // silent "the engine exists but starts no notes" session.
   [[nodiscard]] const std::string& sdspEngineRefusalReason() const noexcept { return sdspEngineRefusal_; }
+  [[nodiscard]] const std::string& sdspEngineBuildSummary() const noexcept { return sdspEngineBuildSummary_; }
   [[nodiscard]] std::uint8_t sdspPitchModulationMask() const noexcept {
     return sdspDspRegisters_.size() > 0x2D ? static_cast<std::uint8_t>(sdspDspRegisters_[0x2D] & 0xFE) : 0;
   }
@@ -952,6 +953,7 @@ void triggerMetronomeClick(int sound);
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
   std::vector<std::uint8_t> sdspDspRegisters_;  // the snapshot's 128 DSP registers (PMON lives at $2D)
   std::string sdspEngineRefusal_;  // named reason the engine path is inactive (docs/189 P4)
+  std::string sdspEngineBuildSummary_;  // what the LOAD-BUILT engine resolved, for the probe's diagnostics
   std::unique_ptr<akseq::play::Renderer> sdspEngine_;  // built at load when the session has SPC material
   std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it (render thread only)
   std::atomic<bool> sdspRendererActive_{false};         // the live callback renders the engine, not the Player
