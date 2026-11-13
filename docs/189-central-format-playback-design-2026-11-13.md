@@ -997,7 +997,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   material”) — the divergent-hub S-DSP path is proven on a live session but not on a reloaded project; persisting the
   snapshot in the project is the next E step, and the writers still do not consume the realization.
   **Next: persist the SPC snapshot in the project (so S-DSP playback survives save/load), or consume the realization in
-  the PS1 writers.**
+  the PS1 writers. **Packaged:** `dist\8Cetra-d68639ad-win64.zip` SHA256
+  `CE366B5C7D556287A622F9FC1C06654CA17BB31A834FE44A665FDE657C5C2221`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
