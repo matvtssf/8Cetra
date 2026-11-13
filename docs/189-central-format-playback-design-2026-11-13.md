@@ -1415,6 +1415,21 @@ SD3/SMRPG exports stay refused **by name**, which is the honest state.
   next step is to look for the *called* routine that runs after a successful upload (the block routines' return path) —
   or to accept that without an oracle this family stays refused by name.
 
+**A SELF-CONTAINED START SECTION IS NOW IDENTIFIED (candidate, measured in both driver images).** The driver's upload
+handler contains a post-upload section that (a) copies the eight header pointers from ARAM `$2000` into its player-state
+table, (b) calls the kit loader, (c) clears the playback state and (d) initialises the per-song state — i.e. it is the
+"finish loading and start the song" code, not the port-fed block receiver:
+- SD3: the section starts at the `CD 00` inside the measured song-load pattern (`$038B` + 12 = **`$0397`**), then
+  `E4 1A / 1C / FD` (song number -> Y), the `$2000+X -> $1B79+X / $1B7A+X` copy loop, `CALL $0482` (kit loader), state
+  clears and `CALL $157F`.
+- SMRPG: the equivalent starts at the pattern's `8F 08 06` (`$038B` + 9 = **`$0394`**), `E4 1D / 1C / 5D` (song number ->
+  X), the `F6 00 20 -> $1B4C+X / $1B4D+X` copy loop, then its kit/init calls.
+Both are located by the SAME two constants the probe already uses (`ptnLoadSongSD3`/`ptnLoadSongBL` at `$038B`), so the
+entry can be computed rather than hard-coded. **This is the redirect target for a Suzuki writer** — the analogue of
+FF5's `$0DA8`/SD2's `$0CF1` pair — and it is data-backed, though (exactly like SD2) hardware start behaviour still cannot
+be oracle-verified in this environment and must be named in the export report. Remaining before writer code: confirm the
+section's register preconditions (X/Y/A and the `dp $1A`/`$1D` song number) across BOTH corpora, then write the encoder.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
