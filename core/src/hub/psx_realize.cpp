@@ -89,6 +89,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   std::size_t fractionalPitches = 0;
   bool loopRealizedAny = false;
   bool infiniteLoopRealizedAny = false;
+  std::size_t quantizedDurations = 0;
   // ---- tracks: notes + program changes (control/effect lanes are COUNTED and NAMED, never invented) ---------------
   for (const HubTrack& hubTrack : score.tracks) {
     Track& track = sequence.tracks.emplace_back();
@@ -292,12 +293,29 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     for (const HubNote& hubNote : hubTrack.notes) {
       Event event;
       event.category = Category::Note;
-      event.opcode = 0;  // the model's players read category/key/duration, not this byte
+      // THE NOTE BYTE'S DURATION INDEX IS PART OF THE MODEL (docs/189 C/D): the FF7 encoder derives an image-less
+      // note byte as `(key % 12) * 11 + (Event::opcode % 11)`, so the low part of `opcode` IS the duration index into
+      // the format's delta table (`akao_seq.cpp`'s table: {192,96,48,24,12,6,3,32,16,8,4}). A realized note therefore
+      // picks the nearest table entry, and the entry IS the duration the file plays; a hub duration that is not a table
+      // value is QUANTIZED and counted, never silently rounded to 1 tick (which is what an opcode of 0 would mean).
+      static constexpr std::array<std::int32_t, 11> kDeltaTicks = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+      const std::int32_t wanted = std::max<std::int32_t>(1, hubNote.durationTicks);
+      std::size_t durationIndex = 0;
+      std::int32_t bestDistance = std::numeric_limits<std::int32_t>::max();
+      for (std::size_t i = 0; i < kDeltaTicks.size(); ++i) {
+        const std::int32_t distance = std::abs(kDeltaTicks[i] - wanted);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          durationIndex = i;
+        }
+      }
+      if (kDeltaTicks[durationIndex] != wanted) ++quantizedDurations;
+      event.opcode = static_cast<std::uint8_t>(durationIndex);
       event.mnemonic = "Note";
       event.tick = std::max<std::int32_t>(0, hubNote.startTick);
       event.key = static_cast<int>(std::lround(hubNote.pitch));
       if (static_cast<double>(event.key) != hubNote.pitch) ++fractionalPitches;
-      event.duration = std::max<std::int32_t>(1, hubNote.durationTicks);
+      event.duration = kDeltaTicks[durationIndex];
       event.deltaTime = event.duration;
       track.events.push_back(event);
       ++result.notes;
@@ -365,6 +383,12 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
         "psx realize: " + std::to_string(fractionalPitches) +
         " note pitch(es) carried cents and were quantized to the nearest key (the AKAO note byte is a key; the "
         "residual would have to ride in the articulation's fine tune)");
+  }
+  if (quantizedDurations > 0) {
+    result.report.push_back(
+        "psx realize: APPROXIMATED (named): " + std::to_string(quantizedDurations) +
+        " note duration(s) quantized to the nearest FF7 delta-table entry (the format's note byte carries a table "
+        "index, and the written value is what the file plays)");
   }
   if (result.vibratoPointsApproximated > 0 || result.slidePointsApproximated > 0 ||
       result.envelopePointsApproximated > 0) {

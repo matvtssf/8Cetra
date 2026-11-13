@@ -1250,6 +1250,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   narrowed, not yet fixed. **Measured:** hub_planner **239/239**; full rebuild exit 0
   with zero warnings; gate **103/103**; selftests 20/20.
 
+- **2026-11-14 23:40 — C/D: FIXED the loop-close re-timing by giving realized notes their FF7 DELTA-TABLE DURATION INDEX.**
+  Root cause, found by chasing the 960 → 1104 shift: the FF7 encoder derives an image-less note byte as
+  `(key % 12) * 11 + (Event::opcode % 11)`, so the **low part of a note event’s opcode is its duration index** into the
+  format’s delta table (`{192,96,48,24,12,6,3,32,16,8,4}`). `realizePsxSequence` wrote `opcode = 0` for every note —
+  duration index 0 = **ONE TICK**. Consequences, both measured: every realized note would have played **1 tick** in a
+  hub-first PS1 export, and the stream clock did not advance by the notes’ spans, so the `0xCA` close **re-timed 960 →
+  1104** (the 144-tick shift recorded as a follow-up in the previous entry). **Fix:** a realized note now picks the
+  NEAREST delta-table entry, sets `opcode` to that index and `duration`/`deltaTime` to the entry’s tick value; a hub
+  duration that is not a table value is **QUANTIZED and COUNTED** (`quantizedDurations`) and the report says
+  APPROXIMATED (named) — never silently a one-tick note. **Measured:** with the fix, the byte-level test
+  (`layoutImageLessSequence` → `codec::akao::encode` → decode → project) reproduces the infinite-loop close at **exactly
+  the model tick 960**, so its assertion was **TIGHTENED** from “does not precede the model loop end” to equality — the
+  boundary is **FIXED, not merely named**. hub_planner **239/239**; full rebuild exit 0 with zero warnings; gate
+  **103/103**; selftests 20/20. The FF7 hub-first export path now encodes **real note durations**, not one-tick notes.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

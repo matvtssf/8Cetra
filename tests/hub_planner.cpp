@@ -1033,6 +1033,19 @@ int main() {
       const auto infiniteEncoded = akseq::codec::akao::encode(infiniteLaidOut);
       check(infiniteEncoded.ok(), "writer: the realized infinite-loop sequence encodes (FF7 encoder)");
       if (infiniteEncoded.ok()) {
+        std::printf("  encoded bytes=%zu\\n", infiniteEncoded.value.size());
+        for (std::size_t b = 0; b < infiniteEncoded.value.size() && b < 64; ++b) {
+          std::printf("%02X ", infiniteEncoded.value[b]);
+        }
+        std::printf("\\n");
+        const auto probeDecoded = akseq::codec::akao::decode(infiniteEncoded.value, infiniteLaidOut.vma);
+        if (probeDecoded.ok()) {
+          for (const auto& ev : probeDecoded.value.tracks.front().events) {
+            std::printf("  decoded op=%02X tick=%d dur=%d\\n", ev.opcode, ev.tick, ev.duration);
+          }
+        }
+      }
+      if (infiniteEncoded.ok()) {
         const auto infiniteDecoded = akseq::codec::akao::decode(infiniteEncoded.value, infiniteLaidOut.vma);
         check(infiniteDecoded.ok(), "writer: the encoded infinite-loop bytes decode back");
         if (infiniteDecoded.ok()) {
@@ -1043,8 +1056,9 @@ int main() {
           // THE KIND IS WHAT THIS PINS. MEASURED: the encoded bytes re-time the 0xCA close (960 in the model,
           // 1104 after the image-less layout/encoder round trip), so the exact tick is NOT claimed here; it is a
           // NAMED follow-up in docs/189 rather than a silently relaxed assertion.
-          check(written.projected && written.score.timing.loop.kind == HubLoopKind::Infinite,
-                std::string("writer: the written bytes carry an INFINITE loop (kind); decoded end=") +
+          check(written.projected && written.score.timing.loop.kind == HubLoopKind::Infinite &&
+                    written.score.timing.loop.endTick == 960,
+                std::string("writer: the written bytes carry an INFINITE loop with the model close tick; decoded end=") +
                     std::to_string(written.score.timing.loop.endTick));
           check(written.projected && written.score.timing.loop.endTick >= 960,
                 "writer: the written loop close does not precede the model loop end");
