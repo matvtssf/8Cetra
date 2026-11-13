@@ -30,6 +30,7 @@
 #define AKSEQ_PLAY_SDSP_ENGINE_H
 
 #include "akseq/chip/snes_echo.h"
+#include "akseq/chip/snes_dsp_noise.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -78,6 +79,10 @@ struct SdspEngineConfig {
   // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's
   // documented law (factor = (OUTX SAR 4) + 0x400; step = (step * factor) SAR 10). 0/bit0 are unused by the chip.
   std::uint8_t pitchModulationMask = 0;
+  // NON (S-DSP register $3D): bit v = voice v outputs the shared noise generator instead of its BRR sample, and FLG
+  // bits 0..4 ($6C) are the ONE noise rate shared by every voice (docs/189 P3c-7).
+  std::uint8_t noiseMask = 0;
+  int noiseRate = 0;
 };
 
 struct SdspEngineStatus {
@@ -192,6 +197,8 @@ class SdspEngine {
   std::size_t nextNoteOff_ = 0;
   std::uint64_t renderedFrames_ = 0;
   chip::SnesEcho echo_{};
+  chip::snes::SdspNoise noise_{};
+  double noiseClock_ = 0.0;  // host-rate accumulator for the 32 kHz noise clock
   bool echoConfigured_ = false;
   std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
   double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity

@@ -2624,6 +2624,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
   config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
   config.pitchModulationMask = sdspPitchModulationMask();  // the snapshot's own PMON routing (docs/189 P3c-6)
+  config.noiseMask = sdspNoiseMask();                        // NON: which voices output the shared noise generator
+  config.noiseRate = sdspNoiseRate();                        // FLG bits 0..4: the one noise clock (docs/189 P3c-7)
   config.samples = std::move(samples);
   std::string engineError;
   if (!engine->configure(config, plan, &engineError)) return;

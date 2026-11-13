@@ -527,6 +527,24 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   after the increment: 250/251** — `driver_fit` (the pre-existing red) plus `target_library`, which **SEGFAULTed once
   during the suite and then PASSED when rerun alone (16.31 s)**; it is a one-off in the suite, not reproduced, and is
   recorded here rather than hidden. **Next: noise (NON/$3D), then the PSX plan-equivalence audit and P4/P5.**
+- **2026-11-13 23:30 — P3c-7 landed: the S-DSP's shared noise GENERATOR (NON/$3D + FLG NCK).** `chip::snes::SdspNoise`
+  implements the documented law: one 15-bit LFSR shared by all voices, `Level = ((Level SHR 1) AND 3FFFh) OR
+  ((Level.Bit0 XOR Level.Bit1) SHL 14)`, starting at -4000h, clocked by the FLG bits 0..4 rate table (identical to
+  the ADSR/GAIN "1,3,5 SHL n" periods; 0 = stopped). NON bit v makes voice v output that level instead of its BRR
+  sample; the voice's BRR cursor keeps running, so an End+Mute block still ends it exactly as the fullsnes hardware
+  note says. The engine steps the one shared clock at 32 kHz/host (same named host-rate approximation as the
+  resampler), and the snapshot's `$3D` (NON) and `$6C & 0x1F` (NCK) ride in the session material.
+  **A COLLISION, RECORDED HONESTLY:** the first version of this increment wrote `core/include/akseq/chip/snes_noise.h`,
+  which ALREADY EXISTS in HEAD as a different module — the S-DSP↔PSX noise-CLOCK conversion law shared by the
+  converters/writers/Player. It clobbered that header and the build failed on the missing `akseq::chip::snesNoiseRateHz`
+  family. The file was restored from HEAD and this generator renamed to `snes_dsp_noise.*`; the two modules are
+  deliberately separate and the naming note in the header says why. Nothing of the other module was lost.
+  **Evidence:** `test_sdsp_noise` **12/12** (the first four levels from -4000h pinned by hand: 8192, 4096, 2048, 1024;
+  the 2048-sample period at rate 1; stopped rate; 15-bit range over 100 000 steps), `hub_planner` **191/191** (a NON
+  voice's PCM differs from the same plan without NON and stays non-silent), `gate_song_info` **31/31**,
+  `tools/selftests_all.ps1` **20/20**. **The SMRPG fixture measures an UNCHANGED PCM (peak 28172)** — its snapshot
+  does not route any voice to noise, so the feature is proven by the synthetic check instead of pretended on a song
+  that does not use it. **Next: the PSX plan-equivalence audit, then P4/P5.**
 
 ## 189.8 Files / insertion points
 

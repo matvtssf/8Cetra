@@ -648,6 +648,28 @@ int main() {
               pmonOn.status().missingSamples == 0 && pmonDifference > 0.001,
           "sdsp: PMON bit 1 modulates voice 1 (the same plan's PCM changes; delta " +
               std::to_string(pmonDifference) + ")");
+
+    // NON (docs/189 P3c-7): a voice routed to the shared noise generator outputs the documented 15-bit LFSR level
+    // instead of its BRR sample, so the same plan's PCM must change and stay non-silent.
+    SdspEngineConfig noiseConfig = config;
+    noiseConfig.noiseMask = 0x01;  // voice 0 outputs noise
+    noiseConfig.noiseRate = 31;    // the fastest documented noise clock
+    SdspEngine noiseEngine;
+    std::string noiseError;
+    check(noiseEngine.configure(noiseConfig, akseq::play::scheduleFromHub(centreHub), &noiseError),
+          "sdsp: the noise plan configures: " + noiseError);
+    std::vector<float> noiseLeft(4410, 0.0f);
+    std::vector<float> noiseRight(noiseLeft.size(), 0.0f);
+    noiseEngine.render(noiseLeft.data(), noiseRight.data(), noiseLeft.size());
+    double noisePeak = 0.0;
+    double noiseDifference = 0.0;
+    for (std::size_t i = 0; i < noiseLeft.size(); ++i) {
+      noisePeak = std::max(noisePeak, std::abs(static_cast<double>(noiseLeft[i])));
+      noiseDifference = std::max(noiseDifference, std::abs(static_cast<double>(noiseLeft[i] - centreLeft[i])));
+    }
+    check(noiseEngine.status().notesStarted == 1 && noisePeak > 0.01 && noiseDifference > 0.01,
+          "sdsp: NON voice 0 outputs the shared noise generator (peak " + std::to_string(noisePeak) +
+              ", delta " + std::to_string(noiseDifference) + ")");
     SdspEngineConfig hotConfig = config;
     hotConfig.masterVolume = 8.0;  // deliberately far past full scale: the stage must SATURATE, not overshoot
     SdspEngine hotEngine;

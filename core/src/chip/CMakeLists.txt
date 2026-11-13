@@ -20,6 +20,8 @@ add_library(akseq_chip STATIC
   snes_echo.cpp
   # THE S-DSP'S 4-POINT GAUSSIAN RESAMPLER (docs/189 P3c-5): the chip's documented 512-entry coefficient table.
   snes_gaussian.cpp
+  # THE S-DSP'S SHARED NOISE GENERATOR (docs/189 P3c-7): the documented 15-bit LFSR and its rate table.
+  snes_dsp_noise.cpp
   # THE S-DSP ENVELOPE GENERATOR (docs/46 measured law, docs/189 P3c): attack/decay/sustain/release
   # in the chip's own 11-bit level and 32 kHz clock.
   snes_sdsp_envelope.cpp
@@ -58,6 +60,7 @@ set(AKSEQ_CHIP_TESTS
   test_spu_quality
   test_sdsp_envelope
   test_sdsp_gaussian
+  test_sdsp_noise
 )
 
 foreach(test_name IN LISTS AKSEQ_CHIP_TESTS)

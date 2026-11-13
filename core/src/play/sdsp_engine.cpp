@@ -210,6 +210,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   }
 
   // ---- the echo output stage: the hub's S-DSP state -> the chip unit -------------------------------------
+  noise_.reset();
+  noise_.configure(config_.noiseRate);
+  noiseClock_ = 0.0;
   echoConfigured_ = false;
   dryGain_ = 1.0;
   echoRoutingMask_ = 0;
@@ -289,6 +292,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
 
 void SdspEngine::reset() noexcept {
   for (Voice& voice : voices_) voice = Voice{};
+  noise_.reset();
+  noise_.configure(config_.noiseRate);
+  noiseClock_ = 0.0;
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   renderedFrames_ = 0;
@@ -494,6 +500,12 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
     float dryRight = 0.0f;
     float sendLeft = 0.0f;
     float sendRight = 0.0f;
+    // THE SHARED NOISE CLOCK (docs/189 P3c-7): stepped on the host clock at 32 kHz, one generator for all voices.
+    noiseClock_ += 32000.0 / config_.sampleRate;
+    while (noiseClock_ >= 1.0) {
+      noise_.step();
+      noiseClock_ -= 1.0;
+    }
     // THE EIGHT VOICE OUTPUTS OF THIS FRAME, for PMON's OUTX(x-1) input (documents: fullsnes "Pitch Modulation"):
     // voice v (PMON bit v) is pitched by voice v-1's output. Slots are processed in hardware voice order.
     std::array<float, 8> outx{};
@@ -517,6 +529,11 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
       }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;
+      // NON: the voice still keeps its BRR cursor running (so an End+Mute block still ends it, as the hardware note
+      // says), but the sample going into the envelope is the shared noise generator's 15-bit level instead.
+      if ((config_.noiseMask & (1u << slot)) != 0u) {
+        value = static_cast<float>(noise_.level() / 32768.0);
+      }
       const float level = static_cast<float>(voice.envelope * voice.gain);
       outx[slot] = level;
       const float leftValue = value * level * static_cast<float>(voice.panLeft);

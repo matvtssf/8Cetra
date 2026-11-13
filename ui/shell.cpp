@@ -6730,6 +6730,8 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   config.sampleRate = 44100;
   config.masterVolume = 0.5;
   config.pitchModulationMask = playback_.sdspPitchModulationMask();
+  config.noiseMask = playback_.sdspNoiseMask();
+  config.noiseRate = playback_.sdspNoiseRate();
   config.samples = std::move(samples);
   akseq::play::SdspEngine engine;
   std::string engineError;

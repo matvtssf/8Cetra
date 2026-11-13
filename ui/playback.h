@@ -582,6 +582,13 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] const std::vector<std::uint8_t>& sdspAram() const noexcept { return sdspAram_; }
   [[nodiscard]] int sdspDirectoryPage() const noexcept { return sdspDirectoryPage_; }
   // PMON (S-DSP $2D, bits 1..7): the snapshot's own pitch-modulation routing, handed to the engine's config.
+  // NON/FLG (S-DSP $3D / $6C low 5 bits): the snapshot's noise routing and its one shared noise rate.
+  [[nodiscard]] std::uint8_t sdspNoiseMask() const noexcept {
+    return sdspDspRegisters_.size() > 0x3D ? sdspDspRegisters_[0x3D] : 0;
+  }
+  [[nodiscard]] int sdspNoiseRate() const noexcept {
+    return sdspDspRegisters_.size() > 0x6C ? (sdspDspRegisters_[0x6C] & 0x1F) : 0;
+  }
   [[nodiscard]] std::uint8_t sdspPitchModulationMask() const noexcept {
     return sdspDspRegisters_.size() > 0x2D ? static_cast<std::uint8_t>(sdspDspRegisters_[0x2D] & 0xFE) : 0;
   }
