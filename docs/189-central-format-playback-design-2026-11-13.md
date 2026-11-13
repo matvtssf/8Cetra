@@ -873,7 +873,11 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   「中央フォーマット（ハブ）」8 / 188); the first version's long localized value wrapped into a narrow column and was
   shortened before commit — the screenshots are what caught it. **Evidence:** `gate_song_info` **93/93 PASS**,
   `selftests_all` 20/20, `--ui-strings` PASS en+ja over the regenerated catalog, build exit 0 with zero ui warnings.
-  **Next: effect ADD through the hub, or hub-first edited export (a writer consuming the planned score).**
+  **Next: effect ADD through the hub, or hub-first edited export (a writer consuming the planned score). Packaged:**
+  `dist\8Cetra-3e9d8a95-win64.zip` SHA256
+  `4C12636BB95A03547D0E3B6ECDB85F973B9FE461DA6AD5F155812122690D0295`; the packaged exe's Song Info was
+  screenshotted and LOOKED AT (`scratch/hub-rework/dist-hub-row.png`, "Central Format (Hub)" 8 / 188) and
+  `--ui-strings` PASSED in en and ja.
 
 ## 189.8 Files / insertion points
 
