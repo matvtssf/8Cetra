@@ -644,6 +644,14 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   engine to be active per family. **`gate_song_info` 67/67 PASS** (six S-DSP families x 6 checks plus the earlier
   31); `tools/selftests_all.ps1` **20/20 PASS**. **Next: the other engines behind `play::Renderer` (NES APU /
   N64 RSP / software mixer) and the commission's A/B/C/E/F items.**
+  **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/"),
+  **`dist\8Cetra-76f87753-win64.zip`** SHA256
+  `F52B0461A8D8A15B86228E822CCC8A7AFCED0E79D9C8B2A95E2FC59E6114967F`; the packaged exe verified directly
+  (ui-strings PASS en/ja) **and looked at** on the FF4 fixture: the pane reads "ARAM SNES S-DSP 12K / 64K (19%)",
+  "SNES S-DSP SAMPLE MEMORY (ARAM)" / "Allocation Budget (SNES S-DSP) 12 KiB / 64 KiB (18%)", with the snapshot's
+  loop range rows (Tick 0..6144) — an FF4 session that used to be the PS1 fallback now shows and sounds the S-DSP
+  (`scratch/hub-rework/dist-ff4-running.png`). **Full ctest after the join: 251/252** - only the pre-existing
+  `driver_fit` red.
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
