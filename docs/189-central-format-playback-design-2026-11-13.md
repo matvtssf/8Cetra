@@ -753,7 +753,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   **NOT done, named:** the editor still edits the AKAO-shaped native model (this carrier is the bridge into the hub,
   not the editor's document yet) and no writer consumes the hub — B/C remain. **`gate_song_info` 85/85 PASS**,
   `selftests_all` 20/20 PASS. **Next: begin B (one view editing hub state through the bridge) or C (a writer baking
-  from the hub with a named loss ledger); do not redo playback.**
+  from the hub with a named loss ledger); do not redo playback. **Packaged:** `dist\8Cetra-124581d5-win64.zip`
+  SHA256 `8CB63FABBF040FFBCAA29CD385E263C255D2A063537BD13C22D5F0E60C148B2C`; the packaged exe was verified by
+  `--selftest-n64` (PASS, printing the carrier) and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
