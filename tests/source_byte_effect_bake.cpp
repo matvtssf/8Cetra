@@ -243,6 +243,29 @@ int main() {
           "refusal: a hub score that is not a projection of the document is refused");
   }
 
+  // THE DIFFERENTIAL FORM (docs/159 increment 3): a family whose adapter does not project effect lanes must NOT be
+  // read as a deletion. This is the SMRPG-snapshot defect the shell seam found: the two-argument bake cleared the
+  // captured EON routing of an UNEDITED song because its projection carries no reverb-send lane.
+  std::printf("== effect bake: the base projection separates unprojected from deleted ==\n");
+  {
+    const Sequence differentialSource = makeSequence();
+    const akseq::play::AkaoBank differentialBank = makeBank();
+    akseq::hub::HubScore noLanes = project(differentialSource, differentialBank);
+    for (akseq::hub::HubTrack& track : noLanes.tracks) track.controls.clear();
+
+    Sequence withBase = differentialSource;
+    const EffectBakeResult differential = bakeSourceByteEffects(withBase, noLanes, noLanes);
+    check(differential.ok && differential.removedEvents == 0 && !differential.echoChanged,
+          "differential: an unprojected effect family is not read as a deletion: " + differential.detail);
+    check(withBase.snesEcho.routingMask == 0x05, "differential: the captured EON routing mask is left intact");
+    check(sameEvents(withBase, differentialSource), "differential: the sequence is event-for-event unchanged");
+
+    Sequence withoutBase = differentialSource;
+    const EffectBakeResult legacy = bakeSourceByteEffects(withoutBase, noLanes);
+    check(legacy.ok && (legacy.removedEvents > 0 || legacy.echoChanged),
+          "two-argument form: without a base the missing lanes ARE read as deletions (documented limitation)");
+  }
+
   std::printf("source-byte effect bake: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

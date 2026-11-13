@@ -775,6 +775,25 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `E0B35E61EB2A4A2A6AD83BE6A077F5AD8700BAFD2949E1388F57F21211097804`; packaged exe verified by
   `--selftest-n64` PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 09:20 — item B, first slice: the docs/159 edit seam runs END TO END on the open document, and it
+  exposed and fixed a real bake defect.** `MainWindow::sessionHubEffectBakeReportForCheck` drives the docs/158 D158-4
+  pipeline in the shipping binary: project → edit the HUB through the `hub/editor` primitives (remove a level-lane
+  family, a vibrato lane, or disable the echo) → SAME-DRIVER effect bake back into the native source-byte commands. The
+  gate now asserts the UNEDITED projection bakes to **NO CHANGE** and the EDITED one changes native events (measured: 84
+  native events removed when the volume family is deleted, echo unchanged). **THE DEFECT:** the bake's two-argument form
+  had to read "the hub has no reverb-send lane" as "the lane was deleted" — but the SMRPG/Suzuki projection carries no
+  effect lanes at all (a named projection gap), so the UNEDITED bake cleared the native EON routing bits and reported
+  echo changed: an untouched song would have lost its echo routing through the edit seam. **FIX:** a DIFFERENTIAL
+  overload `bakeSourceByteEffects(sequence, score, projectedBase)` — with the unedited projection as the base, only a
+  family the base HAD and the edited score lacks is a deletion, and echo-enable moves only when the edit moved it. The
+  two-argument form is kept for callers holding no base, its limitation stated in the header and pinned by a test that
+  shows it DOES read the unprojected family as a deletion. **Evidence:** `gate_song_info` **91/91 PASS**,
+  `tests/source_byte_effect_bake` **23/23 PASS** (3 new differential checks), `selftests_all` 20/20, build exit 0 with
+  zero ui warnings (the new test's shadowing warnings were fixed). **NOT done, named:** the EFFECT-RACK TABS are not yet
+  wired to this seam (the check drives it through the shell method, not the widgets), and the bake's documented limits
+  stand (no adding an absent family, no value edits inside an existing lane, unprojected typed lanes stay native).
+  **Next: wire the rack's delete/enable actions to the hub-edit + differential bake, with undo recording hub state.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

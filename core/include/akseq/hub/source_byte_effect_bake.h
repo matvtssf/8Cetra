@@ -44,6 +44,16 @@ struct EffectBakeResult {
 // document state). Refuses a non-source-byte driver or a track-count mismatch with a sentence.
 [[nodiscard]] EffectBakeResult bakeSourceByteEffects(codec::akao::Sequence& sequence, const HubScore& score);
 
+// THE DIFFERENTIAL FORM, and the one an EDITED hub state should use (docs/159 increment 3): `projectedBase` is the
+// UNEDITED projection of the same document. Without it the bake must read "the hub has no lane" as "the lane was
+// deleted", which is wrong when a family's adapter does not project effect lanes at all - measured on the SMRPG
+// snapshot: the unedited two-argument bake cleared the native EON routing bits because the projection carries no
+// reverb-send lane, i.e. an UNEDITED song would have lost its echo routing. With the base, only a family the base
+// HAD and `score` lacks is treated as a deletion; echo-enable likewise follows only an edit. The two-argument form is
+// kept for callers that edit a projection in place and hold no base, and its limitation is stated there.
+[[nodiscard]] EffectBakeResult bakeSourceByteEffects(codec::akao::Sequence& sequence, const HubScore& score,
+                                                     const HubScore& projectedBase);
+
 }  // namespace akseq::hub
 
 #endif  // AKSEQ_HUB_SOURCE_BYTE_EFFECT_BAKE_H

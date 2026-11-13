@@ -238,6 +238,17 @@ int main(int argc, char** argv) {
       std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
       return 1;
     }
+    // THE DOCS/159 SEAM ON A REAL DOCUMENT (docs/158 D158-4): project -> hub/editor edit -> SAME-DRIVER effect bake.
+    // The unedited projection must bake to NO CHANGE (the native anchor must never normalise itself), and the edited
+    // projection must change the native effect commands. This is the pipeline the effect-rack tabs will drive.
+    {
+      const QString bakeReport = window.sessionHubEffectBakeReportForCheck();
+      std::printf("  B bake seam: %s\n", qPrintable(bakeReport));
+      check(contains(bakeReport, "unedited: ok=1 removed 0") &&
+                contains(bakeReport, "edited: ok=1") && contains(bakeReport, "native-differs 1"),
+        "B: the hub-edit -> same-driver effect bake seam works on the open document (no-op unedited, changed edited)",
+        bakeReport.toStdString());
+    }
     // THE PLAN ON A REAL DOCUMENT: the SMRPG .spc is the source-byte (Suzuki) family, so this exercises the
     // song's own notes through the source-byte adapter -> hub -> scheduleFromHub (docs/189 P2e). The falsifier is
     // a plan that stops reaching the notes or fails validation. Only the SUMMARY line is inspected for the note

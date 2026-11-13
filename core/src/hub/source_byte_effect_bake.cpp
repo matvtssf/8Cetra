@@ -65,7 +65,8 @@ bool finalReverbSend(const HubTrack& track) {
 
 }  // namespace
 
-EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score) {
+namespace {
+EffectBakeResult bakeImpl(Sequence& sequence, const HubScore& score, const HubScore* base) {
   EffectBakeResult result;
   const SourceDriver driver = sequence.driver;
   if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes) {
@@ -79,6 +80,11 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
                     "; the hub state is not a projection of this document";
     return result;
   }
+  if (base != nullptr && base->tracks.size() != score.tracks.size()) {
+    result.detail = "REFUSED: the base projection has " + std::to_string(base->tracks.size()) +
+                    " track(s) but the edited hub score has " + std::to_string(score.tracks.size());
+    return result;
+  }
 
   std::uint8_t routingMask = sequence.snesEcho.routingMask;
   const std::uint8_t routingBefore = routingMask;
@@ -88,8 +94,15 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
     const HubTrack& hubTrack = score.tracks[trackIndex];
     ++result.tracksReconciled;
 
-    // ---- rule 1: volume / pan lanes that the hub no longer has -------------------------------------
-    if (!hasParam(hubTrack, HubLevelParam::Volume)) {
+    // ---- rule 1: volume / pan lanes the EDIT deleted (with a base), or the hub lacks (without one) --------
+    const HubTrack& baseTrack = base != nullptr ? (*base).tracks[trackIndex] : hubTrack;
+    const bool volumeDeleted = base == nullptr
+                                   ? !hasParam(hubTrack, HubLevelParam::Volume)
+                                   : (hasParam(baseTrack, HubLevelParam::Volume) && !hasParam(hubTrack, HubLevelParam::Volume));
+    const bool panDeleted = base == nullptr
+                                ? !hasParam(hubTrack, HubLevelParam::Pan)
+                                : (hasParam(baseTrack, HubLevelParam::Pan) && !hasParam(hubTrack, HubLevelParam::Pan));
+    if (volumeDeleted) {
       const std::size_t before = track.events.size();
       track.events.erase(std::remove_if(track.events.begin(), track.events.end(),
                                         [](const codec::akao::Event& event) {
@@ -99,7 +112,7 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
                          track.events.end());
       result.removedEvents += before - track.events.size();
     }
-    if (!hasParam(hubTrack, HubLevelParam::Pan)) {
+    if (panDeleted) {
       const std::size_t before = track.events.size();
       track.events.erase(std::remove_if(track.events.begin(), track.events.end(),
                                         [](const codec::akao::Event& event) {
@@ -110,8 +123,11 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
       result.removedEvents += before - track.events.size();
     }
 
-    // ---- rule 2: a removed reverb-send lane loses the track's EON bit -------------------------------
-    if (trackIndex < 8 && !finalReverbSend(hubTrack)) {
+    // ---- rule 2: a reverb-send lane the EDIT deleted loses the track's EON bit ------------------------
+    const bool reverbDeleted = base == nullptr
+                                   ? !finalReverbSend(hubTrack)
+                                   : (finalReverbSend(baseTrack) && !finalReverbSend(hubTrack));
+    if (trackIndex < 8 && reverbDeleted) {
       const std::uint8_t bit = static_cast<std::uint8_t>(1u << trackIndex);
       if ((routingMask & bit) != 0) {
         routingMask = static_cast<std::uint8_t>(routingMask & ~bit);
@@ -137,11 +153,16 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
     result.detail = "the routing mask moved but the model carries no captured S-DSP registers to hold it";
   }
 
-  // ---- rule 3: the hub's echo enable follows the captured registers --------------------------------
+  // ---- rule 3: the hub's echo enable follows the captured registers, but only an EDIT may move it -----
   const bool hubEchoEnabled = score.echo.has_value() && score.echo->enabled;
-  if (sequence.snesEcho.present && sequence.snesEcho.enabled != hubEchoEnabled) {
-    sequence.snesEcho.enabled = hubEchoEnabled;
-    result.echoChanged = true;
+  if (sequence.snesEcho.present) {
+    const bool enableEdited = base == nullptr
+                                  ? sequence.snesEcho.enabled != hubEchoEnabled
+                                  : ((base->echo.has_value() && base->echo->enabled) != hubEchoEnabled);
+    if (enableEdited && sequence.snesEcho.enabled != hubEchoEnabled) {
+      sequence.snesEcho.enabled = hubEchoEnabled;
+      result.echoChanged = true;
+    }
   }
 
   if (result.removedEvents == 0 && result.rewrittenEvents == 0 && !result.echoChanged) {
@@ -154,6 +175,16 @@ EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score
   }
   result.ok = true;
   return result;
+}
+
+}  // namespace
+
+EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score) {
+  return bakeImpl(sequence, score, nullptr);
+}
+
+EffectBakeResult bakeSourceByteEffects(Sequence& sequence, const HubScore& score, const HubScore& projectedBase) {
+  return bakeImpl(sequence, score, &projectedBase);
 }
 
 }  // namespace akseq::hub

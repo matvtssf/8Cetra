@@ -1333,6 +1333,11 @@ class MainWindow : public QMainWindow {
   // native/translated/baked/approximated/dropped with a reason, plus the `auditFidelityLedger` result. This is the first
   // live consumer of `hub::planHubScore`: the ledger is reported, not yet consumed by a writer.
   QString sessionHubPlannerReportForCheck() const;
+  // THE DOCS/159 SEAM END TO END, on the open document (docs/158 D158-4): project -> hub edit through the hub/editor
+  // primitives -> SAME-DRIVER effect bake back into the native document. Reports the unedited (must be a no-op) and the
+  // edited bake (must change native events), so the hub-edit pipeline is proven in the shipping binary before the UI
+  // tabs are wired to it.
+  QString sessionHubEffectBakeReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

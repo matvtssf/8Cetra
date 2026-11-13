@@ -40,7 +40,9 @@
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
+#include "akseq/hub/editor.h"
 #include "akseq/hub/planner.h"
+#include "akseq/hub/source_byte_effect_bake.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/sdsp_engine.h"
@@ -6858,6 +6860,75 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.pitchMismatches)
       .arg(equivalence.durationMismatches)
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
+QString MainWindow::sessionHubEffectBakeReportForCheck() {
+  // THE DOCS/159 SEAM, END TO END (docs/158 D158-4): the hub state is edited through the hub/editor primitives and the
+  // SAME-DRIVER bake writes the difference back into the native document. Two facts are checked: an UNEDITED
+  // projection bakes to NO CHANGE (the native anchor must not normalise itself), and an edited projection changes the
+  // native effect commands. The UI tab wiring is the next increment; this runs the real pipeline on the OPEN document.
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  const auto line = [](const char* label, const akseq::hub::EffectBakeResult& result) {
+    return QStringLiteral("%1: ok=%2 removed %3, rewritten %4, tracks %5, echo %6 - %7")
+        .arg(QString::fromLatin1(label))
+        .arg(result.ok ? 1 : 0)
+        .arg(result.removedEvents)
+        .arg(result.rewrittenEvents)
+        .arg(result.tracksReconciled)
+        .arg(result.echoChanged ? 1 : 0)
+        .arg(QString::fromStdString(result.detail));
+  };
+  codec::akao::Sequence unedited = seq_;
+  const akseq::hub::EffectBakeResult noop =
+      akseq::hub::bakeSourceByteEffects(unedited, sessionHubScore_, sessionHubScore_);
+  if (!noop.ok) return QStringLiteral("bake seam: ") + line("unedited", noop);
+
+  akseq::hub::HubDocumentState state;
+  state.score = sessionHubScore_;
+  state.nativeFormatId = driverId_;
+  state.hasNativeAnchor = true;
+  std::size_t removedPoints = 0;
+  QString editedFamily;
+  const akseq::hub::HubLevelParam families[] = {akseq::hub::HubLevelParam::Volume,
+                                                akseq::hub::HubLevelParam::Expression,
+                                                akseq::hub::HubLevelParam::Pan,
+                                                akseq::hub::HubLevelParam::ReverbSend};
+  for (const akseq::hub::HubLevelParam family : families) {
+    removedPoints = 0;
+    for (int track = 0; track < static_cast<int>(state.score.tracks.size()); ++track) {
+      removedPoints += akseq::hub::removeControlFamily(state.score, track, family);
+    }
+    if (removedPoints > 0) {
+      editedFamily = QString::fromLatin1(akseq::hub::hubLevelParamName(family));
+      break;
+    }
+  }
+  std::size_t removedVibrato = 0;
+  if (removedPoints == 0) {
+    for (int track = 0; track < static_cast<int>(state.score.tracks.size()); ++track) {
+      removedVibrato += akseq::hub::removeVibratoLane(state.score, track);
+    }
+    if (removedVibrato > 0) editedFamily = QStringLiteral("vibrato lane");
+  }
+  bool echoDisabled = false;
+  if (removedPoints == 0 && removedVibrato == 0 && state.score.echo.has_value() && state.score.echo->enabled) {
+    const akseq::hub::HubEditResult echoEdit = akseq::hub::setEchoEnabled(state.score, false);
+    echoDisabled = echoEdit.ok;
+    if (echoDisabled) editedFamily = QStringLiteral("S-DSP echo enable");
+  }
+  if (editedFamily.isEmpty()) {
+    return QStringLiteral("bake seam: ") + line("unedited", noop) +
+           QStringLiteral(" | edited: SKIP - the projection carries no level lane, vibrato lane or enabled echo");
+  }
+  state.markEdited();
+  codec::akao::Sequence edited = seq_;
+  const akseq::hub::EffectBakeResult baked =
+      akseq::hub::bakeSourceByteEffects(edited, state.score, sessionHubScore_);
+  const bool changed = baked.ok && (baked.removedEvents > 0 || baked.rewrittenEvents > 0 || baked.echoChanged);
+  return QStringLiteral("bake seam: ") + line("unedited", noop) + QStringLiteral(" | ") +
+         line("edited", baked) + QStringLiteral(" | edited hub: %1 (%2 point(s), echo-disabled %3)").
+             arg(editedFamily).arg(removedPoints + removedVibrato).arg(echoDisabled ? 1 : 0) +
+         QStringLiteral(" | native-differs %1").arg(changed ? 1 : 0);
 }
 
 QString MainWindow::sessionHubPlannerReportForCheck() const {
