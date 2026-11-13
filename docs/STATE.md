@@ -40,10 +40,13 @@ master volume on the dry sum, echo return after it, and output SATURATION at ±1
 `Playback::buildSdspEngine` builds the engine at the load funnel and `Playback::renderSdspForCheck` renders through
 that same engine object; `gate_song_info` 29/29 PASS. **NOT YET AUDIBLE, named:** the live `renderForDevice` callback
 still renders through the Player — the engine needs the transport (playhead, seek, rewind, stop tail, loop, VU, edit
-reload) answered from its frame counter before it can be the audible path. **Next: P3c-3 part 2b** — that callback
-wiring with a check that drives the callback; then the 4-point Gaussian table, the PSX plan wiring and P4/P5.
-
-Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
+reload) answered from its frame counter before it can be the audible path. **2026-11-13 18:30:** that wiring is
+landed and checked — `renderForDevice` renders the engine when `AKSEQ_SDSP_RENDER` is set at load, `gate_song_info`
+30/30 PASS with `sdsp callback: peak 24500, tick 19, tick after stop 0` (audible PCM, moving playhead, stop at zero).
+Opt-in for named reasons: the VU strip still reads the Player, the loop brackets are not applied by the engine path,
+and the declared-vs-running surfaces still say "fallback" because `runningPlaybackFor` is profile-based — those three
+are P3c-3 part 3, which then flips the default ON with a screenshot. **Next: P3c-3 part 3** — VU, loop, running-state
+flip/default, then the 4-point Gaussian table, the PSX plan wiring and P4/P5.Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9>; archive `8Cetra-0.8.9-win64.zip`, 24.2 MB, sha256
 `0f6e6e4d…a5f77` — also preserved in `scratch/release-zip-backups/`; 3 commits since v0.8.8): the **N64

@@ -102,6 +102,9 @@ class SdspEngine {
 
   [[nodiscard]] const SdspEngineStatus& status() const noexcept { return status_; }
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
+  // The plan's song length in ticks (0 when the plan states none): Playback uses it to decide when a finished
+  // song restarts, exactly as the Player's own `finished()` does for the PlayStation path.
+  [[nodiscard]] std::int32_t lengthTicks() const noexcept { return schedule_.lengthTicks; }
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return renderedFrames_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept;

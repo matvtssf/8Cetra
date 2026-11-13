@@ -199,6 +199,14 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   }
 
   if (playing_.load(std::memory_order_relaxed)) {
+    // THE NATIVE S-DSP RENDERER (docs/189 P3c-3 part 2b): when the engine path was enabled at load, this callback
+    // renders the session's own plan through play::SdspEngine instead of the Player - no PlayStation SPU in the
+    // signal path. The engine owns the block's metronome/audition mixing; the transport's playhead comes from its
+    // own frame counter (Playback::currentTick). A buffer bigger than the pre-allocated scratch falls through to
+    // the Player for THAT buffer only, which is a named refusal rather than a silent source switch mid-song.
+    if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+      if (renderSdspBlock(interleaved, frames)) return;
+    }
     // ---- THE SEAMLESS RELOAD (a model edit while the song is playing) -------------------------------------
     //
     // `load` published the incoming Player and is waiting for this callback to take it over. The voice handover
@@ -1646,6 +1654,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // outgoing Player taken out of service. Until then the old song keeps playing on the old Player and nothing
   // it needs is touched.
   lastLoadSeamless_ = false;
+  // THE NATIVE S-DSP RENDERER'S EXPERIMENT FLAG (docs/189 P3c-3 part 2b). Opt-in, never a silent default: the
+  // engine path is enabled per load from `AKSEQ_SDSP_RENDER`, and only when the engine actually builds. A check
+  // (and, later, the user) turns it on; until then every surface keeps saying the declared engine is a fallback.
+  const bool sdspRenderRequested = akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER");
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -1665,8 +1677,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   playbackSequenceBeforeVelocity_.reset();
   bakedBank_.reset();
   bakeReport_ = akseq::play::TargetBakeReport{};
+  // KEEP THE OUTGOING ENGINE'S POSITION BEFORE IT IS REPLACED: a reload while playing continues the engine where it
+  // was (pre-rolled), and a fresh load starts at zero. The active flag is cleared until THIS load's engine builds.
+  const std::uint64_t previousSdspFrames = sdspEngineFrames_;
+  const bool previousSdspActive = sdspRendererActive_.load(std::memory_order_relaxed);
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
+  sdspRendererActive_.store(false, std::memory_order_relaxed);
+  sdspSeekTick_.store(-1, std::memory_order_relaxed);
 
   bank_.reset();
   image_ = image;
@@ -1708,7 +1726,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // seamless branch until the render thread has actually swapped away from it (`swapDone_`). The device is
   // stopped ONLY when there is nothing to preserve: no Player, or a transport that is not playing.
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
-  const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning();
+  const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning() &&
+                        !sdspRenderRequested;
   lastLoadSeamless_ = seamless;
   if (!seamless) {
     stopAudio();
@@ -1995,7 +2014,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
 
   // THE NATIVE S-DSP ENGINE, FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3): built at the same funnel as the
   // Player so every load path (open, reverb reload, target change, edit) gives the engine the same material.
-  buildSdspEngine(seq);
+  buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
+  if (sdspRenderRequested && sdspEngine_ != nullptr) {
+    sdspRendererActive_.store(true, std::memory_order_relaxed);
+  }
 
   player_ = std::make_unique<akseq::play::Player>(
       playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
@@ -2137,6 +2159,20 @@ void Playback::play() {
   // is running. Writing it again is how the original code kept it honest — and it costs nothing.
   renderTarget_.player = player_.get();
   stopped_ = false;
+  // THE NATIVE S-DSP ENGINE'S TRANSPORT (docs/189 P3c-3 part 2b): position, stop and seek are answered from the
+  // engine's own frame counter; the Player-specific rewind/mute/held-tick machinery below belongs to the PSX path.
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    tailActive_.store(false, std::memory_order_relaxed);
+    tailFramesLeft_.store(0, std::memory_order_relaxed);
+    if (sdspEngine_ != nullptr) {
+      const std::int32_t length = sdspEngine_->lengthTicks();
+      const std::int64_t published = sdspFrames_.load(std::memory_order_relaxed);
+      const std::uint64_t frames = static_cast<std::uint64_t>(published < 0 ? 0 : published);
+      if (length > 0 && sdspEngine_->tickAtFrame(frames) >= length) sdspSeekToFrame(0);
+    }
+    playing_.store(true, std::memory_order_relaxed);
+    return;
+  }
   // A finished song restarts rather than sitting at its end doing nothing, which is what pressing play on
   // a stopped transport means. A PAUSED song must not: its cursor is exactly where the user left it, and
   // rewinding here would make pause indistinguishable from stop — which is the bug the user reported as
@@ -2167,6 +2203,14 @@ void Playback::pause() {
   // position, and `play()` seeks back to `heldTick_` — so the tail rings, the cursor stays put, and resume
   // continues from the pause rather than from wherever the tail happened to reach.
   if (!playing_.load(std::memory_order_relaxed)) return;
+  // ENGINE PATH: pause holds the playhead and stops rendering. There is no ring-out tail yet (named gap): the
+  // engine's voices stay where they are and resume with the transport, rather than decaying into a reverb send.
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    heldTick_ = currentTick();
+    stopped_ = false;
+    playing_.store(false, std::memory_order_relaxed);
+    return;
+  }
   heldTick_ = currentTick();
   stopped_ = false;  // paused, not stopped: the position is held and the playhead shows it
   playing_.store(false, std::memory_order_relaxed);
@@ -2182,6 +2226,16 @@ void Playback::stop() {
   // playhead showing the stop point for the whole ring-out (the check caught it: "transport stop: tick=78
   // FAIL: did not rewind"), so the zeroing comes first.
   const bool wasPlaying = playing_.load(std::memory_order_relaxed);
+  // ENGINE PATH: stop lands at zero immediately (no ring-out tail yet), and the engine is rewound so the next play
+  // starts from the beginning. Named gap: no tail.
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    stopped_ = true;
+    heldTick_ = 0;
+    landedTick_ = 0;
+    playing_.store(false, std::memory_order_relaxed);
+    sdspSeekToFrame(0);
+    return;
+  }
   stopped_ = true;  // a stopped transport is at zero by definition
   heldTick_ = 0;
   // `stop()` lands at ZERO, so the recorded landing position is zero too — `stopAt` restates it immediately
@@ -2209,6 +2263,16 @@ void Playback::stop() {
 void Playback::seekToTick(std::int32_t tick) {
   if (player_ == nullptr) return;
   heldTick_ = tick;
+  // ENGINE PATH: the seek is a REQUEST the render thread pre-rolls (the engine has no cue cursor), applied when a
+  // device callback runs; a headless run applies it here, in the Player path's own idiom.
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    if (deviceRunning()) {
+      sdspSeekTick_.store(tick, std::memory_order_relaxed);
+    } else {
+      sdspSeekToFrame(sdspFrameAtTick(tick));
+    }
+    return;
+  }
   // A REQUEST: the render thread applies it. Rewriting the cue cursor from the UI thread while the
   // device callback reads it is a data race, not a feature.
   player_->seekToTick(tick);
@@ -2244,6 +2308,12 @@ void Playback::stopAt(std::int32_t tick) {
 }
 
 std::int32_t Playback::currentTick() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    // THE ENGINE'S OWN POSITION, read from the atomic mirror the device callback publishes (never the
+    // render-thread counter directly).
+    const std::int64_t frames = sdspFrames_.load(std::memory_order_relaxed);
+    return sdspEngine_->tickAtFrame(static_cast<std::uint64_t>(frames < 0 ? 0 : frames));
+  }
   if (player_ == nullptr) return 0;
   return player_->tickAtFrame(player_->positionFrames());
 }
@@ -2422,9 +2492,14 @@ void Playback::clearSdspMaterial() {
   sdspDirectoryPage_ = -1;
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
+  sdspRendererActive_.store(false, std::memory_order_relaxed);
+  sdspSeekTick_.store(-1, std::memory_order_relaxed);
+  sdspScratchLeft_.clear();
+  sdspScratchRight_.clear();
+  sdspScratchInterleaved_.clear();
 }
 
-void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq) {
+void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame) {
   // THE ROUTE (docs/189 P3c-3): the session's own document -> the ONE hub dispatch -> the target-neutral plan ->
   // the native S-DSP engine fed by the snapshot's own ARAM/DIR. Every failure is a NAMED no-engine state, never a
   // silent relabel: the surfaces keep reporting the declared engine as a fallback when this returns early.
@@ -2459,6 +2534,60 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq) {
   std::string engineError;
   if (!engine->configure(config, plan, &engineError)) return;
   sdspEngine_ = std::move(engine);
+  // THE CALLBACK'S SCRATCH, allocated HERE and never in the device callback. 8192 frames is far above any
+  // shipped device period; a bigger buffer makes renderSdspBlock fall through to the Player for that buffer.
+  sdspScratchLeft_.assign(8192, 0.0f);
+  sdspScratchRight_.assign(8192, 0.0f);
+  sdspScratchInterleaved_.assign(8192 * 2, 0);
+  sdspFrames_.store(0, std::memory_order_relaxed);
+  // A RELOAD THAT CONTINUES A PLAYING SONG keeps the engine where the outgoing one was, by pre-rolling the plan
+  // (the same cost a seek pays); a fresh load starts at zero.
+  if (startFrame > 0) sdspSeekToFrame(startFrame);
+}
+
+void Playback::sdspSeekToFrame(std::uint64_t frame) {
+  if (sdspEngine_ == nullptr || sdspScratchLeft_.empty()) return;
+  sdspEngine_->reset();
+  std::uint64_t remaining = frame;
+  while (remaining > 0) {
+    const std::size_t chunk =
+        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, sdspScratchLeft_.size()));
+    std::fill(sdspScratchLeft_.begin(), sdspScratchLeft_.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+    std::fill(sdspScratchRight_.begin(), sdspScratchRight_.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+    sdspEngine_->render(sdspScratchLeft_.data(), sdspScratchRight_.data(), chunk);
+    remaining -= chunk;
+  }
+  sdspEngineFrames_ = frame;
+  sdspFrames_.store(static_cast<std::int64_t>(frame), std::memory_order_relaxed);
+}
+
+std::uint64_t Playback::sdspFrameAtTick(std::int32_t tick) const {
+  return sdspEngine_ == nullptr ? 0 : sdspEngine_->frameAtTick(tick);
+}
+
+bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames) {
+  if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
+  if (frames > sdspScratchLeft_.size()) return false;  // NAMED fall-through: bigger than the callback scratch
+  const std::int32_t seekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
+  if (seekTick >= 0) sdspSeekToFrame(sdspFrameAtTick(seekTick));
+  std::fill(sdspScratchLeft_.begin(), sdspScratchLeft_.begin() + static_cast<std::ptrdiff_t>(frames), 0.0f);
+  std::fill(sdspScratchRight_.begin(), sdspScratchRight_.begin() + static_cast<std::ptrdiff_t>(frames), 0.0f);
+  // THE CLICK IS PLACED FROM THE ENGINE'S OWN CURSOR, so the metronome and the music agree.
+  scheduleMetronome(sdspEngineFrames_, frames);
+  sdspEngine_->render(sdspScratchLeft_.data(), sdspScratchRight_.data(), frames);
+  const auto toPcm = [](float value) {
+    const double scaled = std::clamp(static_cast<double>(value), -1.0, 1.0) * 32767.0;
+    return static_cast<std::int16_t>(std::lround(scaled));
+  };
+  for (std::size_t i = 0; i < frames; ++i) {
+    interleaved[i * 2] = toPcm(sdspScratchLeft_[i]);
+    interleaved[i * 2 + 1] = toPcm(sdspScratchRight_[i]);
+  }
+  sdspEngineFrames_ += static_cast<std::uint64_t>(frames);
+  sdspFrames_.store(static_cast<std::int64_t>(sdspEngineFrames_), std::memory_order_relaxed);
+  mixMetronome(interleaved, frames);
+  mixAudition(interleaved, frames);
+  return true;
 }
 
 bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {
@@ -2467,6 +2596,7 @@ bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames)
   std::vector<float> right(frames, 0.0f);
   sdspEngine_->render(left.data(), right.data(), frames);
   sdspEngineFrames_ += static_cast<std::uint64_t>(frames);
+  sdspFrames_.store(static_cast<std::int64_t>(sdspEngineFrames_), std::memory_order_relaxed);
   const auto toPcm = [](float value) {
     const double scaled = std::clamp(static_cast<double>(value), -1.0, 1.0) * 32767.0;
     return static_cast<std::int16_t>(std::lround(scaled));

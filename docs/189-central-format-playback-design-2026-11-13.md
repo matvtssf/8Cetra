@@ -408,6 +408,26 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   needs the transport that the Player currently owns (playhead, seek, rewind, stop-tail, loop, VU, edit reload)
   to be answered from the engine's own frame counter; that is P3c-3 part 2b, and it must land with a check that
   drives the callback, not with the engine merely existing.
+- **2026-11-13 18:30 — P3c-3 (part 2b) landed: the native S-DSP engine is the LIVE callback's renderer, behind the
+  `AKSEQ_SDSP_RENDER` experiment flag.** `Playback::renderForDevice` — the WASAPI callback's own entry — now
+  renders the session's plan through `play::SdspEngine` when the engine path was enabled at load: no PlayStation
+  SPU in the signal path, metronome/audition mixing preserved, and a device period larger than the pre-allocated
+  scratch falls through to the Player for THAT buffer only (a named refusal, never a silent switch). The transport
+  the Player owned is answered from the engine's frame counter: `currentTick()` from the atomic frame mirror, play
+  restarting a finished song, pause holding the playhead (no ring-out tail yet — NAMED), stop landing at zero,
+  seek pre-rolling the plan (a seek request is applied on the render thread), and a reload while playing
+  pre-rolling the new engine to the outgoing position so an edit does not restart the song. **EVIDENCE:
+  `gate_song_info` 30/30 PASS**, new check driving the callback:
+  `sdsp callback: peak 24500, tick 19, tick after stop 0` — audible PCM inside full scale, the playhead moves, and
+  stop lands at zero. The flag is checked BEFORE the fixture loads, because the engine path is a load-time choice.
+  **Why opt-in, named:** the remaining transport pieces and the surfaces are not yet flipped — the VU strip still
+  reads the Player (so it would read dead), the loop brackets are not applied by the engine path, and `Song Info` /
+  the ARAM pane still report the declared S-DSP engine as a *fallback* because `runningPlaybackFor` is profile-based
+  and knows nothing about the per-session engine. Defaulting it on before those three are wired would make the
+  honest declared-vs-running surfaces lie in the other direction. **Next (P3c-3 part 3): VU from the engine, loop
+  brackets in the engine block, then flip the session's running state to "SNES S-DSP" from the engine actually
+  being active and default the flag ON (with a screenshot of the flipped ARAM pane/Song Info); then the Gaussian
+  table and the PSX plan wiring.**
 
 ## 189.8 Files / insertion points
 

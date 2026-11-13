@@ -65,6 +65,9 @@ int main(int argc, char** argv) {
       std::filesystem::path((tempDir + QStringLiteral("/8cetra-gate-songinfo-%1.txt")
                                             .arg(QCoreApplication::applicationPid())).toStdWString());
   qputenv("AKSEQ_SETTINGS_FILE", QByteArray::fromStdString(settingsFile.string()));
+  // THE NATIVE S-DSP RENDERER'S EXPERIMENT FLAG (docs/189 P3c-3 part 2b): set BEFORE the fixture loads, because the
+  // engine path is chosen at load. The check below is what turns "the engine exists" into "the callback plays it".
+  qputenv("AKSEQ_SDSP_RENDER", "1");
 
   // THE SMRPG FIXTURE, the user's own import class. [A] runs without it; [B] skips cleanly without it.
   const std::string fixture = (argc > 1) ? argv[1] : "SMRPGSNES/103 In the Flower Garden.spc";
@@ -210,6 +213,16 @@ int main(int argc, char** argv) {
               !contains(sdspPcm, "refused") && !contains(sdspPcm, "peak 0,"),
           "B: the loaded engine's PCM is non-silent and inside full scale (the headroom stage)",
           sdspPcm.toStdString());
+    // AND THE LIVE CALLBACK RENDERS THROUGH IT (docs/189 P3c-3 part 2b): play, one device period through
+    // Playback::renderForDevice (the WASAPI callback's own entry), then pause and stop. The check requires audible
+    // PCM, a playhead that moved, and a stop that lands back at zero — the transport the Player owned.
+    const QString sdspCallback = window.sdspCallbackReportForCheck();
+    std::printf("  %s\n", qPrintable(sdspCallback));
+    check(contains(sdspCallback, "sdsp callback:") && !contains(sdspCallback, "not active") &&
+              !contains(sdspCallback, "no engine") && !contains(sdspCallback, "peak 0,") &&
+              contains(sdspCallback, "tick after stop 0"),
+          "B: the live callback renders the S-DSP engine, the playhead moves and stop lands at zero",
+          sdspCallback.toStdString());
 
     const QString smrpg = window.songInfoForCheck();
     check(contains(smrpg, "driver=smrpg"),

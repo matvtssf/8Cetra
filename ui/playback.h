@@ -586,6 +586,11 @@ void triggerMetronomeClick(int sound);
   // the route is verified on the real song before it is made audible.
   [[nodiscard]] bool hasSdspEngineForCheck() const noexcept { return sdspEngine_ != nullptr; }
   bool renderSdspForCheck(std::int16_t* interleaved, std::size_t frames);
+  // WHETHER THE LIVE CALLBACK IS RENDERING THROUGH THE ENGINE (docs/189 P3c-3 part 2b): enabled at load from the
+  // `AKSEQ_SDSP_RENDER` experiment flag, and only when the engine actually built. False keeps the Player path.
+  [[nodiscard]] bool sdspRendererActiveForCheck() const noexcept {
+    return sdspRendererActive_.load(std::memory_order_relaxed);
+  }
 
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)
@@ -782,7 +787,13 @@ void triggerMetronomeClick(int sound);
   void startAudio();
   // THE ENGINE IS BUILT FROM THE DOCUMENT ARGUMENT (the caller's own sequence), not from the bridged playback
   // copy: the hub projection dispatches on the DOCUMENT's source family, exactly as the session probe does.
-  void buildSdspEngine(const akseq::codec::akao::Sequence& seq);
+  void buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame);
+  // THE LIVE ENGINE BLOCK (docs/189 P3c-3 part 2b): render one device period through the engine, applying the
+  // pending seek request and the loop wrap, and mixing the metronome/audition the Player path mixes. Returns
+  // false only for a buffer larger than the engine scratch (a NAMED fall-through to the Player for that buffer).
+  bool renderSdspBlock(std::int16_t* interleaved, std::size_t frames);
+  void sdspSeekToFrame(std::uint64_t frame);
+  [[nodiscard]] std::uint64_t sdspFrameAtTick(std::int32_t tick) const;
   void stopAudio();
   // True when a real device callback is running. The UI-side request methods must NOT call
   // Player::render when it is: the callback is already inside render on the device thread and Player is
@@ -883,7 +894,13 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
   std::unique_ptr<akseq::play::SdspEngine> sdspEngine_;  // built at load when the session has SPC material
-  std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it since the last load/seek
+  std::uint64_t sdspEngineFrames_ = 0;                  // frames rendered through it (render thread only)
+  std::atomic<bool> sdspRendererActive_{false};         // the live callback renders the engine, not the Player
+  std::atomic<std::int64_t> sdspFrames_{0};             // UI-thread mirror of sdspEngineFrames_
+  std::atomic<std::int32_t> sdspSeekTick_{-1};          // a seek request the render thread applies, like the Player's
+  std::vector<float> sdspScratchLeft_;                  // scratch for one device period (no allocation in the callback)
+  std::vector<float> sdspScratchRight_;
+  std::vector<std::int16_t> sdspScratchInterleaved_;
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

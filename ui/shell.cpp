@@ -6782,6 +6782,30 @@ QString MainWindow::renderSdspPcmForCheck() {
       .arg(rms);
 }
 
+// THE LIVE CALLBACK'S ENGINE PATH, DRIVEN (docs/189 P3c-3 part 2b). Plays, renders one device period through
+// Playback::renderForDevice (the same entry the WASAPI callback calls), reports peak and the engine's playhead, then
+// pauses, stops and reports where the stop landed — so the check covers audio, position and rewind together.
+QString MainWindow::sdspCallbackReportForCheck() {
+  if (!playback_.hasSdspEngineForCheck()) return QStringLiteral("sdsp callback: no engine built");
+  if (!playback_.sdspRendererActiveForCheck()) return QStringLiteral("sdsp callback: engine path not active");
+  playback_.play();
+  constexpr std::size_t kFrames = 4410;
+  std::vector<std::int16_t> pcm(kFrames * 2, 0);
+  playback_.renderForDevice(pcm.data(), kFrames);
+  int peak = 0;
+  for (const std::int16_t value : pcm) peak = std::max(peak, std::abs(static_cast<int>(value)));
+  const std::int32_t tickAfterPlay = playback_.currentTick();
+  playback_.pause();
+  playback_.stop();
+  std::vector<std::int16_t> stoppedPcm(kFrames * 2, 0);
+  playback_.renderForDevice(stoppedPcm.data(), kFrames);
+  const std::int32_t tickAfterStop = playback_.currentTick();
+  return QStringLiteral("sdsp callback: peak %1, tick %2, tick after stop %3")
+      .arg(peak)
+      .arg(tickAfterPlay)
+      .arg(tickAfterStop);
+}
+
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
 //

@@ -1319,6 +1319,10 @@ class MainWindow : public QMainWindow {
   // live callback will read, built at load through the one hub dispatch; the check proves the route on the real
   // document and that the output stays inside full scale (the headroom/saturation stage).
   QString renderSdspPcmForCheck();
+  // DRIVE THE LIVE CALLBACK'S ENGINE PATH (docs/189 P3c-3 part 2b): play, render one device period through
+  // `Playback::renderForDevice`, report peak/tick, then pause/stop and report the landing tick. The `AKSEQ_SDSP_RENDER`
+  // experiment flag is set by the check BEFORE it loads the fixture.
+  QString sdspCallbackReportForCheck();
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;
