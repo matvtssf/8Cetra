@@ -59,7 +59,7 @@ cancels it. `gate_song_info` 31/31 PASS (`sdsp callback: peak 24500, tick 19, pa
 0`), `hub_planner` 186/186, selftests 20/20. Packaged `dist\8Cetra-60e32fd3-win64.zip` SHA256 `D642867C…FFE4C`;
 packaged exe verified (ui-strings PASS, Song Info screenshot byte-identical to the previous package's).
 **2026-11-13 21:30:** the S-DSP **4-point Gaussian resampler** replaces linear interpolation: `chip::snes::SdspGaussian` with the documented 512-entry table (SnesLab "S-DSP/Gaussian Filter", attributed to fullsnes; values cross-checked in test: 0, 58, 370, 374, 969, 1305; kernel (255-p, 511-p, 256+p, p) over [i-1..i+2] >>11). Engine PCM peak 31083 -> 29711, callback peak 24500 -> 23433. `test_sdsp_gaussian` 14/14, `hub_planner` 186/186, `gate_song_info` 31/31, selftests 20/20. Named gap: the kernel is evaluated on the host clock at the fractional position, not the chip's 32 kHz sample pipeline. **Next: pitch modulation/noise, then the PSX plan-equivalence audit and P4/P5.**
-Packaged: `dist\8Cetra-49d44d6b-win64.zip` SHA256 `29638C60…0FE0B5E`; the packaged exe verified directly (ui-strings
+Packaged (latest): `dist\8Cetra-bf86503f-win64.zip` SHA256 `8B7ED346…94F73E` (gaussian resampler); earlier `dist\8Cetra-49d44d6b-win64.zip` SHA256 `29638C60…0FE0B5E`; the packaged exe verified directly (ui-strings
 PASS, Song Info screenshot byte-identical to the build tree's, "ARAM SNES S-DSP 57K / 64K (89%)"); full ctest
 249/250 with only the pre-existing `driver_fit` red.
 

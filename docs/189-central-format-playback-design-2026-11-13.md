@@ -497,6 +497,11 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   the chip's 32 kHz sample pipeline (the chip's counter phase is approximated); that is stated in the chip header.
   **Next: pitch modulation/noise (the remaining S-DSP sound features), then the PSX plan-equivalence audit and the
   other non-PSX engines (P4/P5).**
+  **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in ui/", isolated
+  verification), **`dist\8Cetra-bf86503f-win64.zip`** SHA256
+  `8B7ED3467DA96963B4C717709F14B1F993573137E69B14C9DE942EE5EA94F73E`; the packaged exe verified directly
+  (ui-strings PASS en/ja; its Song Info screenshot is byte-identical (`615289EA…`) to the previous package's — the
+  resampler changes sound, not the pane).
 
 ## 189.8 Files / insertion points
 
