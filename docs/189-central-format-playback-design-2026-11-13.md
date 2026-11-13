@@ -343,6 +343,31 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   cases, and the full path "ARAM entry → engine → non-silent PCM". **Next: P3c-3** — the 4-point Gaussian
   interpolation table (research first; the repo has no measured S-DSP table yet), then the session wiring that
   hands a `.spc` snapshot to this reader for SFC output targets.
+- **2026-11-13 15:00 — FULL VERIFICATION ROUND + a packaged dist.** The whole bar, run on the tree at commit
+  `b3759c4c` (which includes another session's concurrent commit):
+  * **ctest: 250 tests, 249 passed, 1 failed = `driver_fit`** — the PRE-EXISTING red documented in STATE since
+    `e71107bb` (FF4 EXPORT fallback drum naming, docs/175 item 5), outside this rework. Two reds found by the
+    first run were fixed: `n64_playback` (my own P2a/P2d contract change — updated deliberately to the new HUB0
+    contract, commit `1ba1962b`) and `generated_provenance` (nine stale generator stamps left by the
+    library-consolidation commit `5b73c156`, whose check-in row is gone; re-stamped with the checker's own
+    `--write` workflow, commit `cc7f6ae8`, diff exactly the nine `GENERATED-PROVENANCE` lines, content
+    untouched because regenerating content needs fixtures the repo must not contain). N64 fixture gates run with
+    `AKSEQ_N64_DIR` set: **6/6 passed** (`n64_locate`, `n64_set`, `n64_sfx`, `n64_playback`, `n64_usf`,
+    `n64_dispatch`), including the real-ROM renders.
+  * **20/20 selftest invocations PASS, 0 failed, 0 skipped** (`tools/selftests_all.ps1`).
+  * **`--ui-strings`: 344/344 resolved PASS in en and ja**.
+  * **`tools/package_dist.ps1 -BuildDir build-ui`: PASS** — "build clean, zero warnings in ui/", sources stable
+    across the build, isolated-package verification (edit selftest PASS, ui selftest PASS, 344/344 strings twice,
+    instrument catalogue exit 0); promoted `dist\8Cetra` and zipped `dist\8Cetra-b3759c4c-win64.zip`, SHA256
+    `E3DC9151179D6639E0C416D74457CC10F272A0CF72206DFD3BCC27DC74FA6E5C`.
+  * **The packaged binary verified directly** (`dist\8Cetra\8Cetra.exe`, the exe the user runs, AGENTS §5):
+    `--ui-strings` PASS en+ja, and a Song Info screenshot of the PACKAGED exe
+    (`scratch/hub-rework/dist-songinfo-card.png`) is byte-identical (sha256 `3393d071…`) to the build-tree
+    screenshot: the memory card reads **"PS1 SPU SAMPLE MEMORY (ARAM)"** with owner **"PS1 SPU — fallback for
+    SNES S-DSP (renderer not built)"** over 10 KiB / 512 KiB — i.e. the honest declared-vs-running state is what
+    the shipped build shows.
+  **Next: P3c-3** (the 4-point Gaussian interpolation table, research first) and the session wiring that selects
+  this engine for SFC output targets; then the P2 playback-of-plan wiring for the PSX renderer.
 
 ## 189.8 Files / insertion points
 

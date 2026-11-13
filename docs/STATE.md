@@ -15,12 +15,22 @@ and then relaying to the output drivers which are not all playstation" — is de
 docs/158 §158.9 restating the hub decision. Landed and pushed so far: docs/189 + §158.9 (`82aabd1b`), **P0a**
 `config::PlaybackProfile` + `runningPlaybackFor` declared-vs-running (`7758db30`), **P0b** the Song Info memory
 card answering "whose number is this?" with the named PS1 SPU fallback (`ac157e94`), **P0c** the ARAM limit and
-pane/report labels taken from the running playback engine (`65203ad9`). The visible interim state is deliberate and
-named: an SFC/N64/IT target session shows the PS1 SPU **fallback's** real 512 KiB labelled "PS1 SPU" (with the
-declared engine beside it in Song Info) until that engine's renderer exists (P3/P5). Affected checks green:
-`gate_song_info` (new ff4/N64 playback-unit assertions), `ffx_hardening`, `driver_registry`,
-`player_dynamic_alloc`; the app rebuilt and an ARAM-pane screenshot inspected. **Next: P1, the `play::Renderer`
-boundary** (docs/189 §189.5/§189.7).
+pane/report labels taken from the running playback engine (`65203ad9`), **P1a** the reverb/echo unit follows the
+OUTPUT driver's profile (`72ba2e2f`), **P2a–P2e** hub schema v1 program timeline (`6bcd5e7d`),
+`play::scheduleFromHub` target-neutral plan (`fbf9492e`), one `hub::projectDocument` family dispatch + corrected
+HUB0 refusals (`8d3ee509`), and the gate-verified plan readback (`69aa76c6`), and **P3a–P3c-2** the first native
+non-PSX renderer: `play::SdspEngine` over the central plan (`0fefcbcf`), its echo/pan/measured-GAIN-release/steal
+stage (`b20118f7`), the measured-law `chip::SdspEnvelope` (`3cbecdda`) and the DIR/ARAM reader (`5d1953ad`).
+The visible interim state is deliberate and named: an SFC/N64/IT target session shows the PS1 SPU **fallback's**
+real 512 KiB labelled "PS1 SPU" with "declared: SNES S-DSP (renderer not built)" beside it until that engine's
+renderer is selected by the session (the engine core now exists; wiring is P3c-3). **Verification 2026-11-13
+15:00** at `b3759c4c`: ctest 249/250 (the one red is the pre-existing `driver_fit`, docs/175 item 5; two other
+reds found and fixed: n64_playback's HUB0 contract and nine stale generated-header stamps), 20/20 selftests,
+ui-strings 344/344 en+ja, and `tools/package_dist.ps1 -BuildDir build-ui` PASS (zero ui warnings; packaged
+`dist\8Cetra` and `dist\8Cetra-b3759c4c-win64.zip`, SHA256 `E3DC91…6E5C`; the packaged exe verified directly —
+ui-strings PASS and its Song Info screenshot byte-identical to the build tree's). **Next: P3c-3** — the Gaussian
+interpolation table (research first), the SFC session wiring that selects the S-DSP engine, then the PSX plan
+wiring and P4/P5.
 
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
