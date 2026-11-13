@@ -13053,6 +13053,17 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
                                                 effect.title, effect.index, effect.address,
                                                 effect.length, effect.addressIsAram, effect.verified));
     }
+  } else if (lufiaRomVersion_ >= 0) {
+    const auto effects = akseq::codec::snes::listLufiaRomSoundEffects(romBytes_);
+    if (effects.ok()) {
+      for (const auto& effect : *effects) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "Sound Effect %02X", effect.index);
+        catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect, buf,
+                                                  effect.index, effect.aramAddress, 0,
+                                                  true, true));
+      }
+    }
   } else if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
     // THE N-SPC CARTRIDGES' EFFECTS COME FROM THE DRIVER'S OWN TABLES (docs/132 §9.2). The façade
     // answers both games that have them — Super Mario World's two sequence sets and the Quintet
@@ -14017,11 +14028,13 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    if (lufiaRomVersion_ >= 0 && !snesEffect) {
-      auto image = akseq::codec::snes::buildLufiaSpcFromRom(
-          romBytes_, snesSongs_[static_cast<std::size_t>(snesIndex)].index);
+    if (lufiaRomVersion_ >= 0) {
+      auto image = snesEffect
+                       ? akseq::codec::snes::buildLufiaSfxSpcFromRom(romBytes_, snesIndex)
+                       : akseq::codec::snes::buildLufiaSpcFromRom(
+                             romBytes_, snesSongs_[static_cast<std::size_t>(snesIndex)].index);
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
-                                               false)) {
+                                               snesEffect)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -20785,7 +20798,8 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
     return false;
   }
   snes::LufiaSong song = std::move(decoded.value);
-  const std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  if (title.empty()) title = song.songName;
   const std::string driverId = snes::lufiaVersionId(song.version);
 
   // ---- THE BANK, from the snapshot's DIR page and DSP/header registers (docs/179) -------------------
@@ -22876,6 +22890,22 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
   // synthesised snapshot carries the bank at ARAM $3300 and a fabricated V4 header whose track pointer
   // resolves to the effect stream at $2424, so the SAME BSGAME decoder walks it and the slot-keyed bank
   // carries the resident DIR slots — no new decoder and no second open path.
+  if (lufiaRomVersion_ >= 0) {
+    auto image = akseq::codec::snes::buildLufiaSfxSpcFromRom(romBytes_, sfxIndex);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Lufia SFX: %1").arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "Sound Effect %02X", sfxIndex);
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    const bool opened = openSpcBytes(*image, error, QString::fromUtf8(buf),
+                                     /*replaceBank=*/false, /*fromRom=*/true);
+    if (opened) activeSnesSongIndex_ = -1;
+    return opened;
+  }
   if (rdRomMode_) {
     std::string detail;
     auto image = akseq::codec::snes::buildRdSfxSpcFromRom(romBytes_, sfxIndex, &detail);

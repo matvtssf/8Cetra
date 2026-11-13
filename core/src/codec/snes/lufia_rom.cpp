@@ -337,14 +337,12 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSpcFromRom(
   const std::size_t payloadLen = std::min<std::size_t>(dec.size() - 2, 0x10000 - 0x4400);
   std::memcpy(aram.data() + 0x4400, dec.data() + 2, payloadLen);
 
-  // 3. Load resident samples 0..6 plus song samples from S2C +0x30..+0x4F into DIR=$0200, instr=$08D2
-  std::uint16_t aramCursor = static_cast<std::uint16_t>(0x4400u + payloadLen);
-  aramCursor = static_cast<std::uint16_t>((aramCursor + 0xFFu) & ~0xFFu);
-  if (aramCursor < 0x5800u) aramCursor = 0x5800u;
+  // 3. Load resident samples 0..31 into slots 0..31, plus song samples from S2C +0x30..+0x4F into slots 0x20+
+  std::uint16_t aramCursor = 0x5800u;
 
-  auto loadSampleSlot = [&](std::uint8_t sid) {
-    const std::uint8_t masked = static_cast<std::uint8_t>(sid & 0x7Fu);
-    if (masked >= 57) return;
+  auto loadSampleSlot = [&](std::uint8_t targetSlot, std::uint8_t sampleId) {
+    const std::uint8_t masked = static_cast<std::uint8_t>(sampleId & 0x7Fu);
+    if (masked >= 57 || targetSlot >= 64) return;
     const std::size_t ep = info.sampleTableOffset + static_cast<std::size_t>(masked) * 3u;
     if (ep + 3 > rom.size()) return;
     const std::uint32_t srel = static_cast<std::uint32_t>(rom[ep]) |
@@ -354,9 +352,9 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSpcFromRom(
     if (sfoff + 8 > rom.size()) return;
     const std::uint16_t brrLen = readLe16(rom, sfoff);
     const std::uint16_t loopOff = readLe16(rom, sfoff + 2);
-    std::memcpy(aram.data() + 0x08D2 + masked * 4, rom.data() + sfoff + 4, 4);
-    writeLe16(aram.data() + 0x0200 + masked * 4, aramCursor);
-    writeLe16(aram.data() + 0x0200 + masked * 4 + 2,
+    std::memcpy(aram.data() + 0x08D2 + targetSlot * 4, rom.data() + sfoff + 4, 4);
+    writeLe16(aram.data() + 0x0200 + targetSlot * 4, aramCursor);
+    writeLe16(aram.data() + 0x0200 + targetSlot * 4 + 2,
               static_cast<std::uint16_t>(aramCursor + loopOff));
     if (brrLen > 0 && sfoff + 8 + brrLen <= rom.size() &&
         static_cast<std::size_t>(aramCursor) + brrLen <= 0x10000u) {
@@ -365,11 +363,168 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSpcFromRom(
     }
   };
 
-  for (std::uint8_t sid = 0; sid < 7; ++sid) loadSampleSlot(sid);
+  for (std::uint8_t sid = 0; sid < 32; ++sid) loadSampleSlot(sid, sid);
   for (int k = 0; k < 32; ++k) {
     const std::uint8_t sid = aram[0x4430 + k];
     if (sid == 0xFF) break;
-    loadSampleSlot(sid);
+    loadSampleSlot(static_cast<std::uint8_t>(0x20 + k), sid);
+  }
+  dsp[0x5D] = 0x02;
+  return {buildSpcContainer(aram, dsp, 0x356E), {}};
+}
+
+base::Result<std::vector<LufiaRomSfxEntry>> listLufiaRomSoundEffects(
+    std::span<const std::uint8_t> romBytes) {
+  const LufiaRomInfo info = probeLufiaRom(romBytes);
+  if (info.version == LufiaVersion::Unknown) {
+    return {{},
+            {base::Code::BadSignature,
+             "not a recognized Lufia 1/2 (Estpolis Denki 1/2) SNES ROM"}};
+  }
+  const auto rom = romBytes.subspan(info.headerOffset);
+  std::vector<LufiaRomSfxEntry> out;
+
+  if (info.version == LufiaVersion::Lufia1) {
+    constexpr std::uint32_t kSfxAramBase = 0x05E8u;
+    constexpr std::uint32_t kDelta = 0x1000u - kSfxAramBase;
+    if (info.driverRomOffset < kDelta) return {std::move(out), {}};
+    const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
+    for (int i = 0; i < 64; ++i) {
+      const std::uint16_t off = readLe16(rom, sfxRomBase + static_cast<std::size_t>(i) * 2u);
+      if (off >= 0x0080u && kSfxAramBase + off < 0x1000u) {
+        out.push_back(LufiaRomSfxEntry{i, static_cast<std::uint16_t>(kSfxAramBase + off)});
+      }
+    }
+  } else {
+    constexpr std::uint32_t kSfxAramBase = 0x09D2u;
+    constexpr std::uint32_t kDelta = 0x3500u - kSfxAramBase;
+    if (info.driverRomOffset < kDelta) return {std::move(out), {}};
+    const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
+    for (int i = 0; i < 143; ++i) {
+      const std::uint16_t off = readLe16(rom, sfxRomBase + static_cast<std::size_t>(i) * 2u);
+      if (off >= 0x011Eu && kSfxAramBase + off < 0x3500u) {
+        out.push_back(LufiaRomSfxEntry{i, static_cast<std::uint16_t>(kSfxAramBase + off)});
+      }
+    }
+  }
+  return {std::move(out), {}};
+}
+
+base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
+    std::span<const std::uint8_t> romBytes, int sfxIndex) {
+  const LufiaRomInfo info = probeLufiaRom(romBytes);
+  if (info.version == LufiaVersion::Unknown) {
+    return {{},
+            {base::Code::BadSignature,
+             "not a recognized Lufia 1/2 (Estpolis Denki 1/2) SNES ROM"}};
+  }
+  const auto list = listLufiaRomSoundEffects(romBytes);
+  if (!list.ok()) return {{}, list.error};
+  std::uint16_t targetAram = 0;
+  bool found = false;
+  for (const auto& e : *list) {
+    if (e.index == sfxIndex) {
+      targetAram = e.aramAddress;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return {{}, {base::Code::TrackOutOfRange, "Lufia SFX index out of range"}};
+
+  const auto rom = romBytes.subspan(info.headerOffset);
+  std::vector<std::uint8_t> aram(0x10000, 0);
+  std::vector<std::uint8_t> dsp(0x80, 0);
+  dsp[0x0C] = 0x7F;
+  dsp[0x1C] = 0x7F;
+  dsp[0x6C] = 0x20;
+
+  if (info.version == LufiaVersion::Lufia1) {
+    constexpr std::uint32_t kSfxAramBase = 0x05E8u;
+    constexpr std::uint32_t kDelta = 0x1000u - kSfxAramBase;
+    const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
+    std::memcpy(aram.data() + 0x1000, rom.data() + info.driverRomOffset, 0x1000);
+
+    // Copy SFX stream to $2850 and wrap in a minimal SFC header at $2800.
+    const std::size_t srcOff = sfxRomBase + (targetAram - kSfxAramBase);
+    const std::size_t copyLen = std::min<std::size_t>(0x0A00u, (info.driverRomOffset + 0x1000u) - srcOff);
+    std::memcpy(aram.data() + 0x2850, rom.data() + srcOff, copyLen);
+
+    aram[0x2800] = 'S';
+    aram[0x2801] = 'F';
+    aram[0x2802] = 'C';
+    aram[0x2803] = 0x3C;
+    std::memcpy(aram.data() + 0x2804, "SFX         ", 12);
+    std::memset(aram.data() + 0x2810, 0xFF, 8);
+    aram[0x2810] = 0x00;
+    writeLe16(aram.data() + 0x2820, 0x2840);  // playlist at $2840
+    writeLe16(aram.data() + 0x2840, 0x2850);  // section 0 -> $2850
+    writeLe16(aram.data() + 0x2842, 0x0000);  // end of playlist
+
+    std::uint16_t aramCursor = 0x6200;
+    for (int s = 0; s < 64; ++s) {
+      const std::size_t sp = info.sampleTableOffset + static_cast<std::size_t>(s) * 3u;
+      if (sp + 3 > rom.size()) break;
+      const std::uint8_t b0 = rom[sp], b1 = rom[sp + 1], b2 = rom[sp + 2];
+      if (b2 < 0x09 || b2 > 0x1F || (b1 & 0x80u) == 0) break;
+      const std::size_t sfoff =
+          (static_cast<std::size_t>(b2 & 0x7Fu) << 15) |
+          (static_cast<std::size_t>(b1 & 0x7Fu) << 8) | b0;
+      if (sfoff + 8 > rom.size()) break;
+      const std::uint16_t brrLen = readLe16(rom, sfoff);
+      const std::uint16_t loopOff = readLe16(rom, sfoff + 2);
+      std::memcpy(aram.data() + 0x6100 + s * 4, rom.data() + sfoff + 4, 4);
+      writeLe16(aram.data() + 0x6000 + s * 4, aramCursor);
+      writeLe16(aram.data() + 0x6000 + s * 4 + 2, static_cast<std::uint16_t>(aramCursor + loopOff));
+      if (brrLen > 0 && sfoff + 8 + brrLen <= rom.size() &&
+          static_cast<std::size_t>(aramCursor) + brrLen <= 0x10000u) {
+        std::memcpy(aram.data() + aramCursor, rom.data() + sfoff + 8, brrLen);
+        aramCursor = static_cast<std::uint16_t>(aramCursor + brrLen);
+      }
+    }
+    dsp[0x5D] = 0x60;
+    return {buildSpcContainer(aram, dsp, 0x16C3), {}};
+  }
+
+  // Lufia 2 SFX
+  constexpr std::uint32_t kSfxAramBase = 0x09D2u;
+  constexpr std::uint32_t kDelta = 0x3500u - kSfxAramBase;
+  const std::size_t sfxRomBase = info.driverRomOffset - kDelta;
+  std::memcpy(aram.data() + 0x3500, rom.data() + info.driverRomOffset, 0xF00);
+
+  const std::size_t srcOff = sfxRomBase + (targetAram - kSfxAramBase);
+  const std::size_t copyLen = std::min<std::size_t>(0x1000u, info.driverRomOffset - srcOff);
+  std::memcpy(aram.data() + 0x4460, rom.data() + srcOff, copyLen);
+
+  aram[0x4400] = 'S';
+  aram[0x4401] = '2';
+  aram[0x4402] = 'C';
+  aram[0x4403] = 0x3C;
+  std::memcpy(aram.data() + 0x4404, "SFX         ", 12);
+  std::memset(aram.data() + 0x4410, 0xFF, 8);
+  aram[0x4410] = 0x00;
+  writeLe16(aram.data() + 0x4420, 0x0050);  // playlist at $4450
+  writeLe16(aram.data() + 0x4450, 0x0060);  // section 0 -> $4460
+  writeLe16(aram.data() + 0x4452, 0x0000);  // end of playlist
+
+  std::uint16_t aramCursor = 0x5800u;
+  for (std::uint8_t sid = 0; sid < 32; ++sid) {
+    const std::size_t ep = info.sampleTableOffset + static_cast<std::size_t>(sid) * 3u;
+    if (ep + 3 > rom.size()) break;
+    const std::uint32_t srel = static_cast<std::uint32_t>(rom[ep]) |
+                               (static_cast<std::uint32_t>(rom[ep + 1]) << 8) |
+                               (static_cast<std::uint32_t>(rom[ep + 2]) << 16);
+    const std::size_t sfoff = info.sampleTableOffset + srel;
+    if (sfoff + 8 > rom.size()) break;
+    const std::uint16_t brrLen = readLe16(rom, sfoff);
+    const std::uint16_t loopOff = readLe16(rom, sfoff + 2);
+    std::memcpy(aram.data() + 0x08D2 + sid * 4, rom.data() + sfoff + 4, 4);
+    writeLe16(aram.data() + 0x0200 + sid * 4, aramCursor);
+    writeLe16(aram.data() + 0x0200 + sid * 4 + 2, static_cast<std::uint16_t>(aramCursor + loopOff));
+    if (brrLen > 0 && sfoff + 8 + brrLen <= rom.size() &&
+        static_cast<std::size_t>(aramCursor) + brrLen <= 0x10000u) {
+      std::memcpy(aram.data() + aramCursor, rom.data() + sfoff + 8, brrLen);
+      aramCursor = static_cast<std::uint16_t>(aramCursor + brrLen);
+    }
   }
   dsp[0x5D] = 0x02;
   return {buildSpcContainer(aram, dsp, 0x356E), {}};

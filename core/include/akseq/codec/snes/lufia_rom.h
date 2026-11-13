@@ -22,6 +22,11 @@ struct LufiaRomSongEntry {
   std::string title;
 };
 
+struct LufiaRomSfxEntry {
+  int index = 0;
+  std::uint16_t aramAddress = 0;
+};
+
 struct LufiaRomInfo {
   LufiaVersion version = LufiaVersion::Unknown;
   std::size_t headerOffset = 0;
@@ -38,6 +43,12 @@ struct LufiaRomInfo {
 
 [[nodiscard]] base::Result<std::vector<std::uint8_t>> buildLufiaSpcFromRom(
     std::span<const std::uint8_t> romBytes, int songIndex);
+
+[[nodiscard]] base::Result<std::vector<LufiaRomSfxEntry>> listLufiaRomSoundEffects(
+    std::span<const std::uint8_t> romBytes);
+
+[[nodiscard]] base::Result<std::vector<std::uint8_t>> buildLufiaSfxSpcFromRom(
+    std::span<const std::uint8_t> romBytes, int sfxIndex);
 
 }  // namespace akseq::codec::snes
 

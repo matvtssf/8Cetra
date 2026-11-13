@@ -4461,7 +4461,7 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
       ++skipped;
       return -1;
     }
-    const BrrStream decoded = decodeBrr(aram.subspan(start, bound - start));
+    const BrrStream decoded = decodeBrr(aram.subspan(start));
     if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
       ++skipped;
       return -1;

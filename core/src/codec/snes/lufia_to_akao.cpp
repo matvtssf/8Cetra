@@ -359,19 +359,33 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         }
         case 0xFF: {
           if (ev.operandBytes >= 2) {
-            const std::uint8_t dur = ev.raw[0];
-            const std::uint8_t sub = ev.raw[1];
-            if (sub == 0x03 || sub == 0x04) {
+            const std::uint8_t sub = ev.raw[0];
+            const std::uint8_t arg = ev.raw[1];
+            if (sub == 0x00) {
+              out.sequence.snesEcho.present = true;
+              out.sequence.snesEcho.delay = static_cast<std::uint8_t>(arg & 0x0Fu);
+            } else if (sub == 0x01) {
+              out.sequence.snesEcho.present = true;
+              out.sequence.snesEcho.feedback = arg;
+            } else if (sub == 0x02) {
+              out.sequence.snesEcho.present = true;
+            } else if (sub == 0x03 || sub == 0x04) {
               Event rev;
               rev.tick = tick;
               rev.opcode = (sub == 0x03) ? 0xC2 : 0xC3;
               rev.category = Category::Control;
               rev.mnemonic = (sub == 0x03) ? "ReverbOn" : "ReverbOff";
               dst.events.push_back(std::move(rev));
-            }
-            if (dur > 0) {
-              pushSplitSpan(dst, tick, dur, 0, true, false, currentOctave);
-              ++restsEmitted;
+              if (sub == 0x03) {
+                out.sequence.snesEcho.present = true;
+                out.sequence.snesEcho.enabled = true;
+                out.sequence.snesEcho.routingMask |= static_cast<std::uint8_t>(1u << tr);
+              }
+            } else if ((isL2 && (sub == 0x0D || sub == 0x0E || sub == 0x0F)) ||
+                       (!isL2 && (sub == 0x0F || sub == 0x10 || sub == 0x16))) {
+              out.sequence.snesEcho.present = true;
+              const std::uint8_t vol = static_cast<std::uint8_t>(std::min<int>(arg & 0x7F, 127));
+              if (vol > out.sequence.snesEcho.volume) out.sequence.snesEcho.volume = vol;
             }
           }
           break;
@@ -437,10 +451,13 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
     dst.endTick = tick;
   }
 
-  if (landed.snesEcho.present && landed.snesEcho.enabled && landed.snesEcho.delay > 0) {
-    const chip::PsxReverbChoice choice =
-        chip::psxReverbFromEchoDelay(0, static_cast<double>(landed.snesEcho.delay) * 16.0);
-    out.sequence.reverbType = static_cast<std::uint16_t>(choice.reverbType);
+  if (out.sequence.snesEcho.present && out.sequence.snesEcho.enabled) {
+    if (out.sequence.snesEcho.volume == 0) out.sequence.snesEcho.volume = 0x40;
+    if (out.sequence.snesEcho.delay > 0) {
+      const chip::PsxReverbChoice choice =
+          chip::psxReverbFromEchoDelay(0, static_cast<double>(out.sequence.snesEcho.delay) * 16.0);
+      out.sequence.reverbType = static_cast<std::uint16_t>(choice.reverbType);
+    }
   }
 
   out.tally.push_back("lufiaToAkao: notes=" + std::to_string(notesEmitted) +

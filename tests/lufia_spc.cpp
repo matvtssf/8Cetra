@@ -238,6 +238,51 @@ int main() {
     }
   }
 
+  // Verify L2 song BRR decoding (overlapping DIR slots 0x20+) and 0xFF echo cues on 101 Time of Judgement.spc.
+  {
+    const fs::path l2Sample = l2Dir / "101 Time of Judgement.spc";
+    if (fs::exists(l2Sample)) {
+      const auto bytes = readFileBytes(l2Sample);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: decodeLufiaSpc failed for 101 Time of Judgement.spc\n");
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      if (!bank || bank->empty()) {
+        std::fprintf(stderr, "FAIL: buildLufiaSpcBankForImport failed for 101 Time of Judgement.spc\n");
+        return 1;
+      }
+      for (int p = 0x20; p <= 0x23; ++p) {
+        if (maps.programMap[p] < 0) {
+          std::fprintf(stderr, "FAIL: L2 song program 0x%02X unmapped (overlapping DIR truncation)\n", p);
+          return 1;
+        }
+      }
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.programMap = &maps.programMap;
+      opt.percussion = &dec.value.percussion;
+      opt.percRow = &maps.percRow;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      bool sawReverbOn = false;
+      for (const auto& tr : bridged.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xC2) sawReverbOn = true;
+        }
+      }
+      if (!bridged.sequence.snesEcho.enabled || !sawReverbOn) {
+        std::fprintf(stderr, "FAIL: L2 0xFF echo state/0xC2 cues missing (enabled=%d sawReverbOn=%d)\n",
+                     bridged.sequence.snesEcho.enabled ? 1 : 0, sawReverbOn ? 1 : 0);
+        return 1;
+      }
+    }
+  }
+
   // Verify USA + Japan ROM loading when fixture ROMs are present.
   const std::pair<fs::path, akseq::codec::snes::LufiaVersion> roms[] = {
       {l1Dir / "Lufia & the Fortress of Doom (USA).sfc", akseq::codec::snes::LufiaVersion::Lufia1},
@@ -276,6 +321,23 @@ int main() {
     if (!bank || bank->empty()) {
       std::fprintf(stderr, "FAIL: buildLufiaSpcBankForImport on synthesized ROM SPC failed for %s\n",
                    path.string().c_str());
+      return 1;
+    }
+    const auto sfx = akseq::codec::snes::listLufiaRomSoundEffects(rom);
+    if (!sfx.ok() || sfx->empty()) {
+      std::fprintf(stderr, "FAIL: listLufiaRomSoundEffects failed for %s\n", path.string().c_str());
+      return 1;
+    }
+    const auto sfxSpc = akseq::codec::snes::buildLufiaSfxSpcFromRom(rom, (*sfx)[0].index);
+    if (!sfxSpc.ok()) {
+      std::fprintf(stderr, "FAIL: buildLufiaSfxSpcFromRom failed for %s: %s\n",
+                   path.string().c_str(), sfxSpc.error.detail.c_str());
+      return 1;
+    }
+    const auto sfxDec = akseq::codec::snes::decodeLufiaSpc(*sfxSpc);
+    if (!sfxDec.ok()) {
+      std::fprintf(stderr, "FAIL: decodeLufiaSpc on synthesized ROM SFX failed for %s: %s\n",
+                   path.string().c_str(), sfxDec.error.detail.c_str());
       return 1;
     }
     ++romsChecked;
