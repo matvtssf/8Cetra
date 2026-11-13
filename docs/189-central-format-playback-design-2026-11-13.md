@@ -1085,7 +1085,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   gate's realization/export checks stay green (**100/100**). **Evidence:** build exit 0 with zero ui warnings,
   `selftests_all` 20/20. **NOT done, named:** the ADSR envelope lane and the S-DSP echo state are still not realized;
   infinite loops remain named; the SPC writers still refuse an edited document by name (Phase C). **Next: the Phase C
-  source-byte re-encoder, or the envelope lane.**
+  source-byte re-encoder, or the envelope lane. **Packaged:** `dist\8Cetra-a16a8f9d-win64.zip` SHA256
+  `6F41D3C1D295AD96912044490078B3FDAEA45EB2168170EF210F3EDBD1E2C8CC`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
