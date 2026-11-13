@@ -1216,6 +1216,19 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `CD7D9F2D6FC41A35722184E446C92A60DC5C078CCC4CBC70D69CFFEEC48C0A2F`; packaged exe verified by `--selftest-n64` PASS
   and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 22:30 — C/D: INFINITE loops are realized too — the model’s own `0xC8`/`0xCA` forever close.** An
+  infinite loop is no longer a named gap: AKAO has its own spelling for it (`0xC8 LoopStart` opened at the loop start,
+  `0xCA LoopAgain` at the loop end — the driver’s for-ever back-edge, which the Player recognises as `closesForever`, the
+  decoder implements as the return to the enclosing 0xC8, and the model’s importers/converters already emit), and
+  `hub::realizePsxSequence` now writes that pair per track with a report line naming it. No approximation is involved:
+  it is the model’s own infinite-loop form, **not** a finite count dressed up as infinite. The **projection** was taught
+  the inverse: `0xCA` sets the hub loop kind to Infinite with the end tick at the event. **Measured:** hub_planner’s
+  infinite fixture asserts 0xC8 at tick 0 and 0xCA at tick 960, the realized report line, and that projecting the
+  realized sequence back yields Infinite/endTick 960 — **hub_planner 235/235**; `psx_projection` 34/34,
+  `snes_projection` 26/26, `n64_playback` 133 checks PASS, gate **103/103**, selftests 20/20, zero ui warnings.
+  **NOT done, named:** a byte-level export test of an infinite-loop hub edit (this pins the realization + round trip;
+  the writer path writes model loop events through its generic event path).
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

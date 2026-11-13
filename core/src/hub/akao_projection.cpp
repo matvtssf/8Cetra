@@ -305,6 +305,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             const int count = event.operand & 0xFF;
             score.timing.loop.executions = count == 0 ? 256 : count;
             score.timing.loop.endTick = event.tick;
+          } else if (event.opcode == 0xCA) {
+            // 0xCA LoopAgain is the model's whole-song forever close: it makes the loop INFINITE and ends it at this
+            // event's tick (the Player's own `closesForever` reading).
+            score.timing.loop.kind = HubLoopKind::Infinite;
+            score.timing.loop.endTick = event.tick;
           }
           break;
         }

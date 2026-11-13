@@ -1001,11 +1001,30 @@ int main() {
       HubScore infinite = makeSource();
       infinite.timing.loop = HubLoop{HubLoopKind::Infinite, 0, 960, 1};
       const akseq::hub::PsxRealizeResult infiniteRealized = akseq::hub::realizePsxSequence(infinite);
-      bool infiniteNamed = false;
-      for (const std::string& line : infiniteRealized.report) {
-        if (line.find("infinite loop") != std::string::npos) infiniteNamed = true;
+      bool infLoopStart = false;
+      bool infLoopAgain = false;
+      for (const akseq::codec::akao::Event& event : infiniteRealized.sequence.tracks.front().events) {
+        if (event.opcode == 0xC8) infLoopStart = event.tick == 0;
+        if (event.opcode == 0xCA) infLoopAgain = event.tick == 960;
       }
-      check(infiniteNamed, "realize: an infinite loop is NAMED as not realized");
+      check(infLoopStart && infLoopAgain,
+            "realize: an infinite loop becomes the model's own 0xC8/0xCA forever close");
+      bool infiniteRealizedReport = false;
+      for (const std::string& line : infiniteRealized.report) {
+        if (line.find("infinite loop") != std::string::npos &&
+            line.find("0xCA LoopAgain") != std::string::npos) {
+          infiniteRealizedReport = true;
+        }
+      }
+      check(infiniteRealizedReport, "realize: the infinite loop is reported as realized");
+      // AND IT PROJECTS BACK AS INFINITE (docs/189 P2b): 0xC8 opens the loop, 0xCA closes it forever.
+      akseq::hub::DocumentProjectionOptions infiniteOptions;
+      infiniteOptions.sourceDriver = "ff7";
+      const akseq::hub::DocumentProjectionResult infiniteBack =
+          akseq::hub::projectDocument(infiniteRealized.sequence, nullptr, infiniteOptions);
+      check(infiniteBack.projected && infiniteBack.score.timing.loop.kind == HubLoopKind::Infinite &&
+                infiniteBack.score.timing.loop.endTick == 960,
+            "realize: an infinite loop round-trips through the AKAO model (0xC8/0xCA)");
     }
     // THE S-DSP ECHO STATE (docs/189 C/D): it becomes a PS1 reverb PRESET + 0xEA depth through the measured
     // `chip::psx::psxReverbFromEchoDelay` law; the feedback/FIR are named as having no PS1 equivalent.

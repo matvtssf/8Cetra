@@ -88,6 +88,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
 
   std::size_t fractionalPitches = 0;
   bool loopRealizedAny = false;
+  bool infiniteLoopRealizedAny = false;
   // ---- tracks: notes + program changes (control/effect lanes are COUNTED and NAMED, never invented) ---------------
   for (const HubTrack& hubTrack : score.tracks) {
     Track& track = sequence.tracks.emplace_back();
@@ -169,9 +170,10 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       ++result.controlPointsRealized;
     }
     // LOOP STRUCTURE (docs/189 C/D): a COUNTED loop is AKAO's `0xC8 LoopStart` .. `0xC9 LoopUntil(count)` pair, per
-    // track; the operand is the repeat count (the decoder's own law, and the Player's: "LoopStart (0xC8) .. LoopUntil
-    // (0xC9, count) repeats its body count times, PER TRACK"). An INFINITE loop is a whole-song loop the decoder
-    // expresses as a jump back to a visited address - not an inline pair - so it stays NAMED as not realized.
+    // track; the operand is the repeat count (the decoder's own law, and the Player's). An INFINITE loop is AKAO's
+    // `0xC8 LoopStart` .. `0xCA LoopAgain` pair - the model's own whole-song forever close, which the Player recognises
+    // (`closesForever`) and the decoder reproduces as the address revisit that makes a song loop. Both are realized;
+    // only a loop kind with no AKAO spelling stays NAMED.
     bool loopRealized = false;
     if (score.timing.loop.kind == HubLoopKind::Counted && score.timing.loop.endTick > score.timing.loop.startTick) {
       Event loopStart;
@@ -193,6 +195,25 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       track.events.push_back(loopUntil);
       loopRealized = true;
       loopRealizedAny = true;
+    } else if (score.timing.loop.kind == HubLoopKind::Infinite &&
+               score.timing.loop.endTick > score.timing.loop.startTick) {
+      Event loopStart;
+      loopStart.category = Category::Loop;
+      loopStart.opcode = 0xC8;
+      loopStart.mnemonic = "LoopStart";
+      loopStart.tick = score.timing.loop.startTick;
+      loopStart.operandBytes = 0;
+      Event loopAgain;
+      loopAgain.category = Category::Loop;
+      loopAgain.opcode = 0xCA;
+      loopAgain.mnemonic = "LoopAgain";
+      loopAgain.tick = score.timing.loop.endTick;
+      loopAgain.operandBytes = 0;
+      track.events.push_back(loopStart);
+      track.events.push_back(loopAgain);
+      loopRealized = true;
+      loopRealizedAny = true;
+      infiniteLoopRealizedAny = true;
     }
     // THE TYPED LANES, AS APPROXIMATIONS THAT NAME THEMSELVES (docs/189 C/D): vibrato becomes `0xB4` (delay, rate code,
     // shape) + `0xB5` (depth) at its tick. The rate code uses the measured law (`rateHz = 6.25 / code`, so
@@ -364,12 +385,17 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
                             std::to_string(score.timing.loop.executions) + " execution(s), ticks " +
                             std::to_string(score.timing.loop.startTick) + ".." +
                             std::to_string(score.timing.loop.endTick) + ") is realized as 0xC8/0xC9 per track");
+  } else if (infiniteLoopRealizedAny) {
+    result.report.push_back("psx realize: the infinite loop (ticks " +
+                            std::to_string(score.timing.loop.startTick) + ".." +
+                            std::to_string(score.timing.loop.endTick) +
+                            ") is realized as 0xC8 LoopStart / 0xCA LoopAgain per track (the model's own "
+                            "whole-song forever close)");
   } else if (score.timing.loop.kind != HubLoopKind::None) {
     result.report.push_back("psx realize: NOT realized (named): the hub's loop structure (kind " +
                             std::string(hubLoopKindName(score.timing.loop.kind)) + ", ticks " +
                             std::to_string(score.timing.loop.startTick) + ".." +
-                            std::to_string(score.timing.loop.endTick) +
-                            ") - an infinite loop is a jump the inline event model does not express");
+                            std::to_string(score.timing.loop.endTick) + ") has no AKAO spelling");
   }
   result.report.push_back("psx realize: " + std::to_string(sequence.tracks.size()) + " track(s), " +
                           std::to_string(result.notes) + " note(s), " +
