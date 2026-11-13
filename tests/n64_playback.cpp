@@ -22,11 +22,13 @@
 //       proves nothing). The sample data here is the Player's own synthetic preview bank, NOT the N64
 //       bank: the N64 bank's audibility is section [4]'s claim, not this one.
 //   [3] HUB0 dispatch (fixture-free). A project carrying the imported canonical model and the N64 source
-//       id is asked to regenerate its HUB0 payload. The N64 dispatch branch docs/168 section 168.6 item 5
-//       names does not exist yet, so the gate pins what the tree actually does: an N64 project is
-//       REFUSED BY NAME, and the same model under a PSX source id takes the PSX branch and regenerates
-//       (provenance and native-anchor round trip, two regenerations byte-identical). WITHOUT THIS: a
-//       reopened N64 project could lose its HUB0 chunk with no named reason, and nobody would notice.
+//       id is asked to regenerate its HUB0 payload. CONTRACT UPDATE (docs/189 P2d, 2026-11-13): the ONE
+//       document dispatch now routes the AKAO-tagged N64 model through the generic AKAO walk, so the project
+//       REGENERATES with its own source id as provenance; the same model under a PSX source id regenerates
+//       identically (provenance and native-anchor round trip, two regenerations byte-identical). The old
+//       refusal was the hand-written driver-id list in project_hub.cpp, which the migration removed.
+//       WITHOUT THIS: a reopened N64 project could lose its HUB0 chunk with no named reason, and nobody
+//       would notice.
 //   [4] Real SM64 render (fixture-gated). The user's US ROM (`Mario64N64/Super Mario 64 (USA).z64`,
 //       8,388,608 bytes) is probed, normalised, located with `locateSm64Set`, imported with
 //       `importN64Set` (sequences 1 and 2), and each song is rendered for 2.0 s through the real
@@ -369,7 +371,7 @@ void runHubProjectionSection() {
   // gap line deleted or reordered fails here by name (docs/168 section 168.6 item 3's accounting rule).
   {
     const std::vector<std::string> expected = {
-        "psx projection: 2 track(s), 5 note(s), 2 tempo point(s), 1 meter point(s)",
+        "psx projection: 2 track(s), 5 note(s), 2 tempo point(s), 1 meter point(s), 0 program change(s)",
         "psx projection: the AKAO source has no per-note velocity; every note carries the hub default 1.0",
         "psx projection: 0 bank articulation(s) projected as instruments/samples",
         "psx projection: NOT projected in this increment (no hub mapping yet, named rather than silently "
@@ -499,11 +501,13 @@ void runHubProjectionSection() {
   }
 
   // ---- HUB0 dispatch ------------------------------------------------------------------------------
-  // docs/168 section 168.6 item 5 names a `hub/n64_projection.h` branch in `project_hub.cpp`. It does NOT
-  // exist in this build: the regenerator dispatches on the sequence's driver and then the project's source
-  // id, and "n64" is in neither list. The gate pins the tree's actual behaviour instead of asserting a
-  // seam that is not there: an N64 project is REFUSED BY NAME; the SAME canonical model under a PSX id
-  // takes the PSX branch and regenerates deterministically with its provenance intact.
+  // CONTRACT UPDATE (docs/189 P2d / the rework's item F, 2026-11-13). The old tree refused an N64 project by
+  // name because `project_hub.cpp` carried hand-written driver-id lists and "n64" was in neither; docs/168
+  // §168.6 item 5 named a bespoke `hub/n64_projection.h` that never existed. The ONE document dispatch
+  // (`hub::projectDocument`) now routes every AKAO-tagged document - and the N64 import lands AKAO-tagged
+  // (docs/167 Q3) - through the generic AKAO walk, so the N64 project REGENERATES, with its own source id kept
+  // as provenance and the evaluated-model gaps named by the dispatch. This gate pins the NEW contract; the
+  // same payload under a PSX source id stays byte-identical to the PSX branch below.
   {
     project::Project n64Project;
     n64Project.sequence = model;
@@ -511,13 +515,20 @@ void runHubProjectionSection() {
     n64Project.sourceName = "N64 hub fixture";
     n64Project.sourceContainer = "fixture";
     n64Project.nativeAnchor = true;
-    const hub::HubRegeneration refused = hub::regenerateProjectHub(n64Project);
-    check(!refused.ok, "hub0: an N64 project is not silently exported without a hub adapter");
-    std::printf("  hub0 refusal: %s\n", refused.reason.c_str());
-    check(refused.reason ==
-              "no hub adapter can regenerate source 'n64' from a project (its import carried analysis "
-              "state a .8CT file does not store)",
-          "hub0: the refusal names the N64 source id and the missing adapter (docs/167 section 167.3.6)");
+    const hub::HubRegeneration regenerated = hub::regenerateProjectHub(n64Project);
+    check(regenerated.ok,
+          "hub0: an N64 project regenerates through the ONE document dispatch (docs/189 P2d/F): " +
+              regenerated.reason);
+    if (regenerated.ok) {
+      const std::optional<hub::HubScore> decoded = hub::hubScoreFromJson(regenerated.json);
+      check(decoded.has_value(), "hub0: the N64 payload parses through the hub reader");
+      if (decoded.has_value()) {
+        check(decoded->provenance.sourceDriver == "n64",
+              "hub0: the N64 project's own source id is the provenance of its HUB0 payload");
+        checkEq(static_cast<long long>(decoded->tracks.size()), 2,
+                "hub0: both N64 tracks are in the regenerated payload");
+      }
+    }
 
     n64Project.sourceDriver = "ff7";
     const hub::HubRegeneration first = hub::regenerateProjectHub(n64Project);
