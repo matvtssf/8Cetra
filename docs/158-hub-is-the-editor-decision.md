@@ -394,6 +394,9 @@ six S-DSP families active, `play::Renderer` boundary, declared-vs-running surfac
 renders), and the PS1 native anchors are proven note-for-note equal to the plan (ff7/ff8/ff9) with the packaged build
 verified on the shipped exe. The EDITOR and WRITER halves are NOT migrated and are not claimed: the editor still
 edits the decoded model for most views, and every `OutputDriver::encode` still takes the native anchor. The input
-CONTRACT now HAS a hub carrier (`ImportedSong::hubScore`, filled by `driver::attachHubProjection`) and the N64
-adoption funnel fills it (docs/189 item A started, `--selftest-n64` asserts it); the other shell-routed open paths do
-not fill it yet. This paragraph exists so a reader of §158.9 cannot mistake the destination for the shipped state.
+CONTRACT now HAS a hub carrier (`ImportedSong::hubScore`, filled by `driver::attachHubProjection`) and the shell keeps
+a session projection refreshed from the common open/edit funnel, so EVERY open route now carries the hub (gate-asserted
+per family; Lufia refused by name; docs/189 item A input side). The planner's fidelity ledger is computed for every
+open session against the selected writer with its audit enforced (docs/189 item C first consumer), but the ledger is
+REPORTED, not consumed: no writer bakes from a planned score yet. This paragraph exists so a reader of §158.9 cannot
+mistake the destination for the shipped state.
