@@ -9,6 +9,8 @@
 #include "akseq/hub/psx_realize.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/chip/psx_reverb.h"
+#include "akseq/chip/spu_adsr.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/hub_schedule.h"
@@ -871,11 +873,13 @@ int main() {
     const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(source);
     check(realized.ok, "realize: the hub becomes an AKAO sequence");
     check(realized.notes == 2, "realize: every hub note is carried");
-    bool namesDrops = false;
+    bool namesApproximations = false;
     for (const std::string& line : realized.report) {
-      if (line.find("NOT realized") != std::string::npos) namesDrops = true;
+      if (line.find("APPROXIMATED (named)") != std::string::npos) namesApproximations = true;
     }
-    check(namesDrops, "realize: the parts with no measured inverse are NAMED as not realized");
+    check(namesApproximations, "realize: the parts carried as approximations are NAMED as such");
+    check(realized.envelopePointsApproximated > 0 && realized.vibratoPointsApproximated > 0,
+          "realize: the approximations are COUNTED");
     check(realized.sequence.tracks.size() == source.tracks.size(), "realize: one realized track per hub track");
     std::vector<akseq::codec::akao::Event> realizedNotes;
     for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
@@ -1002,6 +1006,45 @@ int main() {
         if (line.find("infinite loop") != std::string::npos) infiniteNamed = true;
       }
       check(infiniteNamed, "realize: an infinite loop is NAMED as not realized");
+    }
+    // THE S-DSP ECHO STATE (docs/189 C/D): it becomes a PS1 reverb PRESET + 0xEA depth through the measured
+    // `chip::psx::psxReverbFromEchoDelay` law; the feedback/FIR are named as having no PS1 equivalent.
+    {
+      akseq::hub::HubScore echoed = makeSource();
+      akseq::hub::HubEchoState echo;
+      echo.enabled = true;
+      echo.delayUnits16Ms = 4;  // 64 ms
+      echo.feedbackSigned = -90;
+      echo.volume = 0.5;
+      echo.routingMask = 0x03;
+      echo.source = "test echo";
+      echoed.echo = echo;
+      const akseq::hub::PsxRealizeResult echoRealized = akseq::hub::realizePsxSequence(echoed);
+      const akseq::chip::PsxReverbChoice choice =
+          akseq::chip::psxReverbFromEchoDelay(64, 64.0);  // volume 0.5 -> 64/127, delay 4*16 ms
+      bool sawDepth = false;
+      for (const akseq::codec::akao::Event& event : choice.depth == 0
+                                                       ? std::vector<akseq::codec::akao::Event>{}
+                                                       : echoRealized.sequence.tracks.front().events) {
+        if (event.opcode == 0xEA) {
+          sawDepth = event.operandBytes == 2 &&
+                     (static_cast<std::uint16_t>(event.raw[0]) |
+                      (static_cast<std::uint16_t>(event.raw[1]) << 8)) == choice.depth;
+        }
+      }
+      check(echoRealized.sequence.reverbType ==
+                static_cast<std::uint16_t>(choice.reverbType),
+            "realize: the S-DSP echo state chooses the PS1 reverb preset by the measured law");
+      check(sawDepth, "realize: the echo return level becomes a 0xEA ReverbDepth");
+      check(echoRealized.echoApproximated, "realize: the echo approximation is flagged");
+      bool echoNamed = false;
+      for (const std::string& line : echoRealized.report) {
+        if (line.find("echo state became PS1 reverb preset") != std::string::npos &&
+            line.find("NO PS1 equivalent") != std::string::npos) {
+          echoNamed = true;
+        }
+      }
+      check(echoNamed, "realize: the echo feedback/FIR gap is NAMED");
     }
     akseq::hub::DocumentProjectionOptions options;
     options.sourceDriver = "ff7";

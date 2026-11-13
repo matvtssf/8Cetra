@@ -9,6 +9,7 @@
 
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/chip/psx_reverb.h"
 #include "akseq/chip/spu_adsr.h"
 
 #include <array>
@@ -391,6 +392,40 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
               [](const Event& a, const Event& b) { return a.tick < b.tick; });
   }
   sequence.noteCount = result.notes;
+  // ---- the S-DSP echo state, APPROXIMATED onto the PS1 reverb (docs/189 C/D) --------------------------------------
+  // The PS1 has no echo registers; it has SIX fixed reverb presets. The MEASURED law in `chip/psx_reverb.h`
+  // (`psxReverbFromEchoDelay` / `reverbTypeForDelay`) chooses the preset and the 0xEA depth the player treats as the
+  // echo's return level; the feedback and FIR filter have no PS1 equivalent and are NAMED. The preset lives on the
+  // sequence header, the depth is a 16-bit `0xEA ReverbDepth` on the first track.
+  if (score.echo.has_value()) {
+    const akseq::hub::HubEchoState& echo = *score.echo;
+    const double delayMs = static_cast<double>(echo.delayUnits16Ms) * 16.0;
+    const int echoVolume = static_cast<int>(std::lround(std::clamp(echo.volume, 0.0, 1.0) * 127.0));
+    const akseq::chip::PsxReverbChoice choice = akseq::chip::psxReverbFromEchoDelay(echoVolume, delayMs);
+    sequence.reverbType = static_cast<std::uint16_t>(choice.reverbType);
+    if (!sequence.tracks.empty()) {
+      Event depthEvent;
+      depthEvent.category = Category::Control;
+      depthEvent.opcode = 0xEA;
+      depthEvent.mnemonic = "ReverbDepth";
+      depthEvent.tick = 0;
+      depthEvent.operandBytes = 2;
+      depthEvent.raw[0] = static_cast<std::uint8_t>(choice.depth & 0xFF);
+      depthEvent.raw[1] = static_cast<std::uint8_t>((choice.depth >> 8) & 0xFF);
+      depthEvent.operand = depthEvent.raw[0];
+      Track& firstTrack = sequence.tracks.front();
+      firstTrack.events.push_back(depthEvent);
+      std::sort(firstTrack.events.begin(), firstTrack.events.end(),
+                [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    }
+    result.echoApproximated = true;
+    result.report.push_back(
+        "psx realize: APPROXIMATED (named): the S-DSP echo state became PS1 reverb preset '" +
+        std::string(choice.presetName) + "' (type " + std::to_string(choice.reverbType) + ", longest path " +
+        std::to_string(choice.presetLongestPathMs) + " ms against the echo's " + std::to_string(delayMs) +
+        " ms), depth " + std::to_string(choice.depth) +
+        "; the echo feedback and FIR filter have NO PS1 equivalent (named, not carried)");
+  }
 
   // ---- named gaps ------------------------------------------------------------------------------------------------
   if (fractionalPitches > 0) {
@@ -412,10 +447,6 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   if (result.controlPointsRealized > 0) {
     result.report.push_back("psx realize: " + std::to_string(result.controlPointsRealized) +
                             " level lane point(s) realized");
-  }
-  if (score.echo.has_value()) {
-    result.report.push_back("psx realize: NOT realized (named): the hub carries an S-DSP echo state; the PS1 model's "
-                            "song-level effect is the SPU reverb preset, not this state");
   }
   if (score.timing.loop.kind == HubLoopKind::Counted && loopRealizedAny) {
     result.report.push_back("psx realize: the counted loop (" +

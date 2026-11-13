@@ -1115,6 +1115,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   echo state and infinite/whole-song loops are still named as not realized; the SPC (source-byte) writers still refuse an
   edited document by name (Phase C). **Next: the Phase C re-encoder (the last named writer gap), or the echo state.**
 
+- **2026-11-14 18:40 — C/D: the S-DSP echo state is realized as a NAMED PS1 reverb approximation, using the measured
+  law already in the tree.** `hub::realizePsxSequence` now carries the hub's echo state instead of leaving it
+  unrealized. The PS1 has no echo registers — only six fixed reverb presets — so the projection uses the MEASURED
+  conversion in `chip/psx_reverb.h` (`psxReverbFromEchoDelay` / `reverbTypeForDelay`): it sets `Sequence::reverbType` to
+  the chosen preset and emits a 16-bit `0xEA ReverbDepth` on the first track at tick 0 with the depth the player treats as
+  the echo's return level. The report says APPROXIMATED (named) with the preset name, its measured longest delay path
+  against the echo's delay, and the depth — and NAMES what cannot be carried: the echo feedback and FIR filter have no
+  PS1 equivalent. **Measured:** hub_planner's fixture now sets a synthetic echo (64 ms, feedback −90, volume 0.5) and
+  asserts `reverbType == psxReverbFromEchoDelay(64, 64.0).reverbType`, the 16-bit `0xEA` depth equals that choice's
+  depth, `echoApproximated` is set, and the “NO PS1 equivalent” naming is present — **hub_planner 224/224**. The gate
+  stays green (**100/100**; the SMRPG realization now reports **named-drops 0** because echo/loop/typed/envelope are all
+  carried with named approximations). **Evidence:** build exit 0 with zero ui warnings, `selftests_all` 20/20.
+  **NOT done, named:** infinite/whole-song loops (an inline event model cannot express the jump) and the SPC writers'
+  edited-document **Phase C re-encoder**. **Next: the Phase C re-encoder.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

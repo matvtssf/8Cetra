@@ -45,6 +45,7 @@ struct PsxRealizeResult {
   std::size_t vibratoPointsApproximated = 0;  // 0xB4/0xB5 emitted from the hub rate/depth (depth law is pitch-relative)
   std::size_t slidePointsApproximated = 0;    // 0xA4 emitted with integer semitones (the byte carries no cents)
   std::size_t envelopePointsApproximated = 0;  // 0xAD/0xAE/0xAF/0xB2 chosen by simulating the chip Ramp
+  bool echoApproximated = false;               // the S-DSP echo state became a PS1 reverb preset + depth (named)
   std::size_t controlPointsDropped = 0;   // typed lanes with no measured inverse yet
   std::vector<std::string> report;  // English diagnostic lines; names everything NOT realized
 };
