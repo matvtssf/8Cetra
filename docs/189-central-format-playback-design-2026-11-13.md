@@ -1227,7 +1227,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   realized sequence back yields Infinite/endTick 960 — **hub_planner 235/235**; `psx_projection` 34/34,
   `snes_projection` 26/26, `n64_playback` 133 checks PASS, gate **103/103**, selftests 20/20, zero ui warnings.
   **NOT done, named:** a byte-level export test of an infinite-loop hub edit (this pins the realization + round trip;
-  the writer path writes model loop events through its generic event path).
+  the writer path writes model loop events through its generic event path). **Packaged:**
+  `dist\8Cetra-ecdc41f8-win64.zip` SHA256
+  `60C2DB69207816B3138516988AA514D55D70C48D9646D74127094F81F5F9615C`; packaged exe verified by `--selftest-n64` PASS
+  and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
