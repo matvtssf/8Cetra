@@ -1375,6 +1375,29 @@ loops, byte-level tick-exact); honest surfaces (named gap counts, declared-vs-ru
 
 The detailed plans are 189.10.1 (SD2, shipped) and 189.10.2 (Lufia adapter, shipped in part).
 
+### 189.10.3 Suzuki (sd3/smrpg) writer — research status and its exact blocker
+
+**MEASURED FACTS (2026-11-15, this round):**
+- **Captured PC is `$0053` in 79/79 SD3 fixtures and 103/103 SMRPG fixtures** — same class as FF5/SD2: the snapshot is
+  taken while the driver is in its idle/main loop, so an edited export CANNOT start by merely rewriting pointers; it needs
+  the driver's own start-song path, exactly as SD2 did.
+- **Placement is measured** (docs/134 §3): the sequence header is at ARAM **`$2000`** — SD3 layout is eight LE16 track
+  pointers then the drum-kit block at header+16; BL/SMRPG is the kit block FIRST, then the eight pointers.
+- **The event format is fully specified** (docs/134 §4): one operand-width law for every status byte and the fixed
+  13-entry note-duration ladder; the model keeps each event's raw opcode/operands, so serialization is straightforward.
+- **The runtime drum kit is a ZERO-PAGE table** (docs/134: SD3 base `$75` via loader `$0482`, SMRPG base `$6A`), 4-byte
+  `[program, key, volume, pan]` entries indexed by note index; the header kit block is only the load-time source (SD3
+  headers are `$FF`-empty while 58/79 snapshots carry live ZP kits). **A Suzuki re-encoder must rewrite the ZP kit too.**
+- Known driver anchors for the research: SD3 dispatcher `$0FEC`, handler table `$16ED`; SMRPG dispatcher `$1010`, length
+  table `$17B9`, handler table `$173F`; song-load patterns both at `$038B`; SMRPG main loop `$0DD0-$0F10` (docs/134).
+
+**THE BLOCKER:** the Suzuki **start-song routine entry** is not measured. SD2's equivalent was found as a byte-identical
+start body with a single differing CALL operand (measured across 69 fixtures); the Suzuki driver has no such known
+literal yet. Without a measured entry (or an audio oracle to validate a redirect), writing one would be a guess.
+**The next step is disassembly-based measurement** (a minimal SPC700 disassembler over the known anchors, looking for a
+routine that sets SP itself and enters the player loop — the FF5 criterion), NOT writer code. Until that lands, edited
+SD3/SMRPG exports stay refused **by name**, which is the honest state.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
