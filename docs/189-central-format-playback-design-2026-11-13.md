@@ -771,7 +771,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   cannot pass. **NOT done, named:** the ledger is REPORTED, not consumed — no writer yet bakes from the planned score
   (C's writer step), and the editor still edits the native model (B). **`gate_song_info` 90/90 PASS**,
   `selftests_all` 20/20 PASS. **Next: a writer consuming the planned score with the ledger as its loss record, or one
-  view editing hub state; do not redo playback.**
+  view editing hub state; do not redo playback. **Packaged:** `dist\8Cetra-ff929357-win64.zip` SHA256
+  `E0B35E61EB2A4A2A6AD83BE6A077F5AD8700BAFD2949E1388F57F21211097804`; packaged exe verified by
+  `--selftest-n64` PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
