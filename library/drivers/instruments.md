@@ -26,7 +26,7 @@ transcoded replacement bank, a per-disc library), and each one can name its samp
 
 Measured in `core/include/akseq/config/instrument_catalog.h` and its callers:
 
-* A catalogue is keyed by the detected **game id** only: `instruments/<game>.<kind>.json` with
+* A catalogue is keyed by the detected **game id** only: `library/banks/<game>.<kind>.json` with
   `kind` ∈ `instruments | names | sample_library | sample_names` (legacy locations such as
   `FF7PSF/instruments.json` and `FF5SNES/sample_library.json` are still searched after the move).
 * **Nothing links the catalogue to the bytes it describes.** Change the cached bank (a different ROM
@@ -54,7 +54,7 @@ naming convention than 'instruments.json'"*.
 | **library id** | `<driverId>.<sourceKey>`, e.g. `ff6.rom-us`, `ff7.psf-disc1`, `ffx.set-usa`. Stable, lower-case, no spaces; it is also the cache folder name under `library/banks/`. |
 | **content hash** | SHA-256 of the library's cached primary payload (`bank.bin`, or the sample payload list for a transcoded library), lower-case hex. Written by whoever stores the library (`driver::storeSoundBank`) and repeated in the catalogue. |
 | **catalogue** | one JSON file per library, named `<libraryId>.instruments.v1.json`. |
-| **legacy catalogue** | any of the old `instruments/<game>.<kind>.json` files (or their pre-migration locations). Readable, reported as unlinked, never treated as library-linked. |
+| **legacy catalogue** | any of the old `library/banks/<game>.<kind>.json` files (or their pre-migration locations). Readable, reported as unlinked, never treated as library-linked. |
 
 **Location.** `library/banks/<libraryId>/<libraryId>.instruments.v1.json`, beside the `bank.bin` it
 describes. A driver-engine-only cache (`library/drivers/<id>/`) has no instruments and no catalogue.
@@ -64,8 +64,8 @@ describes. A driver-engine-only cache (`library/drivers/<id>/`) has no instrumen
 | bad | good | why |
 |---|---|---|
 | `instruments.json` | `ff6.rom-us.instruments.v1.json` | identity + schema version travel in the name; two libraries can sit side by side; an old reader refuses an unknown version instead of guessing |
-| `instruments/ff6.instruments.json` | `library/banks/ff6.rom-us/ff6.rom-us.instruments.v1.json` | the catalogue lives with the bytes it describes, so a copied library carries it |
-| `ff5nsnes/sample_library.json` (legacy) | same as above | one file per library replaces the four `kind` files (the kinds become sections) |
+| `library/banks/<game>.<kind>.json` (unlinked today) | `library/banks/<libraryId>/<libraryId>.instruments.v1.json` | the catalogue lives with the bytes it describes, so a copied library carries it |
+| `FF5SNES/sample_library.json` (pre-migration legacy) | same as above | one file per library replaces the four `kind` files (the kinds become sections) |
 
 ## 4. Schema v1
 
@@ -139,7 +139,7 @@ Resolution order for a bank the application has loaded:
 2. **Hash mismatch** (the library changed under the catalogue): report
    `catalogue: library <libraryId> is stale (sha256 <expected> != <actual>); ignored` and continue to step
    3. The stale file is never applied — not even for names.
-3. **Legacy catalogue**: `instruments/<game>.<kind>.json` (and the pre-migration locations). Read it as
+3. **Legacy catalogue**: `library/banks/<game>.<kind>.json` (and the pre-migration locations). Read it as
    before, but report `catalogue: legacy unlinked <path>` so the fallback is visible, not silent.
 4. **Miss**: no catalogue. Existing placeholder behaviour (numbers, not invented names); the import report
    says the catalogue was not found.
@@ -155,7 +155,7 @@ shrug (S-01's discipline applied to metadata).
 2. **Writer second**: `driver::storeSoundBank` gains the library id + `contentSha256` and writes/updates the
    cache manifest (`library/banks/<libraryId>/manifest.json`) at the same moment it writes `bank.bin`.
 3. **Packing tool**: a `tools/` script (one named tool, documented what it measures — AGENTS.md §6b) turns
-   an existing `instruments/<game>.<kind>.json` into `<libraryId>.instruments.v1.json` with
+   an existing `library/banks/<game>.<kind>.json` into `<libraryId>.instruments.v1.json` with
    `provenance.tool` naming itself and the measurement document. It must refuse to guess a hash: without
    the library payload it writes nothing.
 4. **Ships empty**: the packaged application carries no catalogues for third-party libraries by design
@@ -181,4 +181,3 @@ shrug (S-01's discipline applied to metadata).
   fallback with a `contentHashKind` field) is the prerequisite for step 2 above.
 * **Effect names** (LFO/ADSR preset names) are not in v1; they belong to a second section with the same
   linkage when a family needs them.
-

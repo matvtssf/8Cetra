@@ -32,7 +32,7 @@ manifest when this script is re-run, matched on `sha256` -- so regenerating neve
 The rest are facts this script measured: the source (ROM record or snapshot), the address, the BRR length
 and loop facts, the decoded PCM statistics, and where the sample was seen (slots by song).
 
-OUTPUT (committed): tools/make_ct_sample_library.py, instruments/ct.sample_library.json.
+OUTPUT (committed): tools/make_ct_sample_library.py, library/banks/ct.sample_library.json.
 OUTPUT (not committed, D9): the raw .brr and audition .wav per sample under scratch/ct/samples/.
 
 USAGE
@@ -57,7 +57,7 @@ ROOT = str(Path(__file__).resolve().parent.parent)
 FIXTURES = os.path.join(ROOT, "CTSNES")
 ROM_NAME = "Chrono Trigger (USA).sfc"
 ROM_PATH = os.path.join(FIXTURES, ROM_NAME)
-MANIFEST = os.path.join(ROOT, "instruments", "ct.sample_library.json")
+MANIFEST = os.path.join(ROOT, "library", "banks", "ct.sample_library.json")
 OUTDIR = os.path.join(ROOT, "scratch", "ct", "samples")
 BRRDIR = os.path.join(OUTDIR, "brr")
 WAVDIR = os.path.join(OUTDIR, "wav")
@@ -605,7 +605,7 @@ def build_manifest(rows, counts, rom_records, region):
 
 def check_manifest(rows, counts):
     if not os.path.exists(MANIFEST):
-        say("check: no committed manifest at instruments/ct.sample_library.json")
+        say("check: no committed manifest at library/banks/ct.sample_library.json")
         return 1
     with open(MANIFEST, "r", encoding="utf-8") as fh:
         data = json.load(fh)
@@ -660,7 +660,7 @@ def main(argv):
         json.dump(manifest, fh, indent=1)
         fh.write("\n")
     os.replace(tmp, MANIFEST)
-    say("wrote instruments/ct.sample_library.json: %d row(s) (%d cartridge, %d snapshot-only)"
+    say("wrote library/banks/ct.sample_library.json: %d row(s) (%d cartridge, %d snapshot-only)"
         % (len(rows), counts["romRecords"], counts["snapshotOnly"]))
     say("wrote auditions under scratch/ct/samples/{brr,wav}/")
     say("next: python tools/name_ct_samples.py    (the naming window)")
@@ -670,3 +670,4 @@ def main(argv):
 if __name__ == "__main__":
     import sys
     raise SystemExit(main(sys.argv[1:]))
+

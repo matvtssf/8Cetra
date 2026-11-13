@@ -1,5 +1,12 @@
 # 117 — The instrument catalogue: one `instruments/` folder, keyed by the detected game
 
+> **2026-11-13 folder correction (the user's request: fewer top-level folders).** The catalogue folder moved
+> from the top-level `instruments/` into the portable library repository as `library/banks/`: the resolver
+> now finds `library/banks/<game>.<kind>.json` first, the package ships it inside `library/`, and the old
+> top-level `instruments/` folder is gone (still tried as a legacy fallback for old checkouts). Every
+> `instruments/<game>.<kind>.json` path below describes the pre-move layout; the measurements and the design
+> in this document are unchanged.
+
 **Status: implementation round, 2026-10-21.** The per-game instrument definitions (names, General MIDI
 numbers, drum flags, sample libraries) moved out of the game folders into one tracked `instruments/`
 directory, and the portable package now ships them. This is the fix for the defect this document opens
@@ -104,7 +111,8 @@ startup, before any song is opened; no locking is provided or needed for that co
   SHA-256 name manifest, the shell's FF4/FF5 name and patch reads, the FF7 target catalogue, and the
   startup names load (song-folder `names.json` still wins when the user has one; the bundled
   `ff7.names.json` supplies the default).
-* **Package**: `tools/package_dist.ps1` copies `instruments/` into the package (step 3b), includes it in
+* **Package**: `tools/package_dist.ps1` copies `library/banks/` with the library repository into the package
+  (step 3d since the 2026-11-13 move), includes `library/` in
   the source fingerprint, names it in `README-FIRST.txt`, and adds check [5]: the packaged app, run with a
   song from outside the package, must list the FF7 bank with a name from the catalogue. Check [5] fails on
   `Program 0` or on a missing `Sine Wave Mid`, so it is non-vacuous.
@@ -113,7 +121,7 @@ startup, before any song is opened; no locking is provided or needed for that co
   `sample_namer.py`, `snes_sample_extract.py`).
 * **Tests**: new `tests/instrument_catalog.cpp`, registered as **`gate_instrument_catalog`** — fixture
   free, because the catalogue is committed data: it asserts every migrated pair resolves and is non-empty,
-  that the path is `instruments/<game>.<kind>.json`, that a registered directory wins over the walk, that
+  that the path is `library/banks/<game>.<kind>.json`, that a registered directory wins over the walk, that
   an unknown game resolves to nothing, and that the legacy table still names the pre-migration paths. The
   fixture-dependent tests that read these files now look for the new location and keep the old one as a
   fallback candidate.
@@ -139,7 +147,7 @@ startup, before any song is opened; no locking is provided or needed for that co
   carrying that driver would therefore be offered FF7's (or FF4's) names. The next step is a bank
   fingerprint in each catalogue header (the PSX `sample_names.json` files already carry `game` and a
   SHA-256 join), applied only on a match with placeholders on a mismatch.
-* **The app's Export Manifest still writes beside the song**, not into `instruments/`; that is deliberate
+* **The app's Export Manifest still writes beside the song**, not into `library/banks/`; that is deliberate
   (it is the user's edit file for that song) and the reader looks for `ff7.manifest` beside the migrated
   catalogue as well as `instruments.manifest` beside an old one.
 * **FF8/FF9 need no catalogue** — their instrument lists are decoded from the image and shown as the

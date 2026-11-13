@@ -38,7 +38,7 @@ WHAT IS MEASURED, and each finding is a hard check rather than a printed observa
     name 51 of them and the two extras are measured (`E3`, `F4`); per-slot effect counts are pinned too.
 
 THE LOOP DECISION. `hasLoop` is the END block's LOOP bit for every row, so all nine rows loop, including
-the two loop-at-start whole-sample loops. The one-shot flags in `instruments/ct.sample_library.json`
+the two loop-at-start whole-sample loops. The one-shot flags in `library/banks/ct.sample_library.json`
 (slots 0 and 5) come from the INSTRUMENT library's different rule (it requires an interior DIR loop
 point) and are not edited here: that file is the user's and is read-only for this pipeline. The reason the
 effects bank must not inherit them is measured: slots 0 and 5 are selected by effects whose streams carry
@@ -628,7 +628,7 @@ def emit_header(oracle, census):
     w("//     A one-shot row cuts a sustained sound off; the cartridge loops these samples from their start.")
     w("//   * the same content is resident in FF5/FF6, whose END blocks also say END=1 LOOP=1, so the")
     w("//     resident-SFX builder applies this one hardware rule to all four games.")
-    w("//   * `instruments/ct.sample_library.json` marks the equivalent rows hasLoop=false under the")
+    w("//   * `library/banks/ct.sample_library.json` marks the equivalent rows hasLoop=false under the")
     w("//     INSTRUMENT library's different rule (it requires an interior DIR loop point). That file is the")
     w("//     user's and is READ-ONLY for this pipeline: the library is an instrument palette, while this")
     w("//     table feeds the bank that reproduces the cartridge's effects.")
@@ -651,7 +651,7 @@ def emit_header(oracle, census):
     w("// WHAT THIS TABLE DOES NOT CLAIM:")
     w("//   * NO NAMES. The oracle's names (soundfx.txt) are used only to cross-check which effects loop;")
     w("//     they are not baked here. Effect TITLES live in the separate ct_sfx_names_generated.h (the")
-    w("//     import driver's table, docs/130 section 6), and `instruments/ct.sample_library.json` is the")
+    w("//     import driver's table, docs/130 section 6), and `library/banks/ct.sample_library.json` is the")
     w("//     user's sample-naming file; neither is duplicated here.")
     w("//   * NO ROWS FOR PROGRAMS 32-38. Program 16 is the driver's PWM pulse and IS served by the")
     w("//     synthesized PWM row the CT music banks append (`appendCtPwmPulseRow`); 32/33/34/38 are")
@@ -795,3 +795,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

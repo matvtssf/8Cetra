@@ -1,7 +1,7 @@
 # 84 — Writing an input or output driver for 8Cetra
 
-> **SUPERSEDED by the driver kit ([`drivers/README.md`](../drivers/README.md)) and its templates (2026-11-12;
-> moved into a top-level `drivers/` folder on 2026-11-13).** This file is kept as history and must not be
+> **SUPERSEDED by the driver kit ([`drivers/README.md`](../library/drivers/README.md)) and its templates (2026-11-12;
+> moved into a `library/drivers/` folder on 2026-11-13).** This file is kept as history and must not be
 > maintained: it predates the release-ordered catalogue row, the platform-name/group build laws, the
 > locale-key step, the driver-status/STATE documentation step and the neutral-hub adapter rule, and it
 > enumerates 3 of today's 5 `InputKind`s and 4 of 7 `OutputForm`s. Read the kit instead. The one

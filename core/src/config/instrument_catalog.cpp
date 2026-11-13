@@ -114,7 +114,8 @@ std::filesystem::path instrumentCatalogPath(std::string_view game, std::string_v
     const std::filesystem::path candidate = fileFor(dir, game, kind);
     if (isReadableFile(candidate)) return candidate;
   }
-  // 3. The library/banks/ or instruments/ directory in working directory and parents.
+  // 3. The portable library repository's `library/banks/` in the working directory and its parents,
+  //    then the pre-2026-11-13 top-level `instruments/` (a legacy fallback, no longer shipped).
   std::error_code ec;
   std::filesystem::path here = std::filesystem::current_path(ec);
   for (int depth = 0; depth < kWalkDepth && !ec && !here.empty(); ++depth) {

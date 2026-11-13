@@ -236,7 +236,7 @@ std::string sampleName(std::size_t index) {
 // pair per library row over the row's whole BRR stream (directory start through the END-flagged block,
 // leading silent block included). Walking a slot from its DIR start and fingerprinting it therefore recovers
 // the library row the snapshot ACTUALLY loads -- without the cartridge and without a usable ID666 title. It is
-// the extraction's own resolution method (`instruments/ff6.sample_library.json`
+// the extraction's own resolution method (`library/banks/ff6.sample_library.json`
 // `counts.snapshotsResolvedByContent` = 163/166) in a run-time form.
 //
 // THE ROW IS ONLY ACCEPTED WHEN BOTH KEYS MATCH AND THE HIT IS UNIQUE, the same rule the generator enforces:
@@ -3126,7 +3126,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
 // END-flagged BRR block (`BrrStream::looped`, which `decodeBrr` reads exactly there); the loop POINT is
 // the DIR entry's second field, and when that field equals the start address the row is a WHOLE-SAMPLE
 // LOOP at offset 0, not a one-shot. The sample LIBRARIES' one-shot decisions are a different, instrument-
-// level policy (FF5 sfx1-3, FF6's five tiny rows, `instruments/ct.sample_library.json`'s two rows) and
+// level policy (FF5 sfx1-3, FF6's five tiny rows, `library/banks/ct.sample_library.json`'s two rows) and
 // are not consulted here: this bank exists to reproduce the cartridge's EFFECTS, and the effects that
 // select those tiny rows include sustained ones (measured: CT sustained effects 50/5E/71/BE/BF on slot 0
 // and 6C/88/BB/C0/C3/E0 on slot 5; FF6's 21/FB on rows 2 and 77/A7 on row 5; FF5's 3C/69/80/84 on row 5

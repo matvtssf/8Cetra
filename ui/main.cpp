@@ -166,14 +166,17 @@ int main(int argc, char** argv) {
   // THE INSTRUMENT CATALOGUE FOLLOWS THE EXECUTABLE, NOT THE WORKING DIRECTORY
   // (config/instrument_catalog.h). A portable copy is normally launched by double-click, whose working
   // directory IS the exe's folder, but a shortcut, a debugger or a check can start it elsewhere.
-  // Registering the exe's folder and its parents means `instruments/`, shipped beside `8Cetra.exe`, is
-  // found either way. This happens BEFORE the window is constructed because the window loads the FF7
-  // articulation names in its own startup and those come from the same folder.
+  // Registering the exe's folder and its parents means `library/banks/` — where the per-game definitions
+  // now live, inside the portable library repository — shipped beside `8Cetra.exe`, is found either way.
+  // The pre-2026-11-13 top-level `instruments/` folder is still registered as a legacy fallback so an
+  // older portable copy keeps working. This happens BEFORE the window is constructed because the window
+  // loads the FF7 articulation names in its own startup and those come from the same folder.
   {
     std::vector<std::filesystem::path> catalogDirs;
     std::filesystem::path dir = akseq::ui::songPath(QCoreApplication::applicationDirPath());
     for (int depth = 0; depth < 4 && !dir.empty(); ++depth) {
-      catalogDirs.push_back(dir / "instruments");
+      catalogDirs.push_back(dir / "library" / "banks");
+      catalogDirs.push_back(dir / "instruments");  // legacy location (pre-2026-11-13 copies)
       const std::filesystem::path parent = dir.parent_path();
       if (parent == dir) break;
       dir = parent;

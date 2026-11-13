@@ -9,7 +9,7 @@ WHICH SCRIPT THIS IS A COPY OF, AND WHAT CHANGED.
 
         tools/name_ct_samples.py                      tools/name_psx_samples.py
         names keyed by `ct_sample_NN`                 names keyed by the PSX-ADPCM body's SHA-256
-        writes instruments/ct.sample_library.json     writes instruments/<game>.sample_names.json
+        writes library/banks/ct.sample_library.json     writes instruments/<game>.sample_names.json
         auditions WAVs the library generator wrote    decodes the PSX bodies out of the user's psflib
         candidates: FF6/FF5 content join              candidates: the measured SNES match (docs/111)
                                                       plus the whole SNES library as a manual fallback
@@ -34,7 +34,7 @@ WHAT THE WINDOW SHOWS, AND WHERE IT COMES FROM (nothing is invented).
       fixtures or this parser fails loudly instead of silently naming the wrong bytes.
     * The "SNES original" candidates are the measured match recorded in the manifest (snesRow,
       snesName, score, confidence) plus every row of the SNES library, whose audition WAVs are the
-      ones the SNES namer already uses (instruments/ff6.sample_library.json / ct.sample_library.json).
+      ones the SNES namer already uses (library/banks/ff6.sample_library.json / ct.sample_library.json).
       The score and band are provenance, exactly as docs/111 section 7 says: a consumer must use
       `name` only. A no-match body starts with no suggested name; the whole SNES list is still there
       to pick from by ear.
@@ -82,7 +82,7 @@ WHAT IT REFUSES TO DO
       fixtures or the manifest moved, and naming the wrong bytes would be worse than refusing.
 
 FILES THIS TOOL OWNS
-    instruments/ff6psx.sample_names.json, instruments/ctpsx.sample_names.json   (the stores)
+    library/banks/ff6psx.sample_names.json, library/banks/ctpsx.sample_names.json   (the stores)
     scratch/psx/<game>/wav/                                                       (audition cache, gitignored)
 """
 
@@ -109,8 +109,8 @@ GAMES = {
         "title": "FF6 PSX",
         "library": "FFAPSX/FF6/ff6.psflib",
         "songs": "FFAPSX/FF6",
-        "manifest": "instruments/ff6psx.sample_names.json",
-        "snes_library": "instruments/ff6.sample_library.json",
+        "manifest": "library/banks/ff6psx.sample_names.json",
+        "snes_library": "library/banks/ff6.sample_library.json",
         "expected": {"songs": 85, "records": 987, "uses": 677, "bodies": 76,
                      "adpcm_bytes": 3144000},
     },
@@ -118,8 +118,8 @@ GAMES = {
         "title": "Chrono Trigger PSX",
         "library": "CTPSX/ct.psflib",
         "songs": "CTPSX",
-        "manifest": "instruments/ctpsx.sample_names.json",
-        "snes_library": "instruments/ct.sample_library.json",
+        "manifest": "library/banks/ctpsx.sample_names.json",
+        "snes_library": "library/banks/ct.sample_library.json",
         "expected": {"songs": 75, "records": 762, "uses": 539, "bodies": 69,
                      "adpcm_bytes": 2846448},
     },
@@ -1514,3 +1514,4 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
+

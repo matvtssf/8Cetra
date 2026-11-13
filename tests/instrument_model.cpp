@@ -313,7 +313,7 @@ void testInstrumentJsonRoundTrips() {
 
 // --- GM ambiguity: the SIX claimants of patch 48, and what the lookup does with them -----------------
 //
-// THE MEASURED CASE. instruments/ff7.instruments.json maps the FF7 string family onto six GM patch 48
+// THE MEASURED CASE. library/banks/ff7.instruments.json maps the FF7 string family onto six GM patch 48
 // records, one per bank: 42 "strings" (bank 0), 60 "gSTR" (1), 62 "Jstr" (2), 67 "Jstr" (3), 83 "stringsN"
 // (4), 84 "stringsF" (5). The MIDI import that prompted this API sent its string tracks on bank 0, so
 // `instrumentForGm(0, 48)` answered program 42 for every one of them and the report named nothing. These
@@ -642,8 +642,8 @@ const Ff7Entry kFf7[] = {
 InstrumentModel ff7Model(std::string* source) {
   InstrumentNames none;
   InstrumentModel model = modelFromBank(0, none, 128);
-  const char* paths[] = {"instruments/ff7.instruments.json", "../instruments/ff7.instruments.json",
-                         "../../instruments/ff7.instruments.json", "FF7PSF/instruments.json",
+  const char* paths[] = {"library/banks/ff7.instruments.json", "../library/banks/ff7.instruments.json",
+                         "../../library/banks/ff7.instruments.json", "FF7PSF/instruments.json",
                          "../FF7PSF/instruments.json", "../../FF7PSF/instruments.json"};
   for (const char* path : paths) {
     std::ifstream in(path, std::ios::binary);
@@ -655,7 +655,7 @@ InstrumentModel ff7Model(std::string* source) {
       return model;
     }
   }
-  *source = "the embedded mirror of instruments/ff7.instruments.json";
+  *source = "the embedded mirror of library/banks/ff7.instruments.json";
   for (const Ff7Entry& entry : kFf7) {
     Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(entry.program));
     if (instrument == nullptr) continue;
@@ -1500,7 +1500,7 @@ void testLayoutPerSampleInstrumentsAndDrumMark() {
 // THE DEFECT THIS API REPLACES. On a bare launch no song has loaded, so the shell's model was EMPTY when a
 // MIDI file was imported: the file's GM program numbers became the target's program numbers unchanged and
 // the modal showed `program 57` with no instrument. The import must resolve through the OUTPUT DRIVER's own
-// catalogue instead; the numbers below are MEASURED from `instruments/ff7.instruments.json` (committed data,
+// catalogue instead; the numbers below are MEASURED from `library/banks/ff7.instruments.json` (committed data,
 // not a fixture), where FF7 program 46 is "flute" on GM patch 73 and program 33 is "trombone" on GM patch 57.
 void testFf7DriverCatalogueIsTheImportResolvedModel() {
   using akseq::config::GmCatalogueSummary;

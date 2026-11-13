@@ -1878,12 +1878,12 @@ void sampleNames() {
   // THE FIXTURE MANIFEST: the user's data. It exists once the generator has run; the app reads it at run
   // time. Parse a copy with the first row NAMED, and check the row's own BRR bytes hash to its sha256 --
   // which is the exact operation the bank builder performs on a loaded sample.
-  // The catalogue moved into the one `instruments/` folder (config/instrument_catalog.h); the fixture
+  // The catalogue moved into the one `library/banks/` folder (config/instrument_catalog.h); the fixture
   // directory is still the ANCHOR for the corpus, so the file is resolved relative to it.
   const std::string manifestPath =
-      std::string(AKSEQ_CTSNES_DIR) + "/../instruments/ct.sample_library.json";
+      std::string(AKSEQ_CTSNES_DIR) + "/../library/banks/ct.sample_library.json";
   if (!std::filesystem::exists(manifestPath)) {
-    std::printf("  SKIP  instruments/ct.sample_library.json is absent (run tools/make_ct_sample_library.py)\n");
+    std::printf("  SKIP  library/banks/ct.sample_library.json is absent (run tools/make_ct_sample_library.py)\n");
     return;
   }
   const std::vector<std::uint8_t> manifestBytes = readFile(manifestPath);

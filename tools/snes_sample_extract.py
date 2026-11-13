@@ -858,7 +858,7 @@ def extract_from_rom(rom_path: str, out_dir: str, game_id: str | None = None) ->
     # Write / update names.json with suggested names.
     #
     # TWO PATHS, AND THE SPLIT IS DELIBERATE. The application reads an import's names from
-    # `<GAME>SNES/names.json` — `ui/shell.cpp` hard-codes `instruments/ff4.names.json` for FF4 — while
+    # `<GAME>SNES/names.json` — `ui/shell.cpp` hard-codes `library/banks/ff4.names.json` for FF4 — while
     # `tools/sample_namer.py`'s `ff5` preset also points there. So that is the CANONICAL file, and it
     # is the one a naming pass must write.
     #
@@ -876,7 +876,7 @@ def extract_from_rom(rom_path: str, out_dir: str, game_id: str | None = None) ->
         # canonical write follows the move. The audition copy below is kept as before.
         repo_root = os.path.dirname(parent)
         game = {"FF4SNES": "ff4", "FF5SNES": "ff5"}.get(os.path.basename(parent))
-        canonical = (os.path.join(repo_root, "instruments", f"{game}.names.json") if game
+        canonical = (os.path.join(repo_root, "library", "banks", f"{game}.names.json") if game
                      else os.path.join(parent, "names.json"))
         names_paths.insert(0, canonical)
 
@@ -939,3 +939,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

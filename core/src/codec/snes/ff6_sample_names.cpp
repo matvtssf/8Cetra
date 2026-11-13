@@ -26,7 +26,7 @@ namespace {
 std::vector<std::string> readNames() {
   std::vector<std::string> names;
   // ONE RESOLUTION FOR EVERY CATALOGUE (config/instrument_catalog.h): the game id comes from the FF6
-  // content probe, and the file is `instruments/ff6.sample_library.json` in a published build.
+  // content probe, and the file is `library/banks/ff6.sample_library.json` in a published build.
   const std::string body = akseq::config::readInstrumentCatalog("ff6", "sample_library");
   if (body.empty()) return names;
 

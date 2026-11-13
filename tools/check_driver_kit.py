@@ -23,15 +23,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-KIT_ENTRY = ROOT / "drivers" / "README.md"
-KIT_DIR = ROOT / "drivers"
+KIT_ENTRY = ROOT / "library" / "drivers" / "README.md"
+KIT_DIR = ROOT / "library" / "drivers"
 CORE_INCLUDE = ROOT / "core" / "include"
 DRIVER_H = CORE_INCLUDE / "akseq" / "driver" / "driver.h"
 CATALOGUE_H = CORE_INCLUDE / "akseq" / "config" / "driver.h"
 README = ROOT / "docs" / "README.md"
 STUB = ROOT / "docs" / "185-driver-kit.md"
 
-PATH_ROOTS = ("core/", "docs/", "drivers/", "tests/", "tools/", "locales/", "ui/")
+PATH_ROOTS = ("core/", "docs/", "library/", "tests/", "tools/", "locales/", "ui/")
 # Tokens that are prose or shorthand, not paths/identifiers.
 SKIP = {"core/include/akseq/hub"}
 
@@ -166,19 +166,21 @@ def main() -> int:
                 failures.append(f"the kit never names {class_name}::{method}() (the contract grew)")
 
     # --- 5. the index and the stub still point at the kit -----------------------------------
+    # The kit lives in the portable library repository (`library/drivers/`), and docs/README.md is
+    # allowed to reach it through the `docs/185-driver-kit.md` moved-from stub: that chain is what keeps
+    # old links working, so it is checked as a chain rather than as one direct row.
     readme = README.read_text(encoding="utf-8", errors="replace") if README.is_file() else ""
-    if "drivers/README.md" not in readme:
-        failures.append("docs/README.md does not index drivers/README.md (the driver kit)")
-    if "drivers/" not in readme:
-        failures.append("docs/README.md does not list the drivers/ folder")
+    if "185-driver-kit.md" not in readme and "library/drivers/README.md" not in readme:
+        failures.append(
+            "docs/README.md indexes neither the 185 stub nor library/drivers/README.md (the driver kit)")
     if not STUB.is_file():
         failures.append("docs/185-driver-kit.md (the moved-from stub) is missing")
     else:
         stub = STUB.read_text(encoding="utf-8", errors="replace")
-        if "drivers/README.md" not in stub:
-            failures.append("docs/185-driver-kit.md does not point at drivers/README.md")
-    if "drivers/README.md" not in combined:
-        failures.append("the kit does not name its own entry file (drivers/README.md)")
+        if "library/drivers/README.md" not in stub:
+            failures.append("docs/185-driver-kit.md does not point at library/drivers/README.md")
+    if "library/drivers/README.md" not in combined:
+        failures.append("the kit does not name its own entry file (library/drivers/README.md)")
     # Every template in the folder must be named by the kit (a new template nobody links to is
     # invisible to the person or LLM handed the entry file).
     for f in kit_files():
@@ -199,4 +201,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

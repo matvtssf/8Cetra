@@ -3303,7 +3303,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   // -1 and its programs stay unmapped.
   std::vector<std::int32_t> articulationForRow(static_cast<std::size_t>(snes::kFf6LibrarySampleCount), -1);
 
-  // THE USER'S SAMPLE NAMES, READ ONCE. `instruments/ff6.sample_library.json` is the single source of
+  // THE USER'S SAMPLE NAMES, READ ONCE. `library/banks/ff6.sample_library.json` is the single source of
   // truth for them -- the SAME file the namer writes -- so a name the user types appears here on the next
   // import without a rebuild. An ABSENT, SHORT OR UNPARSEABLE FILE IS NOT AN ERROR: the join is refused and
   // every articulation is unnamed, which is this builder's behaviour before the naming pass existed rather
@@ -3338,7 +3338,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       }
       if (ff6LibraryNames.size() != snes::kFf6LibrarySampleCount) {
         if (detail != nullptr) {
-          *detail = "FF6 bank: instruments/ff6.sample_library.json did not yield one name per row (" +
+          *detail = "FF6 bank: library/banks/ff6.sample_library.json did not yield one name per row (" +
                     std::to_string(ff6LibraryNames.size()) + " of " +
                     std::to_string(snes::kFf6LibrarySampleCount) +
                     "), so NO names were applied rather than shifting each instrument onto its "
@@ -4490,3 +4490,4 @@ void ff4TuningByteToUnity(std::uint8_t tuningByte, int& unityKey, int& fineTuneC
 }
 
 }  // namespace akseq::play
+

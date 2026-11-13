@@ -109,9 +109,10 @@ function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 # matches no coherent state. This hashes every source file that goes into the binary; the same walk runs
 # again after the build and the script refuses to ship if the two differ.
 function Get-SourceFingerprint {
-    # `instruments/` IS PART OF THE ARTIFACT NOW: the per-game definitions are committed DATA that ships
-    # beside the exe, so a data edit mid-build makes the package as incoherent as a source edit would.
-    $roots = @('core', 'ui', 'tests', 'app', 'locales', 'tools', 'instruments')
+    # `library/` IS PART OF THE ARTIFACT NOW: the per-game definitions are committed DATA that ships
+    # inside the portable library repository, so a data edit mid-build makes the package as incoherent as
+    # a source edit would.
+    $roots = @('core', 'ui', 'tests', 'app', 'locales', 'tools', 'library')
     $files = foreach ($r in $roots) {
         $p = Join-Path $repo $r
         if (Test-Path -LiteralPath $p) {
@@ -294,22 +295,20 @@ Write-Host "  driver-status.md: $($driverStatusLines.Count) lines"
 
 # --- 3b. THE INSTRUMENT DEFINITIONS, WHICH ARE NOT FIXTURES --------------------------------------
 # These are the project's own per-game data (names, GM numbers, drum flags, the sample libraries),
-# committed under `instruments/` and keyed by the game id the input detectors emit. They ship BECAUSE
-# they are not third-party content: the fixtures beside them (songs, ROMs, PSFs) stay behind, so the
-# package still carries no game data, and a tester with their own set still gets the instrument names.
-# Before this step the definitions were seven hard-coded paths into the repository's game folders, so the
-# packaged app listed `Program 0` ... `Program 127` on any machine but this one.
-Step 'Copying the instrument definitions (instruments/)'
-$catalogueSrc = Join-Path $repo 'instruments'
-if (-not (Test-Path -LiteralPath $catalogueSrc)) {
-    Fail 'no instruments/ folder in the source tree - the packaged app would have no instrument names'
-}
-Copy-Item -LiteralPath $catalogueSrc -Destination $pkg -Recurse
-$catalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'instruments') -Filter *.json -File)
+# committed under `library/banks/` inside the portable library repository and keyed by the game id the
+# input detectors emit. They ship BECAUSE they are not third-party content: the fixtures beside them
+# (songs, ROMs, PSFs) stay behind, so the package still carries no game data, and a tester with their own
+# set still gets the instrument names. Before this step the definitions were seven hard-coded paths into
+# the repository's game folders, so the packaged app listed `Program 0` ... `Program 127` on any machine
+# but this one. The files themselves travel with the whole `library/` repository in step 3d; this step
+# proves the source tree still carries them.
+Step 'Checking the instrument definitions (library/banks/)'
+$catalogueSrc = Join-Path $repo 'library/banks'
+$catalogueFiles = @(Get-ChildItem -LiteralPath $catalogueSrc -Filter *.json -File -ErrorAction SilentlyContinue)
 if ($catalogueFiles.Count -lt 5) {
-    Fail "only $($catalogueFiles.Count) catalogue file(s) in instruments/ - expected the per-game set"
+    Fail "only $($catalogueFiles.Count) catalogue file(s) in library/banks/ - the packaged app would have no instrument names"
 }
-Write-Host "  $($catalogueFiles.Count) catalogue file(s): $(($catalogueFiles | ForEach-Object { $_.Name }) -join ', ')"
+Write-Host "  $($catalogueFiles.Count) catalogue file(s) in library/banks/: $(($catalogueFiles | ForEach-Object { $_.Name }) -join ', ')"
 
 # --- 3c. THE METRONOME'S SOUNDS (sound/) ----------------------------------------------------------
 # The metronome (the user, 2026-10-24) clicks the Final Fantasy V metronome's own three WAVs, which live under `sound/`
@@ -328,14 +327,19 @@ if ($soundFiles.Count -lt 3) {
 }
 Write-Host "  $($soundFiles.Count) metronome sound(s): $(($soundFiles | ForEach-Object { $_.Name }) -join ', ')"
 
-# --- 3d. THE CENTRALIZED LIBRARY AND AUDIO SAMPLES (library/) --------------------------------------
-# Centralized sample folder (noise, kick, etc.) and sound banks repository.
+# --- 3d. THE CENTRALIZED LIBRARY (library/) --------------------------------------------------------
+# The portable library repository: the per-game instrument definitions (banks/, committed data), the
+# driver kit and per-driver cached engines (drivers/), and the centralized audio samples (samples/).
 Step 'Copying the library repository (library/)'
 $librarySrc = Join-Path $repo 'library'
 if (Test-Path -LiteralPath $librarySrc) {
     Copy-Item -LiteralPath $librarySrc -Destination $pkg -Recurse
     $sampleFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\samples') -Filter *.wav -File -ErrorAction SilentlyContinue)
-    Write-Host "  $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
+    $pkgCatalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'library\banks') -Filter *.json -File -ErrorAction SilentlyContinue)
+    Write-Host "  $($pkgCatalogueFiles.Count) catalogue file(s) in library/banks/; $($sampleFiles.Count) centralized sample(s) in library/samples/: $(($sampleFiles | ForEach-Object { $_.Name }) -join ', ')"
+    if ($pkgCatalogueFiles.Count -lt 5) { Fail "only $($pkgCatalogueFiles.Count) catalogue file(s) reached the package's library/banks/" }
+} else {
+    Fail 'no library/ folder in the source tree - the package would have no instrument definitions'
 }
 
 # --- 4. Qt runtime + plugins ---------------------------------------------------------------------
@@ -449,7 +453,7 @@ WHAT IT READS
   and the song list is populated on every later launch.
 
 THE INSTRUMENT DEFINITIONS, WHICH ARE INCLUDED
-  instruments\ holds this project's own per-game instrument data: program and sample names, General MIDI
+  library\banks\ holds this project's own per-game instrument data: program and sample names, General MIDI
   numbers, drum flags and the sample libraries for the games this build knows (FF4, FF5, FF6, Chrono
   Trigger, FF7, and the PSX sets). These are NOT game fixtures and they ship with the app, so a song you
   supply yourself still shows real instrument names instead of "Program 0".
@@ -498,8 +502,10 @@ WHAT IS IN THE BOX
                       Qt plugins (window style, PNG/JPEG/SVG images, SVG icons, touch input, TLS,
                       and the network-list interface qnetworklistmanager.dll)
   third-party\        Qt 6.12.0 licensing notice (SPDX identifiers and links)
-  instruments\        the per-game instrument definitions the app loads by detected game id
-                      (program/sample names, GM numbers, drum flags, sample libraries)
+  library\            the portable library repository: banks\ (the per-game instrument definitions the
+                      app loads by detected game id: program/sample names, GM numbers, drum flags,
+                      sample libraries), samples\ (centralized samples), drivers\ (the driver kit and
+                      per-driver cached engines)
   driver-status.md    the editable driver-status list shown by Help > Driver Status: edit it beside the
                       app and restart - no rebuild, no internet. Missing it falls back to the compiled list.
 
@@ -727,11 +733,12 @@ foreach ($loc in 'en', 'ja') {
 }
 
 # --- Check 5: the instrument definitions really travelled --------------------------------------
-# The definitions are not fixtures: they are the project's own data, committed under instruments/ and
-# copied beside the exe in step 3b. This runs the packaged copy from OUTSIDE the repository with the
-# list-dump seam on (the run's working directory is the staged package), so the names can only come from
-# the package's own instruments/ folder. Before the migration this listed `Program 0` .. `Program 127` on
-# a clean machine; a package missing instruments/ fails HERE, which is what makes the check non-vacuous.
+# The definitions are not fixtures: they are the project's own data, committed under library/banks/ and
+# copied with the whole library repository in step 3d. This runs the packaged copy from OUTSIDE the
+# repository with the list-dump seam on (the run's working directory is the staged package), so the names
+# can only come from the package's own library/banks/ folder. Before the migration this listed
+# `Program 0` .. `Program 127` on a clean machine; a package missing library/banks/ fails HERE, which is
+# what makes the check non-vacuous.
 $catalogueFixture = Join-Path $repo 'FF7PSF/101 The Prelude.minipsf'
 if (Test-Path -LiteralPath $catalogueFixture) {
     $r = Invoke-Packaged "--exit-after 6000 `"$catalogueFixture`"" 60000 @{ AKSEQ_INSTRUMENT_LIST_DUMP = '1' }
@@ -743,10 +750,10 @@ if (Test-Path -LiteralPath $catalogueFixture) {
         Fail 'the packaged application did not list the FF7 instrument bank'
     }
     if ($r.Out -match '\[\s*0\]\s+000\s+Program 0') {
-        Fail 'the packaged instrument list has no names: instruments/ is missing or unreadable in the package'
+        Fail 'the packaged instrument list has no names: library/banks/ is missing or unreadable in the package'
     }
     if (-not ($r.Out -match 'Sine Wave Mid')) {
-        Fail 'the packaged instrument list does not carry the catalogue names (instruments/ff7.*.json)'
+        Fail 'the packaged instrument list does not carry the catalogue names (library/banks/ff7.*.json)'
     }
 } else {
     Write-Host '  [5] SKIPPED - no FF7PSF fixture on this machine to load the bank from'

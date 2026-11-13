@@ -51,7 +51,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "CTSNES")
 DEFAULT_ROM = os.path.join(FIXTURES, "Chrono Trigger (USA).sfc")
-DEFAULT_LIBRARY = os.path.join(ROOT, "instruments", "ct.sample_library.json")
+DEFAULT_LIBRARY = os.path.join(ROOT, "library", "banks", "ct.sample_library.json")
 DEFAULT_SPC_DIR = FIXTURES
 DEFAULT_OUT = os.path.join(ROOT, "core", "include", "akseq", "codec", "snes",
                            "ct_rom_slot_map_generated.h")
@@ -164,7 +164,7 @@ def sha256_hex(data):
 def load_sample_library_tool():
     """The reviewed Python ports of the C++ sample-bank algorithms (cart_bank/spc_samples/spc_title).
 
-    `tools/make_ct_sample_library.py` is the committed generator of instruments/ct.sample_library.json and holds
+    `tools/make_ct_sample_library.py` is the committed generator of library/banks/ct.sample_library.json and holds
     the reviewed representations of `extractSnesBrrBankFromRom`, `extractSnesBrrBankFromSpc` and the
     ID666 title read. This generator reuses them instead of re-deriving the algorithms a second time --
     one implementation, one place to keep the import rules in step with the C++.
@@ -1710,7 +1710,7 @@ def build_report(args, rom, songs, snapshots, pairs, never_matched, plans, recor
                                  if snapshot["pwm"]["start"] == start)
            for start in sorted({snapshot["pwm"]["start"] for snapshot in snapshots})})
 
-    section("12. LIBRARY CROSS-CHECKS (instruments/ct.sample_library.json as the oracle, not the source)")
+    section("12. LIBRARY CROSS-CHECKS (library/banks/ct.sample_library.json as the oracle, not the source)")
     add("library counts: %r" % library_counts)
     add("every plan payload sha256 joins a library row with the same lengthBytes: yes "
         "(%d payload placements)" % stats["planPayloadCount"])
@@ -1971,3 +1971,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

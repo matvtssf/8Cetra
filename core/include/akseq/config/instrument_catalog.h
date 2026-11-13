@@ -9,18 +9,20 @@
 // so a tester with their own PSF/ROM set got every instrument unnamed: measured on the packaged build,
 // `[0] 000 Program 0` instead of `[0] 000 Sine Wave Mid`.
 //
-// The definitions now live in ONE folder, `instruments/`, with the file named by the game id the input
-// detector itself emits (`config/driver.h`, `codec/snes/akao_snes_import_driver.h`, and the PSX input
+// The definitions now live in ONE folder inside the portable library repository -- `library/banks/` --
+// with the file named by the game id the input detector itself emits (`config/driver.h`, `codec/snes/akao_snes_import_driver.h`, and the PSX input
 // drivers). The app never looks at the user's file name to decide which catalogue applies: it detects
 // the game from the file's CONTENT, then asks this module for that game's catalogue.
 //
 // SEARCH ORDER (the first existing file wins):
 //   1. `$AKSEQ_INSTRUMENT_DIR` -- a semicolon-separated list, for a check or a user override.
 //   2. Directories registered by the caller (`setInstrumentCatalogSearchDirs`). The Qt shell registers
-//      the executable's own directory and its parents, so a portable copy finds the `instruments/`
-//      folder shipped beside `8Cetra.exe` no matter what the current directory is.
-//   3. `<working directory>/instruments` and the same under each parent -- development runs, `ctest`
-//      (whose working directory is the build tree), and the command-line tools.
+//      `<dir>/library/banks` for the executable's own directory and its parents, so a portable copy
+//      finds the definitions shipped beside `8Cetra.exe` no matter what the current directory is.
+//   3. `<working directory>/library/banks` and the same under each parent -- development runs,
+//      `ctest` (whose working directory is the build tree), and the command-line tools. The old top-level
+//      `<working directory>/instruments` is still tried after it for checkouts from before the 2026-11-13
+//      move (the top-level `instruments/` folder is no longer shipped or packaged).
 //   4. The pre-migration locations (`FF7PSF/instruments.json`, `FF5SNES/sample_library.json`, ...), so
 //      an older checkout or a user's existing files keep working after the move.
 //

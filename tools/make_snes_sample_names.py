@@ -5,7 +5,7 @@ WHY THIS FILE EXISTS. The mapping bank built from a supplied game snapshot (FF5/
 bake classifies a target row as percussion by NAME (`config::inferInstrumentKindFromName`), so with generic
 names a game bank that loads kick/snare/crash rows reported zero percussion rows and FF7 drum-mode hits were
 counted unmapped. The names live in the reference sample libraries the tree already tracks
-(`instruments/ff5.sample_library.json`, `instruments/ff6.sample_library.json`); embedding them lets the builder name the rows
+(`library/banks/ff5.sample_library.json`, `library/banks/ff6.sample_library.json`); embedding them lets the builder name the rows
 it extracts, in every build, without reading a fixture at run time.
 
 The JSON manifests are the source of truth and are tracked (the .spc/.sfc fixtures are not). Regenerate with:
@@ -48,14 +48,14 @@ def array(name: str, names):
 
 
 def main():
-    ff5 = load_rows(ROOT / "instruments" / "ff5.sample_library.json", "ff5")
-    ff6 = load_rows(ROOT / "instruments" / "ff6.sample_library.json", "ff6")
+    ff5 = load_rows(ROOT / "library" / "banks" / "ff5.sample_library.json", "ff5")
+    ff6 = load_rows(ROOT / "library" / "banks" / "ff6.sample_library.json", "ff6")
 
     body = f"""// Akao Sequencer -- the FF5/FF6 sample-library names, embedded for the auto bank builder.
 //
 // GENERATED FILE - do not edit by hand. Regenerate with: python tools/make_snes_sample_names.py
 //
-// SOURCE: instruments/ff5.sample_library.json ({len(ff5)} rows) and instruments/ff6.sample_library.json ({len(ff6)} rows), the
+// SOURCE: library/banks/ff5.sample_library.json ({len(ff5)} rows) and library/banks/ff6.sample_library.json ({len(ff6)} rows), the
 // reference libraries the tree tracks. The names are the game's own words for its samples ("kick", "rsnare",
 // "toms", ...); the builder uses them so a bank extracted from a supplied snapshot can say which row is a
 // drum, which is what the drum bake classifies by (`config::inferInstrumentKindFromName`). An empty entry
@@ -93,3 +93,4 @@ namespace akseq::codec::snes {{
 
 if __name__ == "__main__":
     main()
+

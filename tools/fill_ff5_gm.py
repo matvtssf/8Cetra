@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fill in the General MIDI numbers in instruments/ff5.instruments.json.
+"""Fill in the General MIDI numbers in library/banks/ff5.instruments.json.
 
-WHY THIS EXISTS. instruments/ff5.instruments.json is the user's working instrument list and every
+WHY THIS EXISTS. library/banks/ff5.instruments.json is the user's working instrument list and every
 `gm_patch` in it read -1 (or the 128 drum marker). The user asked for the most probable GM
 number on every entry so the file is a usable starting point they can then edit.
 
@@ -38,15 +38,15 @@ two sources of evidence, and it keeps them apart:
        So the route is a length coincidence, not an identification, and it is not used.
 
     THE STUB NUMBER IS THEREFORE THE PROJECT'S OWN MARKER, NOT AN INVENTED PATCH: 128, which is
-    what instruments/ff4.instruments.json already writes on its nine drum rows and what
+    what library/banks/ff4.instruments.json already writes on its nine drum rows and what
     `inferInstrumentKindFromName` reads as percussion. A stub gets -1 when the slot table gives it
     no value at all. The stubs are still counted and reported, so the file is uniform and the
     user can see exactly which numbers are real and which are placeholders.
 
 USAGE
     python tools/fill_ff5_gm.py                 # report only; writes nothing
-    python tools/fill_ff5_gm.py --write         # rewrite instruments/ff5.instruments.json
-    python tools/fill_ff5_gm.py --write --names # also fill instruments/ff5.names.json's GM view
+    python tools/fill_ff5_gm.py --write         # rewrite library/banks/ff5.instruments.json
+    python tools/fill_ff5_gm.py --write --names # also fill library/banks/ff5.names.json's GM view
 
 The JSON is re-serialised in the shape the file already has (2-space indent, sort_keys, one
 trailing newline), so a run that changes no GM value rewrites the bytes identically to the
@@ -61,8 +61,8 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-INSTRUMENTS = os.path.join(ROOT, "instruments", "ff5.instruments.json")
-NAMES = os.path.join(ROOT, "instruments", "ff5.names.json")
+INSTRUMENTS = os.path.join(ROOT, "library", "banks", "ff5.instruments.json")
+NAMES = os.path.join(ROOT, "library", "banks", "ff5.names.json")
 
 # --------------------------------------------------------------------------------------------
 # 1. The 40 named samples. One GM program (0-127) for a melodic instrument, one GM PERCUSSION
@@ -156,7 +156,7 @@ DRUM_NAMES = {"kick", "rsnare", "hsnare", "crash", "chh", "ohh", "conga", "marac
               "clap", "guiro"}
 
 # The one hand-set value in the stub policy: what a slot with no dominating family gets.
-# 128 is this project's "percussion, unspecified" marker (instruments/ff4.instruments.json writes it on
+# 128 is this project's "percussion, unspecified" marker (library/banks/ff4.instruments.json writes it on
 # nine rows, and instrument_model.cpp's inference reads it as a drum), and every stub sits in the
 # per-song percussion range 32-41, so it is the honest fallback rather than a made-up program.
 DRUM_MARKER = 128
@@ -303,8 +303,8 @@ def coincidence_control(inst: dict, table: dict[int, dict]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--write", action="store_true", help="rewrite instruments/ff5.instruments.json")
-    ap.add_argument("--names", action="store_true", help="also fill instruments/ff5.names.json")
+    ap.add_argument("--write", action="store_true", help="rewrite library/banks/ff5.instruments.json")
+    ap.add_argument("--names", action="store_true", help="also fill library/banks/ff5.names.json")
     ap.add_argument("--drumnote", action="store_true",
                     help="for a slot with NO dominant family, write a GM percussion note "
                          "instead of the 128 marker (off by default: the note would be invented)")
@@ -406,3 +406,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

@@ -212,7 +212,7 @@ std::map<std::string, CtSampleName> readCtSampleManifest() {
   // ONE RESOLUTION FOR EVERY CATALOGUE (config/instrument_catalog.h). Before this, each reader carried
   // its own relative path plus parent fallbacks; that is why the catalogue only existed inside this
   // working tree and a published build had no names at all. The game id is the one the CT driver's
-  // content probe answers, and the file is `instruments/ct.sample_library.json`.
+  // content probe answers, and the file is `library/banks/ct.sample_library.json`.
   const std::string body = akseq::config::readInstrumentCatalog("ct", "sample_library");
   if (body.empty()) return {};
   return parseCtSampleNames(body);

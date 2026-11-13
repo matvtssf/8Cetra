@@ -523,7 +523,7 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
   // THE USER'S FILE FIRST, then the generated one: `instruments.json` is the file a person edits, and a
   // generated copy must never win over it. BOTH ARE NESTED, so both use `nestedNameMap`; the flat scan is for
   // FF4's differently-shaped file. Both paths are RESOLVED (config/instrument_catalog.h), so a published
-  // build reads `instruments/ff5.*.json` beside its executable instead of a directory that only exists in
+  // build reads `library/banks/ff5.*.json` beside its executable instead of a directory that only exists in
   // the repository.
   for (const char* kind : {"instruments", "sample_library"}) {
     const auto map = nestedNameMap(akseq::config::instrumentCatalogPath("ff5", kind));

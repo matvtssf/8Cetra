@@ -1,8 +1,8 @@
 # The driver standards
 
-**Part of the driver kit** — read `drivers/README.md` first if you have not. This file is the
+**Part of the driver kit** — read `library/drivers/README.md` first if you have not. This file is the
 normative half of the kit: what a driver must do to be a driver in this product, as opposed to code that
-happens to decode bytes. `drivers/README.md` explains how to build one; this file says what "finished" means.
+happens to decode bytes. `library/drivers/README.md` explains how to build one; this file says what "finished" means.
 
 **How to read it.** Every standard has an id (`S-xx`, `S-IN-xx`, `S-OUT-xx`), a severity
 (**MUST** / **SHOULD** / **MAY**), and an enforcement class:
@@ -246,7 +246,7 @@ differently. If a lane is projected, the projection test pins the value against 
 A catalogue that names a library's instruments, GM patches, drum flags or sample metadata must prove which
 bytes it describes: `library.id` matches the cache folder, and `library.contentSha256` matches the cached
 payload. A catalogue that cannot prove it (a hash mismatch, a name with no identity such as the old
-`instruments.json`, or a legacy `instruments/<game>.<kind>.json`) is reported as stale/legacy and is **never
+`instruments.json`, or a legacy `library/banks/<game>.<kind>.json`) is reported as stale/legacy and is **never
 silently applied** — not even for names. The format, the naming (`<libraryId>.instruments.v1.json` beside the
 cached `bank.bin`), the lookup order and the migration are specified in `instruments.md`. *Incident:* the
 user's 2026-11-12 report that instrument catalogues "aren't exactly in a modular format... they need to link
@@ -312,7 +312,7 @@ Same as S-11, plus: a writer is not "done" until its base requirement, refusal s
 and round-trip test exist. *Incident:* docs/84 §5.
 
 ### S-OUT-12 · The receipt. **[MUST]** `[RECEIPT]`
-Every output driver change ends with `drivers/receipt.md` filled: the standards that apply, the
+Every output driver change ends with `library/drivers/receipt.md` filled: the standards that apply, the
 command that proves each one, and the falsifier ("what would this check do if the feature were absent").
 *Incident:* AGENTS.md §5 (three "fixed" claims that were wrong).
 
@@ -358,9 +358,9 @@ emit English diagnostic text; the UI localises its own sentences). It does not m
 | `pwsh -File tools/verify_checks.ps1`, `tools/selftests_all.ps1` | the headless shell battery; `SKIP` for missing fixtures is not a pass |
 | `--locale en --ui-strings`, `--locale ja --ui-strings` | catalogue keys resolve in both languages |
 | `python tools/check_driver_kit.py` (manual until G-6 wires it into CTest) | the kit's paths, `Class::member` names, enumerators and interface pure virtuals still match the tree, and `docs/README.md` indexes the kit |
-| the receipt (`drivers/receipt.md`) | S-01/07/09/13/14 and the review-only items |
+| the receipt (`library/drivers/receipt.md`) | S-01/07/09/13/14 and the review-only items |
 
-**Not automated yet (kit gaps G-1 … G-6 in `drivers/README.md` §185.7):** the shell adoption of the
+**Not automated yet (kit gaps G-1 … G-6 in `library/drivers/README.md` §185.7):** the shell adoption of the
 driver-owned catalogue (the contract + N64 implementation landed 2026-11-13; the shell still calls its own
 per-family routes — G-1), the fixture table the conformance sweep needs before it can prove a successful
 read/encode (G-4), an open-must-not-disturb-view-state gate, the id-chain duplicates in
@@ -388,7 +388,6 @@ bonus.
 
 ---
 
-*Driver Kit v1 — 2026-11-12, moved into the top-level `drivers/` folder on 2026-11-13. The contract of record
+*Driver Kit v1 — 2026-11-12, moved into the `library/drivers/` folder of the portable library repository on 2026-11-13. The contract of record
 is `core/include/akseq/driver/driver.h`, `registry.h`, `config/driver.h` and `collection/song_catalog.h`; on
-any disagreement the header wins and this file is a defect. Entry file: `drivers/README.md`.*
-
+any disagreement the header wins and this file is a defect. Entry file: `library/drivers/README.md`.*

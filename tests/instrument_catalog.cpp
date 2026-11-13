@@ -3,8 +3,9 @@
 //
 // WHY THIS IS A GATE. The definitions (names, GM numbers, the drum flag, the sample libraries) used to be
 // seven hard-coded relative paths, and on a published build none of them existed: measured on the packaged
-// exe, every FF7 instrument read `Program 0` ... `Program 127`. The migration moved them into
-// `instruments/`, keyed by the game id the content detectors emit. THIS TEST IS THAT MOVE'S OWN CHECK: it
+// exe, every FF7 instrument read `Program 0` ... `Program 127`. The migration moved them into one folder,
+// `library/banks/` inside the portable library repository, keyed by the game id the content detectors
+// emit. THIS TEST IS THAT MOVE'S OWN CHECK: it
 // runs fixture-free (the catalogue is committed data, not a game fixture), so a file left behind in the old
 // directory, a renamed kind, or a resolver that stops walking the source tree turns the suite red rather
 // than silently shipping an app with unnamed instruments.
@@ -12,7 +13,7 @@
 // It also pins the two properties the design rests on:
 //   * a MISS is empty -- a game with no catalogue gets nothing, never another game's list;
 //   * the caller's registered directories win over the working-directory walk, which is how a portable
-//     copy finds the `instruments/` folder shipped beside `8Cetra.exe`.
+//     copy finds `library/banks/` shipped beside `8Cetra.exe`.
 
 #include "akseq/config/instrument_catalog.h"
 
@@ -75,14 +76,16 @@ int main() {
     check(!text.empty(), label + " is present and non-empty");
   }
 
-  // THE FILE NAME IS THE DETECTED GAME ID, AND THE FOLDER IS `instruments/`. Both are the whole design:
-  // the id comes from the content detector, never from the user's file name, and a published build finds
-  // the folder beside its own executable.
+  // THE FILE NAME IS THE DETECTED GAME ID, AND THE FOLDER IS `library/banks/` INSIDE THE PORTABLE LIBRARY
+  // REPOSITORY. Both are the whole design: the id comes from the content detector, never from the user's
+  // file name, and a published build finds the folder beside its own executable.
   {
     const fs::path path = instrumentCatalogPath("ff7", "instruments");
     check(path.filename() == "ff7.instruments.json", "the catalogue file is named by game id");
     const std::string parentName = path.parent_path().filename().string();
-    check(parentName == "instruments" || parentName == "banks", "the catalogue lives in instruments/ or library/banks/");
+    const std::string grandParentName = path.parent_path().parent_path().filename().string();
+    check(parentName == "banks" && grandParentName == "library",
+          "the catalogue lives in library/banks/ inside the portable library repository");
     check(path != fs::path("FF7PSF/instruments.json"),
           "the resolved path is not the pre-migration location");
   }
@@ -96,8 +99,8 @@ int main() {
 
     akseq::config::InstrumentNames names;
     const fs::path namesPath = instrumentCatalogPath("ff7", "names");
-    check(!namesPath.empty() && names.loadFile(namesPath), "instruments/ff7.names.json loads");
-    check(names.size() >= 90, "instruments/ff7.names.json names at least 90 articulations (" +
+    check(!namesPath.empty() && names.loadFile(namesPath), "library/banks/ff7.names.json loads");
+    check(names.size() >= 90, "library/banks/ff7.names.json names at least 90 articulations (" +
                                   std::to_string(names.size()) + ")");
     check(!names.find(1).empty(), "articulation 1 has a name");
   }

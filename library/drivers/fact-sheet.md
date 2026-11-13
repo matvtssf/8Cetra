@@ -1,6 +1,6 @@
 # The driver fact sheet (fill-in template)
 
-**Part of the driver kit** — read `drivers/README.md` first, and `drivers/standards.md`
+**Part of the driver kit** — read `library/drivers/README.md` first, and `library/drivers/standards.md`
 before you fill this in. Copy this file to `docs/<next-number>-<family>-driver-facts.md`, fill every row, and
 keep it beside the driver. It is the design of record for the catalogue row, the report lines and the tests.
 
@@ -12,7 +12,7 @@ keep it beside the driver. It is the design of record for the catalogue row, the
   line**, land the catalogue row as `Future`, and list it under "Open facts" in §10. It never becomes a
   default value (S-13).
 * If any format-fact row is `[?]`, you are not ready to code: your next deliverable is the research
-  document (`drivers/research.md`), not an adapter.
+  document (`library/drivers/research.md`), not an adapter.
 * Names in the "write scope" table are the files you may edit. Anything else needs a shared-file
   agreement (AGENTS.md §11).
 
@@ -174,4 +174,3 @@ One row per fact the driver depends on. This is the section that stops an LLM fr
 
 *Every path outside this table is another owner's or another agent's. Coordinate before touching it
 (AGENTS.md §11).*
-

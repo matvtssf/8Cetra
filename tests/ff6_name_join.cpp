@@ -26,7 +26,7 @@
 //     gets NO join rather than another song's rows;
 //   * every loaded sample is also named from its OWN content: the DIR page ($5D << 8) is walked to
 //     each slot's END block and fingerprinted against `kFf6SampleContentIds` (generated from
-//     `instruments/ff6.sample_library.json`), which recovers the library row the slot really holds.
+//     `library/banks/ff6.sample_library.json`), which recovers the library row the slot really holds.
 //     That is how an untitled capture such as `999 Train` gets the unioned `116` rows.
 //
 // WHAT IT ASSERTS, in order:

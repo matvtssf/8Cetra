@@ -1,5 +1,10 @@
 # 160 — The MIDI patch catalogue: resolve GM programs through the output driver's instrument list
 
+> **2026-11-13 folder correction:** the per-game instrument catalogue moved from the top-level `instruments/`
+> into `library/banks/` (inside the portable library repository). The `instruments/ff7.instruments.json` paths
+> quoted in the measured output below are what the loaded build printed at the time; the catalogue itself is
+> now `library/banks/ff7.instruments.json`.
+
 **Round: 2026-11-07.** The user's report, verbatim:
 
 > "cam we improve midi importation please? the midi patches don't seem to match the instrument GM patch
@@ -60,7 +65,7 @@ thing a bare launch can do (`Open` → `.mid`).
 
 ### 160.1.1 What the FF7 catalogue actually declares
 
-`instruments/ff7.instruments.json`, read through the same loader the shell uses
+`library/banks/ff7.instruments.json`, read through the same loader the shell uses
 (`config::instrumentModelFromDriverCatalogue("ff7")`, measured):
 
 * **128 programs**, every one carrying a name, GM patch, GM bank and drum flag;
@@ -236,4 +241,3 @@ no headless check can answer it; the SF2 *catalogue* path is exercised end to en
 tests (docs/153 §153.11f) and the modal's row-wiring checks, but a real `.sf2` picked through that dialog is
 a human gesture. The `--shot-dialog midiimport:` seam is the shipped modal's own construction path, so the
 picture above is the product's dialog rather than a drawing of it.
-

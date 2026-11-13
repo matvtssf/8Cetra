@@ -6,7 +6,7 @@ samples but there's a number of short loop samples I'm not sure are actually use
 it's possible they are sound effect samples so we should be checking to see if they're used in any music or
 sound effects, and if we are we can autoname them sfx."*
 
-WHAT THE MANIFEST ALREADY SAYS. `instruments/ct.sample_library.json` has 87 rows. Rows 1..62 are the cartridge's
+WHAT THE MANIFEST ALREADY SAYS. `library/banks/ct.sample_library.json` has 87 rows. Rows 1..62 are the cartridge's
 packed BRR records -- the game's melodic bank -- and the user named them. Rows 63..87 are the snapshot-only
 set: samples that are NOT in the cartridge's packed bank and are only seen in the snapshots' live DSP
 directories (`source: "spc"`). Some of them are the short looped waveforms the user left blank.
@@ -49,7 +49,7 @@ import sys
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TOOLS_DIR)
 
-MANIFEST = os.path.join(REPO_ROOT, "instruments", "ct.sample_library.json")
+MANIFEST = os.path.join(REPO_ROOT, "library", "banks", "ct.sample_library.json")
 SPC_DIR = os.path.join(REPO_ROOT, "CTSNES")
 
 # Where the CT driver's instrument loader reads its percussion kit. The driver's routine is
@@ -252,3 +252,4 @@ def main(argv) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
+

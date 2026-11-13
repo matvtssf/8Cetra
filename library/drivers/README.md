@@ -1,14 +1,14 @@
 # 185 — The driver kit: writing an input or output driver (for people, and for LLMs)
 
-Date: 2026-11-12. Status: **spec of record.** This file and `drivers/` supersede
-[docs/84](../docs/84-writing-a-driver.md), which is kept for history (it predates the catalogue row, the locale keys,
+Date: 2026-11-12. Status: **spec of record.** This file and `library/drivers/` supersede
+[docs/84](../../docs/84-writing-a-driver.md), which is kept for history (it predates the catalogue row, the locale keys,
 the platform-name/groups laws and the neutral-hub adapter rule; it enumerates 3 of today's 5 `InputKind`s and
 4 of 7 `OutputForm`s). The contract of record is the header, not this prose: on any disagreement
 **`core/include/akseq/driver/driver.h`, `registry.h`, `config/driver.h` and
 `collection/song_catalog.h` win, and this file is a defect.**
 
 > **Read this file end to end once.** It is written so a single hand-off works: a person who wants a new
-> music system can give an LLM this file, `drivers/standards.md`, the fact-sheet template and their
+> music system can give an LLM this file, `library/drivers/standards.md`, the fact-sheet template and their
 > own game files, and get a driver that behaves like a built-in instead of a decoder that happens to run.
 > Nothing here is a suggestion. Items marked MUST are gates.
 
@@ -20,7 +20,7 @@ the platform-name/groups laws and the neutral-hub adapter rule; it enumerates 3 
 
 | file | what it is | when you need it |
 |---|---|---|
-| `drivers/README.md` (this file) | orientation, the pipeline, the integration checklist, the known gaps | always |
+| `library/drivers/README.md` (this file) | orientation, the pipeline, the integration checklist, the known gaps | always |
 | [`standards.md`](standards.md) | the normative rules, `S-xx` / `S-IN-xx` / `S-OUT-xx`, each with the incident that taught it | before writing code, and again before calling it done |
 | [`fact-sheet.md`](fact-sheet.md) | the pre-code questionnaire — copy it, fill it, keep it in `docs/` | before writing code |
 | [`research.md`](research.md) | the measure-before-you-code protocol | when the format has no measured facts in `docs/` yet |
@@ -41,7 +41,7 @@ the platform-name/groups laws and the neutral-hub adapter rule; it enumerates 3 
 6. `receipt.md` at the end. `PASS` means "I ran this command". `UNRUN` and `SKIP` are honest values (S-14).
 
 **What this kit is not.** It contains no format facts. Format facts live in the family documents indexed in
-[`docs/README.md`](../docs/README.md) — docs/02, docs/10, docs/24, docs/44, docs/49, docs/61–73, docs/118,
+[`docs/README.md`](../../docs/README.md) — docs/02, docs/10, docs/24, docs/44, docs/49, docs/61–73, docs/118,
 docs/121–123, docs/132–142, docs/165–170 and the rest. Duplicating them here would be a second copy that rots;
 the kit instead tells you which document your driver must point at and what evidence it must carry.
 
@@ -137,7 +137,7 @@ correct hardware identity, only the extensions the format has).
 
 ## 185.4 The standards
 
-`drivers/standards.md` is normative. It is organised as Part A (common laws, S-01…S-14), Part B
+`library/drivers/standards.md` is normative. It is organised as Part A (common laws, S-01…S-14), Part B
 (inputs, S-IN-01…S-IN-16), Part C (outputs, S-OUT-01…S-OUT-12), Part D (the conditional capability
 obligations — *if the source carries X, then the driver must…*), Part E (what is machine-enforced today) and
 Part F (anti-patterns, each with its incident). Every rule names the `docs/` case that produced it; read the
@@ -251,7 +251,7 @@ participates.
 `en:`/`ja:` sentences) — this is the editable data behind Help ▸ Driver Status. `docs/STATE.md`: the line
 that says what is now supported, with its evidence. `docs/README.md`: the research doc's row.
 
-**Step 12 — the receipt and the commit.** Fill `drivers/receipt.md`, commit explicit paths (never
+**Step 12 — the receipt and the commit.** Fill `library/drivers/receipt.md`, commit explicit paths (never
 `git add -A`), and put the evidence in the commit message body: which binary/tree, which check, and what the
 check would do if the change were absent (AGENTS.md §5/§9). Push.
 
@@ -376,12 +376,12 @@ You will be tempted to be helpful by being plausible. Do not.
 
 ## 185.9 Keeping this kit true
 
-**Driver Kit v1 — 2026-11-12, moved into the top-level `drivers/` folder on 2026-11-13.** Contract symbols at
+**Driver Kit v1 — 2026-11-12, moved into the `library/drivers/` folder of the portable library repository on 2026-11-13.** Contract symbols at
 the time of writing: the five `InputKind`s, the seven `OutputForm`s, `ImportedSong`'s fields,
 `OutputRequest`/`OutputResult`/`OutputReport`, the optional `InputDriver::hasCatalogue()`/`list()` capability,
 `ImportOptions::sourceSlotKind`, `SongCatalog::report`, the catalogue-row laws (`reverbHardware`,
 `writesSpcSnapshot`), and the registry API in `registry.h`. The instrument-catalogue format is
-`drivers/instruments.md` (S-IN-17).
+`library/drivers/instruments.md` (S-IN-17).
 
 **Maintenance rule.** When a header changes, this kit and `standards.md` change in the same commit, and
 `python tools/check_driver_kit.py` must pass (it checks the names this kit uses against the tree; G-6 says
@@ -407,4 +407,3 @@ compatibility statement; until then the kit version is provenance only.
 * **Verification doctrine:** AGENTS.md §5–§7, docs/04 (verification and testing), docs/08 (playback fidelity).
 * **The incidents named by the standards:** docs/103, docs/124, docs/132, docs/134, docs/150, docs/158,
   docs/167, docs/171, docs/176, docs/177, docs/181.
-
