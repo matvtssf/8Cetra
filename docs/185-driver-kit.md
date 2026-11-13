@@ -275,6 +275,7 @@ test and tool targets are safe. Never launch anything through a `.cmd`; never ki
 | every `--selftest-*` exits 0 | `pwsh -File tools\selftests_all.ps1` (fixtures; `SKIP` is not `PASS`) |
 | the headless shell battery | `pwsh -File tools\verify_checks.ps1` |
 | catalog resolves in both languages | `akseq-qt.exe --locale en --ui-strings`, then `--locale ja --ui-strings` (the flag takes **no** language argument) |
+| the kit is still true | `python tools/check_driver_kit.py` (paths, symbols, enumerators, pure virtuals, the index; G-6) |
 | visual changes | `--screenshot <path> --exit-after <ms>`; `--report`/`--rail` **hang** without `--exit-after` |
 | import/export corpus | the family test, then the import audit the round's document names |
 
@@ -330,12 +331,14 @@ A DLL loader needs an ABI version gate and a threat model first; do not fake it.
 already drifted: 3 of 5 input kinds, 4 of 7 output forms, no catalogue row/locale/status-document steps, no
 hub adapter rule.)
 
-**G-6 · The kit has no tripwire test yet.** Intended: a test that greps every backticked symbol and path in
-this kit and in `standards.md` and asserts it still exists, and asserts every pure virtual of `InputDriver` /
-`OutputDriver` is named in `standards.md`. That turns "the docs are true" from a promise into a failure mode;
-until it lands, a header change that invalidates this file is invisible. Add it before the next contract
-change (it needs one line in `tests/CMakeLists.txt`, which is why it is not in the same round as the kit's
-first landing where that file was held by another agent's active row).
+**G-6 · The kit's tripwire is a script, not yet a CTest.** `tools/check_driver_kit.py` checks every
+backticked path, every `Class::member`, every `InputKind`/`OutputForm` enumerator and every pure virtual of
+`InputDriver`/`OutputDriver` named in this file and in `standards.md` against the tree, and that
+`docs/README.md` still indexes the kit. It passes as of 2026-11-12 (`python tools/check_driver_kit.py`). It is
+**not** wired into CTest yet — that needs one line in `tests/CMakeLists.txt`, which was held by another
+agent's active row when the kit landed — so today it runs when someone remembers. Wire it before the next
+contract change, and run it before claiming a docs-only change is done (S-14): until then a header change
+that invalidates the kit is caught by review, not by a failing build.
 
 ---
 
@@ -365,9 +368,10 @@ You will be tempted to be helpful by being plausible. Do not.
 `OutputForm`s, `ImportedSong`'s fields, `OutputRequest`/`OutputResult`/`OutputReport`, the catalogue-row
 fields, and the registry API in `registry.h`.
 
-**Maintenance rule.** When a header changes, this kit and `standards.md` change in the same commit. The
-intended enforcement is G-6's tripwire test; the fallback is review. If you are reading this and a symbol
-below does not exist, trust the header, fix the kit, and say in the commit that the kit was stale.
+**Maintenance rule.** When a header changes, this kit and `standards.md` change in the same commit, and
+`python tools/check_driver_kit.py` must pass (it checks the names this kit uses against the tree; G-6 says
+why it is not a CTest yet). If you are reading this and a symbol below does not exist, trust the header, fix
+the kit, and say in the commit that the kit was stale.
 
 **Versioning the contract.** A driver built against this kit should record the kit version and the contract
 symbols it used in its receipt. If the contract ever grows an ABI version gate (G-3), that number becomes the

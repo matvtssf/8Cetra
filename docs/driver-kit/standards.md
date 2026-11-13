@@ -336,11 +336,12 @@ emit English diagnostic text; the UI localises its own sentences). It does not m
 | `ctest --test-dir build-ui` | the whole suite; new tests must be registered in `tests/CMakeLists.txt` with `/W4 /permissive-` |
 | `pwsh -File tools/verify_checks.ps1`, `tools/selftests_all.ps1` | the headless shell battery; `SKIP` for missing fixtures is not a pass |
 | `--locale en --ui-strings`, `--locale ja --ui-strings` | catalogue keys resolve in both languages |
+| `python tools/check_driver_kit.py` (manual until G-6 wires it into CTest) | the kit's paths, `Class::member` names, enumerators and interface pure virtuals still match the tree, and `docs/README.md` indexes the kit |
 | the receipt (`docs/driver-kit/receipt.md`) | S-01/07/09/13/14 and the review-only items |
 
-**Not automated yet (kit gaps G-1 … G-6 in `docs/185` §185.8):** a driver-owned catalogue method, the
+**Not automated yet (kit gaps G-1 … G-6 in `docs/185` §185.7):** a driver-owned catalogue method, the
 parameterised conformance/receipt harness, an open-must-not-disturb-view-state gate, the id-chain duplicates
-in `play/target_bake.cpp` and `driver_repository.cpp`, and the docs-vs-headers tripwire. Until they land,
+in `play/target_bake.cpp` and `driver_repository.cpp`, and the tripwire's CTest wiring. Until they land,
 those items are `[RECEIPT]`/`[REVIEW]` and an unverified claim is a failed standard, not a bonus.
 
 ---
