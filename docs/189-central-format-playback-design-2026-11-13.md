@@ -1128,7 +1128,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   stays green (**100/100**; the SMRPG realization now reports **named-drops 0** because echo/loop/typed/envelope are all
   carried with named approximations). **Evidence:** build exit 0 with zero ui warnings, `selftests_all` 20/20.
   **NOT done, named:** infinite/whole-song loops (an inline event model cannot express the jump) and the SPC writers'
-  edited-document **Phase C re-encoder**. **Next: the Phase C re-encoder.**
+  edited-document **Phase C re-encoder**. **Next: the Phase C re-encoder. Packaged:** `dist\8Cetra-801a5dd8-win64.zip`
+  SHA256 `C256289CBE218C5D43270152147A8DB757A2A9707C09D2690C055A0BB05E7D9B`; packaged exe verified by
+  `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
