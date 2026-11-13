@@ -1053,7 +1053,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   projection carries no level lanes, and the zero is stated rather than implied). **Evidence:** build exit 0 with zero
   ui warnings, `gate_song_info` **100/100**, `selftests_all` 20/20. **NOT done, named:** the typed lanes and the loop
   structure are still not realized; the SPC (source-byte) writers still refuse an edited document by name (Phase C).
-  **Next: realize the typed lanes / loop structure, or the Phase C re-encoder.**
+  **Next: realize the typed lanes / loop structure, or the Phase C re-encoder. Packaged:** `dist\8Cetra-f49a5cf4-win64.zip`
+  SHA256 `168F16C3118CF5D3555C8867BC434402F3C07AA2637B6F51DFB49E040CE25C3B`; packaged exe verified by
+  `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
