@@ -143,6 +143,16 @@ extracted OoT set, `seq_3.aseq` (23 tracks from 12 channels):
   the target-driver note reads **`PLAYABLE. 16 SOFTWARE CHANNELS OVER 2 HARDWARE OUTPUT CHANNELS; N64 MML
   (AUDIOSEQ).`** (no AKAO prefix).
 
+**Package.** `tools/package_dist.ps1 -BuildDir build-ui` exit 0 (rebuilt, deployed, in-package
+`--selftest-ui` PASS), deployed [dist/8Cetra](../../dist/8Cetra) `8Cetra.exe` sha256
+`6C3D808026E709770C113A739471CC32A9490D495AA1B85A0E97C38174EB7EF2`; zip
+`dist\8Cetra-8867e119-win64.zip` sha256
+`2A15FC3325EA491143B05B92DCD1F92FEE6965D0BA9A2C4B383FA093DB9ACB3E` (this checkout is shared: the package
+builds the working tree at the round's commit, so it also carries the other active sessions' compiling
+uncommitted work, as previous rounds' packages did). The DEPLOYED exe re-ran `--selftest-n64` (with
+`AKSEQ_LIBRARY_DIR`/`AKSEQ_SETTINGS_FILE` pointed at scratch): exit 0, `n64 import self-test: PASS`, with the
+three new PASS lines plus the voice-length line from docs/181 still PASS.
+
 ## 187.5 Open (`[?]`)
 
 1. **Scene preset selection** — the engine picks its reverb row from game state (`gAudioSpecs`/session
