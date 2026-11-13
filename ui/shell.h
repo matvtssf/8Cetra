@@ -2080,6 +2080,10 @@ class MainWindow : public QMainWindow {
   // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).
   akseq::codec::n64::N64SfxCatalogue n64SfxCatalogue_;
   std::vector<std::string> n64ImportReport_;
+  // THE HUB CARRIER'S OWN OUTCOME for the last N64 import (docs/189 item A): --selftest-n64 prints it and fails when
+  // the carrier was not filled, so the contract point cannot silently regress.
+  bool n64HubCarrierAttempted_ = false;
+  std::string n64HubCarrierSummary_;
   // THE ONE ADOPTION BODY for an N64 import (a song or a sound effect — the codec returns the SAME
   // `N64Import` for both, docs/167 §167.7 rule 2): install the model, the bank (or the named degraded
   // preview-bank state), the report and the session's source identity. `songIndex`/`sfxRow` are the active

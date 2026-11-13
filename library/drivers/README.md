@@ -90,12 +90,14 @@ Rules that fall out of the diagram:
   editable: decode into `ImportedSong` (the contract), and project into `HubScore` (the editor). **SHIPPED TODAY
   (2026-11-14):** the second job exists as a *projection* — `hub::projectDocument` (one dispatch) covers the PSX/PS2
   families, the AKAO SNES readers (ff4/ff5/ff6/ct/rd), the N-SPC and Suzuki S-DSP families and the NES walk; families
-  with no adapter are refused by name (Lufia, docs/179). The **editor itself still edits the AKAO-shaped model** for
-  most views, `ImportedSong` does **not** yet carry a hub score, and `docs/158` §158.8 is the interim state — an input
-  driver is not yet required to produce the hub as part of the contract. A new driver should therefore implement the
-  projection adapter when its family is in the shipped set, and should NOT assume the contract hands it a hub; the
-  migration order and the measured gap are in `docs/189` (P1/P2/P3) and `docs/158` §158.9. When the carrier lands
-  this bullet moves from ["decision + interim"] to ["shipped"], in the same change as `ImportedSong`.
+  with no adapter are refused by name (Lufia, docs/179). **`ImportedSong` NOW CARRIES THE HUB** (`hubScore`,
+  `hubReport`, `hubProjectionAttempted`) and `driver::attachHubProjection` (`core/include/akseq/driver/import_hub.h`)
+  is the one filler; the N64 adoption funnel calls it today and `--selftest-n64` FAILS if the carrier is not filled
+  (measured: SM64 12 tracks / 76 notes, OoT 23 / 407). The **editor itself still edits the AKAO-shaped model** for
+  most views, and the shell-routed PSF/SPC/NES/IT opens do **not** call the filler yet, so those routes still carry
+  the native model only — `docs/158` §158.8 remains the interim state. A new driver may fill the carrier through the
+  helper when its family is in the shipped set; it must not assume every route does so yet. The migration order and
+  the measured gap are in `docs/189` (P1/P2/P3) and `docs/158` §158.9.
 * **Targets decide tabs and effects.** The selected output target's capability table decides what the effect
   tabs show (D158-5); the driver reports what the song uses (S-IN-11).
 
@@ -233,8 +235,10 @@ worked example is the N64 driver in `core/src/driver/builtin_inputs.cpp`, tested
 (S-IN-17). If it has per-note velocity: `velocities` (S-IN-12). If the family must be fully editable: a hub
 projection adapter (`hub/*_projection.*`, `hub/project_hub.*` dispatch; docs/158). **Decision vs shipped:** the
 projection adapters are shipped for the families `hub::projectDocument` covers (PSX/PS2, the AKAO SNES readers, N-SPC,
-Suzuki, NES); `ImportedSong` gaining a hub CARRIER is a docs/189 P1 target that has NOT landed, so the adapter is an
-extra step over the contract today, not a field the contract already fills (see §185.1's dated bullet). If it is a
+Suzuki, NES); `ImportedSong` NOW HAS the hub carrier (`hubScore`/`hubReport`/`hubProjectionAttempted`) with
+`driver::attachHubProjection` as the one filler, called by the N64 adoption funnel today (docs/189 item A, 2026-11-14);
+the other shell-routed open paths still carry the native model only, so the adapter remains an extra step for them.
+If it is a
 writer: `OutputReport` counts and named drops (S-OUT-01), `canEncode` refusals (S-OUT-02), the sample/program
 obligations (S-OUT-09).
 

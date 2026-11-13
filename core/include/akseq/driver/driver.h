@@ -28,6 +28,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -144,6 +145,18 @@ struct ImportedSong {
   // The song's own title from the file, when the container carries one (an IT module's 26-byte song
   // name). Empty means "the caller's file-name label stands", which is what every existing source does.
   std::string songName;
+  // =========================================================================
+  // THE HUB CARRIER (docs/189 item A, started 2026-11-14)
+  // =========================================================================
+  //
+  // The imported song PROJECTED INTO THE ONE CENTRAL FORMAT, so an input driver hands the shell both its native
+  // model and the neutral one. Filled at the adoption funnel by `driver::attachHubProjection` (import_hub.h) rather
+  // than by each driver, because the projection needs the song's own bank and the source id - facts the contract
+  // already carries. Optional, so every existing driver and caller is unchanged; `hubProjectionAttempted`
+  // distinguishes "not filled yet" from "projected or refused", and `hubReport` names the outcome in either case.
+  hub::HubScore hubScore;
+  std::vector<std::string> hubReport;
+  bool hubProjectionAttempted = false;
 };
 
 class InputDriver {

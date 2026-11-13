@@ -15,6 +15,9 @@ set(AKSEQ_CORE_SOURCES
   # the project's own tests (docs/84).
   src/driver/registry.cpp
   src/driver/driver_repository.cpp
+  # THE HUB CARRIER'S FILLER (docs/189 item A): projects an ImportedSong into hub::HubScore so every adoption funnel
+  # can carry the one central format without re-implementing the projection.
+  src/driver/import_hub.cpp
   src/driver/builtin_inputs.cpp
   src/driver/builtin_outputs.cpp
   # THE PSF CONTAINER WRITER for driver output (docs/83 Section 6): a driver returns bytes plus a

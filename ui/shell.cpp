@@ -33,6 +33,7 @@
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/config/driver.h"
 #include "akseq/driver/driver_repository.h"
+#include "akseq/driver/import_hub.h"
 #include "akseq/driver/psf_writer.h"
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
@@ -19623,6 +19624,13 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     if (error != nullptr) *error = QStringLiteral("the N64 import produced no model tracks");
     return false;
   }
+  // THE HUB CARRIER (docs/189 item A): the input contract carries the central-format projection, filled at THIS
+  // adoption funnel by the one helper. The outcome lines go into the import report below (Song Info /
+  // --selftest-n64 print them), so a refusal is a named fact rather than an empty carrier.
+  (void)akseq::driver::attachHubProjection(imported, provenance);
+  n64HubCarrierAttempted_ = imported.hubProjectionAttempted;
+  n64HubCarrierSummary_ = imported.hubReport.empty() ? std::string("hub: EMPTY (no projection outcome)")
+                                                     : imported.hubReport.front();
   // THE DOCUMENT IS REPLACED, NOT MERGED (the openItModule rule): the model/undo/velocity trio is installed
   // once, so an undo can never restore a sequence from a different document beside this one's velocity table.
   clearVelocityExtension();
@@ -19696,6 +19704,8 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
                             : bankLabel.empty() ? std::string("EMPTY (named in the report)")
                                                 : "EMPTY: " + bankLabel));
   for (const std::string& line : imported.report) n64ImportReport_.push_back(line);
+  // THE HUB CARRIER'S OWN LINES (docs/189 item A): "hub: projected N track(s), M note(s)" or the named refusal.
+  for (const std::string& line : imported.hubReport) n64ImportReport_.push_back(line);
 
   refreshEditActions();
   refreshFromModel();
@@ -24218,6 +24228,13 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     std::to_string(n64SongCount()) + " member(s), imported member " +
                     std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("SM64 model"));
+      // THE HUB CARRIER (docs/189 item A): the contract must carry the central-format projection, not only the native
+      // model. A FAIL here exits non-zero, so the point cannot silently regress.
+      if (n64HubCarrierAttempted_ && n64HubCarrierSummary_.rfind("hub: projected", 0) == 0) {
+        out.push_back("hub carrier: " + n64HubCarrierSummary_);
+      } else {
+        out.push_back(std::string("FAIL: the imported song's hub carrier was not filled (attempted=") + (n64HubCarrierAttempted_ ? "1" : "0") + "): " + n64HubCarrierSummary_);
+      }
       out.push_back(cacheLine("SM64"));
       for (const std::string& line : n64ImportReport_) out.push_back("SM64 " + line);
       // THE SONG LIST'S OWN ROWS, from the same catalogue the pane renders: the row count must equal the

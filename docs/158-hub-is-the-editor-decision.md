@@ -393,6 +393,7 @@ shipped and verified — the target-neutral plan is what the runtime sounds thro
 six S-DSP families active, `play::Renderer` boundary, declared-vs-running surfaces flip only when the engine really
 renders), and the PS1 native anchors are proven note-for-note equal to the plan (ff7/ff8/ff9) with the packaged build
 verified on the shipped exe. The EDITOR and WRITER halves are NOT migrated and are not claimed: the editor still
-edits the decoded model for most views, `ImportedSong` does not yet carry a hub score, and every `OutputDriver::encode`
-still takes the native anchor. This paragraph exists so a reader of §158.9 cannot mistake the destination for the
-shipped state.
+edits the decoded model for most views, and every `OutputDriver::encode` still takes the native anchor. The input
+CONTRACT now HAS a hub carrier (`ImportedSong::hubScore`, filled by `driver::attachHubProjection`) and the N64
+adoption funnel fills it (docs/189 item A started, `--selftest-n64` asserts it); the other shell-routed open paths do
+not fill it yet. This paragraph exists so a reader of §158.9 cannot mistake the destination for the shipped state.

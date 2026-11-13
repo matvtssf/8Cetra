@@ -725,6 +725,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
     for any other disagreement, so a new divergence cannot slip in. **Next: A/B/C migration or P5 (NES/N64/software
     engines).**
 
+- **2026-11-14 07:40 — item A STARTED: the input contract now carries the hub, filled by one helper, asserted on
+  the N64 route.** `ImportedSong` gains `hubScore` + `hubReport` + `hubProjectionAttempted`, and
+  `driver::attachHubProjection` (`core/include/akseq/driver/import_hub.h`) is the ONE filler: it projects the song's
+  native model + bank through `hub::projectDocument`, stores the score on success and a NAMED reason on refusal. The
+  N64 adoption funnel calls it and its lines go into the import report; `--selftest-n64` now ASSERTS the carrier and
+  exits non-zero when it is empty. MEASURED: "hub carrier: hub: projected 12 track(s), 76 note(s) from 'n64'" (SM64),
+  OoT 23 tracks / 407 notes, with the projection's named gaps carried in the same report (control/effect lanes not
+  projected; per-articulation sample loop lengths unknown). The kit text was reconciled (§185.1/§185.5: carrier
+  EXISTS, N64 route fills it, other routes named) and `python tools/check_driver_kit.py` passes. **NOT done, named:**
+  the shell-routed PSF/SPC/NES/IT opens do not call the filler yet, the editor still edits the decoded model, and no
+  writer consumes the hub — item A is STARTED, not complete. **Evidence:** build exit 0 (zero ui warnings),
+  `--selftest-n64` PASS, `selftests_all` 20/20, `gate_song_info` 74/74. **Next: fill the carrier on the remaining
+  open routes, or begin B/C; do not redo playback.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
