@@ -18997,6 +18997,7 @@ void MainWindow::clearN64SourceState() {
   activeN64SongIndex_ = -1;
   activeN64SfxRow_ = -1;
   n64ImportReport_.clear();
+  n64CacheReport_.clear();
   // THE DOCUMENT'S INSTRUMENT LIST GOES WITH THE SOURCE (user report 2026-11-12, item 1): a later non-N64 open
   // must not have an N64 bank's rows left where its catalogue belongs. Gated on `driverId_` too, but clearing
   // here is the honest ownership rule - the model describes a set that is no longer open.
@@ -19042,9 +19043,28 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   // they loaded a full library instead of an individual song"). `singleSong` marks that offer; the
   // question's wording carries the warning only there. A check run keeps the silent store, and an
   // existing cache is left alone.
-  if (!loaded.set.bytes.empty()) {
-    (void)akseq::ui::maybeStoreLibraryCache(this, "n64", loaded.set.bytes, "set.bin",
-                                            /*fullLibrary=*/!loaded.singleSong, suppressModals_);
+  //
+  // THE BYTES COME FROM `n64Set_`, NOT FROM THE MOVED-FROM `loaded.set` (user report 2026-11-12: "the N64
+  // drivers are NOT asking to cache the sound libraries"). This guard used to test `loaded.set.bytes.empty()`
+  // AFTER the `std::move(loaded.set)` above had emptied that vector, so the condition was always false and
+  // the question was never reached on ANY N64 open — silently, because the check-run path stores without
+  // asking. `n64Set_` now owns the bytes, so this is the same payload without a copy.
+  if (!n64Set_.bytes.empty()) {
+    const std::string cacheFileName =
+        path.has_filename() ? akseq::ui::pathUtf8(path.filename()) : std::string("set.bin");
+    const akseq::ui::LibraryCacheAnswer answer = akseq::ui::maybeStoreLibraryCache(
+        this, "n64", n64Set_.bytes, cacheFileName,
+        /*fullLibrary=*/!loaded.singleSong, suppressModals_);
+    switch (answer) {
+      case akseq::ui::LibraryCacheAnswer::Saved:
+        n64CacheReport_ = suppressModals_ ? "asked (silent store in this check run): saved"
+                                          : "asked: saved";
+        break;
+      case akseq::ui::LibraryCacheAnswer::Declined: n64CacheReport_ = "asked: declined"; break;
+      case akseq::ui::LibraryCacheAnswer::Skipped: n64CacheReport_ = "not asked: already cached"; break;
+    }
+  } else {
+    n64CacheReport_ = "not asked: the set image carried no bytes";
   }
   // THE DOCUMENT VIEW shows the user's own file for a ROM (the native anchor, docs/167 §167.8.3) and the
   // loader-built set image for an extracted directory, which has no single file.
@@ -23674,6 +23694,17 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                   seq_.tracks.size(), notes, ties, rests);
     return std::string(facts);
   };
+  // THE LOCAL-LIBRARY CACHE QUESTION'S READBACK (user report 2026-11-12: "the N64 drivers are NOT asking to
+  // cache the sound libraries"). Every N64 open must REACH the question site with a non-empty set image - in a
+  // check run it stores silently, so the answer string is the only observable - and a source whose guard said
+  // "no bytes" is exactly the use-after-move bug this line is here to catch. An existing cache legitimately
+  // answers "already cached" on a second run.
+  const auto cacheLine = [this](const char* label) {
+    const bool asked = n64CacheReport_.rfind("asked", 0) == 0;
+    const bool already = n64CacheReport_.rfind("not asked: already cached", 0) == 0;
+    return std::string(label) + " library cache: " + n64CacheReport_ +
+           ((asked || already) ? " [PASS]" : " [FAIL]");
+  };
   const auto findFirst = [](const std::filesystem::path& directory,
                             const std::function<bool(const std::filesystem::path&)>& accept) {
     std::filesystem::path found;
@@ -23702,6 +23733,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     std::to_string(n64SongCount()) + " member(s), imported member " +
                     std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("SM64 model"));
+      out.push_back(cacheLine("SM64"));
       for (const std::string& line : n64ImportReport_) out.push_back("SM64 " + line);
       // THE SONG LIST'S OWN ROWS, from the same catalogue the pane renders: the row count must equal the
       // located members or the list would hide songs the importer can open.
@@ -23759,6 +23791,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       out.push_back("OoT: extracted set -> located " + std::to_string(n64SongCount()) +
                     " member(s), imported member " + std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("OoT model"));
+      out.push_back(cacheLine("OoT"));
       for (const std::string& line : n64ImportReport_) out.push_back("OoT " + line);
       // THE ZELDA64 EFFECTS TAB (N7b): font-SFX-list rows from the set's soundfonts (the measured retail OoT
       // census is 177: fonts 0/1 = 136+41) plus the one honest engine-only summary row.
@@ -23766,6 +23799,61 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       if (!n64SfxCatalogue_.reportLine.empty()) out.push_back("OoT " + n64SfxCatalogue_.reportLine);
       for (const std::string& diagnostic : n64SfxCatalogue_.diagnostics) {
         out.push_back("OoT sfx: " + diagnostic);
+      }
+      // THE VOICE-LENGTH CHECK (user report 2026-11-12: "voice playback length is being truncated again").
+      // A font SFX document's gate is the row sample's length at the row's key-39 PLAYBACK rate (encoded rate
+      // x the TunedSample tuning). The 32000 Hz storage-base divisor reads FONT_SFX_1_023 as 2.17 s (211
+      // ticks) instead of its measured 5.4794 s (529); this drives the same decodeN64SoundEffect the Sound
+      // Effects tab's click runs, on the extracted retail set, so the packaged binary checks the shipped path.
+      {
+        const akseq::codec::n64::N64SfxRow* voiceRow = nullptr;
+        for (const akseq::codec::n64::N64SfxRow& row : n64SfxCatalogue_.rows) {
+          if (row.id == "FONT_SFX_1_023") {
+            voiceRow = &row;
+            break;
+          }
+        }
+        if (voiceRow == nullptr) {
+          out.push_back("OoT voice length: SKIP (this set's catalogue offers no FONT_SFX_1_023 row)");
+        } else {
+          auto decoded = akseq::codec::n64::decodeN64SoundEffect(n64Set_, *voiceRow);
+          if (!decoded.ok()) {
+            out.push_back("FAIL: OoT voice length: FONT_SFX_1_023 refused by name (" +
+                          std::string(akseq::base::codeName(decoded.error.code)) + ": " +
+                          decoded.error.detail + ")");
+          } else {
+            const auto& document = decoded.value;
+            double playbackRateHz = 0.0;
+            std::uint32_t pcmFrames = 0;
+            double storageBaseRateHz = 0.0;
+            if (!document.samples.empty() && !document.bank.articulations.empty()) {
+              const akseq::codec::n64::N64TranscodedSample& sample = document.samples.front();
+              pcmFrames = sample.pcmSamples;
+              storageBaseRateHz = sample.sourceRateHz;
+              const int articulation = sample.modelProgram;
+              if (articulation >= 0 &&
+                  articulation < static_cast<int>(document.bank.articulations.size())) {
+                playbackRateHz = static_cast<double>(
+                    document.bank.articulations[static_cast<std::size_t>(articulation)].storedRateHz);
+              }
+            }
+            const double seconds = playbackRateHz > 0.0 ? static_cast<double>(pcmFrames) / playbackRateHz : 0.0;
+            const int needed = static_cast<int>(std::ceil(seconds * 96.0)) + 2;
+            const int storageBaseNeeded =
+                storageBaseRateHz > 0.0
+                    ? static_cast<int>(std::ceil(static_cast<double>(pcmFrames) / storageBaseRateHz * 96.0)) + 2
+                    : 0;
+            const int gateTicks = static_cast<int>(document.mml.endTick);
+            char line[512];
+            std::snprintf(line, sizeof(line),
+                          "OoT voice length: FONT_SFX_1_023 gate %d tick(s) covers %.4f s at its %.0f Hz key-39 "
+                          "playback rate (storage base %.0f Hz would read %d tick(s) = the 2026-11-12 "
+                          "truncation) [%s]",
+                          gateTicks, seconds, playbackRateHz, storageBaseRateHz, storageBaseNeeded,
+                          gateTicks >= needed && gateTicks > storageBaseNeeded ? "PASS" : "FAIL");
+            out.push_back(line);
+          }
+        }
       }
     }
   }
@@ -23783,6 +23871,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     std::to_string(n64SongCount()) + " member(s), imported member " +
                     std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("Zelda64 model"));
+      out.push_back(cacheLine("Zelda64 ROM"));
       for (const std::string& line : n64ImportReport_) out.push_back("Zelda64 " + line);
     } else if (error.contains(QStringLiteral("not wired yet"))) {
       out.push_back("Zelda64 ROM: refused by name (this build has no OoT/MM locator yet): " +

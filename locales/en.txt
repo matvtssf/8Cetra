@@ -1384,6 +1384,8 @@ song.arch.ps1 = PlayStation 1
 # non-SNES song "PS1 SPU", so 109 Battle reported PlayStation 1 hardware beside a PS2 sample budget.
 song.badge.ps2 = PS2 SPU2
 song.arch.ps2 = PlayStation 2
+song.badge.n64 = N64 RSP
+song.arch.n64 = Nintendo 64
 song.badge.modified = MODIFIED
 song.badge.clean = CLEAN DECODED
 song.unit.length = m:ss

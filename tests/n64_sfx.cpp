@@ -14,6 +14,8 @@
 
 #include "akseq/codec/n64/n64_sfx.h"
 
+#include "akseq/codec/n64/n64_locate.h"
+#include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_soundfont.h"
 
@@ -26,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <span>
 #include <string>
@@ -1380,6 +1383,37 @@ void printSfxReport(const N64Import& imported) {
   }
 }
 
+// THE ROW'S AUDIBLE PLAYBACK RATE at the engine's natural-pitch key 39: the first articulation's
+// `storedRateHz`, which the Zelda64 builder sets to the encoded rate x the TunedSample tuning (docs/167
+// §167.5.4). A one-shot document's `samples[0].pcmSamples` is a count at the ENCODED rate, so its audible
+// length is pcmSamples / this rate - NOT pcmSamples / sourceRateHz, which after docs/178's tuning dedupe is
+// the constant 32000 Hz storage base and silently drops the tuning factor (the 2026-11-12 "voices truncated
+// again" regression). These helpers deliberately repeat the production law independently of the code under
+// test: the gate check below therefore fails on the pre-fix formula (its needed ticks are the shorter ones).
+[[nodiscard]] double playbackRateHzOf(const N64Import& imported) {
+  if (imported.samples.empty() || imported.bank.articulations.empty()) return 0.0;
+  const int index = imported.samples[0].modelProgram;
+  if (index < 0 || static_cast<std::size_t>(index) >= imported.bank.articulations.size()) return 0.0;
+  const std::uint32_t rate = imported.bank.articulations[static_cast<std::size_t>(index)].storedRateHz;
+  return rate > 0u ? static_cast<double>(rate) : 0.0;
+}
+
+// The gate a two-second-margin one-shot needs at the document's 120 BPM, 48 PPQN grid.
+[[nodiscard]] int gateTicksForSeconds(double seconds) {
+  return static_cast<int>(std::ceil(seconds * 96.0)) + 2;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> readWholeFile(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) return {};
+  const std::streamsize size = input.tellg();
+  if (size <= 0) return {};
+  input.seekg(0, std::ios::beg);
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  input.read(reinterpret_cast<char*>(bytes.data()), size);
+  return input ? bytes : std::vector<std::uint8_t>{};
+}
+
 // The real extracted OoT set, when the census fixture exists. Pins the measured 177 font SFX entries for the
 // documented build (Audiobank 117,328 B / Audiotable 4,590,288 B / 109 sequence files, docs/166 §3.5,
 // docs/170 §3/§8), decodes the first and last offered row and prints their report lines. A different build is
@@ -1487,16 +1521,24 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
             "real oot: first row report states its measured TunedSample tuning 0.625000");
     }
     printSfxReport(*firstDecoded);
-    // THE FULL-LENGTH FIX: the one-shot gate covers the row sample, never shorter than the stated fallback.
-    if (!firstDecoded->samples.empty() && firstDecoded->samples[0].sourceRateHz > 0.0) {
+    // THE FULL-LENGTH FIX: the one-shot gate covers the row sample at the row's key-39 PLAYBACK rate (the
+    // encoded rate x its TunedSample tuning), never shorter than the stated fallback.
+    const double firstRateHz = playbackRateHzOf(*firstDecoded);
+    if (!firstDecoded->samples.empty() && firstRateHz > 0.0) {
       const akseq::codec::n64::N64TranscodedSample& sample = firstDecoded->samples[0];
-      const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
-      const int needed = static_cast<int>(std::ceil(seconds * 96.0)) + 2;
-      std::printf("    [M] first font row gate: sample %.4f s (pcm %u at %.1f Hz) -> needs %d ticks; document "
-                  "gate %d (the published 48-tick fallback would still cover this one)\n",
-                  seconds, sample.pcmSamples, sample.sourceRateHz, needed, firstDecoded->mml.endTick);
+      const double seconds = static_cast<double>(sample.pcmSamples) / firstRateHz;
+      const int needed = gateTicksForSeconds(seconds);
+      const int storageBaseNeeded = gateTicksForSeconds(
+          static_cast<double>(sample.pcmSamples) / sample.sourceRateHz);  // the pre-fix divisor
+      std::printf("    [M] first font row gate: %.4f s (pcm %u at the row's %.1f Hz playback rate; storage "
+                  "base %.1f Hz) -> needs %d ticks; document gate %d; the storage-base divisor needs only %d\n",
+                  seconds, sample.pcmSamples, firstRateHz, sample.sourceRateHz, needed,
+                  firstDecoded->mml.endTick, storageBaseNeeded);
       check(firstDecoded->mml.endTick >= needed, "real oot: the first font row gate covers its full sample");
       check(firstDecoded->mml.endTick >= 48, "real oot: the first font row keeps at least the stated fallback");
+      check(firstDecoded->mml.endTick > storageBaseNeeded,
+            "real oot falsifier: the gate is longer than the storage-base divisor alone would need (a gate "
+            "computed from sourceRateHz is shorter than the tuned row's sample - the 2026-11-12 truncation)");
     }
   } else {
     std::printf("  first-row refusal: %s\n", firstDecoded.error.detail.c_str());
@@ -1510,8 +1552,9 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
       const auto decoded = decodeN64SoundEffect(*built, row);
       if (!decoded.ok() || decoded->samples.empty()) continue;
       const akseq::codec::n64::N64TranscodedSample& sample = decoded->samples[0];
-      if (!(sample.sourceRateHz > 0.0) || sample.looped) continue;
-      const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
+      const double rateHz = playbackRateHzOf(*decoded);
+      if (!(rateHz > 0.0) || sample.looped) continue;
+      const double seconds = static_cast<double>(sample.pcmSamples) / rateHz;
       if (seconds > longestSeconds) {
         longestSeconds = seconds;
         longest = &row;
@@ -1523,17 +1566,33 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
       N64SfxDecodeOptions oldPath;
       oldPath.gateFontSfxToSampleLength = false;
       const auto truncated = decodeN64SoundEffect(*built, *longest, oldPath);
-      const int needed = static_cast<int>(std::ceil(longestSeconds * 96.0)) + 2;
-      std::printf("    [M] longest font row %s: %.4f s -> needs %d ticks; new gate %d, published-48 gate %d\n",
+      const int needed = gateTicksForSeconds(longestSeconds);
+      const int storageBaseNeeded =
+          decoded.ok() && !decoded->samples.empty()
+              ? gateTicksForSeconds(static_cast<double>(decoded->samples[0].pcmSamples) /
+                                    decoded->samples[0].sourceRateHz)
+              : 0;
+      std::printf("    [M] longest font row %s: %.4f s -> needs %d ticks; new gate %d, published-48 gate %d, "
+                  "storage-base divisor would need only %d\n",
                   longest->id.c_str(), longestSeconds, needed, decoded.ok() ? decoded->mml.endTick : -1,
-                  truncated.ok() ? truncated->mml.endTick : -1);
+                  truncated.ok() ? truncated->mml.endTick : -1, storageBaseNeeded);
       check(decoded.ok() && decoded->mml.endTick >= needed,
-            "real oot: the longest font row's gate covers its full 5.48 s sample");
+            "real oot: the longest font row's gate covers its full sample at the row's playback rate");
       check(decoded.ok() && decoded->mml.endTick > 48,
             "real oot: the longest font row's gate is longer than the published 48-tick default");
       check(truncated.ok() && truncated->mml.endTick == 48 && truncated->mml.endTick < needed,
             "real oot falsifier: the published 48-tick gate is shorter than the longest sample (the reported "
             "truncation) and the fix is what removes it");
+      if (documentedBuild) {
+        check(longest->id == "FONT_SFX_1_023",
+              "real oot: the longest font sample on the documented build is FONT_SFX_1_023 (docs/171)");
+        check(decoded.ok() && decoded->mml.endTick == 529,
+              "real oot: FONT_SFX_1_023's gate is the measured 529 ticks again (5.4794 s at its 12699 Hz "
+              "key-39 playback rate, + 2; docs/171's pre-regression value - the storage-base formula gives 211)");
+        check(storageBaseNeeded == 211,
+              "real oot falsifier: the storage-base divisor reads FONT_SFX_1_023 as 211 ticks (2.17 s), which "
+              "is the 2.5x truncation this round removes");
+      }
     }
   }
   // THE NON-VOICE FIX, measured on the real sequence-0 dyntables: the first and last row of every bank decode
@@ -1607,6 +1666,43 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
     check(rowsWithSampleGates >= 1,
           "real oot: at least one engine row resolves its delay-0 gates from the bank-resolved sample "
           "length (the engine's own docs/166 §4.6 law; the minimum-ladder rounding cut them short)");
+    // THE VOICE ROWS (the user's 2026-11-12 "voice playback length is truncated again" report): the voice
+    // bank's delay-0 notes take the sample's length at the row's key-39 PLAYBACK rate. Pin the measured row
+    // so the divisor cannot silently regress to the 32000 Hz storage base again.
+    {
+      const N64SfxRow* voice0 = nullptr;
+      for (const N64SfxRow& row : catalogue->rows) {
+        if (row.id == "SFX_ENGINE_voice_000") {
+          voice0 = &row;
+          break;
+        }
+      }
+      check(voice0 != nullptr, "real oot: the voice bank offers SFX_ENGINE_voice_000");
+      if (voice0 != nullptr) {
+        const auto decoded = decodeN64SoundEffect(*built, *voice0);
+        check(decoded.ok(), "real oot: the first voice row decodes");
+        if (decoded.ok() && !decoded->samples.empty() && !decoded->sequence.tracks.empty()) {
+          const akseq::codec::n64::N64TranscodedSample& sample = decoded->samples[0];
+          const double rateHz = playbackRateHzOf(*decoded);
+          const double seconds = rateHz > 0.0 ? static_cast<double>(sample.pcmSamples) / rateHz : 0.0;
+          // The document's end tick is the last tie's tick + 1, so it can sit up to the ladder residual below
+          // the gate; the gate margin (+2) covers it. Compare against the un-margined musical length.
+          const int needed = static_cast<int>(std::ceil(seconds * 96.0));
+          const int storageBaseNeeded = static_cast<int>(std::ceil(
+              static_cast<double>(sample.pcmSamples) / sample.sourceRateHz * 96.0));
+          const int trackEnd = decoded->sequence.tracks.front().endTick;
+          std::printf("    [M] voice row %s: sample %u PCM frames, playback %.0f Hz (storage base %.0f Hz) = "
+                      "%.4f s -> document end tick %d (needs >= %d; the storage-base divisor would end at %d)\n",
+                      voice0->id.c_str(), sample.pcmSamples, rateHz, sample.sourceRateHz, seconds, trackEnd,
+                      needed, storageBaseNeeded);
+          check(trackEnd >= needed,
+                "real oot: the voice row's delay-0 note lasts the sample's full length at its playback rate");
+          check(trackEnd > storageBaseNeeded,
+                "real oot falsifier: the voice row's document is longer than the 32000 Hz-base divisor allows, "
+                "so a gate computed from sourceRateHz alone (the 2026-11-12 truncation) fails this check");
+        }
+      }
+    }
     // THE PITCH-FOLD LAW, per built articulation (the 2026-11-10 audit's "correct sample rates" pin). The
     // bank folds a sample's engine playback rate (32000 Hz x tuning) into unityKey + fineTuneCents against
     // the Player's 44100 Hz reference: U = 39 + 12*log2(44100/storedRate). A row that breaks this law plays
@@ -1824,6 +1920,102 @@ void realSm64Section(const std::filesystem::path& root, bool* ran) {
   if (last != nullptr) {
     std::printf("  [M] real sm64 last offered row: %s -> script offset 0x%04x\n", last->id.c_str(),
                 last->scriptOffset);
+  }
+}
+
+// The real Majora's Mask ROM (docs/178's fixture: a `.z64` under `<AKSEQ_N64_DIR>/zelda64_mm_n64`). MM shares
+// the Zelda64 bank builder, so it shares the tuned-row gate law: FONT_SFX_1_023 on the measured MM build has
+// TunedSample tuning 0.5 (a 16000 Hz key-39 playback rate) and 20736 PCM frames = 1.296 s, which the 32000 Hz
+// storage-base divisor read as 0.648 s (a 65-tick gate instead of 127 - the user's "Zelda MM voices are
+// truncated again" half). The section skips by name when the fixture is absent.
+void realMmSection(const std::filesystem::path& root, bool* ran) {
+  const std::filesystem::path mmDir = root / "zelda64_mm_n64";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(mmDir, ec)) {
+    std::printf("SKIP n64_sfx: real MM section (no zelda64_mm_n64 folder under AKSEQ_N64_DIR)\n");
+    return;
+  }
+  std::filesystem::path romPath;
+  for (std::filesystem::directory_iterator it(mmDir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = it->path().extension().string();
+    if (extension == ".z64" || extension == ".v64" || extension == ".n64") {
+      romPath = it->path();
+      break;
+    }
+  }
+  if (romPath.empty()) {
+    std::printf("SKIP n64_sfx: real MM section (no .z64/.v64/.n64 under %s)\n", mmDir.string().c_str());
+    return;
+  }
+  const std::vector<std::uint8_t> raw = readWholeFile(romPath);
+  if (raw.empty()) {
+    check(false, "real mm: cannot read " + romPath.string());
+    return;
+  }
+  const akseq::codec::n64::N64RomProbe probe = akseq::codec::n64::probeN64Rom(raw);
+  check(probe.order != akseq::codec::n64::N64RomOrder::Unknown, "real mm: the fixture is an N64 image");
+  if (probe.order == akseq::codec::n64::N64RomOrder::Unknown) return;
+  const std::vector<std::uint8_t> normalised = akseq::codec::n64::normaliseN64Rom(raw, probe.order);
+  std::string detail;
+  auto located = akseq::codec::n64::locateOotSet(normalised, {}, &detail);
+  check(located.ok(), "real mm: locateOotSet locates the Majora's Mask audio set");
+  if (!located.ok()) {
+    std::printf("  %s\n", located.error.detail.c_str());
+    return;
+  }
+  *ran = true;
+  check(located->abiHint == MmlAbiId::Mm, "real mm: the cartridge's game code selects the Mm ABI");
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*located);
+  check(catalogue.ok(), "real mm: the ROM set enumerates sound-effect rows");
+  if (!catalogue.ok()) {
+    std::printf("  %s\n", catalogue.error.detail.c_str());
+    return;
+  }
+  const std::size_t bankBytes = located->blob(N64BlobKind::Soundfont).size();
+  const bool documentedBuild = bankBytes == 156656u;  // docs/178 §178.2's measured MM Audiobank
+  int fontRows = 0;
+  const N64SfxRow* row1023 = nullptr;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::FontSfxList) ++fontRows;
+    if (row.id == "FONT_SFX_1_023") row1023 = &row;
+  }
+  std::printf("  [M] real mm: %zu row(s) (%d font), Audiobank %zu B (documented build: %s)\n",
+              catalogue->rows.size(), fontRows, bankBytes, documentedBuild ? "yes" : "no");
+  if (documentedBuild) {
+    check(catalogue->rows.size() == 542 && fontRows == 541,
+          "real mm: the measured MM build enumerates 541 font SFX rows + the one honest unenumerable-class "
+          "row (docs/178's new ROM; the engine-script shape is OoT-only until MM's seven-table layout is "
+          "catalogued)");
+  }
+  check(row1023 != nullptr, "real mm: the catalogue offers FONT_SFX_1_023");
+  if (row1023 != nullptr) {
+    const auto decoded = decodeN64SoundEffect(*located, *row1023);
+    check(decoded.ok(), "real mm: FONT_SFX_1_023 decodes");
+    if (decoded.ok() && !decoded->samples.empty()) {
+      const akseq::codec::n64::N64TranscodedSample& sample = decoded->samples[0];
+      const double rateHz = playbackRateHzOf(*decoded);
+      const double seconds = rateHz > 0.0 ? static_cast<double>(sample.pcmSamples) / rateHz : 0.0;
+      const int needed = gateTicksForSeconds(seconds);
+      const int storageBaseNeeded = gateTicksForSeconds(
+          static_cast<double>(sample.pcmSamples) / sample.sourceRateHz);  // the pre-fix divisor
+      std::printf("    [M] real mm FONT_SFX_1_023: tuning 0.5 -> %.0f Hz playback (storage base %.0f Hz), "
+                  "%u PCM frames = %.4f s -> gate %d (needs %d; the storage-base divisor gives %d)\n",
+                  rateHz, sample.sourceRateHz, sample.pcmSamples, seconds, decoded->mml.endTick, needed,
+                  storageBaseNeeded);
+      check(decoded->mml.endTick >= needed,
+            "real mm: the font SFX gate covers the row sample's full length at its playback rate");
+      check(decoded->mml.endTick > storageBaseNeeded,
+            "real mm falsifier: the gate is longer than the 32000 Hz storage-base divisor allows (the 65-tick "
+            "truncation the user heard)");
+      if (documentedBuild) {
+        check(decoded->mml.endTick == 127,
+              "real mm: FONT_SFX_1_023's gate is the measured 127 ticks (1.296 s at 16000 Hz + 2)");
+        check(storageBaseNeeded == 65,
+              "real mm falsifier: the storage-base divisor reads the row as 65 ticks (0.648 s), the reported "
+              "truncation");
+      }
+    }
   }
 }
 
@@ -2187,6 +2379,7 @@ void testSm64SfxDecodeContextAndBake() {
   bool ran = false;
   realOotSection(root, &ran);
   realSm64Section(root, &ran);
+  realMmSection(root, &ran);
   if (!ran) {
     std::printf("SKIP n64_sfx: real set section (no census extraction under %s)\n", rootText.c_str());
   }

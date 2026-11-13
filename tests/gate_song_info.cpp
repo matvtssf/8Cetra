@@ -97,6 +97,26 @@ int main(int argc, char** argv) {
     check(contains(ff4, "title='DSP ECHO'"),
           "A: the reverb card names the S-DSP's effect under a SNES target", ff4.toStdString());
 
+    // ---- THE N64 TARGET (user report 2026-11-12: "the Song Info tab is saying that the N64 drivers are
+    // PlayStation 1 drivers (they're not)"). The badge branch knew SNES and the PS2 only, so the registry's
+    // "N64" chip word fell through to the PlayStation else-branch - the same defect class the branches above
+    // were added for. The N64's sound is synthesised by the RSP, so the chip badge names the RSP and the
+    // architecture row names the console. The falsifier: on the old branch this session badged "PS1 SPU" /
+    // "PlayStation 1".
+    const std::string toN64 = window.setOutputDriverForCheck(QStringLiteral("n64"));
+    check(toN64 == "n64", "A: the N64 output driver is accepted", toN64);
+    const QString n64Info = window.songInfoForCheck();
+    check(contains(n64Info, "chip=\"N64 RSP\"") && contains(n64Info, "arch=\"Nintendo 64\""),
+          "A: an N64 target badges N64 hardware, not PlayStation 1 (the 2026-11-12 report)",
+          n64Info.toStdString());
+    check(!contains(n64Info, "chip=\"PS1 SPU\"") && !contains(n64Info, "arch=\"PlayStation 1\""),
+          "A: no PlayStation badge survives on an N64 target", n64Info.toStdString());
+    // RESTORE THE SESSION for [B]: the N64 target above must not leak into the SMRPG scenario. [A] leaves the
+    // FF4 output driver in force at its end (that is the state [B] has always started from), so this restores
+    // exactly that instead of a generic ff7.
+    const std::string backToFf4 = window.setOutputDriverForCheck(QStringLiteral("ff4"));
+    check(backToFf4 == "ff4", "A: the FF4 output driver is restored before [B]", backToFf4);
+
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
     std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
     if (!haveFixture) {

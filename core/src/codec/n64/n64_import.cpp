@@ -2139,14 +2139,38 @@ int eventRank(std::uint8_t opcode) noexcept {
 void N64ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
 
 // THE DELAY-0 NOTE'S SAMPLE FACTS, per model program (see n64_import.h): the transcoded PCM length in
-// seconds at its natural rate. A program the bank did not resolve has no entry and the note keeps the
-// model's minimum gate, named as before in the gates report line.
+// seconds at the rate the model actually PLAYS the row. A program the bank did not resolve has no entry and
+// the note keeps the model's minimum gate, named as before in the gates report line.
+//
+// THE DIVISOR IS THE PLAYBACK RATE, NOT THE 32000 Hz STORAGE BASE. `pcmSamples` is the encoded frame count;
+// the model consumes it at `articulation.storedRateHz`, which is the encoded rate times the TunedSample
+// tuning - the Player's key-39 consumption rate (`n64_bank.cpp` buildZelda64Bank, docs/167 §167.5.4). A row
+// whose tuning is 0.5 lasts TWICE as long as its frame count over 32000 Hz. Dividing by `sourceRateHz` was
+// correct only while the Zelda64 builder stored `sourceRateHz = 32000 * tuning`; docs/178's tuning-dedupe
+// made that field the constant 32000 base and folded the tuning into the articulation, so the old divisor
+// silently cut every tuned row's delay-0 gate by the tuning (FONT_SFX_1_023: 5.48 s sample gate 2.17 s; the
+// 2026-11-12 "voice playback length is being truncated again" report).
 void fillBakeSampleSeconds(const N64BankBuild& build, N64ProgramBakePlan& bake) {
-  for (const N64TranscodedSample& sample : build.samples) {
-    if (sample.modelProgram < 0) continue;
-    if (sample.pcmSamples == 0 || sample.sourceRateHz <= 0.0) continue;
-    const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
-    if (seconds > 0.0) bake.sampleSeconds[sample.modelProgram] = seconds;
+  for (std::size_t i = 0; i < build.samples.size(); ++i) {
+    const N64TranscodedSample& sample = build.samples[i];
+    if (sample.modelProgram < 0 || sample.pcmSamples == 0) continue;
+    // The row's audible rate: the articulation's key-39 consumption rate when the bank carries the
+    // articulation, else the source rate (a row no articulation references keeps the old, shortest reading).
+    double playbackRateHz = sample.sourceRateHz;
+    if (static_cast<std::size_t>(sample.modelProgram) < build.bank.articulations.size()) {
+      const std::uint32_t storedRateHz =
+          build.bank.articulations[static_cast<std::size_t>(sample.modelProgram)].storedRateHz;
+      if (storedRateHz > 0u) playbackRateHz = static_cast<double>(storedRateHz);
+    }
+    if (!(playbackRateHz > 0.0)) continue;
+    const double seconds = static_cast<double>(sample.pcmSamples) / playbackRateHz;
+    if (!(seconds > 0.0)) continue;
+    // KEYED BY THE MODEL PROGRAM, because that is what the mapper looks up: `bake.modelProgram[site]` is
+    // the 0xA1 operand, and a percussion row's program is 128+ rather than its articulation index. The old
+    // key (the articulation index) silently missed every drum row (and any non-zero-index arrangement).
+    const int program =
+        i < build.modelProgram.size() && build.modelProgram[i] >= 0 ? build.modelProgram[i] : sample.modelProgram;
+    bake.sampleSeconds[program] = seconds;
   }
 }
 

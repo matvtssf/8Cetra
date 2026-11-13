@@ -414,13 +414,15 @@ struct N64Import {
 struct N64ProgramBakePlan {
   std::vector<N64ProgramUseSite> sites;
   std::vector<int> modelProgram;               // the 0xA1 operand per use (N64BankBuild::modelProgram)
-  std::map<int, double> sampleSeconds;         // modelProgram -> the sample's PCM seconds at its natural rate
+  std::map<int, double> sampleSeconds;         // model program -> the row's PCM seconds at its PLAYBACK rate
   [[nodiscard]] bool active() const noexcept { return !modelProgram.empty(); }
 };
 
 // Fill `sampleSeconds` from a bank build's transcoded samples: the delay-0 note's gate law needs the
-// resolved sample's PCM length (docs/166 §4.6). Callers that build their own bank (the sound-effect
-// engine rows) use this exactly like the set import does.
+// resolved sample's PCM length (docs/166 §4.6). The length is `pcmSamples` divided by the articulation's
+// `storedRateHz` - the rate the model consumes the row at key 39 (encoded rate x the TunedSample tuning,
+// docs/167 §167.5.4), NOT the 32000 Hz storage base: a 0.5-tuning row sounds for twice its frames/32000.
+// Callers that build their own bank (the sound-effect engine rows) use this exactly like the set import does.
 void fillBakeSampleSeconds(const N64BankBuild& build, N64ProgramBakePlan& bake);
 
 [[nodiscard]] Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,

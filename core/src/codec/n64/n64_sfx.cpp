@@ -1031,22 +1031,37 @@ void repairSequenceOnlyReport(N64Import& out) {
   return mml;
 }
 
+// THE ROW'S AUDIBLE RATE at the engine's natural-pitch key 39: the built articulation's `storedRateHz`, which
+// the Zelda64 builder sets to the encoded rate x the TunedSample tuning (n64_bank.cpp; docs/167 §167.5.4).
+// After docs/178's tuning dedupe `N64TranscodedSample::sourceRateHz` is the constant 32000 Hz STORAGE base,
+// so dividing the frame count by it shortens every tuned row by its tuning - the 2026-11-12 "voice playback
+// length is being truncated again" report (FONT_SFX_1_023, tuning 0.39685: 5.48 s sample read as 2.17 s).
+// 0 = no articulation carries the row (the caller keeps the stated fallback).
+[[nodiscard]] double fontSfxPlaybackRateHz(const N64BankBuild& built, const N64TranscodedSample* sample) {
+  if (sample == nullptr || sample->modelProgram < 0) return 0.0;
+  const std::size_t index = static_cast<std::size_t>(sample->modelProgram);
+  if (index >= built.bank.articulations.size()) return 0.0;
+  const std::uint32_t storedRateHz = built.bank.articulations[index].storedRateHz;
+  return storedRateHz > 0u ? static_cast<double>(storedRateHz) : 0.0;
+}
+
 // The `sfx:` rows every decode appends: what the row is, where it came from and what the document is. The
 // FULL-LENGTH fix (user report 2026-11-10): when the row's sample length resolves, the gate is that length
 // (plus the margin), never the old 48-tick default that cut 108 of retail OoT's 177 font effects short.
 void appendFontSfxReport(const N64SfxRow& row, const TunedSample& tuned, const MmlAbi& abi,
                          const N64SfxDecodeOptions& options, int gateTicks, bool gateFromSample,
-                         const N64TranscodedSample* sample, N64Import& out) {
+                         const N64TranscodedSample* sample, double playbackRateHz, N64Import& out) {
   out.stats.note("sfx: " + row.id + ": font " + std::to_string(row.fontId) + " SFX-list " +
                  std::to_string(row.sfxListIndex) + " -> sample " + std::to_string(tuned.sample) +
                  ", tuning " + std::to_string(tuned.tuning) +
                  " (one TunedSample; docs/166 §7.2, the " + std::string(abi.name) + " ABI)");
   std::string gateText = "sfx: one-shot document: 1 channel, 1 layer, 1 note at the source natural-pitch key 39, gate " +
                          std::to_string(gateTicks) + " tick(s)";
-  if (gateFromSample && sample != nullptr && sample->sourceRateHz > 0.0) {
+  if (gateFromSample && sample != nullptr && playbackRateHz > 0.0) {
     gateText += " derived from the row sample's own length (" + std::to_string(sample->pcmSamples) +
-                " PCM frames at " + std::to_string(sample->sourceRateHz) + " Hz = " +
-                std::to_string(static_cast<double>(sample->pcmSamples) / sample->sourceRateHz) +
+                " PCM frames at the row's " + std::to_string(playbackRateHz) +
+                " Hz key-39 playback rate (encoded storage base " + std::to_string(sample->sourceRateHz) +
+                " Hz) = " + std::to_string(static_cast<double>(sample->pcmSamples) / playbackRateHz) +
                 " s, + " + std::to_string(std::max(0, options.gateMarginTicks)) + " tick margin)";
   } else if (sample != nullptr && sample->looped) {
     gateText += " (the row's sample is looped, so it has no finite end; the stated fallback is used)";
@@ -1555,15 +1570,15 @@ struct ChannelContextDecode {
     }
   }
 
-  // THE FULL-LENGTH GATE: sample PCM / source rate = the row's real duration at the recorded pitch; the
-  // note gate covers it (never shorter than the stated fallback). A looped sample has no finite end.
+  // THE FULL-LENGTH GATE: sample PCM / the row's own playback rate = the row's real duration at its recorded
+  // pitch; the note gate covers it (never shorter than the stated fallback). A looped sample has no finite end.
   int gateTicks = std::max(1, options.defaultGateTicks);
   bool gateFromSample = false;
   const N64TranscodedSample* sampleFacts = haveBank && !builtBank.samples.empty() ? &builtBank.samples[0] : nullptr;
+  const double playbackRateHz = fontSfxPlaybackRateHz(builtBank, sampleFacts);
   if (options.gateFontSfxToSampleLength && sampleFacts != nullptr && !sampleFacts->looped &&
-      sampleFacts->sourceRateHz > 0.0 && sampleFacts->pcmSamples > 0) {
-    const double seconds =
-        static_cast<double>(sampleFacts->pcmSamples) / sampleFacts->sourceRateHz;
+      playbackRateHz > 0.0 && sampleFacts->pcmSamples > 0) {
+    const double seconds = static_cast<double>(sampleFacts->pcmSamples) / playbackRateHz;
     const double ticksPerSecond = static_cast<double>(std::max(1, options.defaultTempoBpm)) / 60.0 * 48.0;
     const int needed = static_cast<int>(std::ceil(seconds * ticksPerSecond)) +
                        std::max(0, options.gateMarginTicks);
@@ -1579,7 +1594,7 @@ struct ChannelContextDecode {
   }
   N64Import out = std::move(*imported);
   out.gameName = set.sourceName;
-  appendFontSfxReport(row, tuned, abi, options, gateTicks, gateFromSample, sampleFacts, out);
+  appendFontSfxReport(row, tuned, abi, options, gateTicks, gateFromSample, sampleFacts, playbackRateHz, out);
 
   if (haveBank) {
     attachBankBuild(builtBank, out);

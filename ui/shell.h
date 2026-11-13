@@ -2021,6 +2021,13 @@ class MainWindow : public QMainWindow {
   // suppression test and `--selftest-n64` asserts the count: a shipped path that forgot the picker fails
   // the check (user report 2026-11-10: opening a miniUSF folder or a ROM did not open the picker).
   int n64SongListModalRequests_ = 0;
+  // WHAT THE LOCAL-LIBRARY CACHE QUESTION DID for the last N64 source adopted ("asked, stored", "already
+  // cached", "declined", "not asked (no bytes)"). The question is a modal, which a headless run must not raise,
+  // so `--selftest-n64` asserts this string instead. The 2026-11-12 user report ("the N64 drivers are NOT
+  // asking to cache the sound libraries") was a use-after-move: the guard tested `loaded.set.bytes` AFTER the
+  // `std::move` into `n64Set_` had emptied it, so the question was never reached on ANY N64 open, and no test
+  // could see it because the check-run path is silent by design.
+  std::string n64CacheReport_;
   // THE SET'S SOUND-EFFECT CATALOGUE (N7b): enumerated once when the set is installed, so the tab, the row
   // handling and the open path all take the same index space (`decodeN64SoundEffect` takes a position in
   // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).

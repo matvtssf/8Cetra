@@ -5,6 +5,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/driver/registry.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <system_error>
 
@@ -95,6 +96,26 @@ bool writeFileAtomic(const std::filesystem::path& target,
 
 std::filesystem::path libraryRootPath() {
   std::error_code ec;
+  // A CHECK RUN MAY REDIRECT THE LIBRARY ROOT (`AKSEQ_LIBRARY_DIR`), so a verification can exercise the cache
+  // question and the stores without writing into the user's real cache — and without leaving a stored cache
+  // behind that would make the NEXT interactive load silently skip the question ("an existing cache is left
+  // alone"). Deliberately first, so a redirected run cannot fall back to the real directory. The same
+  // _dupenv_s rule as `AKSEQ_INSTRUMENT_DIR` (instrument_catalog.cpp): MSVC deprecates getenv and the returned
+  // pointer is a buffer another thread could invalidate.
+  std::string overrideDir;
+#if defined(_MSC_VER)
+  char* raw = nullptr;
+  std::size_t rawLen = 0;
+  if (_dupenv_s(&raw, &rawLen, "AKSEQ_LIBRARY_DIR") == 0 && raw != nullptr) {
+    overrideDir.assign(raw);
+    std::free(raw);
+  }
+#else
+  const char* raw = std::getenv("AKSEQ_LIBRARY_DIR");
+  if (raw != nullptr) overrideDir.assign(raw);
+#endif
+  if (!overrideDir.empty()) return std::filesystem::path(overrideDir);
+
   // 1. Check beside executable first
   const std::filesystem::path exeDir = appDirectory();
   if (isDirectory(exeDir / "library")) {

@@ -954,6 +954,14 @@ void SongPanel::refresh() {
     // PlayStation 1 hardware beside the SPU2's 2 MB sample budget.
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps2")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps2")));
+  } else if (chipLabel == "N64") {
+    // THE NINTENDO 64 IS ITS OWN CHIP (user report 2026-11-12: "the Song Info tab is saying that the N64
+    // drivers are PlayStation 1 drivers (they're not)"). `driverChipLabel` already answered "N64" from the
+    // N64Mml generation, but this badge branch only knew SNES and PS2, so the N64 word fell through to the
+    // PlayStation else-branch below - the same defect class this block replaced for the S-DSP and the SPU2.
+    // The N64's sound is synthesised by the RSP running the audio microcode, so the badge names the RSP.
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.n64")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.n64")));
   } else {
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps1")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps1")));
