@@ -793,6 +793,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   wired to this seam (the check drives it through the shell method, not the widgets), and the bake's documented limits
   stand (no adding an absent family, no value edits inside an existing lane, unprojected typed lanes stay native).
   **Next: wire the rack's delete/enable actions to the hub-edit + differential bake, with undo recording hub state.**
+  **Packaged:** `dist\8Cetra-5bff54c6-win64.zip` SHA256
+  `7E891CDE2127805E618A2FFE327B86B65244E54543284E047BB89BBBC06BA079`; packaged exe verified by `--selftest-n64`
+  PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
