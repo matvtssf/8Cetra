@@ -84,10 +84,18 @@ Rules that fall out of the diagram:
 * **Detection order is data.** Input drivers are asked in `builtinInputDrivers()` order; the most specific
   structural predicate registers first, and the general FF7 predicate registers last
   (`core/src/driver/builtin_inputs.cpp`). A predicate that claims everything shadows the product.
-* **Editing does not read source bytes.** The neutral hub is the editor's document (docs/158 D158-1/D158-2);
-  a source's native bytes are the provenance/anchor. An input driver therefore has **two** jobs when its
-  family must be fully editable: decode into `ImportedSong` (the contract), and project into `HubScore` (the
-  editor). The second is a first-class increment, not an optional extra (docs/158 Phase 1/2).
+* **Editing does not read source bytes — DECISION, and this is where the shipped state is not yet the decision.**
+  The neutral hub is the editor's document (docs/158 D158-1/D158-2); a source's native bytes are the
+  provenance/anchor. The destination therefore gives an input driver **two** jobs when its family must be fully
+  editable: decode into `ImportedSong` (the contract), and project into `HubScore` (the editor). **SHIPPED TODAY
+  (2026-11-14):** the second job exists as a *projection* — `hub::projectDocument` (one dispatch) covers the PSX/PS2
+  families, the AKAO SNES readers (ff4/ff5/ff6/ct/rd), the N-SPC and Suzuki S-DSP families and the NES walk; families
+  with no adapter are refused by name (Lufia, docs/179). The **editor itself still edits the AKAO-shaped model** for
+  most views, `ImportedSong` does **not** yet carry a hub score, and `docs/158` §158.8 is the interim state — an input
+  driver is not yet required to produce the hub as part of the contract. A new driver should therefore implement the
+  projection adapter when its family is in the shipped set, and should NOT assume the contract hands it a hub; the
+  migration order and the measured gap are in `docs/189` (P1/P2/P3) and `docs/158` §158.9. When the carrier lands
+  this bullet moves from ["decision + interim"] to ["shipped"], in the same change as `ImportedSong`.
 * **Targets decide tabs and effects.** The selected output target's capability table decides what the effect
   tabs show (D158-5); the driver reports what the song uses (S-IN-11).
 
@@ -223,8 +231,11 @@ worked example is the N64 driver in `core/src/driver/builtin_inputs.cpp`, tested
 `tests/plugin_registry.cpp`. If it has instruments/samples: `ImportedSong::instrumentModel`, the bank and
 `bankLabel` (S-IN-04), and store the catalogue in the library-linked format `instruments.md` defines
 (S-IN-17). If it has per-note velocity: `velocities` (S-IN-12). If the family must be fully editable: a hub
-projection adapter (`hub/*_projection.*`, `hub/project_hub.*` dispatch; docs/158). If it is a writer:
-`OutputReport` counts and named drops (S-OUT-01), `canEncode` refusals (S-OUT-02), the sample/program
+projection adapter (`hub/*_projection.*`, `hub/project_hub.*` dispatch; docs/158). **Decision vs shipped:** the
+projection adapters are shipped for the families `hub::projectDocument` covers (PSX/PS2, the AKAO SNES readers, N-SPC,
+Suzuki, NES); `ImportedSong` gaining a hub CARRIER is a docs/189 P1 target that has NOT landed, so the adapter is an
+extra step over the contract today, not a field the contract already fills (see §185.1's dated bullet). If it is a
+writer: `OutputReport` counts and named drops (S-OUT-01), `canEncode` refusals (S-OUT-02), the sample/program
 obligations (S-OUT-09).
 
 **Step 8 — CMake.** `core/CMakeLists.txt`: codec sources, adapter sources. `tests/CMakeLists.txt`: one test

@@ -575,7 +575,17 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `5FAB21837866CA08F0A37130525963A7A487354287F4347A6EDB6AEFD72BF693`; packaged exe verified directly (ui-strings
   PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Next: P4/P5 (the other non-PSX engines) and the
   remaining doc/coverage items.**
-
+- **2026-11-14 01:10 — the driver kit's pipeline now separates DECISION from SHIPPED state (commission item G; docs/185
+  moved to `library/drivers/`).** `library/drivers/README.md` §185.1's "Editing does not read source bytes" bullet and
+  §185.5 step 7 now say what is true today: the hub-as-editor rule is the DECISION (docs/158 D158-1/D158-2), while the
+  SHIPPED state is (a) `hub::projectDocument`'s projection adapters for PSX/PS2, the AKAO SNES readers (ff4/ff5/ff6/
+  ct/rd), N-SPC and Suzuki S-DSP and the NES walk, with Lufia refused by name; (b) the editor still editing the
+  AKAO-shaped model for most views; (c) `ImportedSong` NOT yet carrying a hub score; (d) docs/158 §158.8 as the
+  interim. The kit now tells a new driver to implement the adapter as an extra step and NOT to assume the contract
+  hands it a hub, so the guide cannot promise a contract field that does not exist. `python tools/check_driver_kit.py`
+  → **OK** (6 files, paths, symbols, enumerators and pure virtuals all agree with the tree) — the kit's own tripwire
+  for exactly this class of drift. docs/README already carries the 189 row and the hub lines; no contradiction remains
+  between the kit and the shipped playback state.**
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
