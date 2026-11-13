@@ -737,7 +737,10 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   the shell-routed PSF/SPC/NES/IT opens do not call the filler yet, the editor still edits the decoded model, and no
   writer consumes the hub — item A is STARTED, not complete. **Evidence:** build exit 0 (zero ui warnings),
   `--selftest-n64` PASS, `selftests_all` 20/20, `gate_song_info` 74/74. **Next: fill the carrier on the remaining
-  open routes, or begin B/C; do not redo playback.**
+  open routes, or begin B/C; do not redo playback. **Packaged:** `dist\8Cetra-243ba3e6-win64.zip` SHA256
+  `503DD18B9C71D4E8192A8569FEFCFBE268BE4DFAF022C75AFC09F60CFD358137`, and the PACKAGED exe was verified by
+  running `--selftest-n64` against it (PASS, asserting `hub carrier: hub: projected 12 track(s), 76 note(s)`),
+  plus `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
