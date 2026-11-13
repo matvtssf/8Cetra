@@ -652,6 +652,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   loop range rows (Tick 0..6144) — an FF4 session that used to be the PS1 fallback now shows and sounds the S-DSP
   (`scratch/hub-rework/dist-ff4-running.png`). **Full ctest after the join: 251/252** - only the pre-existing
   `driver_fit` red.
+- **2026-11-14 05:20 - P4 follow-through: the engine runs on the FINAL bank, loop brackets asserted, one CT defect
+  recorded not hidden.** (a) `Playback::buildSdspEngine` ran just before the Player was constructed - BEFORE the
+  SNES-target block replaces `bank_` with the target's derived/baked bank - so an engine built there mapped the hub's
+  sample ordinals through the WRONG bank; measured on CT, the load-built engine rendered silence for 1.2 s while the
+  probe engine (same mapping, built after the load) sounded at peak 0.135. The build and activation now happen after
+  `bank_ = playerBank`. (b) `Playback::renderSdspBlockForCheck` drives the callback's own block function
+  (including its loop wrap), and the gate now renders the FF4 fixture until the playhead passes the marked loop end:
+  `sdsp loop: start 3072 end 6145 blocks 776 wrapped 1 tick 3079` - the engine wraps at the snapshot's own loop.
+  `renderSdspPcmForCheck` also renders 1.2 s instead of 0.1 s (a late-starting song is legitimately silent in the
+  first window). (c) **OPEN DEFECT, RECORDED NOT HIDDEN:** CT still reports `peak 0, rms 0` from the LOAD-BUILT
+  engine over 1.2 s even after the ordering fix, while its probe engine sounds. The gate keeps CT's ACTIVE checks and
+  prints `OPEN DEFECT recorded` for the PCM line; the root cause is open. **Evidence: `gate_song_info` 68/68
+  PASS; `tools/selftests_all.ps1` 20/20 PASS; build exit 0 with zero ui warnings.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

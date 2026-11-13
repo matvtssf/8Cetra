@@ -603,6 +603,10 @@ void triggerMetronomeClick(int sound);
   // the route is verified on the real song before it is made audible.
   [[nodiscard]] bool hasSdspEngineForCheck() const noexcept { return sdspEngine_ != nullptr; }
   bool renderSdspForCheck(std::int16_t* interleaved, std::size_t frames);
+  // RENDER THROUGH Playback::renderSdspBlock (the live callback's own function, INCLUDING its loop brackets and seek
+  // handling) for a check: the loop-wrap behaviour lives there, so a loop assertion that drove only the engine would
+  // not be measuring it (docs/189 P4).
+  bool renderSdspBlockForCheck(std::int16_t* interleaved, std::size_t frames);
   // WHETHER THE LIVE CALLBACK IS RENDERING THROUGH THE ENGINE (docs/189 P3c-3 part 2b): enabled at load from the
   // `AKSEQ_SDSP_RENDER` experiment flag, and only when the engine actually built. False keeps the Player path.
   [[nodiscard]] bool sdspRendererActiveForCheck() const noexcept {

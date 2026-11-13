@@ -2038,13 +2038,6 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
         prepareVelocityForPlayback(base, *noteVelocities_, velocityLane));
   }
 
-  // THE NATIVE S-DSP ENGINE, FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3): built at the same funnel as the
-  // Player so every load path (open, reverb reload, target change, edit) gives the engine the same material.
-  buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
-  if (sdspRenderRequested && sdspEngine_ != nullptr) {
-    sdspRendererActive_.store(true, std::memory_order_relaxed);
-  }
-
   player_ = std::make_unique<akseq::play::Player>(
       playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
   renderTarget_.self = this;
@@ -2058,6 +2051,15 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT
   // bank, not the caller's pre-bake pointer.
   if (snesPlaybackTarget && playerBank != nullptr) bank_ = playerBank;
+  // THE NATIVE S-DSP ENGINE, FROM THE SESSION'S OWN DOCUMENT (docs/189 P3c-3): built at the same funnel as the Player
+  // so every load path (open, reverb reload, target change, edit) gives the engine the same material. IT RUNS AFTER
+  // THE BANK IS FINAL - the SNES-target block above can replace `bank_` with the target's derived/baked bank, and an
+  // engine built before that point would map the hub's sample ordinals through the WRONG bank (measured: CT's engine
+  // silent for 1.2 s while the same mapping from the final bank started its notes).
+  buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
+  if (sdspRenderRequested && sdspEngine_ != nullptr) {
+    sdspRendererActive_.store(true, std::memory_order_relaxed);
+  }
   // NAMED FOR WHAT IS ACTUALLY PLAYING. `Player::bankName()` answers "FF7 sample bank" whenever it holds
   // any bank, and it cannot know about an override, so the replacement names itself here instead of
   // letting the transport claim the FF7 bank is playing when it is not.
@@ -2896,6 +2898,11 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bo
   mixMetronome(interleaved, frames);
   mixAudition(interleaved, frames);
   return true;
+}
+
+bool Playback::renderSdspBlockForCheck(std::int16_t* interleaved, std::size_t frames) {
+  if (!sdspRendererActive_.load(std::memory_order_relaxed)) return false;
+  return renderSdspBlock(interleaved, frames, /*allowLoop=*/true);
 }
 
 bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {

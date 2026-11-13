@@ -6776,20 +6776,27 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
 // real document's plan and reports peak/RMS, so the route is verified on the song rather than on a synthetic plan.
 QString MainWindow::renderSdspPcmForCheck() {
   if (!playback_.hasSdspEngineForCheck()) return QStringLiteral("sdsp pcm: no engine built for this session");
-  constexpr std::size_t kFrames = 4410;  // 0.1 s at 44.1 kHz
+  // 1.2 s, not 0.1 s: a song whose first note starts after 100 ms is legitimately silent in the first window (CT's
+  // first note does), and a check that read "peak 0" there would be measuring the song's intro, not the engine.
+  constexpr std::size_t kFrames = 4410;  // 0.1 s at 44.1 kHz, per render call
+  constexpr int kBlocks = 12;
   std::vector<std::int16_t> pcm(kFrames * 2, 0);
-  if (!playback_.renderSdspForCheck(pcm.data(), kFrames)) {
-    return QStringLiteral("sdsp pcm: the engine refused to render");
-  }
   int peak = 0;
   double energy = 0.0;
-  for (const std::int16_t value : pcm) {
-    peak = std::max(peak, std::abs(static_cast<int>(value)));
-    energy += static_cast<double>(value) * static_cast<double>(value);
+  std::size_t samples = 0;
+  for (int block = 0; block < kBlocks; ++block) {
+    if (!playback_.renderSdspForCheck(pcm.data(), kFrames)) {
+      return QStringLiteral("sdsp pcm: the engine refused to render");
+    }
+    for (const std::int16_t value : pcm) {
+      peak = std::max(peak, std::abs(static_cast<int>(value)));
+      energy += static_cast<double>(value) * static_cast<double>(value);
+      ++samples;
+    }
   }
-  const double rms = std::sqrt(energy / static_cast<double>(pcm.size())) / 32768.0;
+  const double rms = std::sqrt(energy / static_cast<double>(samples)) / 32768.0;
   return QStringLiteral("sdsp pcm: %1 frame(s), peak %2, rms %3")
-      .arg(kFrames)
+      .arg(samples)
       .arg(peak)
       .arg(rms);
 }
@@ -6853,6 +6860,38 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
 QString MainWindow::sdspEngineRefusalForCheck() const {
   const std::string& reason = playback_.sdspEngineRefusalReason();
   return reason.empty() ? QStringLiteral("<none>") : QString::fromStdString(reason);
+}
+
+QString MainWindow::sdspLoopReportForCheck() {
+  if (!playback_.hasSdspEngineForCheck() || !playback_.sdspRendererActive()) return QStringLiteral("<none>");
+  if (!playback_.hasLoop() || playback_.loopEndTick() <= playback_.loopStartTick()) return QStringLiteral("<none>");
+  const std::int32_t start = playback_.loopStartTick();
+  const std::int32_t end = playback_.loopEndTick();
+  const std::int32_t middle = start + (end - start) / 2;
+  const std::int32_t nearStart = start + std::max<std::int32_t>(1, (end - start) / 50);
+  const std::size_t frames = 4410;  // 100 ms at 44.1 kHz
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  bool passedMiddle = false;
+  bool wrapped = false;
+  int blocks = 0;
+  for (int i = 0; i < 4000; ++i) {
+    if (!playback_.renderSdspBlockForCheck(pcm.data(), frames)) {
+      return QStringLiteral("sdsp loop: the live block function refused to render");
+    }
+    ++blocks;
+    const std::int32_t tick = playback_.currentTick();
+    if (tick >= middle) passedMiddle = true;
+    if (passedMiddle && tick <= nearStart) {
+      wrapped = true;
+      break;
+    }
+  }
+  return QStringLiteral("sdsp loop: start %1 end %2 blocks %3 wrapped %4 tick %5")
+      .arg(start)
+      .arg(end)
+      .arg(blocks)
+      .arg(wrapped ? 1 : 0)
+      .arg(playback_.currentTick());
 }
 
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
