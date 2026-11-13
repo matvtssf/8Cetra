@@ -720,6 +720,48 @@ int main() {
             playbackProfileForDriver("it").reverb == PlaybackReverb::None,
         "the profile carries the engine and reverb names the surfaces print");
 
+  // ---- THE REGISTRY'S OWN COVERAGE (docs/189 §189.9 item F) ---------------------------------------------
+  // Every registered driver must have a catalogue row (title, chip, engine declaration): a driver that registers
+  // without one is invisible to the UI and to the profile laws above. The counts are PRINTED so the migration's
+  // "15 input families / 19 writers" scope is checked against the build rather than asserted from memory.
+  akseq::driver::registerBuiltinDrivers();
+  const std::span<const akseq::driver::InputDriver* const> inputDrivers = akseq::driver::inputDrivers();
+  const std::span<const akseq::driver::OutputDriver* const> outputDrivers = akseq::driver::outputDrivers();
+  std::printf("  registered: %zu input driver(s), %zu output driver(s)\n", inputDrivers.size(),
+              outputDrivers.size());
+  int cataloguedInputs = 0;
+  for (const akseq::driver::InputDriver* driver : inputDrivers) {
+    if (driver == nullptr || driver->id().empty()) {
+      Check(false, "an input driver has an id");
+      continue;
+    }
+    const MusicSystemDriver* row = driverById(driver->id());
+    if (row != nullptr) ++cataloguedInputs;
+    Check(row != nullptr,
+          (std::string("input driver '") + std::string(driver->id()) + "' has a catalogue row").c_str());
+  }
+  int cataloguedOutputs = 0;
+  for (const akseq::driver::OutputDriver* driver : outputDrivers) {
+    if (driver == nullptr || driver->id().empty()) {
+      Check(false, "an output driver has an id");
+      continue;
+    }
+    const MusicSystemDriver* row = driverById(driver->id());
+    if (row != nullptr) ++cataloguedOutputs;
+    Check(row != nullptr,
+          (std::string("output driver '") + std::string(driver->id()) + "' has a catalogue row").c_str());
+    const PlaybackProfile profile = playbackProfileForDriver(driver->id());
+    Check(!profile.engineLabel.empty(),
+          (std::string("output driver '") + std::string(driver->id()) +
+           "' declares a named playback engine").c_str());
+  }
+  Check(static_cast<std::size_t>(cataloguedInputs) == inputDrivers.size(),
+        "every registered input driver is catalogued");
+  Check(static_cast<std::size_t>(cataloguedOutputs) == outputDrivers.size(),
+        "every registered output driver is catalogued");
+  Check(inputDrivers.size() >= 15, "the build registers the commission's 15 input families (at least)");
+  Check(outputDrivers.size() >= 19, "the build registers the commission's 19 writers (at least)");
+
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");
     return 0;

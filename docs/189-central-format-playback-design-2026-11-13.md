@@ -704,6 +704,15 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   converted session still refuses by name (SMRPG -> ff7: "different path"). **`gate_song_info` 74/74 PASS**,
   `tools/selftests_all.ps1` 20/20 PASS. **Next: A/B/C migration or P5 engines; do not redo playback.**
 
+- **2026-11-14 06:40 - item F evidence: the build's registered scope is measured, not remembered.** The
+  `driver_registry` test now enumerates the real registries after `registerBuiltinDrivers()`: the build registers
+  **exactly 15 input drivers and 19 output drivers** (the commission's numbers), every one of them has a catalogue
+  row, and every output driver declares a named playback engine through `playbackProfileForDriver`. A driver that
+  registers without a catalogue row - invisible to the UI and to the declared-engine laws - now fails the test by
+  id. `driver_registry` passes all checks; the counts are printed so a later addition cannot quietly change the
+  scope without the number being seen. **Remaining for F:** the per-writer hub projection/refusal table (each writer
+  either bakes from the hub or refuses by name) still belongs to the C migration. **Next: A/B/C migration or P5.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
