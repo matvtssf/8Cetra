@@ -23,6 +23,14 @@ user's 2026-11-12 direction to replace the PlayStation-centred playback layer wi
 to the non-PlayStation output drivers — has its current-mechanism confirmation in
 `docs/188-playback-psx-coupling-2026-11-12.md`; the rework session leads the design.
 
+**Known open defect with a user hypothesis, 2026-11-12:** some Zelda sample loops are still broken (the N64
+bank's loop work in docs/167 §167.5.5 placed 94 looped uses, with 6 snapped to the block grid and a worst
+4-cent loop residual; docs/187 §187.5 keeps the reverb/`reverbidx` items open). The user's words: *"the psx
+sample encoding is a royal pain in the butt especially since its sample loops are so dumbly calculated. I
+wouldn't be surprised if that's why some of the Zelda sample loops are still broken."* Not diagnosed — the
+hypothesis points at the VADPCM → PSX-ADPCM loop-point conversion (docs/188 M1), and the next session owning
+the loop defect should measure the loop points at both ends instead of assuming either side.
+
 ## 0. CURRENT OPEN WORK (updated 2026-11-07; originally written 2026-10-25)
 
 **Feature rounds are closed (owner, 2026-10-25) — bug squashing only** (the owner's 2026-11-03 orders for
