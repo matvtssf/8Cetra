@@ -110,15 +110,18 @@ test TU and the dialog; the app relinked after the previous session's app releas
 (The IT row takes the same path: 64 software channels, up to 256 virtual voices.)
 
 **Package [M].** `tools/package_dist.ps1 -BuildDir build-ui` exit 0 (rebuilt, deployed, in-package
-`--selftest-ui` PASS). Deployed [dist/8Cetra](../../dist/8Cetra) `8Cetra.exe` sha256
-`F1A314FFF3B077CCB9A2BF423034090EF8CC53C88761D0FA4C2122C354705418`; zip
-`dist\8Cetra-0c04cfc6-win64.zip` sha256
-`CDBB2302B718D1DD0B158FA09C101A404AB97497E77F07E67EF270229F2BFFB0` (this checkout is shared: the package builds
+`--selftest-ui` PASS; the later New Song-dialog fix is in the same package). Deployed
+[dist/8Cetra](../../dist/8Cetra) `8Cetra.exe` sha256
+`0549C4464B7901A57DAB3455A1F3245D51CAD11D9146CB6582A9C36C870DC711`; zip
+`dist\8Cetra-5983fd62-win64.zip` sha256
+`F112601EB07B2CBD4C90025F4FE2F88B0AB08DB87F942B0A117F2C8B32FB655E` (this checkout is shared: the package builds
 the working tree at the round's commit, so it also carries the other active sessions' compiling work, as
 previous rounds' packages did). The DEPLOYED exe re-ran `--selftest-n64` (exit 0, `n64 import self-test: PASS`,
-all docs/181/187 lines PASS), `--locale ja --ui-strings` (344 of 344 PASS), and the target note was re-read off
-it (`scratch/n64/work/voicegate/rev_modal_voices_pkg.png` — the same "16-24 VIRTUAL VOICES (THE GAME'S NOTE
-POOL)" clause).
+all docs/181/187 lines PASS), `--locale ja --ui-strings` (344 of 344 PASS), the target note was re-read off it
+(`scratch/n64/work/voicegate/rev_modal_voices_pkg.png` — the "16-24 VIRTUAL VOICES (THE GAME'S NOTE POOL)"
+clause), and the **New Song dialog's fixed note** was re-read off it too
+(`scratch/n64/work/voicegate/newsong_note_pkg.png` — "Playable. 24 hardware channels; AKAO VERSION_1_0." for the
+default FF7 row, where the missing-key placeholder used to be).
 
 ## 190.5 Follow-up: the New Song dialog carried the same note — and the key rename broke it [M]
 
