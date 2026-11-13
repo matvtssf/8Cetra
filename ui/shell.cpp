@@ -7207,11 +7207,20 @@ akseq::project::Project MainWindow::sessionProject() const {
   project.targetDriver = playback_.playbackTargetDriver();
   project.sourceName = songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
   project.sourceContainer = akseq::ui::songPathString(songPath_);
-  // HUB0 (docs/156 H4): the neutral hub score travels with the project when the source family has an adapter
-  // that can regenerate it deterministically from this model. Sources whose import carried analysis a project
-  // does not store (MIDI/IT) leave the chunk absent — named in the regenerator's reason, never faked.
-  const akseq::hub::HubRegeneration hub = akseq::hub::regenerateProjectHub(project);
-  if (hub.ok) project.hubJson = hub.json;
+  // HUB0 (docs/156 H4; docs/189 item E): THE SESSION'S HUB DOCUMENT IS AUTHORITATIVE, so the chunk is written FROM the
+  // session carrier when it carries one. The regeneration path stays the fallback for a session that never projected
+  // (MIDI/IT import analysis a project does not store is still named by that regenerator, never faked).
+  bool wroteHub = false;
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    if (std::optional<std::string> json = akseq::hub::hubScoreToJson(sessionHubScore_); json.has_value()) {
+      project.hubJson = std::move(*json);
+      wroteHub = true;
+    }
+  }
+  if (!wroteHub) {
+    const akseq::hub::HubRegeneration hub = akseq::hub::regenerateProjectHub(project);
+    if (hub.ok) project.hubJson = hub.json;
+  }
   return project;
 }
 
@@ -7269,6 +7278,26 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   songPath_ = path;
   songDisplayTitle_ = project.sourceName;
   projectPath_ = path;
+  // HUB0 IS AUTHORITATIVE ON LOAD (docs/189 item E): when the project carries it, the session's hub document IS the
+  // stored score - not a re-projection that would silently replace what the project says. The signature is pinned to the
+  // loaded document so the first refresh does not overwrite it; the NEXT edit bumps the revision and the carrier
+  // re-projects from the edited native document (the two are expected to agree; a divergence is not yet reconciled).
+  sessionHubScore_ = {};
+  sessionHubReport_.clear();
+  sessionHubAttempted_ = false;
+  if (!project.hubJson.empty()) {
+    std::string hubError;
+    if (std::optional<akseq::hub::HubScore> stored = akseq::hub::hubScoreFromJson(project.hubJson, &hubError);
+        stored.has_value()) {
+      sessionHubScore_ = std::move(*stored);
+      sessionHubAttempted_ = true;
+      sessionHubReport_.push_back("hub: adopted from the project's HUB0 (authoritative; docs/189 item E)");
+      sessionHubSignature_ = sessionHubDocumentSignature();
+    } else {
+      sessionHubReport_.push_back("hub: the project's HUB0 could not be parsed, falling back to a projection: " +
+                                  hubError);
+    }
+  }
   isNewSong_ = false;
   loadedPlaybackSeconds_ = 0.0;
   loadedFadeSeconds_ = 0.0;
@@ -7335,6 +7364,14 @@ std::vector<std::string> MainWindow::projectSelfTest() {
   out.push_back("project self-test: session project has HUB0 " +
                 (original.hubJson.empty() ? std::string("absent (source family has no adapter)")
                                           : "present (" + std::to_string(original.hubJson.size()) + " bytes)"));
+  // HUB0 IS WRITTEN FROM THE SESSION CARRIER (docs/189 item E): when the session holds a hub document, the chunk must
+  // exist and must parse back to that document - not to a re-projection that happens to look similar.
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    check(!original.hubJson.empty(), "the session's HUB0 is written from its hub carrier");
+    const std::optional<akseq::hub::HubScore> parsedCarrier = akseq::hub::hubScoreFromJson(original.hubJson);
+    check(parsedCarrier.has_value() && parsedCarrier->tracks.size() == sessionHubScore_.tracks.size(),
+          "the written HUB0 parses back to the session carrier's track count");
+  }
   check(!original.sequence.tracks.empty(), "the session project carries the sequence");
 
   std::string error;
@@ -7375,6 +7412,11 @@ std::vector<std::string> MainWindow::projectSelfTest() {
   check(seq_.tracks.size() == loaded->sequence.tracks.size(),
         "the adopted session has the project's tracks");
   check(projectPath_ == path, "the adopted session remembers the project path");
+  // THE ADOPTED HUB DOCUMENT COMES FROM THE PROJECT, not from a re-projection (docs/189 item E).
+  if (!original.hubJson.empty()) {
+    check(sessionHubReportForCheck().contains(QStringLiteral("adopted from the project's HUB0")),
+          "the adopted session takes its hub document from the project's HUB0 (authoritative)");
+  }
 
   QFile::remove(path);  // the scratch file is a throwaway, never committed
   out.push_back(std::string("project self-test: ") + (ok ? "PASS" : "FAIL"));
@@ -28219,24 +28261,10 @@ void MainWindow::applyInstrumentPanelContext() {
 
 void MainWindow::refreshSessionHubProjection() {
   // A DOCUMENT SIGNATURE, not a flag each open path sets: every open, edit and undo ends in refreshFromModel, so hashing
-  // the model's shape keeps the carrier current and RE-PROJECTS after an edit - which is what makes it a bridge for the
-  // editor half rather than a one-shot snapshot. The hash is over counts only: cheap enough for every refresh.
-  std::uint64_t signature = 1469598103934665603ull;
-  const auto mix = [&signature](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
-  // EDITS, UNDO AND REDO ALL CHANGE THESE, so a value edit (which leaves every event COUNT unchanged) cannot leave the
-  // carrier stale; the song path separates one document from the next. Counts stay in the mix as a cheap cross-check.
-  mix(modelRevision_);
-  mix(undo_.undoDepth());
-  mix(undo_.redoDepth());
-  mix(songPath_.size());
-  for (const QChar character : songPath_) mix(static_cast<std::uint64_t>(character.unicode()));
-  mix(seq_.tracks.size());
-  mix(driverId_.size());
-  for (const char character : driverId_) mix(static_cast<std::uint64_t>(static_cast<unsigned char>(character)));
-  for (const akseq::codec::akao::Track& track : seq_.tracks) {
-    mix(track.events.size());
-    mix(track.endTick);
-  }
+  // the model's state keeps the carrier current and RE-PROJECTS after an edit - which is what makes it a bridge for the
+  // editor half rather than a one-shot snapshot. The signature covers edits that leave every count unchanged (value
+  // edits), undo/redo, and document switches; see sessionHubDocumentSignature().
+  const std::uint64_t signature = sessionHubDocumentSignature();
   if (sessionHubAttempted_ && signature == sessionHubSignature_) return;
   sessionHubSignature_ = signature;
   if (seq_.tracks.empty()) {
@@ -28250,6 +28278,24 @@ void MainWindow::refreshSessionHubProjection() {
   sessionHubScore_ = std::move(result.score);
   sessionHubReport_ = std::move(result.report);
   sessionHubAttempted_ = result.attempted;
+}
+
+std::uint64_t MainWindow::sessionHubDocumentSignature() const {
+  std::uint64_t signature = 1469598103934665603ull;
+  const auto mix = [&signature](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
+  mix(modelRevision_);
+  mix(undo_.undoDepth());
+  mix(undo_.redoDepth());
+  mix(songPath_.size());
+  for (const QChar character : songPath_) mix(static_cast<std::uint64_t>(character.unicode()));
+  mix(seq_.tracks.size());
+  mix(driverId_.size());
+  for (const char character : driverId_) mix(static_cast<std::uint64_t>(static_cast<unsigned char>(character)));
+  for (const akseq::codec::akao::Track& track : seq_.tracks) {
+    mix(track.events.size());
+    mix(track.endTick);
+  }
+  return signature;
 }
 
 void MainWindow::refreshFromModel() {

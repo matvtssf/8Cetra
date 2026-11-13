@@ -1615,6 +1615,10 @@ class MainWindow : public QMainWindow {
   // KEEP THE SESSION HUB CARRIER CURRENT (docs/189 item A): projected from the current document + its bank whenever the
   // model's shape or the source driver changed. One funnel, so open/edit/undo all update it without 15 call sites.
   void refreshSessionHubProjection();
+  // THE SESSION HUB SIGNATURE: model revision, undo/redo depths, song path and shape counts. Used by the refresh to
+  // decide whether the carrier is current, and by the project loader to ADOPT a stored HUB0 without an immediate
+  // re-projection overwriting it (docs/189 item E).
+  [[nodiscard]] std::uint64_t sessionHubDocumentSignature() const;
   // REBUILD THE OUTPUT CATALOGUE THE MAPPING MODAL'S SUGGESTIONS SCORE AGAINST.
   //
   // `refreshFromModel` builds it from the PLAYER's bank, which for a source import is the SOURCE game's bank,

@@ -823,6 +823,22 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   counts as a cross-check. The hub-first effect delete already forces a re-projection; this closes the general case.
   **Evidence: gate_song_info 92/92 PASS, selftests_all 20/20 PASS, build exit 0 with zero ui warnings.**  **Packaged:** `dist\8Cetra-77de1b39-win64.zip` SHA256 `6FFA901D00B9451ADE412619469482A7E6594593471A0A947A39E9FABFE2EFE9`; packaged exe verified by `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 10:45 — item E: HUB0 is now written FROM the session hub carrier and ADOPTED back as the session's hub
+  document.** `sessionProject()` writes the chunk from the session's hub carrier (`hubScoreToJson`), not from a
+  re-projection, when the session carries one; `regenerateProjectHub` remains the fallback for a session that never
+  projected (still naming the MIDI/IT analysis a project does not store). `loadSessionProject()` parses the stored HUB0
+  and adopts it AS the session's hub document (`hubScoreFromJson`), pinning the carrier signature so the first refresh
+  does not overwrite it; the next edit bumps the revision and the carrier re-projects from the edited native document.
+  **Measured by `--selftest-project` on the CT fixture:** session project carries HUB0 present (**45840 bytes**), the
+  chunk round-trips byte-for-byte, parses back to the carrier's track count, and the ADOPTED session reports `hub:
+  adopted from the project's HUB0 (authoritative; docs/189 item E)` — the loaded hub comes from the project, not from a
+  re-projection that might replace what the file says. **Evidence:** `--selftest-project` PASS including the two new
+  checks; `selftests_all` 20/20; `gate_song_info` 92/92; build exit 0 with zero ui warnings. **NOT done, named:** a
+  DIVERGENCE between a stored HUB0 and the re-projected document is not yet reconciled or reported, and the unedited
+  writer still exports the native anchor — hub-first EDITED export (re-baked from the hub with a loss ledger) is C's
+  writer step. **Next: effect ADD through the hub, or reconcile a stored-HUB0 divergence; then a writer consuming the
+  planned score.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
