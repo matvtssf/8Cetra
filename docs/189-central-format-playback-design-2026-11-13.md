@@ -690,6 +690,12 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   one case it exists for; a new open starts at zero. **CT now asserts like every other family:** `sdsp pcm: 105840
   frame(s), peak 4408, rms 0.0155`, and the gate's `OPEN DEFECT` branch is gone. `gate_song_info` 68/68,
   `selftests_all` 20/20. **Next: A/B/C migration or P5 engines; do not redo playback.**
+  **Packaged:** `dist\8Cetra-b2c2992e-win64.zip` SHA256
+  `3EC0C77AAA2CC552A0F43AD71C5589B644630628C5023C024F246678E7468B91`; packaged exe verified directly
+  (ui-strings PASS en/ja) **and looked at on the CT fixture**: the pane reads "ARAM SNES S-DSP 42K / 64K (65%)",
+  "SNES S-DSP SAMPLE MEMORY (ARAM)" / "Allocation Budget (SNES S-DSP) 42 KiB / 64 KiB (64%)" with 29 KiB samples,
+  1 KiB opcodes and a 12 KiB echo buffer — the CT session that was the recorded open defect now shows and sounds the
+  S-DSP on the shipped build (`scratch/hub-rework/dist-ct-running.png`).
 
 ## 189.8 Files / insertion points
 
