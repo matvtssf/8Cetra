@@ -259,15 +259,18 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   pinned refusal). **Next: P2e** — build the plan on the report/load path from the session document
   (`projectDocument` → `scheduleFromHub`) and expose its counts, then hand it to the `play::Renderer` boundary
   (P1) so the PSX renderer consumes the plan instead of a baked Sequence.
-- **2026-11-13 09:55** — **P2e code landed**: `--report` now builds the target-neutral plan from the session
-  document through the one dispatch (`hub::projectDocument` → `play::scheduleFromHub`), validates it, and prints
-  `hub-plan: <tracks> track(s), <notes> note(s), <instruments> instrument(s), <samples> sample(s); validator PASS`
-  plus the plan's own resolution lines. No audio change; the renderer consumes it in P1. **Verification status:
-  `ui/shell.cpp` compiles (the `akseq-qt` build reaches the link step and the object is current); the binary run
-  of `--report` is PENDING because another session's `akseq-qt.exe` (PID 68156, started 07:20) holds the link
-  (LNK1104) and AGENTS §7 forbids killing it — retried at the start of the next round.** Hub suite 8/8 green.
-  **Next: P1** — `play::Renderer` boundary (PSX renderer as the first engine, the plan as its input), then P3
-  (S-DSP renderer) as the first genuinely non-PSX path.
+- **2026-11-13 09:55 / 10:25** — **P2e landed and VERIFIED headlessly** (after the first placement was corrected):
+  the plan is built by `MainWindow::hubPlanReportForCheck()` — the session document through the ONE family
+  dispatch (`hub::projectDocument`) → `play::scheduleFromHub` → `validateHubSchedule` — and `gate_song_info`
+  asserts it in both modes: fixture-free `[A]` (an empty FF7 document still yields a validated plan) and `[B]` on
+  the real SMRPG `.spc` through the source-byte adapter (**"hub-plan: 8 track(s), 188 note(s), 17 instrument(s),
+  17 sample(s); validator PASS"**, measured 2026-11-13). The first attempt put the line in the SNES import audit
+  and the log claimed `--report`; both were wrong and are recorded here as corrected rather than quietly fixed.
+  No audio change; the renderer consumes the plan in P1. **Verification note:** the app binary itself is still
+  link-locked by another session's running `akseq-qt.exe`, so the gate (which compiles the same shell sources
+  into its own exe) is the shipped-path-equivalent check until the lock clears. **Next: P2f/P1** — realize the
+  plan back into the PSX engine's input (`play::realizePsxSequence`) and prove it round-trips the source's
+  notes/programs, which is the first real "renderer consumes the central plan" step.
 
 ## 189.8 Files / insertion points
 

@@ -6645,6 +6645,39 @@ QString MainWindow::songInfoForCheck() const {
   return songPanel_->summary() + QStringLiteral("\n") + songPanel_->effectCardReport();
 }
 
+// THE CENTRAL-FORMAT PLAYBACK PLAN AS A CHECK (docs/189 P2e). The plan an output driver's engine will consume,
+// built from the session document by the ONE family dispatch (`hub::projectDocument` -> `play::scheduleFromHub`)
+// and validated. The renderer does not consume it yet (docs/189 P1); this readback makes the whole dispatch+plan
+// run against a real document under a headless gate, so a projection or plan regression is caught outside the
+// unit tests. Empty when there is no song.
+QString MainWindow::hubPlanReportForCheck() const {
+  if (!hasSong()) return {};
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = driverId_;
+  options.sourceContainer = songPathString(songPath_);
+  options.decodedAt.clear();  // deterministic: no clock in a check
+  options.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult document =
+      akseq::hub::projectDocument(seq_, playback_.bank(), options);
+  if (!document.projected) {
+    return QStringLiteral("hub-plan: NOT projected: %1").arg(QString::fromStdString(document.reason));
+  }
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
+  std::size_t noteCount = 0;
+  for (const akseq::play::ScheduleTrack& track : plan.tracks) noteCount += track.notes.size();
+  std::string validationError;
+  const bool valid = akseq::play::validateHubSchedule(plan, &validationError);
+  QString text =
+      QStringLiteral("hub-plan: %1 track(s), %2 note(s), %3 instrument(s), %4 sample(s); validator %5")
+          .arg(plan.tracks.size())
+          .arg(noteCount)
+          .arg(plan.instruments.size())
+          .arg(plan.samples.size())
+          .arg(valid ? QStringLiteral("PASS") : QString::fromStdString(validationError));
+  for (const std::string& line : plan.report) text += QStringLiteral("\n") + QString::fromStdString(line);
+  return text;
+}
+
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
 //
@@ -23502,37 +23535,6 @@ std::vector<std::string> MainWindow::snesImportReport() const {
     std::snprintf(buf, sizeof(buf), "snes import: bank in use: NONE - playback has no bank");
   }
   out.push_back(buf);
-
-  // ---- THE CENTRAL-FORMAT PLAYBACK PLAN (docs/189 P2e) ------------------------------------------------
-  //
-  // The plan an output driver's ENGINE will consume: built here from the session document by the ONE family
-  // dispatch (`hub::projectDocument` -> `play::scheduleFromHub`), validated, and printed. The renderer does not
-  // consume it yet (docs/189 P1); printing it makes `--report` exercise the whole dispatch + plan on every real
-  // document, so a projection or plan regression shows up outside the unit tests. Nothing here changes audio.
-  {
-    akseq::hub::DocumentProjectionOptions hubOptions;
-    hubOptions.sourceDriver = driverId_;
-    hubOptions.sourceContainer = songPathString(songPath_);
-    hubOptions.decodedAt.clear();   // deterministic: no clock in a report
-    hubOptions.nativeAnchor = true;
-    const akseq::hub::DocumentProjectionResult hubDocument =
-        akseq::hub::projectDocument(seq_, playback_.bank(), hubOptions);
-    if (!hubDocument.projected) {
-      out.push_back("hub-plan: NOT projected: " + hubDocument.reason);
-    } else {
-      const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(hubDocument.score);
-      std::size_t planNotes = 0;
-      for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
-      std::string validationError;
-      const bool planValid = akseq::play::validateHubSchedule(plan, &validationError);
-      std::snprintf(buf, sizeof(buf),
-                    "hub-plan: %zu track(s), %zu note(s), %zu instrument(s), %zu sample(s); validator %s",
-                    plan.tracks.size(), planNotes, plan.instruments.size(), plan.samples.size(),
-                    planValid ? "PASS" : validationError.c_str());
-      out.push_back(buf);
-      for (const std::string& line : plan.report) out.push_back(line);
-    }
-  }
 
   // ---- THE ARAM FIGURES THE PANES PRINT, so the budget can be checked from a script -------------------
   //

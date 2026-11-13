@@ -145,6 +145,15 @@ int main(int argc, char** argv) {
     // sentence from becoming a permanent "fallback" warning on every PlayStation session.
     check(contains(ff7, "playbackEngine=\"PS1 SPU\"") && contains(ff7, "playbackFallback=0"),
           "A: an FF7 session runs its declared PS1 SPU with no fallback", ff7.toStdString());
+    // THE CENTRAL-FORMAT PLAYBACK PLAN runs against the session document through the one family dispatch + the
+    // target-neutral plan + its validator (docs/189 P2e). Fixture-free: even this empty FF7 new song must produce
+    // a VALIDATED plan (0 notes), which proves the dispatch and the plan run headlessly through the real shell,
+    // not only in the hub unit tests. The plan is what the output driver's engine will consume (P1).
+    const QString emptyPlan = window.hubPlanReportForCheck();
+    check(contains(emptyPlan, "hub-plan:") && contains(emptyPlan, "validator PASS"),
+          "A: the session document produces a validated target-neutral playback plan",
+          emptyPlan.toStdString());
+
     // RESTORE THE SESSION for [B]: the N64 target above must not leak into the SMRPG scenario. [A] leaves the
     // FF4 output driver in force at its end (that is the state [B] has always started from), so this restores
     // exactly that instead of a generic ff7.
@@ -171,6 +180,16 @@ int main(int argc, char** argv) {
       std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
       return 1;
     }
+    // THE PLAN ON A REAL DOCUMENT: the SMRPG .spc is the source-byte (Suzuki) family, so this exercises the
+    // song's own notes through the source-byte adapter -> hub -> scheduleFromHub (docs/189 P2e). The falsifier is
+    // a plan that stops reaching the notes or fails validation. Only the SUMMARY line is inspected for the note
+    // count: the plan's appended resolution lines legitimately contain "0 note(s) ..." for program assignments.
+    const QString smrpgPlan = window.hubPlanReportForCheck();
+    const QString smrpgPlanSummary = smrpgPlan.left(smrpgPlan.indexOf(QLatin1Char('\n')));
+    check(contains(smrpgPlan, "hub-plan:") && contains(smrpgPlanSummary, "validator PASS") &&
+              contains(smrpgPlanSummary, "note(s)") && !contains(smrpgPlanSummary, "0 note(s)"),
+          "B: the SMRPG document's plan carries its notes through the source-byte adapter",
+          smrpgPlan.toStdString());
 
     const QString smrpg = window.songInfoForCheck();
     check(contains(smrpg, "driver=smrpg"),

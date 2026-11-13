@@ -1305,6 +1305,11 @@ class MainWindow : public QMainWindow {
   // block, so a gate can assert which machine the pane is describing without reaching into the
   // private widgets. Empty only if the pane does not exist (it always does after buildUi).
   [[nodiscard]] QString songInfoForCheck() const;
+  // THE CENTRAL-FORMAT PLAYBACK PLAN AS A CHECK (docs/189 P2e): the target-neutral plan an output driver's
+  // engine will consume, built from the session document by the ONE family dispatch (hub::projectDocument ->
+  // play::scheduleFromHub) and validated. The renderer does not consume it yet (docs/189 P1); this readback makes
+  // the dispatch+plan run against a real document under a headless gate. Empty when there is no song.
+  [[nodiscard]] QString hubPlanReportForCheck() const;
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;
