@@ -34,9 +34,14 @@ ARAM/DIR at open and `MainWindow::sdspEngineReportForCheck` runs model → hub d
 measured on the SMRPG fixture: 187 DIR samples, 188-note plan, 15 notes started, peak 3.79 (gate_song_info 28/28).
 The projection now resolves program numbers to the source bank's row-order articulation id, and the engine sounds
 its own DEFAULT instrument (counted) for a note that states no program — the SMRPG model carries none, so that rule
-is what makes it audible. NAMED GAP: the engine's additive mix has no output clamp/headroom (peak 3.79 on a real
-song) — the LIVE audio wiring must fix gain staging before it becomes the audible path. **Next: P3c-3 part 2** —
-the engine in the audio callback (with headroom), the 4-point Gaussian table, then the PSX plan wiring and P4/P5.
+is what makes it audible. **2026-11-13 17:30:** that gain staging is fixed and measured — pan centre 0.5/0.5,
+master volume on the dry sum, echo return after it, and output SATURATION at ±1: the real SMRPG plan's peak is now
+**0.948617** (was 3.79447), and the loaded engine's PCM in the gate reads `4410 frame(s), peak 31083, rms 0.198959`.
+`Playback::buildSdspEngine` builds the engine at the load funnel and `Playback::renderSdspForCheck` renders through
+that same engine object; `gate_song_info` 29/29 PASS. **NOT YET AUDIBLE, named:** the live `renderForDevice` callback
+still renders through the Player — the engine needs the transport (playhead, seek, rewind, stop tail, loop, VU, edit
+reload) answered from its frame counter before it can be the audible path. **Next: P3c-3 part 2b** — that callback
+wiring with a check that drives the callback; then the 4-point Gaussian table, the PSX plan wiring and P4/P5.
 
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
