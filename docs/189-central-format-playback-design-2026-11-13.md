@@ -597,7 +597,12 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   and config) and reports the same counters/tick mapping — **`hub_planner` 194/194**, `gate_song_info` **37/37**,
   `tools/selftests_all.ps1` **20/20**. **Named gap:** the Player/PS1 path is the native anchor and is deliberately NOT
   behind this interface yet (docs/189 D189-1: the anchor keeps its own byte-exact path); today only the S-DSP engine
-  has an adapter. **Next: P4/P5 engines behind the boundary; the commission's remaining A/B/C/E/F items.**
+  has an adapter. **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings in
+  ui/"), **`dist\8Cetra-572e2a1f-win64.zip`** SHA256
+  `5CF5F1372349B9B74DAAD2FA186F66A81CD1459E01B6C8D8D804ACFD3C66F0C2`; packaged exe verified directly (ui-strings
+  PASS en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest: 251/252** — only the pre-existing
+  `driver_fit` red. **Next: P4/P5 engines behind the boundary; the
+  commission's remaining A/B/C/E/F items.**
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
