@@ -51,6 +51,11 @@ struct SuzukiProbe {
     std::string reason;  // why not / why refused, whenever the decode must stop
 
     std::uint16_t seqHeaderAram = 0;   // the sequence header the song-load pattern names ($2000)
+    // THE PATTERN HIT the version was detected from. The driver's post-upload song-start section sits at this
+    // offset + 9 in BOTH versions (measured 79/79 SD3 and 103/103 SMRPG, 2026-11-15): SD3 entry $0394 for the
+    // common $038B hit, SMRPG $03A4 for its $039B hit. Exposed so a re-encoder computes the redirect instead of
+    // hard-coding it.
+    std::uint16_t songLoadPatternOffset = 0;
     std::uint16_t dirPage = 0;         // DSP $5D << 8, read from the ptnLoadDIR operand
     std::uint16_t srcnTable = 0;       // program -> SRCN byte
     std::uint16_t volumeTable = 0;     // SRCN -> volume byte (stride 2, byte +0)
@@ -58,6 +63,11 @@ struct SuzukiProbe {
     std::uint16_t tuningTable = 0;     // SRCN -> fine (+0) / coarse (+1) pair (stride 2)
     std::uint16_t vcmdLengthTable = 0; // the BL dispatcher's table; byte[+56] == 4 -> SMR
 };
+
+// The status byte's operand width (docs/134 §4) and the 13-entry note-duration ladder. Exposed for the writer, so
+// the encoder and the decoder read the SAME law and cannot desync.
+[[nodiscard]] int suzukiOperandWidth(std::uint8_t opcode, SuzukiVersion version) noexcept;
+[[nodiscard]] std::span<const std::uint8_t> suzukiNoteDurationTable() noexcept;
 
 // Probe a snapshot's ARAM (exactly 0x10000 bytes).
 [[nodiscard]] SuzukiProbe probeSuzukiSpc(std::span<const std::uint8_t> aram);

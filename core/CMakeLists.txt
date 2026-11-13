@@ -252,6 +252,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/ninspc_to_akao.cpp
   src/codec/snes/sd2_suzuki_spc_encode.cpp
   src/codec/snes/suzuki_spc.cpp
+  src/codec/snes/suzuki_spc_encode.cpp
   src/codec/snes/suzuki_to_akao.cpp
   src/codec/snes/lufia_spc.cpp
   src/codec/snes/lufia_rom.cpp

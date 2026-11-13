@@ -166,9 +166,11 @@ SuzukiProbe probeSuzukiSpc(std::span<const std::uint8_t> aram) {
     const std::int32_t sd3 = findPattern(aram, kPtnLoadSongSD3);
     if (sd3 >= 0) {
         probe.version = SuzukiVersion::Sd3;
+        probe.songLoadPatternOffset = static_cast<std::uint16_t>(sd3);
         probe.seqHeaderAram = rd16(aram, static_cast<std::uint32_t>(sd3) + 16);
     } else {
         const std::int32_t bl = findPattern(aram, kPtnLoadSongBL);
+        if (bl >= 0) probe.songLoadPatternOffset = static_cast<std::uint16_t>(bl);
         if (bl < 0) {
             probe.reason =
                 "no Suzuki song-load pattern found (neither the SD3 nor the BL/SMR loop is in "
@@ -1152,5 +1154,11 @@ base::Result<SuzukiSong> decodeSuzukiSpc(std::span<const std::uint8_t> spc,
 
     return base::Result<SuzukiSong>{std::move(song), base::Error{}};
 }
+
+int suzukiOperandWidth(std::uint8_t opcode, SuzukiVersion version) noexcept {
+    return operandWidth(opcode, version);
+}
+
+std::span<const std::uint8_t> suzukiNoteDurationTable() noexcept { return kNoteDurTable; }
 
 }  // namespace akseq::codec::snes

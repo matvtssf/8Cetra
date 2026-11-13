@@ -272,6 +272,31 @@ int main(int argc, char** argv) {
       } else {
         std::printf("  B0z SKIP: no Lufia II fixture\n");
       }
+      // THE SUZUKI RE-ENCODER PROOF (docs/189 189.10.3): an EDITED SD3/SMRPG song exports through the new writer and
+      // the written file re-opens with the SAME note count and the transposition applied.
+      const std::pair<const char*, const char*> suzukiFixtures[] = {
+          {"SD3SNES/101 Not Awaken.spc", "sd3"},
+          {"SMRPGSNES/103 In the Flower Garden.spc", "smrpg"},
+      };
+      for (const auto& [fixturePath, expectedDriver] : suzukiFixtures) {
+        const std::filesystem::path path = fixturePath;
+        if (!std::filesystem::exists(path, ec)) {
+          std::printf("  B0z SKIP: no Suzuki fixture at %s\n", fixturePath);
+          continue;
+        }
+        QString suzukiError;
+        const bool opened = window.openSong(QString::fromStdString(path.string()), &suzukiError);
+        check(opened, std::string("B0z: the Suzuki fixture opens (") + expectedDriver + ")", suzukiError.toStdString());
+        if (!opened) continue;
+        const QString report = window.suzukiEditedExportReportForCheck();
+        std::printf("  B0z suzuki %s: %s\n", expectedDriver, qPrintable(report));
+        check(contains(report, "exported=1") && contains(report, "key-advanced=1") &&
+                  !contains(report, "notes=0/") &&
+                  contains(report, ("driver=" + std::string(expectedDriver)).c_str()),
+              std::string("B0z: an edited ") + expectedDriver +
+                  " song exports through the re-encoder, re-decodes with the same note count, and the edit is applied",
+              report.toStdString());
+      }
     }
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
     std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
@@ -374,17 +399,20 @@ int main(int argc, char** argv) {
     // THE HUB-FIRST EDITED EXPORT, END TO END (docs/189 item C). Two halves, both MEASURED on real bytes:
     //  (a) the UNEDITED same-driver export is the native anchor: write the open document through its own writer, re-open
     //      the file, and find the same volume commands and notes (byte-exact native path preserved);
-    //  (b) after the shipped hub-first delete, the SAME-DRIVER export of the edited document is REFUSED BY NAME by the
-    //      writer ("EDITED after import ... native re-encoder is PENDING") - the writer cannot re-encode this family yet,
-    //      and the commission's hard rule is to NAME that, never fake a bake. The session itself did lose the commands
-    //      (lowered=1) through the differential bake, which is the hub-first half that works today.
+    //  (b) after the shipped hub-first delete, the SAME-DRIVER export of the edited document is HONEST either way: a
+    //      family with a measured re-encoder writes it (the SD2 and Suzuki writers are live now), and a family without
+    //      one REFUSES BY NAME ("EDITED after import ... PENDING") - the commission's hard rule is to NAME that, never
+    //      fake a bake. The session itself did lose the commands (lowered=1) through the differential bake, which is the
+    //      hub-first half.
     {
       const QString exportReport = window.editedExportRoundTripReportForCheck();
       std::printf("  B hub-first export: %s\n", qPrintable(exportReport));
-      check(contains(exportReport, "unedited-roundtrip=1") && contains(exportReport, "lowered=1") &&
-                contains(exportReport, "edited-export=REFUSED") && contains(exportReport, "refusal-named=1"),
-            "B: the unedited export round-trips the native bytes; the edited export is refused BY NAME (no fabricated "
-            "bake)",
+      const bool editedHonest =
+          (contains(exportReport, "edited-export=REFUSED") && contains(exportReport, "refusal-named=1")) ||
+          contains(exportReport, "edited-export=OK");
+      check(contains(exportReport, "unedited-roundtrip=1") && contains(exportReport, "lowered=1") && editedHonest,
+            "B: the unedited export round-trips the native bytes; the edited export is RE-ENCODED or refused BY NAME "
+            "(never silently faked)",
             exportReport.toStdString());
     }
 

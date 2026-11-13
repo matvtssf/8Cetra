@@ -1368,6 +1368,10 @@ class MainWindow : public QMainWindow {
   // THE PHASE C WRITER PROOF (docs/189 189.10.1): edit an SD2 note, export through the SD2 driver (which must fall
   // back to the new re-encoder), decode the written file with the SD2 profile and report its note count/key change.
   QString sd2EditedExportReportForCheck();
+  // THE SUZUKI RE-ENCODER PROOF (docs/189 189.10.3): edit a note, export through the sd3/smrpg driver (which falls
+  // back to the new re-encoder), reopen the written file and report its note count / key. The verbatim path is
+  // exercised separately by the unedited exports in the writer tests.
+  QString suzukiEditedExportReportForCheck();
   // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
   // Lufia (Neverland SPC700) document.
   QString lufiaHubProjectionReportForCheck();
@@ -2402,7 +2406,7 @@ class MainWindow : public QMainWindow {
   // whose source's own modal already mapped into an ff7 target, so the user is not asked twice; a driver
   // change passes false because changing the target is a new translation question.
   void maybeOfferTargetLibraryMapping(const char* reason, bool legacyImportAlreadyMapped = false);
-  // ---- THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule) -------------------------
+  // ---- THE "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule, widened 2026-11-13) -----------------
   //
   // "When opening an FF7 song in FF4's driver ... EXPECTED: the song should open up in the sequencer, and
   // replace the entire FF4 sample library with the FF7 sample library converted to BRR. The music should be
@@ -2410,13 +2414,18 @@ class MainWindow : public QMainWindow {
   // reference."
   //
   // The modal's Convert Original button (and only it - Arrange to Driver still maps onto the target game's
-  // palette) means: KEEP THE SOURCE'S OWN SAMPLES. The source bank is augmented with the song's drum-kit
-  // records as named percussion articulations (the shared drum bake needs rows to map a kit record onto,
-  // and the FF7 bank has none), then loaded as the playback bank so `Playback::load` bakes the target
-  // driver's own rules onto it: the FF4 GAIN envelopes are derived from the PlayStation ADSR fields through
-  // the shared conversion table matrix (`codec::snes::conversion`), not from a hardcoded copy. The export
-  // then encodes the USED source samples as BRR into the target snapshot (`OutputRequest::
-  // transcodeSourceSamples`); nothing of the target game's sample library is played or written.
+  // palette) means: KEEP THE SOURCE'S OWN SAMPLES and let the target writer carry them. Which writers can
+  // carry a kept bank is the shared rule `akseq::ui::targetCarriesConvertedSourceBank`: the SNES AKAO
+  // writers (used samples transcoded to BRR), ff7 (bank spliced into the host image), ff9 (the bank's own
+  // collection embedded in the PSF) and ffx (the bank transcoded into the WD bank). ff8 and n64 cannot, and
+  // the modal does not offer the button for them.
+  //
+  // For a SNES target the source bank is augmented with the song's drum-kit records as named percussion
+  // articulations (the shared drum bake needs rows to map a kit record onto) when the SOURCE is not already
+  // a SNES bank, then loaded so `Playback::load` bakes the target driver's own rules onto it (the FF4 GAIN
+  // envelopes through the shared conversion matrix, not a hardcoded copy). A SNES -> SNES cross conversion
+  // keeps the source bank unchanged and lets the target bake translate it. For the PlayStation targets the
+  // source bank (already PSX-ADPCM for every importer) is loaded verbatim and the writer carries it.
   //
   // Returns true when the converted bank is in force. `reason` names the caller for the summary line.
   bool convertLoadedSongToTarget(const char* reason);

@@ -7141,6 +7141,85 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 
+QString MainWindow::suzukiEditedExportReportForCheck() {
+  if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
+  if (driverId_ != "sd3" && driverId_ != "smrpg") {
+    return QStringLiteral("suzuki-edited-export: this session is not a Suzuki document (driver ") +
+           QString::fromStdString(driverId_) + QStringLiteral(")");
+  }
+  const std::string driver = driverId_;
+  const auto firstNoteKey = [this]() {
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) return event.key;
+      }
+    }
+    return -1;
+  };
+  const auto countNotes = [this]() {
+    std::size_t count = 0;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++count;
+      }
+    }
+    return count;
+  };
+  const std::size_t notesBefore = countNotes();
+  const int firstKey = firstNoteKey();
+  if (firstKey < 0) return QStringLiteral("suzuki-edited-export: no note to transpose");
+  // THE EDIT + THE PREPARED COPY. The sd3/smrpg SPC export hands the WRITER the prepared/playback copy for its verbatim
+  // fingerprint, so the edit must reach BOTH: change the landed model, then applyModelChange rebuilds the prepared copy
+  // (that is what makes the verbatim check see an edited song, and the fallback then takes the landed model through
+  // OutputRequest::sourceByteSequence). NOTE: the shipped whole-song transpose GESTURE is not used here because
+  // `transposeSourceNotes` is AKAO-opcode-shaped (it skips Suzuki note bytes below $80); that gesture's dialect gap is
+  // recorded as its own issue, and this proof is about the WRITER carrying an edit.
+  bool edited = false;
+  for (auto& track : seq_.tracks) {
+    for (auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      event.key += 1;
+      edited = true;
+      break;
+    }
+    if (edited) break;
+  }
+  if (!edited) return QStringLiteral("suzuki-edited-export: no note to transpose");
+  applyModelChange("Gate: transpose first note");
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("suzuki-edited-export: scratch is not writable");
+  const QString path = folder + QStringLiteral("/suzuki-edited-export-") + QString::fromStdString(driver) +
+                       QStringLiteral(".spc");
+  QString error;
+  const bool exported = exportSpcWithOutputDriver(QString::fromStdString(driver), path, &error);
+  if (!exported) {
+    return QStringLiteral("suzuki-edited-export: export FAILED - ") + error;
+  }
+  QString reopenError;
+  if (!openSong(path, &reopenError)) {
+    return QStringLiteral("suzuki-edited-export: the written file does not reopen - ") + reopenError;
+  }
+  std::size_t notesAfter = 0;
+  int decodedFirstKey = -1;
+  for (const auto& track : seq_.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      if (decodedFirstKey < 0) decodedFirstKey = event.key;
+      ++notesAfter;
+    }
+  }
+  const bool advanced = decodedFirstKey == firstKey + 1;
+  return QStringLiteral("suzuki-edited-export: driver=%1 exported=1 notes=%2/%3 first-key=%4 (edited from %5) "
+                        "key-advanced=%6 driver-after=%7")
+      .arg(QString::fromStdString(driver))
+      .arg(static_cast<qulonglong>(notesAfter))
+      .arg(static_cast<qulonglong>(notesBefore))
+      .arg(decodedFirstKey)
+      .arg(firstKey)
+      .arg(advanced ? 1 : 0)
+      .arg(QString::fromStdString(driverId_));
+}
+
 QString MainWindow::lufiaHubProjectionReportForCheck() {
   if (!hasSong()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {
@@ -9658,6 +9737,13 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
       landedSameSystemCopy != nullptr ? landedSameSystemCopy
                                       : exportSequenceForOutputTarget(targetId);
   request.sequence = exportModel.get();
+  // THE LANDED DECODE FOR THE SOURCE-DIALECT RE-ENCODERS (docs/189): the verbatim SPC writers fingerprint the PREPARED
+  // model above, but an edited sd2/sd3/smrpg song falls back to a re-encoder that must write the ORIGINAL vocabulary.
+  // Carrying both is what makes the fallback encode the document the user edited instead of the bridged copy.
+  const bool sameSystemSourceByteWriter = (targetId == "sd2" || targetId == "sd3" || targetId == "smrpg") &&
+                                          (driverId_ == targetId ||
+                                           akseq::config::preferredOutputTargetForSource(driverId_) == targetId);
+  if (sameSystemSourceByteWriter) request.sourceByteSequence = &seq_;
   request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
   // same conversion playback applies, so a converted FF7 song's drums/slurs/legato are not dropped on export.
@@ -26083,9 +26169,11 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   // mapping alone (the button is hidden there), so a seam that asks for the conversion by name gets a
   // sentence rather than a half-run.
   if (convertOriginalAnswer) {
-    if (!akseq::config::isSnesWriterDriverId(target)) {
-      targetBankMappingSummary_ = "Convert Original is not offered for the '" + target +
-                                  "' output driver: only the SNES AKAO writers bake the source samples";
+    if (!akseq::ui::targetCarriesConvertedSourceBank(target)) {
+      targetBankMappingSummary_ =
+          "Convert Original is not offered for the '" + target +
+          "' output driver: its writer cannot carry a kept source bank (ff8 composes around ff8.psflib; "
+          "n64 writes the sequence only), so the arrangement is its answer";
       return false;
     }
     // The headless seam stands in for the accept button; a script cannot tick the consolidation checkbox, so
@@ -26174,8 +26262,10 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     // target; Arrange maps onto the target game's palette below.
     if (answer.replaceSoundbank) {
       if (!choice.offerConvertOriginal) {
-        targetBankMappingSummary_ = "Convert Original is not offered for the '" + target +
-                                    "' output driver: only the SNES AKAO writers bake the source samples";
+        targetBankMappingSummary_ =
+            "Convert Original is not offered for the '" + target +
+            "' output driver: its writer cannot carry a kept source bank (ff8 composes around ff8.psflib; "
+            "n64 writes the sequence only), so the arrangement is its answer";
         return false;
       }
       targetBankMappingSummary_ =
@@ -26424,6 +26514,12 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   std::size_t noData = 0;
   std::size_t failed = 0;
   std::size_t skippedSources = 0;
+  // THE CONVERT-ORIGINAL ARM'S ACCOUNTING (the user's 2026-11-13 report: source-only games were offered only
+  // an arrangement). Every pair whose target writer can carry a KEPT source bank asks the same call the
+  // modal's Convert Original button makes; a source document with no bank is a named skip, not a failure.
+  std::size_t convertedPairs = 0;
+  std::size_t convertSkipped = 0;
+  std::size_t convertFailed = 0;
 
   for (const SourceCase& source : sources) {
     std::error_code fixtureError;
@@ -26548,6 +26644,34 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
           std::fflush(stderr);
         }
       }
+      // THE CONVERT-ORIGINAL ARM. For every pair whose target writer can carry a KEPT source bank (the
+      // user's 2026-11-13 report: a game without its own writer was offered only "Arrange to Driver", so
+      // arranging a Xenogears song replaced its samples with FF9's library), ask the SAME call the modal's
+      // Convert Original button makes and assert the source bank is what the session then plays. A source
+      // document that carries no bank has nothing to keep and is reported as a skip by name.
+      if (akseq::ui::targetCarriesConvertedSourceBank(targetId)) {
+        if (loadedSourceBank_ == nullptr || loadedSourceBank_->empty()) {
+          ++convertSkipped;
+          out.push_back("  " + loadedSource + " -> " + targetId +
+                        ": convert SKIP the source document carries no bank to keep");
+        } else {
+          const bool converted =
+              mapLoadedSongIntoOutputTarget("matrix-convert", false, /*convertOriginalAnswer=*/true);
+          if (converted && sourceConvertActive_) {
+            ++convertedPairs;
+            out.push_back("  " + loadedSource + " -> " + targetId + ": CONVERT-ORIGINAL PASS (" +
+                          std::to_string(convertedSourceBank_ != nullptr
+                                             ? convertedSourceBank_->articulationCount()
+                                             : 0) +
+                          " source articulation(s) through the '" + convertedTargetDriverId_ + "' driver)");
+          } else {
+            ++convertFailed;
+            ++failed;
+            out.push_back("  " + loadedSource + " -> " + targetId + ": CONVERT-ORIGINAL FAIL " +
+                          targetBankMappingSummary_);
+          }
+        }
+      }
     }
   }
 
@@ -26558,8 +26682,10 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   char summary[512];
   std::snprintf(summary, sizeof(summary),
                 "mapping matrix: %zu pair(s): %zu mapped, %zu same-system skip(s), %zu IT exception(s), "
-                "%zu no-target-data skip(s), %zu failed, %zu source(s) skipped",
-                pairs, mapped, sameSystem, exceptionPairs, noData, failed, skippedSources);
+                "%zu no-target-data skip(s), %zu convert-original pass(es), %zu convert skip(s), "
+                "%zu convert failure(s), %zu failed, %zu source(s) skipped",
+                pairs, mapped, sameSystem, exceptionPairs, noData, convertedPairs, convertSkipped,
+                convertFailed, failed, skippedSources);
   out.push_back(summary);
   out.push_back(std::string("mapping matrix: ") + (failed == 0 ? "PASS" : "FAIL"));
   return out;
@@ -26641,14 +26767,27 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   if (!hasSong()) return fail("no song is loaded");
   const std::string source = driverId_;
   const std::string target = currentDriverId_;
-  if (!akseq::config::isSnesWriterDriverId(target)) {
-    return fail("the target '" + target + "' is not a SNES writer, so there is nothing to convert for");
+  // THE USER'S 2026-11-13 REPORT, verbatim: "for games that support certain drivers but don't have a target
+  // output driver only allow for 'arrangements' in the mapping modal and doesn't have the 'Convert' button
+  // so xenogear songs when loaded have FF9 samples". A source-only game (Xenogears, the other PSX
+  // source-only families, NDS, NES) has no writer of its own, so its default target is the catalogue's
+  // fallback (ff9, or ff7 for the NES family); the mapping modal must not answer that with "Arrange to
+  // Driver" alone, because arranging REPLACES the song's own samples with the fallback game's library.
+  // Convert Original is that answer: keep the SOURCE bank and let the target writer carry it.
+  //
+  // THE GATE IS THE SHARED PREDICATE, not "is a SNES writer": ff7 splices the kept bank into the host
+  // image, ff9 embeds it as the PSF's own collection, ffx transcodes it into the WD bank, and the SNES AKAO
+  // writers transcode the used samples to BRR into their snapshot. ff8 composes around the user's
+  // ff8.psflib and n64 emits a sequence only, so for those the modal keeps the arrangement as its honest
+  // answer instead of offering a conversion their writer cannot carry.
+  if (!akseq::ui::targetCarriesConvertedSourceBank(target)) {
+    return fail("the '" + target + "' writer cannot carry a kept source bank into its file, so Convert "
+                "Original would only change playback; its own library (Arrange to Driver) is the honest "
+                "answer for this target");
   }
-  if (akseq::config::isSnesWriterDriverId(source)) {
-    // A SNES DOCUMENT ALREADY CARRIES ITS OWN SAMPLES and is handled by the source-preserving rule without
-    // this path; asking it to "convert original" has no meaning and must not silently take this branch.
-    return fail("the source is already a SNES document ('" + source + "'); its own bank is kept without a "
-                "PS1 -> BRR transcode");
+  if (source == target) {
+    return fail("source and target are the same music system ('" + source + "'), so there is nothing to "
+                "convert");
   }
   // THE SOURCE BANK, NOT `playback_.sharedBank()`. For a PS1 -> SNES load the playback bank is the TARGET
   // game's derived bank (docs/88 §11.1) - which is precisely the bank Convert must not use - so the source
@@ -26663,16 +26802,31 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
     return fail("the source document carries no sample bank, so there is no library to convert");
   }
 
-  const akseq::play::SongDrumBankResult drumBank =
-      akseq::play::buildSongDrumBank(*sourceBank, seq_, flattened_);
-  if (!drumBank.ok()) {
-    return fail("the song's drum kit could not be expressed as percussion rows: " + drumBank.error);
+  const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(target);
+  const bool sourceIsSnesWriter = akseq::config::isSnesWriterDriverId(source);
+  // THE DRUM AUGMENTATION IS A PS1/NES/NDS -> SNES STEP. `buildSongDrumBank` appends the song's kit records
+  // as named percussion rows because the SNES target writers address percussion that way and the source bank
+  // has none. A SNES SOURCE BANK ALREADY NAMES ITS OWN PERCUSSION ROWS, and appending the records again
+  // would duplicate them - a SNES -> SNES cross conversion keeps the source bank untouched and lets the
+  // target bake (`Playback::load`) translate it, which is the state the source-preserving rule produced
+  // before this path existed. The PSX/PS2 TARGETS take the source bank verbatim: it is already PSX-ADPCM
+  // (every importer normalises to that format) and those writers carry it as-is.
+  std::shared_ptr<const akseq::play::AkaoBank> playbackBank = sourceBank;
+  akseq::play::SongDrumBankResult drumBank;
+  const bool augmentDrums = targetIsSnesWriter && !sourceIsSnesWriter;
+  if (augmentDrums) {
+    drumBank = akseq::play::buildSongDrumBank(*sourceBank, seq_, flattened_);
+    if (!drumBank.ok()) {
+      return fail("the song's drum kit could not be expressed as percussion rows: " + drumBank.error);
+    }
+    playbackBank = drumBank.bank;
   }
 
   // THE TARGET DRIVER'S PLAYBACK RULES, then the load: `Playback::load` is the one funnel that applies the
-  // target bake (GAIN envelopes for FF4 through the conversion matrix), the target's S-DSP echo, and the
-  // eight-voice ceiling. Same two ids `applyOutputTarget`/`onDriverChange` set, so a manual Convert and an
-  // automatic target cannot disagree about what the session is playing.
+  // target bake (GAIN envelopes for FF4 through the conversion matrix, and the slur/legato/tremolo rules of
+  // the other SNES drivers), the target's S-DSP echo, and the voice ceiling. Same two ids
+  // `applyOutputTarget`/`onDriverChange` set, so a manual Convert and an automatic target cannot disagree
+  // about what the session is playing.
   playback_.setPlaybackTarget(target, source);
   if (const akseq::config::MusicSystemDriver* targetDriver = akseq::config::driverById(target);
       targetDriver != nullptr) {
@@ -26682,8 +26836,16 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   }
   std::string loadError;
   const std::string label = "converted " + source + " sample bank (" + target + " driver)";
+  // THE CENTRAL-FORMAT MIGRATION IS NOT BYPASSED BY A CONVERT (2026-11-13): when the session has landed a
+  // hub carrier, the reload is handed that carrier exactly like the edit/model-change funnel does, so an
+  // edited document is converted from its HUB state rather than a stale legacy projection. The bank override
+  // is independent of the plan - the target writer carries the kept bank either way - so this is a one-line
+  // bridge, not a second conversion path.
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
   if (!playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError,
-                      drumBank.bank, label)) {
+                      playbackBank, label)) {
     return fail("the Player refused the converted source bank: " + loadError);
   }
   // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the heap-use-after-free ASan
@@ -26693,30 +26855,56 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   applyMuteSolo();
   convertedSourceBank_ = playback_.sharedBank();
   convertedTargetDriverId_ = target;
-  convertedBankDrumRows_ = drumBank.appendedArticulations;
-  convertedDrumRecordKeys_ = drumBank.recordKeys;
-  convertedDrumRecordArticulations_ = drumBank.recordArticulations;
+  convertedBankDrumRows_ = augmentDrums ? drumBank.appendedArticulations : 0;
+  if (augmentDrums) {
+    convertedDrumRecordKeys_ = drumBank.recordKeys;
+    convertedDrumRecordArticulations_ = drumBank.recordArticulations;
+  } else {
+    // NO AUGMENTED DRUM ROWS: fill the record maps with the "no record" sentinel so the ff4 drum-key
+    // assertions in the check seam cannot read a previous conversion's arrays.
+    convertedDrumRecordKeys_.fill(-1);
+    convertedDrumRecordArticulations_.fill(-1);
+  }
   sourceConvertActive_ = true;
   // THIS IS NOT THE TARGET-BANK MAPPING PATH: the mapping's bank/map are not in force and the export must
-  // not translate programs through `rememberedSnesMapping_` (the transcode writes its own map).
+  // not translate programs through `rememberedSnesMapping_` (the transcode writes its own map, and the
+  // PSX/PS2 writers carry the kept bank's own program space).
   targetBankMapApplied_ = false;
   targetBankPlaybackOverride_.reset();
   mappedTargetArticulations_.clear();
   targetBankModalOffered_ = false;
 
   const akseq::play::TargetBakeReport& bake = playback_.bakeReport();
-  char summary[1100];
+  // WHERE THE KEPT SAMPLES GO IN THE FILE, named by the writer that will carry them (the user's report is
+  // exactly the difference between a modal that says nothing and a file that plays the fallback game's
+  // library). The SNES family's sentence is the BRR transcode; the three PlayStation writers each have their
+  // own carrier (see `targetCarriesConvertedSourceBank`).
+  const char* carrySentence =
+      targetIsSnesWriter
+          ? (augmentDrums ? "the export writes only the USED source samples, converted to BRR, into the target "
+                            "snapshot"
+                          : "the source game's own BRR samples are transplanted into the target snapshot")
+      : target == "ff7"
+          ? "the export splices the kept bank's records and sample bytes into the host FF7 image"
+      : target == "ff9"
+          ? "the export embeds the kept bank's own samples as the target PSF's collection"
+          : "the export transcodes the kept bank into the FFX PS2 WD bank";
+  char summary[1200];
   std::snprintf(
       summary, sizeof(summary),
-      "converted (%s): %s -> %s; the SOURCE bank is playing (%zu articulation(s), %d drum row(s), %d "
-      "kit(s)%s) and the target game's library is NOT used. Target bake baked=%s drums=%d unmapped=%d "
-      "ADSR->GAIN folded=%d releaseKept=%d slurToPitch=%d legatoDropped=%d tremoloToVolume=%d dropped=%d. "
-      "The export writes only the USED source samples, converted to BRR, into the target snapshot",
+      "converted (%s): %s -> %s; the SOURCE bank is playing (%zu articulation(s)%s) and the target game's "
+      "library is NOT used. Target bake baked=%s drums=%d unmapped=%d ADSR->GAIN folded=%d releaseKept=%d "
+      "slurToPitch=%d legatoDropped=%d tremoloToVolume=%d dropped=%d. %s",
       reason == nullptr ? "convert" : reason, source.c_str(), target.c_str(),
-      convertedSourceBank_ != nullptr ? convertedSourceBank_->articulationCount() : 0, drumBank.appendedArticulations,
-      drumBank.kitsFound, drumBank.firstKitOnly ? ", first kit only" : "", bake.baked ? "yes" : "no",
-      bake.drumHitsBaked, bake.drumHitsUnmapped, bake.adsrEventsBaked, bake.adsrReleaseKept,
-      bake.slursToPitchShift, bake.legatoDropped, bake.tremoloBakedToVolume, bake.droppedEvents);
+      convertedSourceBank_ != nullptr ? convertedSourceBank_->articulationCount() : 0,
+      augmentDrums ? (", " + std::to_string(drumBank.appendedArticulations) + " drum row(s) appended, " +
+                      std::to_string(drumBank.kitsFound) + " kit(s)" +
+                      (drumBank.firstKitOnly ? ", first kit only" : ""))
+                         .c_str()
+                   : "",
+      bake.baked ? "yes" : "no", bake.drumHitsBaked, bake.drumHitsUnmapped, bake.adsrEventsBaked,
+      bake.adsrReleaseKept, bake.slursToPitchShift, bake.legatoDropped, bake.tremoloBakedToVolume,
+      bake.droppedEvents, carrySentence);
   convertedBankSummary_ = summary;
   targetBankMappingSummary_ = summary;
   refreshFromModel();
@@ -26740,8 +26928,12 @@ std::vector<std::string> MainWindow::convertReport() const {
   if (sourceConvertActive_) {
     out.push_back("convert: playing '" + std::string(driverId_) + "' samples through the '" +
                   convertedTargetDriverId_ + "' driver; the target game's sample library is not in the bank");
-    out.push_back("convert: source bank " + std::to_string(convertedBankDrumRows_) +
-                  " drum row(s) appended for the shared drum bake");
+    if (convertedBankDrumRows_ > 0) {
+      out.push_back("convert: source bank " + std::to_string(convertedBankDrumRows_) +
+                    " drum row(s) appended for the shared drum bake");
+    } else {
+      out.push_back("convert: no drum rows appended (the source bank already names its own percussion)");
+    }
     for (const std::string& line : playback_.bakeReport().diagnostics) {
       out.push_back("convert bake: " + line);
     }

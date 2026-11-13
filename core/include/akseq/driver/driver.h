@@ -233,6 +233,12 @@ enum class OutputForm : std::uint8_t {
 struct OutputRequest {
   // The song to encode. Not null.
   const codec::akao::Sequence* sequence = nullptr;
+  // THE DOCUMENT'S LANDED SOURCE-BYTE MODEL, when `sequence` is the PREPARED/BRIDGED copy. The verbatim SPC writers
+  // fingerprint the prepared model (their base's own conversion), but a RE-ENCODER that writes the source dialect needs
+  // the landed decode: an AKAO-bridged model is the wrong vocabulary for the Suzuki/SD2 streams, and feeding it there
+  // silently encoded the wrong song (measured 2026-11-15: an edited SMRPG export wrote 384 notes from a 188-note
+  // document). Optional: null means `sequence` is all the caller has, which is the ordinary cross-driver case.
+  const codec::akao::Sequence* sourceByteSequence = nullptr;
   // The bank to carry, when the target has one. Null for the FF7 host-image path, whose samples are
   // already in the host image.
   const play::AkaoBank* bank = nullptr;

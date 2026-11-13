@@ -27,6 +27,7 @@
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
+#include "akseq/codec/snes/suzuki_spc_encode.h"
 #include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
@@ -1294,12 +1295,27 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
           // name - the writer has the measured start pair and placement now, so it falls back to the V3-SD2 encoder.
           // The unedited path above stays first, so the byte-exact verbatim export is unchanged.
           bool sd2ReEncoded = false;
-          if (!exported.ok() && work->driverId == "sd2" &&
+          bool suzukiReEncoded = false;
+          if (!exported.ok() &&
               exported.error.detail.find("EDITED after import") != std::string::npos) {
             auto snapshot = codec::snes::SpcSnapshot::fromBytes(req.driverBase);
             if (snapshot.ok()) {
-              exported = codec::snes::exportSd2SpcSequence(*req.sequence, snapshot.value, options);
-              sd2ReEncoded = exported.ok();
+              // THE RE-ENCODERS TAKE THE LANDED SOURCE-BYTE MODEL when the caller has it (docs/189; EditRequest
+              // carries both halves because the verbatim fingerprint needs the prepared copy). Feeding the bridged
+              // copy to a source-dialect encoder encodes the wrong vocabulary - measured, not theorised.
+              const codec::akao::Sequence& editedModel =
+                  req.sourceByteSequence != nullptr ? *req.sourceByteSequence : *req.sequence;
+              if (work->driverId == "sd2") {
+                exported = codec::snes::exportSd2SpcSequence(editedModel, snapshot.value, options);
+                sd2ReEncoded = exported.ok();
+              } else if (work->driverId == "sd3" || work->driverId == "smrpg") {
+                // THE SUZUKI RE-ENCODER (docs/189 189.10.3): the driver's own song-load pattern + 9 is the measured
+                // self-contained start section; the encoder writes the header/pointers and the unrolled streams.
+                const std::vector<std::uint8_t> baseBytes = snapshot.value.toBytes();
+                exported = codec::snes::exportSuzukiSequence(work->driverId, editedModel,
+                                                             std::span<const std::uint8_t>(baseBytes), options);
+                suzukiReEncoded = exported.ok();
+              }
             }
           }
           if (!exported.ok()) {
@@ -1318,7 +1334,7 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
               std::to_string(exported.value.tracksWritten) + " track(s), " +
               std::to_string(exported.value.notesWritten) + " note(s), " +
               std::to_string(work->result.bytes.size()) +
-              (sd2ReEncoded ? std::string(" byte(s), RE-ENCODED from the edited model (the base snapshot's driver and "
+              ((sd2ReEncoded || suzukiReEncoded) ? std::string(" byte(s), RE-ENCODED from the edited model (the base snapshot's driver and "
                                           "samples are kept; the report above names the start-path limitation)")
                             : std::string(" byte(s), built on the user's own unedited snapshot (driver and samples "
                                           "kept)")));
