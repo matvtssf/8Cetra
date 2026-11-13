@@ -252,11 +252,17 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         }
         break;
       }
+      // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states no program has no
+      // instrument id, and the target engine sounds its DEFAULT — the caller's sample 0 — instead of dropping the
+      // note or borrowing another lane's instrument. Counted, never silent.
+      if (on.sampleIndex < 0 && note.instrumentId.empty() && !config_.samples.empty()) {
+        on.sampleIndex = 0;
+        on.defaultInstrument = true;
+      }
+      // (a note that DOES name an instrument whose sample the caller did not supply stays missing and counted)
       noteOns_.push_back(on);
-      NoteOff off;
-      off.frame = frameAtTick(note.startTick + std::max<std::int32_t>(1, note.durationTicks));
-      off.noteId = on.noteId;
-      noteOffs_.push_back(off);
+      noteOffs_.push_back(NoteOff{frameAtTick(note.startTick + std::max<std::int32_t>(1, note.durationTicks)),
+                                  on.noteId});
     }
   }
   std::stable_sort(noteOns_.begin(), noteOns_.end(),
@@ -319,6 +325,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0);
   target->step = std::clamp(target->step, 1.0 / 64.0, 64.0);
   ++status_.notesStarted;
+  if (note.defaultInstrument) ++status_.notesDefaultInstrument;
 }
 
 void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {

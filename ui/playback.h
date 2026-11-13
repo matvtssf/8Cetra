@@ -567,6 +567,18 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] bool isReverbBypassed() const noexcept { return reverbBypassed_; }
   [[nodiscard]] const std::vector<std::uint8_t>& image() const noexcept { return image_; }
 
+  // THE NATIVE S-DSP ENGINE'S MATERIAL (docs/189 P3c-3): a `.spc` route's own ARAM and the DSP DIR page, captured
+  // by the shell at open so the S-DSP renderer can sound the session's own BRR samples. The LIVE audio path still
+  // renders through the Player until the engine is wired into the callback; these accessors feed the check
+  // readback that proves the route on a real document.
+  void setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage);
+  void clearSdspMaterial();
+  [[nodiscard]] bool hasSdspMaterial() const noexcept {
+    return !sdspAram_.empty() && sdspDirectoryPage_ >= 0;
+  }
+  [[nodiscard]] const std::vector<std::uint8_t>& sdspAram() const noexcept { return sdspAram_; }
+  [[nodiscard]] int sdspDirectoryPage() const noexcept { return sdspDirectoryPage_; }
+
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)
   // ---------------------------------------------------------------------------
@@ -857,6 +869,8 @@ void triggerMetronomeClick(int sound);
   // every load uses the source-family default `applySourcePitchPolicy` writes.
   std::optional<bool> followSongLoopsRequested_;
   std::vector<std::uint8_t> image_;
+  std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
+  int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

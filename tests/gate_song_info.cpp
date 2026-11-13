@@ -190,6 +190,18 @@ int main(int argc, char** argv) {
               contains(smrpgPlanSummary, "note(s)") && !contains(smrpgPlanSummary, "0 note(s)"),
           "B: the SMRPG document's plan carries its notes through the source-byte adapter",
           smrpgPlan.toStdString());
+    // AND THE NATIVE S-DSP ENGINE SOUNDS IT FROM THE SNAPSHOT'S OWN ARAM (docs/189 P3c-3): the whole route the
+    // live path will use — document -> one hub dispatch -> plan -> S-DSP engine fed by ARAM/DIR -> PCM — with
+    // no PlayStation SPU code in it. The falsifiers: no material captured, not projected, no notes started, or
+    // silence.
+    const QString sdspReport = window.sdspEngineReportForCheck(1200);
+    check(contains(sdspReport, "sdsp engine:") && !contains(sdspReport, "no SPC material") &&
+              !contains(sdspReport, "not an S-DSP target session") &&
+              !contains(sdspReport, "NOT projected") && !contains(sdspReport, "0 note(s) started") &&
+              !contains(sdspReport, "peak 0"),
+          "B: the SMRPG snapshot's own ARAM sounds through the native S-DSP engine (plan -> engine -> PCM)",
+          sdspReport.toStdString());
+    std::printf("  sdsp probe: %s\n", qPrintable(sdspReport));
 
     const QString smrpg = window.songInfoForCheck();
     check(contains(smrpg, "driver=smrpg"),

@@ -1310,6 +1310,11 @@ class MainWindow : public QMainWindow {
   // play::scheduleFromHub) and validated. The renderer does not consume it yet (docs/189 P1); this readback makes
   // the dispatch+plan run against a real document under a headless gate. Empty when there is no song.
   [[nodiscard]] QString hubPlanReportForCheck() const;
+  // THE NATIVE S-DSP ENGINE'S SESSION PROBE (docs/189 P3c-3). Builds this session's target-neutral plan and
+  // sounds it through `play::SdspEngine` from the `.spc` material captured at load — no PlayStation SPU in the
+  // path. The LIVE audio path still uses the Player until the engine is wired into the callback; this readback
+  // proves the whole route (snapshot ARAM -> DIR -> plan -> engine -> PCM) on a real document.
+  [[nodiscard]] QString sdspEngineReportForCheck(int milliseconds = 250) const;
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;

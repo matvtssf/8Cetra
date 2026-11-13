@@ -28,9 +28,15 @@ renderer is selected by the session (the engine core now exists; wiring is P3c-3
 reds found and fixed: n64_playback's HUB0 contract and nine stale generated-header stamps), 20/20 selftests,
 ui-strings 344/344 en+ja, and `tools/package_dist.ps1 -BuildDir build-ui` PASS (zero ui warnings; packaged
 `dist\8Cetra` and `dist\8Cetra-b3759c4c-win64.zip`, SHA256 `E3DC91…6E5C`; the packaged exe verified directly —
-ui-strings PASS and its Song Info screenshot byte-identical to the build tree's). **Next: P3c-3** — the Gaussian
-interpolation table (research first), the SFC session wiring that selects the S-DSP engine, then the PSX plan
-wiring and P4/P5.
+ui-strings PASS and its Song Info screenshot byte-identical to the build tree's). **2026-11-13 16:40:** the native
+S-DSP engine now sounds a REAL session document from a REAL `.spc` snapshot — `Playback` captures the snapshot's
+ARAM/DIR at open and `MainWindow::sdspEngineReportForCheck` runs model → hub dispatch → plan → engine → PCM,
+measured on the SMRPG fixture: 187 DIR samples, 188-note plan, 15 notes started, peak 3.79 (gate_song_info 28/28).
+The projection now resolves program numbers to the source bank's row-order articulation id, and the engine sounds
+its own DEFAULT instrument (counted) for a note that states no program — the SMRPG model carries none, so that rule
+is what makes it audible. NAMED GAP: the engine's additive mix has no output clamp/headroom (peak 3.79 on a real
+song) — the LIVE audio wiring must fix gain staging before it becomes the audible path. **Next: P3c-3 part 2** —
+the engine in the audio callback (with headroom), the 4-point Gaussian table, then the PSX plan wiring and P4/P5.
 
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release

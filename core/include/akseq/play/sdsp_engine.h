@@ -72,6 +72,10 @@ struct SdspEngineStatus {
   std::size_t notesEnded = 0;
   std::size_t missingSamples = 0;  // a note whose sample the caller did not supply (counted)
   std::size_t notesStolen = 0;     // no free voice: the lowest-envelope voice was taken (the hardware's rule)
+  // THE ENGINE'S OWN DEFAULT INSTRUMENT: a note that states NO program assignment (scheduleFromHub's "a target
+  // engine must use its own default instrument") sounds the caller's sample 0 and is COUNTED here, never
+  // dropped and never given another lane's instrument.
+  std::size_t notesDefaultInstrument = 0;
   std::size_t activeVoices = 0;
 };
 
@@ -138,6 +142,7 @@ class SdspEngine {
     double releaseSeconds = 0.1;
     double panLeft = 1.0;
     double panRight = 1.0;
+    bool defaultInstrument = false;  // no program stated: the engine's own default sample was used (counted)
   };
   struct NoteOff {
     std::uint64_t frame = 0;

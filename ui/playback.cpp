@@ -2402,6 +2402,18 @@ double Playback::bpmAtPlayhead() const {
 
 bool Playback::finished() const { return player_ != nullptr && player_->finished(); }
 
+void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage) {
+  // THE MATERIAL IS THE SNAPSHOT'S, NOT A DERIVED BANK (docs/189 P3c-3): ARAM and the DIR register travel
+  // together, so a later open can never pair one snapshot's samples with another's directory page.
+  sdspAram_ = std::move(aram);
+  sdspDirectoryPage_ = directoryPage & 0xFF;
+}
+
+void Playback::clearSdspMaterial() {
+  sdspAram_.clear();
+  sdspDirectoryPage_ = -1;
+}
+
 void Playback::setLooping(bool on) {
   // Pushed, never rebuilt: a loop toggle that restarted the song would be indistinguishable from a
   // stop.

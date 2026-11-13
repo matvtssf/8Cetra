@@ -147,6 +147,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   HubScore& score = result.score;
   const SourceDriver driver = sequence.driver;
   const std::string label = familyLabel(driver);
+  const std::string instrumentNamespace = familyNamespace(driver);
 
   score.provenance.sourceDriver = options.sourceDriver;
   score.provenance.sourceName = options.sourceName;
@@ -172,6 +173,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int tempoUnprojected = 0;
   int controlPoints = 0;
   int programChanges = 0;
+  int resolvedPrograms = 0;    // a program inside the bank's rows, named by the row's own id
+  int unresolvedPrograms = 0;  // a program past the bank's rows (named, never pointed at a wrong row)
   int vibratoPoints = 0;
   int tremoloPoints = 0;
   int pitchPoints = 0;
@@ -209,12 +212,22 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // PROGRAM TIMELINE (schema v1, docs/189 P2): these families DO carry an instrument-select command
           // (N-SPC's vcmd 0x00 is decoded as "ProgramChange"; the other families name their equivalent the
           // same way when the decoder models it), and its operand byte is the source's own program number.
-          // The program→bank-articulation identity is the playback bridge's mapping, so NO instrument id is
-          // invented here — the report names that resolution gap instead.
+          // THE BANK'S OWN ROW ORDER IS THE IDENTITY (2026-11-13, docs/189 P2b follow-up): the bank this
+          // projection was handed is the one the family's bridge built, and its articulations are that bank's
+          // rows in their build order (the N-SPC instrument table / the Suzuki SRCN order). A program number
+          // inside the bank therefore names the row's OWN id — the row's id, not an invented mapping. A program
+          // past the bank's rows stays unresolved and the report counts it, so a gap is visible rather than
+          // silently pointing at the wrong articulation.
           if (mnemonicOf(event) == "ProgramChange" && event.operandBytes >= 1) {
             HubProgramChange change;
             change.tick = event.tick;
             change.program = event.raw[0];
+            if (bank != nullptr && event.raw[0] < bank->articulations.size()) {
+              change.instrumentId = instrumentNamespace + ":art:" + std::to_string(event.raw[0]);
+              ++resolvedPrograms;
+            } else {
+              ++unresolvedPrograms;
+            }
             track.programs.push_back(std::move(change));
             ++programChanges;
           }
@@ -376,10 +389,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                             "encodedBytes carries the recorded source BRR size (0 = unknown)");
   }
   if (programChanges > 0) {
-    result.report.push_back(label + " projection: " + std::to_string(programChanges) +
-                            " program change(s) carry the source's own program number; the family's "
-                            "program-to-bank-articulation identity is NOT resolved here (the playback bridge "
-                            "owns that mapping) - named, not fabricated");
+    result.report.push_back(label + " projection: " + std::to_string(programChanges) + " program change(s): " +
+                            std::to_string(resolvedPrograms) +
+                            " resolve to the source bank's row-order articulation id, " +
+                            std::to_string(unresolvedPrograms) +
+                            " past the bank's rows stay unresolved (the bank's rows are the family's own "
+                            "instrument/SRCN order, not an invented mapping)");
   }
   if (percussionNotes > 0) {
     result.report.push_back(label + " projection: " + std::to_string(percussionNotes) +

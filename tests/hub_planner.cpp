@@ -545,6 +545,24 @@ int main() {
           "sdsp: a hard-left Pan control puts the note on the left voice only (L " +
               std::to_string(leftEnergy) + ", R " + std::to_string(rightEnergy) + ")");
 
+    // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule contract): a note with NO program assignment states no
+    // instrument, so the engine sounds its default sample 0 and COUNTS the fallback — it neither drops the note
+    // nor borrows another lane's instrument.
+    HubScore defaultHub = panHub;
+    defaultHub.tracks[0].programs.clear();
+    defaultHub.tracks[0].controls.clear();
+    defaultHub.tracks[0].notes = {{0, 12, 60.0, 1.0}};
+    SdspEngine defaultEngine;
+    std::string defaultError;
+    check(defaultEngine.configure(config, akseq::play::scheduleFromHub(defaultHub), &defaultError),
+          "sdsp: the no-program plan configures: " + defaultError);
+    std::vector<float> defaultLeft(4410, 0.0f);
+    std::vector<float> defaultRight(defaultLeft.size(), 0.0f);
+    defaultEngine.render(defaultLeft.data(), defaultRight.data(), defaultLeft.size());
+    check(defaultEngine.status().notesStarted == 1 && defaultEngine.status().notesDefaultInstrument == 1 &&
+              defaultEngine.status().missingSamples == 0,
+          "sdsp: a note with no program sounds the engine's own default instrument (counted, not missing)");
+
     // ---- THE MEASURED RELEASE LAW: the hub's release seconds select the closest docs/45 GAIN rate ---
     HubScore releaseHub = panHub;
     releaseHub.tracks[0].controls.clear();  // centre

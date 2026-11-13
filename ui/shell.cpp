@@ -41,6 +41,7 @@
 #include "akseq/hub/document.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/sdsp_engine.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -6676,6 +6677,87 @@ QString MainWindow::hubPlanReportForCheck() const {
           .arg(valid ? QStringLiteral("PASS") : QString::fromStdString(validationError));
   for (const std::string& line : plan.report) text += QStringLiteral("\n") + QString::fromStdString(line);
   return text;
+}
+
+// THE NATIVE S-DSP ENGINE'S SESSION PROBE (docs/189 P3c-3). Everything the live path will need, exercised on the
+// real document: the session model -> the ONE hub dispatch -> the target-neutral plan -> the S-DSP engine fed by
+// the snapshot's own ARAM/DIR -> PCM. No PlayStation SPU code is in this route.
+QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
+  if (!hasSong()) return QStringLiteral("sdsp engine: no song");
+  const QStringList sdspDrivers = {QStringLiteral("ff4"),   QStringLiteral("ff5"),
+                                   QStringLiteral("ff6"),   QStringLiteral("ct"),
+                                   QStringLiteral("rd"),    QStringLiteral("smw"),
+                                   QStringLiteral("smas"),  QStringLiteral("actraiser"),
+                                   QStringLiteral("actraiser2"), QStringLiteral("sd2"),
+                                   QStringLiteral("sd3"),   QStringLiteral("smrpg"),
+                                   QStringLiteral("lufia1"), QStringLiteral("lufia2")};
+  if (!sdspDrivers.contains(QString::fromStdString(driverId_))) {
+    return QStringLiteral("sdsp engine: not an S-DSP target session");
+  }
+  if (!playback_.hasSdspMaterial()) {
+    return QStringLiteral("sdsp engine: no SPC material captured for this session");
+  }
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = driverId_;
+  options.sourceContainer = songPathString(songPath_);
+  options.decodedAt.clear();
+  options.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult document =
+      akseq::hub::projectDocument(seq_, playback_.bank(), options);
+  if (!document.projected) {
+    return QStringLiteral("sdsp engine: NOT projected: ") + QString::fromStdString(document.reason);
+  }
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
+  QString programLine;
+  for (const std::string& line : plan.report) {
+    if (line.find("program resolution") != std::string::npos) programLine = QString::fromStdString(line);
+  }
+  // THE SNAPSHOT'S SAMPLE SET: DIR entries 0..255 in their own slots, so a hub sample ordinal and the DIR entry
+  // the driver loaded stay the same number. A refused entry keeps its empty slot (the engine then reports the
+  // note's sample as missing rather than shifting another sample into its place).
+  std::vector<akseq::play::SdspSampleSource> samples(256);
+  std::size_t resolved = 0;
+  for (int entry = 0; entry < 256; ++entry) {
+    if (const std::optional<akseq::play::SdspSampleSource> source = akseq::play::sdspSampleFromAram(
+            playback_.sdspAram(), playback_.sdspDirectoryPage(), entry);
+        source.has_value()) {
+      samples[static_cast<std::size_t>(entry)] = *source;
+      ++resolved;
+    }
+  }
+  if (resolved == 0) return QStringLiteral("sdsp engine: no DIR sample could be read from the snapshot");
+  akseq::play::SdspEngineConfig config;
+  config.sampleRate = 44100;
+  config.masterVolume = 0.5;
+  config.samples = std::move(samples);
+  akseq::play::SdspEngine engine;
+  std::string engineError;
+  if (!engine.configure(config, plan, &engineError)) {
+    return QStringLiteral("sdsp engine: ").arg(QString::fromStdString(engineError));
+  }
+  const std::size_t frames =
+      static_cast<std::size_t>(std::max(1, milliseconds)) * 44100u / 1000u;
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  engine.render(left.data(), right.data(), frames);
+  double peak = 0.0;
+  for (const float value : left) peak = std::max(peak, std::abs(static_cast<double>(value)));
+  for (const float value : right) peak = std::max(peak, std::abs(static_cast<double>(value)));
+  return QStringLiteral(
+             "sdsp engine: %1 DIR sample(s), plan %2 track(s)/%3 note(s); %4 note(s) started, %5 missing, "
+             "%6 steal(s), peak %7 [%8]")
+      .arg(resolved)
+      .arg(plan.tracks.size())
+      .arg([&plan] {
+        std::size_t notes = 0;
+        for (const akseq::play::ScheduleTrack& track : plan.tracks) notes += track.notes.size();
+        return notes;
+      }())
+      .arg(engine.status().notesStarted)
+      .arg(engine.status().missingSamples)
+      .arg(engine.status().notesStolen)
+      .arg(peak)
+      .arg(programLine);
 }
 
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
@@ -20078,6 +20160,12 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     return false;
   }
   const akseq::codec::snes::SpcFile& spc = loaded.value;
+  // THE NATIVE S-DSP ENGINE'S MATERIAL (docs/189 P3c-3): the snapshot's OWN ARAM and DIR register are what the
+  // S-DSP renderer needs, and they are captured here, before any family route consumes the bytes, so the probe
+  // exercises exactly the material this session opened. The live audio path still renders through the Player
+  // until the engine is wired into the callback.
+  playback_.setSdspMaterial(std::vector<std::uint8_t>(spc.aram.begin(), spc.aram.end()),
+                            static_cast<int>(spc.dsp[0x5D]));
   // EVERY SUB-FAMILY ROUTE BELOW ENDS WITH THE SAME OFFER (the user's 2026-11-12 rule: EVERY input driver to
   // EVERY output driver, Impulse Tracker excepted). Each family's own open returns a bool; the cross-system
   // mapping ask happens once, here, after that open has put its target in force and loaded playback. It is

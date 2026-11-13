@@ -368,6 +368,28 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
     the shipped build shows.
   **Next: P3c-3** (the 4-point Gaussian interpolation table, research first) and the session wiring that selects
   this engine for SFC output targets; then the P2 playback-of-plan wiring for the PSX renderer.
+- **2026-11-13 16:40 — P3c-3 (part 1) landed: the native S-DSP engine sounds a REAL session document from a REAL
+  `.spc` snapshot.** `ui/playback` now captures the `.spc` route's own ARAM + DSP DIR page at open
+  (`Playback::setSdspMaterial`), and `MainWindow::sdspEngineReportForCheck` exercises the whole future live route
+  on the session's actual document: model -> the ONE `hub::projectDocument` dispatch -> `play::scheduleFromHub` ->
+  `play::SdspEngine` fed by `play::sdspSampleFromAram` -> PCM. **Measured on the SMRPG fixture** (`gate_song_info`
+  B, 28 checks PASS): `sdsp engine: 187 DIR sample(s), plan 8 track(s)/188 note(s); 15 note(s) started, 0 missing,
+  0 steal(s), peak 3.79447` — the S-DSP engine really sounds the plan, with no PlayStation SPU in the route.
+  Two gaps the probe forced into the open, both fixed the same way this round:
+  * **program resolution**: the source-byte projection now names the source bank's ROW-ORDER articulation id when
+    the program number is inside the bank's rows (the bank's build order is the family's own instrument/SRCN
+    order — a named assumption, not an invented mapping) and counts the ones past the rows as unresolved; the
+    engine falls back to its OWN default instrument (caller's sample 0, counted as `notesDefaultInstrument`) for a
+    note that states no program at all — the schedule's own written contract. Needed because the SMRPG converted
+    model carries **no program assignment in 188 of 188 notes** (the driver programs instruments outside the
+    sequence), so the default-instrument rule is what makes it audible.
+  * **headroom, NAMED NOT FIXED**: the real 8-voice plan peaked at **3.79** (an additive float sum with no output
+    clamp; the hardware saturates). That is a gain-staging gap the LIVE wiring must solve before the engine is the
+    audible path — recorded here so it cannot ship silently.
+  **Verification:** `gate_song_info` 28/28 PASS (with the probe line printed), `hub_planner` 179/179,
+  `source_byte_projection` PASS (new: in-range program resolves to the row id, past-the-rows stays unresolved and
+  named). The live audio callback still renders through the Player: wiring the engine into it, plus the headroom
+  fix, is the next increment (P3c-3 part 2).
 
 ## 189.8 Files / insertion points
 
