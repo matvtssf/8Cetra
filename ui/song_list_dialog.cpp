@@ -20,7 +20,6 @@
 #include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/config/driver.h"
-#include "akseq/config/output_driver_voices.h"  // virtualVoicesForDriver: the target note's virtual-voice fact
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
@@ -1454,45 +1453,11 @@ void SongListDialog::refreshDriverNote() {
     driverNote_->setText(QString());
     return;
   }
-  const int channels = d->budget.channels;
-  // THE VERSION STRING CARRIES ITS OWN NAMING (`akaoVersionDisplayName`): "AKAO VERSION_3_2" for the PS1
-  // generations, "SNES AKAO V3" / "NES 2A03" / "N64 MML (AUDIOSEQ)" / "IMPULSE TRACKER IT2" for the rest.
-  // The old template prefixed "AKAO " to the BARE name, so an N64 row read "AKAO N64 MML (AUDIOSEQ)" — the
-  // user, 2026-11-12: "Akao should not be used." (The N64's engine is Nintendo's Audioseq interpreter; it is
-  // not an AKAO driver in either series, and the registry's own comment says so.)
-  const std::string version(akseq::config::akaoVersionDisplayName(d->akaoVersion));
-  // AND THE CHANNEL WORD FOLLOWS THE DRIVER'S CHANNEL MODEL (config/driver.h): the N64 and Impulse Tracker
-  // rows own their channels in software and feed one stereo pair (2 hardware output channels); the console
-  // rows count hardware voices. The user's second half, 2026-11-12: "technically the N64 has only 2 hardware
-  // output channels and everything's software processed so should we update that?"
-  const bool softwareChannels = akseq::config::driverChannelsAreSoftware(*d);
-  // AND HOW MANY SOUNDS THE ENGINE CAN HAVE SOUNDING AT ONCE (user, 2026-11-13: "we need to support it saying
-  // how many virtual voices can play at once"). The measured facts are in config/output_driver_voices.h:
-  // N64 = the per-game note pool (16 SM64, 24 OoT/MM; docs/187 §187.3 — a released note keeps its voice, so
-  // the pool IS the virtual-voice count), IT = up to 256 IT2 virtual voices. The console rows count hardware
-  // voices and keep the hardware template, which has no {voices} placeholder.
-  std::string voices;
-  if (softwareChannels) {
-    const akseq::config::VirtualVoiceFacts facts = akseq::config::virtualVoicesForDriver(id.toStdString());
-    if (facts.simultaneousNotesMax > 0) {
-      voices = akseq::loc::tr(
-          id == QStringLiteral("it") ? "newsong.driver.virtualVoices.it" : "newsong.driver.virtualVoices.n64",
-          {{"min", std::to_string(facts.simultaneousNotesMin)},
-           {"max", std::to_string(facts.simultaneousNotesMax)}});
-    } else {
-      voices = akseq::loc::tr("newsong.driver.virtualVoices.unknown");
-    }
-  }
-  driverNote_->setText(
-      d->status == akseq::config::DriverStatus::Current
-          ? QString::fromStdString(akseq::loc::tr(
-                softwareChannels ? "newsong.driver.playable.sw" : "newsong.driver.playable.hw",
-                {{"channels", std::to_string(channels)},
-                 {"outputs", std::to_string(akseq::config::driverHardwareOutputChannels(*d))},
-                 {"voices", voices},
-                 {"version", version}}))
-          : QString::fromStdString(akseq::loc::tr(
-                "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
+  // THE NOTE IS COMPOSED IN ONE PLACE (ui/driver_picker.h `driverPlayableNote`): playable/roadmap, the
+  // hardware-voice vs software-channel wording, the measured virtual-voice count, and the version string that
+  // already carries its own family name. The New Song dialog calls the same function — the two used to be
+  // copies, and the 2026-11-12 `.hw`/`.sw` key split left the New Song copy calling a removed key.
+  driverNote_->setText(akseq::ui::driverPlayableNote(*d));
 
   if (!akseq::driver::isDriverUnlocked(id.toStdString())) {
     const std::string req = akseq::driver::driverRequirementDescription(id.toStdString());

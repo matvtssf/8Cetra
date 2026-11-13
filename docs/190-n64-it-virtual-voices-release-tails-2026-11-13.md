@@ -120,7 +120,38 @@ all docs/181/187 lines PASS), `--locale ja --ui-strings` (344 of 344 PASS), and 
 it (`scratch/n64/work/voicegate/rev_modal_voices_pkg.png` — the same "16-24 VIRTUAL VOICES (THE GAME'S NOTE
 POOL)" clause).
 
-## 190.5 Open
+## 190.5 Follow-up: the New Song dialog carried the same note — and the key rename broke it [M]
+
+Found while checking the other driver-picker surfaces after the virtual-voice round: **the New Song dialog's
+note no longer rendered a sentence at all.** It kept its own copy of the template logic, and when the playable
+keys split into `newsong.driver.playable.hw` / `.sw` (docs/187 §187.2), only the open-preview modal was
+updated; the New Song copy still called the removed bare key `newsong.driver.playable`, so it rendered a
+missing-key placeholder (the same defect class docs/177 measured for driver lists: two copies of one rule).
+That copy would also still have printed the bare version name (so an N64 row could have read "AKAO N64 MML")
+and had no virtual-voice clause.
+
+**Fix:** the note now has ONE owner, `akseq::ui::driverPlayableNote(const MusicSystemDriver&)` in
+`ui/driver_picker.h`. It composes the playable/roadmap sentence, the hardware-voice vs software-channel word
+(`driverChannelsAreSoftware`), the measured virtual-voice count (`config/output_driver_voices.h`) and the
+display-name version string (`akaoVersionDisplayName`); the open-preview modal
+(`ui/song_list_dialog.cpp refreshDriverNote`) and the New Song dialog (`ui/new_song_dialog.cpp`) both call it,
+so they cannot disagree again. No locale change was needed — the keys the shared function uses are the ones
+already catalogued in docs/187/190.
+
+**Verification [M].** `--shot-dialog newsong` on `build-ui\ui\akseq-qt.exe` renders the sentence (screenshot
+`scratch/n64/work/voicegate/newsong_note.png`); `--shot-dialog songlist` is unchanged
+(`rev_modal_voices.png`); `grep` shows no source still references the removed bare key; `--locale en|ja
+--ui-strings` PASS. A build-blocking warning in another active session's `ui/playback.cpp` held the app link
+for part of this round; the dialog objects themselves compiled clean (`song_list_dialog.obj`,
+`new_song_dialog.obj`, `driver_change_dialog.obj`), and the screenshots were taken once that session's tree
+built again.
+
+**Check gap named:** `--ui-strings` does not scan source `tr("…")` literals — it resolves a fixed list — so a
+renamed or removed key can linger in an unexercised branch. The shared-function consolidation removes the
+duplicate call site, but a source-literal/catalogue cross-check is still missing; recorded here rather than
+claimed fixed.
+
+## 190.6 Open
 
 1. **The release-tail PLAYBACK itself** is the rework's P4/P5, as stated above; until then the PSX fallback
    still cuts released notes at a retrigger, and this note does not claim otherwise.

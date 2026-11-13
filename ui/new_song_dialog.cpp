@@ -168,19 +168,11 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
       return;
     }
     const auto& d = all[static_cast<std::size_t>(i)];
-    const int channels = d.budget.channels;
-    // Both notes come from the catalog. These are this dialog's own English — the Win32 dialog had
-    // neither, it carried a hardcoded note about track counts instead — so they were keys no earlier
-    // shell needed. `driver.alloc.*` does not fit: it names the allocation RULE, which this note says is
-    // not implemented, and reusing it would claim the opposite of what the sentence says.
-    const std::string version(akseq::config::akaoVersionName(d.akaoVersion));
-    driverNote_->setText(
-        d.status == akseq::config::DriverStatus::Current
-            ? QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.playable",
-                  {{"channels", std::to_string(channels)}, {"version", version}}))
-            : QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
+    // THE NOTE IS THE SHARED ONE (ui/driver_picker.h): this dialog used to carry its own copy, which kept
+    // calling `newsong.driver.playable` after the 2026-11-12 key split and rendered a missing-key placeholder
+    // instead of the sentence. It also keeps the playable line's wording in ONE place, so the modal and this
+    // dialog cannot disagree about hardware voices, software channels or the engine's virtual-voice count.
+    driverNote_->setText(akseq::ui::driverPlayableNote(d));
   });
   // Trigger the initial note.
   emit driver_->currentIndexChanged(driver_->currentIndex());

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/config/driver.h"
+#include "akseq/config/output_driver_voices.h"  // virtualVoicesForDriver: the engine's simultaneous-voice fact
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
@@ -40,6 +41,49 @@ namespace akseq::ui {
   if (system.empty()) return title;
   return QString::fromLatin1(system.data(), static_cast<int>(system.size())) + QStringLiteral(" - ") +
          title;
+}
+
+// THE NOTE UNDER A DRIVER PICKER, FROM ONE PLACE. Both the open-preview modal and the New Song dialog put a
+// sentence under their driver list; they were two copies of the same template logic, and when the playable
+// keys split into `.hw`/`.sw` (2026-11-12, docs/187) only one copy was updated — the New Song dialog kept
+// calling the removed bare key `newsong.driver.playable` and rendered a missing-key placeholder instead of a
+// sentence. That is the drift this function ends (the same defect class docs/177 measured for driver lists).
+//
+// It composes, in one place:
+//   * playable vs roadmap, from the row's status;
+//   * the channel word from the driver's channel model — console rows count hardware voices, the N64 and
+//     Impulse Tracker rows are software mixers over a stereo pair (`driverChannelsAreSoftware`);
+//   * how many sounds the software engine can have SOUNDING AT ONCE, from the measured facts in
+//     `config/output_driver_voices.h` (N64 note pool 16 SM64 / 24 OoT+MM; IT up to 256 virtual voices);
+//   * the version string that already carries its own family name (`akaoVersionDisplayName`), so no caller can
+//     prepend "AKAO" and print "AKAO N64 MML (AUDIOSEQ)" again.
+[[nodiscard]] inline QString driverPlayableNote(const akseq::config::MusicSystemDriver& driver) {
+  const int channels = driver.budget.channels;
+  if (driver.status != akseq::config::DriverStatus::Current) {
+    return QString::fromStdString(
+        akseq::loc::tr("newsong.driver.roadmap", {{"channels", std::to_string(channels)}}));
+  }
+  const std::string version(akseq::config::akaoVersionDisplayName(driver.akaoVersion));
+  const bool softwareChannels = akseq::config::driverChannelsAreSoftware(driver);
+  std::string voices;
+  if (softwareChannels) {
+    const akseq::config::VirtualVoiceFacts facts =
+        akseq::config::virtualVoicesForDriver(std::string(driver.id));
+    if (facts.simultaneousNotesMax > 0) {
+      voices = akseq::loc::tr(driver.id == "it" ? "newsong.driver.virtualVoices.it"
+                                                : "newsong.driver.virtualVoices.n64",
+                              {{"min", std::to_string(facts.simultaneousNotesMin)},
+                               {"max", std::to_string(facts.simultaneousNotesMax)}});
+    } else {
+      voices = akseq::loc::tr("newsong.driver.virtualVoices.unknown");
+    }
+  }
+  return QString::fromStdString(akseq::loc::tr(
+      softwareChannels ? "newsong.driver.playable.sw" : "newsong.driver.playable.hw",
+      {{"channels", std::to_string(channels)},
+       {"outputs", std::to_string(akseq::config::driverHardwareOutputChannels(driver))},
+       {"voices", voices},
+       {"version", version}}));
 }
 
 [[nodiscard]] inline QString driverPickerLabelWithStatus(const akseq::config::MusicSystemDriver& driver) {
