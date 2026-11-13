@@ -1325,6 +1325,9 @@ class MainWindow : public QMainWindow {
   // WHY THE NATIVE S-DSP ENGINE PATH IS INACTIVE for this session, or "<none>" (docs/189 P4): the named refusal the
   // surfaces/probe report instead of a silent zero-note engine session.
   QString sdspEngineRefusalForCheck() const;
+  // THE SESSION HUB CARRIER'S REPORT (docs/189 item A): "hub: projected N track(s), M note(s) from 'id'" for every
+  // open route (the projection is refreshed by `refreshFromModel`), or the named refusal. "<none>" before any song.
+  QString sessionHubReportForCheck() const;
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
@@ -1595,6 +1598,9 @@ class MainWindow : public QMainWindow {
   void buildUi();
   void applyTheme();
   void refreshFromModel();
+  // KEEP THE SESSION HUB CARRIER CURRENT (docs/189 item A): projected from the current document + its bank whenever the
+  // model's shape or the source driver changed. One funnel, so open/edit/undo all update it without 15 call sites.
+  void refreshSessionHubProjection();
   // REBUILD THE OUTPUT CATALOGUE THE MAPPING MODAL'S SUGGESTIONS SCORE AGAINST.
   //
   // `refreshFromModel` builds it from the PLAYER's bank, which for a source import is the SOURCE game's bank,
@@ -1632,6 +1638,14 @@ class MainWindow : public QMainWindow {
   std::string updateSourceOverride_;
   Theme theme_ = Theme::dark();
   akseq::codec::akao::Sequence seq_;
+  // THE SESSION'S HUB CARRIER (docs/189 item A): every open route ends in `refreshFromModel`, which keeps this
+  // projection of the CURRENT document beside the native model, so the shell always has the one central format for
+  // the open song. Refreshed when the document signature changes (open, edit); the report names the projection or its
+  // named refusal. The N64 route also fills `ImportedSong`'s own carrier through the contract helper.
+  akseq::hub::HubScore sessionHubScore_;
+  std::vector<std::string> sessionHubReport_;
+  bool sessionHubAttempted_ = false;
+  std::uint64_t sessionHubSignature_ = 0;
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits
   // (0xEC) and because an export has to preserve the bytes the model does not determine.
   std::vector<std::uint8_t> flattened_;

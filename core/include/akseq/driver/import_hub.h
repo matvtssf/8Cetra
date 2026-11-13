@@ -16,7 +16,20 @@
 
 namespace akseq::driver {
 
-// Project `song.sequence` + `song.bank` through `hub::projectDocument` and store the outcome in the carrier.
+// THE PROJECTION WITHOUT AN ImportedSong, for the shell routes that adopt a song without constructing the contract
+// struct (the PSF/SPC/NES/IT open paths). Same one dispatch, same naming rules; the caller stores the outcome in its
+// session carrier. `attempted` is always true after the call; `projected` says whether `score` is filled.
+struct HubCarrierResult {
+  bool attempted = false;
+  bool projected = false;
+  hub::HubScore score;
+  std::vector<std::string> report;
+};
+
+[[nodiscard]] HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
+                                            std::string_view sourceDriverId, std::string_view sourceContainer);
+
+// Project `song.sequence` + `song.bank` through the same function and store the outcome in the carrier.
 // Returns true only when the projection succeeded; `song.hubReport` always names what happened.
 [[nodiscard]] bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer);
 

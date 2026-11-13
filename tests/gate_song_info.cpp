@@ -213,6 +213,12 @@ int main(int argc, char** argv) {
         const bool anchorOpened = window.openSong(QString::fromStdString(anchor.path), &anchorError);
         check(anchorOpened, std::string(anchor.label) + ": the fixture opens", anchorError.toStdString());
         if (!anchorOpened) continue;
+        // THE SESSION HUB CARRIER (docs/189 item A) on the PS1 routes too: the refresh funnel must project the document
+        // for every input family, not only the SNES/N64 ones.
+        const QString anchorHub = window.sessionHubReportForCheck();
+        std::printf("  %s hub carrier: %s\n", anchor.label, qPrintable(anchorHub));
+        check(contains(anchorHub, "hub: projected"),
+              std::string(anchor.label) + ": the open route fills the session hub carrier", anchorHub.toStdString());
         const QString nativeEquivalence = window.psxPlanEquivalenceReportForCheck();
         std::printf("  %s\n", qPrintable(nativeEquivalence));
         check(contains(nativeEquivalence, "plan-equivalence: PASS") &&
@@ -339,6 +345,13 @@ int main(int argc, char** argv) {
       const bool familyOpened = window.openSong(QString::fromStdString(path.string()), &familyOpenError);
       check(familyOpened, std::string(label) + ": the fixture opens", familyOpenError.toStdString());
       if (!familyOpened) return;
+      // THE SESSION HUB CARRIER (docs/189 item A): every open route must fill the shell's hub projection of the
+      // document, not only the native model. This is the check that keeps the other routes honest alongside the N64
+      // route's own assertion.
+      const QString familyHub = window.sessionHubReportForCheck();
+      std::printf("  %s hub carrier: %s\n", label, qPrintable(familyHub));
+      check(contains(familyHub, "hub: projected"),
+            std::string(label) + ": the open route fills the session hub carrier", familyHub.toStdString());
       const QString familyRefusal = window.sdspEngineRefusalForCheck();
       const QString familyProbe = window.sdspEngineReportForCheck(1200);
       std::printf("  %s probe: %s\n", label, qPrintable(familyProbe));
@@ -381,6 +394,25 @@ int main(int argc, char** argv) {
     // this family is now asserted like every other one.
     auditFamily("C ct", "ct", "CTSNES/101 Presentiment.spc");
     auditFamily("C rd", "rd", "RDSNES/01 Summer Day.spc");
+    // THE NAMED REFUSAL ON A FAMILY WITH NO HUB ADAPTER (docs/189 item F): Lufia must be REFUSED BY NAME in the carrier,
+    // never projected as an empty score.
+    const std::filesystem::path lufiaFixture = "Lufia2SNES/101 Time of Judgement.spc";
+    if (std::filesystem::exists(lufiaFixture, ec)) {
+      const std::string lufiaTarget = window.setOutputDriverForCheck(QStringLiteral("lufia2"));
+      check(lufiaTarget == "lufia2", "C lufia: the family's own output driver is selected", lufiaTarget);
+      QString lufiaError;
+      const bool lufiaOpened = window.openSong(QString::fromStdString(lufiaFixture.string()), &lufiaError);
+      check(lufiaOpened, "C lufia: the fixture opens", lufiaError.toStdString());
+      if (lufiaOpened) {
+        const QString lufiaHub = window.sessionHubReportForCheck();
+        std::printf("  C lufia hub carrier: %s\n", qPrintable(lufiaHub));
+        check(contains(lufiaHub, "refused by name"),
+              "C lufia: the hub carrier refuses the Lufia family by name, never projects an empty score",
+              lufiaHub.toStdString());
+      }
+    } else {
+      std::printf("  C lufia SKIP: no Lufia fixture at %s\n", lufiaFixture.string().c_str());
+    }
   }
 
   std::printf("\n");

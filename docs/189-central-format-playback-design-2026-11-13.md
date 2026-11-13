@@ -742,6 +742,19 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   running `--selftest-n64` against it (PASS, asserting `hub carrier: hub: projected 12 track(s), 76 note(s)`),
   plus `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 08:15 — item A continued: EVERY shell open route now carries the hub.** The shell keeps a session hub
+  projection (`sessionHubScore_`/`sessionHubReport_`), refreshed inside `refreshFromModel` — the one function every
+  open/edit/undo ends in — behind a cheap document signature so it re-projects after an edit instead of snapshotting
+  once. It is filled through the new `driver::projectToHub`, the same dispatch `attachHubProjection` uses for
+  `ImportedSong`; a family with no adapter is refused by name. **Measured by the gate's new per-route carrier checks:**
+  ff7 15 tracks / 286 notes, ff8 26 / 958, ff9 8 / 776, ff4 8 / 873, ff5 8 / 1600, ff6 8 / 311, ct 8 / 223, rd 7 / 934,
+  N64 through the contract (SM64 12 / 76, OoT 23 / 407, asserted by `--selftest-n64`), and **Lufia REFUSED BY NAME**
+  ("no hub adapter covers the Lufia (Neverland SPC700) driver yet (docs/179)") rather than projected as an empty score.
+  **NOT done, named:** the editor still edits the AKAO-shaped native model (this carrier is the bridge into the hub,
+  not the editor's document yet) and no writer consumes the hub — B/C remain. **`gate_song_info` 85/85 PASS**,
+  `selftests_all` 20/20 PASS. **Next: begin B (one view editing hub state through the bridge) or C (a writer baking
+  from the hub with a named loss ledger); do not redo playback.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

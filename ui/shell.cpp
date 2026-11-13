@@ -6859,6 +6859,14 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
 }
 
+QString MainWindow::sessionHubReportForCheck() const {
+  if (!sessionHubAttempted_) return QStringLiteral("<none>");
+  if (sessionHubReport_.empty()) return QStringLiteral("hub: attempted with no report");
+  QStringList lines;
+  for (const std::string& line : sessionHubReport_) lines << QString::fromStdString(line);
+  return lines.join(QStringLiteral(" | "));
+}
+
 QString MainWindow::sdspEngineRefusalForCheck() const {
   const std::string& reason = playback_.sdspEngineRefusalReason();
   return reason.empty() ? QStringLiteral("<none>") : QString::fromStdString(reason);
@@ -28039,7 +28047,36 @@ void MainWindow::applyInstrumentPanelContext() {
       *sourceInstruments_, *playback_.bank(), sourceProgramArtIds_));
 }
 
+void MainWindow::refreshSessionHubProjection() {
+  // A DOCUMENT SIGNATURE, not a flag each open path sets: every open, edit and undo ends in refreshFromModel, so hashing
+  // the model's shape keeps the carrier current and RE-PROJECTS after an edit - which is what makes it a bridge for the
+  // editor half rather than a one-shot snapshot. The hash is over counts only: cheap enough for every refresh.
+  std::uint64_t signature = 1469598103934665603ull;
+  const auto mix = [&signature](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ull; };
+  mix(seq_.tracks.size());
+  mix(driverId_.size());
+  for (const char character : driverId_) mix(static_cast<std::uint64_t>(static_cast<unsigned char>(character)));
+  for (const akseq::codec::akao::Track& track : seq_.tracks) {
+    mix(track.events.size());
+    mix(track.endTick);
+  }
+  if (sessionHubAttempted_ && signature == sessionHubSignature_) return;
+  sessionHubSignature_ = signature;
+  if (seq_.tracks.empty()) {
+    sessionHubScore_ = {};
+    sessionHubReport_.clear();
+    sessionHubAttempted_ = false;
+    return;
+  }
+  akseq::driver::HubCarrierResult result =
+      akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+  sessionHubScore_ = std::move(result.score);
+  sessionHubReport_ = std::move(result.report);
+  sessionHubAttempted_ = result.attempted;
+}
+
 void MainWindow::refreshFromModel() {
+  refreshSessionHubProjection();
   const QString name = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
 
   // WHETHER A SONG IS LOADED IS DECIDED IN ONE PLACE, right here, because this is the function every load
