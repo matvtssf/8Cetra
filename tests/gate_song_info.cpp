@@ -234,6 +234,41 @@ int main(int argc, char** argv) {
         std::printf("  B0y SKIP: no SD2 fixture\n");
       }
     }
+    // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): a real Neverland SPC700 document must now project INTO the hub
+    // (its own canonical events + dialect-aware lane walk), with the report naming what is not carried. The second
+    // fixture (Lufia 2) exercises the other driver version.
+    {
+      const std::filesystem::path lufiaFixture = "Lufia1SNES/01 Departure.spc";
+      if (std::filesystem::exists(lufiaFixture, ec)) {
+        QString lufiaError;
+        const bool lufiaOpened = window.openSong(QString::fromStdString(lufiaFixture.string()), &lufiaError);
+        check(lufiaOpened, "B0z: the Lufia fixture opens", lufiaError.toStdString());
+        if (lufiaOpened) {
+          const QString lufiaReport = window.lufiaHubProjectionReportForCheck();
+          std::printf("  B0z lufia hub: %s\n", qPrintable(lufiaReport));
+          check(contains(lufiaReport, "projected=1") && !contains(lufiaReport, "notes=0") &&
+                    contains(lufiaReport, "lufia-line=1"),
+                "B0z: a Lufia document projects into the hub with its own adapter", lufiaReport.toStdString());
+        }
+      } else {
+        std::printf("  B0z SKIP: no Lufia fixture\n");
+      }
+      // LUFIA II — the other Neverland version (its $F0/$F4 semantics differ; the adapter must not assume Lufia 1).
+      const std::filesystem::path lufia2Fixture = "Lufia2SNES/101 Time of Judgement.spc";
+      if (std::filesystem::exists(lufia2Fixture, ec)) {
+        QString lufia2Error;
+        const bool lufia2Opened = window.openSong(QString::fromStdString(lufia2Fixture.string()), &lufia2Error);
+        check(lufia2Opened, "B0z: the Lufia II fixture opens", lufia2Error.toStdString());
+        if (lufia2Opened) {
+          const QString lufia2Report = window.lufiaHubProjectionReportForCheck();
+          std::printf("  B0z lufia II hub: %s\n", qPrintable(lufia2Report));
+          check(contains(lufia2Report, "projected=1") && !contains(lufia2Report, "notes=0"),
+                "B0z: a Lufia II document projects into the hub too", lufia2Report.toStdString());
+        }
+      } else {
+        std::printf("  B0z SKIP: no Lufia II fixture\n");
+      }
+    }
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
     std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
     if (!haveFixture) {

@@ -1368,6 +1368,9 @@ class MainWindow : public QMainWindow {
   // THE PHASE C WRITER PROOF (docs/189 189.10.1): edit an SD2 note, export through the SD2 driver (which must fall
   // back to the new re-encoder), decode the written file with the SD2 profile and report its note count/key change.
   QString sd2EditedExportReportForCheck();
+  // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
+  // Lufia (Neverland SPC700) document.
+  QString lufiaHubProjectionReportForCheck();
   // HUB-FIRST EFFECT ADD ON AN AKAO-MODEL DOCUMENT (docs/189 C/D): the hub gains a lane point and the new AKAO-model bake
   // writes the command into the document - the ADD gesture's hub-first half, gate-verified before the UI handler uses it.
   QString akaoEffectAddThroughHubReportForCheck();

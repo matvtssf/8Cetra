@@ -5,6 +5,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/hub/psx_projection.h"
 #include "akseq/hub/snes_projection.h"
+#include "akseq/hub/lufia_projection.h"
 #include "akseq/hub/source_byte_projection.h"
 
 #include <string_view>
@@ -87,11 +88,28 @@ DocumentProjectionResult projectDocument(const codec::akao::Sequence& sequence,
       result.projected = true;
       return result;
     }
-    case codec::akao::SourceDriver::LufiaSnes:
-      result.reason =
-          "no hub adapter covers the Lufia (Neverland SPC700) driver yet (docs/179); the document can be played "
-          "and exported in its own dialect, but it has no neutral-hub projection";
+    case codec::akao::SourceDriver::LufiaSnes: {
+      // THE LUFIA ADAPTER (docs/189 189.10.2): the Neverland stream reads through its own canonical events and the
+      // dialect-aware lane walk - never the AKAO walk (its 0xC8/0xC9/0xCA and 0xA3/0xA8/0xA9 bytes are short notes).
+      LufiaProjectionOptions lufiaOptions;
+      lufiaOptions.sourceName = options.sourceName;
+      lufiaOptions.sourceContainer = options.sourceContainer;
+      lufiaOptions.decodedAt = options.decodedAt;
+      lufiaOptions.nativeAnchor = options.nativeAnchor;
+      lufiaOptions.loopStartTick = options.loopStartTick;
+      lufiaOptions.loopEndTick = options.loopEndTick;
+      lufiaOptions.loopKind = options.loopKind;
+      lufiaOptions.loopExecutions = options.loopExecutions;
+      LufiaProjectionResult projection = projectLufiaSequence(sequence, bank, lufiaOptions);
+      if (!projection.projected) {
+        result.reason = projection.reason;
+        return result;
+      }
+      result.score = std::move(projection.score);
+      result.report = std::move(projection.report);
+      result.projected = true;
       return result;
+    }
     case codec::akao::SourceDriver::Akao:
       break;
   }

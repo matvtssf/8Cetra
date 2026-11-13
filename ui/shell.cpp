@@ -7141,6 +7141,30 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 
+QString MainWindow::lufiaHubProjectionReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  if (driverId_ != "lufia1" && driverId_ != "lufia2") {
+    return QStringLiteral("lufia-hub: this session is not a Lufia document (driver ") +
+           QString::fromStdString(driverId_) + QStringLiteral(")");
+  }
+  if (!sessionHubAttempted_) return QStringLiteral("lufia-hub: the hub carrier was not attempted");
+  if (sessionHubScore_.tracks.empty()) {
+    return QStringLiteral("lufia-hub: REFUSED by name - ") + sessionHubReportForCheck();
+  }
+  std::size_t notes = 0;
+  std::size_t controls = 0;
+  for (const akseq::hub::HubTrack& track : sessionHubScore_.tracks) {
+    notes += track.notes.size();
+    controls += track.controls.size();
+  }
+  const QString report = sessionHubReportForCheck();
+  return QStringLiteral("lufia-hub: projected=1 tracks=%1 notes=%2 controls=%3 lufia-line=%4")
+      .arg(static_cast<qulonglong>(sessionHubScore_.tracks.size()))
+      .arg(static_cast<qulonglong>(notes))
+      .arg(static_cast<qulonglong>(controls))
+      .arg(report.contains(QStringLiteral("lufia projection")) ? 1 : 0);
+}
+
 QString MainWindow::sd2EditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "sd2") return QStringLiteral("sd2-edited-export: this session is not an SD2 document");
