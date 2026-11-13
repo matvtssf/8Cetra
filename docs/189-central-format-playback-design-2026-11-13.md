@@ -544,7 +544,15 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   voice's PCM differs from the same plan without NON and stays non-silent), `gate_song_info` **31/31**,
   `tools/selftests_all.ps1` **20/20**. **The SMRPG fixture measures an UNCHANGED PCM (peak 28172)** — its snapshot
   does not route any voice to noise, so the feature is proven by the synthetic check instead of pretended on a song
-  that does not use it. **Next: the PSX plan-equivalence audit, then P4/P5.**
+  that does not use it. **Packaged:** `tools/package_dist.ps1 -BuildDir build-ui` PASS ("build clean, zero warnings
+  in ui/"), **`dist\8Cetra-1fd64d3b-win64.zip`** SHA256
+  `0D081F6471340EBD332ECE81D7E7105DB0AFFCF6CAC159DDAE516A0942B9300F`; packaged exe verified directly (ui-strings PASS
+  en/ja; Song Info screenshot byte-identical `615289EA…`). **Full ctest after the increment: 250/252** — `driver_fit`
+  (pre-existing) plus `spc_slot_bank_completeness`, which **SEGFAULTed once in the suite and PASSED standalone on
+  rerun (36.51 s)**; the previous full run's one-off was `target_library` (also passed standalone on rerun, 16.24 s).
+  Two different tests crashing once each under the full suite, each fine alone, is recorded as an ENVIRONMENTAL
+  flake (this machine runs several agents' test suites) rather than hidden or attributed to the code without
+  evidence. **Next: the PSX plan-equivalence audit, then P4/P5.**
 
 ## 189.8 Files / insertion points
 
