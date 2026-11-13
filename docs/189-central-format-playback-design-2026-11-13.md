@@ -1143,7 +1143,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   instrument tables) is resolved by shipping code on a real fixture; the second (song placement) now has measured
   candidates; the third (start-song loader) is still unknown and must be located or refused by name.** Gate
   **103/103 PASS**, zero ui warnings. **Next: the profile-aware FF5 writer + `exportSd2SpcSequence` + the edited
-  round-trip test.**
+  round-trip test. **Packaged:** `dist\8Cetra-1e4a597f-win64.zip` SHA256
+  `B1B5D9876E966F8FD0AE57F5878CC6BA73BBB921B25B860EEA1FD5D45549771D`; packaged exe verified by `--selftest-n64`
+  PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
