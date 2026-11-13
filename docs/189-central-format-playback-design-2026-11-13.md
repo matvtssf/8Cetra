@@ -843,6 +843,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   on the CT fixture: PASS, HUB0 present (45840 bytes) and the adopted session takes its hub from the project;
   `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 11:10 — item E continued: an adopted HUB0 is RECONCILED against the document's own projection.**
+  The previous entry made a stored HUB0 authoritative but left one gap named: a stored hub that disagreed with the
+  native document would be shown without anyone knowing. `loadSessionProject` now, after the playback bank is loaded,
+  re-projects the document through `driver::projectToHub` and compares tracks, notes and control points; the report
+  says either `hub: the stored HUB0 agrees with the document's projection (N tracks, M notes, C control points)` or
+  names the **DIVERGENCE** with both counts and states what happens next (the stored hub stays authoritative until the
+  next edit, which re-projects from the document). When the document cannot be re-projected, that reason is carried
+  instead. **Measured by `--selftest-project` on the CT fixture:** the adopted session now also PASSES
+  `the adopted HUB0 is reconciled against the document's projection and agrees`. **Evidence:** `--selftest-project`
+  PASS, `selftests_all` 20/20, `gate_song_info` 92/92, build exit 0 with zero ui warnings. **NOT done, named:**
+  hub-first EDITED export (re-baked from the hub with a loss ledger) is still C's writer step — the writer still
+  consumes the native anchor; effect-tab ADD through the hub is also future. **Next: effect ADD through the hub, or
+  start the writer step (a writer consuming the planned score with its loss ledger).**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

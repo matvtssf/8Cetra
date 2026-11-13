@@ -7318,6 +7318,50 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   applyMuteSolo();
   playback_.setReverbBypassed(reverbBypassed_);
   playback_.setReverbSoloed(reverbSoloed_);
+  // RECONCILE THE ADOPTED HUB0 AGAINST THE DOCUMENT'S OWN PROJECTION (docs/189 item E). The stored hub stays
+  // authoritative, but a disagreement is NAMED instead of invisible - and the line says what the next edit will do
+  // (re-project from the native document), so a user is never looking at a hub the file and the model disagree about.
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    akseq::driver::HubCarrierResult reprojected =
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+    const auto totals = [](const akseq::hub::HubScore& score, std::size_t* notes, std::size_t* controls) {
+      *notes = 0;
+      *controls = 0;
+      for (const akseq::hub::HubTrack& track : score.tracks) {
+        *notes += track.notes.size();
+        *controls += track.controls.size();
+      }
+    };
+    if (!reprojected.projected) {
+      sessionHubReport_.push_back(
+          "hub: the stored HUB0 is authoritative, but the document cannot be re-projected to check it: " +
+          (reprojected.report.empty() ? std::string("no reason") : reprojected.report.front()));
+    } else {
+      std::size_t storedNotes = 0;
+      std::size_t storedControls = 0;
+      std::size_t projectedNotes = 0;
+      std::size_t projectedControls = 0;
+      totals(sessionHubScore_, &storedNotes, &storedControls);
+      totals(reprojected.score, &projectedNotes, &projectedControls);
+      const bool agrees = sessionHubScore_.tracks.size() == reprojected.score.tracks.size() &&
+                          storedNotes == projectedNotes && storedControls == projectedControls;
+      if (agrees) {
+        sessionHubReport_.push_back("hub: the stored HUB0 agrees with the document's projection (" +
+                                    std::to_string(sessionHubScore_.tracks.size()) + " track(s), " +
+                                    std::to_string(storedNotes) + " note(s), " +
+                                    std::to_string(storedControls) + " control point(s))");
+      } else {
+        sessionHubReport_.push_back(
+            "hub: DIVERGENCE - the stored HUB0 (" + std::to_string(sessionHubScore_.tracks.size()) + " track(s), " +
+            std::to_string(storedNotes) + " note(s), " + std::to_string(storedControls) +
+            " control point(s)) differs from the document's projection (" +
+            std::to_string(reprojected.score.tracks.size()) + " track(s), " + std::to_string(projectedNotes) +
+            " note(s), " + std::to_string(projectedControls) +
+            " control point(s)); the stored hub stays authoritative until the next edit, which re-projects from the "
+            "document");
+      }
+    }
+  }
   undo_.reset(seq_, velocities_ != nullptr ? *velocities_ : akseq::edit::NoteVelocities{});
   refreshEditActions();
   refreshFromModel();
@@ -7412,10 +7456,15 @@ std::vector<std::string> MainWindow::projectSelfTest() {
   check(seq_.tracks.size() == loaded->sequence.tracks.size(),
         "the adopted session has the project's tracks");
   check(projectPath_ == path, "the adopted session remembers the project path");
-  // THE ADOPTED HUB DOCUMENT COMES FROM THE PROJECT, not from a re-projection (docs/189 item E).
+  // THE ADOPTED HUB DOCUMENT COMES FROM THE PROJECT, not from a re-projection (docs/189 item E), and it is RECONCILED:
+  // an agreeing stored hub says so; a divergent one is named (never silently replaced).
   if (!original.hubJson.empty()) {
-    check(sessionHubReportForCheck().contains(QStringLiteral("adopted from the project's HUB0")),
+    const QString adoptedReport = sessionHubReportForCheck();
+    check(adoptedReport.contains(QStringLiteral("adopted from the project's HUB0")),
           "the adopted session takes its hub document from the project's HUB0 (authoritative)");
+    check(adoptedReport.contains(QStringLiteral("agrees with the document's projection")) &&
+              !adoptedReport.contains(QStringLiteral("DIVERGENCE")),
+          "the adopted HUB0 is reconciled against the document's projection and agrees");
   }
 
   QFile::remove(path);  // the scratch file is a throwaway, never committed
