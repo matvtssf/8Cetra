@@ -84,7 +84,49 @@ so per row instead of producing a `-1`.
 
 ## 186.4 Verification
 
-Fill in after the round's build/test/package (finished by the same commit).
+**Which binary [M].** Developed against `build-ui\ui\akseq-qt.exe`; every shipped claim below was re-checked on
+the repackaged `dist\8Cetra\8Cetra.exe` (the file the user launches). Evidence:
+`scratch/n64/work/voicegate/`.
+
+**Build.** Real tree `cmake --build build-ui` (keep-going, because a parallel session held the app exe) exited 0;
+no warnings in `ui/` or in this round's core file. The package tree (`git archive 5a4e46a6` + the repo
+`library/`) was configured and built from scratch, exit 0 — that is also the compile proof for the crafted
+selftest change.
+
+**Tests [M].** `n64_usf` with fixtures PASS (the four new Kokiri identity pins: id 60, ordinal 60,
+non-extractable, "not carried" note); `n64_dispatch` with fixtures PASS, driving the SHIPPING loader —
+picked `.miniusf` = one song (Title Theme ordinal 30), Kokiri opens with ordinal 60 + provenance note, and the
+Zelda64 folder lists **109** songs with Kokiri titled. Full `ctest --test-dir build-ui -j 4` with
+`AKSEQ_N64_DIR`: **248 of 249 pass**; the only failure is the pre-existing `driver_fit` (SNES FF4 drum-export
+red, docs/178). The N64 group is green inside that run.
+
+**A stale selftest pin this round had to fix [M].** The first packaged run of `--selftest-n64` failed
+`Zelda64 row 6 should be 'Item Catch'` because the folder now legitimately lists 109 rows (Kokiri added at its
+rip position, between "05 House" and "07 Open Treasure Box"), so the hard-coded row 6 is "07 Open Treasure
+Box" while the fact the pin protects (row number != Sequence-blob slot: Item Catch is sequence 34) is still
+true. The pin now finds the Item Catch row by title and asserts the divergence on that row (commit
+`5a4e46a6`, committed from a crafted blob so the shared checkout's other sessions' uncommitted `ui/shell.cpp`
+mapping work was not swept in). After it: `--selftest-n64` exits 0 with `n64 import self-test: PASS`.
+
+**On the packaged/deployed exe [M].**
+
+* `--selftest-n64` exit 0, `n64 import self-test: PASS`, with the voice-length line (gate 529 covers 5.4795 s
+  at 12699 Hz vs 211 from the storage base) and the library-cache lines from docs/181 still PASS.
+* `--n64-rom "...\Zelda64N64\06 Kokiri Forest.miniusf"` exits 0 and prints
+  `member 0 of 1` / `member 0: 06 Kokiri Forest` / `source: … (oot, member 0 "06 Kokiri Forest", 3984 bytes,
+  sequence 60)` — the exact file in the user's report now opens.
+* `--n64-rom "...\Zelda64N64"` exits 0 and reports `member 87 of 109`.
+* `--ui-strings ja`: 344/344 PASS.
+
+**Package.** `tools/package_dist.ps1` in the clean export produced `dist\8Cetra` +
+`dist\8Cetra-5a4e46a6-win64.zip` (sha256 `03D2C55F453C0C1F538300E5AECCDDCA0A9B66F54B97CE0B112E96E078B1EA49`),
+deployed to this checkout's `dist\8Cetra` (`8Cetra.exe` sha256
+`19A726F29E5907E032CEB3FFB0BA5D9B7CFA687B9FCBE999154C965AEE84BB8C`). Its in-package `--selftest-ui` ran with
+`AKSEQ_SETTINGS_FILE` pointed at a scratch file: with the user's saved settings the `preferences:` WASAPI check
+fails because the saved `audioDeviceId` names an endpoint the pane no longer lists (8 rows vs the expected 9) —
+a pre-existing environment/settings-dependent check, unrelated to this round (fresh settings: PASS), recorded
+here rather than hidden. The previous package folder is preserved as `dist\8Cetra.quarantine-20261112-2252`
+and its library caches are all present in the new one (25 old files, 26 new, none missing).
 
 ## 186.5 Open (`[?]`)
 
