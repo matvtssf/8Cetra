@@ -105,8 +105,9 @@ The research round is done when:
    the ones the driver will refuse or name as not projected.
 4. The corpus is named by file, and the census's pass criterion is met.
 5. **No product code has been written yet** except probes/tools. The driver increment starts at
-   `docs/185` §185.5 step 3 with the facts already in hand.
+   `drivers/README.md` §185.5 step 3 with the facts already in hand.
 
 If you cannot meet 1–4, say so plainly and stop: a driver built on `[C]` claims alone is the failure mode
 this protocol exists to prevent. A smaller honest driver (fewer commands, named refusals, `Future` status)
 is a real deliverable; a broad guessed one is not.
+

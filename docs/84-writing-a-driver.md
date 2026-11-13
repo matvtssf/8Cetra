@@ -1,10 +1,11 @@
 # 84 — Writing an input or output driver for 8Cetra
 
-> **SUPERSEDED by [185](185-driver-kit.md) and [driver-kit/](driver-kit/) (2026-11-12).** This file is kept as
-> history and must not be maintained: it predates the release-ordered catalogue row, the platform-name/group
-> build laws, the locale-key step, the driver-status/STATE documentation step and the neutral-hub adapter
-> rule, and it enumerates 3 of today's 5 `InputKind`s and 4 of 7 `OutputForm`s. Read 185 instead. The one
-> part this file still states that 185 repeats: the contract is a pure function of bytes, and the canonical
+> **SUPERSEDED by the driver kit ([`drivers/README.md`](../drivers/README.md)) and its templates (2026-11-12;
+> moved into a top-level `drivers/` folder on 2026-11-13).** This file is kept as history and must not be
+> maintained: it predates the release-ordered catalogue row, the platform-name/group build laws, the
+> locale-key step, the driver-status/STATE documentation step and the neutral-hub adapter rule, and it
+> enumerates 3 of today's 5 `InputKind`s and 4 of 7 `OutputForm`s. Read the kit instead. The one
+> part this file still states that the kit repeats: the contract is a pure function of bytes, and the canonical
 > model is the FF7-shaped `Sequence` plus `AkaoBank`.
 
 This is the contributor guide for the plugin contract in `core/include/akseq/driver/driver.h`. It is

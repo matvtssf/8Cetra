@@ -25,11 +25,15 @@
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/it/it_module.h"   // looksLikeItFile (the it driver's canRead)
 #include "akseq/codec/it/it_write.h"    // writeItFile: the fixture-free minimal module
+#include "akseq/codec/n64/n64_set.h"    // buildSetImage/parseSetImage: the synthetic set image
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
+#include "akseq/collection/song_catalog.h"
+#include "akseq/config/driver.h"        // driverById: the catalogue-row agreement checks
 #include "akseq/driver/registry.h"
 #include "akseq/psf/psf_file.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -66,6 +70,20 @@ class ShadowDriver final : public InputDriver {
   [[nodiscard]] AkaoVersion version() const noexcept override { return AkaoVersion::V1_0; }
   [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
   [[nodiscard]] bool canRead(const InputBytes&) const noexcept override { return true; }
+  [[nodiscard]] akseq::base::Result<akseq::driver::ImportedSong> read(
+      const InputBytes&, const ImportOptions&) const override {
+    return {};
+  }
+};
+
+// A driver that publishes no catalogue, for the contract's default-refusal check. It is never registered:
+// the point is the default `InputDriver::list()` behaviour, not the built-in set.
+class CataloguelessDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "no-catalogue"; }
+  [[nodiscard]] AkaoVersion version() const noexcept override { return AkaoVersion::Unknown; }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::RomImage; }
+  [[nodiscard]] bool canRead(const InputBytes&) const noexcept override { return false; }
   [[nodiscard]] akseq::base::Result<akseq::driver::ImportedSong> read(
       const InputBytes&, const ImportOptions&) const override {
     return {};
@@ -228,6 +246,10 @@ int main() {
       const auto encoded = itOutput->encode(request);
       check(encoded.ok(), "the it output driver encodes a minimal song");
       if (encoded.ok()) {
+        check(!encoded.value.bytes.empty(), "the encoded module carries bytes");
+        // S-OUT-01's fixture-free half: a report that counted dropped classes must name them.
+        check(encoded.value.report.dropped == 0 || !encoded.value.report.diagnostics.empty(),
+              "every dropped class in the output report is named");
         check(encoded.value.form == akseq::driver::OutputForm::ModuleFile,
               "the it output's form is ModuleFile (a complete file, written verbatim)");
         check(akseq::codec::it::looksLikeItFile(encoded.value.bytes),
@@ -508,6 +530,179 @@ int main() {
       check(viaDriver.value.sourceDriverId == testCase.id,
             std::string("the ") + testCase.id + " adapter names its own driver id");
     }
+  }
+
+  // ---- [6] THE CONFORMANCE HARNESS (docs/185 §185.7 G-4) --------------------------------------
+  //
+  // ONE SWEEP over the REGISTERED set, with the same fixture-free checks for every driver: a new family
+  // cannot pass review by being special-cased, and the laws the receipt used to be trusted for are
+  // measured here instead. Fixture-backed checks (a successful read/encode of the family's own corpus)
+  // are NOT in this version: they need a machine-readable fixture table, and docs/185 records that as
+  // G-4's next increment (the same place the receipt's SKIP rule lives).
+  {
+    std::vector<std::string> inputIds;
+    for (const InputDriver* driver : akseq::driver::inputDrivers()) {
+      if (driver == nullptr) {
+        check(false, "the input registry holds no null driver");
+        continue;
+      }
+      const std::string id(driver->id());
+      check(!id.empty(), "every registered input driver has a non-empty id");
+      check(std::find(inputIds.begin(), inputIds.end(), id) == inputIds.end(),
+            "input driver id '" + id + "' is unique");
+      inputIds.push_back(id);
+      // S-05: the catalogue row is what the UI shows; a driver whose version disagrees with its row is
+      // a lie in one of the two places.
+      const akseq::config::MusicSystemDriver* row = akseq::config::driverById(id);
+      check(row != nullptr, "input driver '" + id + "' has a catalogue row");
+      if (row != nullptr) {
+        check(row->akaoVersion == driver->version(),
+              "input driver '" + id + "' reports the version its catalogue row declares");
+      }
+      // S-03: `canRead` must DECLINE, not just be cheap — empty bytes of every input kind are refused
+      // (a predicate that answers true on an empty span would shadow every later driver).
+      for (int kindValue = 0; kindValue < 5; ++kindValue) {
+        InputBytes empty;
+        empty.kind = static_cast<InputKind>(kindValue);
+        check(!driver->canRead(empty), "input driver '" + id + "' declines empty bytes of kind " +
+                                           std::to_string(kindValue));
+      }
+      // S-04/S-02: read() on empty bytes is a NAMED refusal, never a half-built song, and it is the
+      // same refusal twice (a driver that read the clock, a path or a global would show it here).
+      InputBytes empty;
+      empty.kind = driver->kind();
+      const auto first = driver->read(empty, ImportOptions{});
+      const auto second = driver->read(empty, ImportOptions{});
+      check(!first.ok(), "input driver '" + id + "' refuses empty bytes rather than returning an empty song");
+      check(!first.error.detail.empty(), "input driver '" + id + "' refusal names what is wrong");
+      check(first.error.code == second.error.code && first.error.detail == second.error.detail,
+            "input driver '" + id + "' refuses deterministically (same code and detail twice)");
+    }
+    check(inputIds.size() >= 3, "at least three input drivers are registered for the sweep");
+
+    std::vector<std::string> outputIds;
+    for (const OutputDriver* driver : akseq::driver::outputDrivers()) {
+      if (driver == nullptr) {
+        check(false, "the output registry holds no null driver");
+        continue;
+      }
+      const std::string id(driver->id());
+      check(!id.empty(), "every registered output driver has a non-empty id");
+      check(std::find(outputIds.begin(), outputIds.end(), id) == outputIds.end(),
+            "output driver id '" + id + "' is unique");
+      outputIds.push_back(id);
+      const akseq::config::MusicSystemDriver* row = akseq::config::driverById(id);
+      check(row != nullptr, "output driver '" + id + "' has a catalogue row");
+      if (row != nullptr) {
+        check(row->akaoVersion == driver->version(),
+              "output driver '" + id + "' reports the version its catalogue row declares");
+        // S-OUT-06: allocation is a driver property the Player reads, so it must agree with the row —
+        // EXCEPT `ff7`, whose row records the hardware's real release alternation
+        // (`OneToOneWithReleaseAlternation`) while the shipped writer publishes the implemented
+        // `OneToOne` (config/driver.h's ff7 note, config/driver.h's adsrReleaseAlternation comment).
+        // That is a documented hardware-vs-implementation fact, not drift; any NEW exception is a
+        // failure here, which forces it to be documented instead of silently diverging.
+        if (id != "ff7") {
+          check(row->allocation == driver->allocation(),
+                "output driver '" + id + "' allocation agrees with its catalogue row");
+        }
+      }
+      // S-OUT-02: a driver that needs the user's own container refuses a request without one BEFORE the
+      // user picks a filename. A bare request must not crash for any writer (the empty sequence is a
+      // valid aggregate; no writer may dereference the absent bank here).
+      akseq::codec::akao::Sequence emptySequence;
+      akseq::driver::OutputRequest request;
+      request.sequence = &emptySequence;
+      const bool encodable = driver->canEncode(request);
+      if (driver->wantsDriverBase()) {
+        check(!encodable,
+              "output driver '" + id + "' refuses a request without its required driver base");
+      }
+    }
+    check(outputIds.size() >= 3, "at least three output drivers are registered for the sweep");
+  }
+
+  // ---- [7] THE OPTIONAL CATALOGUE CAPABILITY (docs/185 §185.7 G-1) ----------------------------
+  //
+  // The contract's default and its first real implementation, both exercised without a game fixture:
+  // the set envelope is built in memory, so the catalogue's row model, handles and honest-report rule
+  // are testable on every machine (`list()` is not allowed to decode the sequence contents).
+  {
+    const akseq::driver::InputDriver* n64 = akseq::driver::inputDriverById("n64");
+    // The default: no catalogue, and `list()` refuses by name instead of returning an empty success.
+    CataloguelessDriver none;
+    check(!none.hasCatalogue(), "a driver without a catalogue says so (hasCatalogue() is false)");
+    const auto refused = none.list(InputBytes{});
+    check(!refused.ok() && refused.error.code == akseq::base::Code::UnsupportedValue,
+          "the default list() refuses with UnsupportedValue, not an empty success");
+    check(refused.error.detail.find("no-catalogue") != std::string::npos,
+          "the default refusal names the driver id (absence reported, not substituted)");
+
+    check(n64 != nullptr && n64->hasCatalogue(), "the n64 driver publishes a browsable catalogue");
+    if (n64 != nullptr) {
+      // Wrong container first: no hidden fallback, the refusal is the answer.
+      InputBytes psf;
+      psf.kind = InputKind::PsfImage;
+      const auto wrongKind = n64->list(psf);
+      check(!wrongKind.ok() && !wrongKind.error.detail.empty(),
+            "the n64 catalogue refuses a non-set input by name");
+      // Truncated set envelope: the frame's own parser refuses it, and the error is propagated.
+      const std::uint8_t shortBytes[8] = {'N', '6', '4', 'S', 1, 0, 0, 0};
+      InputBytes truncated;
+      truncated.kind = InputKind::SetImage;
+      truncated.image = shortBytes;
+      const auto bad = n64->list(truncated);
+      check(!bad.ok() && !bad.error.detail.empty(),
+            "the n64 catalogue refuses a truncated set image by name");
+      // A minimal, VALID envelope with two Sequence blobs. The sequence CONTENTS are deliberately not
+      // valid music: the list must report rows without decoding them (the decode is read()'s job).
+      const std::uint8_t sequence0[4] = {0xD3, 0x00, 0x00, 0x00};
+      const std::uint8_t sequence1[4] = {0xD3, 0x01, 0x00, 0x00};
+      akseq::codec::n64::N64SetInput parts[2];
+      parts[0].kind = akseq::codec::n64::N64BlobKind::Sequence;
+      parts[0].name = "Conformance Sequence 0";
+      parts[0].bytes = sequence0;
+      parts[1].kind = akseq::codec::n64::N64BlobKind::Sequence;
+      parts[1].name = "Conformance Sequence 1";
+      parts[1].bytes = sequence1;
+      auto built = akseq::codec::n64::buildSetImage(parts, akseq::codec::n64::MmlAbiId::Sm64,
+                                                    "conformance test");
+      check(built.ok(), "a synthetic two-sequence set image builds");
+      if (built.ok()) {
+        InputBytes image;
+        image.kind = InputKind::SetImage;
+        image.image = built.value.bytes;
+        const auto catalogued = n64->list(image);
+        check(catalogued.ok(), "the n64 catalogue lists a valid set image");
+        if (catalogued.ok()) {
+          check(catalogued.value.driverId == "n64",
+                "the catalogue names the driver it came from");
+          check(catalogued.value.music.size() == 2,
+                "one music row per Sequence blob in the set");
+          if (catalogued.value.music.size() == 2) {
+            check(catalogued.value.music[0].sourceIndex == 0 &&
+                      catalogued.value.music[1].sourceIndex == 1,
+                  "music rows carry the sequence index read() takes as sourceSlot");
+            check(!catalogued.value.music[0].title.empty(),
+                  "a parsed set's rows get the honest structural label (no invented game title)");
+            check(catalogued.value.music[0].kind == akseq::collection::SongKind::Music,
+                  "music rows are tagged Music");
+          }
+          check(!catalogued.value.report.empty(),
+                "the catalogue reports why the SFX half is empty (absence reported, never a row)");
+        }
+        // The handle contract: read() takes a music row's sourceIndex in sourceSlot, and an index the
+        // set does not have is refused by name rather than clamped to the first sequence.
+        ImportOptions outOfRange;
+        outOfRange.sourceSlot = 99;
+        const auto refusedSlot = n64->read(image, outOfRange);
+        check(!refusedSlot.ok() && !refusedSlot.error.detail.empty(),
+              "an out-of-range sequence slot is refused by name");
+      }
+    }
+    // Pre-existing callers are unchanged: the new field's default names the music list.
+    check(ImportOptions{}.sourceSlotKind == akseq::collection::SongKind::Music,
+          "a default import names the music list (the new field is a no-op for old callers)");
   }
 
   std::printf("plugin_registry: %d checks, %d failures\n", g_checks, g_failures);

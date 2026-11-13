@@ -80,6 +80,11 @@ struct SongCatalog {
   std::string sourceName;
   std::vector<CatalogSong> music;
   std::vector<CatalogSong> soundEffects;
+  // WHAT THE CATALOGUE WANTS THE USER TO KNOW: why a family's effects could not be enumerated, which
+  // rows are caveated, what was skipped. Driver-authored, English, deterministic order — the same
+  // discipline as an import report (standards S-06); an empty report is the normal case. The UI may
+  // show it or log it, but it must never be the place a row is silently dropped.
+  std::vector<std::string> report;
 
   [[nodiscard]] bool empty() const noexcept { return music.empty() && soundEffects.empty(); }
   [[nodiscard]] std::size_t size() const noexcept { return music.size() + soundEffects.size(); }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""check_driver_kit.py - keep the driver kit true (docs/185 + docs/driver-kit/).
+"""check_driver_kit.py - keep the driver kit true (drivers/README.md + drivers/).
 
-WHY THIS EXISTS (docs/185 driver kit, gap G-6). An MD that tells an LLM how to write a
+WHY THIS EXISTS (drivers/README.md driver kit, gap G-6). An MD that tells an LLM how to write a
 driver is only useful while it is true, and docs/84 is the proof that a prose guide in this
 repo can drift (it described 3 of 5 InputKinds and 4 of 7 OutputForms). This script is the
 first half of the tripwire: it fails when the kit names a path, a contract identifier, an
@@ -13,7 +13,7 @@ lands, run it by hand from the repository root:
 
 Exit code 0 = the kit matches the tree; 1 = it does not (the failures name the line).
 Treat a failure as a docs defect: trust the header, fix the kit, and say so in the commit
-(the header is the contract of record - docs/185 section 185.0).
+(the header is the contract of record - drivers/README.md section 185.0).
 """
 
 from __future__ import annotations
@@ -23,21 +23,26 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-KIT_ENTRY = ROOT / "docs" / "185-driver-kit.md"
-KIT_DIR = ROOT / "docs" / "driver-kit"
+KIT_ENTRY = ROOT / "drivers" / "README.md"
+KIT_DIR = ROOT / "drivers"
 CORE_INCLUDE = ROOT / "core" / "include"
 DRIVER_H = CORE_INCLUDE / "akseq" / "driver" / "driver.h"
 CATALOGUE_H = CORE_INCLUDE / "akseq" / "config" / "driver.h"
 README = ROOT / "docs" / "README.md"
+STUB = ROOT / "docs" / "185-driver-kit.md"
 
-PATH_ROOTS = ("core/", "docs/", "tests/", "tools/", "locales/", "ui/")
+PATH_ROOTS = ("core/", "docs/", "drivers/", "tests/", "tools/", "locales/", "ui/")
 # Tokens that are prose or shorthand, not paths/identifiers.
-SKIP = {"docs/driver-kit", "core/include/akseq/hub"}
+SKIP = {"core/include/akseq/hub"}
 
 
 def kit_files() -> list[Path]:
     files = [KIT_ENTRY] + sorted(KIT_DIR.glob("*.md"))
-    return [f for f in files if f.is_file()]
+    out: list[Path] = []
+    for f in files:
+        if f.is_file() and f not in out:
+            out.append(f)
+    return out
 
 
 def backticked(text: str):
@@ -94,7 +99,7 @@ def main() -> int:
     if not KIT_ENTRY.is_file():
         failures.append(f"the kit entry is missing: {KIT_ENTRY}")
     if len(files) < 4:
-        failures.append(f"docs/driver-kit/ is missing templates (found {len(files) - 1})")
+        failures.append(f"drivers/ is missing templates (found {len(files) - 1})")
     if not DRIVER_H.is_file() or not CATALOGUE_H.is_file():
         failures.append("the contract headers are missing (driver.h / config/driver.h)")
     if failures:
@@ -119,7 +124,7 @@ def main() -> int:
                 continue
             if not token.startswith(PATH_ROOTS):
                 continue
-            # `docs/02` / `docs/185` shorthand -> docs/NN-*.md
+            # `docs/02` / `drivers/README.md` shorthand -> docs/NN-*.md
             short = re.fullmatch(r"docs/(\d{1,3})", token)
             if short:
                 if not list((ROOT / "docs").glob(f"{short.group(1)}-*.md")):
@@ -160,14 +165,27 @@ def main() -> int:
             if not source_search(combined, method):
                 failures.append(f"the kit never names {class_name}::{method}() (the contract grew)")
 
-    # --- 5. the index still lists the kit ----------------------------------------------------
+    # --- 5. the index and the stub still point at the kit -----------------------------------
     readme = README.read_text(encoding="utf-8", errors="replace") if README.is_file() else ""
-    if "185-driver-kit.md" not in readme:
-        failures.append("docs/README.md does not index docs/185-driver-kit.md")
-    if "driver-kit/" not in readme:
-        failures.append("docs/README.md does not list the driver-kit/ subfolder")
-    if "../185-driver-kit" not in combined and "185-driver-kit.md" not in combined:
-        failures.append("the kit does not cross-reference its own entry file")
+    if "drivers/README.md" not in readme:
+        failures.append("docs/README.md does not index drivers/README.md (the driver kit)")
+    if "drivers/" not in readme:
+        failures.append("docs/README.md does not list the drivers/ folder")
+    if not STUB.is_file():
+        failures.append("docs/185-driver-kit.md (the moved-from stub) is missing")
+    else:
+        stub = STUB.read_text(encoding="utf-8", errors="replace")
+        if "drivers/README.md" not in stub:
+            failures.append("docs/185-driver-kit.md does not point at drivers/README.md")
+    if "drivers/README.md" not in combined:
+        failures.append("the kit does not name its own entry file (drivers/README.md)")
+    # Every template in the folder must be named by the kit (a new template nobody links to is
+    # invisible to the person or LLM handed the entry file).
+    for f in kit_files():
+        if f == KIT_ENTRY:
+            continue
+        if f.name not in combined:
+            failures.append(f"the kit never names its own template {f.name}")
 
     if failures:
         print(f"driver kit check: {len(failures)} failure(s)")
@@ -181,3 +199,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

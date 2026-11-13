@@ -12,6 +12,8 @@
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/codec/smd/smd_import.h"
@@ -325,8 +327,93 @@ class N64InputDriver final : public InputDriver {
     return true;
   }
 
+  // THE BROWSABLE CATALOGUE (docs/185 §185.7 G-1). A set image is a multi-song container: its Sequence
+  // blobs are the music rows, and the set's own SFX enumeration is the sound-effect half. This is the
+  // first driver to publish the optional capability, which is what makes the contract exercised rather
+  // than theoretical — the same rule the plugin contract itself follows (built-ins register through the
+  // public API). The row handles are exactly what read() already accepts: `sourceSlot` is the
+  // `sequenceIndex` for a music row (`n64_import.h`) and the enumerated SFX row index for an effect row.
+  [[nodiscard]] bool hasCatalogue() const noexcept override { return true; }
+
+  [[nodiscard]] base::Result<collection::SongCatalog> list(
+      const InputBytes& bytes) const override {
+    collection::SongCatalog catalogue;
+    catalogue.driverId = std::string(id());
+    if (bytes.kind != InputKind::SetImage) {
+      return {.value = std::move(catalogue),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "the n64 catalogue needs a set image (InputKind::SetImage)"}};
+    }
+    auto set = codec::n64::parseSetImage(bytes.image);
+    if (!set.ok()) return {.value = std::move(catalogue), .error = set.error};
+    catalogue.sourceName = set.value.sourceName.empty() ? "N64 set" : set.value.sourceName;
+    // MUSIC ROWS: one per Sequence blob, in table order. A PARSED image carries no blob names
+    // (`n64_set.h`: names are not serialised), so the title is the honest structural label — the last
+    // rung of the name ladder — never a file name and never an invented game title.
+    int sequenceIndex = 0;
+    for (const codec::n64::N64SetBlob& blob : set.value.blobs) {
+      if (blob.kind != codec::n64::N64BlobKind::Sequence) continue;
+      collection::CatalogSong row;
+      row.kind = collection::SongKind::Music;
+      row.title = "Sequence " + std::to_string(sequenceIndex);
+      row.sourceIndex = sequenceIndex++;
+      row.address = blob.offset;   // the blob's offset in the set image is a real address to report
+      row.length = blob.size;
+      catalogue.music.push_back(std::move(row));
+    }
+    // SOUND-EFFECT ROWS: the set's own enumeration, honestly. The EngineIo summary row is not a sound
+    // effect and does not decode to a document, so it is excluded here; the report line still says what
+    // the enumeration covers. A refusal is a report line, never fabricated rows (S-01).
+    codec::n64::N64SfxOptions sfxOptions;
+    sfxOptions.includeEngineIoRow = false;
+    auto sfx = codec::n64::enumerateN64SoundEffects(set.value, sfxOptions);
+    if (!sfx.ok()) {
+      catalogue.report.push_back("sound effects: " + sfx.error.detail);
+    } else {
+      collection::SongCatalog sfxRows =
+          codec::n64::catalogueFromN64SoundEffects(sfx.value, catalogue.sourceName);
+      catalogue.soundEffects = std::move(sfxRows.soundEffects);
+      if (!sfx.value.reportLine.empty()) catalogue.report.push_back(sfx.value.reportLine);
+      for (const std::string& line : sfx.value.diagnostics) catalogue.report.push_back(line);
+    }
+    return {.value = std::move(catalogue), .error = {}};
+  }
+
   [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
                                                 const ImportOptions& options) const override {
+    // A SOUND-EFFECT ROW FROM THE CATALOGUE: the caller names the list the index came from
+    // (`ImportOptions::sourceSlotKind`). The decode is the codec's measured one-document path, converted
+    // to the same `ImportedSong` a song is — the shell's direct SFX route does exactly this conversion.
+    if (options.sourceSlotKind == collection::SongKind::SoundEffect) {
+      ImportedSong song;
+      auto set = codec::n64::parseSetImage(bytes.image);
+      if (!set.ok()) return {.value = std::move(song), .error = set.error};
+      codec::n64::N64SfxOptions sfxOptions;
+      sfxOptions.includeEngineIoRow = false;
+      auto catalogue = codec::n64::enumerateN64SoundEffects(set.value, sfxOptions);
+      if (!catalogue.ok()) return {.value = std::move(song), .error = catalogue.error};
+      if (options.sourceSlot < 0 ||
+          options.sourceSlot >= static_cast<int>(catalogue.value.rows.size())) {
+        return {.value = std::move(song),
+                .error = {.code = base::Code::UnsupportedValue,
+                          .detail = "n64 sound effect slot " + std::to_string(options.sourceSlot) +
+                                    " is outside the set's " +
+                                    std::to_string(catalogue.value.rows.size()) +
+                                    " enumerated row(s)"}};
+      }
+      auto decoded = codec::n64::decodeN64SoundEffect(
+          set.value, catalogue.value.rows[static_cast<std::size_t>(options.sourceSlot)]);
+      if (!decoded.ok()) return {.value = std::move(song), .error = decoded.error};
+      song.sequence = std::move(decoded.value.sequence);
+      song.bank = std::move(decoded.value.bank);
+      song.bankLabel = std::move(decoded.value.bankLabel);
+      song.velocities = std::move(decoded.value.velocities);
+      song.sourceDriverId = std::string(id());
+      song.report = std::move(decoded.value.stats.diagnostics);
+      song.versionText = std::move(decoded.value.versionText);
+      song.songName = std::move(decoded.value.gameName);
+      return {.value = std::move(song), .error = {}};
+    }
     codec::n64::N64ImportOptions importOptions;
     importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
     // WHICH SONG OF THE SET (2026-11-09): a set image carries the game's whole sequence list, so the

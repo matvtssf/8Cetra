@@ -55,7 +55,7 @@ Synthetic fixtures (no game data) that run everywhere:
 ## 3. The standards checklist
 
 Mark each row: `PASS` / `FAIL` / `SKIP` / `UNRUN`. The standard ids and their meaning are in
-`docs/driver-kit/standards.md`. Delete Part B if this is an output-only driver, Part C if input-only.
+`drivers/standards.md`. Delete Part B if this is an output-only driver, Part C if input-only.
 
 ### Part A — common (every driver)
 
@@ -149,3 +149,4 @@ note from `AGENT_CHECKIN.md`.*
 | Which checks did I run **after** the final edit (not before)? | |
 | Is the receipt in the same commit as the code? | |
 | Is the commit message's evidence section complete (binary/tree, check, falsifier)? | |
+

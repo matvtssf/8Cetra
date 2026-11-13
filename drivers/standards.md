@@ -1,8 +1,8 @@
 # The driver standards
 
-**Part of the driver kit** — read `docs/185-driver-kit.md` first if you have not. This file is the
+**Part of the driver kit** — read `drivers/README.md` first if you have not. This file is the
 normative half of the kit: what a driver must do to be a driver in this product, as opposed to code that
-happens to decode bytes. `docs/185` explains how to build one; this file says what "finished" means.
+happens to decode bytes. `drivers/README.md` explains how to build one; this file says what "finished" means.
 
 **How to read it.** Every standard has an id (`S-xx`, `S-IN-xx`, `S-OUT-xx`), a severity
 (**MUST** / **SHOULD** / **MAY**), and an enforcement class:
@@ -150,25 +150,34 @@ Title a song and list its rows from the best available source, in this order:
 The file name or path is **never** the title when the source names itself. *Incident:* docs/176 (ROM-route
 rows were titled by the USF rip path with the sequence name demoted to secondary text).
 
-### S-IN-03 · Sound effects are part of the offer. **[MUST]** when the source has an SFX bank; `[RECEIPT]`
+### S-IN-03 · Sound effects are part of the offer. **[MUST]** when the source has an SFX bank; `[GATE]` for the catalogue half
 If the container carries sound effects (a resident SFX bank, an SFX table, an SFX collection), the catalogue
 must carry `SongKind::SoundEffect` rows and a path to decode one. If it does not, the SFX tab is empty and the
-import report says why — no fabricated rows, no borrowing another game's bank. *Incident:* docs/124 (the
-second list on every ROM/ISO source), docs/126/127/130/152 (the NES, SNES, CT and SFX-oracle rounds).
+import report says why — no fabricated rows, no borrowing another game's bank. For a multi-song source the
+catalogue is the driver's own optional capability: override `hasCatalogue()` and `list()`, tag the rows
+`SongKind::SoundEffect`, and accept a row's `sourceIndex` back in `read()` through
+`ImportOptions::sourceSlot` + `sourceSlotKind` (contract header; worked example: the N64 driver, tested in
+`tests/plugin_registry.cpp`). *Incident:* docs/124 (the second list on every ROM/ISO source),
+docs/126/127/130/152 (the NES, SNES, CT and SFX-oracle rounds).
 
 ### S-IN-04 · Instruments come from the source, never from a foreign catalogue. **[MUST]** `[GATE]`
 When the format has instruments or samples with their own names/regions, fill `ImportedSong::instrumentModel`
 (and the bank, and `bankLabel`). An empty model means "this driver has no instrument list of its own" — the
-shell must not then show another driver's catalogue over it. *Incident:* docs/176 (the Instruments tab showed
-the FF7 catalogue over N64 songs), docs/150 (instrument lists from every input driver).
+shell must not then show another driver's catalogue over it. The catalogue itself is library-linked metadata:
+store it in the format `instruments.md` defines and apply it only to the cached library it names
+(`library.id` + `contentSha256`), never to a same-game library with different bytes (S-IN-17). *Incident:*
+docs/176 (the Instruments tab showed the FF7 catalogue over N64 songs), docs/150 (instrument lists from every
+input driver).
 
 ### S-IN-05 · Catalogue rows are honest. **[MUST]** `[GATE]`
 Every row either decodes to a real document or says why not (`CatalogSong::verified = false`, caveat shown —
 the FF5/FF6 rule: "a song that opens with a stated caveat is more useful than one that is withheld"). Address
 and length are either the family's real values or `0 / 0` (row hidden, the info column shows nothing);
 never a fabricated `0x0`. A catalogue that mixes families stamps `CatalogSong::sourceDriverId` per row so the
-driver column and suggested output target resolve through the row, not through the file. *Incident:*
-docs/124 §124.1, `collection/song_catalog.h`.
+driver column and suggested output target resolve through the row, not through the file. The driver-owned
+catalogue (`hasCatalogue()`/`list()`) returns the same rows, and its `SongCatalog::report` carries the
+"why this list is empty/partial" line instead of a fabricated row. *Incident:* docs/124 §124.1,
+`collection/song_catalog.h`.
 
 ### S-IN-06 · One open, one document. **[MUST]** `[GATE]` where a route test exists
 A single-file source opens exactly one song. A multi-song container (ROM, disc, set, folder of modules sets)
@@ -233,6 +242,17 @@ The hub projection (docs/158) must consume what the driver reports, not re-deriv
 differently. If a lane is projected, the projection test pins the value against the driver's own report.
 *Incident:* docs/158 §5.6 (the hub is the editor's document for every opened song).
 
+### S-IN-17 · Instrument catalogues are library-linked. **[MUST]** `[RECEIPT]` until the loader migration lands
+A catalogue that names a library's instruments, GM patches, drum flags or sample metadata must prove which
+bytes it describes: `library.id` matches the cache folder, and `library.contentSha256` matches the cached
+payload. A catalogue that cannot prove it (a hash mismatch, a name with no identity such as the old
+`instruments.json`, or a legacy `instruments/<game>.<kind>.json`) is reported as stale/legacy and is **never
+silently applied** — not even for names. The format, the naming (`<libraryId>.instruments.v1.json` beside the
+cached `bank.bin`), the lookup order and the migration are specified in `instruments.md`. *Incident:* the
+user's 2026-11-12 report that instrument catalogues "aren't exactly in a modular format... they need to link
+to whatever sound library is cached"; `core/include/akseq/config/instrument_catalog.h` currently keys them by
+detected game id only.
+
 ---
 
 ## Part C — output-driver standards
@@ -292,7 +312,7 @@ Same as S-11, plus: a writer is not "done" until its base requirement, refusal s
 and round-trip test exist. *Incident:* docs/84 §5.
 
 ### S-OUT-12 · The receipt. **[MUST]** `[RECEIPT]`
-Every output driver change ends with `docs/driver-kit/receipt.md` filled: the standards that apply, the
+Every output driver change ends with `drivers/receipt.md` filled: the standards that apply, the
 command that proves each one, and the falsifier ("what would this check do if the feature were absent").
 *Incident:* AGENTS.md §5 (three "fixed" claims that were wrong).
 
@@ -310,6 +330,7 @@ document (S-13), not by guessing in the adapter.
 | a list of songs (ROM/disc/set) | offer a catalogue row per song; every row decodes or says why not | open exactly one document | S-IN-05, S-IN-06 |
 | a sound-effect bank/collection | SFX rows + a decode path | empty SFX tab + the report says why | S-IN-03 |
 | instruments/samples with their own identity | `instrumentModel` + bank + `bankLabel`; never a foreign catalogue | empty model, empty list | S-IN-04 |
+| a cached sound library (either direction) | store/read the catalogue in the library-linked format (`instruments.md`); hash mismatch is stale, never applied | no catalogue = no names, reported | S-IN-17 |
 | a loop point | loop from it | no loop + report line | S-IN-07 |
 | measured timing/effect laws | use the family's law for every projected lane | name the lane "not projected" | S-IN-08 |
 | per-note velocity state | fill `velocities`; the Velocity tab is enabled for it | empty; no Velocity tab | S-IN-12 |
@@ -330,19 +351,23 @@ emit English diagnostic text; the UI localises its own sentences). It does not m
 |---|---|
 | `core/include/akseq/config/driver.h` `static_assert`s | unique ids, title keys, sane budgets, platform naming/grouping, legato/multisample honesty, known preferred targets |
 | `tests/driver_registry.cpp` | the registry table's expected order and the laws keyed off it |
-| `tests/plugin_registry.cpp` | registration, duplicate refusal, adapter equivalence for built-ins |
+| `tests/plugin_registry.cpp` | registration, duplicate refusal, adapter equivalence for built-ins, and the fixture-free conformance sweep (catalogue-row/version/allocation agreement, `canRead` negatives, named deterministic refusals, `wantsDriverBase` refusals, the catalogue capability) |
 | `tests/driver_repository.cpp`, `tests/driver_fit.cpp` | the library repository and the instrument-fit laws |
 | `tests/<family>_*.cpp` | per-family decode/encode laws, round trips, refusals, census summaries |
 | `ctest --test-dir build-ui` | the whole suite; new tests must be registered in `tests/CMakeLists.txt` with `/W4 /permissive-` |
 | `pwsh -File tools/verify_checks.ps1`, `tools/selftests_all.ps1` | the headless shell battery; `SKIP` for missing fixtures is not a pass |
 | `--locale en --ui-strings`, `--locale ja --ui-strings` | catalogue keys resolve in both languages |
 | `python tools/check_driver_kit.py` (manual until G-6 wires it into CTest) | the kit's paths, `Class::member` names, enumerators and interface pure virtuals still match the tree, and `docs/README.md` indexes the kit |
-| the receipt (`docs/driver-kit/receipt.md`) | S-01/07/09/13/14 and the review-only items |
+| the receipt (`drivers/receipt.md`) | S-01/07/09/13/14 and the review-only items |
 
-**Not automated yet (kit gaps G-1 … G-6 in `docs/185` §185.7):** a driver-owned catalogue method, the
-parameterised conformance/receipt harness, an open-must-not-disturb-view-state gate, the id-chain duplicates
-in `play/target_bake.cpp` and `driver_repository.cpp`, and the tripwire's CTest wiring. Until they land,
-those items are `[RECEIPT]`/`[REVIEW]` and an unverified claim is a failed standard, not a bonus.
+**Not automated yet (kit gaps G-1 … G-6 in `drivers/README.md` §185.7):** the shell adoption of the
+driver-owned catalogue (the contract + N64 implementation landed 2026-11-13; the shell still calls its own
+per-family routes — G-1), the fixture table the conformance sweep needs before it can prove a successful
+read/encode (G-4), an open-must-not-disturb-view-state gate, the id-chain duplicates in
+`play/target_bake.cpp` and `driver_repository.cpp`, and the tripwire's CTest wiring (G-6). The
+instrument-catalogue loader migration (S-IN-17 / `instruments.md`) is specified, not shipped. Until those
+land, the affected items are `[RECEIPT]`/`[REVIEW]` and an unverified claim is a failed standard, not a
+bonus.
 
 ---
 
@@ -363,6 +388,7 @@ those items are `[RECEIPT]`/`[REVIEW]` and an unverified claim is a failed stand
 
 ---
 
-*Driver Kit v1 — 2026-11-12. The contract of record is `core/include/akseq/driver/driver.h`,
-`registry.h`, `config/driver.h` and `collection/song_catalog.h`; on any disagreement the header wins and this
-file is a defect. Entry file: `docs/185-driver-kit.md`.*
+*Driver Kit v1 — 2026-11-12, moved into the top-level `drivers/` folder on 2026-11-13. The contract of record
+is `core/include/akseq/driver/driver.h`, `registry.h`, `config/driver.h` and `collection/song_catalog.h`; on
+any disagreement the header wins and this file is a defect. Entry file: `drivers/README.md`.*
+

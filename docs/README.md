@@ -14,10 +14,13 @@ same change that creates it — an index that lags is worse than no index, becau
 - **[driver-status.md](driver-status.md)** — the bilingual driver-status list the app shows in
   Help ▸ Driver Status. Editable data, not code: edit and restart, no rebuild.
 - **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.9).
-- **[158-hub-is-the-editor-decision.md](158-hub-is-the-editor-decision.md)** and
-  **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** — the current
-  edit-model direction: the neutral hub is the editor's document for every opened song, input
-  drivers are adapters into it, output drivers bake from it through the planner.
+- **[158-hub-is-the-editor-decision.md](158-hub-is-the-editor-decision.md)**,
+  **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** and
+  **[189-central-format-playback-design-2026-11-13.md](189-central-format-playback-design-2026-11-13.md)** — the
+  edit-model decision and the central-format/playback design of record: the neutral hub is the one central
+  document (the shipped editor still edits the decoded model until docs/158 §158.9's migration lands), input
+  drivers are adapters into it, and the selected output driver relays from it — playback to that driver's own
+  playback engine, not to the PlayStation layer (docs/189).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).
@@ -104,7 +107,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [08](08-playback-fidelity.md) | Measured census of what playback simulates vs the real player |
 | [77](77-driver-effect-matrix.md) | Every sound command across nine drivers, every cell traced |
 | [82](82-lfo-oracle.md) | Every AKAO modulator measured per driver: operands, waveforms, composition |
-| [84](84-writing-a-driver.md) → superseded by [185](185-driver-kit.md) / [20](20-diagnostic-tools.md) | The old contributor guide (kept for history); the oracle and tool inventory |
+| [84](84-writing-a-driver.md) → superseded by the [driver kit](../drivers/README.md) / [20](20-diagnostic-tools.md) | The old contributor guide (kept for history); the oracle and tool inventory |
 | [146](146-self-update.md) | The self-updater and how a new build installs over this one |
 | [169](169-n64-usf-oracle.md) | The dev-only N64 USF oracle: a recompiled lazyusf player with headless JSON state dumps and a 9-tool MCP stdio server, its measured HLE-vs-RSP fidelity, licences and limits — scratch/GPL, never committed or linked into the product |
 
@@ -119,7 +122,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [14](14-mml-view.md) / [149](149-score-view-and-effect-notation.md) | The MML view; the Score view design and where effects go |
 | [153](153-midi-import-optimizations.md) / [160](160-midi-patch-catalogue.md) / [155](155-project-file-8ct-v1-design.md) | MIDI import 2.0 decisions; the MIDI patch catalogue (GM programs resolved through the output driver's instrument list, the modal's Sound library row); the `.8CT` project file v1 design |
 | [158](158-hub-is-the-editor-decision.md) / [159](159-phase2-hub-live-document-plan.md) / [120](120-universal-hub-project-and-batch-plan.md) | The hub-as-editor decision and Phase 2 plan; docs/120 is the original hub plan (edit model superseded by 158) |
-| [185](185-driver-kit.md) + [driver-kit/](driver-kit/) | **The driver kit** — how to write an input or output driver for people and for LLMs: the pipeline, the integration checklist (catalogue row, adapter, locales, status, tests), the normative standards S-xx / S-IN-xx / S-OUT-xx each with the incident that taught it, and the fact-sheet, research-protocol and conformance-receipt templates. Supersedes [84](84-writing-a-driver.md) |
+| [drivers/](../drivers/README.md) | **The driver kit** — how to write an input or output driver for people and for LLMs: the pipeline, the integration checklist (catalogue row, adapter, locales, status, tests), the normative standards S-xx / S-IN-xx / S-OUT-xx each with the incident that taught it, the fact-sheet / research-protocol / conformance-receipt templates, and the library-linked instrument-catalogue format (`drivers/instruments.md`). Supersedes [84](84-writing-a-driver.md); [185](185-driver-kit.md) is its moved-from stub |
 | [167](167-n64-import-design.md) | The N64 MML/Audioseq import design: canonical-model route, codec/n64 interfaces, exact insertion points, hub lane mapping with named gaps, bank transcode reusing the NDS/Play helpers, player gaps, SFX + ROM import, fixture strategy, honest export story |
 
 ## Plans — historical, check STATE.md before acting
@@ -179,8 +182,10 @@ same change that creates it — an index that lags is worse than no index, becau
 | [handoff-deepseek-song-info.md](handoff-deepseek-song-info.md) | Cross-agent handoff (2026-11-07, Song Info/reverb round) — historical once consumed |
 
 ## Subfolders
-- **[driver-kit/](driver-kit/)** — the driver standards, fact-sheet, research-protocol and
-  conformance-receipt templates the kit entry [185](185-driver-kit.md) hands to a person or an LLM.
+- **[../drivers/](../drivers/README.md)** — the driver kit handed to a person or an LLM: entry README, standards,
+  fact sheet, research protocol, conformance receipt, and the instrument-library JSON format. It lives
+  beside the driver code (top-level `drivers/`, not `docs/`) because it is the contributors' folder.
+- **[185](185-driver-kit.md)** — the kit's moved-from stub; keep it pointing at `../drivers/README.md`.
 - **[audits/](audits/)** — point-in-time workspace and feature audits (frozen evidence; they name
   file states as they were when written).
 - **[releases/](releases/)** — release notes for every shipped version.

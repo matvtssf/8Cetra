@@ -24,6 +24,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/collection/song_catalog.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/edit/effect_lanes.h"
@@ -89,6 +90,13 @@ struct ImportOptions {
   // maps it to `N64ImportOptions::sequenceIndex`; an out-of-range value is the importer's NAMED refusal,
   // never a silent fallback to member 0 (docs/124 D3's "a row must decode to a real document" rule).
   int sourceSlot = 0;
+  // WHICH KIND OF CATALOGUE ROW `sourceSlot` NAMES, when the driver has a browsable catalogue
+  // (`InputDriver::hasCatalogue()`, docs/185 §185.7 G-1). A multi-song container's catalogue has TWO
+  // lists — music rows and sound-effect rows — and their index spaces are separate, so an index alone
+  // is ambiguous: the caller says which list the index came from and the driver decodes that list's row.
+  // The default is Music, which is what every driver without a catalogue ignores (the field is new, so
+  // every pre-existing caller's behaviour is unchanged).
+  collection::SongKind sourceSlotKind = collection::SongKind::Music;
   // The container's `length` tag, in seconds, when the caller has it. Some drivers' execution-order
   // walks run longer than the tag says to listen (FF9: median 1.70x, docs/76 Section 5); the tag is
   // what the set intends to be heard, so it clamps the converted span. 0 = no clamp.
@@ -149,6 +157,32 @@ class InputDriver {
   [[nodiscard]] virtual bool canRead(const InputBytes& bytes) const noexcept = 0;
   [[nodiscard]] virtual base::Result<ImportedSong> read(const InputBytes& bytes,
                                                         const ImportOptions& options) const = 0;
+
+  // =========================================================================
+  // OPTIONAL: THE BROWSABLE CATALOGUE OF A MULTI-SONG CONTAINER (docs/185 §185.7 G-1)
+  // =========================================================================
+  //
+  // A ROM/disc/set container offers a list the user browses before opening a document. That list is
+  // `collection::SongCatalog` (music rows + sound-effect rows, each carrying the family's own
+  // `sourceIndex` handle that the UI never interprets — `collection/song_catalog.h`). It belongs to
+  // the DRIVER rather than to the shell because the shell cannot know a new family's table layout;
+  // that is exactly why docs/185 records this capability as the thing that lets a user-written driver
+  // behave like a built-in instead of needing a shell edit.
+  //
+  // RULES (standards S-01/S-06/S-IN-03/S-IN-05):
+  //   * `hasCatalogue()` MUST be true only when `list()` can answer honestly.
+  //   * `list()` MUST NOT invent rows: an empty list plus a report line is the honest answer, never a
+  //     fabricated row. `SongCatalog::report` carries the "why" and is driver-authored English.
+  //   * Every row's `sourceIndex` MUST be the handle `read()` accepts in `ImportOptions::sourceSlot`
+  //     with the row's `SongKind` in `sourceSlotKind`.
+  // The default publishes no catalogue, and `list()` refuses by name rather than returning an empty
+  // success — "no catalogue" and "a catalogue with nothing in it yet" are different facts.
+  [[nodiscard]] virtual bool hasCatalogue() const noexcept { return false; }
+  [[nodiscard]] virtual base::Result<collection::SongCatalog> list(const InputBytes&) const {
+    return {.value = {},
+            .error = {.code = base::Code::UnsupportedValue,
+                      .detail = std::string(id()) + ": this driver has no browsable catalogue"}};
+  }
 };
 
 // WHAT AN OUTPUT DRIVER HANDS BACK.
