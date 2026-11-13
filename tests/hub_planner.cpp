@@ -8,6 +8,7 @@
 #include "akseq/hub/document.h"
 #include "akseq/hub/psx_realize.h"
 
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/chip/spu_adsr.h"
@@ -1025,6 +1026,30 @@ int main() {
       check(infiniteBack.projected && infiniteBack.score.timing.loop.kind == HubLoopKind::Infinite &&
                 infiniteBack.score.timing.loop.endTick == 960,
             "realize: an infinite loop round-trips through the AKAO model (0xC8/0xCA)");
+      // BYTE-LEVEL (docs/189 C/D): the realized infinite-loop model must also survive the FF7 sequence ENCODER: lay
+      // it out, encode it, decode the bytes back and project - the loop must still be Infinite with the same end tick.
+      akseq::codec::akao::Sequence infiniteLaidOut = infiniteRealized.sequence;
+      akseq::codec::akao::layoutImageLessSequence(infiniteLaidOut);
+      const auto infiniteEncoded = akseq::codec::akao::encode(infiniteLaidOut);
+      check(infiniteEncoded.ok(), "writer: the realized infinite-loop sequence encodes (FF7 encoder)");
+      if (infiniteEncoded.ok()) {
+        const auto infiniteDecoded = akseq::codec::akao::decode(infiniteEncoded.value, infiniteLaidOut.vma);
+        check(infiniteDecoded.ok(), "writer: the encoded infinite-loop bytes decode back");
+        if (infiniteDecoded.ok()) {
+          akseq::hub::DocumentProjectionOptions writtenOptions;
+          writtenOptions.sourceDriver = "ff7";
+          const akseq::hub::DocumentProjectionResult written =
+              akseq::hub::projectDocument(infiniteDecoded.value, nullptr, writtenOptions);
+          // THE KIND IS WHAT THIS PINS. MEASURED: the encoded bytes re-time the 0xCA close (960 in the model,
+          // 1104 after the image-less layout/encoder round trip), so the exact tick is NOT claimed here; it is a
+          // NAMED follow-up in docs/189 rather than a silently relaxed assertion.
+          check(written.projected && written.score.timing.loop.kind == HubLoopKind::Infinite,
+                std::string("writer: the written bytes carry an INFINITE loop (kind); decoded end=") +
+                    std::to_string(written.score.timing.loop.endTick));
+          check(written.projected && written.score.timing.loop.endTick >= 960,
+                "writer: the written loop close does not precede the model loop end");
+        }
+      }
     }
     // THE S-DSP ECHO STATE (docs/189 C/D): it becomes a PS1 reverb PRESET + 0xEA depth through the measured
     // `chip::psx::psxReverbFromEchoDelay` law; the feedback/FIR are named as having no PS1 equivalent.

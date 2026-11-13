@@ -1232,6 +1232,20 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `60C2DB69207816B3138516988AA514D55D70C48D9646D74127094F81F5F9615C`; packaged exe verified by `--selftest-n64` PASS
   and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 23:00 — C/D: image-less loop bookkeeping + a BYTE-LEVEL infinite-loop check that found and NAMED a
+  re-timing boundary.** `realizePsxSequence` now also fills the model’s IMAGE-LESS loop bookkeeping for a realized loop —
+  `Track::loops`, `Track::loopPoint`, `Track::loopEnd` set to the INDEX values the model convention requires
+  (`layoutImageLessSequence` converts them to the byte offsets the encoder/player compare against), agreeing with the
+  inline `0xC8`/`0xC9`/`0xCA` events; without it the FF7 writer’s layout path disagreed with the events. A **new
+  byte-level test** drives the realized infinite-loop model through the real FF7 encoder
+  (`layoutImageLessSequence` → `codec::akao::encode` → `codec::akao::decode` → project) and proves the written bytes
+  carry an **INFINITE** loop. **That test found a real boundary, named rather than smoothed over:** the model puts the
+  `0xCA` close at tick **960**, but after the image-less layout/encoder round trip the decoded close lands at tick
+  **1104** (a 144-tick shift — the accumulated note span). The loop **KIND survives exactly**; the exact tick does
+  **not**, so the test asserts the kind and only that the close does not precede the model loop end, and the discrepancy
+  is recorded here as the follow-up (not claimed as exact). **Measured:** hub_planner **239/239**; full rebuild exit 0
+  with zero warnings; gate **103/103**; selftests 20/20.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,
