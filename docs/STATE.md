@@ -8,6 +8,20 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-13 (overnight window): the central-format playback rework is IN PROGRESS.** The owner's 2026-11-12
+direction — "everything outputting through a playstation layer is bad. because it should be using a central format
+and then relaying to the output drivers which are not all playstation" — is design-of-record in
+[docs/189](189-central-format-playback-design-2026-11-13.md), with docs/188 as the mechanism confirmation and
+docs/158 §158.9 restating the hub decision. Landed and pushed so far: docs/189 + §158.9 (`82aabd1b`), **P0a**
+`config::PlaybackProfile` + `runningPlaybackFor` declared-vs-running (`7758db30`), **P0b** the Song Info memory
+card answering "whose number is this?" with the named PS1 SPU fallback (`ac157e94`), **P0c** the ARAM limit and
+pane/report labels taken from the running playback engine (`65203ad9`). The visible interim state is deliberate and
+named: an SFC/N64/IT target session shows the PS1 SPU **fallback's** real 512 KiB labelled "PS1 SPU" (with the
+declared engine beside it in Song Info) until that engine's renderer exists (P3/P5). Affected checks green:
+`gate_song_info` (new ff4/N64 playback-unit assertions), `ffx_hardening`, `driver_registry`,
+`player_dynamic_alloc`; the app rebuilt and an ARAM-pane screenshot inspected. **Next: P1, the `play::Renderer`
+boundary** (docs/189 §189.5/§189.7).
+
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9>; archive `8Cetra-0.8.9-win64.zip`, 24.2 MB, sha256
