@@ -797,6 +797,21 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `7E891CDE2127805E618A2FFE327B86B65244E54543284E047BB89BBBC06BA079`; packaged exe verified by `--selftest-n64`
   PASS (carrier line) and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 09:55 — item B, the rack wiring: the SHIPPED effect-tab DELETE now goes through the hub edit + differential
+  bake for projected families.** `MainWindow::deleteEffectThroughHub` routes the shipped `deleteEffectFromTrack`
+  handler (the same function the + button's delete dialog calls) through the docs/158 D158-4 seam for Volume, Pan and
+  the per-track echo/reverb send (`ReverbDepth`): edit the HUB with `hub::removeControlFamily` → bake the difference back
+  into the native source-byte commands with the UNEDITED projection as the differential base → install the baked
+  document → force the carrier to re-project. Every other family keeps the dialect-vocabulary path (limits named in the
+  bake header). **Measured through the gate on the real SMRPG (Suzuki) document:** `hub delete: track 0 Volume
+  inUse 1->0 hub <hub: projected 8 track(s), 188 note(s) from 'smrpg' …>` — tab gone, native volume commands gone
+  through the bake, carrier re-projected. This is the first EDIT of an opened song that runs hub-first; the native
+  anchor still feeds the writer, byte-exact for unedited songs (the differential identity is pinned by test). **Evidence:**
+  `gate_song_info` **92/92 PASS**, `selftests_all` 20/20 PASS, build exit 0 with zero ui warnings. **NOT done, named:**
+  effect-tab ADD, value edits inside an existing lane, and undo recording HUB state (undo today restores the native
+  document and the carrier re-projects from it); the mixer/knob edits still edit the native model directly.
+  **Next: effect ADD through the hub, or undo recording hub state; then a writer consuming the planned score.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

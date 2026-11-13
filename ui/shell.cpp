@@ -6299,6 +6299,46 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str(), std::move(shifts));
 }
 
+bool MainWindow::deleteEffectThroughHub(int track, akseq::edit::EffectKind kind) {
+  // THE HUB-FIRST DELETE (docs/158 D158-4): the tab deletion is a HUB edit, and the differential bake writes the
+  // difference back into the native dialect. Only the families the Phase-1 projection carries are routed here (volume,
+  // pan, the per-track echo/reverb send); every other family keeps the dialect-vocabulary path, whose limits are named.
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
+  if (track < 0 || track >= static_cast<int>(sessionHubScore_.tracks.size())) return false;
+  if (seq_.driver != akseq::codec::akao::SourceDriver::NinSnes &&
+      seq_.driver != akseq::codec::akao::SourceDriver::SuzukiSnes) {
+    return false;
+  }
+  std::optional<akseq::hub::HubLevelParam> family;
+  switch (kind) {
+    case akseq::edit::EffectKind::Volume:
+      family = akseq::hub::HubLevelParam::Volume;
+      break;
+    case akseq::edit::EffectKind::Pan:
+      family = akseq::hub::HubLevelParam::Pan;
+      break;
+    case akseq::edit::EffectKind::ReverbDepth:
+      family = akseq::hub::HubLevelParam::ReverbSend;
+      break;
+    default:
+      return false;
+  }
+  akseq::hub::HubScore edited = sessionHubScore_;
+  const std::size_t removedPoints = akseq::hub::removeControlFamily(edited, track, *family);
+  if (removedPoints == 0) return false;  // the hub does not carry this lane: the dialect path is the honest one
+  codec::akao::Sequence cooked = seq_;
+  const akseq::hub::EffectBakeResult baked =
+      akseq::hub::bakeSourceByteEffects(cooked, edited, sessionHubScore_);
+  if (!baked.ok) return false;
+  if (baked.removedEvents == 0 && baked.rewrittenEvents == 0 && !baked.echoChanged) return false;
+  seq_ = std::move(cooked);
+  // FORCE THE NEXT REFRESH TO RE-PROJECT: the edited hub is already the session state, and refreshFromModel re-derives
+  // it from the baked native document (so the carrier and the document cannot disagree after the edit).
+  sessionHubSignature_ = 0;
+  applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
+  return true;
+}
+
 void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) {
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   const QString effectName = effectDisplayName(kind, effectNameFamily());
@@ -6313,6 +6353,9 @@ void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) 
       }
       return;
     }
+    // HUB-FIRST for the families the projection carries and the differential bake can write back; the dialect path
+    // below stays the fallback (and its limits are named in the bake header).
+    if (deleteEffectThroughHub(track, kind)) return;
     auto result = akseq::edit::deleteSourceEffect(seq_, static_cast<std::size_t>(track), kind);
     if (!result.ok()) {
       statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", result.detail}}));
@@ -6860,6 +6903,36 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.pitchMismatches)
       .arg(equivalence.durationMismatches)
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
+QString MainWindow::hubEffectDeleteReportForCheck() {
+  if (seq_.tracks.empty()) return QStringLiteral("<none>");
+  const auto mappable = [](akseq::edit::EffectKind kind) {
+    return kind == akseq::edit::EffectKind::Volume || kind == akseq::edit::EffectKind::Pan ||
+           kind == akseq::edit::EffectKind::ReverbDepth;
+  };
+  for (int track = 0; track < static_cast<int>(seq_.tracks.size()); ++track) {
+    for (const akseq::edit::EffectRackEntry& row :
+         akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track), noteVelocities())) {
+      if (!row.inUse || !mappable(row.kind)) continue;
+      const QString hubBefore = sessionHubReportForCheck();
+      deleteEffectFromTrack(track, row.kind);
+      QCoreApplication::processEvents();
+      bool inUseAfter = false;
+      for (const akseq::edit::EffectRackEntry& after :
+           akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track), noteVelocities())) {
+        if (after.kind == row.kind) inUseAfter = after.inUse;
+      }
+      const QString hubAfter = sessionHubReportForCheck();
+      return QStringLiteral("hub delete: track %1 %2 inUse %3->%4 hub <%5> -> <%6>")
+          .arg(track)
+          .arg(effectDisplayName(row.kind, effectNameFamily()))
+          .arg(1)
+          .arg(inUseAfter ? 1 : 0)
+          .arg(hubBefore.left(100), hubAfter.left(100));
+    }
+  }
+  return QStringLiteral("<none>");
 }
 
 QString MainWindow::sessionHubEffectBakeReportForCheck() {

@@ -1338,6 +1338,10 @@ class MainWindow : public QMainWindow {
   // edited bake (must change native events), so the hub-edit pipeline is proven in the shipping binary before the UI
   // tabs are wired to it.
   QString sessionHubEffectBakeReportForCheck();
+  // DRIVE THE SHIPPED DELETE HANDLER on an effect tab an open source-byte song uses, and report whether the deletion
+  // removed the tab AND whether the hub carrier re-projected afterwards (docs/158 D158-4: the edit is a hub edit, the
+  // native commands follow). "<none>" when the document has no mappable in-use tab.
+  QString hubEffectDeleteReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
@@ -1822,6 +1826,10 @@ class MainWindow : public QMainWindow {
   void applySessionSystemMode(int mode);
   void addEffectToTrack(int track, akseq::edit::EffectKind kind);
   void deleteEffectFromTrack(int track, akseq::edit::EffectKind kind);
+  // THE HUB-FIRST DELETE for the families the hub projects and the differential bake can write back (docs/158
+  // D158-4, docs/159 increment 3). Returns true when it applied the deletion; false means the caller should use the
+  // dialect-vocabulary path (the family is not projected, or the hub lane was absent).
+  bool deleteEffectThroughHub(int track, akseq::edit::EffectKind kind);
   // IS THIS FOLDER-SHEET ROW THE LOADED SONG? A `.spc` row compares the file it came from, everything else
   // compares the display path, which for a PSF IS the file.
   [[nodiscard]] bool isFolderRowCurrent(const std::filesystem::path& path) const;

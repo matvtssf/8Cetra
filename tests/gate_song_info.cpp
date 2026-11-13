@@ -249,6 +249,16 @@ int main(int argc, char** argv) {
         "B: the hub-edit -> same-driver effect bake seam works on the open document (no-op unedited, changed edited)",
         bakeReport.toStdString());
     }
+    // THE SHIPPED DELETE HANDLER, HUB-FIRST (docs/158 D158-4, docs/159 increment 3): deleting an in-use effect tab on
+    // a source-byte document must remove the tab, change the native commands through the differential bake, and the hub
+    // carrier must re-project afterwards - the edit is a hub edit, the native dialect follows.
+    {
+      const QString hubDelete = window.hubEffectDeleteReportForCheck();
+      std::printf("  B hub delete: %s\n", qPrintable(hubDelete));
+      check(contains(hubDelete, "inUse 1->0") && contains(hubDelete, "projected") &&
+                !contains(hubDelete, "FAIL"),
+            "B: deleting an effect tab goes through the hub edit and re-projects the carrier", hubDelete.toStdString());
+    }
     // THE PLAN ON A REAL DOCUMENT: the SMRPG .spc is the source-byte (Suzuki) family, so this exercises the
     // song's own notes through the source-byte adapter -> hub -> scheduleFromHub (docs/189 P2e). The falsifier is
     // a plan that stops reaching the notes or fails validation. Only the SUMMARY line is inspected for the note
