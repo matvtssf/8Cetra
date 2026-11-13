@@ -23939,20 +23939,38 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       }
     }
     // ROW NUMBER != SEQUENCE SLOT. The Songs tab indexes ROWS, but the importer indexes the set's
-    // Sequence blobs, and for a USF catalogue the two diverge (measured: row 6 "08 Item Catch" is sequence
+    // Sequence blobs, and for a USF catalogue the two diverge (measured: the "08 Item Catch" row is sequence
     // 34). The user's report 2026-11-10 ("Item Catch ... pieces of the Hyrule Field") was the preview
     // passing the row; this pins the mapping the preview now uses, on the real fixture.
-    if (std::string(folder.name) == "Zelda64N64" && loaded.value.songs.size() > 6) {
-      const akseq::ui::N64SongEntry& rowSix = loaded.value.songs[6];
-      const bool namesItemCatch = rowSix.title.find("Item Catch") != std::string::npos;
-      const bool divergent = rowSix.sequenceIndex != 6;
-      if (namesItemCatch && divergent) {
-        out.push_back("Folder row 6 = '" + rowSix.title + "' -> sequence " +
-                      std::to_string(rowSix.sequenceIndex) +
-                      " (the preview/open paths must import this field, not the row)");
+    //
+    // THE ROW IS FOUND BY TITLE, NOT BY A HARD-CODED INDEX. The 2026-11-12 USF round (docs/186) made this
+    // folder list its 109th song ("06 Kokiri Forest": the sparse rip lacks its bytes and its sequence now
+    // comes from the companion ROM), so a fixed index 6 became "07 Open Treasure Box" and this pin failed
+    // while the fact it protects was still true. Title lookup keeps the assertion exact and immune to the
+    // folder's legitimate row-count changes (the fixture folder is user data).
+    if (std::string(folder.name) == "Zelda64N64" && loaded.value.songs.size() > 1) {
+      std::size_t itemCatchRow = loaded.value.songs.size();
+      for (std::size_t row = 0; row < loaded.value.songs.size(); ++row) {
+        if (loaded.value.songs[row].title.find("Item Catch") != std::string::npos) {
+          itemCatchRow = row;
+          break;
+        }
+      }
+      if (itemCatchRow >= loaded.value.songs.size()) {
+        out.push_back("Folder: Zelda64N64 offers no 'Item Catch' row in this fixture set, so the row/slot "
+                      "divergence pin is SKIPPED (a fixture difference, not a product one)");
       } else {
-        out.push_back("FAIL: Zelda64 row 6 should be 'Item Catch' at a sequence slot other than 6, got '" +
-                      rowSix.title + "' -> " + std::to_string(rowSix.sequenceIndex));
+        const akseq::ui::N64SongEntry& row = loaded.value.songs[itemCatchRow];
+        const bool divergent = row.sequenceIndex != static_cast<int>(itemCatchRow);
+        if (divergent) {
+          out.push_back("Folder row " + std::to_string(itemCatchRow) + " = '" + row.title + "' -> sequence " +
+                        std::to_string(row.sequenceIndex) +
+                        " (the preview/open paths must import this field, not the row)");
+        } else {
+          out.push_back("FAIL: the 'Item Catch' row sits at sequence slot " +
+                        std::to_string(row.sequenceIndex) +
+                        ", the same number as its row, so this set cannot distinguish row from slot");
+        }
       }
       // THE OPEN BODY MUST RAISE THE PICKER (user report 2026-11-10, twice: "opening a folder for MiniUSF
       // and opening a rom doesn't open the open preview modal"). `openN64Rom` is the one body the File card
