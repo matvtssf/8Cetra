@@ -1,5 +1,12 @@
 # 84 — Writing an input or output driver for 8Cetra
 
+> **SUPERSEDED by [185](185-driver-kit.md) and [driver-kit/](driver-kit/) (2026-11-12).** This file is kept as
+> history and must not be maintained: it predates the release-ordered catalogue row, the platform-name/group
+> build laws, the locale-key step, the driver-status/STATE documentation step and the neutral-hub adapter
+> rule, and it enumerates 3 of today's 5 `InputKind`s and 4 of 7 `OutputForm`s. Read 185 instead. The one
+> part this file still states that 185 repeats: the contract is a pure function of bytes, and the canonical
+> model is the FF7-shaped `Sequence` plus `AkaoBank`.
+
 This is the contributor guide for the plugin contract in `core/include/akseq/driver/driver.h`. It is
 written for someone who wants to add a music system this build does not read — the user's own list:
 Game Boy Advance AKAO, the PlayStation versions of FF5/FF6, FF Origins, the DS versions of FF3/FF4 — or a

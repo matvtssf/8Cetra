@@ -296,13 +296,20 @@ class OutputDriver {
 };
 
 // WHETHER THE DRIVER'S HARDWARE HAS A REVERB UNIT PLAYBACK CAN ROUTE INTO. The PlayStation families
-// carry the SPU reverb (SPU2 on the PS2 rows) and the SNES families the S-DSP echo; the module driver
-// (`it`) and the NDS rows have no reverb hardware at all, so their songs must play dry whatever the
-// model carries — no 0xC2 send may reach a unit that does not exist (the user's 2026-11-06 item:
-// "remove reverb playback for output drivers that doesn't support it"). The law lives HERE rather than
-// in the shell because it is a hardware fact of the driver, the one place every caller agrees on.
+// carry the SPU reverb (SPU2 on the PS2 rows), the SNES families the S-DSP echo, and the N64 engine its
+// simulated reverb (docs/171); the module driver (`it`) and the NDS rows have no reverb hardware at all, so
+// their songs must play dry whatever the model carries — no 0xC2 send may reach a unit that does not exist
+// (the user's 2026-11-06 item: "remove reverb playback for output drivers that doesn't support it").
+//
+// THE LAW IS CATALOGUE DATA SINCE 2026-11-12 (docs/185 §185.7 G-2): `config::MusicSystemDriver::reverbHardware`.
+// It used to be an id chain HERE, which a driver registered through the plugin API could never join — the
+// second-class treatment the driver kit's standards S-08 exists to make impossible. This function stays the
+// one accessor, so no caller has to know whether the answer came from a row or a default; an id with no
+// catalogue row keeps the historical permissive answer (true — "has not declared otherwise"), exactly what
+// the old chain answered for an id it did not know.
 [[nodiscard]] inline bool driverSupportsReverb(std::string_view id) noexcept {
-  return !(id == "it" || id == "nds" || id == "ctds" || id == "ff3ds" || id == "ff4ds");
+  const config::MusicSystemDriver* row = config::driverById(id);
+  return row == nullptr ? true : row->reverbHardware;
 }
 
 }  // namespace akseq::driver

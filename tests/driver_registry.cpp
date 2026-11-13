@@ -564,6 +564,60 @@ int main() {
       }
     }
   }
+  // --- THE LAWS ARE CATALOGUE DATA (2026-11-12, docs/185 §185.7 G-2) --------------------------
+  //
+  // `driverSupportsReverb` and `isSnesWriterDriverId` were id chains until this round. A chain is a list a
+  // driver registered through the plugin API cannot join — the second-class treatment the driver kit's
+  // standards S-08 forbids — and worse, it is a second copy of a fact the catalogue row already states.
+  // Both now read the row, and this block pins that the row and the accessor agree for EVERY row: a row
+  // edited without the other is exactly the drift docs/177 measured (six writers whose family predicate
+  // had fallen behind the catalogue, so their export wrote no file at all).
+  std::size_t lawRowsChecked = 0;
+  for (const MusicSystemDriver& driver : drivers()) {
+    ++lawRowsChecked;
+    const std::string id(driver.id);
+    if (isSnesWriterDriverId(id) != driver.writesSpcSnapshot) {
+      std::printf("  FAIL  driver '%s': isSnesWriterDriverId() disagrees with writesSpcSnapshot (%s)\n",
+                  id.c_str(), driver.writesSpcSnapshot ? "true" : "false");
+      ++failures;
+    }
+    if (akseq::driver::driverSupportsReverb(id) != driver.reverbHardware) {
+      std::printf("  FAIL  driver '%s': driverSupportsReverb() disagrees with reverbHardware (%s)\n",
+                  id.c_str(), driver.reverbHardware ? "true" : "false");
+      ++failures;
+    }
+    // The flag describes a REAL writer: a row that claims the snapshot form must register one.
+    if (driver.writesSpcSnapshot && akseq::driver::outputDriverById(driver.id) == nullptr) {
+      std::printf("  FAIL  driver '%s' claims writesSpcSnapshot but registers no output driver\n",
+                  id.c_str());
+      ++failures;
+    }
+  }
+  Check(lawRowsChecked == drivers().size() && lawRowsChecked > 0,
+        "every catalogue row agrees with both accessors (checked above, one failure each)");
+
+  // A PENDING writer stub is registered so the same-id target rule resolves (lufia1/lufia2 today), but it
+  // does not emit a `.spc` yet, so it must NOT claim the writer flag — the field's own rule is that it
+  // describes the output, not the ambition.
+  Check(!isSnesWriterDriverId("lufia1") && !isSnesWriterDriverId("lufia2"),
+        "a pending .spc writer stub does not claim writesSpcSnapshot");
+
+  // The reverb law is the hardware fact (the user's "remove reverb playback for output drivers that
+  // doesn't support it"): dry hardware answers false, the echo/reverb hardware answers true, and an id
+  // with no catalogue row keeps the historical permissive answer so a plugin is not silently muted.
+  Check(!akseq::driver::driverSupportsReverb("it") &&
+            !akseq::driver::driverSupportsReverb("nds") &&
+            !akseq::driver::driverSupportsReverb("ctds") &&
+            !akseq::driver::driverSupportsReverb("ff3ds") &&
+            !akseq::driver::driverSupportsReverb("ff4ds"),
+        "the module driver and the four NDS rows play dry (no reverb unit)");
+  Check(akseq::driver::driverSupportsReverb("ff4") &&
+            akseq::driver::driverSupportsReverb("ffx") &&
+            akseq::driver::driverSupportsReverb("n64"),
+        "the S-DSP echo, the SPU2 reverb and the N64 engine reverb are reverb hardware");
+  Check(akseq::driver::driverSupportsReverb("a-driver-with-no-catalogue-row"),
+        "an id with no catalogue row keeps the historical permissive reverb answer");
+
   // `isSdspHardwareVersion` is the HARDWARE question the effect vocabulary and the pitch policy ask:
   // it must include the non-AKAO SPC700 engines (N-SPC docs/132, Suzuki docs/134) that the AKAO family
   // predicate deliberately answers None for.

@@ -417,6 +417,37 @@ struct MusicSystemDriver {
   // VERSION_3_2 are the only two in this registry). Everything else is `false`, and
   // `multisampleClaimsAreHonest` below makes a row that claims it outside that range a BUILD ERROR.
   bool multisample = false;
+
+  // =========================================================================
+  // THE LAWS THAT USED TO BE ID CHAINS — the two facts a user-written driver could not declare
+  // =========================================================================
+  //
+  // Both were `id == "…"` lists inside shared paths until 2026-11-12 (docs/185 §185.7 G-2). That is the
+  // mechanism by which a driver someone else wrote becomes second-class: it cannot join a list it does
+  // not own, so the shared path either misses it or has to be edited for it. Both are facts about the
+  // DRIVER, so they are catalogue data here and the shared paths ask this row:
+  //
+  //   * `reverbHardware` — does this hardware have a reverb/echo unit playback may route into? Read by
+  //     `driver::driverSupportsReverb` (driver.h), which the Player, the mapping modal and the Song Info
+  //     pane use. False means "play this session dry": no 0xC2 send may reach a unit that does not exist
+  //     (the user's 2026-11-06 item). The PS1 SPU, PS2 SPU2, S-DSP echo, the N64 engine's simulated
+  //     reverb and the default rows answer true; the module driver (`it`) and the four NDS rows answer
+  //     false.
+  //
+  //   * `writesSpcSnapshot` — does this id own a REAL `.spc` output writer (`OutputForm::SpcSnapshot`)?
+  //     Read by `isSnesWriterDriverId` below (the export dispatch, the export modal's SPC label, the
+  //     SNES→SNES bank rules). A PENDING writer stub — registered so the same-id target rule resolves,
+  //     like `lufia1`/`lufia2` today — must leave this FALSE until it emits real bytes: the flag
+  //     describes the writer's OUTPUT, not the row's ambition (docs/185 §185.7 G-1's "pending stub"
+  //     rule).
+  //
+  // THE RUNTIME ANSWER FOR AN UNKNOWN ID IS THE HISTORICAL DEFAULT, not a crash and not a guess: an id
+  // with no catalogue row (a driver registered through the plugin API without a row) keeps the
+  // permissive answer — reverb yes, SPC writer no — exactly what the old id chains answered for an id
+  // they did not know. A row that wants to claim an SNES writer without being one fails
+  // `tests/driver_registry.cpp`.
+  bool reverbHardware = true;
+  bool writesSpcSnapshot = false;
 };
 
 // THE REGISTRY, IN RELEASE ORDER — the order every picker shows.
@@ -470,10 +501,10 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // header is eight pointers and nothing more). The family's other two rows sit at their own
     // release dates below (ActRaiser 1990-12-16, ActRaiser 2 1993-10-29).
     {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1990-11-21
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1990-11-21
 
     {"actraiser", "driver.title.actraiser", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1990-12-16
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1990-12-16
 
     // FF4, FF5 AND FF6 WERE MISSING ENTIRELY. The user: "Where's FF4 5 and 6's listings?" — the list jumped
     // from the NES line (FF1-3) to the PlayStation one (FF7-9), which is not a line at all: FF4, FF5 and FF6
@@ -501,7 +532,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // tracks to any of the PlayStation engine's 24 voices, which is exactly what the user heard and saw. The
     // row is data the Player reads, so the value must say what the hardware does.
     {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1991-07-19
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1991-07-19
 
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
@@ -528,7 +559,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // "SNES AKAO V1/V3/V4" at each site -- which is exactly how an FF5 ROM came to read "SNES AKAO V1".
     // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7."
     {"ff5", "driver.title.ff5", AkaoVersion::SnesV3, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1992-12-06
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1992-12-06
 
     // LUFIA & THE FORTRESS OF DOOM / LUFIA II — the Neverland SPC700 drivers (2026-11-11, docs/179).
     // One AkaoVersion for both (LufiaSnes); the rows sit apart because the registry is in release
@@ -552,10 +583,10 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // rather than falling back to ff7 (the target policy: ff7 is never SD2's default). Hardware is
     // the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the V3 header is eight pointers).
     {"sd2", "driver.title.sd2", AkaoVersion::SnesV3, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-08-06
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1993-08-06
 
     {"actraiser2", "driver.title.actraiser2", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-10-29
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1993-10-29
 
     // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
     // eight SPC700 voices, 64 KiB of ARAM, and eight tracks because the V4 header is eight pointers.
@@ -571,7 +602,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // section 1). FF6 and FF5 keep their own enumerators, so a comparison across the two families is not
     // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1994-04-02
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1994-04-02
 
     {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-02-24
@@ -588,14 +619,14 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // source keeps its own row untouched. The hardware numbers are FF6's because the hardware is the same
     // SPC700: eight voices, 64 KiB of ARAM, and eight tracks (the V4 header is eight pointers).
     {"ct", "driver.title.ct", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-03-11
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-03-11
 
     // SUZUKI SNES FAMILY — Seiken Densetsu 3, Super Mario RPG, Bahamut Lagoon (2026-10-23,
     // docs/134). One decoder, three game ids because the id is what the Song List and the default
     // output target talk about. `Current` for sd3/smrpg (corpora present and playable); bahamut is
     // registered when its fixtures land. Pending writer stubs keep each game targeting itself.
     {"sd3", "driver.title.sd3", AkaoVersion::SuzukiSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-09-30
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-09-30
 
     // RADICAL DREAMERS — AKAO SNES V4 with the `BSGAME` minor version (2026-10-24, docs/137). The id is
     // `rd` because that is the game's own music-system name in this build, in the Song List and in the
@@ -610,10 +641,10 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // tracks (the V4 header is eight pointers). `Current` because this round imports and plays its 24
     // snapshot fixtures and writes its own `.spc`.
     {"rd", "driver.title.rd", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-02-03
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1996-02-03
 
     {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-03-09
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1996-03-09
 
     // =============================================================================================
     // PLAYSTATION
@@ -737,13 +768,13 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // DS mechanism (the DS envelope is hardware ADSR per channel, and its "modulation" is a driver-
     // software LFO, docs/121 §4).
     {"ff3ds", "driver.title.ff3ds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2006-08-24
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false, false},  // released 2006-08-24
 
     {"ff4ds", "driver.title.ff4ds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2007-12-20
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false, false},  // released 2007-12-20
 
     {"ctds", "driver.title.ctds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2008-11-20
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false, false},  // released 2008-11-20
 
     // THE GENERAL NITRO ROW: a standard SDAT/SSEQ/SBNK archive whose game the build cannot identify from
     // its SYMB names. The format is fully supported (the decoder is structural), so refusing the file
@@ -751,7 +782,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // identified. It exists so `runningDriver()` reports the NDS hardware instead of falling through to
     // FF7's PlayStation figures, exactly the reason the named rows exist.
     {"nds", "driver.title.nds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false, false},
 
     // =============================================================================================
     // PC — Impulse Tracker, a software mixer rather than console hardware
@@ -785,7 +816,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // key map is a transpose table, not a key-split multisample. The registry's compile-time checks
     // therefore cannot let an AKAO capability claim leak out of this row.
     {"it", "driver.title.it", AkaoVersion::ImpulseTracker, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {64, 512u * 1024u, 64}, false, false},
+     ChannelAllocation::LowestPriority, {64, 512u * 1024u, 64}, false, false, false, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
@@ -914,10 +945,18 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 // "ff5psx"/"ff6psx") are PlayStation systems whose SOURCE is a SNES game — they must not be treated
 // as SNES writers. The id is the writer's own identity, and every id here registers a writer whose
 // `encode` returns `OutputForm::SpcSnapshot`.
+//
+// THE LIST IS DATA NOW (2026-11-12, docs/185 §185.7 G-2). It used to be an eleven-way id chain here, which
+// meant a driver added through the plugin API could never be treated as an SPC writer without editing this
+// header — the second-class treatment the driver kit's standards S-08 exists to make impossible. The fact is
+// `MusicSystemDriver::writesSpcSnapshot`; this function is now the one place that asks the row, and the
+// registry test pins that the flag and the predicate agree for every row. Keep this the only place — a
+// second copy of this list is the drift docs/177 measured.
 [[nodiscard]] constexpr bool isSnesWriterDriverId(std::string_view id) noexcept {
-  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd" ||
-         id == "actraiser" || id == "actraiser2" || id == "smw" ||
-         id == "sd2" || id == "sd3" || id == "smrpg";
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (driver.id == id) return driver.writesSpcSnapshot;
+  }
+  return false;
 }
 
 // The AKAO version's own name, for a provenance line in the UI. Untranslated, like an error code:
