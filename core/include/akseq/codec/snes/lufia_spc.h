@@ -35,7 +35,14 @@ struct LufiaProbe {
   std::uint16_t loadSongAram = 0;    // $16C3/$16B1 (L1) or $356E (L2)
   std::uint16_t instrTableAram = 0;  // $6100 (L1) or $08D2 (L2)
   std::uint16_t percTableAram = 0;   // $1F62 (L1) or $3C10 (L2)
+  std::uint16_t firPresetTableAram = 0;  // $1F25 (L1) or $3FDD (L2)
   std::uint16_t dirPage = 0;         // DSP $5D << 8
+  // "27 Underground Market.spc" is the one corpus snapshot whose WHOLE driver image (code, call targets and
+  // every data table) was relocated 0x12 bytes lower in ARAM - its load-song entry is $16B1, its
+  // instrument/percussion/FIR tables are at -0x12, while the `SFC` header, the playlists and the driver's
+  // absolute RAM variables ($02xx/$03xx) stay put (docs/183 section 7 item 7). The negative value is the
+  // delta applied to the driver-table bases.
+  std::int16_t driverShift = 0;
 };
 
 // Probe 64 KiB ARAM (0x10000 bytes). Optionally pass 128-byte DSP registers to populate `dirPage`.

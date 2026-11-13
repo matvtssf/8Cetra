@@ -16,6 +16,7 @@ constexpr std::uint16_t kL2HeaderAddr = 0x4400;
 constexpr std::uint16_t kL1InstrTable = 0x6100;
 constexpr std::uint16_t kL2InstrTable = 0x08D2;
 constexpr std::uint16_t kL1PercTable = 0x1F62;
+constexpr std::uint16_t kL1FirPresetTable = 0x1F25;
 constexpr std::uint16_t kL2PercTable = 0x3C10;
 
 std::uint16_t readLe16(std::span<const std::uint8_t> buf, std::size_t off) noexcept {
@@ -137,13 +138,25 @@ LufiaProbe probeLufiaSpc(std::span<const std::uint8_t> aram,
     out.isLufia = true;
     out.version = LufiaVersion::Lufia1;
     out.seqHeaderAram = kL1HeaderAddr;
-    out.instrTableAram = kL1InstrTable;
-    out.percTableAram = kL1PercTable;
+    out.firPresetTableAram = kL1FirPresetTable;
     if (aram[0x16C3] == 0x8F || aram[0x16C3] == 0xE5 || aram[0x16C3] == 0xCD) {
       out.loadSongAram = 0x16C3;
     } else {
+      // THE RELOCATED DRIVER IMAGE (docs/183 section 7 item 7): "27 Underground Market.spc" runs the same
+      // code and tables 0x12 bytes lower in ARAM. Every $1Fxx driver table base moves; the SFC header, the
+      // playlists, the instrument table at $6100 and the driver's RAM variables do not. The relocated
+      // loader's first byte ($16B1 = $8F, `MOV $08,#$10`) is the signature; a snapshot with neither marker
+      // keeps the standard bases (a synthetic image has no driver bytes at all).
       out.loadSongAram = 0x16B1;
+      if (aram[0x16B1] == 0x8F) out.driverShift = -0x12;
     }
+    // THE RELOCATED TABLES, MEASURED IN "27 Underground Market.spc": the percussion/pitch/KON/FIR tables in
+    // the driver's $1Fxx data region move -0x12, but the instrument table at $6100 and the driver's absolute
+    // RAM variables ($02xx/$03xx) do NOT - the relocated code still loads `ADC #$61` (address $1ED4 in that
+    // snapshot), and its echo-init block writes the same $039x addresses (docs/183 section 7 item 7).
+    out.instrTableAram = kL1InstrTable;
+    out.percTableAram = static_cast<std::uint16_t>(kL1PercTable + out.driverShift);
+    out.firPresetTableAram = static_cast<std::uint16_t>(kL1FirPresetTable + out.driverShift);
     out.dirPage = dsp.size() >= 0x5E ? static_cast<std::uint16_t>(dsp[0x5D] << 8) : 0x0400;
     return out;
   }
@@ -156,6 +169,7 @@ LufiaProbe probeLufiaSpc(std::span<const std::uint8_t> aram,
     out.loadSongAram = 0x356E;
     out.instrTableAram = kL2InstrTable;
     out.percTableAram = kL2PercTable;
+    out.firPresetTableAram = 0x3FDD;  // $356E's load routine installs preset 0 from here ($3FC2)
     out.dirPage = dsp.size() >= 0x5E ? static_cast<std::uint16_t>(dsp[0x5D] << 8) : 0x0500;
     return out;
   }
@@ -229,20 +243,64 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
   seq.offset = hdr;
   seq.tracks.resize(8);
 
-  if (dsp.size() >= 0x80) {
+  // ---- THE SONG'S ECHO STATE COMES FROM THE DRIVER'S OWN SHADOWS, NOT FROM THE CAPTURED DSP REGISTERS --------
+  //
+  // A Lufia `.spc` snapshot is taken as the song starts: the captured 128-byte S-DSP block is what the DRIVER'S
+  // LOAD ROUTINE left behind, and the echo service has not run yet. Measured across the whole corpus, the
+  // captured EON/EVOL registers are 0 in 30+ of the 35 Lufia 1 snapshots and EVOL is 0 in 60+ of the 63 Lufia 2
+  // ones, while the ARAM shadows below hold the state the driver installs within a few ticks. Decoding the DSP
+  // registers therefore dropped the echo entirely (the user's "echo is missing on Lufia 1" / Lufia 2's driver
+  // settings never reaching playback).
+  //
+  // Lufia 1 (init $16A5-$16C2, echo service $1FAD): $0390 MVOL, $0392/$0393 EVOL L/R, $039A EON (init 0xFF with
+  // every header entry whose bit 7 is set - the percussion tracks AND the disabled 0xFF slots - cleared via the
+  // $1F99 bit table), $039B EFB, $039D EDL, $039E FLG, $03A3 FIR preset; the four 8-tap presets are at $1F25.
+  // Lufia 2 (load song $356E, per-track init $3F30, echo reset $42C4, service $40C2): $08C3 MVOL, $08C5/$08C6
+  // EVOL L/R (already `arg * MVOL / 128`), $08C8 EFB, $08C9 EDL (header +$19 at load), $08C7 FIR preset (table
+  // $3FDD, same bytes as Lufia 1's), $08CE FLG, EON = `$A3 & $A7` for the eight music tracks ($A4 is the SFX
+  // half), and the service scales EVOL by `$08CA/256`.
+  static constexpr std::uint16_t kL2FirPresetTable = 0x3FDD;
+  const std::uint16_t firTableAram = probe.firPresetTableAram != 0
+                                         ? probe.firPresetTableAram
+                                         : (isL2 ? kL2FirPresetTable : kL1FirPresetTable);
+  const auto firPreset = [&](std::uint16_t table, std::uint8_t preset) {
+    std::array<std::uint8_t, 8> taps{};
+    const std::size_t base = static_cast<std::size_t>(table) + (preset & 0x03u) * 8u;
+    for (std::size_t i = 0; i < 8 && base + i < aram.size(); ++i) taps[i] = aram[base + i];
+    return taps;
+  };
+  {
     seq.snesEcho.present = true;
-    seq.snesEcho.delay = static_cast<std::uint8_t>(dsp[0x7D] & 0x0F);
-    seq.snesEcho.feedback = dsp[0x0D];
-    seq.snesEcho.volume = static_cast<std::uint8_t>(std::min<int>(dsp[0x2C] & 0x7F, 127));
-    for (int i = 0; i < 8; ++i) seq.snesEcho.fir[i] = dsp[0x0F + i * 0x10];
-    seq.snesEcho.routingMask = dsp[0x4D];
-    seq.snesEcho.enabled = (dsp[0x6C] & 0x20) == 0;
-    seq.snesEcho.mainVolume = static_cast<std::uint8_t>(dsp[0x0C] & 0x7F);
-    seq.snesEcho.source = isL2 ? "Lufia2 S-DSP echo" : "Lufia1 S-DSP echo";
-  }
-  if (isL2 && aram[hdr + 0x19] > 0) {
-    seq.snesEcho.present = true;
-    seq.snesEcho.delay = static_cast<std::uint8_t>(aram[hdr + 0x19] & 0x0F);
+    if (isL2) {
+      const std::uint8_t mvol = static_cast<std::uint8_t>(aram[0x08C3] & 0x7F);
+      const std::uint8_t eon = static_cast<std::uint8_t>(aram[0x00A3] & aram[0x00A7]);
+      const std::uint8_t scale = aram[0x08CA];
+      const std::uint8_t evolL =
+          static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C5]) * scale) >> 8);
+      const std::uint8_t evolR =
+          static_cast<std::uint8_t>((static_cast<std::uint16_t>(aram[0x08C6]) * scale) >> 8);
+      seq.snesEcho.delay = static_cast<std::uint8_t>(aram[0x08C9] & 0x0F);
+      seq.snesEcho.feedback = aram[0x08C8];
+      seq.snesEcho.fir = firPreset(firTableAram, aram[0x08C7]);
+      seq.snesEcho.routingMask = eon;
+      seq.snesEcho.volume = static_cast<std::uint8_t>(std::min<int>(std::max(evolL, evolR), 127));
+      seq.snesEcho.mainVolume = mvol;
+      seq.snesEcho.enabled = (aram[0x08CE] & 0x20) == 0;
+      seq.snesEcho.source = "Lufia2 driver echo shadows";
+    } else {
+      const std::uint8_t eon = aram[0x039A];
+      seq.snesEcho.delay = static_cast<std::uint8_t>(aram[0x039D] & 0x0F);
+      seq.snesEcho.feedback = aram[0x039B];
+      seq.snesEcho.fir = firPreset(firTableAram, aram[0x03A3]);
+      seq.snesEcho.routingMask = eon;
+      // THE EVOL SHADOW TRAVELS EVEN WHEN NO TRACK ROUTES TO THE ECHO YET: the driver's service keeps
+      // $0392/$0393 at 0x40 and writes it the first tick an EON bit appears, so an eon_on later in the
+      // stream must find the level already in place.
+      seq.snesEcho.volume = static_cast<std::uint8_t>(aram[0x0392] & 0x7F);
+      seq.snesEcho.mainVolume = static_cast<std::uint8_t>(aram[0x0390] & 0x7F);
+      seq.snesEcho.enabled = (aram[0x039E] & 0x20) == 0;
+      seq.snesEcho.source = "Lufia1 driver echo shadows";
+    }
   }
 
   for (int tr = 0; tr < 8; ++tr) {

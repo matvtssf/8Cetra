@@ -113,6 +113,12 @@ bool sequenceCameFromSnesDriver(const Sequence& sequence) noexcept {
 
 std::vector<LevelNode> levelNodes(const Sequence& sequence, std::uint8_t track) {
   std::vector<LevelNode> nodes;
+  // NO TYPED LEVEL NODES FOR A NEVERLAND DOCUMENT. `volumeLane` below is an AKAO-opcode walk (0xA3/0xA8/
+  // 0xA9); in a Lufia stream those bytes are ordinary short notes (short notes are `0x80 | note`), so the
+  // nodes would be a fiction. The Volume page's LANE for these documents comes from the driver's own `$F1`
+  // command (effect_lanes.cpp), and it is the honest picture until a Neverland node extractor exists - an
+  // empty node list is exactly what the N-SPC pages already report.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return nodes;
   const std::vector<VolumePoint> points = volumeLane(sequence, track);
   nodes.reserve(points.size());
 

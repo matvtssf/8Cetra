@@ -207,6 +207,69 @@ enum class NinSpcDialect : std::uint8_t {
 // answers Standard and must not use it.
 [[nodiscard]] NinSpcDialect ninSpcDialectOf(const Sequence& sequence) noexcept;
 
+// ---------------------------------------------------------------------------
+// THE NEVERLAND / LUFIA DIALECT (Lufia & the Fortress of Doom, Lufia II — docs/179)
+// ---------------------------------------------------------------------------
+//
+// THE SAME DEFECT, A DIFFERENT MACHINE. A Lufia document is a `Sequence` with
+// `driver == SourceDriver::LufiaSnes` whose `Event::opcode` is the Neverland SPC700 driver's OWN stream
+// byte, not an AKAO opcode: every short note is stored as `0x80 | note`, so a short note whose note is
+// $44 (0xC4) reads as FF7 `NoiseOn` and 0xC8/0xC9 short notes read as FF7 loop markers; the driver's
+// volume/pan/detune/program commands $F1/$F2/$F6/$F7 land on FF7's OverlayVoiceOn /
+// ProgramChangeNoAttack family, which is the "Crossfade" and "Sample Offset" tabs the user reported on a
+// Neverland song. The decoder has already named each command (`Event::mnemonic` — "vol", "pan",
+// "detune", "prog", "eon_on", "tempo", ...: lufia_spc.cpp), so the walk below is keyed on the mnemonic and
+// the operands are the source bytes in `Event::raw`, exactly like the N-SPC walk above.
+//
+// THE VALUES ARE THE ONES THE BRIDGE HANDS THE PLAYER (`lufia_to_akao.cpp`, the dialect's only
+// reinterpreter; docs/179 §5):
+//   * volume — `$F1` (dur, vol) becomes model `0xA8` Expression carrying the operand. No `0xA3` Volume is
+//     emitted, so the Player's track volume stays 127 and the lane's level IS the expression. Lufia 1's
+//     driver OVERFLOWS its own `DIV $7F` on 0x7F (docs/179 §3.2), so the bridge clamps L1's 0x7F to
+//     0x7E; the lane applies the same law.
+//   * pan — `$F2` (dur, pan) becomes model `0xAA` Pan with the operand; 0x40 is the driver's centre.
+//   * echo (the SNES family's Reverb-kind tab, labelled "Echo") — the PER-TRACK EON send. The bridge
+//     emits model `0xC2`/`0xC3` from the captured EON bit at tick 0 (a track already routed) and from the
+//     stream's own `$FF 03` (on) / `$FF 04` (off). The song-level EDL/EFB/FIR (`$FF 00/01/02`) are not
+//     per-track and deliberately do NOT appear on this lane.
+//   * pitch — `$F6` (dur, detune) is a RATIO, not a semitone delta: 0x80 = 1.0x, the law is
+//     `1200*log2(det/128)` cents, measured on hardware (0x88 = +107 cents, 0x40 = -1200: docs/179 §3.2).
+//     The bridge converts it to the model's absolute `0xC0` Transpose as WHOLE SEMITONES plus a
+//     1/16-semitone fractional byte, and the Player reads exactly that pair (`case 0xC0`). THIS LANE'S
+//     UNIT IS SEMITONES (the AKAO Pitch page's own ±12 st scale), rounded to the lane's integer cell;
+//     the point's `rawValue` keeps the exact 1/16-semitone value the model carries. A PERCUSSION track
+//     gets no lane: the bridge drops `$F6` for it.
+//   * vibrato/tremolo — Lufia II's 64 Hz LFO (docs/179 §4.3). `$F0` (master LFO depth), `$FF 16`
+//     (vibrato depth) and `$FF 15` (tremolo depth) are modelled as depth steps, 0..127; a depth of 0 is
+//     the driver's own "off" (the bridge emits `0xB6` VibratoOff for an `$F0` of 0), never an invented
+//     shape. The rates (`$FF 17/18`) are NOT drawn: the model has no rate lane.
+//     BRIDGE STATUS, measured this round: `lufiaToAkao` converts `$F0` but writes its depth into
+//     `0xB4`'s SHAPE operand (player.cpp reads 0xB4 raw[2] as shape and 0xB5 as depth) and drops
+//     `$FF 15/16/17/18`. Those two bridge defects are reported to the Lead; the lane draws the depth the
+//     DRIVER commands, which is what the tab is titled.
+//   * ADSR — NOT OFFERED. Lufia 1 `$FF 0B..0E` (0x0D/0x0E are the driver's own ADSR2 bug that writes
+//     ADSR1: docs/179 §3.3) and Lufia 2 `$FF 08..0B` exist in the stream, but `lufiaToAkao` converts NONE
+//     of them. With no audio use there is no value a lane could honestly draw, so neither the ADSR tab
+//     nor an ADSR lane is ever returned for this driver. (Confirmed by reading the bridge's `$FF` switch:
+//     only 0x00..0x04 and 0x0D..0x0F are emitted.)
+//
+// THE TWO GAMES' COMMAND TABLES DIFFER — `$F0` is a delay in Lufia 1 and an LFO depth in Lufia 2, `$F4`
+// is a NOP in L1 and the tempo in L2, and the `$FF` subop numbers move (docs/179 §5). One lane value
+// depends on the version (L1's 0x7F clamp) and so does the rack row set: Lufia 1 has no LFO commands at
+// all, so its rack lists only the four effects its driver can express. The version is read off the
+// document the same way `ninSpcDialectOf` reads its dialect: the decoder has already named the commands
+// per version, so the first mnemonic only one version defines settles it (`tempo`/`lfo_depth`/
+// `trem_depth`/`vib_depth`/`adsr_sl`/`adsr_sr`/`write_07d3` are L2-only; `delay`/`adsr_sl_buggy`/
+// `adsr_sr_buggy` are L1-only), and a stream with no discriminating command falls back to the decode's
+// own header base in `Sequence::offset` ($2800 L1, $4400 L2 — docs/179 §2). No model field is added.
+//
+// WHAT IS NEVER OFFERED FOR A NEVERLAND DOCUMENT: Crossfade, SampleOffset, Slur, Legato, Sustaining,
+// Sustain, Noise, Velocity, Adsr — and the AKAO Volume/ADSR event walks are not looked for at all. A raw
+// byte equal to an FF7 opcode means nothing in this dialect; matching them is exactly the misreading the
+// user reported. The Noise commands the Neverland driver does have (`$FF 11` non-on / `$FF 12/15`
+// non-off) are deliberately not offered either: `lufiaToAkao` drops them, so the audio does not use
+// them, and the user's report says these songs do not use noise.
+
 // Defined at the foot of this header, beside the "this is not AKAO" note it deserves. Declared here
 // because a lane function takes it and a caller must be able to pass null for "no velocity extension".
 class NoteVelocities;
@@ -278,7 +341,15 @@ struct EffectLane {
 // `$F5-$F8` / `$EF-$F2`, Pitch from `$F9` + `$F1-$F3` (Standard) or `$DD` + `$EB/$EC` (Earlier) with the
 // standing transpose/tuning registers `$E9/$EA/$F4` / `$E4/$EE`. The FF7-only kinds (Crossfade,
 // Sustaining, SampleOffset, Slur, Legato, Noise, Sustain) can never appear for such a document, and the
-// Volume/ADSR/... AKAO events are not looked for. Every other driver keeps the AKAO walk byte for byte.
+// Volume/ADSR/... AKAO events are not looked for.
+//
+// For a `SourceDriver::LufiaSnes` document the lanes come from the NEVERLAND driver's own commands (see
+// the Lufia section above): Volume from `$F1`, Pan from `$F2`, Echo from the per-track EON send
+// (`$FF 03`/`$FF 04` plus the captured tick-0 routing), Pitch from `$F6` detune, and — Lufia II only —
+// Vibrato from `$F0`/`$FF 16` and Tremolo from `$FF 15`. Crossfade/SampleOffset/Slur/Legato/
+// Sustaining/Sustain/Noise/Velocity/Adsr can never appear for it.
+//
+// Every other driver keeps the AKAO walk byte for byte.
 [[nodiscard]] std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
                                                   const NoteVelocities* velocities = nullptr);
 
@@ -392,8 +463,13 @@ struct EffectRackEntry {
 // DRIVER-AWARE, like effectLanes: an N-SPC document gets the SIX effects its dialect can express -
 // Volume, Pan, Vibrato, Tremolo, ReverbDepth (shown as "Echo" on the SNES family) and PitchWheel - and
 // never the FF7-only rows (Crossfade, Sustaining, SampleOffset, Slur, Legato, Noise, Sustain), because a
-// row for a command the source cannot carry is a tab that cannot be true. Every other driver keeps the
-// AKAO rows byte for byte.
+// row for a command the source cannot carry is a tab that cannot be true.
+//
+// A NEVERLAND/Lufia document gets the effects ITS driver can express, which depends on the game: Lufia 1's
+// four (Volume, Pan, Echo, PitchWheel) and Lufia II's six (the same four plus Vibrato and Tremolo). There is
+// no ADSR row for either: its commands exist in the stream but the playback bridge drops them, and a tab
+// whose value the audio never uses is the fiction this file exists to prevent. Every other driver keeps
+// the AKAO rows byte for byte.
 [[nodiscard]] std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
                                                       const NoteVelocities* velocities = nullptr);
 
@@ -471,10 +547,13 @@ struct EffectEvent {
 // effects' opcodes for six of the sixteen kinds (0xC2/0xC3 for Slur is Reverb), so the tab either stayed
 // after the delete or a different effect was silently removed.
 //
-// EMPTY FOR AN N-SPC DOCUMENT. `SourceDriver::NinSnes` documents carry the SNAPSHOT driver's own bytes, not
-// AKAO's, so AKAO opcode numbers do not mean the same thing in them; the rack's six N-SPC rows are derived
-// from that dialect. A caller must refuse the delete for such a document rather than remove bytes that
-// happen to collide - and must say why rather than appear to do nothing.
+// EMPTY FOR AN N-SPC OR NEVERLAND DOCUMENT. `SourceDriver::NinSnes` documents carry the SNAPSHOT driver's
+// own bytes, not AKAO's, so AKAO opcode numbers do not mean the same thing in them; the rack's N-SPC rows
+// are derived from that dialect. `SourceDriver::LufiaSnes` documents are the same class for the Neverland
+// driver — a Lufia short note IS a byte like 0xC4 (FF7 NoiseOn) and its `$F2` pan is FF7's
+// ProgramChangeNoAttack — so matching AKAO opcodes against them would delete another command or nothing.
+// A caller must refuse the delete for such a document rather than remove bytes that happen to collide -
+// and must say why rather than appear to do nothing.
 [[nodiscard]] // Whether an opcode belongs to the model events a given effect tab is made of. One predicate for both the tab
 // in-use derivation and the delete path, so a tab cannot name one command family and delete another.
 [[nodiscard]] bool effectOpcodeMatches(EffectKind kind, std::uint8_t opcode) noexcept;

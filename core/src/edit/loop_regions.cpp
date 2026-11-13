@@ -9,6 +9,14 @@ using akseq::codec::akao::Event;
 
 std::vector<LoopRegion> loopRegions(const Sequence& sequence) {
   std::vector<LoopRegion> regions;
+  // A NEVERLAND (Lufia) DOCUMENT'S 0xC8/0xC9/0xCA ARE SHORT NOTES, NOT LOOP COMMANDS. Short notes are
+  // stored as `0x80 | note` (Category::Note, mnemonic "short_note"), so the AKAO walk below fabricated loop
+  // regions out of ordinary notes — the same misfiring-opcode class as the FF7 effect tabs (docs/182). The
+  // Neverland driver's real loops are its `$FB`/`$FC` commands, which the decoder lands as Category::Loop
+  // events and which the playlist-loop law (`LufiaSong::loopStartTick/loopEndTick`) describes; deriving
+  // regions from those is a separate piece of work, so this reports none rather than a wrong region. Other
+  // drivers are unchanged.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return regions;
   for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
     const auto& events = sequence.tracks[t].events;
     // A stack of open LoopStarts. The reference uses four layers; more than four open at once is not
@@ -61,6 +69,10 @@ std::vector<LoopRegion> loopRegions(const Sequence& sequence) {
 
 bool setLoopCount(Sequence& sequence, const LoopRegion& region, int count) {
   if (region.track >= sequence.tracks.size()) return false;
+  // Same refusal as `loopRegions`: a Neverland document's 0xC8/0xC9 bytes are short notes, so the edit
+  // below would rewrite a note byte rather than a loop operand. No Lufia region is ever produced, and a
+  // caller that hand-builds one is refused rather than silently corrupting the stream.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return false;
   // A count of 0 would be "do not play this at all", which is not what a loop count says. 256 is the
   // format's ceiling, reached by writing 0.
   if (count < 1 || count > 256) return false;

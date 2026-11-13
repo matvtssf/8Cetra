@@ -4498,7 +4498,7 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     art.unityKey = std::clamp(referenceKey - totalInt, 0, 127);
     art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
     art.percussionIndex = static_cast<std::int16_t>(percIndex);
-    art.percussionPan = percPan;
+    art.percussionPan = static_cast<std::int16_t>(percPan);
 
     const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());
     appendSingleSampleInstrument(bank, name, drum, percPan >= 0 ? percPan : 64,

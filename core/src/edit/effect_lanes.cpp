@@ -179,6 +179,7 @@ const char* effectKindName(EffectKind kind) {
 namespace {
 
 using akseq::codec::akao::SourceDriver;
+using akseq::codec::akao::VoiceKind;
 
 // The canonical pan table (docs/132 §2.3), byte-identical to VGMTrans's `kPanTableStandard` and
 // `kPanTableEarlier`. The importer prefers the driver's own copy read out of the snapshot; the `Sequence`
@@ -664,6 +665,221 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// THE NEVERLAND / LUFIA DIALECT (Lufia & the Fortress of Doom, Lufia II — docs/179)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS A THIRD WALK. A Lufia document is a `Sequence` with `driver == SourceDriver::LufiaSnes`
+// whose `Event::opcode` is the Neverland SPC700 driver's own stream byte: a short note is stored as
+// `0x80 | note`, so a short note $44 (opcode $C4) read as FF7 NoiseOn, $C8/$C9 read as loop markers, the
+// driver's `$F2` pan read as FF7 ProgramChangeNoAttack ("Sample Offset") and its `$F4/$F5/$F6/$F7` family
+// read as FF7's overlay voice commands ("Crossfade"). That is the user's report — "There are FF7 tabs in
+// this driver too ... so there are some misfiring opcodes" — and the answer is the same as the N-SPC one:
+// the opcodes are the driver's, the READER was FF7-only.
+//
+// KEYED ON THE MNEMONIC, VALUED BY THE BRIDGE. The decoder already named every command per version
+// (`lufia_spc.cpp`: "vol", "pan", "detune", "prog", "eon_on"/"eon_off", L2's "lfo_depth"/"tempo"/
+// "trem_depth"/"vib_depth"/...), so this walk reads those names and the operands in `Event::raw`. Where
+// `lufia_to_akao.cpp` converts the command, the lane applies the SAME law so it draws a value the audio
+// uses (the header has the full table: the L1 0x7F volume clamp, the detune ratio -> semitones, the
+// per-track EON send). ADSR is deliberately NOT derived: the bridge emits no $FF ADSR command, so a tab
+// would be a fiction (header, and docs/182).
+//
+// THE VERSION IS READ, NOT ADDED TO THE MODEL. `$F0` is a delay on Lufia 1 and an LFO depth on Lufia 2,
+// and L1's volume law differs; the mnemonics only one version defines settle it, with the decode's own
+// header base (`Sequence::offset`) as the fallback for a stream carrying none of them. Same contract as
+// `ninSpcDialectOf`.
+
+// The two Neverland command tables' version, read off the document (see the block comment above).
+[[nodiscard]] bool isLufia2Document(const Sequence& sequence) noexcept {
+  bool lufia1Marker = false;
+  for (const Track& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.mnemonic == nullptr) continue;
+      const std::string_view mnemonic(event.mnemonic);
+      // Mnemonics only Lufia II's decoder defines (lufia_spc.cpp: the L2 $F0/$F4 cases and l2SubopName).
+      if (mnemonic == "lfo_depth" || mnemonic == "tempo" || mnemonic == "adsr_sl" ||
+          mnemonic == "adsr_sr" || mnemonic == "write_07d3" || mnemonic == "trem_depth" ||
+          mnemonic == "trem_rate" || mnemonic == "vib_depth" || mnemonic == "vib_rate") {
+        return true;
+      }
+      // ...and the three only Lufia 1 defines.
+      if (mnemonic == "delay" || mnemonic == "adsr_sl_buggy" || mnemonic == "adsr_sr_buggy") {
+        lufia1Marker = true;
+      }
+    }
+  }
+  if (lufia1Marker) return false;
+  // No discriminating command: the decode's header base is the other fact a Lufia landing records
+  // (decodeLufiaSpc sets Sequence::offset to $2800 on L1 and $4400 on L2).
+  return sequence.offset == 0x4400;
+}
+
+// The bridge's $F6 law (`lufia_to_akao.cpp` case 0xF6): the detune byte is a RATIO, 0x80 = 1.0x, and the
+// pitch multiplier is 2^(semitones/12), so the shift in semitones is the measured 1200*log2(det/128)
+// cents. The model's 0xC0 carries it as whole semitones plus a 1/16-semitone fraction, i.e. this many
+// sixteenths; 0x00 is the driver's special +12 (2.0x).
+[[nodiscard]] int lufiaDetuneSixteenths(std::uint8_t detune) noexcept {
+  if (detune == 0x80) return 0;
+  if (detune == 0x00) return 12 * 16;
+  const int sixteenths = static_cast<int>(
+      std::lround(16.0 * 12.0 * std::log2(static_cast<double>(detune) / 128.0)));
+  return std::clamp(sixteenths, -127 * 16, 127 * 16);
+}
+
+struct LufiaLanes {
+  std::vector<EffectLane> lanes;
+  bool volumeUsed = false;
+  bool panUsed = false;
+  bool vibratoUsed = false;
+  bool vibratoOn = false;
+  bool tremoloUsed = false;
+  bool tremoloOn = false;
+  bool echoUsed = false;
+  bool echoOn = false;
+  bool pitchUsed = false;
+};
+
+LufiaLanes deriveLufiaLanes(const Sequence& sequence, std::uint8_t track) {
+  LufiaLanes out;
+  if (track >= sequence.tracks.size()) return out;
+  const bool lufia2 = isLufia2Document(sequence);
+  const bool percussion = sequence.tracks[track].voiceKind == VoiceKind::Percussion;
+
+  EffectLane volume;
+  volume.kind = EffectKind::Volume;
+  EffectLane pan;
+  pan.kind = EffectKind::Pan;
+  EffectLane vibrato;
+  vibrato.kind = EffectKind::VibratoDepth;
+  EffectLane tremolo;
+  tremolo.kind = EffectKind::TremoloDepth;
+  EffectLane echo;
+  echo.kind = EffectKind::ReverbDepth;
+  EffectLane pitch;
+  pitch.kind = EffectKind::PitchWheel;
+
+  // ---- echo: the per-track send, seeded from the captured routing the bridge emits at tick 0 ----------
+  // `lufiaToAkao` opens every track whose captured EON bit is set with a model 0xC2 at tick 0, then follows
+  // the stream's own `$FF 03`/`$FF 04`; the lane is the same state history. The seed carries no edit handle
+  // because it comes from the captured S-DSP register, not from a stream event.
+  bool echoRouted = sequence.snesEcho.present && sequence.snesEcho.enabled && track < 8 &&
+                    (sequence.snesEcho.routingMask & (1u << track)) != 0;
+  bool echoLast = echoRouted;
+  if (echoRouted) {
+    EffectPoint point;
+    point.tick = 0;
+    point.value = 1;
+    point.rawValue = 1;
+    point.offset = 0xFFFFFFFFu;
+    echo.points.push_back(point);
+    out.echoUsed = true;
+  }
+
+  for (const Event& e : sequence.tracks[track].events) {
+    const std::string_view mnemonic =
+        e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
+
+    if (mnemonic == "vol") {
+      // `$F1` (dur, vol) becomes model 0xA8 Expression with the operand as the Player reads it. Lufia 1's
+      // driver overflows its own `DIV $7F` on 0x7F (docs/179 §3.2) and the bridge clamps it to 0x7E; every
+      // other byte is the expression level. No 0xA3 Volume is emitted, so the lane's level IS the audio's.
+      const int raw = static_cast<int>(e.raw[1]);
+      const int value = (!lufia2 && raw == 0x7F) ? 0x7E : (raw & 0x7F);
+      addPoint(volume.points, e, e.tick, value, raw);
+      out.volumeUsed = true;
+    } else if (mnemonic == "pan") {
+      // `$F2` (dur, pan) becomes model 0xAA; 0x40 is the driver's centre. The Player masks the operand to
+      // seven bits, so the lane draws that value while `rawValue` keeps the byte the stream wrote.
+      const int raw = static_cast<int>(e.raw[1]);
+      addPoint(pan.points, e, e.tick, raw & 0x7F, raw);
+      out.panUsed = true;
+    } else if (mnemonic == "detune") {
+      // `$F6` (dur, detune). The bridge DROPS it for a percussion track (its voice is pitched by the
+      // percussion table instead), so a pitch lane there would draw a bend the audio never makes.
+      if (percussion) continue;
+      const int sixteenths = lufiaDetuneSixteenths(e.raw[1]);
+      EffectPoint point;
+      point.tick = e.tick;
+      // The lane's unit is SEMITONES (the AKAO Pitch page's ±12 st scale); `rawValue` keeps the exact
+      // 1/16-semitone value the model's 0xC0 carries, so a consumer that needs the written precision has it.
+      point.value = static_cast<int>(std::lround(static_cast<double>(sixteenths) / 16.0));
+      point.rawValue = sixteenths;
+      point.offset = e.offset;
+      pitch.points.push_back(point);
+      out.pitchUsed = true;
+    } else if (mnemonic == "lfo_depth" || mnemonic == "vib_depth") {
+      // Lufia II's vibrato depth: `$F0`'s master LFO depth (which the bridge converts to 0xB4/0xB6) and
+      // the per-voice `$FF 16`. A depth of 0 is the driver's own OFF, not a shape to invent.
+      const int depth = static_cast<int>(e.raw[1]) & 0x7F;
+      addPoint(vibrato.points, e, e.tick, depth, depth);
+      out.vibratoUsed = true;
+      out.vibratoOn = depth != 0;
+    } else if (mnemonic == "trem_depth") {
+      // `$FF 15`: the tremolo depth register. The rates (`$FF 17`/`$FF 18`) are not drawn — the model has
+      // no rate lane, and inventing one is the class of fiction this file warns about.
+      const int depth = static_cast<int>(e.raw[1]) & 0x7F;
+      addPoint(tremolo.points, e, e.tick, depth, depth);
+      out.tremoloUsed = true;
+      out.tremoloOn = depth != 0;
+    } else if (mnemonic == "eon_on" || mnemonic == "eon_off") {
+      // `$FF 03` / `$FF 04`: the echo send ON/OFF for THIS voice — the bridge emits exactly 0xC2 / 0xC3.
+      // A repeated command that does not change the state writes no point: the send did not change.
+      const bool routed = mnemonic == "eon_on";
+      if (routed != echoLast) {
+        EffectPoint point;
+        point.tick = e.tick;
+        point.value = routed ? 1 : 0;
+        point.rawValue = point.value;
+        point.offset = e.offset;
+        if (!echo.points.empty() && echo.points.back().tick == point.tick) {
+          echo.points.back() = point;
+        } else {
+          echo.points.push_back(point);
+        }
+        echoLast = routed;
+      }
+      out.echoUsed = true;
+    }
+  }
+
+  // The bridge arms no expression before the first `$F1`, so the track starts at the model's default level;
+  // the lane draws that starting state exactly as the N-SPC volume lane does (threshold: more than it).
+  if (out.volumeUsed && (volume.points.empty() || volume.points.front().tick > 0)) {
+    EffectPoint start;
+    start.tick = 0;
+    start.value = 127;
+    start.rawValue = 127;
+    start.offset = 0xFFFFFFFFu;
+    volume.points.push_back(start);
+  }
+  // The detune register starts at unity (0x80 = 0 semitones) and the bridge emits no 0xC0 until the stream
+  // changes it, so a gesture that starts later gets the tick-0 zero the AKAO standing-pitch lane also draws.
+  if (out.pitchUsed && (pitch.points.empty() || pitch.points.front().tick > 0)) {
+    EffectPoint start;
+    start.tick = 0;
+    start.value = 0;
+    start.rawValue = 0;
+    start.offset = 0xFFFFFFFFu;
+    pitch.points.push_back(start);
+  }
+  out.echoOn = echoLast;
+
+  if (out.volumeUsed) out.lanes.push_back(std::move(volume));
+  if (out.panUsed) out.lanes.push_back(std::move(pan));
+  if (out.vibratoUsed) out.lanes.push_back(std::move(vibrato));
+  if (out.tremoloUsed) out.lanes.push_back(std::move(tremolo));
+  if (out.echoUsed) out.lanes.push_back(std::move(echo));
+  if (out.pitchUsed) out.lanes.push_back(std::move(pitch));
+
+  for (auto& lane : out.lanes) {
+    std::stable_sort(lane.points.begin(), lane.points.end(),
+                     [](const EffectPoint& a, const EffectPoint& b) { return a.tick < b.tick; });
+    lane.banded = false;
+  }
+  return out;
+}
+
 }  // namespace
 
 NinSpcDialect ninSpcDialectOf(const Sequence& sequence) noexcept {
@@ -799,7 +1015,13 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
                                     const NoteVelocities* velocities) {
   // THE DRIVER-AWARE BRANCH (`Sequence::driver`, the document's own field). Everything below this line is
   // the AKAO vocabulary and stays exactly as it was for every AKAO-sourced document; an N-SPC document's
-  // bytes are a different language and are read by deriveNinSpcLanes instead.
+  // bytes are a different language and are read by deriveNinSpcLanes instead, and a Neverland/Lufia
+  // document's by deriveLufiaLanes (an FF7-byte read of a Neverland stream is the user's "misfiring
+  // opcodes": short notes 0xC4/0xC8, pan $F2 and detune $F6 collide with FF7's NoiseOn, loop markers,
+  // ProgramChangeNoAttack and the OverlayVoice family).
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+    return deriveLufiaLanes(sequence, track).lanes;
+  }
   if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
       sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
     return deriveNinSpcLanes(sequence, track).lanes;
@@ -1441,6 +1663,31 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
     addRow(EffectKind::PitchWheel, state.pitchUsed, state.pitchUsed);
     return rows;
   }
+  // THE NEVERLAND/LUFIA ROWS ARE THE EFFECTS ITS DRIVER CAN EXPRESS — and which those are depends on the
+  // game: Lufia 1 has no `$FF 15..18` LFO commands at all (docs/179 §3.3), so a Vibrato/Tremolo row there
+  // could only ever be a tab that cannot be true. No ADSR row for either: the driver's `$FF 0B..0E` /
+  // `$FF 08..0B` commands exist in the stream but `lufiaToAkao` emits none of them, so a tab would draw a
+  // value the audio never uses (the honest refusal is in the header and docs/182).
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+    const LufiaLanes state = deriveLufiaLanes(sequence, track);
+    std::vector<EffectRackEntry> rows;
+    const auto addRow = [&rows](EffectKind kind, bool inUse, bool on) {
+      EffectRackEntry row;
+      row.kind = kind;
+      row.inUse = inUse;
+      row.on = on;
+      rows.push_back(row);
+    };
+    addRow(EffectKind::Volume, state.volumeUsed, state.volumeUsed);
+    addRow(EffectKind::Pan, state.panUsed, state.panUsed);
+    if (isLufia2Document(sequence)) {
+      addRow(EffectKind::VibratoDepth, state.vibratoUsed, state.vibratoOn);
+      addRow(EffectKind::TremoloDepth, state.tremoloUsed, state.tremoloOn);
+    }
+    addRow(EffectKind::ReverbDepth, state.echoUsed, state.echoOn);
+    addRow(EffectKind::PitchWheel, state.pitchUsed, state.pitchUsed);
+    return rows;
+  }
   // One row per effect, always, so the rack can ADD one as well as switch one off. A rack that listed
   // only what a track already used could never be the place a user reaches to add an effect.
   const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,
@@ -2012,9 +2259,15 @@ std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uin
                                               EffectKind kind) {
   std::vector<std::uint32_t> offsets;
   if (track >= sequence.tracks.size()) return offsets;
-  // THE N-SPC DOCUMENTS ARE NOT AKAO BYTES. Their lanes come from the snapshot driver's own dialect
-  // (deriveNinSpcLanes above); matching AKAO opcode numbers against them would delete something else.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) return offsets;
+  // THE N-SPC AND NEVERLAND DOCUMENTS ARE NOT AKAO BYTES. Their lanes come from the source driver's own
+  // dialect (deriveNinSpcLanes / deriveLufiaLanes above); matching AKAO opcode numbers against them would
+  // delete something else. That is sharpest for Lufia, where a short note IS a byte in FF7's range (0xC4 =
+  // a short note $44, and FF7's NoiseOn) and the driver's `$F2` pan is FF7's ProgramChangeNoAttack — the
+  // exact collisions the user's "misfiring opcodes" report is about.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+    return offsets;
+  }
 
   for (const Event& e : sequence.tracks[track].events) {
     if (e.category == Category::Note) continue;

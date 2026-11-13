@@ -645,6 +645,20 @@ target_compile_definitions(lufia_spc PRIVATE
   "AKSEQ_LUFIA2_DIR=\"${CMAKE_SOURCE_DIR}/Lufia2SNES\"")
 add_test(NAME lufia_spc COMMAND lufia_spc)
 set_tests_properties(lufia_spc PROPERTIES SKIP_RETURN_CODE 3)
+# THE NEVERLAND EFFECT-LANE / TAB AUDIT GATE (2026-11-12, the user's "There are FF7 tabs in this driver
+# too, crossfade? Sample Offset? ... some misfiring opcodes"): a Lufia document's `Event::opcode` is the
+# Neverland driver's own byte, so short notes (0x80|note) and the F1/F2/F4/F6/F7 commands collided with
+# the FF7 vocabulary. This pins the driver-aware derivation over the whole Lufia 1 + Lufia 2 corpus and the
+# three synthetic pins, and the AKAO path's non-regression. SKIPs (exit 3) without the fixture folders.
+add_executable(lufia_lanes_audit lufia_lanes_audit.cpp)
+target_link_libraries(lufia_lanes_audit PRIVATE akseq_core)
+target_compile_options(lufia_lanes_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(lufia_lanes_audit PRIVATE
+  "AKSEQ_LUFIA1_DIR=\"${CMAKE_SOURCE_DIR}/Lufia1SNES\""
+  "AKSEQ_LUFIA2_DIR=\"${CMAKE_SOURCE_DIR}/Lufia2SNES\"")
+add_test(NAME lufia_lanes_audit COMMAND lufia_lanes_audit)
+set_tests_properties(lufia_lanes_audit PROPERTIES SKIP_RETURN_CODE 3)
+
 
 # THE SUZUKI CORPUS AUDIT (the input-accuracy round's measurement instrument): per-mnemonic
 # landings, early-stop causes, unroll/loop-end truncations and bridge drops over every fixture.

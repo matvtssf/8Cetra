@@ -9,6 +9,12 @@ using akseq::codec::akao::Event;
 
 std::vector<SlurSpan> slurSpans(const Sequence& sequence) {
   std::vector<SlurSpan> spans;
+  // A NEVERLAND (Lufia) DOCUMENT'S 0xCC/0xCD ARE SHORT NOTES, NOT SLUR COMMANDS. Short notes are stored
+  // as `0x80 | note` and the decoder names them "short_note" with Category::Note; reading their byte as a
+  // slur window (the AKAO vocabulary) drew slur arcs between unrelated notes on the piano roll — the same
+  // misfiring-opcode class as the FF7 effect tabs (docs/182). The Neverland driver has no slur command at
+  // all, so the honest answer is no spans. Other drivers are unchanged.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return spans;
   for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
     const auto& events = sequence.tracks[t].events;
     bool slur = false;

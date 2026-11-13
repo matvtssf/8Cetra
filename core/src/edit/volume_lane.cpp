@@ -17,6 +17,14 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
   current.tick = 0;
   points.push_back(current);
 
+  // A NEVERLAND (Lufia) DOCUMENT'S BYTES ARE NOT AKAO'S. This walk reads 0xA3 Volume / 0xA8 Expression /
+  // 0xA9 ExpressionFade by opcode; a Lufia stream stores short notes as `0x80 | note`, so bytes 0xA3, 0xA8
+  // and 0xA9 are ordinary short notes and reading them here invented a whole fictional level envelope on
+  // the Volume page. The lane the user sees for these documents is derived from the driver's own `$F1`
+  // command in effect_lanes.cpp; this low-level state walk has nothing honest to add, so it reports only
+  // the model's default level (127 x 127), which IS what the bridge starts the track on.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::LufiaSnes) return points;
+
   // THE FADE IN FLIGHT. See the header for why this exists: a fade that is interrupted by the next
   // volume/expression event never lands, and drawing its landing point anyway put the polyline's
   // points out of tick order and made every following ramp point the wrong way.

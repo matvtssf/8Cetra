@@ -419,6 +419,186 @@ int main() {
     }
   }
 
+  // ---- ECHO STATE COMES FROM THE DRIVER'S ARAM SHADOWS, NOT THE CAPTURED S-DSP BLOCK (2026-11-12) -------
+  //
+  // A Lufia snapshot is taken as the song starts, so its captured EON/EVOL registers are the pre-service
+  // zeroes and the captured EFB may belong to the previous song. The driver installs its own echo state from
+  // ARAM shadows within a few Timer-1 ticks. Decoding the captured DSP block therefore dropped the echo
+  // entirely (the user's "echo is missing on Lufia 1" and "Lufia 2's driver settings").
+  {
+    const fs::path je = l1Dir / "35 Journey's End.spc";
+    if (fs::exists(je)) {
+      const auto bytes = readFileBytes(je);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: decodeLufiaSpc failed for 35 Journey's End.spc\n");
+        return 1;
+      }
+      const auto& echo = dec.value.sequence.snesEcho;
+      // L1 song-start constants ($1664-$16C2): EDL 4, EFB 0x30, FIR preset 3, EVOL 0x40/0x40, MVOL 0x48.
+      // EON = 0xFF minus the $1F99 bit of every header entry whose bit 7 is set: tracks 5/6 (percussion,
+      // entries 0x85/0x86) and track 7 (disabled 0xFF) -> 0x1F.
+      if (!echo.present || !echo.enabled || echo.delay != 4 || echo.feedback != 0x30 ||
+          echo.volume != 0x40 || echo.mainVolume != 0x48 || echo.routingMask != 0x1F ||
+          echo.fir[0] != 0x34 || echo.fir[1] != 0x33 || echo.fir[7] != 0xEB) {
+        std::fprintf(stderr,
+                     "FAIL: Journey's End echo state from shadows did not match the L1 init law "
+                     "(present=%d enabled=%d edl=%u efb=%u evl=%u mvol=%u eon=0x%02X fir=%02X %02X .. %02X)\n",
+                     echo.present ? 1 : 0, echo.enabled ? 1 : 0, echo.delay, echo.feedback,
+                     echo.volume, echo.mainVolume, echo.routingMask, echo.fir[0], echo.fir[1],
+                     echo.fir[7]);
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.programMap = &maps.programMap;
+      opt.percussion = &dec.value.percussion;
+      opt.percRow = &maps.percRow;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      int reverbOnAtZero = 0;
+      for (const auto& tr : bridged.sequence.tracks) {
+        for (const auto& ev : tr.events) {
+          if (ev.opcode == 0xC2 && ev.tick == 0) ++reverbOnAtZero;
+        }
+      }
+      if (bridged.sequence.snesEcho.routingMask != 0x1F ||
+          bridged.sequence.snesEcho.volume != 0x40 || reverbOnAtZero != 5) {
+        std::fprintf(stderr,
+                     "FAIL: bridged L1 echo routing/volume/cues wrong (routing=0x%02X vol=%u reverbOn@0=%d)\n",
+                     bridged.sequence.snesEcho.routingMask, bridged.sequence.snesEcho.volume,
+                     reverbOnAtZero);
+        return 1;
+      }
+
+      // ---- LUFIA 1 PERCUSSION MISSES ARE SILENT ON HARDWARE, NOT A MELODIC PROGRAM ---------------------
+      //
+      // The L1 handler ($1995-$19BE) RETs before KON when the note is not in the table; Journey's End's
+      // 0x3C notes are the corpus example. The old bridge played them with the last melodic program, which is
+      // the user's "wrong samples are playing on some crash cymbal samples".
+      std::size_t unmatchedSourceNotes = 0;
+      std::size_t bridgedNoteOnKey60 = 0;
+      std::size_t bridgedOtherNotes = 0;
+      for (std::size_t t = 0; t < dec.value.sequence.tracks.size(); ++t) {
+        const bool perc = dec.value.sequence.tracks[t].voiceKind ==
+                          akseq::codec::akao::VoiceKind::Percussion;
+        if (!perc) continue;
+        for (const auto& ev : dec.value.sequence.tracks[t].events) {
+          if (ev.category == akseq::codec::akao::Category::Note && ev.key == 0x3C) {
+            ++unmatchedSourceNotes;
+          }
+        }
+        if (t >= bridged.sequence.tracks.size()) continue;
+        for (const auto& ev : bridged.sequence.tracks[t].events) {
+          if (ev.category != akseq::codec::akao::Category::Note) continue;
+          if (ev.key == 0x3C) {
+            ++bridgedNoteOnKey60;
+          } else {
+            ++bridgedOtherNotes;
+          }
+        }
+      }
+      if (unmatchedSourceNotes != 39 || bridgedNoteOnKey60 != 0 || bridgedOtherNotes == 0) {
+        std::fprintf(stderr,
+                     "FAIL: Journey's End percussion misses should be silent (source 0x3C=%zu, bridged "
+                     "key60=%zu, other notes=%zu)\n",
+                     unmatchedSourceNotes, bridgedNoteOnKey60, bridgedOtherNotes);
+        return 1;
+      }
+    }
+  }
+
+  // ---- LUFIA 2 DRIVER SETTINGS: header EDL, EFB from the song's $FF 01, EVOL = arg*MVOL/128 -------------
+  {
+    const fs::path l2song = l2Dir / "103 Start of the Journey.spc";
+    if (fs::exists(l2song)) {
+      const auto bytes = readFileBytes(l2song);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: decodeLufiaSpc failed for 103 Start of the Journey.spc\n");
+        return 1;
+      }
+      const std::uint8_t headerEdl =
+          bytes.size() >= 0x100 + 0x441A ? static_cast<std::uint8_t>(bytes[0x100 + 0x4419] & 0x0F)
+                                         : 0xFF;
+      const auto& echo = dec.value.sequence.snesEcho;
+      if (!echo.present || !echo.enabled || echo.delay != headerEdl || echo.mainVolume != 0x70 ||
+          echo.fir[0] != 0x7F || echo.fir[1] != 0x00) {
+        std::fprintf(stderr,
+                     "FAIL: L2 103 driver echo settings wrong (present=%d enabled=%d edl=%u header=%u "
+                     "mvol=%u fir=%02X %02X)\n",
+                     echo.present ? 1 : 0, echo.enabled ? 1 : 0, echo.delay, headerEdl,
+                     echo.mainVolume, echo.fir[0], echo.fir[1]);
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      akseq::codec::snes::LufiaTargetOptions opt;
+      opt.version = dec.value.version;
+      opt.programMap = &maps.programMap;
+      opt.percussion = &dec.value.percussion;
+      opt.percRow = &maps.percRow;
+      opt.loopStartTick = dec.value.loopStartTick;
+      opt.loopEndTick = dec.value.loopEndTick;
+      opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
+      // 103's stream opens with `FF 01 68` (EFB 0x68) and `FF 0D 1C` (EVOL base (28*0x70)>>7 = 24);
+      // six tracks turn their EON bit on with `FF 03`, so routing is 0x3F.
+      if (bridged.sequence.snesEcho.feedback != 0x68 || bridged.sequence.snesEcho.volume != 24 ||
+          bridged.sequence.snesEcho.routingMask != 0x3F) {
+        std::fprintf(stderr,
+                     "FAIL: bridged L2 echo from stream commands wrong (efb=0x%02X vol=%u routing=0x%02X)\n",
+                     bridged.sequence.snesEcho.feedback, bridged.sequence.snesEcho.volume,
+                     bridged.sequence.snesEcho.routingMask);
+        return 1;
+      }
+    }
+  }
+
+  // ---- 27 UNDERGROUND MARKET.SPC: THE WHOLE DRIVER IMAGE IS RELOCATED -0x12 (docs/183) -------------------
+  //
+  // Its $1Fxx driver tables live 0x12 bytes lower while the instrument table at $6100 and the driver's RAM
+  // variables stay put. Before this was detected the snapshot decoded another table's bytes as the
+  // percussion entries, so its drums did not play.
+  {
+    const fs::path um = l1Dir / "27 Underground Market.spc";
+    if (fs::exists(um)) {
+      const auto bytes = readFileBytes(um);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: decodeLufiaSpc failed for 27 Underground Market.spc\n");
+        return 1;
+      }
+      const auto& probe = dec.value.probe;
+      if (probe.driverShift != -0x12 || probe.percTableAram != 0x1F50 ||
+          probe.instrTableAram != 0x6100 || probe.firPresetTableAram != 0x1F13) {
+        std::fprintf(stderr,
+                     "FAIL: 27 Underground Market relocation not detected (shift=%d perc=0x%04X "
+                     "instr=0x%04X fir=0x%04X)\n",
+                     static_cast<int>(probe.driverShift), probe.percTableAram, probe.instrTableAram,
+                     probe.firPresetTableAram);
+        return 1;
+      }
+      // The relocated table's first entry must be the same drum the normal table starts with.
+      if (dec.value.percussion.empty() || dec.value.percussion[0].note != 0x31 ||
+          dec.value.percussion[0].prog != 0x36 || !dec.value.percussion[0].valid) {
+        std::fprintf(stderr, "FAIL: 27 Underground Market percussion table not decoded from $1F50\n");
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      if (!bank || bank->empty() || maps.percRow.empty() || maps.percRow[0] < 0 ||
+          maps.programMap[0] < 0) {
+        std::fprintf(stderr, "FAIL: 27 Underground Market bank/percussion mapping failed\n");
+        return 1;
+      }
+    }
+  }
+
   std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
               l1Count, l2Count, romsChecked);
   return 0;

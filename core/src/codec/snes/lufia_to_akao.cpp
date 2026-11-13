@@ -107,6 +107,14 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
   out.sequence.tracks.resize(landed.tracks.size());
 
   const bool isL2 = (options.version == LufiaVersion::Lufia2);
+  // THE DRIVER'S EVOL L/R SHADOWS AS THE STREAM MOVES THEM. The model carries ONE echo volume, but both
+  // Neverland drivers keep separate L/R EVOL shadows and the stream's $FF 0F/10/16 (L1) or $FF 0D/0E/0F (L2)
+  // write them independently; the hardware plays `max(L, R)` here because the two channels differ by a single
+  // unit at most in the corpus (they are written together). Lufia 2's $FF 0D operand is NOT the register value:
+  // its handler ($39D6 -> $3A0A) computes `arg * MVOL * 2 / 256`, so the model must scale it by the decoded MVOL.
+  std::uint8_t echoVolL = landed.snesEcho.volume;
+  std::uint8_t echoVolR = landed.snesEcho.volume;
+  const int echoMainVolume = landed.snesEcho.mainVolume;
   std::size_t notesEmitted = 0;
   std::size_t tiesEmitted = 0;
   std::size_t restsEmitted = 0;
@@ -120,12 +128,6 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
     std::int32_t tick = 0;
     int currentOctave = -1;
     int detuneSemitones = 0;
-    std::int32_t lastMelodicProgram =
-        (options.programMap != nullptr && !options.programMap->empty() &&
-         (*options.programMap)[0] >= 0)
-            ? (*options.programMap)[0]
-            : 0;
-    bool usingPercProgram = false;
     bool loopStartEmitted = false;
     bool loopEndEmitted = false;
     const bool hasLoop =
@@ -219,52 +221,54 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           }
           prevTiedOut = (gate > dur);
         } else {
+          // ---- A PERCUSSION TRACK'S NOTE IS EITHER A TABLE ENTRY OR (LUFIA 1) SILENCE -------------------
+          //
+          // The driver's Lufia 1 percussion handler ($1995-$19BE) searches $1F62 and, when the note is not
+          // found, RETs from $19A2 BEFORE the KON mask is set: the note is SILENT for its whole duration.
+          // The old bridge played the unmatched note with the last melodic program instead, so Journey's
+          // End's 0x3C notes (no table entry) sounded as a random instrument where the hardware is silent -
+          // the user's "wrong samples are playing on some crash cymbal samples". Lufia 2's handler ($3721)
+          // requests KON before the scan, so its miss is NOT silence; that case keeps the note (the corpus has
+          // no unmatched L2 percussion note, so nothing audible is guessed - docs/183 section 8 item 2).
+          bool percSilent = false;
+          bool percMatched = false;
           if (isPerc && options.percussion != nullptr && options.percRow != nullptr) {
-            bool matchedPerc = false;
             for (std::size_t k = 0;
                  k < options.percussion->size() && k < options.percRow->size(); ++k) {
               const auto& p = (*options.percussion)[k];
-              if (p.note == note && (*options.percRow)[k] >= 0) {
-                Event pc;
-                pc.tick = tick;
-                pc.opcode = 0xA1;
-                pc.operandBytes = 1;
-                const std::uint8_t row = static_cast<std::uint8_t>(
-                    std::clamp<std::int32_t>((*options.percRow)[k], 0, 255));
-                pc.raw = {row, 0, 0};
-                pc.operand = row;
-                pc.category = Category::Control;
-                pc.mnemonic = "program";
-                dst.events.push_back(std::move(pc));
-
-                Event panEv;
-                panEv.tick = tick;
-                panEv.opcode = 0xAA;
-                panEv.operandBytes = 1;
-                panEv.raw = {p.pan, 0, 0};
-                panEv.operand = p.pan;
-                panEv.category = Category::Control;
-                panEv.mnemonic = "pan";
-                dst.events.push_back(std::move(panEv));
-                usingPercProgram = true;
-                matchedPerc = true;
-                break;
-              }
-            }
-            if (!matchedPerc && usingPercProgram && lastMelodicProgram >= 0) {
-              const std::uint8_t m =
-                  static_cast<std::uint8_t>(std::clamp<std::int32_t>(lastMelodicProgram, 0, 255));
+              if (p.note != note || (*options.percRow)[k] < 0) continue;
               Event pc;
               pc.tick = tick;
               pc.opcode = 0xA1;
               pc.operandBytes = 1;
-              pc.raw = {m, 0, 0};
-              pc.operand = m;
+              const std::uint8_t row = static_cast<std::uint8_t>(
+                  std::clamp<std::int32_t>((*options.percRow)[k], 0, 255));
+              pc.raw = {row, 0, 0};
+              pc.operand = row;
               pc.category = Category::Control;
               pc.mnemonic = "program";
               dst.events.push_back(std::move(pc));
-              usingPercProgram = false;
+
+              Event panEv;
+              panEv.tick = tick;
+              panEv.opcode = 0xAA;
+              panEv.operandBytes = 1;
+              panEv.raw = {p.pan, 0, 0};
+              panEv.operand = p.pan;
+              panEv.category = Category::Control;
+              panEv.mnemonic = "pan";
+              dst.events.push_back(std::move(panEv));
+              percMatched = true;
+              break;
             }
+          }
+          percSilent = isPerc && !isL2 && !percMatched;
+          if (percSilent) {
+            pushSplitSpan(dst, tick, dur, note, true, false, currentOctave);
+            ++restsEmitted;
+            prevTiedOut = false;
+            prevNote = -1;
+            continue;
           }
           const int activeDur = (gate >= dur) ? dur : gate;
           pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave);
@@ -399,8 +403,6 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
                 (*options.programMap)[prog] >= 0) {
               mapped = (*options.programMap)[prog];
             }
-            lastMelodicProgram = mapped;
-            usingPercProgram = false;
             const std::uint8_t m =
                 static_cast<std::uint8_t>(std::clamp<std::int32_t>(mapped, 0, 255));
             Event pc;
@@ -442,16 +444,36 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
               rev.category = Category::Control;
               rev.mnemonic = (sub == 0x03) ? "ReverbOn" : "ReverbOff";
               dst.events.push_back(std::move(rev));
+              out.sequence.snesEcho.present = true;
               if (sub == 0x03) {
-                out.sequence.snesEcho.present = true;
                 out.sequence.snesEcho.enabled = true;
                 out.sequence.snesEcho.routingMask |= static_cast<std::uint8_t>(1u << tr);
+              } else {
+                out.sequence.snesEcho.routingMask &= static_cast<std::uint8_t>(~(1u << tr));
               }
-            } else if ((isL2 && (sub == 0x0D || sub == 0x0E || sub == 0x0F)) ||
-                       (!isL2 && (sub == 0x0F || sub == 0x10 || sub == 0x16))) {
+            } else if (isL2 ? (sub == 0x0D || sub == 0x0E || sub == 0x0F)
+                            : (sub == 0x0F || sub == 0x10 || sub == 0x16)) {
               out.sequence.snesEcho.present = true;
-              const std::uint8_t vol = static_cast<std::uint8_t>(std::min<int>(arg & 0x7F, 127));
-              if (vol > out.sequence.snesEcho.volume) out.sequence.snesEcho.volume = vol;
+              if (isL2) {
+                // $3A0A: (arg * MVOL * 2) >> 8, i.e. `arg * MVOL / 128` (MVOL 0x70 in the corpus).
+                const std::uint8_t scaled = static_cast<std::uint8_t>(
+                    (static_cast<int>(arg & 0x7Fu) * echoMainVolume) >> 7);
+                if (sub == 0x0D) {
+                  echoVolL = scaled;
+                  echoVolR = scaled;
+                } else if (sub == 0x0E) {
+                  echoVolL = scaled;
+                } else {
+                  echoVolR = scaled;
+                }
+              } else if (sub == 0x16) {
+                echoVolL = static_cast<std::uint8_t>(arg & 0x7Fu);
+                echoVolR = echoVolL;
+              } else if (sub == 0x0F) {
+                echoVolL = static_cast<std::uint8_t>(arg & 0x7Fu);
+              } else {
+                echoVolR = static_cast<std::uint8_t>(arg & 0x7Fu);
+              }
             }
           }
           break;
@@ -517,8 +539,10 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
     dst.endTick = tick;
   }
 
+  if (out.sequence.snesEcho.present) {
+    out.sequence.snesEcho.volume = std::max(echoVolL, echoVolR);
+  }
   if (out.sequence.snesEcho.present && out.sequence.snesEcho.enabled) {
-    if (out.sequence.snesEcho.volume == 0) out.sequence.snesEcho.volume = 0x40;
     if (out.sequence.snesEcho.delay > 0) {
       const chip::PsxReverbChoice choice =
           chip::psxReverbFromEchoDelay(0, static_cast<double>(out.sequence.snesEcho.delay) * 16.0);
