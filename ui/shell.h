@@ -1328,6 +1328,11 @@ class MainWindow : public QMainWindow {
   // THE SESSION HUB CARRIER'S REPORT (docs/189 item A): "hub: projected N track(s), M note(s) from 'id'" for every
   // open route (the projection is refreshed by `refreshFromModel`), or the named refusal. "<none>" before any song.
   QString sessionHubReportForCheck() const;
+  // THE PLANNER'S FIDELITY LEDGER for the session hub carrier against the SELECTED output driver (docs/156 increment 6,
+  // docs/189 item C's named-loss requirement): one entry per effect family/field the source uses, each marked
+  // native/translated/baked/approximated/dropped with a reason, plus the `auditFidelityLedger` result. This is the first
+  // live consumer of `hub::planHubScore`: the ledger is reported, not yet consumed by a writer.
+  QString sessionHubPlannerReportForCheck() const;
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

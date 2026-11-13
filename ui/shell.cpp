@@ -40,6 +40,7 @@
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
+#include "akseq/hub/planner.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/sdsp_engine.h"
@@ -6857,6 +6858,30 @@ QString MainWindow::psxPlanEquivalenceReportForCheck() {
       .arg(equivalence.pitchMismatches)
       .arg(equivalence.durationMismatches)
       .arg(equivalence.validatorPassed ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+}
+
+QString MainWindow::sessionHubPlannerReportForCheck() const {
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  const akseq::hub::PlannedScore planned = akseq::hub::planHubScore(sessionHubScore_, driverId_);
+  const akseq::hub::LedgerAudit audit = akseq::hub::auditFidelityLedger(sessionHubScore_, planned);
+  QStringList lines;
+  lines << QStringLiteral("hub planner: target '%1', %2 ledger entr(ies), audit %3")
+               .arg(QString::fromStdString(driverId_))
+               .arg(planned.ledger.size())
+               .arg(audit.complete ? QStringLiteral("complete") : QStringLiteral("INCOMPLETE"));
+  for (const akseq::hub::PlannerEntry& entry : planned.ledger) {
+    lines << QStringLiteral("%1: %2 (%3) %4")
+                 .arg(QString::fromStdString(entry.field), QString::fromStdString(entry.support),
+                      QString::fromStdString(entry.reason), QString::fromStdString(entry.sourceValue));
+  }
+  for (const std::string& line : planned.report) lines << QString::fromStdString(line);
+  for (const std::string& guard : audit.missing) {
+    lines << QStringLiteral("AUDIT missing: ") + QString::fromStdString(guard);
+  }
+  for (const std::string& claim : audit.falseClaims) {
+    lines << QStringLiteral("AUDIT false claim: ") + QString::fromStdString(claim);
+  }
+  return lines.join(QStringLiteral(" | "));
 }
 
 QString MainWindow::sessionHubReportForCheck() const {

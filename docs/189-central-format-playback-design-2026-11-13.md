@@ -757,6 +757,22 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   SHA256 `8CB63FABBF040FFBCAA29CD385E263C255D2A063537BD13C22D5F0E60C148B2C`; the packaged exe was verified by
   `--selftest-n64` (PASS, printing the carrier) and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-14 08:50 — item C, first consumer: the hub planner's fidelity ledger is LIVE for every open session and
+  its audit is enforced by the gate.** `MainWindow::sessionHubPlannerReportForCheck` runs `hub::planHubScore` on the
+  session hub carrier against the SELECTED output driver and reports the whole ledger — one entry per effect
+  family/field the source uses with native/translated/baked/approximated/dropped, a reason and the physical source
+  value, plus `auditFidelityLedger`'s completeness. This is the first live consumer of the planner docs/156 increment 6
+  built (until now the ledger was writable/serializable but never computed for an open song). **Measured through the
+  gate** (target = the family's own writer): ff4 6 ledger entries, ff5 6, ff6 5, ct 5, rd 5 — all **audit complete**,
+  with the losses NAMED: S-DSP echo `native`; counted loop `baked` with its execution count; meter map
+  `dropped (no representation and no honest bake on this target)`; ff6/ct/rd report
+  `bank budget INCOMPLETE for target '…': 3 sample(s) have no source size/encoding law` plus the structure line
+  (parts vs target ceiling). A gate check fails on an incomplete audit or a missing/false claim, so a silent loss
+  cannot pass. **NOT done, named:** the ledger is REPORTED, not consumed — no writer yet bakes from the planned score
+  (C's writer step), and the editor still edits the native model (B). **`gate_song_info` 90/90 PASS**,
+  `selftests_all` 20/20 PASS. **Next: a writer consuming the planned score with the ledger as its loss record, or one
+  view editing hub state; do not redo playback.**
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

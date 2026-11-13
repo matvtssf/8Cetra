@@ -352,6 +352,15 @@ int main(int argc, char** argv) {
       std::printf("  %s hub carrier: %s\n", label, qPrintable(familyHub));
       check(contains(familyHub, "hub: projected"),
             std::string(label) + ": the open route fills the session hub carrier", familyHub.toStdString());
+      // THE PLANNER'S FIDELITY LEDGER (docs/156 increment 6, docs/189 item C): the hub planner is the first live
+      // consumer of the session carrier, and its ledger must account for EVERY lane difference it makes against the
+      // SELECTED output driver - a missing or false-claim audit line is a silent loss, which is the defect it exists for.
+      const QString familyPlanner = window.sessionHubPlannerReportForCheck();
+      std::printf("  %s planner: %s\n", label, qPrintable(familyPlanner.left(700)));
+      check(contains(familyPlanner, "hub planner:") && contains(familyPlanner, "audit complete") &&
+                !contains(familyPlanner, "AUDIT missing") && !contains(familyPlanner, "AUDIT false claim"),
+            std::string(label) + ": the hub planner's fidelity ledger accounts for every lane difference",
+            familyPlanner.toStdString());
       const QString familyRefusal = window.sdspEngineRefusalForCheck();
       const QString familyProbe = window.sdspEngineReportForCheck(1200);
       std::printf("  %s probe: %s\n", label, qPrintable(familyProbe));
