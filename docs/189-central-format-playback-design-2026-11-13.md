@@ -1069,7 +1069,9 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   names the realization it handed the writer). **Evidence:** build exit 0 with zero ui warnings, `gate_song_info`
   **100/100**, `selftests_all` 20/20. **NOT done, named:** infinite/whole-song loops, the TYPED lanes
   (vibrato/slide/envelope), and the SPC (source-byte) writers’ edited-document refusal (Phase C re-encoder pending).
-  **Next: realize the typed lanes, or the Phase C re-encoder.**
+  **Next: realize the typed lanes, or the Phase C re-encoder. Packaged:** `dist\8Cetra-8aaedd37-win64.zip`
+  SHA256 `8AEF724C52C75623F7AF3F09B74275CEF828575912F9AF56ABCCEE56CFFAA092`; packaged exe verified by
+  `--selftest-n64` PASS and `--ui-strings` 344/344 en+ja.
 
 ## 189.8 Files / insertion points
 
