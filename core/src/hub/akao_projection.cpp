@@ -193,11 +193,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               case 0xA3: pushLevel(HubLevelParam::Volume, unit(event.raw[0]), 0); break;
               case 0xA8: pushLevel(HubLevelParam::Expression, unit(event.raw[0]), 0); break;
               case 0xAA: pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), 0); break;
+              // 0xA9 ExpressionFade / 0xAB PanFade carry raw[0] = LENGTH and raw[1] = TARGET (the Player's own
+              // operand order); the fade length goes to the hub point's fadeTicks and the target to its value. AKAO has
+              // no volume fade, so a 0xA9 point projects as Expression (the closest level path).
               case 0xA9:
-                pushLevel(HubLevelParam::Volume, unit(event.raw[0]), event.raw[1]);
+                pushLevel(HubLevelParam::Expression, unit(event.raw[1]), event.raw[0]);
                 break;
               case 0xAB:
-                pushLevel(HubLevelParam::Pan, panUnit(event.raw[0]), event.raw[1]);
+                pushLevel(HubLevelParam::Pan, panUnit(event.raw[1]), event.raw[0]);
                 break;
               case 0xC2: pushLevel(HubLevelParam::ReverbSend, 1.0, 0); break;
               case 0xC3: pushLevel(HubLevelParam::ReverbSend, 0.0, 0); break;

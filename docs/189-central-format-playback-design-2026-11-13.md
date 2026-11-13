@@ -1268,6 +1268,23 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `CF8FCA61F5438182E0087AE490AB9D37DDA564C5529E9DD71E0843E105BC5CD7`; packaged exe verified by `--selftest-n64` PASS
   and `--ui-strings` 344/344 en+ja.
 
+- **2026-11-15 01:10 — C/D: the AKAO-model level-lane bake + a MEASURED CORRECTION of the fade operand order.** (1) Chasing
+  the bake’s encoding exposed a REAL defect: `0xA9 ExpressionFade` and `0xAB PanFade` carry **`raw[0] = LENGTH` (0 = 256)
+  and `raw[1] = TARGET** — exactly what the Player expands (`player.cpp` cases 0xA9/0xAB). `realizePsxSequence` had
+  written target-then-length, so every realized fade meant “fade to the LENGTH over the TARGET ticks”. Fixed in the
+  realization AND in the projection (0xA9 → Expression with `fadeTicks = length`, target = raw[1]; 0xAB → Pan likewise);
+  AKAO has **no volume-fade command**, so a hub VOLUME fade is now written as `0xA9 ExpressionFade` (the same
+  multiplicative level path) and **explicitly NAMED** as an approximation (`volumeFadesApproximated`). (2) New
+  `hub::bakeAkaoLevelLanes(Sequence&, const HubScore&)`: reconciles a PS1/AKAO-model document's level commands to the
+  hub’s lanes — **INSERT** for a hub-only point (the editor’s ADD gesture), **UPDATE** the value/length at a tick,
+  **REMOVE** when the hub point is gone — with the realization’s own operand encoding, refusing by name a non-AKAO
+  driver and a hub that is not a projection of the document, touching nothing else. **Measured:**
+  `source_byte_effect_bake` gains the bake’s checks (0xA3 100→64 update; 0xA8 inserted at tick 24 value 95; hub-deleted
+  command removed; non-AKAO refused) — **30/30**; hub_planner asserts the CORRECTED fade operands and the
+  volume-fade-as-ExpressionFade round trip — **239/239**; `psx_projection` 34/34, `snes_projection` 26/26, gate
+  **103/103**, selftests 20/20, full rebuild zero warnings. **NOT done, named:** the editor UI gesture still calls the
+  native editor for AKAO documents — wiring the bake into the ADD/value-edit handlers plus a gate check is the next step.
+
 ## 189.8 Files / insertion points
 
 - `core/include/akseq/config/driver.h` — `PlaybackProfile`, engine/sample/reverb enums, the profile rows,

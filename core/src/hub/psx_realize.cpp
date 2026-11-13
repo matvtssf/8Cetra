@@ -90,6 +90,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   bool loopRealizedAny = false;
   bool infiniteLoopRealizedAny = false;
   std::size_t quantizedDurations = 0;
+  std::size_t volumeFadesApproximated = 0;
   // ---- tracks: notes + program changes (control/effect lanes are COUNTED and NAMED, never invented) ---------------
   for (const HubTrack& hubTrack : score.tracks) {
     Track& track = sequence.tracks.emplace_back();
@@ -130,34 +131,55 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
             static_cast<long long>(std::llround((std::clamp(value, -1.0, 1.0) + 1.0) * 63.5)), 0,
             127));
       };
+      // THE FADE OPERAND ORDER IS THE PLAYER'S, NOT A GUESS (docs/189 C/D correction): `0xA9 ExpressionFade` and
+      // `0xAB PanFade` carry `raw[0] = LENGTH (0 means 256)`, `raw[1] = TARGET` - the Player expands them as a linear
+      // slide (player.cpp cases 0xA9/0xAB). An earlier version wrote target-then-length, which made every realized
+      // fade read as "fade to the LENGTH over the TARGET ticks". Also: AKAO has no volume-fade command, so a hub
+      // VOLUME fade is approximated with `0xA9 ExpressionFade` (the same multiplicative level path) and NAMED.
       switch (control.param) {
         case HubLevelParam::Volume:
           event.opcode = control.fadeTicks > 0 ? 0xA9 : 0xA3;
-          event.mnemonic = control.fadeTicks > 0 ? "VolumeFade" : "Volume";
-          event.raw[0] = level(control.value);
-          event.operand = event.raw[0];
-          event.operandBytes = 1;
+          event.mnemonic = control.fadeTicks > 0 ? "ExpressionFade" : "Volume";
           if (control.fadeTicks > 0) {
-            event.raw[1] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.raw[1] = level(control.value);
+            event.operand = event.raw[0];
             event.operandBytes = 2;
+            ++volumeFadesApproximated;
+          } else {
+            event.raw[0] = level(control.value);
+            event.operand = event.raw[0];
+            event.operandBytes = 1;
           }
           break;
         case HubLevelParam::Expression:
-          event.opcode = 0xA8;
-          event.mnemonic = "Expression";
-          event.raw[0] = level(control.value);
-          event.operand = event.raw[0];
-          event.operandBytes = 1;
+          if (control.fadeTicks > 0) {
+            event.opcode = 0xA9;
+            event.mnemonic = "ExpressionFade";
+            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.raw[1] = level(control.value);
+            event.operand = event.raw[0];
+            event.operandBytes = 2;
+          } else {
+            event.opcode = 0xA8;
+            event.mnemonic = "Expression";
+            event.raw[0] = level(control.value);
+            event.operand = event.raw[0];
+            event.operandBytes = 1;
+          }
           break;
         case HubLevelParam::Pan:
           event.opcode = control.fadeTicks > 0 ? 0xAB : 0xAA;
           event.mnemonic = control.fadeTicks > 0 ? "PanFade" : "Pan";
-          event.raw[0] = pan(control.value);
-          event.operand = event.raw[0];
-          event.operandBytes = 1;
           if (control.fadeTicks > 0) {
-            event.raw[1] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.raw[0] = static_cast<std::uint8_t>(std::min(control.fadeTicks, 255));
+            event.raw[1] = pan(control.value);
+            event.operand = event.raw[0];
             event.operandBytes = 2;
+          } else {
+            event.raw[0] = pan(control.value);
+            event.operand = event.raw[0];
+            event.operandBytes = 1;
           }
           break;
         case HubLevelParam::ReverbSend:
@@ -383,6 +405,11 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
         "psx realize: " + std::to_string(fractionalPitches) +
         " note pitch(es) carried cents and were quantized to the nearest key (the AKAO note byte is a key; the "
         "residual would have to ride in the articulation's fine tune)");
+  }
+  if (volumeFadesApproximated > 0) {
+    result.report.push_back("psx realize: APPROXIMATED (named): " + std::to_string(volumeFadesApproximated) +
+                            " volume fade point(s) written as 0xA9 ExpressionFade (AKAO has no volume-fade command; the "
+                            "expression path is the same multiplicative level)");
   }
   if (quantizedDurations > 0) {
     result.report.push_back(

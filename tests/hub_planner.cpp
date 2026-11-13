@@ -909,13 +909,15 @@ int main() {
         if (event.opcode == 0xA3) {
           sawVolume = event.operandBytes == 1 && event.operand == 102;  // 0.8 * 127
         } else if (event.opcode == 0xA9) {
-          sawVolumeFade = event.operandBytes == 2 && event.operand == 64 && event.raw[1] == 24;
+          // THE PLAYER'S FADE OPERAND ORDER: raw[0] = LENGTH, raw[1] = TARGET (docs/189 C/D correction).
+          sawVolumeFade = event.operandBytes == 2 && event.raw[0] == 24 && event.raw[1] == 64 &&
+                          event.operand == 24;
         } else if (event.opcode == 0xAA) {
           sawPan = event.operandBytes == 1 && event.operand == 48;  // (-0.25 + 1) * 63.5
         }
       }
       check(sawVolume, "realize: a volume lane becomes 0xA3 with the model's 0..127 unit");
-      check(sawVolumeFade, "realize: a volume fade becomes 0xA9 with the target and the fade length");
+      check(sawVolumeFade, "realize: a volume fade becomes 0xA9 with LENGTH then TARGET (the Player's order)");
       check(sawPan, "realize: a pan lane becomes 0xAA with 64 as the centre");
       check(realized.controlPointsRealized == source.tracks.front().controls.size(),
             "realize: every level lane point is counted as realized");
@@ -1033,19 +1035,6 @@ int main() {
       const auto infiniteEncoded = akseq::codec::akao::encode(infiniteLaidOut);
       check(infiniteEncoded.ok(), "writer: the realized infinite-loop sequence encodes (FF7 encoder)");
       if (infiniteEncoded.ok()) {
-        std::printf("  encoded bytes=%zu\\n", infiniteEncoded.value.size());
-        for (std::size_t b = 0; b < infiniteEncoded.value.size() && b < 64; ++b) {
-          std::printf("%02X ", infiniteEncoded.value[b]);
-        }
-        std::printf("\\n");
-        const auto probeDecoded = akseq::codec::akao::decode(infiniteEncoded.value, infiniteLaidOut.vma);
-        if (probeDecoded.ok()) {
-          for (const auto& ev : probeDecoded.value.tracks.front().events) {
-            std::printf("  decoded op=%02X tick=%d dur=%d\\n", ev.opcode, ev.tick, ev.duration);
-          }
-        }
-      }
-      if (infiniteEncoded.ok()) {
         const auto infiniteDecoded = akseq::codec::akao::decode(infiniteEncoded.value, infiniteLaidOut.vma);
         check(infiniteDecoded.ok(), "writer: the encoded infinite-loop bytes decode back");
         if (infiniteDecoded.ok()) {
@@ -1136,8 +1125,13 @@ int main() {
       bool sameControls = before.size() == after.size();
       if (sameControls) {
         for (std::size_t i = 0; i < before.size(); ++i) {
-          sameControls = sameControls && before[i].tick == after[i].tick &&
-                         before[i].param == after[i].param &&
+          // A VOLUME FADE IS APPROXIMATED AS 0xA9 ExpressionFade (AKAO has no volume fade), so the projection
+          // legitimately returns Expression for that point; every other point keeps its parameter.
+          const bool paramOk =
+              before[i].param == after[i].param ||
+              (before[i].param == HubLevelParam::Volume && before[i].fadeTicks > 0 &&
+               after[i].param == HubLevelParam::Expression);
+          sameControls = sameControls && before[i].tick == after[i].tick && paramOk &&
                          before[i].fadeTicks == after[i].fadeTicks &&
                          std::abs(before[i].value - after[i].value) < 0.01;
         }

@@ -9,6 +9,7 @@
 // Fixture-free: the sequence and bank are built in the test; the hub state is the Phase 1 projection of the
 // very same sequence.
 
+#include "akseq/hub/akao_effect_bake.h"
 #include "akseq/hub/source_byte_effect_bake.h"
 
 #include "akseq/codec/akao/akao_seq.h"
@@ -264,6 +265,71 @@ int main() {
     const EffectBakeResult legacy = bakeSourceByteEffects(withoutBase, noLanes);
     check(legacy.ok && (legacy.removedEvents > 0 || legacy.echoChanged),
           "two-argument form: without a base the missing lanes ARE read as deletions (documented limitation)");
+  }
+  // THE AKAO-MODEL BAKE (docs/189 C/D): the same differential idea for the PS1/AKAO decode. It must UPDATE a value at
+  // its tick, INSERT the command for a hub point the sequence does not have (the editor's ADD gesture), and REMOVE the
+  // command when the hub point is gone - all with the realization's own operand encoding.
+  std::printf("== akako-model level-lane bake: update / insert / remove ==\n");
+  {
+    Sequence model;
+    model.driver = SourceDriver::Akao;
+    model.ppqn = 48;
+    Track track;
+    track.events.push_back(makeControl(0, "Volume", 0xA3, 100));
+    track.events.push_back(makeControl(0, "Pan", 0xAA, 40));
+    track.endTick = 96;
+    model.tracks.push_back(track);
+    akseq::hub::HubScore hubScore;
+    akseq::hub::HubTrack hubTrack;
+    akseq::hub::HubControlPoint volume;
+    volume.tick = 0;
+    volume.param = akseq::hub::HubLevelParam::Volume;
+    volume.value = 0.5;
+    akseq::hub::HubControlPoint pan;
+    pan.tick = 0;
+    pan.param = akseq::hub::HubLevelParam::Pan;
+    pan.value = 0.0;
+    akseq::hub::HubControlPoint expression;
+    expression.tick = 24;
+    expression.param = akseq::hub::HubLevelParam::Expression;
+    expression.value = 0.75;
+    hubTrack.controls = {volume, pan, expression};
+    hubScore.tracks.push_back(hubTrack);
+
+    akseq::hub::AkaoEffectBakeResult baked = akseq::hub::bakeAkaoLevelLanes(model, hubScore);
+    check(baked.ok && baked.updatedEvents == 2 && baked.insertedEvents == 1 && baked.removedEvents == 0,
+          "akao bake: a changed value is updated and a hub-only point is inserted: " + baked.detail);
+    bool volumeUpdated = false;
+    bool panUpdated = false;
+    bool expressionInserted = false;
+    for (const Event& event : model.tracks.front().events) {
+      if (event.opcode == 0xA3) volumeUpdated = event.raw[0] == 64;           // 0.5 * 127
+      if (event.opcode == 0xAA) panUpdated = event.raw[0] == 64;              // centre
+      if (event.opcode == 0xA8) expressionInserted = event.tick == 24 && event.raw[0] == 95;  // 0.75 * 127
+    }
+    check(volumeUpdated, "akao bake: the volume command takes the hub value");
+    check(panUpdated, "akao bake: the pan command takes the hub value");
+    check(expressionInserted, "akao bake: the hub-only Expression point becomes an 0xA8 command at its tick");
+
+    // DELETION: a hub point removed by the editor removes its command (the family is the identity).
+    akseq::hub::HubScore deleted = hubScore;
+    deleted.tracks.front().controls.erase(
+        deleted.tracks.front().controls.begin() + 1);  // drop the pan point
+    akseq::hub::AkaoEffectBakeResult removed = akseq::hub::bakeAkaoLevelLanes(model, deleted);
+    check(removed.ok && removed.removedEvents == 1,
+          "akao bake: a hub-deleted point removes its command: " + removed.detail);
+    bool panGone = true;
+    for (const Event& event : model.tracks.front().events) {
+      if (event.opcode == 0xAA) panGone = false;
+    }
+    check(panGone, "akao bake: the deleted pan command is gone");
+
+    // REFUSAL: not an AKAO-model document.
+    Sequence foreign = model;
+    foreign.driver = SourceDriver::NinSnes;
+    const akseq::hub::AkaoEffectBakeResult refused = akseq::hub::bakeAkaoLevelLanes(foreign, hubScore);
+    check(!refused.ok && refused.detail.find("REFUSED") != std::string::npos,
+          "akao bake: a non-AKAO document is refused by name");
   }
 
   std::printf("source-byte effect bake: %d check(s), %d failure(s)\n", g_checks, g_failures);
