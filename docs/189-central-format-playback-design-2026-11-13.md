@@ -231,6 +231,24 @@ Plus: native byte-exact export, every existing render pin for PSX targets, the f
   `hub_structure` — 7/7 passed. **Next: P2b** — fill the program timeline in the non-AKAO projections
   (source-byte N-SPC/Suzuki/NES, IT, MIDI), then `play::scheduleFromHub` (the target-neutral playback plan) and
   the planner's program family.
+- **2026-11-13 08:20** — **P2b landed**: the program timeline reaches the hub from the remaining adapters. MIDI
+  resolves each `0xA1` change to the SoundFont preset it names (`sf2:preset:N`, melodic bank 0 first; the id is
+  CLEARED when no preset matches, never a `psx:art:N` id pointing into a bank the document lacks), and reports
+  resolved/unresolved counts. The source-byte adapter (N-SPC/Suzuki) projects its decoded `ProgramChange`
+  command's program number and invents NO instrument id — that program→bank mapping belongs to the playback
+  bridge, named in the report. IT inherits the timeline from the shared AKAO walk. Lufia carries no decoded
+  program command; NES lands no program events (both named). Tests: `source_byte_projection`, `midi_projection`,
+  `it_projection`, `psx_projection`, `snes_projection`, `hub_schema` — 6/6 green.
+- **2026-11-13 08:45** — **P2c landed**: `play::scheduleFromHub` (hub_schedule.h/.cpp, wired into `core` CMake)
+  is the target-neutral playback plan docs/188 M5 said was missing: notes on the hub tick grid with the
+  program/instrument resolved at each note's tick (a change at the note's tick already applies), controls, typed
+  vibrato/slide/ADSR lanes, tempo/meter/loop/echo, and instruments+samples with their SOURCE encodings (a
+  renderer decodes what it can sound, D189-4). No AKAO opcode exists in the plan; per-note drum identity and the
+  source-byte program→id resolution are named gaps. `validateHubSchedule` refuses an out-of-order plan by name
+  rather than silently re-ordering music. Tests: `hub_planner` extended + the hub suite — green.
+  **Next: P2d** — a core `hub::projectDocument` dispatch (the same family routing `project_hub.cpp` owns) so the
+  load funnel can build the hub plan from the session document, then hand the plan to the renderer and keep the
+  P1 `play::Renderer` boundary as the consumer.
 
 ## 189.8 Files / insertion points
 
