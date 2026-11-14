@@ -4523,11 +4523,13 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     return rowIdx;
   };
 
-  // THE $F7 SECOND OPERAND IS UNRESOLVED (measured 2026-11-14; the decoder's case 0xF7 comment carries the
-  // evidence): the program is the FIRST operand, the command does not advance the note grid, and the second
-  // byte is neither a delay nor a DIR slot this bank can honour (the candidate slot 17 decodes to a
-  // near-silent micro-sample the hardware audibly plays through). The row's sample stays the table's own
-  // `srcn` (== program index), which is what the corpus A/B proved the pitch against.
+  // THE $F7 SECOND OPERAND IS UNRESOLVED ON BOTH VERSIONS (measured 2026-11-14; the decoder's case 0xF7
+  // comment carries the L1 evidence): the program is the FIRST operand and the command does not advance the
+  // note grid. The second byte is NOT a DIR slot this bank can honour on L1 (the candidate slot 17 decodes
+  // to a near-silent micro-sample the hardware audibly plays through), and an L2 slot join (113's
+  // `F7 00 12` -> DIR 18 etc.) moved neither the ~6 dB loudness gap nor the pitch windows - measured and
+  // reverted. The row's sample stays the table's own `srcn` (== program index), which the corpus A/B proved
+  // the pitch against.
   for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
     const auto& ins = song.instruments[prog];
     if (!ins.valid) continue;
