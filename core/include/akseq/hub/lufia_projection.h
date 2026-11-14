@@ -8,12 +8,13 @@
 //
 // WHAT IT CARRIES: notes (tick/key/duration from the canonical events), programs (through the SAME Lufia bank the player
 // uses, so the plan and the audio agree), tempo (the bridge's own `lufiaTempoPeriodFor` law), the level lanes the editor
-// shows (Expression from `$F1`, Pan from `$F2`, the per-track echo send), the S-DSP echo state the decoder captured, and
-// the playlist loop when the caller states it.
+// shows (Expression from `$F1`, Pan from `$F2`, the per-track echo send), the ENVELOPE LANE reconstructed from the
+// driver's own ADSR1/ADSR2 register bytes plus the `$FF` ADSR commands (S-DSP fields, simulated to seconds through
+// `chip::SdspEnvelope`), the S-DSP echo state the decoder captured, and the playlist loop when the caller states it.
 //
-// WHAT IT NAMES AS NOT CARRIED (never silently dropped): the ADSR commands (the bridge converts NONE of them), the `$F6`
-// detune law as a level lane, Lufia II's vibrato/tremolo LFO lanes (no measured inverse into the hub's lane units here),
-// every `$FF`-family command the bridge drops, and the fact that this family has NO writer yet.
+// WHAT IT NAMES AS NOT CARRIED (never silently dropped): the `$F6` detune law as a level lane, Lufia II's vibrato/
+// tremolo LFO lanes (no measured inverse into the hub's lane units here), L1's documented-buggy `$0D`/`$0E` ADSR
+// commands, GAIN-mode instrument envelopes (a different hardware law), and every `$FF`-family command the bridge drops.
 #pragma once
 
 #include "akseq/hub/hub_score.h"
@@ -37,6 +38,9 @@ struct LufiaProjectionOptions {
   std::string sourceName;
   std::string sourceContainer;
   std::string decodedAt;
+  // "lufia1" / "lufia2": the driver revision, because their `$FF` ADSR sub-opcodes differ (L1 `0B..0E` with the two
+  // documented-buggy handlers, L2 `08..0B` fixed).
+  std::string driverId;
   bool nativeAnchor = true;
   std::optional<std::int32_t> loopStartTick;
   std::optional<std::int32_t> loopEndTick;

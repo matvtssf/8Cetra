@@ -69,6 +69,12 @@ struct AkaoArticulation {
   // releaseMode. Kept because the SEQUENCE can override them one field at a time (0xAD..0xB2,
   // 0xB7, 0xBB, 0xBF), and a composed register cannot be edited field-wise without decomposing it.
   std::array<std::uint8_t, 8> adsrFields{};
+  // THE DRIVER'S OWN RAW ENVELOPE REGISTER BYTES, when the source family's envelope is not an AKAO list. The Lufia
+  // (Neverland) driver's `$FF` ADSR commands edit the S-DSP's x5/x6 registers directly, and the hub projection needs
+  // those raw bytes to reconstruct the envelope the song actually plays. 0 means "this row does not carry raw driver
+  // bytes"; a non-zero driverAdsr1 is the register byte the projection should start from.
+  std::uint8_t driverAdsr1 = 0;
+  std::uint8_t driverAdsr2 = 0;
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
   // THE KEY A PERCUSSION ROW'S NOTES MUST CARRY, or -1 for an ordinary articulation. A VERSION_1_0 drum kit

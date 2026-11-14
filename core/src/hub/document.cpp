@@ -95,6 +95,7 @@ DocumentProjectionResult projectDocument(const codec::akao::Sequence& sequence,
       lufiaOptions.sourceName = options.sourceName;
       lufiaOptions.sourceContainer = options.sourceContainer;
       lufiaOptions.decodedAt = options.decodedAt;
+      lufiaOptions.driverId = options.sourceDriver;
       lufiaOptions.nativeAnchor = options.nativeAnchor;
       lufiaOptions.loopStartTick = options.loopStartTick;
       lufiaOptions.loopEndTick = options.loopEndTick;

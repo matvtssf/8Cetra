@@ -4,6 +4,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
+#include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 
@@ -83,6 +84,127 @@ void projectLevelLanes(const Sequence& sequence, std::size_t trackIndex, HubTrac
 
 }  // namespace
 
+// THE ENVELOPE LANE (docs/179 §3.3/§4.3, docs/189 189.10.2). The Neverland driver's `$FF` ADSR sub-opcodes edit the
+// S-DSP's x5/x6 registers directly, and the L2 handler disassembly gives the exact masks:
+//   adsr_ar: ADSR1 = (ADSR1 & 0xF0) | (arg & 0x0F)                 (attack rate, low nibble)
+//   adsr_dr: ADSR1 = 0x80 | ((arg & 7) << 4) | (ADSR1 & 0x0F)      (decay rate, bits 6-4; sets ADSR enable)
+//   adsr_sl: ADSR2 = (ADSR2 & 0x1F) | ((arg & 7) << 5)             (sustain level, bits 7-5)
+//   adsr_sr: ADSR2 = (ADSR2 & 0xE0) | (arg & 0x1F)                 (sustain rate, bits 4-0)
+// L1's `$0B`/`$0C` are the same AR/DR; L1 `$0D`/`$0E` are the documented buggy handlers (they write ADSR1) and are
+// SKIPPED AND COUNTED. The base bytes come from the SAME bank the player uses (`AkaoArticulation::driverAdsr1/2`, filled
+// by the Lufia bank builder from the instrument table). Hub seconds come from SIMULATING the measured S-DSP envelope
+// (`chip::SdspEnvelope`, 32 kHz): attack/decay are the simulated segment lengths, sustain level is SL's fraction, and
+// release is the hardware's fixed KOFF release (256 samples = 8 ms, docs/46 §2.7) - stated, not invented.
+bool sdspRegistersToLane(std::uint8_t adsr1, std::uint8_t adsr2, HubAdsrLane& lane) {
+  if ((adsr1 & 0x80) == 0) return false;  // GAIN mode: a different law (named, not guessed)
+  chip::SdspEnvelope::Registers registers;
+  registers.attackRate = adsr1 & 0x0F;
+  registers.decayRate = (adsr1 >> 4) & 0x07;
+  registers.sustainLevel = (adsr2 >> 5) & 0x07;
+  registers.sustainRate = adsr2 & 0x1F;
+  chip::SdspEnvelope envelope;
+  envelope.configure(registers);
+  constexpr std::uint32_t kCapSamples = 32000u * 20u;  // "hold" rates are effectively infinite; capped and named
+  std::uint32_t attack = 0;
+  while (envelope.stage() == chip::SdspEnvelopeStage::Attack && attack < kCapSamples) {
+    envelope.step();
+    ++attack;
+  }
+  std::uint32_t decay = 0;
+  while (envelope.stage() == chip::SdspEnvelopeStage::Decay && decay < kCapSamples) {
+    envelope.step();
+    ++decay;
+  }
+  lane.attackSeconds = static_cast<double>(attack) / 32000.0;
+  lane.decaySeconds = static_cast<double>(decay) / 32000.0;
+  lane.sustainLevel = std::clamp((static_cast<double>(registers.sustainLevel) + 1.0) / 8.0, 0.0, 1.0);
+  lane.releaseSeconds = 256.0 / 32000.0;
+  lane.exponentialAttack = false;
+  return true;
+}
+
+void projectEnvelopeLane(const Sequence& sequence, std::size_t trackIndex, HubTrack& track,
+                         const play::AkaoBank* bank, bool isL2, std::size_t* envelopePoints,
+                         std::size_t* gainSkips, std::size_t* buggySkips) {
+  const auto baseFor = [bank](int program, std::uint8_t& adsr1, std::uint8_t& adsr2) {
+    adsr1 = 0x8F;
+    adsr2 = 0xE0;
+    if (!bankAvailable(bank)) return;
+    const std::size_t row = bank->articulationForProgram(program);
+    if (row >= bank->articulations.size()) return;
+    const play::AkaoArticulation& art = bank->articulations[row];
+    if (art.driverAdsr1 == 0) return;
+    adsr1 = art.driverAdsr1;
+    adsr2 = art.driverAdsr2;
+  };
+  const auto laneAt = [&track](std::int32_t tick) -> HubAdsrLane& {
+    for (HubAdsrLane& lane : track.envelopes) {
+      if (lane.tick == tick) return lane;
+    }
+    track.envelopes.push_back(HubAdsrLane{});
+    track.envelopes.back().tick = tick;
+    return track.envelopes.back();
+  };
+  int program = 0;
+  std::uint8_t adsr1 = 0x8F;
+  std::uint8_t adsr2 = 0xE0;
+  baseFor(program, adsr1, adsr2);
+  HubAdsrLane initial;
+  if (sdspRegistersToLane(adsr1, adsr2, initial)) {
+    initial.tick = 0;
+    track.envelopes.push_back(initial);
+    ++*envelopePoints;
+  } else {
+    ++*gainSkips;
+  }
+  for (const Event& event : sequence.tracks[trackIndex].events) {
+    const std::string_view mnemonic(event.mnemonic != nullptr ? event.mnemonic : "");
+    bool changed = false;
+    if (mnemonic == "adsr_ar") {
+      adsr1 = static_cast<std::uint8_t>((adsr1 & 0xF0) | (event.raw[0] & 0x0F));
+      changed = true;
+    } else if (mnemonic == "adsr_dr") {
+      adsr1 = static_cast<std::uint8_t>(0x80 | ((event.raw[0] & 0x07) << 4) | (adsr1 & 0x0F));
+      changed = true;
+    } else if (mnemonic == "adsr_sl") {
+      if (isL2) {
+        adsr2 = static_cast<std::uint8_t>((adsr2 & 0x1F) | ((event.raw[0] & 0x07) << 5));
+        changed = true;
+      } else {
+        ++*buggySkips;  // L1 has no fixed $0A; an adsr_sl on L1 is the buggy handler
+      }
+    } else if (mnemonic == "adsr_sr") {
+      if (isL2) {
+        adsr2 = static_cast<std::uint8_t>((adsr2 & 0xE0) | (event.raw[0] & 0x1F));
+        changed = true;
+      } else {
+        ++*buggySkips;
+      }
+    } else if (mnemonic == "adsr_sl_buggy" || mnemonic == "adsr_sr_buggy") {
+      ++*buggySkips;
+    } else if (mnemonic == "prog") {
+      program = static_cast<int>(event.raw[0]);
+      baseFor(program, adsr1, adsr2);
+      changed = true;
+    }
+    if (!changed) continue;
+    HubAdsrLane lane;
+    if (!sdspRegistersToLane(adsr1, adsr2, lane)) {
+      ++*gainSkips;
+      continue;
+    }
+    HubAdsrLane& point = laneAt(event.tick);
+    point.attackSeconds = lane.attackSeconds;
+    point.decaySeconds = lane.decaySeconds;
+    point.sustainLevel = lane.sustainLevel;
+    point.releaseSeconds = lane.releaseSeconds;
+    point.exponentialAttack = lane.exponentialAttack;
+    ++*envelopePoints;
+  }
+  std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
+                   [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
+}
+
 LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play::AkaoBank* bank,
                                            const LufiaProjectionOptions& options) {
   LufiaProjectionResult result;
@@ -105,6 +227,9 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t levelPoints = 0;
   std::size_t echoPoints = 0;
   std::size_t namedLfoPoints = 0;
+  std::size_t envelopePoints = 0;
+  std::size_t gainSkips = 0;
+  std::size_t buggySkips = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -161,6 +286,8 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
       }
     }
     projectLevelLanes(sequence, trackIndex, track, &levelPoints, &echoPoints, &namedLfoPoints);
+    projectEnvelopeLane(sequence, trackIndex, track, bank, options.driverId == "lufia2", &envelopePoints,
+                        &gainSkips, &buggySkips);
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
     score.tracks.push_back(std::move(track));
@@ -241,16 +368,21 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
                           " level lane point(s) (Expression from $F1, Pan from $F2) and " +
                           std::to_string(echoPoints) + " echo-send point(s) projected; " +
                           std::to_string(projectedArticulations) + " bank articulation(s)");
+  result.report.push_back("lufia projection: " + std::to_string(envelopePoints) +
+                          " envelope lane point(s) reconstructed from the ADSR1/ADSR2 bytes and the $FF ADSR commands "
+                          "(S-DSP envelope simulated at 32 kHz; release fixed 8 ms)");
   if (ties > 0) {
     result.report.push_back("lufia projection: " + std::to_string(ties) +
                             " tie(s) folded into the preceding note's length");
   }
   result.report.push_back("lufia projection: the Neverland source has no per-note velocity; every hub note carries 1.0");
   result.report.push_back(
-      "lufia projection: NOT projected in this increment (named): the ADSR commands (the bridge converts none), the $F6 "
-      "detune law as a level lane, and " + std::to_string(namedLfoPoints) +
-      " Lufia II LFO lane point(s) (vibrato/tremolo have no measured hub-unit inverse here); the Lufia re-encoder "
-      "writes edited exports from this projection's model (docs/189)");
+      "lufia projection: NOT projected in this increment (named): the $F6 detune law as a level lane, and " +
+      std::to_string(namedLfoPoints) +
+      " Lufia II LFO lane point(s) (vibrato/tremolo have no measured hub-unit inverse here); " +
+      std::to_string(buggySkips) + " L1 buggy ADSR command(s) and " + std::to_string(gainSkips) +
+      " GAIN-mode envelope state(s) are skipped by name; the Lufia re-encoder writes edited exports from this "
+      "projection's model (docs/189)");
   return result;
 }
 

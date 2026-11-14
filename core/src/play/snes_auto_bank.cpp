@@ -4486,8 +4486,12 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     if ((ins.adsr1 & 0x80) != 0) {
       art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);
+      art.driverAdsr1 = ins.adsr1;
+      art.driverAdsr2 = ins.adsr2;
     } else {
       art.adsrFields = akaoSnesEnvelopeFor(0x8F, 0xE0);
+      art.driverAdsr1 = 0x8F;
+      art.driverAdsr2 = 0xE0;
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
     const double lufiaSt = (ratioAtKey > 0.0) ? (12.0 * std::log2(ratioAtKey)) : 0.0;

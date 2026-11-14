@@ -1457,6 +1457,17 @@ free above the header) and the writer REFUSES BY NAME rather than truncating; th
 the proven fixture.
 
 
+**LUFIA ADSR IS NOW PROJECTED (2026-11-15).** The named ADSR gap is closed from MEASURED facts: the Neverland driver's
+`$FF` ADSR sub-opcodes edit the S-DSP x5/x6 registers directly, and the L2 handler disassembly pins the masks
+(`adsr_ar` = ADSR1 low nibble; `adsr_dr` = ADSR1 bits 6-4 + enable bit 7; `adsr_sl` = ADSR2 bits 7-5; `adsr_sr` = ADSR2
+bits 4-0; L1 `$0B/$0C` the same, L1 `$0D/$0E` documented-buggy and skipped by name). The Lufia bank now carries the raw
+driver bytes (`AkaoArticulation::driverAdsr1/2`), and the hub projection walks each track's program/ADSR commands,
+applying those exact masks and converting to hub seconds by SIMULATING the measured S-DSP envelope
+(`chip::SdspEnvelope`, 32 kHz): attack/decay are simulated segment lengths, sustain level is SL's fraction, release is
+the hardware's fixed 8 ms KOFF. MEASURED on the real Lufia II fixture: **20 envelope lane point(s)**; gate 118/118 and
+`lufia_spc` green. Remaining named gaps for this adapter: the `$F6` detune lane, Lufia II LFO points, L1 buggy ADSR
+commands and GAIN-mode envelopes (all counted in the report, never silent).
+
 **THE LUFIA WRITER IS LIVE (2026-11-15, the last source-byte writer family).** New `lufia_spc_encode.{h,cpp}` and real
 `lufia1`/`lufia2` output drivers replace the pending stubs:
 - **UNEDITED = the native anchor:** the base snapshot is decoded and compared STRUCTURALLY with the landed model the
