@@ -351,6 +351,23 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   baked articulations) and a Twilight Princess song from the TP RVZ (11 tracks, 29 baked articulations, 1,434
   note spans) in ~2.3 s. The File picker lists `*.rvz` for the GC route (routed by the RVZ container magic),
   and `--gc-set <file.rvz>` works headlessly. Wii RVZ is refused by name (a different partition model).
+- **The open route uses the previewer modal; the load has a progress bar** (2026-11-14, user request). The
+  GameCube open route had used a `QInputDialog` dropdown for a multi-document set. It now installs the set and
+  raises the SAME `SongListDialog` every other input driver uses (`SongListDialog::Mode::Gc`): one row per
+  sequence document, the info column reading the driver registry ("NINTENDO GAMECUBE / WII (JAUDIO)", 16
+  tracks/channels, default target PSX - FINAL FANTASY IX), and accepting a row calls the same `openGcSong` a
+  Songs-tab click would. A single-document set (Collector's Edition shell) still loads directly, and a check
+  run still opens the first document because a modal cannot be clicked headlessly (the request counter
+  `gcSongListModalRequests_` records it). Verified by `--shot-dialog songlist` over the Twilight Princess RVZ:
+  the photograph shows the 168-document catalogue (1vs1.bms, automata01.bms, bajobattle.bms, ...) with the
+  GC driver facts and the target picker, not a dropdown.
+- **Progress bar while a disc image loads**: `GcSetLoadProgress` in `gc_set.h` reports the audio files a load
+  must read (the count is computed before any read, so the bar is determinate from the first tick: `filesDone`
+  / `filesTotal`, bytes too). Both loaders report it; the shell shows a themed, window-modal `QProgressDialog`
+  (minimum 350 ms so a small ISO does not flash a bar) while opening an ISO/GCM/RVZ or an extracted tree; it
+  is suppressed in check runs. `gc_codec` asserts the reports reach 100% on the synthetic tree, the JP ISO and
+  the JP RVZ. The first progress tick is "opening disc image" (factory/table parse), then one tick per audio
+  file with its name.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

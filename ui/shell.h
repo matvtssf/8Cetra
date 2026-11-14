@@ -21,6 +21,7 @@
 #include "n64_preview.h"  // the N64 loader-built set image + driver import (docs/165-170)
 #include "target_library.h"  // one target sound library per registered output driver (the 2026-11-12 rule)
 #include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
+#include "akseq/codec/gc/gc_set.h"  // the GameCube set catalogue + open-route state (docs/194)
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
 #include "song_panel.h"
@@ -2245,6 +2246,13 @@ class MainWindow : public QMainWindow {
   std::filesystem::path gcSourcePath_;
   int gcActiveSongIndex_ = -1;
   std::vector<std::string> gcImportReport_;
+  // THE OPEN SET'S CATALOGUE (docs/194): the rows the song-list modal shows, kept so a picker click and a
+  // Songs-tab click import the same document. `gcSongListModalRequests_` records that the open route asked
+  // for the picker (the modal cannot run in a check run), exactly like the N64 route's counter.
+  akseq::collection::SongCatalog gcCatalog_;
+  int gcSongListModalRequests_ = 0;
+  bool openGcSong(int songIndex, QString* error);
+  [[nodiscard]] akseq::collection::SongCatalog gcCollectionCatalog() const;
   // HOW MANY TIMES THE N64 OPEN BODY ASKED FOR THE SONG-LIST PICKER. The modal itself cannot run in a
   // headless check run (it would block the run), so `openN64Rom` records the request before the
   // suppression test and `--selftest-n64` asserts the count: a shipped path that forgot the picker fails

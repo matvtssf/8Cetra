@@ -32,6 +32,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -45,6 +47,21 @@ using base::Error;
 
 template <class T>
 using Result = base::Result<T>;
+
+// PROGRESS FOR A LONG LOAD (2026-11-14, the user's "we also need a progress bar for when the isos are
+// loading"): a 1.4 GiB disc image, or Twilight Princess' 232 wave archives, can take seconds; the loader
+// reports which file it is reading and how many of the AUDIO files it still has to read. `phase` is a
+// diagnostic English line (the caller localises its own chrome and can show the file name as-is). Purely
+// optional: an empty callback costs one branch per file.
+struct GcSetLoadProgress {
+  std::string phase;              // "opening disc image", "scanning folder", "reading disc image"
+  std::string file;               // the audio file being read (empty for the phase-only reports)
+  std::size_t filesDone = 0;
+  std::size_t filesTotal = 0;
+  std::uint64_t bytesDone = 0;
+  std::uint64_t bytesTotal = 0;
+};
+using GcSetLoadProgressFn = std::function<void(const GcSetLoadProgress&)>;
 
 struct GcSequenceDocument {
   std::string name;                 // the BMS member's own name ("zeldamain.bms", "dungeon.bms", ...)
@@ -73,11 +90,13 @@ struct GcSetImage {
 // it needs (the sequence archive inside `.../Seqs/`, the `.baa` and every `.aw`); a 1.4 GiB image is never
 // held whole in either container. `detail` as above.
 [[nodiscard]] Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& image,
-                                                          std::string* detail = nullptr);
+                                                          std::string* detail = nullptr,
+                                                          const GcSetLoadProgressFn& progress = {});
 
 // Build the set from an extracted directory tree. `detail` (optional) receives the first refusal sentence
 // for a caller that wants to show it; the Result's Error carries it too.
 [[nodiscard]] Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
-                                                       std::string* detail = nullptr);
+                                                       std::string* detail = nullptr,
+                                                       const GcSetLoadProgressFn& progress = {});
 
 }  // namespace akseq::codec::gc

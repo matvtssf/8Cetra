@@ -181,13 +181,22 @@ void checkDirectoryLoaderIgnoresQuarantine() {
     std::ofstream wave(root / "real_0.aw", std::ios::binary);
     wave << "wave-archive-bytes";
   }
-  const auto set = akseq::codec::gc::buildSetFromDirectory(root);
+  akseq::codec::gc::GcSetLoadProgress lastProgress;
+  int progressCalls = 0;
+  const akseq::codec::gc::GcSetLoadProgressFn onProgress =
+      [&](const akseq::codec::gc::GcSetLoadProgress& update) {
+        ++progressCalls;
+        lastProgress = update;
+      };
+  const auto set = akseq::codec::gc::buildSetFromDirectory(root, nullptr, onProgress);
   check(set.ok(), "directory loader builds a temp set");
   if (!set.ok()) std::printf("       loader refusal: %s\n", set.error.detail.c_str());
   if (set.ok()) {
     check(set.value.sequences.size() == 1 && set.value.sequences[0].name == "real.bms",
           "a dot-directory (quarantine) is skipped: only the real document is listed");
     check(set.value.waveArchives.size() == 1, "the wave archive outside the dot-directory is still carried");
+    check(progressCalls > 0 && lastProgress.filesTotal == 2 && lastProgress.filesDone == 2,
+          "the loader reports determinate progress that reaches 100%");
   }
   fs::remove_all(root, ec);
 }
@@ -391,8 +400,11 @@ int checkCorpus() {
   // THE STREAMING DISC-IMAGE LOADER (AKSEQ_GC_ISO = a raw GameCube ISO/GCM): boot header + FST only, then
   // seeks for the audio files; the shell's open route reaches it for a disc image whose magic matches.
   const std::string isoPath = readEnv("AKSEQ_GC_ISO");
+  akseq::codec::gc::GcSetLoadProgress isoProgress;
+  const akseq::codec::gc::GcSetLoadProgressFn isoProgressFn =
+      [&](const akseq::codec::gc::GcSetLoadProgress& update) { isoProgress = update; };
   if (!isoPath.empty()) {
-    const auto disc = akseq::codec::gc::buildSetFromDiscImageFile(isoPath);
+    const auto disc = akseq::codec::gc::buildSetFromDiscImageFile(isoPath, nullptr, isoProgressFn);
     check(disc.ok(), "a GameCube disc image builds a set (fixture)");
     if (disc.ok()) {
       std::printf("     disc set: sequences=%zu baa=%zu waves=%zu notes=%zu\n", disc.value.sequences.size(),
@@ -401,6 +413,8 @@ int checkCorpus() {
       check(!disc.value.sequences.empty(), "the disc set carries the sequence documents");
       check(!disc.value.audioArchive.empty(), "the disc set carries the audio archive");
       check(!disc.value.waveArchives.empty(), "the disc set carries the wave archives");
+      check(isoProgress.filesTotal > 0 && isoProgress.filesDone == isoProgress.filesTotal,
+            "the disc loader reports determinate progress that reaches 100%");
     }
   }
 
@@ -417,7 +431,10 @@ int checkCorpus() {
     } else {
       std::printf("     RVZ probe refused: %s\n", probed.error.detail.c_str());
     }
-    const auto rvzSet = akseq::codec::gc::buildSetFromDiscImageFile(rvzPath);
+    auto rvzProgress = akseq::codec::gc::GcSetLoadProgress{};
+    const akseq::codec::gc::GcSetLoadProgressFn rvzProgressFn =
+        [&](const akseq::codec::gc::GcSetLoadProgress& update) { rvzProgress = update; };
+    const auto rvzSet = akseq::codec::gc::buildSetFromDiscImageFile(rvzPath, nullptr, rvzProgressFn);
     check(rvzSet.ok(), "a GameCube RVZ builds a set (fixture)");
     if (!rvzSet.ok()) std::printf("       RVZ refusal: %s\n", rvzSet.error.detail.c_str());
     if (rvzSet.ok()) {
@@ -427,6 +444,8 @@ int checkCorpus() {
       check(!rvzSet.value.sequences.empty(), "the RVZ set carries the sequence documents");
       check(!rvzSet.value.audioArchive.empty(), "the RVZ set carries the audio archive");
       check(!rvzSet.value.waveArchives.empty(), "the RVZ set carries the wave archives");
+      check(rvzProgress.filesTotal > 0 && rvzProgress.filesDone == rvzProgress.filesTotal,
+            "the RVZ loader reports determinate progress that reaches 100%");
       if (!isoPath.empty()) {
         const auto isoSet = akseq::codec::gc::buildSetFromDiscImageFile(isoPath);
         check(isoSet.ok(), "the raw ISO of the same disc builds a set (fixture)");

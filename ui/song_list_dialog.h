@@ -54,8 +54,9 @@ class SongListDialog : public QDialog {
   // a PlayStation disc image's catalogue; `N64` is an N64 set/ROM's own catalogue (the USF/miniUSF rips'
   // tracks or a located ROM's Sequence blobs) with its Sound Effects tab. Rom/Nes/Iso/N64 show the
   // Music / Sound Effects tabs; the folder list has no sound-effect source and keeps its single list
-  // (docs/124 D1).
-  enum class Mode { Folder, Rom, Nes, Iso, N64 };
+  // (docs/124 D1). `Gc` is a GameCube JAudio set's catalogue (its own sequence documents): music rows
+  // only, so it keeps the single list too.
+  enum class Mode { Folder, Rom, Nes, Iso, N64, Gc };
 
   // WHICH SOURCE THIS LIST'S ROWS COME FROM. The shell's preview dispatch asks THIS and not the loaded
   // session: a folder list raised over an N64/SNES-ROM/disc session carries that folder's own files, and

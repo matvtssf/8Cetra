@@ -74,6 +74,20 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
 
 [[nodiscard]] std::string baseName(const std::filesystem::path& path) { return path.filename().string(); }
 
+
+// The files the loader actually reads (the progress bar's denominator): BMS documents, the sequence RARC,
+// the audio archive and the wave archives. Everything else in a disc/tree is skipped without reporting.
+[[nodiscard]] bool isGcAudioFile(const std::string& lowerNameU8) {
+  if (endsWith(lowerNameU8, ".bms") || endsWith(lowerNameU8, ".baa") || endsWith(lowerNameU8, ".aw")) return true;
+  return endsWith(lowerNameU8, ".arc") && lowerNameU8.find("seq") != std::string::npos;
+}
+
+[[nodiscard]] std::string lowerAscii(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return text;
+}
+
 }  // namespace
 
 Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image) {
@@ -155,7 +169,8 @@ Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
   return {.value = std::move(image)};
 }
 
-Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory, std::string* detail) {
+Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory, std::string* detail,
+                                         const GcSetLoadProgressFn& progress) {
   const auto refuse = [&](Code code, std::string text) -> Result<GcSetImage> {
     if (detail != nullptr) *detail = text;
     return {.error = {.code = code, .detail = std::move(text), .offset = 0}};
@@ -181,18 +196,25 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
     files.push_back(path);
   }
   if (files.empty()) return refuse(Code::TooSmall, "the directory tree has no files: " + directory.string());
+  // COUNT THE AUDIO FILES FIRST, so the progress bar is determinate from the first tick rather than
+  // "n of unknown" (the loader skips every other file in the tree).
+  GcSetLoadProgress report;
+  report.phase = "scanning folder";
+  for (const auto& candidate : files) {
+    if (!isGcAudioFile(lowerAscii(baseName(candidate)))) continue;
+    ++report.filesTotal;
+    std::error_code sizeError;
+    report.bytesTotal += std::filesystem::file_size(candidate, sizeError);
+  }
+  if (progress) progress(report);
   std::sort(files.begin(), files.end());
   GcSetImage image;
   image.provenance = "directory: " + directory.string();
   std::string ignoredArchiveNote;
   for (const auto& path : files) {
     const std::string name = baseName(path);
-    const std::string lower = [&] {
-      std::string text = name;
-      std::transform(text.begin(), text.end(), text.begin(),
-                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-      return text;
-    }();
+    const std::string lower = lowerAscii(name);
+    const bool audioFile = isGcAudioFile(lower);
     if (endsWith(lower, ".bms")) {
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
@@ -227,6 +249,13 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
       image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+    }
+    if (audioFile) {
+      ++report.filesDone;
+      report.file = name;
+      std::error_code sizeError;
+      report.bytesDone += std::filesystem::file_size(path, sizeError);
+      if (progress) progress(report);
     }
   }
   // A tree can hold an archive AND an already-extracted copy of the same BMS; the catalogue must not show the
@@ -267,7 +296,8 @@ namespace {
 // the audio files are read through `GcDiscImage::read`, so the RVZ decompression layer is invisible here and a
 // 1.4 GiB image is never held whole.
 [[nodiscard]] Result<GcSetImage> buildSetFromDiscImage(GcDiscImage& image, const std::filesystem::path& imagePath,
-                                                       std::string* detail) {
+                                                       std::string* detail,
+                                                       const GcSetLoadProgressFn& progress) {
   const auto refuse = [&](Code code, std::string text) -> Result<GcSetImage> {
     if (detail != nullptr) *detail = text;
     return {.error = {.code = code, .detail = std::move(text), .offset = 0}};
@@ -286,6 +316,15 @@ namespace {
   }
   auto files = parseFstTable(fst, image.size());
   if (!files.ok()) return refuse(files.error.code, files.error.detail);
+  GcSetLoadProgress report;
+  report.phase = "reading disc image";
+  for (const GcFileEntry& entry : files.value) {
+    if (entry.directory) continue;
+    if (!isGcAudioFile(lowerAscii(entry.path))) continue;
+    ++report.filesTotal;
+    report.bytesTotal += entry.size;
+  }
+  if (progress) progress(report);
   GcSetImage set;
   set.provenance = "disc: " + imagePath.string() + " (" + std::string(image.formatName()) + ")";
   const auto readRange = [&](std::uint32_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) -> bool {
@@ -295,12 +334,8 @@ namespace {
   };
   for (const GcFileEntry& entry : files.value) {
     if (entry.directory) continue;
-    const std::string path = [&] {
-      std::string text = entry.path;
-      std::transform(text.begin(), text.end(), text.begin(),
-                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-      return text;
-    }();
+    const std::string path = lowerAscii(entry.path);
+    if (!isGcAudioFile(path)) continue;
     const std::string name = baseName(std::filesystem::path(entry.path));
     std::vector<std::uint8_t> bytes;
     if (endsWith(path, ".bms")) {
@@ -330,6 +365,10 @@ namespace {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
     }
+    ++report.filesDone;
+    report.file = name;
+    report.bytesDone += entry.size;
+    if (progress) progress(report);
   }
   std::vector<GcSequenceDocument> unique;
   for (auto& document : set.sequences) {
@@ -358,13 +397,17 @@ namespace {
 
 }  // namespace
 
-Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail) {
+Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail,
+                                             const GcSetLoadProgressFn& progress) {
+  GcSetLoadProgress opening;
+  opening.phase = "opening disc image";
+  if (progress) progress(opening);
   auto opened = openGcDiscImage(imagePath);
   if (!opened.ok()) {
     if (detail != nullptr) *detail = opened.error.detail;
     return {.error = opened.error};
   }
-  return buildSetFromDiscImage(*opened.value, imagePath, detail);
+  return buildSetFromDiscImage(*opened.value, imagePath, detail, progress);
 }
 
 }  // namespace akseq::codec::gc

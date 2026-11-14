@@ -169,7 +169,7 @@
 #include <QScreen>
 #include <QFileInfo>
 #include <QFileDialog>
-#include <QInputDialog>
+#include <QProgressDialog>
 #include <QHBoxLayout>
 #include <QDoubleValidator>
 #include <QFont>
@@ -15910,6 +15910,17 @@ void MainWindow::previewPlaySong(int row) {
   // A branch may run when no dialog is open (the Songs tab) or when the open dialog lists that family.
   const auto rowsAre = [&](SongListDialog::Mode mode) { return !rowsFromDialog || rowMode == mode; };
 
+  // GAMECUBE ROWS HAVE NO SANDBOX PREVIEW YET. The document is hub-first and its samples are baked for the
+  // PS1 fallback; auditioning it would need a second hub-plan sandbox path, which this increment does not
+  // add. Accepting the row loads and plays it, so the picker stays useful and says which verb works.
+  if (rowMode == SongListDialog::Mode::Gc ||
+      (!rowsFromDialog && driverId_ == "gc" && gcActiveSongIndex_ >= 0)) {
+    if (songListPane_ != nullptr) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.gc"));
+    }
+    return;
+  }
+
   // 1. NES ROM mode
   if (isNesRomOpen() && rowsAre(SongListDialog::Mode::Nes)) {
     const int nesIndex = picked != nullptr ? picked->sourceIndex : row;
@@ -19092,6 +19103,14 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                               activeN64SongIndex_, activeN64SfxRow_, n64SongSubtitles());
       return dialog;
     }
+    // THE GAMECUBE PICKER (2026-11-14): the open route raises this modal for a multi-document set, so a
+    // photograph of it is the evidence for that path. Built from the same catalogue the route installs.
+    if (driverId_ == "gc" && !gcSongTitles_.empty()) {
+      auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Gc, this);
+      dialog->setCatalogSongs(gcCollectionCatalog(), SongListDialog::Mode::Gc, {}, "gc",
+                              gcActiveSongIndex_, -1);
+      return dialog;
+    }
     // THE DISC'S CATALOGUE FIRST (docs/124 W4): with a disc open, the picker is the tabbed modal over the
     // scan's own rows, which is the state a user selecting "Open ISO" reaches.
     if (isIsoDiscOpen()) {
@@ -21282,11 +21301,50 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   if (error != nullptr) error->clear();
   gcSetBytes_.clear();
   gcSongTitles_.clear();
+  gcCatalog_ = {};
   gcImportReport_.clear();
   gcSourcePath_ = path;
   std::vector<std::uint8_t> bytes;
+
+  // THE LOAD IS LONG ENOUGH TO NEED A PROGRESS BAR (the user, 2026-11-14: "we also need a progress bar for
+  // when the isos are loading"): a 1.4 GiB disc image is streamed, and Twilight Princess reads 232 wave
+  // archives. The loader reports each audio file it reads; this modal is determinate from the first tick
+  // (the count comes before any file is read) and is not shown at all in a check run, where a modal would
+  // block the automation and a screenshot would photograph it instead of the result.
+  std::unique_ptr<QProgressDialog> progress;
+  if (isVisible() && !suppressModals_) {
+    progress = std::make_unique<QProgressDialog>(
+        QString::fromStdString(akseq::loc::tr("progress.gc.title")), QString(), 0, 100, this);
+    progress->setWindowTitle(QString::fromStdString(akseq::loc::tr("progress.gc.title")));
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setCancelButton(nullptr);
+    progress->setMinimumDuration(350);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    progress->setValue(0);
+  }
+  const auto reportProgress = [&progress](const akseq::codec::gc::GcSetLoadProgress& update) {
+    if (progress == nullptr) return;
+    int percent = 0;
+    if (update.filesTotal > 0) {
+      percent = static_cast<int>((update.filesDone * 100) / update.filesTotal);
+    } else if (update.bytesTotal > 0) {
+      percent = static_cast<int>(std::min<std::uint64_t>(100, (update.bytesDone * 100) / update.bytesTotal));
+    }
+    QString label = QString::fromStdString(akseq::loc::tr("progress.gc.title"));
+    if (!update.file.empty()) {
+      label += QStringLiteral("\n%1").arg(QString::fromStdString(update.file));
+    }
+    if (update.filesTotal > 0) {
+      label += QStringLiteral("  (%1/%2)").arg(update.filesDone).arg(update.filesTotal);
+    }
+    progress->setLabelText(label);
+    progress->setValue(static_cast<int>(std::clamp(percent, 0, 100)));
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+  };
+
   if (std::filesystem::is_directory(path)) {
-    auto built = akseq::codec::gc::buildSetFromDirectory(path);
+    auto built = akseq::codec::gc::buildSetFromDirectory(path, nullptr, reportProgress);
     if (!built.ok()) {
       if (error != nullptr) *error = QString::fromStdString(built.error.detail);
       return false;
@@ -21321,7 +21379,7 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
       // A DISC IMAGE IS STREAMED, NOT LOADED (gc_set.h / gc_disc_image.h): the loader reads the boot header and
       // FST through the image interface and seeks for the audio files (an RVZ is decompressed on demand), then
       // the set is serialised for the driver.
-      auto built = akseq::codec::gc::buildSetFromDiscImageFile(path);
+      auto built = akseq::codec::gc::buildSetFromDiscImageFile(path, nullptr, reportProgress);
       if (!built.ok()) {
         if (error != nullptr) *error = QString::fromStdString(built.error.detail);
         return false;
@@ -21338,6 +21396,12 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
       }
       return false;
     }
+  }
+  if (progress != nullptr) {
+    progress->setLabelText(QString::fromStdString(akseq::loc::tr("progress.gc.done")));
+    progress->setValue(100);
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    progress.reset();
   }
   gcSetBytes_ = std::move(bytes);
   const akseq::driver::InputDriver* gcDriver = nullptr;
@@ -21356,24 +21420,29 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     if (error != nullptr) *error = QString::fromStdString(catalogue.error.detail);
     return false;
   }
-  for (const akseq::collection::CatalogSong& row : catalogue.value.music) gcSongTitles_.push_back(row.title);
+  gcCatalog_ = std::move(catalogue.value);
+  for (const akseq::collection::CatalogSong& row : gcCatalog_.music) gcSongTitles_.push_back(row.title);
+  if (gcSongTitles_.empty()) {
+    if (error != nullptr) *error = QStringLiteral("the set lists no songs");
+    return false;
+  }
   int slot = requestedSong;
   if (slot < 0) {
-    if (gcSongTitles_.empty()) {
-      if (error != nullptr) *error = QStringLiteral("the set lists no songs");
-      return false;
-    }
     if (gcSongTitles_.size() == 1) {
       slot = 0;
+    } else if (suppressModals_) {
+      // A CHECK RUN CANNOT CLICK A MODAL: the headless twin opens the set's first document, the same choice
+      // the N64 route makes for its default member. The counter still records that the OPEN would have asked.
+      ++gcSongListModalRequests_;
+      slot = 0;
     } else {
-      QStringList items;
-      items.reserve(static_cast<int>(gcSongTitles_.size()));
-      for (const std::string& title : gcSongTitles_) items << QString::fromStdString(title);
-      bool accepted = false;
-      const QString chosen = QInputDialog::getItem(this, uiText("open.gc.title"), uiText("open.gc.song"),
-                                                   items, 0, false, &accepted);
-      if (!accepted) return false;
-      slot = static_cast<int>(items.indexOf(chosen));
+      // THE PREVIEWER MODAL, NOT A DROPDOWN (the user, 2026-11-14: "why does the rvz opener have a drop down
+      // modal when we have a perfectly good previewer modal already? remove the dropdown modal and use the
+      // preview modal"). The set is installed first and the picker is raised; nothing is imported until the
+      // user accepts a row, which is the rule every other input driver's open route follows.
+      ++gcSongListModalRequests_;
+      showSongListDialog(SongListDialog::Mode::Gc);
+      return true;
     }
   }
   if (slot < 0 || slot >= static_cast<int>(gcSongTitles_.size())) {
@@ -21384,17 +21453,43 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     }
     return false;
   }
+  return openGcSong(slot, error);
+}
+
+bool MainWindow::openGcSong(int songIndex, QString* error) {
+  if (error != nullptr) error->clear();
+  if (gcSetBytes_.empty() || songIndex < 0 || songIndex >= static_cast<int>(gcSongTitles_.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("no such GameCube song: %1 (the open set offers %2)")
+                   .arg(songIndex)
+                   .arg(static_cast<int>(gcSongTitles_.size()));
+    }
+    return false;
+  }
+  const akseq::driver::InputDriver* gcDriver = nullptr;
+  for (const akseq::driver::InputDriver* driver : akseq::driver::inputDrivers()) {
+    if (driver->id() == "gc") gcDriver = driver;
+  }
+  if (gcDriver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("the gc input driver is not registered in this build");
+    return false;
+  }
+  akseq::driver::InputBytes input;
+  input.kind = akseq::driver::InputKind::SetImage;
+  input.image = gcSetBytes_;
   akseq::driver::ImportOptions options;
-  options.sourceSlot = slot;
+  options.sourceSlot = songIndex;
   auto imported = gcDriver->read(input, options);
   if (!imported.ok()) {
     if (error != nullptr) *error = QString::fromStdString(imported.error.detail);
     return false;
   }
-  const std::string provenance = "gc: " + path.string();
-  return loadGcImportedSong(std::move(imported.value), gcSongTitles_[static_cast<std::size_t>(slot)],
-                            provenance, slot, error);
+  const std::string provenance = "gc: " + gcSourcePath_.string();
+  return loadGcImportedSong(std::move(imported.value), gcSongTitles_[static_cast<std::size_t>(songIndex)],
+                            provenance, songIndex, error);
 }
+
+akseq::collection::SongCatalog MainWindow::gcCollectionCatalog() const { return gcCatalog_; }
 
 bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                                     std::string provenance, int songIndex, QString* error) {
@@ -24247,6 +24342,11 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     // set blob's own seq name).
     dialog.setCatalogSongs(n64CollectionCatalog(), SongListDialog::Mode::N64, {}, "n64",
                            activeN64SongIndex_, activeN64SfxRow_, n64SongSubtitles());
+  } else if (mode == SongListDialog::Mode::Gc) {
+    // THE GAMECUBE PICKER: the set's own document catalogue (music only), seeded on the loaded document.
+    // The rows carry the driver's sourceIndex, which is exactly what `openGcSong` takes back.
+    dialog.setCatalogSongs(gcCollectionCatalog(), SongListDialog::Mode::Gc, {}, "gc",
+                           gcActiveSongIndex_, -1);
   } else {
     dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
                            activeSnesSongIndex_, activeSnesSfxRow_,
@@ -24297,6 +24397,19 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     if (!ok) {
       if (!error.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+      return false;
+    }
+    return true;
+  }
+  if (mode == SongListDialog::Mode::Gc) {
+    // THE ACCEPTED ROW IS A DOCUMENT of the installed set: import it through the same `openGcSong` a
+    // Songs-tab click uses, so the picker, the tab and the CLI cannot mean different songs by row N.
+    const int index = accepted != nullptr ? accepted->sourceIndex : row;
+    QString gcError;
+    if (!openGcSong(index, &gcError)) {
+      if (!gcError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", gcError.toStdString()}}));
       }
       return false;
     }
