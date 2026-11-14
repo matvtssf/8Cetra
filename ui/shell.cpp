@@ -28,6 +28,7 @@
 #include "n64_preview.h"
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
 #include "akseq/codec/wad/wad.h"    // WiiWare WAD container/TMD/U8/BRSAR discovery (docs/196)
+#include "akseq/codec/wii/wii_import.h"  // Wii JAudio2 BRSAR/RSEQ -> hub (docs/197)
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
@@ -8831,6 +8832,9 @@ void MainWindow::onFileOpenRequested() {
         // music is a BRSAR (Wii JAudio2), a different generation from the GC family, so the route reports the
         // named unsupported message rather than pretending to import it.
         uiText("io.filter.wad"),       // *.wad
+        // WIIWARE EXTRACTED CONTENTS (2026-11-14): ShowMiiWads' plaintext `.app` files are a KEY-FREE source;
+        // selecting one scans its folder for the U8/BRSAR audio.
+        uiText("io.filter.wadApps"),   // *.app
         // THE IMPULSE TRACKER MODULES (docs/138): one row of their own because they are a song family the
         // card opens; the description is the driver catalogue's own localized title, so no new locale key is
         // invented for it and the row cannot drift from the driver's name.
@@ -8942,6 +8946,14 @@ void MainWindow::onFileOpenRequested() {
                               .toStdString()},
                     {"contents", std::to_string(parsed.value.contents.size())},
                     {"detail", detail.trimmed().toStdString()}}));
+      }
+    } else if (extension == ".app") {
+      // WIIWARE EXTRACTED CONTENTS (2026-11-14, docs/197): ShowMiiWads writes plaintext `.app` files plus
+      // metadata. Selecting any of them opens the FOLDER as a Wii JAudio2 source: build the WJ2S envelope from
+      // content 2's U8/BRSAR and show the 132 RSEQ documents in the usual picker. No key is involved.
+      QString wiiError;
+      if (!openGcSource(chosenPath.parent_path(), -1, &wiiError) && !wiiError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", wiiError.toStdString()}}));
       }
     } else if (extension == ".gcset") {
       // A GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle the `gc` driver
@@ -21421,17 +21433,43 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   };
 
   if (std::filesystem::is_directory(path)) {
-    auto built = akseq::codec::gc::buildSetFromDirectory(path, nullptr, reportProgress);
-    if (!built.ok()) {
-      if (error != nullptr) *error = QString::fromStdString(built.error.detail);
-      return false;
+    // A SHOWMIIWADS EXTRACTION IS A WII JAUDIO2 SOURCE, not a GameCube tree (docs/197): the folder's `.app`
+    // contents are already plaintext, and content 2's U8 holds `rockman9.brsar`. Build the WJ2S envelope; only
+    // a folder WITHOUT `.app` files falls through to the GC tree loader.
+    bool hasAppContents = false;
+    {
+      std::error_code dirError;
+      for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
+        std::string extension = akseq::ui::pathUtf8(entry.path().extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (entry.is_regular_file() && extension == ".app") {
+          hasAppContents = true;
+          break;
+        }
+      }
     }
-    auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
-    if (!serialised.ok()) {
-      if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
-      return false;
+    if (hasAppContents) {
+      std::string wiiError;
+      auto built = akseq::codec::wii::buildWiiSetFromExtractedFolder(path, &wiiError);
+      if (!built.ok()) {
+        if (error != nullptr) *error = QString::fromStdString(wiiError.empty() ? built.error.detail : wiiError);
+        return false;
+      }
+      bytes = std::move(built.value);
+    } else {
+      auto built = akseq::codec::gc::buildSetFromDirectory(path, nullptr, reportProgress);
+      if (!built.ok()) {
+        if (error != nullptr) *error = QString::fromStdString(built.error.detail);
+        return false;
+      }
+      auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+      if (!serialised.ok()) {
+        if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
+        return false;
+      }
+      bytes = std::move(serialised.value);
     }
-    bytes = std::move(serialised.value);
   } else {
     std::ifstream probe(path, std::ios::binary);
     if (!probe) {
@@ -21634,6 +21672,11 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
       std::move(imported.instrumentModel));
+  // THE TRACK ROWS AND THE INSTRUMENTS TAB NAME THE SONG'S OWN INSTRUMENTS, not the FF7 fallback catalogue:
+  // the Wii bank names its 19 programs here, and the GC fallback bank has its own names.
+  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
+    instrumentModel_ = *importedInstrumentModel_;
+  }
   playback_.setNoteVelocities(velocities_);
   undo_.reset(seq_, *velocities_);
   isNewSong_ = false;
@@ -21649,8 +21692,10 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   gcImportReport_.clear();
   gcImportReport_.push_back("source: " + std::move(provenance));
   if (!imported.versionText.empty()) gcImportReport_.push_back("version: " + imported.versionText);
-  gcImportReport_.push_back("bank: " + (builtBank ? (bankLabel.empty() ? std::string("built (unnamed)") : bankLabel)
-                                                 : std::string("EMPTY (named in the report)")));
+  gcImportReport_.push_back("bank: " +
+                            ((builtBank || !bankLabel.empty())
+                                 ? (bankLabel.empty() ? std::string("built (unnamed)") : bankLabel)
+                                 : std::string("EMPTY (named in the report)")));
   for (const std::string& line : imported.report) gcImportReport_.push_back(line);
   for (const std::string& line : imported.hubReport) gcImportReport_.push_back(line);
 
@@ -31892,6 +31937,11 @@ void MainWindow::pushTrackInstrumentNames() {
   // (nes_bank.cpp pushes "Pulse12", "kick", "noise4", ...), reached through the same program map the
   // player uses. A name that is missing or empty still falls back to the model.
   const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
+  // A hub-first import (GC/Wii) names its own instruments and has no AkaoBank; use its model rather than the
+  // FF7 fallback catalogue every time the rows are rebuilt.
+  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
+    instrumentModel_ = *importedInstrumentModel_;
+  }
   for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
     const int program = programAtPlayhead(i);
     // AN FF4 IMPORT IN REPLACE MODE IS NAMED BY FF4'S OWN VOCABULARY, BY SAMPLE ID - AND ONLY IN REPLACE

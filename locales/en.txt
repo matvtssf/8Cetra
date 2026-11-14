@@ -1383,6 +1383,7 @@ status.iso.unsupported = This disc image is not a disc this build can read (Play
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 io.filter.gcSet = GameCube JAudio Sets (*.gcset)
 io.filter.wad = WiiWare WAD (*.wad)
+io.filter.wadApps = WiiWare Extracted Contents (*.app)
 wad.info.title = WiiWare WAD
 wad.info.body = Title ID: {id}\n{contents} content(s)\n\n{detail}
 io.filter.gcDisc = GameCube Disc Images (*.iso *.gcm *.rvz)

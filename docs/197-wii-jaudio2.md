@@ -1,0 +1,85 @@
+# 197 — Wii JAudio2: Mega Man 9's RSEQ/RBNK music in the hub
+
+**Date:** 2026-11-14. **Scope:** make the user's decrypted ShowMiiWads extraction of
+`gc/mm9/Mega Man 9 (USA) (WiiWare)` load and play in 8Cetra, with **no Wii common key in the product**.
+**Oracles:** `I:\music work\mm9_sequences` (112 SMF, 107 DLS, 111 SF2, WAV/BRR samples), provided by the user.
+**Fixture data:** decrypted `.app` contents (`00000002.app` = U8 with `rockman9.brsar`), read-only.
+
+## 197.1 The key question
+
+Retail WADs encrypt their contents with a title key that is itself encrypted by the Wii Common Key. ShowMiiWads
+decrypts on extraction because it carries/handles that key internally; that is why the `.app` files start with
+plaintext (`rm9_...`, `55 AA 38 2D`, a DOL header) and not ciphertext. 8Cetra does **not** embed the key and does
+not need it for this path: the user's extracted `.app` files are already decrypted. The `.wad` Open route still
+reports an encrypted retail WAD as requiring a caller-supplied key; that route is metadata-only.
+
+## 197.2 What was implemented
+
+| Piece | File |
+|---|---|
+| RSEQ container + SSEQ-family command decoder | `core/include/akseq/codec/wii/rseq.h`, `core/src/codec/wii/rseq.cpp` |
+| RBNK bank tree, RWAR/BRWAV waves, RWSD sounds, PCM8/PCM16/ADPCM4 decode, hub material | `core/include/akseq/codec/wii/rbnk.h`, `core/src/codec/wii/rbnk.cpp`, `rwsd.cpp` |
+| BRSAR asset scan -> HubScore + display model + PCM material; WJ2S envelope; extracted-folder builder | `core/include/akseq/codec/wii/wii_import.h`, `core/src/codec/wii/wii_import.cpp` |
+| GC driver accepts WJ2S as another SetImage (same `gc` driver: GameCube/Wii JAudio family) | `core/src/driver/builtin_inputs.cpp` |
+| Open route: `.app` filter and extracted-folder detection | `ui/shell.cpp` |
+| Tests | `tests/mm9_rseq.cpp`, `tests/mm9_bank.cpp`, `tests/mm9_import.cpp` |
+
+The loader builds a `WJ2S` envelope from the folder's `.app` files (U8 -> `rockman9.brsar`), and the `gc` driver
+lists the BRSAR's 132 `SEQ_*` documents and imports the selected one. The hub score is authoritative; the display
+model carries notes + A1 + E8 so the editor and transport work; the GC DSP engine sounds the decoded PCM.
+
+## 197.3 Measured RSEQ (132/132 members)
+
+```
+0x00 RSEQ | 0x04 BOM 0xFEFF | 0x06 version 0x0100 | 0x08 size | 0x0C hdrLen=0x20 | 0x0E sectionCount=2
+sections: DATA (payload at 0x2C) and LABL
+preamble: [0xFE,u16 trackMask]? u8 0xB0,u8 timebase(=96) (0x88,u8 track,u24 off)* track0
+note <0x80: [pitch][velocity][gate VLQ]   rest 0x80: [ticks VLQ]   program 0x81: [u8]
+jump 0x89, call 0x8A, return 0xFD, fin 0xFF, tempo 0xE1 u16 BPM, timebase 0xB0 u8 (96)
+```
+A note does **not** advance the clock; only a rest does. This rule is what makes the SMF timings exact.
+
+Oracle: 132 documents, 110 with SMF, **0 decode failures**, 35,045 RSEQ notes (33,845 in oracle songs), **33,071
+exact** on (tick,pitch,velocity,gate), 33,307 on content, **100/110 songs note-set identical**, PPQN 110/110, tempo
+109/110. Ten differences are classified in `scratch/mm9/rseq/FINDINGS.md` (one-note pickups, SMF extra parts, and
+`SEQ_WILY2_S1`'s SMF being a different arrangement). A sensitivity test flips the clock rule and drops exact matches
+to 402/33,845, so the check can fail.
+
+## 197.4 Measured bank/waves
+
+- RBNK_000: 128 slots, **19 programs** (0 = 128-key drum kit), 72 wave indices.
+- RWAR_004: **72 waves** = 70 PCM8 + 2 ADPCM4, 8 looped, 782,599 stored samples; 0..3 @48k, rest @44.1k.
+- PCM8 is signed, `int8 << 8`; ADPCM4 frame is **8 bytes / 14 samples** (not 9/16), scale/predictor law in
+  `rbnk.h`; loop history matches the decoded stream exactly.
+- WAV oracle: **8/8 exact** (sample-for-sample); SF2 72/72 frame counts/rates/root keys agree; DLS 70/70 distinct
+  (rate, frames) pairs agree.
+- RWSD: five files pair with RWAR_000/001/002/003/005 (20/19/14/34/9 one-note sounds); RWAR_004 is the BGM bank's
+  archive (no RWSD partner).
+
+## 197.5 Product route
+
+- Open > **WiiWare Extracted Contents (*.app)** -> any `.app` in the extracted folder -> the folder is built as a
+  WJ2S set -> the usual picker lists **132 sequences**.
+- Or `--gc-set "<extracted folder>" --gc-song 0`.
+- `SEQ_STAGESELECT_S1`: 117 notes / 2 tracks / 142 BPM / 6,528 ticks; GC DSP engine: **117/117 notes resolve**,
+  72 native PCM samples; screenshot `scratch/mm9/mm9-stageselect.png`.
+- No key is read, written or required for the extracted path.
+
+## 197.6 Named limits
+
+- RSEQ parameter commands C0/C1/C4/C5/C7/CA/D5 are decoded but their roles are not projected (reported per song).
+- Bank LFO/graph-envelope/randomizer tables, velocity layers beyond the first InstParam, `waveDataLocationType`
+  1/2, and ADPCM gain/8.24 channel-volume laws are not projected.
+- The standalone `.wad` route remains metadata-only for encrypted retail WADs; the extracted `.app` route is the
+  key-free playback route.
+- `SEQ_WILY2_S1`'s SMF oracle is a different arrangement; the RSEQ decode is the game's data.
+
+## 197.7 Tests
+
+```
+pwsh -File tools/devbuild.ps1 -Target mm9_rseq,mm9_bank,mm9_import
+$env:AKSEQ_MM9_APP_DIR='C:\AI_Work\Akao_Sequencer\gc\mm9\Mega Man 9 (USA) (WiiWare)'
+.\build-ui\tests\mm9_import.exe
+```
+`mm9_rseq` 161 synthetic + 189 oracle checks; `mm9_bank` synthetic + real bank/WAV/SF2 checks; `mm9_import`
+checks the folder -> BRSAR -> hub -> GC engine chain. Without fixture env vars each exits 3 = CTest SKIP.

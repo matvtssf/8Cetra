@@ -355,6 +355,13 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # DIFFERENT generation of JAudio (BRSAR/RSEQ/RBNK, not BMS/BAA), so it stays its own module until a Wii importer
   # exists.
   src/codec/wad/wad.cpp
+  # WII JAUDIO2 RSEQ (2026-11-14, docs/197): the MM9 sequence decoder, oracle-exact against the SMF exports.
+  src/codec/wii/rseq.cpp
+  # WII JAUDIO2 sample side (2026-11-14, docs/197): RBNK/RWSD/RWAR, PCM8/PCM16/ADPCM4 and the hub material.
+  src/codec/wii/rbnk.cpp
+  src/codec/wii/rwsd.cpp
+  # WII JAUDIO2 INPUT->HUB (2026-11-14, docs/197): BRSAR/RSEQ + bank -> HubScore + PCM, and the WJ2S envelope.
+  src/codec/wii/wii_import.cpp
   src/play/n64_reverb.cpp
   src/play/timeline_expand.cpp
 )

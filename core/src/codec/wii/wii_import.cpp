@@ -1,0 +1,536 @@
+// Akao Sequencer — Wii JAudio2 import (implementation): BRSAR asset scan, RSEQ + RBNK/RWAR -> hub.
+#include "akseq/codec/wii/wii_import.h"
+
+#include "akseq/codec/wad/wad.h"
+#include "akseq/codec/wii/rbnk.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <utility>
+
+namespace akseq::codec::wii {
+namespace {
+
+constexpr std::uint32_t kMaxBrsarBytes = 256u * 1024u * 1024u;
+
+[[nodiscard]] std::uint16_t readBe16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[at]) << 8) | bytes[at + 1]);
+}
+
+[[nodiscard]] std::uint32_t readBe32(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return (static_cast<std::uint32_t>(bytes[at]) << 24) | (static_cast<std::uint32_t>(bytes[at + 1]) << 16) |
+         (static_cast<std::uint32_t>(bytes[at + 2]) << 8) | bytes[at + 3];
+}
+
+[[nodiscard]] bool inBounds(std::span<const std::uint8_t> bytes, std::size_t at, std::size_t length) {
+  return at <= bytes.size() && length <= bytes.size() - at;
+}
+
+[[nodiscard]] base::Error refuse(base::Code code, std::string detail, std::size_t offset = 0) {
+  return {.code = code, .detail = std::move(detail), .offset = offset};
+}
+
+struct BrsarLayout {
+  std::uint32_t fileSize = 0;
+  std::uint16_t headerSize = 0;
+  std::uint16_t sectionCount = 0;
+  std::uint32_t symbOffset = 0;
+  std::uint32_t symbSize = 0;
+  std::uint32_t infoOffset = 0;
+  std::uint32_t infoSize = 0;
+  std::uint32_t fileOffset = 0;
+  std::uint32_t fileSectionSize = 0;
+  std::vector<std::string> names;
+};
+
+[[nodiscard]] Result<BrsarLayout> parseBrsarLayout(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 0x40 || std::memcmp(bytes.data(), "RSAR", 4) != 0) {
+    return {.error = refuse(base::Code::BadSignature, "not a Wii BRSAR (expected RSAR at offset 0)")};
+  }
+  if (readBe16(bytes, 4) != 0xFEFF) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR byte-order mark is not 0xFEFF", 4)};
+  }
+  BrsarLayout layout;
+  layout.fileSize = readBe32(bytes, 0x08);
+  layout.headerSize = readBe16(bytes, 0x0C);
+  layout.sectionCount = readBe16(bytes, 0x0E);
+  if (layout.fileSize > bytes.size() || layout.fileSize < 0x40) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR file size leaves the input", 0x08)};
+  }
+  if (layout.sectionCount < 3 || layout.sectionCount > 16 ||
+      !inBounds(bytes, 0x10, static_cast<std::size_t>(layout.sectionCount) * 8)) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR section table is outside the file", 0x0E)};
+  }
+  for (std::uint16_t i = 0; i < layout.sectionCount; ++i) {
+    const std::size_t at = 0x10 + static_cast<std::size_t>(i) * 8;
+    const std::uint32_t offset = readBe32(bytes, at);
+    const std::uint32_t size = readBe32(bytes, at + 4);
+    if (!inBounds(bytes, offset, size)) {
+      return {.error = refuse(base::Code::CorruptHeader, "BRSAR section leaves the file", at)};
+    }
+    if (i == 0) {
+      layout.symbOffset = offset;
+      layout.symbSize = size;
+    } else if (i == 1) {
+      layout.infoOffset = offset;
+      layout.infoSize = size;
+    } else if (i == 2) {
+      layout.fileOffset = offset;
+      layout.fileSectionSize = size;
+    }
+  }
+  // SYMB: at +8 is the offset (relative to section+8) of the file-name table: u32 count then name offsets.
+  if (layout.symbSize < 12) return {.error = refuse(base::Code::CorruptHeader, "BRSAR SYMB is too small", layout.symbOffset)};
+  const std::size_t nameTableOffset = layout.symbOffset + 8 + readBe32(bytes, layout.symbOffset + 8);
+  if (!inBounds(bytes, nameTableOffset, 4)) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR name table leaves the file", layout.symbOffset + 8)};
+  }
+  const std::uint32_t nameCount = readBe32(bytes, nameTableOffset);
+  if (nameCount > 65536 || !inBounds(bytes, nameTableOffset + 4, static_cast<std::size_t>(nameCount) * 4)) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR name count is implausible", nameTableOffset)};
+  }
+  layout.names.reserve(nameCount);
+  for (std::uint32_t i = 0; i < nameCount; ++i) {
+    const std::uint32_t relative = readBe32(bytes, nameTableOffset + 4 + static_cast<std::size_t>(i) * 4);
+    const std::size_t start = layout.symbOffset + 8 + relative;
+    if (start >= layout.symbOffset + layout.symbSize) {
+      return {.error = refuse(base::Code::CorruptHeader, "BRSAR name leaves SYMB", start)};
+    }
+    const auto end = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                               bytes.begin() + static_cast<std::ptrdiff_t>(layout.symbOffset + layout.symbSize),
+                               static_cast<std::uint8_t>(0));
+    if (end == bytes.begin() + static_cast<std::ptrdiff_t>(layout.symbOffset + layout.symbSize)) {
+      return {.error = refuse(base::Code::CorruptHeader, "BRSAR name is not NUL-terminated", start)};
+    }
+    layout.names.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(start), end);
+  }
+  return {.value = std::move(layout)};
+}
+
+struct BrsarBody {
+  const char* magic = "";
+  std::uint32_t offset = 0;
+  std::uint32_t size = 0;
+};
+
+// The FILE section is a sequence of 0x20-aligned bodies, each stating its size at +8. The first MM9 body is at
+// FILE+0x20 (measured on all 144 bodies); scanning by magic keeps the loader independent of the INFO tree.
+[[nodiscard]] Result<std::vector<BrsarBody>> scanBrsarBodies(std::span<const std::uint8_t> bytes,
+                                                           const BrsarLayout& layout) {
+  std::vector<BrsarBody> bodies;
+  if (layout.fileOffset == 0 || layout.fileSectionSize < 0x20 ||
+      !inBounds(bytes, layout.fileOffset, layout.fileSectionSize)) {
+    return {.error = refuse(base::Code::CorruptHeader, "BRSAR FILE section leaves the file", layout.fileOffset)};
+  }
+  const std::size_t end = static_cast<std::size_t>(layout.fileOffset) + layout.fileSectionSize;
+  std::size_t at = static_cast<std::size_t>(layout.fileOffset) + 0x20;
+  while (at + 0x20 <= end) {
+    const char* magic = nullptr;
+    if (std::memcmp(bytes.data() + at, "RSEQ", 4) == 0) magic = "RSEQ";
+    else if (std::memcmp(bytes.data() + at, "RBNK", 4) == 0) magic = "RBNK";
+    else if (std::memcmp(bytes.data() + at, "RWSD", 4) == 0) magic = "RWSD";
+    else if (std::memcmp(bytes.data() + at, "RWAR", 4) == 0) magic = "RWAR";
+    else if (std::memcmp(bytes.data() + at, "RSAR", 4) == 0) magic = "RSAR";
+    if (magic == nullptr) break;
+    const std::uint32_t size = readBe32(bytes, at + 8);
+    if (size < 0x20 || at + size > end) {
+      return {.error = refuse(base::Code::CorruptHeader, std::string("BRSAR ") + magic + " body leaves FILE", at)};
+    }
+    bodies.push_back({magic, static_cast<std::uint32_t>(at), size});
+    at = (at + size + 0x1F) & ~static_cast<std::size_t>(0x1F);
+  }
+  return {.value = std::move(bodies)};
+}
+
+[[nodiscard]] int waveIndexFromSampleId(const std::string& id) {
+  const auto hash = id.rfind('#');
+  if (hash == std::string::npos) return -1;
+  return std::atoi(id.c_str() + hash + 1);
+}
+
+}  // namespace
+
+bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept {
+  return bytes.size() >= 12 && std::memcmp(bytes.data(), kWiiSetMagic, 4) == 0;
+}
+
+Result<std::span<const std::uint8_t>> parseWiiSet(std::span<const std::uint8_t> bytes) {
+  if (!looksLikeWiiSet(bytes)) {
+    return {.error = refuse(base::Code::BadSignature, "not a Wii JAudio2 set (expected WJ2S)")};
+  }
+  const std::uint32_t version = readBe32(bytes, 4);
+  if (version != kWiiSetVersion) {
+    return {.error = refuse(base::Code::UnsupportedVersion,
+                  "Wii JAudio2 set version " + std::to_string(version) + " is not supported", 4)};
+  }
+  const std::uint32_t size = readBe32(bytes, 8);
+  if (size > kMaxBrsarBytes || !inBounds(bytes, 12, size)) {
+    return {.error = refuse(base::Code::CorruptHeader, "Wii JAudio2 set BRSAR size leaves the input", 8)};
+  }
+  return {.value = bytes.subspan(12, size)};
+}
+
+Result<std::vector<WiiSequenceInfo>> listBrsarSequences(std::span<const std::uint8_t> brsar) {
+  auto layout = parseBrsarLayout(brsar);
+  if (!layout.ok()) return {.error = layout.error};
+  auto bodies = scanBrsarBodies(brsar, layout.value);
+  if (!bodies.ok()) return {.error = bodies.error};
+  std::vector<std::string> names;
+  for (const std::string& name : layout.value.names) {
+    if (name.rfind("SEQ_", 0) == 0) names.push_back(name);
+  }
+  std::vector<WiiSequenceInfo> sequences;
+  for (const BrsarBody& body : bodies.value) {
+    if (std::strcmp(body.magic, "RSEQ") != 0) continue;
+    WiiSequenceInfo info;
+    info.name = sequences.size() < names.size() ? names[sequences.size()]
+                                                : "SEQ_" + std::to_string(sequences.size());
+    info.offset = body.offset;
+    info.size = body.size;
+    sequences.push_back(std::move(info));
+  }
+  if (sequences.empty()) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RSEQ sequence")};
+  return {.value = std::move(sequences)};
+}
+
+Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int sequenceIndex) {
+  auto layout = parseBrsarLayout(brsar);
+  if (!layout.ok()) return {.error = layout.error};
+  auto bodies = scanBrsarBodies(brsar, layout.value);
+  if (!bodies.ok()) return {.error = bodies.error};
+
+  std::vector<const BrsarBody*> sequences;
+  const BrsarBody* bankBody = nullptr;
+  std::vector<const BrsarBody*> archives;
+  for (const BrsarBody& body : bodies.value) {
+    if (std::strcmp(body.magic, "RSEQ") == 0) sequences.push_back(&body);
+    else if (std::strcmp(body.magic, "RBNK") == 0 && bankBody == nullptr) bankBody = &body;
+    else if (std::strcmp(body.magic, "RWAR") == 0) archives.push_back(&body);
+  }
+  if (sequenceIndex < 0 || static_cast<std::size_t>(sequenceIndex) >= sequences.size()) {
+    return {.error = refuse(base::Code::UnsupportedValue,
+                  "Wii sequence slot " + std::to_string(sequenceIndex) + " is outside the BRSAR's " +
+                      std::to_string(sequences.size()) + " document(s)")};
+  }
+  if (bankBody == nullptr) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RBNK bank")};
+  if (archives.empty()) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RWAR wave archive")};
+
+  auto decoded = decodeRseq(brsar.subspan(sequences[sequenceIndex]->offset, sequences[sequenceIndex]->size));
+  if (!decoded.ok()) return {.error = decoded.error};
+  const RseqSequence& rseq = decoded.value;
+  if (rseq.notes.empty()) return {.error = refuse(base::Code::NoSequence, "the RSEQ document has no notes")};
+
+  auto bank = parseBank(brsar.subspan(bankBody->offset, bankBody->size));
+  if (!bank.ok()) return {.error = bank.error};
+  // The bank references wave indices; choose the archive that can contain them (MM9: RWAR_004, 72 waves).
+  const BrsarBody* chosenArchive = nullptr;
+  WaveArchive chosenParsed;
+  std::size_t chosenIndex = 0;
+  for (std::size_t i = 0; i < archives.size(); ++i) {
+    auto parsed = parseWaveArchive(brsar.subspan(archives[i]->offset, archives[i]->size));
+    if (!parsed.ok()) continue;
+    bool fits = true;
+    for (const int wave : bank.value.usedWaveIndices) {
+      if (wave < 0 || static_cast<std::size_t>(wave) >= parsed.value.waves.size()) fits = false;
+    }
+    if (!fits) continue;
+    if (chosenArchive == nullptr || parsed.value.waves.size() > chosenParsed.waves.size()) {
+      chosenArchive = archives[i];
+      chosenParsed = std::move(parsed.value);
+      chosenIndex = i;
+    }
+  }
+  if (chosenArchive == nullptr) {
+    return {.error = refuse(base::Code::NoSequence, "no RWAR archive can hold the bank's wave indices")};
+  }
+  const std::string archiveName = "RWAR_" + std::string(chosenIndex < 10 ? "00" : "0") +
+                                  std::to_string(chosenIndex);
+  auto material = buildHubMaterial(bank.value, chosenParsed,
+                                   brsar.subspan(chosenArchive->offset, chosenArchive->size), 0, archiveName);
+  if (!material.ok()) return {.error = material.error};
+
+  WiiImportResult result;
+  std::vector<std::string> sequenceNames;
+  for (const std::string& name : layout.value.names) {
+    if (name.rfind("SEQ_", 0) == 0) sequenceNames.push_back(name);
+  }
+  result.title = static_cast<std::size_t>(sequenceIndex) < sequenceNames.size()
+                     ? sequenceNames[static_cast<std::size_t>(sequenceIndex)]
+                     : "SEQ_" + std::to_string(sequenceIndex);
+  result.versionText = "Wii JAudio2 (BRSAR 1.4, RSEQ)";
+  result.bankLabel = "Wii JAudio2 BGM bank (RBNK, " + std::to_string(chosenParsed.waves.size()) +
+                     " waves, " + std::to_string(bank.value.programs.size()) + " programs)";
+  result.report.push_back("Wii JAudio2: " + std::to_string(sequences.size()) + " RSEQ document(s), " +
+                          std::to_string(bank.value.programs.size()) + " bank program(s), " +
+                          std::to_string(chosenParsed.waves.size()) + " wave(s) in " + archiveName);
+  for (const auto& item : decoded.value.notProjected) result.report.push_back(std::string("RSEQ ") + item.detail);
+  for (const auto& line : bank.value.notProjected) result.report.push_back(std::string("RBNK ") + line);
+  for (const auto& line : material.value.notProjected) result.report.push_back(std::string("Wii material ") + line);
+
+  // The hub's samples/instruments.
+  for (const auto& instrument : material.value.instruments) {
+    hub::HubInstrument hub;
+    hub.id = instrument.id;
+    hub.name = instrument.id;
+    hub.kind = instrument.percussion ? hub::HubInstrument::Kind::Drum : hub::HubInstrument::Kind::Melodic;
+    for (const auto& region : instrument.regions) {
+      hub.regions.push_back({.lowKey = region.lowKey,
+                             .highKey = region.highKey,
+                             .sample = region.sample,
+                             .volume = region.volume});
+    }
+    if (!hub.regions.empty()) result.score.instruments.push_back(std::move(hub));
+  }
+  for (const auto& sample : material.value.samples) {
+    hub::HubSample hub;
+    hub.id = sample.id;
+    hub.name = sample.name;
+    hub.encoding = sample.encoding;
+    hub.sampleRate = sample.sampleRate;
+    hub.rootKey = sample.rootKey;
+    hub.encodedBytes = sample.encodedBytes;
+    hub.loop = {.start = sample.loopStart, .end = sample.loopEnd, .repeat = sample.loops};
+    result.score.samples.push_back(std::move(hub));
+  }
+
+  // The PCM material the GC DSP engine sounds (no PSX bake; the source samples decode exactly, docs/197).
+  auto native = std::make_shared<play::GcNativeMaterial>();
+  for (const auto& sample : material.value.samples) {
+    const int waveIndex = waveIndexFromSampleId(sample.id);
+    if (waveIndex < 0 || static_cast<std::size_t>(waveIndex) >= chosenParsed.waves.size()) continue;
+    auto pcm = decodeWave(brsar.subspan(chosenArchive->offset, chosenArchive->size),
+                          chosenParsed.waves[static_cast<std::size_t>(waveIndex)]);
+    if (!pcm.ok()) {
+      native->report.push_back("Wii sample " + sample.name + " was not decoded: " + pcm.error.detail);
+      continue;
+    }
+    play::GcNativeSample decodedSample;
+    decodedSample.id = sample.id;
+    decodedSample.pcm = std::move(pcm.value.samples);
+    decodedSample.looped = sample.loops && decodedSample.pcm.size() > 1;
+    decodedSample.loopStart = sample.loops ? std::min<std::size_t>(sample.loopStart, decodedSample.pcm.size() - 1) : 0;
+    decodedSample.loopEnd = sample.loops ? std::min<std::size_t>(sample.loopEnd, decodedSample.pcm.size())
+                                         : decodedSample.pcm.size();
+    if (decodedSample.loopEnd <= decodedSample.loopStart) decodedSample.looped = false;
+    decodedSample.sampleRate = sample.sampleRate;
+    decodedSample.rootKey = sample.rootKey;
+    native->samples.push_back(std::move(decodedSample));
+  }
+  if (native->samples.empty()) return {.error = refuse(base::Code::NoSequence, "none of the bank's waves decoded to PCM")};
+  result.nativeMaterial = std::move(native);
+
+  // Notes, programs and tracks.
+  std::map<int, std::vector<RseqProgram>> programsByTrack;
+  for (const auto& change : rseq.programs) programsByTrack[change.track].push_back(change);
+  for (auto& [track, changes] : programsByTrack) {
+    std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.tick < b.tick; });
+  }
+  std::map<int, hub::HubTrack> tracks;
+  std::map<int, bool> percussionTrack;
+  std::size_t noteIndex = 0;
+  for (const auto& note : rseq.notes) {
+    if (noteIndex < 5 || noteIndex % 50 == 0) {
+    }
+    ++noteIndex;
+    hub::HubTrack& track = tracks[note.track];
+    track.id = note.track;
+    hub::HubNote hub;
+    hub.startTick = static_cast<std::int32_t>(note.tick);
+    hub.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, note.gateTicks));
+    hub.pitch = static_cast<double>(note.pitch);
+    hub.velocity = std::clamp(static_cast<double>(note.velocity) / 127.0, 0.0, 1.0);
+    track.notes.push_back(hub);
+    track.endTick = std::max(track.endTick, hub.startTick + hub.durationTicks);
+    int program = 0;
+    const auto found = programsByTrack.find(note.track);
+    if (found != programsByTrack.end()) {
+      for (const auto& change : found->second) {
+        if (change.tick > note.tick) break;
+        program = change.program;
+      }
+    }
+    if (program == bank.value.drumProgram) percussionTrack[note.track] = true;
+  }
+  for (auto& [id, track] : tracks) {
+    std::stable_sort(track.notes.begin(), track.notes.end(),
+                     [](const hub::HubNote& a, const hub::HubNote& b) {
+                       if (a.startTick != b.startTick) return a.startTick < b.startTick;
+                       return a.pitch < b.pitch;
+                     });
+    const auto found = programsByTrack.find(id);
+    if (found != programsByTrack.end()) {
+      for (const auto& change : found->second) {
+        hub::HubProgramChange hub;
+        hub.tick = static_cast<std::int32_t>(change.tick);
+        hub.program = change.program;
+        for (const auto& instrument : material.value.instruments) {
+          if (instrument.program == change.program) {
+            hub.instrumentId = instrument.id;
+            break;
+          }
+        }
+        track.programs.push_back(std::move(hub));
+      }
+    }
+    if (track.programs.empty()) {
+      track.programs.push_back({0, 0, "wii:0:program0"});
+    }
+    if (percussionTrack[id]) track.voiceKind = "percussion";
+    result.score.tracks.push_back(std::move(track));
+  }
+  if (result.score.tracks.empty()) return {.error = refuse(base::Code::NoSequence, "the RSEQ document produced no tracks")};
+
+  result.score.timing.ticksPerQuarter = rseq.timebase == 0 ? 96 : rseq.timebase;
+  result.score.timing.lengthTicks = static_cast<std::int32_t>(rseq.hasLoop ? rseq.loopEndTick : 0);
+  for (const auto& track : result.score.tracks) {
+    result.score.timing.lengthTicks = std::max(result.score.timing.lengthTicks, track.endTick);
+  }
+  if (rseq.tempos.empty()) {
+    result.score.timing.tempoMap.push_back({0, 120.0});
+  } else {
+    for (const auto& tempo : rseq.tempos) {
+      result.score.timing.tempoMap.push_back({static_cast<std::int32_t>(tempo.tick), static_cast<double>(tempo.bpm)});
+    }
+  }
+  result.score.timing.loop.kind = rseq.hasLoop ? hub::HubLoopKind::Infinite : hub::HubLoopKind::None;
+  result.score.timing.loop.startTick = static_cast<std::int32_t>(rseq.loopStartTick);
+  result.score.timing.loop.endTick = static_cast<std::int32_t>(rseq.loopEndTick);
+  result.score.provenance.sourceDriver = "wii";
+  result.score.provenance.sourceName = result.title;
+  result.score.provenance.sourceContainer = "Wii BRSAR (decrypted WAD)";
+  result.score.provenance.decodedAt = "2026-11-14";
+  result.noteCount = rseq.notes.size();
+  result.trackCount = result.score.tracks.size();
+
+  // The display model the editor draws (notes + A1 + E8); playback reads the hub above.
+  result.sequence.ppqn = result.score.timing.ticksPerQuarter;
+  result.sequence.trackBits = result.score.tracks.empty()
+                                  ? 0
+                                  : ((result.score.tracks.size() >= 63)
+                                         ? ~std::uint64_t{0}
+                                         : ((std::uint64_t{1} << result.score.tracks.size()) - 1));
+  for (const auto& hubTrack : result.score.tracks) {
+    codec::akao::Track display;
+    display.offset = static_cast<std::uint32_t>(hubTrack.id);
+    display.endTick = hubTrack.endTick;
+    if (hubTrack.voiceKind == "percussion") display.voiceKind = codec::akao::VoiceKind::Percussion;
+    std::vector<codec::akao::Event> events;
+    for (const auto& change : hubTrack.programs) {
+      codec::akao::Event event;
+      event.opcode = 0xA1;
+      event.category = codec::akao::Category::Control;
+      event.mnemonic = "ProgramChange";
+      event.tick = change.tick;
+      event.operand = change.program;
+      event.raw[0] = static_cast<std::uint8_t>(std::clamp(change.program, 0, 255));
+      event.raw[1] = event.raw[0];
+      events.push_back(event);
+    }
+    for (const auto& note : hubTrack.notes) {
+      codec::akao::Event event;
+      event.opcode = 0x80;
+      event.category = codec::akao::Category::Note;
+      event.mnemonic = "Note";
+      event.tick = note.startTick;
+      event.deltaTime = note.durationTicks;
+      event.duration = note.durationTicks;
+      event.key = std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
+      event.operand = event.key;
+      events.push_back(event);
+    }
+    std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return a.opcode == 0xA1 && b.opcode != 0xA1;
+    });
+    for (auto& event : events) {
+      event.offset = static_cast<std::uint32_t>(display.events.size());
+      display.events.push_back(event);
+    }
+    result.sequence.tracks.push_back(std::move(display));
+  }
+  if (!result.sequence.tracks.empty() && !result.score.timing.tempoMap.empty()) {
+    codec::akao::Track& host = result.sequence.tracks.front();
+    const int ppqn = result.sequence.ppqn > 0 ? result.sequence.ppqn : 48;
+    for (const auto& point : result.score.timing.tempoMap) {
+      if (point.bpm <= 0.0) continue;
+      constexpr double kFreqV1 = 0x43D1;
+      constexpr double kClockPer8 = 33868800.0 / 8.0;
+      const double periodValue = 65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8) * point.bpm / 60.0;
+      if (periodValue < 1.0) continue;
+      const auto period = static_cast<std::uint16_t>(std::min(65535.0, periodValue) + 0.5);
+      if (period == 0) continue;
+      codec::akao::Event event;
+      event.opcode = 0xE8;
+      event.category = codec::akao::Category::Tempo;
+      event.mnemonic = "Tempo";
+      event.tick = point.tick;
+      event.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      event.raw[1] = static_cast<std::uint8_t>(period >> 8);
+      event.operand = period;
+      host.events.push_back(event);
+    }
+    std::stable_sort(host.events.begin(), host.events.end(), [](const auto& a, const auto& b) {
+      return a.tick < b.tick;
+    });
+    for (std::size_t i = 0; i < host.events.size(); ++i) host.events[i].offset = static_cast<std::uint32_t>(i);
+  }
+  result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
+                          std::to_string(result.trackCount) + " track(s); " +
+                          std::to_string(result.nativeMaterial->samples.size()) + " PCM sample(s) for the GC DSP engine");
+  return {.value = std::move(result)};
+}
+
+Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(const std::filesystem::path& folder,
+                                                                 std::string* error) {
+  if (error != nullptr) error->clear();
+  std::error_code ec;
+  if (!std::filesystem::is_directory(folder, ec)) {
+    if (error != nullptr) *error = "not a directory: " + folder.string();
+    return {.error = refuse(base::Code::UnsupportedValue, "Wii extracted contents need a folder")};
+  }
+  std::vector<std::filesystem::path> apps;
+  for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+    if (!entry.is_regular_file()) continue;
+    std::string extension = entry.path().extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".app") apps.push_back(entry.path());
+  }
+  std::sort(apps.begin(), apps.end());
+  for (const auto& app : apps) {
+    std::ifstream in(app, std::ios::binary);
+    if (!in) continue;
+    std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    auto members = codec::wad::readU8(bytes);
+    if (!members.ok()) continue;
+    for (const auto& member : members.value) {
+      std::string path = member.path;
+      std::transform(path.begin(), path.end(), path.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (!path.ends_with(".brsar")) continue;
+      if (!inBounds(bytes, member.offset, member.size)) continue;
+      std::vector<std::uint8_t> set;
+      set.reserve(12 + member.size);
+      set.insert(set.end(), std::begin(kWiiSetMagic), std::end(kWiiSetMagic));
+      auto appendU32 = [&set](std::uint32_t v) {
+        set.push_back(static_cast<std::uint8_t>(v >> 24));
+        set.push_back(static_cast<std::uint8_t>(v >> 16));
+        set.push_back(static_cast<std::uint8_t>(v >> 8));
+        set.push_back(static_cast<std::uint8_t>(v));
+      };
+      appendU32(kWiiSetVersion);
+      appendU32(member.size);
+      set.insert(set.end(), bytes.begin() + static_cast<std::ptrdiff_t>(member.offset),
+                 bytes.begin() + static_cast<std::ptrdiff_t>(member.offset + member.size));
+      return {.value = std::move(set)};
+    }
+  }
+  if (error != nullptr) *error = "no U8 archive with a .brsar member in this folder's .app files";
+  return {.error = refuse(base::Code::NoSequence, "no .brsar member found in the extracted contents")};
+}
+
+}  // namespace akseq::codec::wii

@@ -16,6 +16,7 @@
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/codec/gc/gc_set.h"
+#include "akseq/codec/wii/wii_import.h"
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
@@ -474,14 +475,13 @@ class GcInputDriver final : public InputDriver {
   [[nodiscard]] InputKind kind() const noexcept override { return InputKind::SetImage; }
 
   [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
-    // Cheap and structural: the envelope's magic, never a parse (docs/84 section 2).
+    // Cheap and structural: the envelope's magic, never a parse (docs/84 section 2). The same driver carries
+    // the GameCube GCJ1 set and the Wii JAudio2 WJ2S set (docs/197): both are multi-document JAudio families.
     if (bytes.kind != InputKind::SetImage) return false;
-    static constexpr std::uint8_t kMagic[4] = {'G', 'C', 'J', '1'};
+    static constexpr std::uint8_t kGcMagic[4] = {'G', 'C', 'J', '1'};
     if (bytes.image.size() < 12) return false;
-    for (int i = 0; i < 4; ++i) {
-      if (bytes.image[static_cast<std::size_t>(i)] != kMagic[i]) return false;
-    }
-    return true;
+    if (std::memcmp(bytes.image.data(), kGcMagic, 4) == 0) return true;
+    return codec::wii::looksLikeWiiSet(bytes.image);
   }
 
   [[nodiscard]] bool hasCatalogue() const noexcept override { return true; }
@@ -493,6 +493,24 @@ class GcInputDriver final : public InputDriver {
       return {.value = std::move(catalogue),
               .error = {.code = base::Code::UnsupportedValue,
                         .detail = "the gc catalogue needs a set image (InputKind::SetImage)"}};
+    }
+    if (codec::wii::looksLikeWiiSet(bytes.image)) {
+      auto set = codec::wii::parseWiiSet(bytes.image);
+      if (!set.ok()) return {.value = std::move(catalogue), .error = set.error};
+      auto sequences = codec::wii::listBrsarSequences(set.value);
+      if (!sequences.ok()) return {.value = std::move(catalogue), .error = sequences.error};
+      catalogue.sourceName = "Wii JAudio2 BRSAR (decrypted WAD)";
+      for (std::size_t i = 0; i < sequences.value.size(); ++i) {
+        collection::CatalogSong row;
+        row.kind = collection::SongKind::Music;
+        row.title = sequences.value[i].name;
+        row.sourceIndex = static_cast<int>(i);
+        row.length = sequences.value[i].size;
+        catalogue.music.push_back(std::move(row));
+      }
+      catalogue.report.push_back(std::to_string(sequences.value.size()) +
+                                 " RSEQ sequence(s) listed from the Wii BRSAR (docs/197)");
+      return {.value = std::move(catalogue), .error = {}};
     }
     auto set = codec::gc::parseSetImage(bytes.image);
     if (!set.ok()) return {.value = std::move(catalogue), .error = set.error};
@@ -523,6 +541,37 @@ class GcInputDriver final : public InputDriver {
       return {.value = std::move(song),
               .error = {.code = base::Code::UnsupportedValue,
                         .detail = "a GameCube JAudio import needs a set image (InputKind::SetImage)"}};
+    }
+    if (codec::wii::looksLikeWiiSet(bytes.image)) {
+      auto wiiSet = codec::wii::parseWiiSet(bytes.image);
+      if (!wiiSet.ok()) return {.value = std::move(song), .error = wiiSet.error};
+      auto imported = codec::wii::importBrsarSong(wiiSet.value, options.sourceSlot);
+      if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+      song.sourceDriverId = std::string(id());
+      song.songName = imported.value.title;
+      song.versionText = imported.value.versionText;
+      song.sequence = std::move(imported.value.sequence);
+      song.report = std::move(imported.value.report);
+      song.bankLabel = imported.value.bankLabel;
+      song.hubScore = std::move(imported.value.score);
+      song.hubReport = song.report;
+      song.hubProjectionProvided = true;
+      song.hubProjectionAttempted = true;
+      song.gcNativeMaterial = std::move(imported.value.nativeMaterial);
+      // The Instruments tab and the track rows name the Wii bank's own programs, never the FF7 catalogue.
+      for (const hub::HubInstrument& instrument : song.hubScore.instruments) {
+        config::Instrument row;
+        row.program = instrument.id.rfind("wii:0:program", 0) == 0
+                          ? std::atoi(instrument.id.c_str() + 13)
+                          : 0;
+        row.name = instrument.kind == hub::HubInstrument::Kind::Drum
+                       ? "Wii drum kit (program " + std::to_string(row.program) + ")"
+                       : "Wii program " + std::to_string(row.program);
+        row.kind = instrument.kind == hub::HubInstrument::Kind::Drum ? config::InstrumentKind::Drum
+                                                                    : config::InstrumentKind::Melodic;
+        song.instrumentModel.instruments.push_back(std::move(row));
+      }
+      return {.value = std::move(song), .error = {}};
     }
     auto set = codec::gc::parseSetImage(bytes.image);
     if (!set.ok()) return {.value = std::move(song), .error = set.error};

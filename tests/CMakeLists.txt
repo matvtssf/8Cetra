@@ -2563,3 +2563,30 @@ target_link_libraries(wad_codec PRIVATE akseq_core)
 target_compile_options(wad_codec PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME wad_codec COMMAND wad_codec)
 set_tests_properties(wad_codec PROPERTIES SKIP_RETURN_CODE 3)
+
+# WII JAUDIO2 RSEQ (2026-11-14, docs/197): synthetic checks always; the fixture half compares the decoder
+# against the user's SMF exports under AKSEQ_MM9_MIDI_DIR (defaults to I:\music work\mm9_sequences) and the
+# extracted RSEQ bodies under AKSEQ_MM9_BRSAR_DIR (defaults to scratch/mm9/brsar). Exit 3 = SKIP.
+add_executable(mm9_rseq mm9_rseq.cpp)
+target_link_libraries(mm9_rseq PRIVATE akseq_core)
+target_compile_options(mm9_rseq PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME mm9_rseq COMMAND mm9_rseq)
+set_tests_properties(mm9_rseq PROPERTIES SKIP_RETURN_CODE 3)
+
+# WII JAUDIO2 BANK (2026-11-14, docs/197): RBNK/RWSD/RWAR -> PCM + instrument map; synthetic always,
+# fixture-gated on AKSEQ_MM9_BANK_DIR / AKSEQ_MM9_ORACLE_DIR (defaults scratch/mm9/brsar and the user's
+# I:\music work\mm9_sequences). Exit 3 = SKIP.
+add_executable(mm9_bank mm9_bank.cpp)
+target_link_libraries(mm9_bank PRIVATE akseq_core)
+target_compile_options(mm9_bank PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME mm9_bank COMMAND mm9_bank)
+set_tests_properties(mm9_bank PROPERTIES SKIP_RETURN_CODE 3)
+
+# MM9 integration (2026-11-14, docs/197): decrypted ShowMiiWads folder -> BRSAR -> hub -> GC DSP engine.
+# Synthetic always; fixture-gated on AKSEQ_MM9_APP_DIR (exit 3 = SKIP).
+add_executable(mm9_import mm9_import.cpp)
+target_link_libraries(mm9_import PRIVATE akseq_core)
+target_compile_definitions(mm9_import PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(mm9_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME mm9_import COMMAND mm9_import)
+set_tests_properties(mm9_import PROPERTIES SKIP_RETURN_CODE 3)

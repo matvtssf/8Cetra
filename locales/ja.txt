@@ -1158,6 +1158,7 @@ status.iso.unsupported = このディスクイメージは、このビルドが�
 io.filter.isoImage = プレイステーションディスクイメージ (*.iso *.bin *.cue *.img)
 io.filter.gcSet = ゲームキューブ JAudio セット (*.gcset)
 io.filter.wad = WiiWare WAD (*.wad)
+io.filter.wadApps = WiiWare 展開済みコンテンツ (*.app)
 wad.info.title = WiiWare WAD
 wad.info.body = タイトルID: {id}\n{contents} 個のコンテンツ\n\n{detail}
 io.filter.gcDisc = ゲームキューブ ディスクイメージ (*.iso *.gcm *.rvz)
