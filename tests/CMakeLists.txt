@@ -2533,6 +2533,14 @@ target_compile_options(gc_codec PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-W
 add_test(NAME gc_codec COMMAND gc_codec)
 set_tests_properties(gc_codec PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE GAMECUBE INPUT DRIVER CONTRACT (docs/194/195): registration, structural GCJ1 claim, catalogue, and the
+# hub-first import + funnel adoption. The corpus half is fixture-gated on AKSEQ_GC_SET_DIR and exits 3 = SKIP.
+add_executable(gc_driver gc_driver.cpp)
+target_link_libraries(gc_driver PRIVATE akseq_core)
+target_compile_options(gc_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gc_driver COMMAND gc_driver)
+set_tests_properties(gc_driver PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(driver_repository driver_repository.cpp)
 target_link_libraries(driver_repository PRIVATE akseq_core)
 target_compile_options(driver_repository PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

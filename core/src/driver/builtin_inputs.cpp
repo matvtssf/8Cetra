@@ -11,6 +11,8 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
+#include "akseq/codec/gc/gc_import.h"
+#include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
@@ -443,6 +445,112 @@ class N64InputDriver final : public InputDriver {
 
 const N64InputDriver kN64;
 
+// ---- GAMECUBE / WII JSYSTEM "JAUDIO" (2026-11-14, docs/194/195) --------------------------------
+//
+// THE WHOLE INPUT IS A LOADER-BUILT SET IMAGE, the N64 SetImage precedent (docs/167 §167.2.8): a `GCJ1`
+// envelope carrying the sequence documents, the `.baa` audio archive and every `.aw` wave archive the banks
+// name. The loader (`codec::gc::buildSetFromDirectory`) owns the file side; this driver never touches a path
+// (the InputDriver contract).
+//
+// HUB-FIRST, NOT AKAO-SHAPED. `read()` calls `codec::gc::importGcSong`, which decodes the BMS bytecode and
+// projects the song into `hub::HubScore` with the samples KEPT IN THEIR SOURCE ENCODING (`gc_adpcm4`,
+// docs/189 D189-4); the canonical AKAO event model is deliberately empty and the report says so. The adoption
+// funnel (`attachHubProjection`) adopts `hubScore` because `hubProjectionProvided` is set, rather than trying
+// to project a sequence this family does not have.
+//
+// PLAYBACK (docs/189 D189-6): the declared target engine is the GameCube DSP (`config::kGcDspPlayback`,
+// `rendererBuilt = false`), so `runningPlaybackFor` reports the PS1 SPU fallback by name until the DSP
+// renderer exists; the output-side bake is `codec::gc::bakeGsBankToPsxAdpcm` (gc_bake_to_psx.h). The DSP
+// renderer is deferred per the user's instruction, not forgotten.
+class GcInputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "gc"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::JAudio;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::SetImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    // Cheap and structural: the envelope's magic, never a parse (docs/84 section 2).
+    if (bytes.kind != InputKind::SetImage) return false;
+    static constexpr std::uint8_t kMagic[4] = {'G', 'C', 'J', '1'};
+    if (bytes.image.size() < 12) return false;
+    for (int i = 0; i < 4; ++i) {
+      if (bytes.image[static_cast<std::size_t>(i)] != kMagic[i]) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool hasCatalogue() const noexcept override { return true; }
+
+  [[nodiscard]] base::Result<collection::SongCatalog> list(const InputBytes& bytes) const override {
+    collection::SongCatalog catalogue;
+    catalogue.driverId = std::string(id());
+    if (bytes.kind != InputKind::SetImage) {
+      return {.value = std::move(catalogue),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "the gc catalogue needs a set image (InputKind::SetImage)"}};
+    }
+    auto set = codec::gc::parseSetImage(bytes.image);
+    if (!set.ok()) return {.value = std::move(catalogue), .error = set.error};
+    catalogue.sourceName = "GameCube JAudio set";
+    // MUSIC ROWS: one per sequence document. The document carries its OWN name (the sequence archive's
+    // member name), so the row is named after the source rather than an index.
+    for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+      collection::CatalogSong row;
+      row.kind = collection::SongKind::Music;
+      row.title = set.value.sequences[i].name;
+      row.sourceIndex = static_cast<int>(i);
+      row.length = set.value.sequences[i].bytes.size();
+      catalogue.music.push_back(std::move(row));
+    }
+    for (const std::string& line : set.value.loaderNotes) catalogue.report.push_back(line);
+    if (set.value.audioArchive.empty()) {
+      catalogue.report.push_back(
+          "no JAudio v2 .baa audio archive in the set: the songs list but cannot import until the bank format "
+          "(the Wind Waker demo's JAI v1 init container) is supported");
+    }
+    return {.value = std::move(catalogue), .error = {}};
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    ImportedSong song;
+    if (bytes.kind != InputKind::SetImage) {
+      return {.value = std::move(song),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "a GameCube JAudio import needs a set image (InputKind::SetImage)"}};
+    }
+    auto set = codec::gc::parseSetImage(bytes.image);
+    if (!set.ok()) return {.value = std::move(song), .error = set.error};
+    if (options.sourceSlot < 0 ||
+        static_cast<std::size_t>(options.sourceSlot) >= set.value.sequences.size()) {
+      return {.value = std::move(song),
+              .error = {.code = base::Code::UnsupportedValue,
+                        .detail = "gc sequence slot " + std::to_string(options.sourceSlot) +
+                                  " is outside the set's " + std::to_string(set.value.sequences.size()) +
+                                  " document(s)"}};
+    }
+    auto imported = codec::gc::importGcSong(set.value, static_cast<std::size_t>(options.sourceSlot));
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sourceDriverId = std::string(id());
+    song.songName = imported.value.documentName;
+    song.versionText = "JSYSTEM JAudio (BMS v2)";
+    song.bankLabel = "GameCube JAudio bank (source-encoded gc_adpcm4, " +
+                     std::to_string(imported.value.material.samples.size()) + " sample(s))";
+    song.report = imported.value.report;
+    song.hubScore = std::move(imported.value.score);
+    song.hubReport = imported.value.report;
+    song.hubProjectionProvided = true;
+    song.report.push_back(
+        "the canonical AKAO event model is empty: this family is hub-first and the score travels in "
+        "hubScore (docs/189 D189-1/D189-2)");
+    return {.value = std::move(song), .error = {}};
+  }
+};
+
+const GcInputDriver kGc;
+
 // FINAL FANTASY X — SQUARE PS2 / SPU2 (docs/122/123). For a PSF2 file there IS no flattened
 // program image (parse() refuses a program section), so `InputBytes::image` for this family is
 // the RAW minipsf2 container bytes and `loadVma` is 0 — stated here because every other PSF
@@ -521,7 +629,8 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
                                                &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
-                                               &kNds,   &kN64,    &kFfx,    builtinItInputDriver(), &kFf7};
+                                               &kNds,   &kN64,    &kGc,     &kFfx,    builtinItInputDriver(),
+                                               &kFf7};
   return kInputs;
 }
 

@@ -165,6 +165,12 @@ struct ImportedSong {
   hub::HubScore hubScore;
   std::vector<std::string> hubReport;
   bool hubProjectionAttempted = false;
+  // THE DRIVER'S OWN INPUT->HUB PROJECTION (2026-11-14, docs/189 D189-1/D189-2). A hub-first family
+  // (`gc`) fills `hubScore` + `hubReport` itself, because its song lives in the central model and not in a
+  // canonical AKAO-shaped sequence (docs/194). `attachHubProjection` ADOPTS that score instead of
+  // re-projecting `sequence`+`bank`, which the family may not have. Every existing driver leaves this
+  // false, so the funnel's behaviour for them is unchanged.
+  bool hubProjectionProvided = false;
 };
 
 class InputDriver {

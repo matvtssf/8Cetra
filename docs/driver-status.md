@@ -19,7 +19,7 @@ gate fix of docs/181, and every entry below is a short summary; the measurement 
 ## Nintendo GameCube / Wii
 
 ### GameCube JAudio (Zelda Collector's Edition, Wind Waker demo, Twilight Princess)
-en: codec and input->hub projection built and measured (the Collector's Edition shell and Twilight Princess sequence archives import: 166/168 TP documents, 95,855 notes; the shell's zeldamain.bms imports with its loop and 6 source-encoded samples). Not yet in the app: the input driver row/catalogue and the UI open route are the next increment, and the GC DSP renderer is deferred, so playback would run the PS1 SPU fallback and the UI must say so.
+en: the input driver is registered (id "gc", structural GCJ1 set images, catalogue from the sequence documents, import to the hub) and the hub-first projection is measured (the Collector's Edition shell and Twilight Princess sequence archives import: 166/168 TP documents, 95,855 notes; the shell's zeldamain.bms imports with its loop and 6 source-encoded samples). Not yet in the app: the UI open route (folder/ISO/.gcset picker and song list) is the next increment, and the GC DSP renderer is deferred, so playback would run the PS1 SPU fallback and the UI must say so.
 ja: コーデックと入力→ハブ変換は実装・計測済み（コレクターズエディションとトワイライトプリンセスのシーケンスを取り込み可能: TP 166/168、95,855 ノート。シェルの zeldamain.bms はループと 6 サンプルを保持）。アプリ未対応: 入力ドライバ行とカタログ、UI の開く経路が次の増分。GC DSP レンダラは延期のため、再生は PS1 SPU フォールバックで動作し UI はその両方を表示する必要があります。
 
 ## AKAO PlayStation

@@ -46,6 +46,15 @@ HubCarrierResult projectToHub(const codec::akao::Sequence& sequence, const play:
 }
 
 bool attachHubProjection(ImportedSong& song, std::string_view sourceContainer) {
+  // A HUB-FIRST DRIVER ALREADY DID THE JOB (2026-11-14, docs/189 D189-1/D189-2): `read()` filled the
+  // driver's own input->hub projection (`gc`, docs/194). Adopt it rather than re-projecting a legacy
+  // AKAO-shaped sequence the family does not have; the driver's own report lines travel with it.
+  if (song.hubProjectionProvided && !song.hubScore.tracks.empty()) {
+    song.hubProjectionAttempted = true;
+    song.hubReport.push_back("hub: adopted the driver-supplied projection (" + std::string(sourceContainer) +
+                             "; the input->hub step is the family's own)");
+    return true;
+  }
   song.hubScore = {};
   song.hubReport.clear();
   song.hubProjectionAttempted = true;

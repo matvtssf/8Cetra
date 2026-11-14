@@ -40,7 +40,7 @@ lands `Future`.
 | field | value | evidence |
 |---|---|---|
 | `InputKind` | **`SetImage`** (a loader assembles the multi-file set; the N64 precedent) | `[V]` |
-| `canRead` predicate | the envelope's magic (`GCJ1`) at offset 0; NO decode in `canRead` | `[V]` (envelope implemented; the driver registration still waits on CMake) |
+| `canRead` predicate | the envelope's magic (`GCJ1`) at offset 0; NO decode in `canRead` | `[V]` (`GcInputDriver` registered; structural magic verified in `gc_driver`) |
 | Detection order | after `n64` (different magic; no overlap) | `[V]` |
 | Load address / VMA | 0 (no load address; bytes are already the set) | `[V]` |
 | Companion needs | the whole set image: sequence documents + `.baa` audio archive + `.aw` wave archives. The loader (`buildSetFromDirectory`) reads an extracted tree and assembles the `GCJ1` envelope; measured: TP 168 docs/232 waves/1 baa, shells 1/1/1, WW demo 93/67/0 (JAI v1 reported) | `[V]` |
@@ -118,7 +118,7 @@ GameCube-only facts (envelopes, modulation, reverb) are not carried by that conv
 | Synthetic fixture | a hand-built BMS byte array (notes, waits, tempo, a jump, a track open) + a hand-built Yaz0/RARC + a minimal BAA envelope, in `tests/gc_codec.cpp` — no game data |
 | Refusal fixtures | wrong magic, truncated FST/RARC, out-of-range sequence slot, unknown opcode → named errors |
 | Determinism | decode twice, compare sequence events + bank bytes |
-| Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive (the loader's document names) |
+| Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive (the loader's document names). `gc_driver` asserts the catalogue row carries the document's own name and slot |
 | Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 166/168, shells 1/1) |
 | Adapter equivalence | n/a (no direct non-plugin path yet) |
 | ctest targets | `gc_codec` (registered 2026-11-14: synthetic always, corpus fixture-gated, `SKIP_RETURN_CODE 3`); `/W4 /permissive-`. Fixtures: `AKSEQ_GC_SET_DIR` (extracted tree), `AKSEQ_GC_SHELL_ARC`/`AKSEQ_GC_TP_ARC` (sequence archives), `AKSEQ_GC_SHELL_BAA`/`AKSEQ_GC_SHELL_AW` (bank) |

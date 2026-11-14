@@ -254,6 +254,15 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   `runningPlaybackFor` names the PS1 SPU fallback), the source-only target mapping `gc -> ff9`, the tempo-range
   case, an instrument profile whose unmeasured lanes are `unsupportedWith` (not baked), locale keys en+ja,
   the driver-status page entry, and the registry tests (order, platform word, profile/fallback).
+- **Input driver + funnel adoption** (2026-11-14): `GcInputDriver` registered in the public input-driver
+  registry (`id "gc"`, `AkaoVersion::JAudio`, `InputKind::SetImage`, structural `GCJ1` claim, catalogue
+  from the set's own document names, `read()` -> `importGcSong`). `ImportedSong` gained
+  `hubProjectionProvided`: the funnel (`attachHubProjection`) ADOPTS the driver's own `hubScore` instead of
+  re-projecting a canonical AKAO model this family does not have; the report says it adopted. New CTest
+  `gc_driver` (synthetic always; `AKSEQ_GC_SET_DIR` fixture-gated, SKIP 3 without it). Measured: TP fixture
+  catalogue = 168 named rows; `zeldasong.bms` through the driver = 2 tracks / 328 source-encoded samples,
+  hub JSON round-trip; bank-less sets (the WW demo's JAI v1 container) refused by name. Still missing for a
+  user-visible open: the UI route (folder/ISO/`.gcset` dialog and song list) and the ISO disc loader.
 - **Packaged** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at 7f3bc817 produced
   `dist/8Cetra-7f3bc817-win64.zip` (SHA256
   `ECE961AD5D5A482C2A4F149A79BDCC8932F534AE5ED6B27E45B5792D3828EEB9`, 63 files / 64.6 MB) with every
