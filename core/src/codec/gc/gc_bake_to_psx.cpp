@@ -285,6 +285,33 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
     ++mappedSlots;
   }
   out.bank.sampleSize = static_cast<std::uint32_t>(out.bank.samples.size());
+  // NAMED PLACEHOLDERS FOR UNMAPPED REQUESTS (2026-11-14): a drum kit is one articulation per key in the GC
+  // engine, which the PS1 bake cannot express; without a row here the display rewrite sent its 0xA1 slot to
+  // program 0 and the track row named an unrelated instrument. The fallback is a 16-byte silent sample.
+  std::size_t placeholders = 0;
+  for (std::size_t slot = 0; slot < requests.size(); ++slot) {
+    if (programMap.size() > slot && programMap[slot] >= 0) continue;
+    play::AkaoArticulation articulation;
+    articulation.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+    articulation.spuLoop = articulation.spuStart;
+    articulation.adsrFields = kTransparentAdsr;
+    articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
+    articulation.unityKey = 60;
+    articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+    out.bank.samples.insert(out.bank.samples.end(), 16, 0);  // one silent SPU block
+    const auto index = static_cast<std::int32_t>(out.bank.articulations.size());
+    out.bank.articulations.push_back(articulation);
+    out.bank.articulationNames.push_back("GC bank " + std::to_string(requests[slot].bankId) + " program " +
+                                         std::to_string(requests[slot].program) + " (silent fallback)");
+    if (programMap.size() <= slot) programMap.resize(slot + 1, -1);
+    programMap[slot] = index;
+    ++placeholders;
+  }
+  if (placeholders != 0) {
+    out.report.push_back(std::to_string(placeholders) +
+                         " unmapped slot(s) got a silent fallback articulation so the track row names the real "
+                         "bank/program (the GC DSP engine still sounds them)");
+  }
   out.bank.programMap = std::move(programMap);
   if (out.bank.articulations.empty()) {
     return {.error = {.code = Code::NoSequence,
