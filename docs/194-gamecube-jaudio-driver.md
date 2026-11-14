@@ -490,6 +490,12 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   horsebattle_d02 3 notes reference a wave their source does not resolve; e_variant (0x90) and tobikusa (0x93)
   still refuse on unknown condition-gated opcodes; Pmap velocity/pitch scaling and 0xB8/0xB9 are not carried
   (no corpus document needs them). The two stale report lines that claimed percussion was unprojected are gone.
+- **Final oracle/UI package (2026-11-14, HEAD 0605f7fb)**: `dist/8Cetra-0605f7fb-win64.zip`, SHA256
+  `56D77449BE1F473EC103F3F5B3E46CC5C2BD2338D795ABA6EEE9C2788B8ED501`, 64 files; package isolation checks
+  green. Packaged-binary verification: TP RVZ song 0 -> `bank: GC DSP engine (716 native sample(s))`,
+  `gc-engine declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, **1434/1434** planned notes
+  resolve; the fallback-bake percussion line is now scoped to the fallback bank; Collector's Edition ->
+  6 native samples, 2733/2733 notes resolve. This is the build for the user's 2026-11-14 list.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
