@@ -120,6 +120,10 @@ Project makeProject() {
   seq.driverExpressionDecays.push_back(decay);
   seq.driverExpressionDecaysExponential = true;
   seq.snesSfxFirstSlideAtKeyOn = true;
+  // v2: the Lufia header facts (docs/189 189.22) must survive save -> load.
+  seq.headTempoPeriod = 0x0311;
+  seq.percussionMapping.push_back({0x3C, 7, 0x30});
+  seq.percussionMapping.push_back({0x40, -1, 0x40});
   seq.diagnostics = {"one", "two words"};
 
   Track track0;
@@ -335,9 +339,19 @@ bool sameProject(const Project& a, const Project& b) {
       x.driverExpressionDecays.size() != y.driverExpressionDecays.size() ||
       x.driverExpressionDecaysExponential != y.driverExpressionDecaysExponential ||
       x.snesSfxFirstSlideAtKeyOn != y.snesSfxFirstSlideAtKeyOn ||
+      // v2 Lufia header facts (docs/189 189.22)
+      x.headTempoPeriod != y.headTempoPeriod ||
+      x.percussionMapping.size() != y.percussionMapping.size() ||
       x.diagnostics != y.diagnostics || x.markers.size() != y.markers.size() ||
       x.tracks.size() != y.tracks.size()) {
     return false;
+  }
+  for (std::size_t i = 0; i < x.percussionMapping.size(); ++i) {
+    if (x.percussionMapping[i].note != y.percussionMapping[i].note ||
+        x.percussionMapping[i].articulation != y.percussionMapping[i].articulation ||
+        x.percussionMapping[i].pan != y.percussionMapping[i].pan) {
+      return false;
+    }
   }
   for (std::size_t i = 0; i < x.markers.size(); ++i) {
     if (x.markers[i].tick != y.markers[i].tick || x.markers[i].name != y.markers[i].name ||
@@ -462,7 +476,7 @@ void testFailures() {
   // Version mismatch: MANF's payload starts at 12 + 8 = 20.
   {
     std::vector<std::uint8_t> bad = *bytes;
-    bad[20] = 2;
+    bad[20] = 3;  // one above the current format (v1 files still load; v3 is unknown)
     bad[21] = 0;
     auto decoded = akseq::project::decodeProject(bad, &error);
     check(!decoded.has_value(), "corrupt: an unsupported version is refused");

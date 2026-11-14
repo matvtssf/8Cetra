@@ -675,7 +675,12 @@ int main(int argc, char** argv) {
     auditFamily("C rd", "rd", "RDSNES/01 Summer Day.spc");
     // THE NAMED REFUSAL ON A FAMILY WITH NO HUB ADAPTER (docs/189 item F): Lufia must be REFUSED BY NAME in the carrier,
     // never projected as an empty score.
-    const std::filesystem::path lufiaFixture = "Lufia2SNES/101 Time of Judgement.spc";
+    std::filesystem::path lufiaFixture = "Lufia2SNES/101 Time of Judgement.spc";
+    // A DIAGNOSTIC OVERRIDE: open any Lufia snapshot (the user's "Journey's End" reproduction, 2026-11-15).
+    if (const char* lufiaOverride = std::getenv("AKSEQ_GATE_LUFIA_FIXTURE");
+        lufiaOverride != nullptr && *lufiaOverride != '\0') {
+      lufiaFixture = lufiaOverride;
+    }
     if (std::filesystem::exists(lufiaFixture, ec)) {
       const std::string lufiaTarget = window.setOutputDriverForCheck(QStringLiteral("lufia2"));
       check(lufiaTarget == "lufia2", "C lufia: the family's own output driver is selected", lufiaTarget);
@@ -685,6 +690,11 @@ int main(int argc, char** argv) {
       if (lufiaOpened) {
         const QString lufiaHub = window.sessionHubReportForCheck();
         std::printf("  C lufia hub carrier: %s\n", qPrintable(lufiaHub));
+        // THE ENGINE'S OWN FACTS for this exact session (the diagnostic that finds a corrupted plan/material join): the
+        // probe reports DIR/plan counts, started/missing/stolen notes and the program-resolution tally.
+        const QString lufiaEngine = window.sdspEngineReportForCheck(1500);
+        std::printf("  C lufia engine probe: %s\n", qPrintable(lufiaEngine));
+        std::printf("  C lufia engine refusal: %s\n", qPrintable(window.sdspEngineRefusalForCheck()));
         // THE LUFIA ADAPTER IS LIVE (docs/189 189.10.2): the carrier PROJECTS the family and NAMES its gaps. The old
         // assertion looked for "refused by name" and passed on a substring accident (that phrase appeared inside the
         // adapter's own limitations line) while the carrier was in fact projecting - fixed to assert the truth.
@@ -692,6 +702,19 @@ int main(int argc, char** argv) {
                   contains(lufiaHub, "ADSR"),
               "C lufia: the hub carrier projects the Lufia family and names its gaps (ADSR/$F6/LFO)",
               lufiaHub.toStdString());
+        // THE HEADER FACTS (docs/189 189.22): the initial tempo and the song's percussion table must reach the plan, or a
+        // song like "Journey's End" runs at the engine default with unprogrammed percussion notes (the user's corruption).
+        check(contains(lufiaHub, "the song header's initial tempo") && contains(lufiaHub, "percussion table:"),
+              "C lufia: the header tempo and percussion table are projected into the plan",
+              lufiaHub.toStdString());
+        check(contains(lufiaEngine, "0 have no program assignment") && !contains(lufiaEngine, "bpm 0.000000"),
+              "C lufia: every plan note resolves to an instrument and the plan has a real tempo",
+              lufiaEngine.toStdString());
+        const QString lufiaTiming = window.sdspTimingReportForCheck();
+        std::printf("  C lufia timing: %s\n", qPrintable(lufiaTiming));
+        check(contains(lufiaTiming, "match=1"),
+              "C lufia: the native plan's timeline matches the Player preview (same tempo map)",
+              lufiaTiming.toStdString());
         // THE MATERIAL JOIN (docs/189 189.21): Lufia's bank rows are built in program/percussion order, not SRCN order, so
         // each row MUST name its DIR slot or the native engine sounds a wrong/absent sample (the user's 2026-11-15
         // "Lufia is not importing or playing correctly" report). This check fails if the join is removed.

@@ -237,6 +237,14 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t detunedNotes = 0;
   std::size_t vibratoPoints = 0;
   std::size_t tremoloPoints = 0;
+  // THE HEADER FACTS (docs/189 189.22): the initial tempo from the header's Timer-0 reload and the song percussion table's
+  // matches/silences. These carry the same facts the bridge (lufia_to_akao.cpp) gives the Player, so the native plan and
+  // the preview agree.
+  std::size_t headerTempoPoints = 0;
+  std::size_t percussionMatched = 0;
+  std::size_t percussionSilent = 0;
+  std::size_t percussionUnmatchedKept = 0;
+  std::size_t percussionDetuneNotes = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -277,11 +285,44 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
+          // A PERCUSSION TRACK'S NOTE IS A TABLE LOOKUP (docs/179; the bridge's law, lufia_to_akao.cpp): a matching entry
+          // gives the bank row and the pan; an L1 MISS is SILENT for the note's whole duration (the driver returns before
+          // KON), while L2 keeps the note. "Journey's End"'s 0x3C notes are the measured case - before this the plan gave
+          // them no program and the native engine sounded a default instrument where the hardware is silent. The table's
+          // own pitch is used, so a percussion note does NOT take the $F6 detune fold.
+          const bool percussion = track.voiceKind == "percussion";
+          if (percussion && !sequence.percussionMapping.empty()) {
+            const auto entry =
+                std::find_if(sequence.percussionMapping.begin(), sequence.percussionMapping.end(),
+                             [&event](const Sequence::PercussionMapping& candidate) {
+                               return candidate.note == static_cast<std::uint8_t>(event.key);
+                             });
+            if (entry == sequence.percussionMapping.end() || entry->articulation < 0) {
+              if (options.driverId != "lufia2") {  // L1: the driver's silent miss
+                ++percussionSilent;
+                break;
+              }
+              ++percussionUnmatchedKept;  // L2: KON precedes the scan, so the note keeps its last program
+            } else {
+              HubProgramChange change;
+              change.tick = event.tick;
+              change.program = static_cast<int>(entry->articulation);
+              change.instrumentId = "psx:art:" + std::to_string(entry->articulation);
+              track.programs.push_back(std::move(change));
+              HubControlPoint pan;
+              pan.tick = event.tick;
+              pan.param = HubLevelParam::Pan;
+              pan.value = (static_cast<double>(entry->pan) - 64.0) / 64.0;
+              track.controls.push_back(pan);
+              ++percussionMatched;
+            }
+            if (detuneSemitones != 0.0) ++percussionDetuneNotes;
+          }
           HubNote note;
           note.startTick = event.tick;
           note.durationTicks = std::max<std::int32_t>(1, event.duration);
-          note.pitch = static_cast<double>(event.key) + detuneSemitones;
-          if (detuneSemitones != 0.0) ++trackDetunedNotes;
+          note.pitch = static_cast<double>(event.key) + (percussion ? 0.0 : detuneSemitones);
+          if (!percussion && detuneSemitones != 0.0) ++trackDetunedNotes;
           note.velocity = 1.0;  // the Neverland stream has no per-note velocity in this model; stated in the report
           track.notes.push_back(note);
           ++notes;
@@ -344,6 +385,17 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
     score.tracks.push_back(std::move(track));
+  }
+  // THE HEADER'S INITIAL TEMPO (docs/179: Timer-0 reload; the bridge emits it at tick 0 for the Player). Without this a
+  // plan whose stream carries no tempo command runs at the engine default - "Journey's End"'s plan said bpm 0.000000.
+  if (sequence.headTempoPeriod.has_value() && *sequence.headTempoPeriod > 0) {
+    const double bpm = bpmFromAkaoPeriod(*sequence.headTempoPeriod, score.timing.ticksPerQuarter);
+    const bool hasTickZero = std::any_of(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                                         [](const HubTempoPoint& point) { return point.tick == 0; });
+    if (bpm > 0.0 && !hasTickZero) {
+      score.timing.tempoMap.push_back(HubTempoPoint{0, bpm});
+      ++headerTempoPoints;
+    }
   }
   std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
                    [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
@@ -415,8 +467,22 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   result.score = std::move(score);
   result.projected = true;
   result.report.push_back("lufia projection: " + std::to_string(result.score.tracks.size()) + " track(s), " +
-                          std::to_string(notes) + " note(s), " + std::to_string(tempoPoints) +
-                          " tempo point(s), " + std::to_string(programChanges) + " program change(s)");
+                          std::to_string(notes) + " note(s), " +
+                          std::to_string(tempoPoints + headerTempoPoints) + " tempo point(s), " +
+                          std::to_string(programChanges + percussionMatched) + " program change(s)");
+  if (headerTempoPoints > 0) {
+    result.report.push_back(
+        "lufia projection: the song header's initial tempo (Timer-0 reload) is projected at tick 0 - the stream carries "
+        "no tempo command for this song, so without it the native plan ran at the engine default");
+  }
+  if (percussionMatched > 0 || percussionSilent > 0 || percussionUnmatchedKept > 0) {
+    result.report.push_back(
+        "lufia projection: percussion table: " + std::to_string(percussionMatched) +
+        " note(s) matched to a bank row with the entry's pan; " + std::to_string(percussionSilent) +
+        " L1 unmatched note(s) projected as SILENCE (the driver returns before KON); " +
+        std::to_string(percussionUnmatchedKept) + " L2 unmatched note(s) kept (KON precedes its scan); " +
+        std::to_string(percussionDetuneNotes) + " percussion note(s) ignore the $F6 detune fold");
+  }
   result.report.push_back("lufia projection: " + std::to_string(levelPoints) +
                           " level lane point(s) (Expression from $F1, Pan from $F2) and " +
                           std::to_string(echoPoints) + " echo-send point(s) projected; " +

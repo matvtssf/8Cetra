@@ -22795,6 +22795,18 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
     }
   }
   playback_.setLufiaBridge(bridge);
+  // THE SAME HEADER FACTS FOR THE NATIVE ENGINE'S PLAN (docs/189 189.22): the bridge options above are what the Player
+  // uses; the hub projection gets only the model, so the initial tempo and the percussion table must ride on it. Without
+  // these, "Journey's End" produced a plan with bpm 0 and 1593 notes with no program (percussion keys), so the native
+  // engine defaulted the instrument and played the corruption the user reported.
+  seq_.headTempoPeriod = bridge.headTempoPeriod;
+  seq_.percussionMapping.clear();
+  for (std::size_t k = 0; k < snesLufiaPercussion_.size(); ++k) {
+    const snes::LufiaSong::PercEntry& entry = snesLufiaPercussion_[k];
+    const std::int16_t row =
+        k < snesLufiaPercRow_.size() ? static_cast<std::int16_t>(snesLufiaPercRow_[k]) : -1;
+    seq_.percussionMapping.push_back({entry.note, row, entry.pan});
+  }
 
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_.empty()

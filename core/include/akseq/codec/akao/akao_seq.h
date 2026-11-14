@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -337,6 +338,21 @@ struct Sequence {
     std::uint16_t length = 0; // the note's sounding span, in ticks
   };
   std::vector<DriverExpressionDecay> driverExpressionDecays;
+
+  // ---- LUFIA HEADER FACTS THE STREAM DOES NOT CARRY (docs/179 §3.2/§4.2; docs/189 189.22) ---------
+  //
+  // The Neverland header states the initial Timer-0 tempo and the 8 track-entry bytes; the SONG's percussion table maps a
+  // percussion note to an instrument-table row and a pan. The Lufia bridge (lufia_to_akao.cpp) reads these from its
+  // options and the Player sounds them; the hub projection gets only this Sequence + the bank, so the same facts must ride
+  // here. `headTempoPeriod` is the bridge's AKAO period form (the initial tempo); `percussionMapping` is the table with
+  // `articulation` already resolved to a BANK ROW index (the projection's identity) and the entry's pan.
+  std::optional<std::uint16_t> headTempoPeriod;
+  struct PercussionMapping {
+    std::uint8_t note = 0;
+    std::int16_t articulation = -1;  // bank row, -1 = the table has no row for this note
+    std::uint8_t pan = 64;           // the entry's pan (64 = centre)
+  };
+  std::vector<PercussionMapping> percussionMapping;
 
   // ---- VERSION_1_0 DRUM KITS, DECODED FROM THE OVERLAY ---------------------------------------------
   //

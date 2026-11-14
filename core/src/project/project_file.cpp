@@ -35,7 +35,10 @@
 namespace akseq::project {
 namespace {
 
-constexpr std::uint32_t kProjectVersion = 1;
+// 2: Sequence gained the Lufia header facts (headTempoPeriod + percussionMapping) so a saved/loaded Lufia project keeps
+// the plan's initial tempo and its percussion table mapping (docs/189 189.22). Version-1 files still load: the fields are
+// simply absent there and their Lufia plan falls back to the old behaviour.
+constexpr std::uint32_t kProjectVersion = 2;
 constexpr std::size_t kMaxChunkCount = 32;
 constexpr std::size_t kMaxStringBytes = 1u << 20;
 constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
@@ -244,6 +247,15 @@ void writeSequence(Writer& out, const codec::akao::Sequence& seq) {
   }
   out.b(seq.driverExpressionDecaysExponential);
   out.b(seq.snesSfxFirstSlideAtKeyOn);
+  // ---- v2: LUFIA HEADER FACTS (docs/189 189.22) ----
+  out.b(seq.headTempoPeriod.has_value());
+  out.u16(seq.headTempoPeriod.value_or(0));
+  out.u32(static_cast<std::uint32_t>(seq.percussionMapping.size()));
+  for (const codec::akao::Sequence::PercussionMapping& mapping : seq.percussionMapping) {
+    out.u8(mapping.note);
+    out.u16(static_cast<std::uint16_t>(mapping.articulation));
+    out.u8(mapping.pan);
+  }
 
   out.u32(static_cast<std::uint32_t>(seq.tracks.size()));
   for (const codec::akao::Track& track : seq.tracks) {
@@ -308,7 +320,7 @@ bool readEvent(Reader& in, codec::akao::Event& event) {
   return readVibratoShape(in, event.vibrato);
 }
 
-bool readSequence(Reader& in, codec::akao::Sequence& seq) {
+bool readSequence(Reader& in, codec::akao::Sequence& seq, std::uint32_t version) {
   seq.offset = in.u32();
   seq.vma = in.u32();
   seq.id = in.u16();
@@ -372,6 +384,24 @@ bool readSequence(Reader& in, codec::akao::Sequence& seq) {
   }
   seq.driverExpressionDecaysExponential = in.b();
   seq.snesSfxFirstSlideAtKeyOn = in.b();
+  // ---- v2: LUFIA HEADER FACTS (docs/189 189.22); absent in version-1 files ----
+  if (version >= 2) {
+    const bool hasHeadTempo = in.b();
+    const std::uint16_t headTempoPeriod = in.u16();
+    if (hasHeadTempo) seq.headTempoPeriod = headTempoPeriod;
+    const std::uint32_t mappingCount = in.u32();
+    if (mappingCount > 256) {
+      in.error = "Malformed project: the Lufia percussion mapping is implausibly long";
+      in.ok = false;
+      return false;
+    }
+    seq.percussionMapping.resize(mappingCount);
+    for (codec::akao::Sequence::PercussionMapping& mapping : seq.percussionMapping) {
+      mapping.note = in.u8();
+      mapping.articulation = static_cast<std::int16_t>(in.u16());
+      mapping.pan = in.u8();
+    }
+  }
 
   const std::uint32_t trackCount = in.u32();
   if (!in.ok || trackCount > 256) {
@@ -1124,7 +1154,7 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
 
   Reader manifest{manfBytes};
   const std::uint32_t version = manifest.u32();
-  if (version != kProjectVersion) {
+  if (version < 1 || version > kProjectVersion) {
     return fail("Unsupported project version " + std::to_string(version) + " (this build writes " +
                 std::to_string(kProjectVersion) + ")");
   }
@@ -1164,7 +1194,7 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
 
   Reader seqReader{std::span<const std::uint8_t>(bytes.data() + spans["SEQ0"].first,
                                                  spans["SEQ0"].second)};
-  if (!readSequence(seqReader, project.sequence) || !seqReader.atEnd()) {
+  if (!readSequence(seqReader, project.sequence, version) || !seqReader.atEnd()) {
     return fail(seqReader.error.empty() ? "Malformed project: the sequence chunk is not fully readable"
                                         : seqReader.error);
   }
