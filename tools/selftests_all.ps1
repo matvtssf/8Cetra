@@ -132,7 +132,7 @@ $cases = @(
   # EVERY INPUT DRIVER TO EVERY OUTPUT DRIVER (the user's 2026-11-12 rule). Loads one fixture per input
   # family and maps it onto EVERY registered output driver, Impulse Tracker's output excepted. It is the
   # longest check here by design (456 pairs), so it carries its own timeout.
-  @{ flag = "selftest-mapping-matrix"; args = @(); exitAfterMs = 300000;
+  @{ flag = "selftest-mapping-matrix"; args = @(); exitAfterMs = 600000;  # + the Convert-Original arm (docs/192)
      needs = "one fixture per input family (a missing family is a SKIP line)" },
   @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },

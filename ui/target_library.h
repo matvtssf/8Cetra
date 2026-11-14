@@ -66,9 +66,13 @@ struct TargetLibraryChoice {
   // WHY it was built or refused, in one printable sentence. Always non-empty.
   std::string detail;
   bool built = false;
-  // Whether the modal should offer "Convert Original" beside the mapping. Today only the SNES AKAO
-  // writers have a source-sample conversion path (`convertLoadedSongToTarget`); every other target is
-  // offered as a mapping only rather than with a second button that would have to refuse.
+  // Whether the modal should offer "Convert Original" beside the mapping. TRUE for every output writer that
+  // can carry a KEPT source bank through the conversion: the SNES AKAO writers (the used samples are
+  // transcoded to BRR into the .spc snapshot), ff7 (the bank is spliced into the host image), ff9 (the
+  // bank's own collection is embedded in the PSF) and ffx (the bank becomes the WD bank). FALSE for ff8
+  // (its export composes around the user's ff8.psflib and cannot carry a foreign bank, docs/180) and for
+  // n64 (a sequence-only writer that never reads a bank): for those the honest answer is the arrangement
+  // alone, so the modal does not offer a button that could not reach the file.
   bool offerConvertOriginal = false;
 };
 
@@ -83,6 +87,14 @@ struct TargetLibrarySearch {
   // The folder the loaded song came from (tried after `roots`), for a per-game file beside the song.
   std::filesystem::path songFolder;
 };
+
+// THE SHARED "CAN THIS WRITER CARRY A KEPT SOURCE BANK?" RULE. True for the writers whose export puts the
+// session bank into the file (ff7 host-image splice, ff9 embedded collection, ffx WD bank) and for the SNES
+// AKAO writers (used samples transcoded to BRR into the .spc snapshot). False for ff8 (composes around the
+// user's ff8.psflib, docs/180) and n64 (a sequence-only writer). The mapping modal shows "Convert Original"
+// only when this is true, and the shell's convert path uses it as its gate, so a button can never promise a
+// conversion the writer cannot carry.
+[[nodiscard]] bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept;
 
 // Resolve the target driver's own sound library. `targetDriverId` is a registered output driver id
 // (ff7, ff8, ff9, ff4, ff5, ff6, ct, rd, ffx, actraiser, actraiser2, smw, sd2, sd3, smrpg, lufia1,

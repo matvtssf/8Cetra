@@ -199,6 +199,57 @@ int main() {
     if (choice.built) check(anyNonEmptyName(choice.rowNames), "n64: the import's instrument rows are named");
   }
 
+  // ---- [5] THE CONVERT-ORIGINAL RULE ---------------------------------------------------------------
+  //
+  // The user's 2026-11-13 report: "for games that support certain drivers but don't have a target output
+  // driver only allow for 'arrangements' in the mapping modal and doesn't have the 'Convert' button so
+  // xenogear songs when loaded have FF9 samples". The modal's Convert Original is offered exactly where the
+  // target writer CAN CARRY A KEPT source bank; this pins that answer for the WHOLE registry, so a new
+  // writer can neither silently default to arrange-only nor offer a button the shell would have to refuse.
+  {
+    const auto expectCarries = [](const std::string& id, bool expected) {
+      check(akseq::ui::targetCarriesConvertedSourceBank(id) == expected,
+            "the Convert Original predicate says " + std::string(expected ? "yes" : "no") + " for '" + id +
+                "'");
+    };
+    expectCarries("ff7", true);   // the kept bank is spliced into the host image
+    expectCarries("ff9", true);   // the kept bank becomes the PSF's own collection
+    expectCarries("ffx", true);   // the kept bank is transcoded into the WD bank
+    expectCarries("ff4", true);   // the SNES AKAO writers transcode the used samples to BRR
+    expectCarries("ff5", true);
+    expectCarries("ff6", true);
+    expectCarries("ct", true);
+    expectCarries("ff8", false);  // composes around ff8.psflib and cannot carry a foreign bank (docs/180)
+    expectCarries("n64", false);  // a sequence-only writer that never reads a bank
+    expectCarries("it", false);   // the user's exception: no game library at all
+    std::size_t offered = 0;
+    std::size_t notOffered = 0;
+    for (const akseq::driver::OutputDriver* driver : akseq::driver::outputDrivers()) {
+      if (driver == nullptr) continue;
+      const std::string id(driver->id());
+      const auto choice = akseq::ui::resolveTargetLibrary(id, search);
+      check(choice.offerConvertOriginal == akseq::ui::targetCarriesConvertedSourceBank(id),
+            "the resolver's Convert Original offer for '" + id + "' matches the shared predicate");
+      if (choice.offerConvertOriginal) {
+        ++offered;
+      } else {
+        ++notOffered;
+      }
+    }
+    // The registry has 19 writers today. FOURTEEN can carry a kept bank: the three PlayStation writers
+    // (ff7 splice, ff9 collection, ffx WD) plus the eleven SNES writers whose catalogue rows declare a real
+    // SPC snapshot output (ff4/5/6, ct, rd, actraiser, actraiser2, smw, sd2, sd3, smrpg). FIVE cannot, and
+    // the list is the point: ff8 composes around ff8.psflib, n64 is sequence-only, `it` is the user's
+    // exception, and lufia1/lufia2 are PENDING writer stubs whose catalogue rows correctly leave
+    // `writesSpcSnapshot` false until they emit real bytes (docs/185 G-1) - so they must not promise a
+    // conversion either. A count change means a writer was added or a flag moved; re-read this check then.
+    check(offered + notOffered == 19, "the registry enumerated nineteen writers (got " +
+                                         std::to_string(offered + notOffered) + ")");
+    check(offered == 14, "fourteen writers offer Convert Original (got " + std::to_string(offered) + ")");
+    check(notOffered == 5, "five writers refuse it by rule: ff8, n64, it, lufia1, lufia2 (got " +
+                               std::to_string(notOffered) + ")");
+  }
+
   std::printf("target_library: %d passed, %d failed\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;
 }

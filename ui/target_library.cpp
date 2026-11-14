@@ -311,7 +311,7 @@ TargetLibraryChoice ff7Library(const TargetLibrarySearch& search) {
   choice.rowNames = programIndexedRowNames(*bank, "ff7");
   choice.detail = detail;
   choice.built = true;
-  choice.offerConvertOriginal = false;  // ff7's own writer is the host patch, not a source-sample bake
+  choice.offerConvertOriginal = true;  // the host-image splice carries the kept bank into the file
   return choice;
 }
 
@@ -869,7 +869,7 @@ TargetLibraryChoice ff9Library(const TargetLibrarySearch& search) {
   choice.rowNames = bankRowNames(*bank);
   choice.detail = detail;
   choice.built = true;
-  choice.offerConvertOriginal = false;  // the FF9 writer embeds the bank's own samples
+  choice.offerConvertOriginal = true;  // the FF9 writer embeds the kept bank's own collection
   return choice;
 }
 
@@ -940,7 +940,7 @@ TargetLibraryChoice ffxLibrary(const TargetLibrarySearch& search) {
   choice.rowNames = std::move(rowNames);
   choice.detail = detail;
   choice.built = true;
-  choice.offerConvertOriginal = false;
+  choice.offerConvertOriginal = true;  // the WD writer transcodes the kept bank into the PSF2 bank
   return choice;
 }
 
@@ -1012,6 +1012,17 @@ TargetLibraryChoice n64Library(const TargetLibrarySearch& search) {
 
 }  // namespace
 
+bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept {
+  // THE ONE RULE THE MODAL, THE SHELL'S CONVERT PATH AND THE TARGET LIBRARY SHARE. A "Convert Original"
+  // answer keeps the SOURCE song's own bank; that answer is only honest where the writer can put that bank
+  // in the FILE. ff7 splices it into the host image, ff9 embeds it as the PSF's own collection, ffx
+  // transcodes it into the WD bank, and the SNES AKAO writers transcode the used samples to BRR into their
+  // .spc snapshot. ff8 composes around the user's ff8.psflib (docs/180) and the n64 writer emits a sequence
+  // and never reads a bank, so neither can carry it - the arrangement is their honest answer.
+  if (targetDriverId == "ff7" || targetDriverId == "ff9" || targetDriverId == "ffx") return true;
+  return akseq::config::isSnesWriterDriverId(targetDriverId);
+}
+
 TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
                                          const TargetLibrarySearch& search) {
   const std::string id(targetDriverId);
@@ -1035,27 +1046,34 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
                     "so there is no game library to map onto";
     return choice;
   }
-  if (id == "ff7") return ff7Library(search);
-  if (id == "ff8") return ff8Library(search);
-  if (id == "ff9") return ff9Library(search);
-  if (id == "ff4") return snesAkaoLibrary(id, search, {"FF4SNES"});
-  if (id == "ff5") return snesAkaoLibrary(id, search, {"FF5SNES"});
-  if (id == "ff6") return snesAkaoLibrary(id, search, {"FF6SNES"});
-  if (id == "ct") return ctLibrary(search);
-  if (id == "rd") return rdLibrary(search);
-  if (id == "ffx") return ffxLibrary(search);
-  if (id == "actraiser") return ninSpcLibrary(id, search, {"ActRaiser1and2"});
-  if (id == "actraiser2") return ninSpcLibrary(id, search, {"ActRaiser1and2"});
-  if (id == "smw") return ninSpcLibrary(id, search, {"SMW"});
-  if (id == "sd2") return sd2Library(search);
-  if (id == "sd3") return suzukiLibrary(id, search, {"SD3SNES"});
-  if (id == "smrpg") return suzukiLibrary(id, search, {"SMRPGSNES"});
-  if (id == "lufia1") return lufiaLibrary(id, search, {"Lufia1SNES"});
-  if (id == "lufia2") return lufiaLibrary(id, search, {"Lufia2SNES"});
-  if (id == "n64") return n64Library(search);
-  TargetLibraryChoice choice;
-  choice.detail = "the target '" + id + "' is a registered writer without a target-library route; this is "
-                  "a programming error in the resolver's dispatch, not a missing file";
+  // THE CONVERT-ORIGINAL RULE IS THE PREDICATE, NOT A PER-FAMILY LITERAL: a family that builds a library
+  // cannot forget to say whether its writer can carry a kept source bank, because the answer comes from the
+  // same place the shell's convert path and the dialog use (targetCarriesConvertedSourceBank).
+  akseq::ui::TargetLibraryChoice choice;
+  if (id == "ff7") choice = ff7Library(search);
+  else if (id == "ff8") choice = ff8Library(search);
+  else if (id == "ff9") choice = ff9Library(search);
+  else if (id == "ff4") choice = snesAkaoLibrary(id, search, {"FF4SNES"});
+  else if (id == "ff5") choice = snesAkaoLibrary(id, search, {"FF5SNES"});
+  else if (id == "ff6") choice = snesAkaoLibrary(id, search, {"FF6SNES"});
+  else if (id == "ct") choice = ctLibrary(search);
+  else if (id == "rd") choice = rdLibrary(search);
+  else if (id == "ffx") choice = ffxLibrary(search);
+  else if (id == "actraiser") choice = ninSpcLibrary(id, search, {"ActRaiser1and2"});
+  else if (id == "actraiser2") choice = ninSpcLibrary(id, search, {"ActRaiser1and2"});
+  else if (id == "smw") choice = ninSpcLibrary(id, search, {"SMW"});
+  else if (id == "sd2") choice = sd2Library(search);
+  else if (id == "sd3") choice = suzukiLibrary(id, search, {"SD3SNES"});
+  else if (id == "smrpg") choice = suzukiLibrary(id, search, {"SMRPGSNES"});
+  else if (id == "lufia1") choice = lufiaLibrary(id, search, {"Lufia1SNES"});
+  else if (id == "lufia2") choice = lufiaLibrary(id, search, {"Lufia2SNES"});
+  else if (id == "n64") choice = n64Library(search);
+  else {
+    choice.detail = "the target '" + id + "' is a registered writer without a target-library route; this "
+                    "is a programming error in the resolver's dispatch, not a missing file";
+    return choice;
+  }
+  choice.offerConvertOriginal = targetCarriesConvertedSourceBank(id);
   return choice;
 }
 

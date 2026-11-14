@@ -520,10 +520,12 @@ class InstrumentMappingDialog : public QDialog {
       // `nameForArticulation`. Defaulted, so every existing caller keeps compiling and behaving the same.
       const std::vector<std::string>& targetRowNames = {},
       // WHETHER THE "CONVERT ORIGINAL" BUTTON IS OFFERED. The target-library mapping is the general answer
-      // for EVERY output driver; the source-sample conversion path (`convertLoadedSongToTarget`) exists only
-      // for the SNES AKAO writers, so a caller for any other target passes false and the modal offers the
-      // mapping alone rather than a button whose only outcome would be a refusal sentence. Defaulted true,
-      // so every existing caller is unchanged.
+      // for EVERY output driver; Convert Original (keep the SOURCE song's own samples and let the target
+      // writer carry them) is offered exactly where the writer can carry a kept bank - the shared rule
+      // `akseq::ui::targetCarriesConvertedSourceBank` (SNES AKAO writers, ff7, ff9, ffx). ff8 (composes
+      // around ff8.psflib) and n64 (sequence-only writer) pass false, so the modal offers the mapping alone
+      // rather than a button whose answer the shell would have to refuse. Defaulted true, so every existing
+      // caller is unchanged.
       bool offerConvertOriginal = true);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
