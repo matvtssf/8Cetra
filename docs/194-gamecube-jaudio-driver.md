@@ -286,6 +286,14 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   disc set 1 sequence / 1 `.baa` / 1 `.aw`, and the app loaded `zeldamain.bms` from the ISO and the MCP
   render was audible (windows RMS 145.8 / 179.9 / 236.9). RVZ stays a named gap (needs zstd) and the WW
   demo's JAI v1 bank is still unsupported.
+- **Packaged playable build** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at c6cfa6e6 produced
+  `dist/8Cetra-c6cfa6e6-win64.zip` (SHA256
+  `0C5175B6D2E0C1293CF1FD48CBCC005AF6B892F5305A7C394F7ACF94CC0A0645`, 63 files / 64.7 MB) with every
+  isolation check green (import audit, launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS,
+  `--ui-strings` 344/344 en+ja, instrument catalogue). VERIFIED IN THE PACKAGED BINARY
+  (`dist/8Cetra/8Cetra.exe`, the one the user runs): `--gc-set gc/zeldapak.iso --gc-song 0` loaded
+  `zeldamain.bms` (driver gc, bank line "GC DSP declared; PS1 SPU fallback bake (6 articulation(s))") and
+  the MCP render of the packaged app was audible (RMS 144.7 / 203.6).
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
