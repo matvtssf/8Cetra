@@ -121,10 +121,6 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
     out.notProjected.push_back(std::to_string(multiVelocity) +
                                " key regions have several velocity layers; only the first layer is projected");
   }
-  if (percussionSkipped != 0) {
-    out.notProjected.push_back(std::to_string(percussionSkipped) +
-                               " percussion instruments are not projected (PER2/Pmap key maps unmeasured)");
-  }
   if (!archive.notProjected.empty()) {
     out.notProjected.insert(out.notProjected.end(), archive.notProjected.begin(), archive.notProjected.end());
   }

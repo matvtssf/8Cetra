@@ -146,7 +146,8 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
   }
   if (percussionSkipped != 0) {
     out.report.push_back(std::to_string(percussionSkipped) +
-                         " percussion instruments are not projected (PER2/Pmap key maps unmeasured)");
+                         " percussion instrument(s) have no PS1 fallback articulation (the GC DSP engine "
+                         "plays their Perc/Pmap drum keys; this line is about the fallback bank only)");
   }
   if (out.stats.wavesMissing != 0) {
     out.report.push_back(std::to_string(out.stats.wavesMissing) +
@@ -311,7 +312,8 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   }
   if (percussionSkipped != 0) {
     out.report.push_back(std::to_string(percussionSkipped) +
-                         " percussion instrument slot(s) are not projected (PER2/Pmap key maps unmeasured)");
+                         " percussion slot(s) have no PS1 fallback articulation (the GC DSP engine plays "
+                         "their Perc/Pmap drum keys; this line is about the fallback bank only)");
   }
   if (wavesMissing != 0) {
     out.report.push_back(std::to_string(wavesMissing) +

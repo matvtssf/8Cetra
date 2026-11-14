@@ -472,6 +472,24 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   UI screenshots: Song Info reads GC/WII JAUDIO + GC DSP, ARAM "GC DSP 64K/16384K", DSP Reverb "GC DSP
   reverb (unmeasured) ... playback is DRY"; the transport shows 16 VU cells, BPM 121.93 and an advancing
   playhead/measure; the song list target combo reads GC/Wii - NINTENDO GAMECUBE / WII (JAUDIO).
+- **Oracle POST-FIX verification + the reusable GC/Wii audio oracle** (2026-11-14, final oracle report). The
+  harness lives in `scratch/gc/oracle/` (gitignored): a native `gc_oracle_probe` that links the product core
+  (`decodeBms -> importGcSong -> scheduleFromHub -> GcDspRenderer` + bare SdspEngine counters, JSON out; accepts
+  a TP tree, a raw ISO/RVZ, or a GCJ1 set image), an independent pure-Python BMS decoder (`gc_bms_scan.py`), and
+  the CLI/MCP front-end `gc_audio_oracle.py` (`songs|song|banks|opcodes|mcp`). MCP is a read-only, network-free
+  newline-delimited JSON-RPC 2.0 stdio server with tools `gc_list_songs`, `gc_song_report`, `gc_bank_census`,
+  `gc_opcode_scan`:
+  `python scratch/gc/oracle/gc_audio_oracle.py --mcp` (client block: `... mcp --print-config`).
+  VERIFIED POST-FIX (all 168 TP documents, 94,883 planned notes): **94,883 / 94,883 resolve to a sample (100%)**,
+  0 key-outside-region, 15 default-instrument notes (0.016%), 0 documents with any unresolved note; the old
+  numbers were 38.4% default-sampled and 11.4% silent. Per song (notes-with-sample, distinct sample ids,
+  instruments, silent, defaulted): 1vs1 1434/1434 (was 1185), 33 (was 30), 11, 0 (was 249), 0 (was 102);
+  castle_town 1271/1271, 37 (was 1), 7, 0, 0 (was 1271); church01 136/136 (the clean 0xE3>127 proof: its
+  program 185 was dropped by the old clamp, leaving a 136-note song on one sample); d_lv06 632/632, 9 (was 1);
+  deathmountain02 491/491, 4 (was 1); zeldasong 81/81 (was 4/81). Remaining named gaps: dungeon.hms 12 notes /
+  horsebattle_d02 3 notes reference a wave their source does not resolve; e_variant (0x90) and tobikusa (0x93)
+  still refuse on unknown condition-gated opcodes; Pmap velocity/pitch scaling and 0xB8/0xB9 are not carried
+  (no corpus document needs them). The two stale report lines that claimed percussion was unprojected are gone.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
