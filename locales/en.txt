@@ -808,7 +808,7 @@ open.folder.desc = Open a folder; the collection is the supported files inside i
 #. THE PLAYSTATION 2 ROW IS FINAL FANTASY X (the user, 2026-10-24: "add FFX as a tested game"). The SPU2 is a
 #. second PlayStation-class chip with its own driver, so it is named as its own hardware family instead of being
 #. folded into PlayStation (SPU): the tooltip has to say what was actually tested.
-open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf, .gcset and GameCube ISO/GCM/RVZ disc images (JAudio).\n\nMore games that use a similar driver may also open.
+open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf, .gcset and GameCube ISO/GCM/RVZ disc images (JAudio), .wad (WiiWare container; its audio is inspected and named).\n\nMore games that use a similar driver may also open.
 open.driver_status.title = Driver Status
 open.driver_status.hint = Show driver status reports
 #. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
@@ -1382,6 +1382,9 @@ status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
 status.iso.unsupported = This disc image is not a disc this build can read (PlayStation: Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX; GameCube/Wii: JAudio .baa/.aw audio): {detail}
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 io.filter.gcSet = GameCube JAudio Sets (*.gcset)
+io.filter.wad = WiiWare WAD (*.wad)
+wad.info.title = WiiWare WAD
+wad.info.body = Title ID: {id}\n{contents} content(s)\n\n{detail}
 io.filter.gcDisc = GameCube Disc Images (*.iso *.gcm *.rvz)
 progress.gc.title = Loading GameCube disc image...
 progress.gc.done = Disc image ready

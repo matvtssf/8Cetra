@@ -27,6 +27,7 @@
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "n64_preview.h"
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
+#include "akseq/codec/wad/wad.h"    // WiiWare WAD container/TMD/U8/BRSAR discovery (docs/196)
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
@@ -169,6 +170,7 @@
 #include <QScreen>
 #include <QFileInfo>
 #include <QFileDialog>
+#include <QMessageBox>
 #include <QProgressDialog>
 #include <QHBoxLayout>
 #include <QDoubleValidator>
@@ -8825,6 +8827,10 @@ void MainWindow::onFileOpenRequested() {
         // THE GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle, one file
         // for a whole disc's sequenced songs. An extracted tree opens through the Folder card.
         uiText("io.filter.gcSet"),     // *.gcset
+        // WIIWARE WAD (2026-11-14, docs/196): the container is parsed and its audio is identified; Mega Man 9's
+        // music is a BRSAR (Wii JAudio2), a different generation from the GC family, so the route reports the
+        // named unsupported message rather than pretending to import it.
+        uiText("io.filter.wad"),       // *.wad
         // THE IMPULSE TRACKER MODULES (docs/138): one row of their own because they are a song family the
         // card opens; the description is the driver catalogue's own localized title, so no new locale key is
         // invented for it and the row cannot drift from the driver's name.
@@ -8901,6 +8907,42 @@ void MainWindow::onFileOpenRequested() {
       // and the adoption body shared with `--import-midi` lands the model. Cancel and decode failures
       // report through the same sentences the modal always used.
       importMidiFromOpen(chosen);
+    } else if (extension == ".wad") {
+      // WIIWARE WAD (2026-11-14, docs/196): parse the container, report the title and contents, and NAME the
+      // discovered audio. Mega Man 9's music is a BRSAR (Wii JAudio2: RSEQ/RBNK/RWSD/RWAR), which this build does
+      // not decode yet; a retail WAD is encrypted and says so. This is the first, honest WAD step - it must not
+      // fall through to the GameCube BMS/BAA importer.
+      std::ifstream wadFile(chosenPath, std::ios::binary);
+      std::vector<std::uint8_t> wadBytes{std::istreambuf_iterator<char>(wadFile),
+                                         std::istreambuf_iterator<char>()};
+      const auto parsed = akseq::codec::wad::parseWad(wadBytes);
+      if (!parsed.ok()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", parsed.error.detail}}));
+      } else {
+        QString detail;
+        const auto discovery = akseq::codec::wad::discoverWadAudio(parsed.value, wadBytes);
+        if (!discovery.ok()) {
+          detail = QString::fromStdString(discovery.error.detail);
+        } else {
+          if (discovery.value.contentsEncrypted) {
+            detail += QStringLiteral("Contents are encrypted; a common key is required to read them.\n");
+          }
+          for (const std::string& line : discovery.value.notes) {
+            detail += QString::fromStdString(line) + QLatin1Char('\n');
+          }
+          for (const std::string& line : discovery.value.unsupported) {
+            detail += QString::fromStdString(line) + QLatin1Char('\n');
+          }
+          if (detail.isEmpty()) detail = QStringLiteral("No audio was recognised in this WAD.");
+        }
+        QMessageBox::information(
+            this, uiText("wad.info.title"),
+            uiText("wad.info.body",
+                   {{"id", QString::asprintf("%016llX", static_cast<unsigned long long>(parsed.value.title.titleId))
+                              .toStdString()},
+                    {"contents", std::to_string(parsed.value.contents.size())},
+                    {"detail", detail.trimmed().toStdString()}}));
+      }
     } else if (extension == ".gcset") {
       // A GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle the `gc` driver
       // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.

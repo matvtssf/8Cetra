@@ -2552,3 +2552,14 @@ add_executable(driver_repository driver_repository.cpp)
 target_link_libraries(driver_repository PRIVATE akseq_core)
 target_compile_options(driver_repository PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME driver_repository COMMAND driver_repository)
+
+# WIIWARE WAD (2026-11-14, docs/196): the container, its TMD content table, the U8 archives inside the
+# .app contents, the BRSAR (Wii JAudio2) audio archive and the encrypted-content path. Synthetic fixtures
+# are built in the test; the corpus half is gated on AKSEQ_WAD_MM9 (and AKSEQ_WAD_COMMON_KEY for the
+# decryption/audio half) and exits 3 = CTest SKIP without them.
+#
+add_executable(wad_codec wad_codec.cpp)
+target_link_libraries(wad_codec PRIVATE akseq_core)
+target_compile_options(wad_codec PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME wad_codec COMMAND wad_codec)
+set_tests_properties(wad_codec PROPERTIES SKIP_RETURN_CODE 3)

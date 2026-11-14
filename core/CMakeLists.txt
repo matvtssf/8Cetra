@@ -351,6 +351,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/gc/gc_disc_image.cpp
   src/codec/gc/gc_set.cpp
   src/codec/gc/gc_import.cpp
+  # WIIWARE WAD (2026-11-14, docs/196): container/TMD/U8/BRSAR discovery. It is a codec like the GC family but a
+  # DIFFERENT generation of JAudio (BRSAR/RSEQ/RBNK, not BMS/BAA), so it stays its own module until a Wii importer
+  # exists.
+  src/codec/wad/wad.cpp
   src/play/n64_reverb.cpp
   src/play/timeline_expand.cpp
 )
