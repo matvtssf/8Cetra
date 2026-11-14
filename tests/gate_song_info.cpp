@@ -322,6 +322,16 @@ int main(int argc, char** argv) {
               std::string("B0z: an edited ") + expectedDriver +
                   " song exports through the re-encoder, re-decodes with the same note count, and the edit is applied",
               report.toStdString());
+        // THE TIMELINE CHECK for the Suzuki/N-SPC families too (the user's report covered every SNES source): when the
+        // native engine is active, its tick->frame map must agree with the preview Player's on the same document.
+        const QString suzukiTiming = window.sdspTimingReportForCheck();
+        std::printf("  B0z suzuki %s timing: %s\n", expectedDriver, qPrintable(suzukiTiming));
+        if (contains(suzukiTiming, "sdsp-timing: match=")) {
+          check(contains(suzukiTiming, "match=1"),
+                std::string("B0z: the ") + expectedDriver +
+                    " native engine timeline matches the preview (Player) timeline",
+                suzukiTiming.toStdString());
+        }
       }
     }
     // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
@@ -621,6 +631,13 @@ int main(int argc, char** argv) {
         check(contains(familyInfo, "playbackEngine=\"SNES S-DSP\"") && contains(familyInfo, "playbackFallback=0"),
               std::string(label) + ": the S-DSP engine is the RUNNING unit for this family",
               familyInfo.toStdString());
+        // THE TIMELINE CHECK (user report 2026-11-15: preview right, sequencer tempo wrong): the native S-DSP engine's
+        // tick->frame map must agree with the PREVIEW engine's (the Player) on the same loaded document.
+        const QString timingReport = window.sdspTimingReportForCheck();
+        std::printf("  %s timing: %s\n", label, qPrintable(timingReport));
+        check(contains(timingReport, "match=1"),
+              std::string(label) + ": the native S-DSP engine's timeline matches the preview (Player) timeline",
+              timingReport.toStdString());
         if (expectLoop) {
           // THE LOOP BRACKETS BELONG TO THE LIVE BLOCK FUNCTION (docs/189 P4): render through Playback's own
           // renderSdspBlock until the playhead passes the marked loop end and require it to wrap to the loop start.
@@ -709,6 +726,51 @@ int main(int argc, char** argv) {
       }
     } else {
       std::printf("  P5 software-mixer SKIP: no fixture at %s\n", itFixture.string().c_str());
+    }
+  }
+  // ---- [P5] THE N64 ENGINE BEHIND play::Renderer (docs/189 189.18): a real SM64 import must run its OWN N64 renderer
+  // (native VADPCM-decoded material + the AL aux bus), with the declared-vs-running surface agreeing. Fixture-gated on
+  // AKSEQ_N64_DIR/Mario64N64, like --selftest-n64.
+  {
+    std::string n64Root;
+    char* n64Value = nullptr;
+    std::size_t n64ValueSize = 0;
+    if (_dupenv_s(&n64Value, &n64ValueSize, "AKSEQ_N64_DIR") == 0 && n64Value != nullptr) {
+      n64Root = n64Value;
+      std::free(n64Value);
+    }
+    std::filesystem::path n64Rom;
+    if (!n64Root.empty()) {
+      const std::filesystem::path dir = std::filesystem::path(n64Root) / "Mario64N64";
+      std::error_code n64Ec;
+      if (std::filesystem::is_directory(dir, n64Ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, n64Ec)) {
+          if (!entry.is_regular_file(n64Ec)) continue;
+          const std::string ext = entry.path().extension().string();
+          if (ext == ".z64" || ext == ".n64" || ext == ".v64") {
+            n64Rom = entry.path();
+            break;
+          }
+        }
+      }
+    }
+    if (!n64Rom.empty()) {
+      QString n64Error;
+      const bool n64Opened = window.openN64FileForCheck(n64Rom, -1, &n64Error);
+      check(n64Opened, "P5: a real N64 ROM opens through the shipped import path", n64Error.toStdString());
+      if (n64Opened) {
+        const QString n64Report = window.n64EngineReportForCheck();
+        std::printf("  P5 n64 engine: %s\n", qPrintable(n64Report));
+        check(contains(n64Report, "declared=\"N64 RSP audio engine\"") &&
+                  contains(n64Report, "running=\"N64 RSP audio engine\"") &&
+                  contains(n64Report, "fallback=0") && contains(n64Report, "built=1") &&
+                  contains(n64Report, "active=1") && contains(n64Report, "engine N64 RSP audio engine") &&
+                  contains(n64Report, "AL aux bus") && !contains(n64Report, " 0 native sample(s)"),
+              "P5: a real N64 import plays on its OWN engine (native material, AL aux bus, no PS1 fallback)",
+              n64Report.toStdString());
+      }
+    } else {
+      std::printf("  P5 N64 SKIP: no SM64 ROM under AKSEQ_N64_DIR/Mario64N64\n");
     }
   }
   }

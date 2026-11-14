@@ -120,9 +120,13 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
     HubSample sample;
     sample.id = sampleId;
     if (i < bank->articulationNames.size()) sample.name = bank->articulationNames[i];
-    // The bank the bridge plays is PS1 ADPCM; the BRR source bytes were transcoded by the family's builder.
-    sample.encoding = "psx_adpcm";
-    sample.sampleRate = 44100;
+    // THE MATERIAL THE FAMILY'S OWN ENGINE SOUNDS IS THE SOURCE'S BRR AT ITS OWN RATE, not the PS1 transcode. The native
+    // S-DSP renderer is fed the snapshot's BRR (Playback::sdspSampleSources) and derives pitch from sourceRate/hostRate;
+    // declaring 44.1 kHz PSX-ADPCM here made every N-SPC/Suzuki note ~5.7 semitones sharp and played the samples at the
+    // wrong rate (user report 2026-11-15: "wrong notes, wrong samples" while the Player-based preview was correct).
+    // `storedRateHz` is the bank builder's recorded SOURCE rate; 32 kHz is the S-DSP's own clock for a row that states none.
+    sample.encoding = "brr";
+    sample.sampleRate = articulation.storedRateHz > 0 ? articulation.storedRateHz : 32000;
     sample.rootKey = articulation.unityKey;
     sample.tuneCents = articulation.fineTuneCents;
     sample.encodedBytes = articulation.sourceBrrBytes;  // the recorded source size, or 0 = unknown

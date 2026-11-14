@@ -13,6 +13,7 @@
 #include "akseq/play/nes_apu_renderer.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/software_mixer_renderer.h"
+#include "akseq/hub/source_byte_projection.h"
 #include "akseq/codec/akao/akao_seq.h"
 
 #include <cmath>
@@ -383,6 +384,58 @@ int main() {
       if (twinLeft[i] != left[i] || twinRight[i] != right[i]) identical = false;
     }
     check("software mixer: the render is deterministic twice", identical ? "identical" : "differs", "identical");
+  }
+  // ---- THE S-DSP SAMPLE FACTS THE NATIVE ENGINE SOUNDS (regression, user report 2026-11-15): the source-byte projection
+  // must declare the material the S-DSP engine actually plays - BRR at the row's SOURCE rate - not the PS1 44.1 kHz
+  // transcode. Declaring 44100 made every N-SPC/Suzuki note ~5.7 semitones sharp; a 32000 row that becomes 44100 again
+  // fails this check.
+  {
+    using namespace akseq;
+    play::AkaoBank bank;
+    bank.spuDest = 0x1000;
+    bank.samples.assign(128, 0);
+    const auto addRow = [&bank](std::uint32_t rate, int unity) {
+      play::AkaoArticulation articulation;
+      articulation.spuStart = 0x1000;
+      articulation.spuLoop = 0x1000;
+      articulation.storedRateHz = rate;
+      articulation.unityKey = unity;
+      bank.articulations.push_back(articulation);
+    };
+    addRow(32000, 60);  // an S-DSP row states its source rate
+    addRow(0, 48);      // a row that states none falls back to the S-DSP's own 32 kHz clock
+    codec::akao::Sequence sequence;
+    sequence.driver = codec::akao::SourceDriver::NinSnes;
+    sequence.ppqn = 48;
+    codec::akao::Track track;
+    codec::akao::Event program;
+    program.category = codec::akao::Category::Control;
+    program.mnemonic = "ProgramChange";
+    program.opcode = 0xE7;
+    program.raw = {0, 0, 0};
+    track.events.push_back(program);
+    codec::akao::Event note;
+    note.category = codec::akao::Category::Note;
+    note.key = 60;
+    note.duration = 10;
+    note.tick = 0;
+    note.raw = {10, 10, 100};
+    track.events.push_back(note);
+    track.endTick = 10;
+    sequence.tracks.push_back(track);
+    hub::SourceByteProjectionOptions options;
+    options.sourceDriver = "actraiser";
+    const hub::SourceByteProjectionResult result = hub::projectSourceByteSequence(sequence, &bank, options);
+    const std::string first = result.score.samples.size() > 0
+                                  ? result.score.samples[0].encoding + "@" +
+                                        std::to_string(result.score.samples[0].sampleRate)
+                                  : "none";
+    const std::string second = result.score.samples.size() > 1
+                                   ? result.score.samples[1].encoding + "@" +
+                                         std::to_string(result.score.samples[1].sampleRate)
+                                   : "none";
+    check("source-byte projection: an S-DSP row is BRR at its source rate", first, "brr@32000");
+    check("source-byte projection: a row stating no rate uses the S-DSP clock", second, "brr@32000");
   }
   std::printf("\n----------------------------------------\n");
   std::printf("utility tests: %d passed, %d failed\n", g_pass, g_fail);

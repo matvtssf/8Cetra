@@ -12,6 +12,7 @@
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
 #include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
 #include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
+#include "akseq/play/n64_renderer.h"  // the N64 target's own engine (docs/189 189.18)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -286,6 +287,12 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   // THE ENGINE'S OWN TAIL (docs/189 P3c-3 part 4): the voices were keyed off, so keep rendering their release through
   // the engine for the same window the Player path uses. A stop's rewind lands when the window closes, not before.
   if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspTailActive_.load(std::memory_order_relaxed)) {
+    // THE TAIL ENDS WHEN THE MUSIC HAS: if every engine voice has finished its release, waiting out the remaining window
+    // would keep the transport frozen on silence (the user's "a few seconds before the song stops" report). The window is
+    // still the ceiling for a long release; the early exit is what makes a quick release rewind immediately.
+    if (sdspEngine_ != nullptr && sdspEngine_->soundingVoiceCount() == 0) {
+      sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+    }
     const std::int64_t tailLeft = sdspTailFramesLeft_.load(std::memory_order_relaxed);
     if (tailLeft > 0) {
       sdspTailFramesLeft_.store(tailLeft - static_cast<std::int64_t>(frames), std::memory_order_relaxed);
@@ -1654,7 +1661,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
                     const std::string& bankOverrideLabel, bool carrySoundingState,
-                    bool allowPreviewBankWhenNoBank, int n64ReverbSystem, int n64ReverbPreset) {
+                    bool allowPreviewBankWhenNoBank, int n64ReverbSystem, int n64ReverbPreset,
+                    std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank) {
+  // THE SOURCE ENGINE'S OWN MATERIAL AND REVERB FACTS (docs/189 189.18) are remembered for the ENGINE BUILD, which happens
+  // later in this call: the native N64 renderer is handed the import's VADPCM-decoded PCM and the AL aux bus system/preset.
+  n64NativeBank_ = std::move(n64NativeBank);
+  n64ReverbSystem_ = n64ReverbSystem;
+  n64ReverbPreset_ = n64ReverbPreset;
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
   // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
@@ -1688,7 +1701,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
       ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
        declaredEngine == akseq::config::PlaybackEngine::NesApu ||
-       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()));
+       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::N64Audio && n64NativeBank_ != nullptr &&
+        !n64NativeBank_->samples.empty()));
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -2734,7 +2749,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       akseq::config::sessionPlaybackProfileFor(playbackTargetDriverId_, playbackSourceDriverId_).engine;
   if (declaredEngine != akseq::config::PlaybackEngine::Sdsp &&
       declaredEngine != akseq::config::PlaybackEngine::NesApu &&
-      declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer) {
+      declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer &&
+      declaredEngine != akseq::config::PlaybackEngine::N64Audio) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
   }
@@ -2774,6 +2790,51 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
+    for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
+    sdspEngine_ = std::move(engine);
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  // THE N64 ENGINE (docs/189 189.18): the target's own N64 audio renderer, fed the import's NATIVE VADPCM-decoded PCM
+  // (parallel to the bank rows) and the set's own AL aux reverb system/preset. The plan is the hub's. A session with no
+  // native material (a degraded N64 bank) REFUSES by name here, and the declared-vs-running surface keeps saying so.
+  if (declaredEngine == akseq::config::PlaybackEngine::N64Audio) {
+    if (n64NativeBank_ == nullptr || n64NativeBank_->samples.empty()) {
+      sdspEngineRefusal_ = "the N64 renderer has no native material (the bank path did not build)";
+      return;
+    }
+    akseq::play::N64RendererConfig n64Config;
+    n64Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    n64Config.material = n64NativeBank_;
+    n64Config.reverbSystem = n64ReverbSystem_ >= 0
+                                 ? static_cast<akseq::play::N64ReverbSystem>(n64ReverbSystem_)
+                                 : akseq::play::N64ReverbSystem::Sm64;
+    n64Config.reverbPreset = n64ReverbPreset_;
+    auto engine = std::make_unique<akseq::play::N64Renderer>(n64Config);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine N64 RSP audio engine; " +
+                              std::to_string(engine->nativeSamples()) + " native sample(s), " +
+                              std::to_string(engine->plannedNotesWithSample()) + "/" +
+                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};
@@ -2950,6 +3011,10 @@ void Playback::beginSdspTail(bool rewind) {
 
 std::uint64_t Playback::sdspFrameAtTick(std::int32_t tick) const {
   return sdspEngine_ == nullptr ? 0 : sdspEngine_->frameAtTick(tick);
+}
+
+std::uint64_t Playback::playerFrameAtTickForCheck(std::int32_t tick) const {
+  return player_ == nullptr ? 0 : player_->frameAtTick(tick);
 }
 
 bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bool allowLoop) {

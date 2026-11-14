@@ -347,9 +347,29 @@ struct N64TranscodedSample {
 // THE BUILD. `rows` is the instrument-pane row shape that exists in the tree today
 // (`codec::akao::SourceInstrument`; docs/167 §167.2.5 names a `SourceInstrumentRow` that the tree does
 // not define yet — the substitution is recorded in docs/167 and in this doc's final report).
+// THE ENGINE-NATIVE MATERIAL (docs/189 189.18). `buildN64Bank` decodes every used VADPCM sample with
+// `codec::n64::decodeVadpcm` on the way to the PS1 transcode; that decoded PCM IS the N64 engine's own material, so the
+// build keeps it here instead of throwing it away. The list is PARALLEL TO `play::AkaoBank::articulations` (row i sounds
+// native sample i), which is exactly the numbering the hub's `psx:smp:<i>` identities use for this family. The audio
+// path of a native renderer therefore decodes nothing twice: the transcode and the renderer share one decode.
+struct N64NativeSample {
+  std::vector<std::int16_t> pcm;
+  std::uint32_t loopStartSamples = 0;
+  std::uint32_t loopEndSamples = 0;
+  bool looped = false;
+  double sourceRateHz = 32000.0;
+  int rootKey = 60;
+};
+
+struct N64NativeBank {
+  std::vector<N64NativeSample> samples;  // parallel to AkaoBank::articulations
+};
+
 struct N64BankBuild {
   play::AkaoBank bank;
   std::vector<int> modelProgram;                  // parallel to the uses handed in; -1 = unresolved
+  // THE NATIVE RENDERER MATERIAL: parallel to `bank.articulations`; empty when the bank is empty.
+  std::vector<N64NativeSample> nativeSamples;
   std::vector<N64TranscodedSample> samples;       // parallel to the uses handed in
   std::vector<codec::akao::SourceInstrument> rows;
   int usesResolved = 0;

@@ -349,6 +349,7 @@ if(NOT AKSEQ_NO_CHIP)
     src/play/hub_schedule.cpp
     src/play/sdsp_engine.cpp
     src/play/software_mixer_renderer.cpp
+    src/play/n64_renderer.cpp
     src/play/nes_apu_renderer.cpp
   src/play/renderer.cpp)
   # THE TARGET-DRIVER BAKE (2026-10-18): the loaded model is always the FF7-shaped editing model; choosing

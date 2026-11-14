@@ -380,6 +380,9 @@ struct N64ImportStats {
 struct N64Import {
   codec::akao::Sequence sequence;
   play::AkaoBank bank;   // empty when hasBank == false; the report/label says why
+  // THE NATIVE RENDERER MATERIAL (docs/189 189.18): the bank build's VADPCM-decoded PCM, parallel to
+  // `bank.articulations`; empty when the bank path did not build, so a renderer can refuse by name rather than play silence.
+  N64NativeBank nativeBank;
   N64ImportStats stats;
   MmlSequence mml;       // the neutral decode, kept for provenance/report
   MmlAbiId abi = MmlAbiId::Unknown;

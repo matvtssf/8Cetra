@@ -28,10 +28,12 @@ same change that creates it — an index that lags is worse than no index, becau
   approximations for what the target cannot express), and the **SD2, Suzuki (sd3/smrpg) and Lufia (lufia1/lufia2)
   re-encoders are live** for edited songs — all measured, all re-decoded in tests — while every unedited same-driver
   export keeps the **byte-exact native snapshot** (verbatim-first). The EDITOR half is live via hub-backed
-  views/undo/rack but not every gesture is hub-first yet. **Still named as not done:** the N64 RSP renderer is blocked on
-  another agent's claimed codec files and the native SPU2 renderer is not built (those descendants keep their named
-  fallback), while the SOFTWARE MIXER is now live for IT/NDS targets (docs/189 189.17); the Lufia adapter
-  now projects the `$F6` detune and Lufia II vibrato LFO from measured laws (tremolo and the L1 buggy ADSR commands remain named; docs/189 §189.9/§189.14/§189.15/§189.17 say exactly what is and is not).
+  views/undo/rack but not every gesture is hub-first yet. **Still named as not done:** the native SPU2 renderer is not
+  built (that descendant keeps its named fallback); the N64 RSP renderer is now LIVE (docs/189 189.18: native
+  VADPCM material, 16-voice pool, AL aux bus, gate-proven on a real SM64 import), the SOFTWARE MIXER is live for IT/NDS
+  targets (docs/189 189.17), and the SNES native-S-DSP pitch defect found by the user on 2026-11-15 is fixed and audited
+  per family against the preview Player timeline (docs/189 189.19); the Lufia adapter
+  now projects the `$F6` detune and Lufia II vibrato LFO from measured laws (tremolo and the L1 buggy ADSR commands remain named; docs/189 §189.9/§189.14/§189.15/§189.17/§189.18/§189.19 say exactly what is and is not).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).

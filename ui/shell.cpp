@@ -7313,6 +7313,58 @@ QString MainWindow::softwareMixerEngineReportForCheck() {
       .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
 }
 
+QString MainWindow::n64EngineReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  const std::string targetId = playback_.playbackTargetDriver();
+  const akseq::config::PlaybackProfile declared =
+      akseq::config::sessionPlaybackProfileFor(targetId, playback_.playbackSourceDriver());
+  if (declared.engine != akseq::config::PlaybackEngine::N64Audio) {
+    return QStringLiteral("n64-engine: the session target '%1' does not declare the N64 audio engine")
+        .arg(QString::fromStdString(targetId));
+  }
+  const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
+  return QStringLiteral("n64-engine: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+                        "summary=\"%6\" refusal=\"%7\"")
+      .arg(QString::fromLatin1(running.declared.engineLabel))
+      .arg(QString::fromLatin1(running.running.engineLabel))
+      .arg(running.fallback ? 1 : 0)
+      .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+}
+
+QString MainWindow::sdspTimingReportForCheck() {
+  if (!hasSong() || !playback_.hasSdspEngineForCheck()) return QStringLiteral("<none>");
+  if (playback_.playerFrameAtTickForCheck(0) == 0 && playback_.playerFrameAtTickForCheck(48) == 0) {
+    return QStringLiteral("sdsp-timing: no Player timeline to compare against");
+  }
+  const int ppqn = seq_.ppqn > 0 ? seq_.ppqn : 48;
+  const std::array<std::int32_t, 4> ticks{0, ppqn, 2 * ppqn, 4 * ppqn};
+  QStringList rows;
+  bool matches = true;
+  std::int64_t worstDrift = 0;
+  for (const std::int32_t tick : ticks) {
+    const std::uint64_t engineFrame = playback_.sdspFrameAtTickForCheck(tick);
+    const std::uint64_t playerFrame = playback_.playerFrameAtTickForCheck(tick);
+    const std::int64_t drift = static_cast<std::int64_t>(engineFrame) - static_cast<std::int64_t>(playerFrame);
+    worstDrift = std::max<std::int64_t>(worstDrift, std::llabs(drift));
+    // 0.1% of the preview's own position (or 2 frames at the very start) is "the same timeline": both integrate the
+    // model's tempo map, so anything larger is a real divergence, not frame rounding.
+    const std::int64_t tolerance = std::max<std::int64_t>(2, static_cast<std::int64_t>(playerFrame / 1000));
+    if (std::llabs(drift) > tolerance) matches = false;
+    rows << QStringLiteral("tick %1: engine %2 player %3 drift %4")
+                .arg(tick)
+                .arg(engineFrame)
+                .arg(playerFrame)
+                .arg(drift);
+  }
+  return QStringLiteral("sdsp-timing: match=%1 worst-drift=%2 | %3")
+      .arg(matches ? 1 : 0)
+      .arg(worstDrift)
+      .arg(rows.join(QStringLiteral(" | ")));
+}
+
 QString MainWindow::lufiaEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {
@@ -20889,7 +20941,8 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/n64AbiName_ == "sm64" ? 0 : 1,
-                      /*n64ReverbPreset=*/-1)) {
+                      /*n64ReverbPreset=*/-1,
+                      /*n64NativeBank=*/imported.n64NativeBank)) {
     if (error != nullptr) {
       *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
     }
@@ -31173,7 +31226,8 @@ akseq::config::RunningPlayback MainWindow::runningPlaybackForSession(
   const bool nativeRendererRunning =
       (declared.engine == akseq::config::PlaybackEngine::Sdsp ||
        declared.engine == akseq::config::PlaybackEngine::NesApu ||
-       declared.engine == akseq::config::PlaybackEngine::SoftwareMixer) &&
+       declared.engine == akseq::config::PlaybackEngine::SoftwareMixer ||
+       declared.engine == akseq::config::PlaybackEngine::N64Audio) &&
       playback_.sdspRendererActive();
   if (playback.fallback && nativeRendererRunning) {
     playback.running = declared;

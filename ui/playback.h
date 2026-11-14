@@ -52,6 +52,10 @@ namespace akseq::audio {
 class AudioOutput;
 }
 
+namespace akseq::codec::n64 {
+struct N64NativeBank;
+}
+
 namespace akseq::ui {
 
 // APPLY THE SOURCE-SONG PITCH POLICY TO A PLAYER OPTIONS BLOCK.
@@ -154,7 +158,11 @@ class Playback {
             // playback engine, not by the source: the shell passes both from the set's ABI, and a load whose
             // selected target does not own the AL aux bus keeps that target's own stage (the PS1 SPU reverb
             // while the engine is a fallback).
-            int n64ReverbSystem = -1, int n64ReverbPreset = -1);
+            int n64ReverbSystem = -1, int n64ReverbPreset = -1,
+            // THE SOURCE ENGINE'S OWN RENDERER MATERIAL (docs/189 189.18): the N64 import's VADPCM-decoded PCM, parallel
+            // to the bank rows. nullptr for every other family and for a degraded N64 bank; the native N64 renderer
+            // REFUSES BY NAME without it rather than playing silence.
+            std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank = nullptr);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
   //
@@ -594,6 +602,12 @@ void triggerMetronomeClick(int sound);
   // silent "the engine exists but starts no notes" session.
   [[nodiscard]] const std::string& sdspEngineRefusalReason() const noexcept { return sdspEngineRefusal_; }
   [[nodiscard]] const std::string& sdspEngineBuildSummary() const noexcept { return sdspEngineBuildSummary_; }
+  // THE PREVIEW ENGINE'S TIME BASE, for a direct comparison (the Song List preview runs the Player, and the user's
+  // 2026-11-15 report is that the preview sounds right while the sequencer does not). Returns the frame the Player puts a
+  // tick on, in the same units as `sdspFrameAtTick`; 0 when no Player is loaded.
+  [[nodiscard]] std::uint64_t playerFrameAtTickForCheck(std::int32_t tick) const;
+  // The engine's side of the same comparison (the private accessor the engine path uses internally).
+  [[nodiscard]] std::uint64_t sdspFrameAtTickForCheck(std::int32_t tick) const { return sdspFrameAtTick(tick); }
   [[nodiscard]] std::uint8_t sdspPitchModulationMask() const noexcept {
     return sdspDspRegisters_.size() > 0x2D ? static_cast<std::uint8_t>(sdspDspRegisters_[0x2D] & 0xFE) : 0;
   }
@@ -945,6 +959,11 @@ void triggerMetronomeClick(int sound);
   akseq::audio::AudioOutputDesc audioDesc_;
   unsigned audioRate_ = 48000;
   std::shared_ptr<const akseq::play::AkaoBank> bank_;
+  // THE N64 TARGET'S OWN MATERIAL AND AL AUX BUS FACTS (docs/189 189.18): set by `load` from the N64 import, consumed by
+  // the native N64 engine build. nullptr/-1 on every other family, where they are never read.
+  std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank_;
+  int n64ReverbSystem_ = -1;
+  int n64ReverbPreset_ = -1;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.
   bool bankOverridden_ = false;

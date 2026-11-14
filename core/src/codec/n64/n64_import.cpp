@@ -1699,6 +1699,8 @@ struct SetImportContext {
 void fillBankRowsFromBuild(const N64BankBuild& build, N64Import& out) {
   N64ImportStats& stats = out.stats;
   out.bank = build.bank;
+  // THE NATIVE MATERIAL travels WITH THE BANK: the same decoded PCM the transcode consumed, parallel to the rows.
+  out.nativeBank.samples = build.nativeSamples;
   out.samples = build.samples;
   out.instrumentRows = build.rows;
   out.programArtIds.assign(out.bank.articulations.size(), -1);

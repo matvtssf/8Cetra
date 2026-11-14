@@ -226,6 +226,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     DecodedSample& decoded = samples_[static_cast<std::size_t>(*ordinal)];
     if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
     decoded.rootKey = sample.rootKey;
+    decoded.tuneCents = sample.tuneCents;
   }
 
   // ---- the echo output stage: the hub's S-DSP state -> the chip unit -------------------------------------
@@ -387,8 +388,11 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->stageSeconds = 0.0;
   target->envelope = 0.0;
   target->position = 0.0;
+  // PITCH = the source-rate ratio x the key ratio x the row's own fine tuning (the Player's pitchFor parity: the tuning
+  // was previously dropped, so a detuned row sounded wrong on the native engine even after the rate fix).
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
-                 std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0);
+                 std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
+                 std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
   target->step = std::clamp(target->step, 1.0 / 64.0, 64.0);
   // THE PMON BASE: samples advanced per S-DSP 32 kHz tick before modulation (the hardware's 14-bit pitch register).
   target->baseStep32k = target->step * (config_.sampleRate / 32000.0);
@@ -513,7 +517,13 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
 }
 
 void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept {
+  renderWithSend(left, right, nullptr, nullptr, frames);
+}
+
+void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, float* sendRightOut,
+                                std::size_t frames) noexcept {
   if (left == nullptr || right == nullptr) return;
+  const bool tapSend = sendLeftOut != nullptr && sendRightOut != nullptr;
   const std::uint8_t routing = echoRoutingMask_;
   for (std::size_t frame = 0; frame < frames; ++frame) {
     applyEvents(renderedFrames_);
@@ -561,12 +571,16 @@ void SdspEngine::render(float* left, float* right, std::size_t frames) noexcept 
       const float rightValue = value * level * static_cast<float>(voice.panRight);
       dryLeft += leftValue;
       dryRight += rightValue;
-      if (echoConfigured_ && ((routing >> slot) & 1u) != 0u) {
+      if (tapSend || (echoConfigured_ && ((routing >> slot) & 1u) != 0u)) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
         sendLeft += leftValue;
         sendRight += rightValue;
       }
       voice.position += step;
+    }
+    if (tapSend) {
+      sendLeftOut[frame] = sendLeft;
+      sendRightOut[frame] = sendRight;
     }
     // THE OUTPUT STAGE (docs/189 P3c-3): the voice sum passes the main-volume gain (the engine's MVOL stand-in)
     // and the S-DSP's output SATURATES at full scale; the echo return is added after the main volume, as the

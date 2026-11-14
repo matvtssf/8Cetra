@@ -1,0 +1,142 @@
+// Akao Sequencer — the N64 renderer implementation. See the header for the contract and the named limits.
+
+#include "akseq/play/n64_renderer.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace akseq::play {
+
+N64Renderer::N64Renderer(const N64RendererConfig& config) : config_(config), material_(config.material) {}
+
+bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
+  const auto fail = [error](std::string message) {
+    if (error != nullptr) *error = std::move(message);
+    return false;
+  };
+  if (material_ == nullptr || material_->samples.empty()) {
+    return fail("the N64 renderer has no native material (the bank path did not build)");
+  }
+  SdspEngineConfig engineConfig;
+  engineConfig.sampleRate = config_.sampleRate;
+  engineConfig.maxVoices = config_.maxVoices;
+  engineConfig.masterVolume = config_.masterVolume;
+  engineConfig.samples.resize(material_->samples.size());
+  nativeSamples_ = 0;
+  for (std::size_t index = 0; index < material_->samples.size(); ++index) {
+    const codec::n64::N64NativeSample& native = material_->samples[index];
+    if (native.pcm.empty()) continue;
+    SdspSampleSource& source = engineConfig.samples[index];
+    source.pcm = native.pcm;
+    if (native.looped && native.loopEndSamples > native.loopStartSamples + 1) {
+      source.looped = true;
+      source.loopStartSamples = native.loopStartSamples;
+      source.loopEndSamples = std::min<std::size_t>(native.loopEndSamples, native.pcm.size());
+      if (source.loopEndSamples <= source.loopStartSamples + 1) source.looped = false;
+    }
+    ++nativeSamples_;
+  }
+  std::string engineError;
+  if (!engine_.configure(engineConfig, schedule, &engineError)) {
+    return fail("the N64 engine refused the plan: " + engineError);
+  }
+  // THE N64 AL AUX BUS (docs/167 §167.5.9, docs/171): the measured unit for the set's own system/preset. A refusal
+  // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
+  reverb_.reset();
+  // THE ENGINE DEFAULT PRESET when the caller passed -1 (the Player resolves the same way): n64ReverbPreset refuses a
+  // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
+  const int reverbPreset =
+      config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
+  const bool reverbConfigured =
+      reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+  if (reverbConfigured) {
+    reverb_.setMasterSendGain(config_.reverbSendGain);
+  }
+  report_.clear();
+  report_.push_back("engine: N64 RSP audio (software model, " + std::to_string(config_.maxVoices) +
+                    "-voice AL channel pool)");
+  report_.push_back("native material: " + std::to_string(nativeSamples_) +
+                    " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
+  if (reverbConfigured) {
+    const int presetIndex =
+        config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
+    const N64ReverbPreset* preset = n64ReverbPreset(config_.reverbSystem, presetIndex);
+    report_.push_back("reverb: " + std::string(preset != nullptr ? preset->name : "unnamed preset") +
+                      " on the AL aux bus, " + std::to_string(reverb_.delaySamples()) +
+                      " sample(s) of delay");
+  } else {
+    report_.push_back("reverb: REFUSED by the AL aux bus model (dry voice mix)");
+  }
+  report_.push_back("named: no per-voice send amount in the plan (the bus send is the unit's gain); the N64 envelope "
+                    "tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
+  return true;
+}
+
+void N64Renderer::reset() noexcept {
+  engine_.reset();
+  reverb_.reset();
+  // THE ENGINE DEFAULT PRESET when the caller passed -1 (the Player resolves the same way): n64ReverbPreset refuses a
+  // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
+  const int reverbPreset =
+      config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
+  const bool reverbConfigured =
+      reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+  if (reverbConfigured) reverb_.setMasterSendGain(config_.reverbSendGain);
+}
+
+void N64Renderer::releaseAll() noexcept { engine_.releaseAll(); }
+
+void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept {
+  if (left == nullptr || right == nullptr || frames == 0) return;
+  if (dryLeft_.size() < frames) {
+    dryLeft_.assign(frames, 0.0f);
+    dryRight_.assign(frames, 0.0f);
+    sendLeft_.assign(frames, 0.0f);
+    sendRight_.assign(frames, 0.0f);
+    sendInterleaved_.assign(frames * 2, 0.0f);
+    stereoInterleaved_.assign(frames * 2, 0.0f);
+  }
+  std::fill_n(dryLeft_.begin(), frames, 0.0f);
+  std::fill_n(dryRight_.begin(), frames, 0.0f);
+  engine_.renderWithSend(dryLeft_.data(), dryRight_.data(), sendLeft_.data(), sendRight_.data(), frames);
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    sendInterleaved_[frame * 2] = sendLeft_[frame];
+    sendInterleaved_[frame * 2 + 1] = sendRight_[frame];
+    stereoInterleaved_[frame * 2] = dryLeft_[frame];
+    stereoInterleaved_[frame * 2 + 1] = dryRight_[frame];
+  }
+  if (reverb_.configured()) {
+    reverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
+  }
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    left[frame] += std::clamp(stereoInterleaved_[frame * 2], -1.0f, 1.0f);
+    right[frame] += std::clamp(stereoInterleaved_[frame * 2 + 1], -1.0f, 1.0f);
+  }
+}
+
+std::uint64_t N64Renderer::frameAtTick(std::int32_t tick) const noexcept { return engine_.frameAtTick(tick); }
+
+std::int32_t N64Renderer::tickAtFrame(std::uint64_t frame) const noexcept { return engine_.tickAtFrame(frame); }
+
+std::int32_t N64Renderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
+
+std::size_t N64Renderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }
+
+SdspVoiceView N64Renderer::voiceView(std::size_t slot) const noexcept { return engine_.voiceView(slot); }
+
+RendererStatus N64Renderer::status() const noexcept {
+  const SdspEngineStatus& engineStatus = engine_.status();
+  RendererStatus out;
+  out.notesStarted = engineStatus.notesStarted;
+  out.notesStolen = engineStatus.notesStolen;
+  out.missingSamples = engineStatus.missingSamples;
+  out.notesEnded = engineStatus.notesEnded;
+  out.activeVoices = engineStatus.activeVoices;
+  return out;
+}
+
+std::size_t N64Renderer::plannedNotes() const noexcept { return engine_.plannedNotes(); }
+
+std::size_t N64Renderer::plannedNotesWithSample() const noexcept { return engine_.plannedNotesWithSample(); }
+
+}  // namespace akseq::play

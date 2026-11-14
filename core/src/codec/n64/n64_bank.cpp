@@ -2311,9 +2311,11 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     int loopResidualCents = 0;
   };
   std::map<SlotKey, int> slotIndex;
+  std::vector<SlotKey> slotKeys;  // slot index -> the key, so the native material can find a row's decoded PCM
   int nextSlot = 0;
   for (auto& [key, slot] : slots) {
     (void)slot;
+    slotKeys.push_back(key);
     slotIndex.emplace(key, nextSlot++);
   }
   std::map<ArtKey, int> articulationByKey;
@@ -2467,6 +2469,26 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     if (layout == slotLayout.end()) continue;
     build.bank.articulations[a].spuStart = layout->second.first;
     build.bank.articulations[a].spuLoop = layout->second.second;
+  }
+  // THE NATIVE MATERIAL, in articulation order (see N64NativeSample): the same decoded PCM the transcode consumed.
+  build.nativeSamples.assign(build.bank.articulations.size(), N64NativeSample{});
+  for (std::size_t a = 0; a < build.bank.articulations.size(); ++a) {
+    const std::size_t slotIndexAt = static_cast<std::size_t>(articulationRows[a].slotIndex);
+    if (slotIndexAt >= slotKeys.size()) continue;
+    const auto slotIt = slots.find(slotKeys[slotIndexAt]);
+    if (slotIt == slots.end()) continue;
+    const Slot& slot = slotIt->second;
+    if (slot.pcm.empty()) continue;
+    N64NativeSample& native = build.nativeSamples[a];
+    native.pcm = slot.pcm;
+    native.sourceRateHz = slot.sourceRateHz;
+    native.rootKey = slot.encoded.unityKey;
+    native.looped = slot.encoded.looped && slot.loopStart >= 0 &&
+                    static_cast<std::size_t>(slot.loopStart) + 1 < native.pcm.size();
+    if (native.looped) {
+      native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
+      native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
+    }
   }
   build.bank.programMap.assign(kMaxPrograms, -1);
   for (const auto& [program, art] : programToArticulation) {

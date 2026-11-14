@@ -1381,6 +1381,12 @@ class MainWindow : public QMainWindow {
   // The IT/tracker target's own engine: declared vs running, built/active, the plan source and the named limits. Gate-
   // asserted on a real `.it` module; the SAME session-profile answer the Playback funnel reads (docs/189 P5).
   QString softwareMixerEngineReportForCheck();
+  // The N64 target's own engine: declared vs running, built/active, the plan source, native material count and the AL aux
+  // bus facts. Gate-asserted on a real N64 fixture; the SAME session-profile answer the Playback funnel reads (189.18).
+  QString n64EngineReportForCheck();
+  // Compare the native S-DSP engine's tick->frame timeline against the PREVIEW engine's (the Player) on this session: a
+  // tempo-law divergence between the hub plan and the Player shows up here as frame drift (user report 2026-11-15).
+  QString sdspTimingReportForCheck();
   // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
   // Lufia (Neverland SPC700) document.
   QString lufiaHubProjectionReportForCheck();

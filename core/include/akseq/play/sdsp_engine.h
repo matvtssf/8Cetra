@@ -127,6 +127,13 @@ class SdspEngine {
 
   // Render `frames` stereo frames, ADDING into the buffers (the caller mixes stages). Deterministic.
   void render(float* left, float* right, std::size_t frames) noexcept;
+  // Render AND write the voice-sum wet-send bus into `sendLeft`/`sendRight` (post-envelope/pan, PRE main volume — the
+  // same tap the S-DSP echo send uses). Added for an engine whose own reverb unit consumes this bus (the N64 AL aux bus,
+  // docs/189 189.18): the scheduler/envelope/mix code is shared, and the reverb stays the engine's own. A null send
+  // pointer is the ordinary render(). When the send pointers are given, EVERY sounding voice is tapped (the plan carries no
+  // per-voice N64 send amount yet; the depth is the reverb unit's own send gain — named, not invented).
+  void renderWithSend(float* left, float* right, float* sendLeft, float* sendRight,
+                      std::size_t frames) noexcept;
 
   [[nodiscard]] const SdspEngineStatus& status() const noexcept { return status_; }
   // THE CONFIGURE-TIME RESOLUTION COUNTS (docs/189 P4): how many planned notes there are, and how many of them the
@@ -153,6 +160,7 @@ class SdspEngine {
     bool looping = false;
     double sourceRate = 32000.0;
     int rootKey = 60;
+    int tuneCents = 0;  // the row's fine tuning, applied to the pitch alongside the key (Player::pitchFor parity)
   };
   struct Voice {
     bool active = false;

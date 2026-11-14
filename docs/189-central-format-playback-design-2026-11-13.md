@@ -1644,6 +1644,62 @@ the voice; the render is bit-identical twice. Gate **PASS 121 checks**.
   this item waits for that measurement rather than shipping a false claim. The declared-vs-running surfaces keep printing
   what actually runs.
 
+### 189.18 P5: the N64 target gets its own engine (native material + AL aux bus)
+
+**THE MATERIAL IS NOT A SECOND CONVERSION.** `buildN64Bank` already decodes every used VADPCM sample with the measured
+reference decoder (`codec::n64::decodeVadpcm`) while it builds the PSX transcode; that decoded PCM used to be thrown away.
+The build now keeps it on `N64BankBuild::nativeSamples` (parallel to `play::AkaoBank::articulations`, loop/rate/root-key
+included), `N64Import::nativeBank` carries it, and `ImportedSong::n64NativeBank` hands it to the shell, which passes it on
+`Playback::load`. The native renderer sounds THAT material, so the audio path contains no PSX re-encode.
+
+**THE ENGINE.** `play::N64Renderer` sits behind `play::Renderer`: the hub plan's tick grid/pitch/controls/seconds ADSR are
+scheduled by the shared seconds-based engine (the same one the S-DSP and software-mixer engines use), with a 16-voice AL
+channel pool (a note beyond it steals the quietest and is counted) and the N64 engine's own **AL aux bus** through
+`play::N64Reverb`. `SdspEngine::renderWithSend` exposes the voice-sum wet-send bus (the existing S-DSP echo tap) so the
+renderer can feed `N64Reverb::process` without a second scheduler. The reverb resolves the engine default preset when the
+caller passes -1 (a negative index made it fall back to dry, caught by the gate's first run). NAMED LIMITS: the plan carries
+no per-voice N64 send amount (every sounding voice is tapped; the depth is the unit's own send gain), and the N64 envelope
+tables are not re-derived (the hub's seconds-based ADSR lane is the envelope).
+
+**ACTIVATION, HONESTLY.** `kN64Playback.rendererBuilt` stays FALSE, like the NES profile: a non-N64 session aimed at the n64
+target has no native material and must keep the named Player fallback (flipping the flag made the surfaces claim an engine
+that was not sounding - caught by gate check [A]). `Playback::buildSdspEngine` builds the renderer only when
+`n64NativeBank_` is present, refuses by name otherwise, and the shell upgrades declared -> running only when
+`sdspRendererActive()`.
+
+**MEASURED** on the real SM64 ROM through the shipped import path: `declared="N64 RSP audio engine" running="N64 RSP audio
+engine" fallback=0 built=1 active=1`; plan 76 notes / 12 tracks / length 361; **9 native VADPCM-decoded samples, 76/76
+planned notes resolve**; reverb `SM64 session preset 0 on the AL aux bus, 4234 sample(s) of delay`. Gate **PASS 130**.
+
+### 189.19 THE SNES NATIVE-S-DSP PITCH DEFECT (user report 2026-11-15) - fixed, with an audit that would have caught it
+
+**THE REPORT.** "All of the SNES songs preview correctly, but all of them import badly into the sequencer and do not play the
+correct notes, nor samples... tempo is sometimes wrong and everything is broken. PSF, PSF2, N64 seem fine." The split was
+the engine split: the Song List PREVIEW runs the Player (PS1 core + a preview bank) while a loaded SNES session plays the
+native S-DSP renderer, so a plan defect shows only in the sequencer.
+
+**ROOT CAUSE (wrong notes + wrong samples).** The source-byte adapter declared every S-DSP row as `psx_adpcm @ 44100 Hz`,
+but the native engine sounds the snapshot's **BRR, whose own rate is the row's source rate (32000 Hz on the S-DSP)** and
+computes pitch as `sourceRate/hostRate * 2^((note-rootKey)/12)`. 44100/32000 = **+5.7 semitones sharp on every note**, and
+every sample played at the wrong rate. The AKAO SNES projection already had the correct branch (`brr` @ 32000 when the row
+carries source bytes); the N-SPC/Suzuki adapter hard-coded the PSX facts. FIXED: the adapter now declares `brr` at
+`articulation.storedRateHz` (32 kHz when the row states none). The S-DSP engine also now applies the row's
+`fineTuneCents` in its pitch step (it had been dropped, so detuned rows were wrong even past the rate bug).
+
+**TEMPO.** A new audit compares the native engine's tick->frame map against the PREVIEW engine's Player timeline for the
+SAME loaded document (the Player is the engine the user hears as correct). MEASURED on every SNES family: ff4 (27095/27094
+frames at tick 48), ff5 (18758/18758), ff6 (66042/66041), ct (27095/27094), rd (36690/36690), Suzuki sd3 (21962/21962) and
+smrpg (21433/21432) - **match=1, worst drift 1 frame** (rounding). The plan's tempo law is therefore the Player's; the
+"wrong tempo" the user heard was the pitch/rate defect changing the feel, and the audit now pins the timeline per family.
+
+**STOP LAG.** The engine's stop tail always rendered the full 1.2 s window before rewinding, even with every voice already
+released. It now ends as soon as `soundingVoiceCount()` hits zero (the 1.2 s window remains the ceiling for a genuinely
+long release), so a stop rewinds when the music has actually finished.
+
+**REGRESSION PINS.** `unit_known_answers`: a source-byte projection row is `brr@32000` (and a row stating no rate falls
+back to 32000) - the old 44100 declaration fails this. `gate_song_info`: per-family engine-vs-Preview timeline match;
+plus the existing engine-active/PCM checks. Gate **PASS 130**.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

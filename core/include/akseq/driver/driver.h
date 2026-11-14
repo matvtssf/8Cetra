@@ -24,6 +24,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/n64/n64_bank.h"
 #include "akseq/collection/song_catalog.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_model.h"
@@ -32,6 +33,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
+#include <memory>
 #include <map>
 #include <span>
 #include <string>
@@ -108,6 +110,12 @@ struct ImportOptions {
 struct ImportedSong {
   codec::akao::Sequence sequence;
   play::AkaoBank bank;
+  // THE SOURCE ENGINE'S OWN RENDERER MATERIAL, when the family's playback engine is not the PlayStation SPU and the
+  // material cannot be recovered from the canonical model (docs/189 189.18). The N64 input driver fills it with the bank
+  // build's VADPCM-decoded PCM, parallel to `bank.articulations`; nullptr for every other family and for an N64 import
+  // whose bank path degraded (its report names the reason). Shared because the shell hands it to Playback while the
+  // imported value is moved/copied by the adoption funnel.
+  std::shared_ptr<const codec::n64::N64NativeBank> n64NativeBank;
   // A human label for the bank ("FF8 sample bank (2 collections)"), already localised by the caller
   // if it wants; drivers emit English diagnostic text.
   std::string bankLabel;

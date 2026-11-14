@@ -425,8 +425,12 @@ class N64InputDriver final : public InputDriver {
     auto imported = codec::n64::importN64Set(bytes.image, importOptions);
     ImportedSong song;
     if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    // THE NATIVE RENDERER MATERIAL travels with the adopted song (docs/189 189.18): shared because the shell hands it to
+    // Playback while this value is moved on through the adoption funnel.
+    auto nativeBank = std::make_shared<codec::n64::N64NativeBank>(std::move(imported.value.nativeBank));
     song.sequence = std::move(imported.value.sequence);
     song.bank = std::move(imported.value.bank);
+    song.n64NativeBank = std::move(nativeBank);
     song.bankLabel = std::move(imported.value.bankLabel);
     song.velocities = std::move(imported.value.velocities);
     song.sourceDriverId = std::string(id());
