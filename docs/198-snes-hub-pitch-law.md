@@ -93,6 +93,36 @@ oracle. Probe: `scratch/lufia/export_ab.exe`; renders via `scratch/lufia/o/dep_e
    −51/−53 dB: voices near-silent — content/program resolution, not pitch); ActRaiser +1646 c. SMRPG's drum
    rows at SRCN $FF remain the docs/179 data limit.
 
+## 6a. ActRaiser (N-SPC "Earlier" dialect): the round's newest measurements (2026-11-14, post-446bdd82)
+
+The user's follow-up: "ActRaiser has volume issues with notes and sound effects too, samples are all
+wrong, just like Lufia." Measured on 1/02 Sky Palast through the exact engine chain:
+
+* The N-SPC/Suzuki bank rows never recorded `sourceDirSlot` (fixed this round, commit 9a2d8147) — but for
+  THIS song the rows already appended in srcn order, so the render was unchanged: the wrong-samples
+  complaint has a second source.
+* The REAL pitch defect: **our track 0 sounds 2208 Hz where the oracle plays 783.8 Hz (+1735 c, = the solo
+  medians +1420..1778 c exactly; 100% of windows bad)**. Working the numbers backwards: the true
+  engine-law root for row 0 is ~89.4 (player-law ~95.4, i.e. `96 − coarse` with coarse ≈ 0.65 = a
+  near-unity pitchScale), while the builder computed root 72 (coarse ≈ 24) — **the builder read the slot's
+  pitch-scale field from the wrong byte**. ActRaiser is the EARLIEST N-SPC generation (docs/132's
+  `NinSpcDialect::Earlier`); the instrument-table record layout is dialect-dependent and the builder parses
+  one layout for all. THIS is the "samples are all wrong" root cause candidate: wrong scale words = wrong
+  roots = every instrument sounds a dozen-plus semitones out.
+* The volume defect's fingerprint: the decode carries `Volume op ED raw 82` — a volume operand ABOVE 127
+  (the same flag-bit-in-the-top-bits pattern the Lufia `$F7`/`$F1` first operands showed). Our projection
+  clamps to 1.0; whatever the Earlier dialect's `ED` law is (bit 7 = a mode flag? a second byte?), the
+  engine applies something the driver does not. Track 0 is the only track whose volume operand carries the
+  bit, and (Sky Palast solo 1) the one with the largest level error (−16.7 dB).
+* Channel mapping is 1:1 here (ch1 ↔ track 0 — the +1735 c error is track-consistent, not scrambled).
+
+NEXT ROUND ORDER: disassemble the ActRaiser (Earlier) N-SPC driver's instrument-table load and `$ED`
+volume handler (the ARAM is in every snapshot; docs/132 names the dialect split), re-derive the slot
+record layout + the volume law from the disassembly, verify with controlled spcplay probes the way the
+Lufia `$F7` pair was verified, then re-run this harness. The SMRPG/SD3 (Standard dialect) families need
+the same check — their medians (+1200..2900 c) may share the cause if their layouts differ from the
+assumed one.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
