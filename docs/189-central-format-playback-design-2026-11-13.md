@@ -1759,6 +1759,71 @@ resolved=34` (before the fix the same probe reported dir-slotted=0), and the gat
 play, render, stop, then render until the tail window closes and report the milliseconds (bounded under the 1.2 s window).
 The gate runs it on the Lufia fixture and fails if the window does not close inside the bound. (A whole-song RMS probe cannot prove FF4's envelope is audible - new notes raise a song-level RMS - so the ENGINE's decay application is pinned by a fixture-free unit test instead: a synthetic BRR sample and a plan with a 0.4 s decay to 10%% sustain must render a falling RMS; the first run of that test also caught its own wrong-codec material, so it is sensitive to both.)
 
+### 189.22 The user's Lufia 1 "Journey's End" corruption: the header tempo and the percussion table never reached the plan
+
+**THE REPORT (2026-11-15)**: "Journey's End" (Lufia 1) played fine in the preview but was corrupted in the sequencer.
+Headless diagnosis of `Lufia1SNES/35 Journey's End.spc` through the shipped open path: the plan had **4906 notes but ZERO
+tempo points (bpm 0.000000)** and **1593 notes with no program assignment**.
+
+**ROOT CAUSES**
+- The Neverland header's Timer-0 reload is the song's initial tempo. The Lufia bridge puts it in the PLAYER's options; the
+  hub projection only reads tempo COMMANDS from the stream, and L1 songs like this one have none - so the native plan ran at
+  the engine default tempo.
+- L1 percussion notes are not "unprogrammed": the driver looks each key up in the song's percussion table, and a MATCH gives
+  the instrument-table row and pan while a MISS is SILENT for the whole note (the driver returns before KON; the bridge has
+  documented the same law for the Player, naming this song's 0x3C notes). The projection applied neither, and it also folded
+  the `$F6` detune into percussion notes, which the percussion path does not use.
+
+**FIX** (the model carries what the plan needs): `Sequence` gains `headTempoPeriod` and `percussionMapping` (note -> bank row
++ pan), filled by `openLufiaSpc` from `initialTimer0` and `song.percussion`/`bankMaps.percRow` - the same facts the bridge
+hands the Player. The projection emits the header tempo at tick 0 when the stream has none, resolves each percussion note to
+its bank row with the entry's pan, projects L1 misses as SILENCE (counted) and L2 misses kept (counted), and skips the
+detune fold on percussion tracks. The project format is v2 and persists both facts (v1 files still load).
+
+**MEASURED after the fix** (same shipped path): 4867 notes (39 L1 misses silent), **1 tempo point (bpm 169.489788)**, 1562
+program changes, 1554 percussion matches, 39 L1 silences, 48/48 bank rows resolved, plan program resolution **4867/4867 with
+0 unassigned**, engine timeline vs the Player preview **match=1, worst drift 1 frame**. Gate PASS 139 (the Lufia block asserts
+the header tempo + percussion lines, 0 unassigned notes, non-zero bpm and the timeline match); `project_roundtrip` 17/17
+(v2 facts survive save->load; v3 still refused by name).
+
+### 189.23 The Song List preview now runs the SAME engine as the sequencer (user direction 2026-11-16)
+
+**THE RULE.** The user: "the preview and sequencer music should be the same, we shouldn't be using the old engine." The
+preview of a row must render the target's `play::Renderer` from the same hub plan and the same material the sequencer's
+load path builds - a preview cannot be a second playback implementation. The Player remains only where the declared engine
+IS the Player (FF7/FF8/FF9/PSX/NDS sessions), and every other use of it is a NAMED fallback (`previewRendererRefusal_`).
+
+**WHAT WAS BUILT**
+- `Playback::playSandboxRenderer`: the sandbox holds a `play::Renderer` (not just a Player); the audio callback renders its
+  float bus into the device buffer, the VU snapshot, the peak harness and the effects/echo report read the ENGINE, and a stop
+  clears it. `Playback::sdspSampleSources` now calls the shared `play::buildSpcSdspMaterial` (spc_material.h), so a load and
+  a preview cannot disagree about which DIR entry a bank row means.
+- `startSdspPreviewEngine` (.spc rows): builds the sequencer's plan (hub::projectDocument for the model's own driver, then
+  scheduleFromHub + validateHubSchedule) and the same SdspRenderer (snapshot ARAM/DIR material + PMON/NON/FLG lanes). It is
+  fed the model the sequencer's open path installs - the UNBRIDGED family sequence with its header facts: Lufia (Neverland
+  dialect + headTempoPeriod + percussionMapping), N-SPC (NinSnes dialect), Suzuki (Suzuki dialect), and the SNES AKAO tail
+  (FF4/FF5/FF6/CT/SD2 snapshots). The N-SPC sound EFFECT keeps the Player: its fixed SFX tempo lives in the bridge options
+  and the hub plan does not carry it yet (named).
+- `startPreviewPlanRenderer` and the per-target wrappers: N64 RSP (the import's native VADPCM material + AL aux system),
+  NES APU (ROM mode and folder `.nes`), the software mixer (IT rows), and PS2 SPU2 (FFX rows, the song's own reverb preset).
+- Preview surfaces now report the engine's facts: the echo check reads the engine's measured wet-return energy
+  (`SdspEngine::echoWetEnergy`), the pitch-law report says `engine=1 additive=1 pmon=1 wrap=1`, and the VU strip reads the
+  engine's voices/envelope levels.
+
+**MEASURED (--selftest-songlist-preview, engine path)**: actraiser "engine=S-DSP engine (preview, 19 DIR sample(s), 1208/1208
+note(s) resolve) snesEcho[present,enabled],audible=3860"; actraiser2 audible=11902; smw 20 DIR/1306 notes; the N-SPC rows pass
+the echo, pitch-law and VU checks with the engine's own numbers. selftests_all 20/20; ui/akseq-qt builds clean (zero warnings).
+
+**NAMED GAPS OF THIS INCREMENT**
+- FFX rows keep the Player today: the preview's bare FFX import bank is not decodable by the shared bank->PCM builder
+  (measured: spuDest 8192, first sample 8192, 484512 sample bytes, 0 rows decoded) although the session's bank decodes 20, so
+  the engine refuses by name and the documented Player fallback keeps the correct polyphonic/SPU2 sound. Fixing the preview
+  bank's sample-section layout is the next increment for that family.
+- SNES ROM-MODE previews (a cartridge session's Songs tab) still build their own Player from the ROM decode; the folder
+  `.spc` rows and the synthesised-cartridge path already take the engine preview. Routing the ROM branch through the
+  synthesised SPC image is the next increment.
+- The N-SPC sound-effect row stays on the Player (fixed SFX tempo is bridge-option data the hub plan does not carry).
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
