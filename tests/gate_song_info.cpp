@@ -645,14 +645,43 @@ int main(int argc, char** argv) {
       if (lufiaOpened) {
         const QString lufiaHub = window.sessionHubReportForCheck();
         std::printf("  C lufia hub carrier: %s\n", qPrintable(lufiaHub));
-        check(contains(lufiaHub, "refused by name"),
-              "C lufia: the hub carrier refuses the Lufia family by name, never projects an empty score",
+        // THE LUFIA ADAPTER IS LIVE (docs/189 189.10.2): the carrier PROJECTS the family and NAMES its gaps. The old
+        // assertion looked for "refused by name" and passed on a substring accident (that phrase appeared inside the
+        // adapter's own limitations line) while the carrier was in fact projecting - fixed to assert the truth.
+        check(contains(lufiaHub, "hub: projected") && contains(lufiaHub, "lufia projection") &&
+                  contains(lufiaHub, "ADSR"),
+              "C lufia: the hub carrier projects the Lufia family and names its gaps (ADSR/$F6/LFO)",
               lufiaHub.toStdString());
       }
     } else {
       std::printf("  C lufia SKIP: no Lufia fixture at %s\n", lufiaFixture.string().c_str());
     }
+  // ---- [P5] THE NES ENGINE BEHIND play::Renderer (docs/189 P5): a real NES import must run its OWN 2A03 renderer,
+  // and the declared-vs-running surface must say so with no PS1 fallback. Fixture-gated on FF123NES/.
+  {
+    const std::filesystem::path nesRom = "FF123NES/Final Fantasy (USA).nes";
+    if (std::filesystem::exists(nesRom, ec)) {
+      QString nesError;
+      const bool nesOpened = window.openNesRomForCheck(nesRom, 0, &nesError, /*askAboutMapping=*/false);
+      check(nesOpened, "P5: a real NES ROM opens through the shipped import path", nesError.toStdString());
+      if (nesOpened) {
+        // THE NAMED STATE OF P5 AT THIS HEAD (docs/189 P5): the 2A03 renderer is implemented and wired, but an NES import
+        // targets ff7 (the ff1/2/3 rows are Future source-only), so no session can DECLARE NesApu yet. The honest check
+        // is that nothing claims the native engine on such a session - the activation decision is recorded in docs/189.
+        const std::string nesTarget = window.setOutputDriverForCheck(QStringLiteral("ff1"));
+        check(nesTarget != "ff1", "P5: the NES row is NOT selectable as an output driver yet (recorded gap)", nesTarget);
+        const QString nesReport = window.nesApuEngineReportForCheck();
+        std::printf("  P5 nes engine: %s\n", qPrintable(nesReport));
+        check(contains(nesReport, "does not declare the NES APU engine") && contains(nesReport, "ff7"),
+              "P5: an NES import does not CLAIM the 2A03 engine while its target is ff7 (no declared-vs-running lie)",
+              nesReport.toStdString());
+      }
+    } else {
+      std::printf("  P5 NES SKIP: no fixture at %s\n", nesRom.string().c_str());
+    }
   }
+  }
+
 
   std::printf("\n");
   if (g_failures == 0) {

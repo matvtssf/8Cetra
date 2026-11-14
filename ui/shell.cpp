@@ -7141,6 +7141,28 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 
+QString MainWindow::nesApuEngineReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  // THE ENGINE FOLLOWS THE SESSION'S OUTPUT TARGET, not the driver-in-force label: after an NES import the output target
+  // is the NES row while `runningDriver()` answers the playback/bake driver. Read the same id `buildSdspEngine` reads.
+  const std::string targetId = playback_.playbackTargetDriver();
+  const akseq::config::PlaybackProfile declared = akseq::config::playbackProfileForDriver(targetId);
+  if (declared.engine != akseq::config::PlaybackEngine::NesApu) {
+    return QStringLiteral("nes-engine: the session target '%1' does not declare the NES APU engine")
+        .arg(QString::fromStdString(targetId));
+  }
+  const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
+  return QStringLiteral("nes-engine: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+                        "summary=\"%6\" refusal=\"%7\"")
+      .arg(QString::fromLatin1(running.declared.engineLabel))
+      .arg(QString::fromLatin1(running.running.engineLabel))
+      .arg(running.fallback ? 1 : 0)
+      .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+}
+
 QString MainWindow::lufiaEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {
@@ -30998,8 +31020,11 @@ void MainWindow::layoutPlayheadOverlay() {
 akseq::config::RunningPlayback MainWindow::runningPlaybackForSession(
     const akseq::config::PlaybackProfile& declared) const {
   akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(declared);
-  if (playback.fallback && declared.engine == akseq::config::PlaybackEngine::Sdsp &&
-      playback_.sdspRendererActive()) {
+  const bool nativeRendererRunning =
+      (declared.engine == akseq::config::PlaybackEngine::Sdsp ||
+       declared.engine == akseq::config::PlaybackEngine::NesApu) &&
+      playback_.sdspRendererActive();
+  if (playback.fallback && nativeRendererRunning) {
     playback.running = declared;
     playback.running.rendererBuilt = true;  // the engine IS this build's S-DSP renderer
     playback.fallback = false;

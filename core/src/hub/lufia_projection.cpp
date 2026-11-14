@@ -249,8 +249,8 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   result.report.push_back(
       "lufia projection: NOT projected in this increment (named): the ADSR commands (the bridge converts none), the $F6 "
       "detune law as a level lane, and " + std::to_string(namedLfoPoints) +
-      " Lufia II LFO lane point(s) (vibrato/tremolo have no measured hub-unit inverse here); this family also has NO "
-      "writer yet, so an edited export is refused by name");
+      " Lufia II LFO lane point(s) (vibrato/tremolo have no measured hub-unit inverse here); the Lufia re-encoder "
+      "writes edited exports from this projection's model (docs/189)");
   return result;
 }
 

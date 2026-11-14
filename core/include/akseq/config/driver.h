@@ -548,6 +548,12 @@ inline constexpr PlaybackProfile kSpu2Playback{PlaybackEngine::Spu2, PlaybackSam
 inline constexpr PlaybackProfile kSdspPlayback{PlaybackEngine::Sdsp, PlaybackSampleFormat::Brr,
                                                PlaybackReverb::SdspEcho, 8, 64u * 1024u, "SNES S-DSP",
                                                "S-DSP echo", false};
+// THE NES RENDERER EXISTS BUT IS NOT YET A DECLARABLE TARGET (docs/189 P5). `play::NesApuRenderer` is built and tested
+// (unit_known_answers) and `Playback` selects it when the session target declares `NesApu` - but NO session can select
+// such a target yet: an NES import's output target is ff7, and the ff1/ff2/ff3 rows are `DriverStatus::Future`
+// source-only rows. Declaring `rendererBuilt = true` here would make `runningPlaybackFor` claim the 2A03 runs on a
+// session where it cannot, so the flag stays FALSE until one of the two activation routes lands (a playback-capable NES
+// target, or source-family routing for NES documents) and the surfaces can say declared == running.
 inline constexpr PlaybackProfile kNesApuPlayback{PlaybackEngine::NesApu, PlaybackSampleFormat::Synthetic,
                                                  PlaybackReverb::None, 5, 0, "NES 2A03 APU", "dry", false};
 inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, PlaybackSampleFormat::Vadpcm,

@@ -1519,6 +1519,30 @@ is the plan's own schema-v1 gap. Fixture-free synthetic-plan checks in `unit_kno
 configure/length/round-trip/audible/bounded/dropped/report/voiceView/releaseAll behaviour. Wiring this into `Playback` for
 NES-declaring targets (and the declared-vs-running surface) is the remaining P5 step.
 
+
+### 189.14 P5 activation state: the NES renderer is built, tested, wired - and not yet selectable
+
+`play::NesApuRenderer` (docs/189 §189.13) is behind `play::Renderer`, and `Playback` now selects its renderer by the
+session target's declared engine: the build funnel plans the hub projection once, then installs `NesApuRenderer` when the
+target declares `NesApu`, and `runningPlaybackForSession` upgrades "declared" to "running" for the S-DSP **and** the NES APU
+only when the renderer is actually active. The app builds clean.
+
+**BUT NO SESSION CAN SELECT IT AT THIS HEAD, and the gate now proves that instead of pretending otherwise.** An NES
+import's output target is **ff7** (the catalogue's fallback for a source family with no writer), and the `ff1`/`ff2`/`ff3`
+rows are `DriverStatus::Future` source-only rows - so `setOutputDriverForCheck("ff1")` cannot make them a target and no
+profile that declares `NesApu` is reachable. Consequently `kNesApuPlayback.rendererBuilt` stays **false** (declaring it
+true would make `runningPlaybackFor` claim the 2A03 runs on a session where it cannot) and the new gate block asserts the
+honest state: the NES row is not selectable yet, and an NES import does not claim the 2A03 engine while its target is ff7.
+
+**THE ACTIVATION DECISION, recorded for the next increment (pick one):**
+1. **Promote the NES rows to playback-capable targets** - a playback-only `OutputDriver` for `ff1`/`ff2`/`ff3` that
+   `canEncode` false and refuses export by name ("the 2A03 has no .spc writer"); selecting it makes the target declare
+   `NesApu`, the renderer builds from the hub plan, and declared == running.
+2. **Route NES-source sessions to the 2A03 engine independently of the export target** - an NES document keeps ff7 as its
+   export target but plays through its own machine, with the Song Info "declared vs running" wording updated so the
+   declared engine follows the session's own family in that case.
+Either route must land with the declared-vs-running surface telling the same story as the callback.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

@@ -10,6 +10,7 @@
 #include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
 #include <tuple>  // the plan-equivalence audit's per-note triples
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
+#include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -1677,10 +1678,15 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // now, so an S-DSP-target session that carries its snapshot's ARAM plays through it. `AKSEQ_SDSP_RENDER_OFF=1` is
   // the escape hatch; a PSX target or a session with no snapshot material keeps the Player path untouched (which is
   // also why the seamless edit reload stays available for every non-S-DSP song).
-  const bool sdspRenderRequested =
-      !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") && hasSdspMaterial() &&
-      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine ==
-          akseq::config::PlaybackEngine::Sdsp;
+  // WHICH ENGINE THE TARGET DECLARES drives whether the renderer path is requested at all: the S-DSP needs the
+  // snapshot's own ARAM/DIR material, while the NES APU renderer is fed by the plan (synthesized 2A03 voices). The
+  // env kill-switch still disables both.
+  const akseq::config::PlaybackEngine declaredEngine =
+      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine;
+  const bool engineRenderRequested =
+      !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
+      ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
+       declaredEngine == akseq::config::PlaybackEngine::NesApu);
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -1758,7 +1764,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // stopped ONLY when there is nothing to preserve: no Player, or a transport that is not playing.
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
   const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning() &&
-                        !sdspRenderRequested;
+                        !engineRenderRequested;
   lastLoadSeamless_ = seamless;
   if (!seamless) {
     stopAudio();
@@ -2065,7 +2071,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   pendingHubOverride_.reset();
   buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
   hubOverride_.reset();
-  if (sdspRenderRequested && sdspEngine_ != nullptr) {
+  if (engineRenderRequested && sdspEngine_ != nullptr) {
     sdspRendererActive_.store(true, std::memory_order_relaxed);
   }
   // NAMED FOR WHAT IS ACTUALLY PLAYING. `Player::bankName()` answers "FF7 sample bank" whenever it holds
@@ -2719,16 +2725,14 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
   sdspEngineRefusal_.clear();
-  if (!hasSdspMaterial()) {
-    sdspEngineRefusal_ = "the session carries no SPC material (no ARAM/DIR snapshot to sound)";
-    return;
-  }
-  // THE ENGINE IS THE S-DSP'S, SO IT MAY ONLY RUN WHEN THE SELECTED OUTPUT DRIVER DECLARES THE S-DSP (docs/189
-  // P3c-3 part 3). An ff7 target after a driver change keeps the Player path and the surfaces keep reporting the
-  // PS1 SPU as running, because that is what is sounding the song; the engine path must never outlive its target.
-  if (akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine !=
-      akseq::config::PlaybackEngine::Sdsp) {
-    sdspEngineRefusal_ = "the selected output driver does not declare the S-DSP engine";
+  // WHICH NATIVE RENDERER THE TARGET DECLARES (docs/189 P1/P5). The S-DSP and the NES APU are both real renderers in
+  // this build; any other target keeps the Player path, and the surfaces keep reporting the PS1 SPU as running because
+  // that is what sounds the song. The engine path must never outlive its target.
+  const akseq::config::PlaybackEngine declaredEngine =
+      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine;
+  if (declaredEngine != akseq::config::PlaybackEngine::Sdsp &&
+      declaredEngine != akseq::config::PlaybackEngine::NesApu) {
+    sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
   }
   // THE PLAN'S SOURCE (docs/189 E+D): normally the document's own projection. When the shell has declared the session's
@@ -2750,6 +2754,42 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       return;
     }
     plan = akseq::play::scheduleFromHub(document.score);
+  }
+  // THE NES APU RENDERER (docs/189 P5): its material is the PLAN itself (synthesized 2A03 voices), so it needs no SPC
+  // snapshot and no DIR samples. It installs into the same `sdspEngine_` slot, so the callback, seek, tail and VU paths
+  // are the ones already written against play::Renderer.
+  if (declaredEngine == akseq::config::PlaybackEngine::NesApu) {
+    auto engine = std::make_unique<akseq::play::NesApuRenderer>(
+        audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
+    for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
+    sdspEngine_ = std::move(engine);
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  if (!hasSdspMaterial()) {
+    sdspEngineRefusal_ = "the session carries no SPC material (no ARAM/DIR snapshot to sound)";
+    return;
   }
   // THE SAMPLE SET: the hub's ordinal (the bank's row order) joined to the snapshot's DIR entries - see
   // sdspSampleSources() for the rule and the named fallback.

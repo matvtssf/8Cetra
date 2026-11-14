@@ -1375,6 +1375,9 @@ class MainWindow : public QMainWindow {
   // THE LUFIA WRITER PROOF (docs/189 189.10.2): edit a note, export through the lufia1/lufia2 driver (the real writer
   // that replaces the old pending stub), reopen the file and report its note count / key.
   QString lufiaEditedExportReportForCheck();
+  // P5 PROOF (docs/189 P5): what the selected NES-declaring target is DECLARED to run, what is actually running, whether
+  // the 2A03 renderer built, and its build summary/refusal - the one report the gate asserts against.
+  QString nesApuEngineReportForCheck();
   // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
   // Lufia (Neverland SPC700) document.
   QString lufiaHubProjectionReportForCheck();
