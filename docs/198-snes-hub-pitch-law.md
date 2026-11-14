@@ -1,4 +1,4 @@
-# 197 — The SNES hub pitch law: the stored-rate fold that detuned every SNES family (2026-11-14)
+# 198 — The SNES hub pitch law: the stored-rate fold that detuned every SNES family (2026-11-14)
 
 Round 446bdd82. The user's reports, in order: "Lufia is not importing or playing correctly" (docs/189
 §189.21-189.22 fixed the DIR-slot join and the header facts), then, this round: "**ALL of the SNES drivers
