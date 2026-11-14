@@ -85,6 +85,42 @@ else()
   message(STATUS "akseq: zlib target = ${AKSEQ_ZLIB_TARGET}")
 endif()
 
+# ---------------------------------------------------------------------------
+# zstd: RVZ GameCube disc images store their clusters zstd-compressed (docs/194). Licence: BSD-3-Clause,
+# "Zstandard", Copyright (c) Meta Platforms, Inc. and affiliates. We use the BSD option; the full text is
+# tracked at third_party/zstd/LICENSE and SHIPPED in the package's third-party folder, which is what the
+# licence's binary-distribution clause asks for (the About dialog and README also credit it).
+# Pinned to a release: a decoder change must never silently change which bytes a user's disc image yields.
+# DECOMPRESSION ONLY: 8Cetra never writes zstd, so the compressor, CLI and tests are not built.
+# ---------------------------------------------------------------------------
+include(FetchContent)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_COMPRESSION OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DECOMPRESSION ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DEPRECATED OFF CACHE BOOL "" FORCE)
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(zstd
+  URL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+  URL_HASH SHA256=EB33E51F49A15E023950CD7825CA74A4A2B43DB8354825AC24FC1B7EE09E6FA3
+  # The 1.5.7 release tarball has no root CMakeLists (that forwarding file is newer than the
+  # release); its CMake project lives in build/cmake, the entry point the zstd README documents.
+  SOURCE_SUBDIR build/cmake
+)
+FetchContent_MakeAvailable(zstd)
+if(TARGET libzstd_static)
+  set(AKSEQ_ZSTD_TARGET libzstd_static)
+elseif(TARGET zstd::libzstd_static)
+  set(AKSEQ_ZSTD_TARGET zstd::libzstd_static)
+else()
+  message(FATAL_ERROR "akseq: fetched zstd but found no usable static target")
+endif()
+message(STATUS "akseq: zstd target = ${AKSEQ_ZSTD_TARGET}")
+
 # AUDIT 04 B-09: CTEST provides the standard BUILD_TESTING switch. This was a bare `enable_testing()` with
 # an unconditional test subdirectory, so every packaging build also compiled 90+ test executables. With
 # `-DBUILD_TESTING=OFF` the product builds without them; the gate registrations at the bottom are inside the

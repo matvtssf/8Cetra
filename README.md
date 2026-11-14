@@ -255,8 +255,10 @@ The application links **Qt 6**, which The Qt Company licenses under the GNU LGPL
 options). It is used here as an unmodified, dynamically linked library — the Qt DLLs ship beside
 the executable, so they can be replaced with a compatible build — and Qt's source is available
 from <https://download.qt.io/>. **zlib** (Jean-loup Gailly and Mark Adler) handles PSF
-compression under its own permissive licence. Third-party notices ship with the package in its
-`third-party/` folder.
+compression under its own permissive licence. **Zstandard (zstd)** by Meta Platforms and contributors
+decompresses RVZ disc images under its BSD 3-Clause licence; the licence text is tracked at
+`third_party/zstd/LICENSE` and ships in the package's `third-party/` folder. Third-party notices ship
+with the package in its `third-party/` folder.
 
 ## Acknowledgements
 

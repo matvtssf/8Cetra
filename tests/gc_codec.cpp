@@ -21,6 +21,7 @@
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_import.h"
+#include "akseq/codec/gc/gc_disc_image.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/codec/gc/gc_bms.h"
@@ -188,6 +189,31 @@ void checkDirectoryLoaderIgnoresQuarantine() {
           "a dot-directory (quarantine) is skipped: only the real document is listed");
     check(set.value.waveArchives.size() == 1, "the wave archive outside the dot-directory is still carried");
   }
+  fs::remove_all(root, ec);
+}
+
+// THE DISC-IMAGE FACTORY'S REFUSALS (raw ISO/GCM vs RVZ). The RVZ reader is a real dependency now, so the
+// "neither container" case and a truncated RVZ must be named refusals, never a crash or a silent empty set.
+void checkDiscImageFactory() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path root = fs::current_path(ec) / "gc_disc_image_test";
+  fs::remove_all(root, ec);
+  fs::create_directories(root, ec);
+  {
+    std::ofstream junk(root / "junk.bin", std::ios::binary);
+    junk << "NOPE-not-a-disc";
+    std::ofstream truncated(root / "truncated.rvz", std::ios::binary);
+    truncated << "RVZ\x01";
+  }
+  const auto junkOpen = akseq::codec::gc::openGcDiscImage(root / "junk.bin");
+  check(!junkOpen.ok(), "a file that is neither ISO/GCM nor RVZ is refused");
+  if (!junkOpen.ok()) {
+    check(junkOpen.error.detail.find("GameCube") != std::string::npos,
+          "the refusal names the formats it looked for");
+  }
+  const auto truncatedOpen = akseq::codec::gc::openGcDiscImage(root / "truncated.rvz");
+  check(!truncatedOpen.ok(), "a truncated RVZ is refused by name");
   fs::remove_all(root, ec);
 }
 
@@ -377,6 +403,53 @@ int checkCorpus() {
       check(!disc.value.waveArchives.empty(), "the disc set carries the wave archives");
     }
   }
+
+  // THE RVZ CONTAINER (AKSEQ_GC_RVZ): zstd-compressed clusters + the packing layer must yield the SAME logical
+  // image as the raw ISO of the same disc. Comparing the two sets is the end-to-end proof of the decompressor -
+  // a wrong cluster/PACKING decode changes sequence bytes, the .baa or the .aw archives, and this fails.
+  const std::string rvzPath = readEnv("AKSEQ_GC_RVZ");
+  if (!rvzPath.empty()) {
+    std::printf("     RVZ path: [%s]\n", rvzPath.c_str());
+    const auto probed = akseq::codec::gc::openGcDiscImage(rvzPath);
+    if (probed.ok()) {
+      std::printf("     RVZ probe: %s, logical size %llu\n", std::string(probed.value->formatName()).c_str(),
+                  static_cast<unsigned long long>(probed.value->size()));
+    } else {
+      std::printf("     RVZ probe refused: %s\n", probed.error.detail.c_str());
+    }
+    const auto rvzSet = akseq::codec::gc::buildSetFromDiscImageFile(rvzPath);
+    check(rvzSet.ok(), "a GameCube RVZ builds a set (fixture)");
+    if (!rvzSet.ok()) std::printf("       RVZ refusal: %s\n", rvzSet.error.detail.c_str());
+    if (rvzSet.ok()) {
+      std::printf("     RVZ set: sequences=%zu baa=%zu waves=%zu notes=%zu\n", rvzSet.value.sequences.size(),
+                  rvzSet.value.audioArchive.size(), rvzSet.value.waveArchives.size(),
+                  rvzSet.value.loaderNotes.size());
+      check(!rvzSet.value.sequences.empty(), "the RVZ set carries the sequence documents");
+      check(!rvzSet.value.audioArchive.empty(), "the RVZ set carries the audio archive");
+      check(!rvzSet.value.waveArchives.empty(), "the RVZ set carries the wave archives");
+      if (!isoPath.empty()) {
+        const auto isoSet = akseq::codec::gc::buildSetFromDiscImageFile(isoPath);
+        check(isoSet.ok(), "the raw ISO of the same disc builds a set (fixture)");
+        if (isoSet.ok()) {
+          bool sequencesEqual = isoSet.value.sequences.size() == rvzSet.value.sequences.size();
+          for (std::size_t i = 0; sequencesEqual && i < isoSet.value.sequences.size(); ++i) {
+            sequencesEqual = isoSet.value.sequences[i].name == rvzSet.value.sequences[i].name &&
+                             isoSet.value.sequences[i].bytes == rvzSet.value.sequences[i].bytes;
+          }
+          check(sequencesEqual, "RVZ decompression yields the same sequence documents as the raw ISO");
+          check(isoSet.value.audioArchive == rvzSet.value.audioArchive,
+                "RVZ decompression yields the same .baa bytes as the raw ISO");
+          bool wavesEqual = isoSet.value.waveArchives.size() == rvzSet.value.waveArchives.size();
+          for (std::size_t i = 0; wavesEqual && i < isoSet.value.waveArchives.size(); ++i) {
+            wavesEqual = isoSet.value.waveArchives[i].name == rvzSet.value.waveArchives[i].name &&
+                         isoSet.value.waveArchives[i].bytes == rvzSet.value.waveArchives[i].bytes;
+          }
+          check(wavesEqual, "RVZ decompression yields the same .aw archives as the raw ISO");
+        }
+      }
+    }
+  }
+
   const auto tp = readFile(tpPath.c_str());
   const auto tpMembers = readRarc(tp);
   check(tpMembers.ok() && tpMembers.value.size() == 168, "TP archive yields 168 documents");
@@ -404,6 +477,7 @@ int checkCorpus() {
 
 int main() {
   checkSetImageSynthetic();
+  checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();
   checkAudioArchiveSynthetic();
   checkContainers();

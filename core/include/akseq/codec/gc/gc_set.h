@@ -68,9 +68,10 @@ struct GcSetImage {
 
 [[nodiscard]] Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes);
 
-// Build the set from a GameCube disc image FILE (raw ISO/GCM). Streams the 0x440-byte boot header and the FST
-// region, then reads ONLY the audio files it needs (the sequence archive inside `.../Seqs/`, the `.baa` and
-// every `.aw`); a 1.4 GiB image is never held whole. `detail` as above.
+// Build the set from a GameCube disc image FILE: a raw ISO/GCM or an RVZ (zstd-compressed, Dolphin WIA-v2;
+// `gc_disc_image.h`). Streams the 0x440-byte boot header and the FST region, then reads ONLY the audio files
+// it needs (the sequence archive inside `.../Seqs/`, the `.baa` and every `.aw`); a 1.4 GiB image is never
+// held whole in either container. `detail` as above.
 [[nodiscard]] Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& image,
                                                           std::string* detail = nullptr);
 

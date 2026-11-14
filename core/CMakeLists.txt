@@ -348,6 +348,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/gc/gc_audio_archive.cpp
   src/codec/gc/gc_hub_material.cpp
   src/codec/gc/gc_bake_to_psx.cpp
+  src/codec/gc/gc_disc_image.cpp
   src/codec/gc/gc_set.cpp
   src/codec/gc/gc_import.cpp
   src/play/n64_reverb.cpp
@@ -448,7 +449,7 @@ if(MSVC)
   target_compile_options(akseq_core PUBLIC /utf-8)
 endif()
 target_compile_features(akseq_core PUBLIC cxx_std_20)
-target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET})
+target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET} ${AKSEQ_ZSTD_TARGET})
 
 if(MSVC)
   # /we4062 turns C4062 - "enumerator not handled in switch" - into an ERROR. It is NOT part of /W4,

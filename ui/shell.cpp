@@ -8795,7 +8795,7 @@ void MainWindow::onFileOpenRequested() {
         uiText("io.filter.isoImage"),  // *.iso *.bin *.cue *.img
         // THE GAMECUBE DISC IMAGE (2026-11-14, docs/194/195): routed by its boot magic, not its extension,
         // because `.iso` is shared with the PlayStation family; this row keeps `*.gcm` visible.
-        uiText("io.filter.gcDisc"),    // *.iso *.gcm
+        uiText("io.filter.gcDisc"),    // *.iso *.gcm *.rvz
         // THE GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle, one file
         // for a whole disc's sequenced songs. An extracted tree opens through the Folder card.
         uiText("io.filter.gcSet"),     // *.gcset
@@ -8880,7 +8880,7 @@ void MainWindow::onFileOpenRequested() {
       // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.
       openGcSource(chosenPath, -1, nullptr);
     } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
-               extension == ".img" || extension == ".gcm") {
+               extension == ".img" || extension == ".gcm" || extension == ".rvz") {
       // A GAMECUBE DISC IMAGE goes to the `gc` route; every other image keeps the PlayStation route below
       // it. The discriminator is the boot magic (docs/124 W4's own extension-sharing rule: the loader
       // decides by content, the extension only routes).
@@ -8889,8 +8889,11 @@ void MainWindow::onFileOpenRequested() {
         std::ifstream probe(chosenPath, std::ios::binary);
         std::array<std::uint8_t, 0x440> header{};
         probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-        gameCubeDisc = probe.gcount() >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
-                       header[0x1E] == 0x9F && header[0x1F] == 0x3D;
+        const auto probed = static_cast<std::size_t>(probe.gcount());
+        gameCubeDisc = (probed >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
+                        header[0x1E] == 0x9F && header[0x1F] == 0x3D) ||
+                       (probed >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
+                        header[3] == 0x01);
       }
       if (gameCubeDisc) {
         openGcSource(chosenPath, -1, nullptr);
@@ -21307,12 +21310,17 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
                             header[2] == 'J' && header[3] == '1';
     const bool isGameCubeDisc = headerBytes >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
                                 header[0x1E] == 0x9F && header[0x1F] == 0x3D;
+    // RVZ (Dolphin WIA-v2, zstd) has no readable ISO magic at the file start: the container magic is the
+    // discriminator, and the factory below decompresses/validates the embedded GameCube disc.
+    const bool isEvz = headerBytes >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
+                       header[3] == 0x01;
     if (isSetImage) {
       std::ifstream in(path, std::ios::binary);
       bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    } else if (isGameCubeDisc) {
-      // A DISC IMAGE IS STREAMED, NOT LOADED (gc_set.h): the loader reads the boot header and FST and seeks
-      // for the audio files, then the set is serialised for the driver.
+    } else if (isGameCubeDisc || isEvz) {
+      // A DISC IMAGE IS STREAMED, NOT LOADED (gc_set.h / gc_disc_image.h): the loader reads the boot header and
+      // FST through the image interface and seeks for the audio files (an RVZ is decompressed on demand), then
+      // the set is serialised for the driver.
       auto built = akseq::codec::gc::buildSetFromDiscImageFile(path);
       if (!built.ok()) {
         if (error != nullptr) *error = QString::fromStdString(built.error.detail);
@@ -21326,7 +21334,7 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
       bytes = std::move(serialised.value);
     } else {
       if (error != nullptr) {
-        *error = QStringLiteral("not a GameCube JAudio set image or a GameCube disc image");
+        *error = QStringLiteral("not a GameCube JAudio set image or a GameCube disc image (ISO/GCM/RVZ)");
       }
       return false;
     }

@@ -337,8 +337,20 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   playback, open routes (folder / `.gcset` / ISO-GCM), tests, docs and package are done for the three Zelda
   Collection shells and Twilight Princess; the Wind Waker demo's 93 sequences and 65 IBNK banks are extracted
   and catalogued, with its import still refused by name until a JAS v1 bank/wave parser is written (named
-  follow-ups: JAS v1 import, RVZ/zstd input, tempo-map/loop-marker polish, GC DSP renderer - the last is the
+  follow-ups: JAS v1 import, JAS v1 import, tempo-map/loop-marker polish, GC DSP renderer - the last is the
   user's explicit deferral).
+- **RVZ support** (2026-11-14, later round): the user's actual files are RVZ (Dolphin WIA-v2: zstd-compressed
+  clusters, optionally reordered by the RVZ packing PRNG), so the disc layer is now `GcDiscImage`
+  (`gc_disc_image.h`): one byte-read interface over a raw ISO/GCM and an RVZ reader ported from the session's
+  validated Python implementation (docs/194 method, not Dolphin code). zstd is pinned 1.5.7, BSD 3-Clause,
+  decompression-only via FetchContent; the licence text is tracked at third_party/zstd/LICENSE and shipped in
+  the package's third-party folder, with README and About credits. VERIFIED: the JP Collector's Edition RVZ
+  decompresses to the SAME boot header/FST fields as the JP ISO; `gc_codec` with `AKSEQ_GC_RVZ` + `AKSEQ_GC_ISO`
+  proves the RVZ-derived set is byte-identical to the ISO-derived set (1 sequence, the 9,920-byte .baa and the
+  .aw archive all equal), and the app loads the shell song straight from the RVZ (2,733 notes / 4 tracks / 6
+  baked articulations) and a Twilight Princess song from the TP RVZ (11 tracks, 29 baked articulations, 1,434
+  note spans) in ~2.3 s. The File picker lists `*.rvz` for the GC route (routed by the RVZ container magic),
+  and `--gc-set <file.rvz>` works headlessly. Wii RVZ is refused by name (a different partition model).
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

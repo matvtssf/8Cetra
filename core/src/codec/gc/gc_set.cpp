@@ -5,6 +5,7 @@
 #include "akseq/codec/gc/gc_set.h"
 
 #include "akseq/codec/gc/gc_container.h"
+#include "akseq/codec/gc/gc_disc_image.h"
 
 #include <algorithm>
 #include <cctype>
@@ -260,45 +261,37 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
 }
 
 
-Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail) {
+namespace {
+
+// THE SET LOADER, ONCE, OVER ANY DISC-IMAGE CONTAINER (raw ISO/GCM or RVZ): the boot header, the FST region and
+// the audio files are read through `GcDiscImage::read`, so the RVZ decompression layer is invisible here and a
+// 1.4 GiB image is never held whole.
+[[nodiscard]] Result<GcSetImage> buildSetFromDiscImage(GcDiscImage& image, const std::filesystem::path& imagePath,
+                                                       std::string* detail) {
   const auto refuse = [&](Code code, std::string text) -> Result<GcSetImage> {
     if (detail != nullptr) *detail = text;
     return {.error = {.code = code, .detail = std::move(text), .offset = 0}};
   };
-  std::ifstream in(imagePath, std::ios::binary | std::ios::ate);
-  if (!in) return refuse(Code::Io, "cannot open " + imagePath.string());
-  const auto end = in.tellg();
-  if (end < 0x440) return refuse(Code::TooSmall, "image is smaller than a GameCube boot header");
-  const std::uint64_t imageSize = static_cast<std::uint64_t>(end);
-  in.seekg(0);
   std::vector<std::uint8_t> header(0x440);
-  in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-  if (in.gcount() != static_cast<std::streamsize>(header.size())) {
-    return refuse(Code::Io, "could not read the GameCube boot header");
-  }
+  if (!image.read(0, header)) return refuse(Code::Io, "could not read the disc image's boot header");
   auto geometry = readDiscGeometry(header);
   if (!geometry.ok()) return refuse(geometry.error.code, geometry.error.detail);
   if (geometry.value.fileSystemSize < 12 || geometry.value.fileSystemSize > (64u * 1024u * 1024u) ||
-      !inBoundsSize(static_cast<std::uint64_t>(geometry.value.fileSystemOffset), 0, geometry.value.fileSystemSize)) {
+      !inBoundsSize(image.size(), geometry.value.fileSystemOffset, geometry.value.fileSystemSize)) {
     return refuse(Code::CorruptHeader, "the disc image's FST region is out of range");
   }
   std::vector<std::uint8_t> fst(geometry.value.fileSystemSize);
-  in.seekg(static_cast<std::streamoff>(geometry.value.fileSystemOffset));
-  in.read(reinterpret_cast<char*>(fst.data()), static_cast<std::streamsize>(fst.size()));
-  if (in.gcount() != static_cast<std::streamsize>(fst.size())) {
+  if (!image.read(geometry.value.fileSystemOffset, fst)) {
     return refuse(Code::Io, "could not read the disc image's FST");
   }
-  auto files = parseFstTable(fst, imageSize);
+  auto files = parseFstTable(fst, image.size());
   if (!files.ok()) return refuse(files.error.code, files.error.detail);
-  GcSetImage image;
-  image.provenance = "disc: " + imagePath.string();
+  GcSetImage set;
+  set.provenance = "disc: " + imagePath.string() + " (" + std::string(image.formatName()) + ")";
   const auto readRange = [&](std::uint32_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) -> bool {
-    if (size == 0 || !inBoundsSize(imageSize, offset, size)) return false;
+    if (size == 0 || !inBoundsSize(image.size(), offset, size)) return false;
     out.resize(size);
-    in.clear();
-    in.seekg(static_cast<std::streamoff>(offset));
-    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
-    return in.gcount() == static_cast<std::streamsize>(size);
+    return image.read(offset, out);
   };
   for (const GcFileEntry& entry : files.value) {
     if (entry.directory) continue;
@@ -312,55 +305,66 @@ Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imageP
     std::vector<std::uint8_t> bytes;
     if (endsWith(path, ".bms")) {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
-      image.sequences.push_back({.name = name, .bytes = std::move(bytes)});
+      set.sequences.push_back({.name = name, .bytes = std::move(bytes)});
     } else if (endsWith(path, ".arc")) {
       if (path.find("seq") == std::string::npos) continue;  // a wave/UI archive, not the sequence archive
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       auto members = readRarc(bytes);
       if (!members.ok()) {
-        image.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
+        set.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
         continue;
       }
       for (auto& member : members.value) {
         if (!endsWith(member.path, ".bms")) continue;
         const auto slash = member.path.find_last_of('/');
         const std::string memberName = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
-        image.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
+        set.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
       }
     } else if (endsWith(path, ".baa")) {
-      if (!image.audioArchive.empty()) {
-        image.loaderNotes.push_back("additional .baa ignored: " + name);
+      if (!set.audioArchive.empty()) {
+        set.loaderNotes.push_back("additional .baa ignored: " + name);
         continue;
       }
-      readRange(entry.offset, entry.size, image.audioArchive);
+      readRange(entry.offset, entry.size, set.audioArchive);
     } else if (endsWith(path, ".aw")) {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
-      image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+      set.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
     }
   }
   std::vector<GcSequenceDocument> unique;
-  for (auto& document : image.sequences) {
+  for (auto& document : set.sequences) {
     const bool duplicate = std::any_of(unique.begin(), unique.end(), [&](const GcSequenceDocument& kept) {
       return kept.name == document.name && kept.bytes == document.bytes;
     });
     if (duplicate) {
-      image.loaderNotes.push_back("duplicate sequence document ignored: " + document.name);
+      set.loaderNotes.push_back("duplicate sequence document ignored: " + document.name);
       continue;
     }
     unique.push_back(std::move(document));
   }
-  image.sequences = std::move(unique);
-  std::sort(image.sequences.begin(), image.sequences.end(),
+  set.sequences = std::move(unique);
+  std::sort(set.sequences.begin(), set.sequences.end(),
             [](const GcSequenceDocument& left, const GcSequenceDocument& right) { return left.name < right.name; });
-  std::sort(image.waveArchives.begin(), image.waveArchives.end(),
+  std::sort(set.waveArchives.begin(), set.waveArchives.end(),
             [](const GcWaveArchiveBlob& left, const GcWaveArchiveBlob& right) { return left.name < right.name; });
-  if (image.sequences.empty()) {
+  if (set.sequences.empty()) {
     return refuse(Code::NoSequence, "no BMS sequences found in " + imagePath.string());
   }
-  if (image.audioArchive.empty()) {
-    image.loaderNotes.push_back("no JAudio v2 .baa audio archive found on the disc image");
+  if (set.audioArchive.empty()) {
+    set.loaderNotes.push_back("no JAudio v2 .baa audio archive found on the disc image");
   }
-  return {.value = std::move(image)};
+  return {.value = std::move(set)};
+}
+
+}  // namespace
+
+Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail) {
+  auto opened = openGcDiscImage(imagePath);
+  if (!opened.ok()) {
+    if (detail != nullptr) *detail = opened.error.detail;
+    return {.error = opened.error};
+  }
+  return buildSetFromDiscImage(*opened.value, imagePath, detail);
 }
 
 }  // namespace akseq::codec::gc

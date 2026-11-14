@@ -557,6 +557,9 @@ if ($haveQtTexts) {
 if (Test-Path -LiteralPath (Join-Path $repo 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $tpDir '8Cetra-LICENSE')
 }
+if (Test-Path -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE')) {
+    Copy-Item -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE') -Destination (Join-Path $tpDir 'zstd-LICENSE')
+}
 $qtTextLine = if ($haveQtTexts) { 'The full texts are in Qt-LICENSES\.' }
               else { "The full texts are NOT bundled (this Qt installation does not ship them); read them at`n  https://www.gnu.org/licenses/lgpl-3.0.txt and https://www.gnu.org/licenses/gpl-3.0.txt" }
 $notice = @"
@@ -586,6 +589,8 @@ Microsoft Visual C++ runtime - Microsoft, redistributable under the Visual Studi
   Versions: $crtVersion
 
 zlib - linked statically into $ExeName (Jean-loup Gailly and Mark Adler, zlib licence).
+zstd 1.5.7 (Zstandard) - linked statically into $ExeName (Copyright (c) Meta Platforms, Inc. and
+affiliates; BSD 3-Clause licence, full text in zstd-LICENSE). Used only to decompress RVZ disc images.
 "@
 Set-Content -LiteralPath (Join-Path $tpDir 'NOTICE.txt') -Value $notice -Encoding UTF8
 

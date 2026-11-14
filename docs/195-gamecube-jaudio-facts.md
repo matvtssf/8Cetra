@@ -151,7 +151,7 @@ census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 | 2 | condition-gated opcodes (`0x90`, `0x93` in two TP docs) | no | condition/register laws (§194.8) |
 | 3 | GC envelope/oscillator laws (OSCT/ENVT; the v1 oscillator tables) | yes | measure vectors and project envelopes; bank regions are already parsed |
 | 4 | winding up the DSP renderer | no (named PSX fallback) | later, per user |
-| 5 | RVZ in the product (zstd dependency) | no (ISO/extracted dir first) | vendoring decision |
+| 5 | RVZ in the product (zstd dependency) | DONE: pinned zstd 1.5.7 (BSD 3-Clause, decompression only), `GcDiscImage` reader; RVZ==ISO byte equality verified | shipped |
 | 6 | JAS v1 command set (WW demo 93 BMS) | no | second command table, §194.8 |
 | 7 | voices/ARAM/track ceiling budgets | no (report unknown) | measure from the engine/DSP docs |
 
