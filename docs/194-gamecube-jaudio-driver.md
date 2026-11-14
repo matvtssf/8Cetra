@@ -464,6 +464,14 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   slots (was: whole bank 13 + bank 11) and an import progress dialog now covers the decode/project/bake phase;
   and three docs subagents swept 18+13+5 documents/READMEs (26 docs files + both root READMEs + library link
   fixes) for PlayStation-first framing.
+- **Oracle/UI/docs build (2026-11-14, HEAD 2b26e8eb)**: `dist/8Cetra-2b26e8eb-win64.zip`, SHA256
+  `9C9E4A3D95AACD73D1B891A4A3E2689E65FDB0C60762A25DBD386664F51BD640`, 64 files; package isolation checks
+  green. Packaged-binary evidence: TP RVZ song 0 -> `bank: GC DSP engine (716 native sample(s))`, gc-engine
+  `declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, 1434/1434 planned notes resolve (the
+  percussion/key-span/program-range fixes), and the PS1 fallback bake now converts only the song's 11 slots.
+  UI screenshots: Song Info reads GC/WII JAUDIO + GC DSP, ARAM "GC DSP 64K/16384K", DSP Reverb "GC DSP
+  reverb (unmeasured) ... playback is DRY"; the transport shows 16 VU cells, BPM 121.93 and an advancing
+  playhead/measure; the song list target combo reads GC/Wii - NINTENDO GAMECUBE / WII (JAUDIO).
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
