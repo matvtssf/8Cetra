@@ -173,10 +173,17 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
    RVZ: the repo has no zstd; either vendor zstd or open `.iso`/`.gcm` and extracted directories first and
    name `.rvz` as a pending gap (the honest option for the first increment: support raw disc images and
    extracted trees, refuse `.rvz` by name with the conversion advice).
-3. **Set-image loader**: a `GcSetImage` (the N64 `InputKind::SetImage` precedent) carrying: the sequence
-   archive's BMS blobs, the bank (IBNK programs/instruments), the wave archive(s) (ADPCM4), and the sound
-   table's name rows. From a disc image: find `Audiores/Seqs/*`, decompress, enumerate. From a directory:
-   accept the extracted tree (the `gc/windwakerdemo/` layout is the WW instance).
+3. **Set-image loader** (`codec/gc/gc_set`, implemented and measured): a `GcSetImage` — the N64
+   `InputKind::SetImage` precedent — with a deterministic `GCJ1` envelope carrying the sequence documents
+   (BMS bytes + their own names), the `.baa` audio archive, and every `.aw` wave archive. From an extracted
+   directory tree it finds the sequence archives (RARC members), plain `*.bms` files, the `.baa`, and the
+   `.aw` files; identical documents are deduplicated. Measured this session: TP tree -> 168 documents,
+   232 wave archives, 1 audio archive; Collector's Edition extraction -> 1 document, 1 wave archive, 1 audio
+   archive; Wind Waker demo extraction -> 93 documents, 67 wave archives, no `.baa` (its JAI v1 init
+   container is a separate format, reported by name). `serialiseSetImage`/`parseSetImage` round-trip
+   byte-identically and refuse truncation/trailing bytes by name. A disc-image loader (ISO: FST + Yaz0 +
+   RARC extraction) is the next wiring on top of the same parsers; RVZ stays a named gap until zstd is
+   vendored.
 4. **Codec** (`codec/gc/`): BMS decoder to the canonical sequence model; audio-archive/bank parser;
    **input-side hub material** (`gc_hub_material`) that keeps every sample in its SOURCE encoding
    (`gc_adpcm4`) with loop/rate/root key and instrument regions — the hub converts, not the input

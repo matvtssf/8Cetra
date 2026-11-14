@@ -1,0 +1,246 @@
+// Akao Sequencer — GameCube JAudio set image and loader (implementation). Contract: gc_set.h.
+// The loader is the only part of the GC codec that touches the filesystem (the N64 loader precedent); the
+// envelope writer/reader are pure functions of bytes.
+
+#include "akseq/codec/gc/gc_set.h"
+
+#include "akseq/codec/gc/gc_container.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <iterator>
+#include <fstream>
+#include <map>
+#include <system_error>
+#include <utility>
+
+namespace akseq::codec::gc {
+namespace {
+
+constexpr std::uint32_t kSetVersion = 1;
+constexpr std::uint32_t kMaxDocuments = 4096;
+constexpr std::uint32_t kMaxWaveArchives = 2048;
+constexpr std::uint32_t kMaxNameLength = 260;
+constexpr std::uint64_t kMaxBlobBytes = 512ull * 1024ull * 1024ull;
+
+[[nodiscard]] bool inBounds(std::span<const std::uint8_t> data, std::uint64_t offset, std::uint64_t length) {
+  return offset <= data.size() && length <= data.size() - offset;
+}
+
+[[nodiscard]] std::uint32_t readU32(std::span<const std::uint8_t> data, std::size_t at) {
+  return (static_cast<std::uint32_t>(data[at]) << 24) | (static_cast<std::uint32_t>(data[at + 1]) << 16) |
+         (static_cast<std::uint32_t>(data[at + 2]) << 8) | static_cast<std::uint32_t>(data[at + 3]);
+}
+
+void appendU32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+}
+
+void appendName(std::vector<std::uint8_t>& out, const std::string& name) {
+  appendU32(out, static_cast<std::uint32_t>(name.size()));
+  out.insert(out.end(), name.begin(), name.end());
+}
+
+void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>& bytes) {
+  appendU32(out, static_cast<std::uint32_t>(bytes.size()));
+  out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+[[nodiscard]] Error fail(Code code, std::string detail) {
+  return {.code = code, .detail = std::move(detail), .offset = 0};
+}
+
+[[nodiscard]] std::vector<std::uint8_t> readFileBytes(const std::filesystem::path& path, std::string* error) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr) *error = "cannot open " + path.string();
+    return {};
+  }
+  return std::vector<std::uint8_t>{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+[[nodiscard]] bool endsWith(const std::string& text, std::string_view suffix) {
+  return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+[[nodiscard]] std::string baseName(const std::filesystem::path& path) { return path.filename().string(); }
+
+}  // namespace
+
+Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image) {
+  if (image.sequences.size() > kMaxDocuments || image.waveArchives.size() > kMaxWaveArchives) {
+    return {.error = fail(Code::CorruptHeader, "set image has too many documents or wave archives")};
+  }
+  std::vector<std::uint8_t> out = {'G', 'C', 'J', '1'};
+  appendU32(out, kSetVersion);
+  appendU32(out, static_cast<std::uint32_t>(image.sequences.size()));
+  for (const GcSequenceDocument& document : image.sequences) {
+    if (document.name.size() > kMaxNameLength || document.bytes.size() > kMaxBlobBytes) {
+      return {.error = fail(Code::CorruptHeader, "set image document is too large: " + document.name)};
+    }
+    appendName(out, document.name);
+    appendBlob(out, document.bytes);
+  }
+  appendBlob(out, image.audioArchive);
+  appendU32(out, static_cast<std::uint32_t>(image.waveArchives.size()));
+  for (const GcWaveArchiveBlob& archive : image.waveArchives) {
+    if (archive.name.size() > kMaxNameLength || archive.bytes.size() > kMaxBlobBytes) {
+      return {.error = fail(Code::CorruptHeader, "set image wave archive is too large: " + archive.name)};
+    }
+    appendName(out, archive.name);
+    appendBlob(out, archive.bytes);
+  }
+  return {.value = std::move(out)};
+}
+
+Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 12 || std::memcmp(bytes.data(), "GCJ1", 4) != 0) {
+    return {.error = fail(Code::BadSignature, "not a GameCube JAudio set image (the \"GCJ1\" magic is missing)")};
+  }
+  if (readU32(bytes, 4) != kSetVersion) {
+    return {.error = fail(Code::UnsupportedVersion, "unsupported GameCube JAudio set image version")};
+  }
+  GcSetImage image;
+  std::size_t pos = 12;  // past "GCJ1", the version and the sequence count
+  const auto readName = [&](std::string& out) -> bool {
+    if (!inBounds(bytes, pos, 4)) return false;
+    const std::uint32_t length = readU32(bytes, pos);
+    pos += 4;
+    if (length > kMaxNameLength || !inBounds(bytes, pos, length)) return false;
+    out.assign(reinterpret_cast<const char*>(bytes.data() + pos), length);
+    pos += length;
+    return true;
+  };
+  const auto readBlob = [&](std::vector<std::uint8_t>& out) -> bool {
+    if (!inBounds(bytes, pos, 4)) return false;
+    const std::uint32_t length = readU32(bytes, pos);
+    pos += 4;
+    if (length > kMaxBlobBytes || !inBounds(bytes, pos, length)) return false;
+    out.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+               bytes.begin() + static_cast<std::ptrdiff_t>(pos + length));
+    pos += length;
+    return true;
+  };
+  const std::uint32_t sequenceCount = readU32(bytes, 8);
+  if (sequenceCount > kMaxDocuments) return {.error = fail(Code::CorruptHeader, "set image sequence count is implausible")};
+  for (std::uint32_t i = 0; i < sequenceCount; ++i) {
+    GcSequenceDocument document;
+    if (!readName(document.name) || !readBlob(document.bytes)) {
+      return {.error = fail(Code::CorruptHeader, "set image document " + std::to_string(i) + " is truncated")};
+    }
+    image.sequences.push_back(std::move(document));
+  }
+  if (!readBlob(image.audioArchive)) return {.error = fail(Code::CorruptHeader, "set image audio archive is truncated")};
+  if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "set image wave-archive count is missing")};
+  const std::uint32_t waveCount = readU32(bytes, pos);
+  pos += 4;
+  if (waveCount > kMaxWaveArchives) return {.error = fail(Code::CorruptHeader, "set image wave-archive count is implausible")};
+  for (std::uint32_t i = 0; i < waveCount; ++i) {
+    GcWaveArchiveBlob archive;
+    if (!readName(archive.name) || !readBlob(archive.bytes)) {
+      return {.error = fail(Code::CorruptHeader, "set image wave archive " + std::to_string(i) + " is truncated")};
+    }
+    image.waveArchives.push_back(std::move(archive));
+  }
+  if (pos != bytes.size()) return {.error = fail(Code::CorruptHeader, "set image has trailing bytes")};
+  return {.value = std::move(image)};
+}
+
+Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory, std::string* detail) {
+  const auto refuse = [&](Code code, std::string text) -> Result<GcSetImage> {
+    if (detail != nullptr) *detail = text;
+    return {.error = {.code = code, .detail = std::move(text), .offset = 0}};
+  };
+  std::error_code ec;
+  if (!std::filesystem::is_directory(directory, ec)) return refuse(Code::Io, "not a directory: " + directory.string());
+  std::vector<std::filesystem::path> files;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(directory, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file(ec)) continue;
+    files.push_back(entry.path());
+  }
+  if (files.empty()) return refuse(Code::TooSmall, "the directory tree has no files: " + directory.string());
+  std::sort(files.begin(), files.end());
+  GcSetImage image;
+  image.provenance = "directory: " + directory.string();
+  std::string ignoredArchiveNote;
+  for (const auto& path : files) {
+    const std::string name = baseName(path);
+    const std::string lower = [&] {
+      std::string text = name;
+      std::transform(text.begin(), text.end(), text.begin(),
+                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      return text;
+    }();
+    if (endsWith(lower, ".bms")) {
+      auto bytes = readFileBytes(path, &ignoredArchiveNote);
+      if (bytes.empty()) continue;
+      image.sequences.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(lower, ".arc")) {
+      // Only sequence archives: a wave/UI archive is a RARC too, and treating it as a catalogue row would
+      // invent documents. The measured sequence archives are named *seq* (ZeldaPakSeqs.arc, Z2SoundSeqs.arc).
+      if (lower.find("seq") == std::string::npos) {
+        image.loaderNotes.push_back("archive " + name + " is not a sequence archive (name has no \"seq\")");
+        continue;
+      }
+      auto bytes = readFileBytes(path, &ignoredArchiveNote);
+      if (bytes.empty()) continue;
+      auto members = readRarc(bytes);
+      if (!members.ok()) {
+        image.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
+        continue;
+      }
+      for (auto& member : members.value) {
+        if (!endsWith(member.path, ".bms")) continue;
+        const auto slash = member.path.find_last_of('/');
+        const std::string memberName = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
+        image.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
+      }
+    } else if (endsWith(lower, ".baa")) {
+      if (!image.audioArchive.empty()) {
+        image.loaderNotes.push_back("additional .baa ignored: " + name);
+        continue;
+      }
+      image.audioArchive = readFileBytes(path, &ignoredArchiveNote);
+    } else if (endsWith(lower, ".aw")) {
+      auto bytes = readFileBytes(path, &ignoredArchiveNote);
+      if (bytes.empty()) continue;
+      image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+    }
+  }
+  // A tree can hold an archive AND an already-extracted copy of the same BMS; the catalogue must not show the
+  // same document twice. Identical (name, bytes) pairs are deduplicated with a report line.
+  std::vector<GcSequenceDocument> unique;
+  for (auto& document : image.sequences) {
+    const bool duplicate = std::any_of(unique.begin(), unique.end(), [&](const GcSequenceDocument& kept) {
+      return kept.name == document.name && kept.bytes == document.bytes;
+    });
+    if (duplicate) {
+      image.loaderNotes.push_back("duplicate sequence document ignored: " + document.name);
+      continue;
+    }
+    unique.push_back(std::move(document));
+  }
+  image.sequences = std::move(unique);
+  std::sort(image.sequences.begin(), image.sequences.end(),
+            [](const GcSequenceDocument& left, const GcSequenceDocument& right) { return left.name < right.name; });
+  std::sort(image.waveArchives.begin(), image.waveArchives.end(),
+            [](const GcWaveArchiveBlob& left, const GcWaveArchiveBlob& right) { return left.name < right.name; });
+  if (image.sequences.empty()) {
+    return refuse(Code::NoSequence,
+                  "no BMS sequences found under " + directory.string() +
+                      " (expected *.bms files or a JAudio sequence archive)");
+  }
+  if (image.audioArchive.empty()) {
+    image.loaderNotes.push_back("no JAudio v2 .baa audio archive found in the tree; a driver import will "
+                                "refuse the bank by name (the Wind Waker demo uses the older JAI init "
+                                "container, which is a separate format)");
+  }
+  return {.value = std::move(image)};
+}
+
+}  // namespace akseq::codec::gc

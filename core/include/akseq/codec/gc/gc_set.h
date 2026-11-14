@@ -1,0 +1,76 @@
+// Akao Sequencer — GameCube JAudio: the set image and its loader (the driver's whole input).
+//
+// WHY A SET IMAGE. A GameCube song is not one file: it is a BMS sequence (inside the game's sequence archive),
+// a bank (inside the `.baa` audio archive) and the `.aw` wave archives the bank's wave systems name. The
+// driver contract hands an input driver ONE byte span (`InputKind::SetImage`), so the loader assembles those
+// files into a `GcSetImage` envelope and the driver parses it — the same shape the N64 driver uses
+// (docs/167 §167.2.8), which keeps the input "the whole input is these bytes" and keeps the driver a pure
+// function of the span.
+//
+// SOURCES THE LOADER ACCEPTS (docs/194 §194.7 item 3):
+//   * an EXTRACTED DIRECTORY tree — a disc's `Audiores/` (TP) or `AudioRes/` (the Collector's Edition shells),
+//     or an arbitrary tree containing the files. The loader walks it for: sequence archives
+//     (`*.arc`, Yaz0/RARC, whose `.bms` members become the catalogue rows), plain `*.bms` files (the Wind
+//     Waker demo extraction), the `*.baa` audio archive, and every `*.aw` wave archive.
+//   * the set image itself (serialise here, parse in the driver).
+//
+// WIRE FORMAT ("GCJ1", deterministic, big-endian):
+//   0x00 "GCJ1"; 0x04 u32 version (1); 0x08 u32 sequenceCount;
+//   then per sequence: u32 nameLength, name bytes, u32 byteLength, BMS bytes;
+//   then: u32 audioArchiveLength, bytes (0 when the tree has no JAudio v2 `.baa` — the Wind Waker demo's JAI
+//   init container is a separate format, reported rather than fabricated);
+//   then: u32 waveArchiveCount; per wave archive: u32 nameLength, name bytes, u32 byteLength, bytes.
+//   Every count/size is bounded and every overrun is a named CorruptHeader/TooSmall — never a partial read.
+//
+// The loader does file I/O because it is the loader (the N64 `buildSetFromExtractedFiles` precedent); the
+// codec's decoders stay pure functions of their bytes (docs/83 §2). The raw `.bms` documents and the bank
+// are carried verbatim: the input side does not convert samples (docs/189 D189-4 — see gc_hub_material.h).
+
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::gc {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+struct GcSequenceDocument {
+  std::string name;                 // the BMS member's own name ("zeldamain.bms", "dungeon.bms", ...)
+  std::vector<std::uint8_t> bytes;  // the BMS bytecode, verbatim
+};
+
+struct GcWaveArchiveBlob {
+  std::string name;                 // the `.aw` base name the wave system uses ("ZeldaPakSE_0.aw", ...)
+  std::vector<std::uint8_t> bytes;  // the archive bytes, verbatim
+};
+
+struct GcSetImage {
+  std::string provenance;                     // what the loader read ("directory: ..."), report only
+  std::vector<GcSequenceDocument> sequences;  // the catalogue rows, in a deterministic order
+  std::vector<std::uint8_t> audioArchive;     // the `.baa` bytes; empty = no JAudio v2 bank in the tree
+  std::vector<GcWaveArchiveBlob> waveArchives;
+  std::vector<std::string> loaderNotes;  // what the loader could not find (report lines)
+};
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image);
+
+[[nodiscard]] Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes);
+
+// Build the set from an extracted directory tree. `detail` (optional) receives the first refusal sentence
+// for a caller that wants to show it; the Result's Error carries it too.
+[[nodiscard]] Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
+                                                       std::string* detail = nullptr);
+
+}  // namespace akseq::codec::gc

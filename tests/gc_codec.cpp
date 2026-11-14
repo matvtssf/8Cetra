@@ -20,6 +20,7 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_hub_material.h"
+#include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_container.h"
 
@@ -40,7 +41,11 @@ using akseq::codec::gc::decodeWave;
 using akseq::codec::gc::parseAudioArchive;
 using akseq::codec::gc::bakeGsBankToPsxAdpcm;
 using akseq::codec::gc::buildHubMaterial;
+using akseq::codec::gc::GcSequenceDocument;
+using akseq::codec::gc::GcSetImage;
+using akseq::codec::gc::parseSetImage;
 using akseq::codec::gc::resolveWave;
+using akseq::codec::gc::serialiseSetImage;
 using akseq::codec::gc::decompressYaz0;
 using akseq::codec::gc::extractTgcFiles;
 using akseq::codec::gc::GcBmsSequence;
@@ -121,6 +126,32 @@ void checkAudioArchiveSynthetic() {
     for (const auto sample : zeros.value) allZero = allZero && sample == 0;
     check(allZero, "an all-zero ADPCM4 frame decodes to silence");
   }
+}
+
+void checkSetImageSynthetic() {
+  GcSetImage image;
+  image.provenance = "synthetic";
+  GcSequenceDocument document;
+  document.name = "test.bms";
+  document.bytes = {0x80, 0x10, 0xFF};
+  image.sequences.push_back(document);
+  image.waveArchives.push_back({"test.aw", {0x00, 0x00, 0x00, 0x00}});
+  const auto serialised = serialiseSetImage(image);
+  check(serialised.ok(), "synthetic set image serialises");
+  if (serialised.ok()) {
+    const auto parsed = parseSetImage(serialised.value);
+    check(parsed.ok(), "synthetic set image parses");
+    if (parsed.ok()) {
+      check(parsed.value.sequences.size() == 1 && parsed.value.sequences[0].name == "test.bms" &&
+                parsed.value.sequences[0].bytes == document.bytes,
+            "set image round trip keeps the document");
+      check(parsed.value.waveArchives.size() == 1 && parsed.value.waveArchives[0].name == "test.aw",
+            "set image round trip keeps the wave archive");
+    }
+  }
+  const std::vector<std::uint8_t> notSet = {'N', 'O', 'P', 'E'};
+  const auto refused = parseSetImage(notSet);
+  check(!refused.ok() && refused.error.code == Code::BadSignature, "non-set image refused by name");
 }
 
 void checkContainers() {
@@ -266,6 +297,17 @@ int checkCorpus() {
           "PS1 fallback bake produces the 6 melodic articulations");
     }
   }
+  const std::string setDir = readEnv("AKSEQ_GC_SET_DIR");
+  if (!setDir.empty()) {
+    const auto set = akseq::codec::gc::buildSetFromDirectory(setDir);
+    check(set.ok(), "extracted directory builds a set image (fixture)");
+    if (set.ok()) {
+      check(set.value.sequences.size() == 168, "fixture set has 168 sequences");
+      check(!set.value.audioArchive.empty(), "fixture set carries the audio archive");
+      const auto roundTrip = serialiseSetImage(set.value);
+      check(roundTrip.ok() && parseSetImage(roundTrip.value).ok(), "fixture set round trips");
+    }
+  }
   const auto tp = readFile(tpPath.c_str());
   const auto tpMembers = readRarc(tp);
   check(tpMembers.ok() && tpMembers.value.size() == 168, "TP archive yields 168 documents");
@@ -292,6 +334,7 @@ int checkCorpus() {
 }  // namespace
 
 int main() {
+  checkSetImageSynthetic();
   checkAudioArchiveSynthetic();
   checkContainers();
   checkBms();

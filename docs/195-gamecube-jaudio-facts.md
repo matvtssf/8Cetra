@@ -40,10 +40,10 @@ lands `Future`.
 | field | value | evidence |
 |---|---|---|
 | `InputKind` | **`SetImage`** (a loader assembles the multi-file set; the N64 precedent) | `[V]` |
-| `canRead` predicate | the loader-built envelope's magic (`GCJ1`) at offset 0, plus a kind field; NO decode in `canRead` | planned `[V]` |
+| `canRead` predicate | the envelope's magic (`GCJ1`) at offset 0; NO decode in `canRead` | `[V]` (envelope implemented; the driver registration still waits on CMake) |
 | Detection order | after `n64` (different magic; no overlap) | `[V]` |
 | Load address / VMA | 0 (no load address; bytes are already the set) | `[V]` |
-| Companion needs | the whole set image: sequence file(s) + bank + wave archive + names table. The loader reads the disc image (`Audiores/Seqs/*`, `Audiores/Waves/*.aw`, `Audiores/Banks/*`) or an extracted directory | `[V]` |
+| Companion needs | the whole set image: sequence documents + `.baa` audio archive + `.aw` wave archives. The loader (`buildSetFromDirectory`) reads an extracted tree and assembles the `GCJ1` envelope; measured: TP 168 docs/232 waves/1 baa, shells 1/1/1, WW demo 93/67/0 (JAI v1 reported) | `[V]` |
 | "One document" | one BMS sequence (a catalogue row; `sourceSlot` = row index, `sourceSlotKind` = Music) | `[V]` |
 | Truncated/unresolved | named errors: `BadSignature`, `CorruptHeader` with byte offset; a sequence index out of range refuses by name (never falls back to row 0) | `[V]` |
 
@@ -118,10 +118,10 @@ GameCube-only facts (envelopes, modulation, reverb) are not carried by that conv
 | Synthetic fixture | a hand-built BMS byte array (notes, waits, tempo, a jump, a track open) + a hand-built Yaz0/RARC + a minimal BAA envelope, in `tests/gc_codec.cpp` — no game data |
 | Refusal fixtures | wrong magic, truncated FST/RARC, out-of-range sequence slot, unknown opcode → named errors |
 | Determinism | decode twice, compare sequence events + bank bytes |
-| Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive |
+| Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive (the loader's document names) |
 | Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 166/168, shells 1/1) |
 | Adapter equivalence | n/a (no direct non-plugin path yet) |
-| ctest targets | `gc_codec`, `gc_container`, `gc_gate` (fixture-gated SKIP); `/W4 /permissive-`; `SKIP_RETURN_CODE 77` for the fixture-gated gate |
+| ctest targets | `gc_codec`, `gc_container`, `gc_gate` (fixture-gated SKIP); `/W4 /permissive-`; `SKIP_RETURN_CODE 77` for the fixture-gated gate. Fixtures: `AKSEQ_GC_SET_DIR` (extracted tree), `AKSEQ_GC_SHELL_ARC`/`AKSEQ_GC_TP_ARC` (sequence archives), `AKSEQ_GC_SHELL_BAA`/`AKSEQ_GC_SHELL_AW` (bank) |
 
 ## 9. Status decision
 
