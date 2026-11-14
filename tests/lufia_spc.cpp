@@ -1,5 +1,6 @@
 #include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
+#include "akseq/codec/snes/lufia_spc_encode.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/target_effects.h"
@@ -8,6 +9,7 @@
 #include "akseq/play/player.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -725,6 +727,111 @@ int main() {
     if (!move.ok() && move.error.detail.find("source driver's own bytes") != std::string::npos) {
       std::fprintf(stderr, "FAIL: an AKAO document hit the source-byte driver guard\n");
       return 1;
+    }
+  }
+
+  // ---- THE LUFIA WRITER (docs/179, docs/189 189.10.2): the unedited path is the byte-exact native anchor, and an
+  // edited landed model re-encodes to a file that decodes back with the same note count and the edit applied, resuming
+  // at the MEASURED load-song routine. Both driver versions are exercised on real fixtures.
+  {
+    using namespace akseq::codec::akao;
+    using namespace akseq::codec::snes;
+    const std::pair<const char*, const char*> fixtures[] = {
+        {AKSEQ_LUFIA1_DIR "/01 Departure.spc", "lufia1"},
+        {AKSEQ_LUFIA2_DIR "/101 Time of Judgement.spc", "lufia2"},
+    };
+    for (const auto& [path, driverId] : fixtures) {
+      const std::vector<std::uint8_t> bytes = readFileBytes(path);
+      if (bytes.empty()) {
+        std::fprintf(stderr, "FAIL: the Lufia writer fixture %s is unreadable\n", path);
+        return 1;
+      }
+      const auto decoded = decodeLufiaSpc(bytes);
+      if (!decoded.ok()) {
+        std::fprintf(stderr, "FAIL: the Lufia writer fixture does not decode (%s): %s\n", path,
+                     decoded.error.detail.c_str());
+        return 1;
+      }
+      // (a) UNEDITED: the export must be the base snapshot byte for byte.
+      const auto verbatim = exportLufiaSpc(driverId, decoded.value.sequence, bytes);
+      if (!verbatim.ok()) {
+        std::fprintf(stderr, "FAIL: %s unedited export failed: %s\n", driverId,
+                     verbatim.error.detail.c_str());
+        return 1;
+      }
+      // The snapshot container is kSpcSnapshotSize bytes; a fixture with an ID666 text block has trailing bytes that
+      // are not part of the snapshot and are not written by any SPC writer. Compare the SNAPSHOT REGION byte for byte.
+      const std::size_t snapshotSize = static_cast<std::size_t>(kSpcSnapshotSize);
+      if (verbatim.value.spc.size() != snapshotSize ||
+          std::memcmp(verbatim.value.spc.data(), bytes.data(), snapshotSize) != 0) {
+        std::fprintf(stderr, "FAIL: %s unedited export is not byte-identical (the native anchor moved)\n",
+                     driverId);
+        return 1;
+      }
+      // (b) EDITED: one key up -> re-encode -> decode back: same note count, the edit applied, PC at the loader.
+      Sequence edited = decoded.value.sequence;
+      std::size_t notesBefore = 0;
+      int keyBefore = -1;
+      bool touched = false;
+      for (auto& track : edited.tracks) {
+        for (auto& event : track.events) {
+          if (event.category != Category::Note || event.key < 0) continue;
+          if (!touched) {
+            keyBefore = event.key;
+            event.key = event.key < 127 ? event.key + 1 : event.key - 1;
+            touched = true;
+          }
+          ++notesBefore;
+        }
+      }
+      if (!touched) {
+        std::fprintf(stderr, "FAIL: %s has no note to edit\n", driverId);
+        return 1;
+      }
+      const auto encoded = exportLufiaSpc(driverId, edited, bytes);
+      if (!encoded.ok()) {
+        std::fprintf(stderr, "FAIL: %s edited export failed: %s\n", driverId,
+                     encoded.error.detail.c_str());
+        return 1;
+      }
+      if (encoded.value.diagnostics.empty()) {
+        std::fprintf(stderr, "FAIL: %s edited export names no limits\n", driverId);
+        return 1;
+      }
+      const std::size_t pc = static_cast<std::size_t>(encoded.value.spc[0x25]) |
+                             (static_cast<std::size_t>(encoded.value.spc[0x26]) << 8);
+      if (pc != decoded.value.probe.loadSongAram) {
+        std::fprintf(stderr, "FAIL: %s edited export does not resume at the measured loader ($%04X vs $%04X)\n",
+                     driverId, static_cast<unsigned>(pc), decoded.value.probe.loadSongAram);
+        return 1;
+      }
+      const auto reopened = decodeLufiaSpc(encoded.value.spc);
+      if (!reopened.ok()) {
+        std::fprintf(stderr, "FAIL: %s edited export does not decode back: %s\n", driverId,
+                     reopened.error.detail.c_str());
+        return 1;
+      }
+      std::size_t notesAfter = 0;
+      int keyAfter = -1;
+      for (const auto& track : reopened.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category != Category::Note) continue;
+          if (keyAfter < 0) keyAfter = event.key;
+          ++notesAfter;
+        }
+      }
+      if (notesAfter != notesBefore) {
+        std::fprintf(stderr, "FAIL: %s edited export changed the note count (%zu vs %zu)\n", driverId,
+                     notesAfter, notesBefore);
+        return 1;
+      }
+      if (keyAfter != edited.tracks[0].events[0].key && keyAfter != keyBefore + 1 && keyAfter != keyBefore - 1) {
+        std::fprintf(stderr, "FAIL: %s edited export lost the edit (first key %d from %d)\n", driverId,
+                     keyAfter, keyBefore);
+        return 1;
+      }
+      std::printf("PASS: %s writer (unedited byte-identical, edited notes %zu->%zu, PC=$%04X)\n", driverId,
+                  notesBefore, notesAfter, decoded.value.probe.loadSongAram);
     }
   }
 

@@ -1372,6 +1372,9 @@ class MainWindow : public QMainWindow {
   // back to the new re-encoder), reopen the written file and report its note count / key. The verbatim path is
   // exercised separately by the unedited exports in the writer tests.
   QString suzukiEditedExportReportForCheck();
+  // THE LUFIA WRITER PROOF (docs/189 189.10.2): edit a note, export through the lufia1/lufia2 driver (the real writer
+  // that replaces the old pending stub), reopen the file and report its note count / key.
+  QString lufiaEditedExportReportForCheck();
   // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
   // Lufia (Neverland SPC700) document.
   QString lufiaHubProjectionReportForCheck();

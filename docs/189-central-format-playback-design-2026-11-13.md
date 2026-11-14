@@ -1456,6 +1456,35 @@ measured there and named: SMRPG `101 Happy Adventure` is TOO LARGE for the unrol
 free above the header) and the writer REFUSES BY NAME rather than truncating; the fitting `103 In the Flower Garden` is
 the proven fixture.
 
+
+**THE LUFIA WRITER IS LIVE (2026-11-15, the last source-byte writer family).** New `lufia_spc_encode.{h,cpp}` and real
+`lufia1`/`lufia2` output drivers replace the pending stubs:
+- **UNEDITED = the native anchor:** the base snapshot is decoded and compared STRUCTURALLY with the landed model the
+  caller supplies; when they are the same song the export is the base's own snapshot bytes (title aside), so the
+  byte-exact anchor is preserved for this family too.
+- **EDITED = a measured Neverland re-encode:** base header bytes and the instrument/percussion/FIR/sample tables are kept;
+  the eight playlist pointers are rewritten (absolute on Lufia 1, RELATIVE TO THE HEADER on Lufia 2); each track is one
+  linear section ending `$FD` with a `BE16 section + $FF` playlist; notes/rests use the 4-byte `note,dur,gate,vel` form
+  and commands keep their source opcode + measured operand width; section/loop tokens are not re-emitted (the model's
+  events are written unrolled) and the report SAYS so; data is bounded below the instrument table (`$6100`) / first DIR
+  sample; the PC resumes at the **MEASURED load-song routine** from `probe.loadSongAram` (`$16C3`, the one `-$12`-shifted
+  fixture `$16B1`, or `$356E`).
+- **A REAL LUFIA 2 LAW THE CORE TEST CAUGHT:** the playlist's SECTION pointers are relative on Lufia 2 as well (the
+  decoder adds the header). Writing absolute addresses there made a 119-note song decode as 3366 notes; fixed to
+  `section - header`, after which the round-trip is exact.
+- **Measured:** core test (`lufia_spc`) — L1 unedited byte-identical, edited 1399→1399 notes, PC `$16C3`; L2 unedited
+  byte-identical, edited 119→119 notes, PC `$356E`. End-to-end gate (new B0z checks, gate now 116/116): `lufia1`
+  `exported=1 notes=1399/1399 first-key=53 (edited from 52) key-advanced=1`; `lufia2`
+  `exported=1 notes=119/119 first-key=49 (edited from 48) key-advanced=1`. NAMED: hardware start is not oracle-verified
+  here; loops are written unrolled.
+
+## 189.12 The writer-map state after this round
+
+Every source-byte family now has a same-driver edited export: PS1 (FF7/8/9) bakes the hub realization with named
+approximations; V3/SD2 re-encodes (1032-note round-trip); Suzuki/SD3/SMRPG re-encodes with a measured start section; and
+Lufia/Lufia II re-encode with the measured load-song entry and the L2 relative-pointer law. The unedited byte-exact native
+anchor is preserved for every one of them (verbatim-first path), and every limitation is named in its export report.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

@@ -7141,6 +7141,78 @@ QString MainWindow::sd2ProfileReadinessReportForCheck() {
       .arg(QString::fromStdString(probe.reason).left(120));
 }
 
+QString MainWindow::lufiaEditedExportReportForCheck() {
+  if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
+  if (driverId_ != "lufia1" && driverId_ != "lufia2") {
+    return QStringLiteral("lufia-edited-export: this session is not a Lufia document (driver ") +
+           QString::fromStdString(driverId_) + QStringLiteral(")");
+  }
+  const std::string driver = driverId_;
+  const auto firstNoteKey = [this]() {
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) return event.key;
+      }
+    }
+    return -1;
+  };
+  const auto countNotes = [this]() {
+    std::size_t count = 0;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++count;
+      }
+    }
+    return count;
+  };
+  const std::size_t notesBefore = countNotes();
+  const int firstKey = firstNoteKey();
+  if (firstKey < 0) return QStringLiteral("lufia-edited-export: no note to transpose");
+  // The edit reaches the landed model AND the prepared copy (applyModelChange), the same rule as the Suzuki proof.
+  bool edited = false;
+  for (auto& track : seq_.tracks) {
+    for (auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      event.key = event.key < 127 ? event.key + 1 : event.key - 1;
+      edited = true;
+      break;
+    }
+    if (edited) break;
+  }
+  if (!edited) return QStringLiteral("lufia-edited-export: no note to transpose");
+  applyModelChange("Gate: Lufia transpose first note");
+  const QString folder = QDir::currentPath() + QStringLiteral("/scratch/hub-rework");
+  if (!QDir().mkpath(folder)) return QStringLiteral("lufia-edited-export: scratch is not writable");
+  const QString path =
+      folder + QStringLiteral("/lufia-edited-export-") + QString::fromStdString(driver) + QStringLiteral(".spc");
+  QString error;
+  const bool exported = exportSpcWithOutputDriver(QString::fromStdString(driver), path, &error);
+  if (!exported) return QStringLiteral("lufia-edited-export: export FAILED - ") + error;
+  QString reopenError;
+  if (!openSong(path, &reopenError)) {
+    return QStringLiteral("lufia-edited-export: the written file does not reopen - ") + reopenError;
+  }
+  std::size_t notesAfter = 0;
+  int decodedFirstKey = -1;
+  for (const auto& track : seq_.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      if (decodedFirstKey < 0) decodedFirstKey = event.key;
+      ++notesAfter;
+    }
+  }
+  const bool advanced = decodedFirstKey == firstKey + 1 || decodedFirstKey == firstKey - 1;
+  return QStringLiteral("lufia-edited-export: driver=%1 exported=1 notes=%2/%3 first-key=%4 (edited from %5) "
+                        "key-advanced=%6 driver-after=%7")
+      .arg(QString::fromStdString(driver))
+      .arg(static_cast<qulonglong>(notesAfter))
+      .arg(static_cast<qulonglong>(notesBefore))
+      .arg(decodedFirstKey)
+      .arg(firstKey)
+      .arg(advanced ? 1 : 0)
+      .arg(QString::fromStdString(driverId_));
+}
+
 QString MainWindow::suzukiEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "sd3" && driverId_ != "smrpg") {
@@ -9740,9 +9812,11 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   // THE LANDED DECODE FOR THE SOURCE-DIALECT RE-ENCODERS (docs/189): the verbatim SPC writers fingerprint the PREPARED
   // model above, but an edited sd2/sd3/smrpg song falls back to a re-encoder that must write the ORIGINAL vocabulary.
   // Carrying both is what makes the fallback encode the document the user edited instead of the bridged copy.
-  const bool sameSystemSourceByteWriter = (targetId == "sd2" || targetId == "sd3" || targetId == "smrpg") &&
-                                          (driverId_ == targetId ||
-                                           akseq::config::preferredOutputTargetForSource(driverId_) == targetId);
+  const bool sameSystemSourceByteWriter =
+      (targetId == "sd2" || targetId == "sd3" || targetId == "smrpg" || targetId == "lufia1" ||
+       targetId == "lufia2") &&
+      (driverId_ == targetId ||
+       akseq::config::preferredOutputTargetForSource(driverId_) == targetId);
   if (sameSystemSourceByteWriter) request.sourceByteSequence = &seq_;
   request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the

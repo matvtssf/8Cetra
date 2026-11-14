@@ -28,6 +28,7 @@
 #include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
 #include "akseq/codec/snes/suzuki_spc_encode.h"
+#include "akseq/codec/snes/lufia_spc_encode.h"
 #include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
@@ -1373,13 +1374,69 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
   config::AkaoVersion version_;
 };
 
+// THE LUFIA WRITER (docs/179, docs/189 189.10.2): the same verbatim-first/re-encode contract as the SD2 and Suzuki
+// writers, implemented by `exportLufiaSpc` (byte-identical for an unedited song; a measured Neverland re-encode for an
+// edited one). The landed source-byte model is taken from `OutputRequest::sourceByteSequence` when the shell carries it.
+class LufiaOutputDriver final : public OutputDriver {
+ public:
+  LufiaOutputDriver(const char* id, config::AkaoVersion version) : id_(id), version_(version) {}
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return version_; }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return request.sequence != nullptr && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    OutputResult result;
+    if (request.sequence == nullptr) {
+      const std::string reason = std::string(id_) + " output: no song model was supplied";
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result), .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    if (request.driverBase.empty()) {
+      const std::string reason = std::string(id_) + " output: no unedited driver-base snapshot was supplied";
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result), .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    const codec::akao::Sequence& model =
+        request.sourceByteSequence != nullptr ? *request.sourceByteSequence : *request.sequence;
+    codec::snes::SpcExportOptions options;
+    options.title = request.title;
+    auto exported = codec::snes::exportLufiaSpc(id_, model, request.driverBase, options);
+    if (!exported.ok()) {
+      result.report.diagnostics.push_back(std::string(id_) + " output: " + exported.error.detail);
+      return {.value = std::move(result), .error = exported.error};
+    }
+    result.form = OutputForm::SpcSnapshot;
+    result.bytes = std::move(exported.value.spc);
+    result.report.converted += exported.value.eventsWritten;
+    result.report.dropped += exported.value.droppedEvents;
+    for (std::string& line : exported.value.diagnostics) {
+      result.report.diagnostics.push_back(std::move(line));
+    }
+    result.report.diagnostics.push_back(
+        std::string(id_) + " snapshot: " + std::to_string(exported.value.tracksWritten) + " track(s), " +
+        std::to_string(exported.value.notesWritten) + " note(s), " + std::to_string(result.bytes.size()) +
+        " byte(s), " +
+        (exported.value.diagnostics.empty() || exported.value.diagnostics.front().find("UNEDITED") == std::string::npos
+             ? std::string("RE-ENCODED from the edited landed model (the base's driver, tables and samples are kept)")
+             : std::string("built on the user's own unedited snapshot (driver, tables and samples kept)")));
+    return {.value = std::move(result), .error = {}};
+  }
+
+ private:
+  const char* id_;
+  config::AkaoVersion version_;
+};
+
 const Sd2SuzukiOutputDriver kSd2Output{"sd2", config::AkaoVersion::SnesV3};
 const Sd2SuzukiOutputDriver kSd3Output{"sd3", config::AkaoVersion::SuzukiSnes};
 const Sd2SuzukiOutputDriver kSmrpgOutput{"smrpg", config::AkaoVersion::SuzukiSnes};
-const PendingSnesOutputDriver kLufia1Output{"lufia1", "Lufia & the Fortress of Doom",
-                                            config::AkaoVersion::LufiaSnes};
-const PendingSnesOutputDriver kLufia2Output{"lufia2", "Lufia II: Rise of the Sinistrals",
-                                            config::AkaoVersion::LufiaSnes};
+const LufiaOutputDriver kLufia1Output{"lufia1", config::AkaoVersion::LufiaSnes};
+const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 
 }  // namespace
 

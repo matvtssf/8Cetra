@@ -253,6 +253,16 @@ int main(int argc, char** argv) {
                     (contains(lufiaReport, "note(s) started") && !contains(lufiaReport, " 0 note(s) started")),
                 "B0z: the Lufia session's S-DSP engine actually renders (DIR samples + notes started)",
                 lufiaReport.toStdString());
+          // THE LUFIA WRITER (docs/189 189.10.2): the lufia1/lufia2 output drivers are REAL writers now, not pending
+          // stubs - an edited song exports and re-opens with the same note count and the edit applied.
+          const QString lufiaExport = window.lufiaEditedExportReportForCheck();
+          std::printf("  B0z lufia export: %s\n", qPrintable(lufiaExport));
+          check(contains(lufiaExport, "exported=1") && contains(lufiaExport, "key-advanced=1") &&
+                    !contains(lufiaExport, "notes=0/") &&
+                    contains(lufiaExport, ("driver=" + std::string("lufia1")).c_str()),
+                "B0z: an edited Lufia song exports through its own writer, re-decodes with the same note count and "
+                "the edit applied",
+                lufiaExport.toStdString());
         }
       } else {
         std::printf("  B0z SKIP: no Lufia fixture\n");
@@ -268,6 +278,15 @@ int main(int argc, char** argv) {
           std::printf("  B0z lufia II hub: %s\n", qPrintable(lufia2Report));
           check(contains(lufia2Report, "projected=1") && !contains(lufia2Report, "notes=0"),
                 "B0z: a Lufia II document projects into the hub too", lufia2Report.toStdString());
+          // THE LUFIA 2 WRITER PATH: the other Neverland version has RELATIVE playlist pointers, so it is proven
+          // separately (the L2 law the core round-trip caught: section pointers are relative too).
+          const QString lufia2Export = window.lufiaEditedExportReportForCheck();
+          std::printf("  B0z lufia II export: %s\n", qPrintable(lufia2Export));
+          check(contains(lufia2Export, "exported=1") && contains(lufia2Export, "key-advanced=1") &&
+                    !contains(lufia2Export, "notes=0/") &&
+                    contains(lufia2Export, ("driver=" + std::string("lufia2")).c_str()),
+                "B0z: an edited Lufia II song exports through its own writer and the edit is applied",
+                lufia2Export.toStdString());
         }
       } else {
         std::printf("  B0z SKIP: no Lufia II fixture\n");
