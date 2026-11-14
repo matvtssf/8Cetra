@@ -1627,10 +1627,22 @@ software mixer; 6 bank sample(s) decoded, 495/495 planned note(s) resolve; no re
 planned notes resolve; notes start; no sample missing; audio audible and bounded; `soundingVoiceCount`/`voiceView` report
 the voice; the render is bit-identical twice. Gate **PASS 121 checks**.
 
-**REMAINING P5:** the N64 RSP renderer is BLOCKED ON SHARED FILES (another active agent claims `core/src/codec/n64/
-n64_bank.cpp` and the codec/n64 sources the native VADPCM material build must extend; the board forbids editing a claimed
-file), and the native SPU2 renderer is not built - the SPU2 profile keeps the Player path it has always had. Both are
-named, not silently skipped.
+**REMAINING P5, WITH THE REASONS.** Two items remain, and neither is silently skipped:
+
+* **N64 RSP renderer - BLOCKED ON SHARED FILES.** The native VADPCM material build must extend `N64BankBuild` in
+  `core/src/codec/n64/n64_bank.cpp` (the build currently DECODES each VADPCM sample and re-encodes it to PSX ADPCM, then
+  drops the source payload/book/loop). That file, and the codec/n64 sources around it, are claimed by another ACTIVE agent
+  row on `AGENT_CHECKIN.md`; AGENTS section 11 forbids editing a claimed file. The plan is recorded for when the claim
+  clears: keep the native payload+book+loop on the build result, add `play::N64Renderer` (per-ABI note pools, VADPCM
+  decode, the AL aux bus through `play::N64Reverb`), wire it at `buildSdspEngine` like the NES/software-mixer branches, and
+  activate through `sessionPlaybackProfileFor` with declared-vs-running honesty. Nothing in this build claims it works.
+* **Native SPU2 renderer - NOT FEASIBLE AS A CLAIMED-NATIVE INCREMENT YET.** The tree HAS the measured SPU2 reverb unit
+  (`chip/spu2_reverb.h`, a PCSX2 port with per-core configs, used by `Player` for SPU2-profile sessions) and the FFX
+  profile declares PS2 SPU2. What it does NOT have is a MEASURED SPU2 voice core: the SPU2's own ADSR modes, rate tables
+  and per-voice volume behaviour are not modelled anywhere in this tree (the PS1 SPU's are, in `chip/spu_adsr.h`). A
+  renderer that reused the PS1 voice law and called itself SPU2 would be exactly the silent relabel D189-6 forbids, so
+  this item waits for that measurement rather than shipping a false claim. The declared-vs-running surfaces keep printing
+  what actually runs.
 
 ## 189.8 Files / insertion points
 
@@ -1709,8 +1721,8 @@ and writer halves of the commission (A, B, C) are NOT migrated, and this documen
 | **E** hub-authoritative persistence | **DONE: HUB0 is written from the carrier and adopted back; SPC0 keeps the S-DSP material** | `.8CT` HUB0 is WRITTEN FROM the session hub carrier and adopted back on load, then RECONCILED against the document projection (agreement stated, DIVERGENCE named with both counts). The optional `SPC0` chunk carries the S-DSP source snapshot, so a saved S-DSP project re-opens with its ARAM/DIR/DSP material and its same-driver export base (measured: snapshot=66156 dir=1 plan-from-hub=1 divergence=1), and the saved OUTPUT TARGET is applied before playback loads. `--selftest-project` pins HUB0 and SPC0 round trips plus the adopted-session assertions; `project_roundtrip` 17/17. Hub-first EDITED EXPORT is now live (see C). |
 | **F** coverage / HUB0 refusals | **PARTIAL, shipped part is real** | `hub::projectDocument` is the one dispatch; Lufia projects through its own adapter (both revisions, gate-asserted); n64/midi/it/ffx/psx-non-akao regenerate or refuse by name (hub_chunk/n64_playback gates). NEW 2026-11-14: the writer contract is measured — 19 writers registered, every one catalogued and declaring a documented engine (psx 3, spu2 1, s-dsp 13, nes 0, n64 1, software 1), with FF7's allocation TODO named. Remaining: the per-writer hub projection/refusal table lands with C's writer step (and **no writer declares the NES APU engine yet** — P5). |
 | **G** docs contradictions | **DONE in this window** | docs/158 §158.9; docs/185's moved home (`library/drivers/README.md`) §185.1/§185.5 now distinguish DECISION from SHIPPED state; `python tools/check_driver_kit.py` → OK; docs/README 189 row + STATE true. |
-| **H** verification bar | **MET except one pre-existing red (full ctest CLEAN 251/252 at HEAD 0a4cd158; suite-only flake documented)** | Full ctest **251/252** re-run after the hub-realization/echo/export increments — the only red is `driver_fit` (docs/175 item 5, pre-existing and unrelated); `gate_song_info` **118/118**; `hub_planner` **239/239**; `project_roundtrip` **17/17**; `selftests_all` **20/20**; `--ui-strings` PASS en+ja; zero `ui/` warnings. Earlier in the session a first full run after the locale additions showed `loc_catalog` red because that TEST BINARY was stale against the regenerated catalog (`table 2080 vs en 2084`); a full rebuild fixed it — recorded because a stale-binary red must be diagnosed, not waved away. Screenshots taken AND looked at (ARAM/Song Info panes, packaged exe on SMRPG/FF4/CT, the hub row in both locales). |
-| **I** ship | **DONE (latest package verified)** | `dist\8Cetra-0a4cd158-win64.zip` SHA256 `BE5CE0CA…B7B38C5`; every increment this session was packaged and the PACKAGED exe verified (hub carrier via `--selftest-n64`, HUB0/SPC0 authority via `--selftest-project`, ui-strings PASS en+ja, zero ui warnings). Earlier packaged builds were verified on the SMRPG/FF4/CT panes and the hub row was screenshotted and LOOKED AT in both locales. |
+| **H** verification bar | **MET except one pre-existing red (full ctest CLEAN 251/252 at HEAD 0a4cd158; suite-only flake documented)** | Full ctest **251/252** re-run after the hub-realization/echo/export increments — the only red is `driver_fit` (docs/175 item 5, pre-existing and unrelated); `gate_song_info` **121/121**; `hub_planner` **239/239**; `project_roundtrip` **17/17**; `selftests_all` **20/20**; `--ui-strings` PASS en+ja; zero `ui/` warnings. Earlier in the session a first full run after the locale additions showed `loc_catalog` red because that TEST BINARY was stale against the regenerated catalog (`table 2080 vs en 2084`); a full rebuild fixed it — recorded because a stale-binary red must be diagnosed, not waved away. Screenshots taken AND looked at (ARAM/Song Info panes, packaged exe on SMRPG/FF4/CT, the hub row in both locales). |
+| **I** ship | **DONE (latest package verified)** | `dist\8Cetra-7d33ff7c-win64.zip` SHA256 `129A82F9…29BE3`; every increment this session was packaged and the PACKAGED exe verified (hub carrier via `--selftest-n64`, HUB0/SPC0 authority via `--selftest-project`, ui-strings PASS en+ja, zero ui warnings). Earlier packaged builds were verified on the SMRPG/FF4/CT panes and the hub row was screenshotted and LOOKED AT in both locales. |
 
 **Phases:** P0 (a–c), P1, P2a–P2e, P3a–P3c (engine: voices, echo/pan/release/steal, measured envelope, DIR reader, VU, loop, ring-out, Gaussian, PMON, noise), P4 (Renderer boundary + all S-DSP families + named refusals) are landed and verified. The hub-first WRITER half is landed for the PS1 targets (hub realization consumed by both export routes, with named approximations for typed lanes/envelope/echo and the counted loop), and HUB0/SPC0 persistence is done. Remaining: the SD2/Suzuki source-byte re-encoder (Phase C), infinite/whole-song loop realization, the remaining editor gestures (effect ADD through the hub, value edits inside a lane, undo recording hub state), and P5 engines (NES APU / N64 RSP / software mixer / native SPU2) behind `play::Renderer`.
 
