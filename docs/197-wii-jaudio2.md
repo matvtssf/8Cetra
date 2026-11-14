@@ -83,3 +83,20 @@ $env:AKSEQ_MM9_APP_DIR='C:\AI_Work\Akao_Sequencer\gc\mm9\Mega Man 9 (USA) (WiiWa
 ```
 `mm9_rseq` 161 synthetic + 189 oracle checks; `mm9_bank` synthetic + real bank/WAV/SF2 checks; `mm9_import`
 checks the folder -> BRSAR -> hub -> GC engine chain. Without fixture env vars each exits 3 = CTest SKIP.
+
+
+---
+
+## 197.8 Build / packaged verification (2026-11-14)
+
+- Package: `dist/8Cetra-b35c368f-win64.zip`, SHA256
+  `98EA4E130DB67D72F5CC8E91DE9CB473539CEB3E3B1FF327FB6A999AAFA3DCB2`.
+- Packaged route: `8Cetra.exe --gc-set "<extracted folder>" --gc-song 0` lists **132** documents; the report says
+  `bank: Wii JAudio2 BGM bank (RBNK, 72 waves, 19 programs)` and the track rows read `Wii program 2` /
+  `Wii drum kit (program 0)`.
+- Packaged engine: `declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, **117/117 notes resolve**,
+  72 native PCM samples for `SEQ_STAGESELECT_S1` (2 tracks, 142 BPM, 6,528 ticks, 00:28.60).
+- Tests: `mm9_rseq` (161 synthetic + 189 oracle checks), `mm9_bank`, `mm9_import` (folder -> BRSAR -> hub -> GC DSP,
+  including an audible-render assertion); `gate_ui`, `gate_song_info`, `loc_catalog`, `wad_codec`, `driver_registry`,
+  `gc_codec`, `gc_driver`, `gc_engine` pass. Without fixture env vars the MM9 tests SKIP (exit 3). Full ctest not run.
+- The extracted `.app` files are the user's local data and are not committed or packaged.
