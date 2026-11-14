@@ -532,6 +532,84 @@ int main() {
     }
     check("spu2 mixer: the render is deterministic twice", identical ? "identical" : "differs", "identical");
   }
+  // ---- THE ENGINE APPLIES A DECAY ENVELOPE (the mechanism FF4's GAIN decay now uses, docs/189 189.21): a synthetic plan
+  // with one long note and an envelope lane (instant attack, decay to 10% over 0.4 s) must render a strongly falling RMS.
+  // A whole-song RMS cannot prove this (new notes raise it), which is why this is the deterministic pin.
+  {
+    using namespace akseq;
+    play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 48;
+    plan.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});  // 48 ticks = 0.5 s
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.endTick = 48;
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 48;
+    note.pitch = 60.0;
+    note.velocity = 1.0;
+    note.instrumentId = "psx:art:0";
+    track.notes.push_back(note);
+    hub::HubAdsrLane lane;
+    lane.tick = 0;
+    lane.attackSeconds = 0.0;
+    lane.decaySeconds = 0.4;
+    lane.sustainLevel = 0.1;
+    lane.releaseSeconds = 0.008;
+    track.envelopes.push_back(lane);
+    plan.tracks.push_back(track);
+    hub::HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    hub::HubRegion region;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    plan.instruments.push_back(instrument);
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "brr";
+    sample.sampleRate = 32000;
+    sample.rootKey = 60;
+    plan.samples.push_back(sample);
+    std::vector<std::int16_t> pcm(1024);
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
+      const double phase = 2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(i) / 32000.0;
+      pcm[i] = static_cast<std::int16_t>(12000.0 * std::sin(phase));
+    }
+    // THE S-DSP ENGINE'S MATERIAL IS BRR (not PSX ADPCM - a wrong-codec source decodes to near-silence, which this test
+    // itself caught on its first run).
+    const play::BrrEncodeResult stream = play::encodeBrr(pcm, 0, true);
+    const std::vector<std::uint8_t> blocks = stream.blocks;
+    play::SdspSampleSource source;
+    source.brr = std::span<const std::uint8_t>(blocks);
+    source.looped = stream.looped;
+    source.loopBlock = stream.loopBlock;
+    play::SdspEngineConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = 8;
+    config.masterVolume = 1.0;
+    config.samples.push_back(source);
+    play::SdspEngine engine;
+    std::string error;
+    const bool configured = engine.configure(config, plan, &error);
+    std::vector<float> left(19845, 0.0F), right(19845, 0.0F);  // 0.45 s
+    engine.render(left.data(), right.data(), left.size());
+    const auto rms = [&left](std::size_t from, std::size_t to) {
+      double sum = 0.0;
+      for (std::size_t i = from; i < to; ++i) sum += static_cast<double>(left[i]) * left[i];
+      return std::sqrt(sum / static_cast<double>(to - from));
+    };
+    const double early = rms(0, 4410);
+    const double late = rms(left.size() - 4410, left.size());
+    check("engine envelope: a decay lane configures", configured ? "ok" : error, "ok");
+    check("engine envelope: the 0.4 s decay is audible in the PCM",
+          early > 0.01 && late < early * 0.5
+              ? "decayed"
+              : ("flat(" + std::to_string(early) + "/" + std::to_string(late) + ")"),
+          "decayed");
+  }
+
   std::printf("\n----------------------------------------\n");
   std::printf("utility tests: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
