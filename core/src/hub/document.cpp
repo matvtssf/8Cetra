@@ -110,6 +110,10 @@ DocumentProjectionResult projectDocument(const codec::akao::Sequence& sequence,
       result.projected = true;
       return result;
     }
+    default:
+      // AN UNRECOGNISED SOURCE DRIVER IS REFUSED BY NAME, never half-projected (the dispatch contract test).
+      result.reason = "no hub adapter covers this source driver (unrecognised SourceDriver value)";
+      return result;
     case codec::akao::SourceDriver::Akao:
       break;
   }

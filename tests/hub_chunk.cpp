@@ -315,9 +315,16 @@ int main() {
 
     akseq::project::Project lufia = makeProject("lufia1");
     lufia.sequence.driver = akseq::codec::akao::SourceDriver::LufiaSnes;
-    const HubRegeneration refused = regenerateProjectHub(lufia);
-    check(!refused.ok && refused.reason.find("Lufia") != std::string::npos,
-          "refusal: a family with no hub adapter is refused by name (" + refused.reason + ")");
+    const HubRegeneration lufiaRegeneration = regenerateProjectHub(lufia);
+    // THE LUFIA ADAPTER LANDED (docs/189 189.10.2, 2026-11-15): a Lufia project now regenerates from its own adapter.
+    check(lufiaRegeneration.ok,
+          "lufia: a Lufia project regenerates through its hub adapter: " + lufiaRegeneration.reason);
+    // AND THE REFUSAL CONTRACT IS STILL TESTED with an UNRECOGNISED source driver.
+    akseq::project::Project uncovered = makeProject("ff7");
+    uncovered.sequence.driver = static_cast<akseq::codec::akao::SourceDriver>(0x7F);
+    const HubRegeneration refused = regenerateProjectHub(uncovered);
+    check(!refused.ok && refused.reason.find("no hub adapter") != std::string::npos,
+          "refusal: an uncovered source driver is refused by name (" + refused.reason + ")");
 
     akseq::project::Project empty;
     empty.sourceDriver = "ff7";

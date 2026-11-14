@@ -359,8 +359,20 @@ int main() {
     lufia.driver = SourceDriver::LufiaSnes;
     const akseq::hub::DocumentProjectionResult lufiaDocument =
         akseq::hub::projectDocument(lufia, nullptr, lufiaOptions);
-    check(!lufiaDocument.projected && lufiaDocument.reason.find("Lufia") != std::string::npos,
-          "dispatch: an uncovered family is refused by name, not half-projected");
+    // THE LUFIA ADAPTER LANDED (docs/189 189.10.2, 2026-11-15): the family now projects through its OWN canonical
+    // events and the dialect-aware lane walk. The old assertion here said it was refused; that is no longer true.
+    check(lufiaDocument.projected &&
+              reportText(lufiaDocument).find("lufia projection") != std::string::npos,
+          "dispatch: a Lufia document routes to the Lufia adapter");
+    // AND THE REFUSAL CONTRACT IS STILL TESTED: an UNRECOGNISED source driver must be refused by name, not
+    // half-projected. This is the case the old Lufia assertion really covered.
+    Sequence uncovered;
+    uncovered.driver = static_cast<SourceDriver>(0x7F);
+    const akseq::hub::DocumentProjectionResult uncoveredDocument =
+        akseq::hub::projectDocument(uncovered, nullptr, options);
+    check(!uncoveredDocument.projected &&
+              uncoveredDocument.reason.find("no hub adapter") != std::string::npos,
+          "dispatch: an uncovered source driver is refused by name, not half-projected");
   }
 
   // ---- THE FIRST NATIVE S-DSP RENDERER SLICE (docs/189 P3a) -------------------------------------
