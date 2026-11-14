@@ -1,0 +1,225 @@
+// Akao Sequencer — GameCube / Wii JAudio codec tests (GC1).
+//
+// Synthetic section (always runs, no game data): the measured container layouts and the BMS decoder on
+// hand-built bytes — Yaz0 literal streams and their refusals, both GameCube FST shapes, a synthetic TGC
+// with its measured 4-byte packing rule, a synthetic BMS with a loop back-edge and a comment label, and
+// the named refusals (unknown opcode, truncated gate, too-small image, empty span). Every check is the
+// kind that fails if the corresponding rule is dropped:
+//   * FST: reading the count from the wrong field, the parent from the wrong field, or the string table
+//     from the wrong base fails the synthetic tree;
+//   * TGC: forgetting the 4-byte alignment or the data start fails the synthetic extraction (and the real
+//     container's 120/120 magic-probe evidence lives in docs/194 §194.1);
+//   * BMS: a wrong operand width slips the decoder and fails the histogram/note assertions; a back-edge
+//     that is not treated as the loop fails hasLoop/loopStart; a missing NUL scan fails the label check.
+//
+// Fixture-gated section (docs/195 §8): when AKSEQ_GC_SHELL_ARC / AKSEQ_GC_TP_ARC name the user's extracted
+// sequence archives, the real corpora are decoded and the census numbers are asserted (shell 1/1 with
+// 2,733 notes; TP 166/168 with 95,855 notes and the two named failures). Without them the test returns 3 so
+// CTest reports SKIPPED — never a vacuous PASS (the previous SYNTHETIC checks must have passed first).
+
+#include "akseq/codec/gc/gc_bms.h"
+#include "akseq/codec/gc/gc_container.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using akseq::base::Code;
+using akseq::codec::gc::decodeBms;
+using akseq::codec::gc::decompressYaz0;
+using akseq::codec::gc::extractTgcFiles;
+using akseq::codec::gc::GcBmsSequence;
+using akseq::codec::gc::parseDiscFilesystem;
+using akseq::codec::gc::parseTgcHeader;
+using akseq::codec::gc::readRarc;
+
+int failures = 0;
+
+void check(bool condition, const char* what) {
+  if (!condition) {
+    std::printf("FAIL  %s\n", what);
+    ++failures;
+  }
+}
+
+void append32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+}
+
+std::vector<std::uint8_t> yaz0Literal(std::span<const std::uint8_t> payload) {
+  std::vector<std::uint8_t> out = {'Y', 'a', 'z', '0'};
+  append32(out, static_cast<std::uint32_t>(payload.size()));
+  out.insert(out.end(), 8, 0);
+  for (std::size_t at = 0; at < payload.size(); at += 8) {
+    out.push_back(0xFF);
+    for (std::size_t i = 0; i < 8 && at + i < payload.size(); ++i) out.push_back(payload[at + i]);
+  }
+  return out;
+}
+
+void checkBms() {
+  std::vector<std::uint8_t> bms;
+  bms.insert(bms.end(), {0xD8, 0x62, 0x00, 0x78, 0xD8, 0x63, 0xFF, 0xF4, 0xE0, 0x00, 0x96});
+  bms.push_back(0xFD);
+  for (const char* text = "A_LOOP_START"; *text != 0; ++text) bms.push_back(static_cast<std::uint8_t>(*text));
+  bms.push_back(0);
+  bms.insert(bms.end(), {0xC1, 0x00, 0x00, 0x00, 0x24, 0x80, 0x10, 0xC7, 0x00, 0x00, 0x00});
+  bms.insert(bms.end(), {0x3C, 0x00, 0x64, 0x10, 0x81, 0x80, 0x08, 0xFF});
+  const auto decoded = decodeBms(bms);
+  check(decoded.ok(), "synthetic BMS decodes");
+  if (!decoded.ok()) return;
+  const GcBmsSequence& seq = decoded.value;
+  check(seq.timebase == 120, "timebase register 0x62 = 120");
+  check(seq.transpose == -12, "transpose register 0x63 = -12");
+  check(seq.tempos.size() == 1 && seq.tempos[0] == 150, "tempo 0xE0 = 150 BPM");
+  check(seq.labels.size() == 1 && seq.labels[0] == "A_LOOP_START", "0xFD comment label captured");
+  check(seq.hasLoop && seq.loopStartOffset == 0 && seq.loopEndOffset == 0x20, "loop is the C7 back-edge");
+  check(seq.tracks.size() == 1 && seq.tracks[0].id == 0 && seq.tracks[0].start == 0x24, "0xC1 opened track");
+  check(seq.notes.size() == 1 && seq.notes[0].pitch == 60 && seq.notes[0].velocity == 100 &&
+            seq.notes[0].gateTicks == 16 && seq.notes[0].hasGate,
+        "note pitch/velocity/gate fields");
+  check(seq.opcodeCounts[0x3C] == 1 && seq.opcodeCounts[0x81] == 1, "opcode histogram");
+  const std::vector<std::uint8_t> unknown = {0x90, 0x00};
+  const auto refused = decodeBms(unknown);
+  check(!refused.ok() && refused.error.code == Code::UnknownOpcode, "unobserved opcode is a named refusal");
+  const std::vector<std::uint8_t> truncatedGate = {0x3C, 0x00, 0x64, 0x80};
+  const auto gateRefused = decodeBms(truncatedGate);
+  check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
+}
+
+void checkContainers() {
+  const std::vector<std::uint8_t> payload = {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'};
+  const auto inflated = decompressYaz0(yaz0Literal(payload));
+  check(inflated.ok() && inflated.value == payload, "Yaz0 literal stream round trip");
+  check(!decompressYaz0({}).ok(), "Yaz0 refuses an empty span");
+
+  std::vector<std::uint8_t> image(0x500, 0);
+  image[0x1C] = 0xC2;
+  image[0x1D] = 0x33;
+  image[0x1E] = 0x9F;
+  image[0x1F] = 0x3D;
+  const auto put = [&image](std::size_t at, std::uint32_t value) {
+    image[at] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+    image[at + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    image[at + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    image[at + 3] = static_cast<std::uint8_t>(value & 0xFFu);
+  };
+  put(0x424, 0x100);
+  put(0x428, 0x100);
+  put(0x100, 0x01000000);
+  put(0x104, 0x00000000);
+  put(0x108, 0x00000002);
+  put(0x10C, 0x00000000);
+  put(0x110, 0x00000200);
+  put(0x114, 0x00000004);
+  std::memcpy(&image[0x118], "x.bin", 6);
+  std::memcpy(&image[0x200], "data", 4);
+  const auto tree = parseDiscFilesystem(image);
+  check(tree.ok() && tree.value.size() == 1 && tree.value[0].path == "x.bin" && tree.value[0].size == 4,
+        "headerless GameCube FST");
+  check(!parseDiscFilesystem(std::span<const std::uint8_t>(image.data(), 0x10)).ok(), "too-small disc refused");
+
+  std::vector<std::uint8_t> tgc(0x110008, 0);
+  const auto putTgc = [&tgc](std::size_t at, std::uint32_t value) {
+    tgc[at] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+    tgc[at + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    tgc[at + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    tgc[at + 3] = static_cast<std::uint8_t>(value & 0xFFu);
+  };
+  putTgc(0x00, 0xAE0F38A2);
+  putTgc(0x08, 0x00008000);
+  putTgc(0x0C, 0x00100000);
+  putTgc(0x10, 0x00108000);
+  putTgc(0x14, 0x00000100);
+  putTgc(0x1C, 0x00114640);
+  putTgc(0x24, 0x00110000);
+  putTgc(0x34, 0x00001000);
+  putTgc(0x801C, 0xC2339F3D);
+  std::memcpy(&tgc[0x8000], "GZLE01", 6);
+  putTgc(0x108000, 0x01000000);
+  putTgc(0x108004, 0x00000000);
+  putTgc(0x108008, 0x00000002);
+  putTgc(0x10800C, 0x00000000);
+  putTgc(0x108010, 0x00001000);
+  putTgc(0x108014, 0x00000004);
+  std::memcpy(&tgc[0x108018], "x.bin", 6);
+  std::memcpy(&tgc[0x110000], "TGC!", 4);
+  const auto header = parseTgcHeader(tgc);
+  check(header.ok() && header.value.gameId == "GZLE01" && header.value.dataStart == 0x110000, "TGC header");
+  const auto files = extractTgcFiles(tgc);
+  check(files.ok() && files.value.size() == 1 && files.value[0].path == "x.bin" &&
+            std::memcmp(files.value[0].bytes.data(), "TGC!", 4) == 0,
+        "TGC extraction with the 4-byte packing rule");
+}
+
+std::vector<std::uint8_t> readFile(const char* path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+int checkCorpus() {
+  const char* shellPath = std::getenv("AKSEQ_GC_SHELL_ARC");
+  const char* tpPath = std::getenv("AKSEQ_GC_TP_ARC");
+  if (shellPath == nullptr || tpPath == nullptr) {
+    std::printf("SKIP  fixture-gated corpus section (set AKSEQ_GC_SHELL_ARC and AKSEQ_GC_TP_ARC)\n");
+    return 3;
+  }
+  const auto shell = readFile(shellPath);
+  const auto shellMembers = readRarc(shell);
+  check(shellMembers.ok() && shellMembers.value.size() == 1, "shell archive yields one sequence");
+  if (shellMembers.ok() && shellMembers.value.size() == 1) {
+    const auto decoded = decodeBms(shellMembers.value[0].bytes);
+    check(decoded.ok(), "shell sequence decodes");
+    if (decoded.ok()) {
+      check(decoded.value.notes.size() == 2733, "shell census: 2733 notes");
+      check(decoded.value.timebase == 120 && decoded.value.transpose == -12, "shell state registers");
+      check(decoded.value.hasLoop, "shell loop back-edge");
+    }
+  }
+  const auto tp = readFile(tpPath);
+  const auto tpMembers = readRarc(tp);
+  check(tpMembers.ok() && tpMembers.value.size() == 168, "TP archive yields 168 documents");
+  if (tpMembers.ok()) {
+    std::size_t clean = 0;
+    std::size_t notes = 0;
+    std::vector<std::string> failed;
+    for (const auto& member : tpMembers.value) {
+      const auto decoded = decodeBms(member.bytes);
+      if (decoded.ok()) {
+        ++clean;
+        notes += decoded.value.notes.size();
+      } else {
+        failed.push_back(member.path + " " + decoded.error.detail);
+      }
+    }
+    check(clean == 166, "TP census: 166/168 decode (docs/194 §194.4)");
+    check(notes == 95855, "TP census: 95,855 notes in the clean documents");
+    check(failed.size() == 2, "TP census: exactly two named failures");
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main() {
+  checkContainers();
+  checkBms();
+  const int corpus = checkCorpus();
+  if (failures != 0) {
+    std::printf("%d FAILURE(S)\n", failures);
+    return 1;
+  }
+  std::printf("all checks passed\n");
+  return corpus;
+}

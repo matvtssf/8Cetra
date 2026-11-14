@@ -128,11 +128,11 @@ Command: `python tools/gc_jaudio_probe.py census <archive-or-directory>`.
 
 | corpus | documents | decoded clean | unique notes | failures |
 |---|---|---|---|---|
-| TP `Z2SoundSeqs.arc` | 168 | **166** | **95,859** | `e_variant` (`unknown 0x90` @0x2E), `tobikusa` (`unknown 0x93` @0x161) — both are segments reached through a conditional path; they wait on the condition/register laws (§194.8) |
+| TP `Z2SoundSeqs.arc` | 168 | **166** | **95,855** | `e_variant` (`unknown 0x90` @0x2E), `tobikusa` (`unknown 0x93` @0x161) — both are segments reached through a conditional path; they wait on the condition/register laws (§194.8) |
 | shell `ZeldaPakSeqs.arc` | 1 | **1** | 2,733 | none |
 | WW demo `Seqs/` (JAS v1) | 93 | 27 (with the v2 table, expected) | 6,913 | the v1 command set differs; its own round (§194.8) |
 
-The earlier 161/168 / 183,312-note figures from the first census were produced by the loop-following
+The 95,855 figure counts the notes of the 166 clean documents; the two failing documents' pre-failure prefixes (4 notes in `tobikusa`) are not counted, which is why the census total reads 95,859 when it includes them. The earlier 161/168 / 183,312-note figures from the first census were produced by the loop-following
 walker and are superseded: they double-counted notes on repeated loop passes and the 0xDC width bug cut
 several documents short. The pass criterion of the research protocol (S-IN-14) is "every document
 imports, or fails by name"; the two TP failures fail by document name and offset, and the open opcodes at

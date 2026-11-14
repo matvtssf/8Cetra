@@ -1,0 +1,158 @@
+# 195 — GameCube / Wii JAudio input driver — fact sheet (2026-11-14)
+
+Copied from `library/drivers/fact-sheet.md`; the design of record for the catalogue row, the report lines
+and the tests. Research: `docs/194-gamecube-jaudio-driver.md`. Evidence tags: `[V]` measured in this
+workspace, `[C]` community/other-implementation claim, `[?]` open. Nothing in the driver may default a
+`[?]` cell (S-13); a `[?]` in a **CB** row becomes a named refusal or a report line, and the catalogue row
+lands `Future`.
+
+## 0. Header
+
+| field | value |
+|---|---|
+| Family / music system | Nintendo GameCube / Wii JAudio (JAS / JAI): JKRArchive resources, BMS sequences, IBNK banks, WSYS wave systems, `.aw` ADPCM4 wave archives |
+| Driver id(s) | `gc` (input only) |
+| Direction | input |
+| Date and author | 2026-11-14, deepseek-flash:lead |
+| Kit version | Driver Kit v1 (2026-11-12) |
+| Proposed catalogue status | **`Future`** (no GameCube DSP renderer yet — the user's "we'll probably have to support the DSP but that seems like something we'd do later"; PSX fallback is the named engine, docs/189 D189-6) |
+| Research document | `docs/194-gamecube-jaudio-driver.md` |
+| This fact sheet | `docs/195-gamecube-jaudio-facts.md` |
+
+## 1. Identity and hardware
+
+| field | value | evidence |
+|---|---|---|
+| Stable id(s) | `gc` | `[V]` choice, mirrors the `n64`/`nds` precedent |
+| Game/system name | "GC" (the panes' short label); `driverSystemName` "GC/Wii JAudio" | `[V]` family measured on GZ2E01/PZLE01/PZLJ01/PZLP01/GZLE01 |
+| Release date (registry order) | 2001-09-14 (GameCube launch) | `[C]` |
+| `AkaoVersion` enumerator | new `AkaoVersion::JAudio = 47`, family `None` (not an AKAO version in either series) | `[V]` measured: it is Nintendo's own engine |
+| Channel allocation policy | `OneToOneWithReleaseAlternation` (JAS tracks are fixed-voice tracks; a re-triggered note on the same track supersedes; implementation claim `[C]`) | `[C]` libJAudio interpreter |
+| Hardware voices (`budget.channels`) | **[?]** (AX has a 16-voice mixing stage `[C]`; not measured). Until measured: the driver reports "GC voice budget not measured" and the playback profile falls back to the PSX engine's 24 | `[?]` |
+| Hardware sample RAM bytes (`budget.aramBytes`) | **[?]** (GameCube has no fixed sample ARAM; samples live in a main-RAM pool the driver sizes at boot) | `[?]` |
+| Track ceiling (`budget.maxTracks`) | **[?]** (BMS `openTrack` takes a byte track id; the engine's real track count was not measured; TP corpus uses far fewer than 16) | `[?]` |
+| Reverb/echo unit | **[?]** — JAS has a DSP reverb (`JaiRoom.tbl`/room table suggests presets); the law is not measured | `[?]` |
+| Legato mode / multisample instruments | multisample: yes (IBNK instruments have key-split `INST`/`PER2` tables) `[V]` shell bank measured; legato law `[?]` | `[V]`/`[?]` |
+| Chip label derivation | from the family (`AkaoVersion::JAudio`) → "GC" | `[V]` |
+
+## 2. Container, detection and input shape
+
+| field | value | evidence |
+|---|---|---|
+| `InputKind` | **`SetImage`** (a loader assembles the multi-file set; the N64 precedent) | `[V]` |
+| `canRead` predicate | the loader-built envelope's magic (`GCJ1`) at offset 0, plus a kind field; NO decode in `canRead` | planned `[V]` |
+| Detection order | after `n64` (different magic; no overlap) | `[V]` |
+| Load address / VMA | 0 (no load address; bytes are already the set) | `[V]` |
+| Companion needs | the whole set image: sequence file(s) + bank + wave archive + names table. The loader reads the disc image (`Audiores/Seqs/*`, `Audiores/Waves/*.aw`, `Audiores/Banks/*`) or an extracted directory | `[V]` |
+| "One document" | one BMS sequence (a catalogue row; `sourceSlot` = row index, `sourceSlotKind` = Music) | `[V]` |
+| Truncated/unresolved | named errors: `BadSignature`, `CorruptHeader` with byte offset; a sequence index out of range refuses by name (never falls back to row 0) | `[V]` |
+
+## 3. The evidence ledger (format facts)
+
+| # | fact | tag | source / offset / command |
+|---|---|---|---|
+| 1 | sequence header layout | `[V]` | a BMS file is pure bytecode: root track at offset 0, no file header (docs/194 §194.3; `tools/gc_jaudio_probe.py census`) |
+| 2 | opcode table (all opcodes with operand widths) | `[V]` | measured per docs/194 §194.3 + `tools/gc_jaudio_probe.py opcodes`; cross-checked `[C]` against libJAudio `Inter/JAISeq_*.cs`, accepted only where the corpus agrees |
+| 3 | note encoding (pitch/flags/velocity, gate) | `[V]` | opcode `< 0x80` = pitch; then flags, velocity; gate is MIDI VLQ when `flags & 7 == 0`; note-off `0x81..0x87` |
+| 4 | tempo law | `[V]` | `0xE0` s16 BPM; timebase register `0xD8 0x62` = 120 ticks/beat; transpose `0xD8 0x63`; measured 150 BPM in the shells' `zeldamain.bms` |
+| 5 | note sounding length / gate | `[V]` | the VLQ gate is the note length in ticks; note-off releases the track's voice. Tie/legato `[?]` |
+| 6 | loop encoding | `[V]`+`[C]` | a jump back-edge: unconditional `0xC7` or conditional `0xC4/0xC8` (`flags & 15` = condition, address = u24); TP sequences carry `A_LOOP_START` comment labels (`0xFD`); loop start = the back-edge target, loop end = the jump |
+| 7 | envelope/ADSR encoding | `[?]` | IBNK `INST`/`PER2` records hold envelopes; the seconds law is not measured → "GC envelopes not projected" report line |
+| 8 | pan/volume/expression | `[?]` | registers `0xB8`(u8)/`0xB9`(s16)/`0xD8`; parameter ids unmeasured → not projected |
+| 9 | modulation (vibrato/tremolo) | `[?]` | `0x94..0x9F` perf commands measured as widths only → not projected |
+| 10 | voice allocation | `[?]` | track/voice relation unmeasured (policy claim `[C]`) |
+| 11 | bank/sample layout, tuning, drums | `[V]` shells / `[?]` TP | shell BAA: `AA_<`, `bst`/`bstn` sound tables, `ws` WSYS section, `bnk` IBNK (`BANK`, `INST` stride 0x40, `PER2`), `.aw` = GC ADPCM4 9-byte frames, 44.1 kHz; TP `.aw` not yet opened |
+| 12 | sound-effect bank/table | `[V]` shells | BAA `bsc` (BSC `SC`) sequence collection: 32 tiny BMS SE sequences |
+| 13 | the game's own names | `[V]` shells/TP | BAA `bst`/`bstn` rows name sequences/streams (`JA_BGM_DUMMY`, `JA_STRM_TITLE`); TP names come from the RARC file names (`zeldasong.bms`, `dungeon.bms`, …) |
+
+## 4. Model mapping
+
+| model field | how it is filled | confidence |
+|---|---|---|
+| `Sequence` events | decoded BMS command stream converted to the canonical event model (tracks with tick-stamped events) | `[V]` for notes/waits/tempo/timebase/jumps; `[?]` for the `0xA0..0xAF` register family |
+| `duration` and `key` | pitch from the note opcode; duration from the VLQ gate; rest = wait with no note | `[V]` |
+| tracks | each `0xC1` openTrack becomes a model track (track id byte) | `[V]` |
+| bank / `AkaoBank` | IBNK programs + instruments + `.aw` samples, **transcoded ADPCM4 → PSX ADPCM** for the named PSX fallback engine | `[V]` format, transcode `[V]` (decoder validated this session) |
+| `bankLabel` | "GC JAudio bank (IBNK, N samples)" | `[V]` |
+| loop | from the measured back-edge; the label comment names it when present | `[V]` |
+| tempo points | `0xE0` events + `0xD8 0x62` timebase | `[V]` |
+| effect lanes | none projected in this increment; the driver reports which source commands it did not project | `[?]` |
+| hub projection | via `driver::attachHubProjection` (input→Hub); the imported song carries the transcode material so the PSX fallback sounds the real samples | `[V]` (docs/189) |
+| model extensions | `instrumentModel` from IBNK instruments with their names; `velocities` = the note's velocity byte (per-note velocity state) | `[V]` |
+
+## 5. Capability obligations (Part D)
+
+| IF the source carries… | does it? | what the driver does | standard |
+|---|---|---|---|
+| a name/tag table | yes (BAA sound table; RARC sequence names) | rows titled from the source's names; structural labels when absent | S-IN-02 |
+| a list of songs (disc) | yes | catalogue: every BMS in the sequence archive; SFX catalogue from the BSC collection when present | S-IN-05/06 |
+| a sound-effect bank | yes on the shells | `SongKind::SoundEffect` rows from BSC; TP has none exposed yet | S-IN-03 |
+| instruments/samples with identity | yes | `instrumentModel` from IBNK + `.aw`; names from the sound table/audio archive | S-IN-04 |
+| a loop point | yes | loop from the measured back-edge; none + report when absent | S-IN-07 |
+| measured timing/effect laws | partly | tempo/timebase measured; envelopes/pan/vibrato `[?]` → named "not projected" lines | S-IN-08 |
+| per-note velocity | yes (velocity byte) | `edit::NoteVelocities` filled | S-IN-12 |
+| effects in use | yes | report lines name the unprojected command families (current increment) | S-IN-11 |
+| hardware identity | yes | `AkaoVersion::JAudio`, system name "GC/Wii JAudio", chip label "GC" | S-IN-10 |
+| a companion/library reference | yes (bank + wave archive + sequence archive) | the set image carries all of them; a missing one is a named refusal | S-01/S-IN-13 |
+
+## 6. Output side
+
+Input-only family: **no writer**. `OutputForm` n/a. Same-id rule answers "no writer exists", so a loaded
+song defaults to the FF9 writer (the standing rule for source-only systems) and the report says what the
+GameCube-only facts (envelopes, modulation, reverb) are not carried by that conversion.
+
+## 7. Target policy
+
+| question | answer |
+|---|---|
+| Writer under the same id? | no (input-only) |
+| Default output target | `ff9` (the default writer for source-only families; same rule as NDS/N64/SMD) |
+| What is lost re-targeted to each other family | named as "not projected": GC envelopes, modulation commands, reverb/room table; the note/tempo/loop/bank samples survive |
+| Source-native-only parts | the `0xA0..0xAF` register arithmetic, `0xB1..0xB7` flag commands, `0xCB..0xD1` ports, print/labels, and the DSP's own mixer — reported per import, never silently dropped |
+
+## 8. Fixtures and tests plan
+
+| item | plan |
+|---|---|
+| User's corpus | `gc/*.rvz` (never committed): shells' `zeldamain.bms` (1 doc), TP `Z2SoundSeqs.arc` (168 docs), WW demo `Seqs/` (93 docs, JAS v1 — separately) |
+| Synthetic fixture | a hand-built BMS byte array (notes, waits, tempo, a jump, a track open) + a hand-built Yaz0/RARC + a minimal BAA envelope, in `tests/gc_codec.cpp` — no game data |
+| Refusal fixtures | wrong magic, truncated FST/RARC, out-of-range sequence slot, unknown opcode → named errors |
+| Determinism | decode twice, compare sequence events + bank bytes |
+| Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive |
+| Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 166/168, shells 1/1) |
+| Adapter equivalence | n/a (no direct non-plugin path yet) |
+| ctest targets | `gc_codec`, `gc_container`, `gc_gate` (fixture-gated SKIP); `/W4 /permissive-`; `SKIP_RETURN_CODE 77` for the fixture-gated gate |
+
+## 9. Status decision
+
+**Why `Future`:** the format facts needed to decode sequences and banks are measured (the census imports 166/168 TP documents and 1/1 shell document, 95,855 notes in the clean set), but (a) the DSP renderer is not built — the honest engine is
+the named PSX fallback (docs/189 D189-6), (b) two TP documents still fail by name on condition-gated
+opcodes, and (c) the GC envelopes/modulation laws are `[?]` and must be reported as not projected. `Future`
+is the kit's answer for exactly this state; it becomes `Current` when a receipt (S-05) can be filled.
+
+`[GATE]` planned: `gc_codec`/`gc_container` synthetic tests; catalogue-row decode test. `[RECEIPT]`:
+census numbers above. `[REVIEW]`: report lines naming unprojected facts.
+
+## 10. Open facts and open work
+
+| # | open item | blocks `Current`? | plan |
+|---|---|---|---|
+| 1 | GC envelopes / pan / modulation / reverb laws | yes | measure from IBNK records + DSP renderer round |
+| 2 | condition-gated opcodes (`0x90`, `0x93` in two TP docs) | no | condition/register laws (§194.8) |
+| 3 | TP bank/wave layout (where TP's IBNK lives) | yes | inspect `Audiores/Waves/*.aw` headers |
+| 4 | winding up the DSP renderer | no (named PSX fallback) | later, per user |
+| 5 | RVZ in the product (zstd dependency) | no (ISO/extracted dir first) | vendoring decision |
+| 6 | JAS v1 command set (WW demo 93 BMS) | no | second command table, §194.8 |
+| 7 | voices/ARAM/track ceiling budgets | no (report unknown) | measure from the engine/DSP docs |
+
+## 11. Write scope
+
+| path | why |
+|---|---|
+| `core/include/akseq/codec/gc/…`, `core/src/codec/gc/…` | codec |
+| `core/include/akseq/config/driver.h` | `AkaoVersion::JAudio = 47` + catalogue row |
+| `core/src/driver/…` | adapter + registration |
+| `locales/en.txt`, `locales/ja.txt` | title key + sentences |
+| `core/CMakeLists.txt`, `tests/CMakeLists.txt` | registration (deferred while another claim holds them) |
+| `tests/gc_*.cpp` | synthetic fixtures + gate |
+| `docs/194-…`, `docs/195-…`, `docs/README.md`, `docs/STATE.md`, `docs/driver-status.md` | documentation and status |
