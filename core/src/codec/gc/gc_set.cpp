@@ -162,10 +162,22 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
   std::error_code ec;
   if (!std::filesystem::is_directory(directory, ec)) return refuse(Code::Io, "not a directory: " + directory.string());
   std::vector<std::filesystem::path> files;
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(directory, ec)) {
+  // DOT-DIRECTORIES ARE NOT PART OF THE SET. The extraction convention (docs/194, gc/windwakerdemo) quarantines
+  // superseded files under a `.misaligned-*` directory rather than deleting them; a loader that walked into it
+  // would list every superseded document a second time (measured: the Wind Waker demo reported 186 sequences for
+  // 93 real ones). Quarantine/backup directories are hidden by convention, so they are skipped here, while a
+  // hidden FILE still contributes (nothing hides a real document as `.foo`).
+  for (auto it = std::filesystem::recursive_directory_iterator(directory, ec);
+       it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
     if (ec) break;
-    if (!entry.is_regular_file(ec)) continue;
-    files.push_back(entry.path());
+    const std::filesystem::path& path = it->path();
+    if (it->is_directory(ec)) {
+      const std::string name = path.filename().string();
+      if (!name.empty() && name.front() == '.') it.disable_recursion_pending();
+      continue;
+    }
+    if (!it->is_regular_file(ec)) continue;
+    files.push_back(path);
   }
   if (files.empty()) return refuse(Code::TooSmall, "the directory tree has no files: " + directory.string());
   std::sort(files.begin(), files.end());

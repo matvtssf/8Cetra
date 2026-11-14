@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
@@ -154,6 +155,40 @@ void checkSetImageSynthetic() {
   const std::vector<std::uint8_t> notSet = {'N', 'O', 'P', 'E'};
   const auto refused = parseSetImage(notSet);
   check(!refused.ok() && refused.error.code == Code::BadSignature, "non-set image refused by name");
+}
+
+// A QUARANTINE DIRECTORY IS NOT PART OF THE SET (2026-11-14). The Wind Waker demo extraction keeps superseded
+// files under `.misaligned-*` directories; a recursive loader that walked into them listed every superseded
+// document a second time (measured 186 rows for 93 real sequences). This builds a temp tree with one real
+// document and one inside a dot-directory, and pins that the loader lists exactly the real one.
+void checkDirectoryLoaderIgnoresQuarantine() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path root = fs::current_path(ec) / "gc_loader_quarantine_test";
+  fs::remove_all(root, ec);
+  fs::create_directories(root / ".misaligned", ec);
+  if (!fs::is_directory(root, ec)) {
+    std::printf("       cannot create the test tree: %s (%s)\n", root.string().c_str(), ec.message().c_str());
+    check(false, "the test tree can be created");
+    return;
+  }
+  {
+    std::ofstream real(root / "real.bms", std::ios::binary);
+    real << "real-document-bytes";
+    std::ofstream hidden(root / ".misaligned" / "hidden.bms", std::ios::binary);
+    hidden << "superseded-document";
+    std::ofstream wave(root / "real_0.aw", std::ios::binary);
+    wave << "wave-archive-bytes";
+  }
+  const auto set = akseq::codec::gc::buildSetFromDirectory(root);
+  check(set.ok(), "directory loader builds a temp set");
+  if (!set.ok()) std::printf("       loader refusal: %s\n", set.error.detail.c_str());
+  if (set.ok()) {
+    check(set.value.sequences.size() == 1 && set.value.sequences[0].name == "real.bms",
+          "a dot-directory (quarantine) is skipped: only the real document is listed");
+    check(set.value.waveArchives.size() == 1, "the wave archive outside the dot-directory is still carried");
+  }
+  fs::remove_all(root, ec);
 }
 
 void checkContainers() {
@@ -369,6 +404,7 @@ int checkCorpus() {
 
 int main() {
   checkSetImageSynthetic();
+  checkDirectoryLoaderIgnoresQuarantine();
   checkAudioArchiveSynthetic();
   checkContainers();
   checkBms();

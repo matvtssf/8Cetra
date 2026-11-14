@@ -286,19 +286,27 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   disc set 1 sequence / 1 `.baa` / 1 `.aw`, and the app loaded `zeldamain.bms` from the ISO and the MCP
   render was audible (windows RMS 145.8 / 179.9 / 236.9). RVZ stays a named gap (needs zstd) and the WW
   demo's JAI v1 bank is still unsupported.
-- **Wind Waker demo side task: instrument container located, not yet extracted** (2026-11-14). The
-  extracted `Audiores/Banks/JaiInit.aaf` (540,416 bytes, sha1 `8f73eff7…d6cb`, byte-identical to the TGC
-  region the extraction mapped it to) is NOT the JAI instrument container: it carries one `RARC` at 188,648
-  whose own `fileSize` is 943,872 (the archive needs 1,132,520 bytes, the file has 540,416), and its 188
-  members are `d_a_*.rel` code objects, not banks. A frequency scan of the demo TGC around the mapped
-  position found the REAL GameCube JAS bank data 1.45 MB later (`IBNK`/`BANK`/`WSYS` at TGC 0x17D80304+,
-  `.aw` member-name strings at 0x17D8xxxx), so the demo extraction's cumulative pack mapping drifts in the
-  late region (dense packing sums to within 1,781 bytes of the TGC size, so the drift is a per-file layout
-  detail, not compression). `tools/gc_jaiinit_probe.py` is the reproducible measurement (read-only; it
-  reports tokens, RARC trailers and their fit, member extension counts, and Yaz0 member sizes). Next step:
-  locate the true `JaiInit.aaf`/`JaiSeqs.arc` container starts from the trailer-RARC consistency rule
-  (fileSize == whole container) and re-extract the 93 sequences + instrument banks into gc/windwakerdemo.
-  This is the one side-task item still open; the demo's sequences already list in the app (93 documents).
+- **Wind Waker demo side task: COMPLETE (2026-11-14)**. The measured correction to the task premise: the
+  demo's instrument banks are NOT in `JaiInit.aaf`; they live inside `Audiores/Seqs/JaiSeqs.arc`, which is a
+  JAS v1 archive holding the sequences, the banks and the wave systems. The true container was located by
+  its trailing-RARC rule (`fileSize == whole container`): TGC 0x17CD37F4, 1,211,200 bytes, sha1
+  `96b64e10964b54ce58d01a0f66c71e006a392b69`, trailer RARC at 1,208,032 listing 93 bms nodes; the data area
+  carries 65 `IBNK` banks (first at 0xACB10, each with its `BANK` header) and 65 `WSYS` wave systems (first
+  at 0xEA390, e.g. `n_zelda_0.aw`, `w_zelda_0.aw` - matching the raw `.aw` archives). Extraction performed
+  into gc/windwakerdemo: the true container, 93 BMS sequences (Seqs/, 1,208,032 bytes total = exactly the
+  container's data area), 65 banks (`Banks/jai_bank_NN.ibnk`, 252,040 bytes) and 65 wave systems
+  (`Banks/jai_wsys_NN.wsys`, 244,120 bytes), with `manifest_true.json` recording every sha1. The previously
+  extracted late-region files were a +57,932-byte shift of the same container and are QUARANTINED under
+  gc/windwakerdemo/.misaligned-2026-11-14/ (not deleted). `JaiInit.aaf` (540,416 bytes) was moved aside: its
+  bytes are a rel-code archive, its true TGC position is not yet located, and the banks do not need it. The
+  raw `Audiores/Banks/*.aw` files came from the earlier mapping and remain unverified for the same reason;
+  they were pre-existing scope ("raw audio files already extracted"). NEXT product step: a JAS v1 bank
+  parser (IBNK + BANK + WSYS chunks) so the demo's 93 documents import instead of being refused by name.
+  The quarantine convention needed one loader rule: dot-directories are NOT part of a set (they hold
+  superseded files), otherwise the extraction's `.misaligned-*` copy double-counted every document
+  (measured: 186 rows for 93 real sequences). `buildSetFromDirectory` skips dot-directories, and
+  `gc_codec` pins it with a temp-tree check (one real document + one hidden: exactly one row).
+
 - **Packaged playable build** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at c6cfa6e6 produced
   `dist/8Cetra-c6cfa6e6-win64.zip` (SHA256
   `0C5175B6D2E0C1293CF1FD48CBCC005AF6B892F5305A7C394F7ACF94CC0A0645`, 63 files / 64.7 MB) with every
