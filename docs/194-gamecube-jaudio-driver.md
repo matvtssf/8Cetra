@@ -286,6 +286,19 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   disc set 1 sequence / 1 `.baa` / 1 `.aw`, and the app loaded `zeldamain.bms` from the ISO and the MCP
   render was audible (windows RMS 145.8 / 179.9 / 236.9). RVZ stays a named gap (needs zstd) and the WW
   demo's JAI v1 bank is still unsupported.
+- **Wind Waker demo side task: instrument container located, not yet extracted** (2026-11-14). The
+  extracted `Audiores/Banks/JaiInit.aaf` (540,416 bytes, sha1 `8f73eff7…d6cb`, byte-identical to the TGC
+  region the extraction mapped it to) is NOT the JAI instrument container: it carries one `RARC` at 188,648
+  whose own `fileSize` is 943,872 (the archive needs 1,132,520 bytes, the file has 540,416), and its 188
+  members are `d_a_*.rel` code objects, not banks. A frequency scan of the demo TGC around the mapped
+  position found the REAL GameCube JAS bank data 1.45 MB later (`IBNK`/`BANK`/`WSYS` at TGC 0x17D80304+,
+  `.aw` member-name strings at 0x17D8xxxx), so the demo extraction's cumulative pack mapping drifts in the
+  late region (dense packing sums to within 1,781 bytes of the TGC size, so the drift is a per-file layout
+  detail, not compression). `tools/gc_jaiinit_probe.py` is the reproducible measurement (read-only; it
+  reports tokens, RARC trailers and their fit, member extension counts, and Yaz0 member sizes). Next step:
+  locate the true `JaiInit.aaf`/`JaiSeqs.arc` container starts from the trailer-RARC consistency rule
+  (fileSize == whole container) and re-extract the 93 sequences + instrument banks into gc/windwakerdemo.
+  This is the one side-task item still open; the demo's sequences already list in the app (93 documents).
 - **Packaged playable build** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at c6cfa6e6 produced
   `dist/8Cetra-c6cfa6e6-win64.zip` (SHA256
   `0C5175B6D2E0C1293CF1FD48CBCC005AF6B892F5305A7C394F7ACF94CC0A0645`, 63 files / 64.7 MB) with every
