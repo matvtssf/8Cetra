@@ -130,11 +130,13 @@ struct BaaSection {
 
 // WSYS: waves and the archive name they belong to. The wave ids come from the parallel C-DF table.
 [[nodiscard]] Result<std::vector<GcWave>> readWaveSystem(std::span<const std::uint8_t> bytes, std::uint32_t base,
-                                                         int& wsysId, std::vector<std::string>& archives) {
+                                                         int waveBankId, std::vector<std::string>& archives) {
   if (!inBounds(bytes, base, 0x18) || std::memcmp(bytes.data() + base, "WSYS", 4) != 0) {
     return {.error = fail(Code::CorruptHeader, "wave system has no WSYS header", base)};
   }
-  wsysId = static_cast<int>(readU32(bytes, base + 8));
+  // THE WAVE BANK ID COMES FROM THE `ws ` CHUNK, not this header: TP's header word at +8 is always 0 while the
+  // two wave banks are 0 (sound effects) and 1 (music samples). Verified against the dusklight JAudio docs.
+  const int wsysId = waveBankId;
   const std::uint32_t winf = readU32(bytes, base + 0x10);
   const std::uint32_t wbct = readU32(bytes, base + 0x14);
   if (!inBounds(bytes, base + static_cast<std::uint64_t>(winf), 8) ||
@@ -261,9 +263,10 @@ template <class VelocityReader>
 // IBNK v1: "BANK" + 0xF0 instrument pointers; INST records with pointer-based key/velocity regions;
 // PER2 percussion records. Returns the bank's instruments.
 [[nodiscard]] Result<GcBank> readBankV1(std::span<const std::uint8_t> bytes, std::uint32_t base,
-                                        std::uint32_t bankId) {
+                                        std::uint32_t bankId, int waveBankId) {
   GcBank bank;
   bank.id = static_cast<int>(bankId);
+  bank.waveBankId = waveBankId;
   bank.layout = "v1";
   const std::uint32_t bankAt = base + 0x20;
   if (!inBounds(bytes, bankAt, 4 + 0xF0 * 4) || std::memcmp(bytes.data() + bankAt, "BANK", 4) != 0) {
@@ -296,9 +299,11 @@ template <class VelocityReader>
 
 // IBNK v2 (Twilight Princess): a chunk table whose LIST chunk points at Inst/Perc instrument records.
 [[nodiscard]] Result<GcBank> readBankV2(std::span<const std::uint8_t> bytes, std::uint32_t base,
-                                        std::uint32_t bankId, std::vector<std::string>& notProjected) {
+                                        std::uint32_t bankId, int waveBankId,
+                                        std::vector<std::string>& notProjected) {
   GcBank bank;
   bank.id = static_cast<int>(bankId);
+  bank.waveBankId = waveBankId;
   bank.layout = "v2";
   if (!inBounds(bytes, base, 12) || std::memcmp(bytes.data() + base, "IBNK", 4) != 0) {
     return {.error = fail(Code::CorruptHeader, "IBNK v2 has no IBNK header", base)};
@@ -457,8 +462,7 @@ Result<GcAudioArchive> parseAudioArchive(std::span<const std::uint8_t> bytes) {
       continue;
     }
     if (section.id == "ws  ") {
-      int wsysId = 0;
-      auto waves = readWaveSystem(bytes, section.start, wsysId, archive.waveArchives);
+      auto waves = readWaveSystem(bytes, section.start, static_cast<int>(section.number), archive.waveArchives);
       if (!waves.ok()) return {.error = waves.error};
       archive.waves.insert(archive.waves.end(), waves.value.begin(), waves.value.end());
       continue;
@@ -470,11 +474,12 @@ Result<GcAudioArchive> parseAudioArchive(std::span<const std::uint8_t> bytes) {
       }
       const std::uint32_t bankId = readU32(bytes, bankBase + 8);
       if (inBounds(bytes, bankBase + 0x20, 4) && std::memcmp(bytes.data() + bankBase + 0x20, "BANK", 4) == 0) {
-        auto bank = readBankV1(bytes, bankBase, bankId);
+        auto bank = readBankV1(bytes, bankBase, bankId, static_cast<int>(section.number));
         if (!bank.ok()) return {.error = bank.error};
         archive.banks.push_back(std::move(bank.value));
       } else {
-        auto bank = readBankV2(bytes, bankBase, bankId, archive.notProjected);
+        auto bank = readBankV2(bytes, bankBase, bankId, static_cast<int>(section.number),
+                             archive.notProjected);
         if (!bank.ok()) return {.error = bank.error};
         archive.banks.push_back(std::move(bank.value));
       }

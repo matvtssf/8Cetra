@@ -40,7 +40,9 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       if (region.velocities.empty()) continue;
       if (region.velocities.size() > 1) ++multiVelocity;
       const GcVelocityRegion& velocity = region.velocities.front();
-      const GcWave* wave = resolveWave(archive, velocity.wsysId, velocity.waveId);
+      // THE BANK OWNS THE WAVE BANK (see GcBank::waveBankId): a music bank's wave IDs live in the music
+      // wave bank, not in whatever local wsysId its regions happen to carry (always 0 in TP).
+      const GcWave* wave = resolveWave(archive, source.waveBankId, velocity.waveId);
       if (wave == nullptr) continue;
       const std::string sampleId =
           "gc:" + std::to_string(source.id) + ":" + wave->archive + "#" + std::to_string(wave->waveIndex);

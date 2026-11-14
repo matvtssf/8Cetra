@@ -259,7 +259,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                           std::to_string(result.trackCount) + " tracks; " +
                           std::to_string(score.samples.size()) + " source-encoded samples, " +
                           std::to_string(score.instruments.size()) + " instruments; bank " +
-                          std::to_string(bankId));
+                          std::to_string(bankId) + " (wave bank " + std::to_string(bank->waveBankId) + ")");
   result.report.push_back("display model: " + std::to_string(result.sequence.tracks.size()) +
                           " canonical track(s) built from the projected notes for the editor views; playback "
                           "reads the hub score, not this model");

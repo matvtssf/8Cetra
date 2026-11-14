@@ -377,6 +377,16 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   feature push costs ~15 minutes, so the per-push gate is now `tools/verify_area.ps1` (change-scoped against
   `origin/main`; measured 17 tests in 16.8 s for this push). The last full-suite release gate remains the
   254-test run with only the documented pre-existing `driver_fit` red.
+- **Fixed: Twilight Princess music was resolving its samples in the SOUND-EFFECT wave bank** (2026-11-14,
+  user report: "there are samples but they sound like sound effects"). The BAA's `ws ` chunk names a WAVE BANK
+  (first argument) and each `bnk ` chunk names the wave bank its bank belongs to; JAudio's own docs give TP's
+  units (0 = sound effects / `Z2SeWave`, 1 = music / `Z2BgmWave`). The parser read the WSYS id from the WSYS
+  header instead (always 0 in TP) and dropped the bank's wave-bank id, so every music instrument resolved
+  against wave bank 0. MEASURED before/after on the real TP BAA: bank 11 (141 of 168 documents select it) had
+  563 `Z2SeWave` + 32 `Z2BgmWave` samples; now 577/577 `Z2BgmWave`, while bank 51 (the eight `howl_*` documents)
+  correctly stays 100% `Z2SeWave`. Report line now names both ids ("bank 11 (wave bank 1)"). Pinned by a new
+  fixture-gated `gc_codec` check (`AKSEQ_GC_TP_BAA`). Reference: the dusklight JAudio docs
+  (https://github.com/TwilitRealm/dusklight/blob/main/docs/jaudio.md).
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

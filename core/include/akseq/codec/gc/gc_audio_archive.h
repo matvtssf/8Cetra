@@ -102,6 +102,12 @@ struct GcInstrument {
 
 struct GcBank {
   int id = 0;
+  // THE WAVE BANK THIS BANK BELONGS TO, from the BAA's `bnk ` command (its first argument). JAudio's own
+  // documentation for Twilight Princess states the units: wave bank 0 = sound effects, wave bank 1 = music
+  // samples. A bank's instruments resolve their wave IDs against THIS wave bank - the region's local wsysId is
+  // not a global wave-system id (it is 0 in every TP region), which is why ignoring this field made music
+  // instruments resolve against the sound-effect wave archives.
+  int waveBankId = 0;
   std::string layout;         // "v1" or "v2"
   std::vector<GcInstrument> instruments;
 };

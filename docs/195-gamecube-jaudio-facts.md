@@ -166,3 +166,14 @@ census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 | `core/CMakeLists.txt`, `tests/CMakeLists.txt` | registration (deferred while another claim holds them) |
 | `tests/gc_*.cpp` | synthetic fixtures + gate |
 | `docs/194-…`, `docs/195-…`, `docs/README.md`, `docs/STATE.md`, `docs/driver-status.md` | documentation and status |
+
+
+## Wave banks select the samples, not the bank's own wsysId field
+
+Measured 2026-11-14 on Twilight Princess' `Z2Sound.baa` (and documented by the dusklight JAudio docs): the BAA
+`ws ` chunk's first argument is a WAVE BANK id, and each `bnk ` chunk names the wave bank its IBNK bank belongs
+to. TP uses 0 = sound effects (`Z2SeWave_*.aw`) and 1 = music (`Z2BgmWave_*.aw`). The banks split exactly:
+ids 11/12/13 belong to wave bank 1 (music), ids 50..54 to wave bank 0 (sound effects). Instrument velocity
+regions carry a local `wsysId` of 0 in every TP region - it is NOT a global wave-system id, so resolution must
+use the BANK's wave-bank id (`GcBank::waveBankId`). Using the region field made music instruments play the
+sound-effect samples; the fix moved resolution to the bank's wave bank and pinned it in `gc_codec`.

@@ -369,6 +369,53 @@ int checkCorpus() {
           "PS1 fallback bake produces the 6 melodic articulations");
     }
   }
+  // THE TWILIGHT PRINCESS WAVE-BANK RULE (2026-11-14). A sequence's 0xE2 operand selects an IBNK bank; that
+  // bank belongs to a WAVE BANK (`bnk ` command's first argument) whose id names the WSYS that owns its samples.
+  // TP: wave bank 0 = sound effects (Z2SeWave), wave bank 1 = music (Z2BgmWave); banks 11/12/13 are music banks,
+  // 50..54 the sound-effect banks. The bug this pins: reading the WSYS id from the WSYS header (always 0) and
+  // ignoring the bank's wave-bank id made every music instrument resolve against the sound-effect archives.
+  const std::string tpBaaPath = readEnv("AKSEQ_GC_TP_BAA");
+  if (!tpBaaPath.empty()) {
+    const auto baa = readFile(tpBaaPath.c_str());
+    const auto tpArchive = parseAudioArchive(baa);
+    check(tpArchive.ok(), "TP BAA parses (fixture)");
+    if (tpArchive.ok()) {
+      const akseq::codec::gc::GcBank* musicBank = nullptr;
+      const akseq::codec::gc::GcBank* sfxBank = nullptr;
+      for (const auto& bank : tpArchive.value.banks) {
+        if (bank.id == 11) musicBank = &bank;
+        if (bank.id == 51) sfxBank = &bank;
+      }
+      check(musicBank != nullptr && musicBank->waveBankId == 1,
+            "TP music bank 11 belongs to wave bank 1 (music)");
+      check(sfxBank != nullptr && sfxBank->waveBankId == 0,
+            "TP bank 51 (the howl documents' bank) belongs to wave bank 0 (sound effects)");
+      bool hasSfxWaves = false;
+      bool hasMusicWaves = false;
+      for (const auto& wave : tpArchive.value.waves) {
+        hasSfxWaves = hasSfxWaves || wave.wsysId == 0;
+        hasMusicWaves = hasMusicWaves || wave.wsysId == 1;
+      }
+      check(hasSfxWaves && hasMusicWaves, "TP BAA carries both wave systems");
+      if (musicBank != nullptr) {
+        std::size_t resolved = 0;
+        std::size_t inMusicArchive = 0;
+        for (const auto& instrument : musicBank->instruments) {
+          for (const auto& key : instrument.keyRegions) {
+            for (const auto& velocity : key.velocities) {
+              const auto* wave = resolveWave(tpArchive.value, musicBank->waveBankId, velocity.waveId);
+              if (wave == nullptr) continue;
+              ++resolved;
+              if (wave->archive.rfind("Z2BgmWave", 0) == 0) ++inMusicArchive;
+            }
+          }
+        }
+        check(resolved >= 500 && inMusicArchive == resolved,
+              "every TP music-bank wave resolves in the music wave bank (not the SE archives)");
+      }
+    }
+  }
+
   const std::string setDir = readEnv("AKSEQ_GC_SET_DIR");
   if (!setDir.empty()) {
     const auto set = akseq::codec::gc::buildSetFromDirectory(setDir);
