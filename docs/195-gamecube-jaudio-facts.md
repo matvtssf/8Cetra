@@ -61,7 +61,7 @@ lands `Future`.
 | 8 | pan/volume/expression | `[?]` | registers `0xB8`(u8)/`0xB9`(s16)/`0xD8`; parameter ids unmeasured → not projected |
 | 9 | modulation (vibrato/tremolo) | `[?]` | `0x94..0x9F` perf commands measured as widths only → not projected |
 | 10 | voice allocation | `[?]` | track/voice relation unmeasured (policy claim `[C]`) |
-| 11 | bank/sample layout, tuning, drums | `[V]` shells / `[?]` TP | shell BAA: `AA_<`, `bst`/`bstn` sound tables, `ws` WSYS section, `bnk` IBNK (`BANK`, `INST` stride 0x40, `PER2`), `.aw` = GC ADPCM4 9-byte frames, 44.1 kHz; TP `.aw` not yet opened |
+| 11 | bank/sample layout, tuning, drums | `[V]` | BAA chunk table (`AA_<`, `bst`/`bstn`/`ws`/`bnk`/`bsc`/`bms`/`bsft`/`bfca`/`baac`, footer `>_AA`); WSYS wave systems (groups naming `.aw` archives, 0x20-byte wave entries: format 0 = GC ADPCM4, baseKey, float rate, start/length, loop flag/points); IBNK **v1** (`BANK` + 0xF0 pointers, `INST` with pointer key/velocity regions, `PER2`) on the shells — 8 instruments, 26 waves, 44.1 kHz; IBNK **v2** (`LIST`/`Inst`/`Perc`) on TP — 8 banks, 931 instruments, 231 archives, 15,662 waves; velocities name (wsysId, waveId), resolved by game id then group index |
 | 12 | sound-effect bank/table | `[V]` shells | BAA `bsc` (BSC `SC`) sequence collection: 32 tiny BMS SE sequences |
 | 13 | the game's own names | `[V]` shells/TP | BAA `bst`/`bstn` rows name sequences/streams (`JA_BGM_DUMMY`, `JA_STRM_TITLE`); TP names come from the RARC file names (`zeldasong.bms`, `dungeon.bms`, …) |
 
@@ -139,7 +139,7 @@ census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 |---|---|---|---|
 | 1 | GC envelopes / pan / modulation / reverb laws | yes | measure from IBNK records + DSP renderer round |
 | 2 | condition-gated opcodes (`0x90`, `0x93` in two TP docs) | no | condition/register laws (§194.8) |
-| 3 | TP bank/wave layout (where TP's IBNK lives) | yes | inspect `Audiores/Waves/*.aw` headers |
+| 3 | GC envelope/oscillator laws (OSCT/ENVT; the v1 oscillator tables) | yes | measure vectors and project envelopes; bank regions are already parsed |
 | 4 | winding up the DSP renderer | no (named PSX fallback) | later, per user |
 | 5 | RVZ in the product (zstd dependency) | no (ISO/extracted dir first) | vendoring decision |
 | 6 | JAS v1 command set (WW demo 93 BMS) | no | second command table, §194.8 |

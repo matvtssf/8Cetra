@@ -1,0 +1,490 @@
+// Akao Sequencer — GameCube JAudio audio archive (BAA) and wave-system implementation.
+// The layouts are [C] from libJAudio and validated against the user's shells + TP (docs/194 §194.6);
+// the ADPCM4 frame law is measured [V] (docs/194 §194.5).
+
+#include "akseq/codec/gc/gc_audio_archive.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <utility>
+
+namespace akseq::codec::gc {
+namespace {
+
+constexpr std::uint8_t kFormatGcAdpcm4 = 0;
+constexpr std::size_t kMaxInstruments = 240;
+constexpr std::size_t kMaxKeyRegions = 128;
+constexpr std::size_t kMaxVelRegions = 128;
+constexpr std::size_t kMaxWaves = 8192;
+
+// The 16 coefficient pairs of the GameCube ADPCM4 predictor (libJAudio's table; the same values the
+// PlayStation-side decoders use in this project's chip layer).
+constexpr std::int16_t kCoefficients[16][2] = {
+    {0, 0},       {2048, 0},     {0, 2048},    {1024, 1024},  {4096, -2048}, {3584, -1536},
+    {3072, -1024}, {4608, -2560}, {4200, -2248}, {4800, -2300}, {5120, -3072}, {2048, -2048},
+    {1024, -1024}, {-1024, 1024}, {-1024, 0},   {-2048, 0},
+};
+
+[[nodiscard]] bool inBounds(std::span<const std::uint8_t> data, std::uint64_t offset, std::uint64_t length) {
+  return offset <= data.size() && length <= data.size() - offset;
+}
+
+[[nodiscard]] std::uint16_t readU16(std::span<const std::uint8_t> data, std::size_t at) {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[at]) << 8) | data[at + 1]);
+}
+
+[[nodiscard]] std::int16_t readS16(std::span<const std::uint8_t> data, std::size_t at) {
+  return static_cast<std::int16_t>(readU16(data, at));
+}
+
+[[nodiscard]] std::uint32_t readU32(std::span<const std::uint8_t> data, std::size_t at) {
+  return (static_cast<std::uint32_t>(data[at]) << 24) | (static_cast<std::uint32_t>(data[at + 1]) << 16) |
+         (static_cast<std::uint32_t>(data[at + 2]) << 8) | static_cast<std::uint32_t>(data[at + 3]);
+}
+
+[[nodiscard]] float readF32(std::span<const std::uint8_t> data, std::size_t at) {
+  const std::uint32_t bits = readU32(data, at);
+  const int sign = (bits >> 31) != 0 ? -1 : 1;
+  const int exponent = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+  if ((bits & 0x7F800000u) == 0x7F800000u) return 0.0F;
+  const double mantissa = 1.0 + static_cast<double>(bits & 0x7FFFFFu) / 8388608.0;
+  return static_cast<float>(sign * mantissa * std::ldexp(1.0, exponent));
+}
+
+[[nodiscard]] std::string readName(std::span<const std::uint8_t> data, std::size_t at, std::size_t maxLength) {
+  std::string text;
+  for (std::size_t i = 0; i < maxLength && at + i < data.size(); ++i) {
+    const auto ch = data[at + i];
+    if (ch == 0 || ch == 0xFF) break;
+    if (ch < 0x20 || ch > 0x7E) break;
+    text.push_back(static_cast<char>(ch));
+  }
+  return text;
+}
+
+[[nodiscard]] Error fail(Code code, std::string detail, std::uint64_t offset) {
+  return {.code = code, .detail = std::move(detail), .offset = offset};
+}
+
+struct BaaSection {
+  std::string id;
+  std::uint32_t start = 0;
+  std::uint32_t end = 0;
+  std::uint32_t number = 0;
+};
+
+// Reads the BAA chunk table. The chunk ids are the measured ones (docs/194 §194.6).
+[[nodiscard]] Result<std::vector<BaaSection>> readBaaSections(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 8 || std::memcmp(bytes.data(), "AA_<", 4) != 0) {
+    return {.error = fail(Code::BadSignature, "not a BAA (\"AA_<\" magic missing)", 0)};
+  }
+  std::vector<BaaSection> sections;
+  std::size_t pos = 4;
+  while (true) {
+    if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "BAA chunk table ends without a footer", pos)};
+    const std::string id(reinterpret_cast<const char*>(bytes.data() + pos), 4);
+    pos += 4;
+    if (id == ">_AA") break;
+    BaaSection section;
+    section.id = id;
+    const auto need = [&](std::size_t count) { return inBounds(bytes, pos, count); };
+    if (id == "bst " || id == "bstn" || id == "bsc " || id == "baac") {
+      if (!need(8)) return {.error = fail(Code::CorruptHeader, "BAA \"" + id + "\" operands past the file", pos)};
+      section.start = readU32(bytes, pos);
+      section.end = readU32(bytes, pos + 4);
+      pos += 8;
+    } else if (id == "ws  ") {
+      if (!need(12)) return {.error = fail(Code::CorruptHeader, "BAA \"ws  \" operands past the file", pos)};
+      section.number = readU32(bytes, pos);
+      section.start = readU32(bytes, pos + 4);
+      pos += 12;
+    } else if (id == "bnk ") {
+      if (!need(8)) return {.error = fail(Code::CorruptHeader, "BAA \"bnk \" operands past the file", pos)};
+      section.number = readU32(bytes, pos);
+      section.start = readU32(bytes, pos + 4);
+      pos += 8;
+    } else if (id == "bms ") {
+      if (!need(12)) return {.error = fail(Code::CorruptHeader, "BAA \"bms \" operands past the file", pos)};
+      section.number = readU32(bytes, pos) & 0xFFFFu;
+      section.start = readU32(bytes, pos + 4);
+      section.end = readU32(bytes, pos + 8);
+      pos += 12;
+    } else if (id == "bfca" || id == "bsft") {
+      if (!need(4)) return {.error = fail(Code::CorruptHeader, "BAA \"" + id + "\" operands past the file", pos)};
+      section.start = readU32(bytes, pos);
+      pos += 4;
+    } else {
+      return {.error = fail(Code::CorruptHeader, "unknown BAA chunk id \"" + id + "\"", pos - 4)};
+    }
+    if (section.start >= bytes.size()) {
+      return {.error = fail(Code::CorruptHeader, "BAA \"" + id + "\" start offset is outside the file", pos)};
+    }
+    if (section.end != 0 && (section.end > bytes.size() || section.end < section.start)) {
+      return {.error = fail(Code::CorruptHeader, "BAA \"" + id + "\" range is invalid", pos)};
+    }
+    sections.push_back(std::move(section));
+  }
+  return {.value = std::move(sections)};
+}
+
+// WSYS: waves and the archive name they belong to. The wave ids come from the parallel C-DF table.
+[[nodiscard]] Result<std::vector<GcWave>> readWaveSystem(std::span<const std::uint8_t> bytes, std::uint32_t base,
+                                                         int& wsysId, std::vector<std::string>& archives) {
+  if (!inBounds(bytes, base, 0x18) || std::memcmp(bytes.data() + base, "WSYS", 4) != 0) {
+    return {.error = fail(Code::CorruptHeader, "wave system has no WSYS header", base)};
+  }
+  wsysId = static_cast<int>(readU32(bytes, base + 8));
+  const std::uint32_t winf = readU32(bytes, base + 0x10);
+  const std::uint32_t wbct = readU32(bytes, base + 0x14);
+  if (!inBounds(bytes, base + static_cast<std::uint64_t>(winf), 8) ||
+      !inBounds(bytes, base + static_cast<std::uint64_t>(wbct), 0x0C)) {
+    return {.error = fail(Code::CorruptHeader, "wave system WINF/WBCT offsets are outside the file", base)};
+  }
+  const std::uint32_t winfCount = readU32(bytes, base + winf + 4);
+  const std::uint32_t wbctCount = readU32(bytes, base + wbct + 8);
+  if (winfCount > kMaxWaves || wbctCount > kMaxWaves || winfCount != wbctCount) {
+    return {.error = fail(Code::CorruptHeader, "wave system group counts disagree or are implausible", base)};
+  }
+  if (!inBounds(bytes, base + static_cast<std::uint64_t>(winf) + 8, static_cast<std::uint64_t>(winfCount) * 4) ||
+      !inBounds(bytes, base + static_cast<std::uint64_t>(wbct) + 0x0C, static_cast<std::uint64_t>(wbctCount) * 4)) {
+    return {.error = fail(Code::CorruptHeader, "wave system group tables are outside the file", base)};
+  }
+  std::vector<GcWave> waves;
+  for (std::uint32_t group = 0; group < winfCount; ++group) {
+    const std::uint32_t groupOffset = base + readU32(bytes, base + winf + 8 + group * 4);
+    if (!inBounds(bytes, groupOffset, 0x74)) return {.error = fail(Code::CorruptHeader, "wave group is outside the file", groupOffset)};
+    const std::string archive = readName(bytes, groupOffset, 0x70);
+    if (std::find(archives.begin(), archives.end(), archive) == archives.end()) archives.push_back(archive);
+    const std::uint32_t waveCount = readU32(bytes, groupOffset + 0x70);
+    if (waveCount > kMaxWaves) return {.error = fail(Code::CorruptHeader, "wave group count is implausible", groupOffset + 0x70)};
+    if (!inBounds(bytes, groupOffset + 0x74, static_cast<std::uint64_t>(waveCount) * 4)) {
+      return {.error = fail(Code::CorruptHeader, "wave group table is outside the file", groupOffset + 0x74)};
+    }
+    // The parallel C-DF table: entry i is the game's (awId, waveId) for wave i of the group.
+    std::vector<std::pair<int, int>> ids;
+    const std::uint32_t scene = base + readU32(bytes, base + wbct + 0x0C + group * 4);
+    if (inBounds(bytes, scene, 0x18) && std::memcmp(bytes.data() + scene, "SCNE", 4) == 0) {
+      const std::uint32_t cdf = base + readU32(bytes, scene + 0x0C);
+      if (inBounds(bytes, cdf, 8) && std::memcmp(bytes.data() + cdf, "C-DF", 4) == 0) {
+        const std::uint32_t idCount = readU32(bytes, cdf + 4);
+        if (idCount <= kMaxWaves && inBounds(bytes, cdf + 8, static_cast<std::uint64_t>(idCount) * 4)) {
+          for (std::uint32_t i = 0; i < idCount; ++i) {
+            const std::uint32_t entry = base + readU32(bytes, cdf + 8 + i * 4);
+            if (!inBounds(bytes, entry, 4)) break;
+            ids.emplace_back(readS16(bytes, entry), readS16(bytes, entry + 2));
+          }
+        }
+      }
+    }
+    for (std::uint32_t index = 0; index < waveCount; ++index) {
+      const std::uint32_t waveOffset = base + readU32(bytes, groupOffset + 0x74 + index * 4);
+      if (!inBounds(bytes, waveOffset, 0x20)) return {.error = fail(Code::CorruptHeader, "wave entry is outside the file", waveOffset)};
+      GcWave wave;
+      wave.archive = archive;
+      wave.wsysId = wsysId;
+      wave.waveIndex = static_cast<int>(index);
+      wave.waveId = index < ids.size() ? ids[index].second : -1;
+      wave.format = bytes[waveOffset + 1];
+      wave.baseKey = bytes[waveOffset + 2];
+      wave.sampleRate = readF32(bytes, waveOffset + 4);
+      wave.start = readU32(bytes, waveOffset + 8);
+      wave.length = readU32(bytes, waveOffset + 12);
+      wave.loops = readU32(bytes, waveOffset + 16) == 0xFFFFFFFFu;
+      wave.loopStart = readU32(bytes, waveOffset + 20);
+      wave.loopEnd = readU32(bytes, waveOffset + 24);
+      wave.sampleCount = readU32(bytes, waveOffset + 28);
+      waves.push_back(std::move(wave));
+    }
+  }
+  return {.value = std::move(waves)};
+}
+
+// Reads an instrument's key regions in the v1 layout (pointers) or the v2 layout (inline).
+template <class VelocityReader>
+[[nodiscard]] Result<std::vector<GcKeyRegion>> readKeyRegionsV1(std::span<const std::uint8_t> bytes,
+                                                               std::uint32_t base,
+                                                               std::uint32_t firstPointerAt,
+                                                               std::uint32_t keyRegionCount) {
+  if (keyRegionCount > kMaxKeyRegions) return {.error = fail(Code::CorruptHeader, "key-region count is implausible", firstPointerAt)};
+  if (!inBounds(bytes, firstPointerAt, static_cast<std::uint64_t>(keyRegionCount) * 4)) {
+    return {.error = fail(Code::CorruptHeader, "key-region pointer table is outside the file", firstPointerAt)};
+  }
+  std::vector<GcKeyRegion> regions;
+  for (std::uint32_t i = 0; i < keyRegionCount; ++i) {
+    const std::uint32_t regionAt = base + readU32(bytes, firstPointerAt + i * 4);
+    if (!inBounds(bytes, regionAt, 8)) return {.error = fail(Code::CorruptHeader, "key region is outside the file", regionAt)};
+    GcKeyRegion region;
+    region.baseKey = bytes[regionAt];
+    const std::uint32_t velCount = readU32(bytes, regionAt + 4);
+    if (velCount > kMaxVelRegions || !inBounds(bytes, regionAt + 8, static_cast<std::uint64_t>(velCount) * 4)) {
+      return {.error = fail(Code::CorruptHeader, "velocity-region pointer table is outside the file", regionAt + 4)};
+    }
+    for (std::uint32_t v = 0; v < velCount; ++v) {
+      const std::uint32_t velAt = base + readU32(bytes, regionAt + 8 + v * 4);
+      if (!inBounds(bytes, velAt, 16)) return {.error = fail(Code::CorruptHeader, "velocity region is outside the file", velAt)};
+      GcVelocityRegion velocity;
+      velocity.baseVelocity = bytes[velAt];
+      velocity.wsysId = readS16(bytes, velAt + 4);
+      velocity.waveId = readS16(bytes, velAt + 6);
+      velocity.volume = readF32(bytes, velAt + 8);
+      velocity.pitch = readF32(bytes, velAt + 12);
+      region.velocities.push_back(std::move(velocity));
+    }
+    regions.push_back(std::move(region));
+  }
+  return {.value = std::move(regions)};
+}
+
+// Reads inline velocity regions (v2): baseVel u8 + 3, wsysId s16, waveId s16, volume f32, pitch f32.
+[[nodiscard]] Result<std::vector<GcVelocityRegion>> readVelocityRegionsInline(std::span<const std::uint8_t> bytes,
+                                                                              std::size_t& pos,
+                                                                              std::uint32_t count) {
+  if (count > kMaxVelRegions) return {.error = fail(Code::CorruptHeader, "velocity-region count is implausible", pos)};
+  if (!inBounds(bytes, pos, static_cast<std::uint64_t>(count) * 16)) {
+    return {.error = fail(Code::CorruptHeader, "inline velocity regions are outside the file", pos)};
+  }
+  std::vector<GcVelocityRegion> regions;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    GcVelocityRegion velocity;
+    velocity.baseVelocity = bytes[pos];
+    velocity.wsysId = readS16(bytes, pos + 4);
+    velocity.waveId = readS16(bytes, pos + 6);
+    velocity.volume = readF32(bytes, pos + 8);
+    velocity.pitch = readF32(bytes, pos + 12);
+    regions.push_back(std::move(velocity));
+    pos += 16;
+  }
+  return {.value = std::move(regions)};
+}
+
+// IBNK v1: "BANK" + 0xF0 instrument pointers; INST records with pointer-based key/velocity regions;
+// PER2 percussion records. Returns the bank's instruments.
+[[nodiscard]] Result<GcBank> readBankV1(std::span<const std::uint8_t> bytes, std::uint32_t base,
+                                        std::uint32_t bankId) {
+  GcBank bank;
+  bank.id = static_cast<int>(bankId);
+  bank.layout = "v1";
+  const std::uint32_t bankAt = base + 0x20;
+  if (!inBounds(bytes, bankAt, 4 + 0xF0 * 4) || std::memcmp(bytes.data() + bankAt, "BANK", 4) != 0) {
+    return {.error = fail(Code::CorruptHeader, "IBNK v1 has no BANK chunk at +0x20", bankAt)};
+  }
+  for (std::uint32_t program = 0; program < 0xF0; ++program) {
+    const std::uint32_t pointer = readU32(bytes, bankAt + 4 + program * 4);
+    if (pointer == 0) continue;
+    const std::uint32_t at = base + pointer;
+    if (!inBounds(bytes, at, 4)) return {.error = fail(Code::CorruptHeader, "instrument pointer is outside the file", at)};
+    GcInstrument instrument;
+    instrument.program = static_cast<int>(program);
+    if (std::memcmp(bytes.data() + at, "INST", 4) == 0) {
+      if (!inBounds(bytes, at, 0x30)) return {.error = fail(Code::CorruptHeader, "INST record is truncated", at)};
+      instrument.pitch = readF32(bytes, at + 8);
+      instrument.volume = readF32(bytes, at + 0x0C);
+      const std::uint32_t keyCount = readU32(bytes, at + 0x28);
+      auto regions = readKeyRegionsV1<GcVelocityRegion>(bytes, base, at + 0x2C, keyCount);
+      if (!regions.ok()) return {.error = regions.error};
+      instrument.keyRegions = std::move(regions.value);
+      bank.instruments.push_back(std::move(instrument));
+    } else if (std::memcmp(bytes.data() + at, "PER2", 4) == 0) {
+      instrument.percussion = true;
+      // The percussion key map (100 entries) is a later increment; count the instrument only.
+      bank.instruments.push_back(std::move(instrument));
+    }
+  }
+  return {.value = std::move(bank)};
+}
+
+// IBNK v2 (Twilight Princess): a chunk table whose LIST chunk points at Inst/Perc instrument records.
+[[nodiscard]] Result<GcBank> readBankV2(std::span<const std::uint8_t> bytes, std::uint32_t base,
+                                        std::uint32_t bankId, std::vector<std::string>& notProjected) {
+  GcBank bank;
+  bank.id = static_cast<int>(bankId);
+  bank.layout = "v2";
+  if (!inBounds(bytes, base, 12) || std::memcmp(bytes.data() + base, "IBNK", 4) != 0) {
+    return {.error = fail(Code::CorruptHeader, "IBNK v2 has no IBNK header", base)};
+  }
+  const std::uint32_t size = readU32(bytes, base + 4);
+  const std::uint32_t end = base + size + 8;
+  const auto findChunk = [&](const char* id, std::uint32_t& out) -> bool {
+    std::uint32_t pos = base + 0x10;
+    while (pos + 4 <= std::min<std::uint32_t>(end, static_cast<std::uint32_t>(bytes.size()))) {
+      if (std::memcmp(bytes.data() + pos, id, 4) == 0) {
+        out = pos;
+        return true;
+      }
+      pos += 4;
+    }
+    return false;
+  };
+  std::uint32_t listAt = 0;
+  bool hasOscillators = false;
+  std::uint32_t osctAt = 0;
+  if (findChunk("OSCT", osctAt)) hasOscillators = true;
+  if (findChunk("LIST", listAt)) {
+    if (!inBounds(bytes, listAt, 0x0C)) return {.error = fail(Code::CorruptHeader, "IBNK v2 LIST chunk is truncated", listAt)};
+    const std::uint32_t count = readU32(bytes, listAt + 8);
+    if (count > kMaxInstruments || !inBounds(bytes, listAt + 0x0C, static_cast<std::uint64_t>(count) * 4)) {
+      return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument count is implausible", listAt + 8)};
+    }
+    for (std::uint32_t program = 0; program < count; ++program) {
+      const std::uint32_t pointer = readU32(bytes, listAt + 0x0C + program * 4);
+      if (pointer == 0) continue;
+      const std::uint32_t at = base + pointer;
+      if (!inBounds(bytes, at, 8)) return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument pointer is outside the file", at)};
+      GcInstrument instrument;
+      instrument.program = static_cast<int>(program);
+      if (std::memcmp(bytes.data() + at, "Inst", 4) == 0) {
+        std::size_t pos = at + 4;
+        const std::uint32_t oscillatorCount = readU32(bytes, pos);
+        if (oscillatorCount > kMaxInstruments || !inBounds(bytes, pos + 4, static_cast<std::uint64_t>(oscillatorCount) * 4)) {
+          return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator list is outside the file", pos)};
+        }
+        pos += 4 + static_cast<std::size_t>(oscillatorCount) * 4;
+        if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument is truncated", pos)};
+        const std::uint32_t extraCount = readU32(bytes, pos);
+        if (!inBounds(bytes, pos + 4, static_cast<std::uint64_t>(extraCount) * 4)) {
+          return {.error = fail(Code::CorruptHeader, "IBNK v2 unknown word array is outside the file", pos)};
+        }
+        pos += 4 + static_cast<std::size_t>(extraCount) * 4;
+        if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument is truncated", pos)};
+        const std::uint32_t keyCount = readU32(bytes, pos);
+        pos += 4;
+        if (keyCount > kMaxKeyRegions) return {.error = fail(Code::CorruptHeader, "IBNK v2 key-region count is implausible", pos - 4)};
+        for (std::uint32_t k = 0; k < keyCount; ++k) {
+          if (!inBounds(bytes, pos, 8)) return {.error = fail(Code::CorruptHeader, "IBNK v2 key region is truncated", pos)};
+          GcKeyRegion region;
+          region.baseKey = bytes[pos];
+          const std::uint32_t velCount = readU32(bytes, pos + 4);
+          pos += 8;
+          auto velocities = readVelocityRegionsInline(bytes, pos, velCount);
+          if (!velocities.ok()) return {.error = velocities.error};
+          region.velocities = std::move(velocities.value);
+          instrument.keyRegions.push_back(std::move(region));
+        }
+        if (!inBounds(bytes, pos, 8)) return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument tail is truncated", pos)};
+        instrument.volume = readF32(bytes, pos);
+        instrument.pitch = readF32(bytes, pos + 4);
+        bank.instruments.push_back(std::move(instrument));
+      } else if (std::memcmp(bytes.data() + at, "Perc", 4) == 0) {
+        instrument.percussion = true;
+        bank.instruments.push_back(std::move(instrument));
+        notProjected.push_back("v2 percussion key maps are not projected (Perc/Pmap instrument " +
+                               std::to_string(program) + ")");
+      }
+    }
+  }
+  if (hasOscillators) {
+    notProjected.push_back("oscillator/envelope material is not projected (GC envelope law unmeasured)");
+  }
+  return {.value = std::move(bank)};
+}
+
+}  // namespace
+
+Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> frames) {
+  if (frames.size() % 9 != 0) {
+    return {.error = {.code = Code::CorruptHeader,
+                      .detail = "GC ADPCM4 data is not a whole number of 9-byte frames",
+                      .offset = frames.size() - frames.size() % 9}};
+  }
+  std::vector<std::int16_t> pcm;
+  pcm.reserve(frames.size() / 9 * 16);
+  std::int32_t history1 = 0;
+  std::int32_t history2 = 0;
+  for (std::size_t frame = 0; frame < frames.size(); frame += 9) {
+    const std::uint8_t header = frames[frame];
+    const std::int32_t scale = 1 << ((header >> 4) & 0x0Fu);
+    const std::int16_t coefficient0 = kCoefficients[header & 0x0Fu][0];
+    const std::int16_t coefficient1 = kCoefficients[header & 0x0Fu][1];
+    for (std::size_t byte = 1; byte < 9; ++byte) {
+      for (int half = 0; half < 2; ++half) {
+        const std::uint8_t nibble = half == 0 ? static_cast<std::uint8_t>(frames[frame + byte] >> 4)
+                                              : static_cast<std::uint8_t>(frames[frame + byte] & 0x0Fu);
+        const std::int32_t sample = nibble >= 8 ? static_cast<std::int32_t>(nibble) - 16 : nibble;
+        const std::int32_t value = ((sample * scale) << 11) + coefficient0 * history1 + coefficient1 * history2;
+        std::int32_t decoded = value >> 11;
+        decoded = std::clamp(decoded, -32768, 32767);
+        pcm.push_back(static_cast<std::int16_t>(decoded));
+        history2 = history1;
+        history1 = decoded;
+      }
+    }
+  }
+  return {.value = std::move(pcm)};
+}
+
+Result<std::vector<std::int16_t>> decodeWave(const GcWave& wave, std::span<const std::uint8_t> archiveBytes) {
+  if (wave.format != kFormatGcAdpcm4) {
+    return {.error = {.code = Code::UnsupportedValue,
+                      .detail = "wave format " + std::to_string(wave.format) + " is not GC ADPCM4",
+                      .offset = 0}};
+  }
+  if (!inBounds(archiveBytes, wave.start, wave.length)) {
+    return {.error = {.code = Code::CorruptHeader,
+                      .detail = "wave range is outside the .aw archive (" + wave.archive + ")",
+                      .offset = wave.start}};
+  }
+  return decodeAdpcm4(archiveBytes.subspan(wave.start, wave.length));
+}
+
+const GcWave* resolveWave(const GcAudioArchive& archive, int wsysId, int waveId) {
+  for (const GcWave& wave : archive.waves) {
+    if (wave.wsysId == wsysId && wave.waveId == waveId) return &wave;
+  }
+  for (const GcWave& wave : archive.waves) {
+    if (wave.wsysId == wsysId && wave.waveIndex == waveId) return &wave;
+  }
+  return nullptr;
+}
+
+Result<GcAudioArchive> parseAudioArchive(std::span<const std::uint8_t> bytes) {
+  auto sectionsResult = readBaaSections(bytes);
+  if (!sectionsResult.ok()) return {.error = sectionsResult.error};
+  GcAudioArchive archive;
+  bool hasSoundTable = false;
+  bool hasSequenceCollection = false;
+  for (const BaaSection& section : sectionsResult.value) {
+    if (section.id == "bst " || section.id == "bstn") {
+      hasSoundTable = true;
+      continue;
+    }
+    if (section.id == "bsc ") {
+      hasSequenceCollection = true;
+      continue;
+    }
+    if (section.id == "ws  ") {
+      int wsysId = 0;
+      auto waves = readWaveSystem(bytes, section.start, wsysId, archive.waveArchives);
+      if (!waves.ok()) return {.error = waves.error};
+      archive.waves.insert(archive.waves.end(), waves.value.begin(), waves.value.end());
+      continue;
+    }
+    if (section.id == "bnk ") {
+      const std::uint32_t bankBase = section.start;
+      if (!inBounds(bytes, bankBase, 4) || std::memcmp(bytes.data() + bankBase, "IBNK", 4) != 0) {
+        return {.error = fail(Code::CorruptHeader, "bank chunk has no IBNK header", bankBase)};
+      }
+      const std::uint32_t bankId = readU32(bytes, bankBase + 8);
+      if (inBounds(bytes, bankBase + 0x20, 4) && std::memcmp(bytes.data() + bankBase + 0x20, "BANK", 4) == 0) {
+        auto bank = readBankV1(bytes, bankBase, bankId);
+        if (!bank.ok()) return {.error = bank.error};
+        archive.banks.push_back(std::move(bank.value));
+      } else {
+        auto bank = readBankV2(bytes, bankBase, bankId, archive.notProjected);
+        if (!bank.ok()) return {.error = bank.error};
+        archive.banks.push_back(std::move(bank.value));
+      }
+      continue;
+    }
+    // "bms ", "bsft", "bfca", "baac": known chunks this increment does not consume.
+  }
+  if (hasSoundTable) {
+    archive.notProjected.push_back("sound-table rows (bst/bstn) are not projected in this increment");
+  }
+  if (hasSequenceCollection) {
+    archive.notProjected.push_back("BSC sound-effect sequences are not projected in this increment");
+  }
+  return {.value = std::move(archive)};
+}
+
+}  // namespace akseq::codec::gc

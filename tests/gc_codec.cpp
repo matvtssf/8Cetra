@@ -17,6 +17,7 @@
 // 2,733 notes; TP 166/168 with 95,855 notes and the two named failures). Without them the test returns 3 so
 // CTest reports SKIPPED — never a vacuous PASS (the previous SYNTHETIC checks must have passed first).
 
+#include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_container.h"
 
@@ -33,6 +34,9 @@ namespace {
 
 using akseq::base::Code;
 using akseq::codec::gc::decodeBms;
+using akseq::codec::gc::decodeWave;
+using akseq::codec::gc::parseAudioArchive;
+using akseq::codec::gc::resolveWave;
 using akseq::codec::gc::decompressYaz0;
 using akseq::codec::gc::extractTgcFiles;
 using akseq::codec::gc::GcBmsSequence;
@@ -95,6 +99,24 @@ void checkBms() {
   const std::vector<std::uint8_t> truncatedGate = {0x3C, 0x00, 0x64, 0x80};
   const auto gateRefused = decodeBms(truncatedGate);
   check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
+}
+
+void checkAudioArchiveSynthetic() {
+  // Refusals first: a non-BAA is named, and a bad ADPCM4 length is refused (9-byte frames exactly).
+  const std::vector<std::uint8_t> notBaa = {'N', 'O', 'P', 'E'};
+  const auto refused = parseAudioArchive(notBaa);
+  check(!refused.ok() && refused.error.code == Code::BadSignature, "non-BAA refused by name");
+  const std::vector<std::uint8_t> badFrames = {0x00, 0x00};
+  const auto bad = akseq::codec::gc::decodeAdpcm4(badFrames);
+  check(!bad.ok() && bad.error.code == Code::CorruptHeader, "ADPCM4 length that is not 9-byte frames refused");
+  std::vector<std::uint8_t> silentFrame(9, 0);
+  const auto zeros = akseq::codec::gc::decodeAdpcm4(silentFrame);
+  check(zeros.ok() && zeros.value.size() == 16, "one ADPCM4 frame decodes to 16 samples");
+  if (zeros.ok()) {
+    bool allZero = true;
+    for (const auto sample : zeros.value) allZero = allZero && sample == 0;
+    check(allZero, "an all-zero ADPCM4 frame decodes to silence");
+  }
 }
 
 void checkContainers() {
@@ -168,14 +190,31 @@ std::vector<std::uint8_t> readFile(const char* path) {
   return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+
+[[nodiscard]] std::string readEnv(const char* name) {
+#ifdef _MSC_VER
+  char* buffer = nullptr;
+  std::size_t size = 0;
+  if (_dupenv_s(&buffer, &size, name) != 0 || buffer == nullptr) return {};
+  std::string value(buffer);
+  std::free(buffer);
+  return value;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string{} : std::string(value);
+#endif
+}
+
 int checkCorpus() {
-  const char* shellPath = std::getenv("AKSEQ_GC_SHELL_ARC");
-  const char* tpPath = std::getenv("AKSEQ_GC_TP_ARC");
-  if (shellPath == nullptr || tpPath == nullptr) {
+  const std::string shellPath = readEnv("AKSEQ_GC_SHELL_ARC");
+  const std::string tpPath = readEnv("AKSEQ_GC_TP_ARC");
+  const std::string shellBaaPath = readEnv("AKSEQ_GC_SHELL_BAA");
+  const std::string shellAwPath = readEnv("AKSEQ_GC_SHELL_AW");
+  if (shellPath.empty() || tpPath.empty()) {
     std::printf("SKIP  fixture-gated corpus section (set AKSEQ_GC_SHELL_ARC and AKSEQ_GC_TP_ARC)\n");
     return 3;
   }
-  const auto shell = readFile(shellPath);
+  const auto shell = readFile(shellPath.c_str());
   const auto shellMembers = readRarc(shell);
   check(shellMembers.ok() && shellMembers.value.size() == 1, "shell archive yields one sequence");
   if (shellMembers.ok() && shellMembers.value.size() == 1) {
@@ -187,7 +226,24 @@ int checkCorpus() {
       check(decoded.value.hasLoop, "shell loop back-edge");
     }
   }
-  const auto tp = readFile(tpPath);
+  if (!shellBaaPath.empty() && !shellAwPath.empty()) {
+    const auto baa = readFile(shellBaaPath.c_str());
+    const auto aw = readFile(shellAwPath.c_str());
+    const auto archive = parseAudioArchive(baa);
+    check(archive.ok() && !aw.empty(), "shell BAA parses (fixture)");
+    if (archive.ok()) {
+      std::size_t instruments = 0;
+      for (const auto& bank : archive.value.banks) instruments += bank.instruments.size();
+      check(archive.value.banks.size() == 1 && archive.value.banks[0].layout == "v1", "shell bank is IBNK v1");
+      check(instruments == 8, "shell bank has 8 instruments");
+      check(archive.value.waves.size() == 26, "shell wave system has 26 waves");
+      const auto pcm = archive.value.waves.empty() ? akseq::base::Result<std::vector<std::int16_t>>{}
+                                                   : decodeWave(archive.value.waves[0], aw);
+      check(pcm.ok() && pcm.value.size() == 28352, "shell wave 0 decodes to 28352 samples");
+      check(resolveWave(archive.value, 0, 1) != nullptr, "shell program 0's wave resolves");
+    }
+  }
+  const auto tp = readFile(tpPath.c_str());
   const auto tpMembers = readRarc(tp);
   check(tpMembers.ok() && tpMembers.value.size() == 168, "TP archive yields 168 documents");
   if (tpMembers.ok()) {
@@ -213,6 +269,7 @@ int checkCorpus() {
 }  // namespace
 
 int main() {
+  checkAudioArchiveSynthetic();
   checkContainers();
   checkBms();
   const int corpus = checkCorpus();

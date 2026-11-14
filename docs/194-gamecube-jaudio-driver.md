@@ -150,7 +150,7 @@ those offsets are named.
 | envelopes | `[?]` | the bank's instrument records (IBNK `INST`/`PER2`) define envelopes; not yet projected. Until then a note is rendered with the neutral model's envelope and the report says "GC envelopes not projected" |
 | pan/volume/expression | `[?]` | register/parameter writes observed (`0xB8`, `0xB9`, `0xD8`), meanings not yet measured |
 | modulation | `[?]` | the `0x9x`/`0xA` command blocks are performance/parameter commands; meanings unmeasured |
-| samples | `[V]` for the shell bank, `[?]` for TP | `.aw` is a wave archive of **GC ADPCM4**: 9-byte frames (1 header byte: scale exponent high nibble + coefficient index low nibble, 8 data bytes = 16 samples), the 16-pair GameCube coefficient table; the shell's 26 waves are 44.1 kHz. TP's 234 `.aw` files are not yet opened |
+| samples | `[V]` shells and TP | `.aw` is a wave archive of **GC ADPCM4**: 9-byte frames (1 header byte: scale exponent high nibble + coefficient index low nibble, 8 data bytes = 16 samples), the 16-pair GameCube coefficient table. The bank side is parsed (`gc_audio_archive`): the shells' BAA has one IBNK **v1** bank (8 instruments, 1 key region each, velocity regions naming wave/wsys) and a WSYS naming `ZeldaPakSE_0.aw` with 26 waves at 44.1 kHz; TP's `Audiores/Waves/Z2Sound.baa` has **8 IBNK v2 bank sections** (931 instruments), 231 wave archives and 15,662 waves. Decoded wave 0 of the shell: 28,352 samples, RMS 5,297 (real audio) |
 | voice allocation | `[?]` | not measured |
 | sound effects | `[V]` shells | the BAA's BSC sequence collection holds 32 tiny BMS sound-effect sequences (cursor/decide/cancel/...); TP has no equivalent catalogue row yet |
 
