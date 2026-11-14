@@ -178,6 +178,13 @@ the scratch copy.
 Leave the tree in this state before reporting done:
 
 - zero warnings in `ui/` (the bar is zero-warning, not zero-error — warnings have found real bugs here);
+- **`ctest` IS THE RELEASE GATE, NOT AN ITERATION CHECK (user, 2026-11-16: "I dont know what the purpose of that ctest
+  is, it is quite irritating, it slows my computer down to a crawl too").** During work run
+  `pwsh -File tools/verify_fast.ps1` (7 high-risk tests, ~26 s) or `pwsh -File tools/verify_area.ps1 -Area
+  hub|snes|preview|n64|nes|psx|audio` (the tests covering what changed), then the affected test executables and
+  `--selftest-*`. Run the FULL suite only when the user asks or immediately before a release — never concurrently with a
+  build or another agent's run: it is 253 separate programs, ~13 minutes of one core plus heavy fixture I/O on a shared
+  tree, and that is what made the user's machine crawl;
 - `ctest` — **every** test listed by `ctest -N --test-dir build-<tree>` passes, and **every `gate_` test is
   green**. The count is not the contract and a number written here goes stale: **[last measured 2026-10-25 in
   `build-ui`: 173 registered tests — a static `add_test` count, not a ctest run; it was 64 in the now-deleted
