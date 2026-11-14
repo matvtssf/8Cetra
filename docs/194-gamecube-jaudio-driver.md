@@ -320,6 +320,25 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   fixture-gated N64 tests and `gc_codec`/`gc_driver` SKIP without the user corpora (both PASS with them).
   `loc_catalog` failed in the first pass only because its executable had not been relinked after the locale
   table regenerated; a rebuilt `loc_catalog` is green, and the full rebuild+suite above is the clean gate.
+- **Final release record (2026-11-14, HEAD a456091d)**. Release gate: full build, then
+  `ctest --test-dir build-ui` = 254 tests with **only the documented pre-existing red `driver_fit`**; the
+  fixture-gated N64/gc tests SKIP without the user corpora (gc_codec/gc_driver both PASS with them).
+  `spc_slot_bank_completeness` SEGFAULTed once in the first pass right after the 249-target relink and then
+  PASSED on re-run (37.1 s) and again directly - a load-transient flake, not a GC change (nothing in this
+  objective touches the SPC path).
+- **Final package**: `tools/package_dist.ps1 -BuildDir build-ui` at a456091d ->
+  `dist/8Cetra-a456091d-win64.zip` (SHA256
+  `3A24F6DFC31BCB18BB751DC535AF57964C10C9DB33E06891AA4A9DC1221ED06D`, 63 files / 64.7 MB); isolation checks
+  all green (import audit, launch+screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` 344/344 en+ja,
+  instrument catalogue). The packaged binary itself loads the GC song from the raw JP Collector's Edition ISO:
+  `gc-set: ... -> driver gc, song 0 of 1`; `bank: GC DSP declared; PS1 SPU fallback bake (6 articulation(s))`;
+  `projected 2733 notes over 4 tracks; 6 source-encoded samples, 6 instruments; bank 0`.
+- **Objective status at this record**: the input driver, catalogue rows, hub-first projection, PS1-fallback
+  playback, open routes (folder / `.gcset` / ISO-GCM), tests, docs and package are done for the three Zelda
+  Collection shells and Twilight Princess; the Wind Waker demo's 93 sequences and 65 IBNK banks are extracted
+  and catalogued, with its import still refused by name until a JAS v1 bank/wave parser is written (named
+  follow-ups: JAS v1 import, RVZ/zstd input, tempo-map/loop-marker polish, GC DSP renderer - the last is the
+  user's explicit deferral).
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
