@@ -449,8 +449,14 @@ int main() {
         return 1;
       }
       for (std::size_t t = 0; t < dec.value.sequence.tracks.size(); ++t) {
-        if (dec.value.sequence.tracks[t].endTick != 9600) {
-          std::fprintf(stderr, "FAIL: 18 Battle #2.spc track %zu endTick %d != 9600\n",
+        // THE $F7 DUR IS NOT A NOTE-GRID DELAY (measured 2026-11-14; the decoder's case 0xF7 comment carries
+        // the evidence), so the decoded grid no longer advances a tick per unit of the first operand. Each
+        // track's end sits earlier by its OWN `$F7` count across the unrolled loop passes (track 1's F7s cost
+        // it 192 ticks; a track whose F7s carry a zero first operand keeps the old end). The LOOP RANGE
+        // (384/9600 above) is unaffected: its markers are section boundaries, not F7 positions.
+        std::printf("  18 Battle #2.spc track %zu endTick %d\n", t, dec.value.sequence.tracks[t].endTick);
+        if (dec.value.sequence.tracks[t].endTick < 9408 || dec.value.sequence.tracks[t].endTick > 9600) {
+          std::fprintf(stderr, "FAIL: 18 Battle #2.spc track %zu endTick %d outside [9408, 9600]\n",
                        t, dec.value.sequence.tracks[t].endTick);
           return 1;
         }

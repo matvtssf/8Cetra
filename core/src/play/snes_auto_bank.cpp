@@ -4500,6 +4500,10 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
     const double lufiaSt = (ratioAtKey > 0.0) ? (12.0 * std::log2(ratioAtKey)) : 0.0;
+    // THE DRIVER-NATIVE PITCH FACTS (the header's comment on driverPitchSemitones): the engine-law hub
+    // projection needs the UNFOLDED register law, which is exactly `lufiaSt` at `referenceKey` here.
+    art.driverPitchSemitones = lufiaSt;
+    art.driverReferenceKey = static_cast<std::int16_t>(referenceKey);
     const double totalSt = 12.0 * std::log2(transcoded.storedRateHz / 44100.0) + lufiaSt;
     const int totalInt = static_cast<int>(std::lround(totalSt));
     const int totalCents =
@@ -4519,6 +4523,11 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     return rowIdx;
   };
 
+  // THE $F7 SECOND OPERAND IS UNRESOLVED (measured 2026-11-14; the decoder's case 0xF7 comment carries the
+  // evidence): the program is the FIRST operand, the command does not advance the note grid, and the second
+  // byte is neither a delay nor a DIR slot this bank can honour (the candidate slot 17 decodes to a
+  // near-silent micro-sample the hardware audibly plays through). The row's sample stays the table's own
+  // `srcn` (== program index), which is what the corpus A/B proved the pitch against.
   for (std::size_t prog = 0; prog < song.instruments.size(); ++prog) {
     const auto& ins = song.instruments[prog];
     if (!ins.valid) continue;
@@ -4548,6 +4557,10 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     }
     return nullptr;
   }
+  // THE BANK'S OWN PROGRAM MAP, mirrored from the bridge's: `articulationForProgram` (the hub projection's
+  // fallback and the interface's program naming) reads THIS member, which the Lufia builder never filled -
+  // the fallback `program % articulations` only agreed while rows are one-per-program in order.
+  bank.programMap = maps->programMap;
   if (detail != nullptr) {
     *detail = "Lufia bank (" + std::string(snes::lufiaVersionName(song.version)) + "): " +
               std::to_string(bank.articulations.size()) + " row(s), " + std::to_string(skipped) +

@@ -75,6 +75,15 @@ struct AkaoArticulation {
   // bytes"; a non-zero driverAdsr1 is the register byte the projection should start from.
   std::uint8_t driverAdsr1 = 0;
   std::uint8_t driverAdsr2 = 0;
+  // THE DRIVER'S OWN PITCH FACTS, next to the raw envelope bytes above. `unityKey`/`fineTuneCents` fold the
+  // PSX-ADPCM stored rate into the key so the Player's 44100-unity register plays the RESAMPLED bank sample at
+  // the hardware pitch. The native S-DSP engine instead sounds the ORIGINAL 32 kHz BRR from the snapshot's
+  // ARAM, so its hub projection needs the UNFOLDED driver law: `driverPitchSemitones` is 12*log2 of the
+  // register ratio the driver computes for `driverReferenceKey` (Lufia's VxPITCH law, ratio = 0x217D/8/4096 x
+  // instrument tune; the percussion entry's pitch word for a drum row), and `driverReferenceKey` is the key
+  // that ratio sounds (-1 = "this row does not carry driver pitch facts", every non-Lufia bank).
+  double driverPitchSemitones = 0.0;
+  std::int16_t driverReferenceKey = -1;
   // THE INSTRUMENT'S GAIN EXPONENTIAL-DECREASE RATE (0..31), for the families whose driver has no ADSR.
   //
   // FF4 is the family this exists for (docs/45 §3): every FF4 instrument carries a canonical GAIN rate —

@@ -345,11 +345,14 @@ int main() {
         "bank: one instrument and one sample per articulation");
   check(score.instruments[0].id == "n-spc:art:0" && score.instruments[0].name == "strings",
         "bank: the ids are namespaced by the family and the bank's own name is kept");
-  // THE SNES PITCH FIX (docs/189 189.19): a BRR source row is declared as source-rate BRR, not transcoded PSX-ADPCM at
-  // 44.1 kHz - the old declaration made every SNES note ~5.7 semitones sharp in the native engine. The fixture states no
-  // stored rate, so the articulation default (44.1 kHz) is the recorded source rate; the decoders set the measured one.
-  check(score.samples[0].encoding == "brr" && score.samples[0].sampleRate == 44100,
-        "bank: a BRR source row is declared source-rate BRR, which is what the S-DSP engine sounds");
+  // THE ENGINE'S PITCH LAW (measured 2026-11-14, the Lufia corpus A/B - the user's "all of the SNES drivers are
+  // broken in the same way"): the native S-DSP engine sounds the ORIGINAL BRR at the S-DSP's own 32 kHz cursor,
+  // and the key fields are the UNFOLDED driver law - rateTuningShift(storedRate) is exactly the fold the bank
+  // builders applied so a 44100-unity register plays the RESAMPLED PSX bank sample; consuming it double-counted
+  // the stored rate and detuned every row by S*S/(44100*32000). This fixture states no stored rate, so the
+  // recorded 44100 has a ZERO shift: root 60 / cents 3 stand unchanged, only the declared rate is the cursor's.
+  check(score.samples[0].encoding == "brr" && score.samples[0].sampleRate == 32000,
+        "bank: a BRR source row is declared at the S-DSP's 32 kHz cursor, which is what the engine sounds");
   check(score.samples[0].rootKey == 60 && score.samples[0].tuneCents == 3 &&
             score.samples[0].encodedBytes == 288,
         "bank: unity key, fine tune and the recorded source BRR size are carried");

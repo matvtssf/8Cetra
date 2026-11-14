@@ -14,6 +14,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
 #include <algorithm>
 #include <cstdint>
@@ -414,9 +415,26 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       sample.id = sampleIdOf(i);
       if (i < bank->articulationNames.size()) sample.name = bank->articulationNames[i];
       sample.encoding = articulationSampleEncoding(articulation, profile);
-      sample.sampleRate = articulationSampleRate(articulation, profile);
-      sample.rootKey = articulation.unityKey;
-      sample.tuneCents = articulation.fineTuneCents;
+      // THE KEY FIELDS MUST BE THE ENGINE'S LAW (measured 2026-11-14, the Lufia corpus A/B - the user's
+      // "all of the SNES drivers are broken in the same way"). The engine sounds the ORIGINAL 32 kHz BRR from
+      // the snapshot's ARAM while `unityKey`/`fineTuneCents` fold the PSX-ADPCM stored rate into the key for
+      // the Player's 44100-unity register, so the engine played every BRR row at S/44100 of the hardware
+      // register (-4.56 semitones for the common 32000 Hz rows). Declaring the row at 32 kHz (as
+      // articulationSampleRate already does for BRR) and UNFOLDING the rate shift out of the key
+      // (`rateTuningShift(storedRate)` is exactly the fold the builders applied) makes the engine's key ratio
+      // the raw driver law. A PSX-ADPCM row (the software mixer / SPU2 engines' material) is stored at 44100
+      // by construction, so its shift is zero and the Player-law fields stand.
+      const play::RateTuningShift rateShift = play::rateTuningShift(
+          articulation.storedRateHz > 0 ? static_cast<double>(articulation.storedRateHz) : 44100.0);
+      if (articulation.sourceBrrBytes > 0) {
+        sample.sampleRate = 32000;
+        sample.rootKey = articulation.unityKey + rateShift.semitones;
+        sample.tuneCents = articulation.fineTuneCents - rateShift.cents;
+      } else {
+        sample.sampleRate = articulationSampleRate(articulation, profile);
+        sample.rootKey = articulation.unityKey;
+        sample.tuneCents = articulation.fineTuneCents;
+      }
       // A cartridge bank row states its original BRR size; a bank built by hand states nothing (0 = unknown).
       sample.encodedBytes = articulation.sourceBrrBytes;
       const std::uint32_t loopOffset =

@@ -361,7 +361,12 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "prog") {
             HubProgramChange change;
             change.tick = event.tick;
-            change.program = static_cast<int>(event.raw[0]);
+            // THE $F7 PROGRAM IS THE FIRST OPERAND (measured 2026-11-14; the decoder's case 0xF7 comment
+            // carries the evidence), and the command does not advance the note grid. L2 streams carry flag
+            // bits above the 6-bit program (113 Battle #2 plays `F7 60 1E` and `F7 C0 1E` - programs 0x60 and
+            // 0xC0 do not exist in the 64-entry $08D2 table); the program is the low six bits and the flags
+            // stay in raw for the export. WHAT THE FLAGS DO is unresolved - named, not guessed.
+            change.program = static_cast<int>(event.raw[0] & 0x3F);
             change.instrumentId =
                 bankAvailable(bank)
                     ? "psx:art:" + std::to_string(bank->articulationForProgram(change.program))
@@ -456,9 +461,26 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
       sample.id = sampleIdOf(i);
       if (i < bank->articulationNames.size()) sample.name = bank->articulationNames[i];
       sample.encoding = "brr";
-      sample.sampleRate = articulation.storedRateHz;
-      sample.rootKey = articulation.unityKey;
-      sample.tuneCents = articulation.fineTuneCents;
+      // THE ENGINE'S PITCH LAW IS THE DRIVER'S OWN, UNFOLDED (measured 2026-11-14, the corpus A/B). The Player's
+      // unityKey/fineTuneCents fold the PSX-ADPCM stored rate (28000..56000, the exact-loop solver's choice) into
+      // the key so a 44100-unity register plays the RESAMPLED bank sample at the hardware pitch; the engine
+      // instead sounds the ORIGINAL 32 kHz BRR from the snapshot's ARAM, so consuming those fields played every
+      // row at S*S/(44100*32000) of the hardware register - measured +11.45 semitones sharp on a 56000 Hz row
+      // ("Lufia does not play correctly", the user's report this round closes). The engine-law fields are the
+      // DRIVER's own register ratio: rate 32000 (the S-DSP cursor at unity) and key/cents such that
+      // 2^((key-rootKey)/12) * 2^(cents/1200) = the driver's ratio at `driverReferenceKey`.
+      if (articulation.driverReferenceKey >= 0) {
+        sample.sampleRate = 32000;
+        const int whole = static_cast<int>(std::lround(articulation.driverPitchSemitones));
+        sample.rootKey =
+            std::clamp(articulation.driverReferenceKey - whole, 0, 127);
+        sample.tuneCents =
+            static_cast<int>(std::lround((articulation.driverPitchSemitones - whole) * 100.0));
+      } else {
+        sample.sampleRate = articulation.storedRateHz;
+        sample.rootKey = articulation.unityKey;
+        sample.tuneCents = articulation.fineTuneCents;
+      }
       score.samples.push_back(std::move(sample));
       ++projectedArticulations;
     }

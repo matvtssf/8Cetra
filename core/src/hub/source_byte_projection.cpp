@@ -9,6 +9,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
 #include <algorithm>
 #include <cmath>
@@ -124,11 +125,21 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
     // S-DSP renderer is fed the snapshot's BRR (Playback::sdspSampleSources) and derives pitch from sourceRate/hostRate;
     // declaring 44.1 kHz PSX-ADPCM here made every N-SPC/Suzuki note ~5.7 semitones sharp and played the samples at the
     // wrong rate (user report 2026-11-15: "wrong notes, wrong samples" while the Player-based preview was correct).
-    // `storedRateHz` is the bank builder's recorded SOURCE rate; 32 kHz is the S-DSP's own clock for a row that states none.
+    //
+    // THE KEY FIELDS MUST BE THE ENGINE'S LAW TOO (measured 2026-11-14, the Lufia corpus A/B: rows stored at the
+    // exact-loop solver's 28000/44800/56000 sounded +2.2..+11.5 semitones off - the user's "all of the SNES drivers
+    // are broken in the same way"). `unityKey`/`fineTuneCents` fold the PSX-ADPCM stored rate into the key so a
+    // 44100-unity register plays the RESAMPLED bank sample at the hardware pitch (AkaoBank::pitchFor's law). The
+    // engine instead sounds the ORIGINAL 32 kHz BRR from the snapshot's ARAM, so consuming those fields played
+    // every row at S*S/(44100*32000) of the hardware register. Declaring the row at the S-DSP's own 32 kHz and
+    // UNFOLDING the rate shift out of the key (`rateTuningShift(storedRate)` is exactly the fold the builders
+    // applied) makes the engine's key ratio the raw driver law. The loop-grid residue that stays folded into
+    // fineTuneCents is a PSX-grid compensation the engine's BRR loop does not need; it is small and named.
+    const play::RateTuningShift rateShift = play::rateTuningShift(articulation.storedRateHz);
     sample.encoding = "brr";
-    sample.sampleRate = articulation.storedRateHz > 0 ? articulation.storedRateHz : 32000;
-    sample.rootKey = articulation.unityKey;
-    sample.tuneCents = articulation.fineTuneCents;
+    sample.sampleRate = 32000;
+    sample.rootKey = articulation.unityKey + rateShift.semitones;
+    sample.tuneCents = articulation.fineTuneCents - rateShift.cents;
     sample.encodedBytes = articulation.sourceBrrBytes;  // the recorded source size, or 0 = unknown
     const std::uint32_t loopOffset =
         articulation.spuLoop >= bank->spuDest ? articulation.spuLoop - bank->spuDest : 0;
