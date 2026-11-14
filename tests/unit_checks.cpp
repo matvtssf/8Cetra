@@ -13,6 +13,7 @@
 #include "akseq/play/nes_apu_renderer.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/software_mixer_renderer.h"
+#include "akseq/play/spu2_renderer.h"
 #include "akseq/hub/source_byte_projection.h"
 #include "akseq/codec/akao/akao_seq.h"
 
@@ -436,6 +437,100 @@ int main() {
                                    : "none";
     check("source-byte projection: an S-DSP row is BRR at its source rate", first, "brr@32000");
     check("source-byte projection: a row stating no rate uses the S-DSP clock", second, "brr@32000");
+  }
+  // ---- THE SPU2 RENDERER BEHIND play::Renderer (docs/189 P5): a synthetic bank + plan must configure, sound through the
+  // measured SPU2 reverb unit, saturate and be deterministic twice. Fixture-free.
+  {
+    using namespace akseq;
+    std::vector<std::int16_t> sourcePcm(2048);
+    for (std::size_t i = 0; i < sourcePcm.size(); ++i) {
+      const double phase = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 44100.0;
+      sourcePcm[i] = static_cast<std::int16_t>(12000.0 * std::sin(phase));
+    }
+    const play::AdpcmStream encoded = play::encodeSpuAdpcm(sourcePcm, 0);
+    play::AkaoBank bank;
+    bank.spuDest = 0x1000;
+    bank.samples = encoded.blocks;
+    play::AkaoArticulation articulation;
+    articulation.spuStart = 0x1000;
+    articulation.spuLoop = 0x1000;
+    articulation.storedRateHz = 44100;
+    articulation.unityKey = 60;
+    bank.articulations.push_back(articulation);
+
+    play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    plan.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.endTick = 96;
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 24;
+    note.pitch = 64.0;
+    note.velocity = 1.0;
+    note.instrumentId = "psx:art:0";
+    track.notes.push_back(note);
+    note.startTick = 48;
+    note.pitch = 67.0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    hub::HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    hub::HubRegion region;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    plan.instruments.push_back(instrument);
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 44100;
+    sample.rootKey = 60;
+    plan.samples.push_back(sample);
+
+    play::Spu2RendererConfig config;
+    config.bank = bank;
+    config.reverbPreset = 3;  // Studio Large, the driver's startup default
+    play::Spu2Renderer renderer(config);
+    std::string error;
+    const bool configured = renderer.configureFromPlan(plan, &error);
+    check("spu2 mixer: a synthetic bank+plan configures", configured ? "ok" : error, "ok");
+    check("spu2 mixer: the bank row decoded to a sample", std::to_string(renderer.nativeSamples()), "1");
+    check("spu2 mixer: both planned notes resolve",
+          std::to_string(renderer.plannedNotes()) + "/" + std::to_string(renderer.plannedNotesWithSample()), "2/2");
+    const bool named = [&renderer] {
+      for (const std::string& line : renderer.report()) {
+        if (line.find("measured SPU2 unit") != std::string::npos && line.find("core 0") != std::string::npos) return true;
+      }
+      return false;
+    }();
+    check("spu2 mixer: the measured SPU2 reverb core is named in the report", named ? "named" : "missing", "named");
+    std::vector<float> left(4410, 0.0F), right(4410, 0.0F);
+    renderer.render(left.data(), right.data(), left.size());
+    const play::RendererStatus after = renderer.status();
+    bool audible = false;
+    bool bounded = true;
+    for (float value : left) {
+      if (std::abs(value) > 1e-4F) audible = true;
+      if (value < -1.0F || value > 1.0F) bounded = false;
+    }
+    check("spu2 mixer: notes actually start", after.notesStarted > 0 ? "started" : "none", "started");
+    check("spu2 mixer: an assigned note renders audio", audible ? "audible" : "silent", "audible");
+    check("spu2 mixer: the transport bus stays bounded", bounded ? "bounded" : "clipped", "bounded");
+    check("spu2 mixer: the measured SPU2 reverb unit actually emitted wet energy",
+          renderer.reverbWetEnergy() > 0.0 ? "wet" : "dry", "wet");
+    play::Spu2Renderer twin(config);
+    std::string twinError;
+    const bool twinConfigured = twin.configureFromPlan(plan, &twinError);
+    std::vector<float> twinLeft(4410, 0.0F), twinRight(4410, 0.0F);
+    twin.render(twinLeft.data(), twinRight.data(), twinLeft.size());
+    bool identical = twinConfigured;
+    for (std::size_t i = 0; identical && i < left.size(); ++i) {
+      if (twinLeft[i] != left[i] || twinRight[i] != right[i]) identical = false;
+    }
+    check("spu2 mixer: the render is deterministic twice", identical ? "identical" : "differs", "identical");
   }
   std::printf("\n----------------------------------------\n");
   std::printf("utility tests: %d passed, %d failed\n", g_pass, g_fail);

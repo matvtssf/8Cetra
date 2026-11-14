@@ -13,6 +13,7 @@
 #include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
 #include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
 #include "akseq/play/n64_renderer.h"  // the N64 target's own engine (docs/189 189.18)
+#include "akseq/play/spu2_renderer.h"  // the PS2 SPU2 target's own engine (docs/189 P5, docs/122)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -1703,7 +1704,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
        declaredEngine == akseq::config::PlaybackEngine::NesApu ||
        (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
        (declaredEngine == akseq::config::PlaybackEngine::N64Audio && n64NativeBank_ != nullptr &&
-        !n64NativeBank_->samples.empty()));
+        !n64NativeBank_->samples.empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -2750,7 +2752,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   if (declaredEngine != akseq::config::PlaybackEngine::Sdsp &&
       declaredEngine != akseq::config::PlaybackEngine::NesApu &&
       declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer &&
-      declaredEngine != akseq::config::PlaybackEngine::N64Audio) {
+      declaredEngine != akseq::config::PlaybackEngine::N64Audio &&
+      declaredEngine != akseq::config::PlaybackEngine::Spu2) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
   }
@@ -2790,6 +2793,50 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
+    for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
+    sdspEngine_ = std::move(engine);
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  // THE PS2 SPU2 RENDERER (docs/189 P5, docs/122): the FFX target's own engine. Material = the session bank's PSX-ADPCM
+  // sample sections (the SPU-ADPCM family both PlayStation units share); the reverb is the MEASURED SPU2 unit with the
+  // song's own preset (`Sequence::reverbType` - the same value the Player reads). Core 1's unit is configured but not fed
+  // (the plan has no per-core voice routing); the engine's report names that and the ADSR-table gap.
+  if (declaredEngine == akseq::config::PlaybackEngine::Spu2) {
+    if (bank_ == nullptr || bank_->empty()) {
+      sdspEngineRefusal_ = "the SPU2 renderer has no session bank material";
+      return;
+    }
+    akseq::play::Spu2RendererConfig spu2Config;
+    spu2Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 48000u;
+    spu2Config.bank = *bank_;
+    spu2Config.reverbPreset = seq.reverbType;
+    auto engine = std::make_unique<akseq::play::Spu2Renderer>(spu2Config);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine PS2 SPU2 (software core); " +
+                              std::to_string(engine->nativeSamples()) + " bank sample(s) decoded, " +
+                              std::to_string(engine->plannedNotesWithSample()) + "/" +
+                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve; reverb preset " +
+                              std::to_string(engine->reverbPreset()) + " (measured SPU2 unit, core 0)";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};

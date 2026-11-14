@@ -203,6 +203,12 @@ int main(int argc, char** argv) {
           check(contains(valueReport, "hub-first=1") && contains(valueReport, "reverted=1") &&
                     contains(valueReport, "restored="),
                 "B0y: a rack value edit goes hub-first and writes the AKAO command", valueReport.toStdString());
+          // THE UNDO HALF (docs/158 D158-4): the SHIPPED undo action must restore BOTH the native operand and the hub
+          // carrier; a carrier left holding the edited value after undo is exactly the stale-hub failure this pins.
+          const QString undoReport = window.akaoLevelValueUndoThroughHubReportForCheck();
+          std::printf("  B0y akao value undo hub: %s\n", qPrintable(undoReport));
+          check(contains(undoReport, "undo=1"), "B0y: undo restores the native command AND the hub carrier",
+                undoReport.toStdString());
         }
       } else {
         std::printf("  B0x SKIP: no FF7 export fixture\n");
@@ -771,6 +777,39 @@ int main(int argc, char** argv) {
       }
     } else {
       std::printf("  P5 N64 SKIP: no SM64 ROM under AKSEQ_N64_DIR/Mario64N64\n");
+    }
+  }
+  // ---- [P5] THE SPU2 ENGINE BEHIND play::Renderer (docs/189 P5, docs/122): a real FFX PSF2 session must run its OWN
+  // SPU2 renderer (bank material + the measured SPU2 reverb with the song's own preset). Fixture-gated on FFXPS2/.
+  {
+    std::filesystem::path ffxFixture;
+    std::error_code ffxEc;
+    if (std::filesystem::is_directory("FFXPS2", ffxEc)) {
+      for (const auto& entry : std::filesystem::directory_iterator("FFXPS2", ffxEc)) {
+        if (!entry.is_regular_file(ffxEc)) continue;
+        if (entry.path().extension() == ".minipsf2") {
+          ffxFixture = entry.path();
+          break;
+        }
+      }
+    }
+    if (!ffxFixture.empty()) {
+      QString ffxError;
+      const bool ffxOpened = window.openSong(QString::fromStdString(ffxFixture.string()), &ffxError);
+      check(ffxOpened, "P5: a real FFX PSF2 fixture opens through the shipped import path", ffxError.toStdString());
+      if (ffxOpened) {
+        const QString spu2Report = window.spu2EngineReportForCheck();
+        std::printf("  P5 spu2 engine: %s\n", qPrintable(spu2Report));
+        check(contains(spu2Report, "declared=\"PS2 SPU2\"") && contains(spu2Report, "running=\"PS2 SPU2\"") &&
+                  contains(spu2Report, "fallback=0") && contains(spu2Report, "built=1") &&
+                  contains(spu2Report, "active=1") && contains(spu2Report, "engine PS2 SPU2 (software core)") &&
+                  contains(spu2Report, "measured SPU2 unit") && contains(spu2Report, "preset ") &&
+                  !contains(spu2Report, " 0 bank sample(s) decoded"),
+              "P5: a real FFX import plays on its OWN SPU2 engine (bank material + measured SPU2 reverb)",
+              spu2Report.toStdString());
+      }
+    } else {
+      std::printf("  P5 SPU2 SKIP: no fixture under FFXPS2/\n");
     }
   }
   }

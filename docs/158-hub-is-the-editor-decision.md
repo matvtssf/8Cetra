@@ -401,8 +401,8 @@ re-decoded in tests, while every UNEDITED same-driver export keeps the byte-exac
 The editor's hub carrier is filled by the common open/edit funnel (gate-asserted per family), the planner's fidelity
 ledger is computed for every open session, and the `hub` row on Song Info names every gap. **What is NOT done, named:**
 the N64 RSP renderer IS LIVE (docs/189 189.18: native VADPCM-decoded material, 16-voice pool, AL aux bus; gate-proven on a
-real SM64 import with declared == running), the native SPU2 renderer is not built (that descendant keeps its named
-fallback, never a silent relabel), while the SOFTWARE MIXER IS LIVE for IT/NDS targets (docs/189 189.17) and the SNES
+real SM64 import with declared == running), the native SPU2 renderer is LIVE (docs/189 189.20: bank material + the measured SPU2 reverb with the song's own
+preset; a real FFX import runs it with declared == running), while the SOFTWARE MIXER IS LIVE for IT/NDS targets (docs/189 189.17) and the SNES
 native-S-DSP pitch defect found by the user on 2026-11-15 is FIXED (docs/189 189.19: the projection declared 44.1 kHz
 PSX-ADPCM for rows the engine sounds as source-rate BRR, making every SNES note ~5.7 semitones sharp; the fix plus a
 per-family engine-vs-preview timeline audit now pin it);

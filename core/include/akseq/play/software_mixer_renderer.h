@@ -28,6 +28,7 @@
 #define AKSEQ_PLAY_SOFTWARE_MIXER_RENDERER_H
 
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/bank_pcm_material.h"
 #include "akseq/play/renderer.h"
 
 #include <cstddef>
@@ -68,14 +69,13 @@ class SoftwareMixerRenderer final : public Renderer {
   [[nodiscard]] std::size_t plannedNotes() const noexcept;
   [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept;
   // How many of the bank's articulation rows became a playable sample (the rest are named by the engine as missing).
-  [[nodiscard]] std::size_t decodedSamples() const noexcept { return decodedSamples_; }
+  [[nodiscard]] std::size_t decodedSamples() const noexcept { return material_.decodedSamples; }
 
  private:
   SoftwareMixerConfig config_{};
   AkaoBank bank_;
-  // OWNER of the decoded PCM the config's spans point into; declared before `engine_` so it outlives it.
-  std::vector<std::vector<std::int16_t>> pcm_;
-  std::size_t decodedSamples_ = 0;
+  // THE SHARED BANK -> PCM MATERIAL (bank_pcm_material.h): the same decode the SPU2 engine sounds.
+  BankPcmMaterial material_;
   SdspEngine engine_{};
 };
 

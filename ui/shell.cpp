@@ -7227,6 +7227,68 @@ QString MainWindow::akaoLevelValueThroughHubReportForCheck() {
       .arg(restoredRaw);
 }
 
+QString MainWindow::akaoLevelValueUndoThroughHubReportForCheck() {
+  if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    return QStringLiteral("akao-value-undo-hub: not an AKAO-model document");
+  }
+  const int track = 0;
+  std::uint32_t offset = 0;
+  std::int32_t tick = -1;
+  int oldRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.category == akseq::codec::akao::Category::Control && event.opcode == 0xA3) {
+      offset = event.offset;
+      tick = event.tick;
+      oldRaw = event.raw[0];
+      break;
+    }
+  }
+  if (oldRaw < 0) return QStringLiteral("akao-value-undo-hub: no Volume command on track 0 to edit");
+  const int newRaw = oldRaw == 127 ? 64 : std::min(127, oldRaw + 16);
+  akseq::ui::RackNodeEdit edit;
+  edit.action = akseq::ui::RackNodeEdit::Action::SetOperand;
+  edit.track = track;
+  edit.offsets = {offset};
+  edit.operand = 0;
+  edit.value = newRaw;
+  edit.opcode = 0xA3;
+  const bool edited = applyRackNodeEdit(edit);
+  const std::size_t depthAfterEdit = undo_.undoDepth();
+  int afterRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.offset == offset) {
+      afterRaw = event.raw[0];
+      break;
+    }
+  }
+  undoEdit();
+  int restoredRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.offset == offset) {
+      restoredRaw = event.raw[0];
+      break;
+    }
+  }
+  double hubRestored = -1.0;
+  for (const auto& control : sessionHubScore_.tracks.front().controls) {
+    if (control.param == akseq::hub::HubLevelParam::Volume && control.tick == tick) hubRestored = control.value;
+  }
+  const std::size_t depthAfterUndo = undo_.undoDepth();
+  const bool ok = edited && afterRaw == newRaw && restoredRaw == oldRaw &&
+                  std::abs(hubRestored - static_cast<double>(oldRaw) / 127.0) < 0.01 &&
+                  depthAfterUndo < depthAfterEdit;
+  return QStringLiteral(
+             "akao-value-undo-hub: undo=%1 edited=%2 after=%3 restored=%4 hub-restored=%5 depth %6->%7")
+      .arg(ok ? 1 : 0)
+      .arg(edited ? 1 : 0)
+      .arg(afterRaw)
+      .arg(restoredRaw)
+      .arg(hubRestored, 0, 'f', 4)
+      .arg(depthAfterEdit)
+      .arg(depthAfterUndo);
+}
+
 QString MainWindow::sd2ProfileReadinessReportForCheck() {
   if (sourceSpcBytes_.empty()) return QStringLiteral("<none> (no SPC snapshot on this session)");
   const auto loaded = akseq::codec::snes::loadSpc(sourceSpcBytes_);
@@ -7363,6 +7425,27 @@ QString MainWindow::sdspTimingReportForCheck() {
       .arg(matches ? 1 : 0)
       .arg(worstDrift)
       .arg(rows.join(QStringLiteral(" | ")));
+}
+
+QString MainWindow::spu2EngineReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  const std::string targetId = playback_.playbackTargetDriver();
+  const akseq::config::PlaybackProfile declared =
+      akseq::config::sessionPlaybackProfileFor(targetId, playback_.playbackSourceDriver());
+  if (declared.engine != akseq::config::PlaybackEngine::Spu2) {
+    return QStringLiteral("spu2-engine: the session target '%1' does not declare the SPU2 engine")
+        .arg(QString::fromStdString(targetId));
+  }
+  const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
+  return QStringLiteral("spu2-engine: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+                        "summary=\"%6\" refusal=\"%7\"")
+      .arg(QString::fromLatin1(running.declared.engineLabel))
+      .arg(QString::fromLatin1(running.running.engineLabel))
+      .arg(running.fallback ? 1 : 0)
+      .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
 }
 
 QString MainWindow::lufiaEditedExportReportForCheck() {
@@ -11495,6 +11578,10 @@ void MainWindow::undoEdit() {
     return;
   }
   seq_ = *state;
+  // THE HUB CARRIER MUST FOLLOW THE UNDONE MODEL (docs/158 D158-4): the carrier refresh is signature-based, and this path
+  // used to skip it entirely, so a hub-first value edit's undo restored the native command while the carrier kept the
+  // edited value. The gate B0y undo check pinned exactly that, and this is the fix (re-projects from the restored model).
+  refreshSessionHubProjection();
   // THE VELOCITY TABLE RIDES WITH THE SEQUENCE (docs/138 §4.6): the stack snapshots both, so an undo of a
   // Velocity-tab edit must bring back the value it replaced, not just the sequence that never held it.
   if (velocities_ != nullptr) *velocities_ = undo_.velocities();
@@ -11546,6 +11633,8 @@ void MainWindow::redoEdit() {
     return;
   }
   seq_ = *state;
+  // The carrier follows the redone model for the same reason as undoEdit (docs/158 D158-4).
+  refreshSessionHubProjection();
   // The table rides with the sequence on redo too (docs/138 §4.6), same reason as undoEdit.
   if (velocities_ != nullptr) *velocities_ = undo_.velocities();
   selectedEditTrack_ = -1;
@@ -31227,7 +31316,8 @@ akseq::config::RunningPlayback MainWindow::runningPlaybackForSession(
       (declared.engine == akseq::config::PlaybackEngine::Sdsp ||
        declared.engine == akseq::config::PlaybackEngine::NesApu ||
        declared.engine == akseq::config::PlaybackEngine::SoftwareMixer ||
-       declared.engine == akseq::config::PlaybackEngine::N64Audio) &&
+       declared.engine == akseq::config::PlaybackEngine::N64Audio ||
+       declared.engine == akseq::config::PlaybackEngine::Spu2) &&
       playback_.sdspRendererActive();
   if (playback.fallback && nativeRendererRunning) {
     playback.running = declared;

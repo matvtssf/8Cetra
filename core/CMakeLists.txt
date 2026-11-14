@@ -337,6 +337,13 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/n64_usf.cpp
   src/codec/n64/n64_sfx.cpp
   src/codec/n64/n64_output.cpp
+  # GAMECUBE / WII JSYSTEM "JAudio" (2026-11-13, docs/190 the measured formats, docs/191 the plan). The user's
+  # Zelda Collection disc carries its main-menu music as a BMS sequence plus an IBNK bank and an AW wave
+  # archive; these files are the container half (GC disc FST, JSYSTEM Yaz0, JKRArchive/RARC). The JAudio
+  # archive/bank/sequence decoder and the AFC sample decoder follow in the same family directory.
+  src/codec/gc/gc_yaz0.cpp
+  src/codec/gc/gc_rarc.cpp
+  src/codec/gc/gc_disc.cpp
   src/play/n64_reverb.cpp
   src/play/timeline_expand.cpp
 )
@@ -349,6 +356,8 @@ if(NOT AKSEQ_NO_CHIP)
     src/play/hub_schedule.cpp
     src/play/sdsp_engine.cpp
     src/play/software_mixer_renderer.cpp
+    src/play/bank_pcm_material.cpp
+    src/play/spu2_renderer.cpp
     src/play/n64_renderer.cpp
     src/play/nes_apu_renderer.cpp
   src/play/renderer.cpp)

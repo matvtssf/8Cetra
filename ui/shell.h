@@ -1384,6 +1384,9 @@ class MainWindow : public QMainWindow {
   // The N64 target's own engine: declared vs running, built/active, the plan source, native material count and the AL aux
   // bus facts. Gate-asserted on a real N64 fixture; the SAME session-profile answer the Playback funnel reads (189.18).
   QString n64EngineReportForCheck();
+  // The PS2 SPU2 target's own engine: declared vs running, built/active, plan source, bank material and the measured
+  // SPU2 reverb preset. Gate-asserted on a real FFX fixture (docs/189 P5, docs/122).
+  QString spu2EngineReportForCheck();
   // Compare the native S-DSP engine's tick->frame timeline against the PREVIEW engine's (the Player) on this session: a
   // tempo-law divergence between the hub plan and the Player shows up here as frame drift (user report 2026-11-15).
   QString sdspTimingReportForCheck();
@@ -1403,6 +1406,9 @@ class MainWindow : public QMainWindow {
   // Gate check: drive the SHIPPED rack handler's SetOperand action on a real AKAO document and prove the value came from
   // the hub (native operand updated, hub point updated) and that it reverts; `hub-first` is 1 only when that path ran.
   QString akaoLevelValueThroughHubReportForCheck();
+  // The undo half of the same contract (docs/158 D158-4): a hub-first value edit, then the SHIPPED undo action, must
+  // restore BOTH the native operand and the hub carrier (a stale carrier after undo is the failure this pins).
+  QString akaoLevelValueUndoThroughHubReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();
