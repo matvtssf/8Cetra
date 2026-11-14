@@ -1926,6 +1926,24 @@ class MainWindow : public QMainWindow {
                                              const std::string& sourceDriverId,
                                              const std::vector<std::uint8_t>& spcSnapshotBytes,
                                              unsigned sampleRate);
+  // THE GENERIC PREVIEW ENGINE PLUMBING for the other native targets (docs/189 P5): the SAME plan the sequencer builds
+  // for this document, then the caller's renderer factory. `makeRenderer` receives an error buffer and may refuse by name.
+  [[nodiscard]] bool startPreviewPlanRenderer(
+      const akseq::codec::akao::Sequence& sequence,
+      const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
+      const std::string& label,
+      const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
+      unsigned sampleRate);
+  [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
+  [[nodiscard]] bool startNesPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                           const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                           unsigned sampleRate);
+  [[nodiscard]] bool startSoftwareMixerPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                                     const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                                     unsigned sampleRate);
+  [[nodiscard]] bool startSpu2PreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                            const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                            int reverbType, unsigned sampleRate);
   // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
   // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
   void applySessionSystemMode(int mode);
@@ -2179,6 +2197,10 @@ class MainWindow : public QMainWindow {
   // model's linear ramp and no slide-at-key-on - the user's "it plays fine when it's OPENED but not previewed".
   // Mutable because `applyPreviewOutputTarget` is const and this is a check report, not state.
   mutable std::string previewPitchLawReport_;
+  // WHY A PREVIEW KEPT THE PLAYER, when its family has a native engine (docs/189 P5): the plan/renderer factory records the
+  // refusal so the surfaces and a check can name it (empty when the native engine was built). This replaces "silently
+  // auditioned a different engine" with a fact.
+  std::string previewRendererRefusal_;
   bool draggingPlayhead_ = false;
 
   // SNES ROM support

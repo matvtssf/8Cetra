@@ -51,6 +51,10 @@
 #include "akseq/play/renderer.h"            // the preview's own play::Renderer sandbox (docs/189 P5)
 #include "akseq/play/hub_schedule.h"        // the one plan builder the sequencer and the preview share
 #include "akseq/play/spc_material.h"        // the shared snapshot -> S-DSP material join
+#include "akseq/play/n64_renderer.h"        // the preview's N64 RSP engine (docs/189 189.18)
+#include "akseq/play/nes_apu_renderer.h"    // the preview's NES APU engine (docs/189 189.5)
+#include "akseq/play/software_mixer_renderer.h"  // the preview's software mixer (docs/189 189.17)
+#include "akseq/play/spu2_renderer.h"       // the preview's PS2 SPU2 engine (docs/189 189.20)
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -15327,6 +15331,100 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   return true;
 }
 
+bool MainWindow::startPreviewPlanRenderer(
+    const akseq::codec::akao::Sequence& sequence,
+    const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
+    const std::string& label,
+    const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
+    unsigned sampleRate) {
+  const auto refuse = [this](std::string reason) {
+    previewRendererRefusal_ = std::move(reason);
+    return false;
+  };
+  akseq::hub::DocumentProjectionOptions hubOptions;
+  hubOptions.sourceDriver = sourceDriverId;
+  hubOptions.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult projection =
+      akseq::hub::projectDocument(sequence, bank.get(), hubOptions);
+  if (!projection.projected) return refuse("plan not projected: " + projection.reason);
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
+  std::string error;
+  if (!akseq::play::validateHubSchedule(plan, &error)) return refuse("plan invalid: " + error);
+  std::unique_ptr<akseq::play::Renderer> renderer = makeRenderer(&error);
+  if (renderer == nullptr) return refuse("renderer not built: " + error);
+  if (!renderer->configureFromPlan(plan, &error)) return refuse("engine refused the plan: " + error);
+  previewRendererRefusal_.clear();
+  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate);
+  previewPlaying_ = true;
+  if (transport_ != nullptr) transport_->setHasSong(false);
+  songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+  if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+  return true;
+}
+
+bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate) {
+  if (imported.n64NativeBank == nullptr || imported.n64NativeBank->samples.empty()) return false;
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  if (!imported.bank.empty()) bank = std::make_shared<const akseq::play::AkaoBank>(imported.bank);
+  const akseq::play::N64ReverbSystem system =
+      n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64 : akseq::play::N64ReverbSystem::Zelda64;
+  const std::string label = "N64 RSP engine (preview, " +
+                            std::to_string(imported.n64NativeBank->samples.size()) +
+                            " native sample(s), AL aux bus)";
+  return startPreviewPlanRenderer(
+      imported.sequence, bank, imported.sourceDriverId, label,
+      [&imported, sampleRate, system](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+        akseq::play::N64RendererConfig config;
+        config.sampleRate = sampleRate;
+        config.material = imported.n64NativeBank;
+        config.reverbSystem = system;
+        return std::make_unique<akseq::play::N64Renderer>(config);
+      },
+      sampleRate);
+}
+
+bool MainWindow::startNesPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                       const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                       unsigned sampleRate) {
+  return startPreviewPlanRenderer(
+      sequence, bank, "nes", "NES APU engine (preview)", 
+      [sampleRate](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+        return std::make_unique<akseq::play::NesApuRenderer>(sampleRate);
+      },
+      sampleRate);
+}
+
+bool MainWindow::startSoftwareMixerPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                                 const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                                 unsigned sampleRate) {
+  if (bank == nullptr || bank->empty()) return false;
+  return startPreviewPlanRenderer(
+      sequence, bank, "it", "software mixer engine (preview, " +
+                               std::to_string(bank->articulationCount()) + " sample row(s))",
+      [sampleRate, bank](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+        akseq::play::SoftwareMixerConfig config;
+        config.sampleRate = sampleRate;
+        return std::make_unique<akseq::play::SoftwareMixerRenderer>(config, *bank);
+      },
+      sampleRate);
+}
+
+bool MainWindow::startSpu2PreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                        const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                        int reverbType, unsigned sampleRate) {
+  if (bank == nullptr || bank->empty()) return false;
+  return startPreviewPlanRenderer(
+      sequence, bank, "ffx", "PS2 SPU2 engine (preview, " +
+                                std::to_string(bank->articulationCount()) + " sample row(s), measured reverb)",
+      [sampleRate, reverbType](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+        akseq::play::Spu2RendererConfig config;
+        config.sampleRate = sampleRate;
+        config.reverbPreset = reverbType;
+        return std::make_unique<akseq::play::Spu2Renderer>(config);
+      },
+      sampleRate);
+}
+
 bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                const akseq::config::MusicSystemDriver* targetDriver) {
   std::vector<std::uint8_t> bytes;
@@ -15837,6 +15935,8 @@ void MainWindow::previewPlaySong(int row) {
     const std::shared_ptr<const akseq::play::AkaoBank> bank =
         nesBankForDecodedSong(nesVoiceSpecs, song);
     applyPreviewTargetEffects(song.sequence, previewTargetDriverId_);
+    // THE SAME NES APU ENGINE THE SEQUENCER RUNS (docs/189 P5, user 2026-11-16).
+    if (startNesPreviewEngine(song.sequence, bank, previewSampleRate)) return;
     akseq::play::PlayerOptions options;
     options.sampleRate = previewSampleRate;
     options.bank = bank;
@@ -15898,6 +15998,8 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
+    // THE SAME N64 RSP ENGINE THE SEQUENCER RUNS (docs/189 P5, user 2026-11-16).
+    if (startN64PreviewEngine(imported, previewSampleRate)) return;
     akseq::play::PlayerOptions options;
     options.sampleRate = previewSampleRate;
     options.image = flattened_;
@@ -16239,6 +16341,8 @@ void MainWindow::previewPlaySong(int row) {
           std::shared_ptr<const akseq::play::AkaoBank> bank =
               akseq::codec::nes::buildNesBankForImport(nesBank);
           applyPreviewTargetEffects(song.sequence, previewTargetDriverId_);
+          // THE SAME NES APU ENGINE THE SEQUENCER RUNS (docs/189 P5, user 2026-11-16).
+          if (startNesPreviewEngine(song.sequence, bank, previewSampleRate)) return;
           akseq::play::PlayerOptions options;
           options.sampleRate = previewSampleRate;
           options.bank = bank;
@@ -16285,6 +16389,8 @@ void MainWindow::previewPlaySong(int row) {
         moduleSequence = akseq::ui::prepareVelocityForPlayback(moduleSequence,
                                                                imported.value.velocities, velocityLane);
       }
+      // THE SAME SOFTWARE MIXER THE SEQUENCER RUNS FOR AN IT TARGET (docs/189 P5, user 2026-11-16).
+      if (startSoftwareMixerPreviewEngine(moduleSequence, moduleBank, previewSampleRate)) return;
       akseq::play::PlayerOptions options;
       options.sampleRate = previewSampleRate;
       options.bank = moduleBank;
@@ -16498,6 +16604,8 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
+    // THE SAME SPU2 ENGINE THE SEQUENCER RUNS FOR AN FFX SESSION (docs/189 P5, user 2026-11-16).
+    if (isFfx && startSpu2PreviewEngine(sequence, bank, sequence.reverbType, previewSampleRate)) return;
     akseq::play::PlayerOptions options;
     options.sampleRate = previewSampleRate;
     options.bank = bank;
