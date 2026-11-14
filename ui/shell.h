@@ -1387,6 +1387,12 @@ class MainWindow : public QMainWindow {
   // The PS2 SPU2 target's own engine: declared vs running, built/active, plan source, bank material and the measured
   // SPU2 reverb preset. Gate-asserted on a real FFX fixture (docs/189 P5, docs/122).
   QString spu2EngineReportForCheck();
+  // The S-DSP material join for a check: bank rows that name their DIR slot and resolve through the snapshot directory
+  // (Lufia bank rows must; a missing join means the native engine picks the wrong sample and says so here).
+  QString sdspMaterialReportForCheck();
+  // The stop-to-rewind latency through the SHIPPED path: play, render a block, stop, then render until the engine's tail
+  // window closes. Reports the measured milliseconds and whether they are inside the 1.2 s window's bound (docs/189 P3c-3).
+  QString sdspStopLatencyReportForCheck();
   // Compare the native S-DSP engine's tick->frame timeline against the PREVIEW engine's (the Player) on this session: a
   // tempo-law divergence between the hub plan and the Player shows up here as frame drift (user report 2026-11-15).
   QString sdspTimingReportForCheck();

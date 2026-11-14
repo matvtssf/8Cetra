@@ -2705,6 +2705,26 @@ Playback::PlanEquivalence Playback::auditPlanAgainstPlayer(const akseq::codec::a
   return out;
 }
 
+std::string Playback::sdspMaterialReportForCheck() const {
+  if (!hasSdspMaterial()) return "sdsp-material: no SPC material on this session";
+  const akseq::play::AkaoBank* bank = bank_.get();
+  const std::size_t rows = (bank != nullptr && !bank->articulations.empty()) ? bank->articulations.size() : 0;
+  std::size_t slotted = 0;
+  std::size_t resolved = 0;
+  for (std::size_t row = 0; bank != nullptr && row < rows; ++row) {
+    const akseq::play::AkaoArticulation& articulation = bank->articulations[row];
+    if (articulation.sourceDirSlot == 0xFFFF) continue;
+    ++slotted;
+    if (akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_,
+                                        static_cast<int>(articulation.sourceDirSlot))
+            .has_value()) {
+      ++resolved;
+    }
+  }
+  return "sdsp-material: rows=" + std::to_string(rows) + " dir-slotted=" + std::to_string(slotted) +
+         " resolved=" + std::to_string(resolved);
+}
+
 std::vector<akseq::play::SdspSampleSource> Playback::sdspSampleSources() const {
   // THE JOB NAMED AT docs/189 P4: hub sample identities are BANK ROW ORDERS, while the engine's material is DIR
   // ENTRIES. A bank built from a `.spc` snapshot records each row's DIR slot in `sourceDirSlot`, which is the join;
@@ -3046,12 +3066,16 @@ void Playback::sdspSeekToFrame(std::uint64_t frame) {
 
 void Playback::beginSdspTail(bool rewind) {
   // THE RING-OUT TAIL (docs/189 P3c-3 part 4): key off every sounding voice and let each release through its own
-  // envelope while the callback keeps rendering for the same window the Player path uses (`kTailSeconds`). A stop's
-  // rewind is deferred to the window's end, so the playhead does not jump under the decaying music.
+  // envelope while the callback keeps rendering. A PAUSE may use the full player window (`kTailSeconds`) because the
+  // playhead is held anyway; a STOP delays the user-visible rewind, and the measured Lufia case showed the voices can
+  // release for the whole window (1207 ms before this cap). A stop therefore rings out for at most a short window and
+  // rewinds promptly; the user's "lagging on its stop" report is what this bound is for (the gate measures it).
   if (sdspEngine_ == nullptr) return;
   sdspEngine_->releaseAll();
   const double rate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
-  sdspTailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * rate), std::memory_order_relaxed);
+  constexpr double kStopTailSeconds = 0.25;
+  const double tailSeconds = rewind ? kStopTailSeconds : kTailSeconds;
+  sdspTailFramesLeft_.store(static_cast<std::int64_t>(tailSeconds * rate), std::memory_order_relaxed);
   sdspTailRewind_.store(rewind, std::memory_order_relaxed);
   sdspTailActive_.store(true, std::memory_order_relaxed);
 }

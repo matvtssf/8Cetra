@@ -333,6 +333,46 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                    [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
   std::stable_sort(score.timing.meterMap.begin(), score.timing.meterMap.end(),
                    [](const HubMeterPoint& a, const HubMeterPoint& b) { return a.tick < b.tick; });
+  // ---- THE FF4 GAIN-DECAY ENVELOPES (docs/46 §5; docs/189 189.21) ------------------------------------------------
+  // AKAO V1 (FF4) does not run an ADSR on its notes: the `$DC` program steps the S-DSP's GAIN register and the driver's
+  // expression decays record the amplitude that GAIN exponential has reached by the note's end. The Player applies those
+  // cues; the hub only COUNTED them, so the native S-DSP engine lost FF4's per-note decay and its note-off shape (the
+  // user's "not using the gain envelope ... ADSR on note offs" report, 2026-11-15). Each cue becomes a per-note envelope
+  // lane: instant attack, decay from full to the level the decay reached, over the note's span in SECONDS at the tempo in
+  // force. The decoder's song path records `from` = the program's first level (full in practice); a non-full start is
+  // folded to full and named in the report.
+  int projectedExpressionDecays = 0;
+  if (profile.snes) {
+    const std::int32_t ppqn = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48;
+    const auto bpmAtTick = [&score](std::int32_t tick) {
+      double bpm = 120.0;
+      for (const HubTempoPoint& point : score.timing.tempoMap) {
+        if (point.tick > tick) break;
+        if (point.bpm > 0.0) bpm = point.bpm;
+      }
+      return bpm;
+    };
+    for (const codec::akao::Sequence::DriverExpressionDecay& decay : sequence.driverExpressionDecays) {
+      if (decay.track >= score.tracks.size() || decay.length == 0) continue;
+      if (decay.from == 0 || decay.to >= decay.from) continue;  // a hold: the decoder records nothing for these
+      HubTrack& track = score.tracks[decay.track];
+      HubAdsrLane lane;
+      lane.tick = decay.tick;
+      lane.attackSeconds = 0.0;
+      lane.decaySeconds =
+          static_cast<double>(decay.length) * 60.0 / (bpmAtTick(decay.tick) * static_cast<double>(ppqn));
+      lane.sustainLevel = std::clamp(static_cast<double>(decay.to) / static_cast<double>(decay.from), 0.0, 1.0);
+      // The S-DSP's fixed key-off release (256 samples = 8 ms, docs/46 §2.7): FF4's decay happens inside the note's gate.
+      lane.releaseSeconds = 256.0 / 32000.0;
+      lane.exponentialAttack = false;
+      track.envelopes.push_back(lane);
+      ++projectedExpressionDecays;
+    }
+    for (HubTrack& envelopeTrack : score.tracks) {
+      std::stable_sort(envelopeTrack.envelopes.begin(), envelopeTrack.envelopes.end(),
+                       [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
+    }
+  }
   score.timing.lengthTicks = lengthTicks;
   if (score.timing.loop.kind == HubLoopKind::Infinite && score.timing.loop.endTick == 0) {
     score.timing.loop.endTick = lengthTicks;
@@ -433,11 +473,16 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                          ? std::string("snes projection: the S-DSP echo state is projected in hardware units "
                                        "(EDL 16 ms, signed EFB, EVOL/127, signed FIR, EON routing)")
                          : std::string("snes projection: the model carries no S-DSP echo state; echo is null"));
-    if (pitchSlides > 0 || expressionDecays > 0) {
+    if (pitchSlides > 0) {
       report.push_back(std::string("snes projection: NOT projected in this increment (no hub mapping yet, "
                                    "named rather than silently dropped): ") +
-                       std::to_string(pitchSlides) + " driver pitch-slide trajectory(ies) and " +
-                       std::to_string(expressionDecays) + " driver expression-decay envelope(s)");
+                       std::to_string(pitchSlides) + " driver pitch-slide trajectory(ies)");
+    }
+    if (projectedExpressionDecays > 0) {
+      report.push_back(std::string("snes projection: ") + std::to_string(projectedExpressionDecays) +
+                       " driver expression-decay envelope(s) projected as per-note envelope lanes (the FF4 GAIN "
+                       "decay over the note's span at the tempo in force; a decay starting below full is folded to "
+                       "full and named here)");
     }
   }
   if (projectedLevelPoints == 0 && projectedTypedPoints == 0) {
@@ -462,7 +507,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                      " projection: no bank supplied; no instruments or samples projected");
   }
   *projectedArticulations = projected;
-  *driverLanesNamed = pitchSlides + expressionDecays;
+  *driverLanesNamed = pitchSlides + std::max(0, expressionDecays - projectedExpressionDecays);
   return score;
 }
 

@@ -4483,6 +4483,11 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
     art.sourceBrrOffset = 0x100u + start;
     art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    // THE DIR-SLOT JOIN (docs/189 P4/P5): the native S-DSP engine's material is DIR ENTRIES while the hub's sample ids are
+    // BANK ROW ORDERS. Without this field every Lufia row fell back to its own ordinal as a DIR slot - a wrong sample (or
+    // none) for most rows, because Lufia's rows are built in program/percussion order, not SRCN order. The user's "Lufia
+    // is not importing or playing correctly" report (2026-11-15) is this join being absent.
+    art.sourceDirSlot = static_cast<std::uint16_t>(ins.srcn);
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     if ((ins.adsr1 & 0x80) != 0) {
       art.adsrFields = akaoSnesEnvelopeFor(ins.adsr1, ins.adsr2);

@@ -606,6 +606,15 @@ void triggerMetronomeClick(int sound);
   // 2026-11-15 report is that the preview sounds right while the sequencer does not). Returns the frame the Player puts a
   // tick on, in the same units as `sdspFrameAtTick`; 0 when no Player is loaded.
   [[nodiscard]] std::uint64_t playerFrameAtTickForCheck(std::int32_t tick) const;
+  // THE S-DSP MATERIAL JOIN, for a check: how many bank rows name a DIR slot and how many resolve through the snapshot's
+  // directory (docs/189 P4). A bank whose rows lack the join (Lufia before 2026-11-15) reports dir-slotted=0 - the exact
+  // defect the user heard as "Lufia does not play correctly".
+  [[nodiscard]] std::string sdspMaterialReportForCheck() const;
+  // Whether a stop/pause ring-out window is still open (the transport's rewind waits for it). A check measures how long it
+  // stays open after a stop, which is what the user feels as "lagging on its stop".
+  [[nodiscard]] bool sdspTailActiveForCheck() const noexcept {
+    return sdspTailActive_.load(std::memory_order_relaxed);
+  }
   // The engine's side of the same comparison (the private accessor the engine path uses internally).
   [[nodiscard]] std::uint64_t sdspFrameAtTickForCheck(std::int32_t tick) const { return sdspFrameAtTick(tick); }
   [[nodiscard]] std::uint8_t sdspPitchModulationMask() const noexcept {

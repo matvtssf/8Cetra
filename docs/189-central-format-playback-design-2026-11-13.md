@@ -1729,6 +1729,36 @@ SHIPPED undo action on the real FF7 document: `akao-value-undo-hub: undo=1 edite
 depth 3->2`; gate **PASS 131** at that increment (133 after the SPU2 block). A build without the carrier refresh restores
 127 but leaves the carrier at 0.5039, so the check fails if the fix is reverted.
 
+### 189.21 The user's FF4 and Lufia report: the GAIN envelope was counted, not projected; the Lufia bank had no DIR-slot join
+
+**THE REPORT (2026-11-15, after the SNES pitch fix shipped).** "FF4 doesn't sound right, it's like it's not using the gain envelope
+for its regular envelope playback and the ADSR on note offs like it used to... Lufia is not importing or playing correctly and
+still lagging on its stop." Both are plan/material gaps in the native-engine route, not the SNES pitch fix (that one is closed:
+"SNES works").
+
+**FF4 - THE GAIN ENVELOPE EXISTED BUT NEVER REACHED THE PLAN.** AKAO V1 (FF4) does not run an ADSR on its notes: the `$DC`
+program steps the S-DSP's GAIN register and the driver's per-note decay is recorded by the decoder as
+`Sequence::driverExpressionDecays` (the `from`/`to`/`length` cues the Player applies). The hub projection
+(`akao_projection.cpp`) only COUNTED those cues as a named gap - "N driver expression-decay envelope(s)" NOT projected - so
+the Player-based PREVIEW kept FF4's envelope while the native engine played defaults: no decay, no note-off shape. That is
+exactly the split the user heard. FIXED: each cue is now projected as a per-note `HubAdsrLane`: instant attack, decay from
+full to the level the decay reached (`to/from`) over the note's span in SECONDS at the tempo in force (the tempo map is
+looked up at the cue's tick), and the S-DSP's fixed 8 ms key-off release. The report now names them as PROJECTED; a
+non-full start level is folded to full and named. Gate check: the real FF4 fixture's hub report must contain
+"expression-decay envelope(s) projected".
+
+**LUFIA - THE BANK ROWS DID NOT NAME THEIR DIR SLOTS.** The native S-DSP engine's material is DIR ENTRIES while the hub's
+sample ids are BANK ROW ORDERS; the join is `AkaoArticulation::sourceDirSlot`. The Lufia bank builder never set it
+(`buildLufiaSpcBankForImport`), so every row fell back to its own ordinal as a DIR slot - wrong samples for most rows, and
+none for rows past the DIR count (the user's "not importing or playing correctly"). FIXED: each row now records
+`ins.srcn`. MEASURED on the real Lufia II fixture through the shipped path: `sdsp-material: rows=34 dir-slotted=34
+resolved=34` (before the fix the same probe reported dir-slotted=0), and the gate asserts that a removed join fails.
+
+**LUFIA STOP LAG.** The engine's stop tail already ends when the last voice releases (`soundingVoiceCount()==0`, shipped in
+189.19); the user still felt lag on Lufia specifically, so a measurable STOP-LATENCY check was added to the shipped route:
+play, render, stop, then render until the tail window closes and report the milliseconds (bounded under the 1.2 s window).
+The gate runs it on the Lufia fixture and fails if the window does not close inside the bound.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

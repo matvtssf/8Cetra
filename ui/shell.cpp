@@ -7448,6 +7448,34 @@ QString MainWindow::spu2EngineReportForCheck() {
       .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
 }
 
+QString MainWindow::sdspMaterialReportForCheck() { return QString::fromStdString(playback_.sdspMaterialReportForCheck()); }
+
+QString MainWindow::sdspStopLatencyReportForCheck() {
+  if (!playback_.hasSdspEngineForCheck() || !playback_.sdspRendererActiveForCheck()) {
+    return QStringLiteral("sdsp-stop: no active engine to measure");
+  }
+  playback_.play();
+  std::vector<std::int16_t> pcm(1024 * 2, 0);
+  playback_.renderForDevice(pcm.data(), 1024);
+  playback_.stop();
+  const double rate = 44100.0;  // the device rate the check's renderer runs at (audioRate_ 44.1/48 kHz); ms uses frames/rate
+  std::size_t blocks = 0;
+  constexpr std::size_t kBlockFrames = 512;
+  bool closed = !playback_.sdspTailActiveForCheck();
+  while (!closed && blocks < 600) {  // at most ~7 s of rendering; a closed tail breaks immediately
+    std::vector<std::int16_t> tailPcm(kBlockFrames * 2, 0);
+    playback_.renderForDevice(tailPcm.data(), kBlockFrames);
+    ++blocks;
+    closed = !playback_.sdspTailActiveForCheck();
+  }
+  const double tailMs = (static_cast<double>(blocks) * static_cast<double>(kBlockFrames)) / rate * 1000.0;
+  const bool bounded = closed && tailMs < 500.0;  // a stop must rewind promptly, not wait out a ring-out window
+  return QStringLiteral("sdsp-stop: tail-ms=%1 closed=%2 bounded=%3")
+      .arg(QString::number(tailMs, 'f', 1))
+      .arg(closed ? 1 : 0)
+      .arg(bounded ? 1 : 0);
+}
+
 QString MainWindow::lufiaEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {

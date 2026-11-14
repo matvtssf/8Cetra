@@ -644,6 +644,16 @@ int main(int argc, char** argv) {
         check(contains(timingReport, "match=1"),
               std::string(label) + ": the native S-DSP engine's timeline matches the preview (Player) timeline",
               timingReport.toStdString());
+        // THE FF4 GAIN ENVELOPE (docs/189 189.21): AKAO V1 stores its per-note envelope as driver expression decays; the
+        // Player applies them and the hub must PROJECT them, or the native engine loses FF4's decay and note-off shape
+        // (the user's 2026-11-15 report). This fails if the projection is removed.
+        if (std::string(label) == "C ff4") {
+          const QString ff4Hub = window.sessionHubReportForCheck();
+          std::printf("  C ff4 hub envelope: %s\n", qPrintable(ff4Hub.left(700)));
+          check(contains(ff4Hub, "expression-decay envelope(s) projected"),
+                "C ff4: the hub projects FF4's GAIN expression-decay envelopes (the Player's note envelope)",
+                ff4Hub.toStdString());
+        }
         if (expectLoop) {
           // THE LOOP BRACKETS BELONG TO THE LIVE BLOCK FUNCTION (docs/189 P4): render through Playback's own
           // renderSdspBlock until the playhead passes the marked loop end and require it to wrap to the loop start.
@@ -682,6 +692,20 @@ int main(int argc, char** argv) {
                   contains(lufiaHub, "ADSR"),
               "C lufia: the hub carrier projects the Lufia family and names its gaps (ADSR/$F6/LFO)",
               lufiaHub.toStdString());
+        // THE MATERIAL JOIN (docs/189 189.21): Lufia's bank rows are built in program/percussion order, not SRCN order, so
+        // each row MUST name its DIR slot or the native engine sounds a wrong/absent sample (the user's 2026-11-15
+        // "Lufia is not importing or playing correctly" report). This check fails if the join is removed.
+        const QString lufiaMaterial = window.sdspMaterialReportForCheck();
+        std::printf("  C lufia material: %s\n", qPrintable(lufiaMaterial));
+        check(contains(lufiaMaterial, "rows=") && contains(lufiaMaterial, "dir-slotted=") &&
+                  !contains(lufiaMaterial, "dir-slotted=0") && !contains(lufiaMaterial, "resolved=0"),
+              "C lufia: every bank row names its DIR slot, so the native engine sounds the right sample",
+              lufiaMaterial.toStdString());
+        const QString lufiaStop = window.sdspStopLatencyReportForCheck();
+        std::printf("  C lufia stop: %s\n", qPrintable(lufiaStop));
+        check(contains(lufiaStop, "closed=1") && contains(lufiaStop, "bounded=1"),
+              "C lufia: a stop rewinds within the engine's bounded tail (no multi-second lag)",
+              lufiaStop.toStdString());
       }
     } else {
       std::printf("  C lufia SKIP: no Lufia fixture at %s\n", lufiaFixture.string().c_str());
