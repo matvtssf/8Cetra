@@ -518,12 +518,32 @@ constexpr DriverInstrumentProfile kN64 = makeProfile(
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
+constexpr DriverInstrumentProfile kGc = makeProfile(
+    "gc", false,
+    Methods{baked("0xA3 Volume from the bank velocity-region volume (first layer only)"),
+            unsupportedWith("GC pan/expression laws are unmeasured: the import is centred"),
+            unsupportedWith("GC reverb/room table is unmeasured: the import is dry"),
+            unsupported(),
+            unsupported(),
+            unsupported(),
+            unsupported(),
+            baked("0xA1 ProgramChange per IBNK instrument/region")},
+    Methods{baked("0xA3 Volume from the bank velocity-region volume (first layer only)"),
+            unsupportedWith("GC pan/expression laws are unmeasured: the import is centred"),
+            unsupportedWith("GC reverb/room table is unmeasured: the import is dry"),
+            unsupported(),
+            unsupported(),
+            unsupported(),
+            unsupported(),
+            baked("0xA1 ProgramChange per IBNK instrument/region")});
+
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kActraiser, kActraiser2, kSmw,
-                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt};
+                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
+                                                 kGc};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

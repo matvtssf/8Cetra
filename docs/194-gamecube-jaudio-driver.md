@@ -248,6 +248,12 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   the full CTest suite is **252/253 passed with only the documented pre-existing red `driver_fit`** (253
   tests; the 7 fixture-gated SKIPs are N64's and gc_codec's). Still to wire: the `gc` driver class/catalogue
   row + registration, the ISO disc loader, and the UI open route.
+- **Catalogue identity** (2026-11-14): `AkaoVersion::JAudio = 47` (family None), a `gc` driver row
+  (`Future`, budget 0/0/0 = unmeasured, OneToOne), `driverSystemName` "GC/Wii" / chip label "GC", a
+  declared `kGcDspPlayback` profile (engine GC DSP, material GC ADPCM4, `rendererBuilt = false`, so
+  `runningPlaybackFor` names the PS1 SPU fallback), the source-only target mapping `gc -> ff9`, the tempo-range
+  case, an instrument profile whose unmeasured lanes are `unsupportedWith` (not baked), locale keys en+ja,
+  the driver-status page entry, and the registry tests (order, platform word, profile/fallback).
 - **Packaged** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at 7f3bc817 produced
   `dist/8Cetra-7f3bc817-win64.zip` (SHA256
   `ECE961AD5D5A482C2A4F149A79BDCC8932F534AE5ED6B27E45B5792D3828EEB9`, 63 files / 64.6 MB) with every

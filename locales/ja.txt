@@ -452,6 +452,7 @@ driver.title.ff4ds = ファイナルファンタジー IV (ニンテンドーDS)
 driver.title.nds = ニンテンドーDS (2SF)
 #. ニンテンドー64 EAD Audioseq / Music Macro Language の行（2026-11-08、docs/165-170）
 driver.title.n64 = ニンテンドー64 (アウディオシーケンス)
+driver.title.gc = ニンテンドーゲームキューブ / Wii (JAUDIO)
 driver.title.ffx = ファイナルファンタジーX (プレイステーション2)
 #. N-SPC（任天堂 SPC700）の行（2026-10-22、docs/132）
 driver.title.actraiser = アクトレイザー (N-SPC)

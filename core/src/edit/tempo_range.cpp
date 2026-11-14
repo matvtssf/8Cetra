@@ -49,6 +49,7 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
     case AkaoVersion::SquareSmdWds:
     case AkaoVersion::NdsSdat:
     case AkaoVersion::N64Mml:
+    case AkaoVersion::JAudio:
     case AkaoVersion::SquarePs2:
       // The PlayStation non-AKAO sources (docs/100-105), the Sony/TOSE rows, Xenogears' SMD/WDS
       // (docs/118), the Nintendo DS Nitro system (docs/120) and FFX's Square PS2 engine

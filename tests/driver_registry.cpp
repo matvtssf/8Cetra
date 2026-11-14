@@ -203,7 +203,7 @@ int main() {
       // THE THIRD AND FOURTH WORDS ARE "PS2" AND "N64": the ffx row is a second
       // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), and N64
       // is 16 voices.
-      if (label != psx && label != snes && label != "PS2" && label != "N64") onlyKnown = false;
+      if (label != psx && label != snes && label != "PS2" && label != "N64" && label != "GC") onlyKnown = false;
       if (label == psx) ++labelCount;
     }
     // Thirteen drivers take the PSX word: ff7/ff8/ff9 share the PlayStation account,
@@ -451,7 +451,7 @@ int main() {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "lufia1", "smas",  "sd2",
       "actraiser2", "ff6", "lufia2", "ct", "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "ff5psx",
       "ff8", "ff6psx",
-      "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
+      "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "gc", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
   Check(static_cast<int>(drivers().size()) == kExpectedCount,
@@ -482,6 +482,7 @@ int main() {
       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
       {"n64", "N64"},
       {"ffx", "PS2"},
+      {"gc", "GC/Wii"},
       {"ff3ds", "NDS"},     {"ff4ds", "NDS"},       {"ctds", "NDS"},      {"nds", "NDS"},
       {"it", "PC"},
   };
@@ -706,6 +707,15 @@ int main() {
         "an unknown driver id keeps the historical PS1 playback default, never a fabricated machine");
   // DECLARED vs RUNNING: the renderer split lands in docs/189 P1-P5, so today every non-PSX engine must
   // report the PS1 SPU fallback by name; a surface that prints only the declaration would lie.
+  Check(playbackProfileForDriver("gc").engine == PlaybackEngine::GcDsp &&
+            playbackProfileForDriver("gc").sampleFormat == PlaybackSampleFormat::GcAdpcm4 &&
+            !playbackProfileForDriver("gc").rendererBuilt && playbackProfileForDriver("gc").sampleBytes == 0,
+        "the GameCube row declares the GC DSP engine, ADPCM4 material, no fixed sample ceiling, and an "
+        "unbuilt renderer");
+  const RunningPlayback gcRun = runningPlaybackFor(playbackProfileForDriver("gc"));
+  Check(gcRun.fallback && gcRun.declared.engine == PlaybackEngine::GcDsp &&
+            gcRun.running.engine == PlaybackEngine::PsxSpu,
+        "the deferred GC DSP engine reports BOTH its declaration and the PS1 SPU fallback running");
   const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
   Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
             n64Run.running.engine == PlaybackEngine::PsxSpu &&
