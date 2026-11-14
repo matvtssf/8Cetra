@@ -1,0 +1,203 @@
+# 194 — The GameCube / Wii JAudio input family (research round, 2026-11-14)
+
+Status: **research document, first round.** The driver increment starts from the facts below; nothing in
+`core/` has been written for this family yet. Evidence tags follow `docs/README.md`: `[V]` measured in this
+workspace, `[C]` community/other-implementation claim, `[?]` open. **There is no headless oracle for the
+GameCube/Wii audio hardware in this workspace** (see §194.9), so this round's evidence is measured from the
+user's own discs and from corpus alignment — not from an emulator A/B.
+
+Corpus (the user's files, `gc/` is read-only):
+
+| file | disc id | title | what it is |
+|---|---|---|---|
+| `gc/Zelda Collection (Japan).rvz` | PZLJ01 | Zelda Collection | JP Collector's Edition shell |
+| `gc/Legend of Zelda, The - Collector's Edition (USA).rvz` | PZLE01 | Collector's Edition | US shell |
+| `gc/Legend of Zelda, The - Collector's Edition (Europe) (En,Fr,De,Es,It).rvz` | PZLP01 | Collector's Edition | EU shell |
+| `gc/twilight/Legend of Zelda, The - Twilight Princess (USA).rvz` | GZ2E01 | Twilight Princess | retail TP, the sequence-bank corpus |
+| embedded in all three shells | GZLJ01 / GZLE01 / GZLP01 | Wind Waker shop demo | the Wind Waker demo disc inside a TGC container |
+
+All were read through a pure-Python RVZ/GCM reader during this round (`scratch/gc/`); the product-side
+container question is §194.7 item 2.
+
+## 194.1 The container chain [V]
+
+1. **Disc image**: GCM/ISO (raw 1.4 GB) or Dolphin **RVZ** (WIA-v2: 0x40-byte header, 0x20-byte group
+   entries, per-group zstd/free chunks). Both were read; the RVZ reader needs the `zstandard` module in
+   Python, which is a *tool* dependency and not a product dependency.
+2. **Filesystem**: the GameCube FST. These discs use the **headerless variant** (also called the
+   second layout): the table starts at the FST offset with `{type:1|0, nameOffset, offset, size}` entries;
+   entry 0 is the root directory and its **size field is the entry count**; names live after `12 * count`
+   bytes; each dir entry's `offset` is its **parent dir index**, file entries' `offset` is the file's disc
+   offset. (The standard `count, unknown, entries...` layout is also supported by the same readers; these
+   discs do not use it.)
+3. **Compression**: `Yaz0` (16-byte header, size, byte pairs/flag bits) for many files (sequence archives,
+   noise/SE waves). `Yaz0` is pure byte work and belongs in the codec, not a dependency.
+4. **Archives**: `RARC` (JKRArchive). Measured header: magic `RARC`, file size, header size 0x20,
+   data offset, data size, dir count/offset, file count/offset, string size/offset; nodes carry a 16-bit
+   flag word (0x0200 = dir), a name offset, a data offset (relative to the data region) and a size.
+5. **The embedded Wind Waker demo** is parked in a `tgc/*.tgc` container. Measured TGC layout, on
+   `ZL_WindWakerUSASHOP...tgc` (418,021,375 bytes):
+   * 0x00 header (magic `AE0F38A2`), fields include FST offset (0x10 = 0x108000) and FST size (0x14),
+     DOL offset (0x1C = 0x114640), and the first file's disc offset (0x34 = 0x3E66CD30);
+   * 0x8000 embedded boot header (`C2339F3D` magic at 0x801C), title string, main.dol/FST fields;
+   * 0x108000 embedded **FST**, 2,101 entries / 1,976 files;
+   * 0x114640 embedded **main.dol**;
+   * the file data follows, **packed back-to-back in ascending embedded-disc offset order from
+     0x4BCD30, each file starting on a 4-byte boundary**. Placement check: 120/120 known-magic probes
+     (`.map` files begin `Link map`, `.arc` files `RARC`/`Yaz0`) land exactly, and the predicted end equals
+     the container size to the byte. This is how `gc/windwakerdemo/` was extracted.
+
+## 194.2 The audio trees [V]
+
+**Twilight Princess (GZ2E01), measured by walking its FST:**
+
+| path | files | bytes | form |
+|---|---|---|---|
+| `Audiores/Seqs/Z2SoundSeqs.arc` | 1 | 451,328 | `Yaz0` -> 1,188,800-byte `RARC` holding **168 BMS sequences** |
+| `Audiores/Waves/*.aw` | 234 | 158,885,056 | wave archives (`Z2BgmWave_N.aw` + `HomeMenu_0.aw`) |
+| `Audiores/Stream/*.ast` | 127 | 399,337,408 | streamed music/audio |
+
+**Collector's Edition shells (PZLE01 / PZLP01 / PZLJ01):** the shell's own audio is
+`AudioRes/Seqs/ZeldaPakSeqs.arc` (Yaz0 -> RARC, exactly one BMS, `zeldamain.bms`, 12,000 bytes on all
+three discs, identical archive hash), `AudioRes/Waves/ZeldaPak.baa` + `ZeldaPakSE_0.aw`, and one music
+stream (`AudioRes/Stream/64zelda_gc.ast` on US/EU, `zeldamain` sibling `zeldam16.ast` on JP). The BAA is
+the **JAudio v2 audio archive** measured earlier in this session:
+
+```
+AA_< ... bst / bstn (sound tables) ... ws (wave-system section) ... bnk (IBNK bank) ... bsc (SC sequence collection)
+```
+
+with an IBNK bank (`BANK` + `INST` chunks, 0x40-byte instrument records, `PER2` tables), a `WSYS` wave
+system naming an `.aw` sample archive, and a 32-entry BSC sequence collection for the sound effects. The
+shell's BMS row is the sound table's `JA_BGM_DUMMY` entry.
+
+**Wind Waker demo (GZLE01 etc.), extracted to `gc/windwakerdemo/`:** `Audiores/Seqs/JaiSeqs.arc` (1,211,200
+bytes; a "JaiSeq archive": data blob first, RARC metadata appended at 0x118C94 describing 93 BMS files),
+`Audiores/Banks/JaiInit.aaf` (540,416 bytes) + 67 `.aw` wave archives + `JaiRoom.tbl` (192 bytes), and 78
+stream files under `Audiores/Stream` (`*.afc`, one `*.str`). The 93 BMS files were unpacked and are plain
+`.bms` now (`gc/windwakerdemo/Seqs/`); the demo's instrument container still needs its own format round
+(§194.8). The JAS v1 bytecode used by these 93 files is a *different command set* from TP/shell v2 and is a
+separate driver increment.
+
+## 194.3 The BMS sequence format [V]
+
+Wire model, measured on TP's 168-file corpus and the shells' `zeldamain.bms`:
+
+* **Track model.** A BMS file is a set of track byte streams. The root track starts at offset 0; it opens
+  child tracks with `0xC1 track:u8 address:u24` (address is a **file offset**), and each child continues to
+  `0xFF` (FIN). `0xC7 jump:u24` is an unconditional jump (used as the loop edge: a back edge to an earlier
+  address loops); `0xC8`/`0xC4` are conditional jumps (`flags:u8`, optional `reg:u8` when `flags == 0xC0`,
+  then `address:u24`); `0xC3 call:u24` / `0xC5 return` nest.
+* **Notes.** An opcode byte `< 0x80` is a note-on: `[opcode = pitch][flags][velocity]`, and when
+  `(flags & 7) == 0` a **MIDI-VLQ gate** follows. Note-offs are `0x81..0x87` (voice = low 3 bits). The
+  census counted 183,312 notes in TP and 2,407 in the shell sequence before its one `[?]` opcode.
+* **Tempo/timebase.** `0xE0 tempo:s16` (BPM; measured 150 in `zeldamain.bms`), `0xD8 reg:u8 value:s16`
+  sets a general register; measured `reg 0x62 = 120` (timebase ticks per beat), `reg 0x63 = -12`
+  (transpose) in the shell sequence.
+* **Comments/labels.** `0xFD` is a comment whose operand is a **NUL-terminated ASCII string**; TP's
+  corpus carries `A_LOOP_START` labels in it, which is how loop points are marked for authors. This
+  command's width was the corpus's largest unknown and is now measured (`[V]`, 16 documents that failed
+  with `unknown opcode 0xFD` all decode once it is read as a string).
+* **Fixed-width command table** measured from the corpus (operand bytes after the opcode): the probe
+  carries the full table in `tools/gc_jaudio_probe.py`; it includes `0x80` wait8 (1), `0x88` wait16 (2),
+  `0xF0` waitVar (VLQ), the `0x91..0xAF` command block (2-5 bytes), `0xB8/0xB9` parameter writes (2/3),
+  `0xBC/0xBE` zero-argument commands, `0xC2` closeTrack (1), the `0xCB..0xDF` register/port block (1-4),
+  `0xE0..0xEF` tempo/bank/program block (0-13; `0xE3`=program 1, `0xE2`=bank 1), `0xF1/0xF3/0xF4/0xF6/0xF9`
+  (1/3/1/0/2), `0xFF` FIN (0).
+* **[?] opcodes still unobserved in a clean pass:** `0x89`, `0x8F`, `0x99`, `0xB2`, `0xBA` (each named
+  with its first failing document/offset by the probe). The census passes 161/168 TP documents without
+  them; the remaining 7 are listed in §194.4 and are exactly this round's open measurement work.
+
+## 194.4 Census [V]
+
+Command: `python tools/gc_jaudio_probe.py census <archive-or-directory>`.
+
+| corpus | documents | decoded clean | notes | failures |
+|---|---|---|---|---|
+| TP `Z2SoundSeqs.arc` | 168 | **161** | **183,312** | `boomboss` (`0x99` @0x1FA), `e_dg02`/`e_octaeel02` (`0x8F` @0x1CE), `e_goma01` (jump target past file @0x117), `e_hg02` (`0x89` @0xEF), `e_variant` (`0xB2` @0x108), plus one `BMS` in the same set |
+| shell `ZeldaPakSeqs.arc` | 1 | 0 (decodes 2,407 notes) | 2,407 | `0xBA` @0x2C |
+| WW demo `Seqs/` (JAS v1) | 93 | not measured | — | different command set; its own round |
+
+The pass criterion of the research protocol (S-IN-14) is "every document imports, or fails by name"; the
+seven TP failures fail by name and offset, and the open opcodes are named. The shell's `0xBA` is the one
+remaining v2 table question.
+
+## 194.5 Laws
+
+| law | status | evidence |
+|---|---|---|
+| tempo | `[V]` | `0xE0` s16 BPM; 150 measured in `zeldamain.bms`; TP sequences carry `0xE0` 594+ times in the census |
+| timebase | `[V]` | `0xD8 0x62 = 120` in the shell sequence (`120 ticks/beat`), transcribed from the BMS header run |
+| transpose | `[V]` | `0xD8 0x63 = -12` in the shell sequence |
+| loop | `[C]`+`[V]` | loop = conditional/unconditional jump back-edge (`0xC7`/`0xC8`), with `A_LOOP_START` comment labels in TP; the shell sequence's 4 tracks each carry a port-conditional back edge (sampled in the census as `loop@` and in the earlier full decode: intro 8 s + 64 s loop at 150 BPM) |
+| note length/gate | `[V]` | gate is MIDI VLQ when `flags & 7 == 0`; per-track note-off 0x81..0x87 |
+| envelopes | `[?]` | the bank's instrument records (IBNK `INST`/`PER2`) define envelopes; not yet projected. Until then a note is rendered with the neutral model's envelope and the report says "GC envelopes not projected" |
+| pan/volume/expression | `[?]` | register/parameter writes observed (`0xB8`, `0xB9`, `0xD8`), meanings not yet measured |
+| modulation | `[?]` | the `0x9x`/`0xA` command blocks are performance/parameter commands; meanings unmeasured |
+| samples | `[V]` for the shell bank, `[?]` for TP | `.aw` is a wave archive of **GC ADPCM4**: 9-byte frames (1 header byte: scale exponent high nibble + coefficient index low nibble, 8 data bytes = 16 samples), the 16-pair GameCube coefficient table; the shell's 26 waves are 44.1 kHz. TP's 234 `.aw` files are not yet opened |
+| voice allocation | `[?]` | not measured |
+| sound effects | `[V]` shells | the BAA's BSC sequence collection holds 32 tiny BMS sound-effect sequences (cursor/decide/cancel/...); TP has no equivalent catalogue row yet |
+
+## 194.6 The engine (what playback will sound like before a DSP renderer exists)
+
+The target engine is the **DL-DSP** (GameCube "AX"/DSP: 16-bit ADPCM4 voices, 44.1 kHz). docs/189 D189-6
+says an unbuilt engine is a **named fallback, never a silent relabel**: until a DSP renderer exists, a GC
+song plays through the PSX engine after its samples are transcoded (ADPCM4 -> PSX ADPCM), and the surfaces
+say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape as the NDS/N64 imports
+(transcoded samples + `SourceDriver` id + a named report line).
+
+## 194.7 The driver plan (increments, each independently verifiable)
+
+1. **Family identity.** `config::AkaoVersion::JAudio = 47` (source-only family: no output writer; imported
+   songs keep the FF7-shaped model and target the FF9 writer by default, per the standing rule). Add the
+   enumerator, its family answer (`AkaoVersionFamily::None`), the catalogue row, extensions
+   (`.rvz`, `.iso`, `.gcm`, `.bms`, `.arc`), and the two hardware-budget numbers (DL-DSP: 64 voices / 16
+   MB sample RAM: `[C]` — needs the measured numbers before it is shown).
+2. **Container layer** (`codec/gc/`): FST + Yaz0 + RARC + TGC + BAA/IBNK/WSYS/AW. Product decision for
+   RVZ: the repo has no zstd; either vendor zstd or open `.iso`/`.gcm` and extracted directories first and
+   name `.rvz` as a pending gap (the honest option for the first increment: support raw disc images and
+   extracted trees, refuse `.rvz` by name with the conversion advice).
+3. **Set-image loader**: a `GcSetImage` (the N64 `InputKind::SetImage` precedent) carrying: the sequence
+   archive's BMS blobs, the bank (IBNK programs/instruments), the wave archive(s) (ADPCM4), and the sound
+   table's name rows. From a disc image: find `Audiores/Seqs/*`, decompress, enumerate. From a directory:
+   accept the extracted tree (the `gc/windwakerdemo/` layout is the WW instance).
+4. **Codec** (`codec/gc/gc_bms.cpp`, `gc_bank.cpp`, `gc_disc.cpp`): BMS decoder to the canonical
+   `codec::akao::Sequence`; IBNK -> `play::AkaoBank` with samples decoded from ADPCM4 and re-encoded to
+   PSX ADPCM; name rows from the sound table; a per-import report of unprojected commands.
+5. **Driver** (`driver_id = "gc"`): InputKind::SetImage, catalogue = BMS rows by their own RARC names
+   (S-IN-02), `ImportOptions::sourceSlot` = sequence index, report lines, and `attachHubProjection`
+   (input -> Hub) through the same funnel every other source uses.
+6. **Tests**: synthetic FST/Yaz0/RARC/BAA fixtures (no game data committed), a BMS decoder unit test with
+   the measured opcode widths, a census test on a fixture (not the user's disc), and a gate that opens a
+   disc only when a fixture path is present (SKIP otherwise). No MCP oracle exists, so the "law" tests are
+   data-driven, and each says so.
+
+## 194.8 Open items (the to-do list the driver will refuse or name)
+
+* `[?]` opcodes `0x89`, `0x8F`, `0x99`, `0xB2`, `0xBA`: measure width by corpus alignment (probe
+  `measure`), then re-run the census to 168/168 and 1/1.
+* `[?]` JAS v1 bytecode (Wind Waker demo's 93 BMS): command set differs; a separate command table and
+  census. Its `JaiSeqs.arc` container layout is measured (§194.2) and its sequences are extracted.
+* `[?]` TP banks: where the instruments live (`Audiores/Waves/*.aw` vs an archive header); the shell's
+  BAA/IBNK layout is measured but TP's is not yet.
+* `[?]` the DSP renderer (deferred by the user: "We'll probably have to support the DSP but that seems like
+  something we'd do later") — the named PSX fallback is the honest intermediate.
+* `[?]` RVZ in the product (needs zstd vendoring or a conversion path).
+* `[?]` streamed music (`.ast`/`.afc`): not the sequencer's job; the catalogue can list them but the
+  sequencer only opens BMS.
+
+## 194.9 Why there is no oracle here, and what replaces it
+
+The SNES work has the headless S-DSP oracle (docs/48/169), the N64 work has the USF/decomp MCP oracle
+(docs/169), and the PSX/PS2 work has their reference renders. **There is no equivalent for GameCube/Wii
+JAudio**: no public headless engine exposes the sequencer's state, and emulating the DSP through a windowed
+emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The replacement, used above, is:
+
+1. **Structure before semantics** — every container field is read from the bytes and re-checked against
+   known-magic probes (the TGC 120/120 probe is the example).
+2. **Corpus alignment** — a command width is measured by which width makes whole tracks decode to FIN;
+   the probe's `measure` command tries all widths and reports clean-document counts. This is weaker than an
+   oracle and is stated as such; it is stronger than a `[C]` claim because it is falsified by the corpus.
+3. **Community references as `[C]` only**: vgmstream's `afc_decoder.c`/`blocked_ast.c` (AFC/ADPCM4 table
+   and frame layout), the JaiSeq/hcs64 notes (JAS archive layouts), VGMTrans's JAS opcode tables. None is
+   promoted to `[V]` until the corpus agrees.

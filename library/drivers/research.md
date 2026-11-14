@@ -9,6 +9,45 @@ facts that the driver's claims depend on are measured (S-13).
 > "harmless" slur bytes rewrote a song (docs/10 §10.5.3); an unmeant assumption about which blob a set image
 > names made 22 songs play the neighbour's soundfont (docs/176). A census is cheaper than either.
 
+## R0.0 — The pipeline the research feeds: input -> Hub -> Output (docs/189)
+
+A driver's output is not its own private model any more. Since [docs/189](../docs/189-central-format-playback-design-2026-11-13.md)
+the build has ONE central format and a three-stage pipeline, and the research document must measure the
+source for all three stages, not just for its bytecode decoder:
+
+```
+  source bytes  --[ INPUT DRIVER ]-->  ImportedSong  --[ adoptHubProjection ]-->  hub::HubScore  --[ OUTPUT DRIVER / its playback engine ]-->  sound or file
+```
+
+1. **Input (the facts you are censusing).** The container, the driver's bytecode/field tables and laws
+   (§R2–R4) are what the input driver turns into the canonical model: `codec::akao::Sequence` (notes, tempo,
+   loop, effect state) + `play::AkaoBank` (programs, instruments, samples) + the source-material fields
+   (`ImportedSong::n64NativeBank`-style native bank when the source engine's renderer will need material the
+   canonical model cannot carry, docs/189 D189-4). The contract of record is
+   `core/include/akseq/driver/driver.h`; `InputBytes`, `ImportedSong`, `ImportOptions` and
+   `InputDriver::canRead/read/list` are what the research must be able to fill honestly.
+2. **Hub (the neutral projection).** The adoption funnel `driver::attachHubProjection`
+   (`core/include/akseq/driver/import_hub.h`) projects the imported song into `hub::HubScore` — the one
+   neutral model every output stage reads (`docs/120`, `docs/158`, `docs/189` D189-1/D189-2). Research must
+   name what the projection will carry and what it will refuse: loop point, tempo/timebase, per-track
+   events, instrument/name rows, sample encodings (`HubSample::encoding`: `psx_adpcm`, `pcm_s16`, `brr`,
+   `it_sample`, …), and every fact the source has that the hub cannot represent. A `[?]` law becomes a
+   named "not projected" line in the import report — never a silent default.
+3. **Output (the engine that will sound it).** Playback is an output-driver capability, and an engine that
+   is not built yet is a NAMED fallback, never a silent relabel (docs/189 D189-6: "declared: N64 audio
+   engine; running: PS1 SPU fallback"). So the research must answer: which engine will own this source's
+   sound (the source's own hardware, or a fallback), and what does the source have to carry for the
+   fallback to sound it (e.g., samples kept in the source encoding until the target engine decodes them,
+   docs/189 D189-4; transcoded only when the target cannot sound them). An output *writer* for the family
+   is a separate decision: a source-only family imports into the canonical model and targets the default
+   writer; a source-and-target family registers an output driver too (`same-id target` rule, docs/122,
+   docs/167).
+
+**Where an oracle exists, it is still the evidence for the laws** (R4 below). Where it does not — and the
+GameCube/Wii JAudio engine is the current example, docs/194 §194.9 — the research document must say so
+plainly and state what replaces it (structure-before-semantics + corpus alignment), rather than promote a
+community claim to `[V]`.
+
 ---
 
 ## R0 — Scope and sources
@@ -101,6 +140,10 @@ The research round is done when:
 1. `docs/<number>-<family>-driver.md` has the structure, the full opcode/field table, the census summary and
    every law section, each claim tagged; the row is in `docs/README.md`.
 2. Every generator tool used lives under `tools/`, is named, and says what it measures (AGENTS.md §6b).
+2b. The **pipeline rows** are filled (R0.0): which facts land in the canonical model, what
+   `attachHubProjection` will carry and refuse (named "not projected"), and which output engine/target will
+   sound the source (declared engine vs running fallback, docs/189 D189-6). A driver whose research never
+   says which engine sounds it is not ready to code.
 3. The fact sheet (`fact-sheet.md`) can be filled with no guessed cells; remaining `[?]` items are exactly
    the ones the driver will refuse or name as not projected.
 4. The corpus is named by file, and the census's pass criterion is met.
