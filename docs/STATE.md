@@ -25,8 +25,10 @@ readout and audio cannot quote different laws), the sentence `GAIN rate N · exp
 (718/0: all 22 rates, readout↔ADSR grouping agreement, law times). The ROM/snapshot instrument bank carries the
 rate; a lone `.spc` DIR-slot bank shows none (named limit). **Tree note:** another agent's commit `51483910`
 swept the rejected `ui/shell.cpp` hunks into HEAD mid-work; this round's commit removes them again. Verification:
-`conversion_table` 718/0, ui-strings 344/344 en+ja, on-screen readout on the FF4 ROM, full ctest/package in the
-release step.
+`conversion_table` 718/0, ui-strings 344/344 en+ja, on-screen readout on the FF4 ROM, full ctest **251/252** (the
+only red is the documented pre-existing `driver_fit`; six `n64_*` tests SKIPPED), packaged
+`dist\8Cetra-3f8af687-win64.zip` SHA256 `1A48B273…607C9469` and the PACKAGED exe verified on the same fixture
+(same readout line + byte-identical screenshot + ui-strings PASS).
 
 **2026-11-13 (overnight window): the central-format playback rework is IN PROGRESS.** The owner's 2026-11-12
 direction — "everything outputting through a playstation layer is bad. because it should be using a central format
