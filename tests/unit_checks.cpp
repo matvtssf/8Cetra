@@ -8,6 +8,9 @@
 
 #include "akseq/base/sha256.h"
 #include "akseq/chip/nes_apu.h"
+#include "akseq/hub/hub_score.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/nes_apu_renderer.h"
 #include "akseq/codec/akao/akao_seq.h"
 
 #include <cstdio>
@@ -205,6 +208,72 @@ int main() {
     mode.writeRegister(0x4017, 0x80);
     check("NES APU: $4017 bit 7 selects the 5-step frame mode", mode.frameCounterMode5() ? "mode5" : "mode4",
           "mode5");
+  }
+
+  // ---- THE NES APU RENDERER BEHIND play::Renderer (docs/189 P5): a synthetic hub plan must configure, sound and report
+  // its own voice-map limits. Fixture-free: the plan is built from a hand-written HubScore.
+  {
+    using namespace akseq;
+    hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 96;
+    score.timing.tempoMap.push_back({0, 120.0});
+    hub::HubTrack melody;
+    melody.id = 0;
+    melody.voiceKind = "melodic";
+    melody.notes.push_back({0, 24, 64.0, 1.0});
+    melody.notes.push_back({48, 24, 67.0, 1.0});
+    score.tracks.push_back(melody);
+    hub::HubTrack bass;
+    bass.id = 1;
+    bass.voiceKind = "melodic";
+    bass.notes.push_back({0, 96, 45.0, 1.0});
+    score.tracks.push_back(bass);
+    for (int i = 0; i < 3; ++i) {  // the 2A03 has three melodic voices: these are the reported drops
+      hub::HubTrack extra;
+      extra.id = 2 + i;
+      extra.voiceKind = "melodic";
+      extra.notes.push_back({0, 12, 60.0, 0.5});
+      score.tracks.push_back(extra);
+    }
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::NesApuRenderer renderer;
+    std::string error;
+    const bool configured = renderer.configureFromPlan(plan, &error);
+    check("NES renderer: a valid synthetic plan configures", configured ? "ok" : error, "ok");
+    check("NES renderer: lengthTicks follows the plan", std::to_string(renderer.lengthTicks()), "96");
+    check("NES renderer: frameAtTick(0) is zero", std::to_string(renderer.frameAtTick(0)), "0");
+    const std::uint64_t frame48 = renderer.frameAtTick(48);
+    check("NES renderer: tick <-> frame round-trip at bar 1",
+          std::to_string(renderer.tickAtFrame(frame48)), "48");
+    std::vector<float> left(4410, 0.0F), right(4410, 0.0F);
+    renderer.render(left.data(), right.data(), left.size());
+    const play::RendererStatus after = renderer.status();
+    check("NES renderer: notes actually start", after.notesStarted > 0 ? "started" : "none", "started");
+    check("NES renderer: extra tracks are counted as dropped",
+          after.notesStolen > 0 ? "dropped" : "none", "dropped");
+    check("NES renderer: the voice map is named in the report",
+          renderer.report().empty() ? "empty" : "named", "named");
+    bool audible = false;
+    bool bounded = true;
+    bool sounding = renderer.soundingVoiceCount() > 0;
+    for (float sample : left) {
+      if (std::abs(sample) > 1e-4F) audible = true;
+      if (sample < -1.0F || sample > 1.0F) bounded = false;
+    }
+    check("NES renderer: an assigned note renders audio", audible ? "audible" : "silent", "audible");
+    check("NES renderer: the transport bus stays bounded", bounded ? "bounded" : "clipped", "bounded");
+    check("NES renderer: soundingVoiceCount reports the active voices", sounding ? "voices" : "none", "voices");
+    check("NES renderer: voiceView names the plan track",
+          renderer.voiceView(0).track == 0 ? "track0" : "wrong", "track0");
+    renderer.releaseAll();
+    // The DC blocker has a ~200-sample time constant: ring-out means the LAST sample of a long-enough tail has settled,
+    // not that the whole tail integrates to zero.
+    std::vector<float> tail(8192, 0.0F);
+    renderer.render(tail.data(), tail.data(), tail.size());
+    const float settled = std::abs(tail.back());
+    check("NES renderer: releaseAll rings out (the DC blocker settles)",
+          settled < 1e-3F ? "settled" : "still ringing", "settled");
   }
 
   std::printf("\n----------------------------------------\n");

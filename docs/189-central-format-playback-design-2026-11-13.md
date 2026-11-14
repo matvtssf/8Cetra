@@ -1508,6 +1508,17 @@ output steps sub-CPU-cycle time by truncation per sample (error below one CPU cy
 `play::Renderer` adapter - wiring it to a `HubSchedule` (`NesApuRenderer`) and updating the declared-vs-running surface is
 the next step (docs/189 P5).
 
+**THE NES APU RENDERER BEHIND play::Renderer (2026-11-15, P5 step 2).** `play::NesApuRenderer` (core/include/akseq/play/
+nes_apu_renderer.h) wraps the verified 2A03 core and consumes the target-neutral `HubSchedule`: melodic tracks are assigned
+pulse 1 -> pulse 2 -> triangle in plan order, the first percussion track takes the NOISE channel, and further tracks are
+DROPPED AND COUNTED (`status().notesStolen`, named lines in `report()`). Pitch uses the 2A03 timer laws, velocity becomes a
+constant-volume level, `frameAtTick`/`tickAtFrame` integrate the plan tempo map, the unipolar APU mix is DC-blocked for the
+transport bus, and `status()`/`voiceView()` answer the VU strip. NAMED LIMITS: sweep and the triangle linear counter are
+not applied, pitch is quantised to the 11-bit timers, note gate is exact to the block boundary, and per-note drum identity
+is the plan's own schema-v1 gap. Fixture-free synthetic-plan checks in `unit_known_answers` (33/33, 12 new) pin the
+configure/length/round-trip/audible/bounded/dropped/report/voiceView/releaseAll behaviour. Wiring this into `Playback` for
+NES-declaring targets (and the declared-vs-running surface) is the remaining P5 step.
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a
