@@ -426,6 +426,14 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   named envelope/reverb gaps. `driver_registry` updated: renderer built, running == declared, 7-engine
   coverage. The PS1 SPU remains selectable as an output target and still sounds the song through the fallback
   bake when the user chooses it.
+- **GC engine build (2026-11-14, HEAD 5964bd81)**: `dist/8Cetra-5964bd81-win64.zip`, SHA256
+  `0339FBF0F9042019C12482E7E5F5D48DF03A9F44185D5802D0A547EC48BF05E9`, 64 files; package isolation checks
+  green. Verified in the PACKAGED binary: TP RVZ song 0 -> `bank: GC DSP engine (673 native sample(s))` and
+  `gc-engine: declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`; Collector's Edition -> 6
+  native samples, 2733/2733 notes resolve. The Song List screenshot shows the target combo on
+  "GC/Wii - NINTENDO GAMECUBE / WII (JAUDIO)" (PLAYABLE, 16 hardware channels), not FF9. Engine documented
+  as a simulator (the user's rule): shared host-rate scheduler/envelope/mixer, source ADPCM4 samples, named
+  envelope/reverb approximations. Per-push gate: 28 tests, 0 failed.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
