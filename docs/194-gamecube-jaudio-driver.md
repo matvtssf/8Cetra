@@ -294,6 +294,11 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   (`dist/8Cetra/8Cetra.exe`, the one the user runs): `--gc-set gc/zeldapak.iso --gc-song 0` loaded
   `zeldamain.bms` (driver gc, bank line "GC DSP declared; PS1 SPU fallback bake (6 articulation(s))") and
   the MCP render of the packaged app was audible (RMS 144.7 / 203.6).
+- **Release-gate suite** (2026-11-14, after a full build of every test binary): `ctest --test-dir build-ui`
+  = 254 tests, the ONLY failure being the documented pre-existing red `driver_fit` (docs/STATE.md); the
+  fixture-gated N64 tests and `gc_codec`/`gc_driver` SKIP without the user corpora (both PASS with them).
+  `loc_catalog` failed in the first pass only because its executable had not been relinked after the locale
+  table regenerated; a rebuilt `loc_catalog` is green, and the full rebuild+suite above is the clean gate.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
