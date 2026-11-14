@@ -904,6 +904,9 @@ class MainWindow : public QMainWindow {
   // the SAME body and returns the outcome instead of a status message (AGENTS.md section 5's wiring rule).
   bool openGcFileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
   [[nodiscard]] int gcActiveSongIndex() const { return gcActiveSongIndex_; }
+  // The GC DSP engine's declared-vs-running facts for a check: same shape as the other engine
+  // reports, so a script reads one vocabulary. Added when the engine landed (2026-11-14).
+  [[nodiscard]] QString gcEngineReportForCheck() const;
   [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
   [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to

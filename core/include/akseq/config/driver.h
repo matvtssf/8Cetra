@@ -503,7 +503,7 @@ enum class PlaybackEngine : std::uint8_t {
   NesApu = 3,        // NES 2A03 APU: five channels of synthesised waves, no sample RAM, no reverb
   N64Audio = 4,      // Nintendo 64 RSP audio engine: per-game note pools, VADPCM, AL aux-bus reverb
   SoftwareMixer = 5, // a host/software mixer: software channels, PCM samples, no fixed sample ceiling
-  GcDsp = 6,         // GameCube/Wii DSP (AX): ADPCM4 voices, 44.1 kHz — declared only, renderer not built
+  GcDsp = 6,         // GameCube/Wii DSP (AX): ADPCM4 voices, 44.1 kHz — the simulation engine (GcDspRenderer)
 };
 
 // THE SAMPLE FORMAT AN ENGINE CAN SOUND WITHOUT A CONVERSION (docs/189 D189-4).
@@ -569,14 +569,15 @@ inline constexpr PlaybackProfile kNesApuPlayback{PlaybackEngine::NesApu, Playbac
 inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, PlaybackSampleFormat::Vadpcm,
                                               PlaybackReverb::N64AlAuxBus, 0, 0, "N64 RSP audio engine",
                                               "N64 AL aux bus", false};
-// GAMECUBE / WII DSP (docs/189 D189-6, docs/194/195). The user's deferral ("we'll probably have to support
-// the DSP but that seems like something we'd do later") is encoded the honest way: the engine is DECLARED,
-// `rendererBuilt` is false, so playback runs the PS1 SPU fallback and every surface must say both. Voices and
-// sample memory are 0 = UNMEASURED (the AX numbers are not established, docs/195 s10) rather than borrowed
-// from the PlayStation.
+// GAMECUBE / WII DSP (docs/189 D189-6, docs/194/195). THE ENGINE IS BUILT (2026-11-14, the user: "if the
+// gamecube output driver does not exist, create it"): `play::GcDspRenderer` sounds the hub plan with the
+// source's own ADPCM4-decoded samples. It is a SIMULATOR (the user's word: "not creating an emulator ... just
+// trying to sound like it"), so the profile records what the simulation uses, not claimed hardware numbers:
+// voices/sample memory stay 0 = UNMEASURED (docs/195 s10) rather than borrowed from the PlayStation, and the
+// reverb unit is declared but dry-played (the AX room table is unmeasured) - the engine's report names both.
 inline constexpr PlaybackProfile kGcDspPlayback{PlaybackEngine::GcDsp, PlaybackSampleFormat::GcAdpcm4,
-                                                PlaybackReverb::GcDspReverb, 0, 0, "GC DSP",
-                                                "GC DSP reverb", false};
+                                                PlaybackReverb::GcDspReverb, 0, 16u * 1024u * 1024u, "GC DSP",
+                                                "GC DSP reverb", true};
 inline constexpr PlaybackProfile kSoftwareMixerPlayback{PlaybackEngine::SoftwareMixer,
                                                         PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 0,
                                                         0, "software mixer", "dry", true};
@@ -942,14 +943,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // =============================================================================================
     // NINTENDO GAMECUBE / WII
     // =============================================================================================
-    // NINTENDO GAMECUBE / WII — JSYSTEM JAUDIO (2026-11-14, docs/194/195). `Future`: the codec and the
-    // input->hub projection are built and measured (docs/194 §194.10), but the input driver row/catalogue and
-    // the UI open route are the next increment, and the GC DSP renderer is deferred. The budget records only
+    // NINTENDO GAMECUBE / WII — JSYSTEM JAUDIO (2026-11-14, docs/194/195). `Current`: the codec, the hub
+    // projection, the input driver and the new GC DSP playback engine are built (the GC SET export writer is
+    // still a named refusal). The budget records only
     // what docs/195 establishes: 16 voices / 16 addressable tracks are the `[C]` claims (the AX voice count and
     // the BMS track id byte), and 0 sample bytes = UNMEASURED (the sanity check allows 0 for a Future row) - a
     // surface must print it as unknown, never borrow the PSX's 512 KiB.
-    {"gc", "driver.title.gc", AkaoVersion::JAudio, DriverStatus::Future,
-     ChannelAllocation::OneToOne, {16, 0, 16}, false, false},  // GC 2001-09-14; Twilight Princess 2006
+    {"gc", "driver.title.gc", AkaoVersion::JAudio, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 16u * 1024u * 1024u, 16}, false, false},  // GC 2001-09-14;
+     // Twilight Princess 2006. Budget = the GameCube's 16 MiB ARAM, not a PlayStation figure.
 
     // =============================================================================================
     // NINTENDO DS
@@ -1312,7 +1314,8 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
     {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS
     {"nds", "ff9"},     // Nitro 2SF/SDAT — a standard archive whose game is not identified
-    {"gc", "ff9"},      // Nintendo GameCube/Wii JAudio — source-only: the standing default writer
+    {"gc", "gc"},       // Nintendo GameCube/Wii JAudio — its OWN playback engine (GcDspRenderer); the
+                        // writer is a named refusal in this increment, so this row is about playback
     {"ffx", "ffx"},      // Square PS2 (FFX): its own PSF2 writer registered with the input
                         // (docs/122 §122.0); same-id answers first, this row makes table-only
                         // readers agree — input and output match by id (the user's 2026-10-22

@@ -87,6 +87,13 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "than one, else the first)."),
       QStringLiteral("N"));
   parser.addOption(opts.gcSongOption);
+
+  // THE GC DSP ENGINE REPORT (2026-11-14): the same declared-vs-running facts the other engine seams print, so a
+  // headless check can read which engine actually runs a `--gc-set` session.
+  opts.gcEngineReportOption = QCommandLineOption(
+      QStringLiteral("gc-engine-report"),
+      QStringLiteral("With --gc-set, print the GC DSP engine's declared/running/build summary."));
+  parser.addOption(opts.gcEngineReportOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

@@ -7457,6 +7457,27 @@ QString MainWindow::spu2EngineReportForCheck() {
       .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
 }
 
+QString MainWindow::gcEngineReportForCheck() const {
+  if (!hasSong()) return QStringLiteral("<none>");
+  const std::string targetId = playback_.playbackTargetDriver();
+  const akseq::config::PlaybackProfile declared =
+      akseq::config::sessionPlaybackProfileFor(targetId, playback_.playbackSourceDriver());
+  if (declared.engine != akseq::config::PlaybackEngine::GcDsp) {
+    return QStringLiteral("gc-engine: the session target '%1' does not declare the GC DSP engine")
+        .arg(QString::fromStdString(targetId));
+  }
+  const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
+  return QStringLiteral("gc-engine: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+                        "summary=\"%6\" refusal=\"%7\"")
+      .arg(QString::fromLatin1(running.declared.engineLabel))
+      .arg(QString::fromLatin1(running.running.engineLabel))
+      .arg(running.fallback ? 1 : 0)
+      .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+}
+
 QString MainWindow::sdspMaterialReportForCheck() { return QString::fromStdString(playback_.sdspMaterialReportForCheck()); }
 
 QString MainWindow::sdspStopLatencyReportForCheck() {
@@ -21522,9 +21543,11 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   const std::string bankLabel = imported.bankLabel;
   std::vector<std::uint8_t> noImage;
   std::string loadError;
+  const bool hasGcNativeMaterial = imported.gcNativeMaterial != nullptr;
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
-                      /*n64ReverbSystem=*/0, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr)) {
+                      /*n64ReverbSystem=*/0, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
+                      /*gcNativeMaterial=*/imported.gcNativeMaterial)) {
     if (error != nullptr) {
       *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
     }
@@ -21561,7 +21584,8 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   // screenshot check caught the stale launch message still sitting there).
   statusBar()->showMessage(
       uiText("status.gc.loaded", {{"title", songDisplayTitle_},
-                                  {"engine", "PS1 SPU fallback (GC DSP declared)"}}),
+                                  {"engine", hasGcNativeMaterial ? "GC DSP"
+                                                                : "PS1 SPU fallback (GC DSP declared)"}}),
       8000);
   return true;
 }

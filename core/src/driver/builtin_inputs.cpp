@@ -14,6 +14,7 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_import.h"
+#include "akseq/play/gc_engine.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
@@ -543,6 +544,38 @@ class GcInputDriver final : public InputDriver {
     song.report.push_back(
         "the display model is built from the hub notes; the hub score is authoritative for playback "
         "(docs/189 D189-1/D189-2)");
+    // THE GAMECUBE ENGINE'S MATERIAL (docs/189 D189-4): the import's samples are GC ADPCM4 frames; the engine
+    // sounds them in their source format, so decode them once here rather than baking to PSX ADPCM. A decode
+    // failure is a named report line; with no decoded sample the engine path stays off and the fallback runs.
+    auto native = std::make_shared<play::GcNativeMaterial>();
+    for (const codec::gc::GcHubSampleMaterial& sample : imported.value.material.samples) {
+      auto pcm = codec::gc::decodeAdpcm4(sample.frames);
+      if (!pcm.ok()) {
+        native->report.push_back("GC native sample " + sample.name + " was not decoded: " + pcm.error.detail);
+        continue;
+      }
+      play::GcNativeSample decoded;
+      decoded.id = sample.id;
+      decoded.pcm = std::move(pcm.value);
+      decoded.looped = sample.loops && decoded.pcm.size() > 1;
+      decoded.loopStart = std::min<std::size_t>(sample.loopStart, decoded.pcm.size() > 1 ? decoded.pcm.size() - 2 : 0);
+      decoded.loopEnd = sample.loopEnd > decoded.loopStart ? std::min<std::size_t>(sample.loopEnd, decoded.pcm.size())
+                                                           : decoded.pcm.size();
+      decoded.sampleRate = sample.sampleRate;
+      decoded.rootKey = sample.rootKey;
+      native->samples.push_back(std::move(decoded));
+    }
+    if (!native->samples.empty()) {
+      const std::size_t nativeSamples = native->samples.size();
+      song.gcNativeMaterial = std::move(native);
+      song.report.push_back("GC native material: " + std::to_string(nativeSamples) +
+                            " ADPCM4 sample(s) decoded for the GC DSP engine (no PSX bake on that path)");
+    } else {
+      song.report.push_back("GC native material: no sample decoded; the GC DSP engine cannot run and the PS1 "
+                            "SPU fallback is the running engine");
+      for (const std::string& line : native->report) song.report.push_back(line);
+    }
+
     // THE OUTPUT-SIDE FALLBACK BAKE (docs/189 D189-6): the declared GC DSP renderer does not exist yet, so the
     // PS1 SPU fallback plays this song. The document can need rows from SEVERAL banks (its 0xE2 bank-selects
     // are per track), so the bake is over the document's own instrument slots - (bank, program) in first-use
@@ -606,8 +639,11 @@ class GcInputDriver final : public InputDriver {
         }
       }
     }
-    song.bankLabel = "GC DSP declared; PS1 SPU fallback bake (" +
-                     std::to_string(song.bank.articulations.size()) + " articulation(s))";
+    song.bankLabel = song.gcNativeMaterial != nullptr
+                         ? "GC DSP engine (" +
+                               std::to_string(song.gcNativeMaterial->samples.size()) + " native sample(s))"
+                         : "GC DSP declared; PS1 SPU fallback bake (" +
+                               std::to_string(song.bank.articulations.size()) + " articulation(s))";
     song.hubScore = std::move(imported.value.score);
     song.hubReport = imported.value.report;
     song.hubProjectionProvided = true;

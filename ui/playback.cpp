@@ -10,6 +10,7 @@
 #include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
 #include <tuple>  // the plan-equivalence audit's per-note triples
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
+#include "akseq/play/gc_engine.h"  // the GameCube DSP engine (docs/194/195)
 #include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
 #include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
 #include "akseq/play/n64_renderer.h"  // the N64 target's own engine (docs/189 189.18)
@@ -1805,10 +1806,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
                     const std::string& bankOverrideLabel, bool carrySoundingState,
                     bool allowPreviewBankWhenNoBank, int n64ReverbSystem, int n64ReverbPreset,
-                    std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank) {
+                    std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank,
+                    std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial) {
   // THE SOURCE ENGINE'S OWN MATERIAL AND REVERB FACTS (docs/189 189.18) are remembered for the ENGINE BUILD, which happens
   // later in this call: the native N64 renderer is handed the import's VADPCM-decoded PCM and the AL aux bus system/preset.
   n64NativeBank_ = std::move(n64NativeBank);
+  gcNativeMaterial_ = std::move(gcNativeMaterial);
   n64ReverbSystem_ = n64ReverbSystem;
   n64ReverbPreset_ = n64ReverbPreset;
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
@@ -1847,6 +1850,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
        (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
        (declaredEngine == akseq::config::PlaybackEngine::N64Audio && n64NativeBank_ != nullptr &&
         !n64NativeBank_->samples.empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::GcDsp && gcNativeMaterial_ != nullptr &&
+        !gcNativeMaterial_->samples.empty()) ||
        (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
@@ -2896,6 +2901,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       declaredEngine != akseq::config::PlaybackEngine::NesApu &&
       declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer &&
       declaredEngine != akseq::config::PlaybackEngine::N64Audio &&
+      declaredEngine != akseq::config::PlaybackEngine::GcDsp &&
       declaredEngine != akseq::config::PlaybackEngine::Spu2) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
@@ -3067,6 +3073,52 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->decodedSamples()) + " bank sample(s) decoded, " +
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; no reverb bus (named)";
+    sdspEngine_ = std::move(engine);
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  // THE GAMECUBE DSP ENGINE (2026-11-14, the user's "if the gamecube output driver does not exist, create it").
+  // Its material is the import's decoded ADPCM4 PCM, not the PSX-baked bank; it is a SIMULATOR of the GC's music
+  // system (the user: "not creating an emulator ... just trying to sound like it"), so the shared scheduler,
+  // hub envelope lane and mixer do the work and every approximation is in the engine's own report. It installs in
+  // the same native-engine slot as the S-DSP/N64/SPU2 renderers, so the callback, seek, tail and VU paths are the
+  // ones already written against play::Renderer.
+  if (declaredEngine == akseq::config::PlaybackEngine::GcDsp) {
+    if (gcNativeMaterial_ == nullptr || gcNativeMaterial_->samples.empty()) {
+      sdspEngineRefusal_ = "the GC DSP renderer has no native material (no decoded ADPCM4 sample)";
+      return;
+    }
+    akseq::play::GcDspEngineConfig gcConfig;
+    gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    gcConfig.maxVoices = 64;
+    gcConfig.material = gcNativeMaterial_;
+    auto engine = std::make_unique<akseq::play::GcDspRenderer>(gcConfig);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine GC DSP; " +
+                              std::to_string(engine->nativeSamples()) + " native sample(s), " +
+                              std::to_string(engine->plannedNotesWithSample()) + "/" +
+                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve; 64-voice "
+                              "software simulation, envelopes approximated, dry (named)";
+    for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);

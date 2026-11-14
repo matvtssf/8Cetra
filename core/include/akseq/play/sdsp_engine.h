@@ -80,6 +80,11 @@ struct SdspEngineConfig {
   unsigned sampleRate = 44100;  // the host's output rate; the S-DSP's own rate is 32000
   int maxVoices = 8;            // the S-DSP's eight; configurable so a check can prove the cap
   std::vector<SdspSampleSource> samples;
+  // EXPLICIT HUB SAMPLE IDS (2026-11-14, the GameCube engine): when non-empty, samples[i] answers sampleIds[i]
+  // instead of the historical "psx:smp:<i>" ordinal parse. This is how a family whose hub ids are namespaced
+  // ("gc:<bank>:<archive>#<wave>") hands the shared scheduler its own material without renaming the hub's ids.
+  // Empty = the ordinal rule every existing caller uses, unchanged.
+  std::vector<std::string> sampleIds;
   // THE MAIN VOLUME (the engine's MVOL stand-in, applied to the dry voice sum only; the echo return is added
   // after it, as the hardware does). The final output SATURATES at ±1: a real eight-voice plan peaked at 3.79
   // before the output stage existed (docs/189 P3c-3).

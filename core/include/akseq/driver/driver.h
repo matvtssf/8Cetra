@@ -25,6 +25,7 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/n64_bank.h"
+#include "akseq/play/gc_material.h"
 #include "akseq/collection/song_catalog.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_model.h"
@@ -116,6 +117,11 @@ struct ImportedSong {
   // whose bank path degraded (its report names the reason). Shared because the shell hands it to Playback while the
   // imported value is moved/copied by the adoption funnel.
   std::shared_ptr<const codec::n64::N64NativeBank> n64NativeBank;
+  // THE GAMECUBE DSP RENDERER'S OWN MATERIAL (2026-11-14): the import's GC ADPCM4 frames decoded to PCM, one
+  // entry per hub sample identity. The GC engine sounds these directly (no PSX bake), exactly as the N64 renderer
+  // sounds its VADPCM-decoded PCM above. nullptr for every other family and for a GC import whose decode failed
+  // (the report names it); Playback then keeps the PS1 SPU fallback.
+  std::shared_ptr<const play::GcNativeMaterial> gcNativeMaterial;
   // A human label for the bank ("FF8 sample bank (2 collections)"), already localised by the caller
   // if it wants; drivers emit English diagnostic text.
   std::string bankLabel;

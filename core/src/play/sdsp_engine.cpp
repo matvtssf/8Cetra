@@ -221,8 +221,19 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     decoded.rootKey = kDefaultRootKey;
     samples_.push_back(std::move(decoded));
   }
+  // THE CALLER'S OWN SAMPLE IDS, when it supplied them (the GC engine): index i answers sampleIds[i], and the
+  // hub's namespaced id is looked up in that table. Empty keeps the historical ordinal parse.
+  const auto resolveSampleIndex = [this](const std::string& id) -> std::optional<int> {
+    if (!config_.sampleIds.empty()) {
+      for (std::size_t i = 0; i < config_.sampleIds.size() && i < samples_.size(); ++i) {
+        if (config_.sampleIds[i] == id) return static_cast<int>(i);
+      }
+      return std::nullopt;
+    }
+    return ordinalOfSampleId(id);
+  };
   for (const hub::HubSample& sample : schedule_.samples) {
-    const std::optional<int> ordinal = ordinalOfSampleId(sample.id);
+    const std::optional<int> ordinal = resolveSampleIndex(sample.id);
     if (!ordinal.has_value() || *ordinal < 0 || static_cast<std::size_t>(*ordinal) >= samples_.size()) continue;
     DecodedSample& decoded = samples_[static_cast<std::size_t>(*ordinal)];
     if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
@@ -280,7 +291,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         if (instrument.id != note.instrumentId) continue;
         for (const hub::HubRegion& region : instrument.regions) {
           if (key < region.lowKey || key > region.highKey) continue;
-          if (const std::optional<int> ordinal = ordinalOfSampleId(region.sample);
+          if (const std::optional<int> ordinal = resolveSampleIndex(region.sample);
               ordinal.has_value() && *ordinal >= 0 &&
               static_cast<std::size_t>(*ordinal) < samples_.size()) {
             on.sampleIndex = *ordinal;

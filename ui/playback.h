@@ -56,6 +56,10 @@ namespace akseq::codec::n64 {
 struct N64NativeBank;
 }
 
+namespace akseq::play {
+struct GcNativeMaterial;
+}
+
 namespace akseq::ui {
 
 // APPLY THE SOURCE-SONG PITCH POLICY TO A PLAYER OPTIONS BLOCK.
@@ -162,7 +166,10 @@ class Playback {
             // THE SOURCE ENGINE'S OWN RENDERER MATERIAL (docs/189 189.18): the N64 import's VADPCM-decoded PCM, parallel
             // to the bank rows. nullptr for every other family and for a degraded N64 bank; the native N64 renderer
             // REFUSES BY NAME without it rather than playing silence.
-            std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank = nullptr);
+            std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank = nullptr,
+            // THE GAMECUBE DSP RENDERER'S MATERIAL (2026-11-14): the GC import's ADPCM4 frames decoded to PCM.
+            // nullptr for every other family; the GC engine REFUSES BY NAME without it and the PS1 fallback runs.
+            std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial = nullptr);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
   //
@@ -980,6 +987,9 @@ void triggerMetronomeClick(int sound);
   // THE N64 TARGET'S OWN MATERIAL AND AL AUX BUS FACTS (docs/189 189.18): set by `load` from the N64 import, consumed by
   // the native N64 engine build. nullptr/-1 on every other family, where they are never read.
   std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank_;
+  // THE GC ENGINE'S MATERIAL (2026-11-14): set by `load` from the GC import, consumed by the GC engine build.
+  // nullptr on every other family, where it is never read.
+  std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial_;
   int n64ReverbSystem_ = -1;
   int n64ReverbPreset_ = -1;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer

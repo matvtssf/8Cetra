@@ -2541,6 +2541,13 @@ target_compile_options(gc_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-
 add_test(NAME gc_driver COMMAND gc_driver)
 set_tests_properties(gc_driver PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE GAMECUBE DSP ENGINE (docs/189 P5): the renderer behind the new GC output driver. Synthetic material, so it
+# runs with no game data; it pins the explicit sample-id resolution, audible output, voice-pool cap and determinism.
+add_executable(gc_engine gc_engine.cpp)
+target_link_libraries(gc_engine PRIVATE akseq_core)
+target_compile_options(gc_engine PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gc_engine COMMAND gc_engine)
+
 add_executable(driver_repository driver_repository.cpp)
 target_link_libraries(driver_repository PRIVATE akseq_core)
 target_compile_options(driver_repository PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

@@ -370,6 +370,9 @@ int main(int argc, char** argv) {
                 parser.value(opts.gcSetOption).toUtf8().constData(), window.gcActiveSongIndex(),
                 window.gcSongTitles().size());
     for (const std::string& line : window.gcImportReport()) std::printf("%s\n", line.c_str());
+    if (parser.isSet(opts.gcEngineReportOption)) {
+      std::printf("%s\n", window.gcEngineReportForCheck().toUtf8().constData());
+    }
     std::fflush(stdout);
   }
 

@@ -707,15 +707,20 @@ int main() {
         "an unknown driver id keeps the historical PS1 playback default, never a fabricated machine");
   // DECLARED vs RUNNING: the renderer split lands in docs/189 P1-P5, so today every non-PSX engine must
   // report the PS1 SPU fallback by name; a surface that prints only the declaration would lie.
+  // THE GC ENGINE IS BUILT (2026-11-14, the user: "if the gamecube output driver does not exist, create it").
+  // The profile still declares no fixed sample ceiling (the AX figure is unmeasured, docs/195 §10; the catalogue
+  // BUDGET carries the GameCube's 16 MiB ARAM instead), and the renderer is now part of this build - so the
+  // declaration and the running engine are the same machine.
   Check(playbackProfileForDriver("gc").engine == PlaybackEngine::GcDsp &&
             playbackProfileForDriver("gc").sampleFormat == PlaybackSampleFormat::GcAdpcm4 &&
-            !playbackProfileForDriver("gc").rendererBuilt && playbackProfileForDriver("gc").sampleBytes == 0,
-        "the GameCube row declares the GC DSP engine, ADPCM4 material, no fixed sample ceiling, and an "
-        "unbuilt renderer");
+            playbackProfileForDriver("gc").rendererBuilt &&
+            playbackProfileForDriver("gc").sampleBytes == 16u * 1024u * 1024u,
+        "the GameCube row declares the GC DSP engine, ADPCM4 material, its 16 MiB ARAM ceiling, and a BUILT "
+        "renderer");
   const RunningPlayback gcRun = runningPlaybackFor(playbackProfileForDriver("gc"));
-  Check(gcRun.fallback && gcRun.declared.engine == PlaybackEngine::GcDsp &&
-            gcRun.running.engine == PlaybackEngine::PsxSpu,
-        "the deferred GC DSP engine reports BOTH its declaration and the PS1 SPU fallback running");
+  Check(!gcRun.fallback && gcRun.declared.engine == PlaybackEngine::GcDsp &&
+            gcRun.running.engine == PlaybackEngine::GcDsp,
+        "the GC DSP engine runs as declared (the PS1 SPU is no longer the fallback for a GC session)");
   const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
   Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
             n64Run.running.engine == PlaybackEngine::PsxSpu &&
@@ -778,7 +783,7 @@ int main() {
   // ---- WRITER CONTRACT COVERAGE (docs/189 items C/F): every writer's OWN answers must agree with its catalogue row,
   // and the declared engines must account for every writer. A writer whose `allocation()` disagrees with its row would
   // let the UI promise one voice rule while the encoder implements another.
-  int engineCounts[6] = {0, 0, 0, 0, 0, 0};
+  int engineCounts[7] = {0, 0, 0, 0, 0, 0, 0};
   for (const akseq::driver::OutputDriver* driver : outputDrivers) {
     if (driver == nullptr || driver->id().empty()) continue;
     const std::string id(driver->id());
@@ -798,14 +803,15 @@ int main() {
           (std::string("writer '") + id + "' is found by id in the registry").c_str());
     const PlaybackProfile profile = playbackProfileForDriver(id);
     const auto engineIndex = static_cast<std::size_t>(profile.engine);
-    if (engineIndex < 6) ++engineCounts[engineIndex];
+    if (engineIndex < 7) ++engineCounts[engineIndex];
   }
   int engineTotal = 0;
   for (const int count : engineCounts) engineTotal += count;
   Check(engineTotal == static_cast<int>(outputDrivers.size()),
         "every registered writer declares one of the documented playback engines");
-  std::printf("  declared engines: psx %d, spu2 %d, s-dsp %d, nes %d, n64 %d, software %d\n", engineCounts[0],
-              engineCounts[1], engineCounts[2], engineCounts[3], engineCounts[4], engineCounts[5]);
+  std::printf("  declared engines: psx %d, spu2 %d, s-dsp %d, nes %d, n64 %d, software %d, gc dsp %d\n",
+              engineCounts[0], engineCounts[1], engineCounts[2], engineCounts[3], engineCounts[4],
+              engineCounts[5], engineCounts[6]);
   for (const akseq::driver::InputDriver* driver : inputDrivers) {
     if (driver == nullptr || driver->id().empty()) continue;
     Check(akseq::driver::inputDriverById(driver->id()) == driver,

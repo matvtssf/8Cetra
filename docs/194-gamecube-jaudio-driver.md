@@ -407,6 +407,25 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   MEASURED on TP `1vs1.bms`: banks used {13, 11}, 11 instrument slots, 10 baked articulations, 11 rewritten
   ProgramChange events; hub carries 264 instruments / 673 samples from both banks. Pinned in `gc_codec`
   (`AKSEQ_GC_SET_DIR`): both banks carried, slots in range, every slot names one of the document's banks.
+- **THE GAMECUBE OUTPUT DRIVER EXISTS NOW: `GcDspRenderer`** (2026-11-14, the user: "if the gamecube output
+  driver does not exist, create it"). A real `play::Renderer` engine (`core/src/play/gc_engine.cpp`) sounds
+  the hub plan with the source's own GC ADPCM4-decoded samples: no PSX bake, no PSX transcode. It is a
+  SIMULATOR, not an emulator (the user's own words: "we're not trying to be exactly like hardware we're just
+  trying to sound like it"): it reuses the shared host-rate scheduler/envelope/mixer through `SdspEngine`,
+  with a new explicit-sample-id table (`SdspEngineConfig::sampleIds`) because GC hub ids are
+  "gc:<bank>:<archive>#<wave>", not "psx:smp:N" ordinals. 64 voices (the classic AX software model; the AX
+  count is unmeasured, docs/195 §10). Named limits in the engine report: GC ENVT/OSCT envelope law unmeasured
+  (hub ADSR lane/default), AX reverb room table unmeasured (plays dry), GC SET EXPORT a named refusal.
+  WIRING: `ImportedSong::gcNativeMaterial` (decoded PCM) -> `Playback::load` -> the native-engine slot;
+  `kGcDspPlayback.rendererBuilt = true`; the `gc` catalogue row is Current; a `gc` output driver is registered
+(export refuses by name) so the target pickers offer it and `kSourceOutputTargets` routes `gc` -> `gc`;
+  and `--gc-engine-report` prints the declared/running facts. VERIFIED (dev binary, `--gc-engine-report`):
+  TP song 0 -> `declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, 673 native samples,
+  1185/1434 planned notes resolve; Collector's Edition -> 6 native samples, 2733/2733 notes resolve, engine
+  active. `gc_engine` unit test: explicit-id resolution, audible output, voice cap, deterministic renders,
+  named envelope/reverb gaps. `driver_registry` updated: renderer built, running == declared, 7-engine
+  coverage. The PS1 SPU remains selectable as an output target and still sounds the song through the fallback
+  bake when the user chooses it.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

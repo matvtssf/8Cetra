@@ -1440,6 +1440,31 @@ const LufiaOutputDriver kLufia2Output{"lufia2", config::AkaoVersion::LufiaSnes};
 
 }  // namespace
 
+// THE GAMECUBE DSP OUTPUT DRIVER (2026-11-14). Its EXPORT is a named refusal: this increment lands the GC
+// playback engine (play::GcDspRenderer), not the GCJ1 set writer. The driver exists so the output-target
+// pickers offer it and the same-id rule routes a `gc` session to its own engine instead of ff9.
+class GcOutput final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "gc"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return config::AkaoVersion::JAudio; }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }
+  [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override { return false; }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
+    OutputResult result;
+    result.report.diagnostics.emplace_back(
+        "GC output: the GameCube DSP target is a PLAYBACK engine in this build; writing a GCJ1 set is a "
+        "separate increment");
+    return {.value = std::move(result),
+            .error = {.code = base::Code::UnsupportedValue,
+                      .detail = "GameCube JAudio set export is not implemented yet"}};
+  }
+};
+
+const GcOutput kGcOutput;
+
 std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // ORDER IS THE CATALOGUE ORDER and the fallback rule (`docs/86`): the first entry is the LOWEST target,
   // so FF1-FF3 (which have no writer) keep resolving to ff7 no matter how the list grows. FF4/FF5/FF6
@@ -1464,7 +1489,10 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  // passthrough. Appended last, so the lowest-target fallback
                                                  // (kOutputs[0] = ff7) is untouched; an `n64` session resolves
                                                  // to this writer through the same-id rule.
-                                                 codec::n64::builtinN64OutputDriver()};
+                                                 codec::n64::builtinN64OutputDriver(),
+                                                 // GAMECUBE (2026-11-14): the GC DSP playback target's
+                                                 // output driver (export is a named refusal).
+                                                 &kGcOutput};
   return kOutputs;
 }
 
