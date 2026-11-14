@@ -412,8 +412,10 @@ probes), leaving only tremolo LFO, L1's buggy ADSR commands and GAIN-mode envelo
 as the sequencer** (docs/189 189.23, the user's 2026-11-16 direction): .spc rows build the sequencer's own hub plan and
 SdspRenderer (Lufia/N-SPC/Suzuki/SNES-AKAO, unbridged family models with their header facts), and N64/NES/IT/FFX rows use
 the same plan+renderer factory for their own engines; the Player remains only for PS1/NDS sessions (whose declared engine IS
-the Player) and for named fallbacks (the FFX preview's imported bank is not yet decodable by the shared PCM builder; SNES
-ROM-mode previews still build a Player from the ROM decode; the N-SPC sound-effect row's fixed tempo is bridge-only data);
+the Player); the FFX preview and the N-SPC sound-effect preview were then closed too (docs/189 189.24: the FFX wrapper now
+copies the bank and runs the measured SPU2 engine; the fixed SFX period rides on the model as `headTempoPeriod` and the
+source-byte projection treats it as authoritative, so an effect previews at the measured 157.043 BPM); SNES ROM-mode
+previews match their session, which has no SPC snapshot material and therefore also plays the Player;
 and not every
 editor gesture is hub-first yet. This paragraph exists so a reader of §158.9 cannot mistake the
 destination for the shipped state — and cannot mistake the shipped state for more than it is.

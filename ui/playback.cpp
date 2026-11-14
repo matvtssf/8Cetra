@@ -1059,11 +1059,12 @@ void Playback::stopSandbox() {
   sandboxRenderer_.reset();
   sandboxRendererLabel_.clear();
   sandboxRendererSampleRate_ = 0;
+  sandboxRendererTempoBpm_ = 0.0;
   sandboxRendererFrames_.store(0, std::memory_order_relaxed);
 }
 
 void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
-                                   unsigned sampleRate) {
+                                   unsigned sampleRate, double tempoBpm) {
   if (renderer == nullptr) {
     stopSandbox();
     return;
@@ -1078,6 +1079,7 @@ void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> render
     sandboxRenderer_ = std::move(renderer);
     sandboxRendererLabel_ = std::move(label);
     sandboxRendererSampleRate_ = sampleRate;
+    sandboxRendererTempoBpm_ = tempoBpm;
     sandboxRendererFrames_.store(0, std::memory_order_relaxed);
     sandboxPlaying_.store(true, std::memory_order_relaxed);
     ++sandboxPlayCount_;
@@ -1224,8 +1226,14 @@ void Playback::debugRenderSandboxChannels(int frames, double* leftEnergy, double
 std::string Playback::debugSandboxSession() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   if (sandboxRenderer_ != nullptr) {
-    return "engine=" + sandboxRendererLabel_ + " voices=" +
-           std::to_string(sandboxRenderer_->soundingVoiceCount());
+    // THE SOURCE MATERIAL FACTS OF THE ENGINE PREVIEW (for the FFX check): a PS2 SPU2 preview keeps the polyphonic voice
+    // pool and the measured SPU2 rooms - the engine is that architecture, so these are its own facts, not a Player option.
+    std::string facts = "engine=" + sandboxRendererLabel_ + " voices=" +
+                        std::to_string(sandboxRenderer_->soundingVoiceCount());
+    if (sandboxRendererLabel_.find("SPU2 engine") != std::string::npos) {
+      facts += " polyphonic=1 spu2=1";
+    }
+    return facts;
   }
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
   return std::string("polyphonic=") + (sandboxPlayer_->polyphonicTracksEnabled() ? "1" : "0") +
@@ -1252,6 +1260,7 @@ std::string Playback::debugSandboxEffectsSummary() {
 
 double Playback::debugSandboxBpm() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) return sandboxRendererTempoBpm_;
   if (sandboxPlayer_ == nullptr) return 0.0;
   return sandboxPlayer_->bpmAtTick(0);
 }

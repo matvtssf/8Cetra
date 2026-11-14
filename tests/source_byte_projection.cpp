@@ -266,6 +266,16 @@ int main() {
   check(score.timing.tempoMap.size() == 1 &&
             std::abs(score.timing.tempoMap[0].bpm - 78.125) < 1e-9,
         "timing: the N-SPC tempo law gives 625*32/256 = 78.125 BPM");
+  // THE FIXED SFX PERIOD IS AUTHORITATIVE (docs/189 189.24): an effect route carries the driver's tick on the model, and it
+  // must REPLACE the stream's SFX-gated composer tempo (78.125 here) - 33764 is the measured ActRaiser effect period.
+  {
+    Sequence sfx = makeNinSpcSequence();
+    sfx.headTempoPeriod = 33764;
+    const SourceByteProjectionResult sfxProjection = projectSourceByteSequence(sfx, &bank, options);
+    check(sfxProjection.score.timing.tempoMap.size() == 1 &&
+              std::abs(sfxProjection.score.timing.tempoMap[0].bpm - 157.043) < 0.01,
+          "timing: the model's fixed SFX period replaces the stream's SFX-gated tempo");
+  }
   check(score.tracks.size() == 2, "tracks: both model tracks are projected");
   check(score.tracks[0].notes.size() == 3, "notes: lead has two melodic notes plus the percussion hit");
   check(score.tracks[1].notes.size() == 1, "notes: the backing track's note is projected");

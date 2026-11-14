@@ -326,6 +326,28 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
 
   std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
                    [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+  // THE MODEL'S HEAD TEMPO (docs/189 189.24): the N-SPC sound-effect route advances on the driver's own SFX timer and its
+  // `$E7` is SFX-gated, so the fixed period the bridge gives the Player is AUTHORITATIVE - it REPLACES a tick-0 stream tempo
+  // (the SFX-gated composer default) and fills the gap when the stream has none. `headTempoPeriod` is that period in the
+  // AKAO form; projecting it keeps the native plan at the same rate the Player preview/transport uses.
+  if (sequence.headTempoPeriod.has_value() && *sequence.headTempoPeriod > 0) {
+    constexpr double kFreqV1 = 0x43D1;
+    constexpr double kClockPer8 = 33868800.0 / 8.0;
+    const std::int32_t ppqn = sequence.ppqn > 0 ? sequence.ppqn : 48;
+    const double bpm = static_cast<double>(*sequence.headTempoPeriod) * 60.0 /
+                       (static_cast<double>(ppqn) * 65536.0 * (kFreqV1 / kClockPer8));
+    if (bpm > 0.0) {
+      bool replacedTickZero = false;
+      for (HubTempoPoint& point : score.timing.tempoMap) {
+        if (point.tick == 0) {
+          point.bpm = bpm;
+          replacedTickZero = true;
+        }
+      }
+      if (!replacedTickZero) score.timing.tempoMap.push_back(HubTempoPoint{0, bpm});
+      ++tempoPoints;
+    }
+  }
   score.timing.lengthTicks = lengthTicks;
 
   // ---- the loop, only when the caller supplied the playlist's ticks ---------------------------------

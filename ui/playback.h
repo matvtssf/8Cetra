@@ -687,7 +687,7 @@ void triggerMetronomeClick(int sound);
   // play::Renderer the sequencer uses and hands it here; a null renderer stops the preview. `label` is what the surfaces
   // report (never a Player name when an engine is sounding).
   void playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
-                           unsigned sampleRate);
+                           unsigned sampleRate, double tempoBpm = 0.0);
   [[nodiscard]] std::string sandboxRendererLabelForCheck() const;
   // The renderer preview's own facts for a check: its label, frames rendered, and the engine's counters.
   [[nodiscard]] std::string sandboxRendererReportForCheck() const;
@@ -1140,6 +1140,7 @@ void triggerMetronomeClick(int sound);
   std::unique_ptr<akseq::play::Renderer> sandboxRenderer_;
   std::string sandboxRendererLabel_;
   unsigned sandboxRendererSampleRate_ = 0;
+  double sandboxRendererTempoBpm_ = 0.0;  // the plan's own tempo, so the readout matches what the engine plays
   std::atomic<std::uint64_t> sandboxRendererFrames_{0};
   // The callback's float scratch (resized before the renderer is published, so the audio path never allocates).
   std::vector<float> sandboxRendererLeft_;

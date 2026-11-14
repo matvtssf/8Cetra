@@ -15240,9 +15240,9 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
   std::string planError;
   if (!akseq::play::validateHubSchedule(plan, &planError)) return false;
-  // A PLAN WITH NO TEMPO CANNOT BE PREVIEWED HONESTLY THROUGH THE ENGINE YET (the N-SPC sound-effect path takes its fixed
-  // period from the bridge options, which the hub does not carry): keep the documented Player fallback rather than
-  // auditioning the wrong rate. Named, not silent.
+  // A PLAN WITH NO TEMPO CANNOT BE PREVIEWED HONESTLY THROUGH THE ENGINE: keep the documented Player fallback rather than
+  // auditioning the engine's default rate. Named, not silent. (The N-SPC sound-effect row now carries its fixed driver
+  // period on the model, so it has a tempo and uses the engine; docs/189 189.24.)
   if (plan.tempoMap.empty() || plan.tempoMap.front().bpm <= 0.0) return false;
   akseq::play::SdspEngineConfig config;
   config.sampleRate = sampleRate;
@@ -15265,7 +15265,8 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   // THE SOURCE'S OWN PITCH LAWS ARE THE ENGINE'S (docs/189 P5): the native engine carries the hub's additive slide lane
   // and the snapshot's PMON routing, so the preview's law report is these facts, not a Player option.
   previewPitchLawReport_ = "engine=1 additive=1 pmon=1 wrap=1";
-  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate);
+  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15296,7 +15297,8 @@ bool MainWindow::startPreviewPlanRenderer(
   if (renderer == nullptr) return refuse("renderer not built: " + error);
   if (!renderer->configureFromPlan(plan, &error)) return refuse("engine refused the plan: " + error);
   previewRendererRefusal_.clear();
-  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate);
+  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15358,10 +15360,14 @@ bool MainWindow::startSpu2PreviewEngine(const akseq::codec::akao::Sequence& sequ
   return startPreviewPlanRenderer(
       sequence, bank, "ffx", "PS2 SPU2 engine (preview, " +
                                 std::to_string(bank->articulationCount()) + " sample row(s), measured reverb)",
-      [sampleRate, reverbType](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+      [sampleRate, reverbType, bank](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
         akseq::play::Spu2RendererConfig config;
         config.sampleRate = sampleRate;
         config.reverbPreset = reverbType;
+        // THE SESSION BANK, copied exactly as the sequencer's Spu2 branch does (Playback::buildSdspEngine). Omitting this
+        // handed the engine an EMPTY bank: configureFromPlan then refused with "no decodable bank material" and the FFX
+        // preview silently kept the Player - the measured cause of the 189.23 named FFX fallback.
+        config.bank = *bank;
         return std::make_unique<akseq::play::Spu2Renderer>(config);
       },
       sampleRate);
@@ -15446,10 +15452,11 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
                                  : song.sequence.tracks.front().endTick;
       }
       // THE SAME MODEL THE SEQUENCER PROJECTS (docs/189 P5): the unbridged N-SPC dialect sequence + this bank. A sound
-      // effect keeps the Player: its fixed SFX period comes from the bridge options, which the hub plan does not carry yet
-      // (named gap), so the engine would audition the wrong rate.
-      if (!standaloneSfx &&
-          startSdspPreviewEngine(song.sequence, bank, snes::ninSpcProfileId(ninspc.profile), bytes, sampleRate)) {
+      // effect carries the driver's FIXED SFX period on the model (the bridge gives the Player the same fact), so the engine
+      // preview now runs at the transport's rate instead of refusing it (docs/189 189.24).
+      akseq::codec::akao::Sequence ninspcPreviewModel = song.sequence;
+      if (standaloneSfx) ninspcPreviewModel.headTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+      if (startSdspPreviewEngine(ninspcPreviewModel, bank, snes::ninSpcProfileId(ninspc.profile), bytes, sampleRate)) {
         return true;
       }
       snes::NinSpcTargetSong bridged = snes::ninspcToAkao(song.sequence, bridge);
@@ -15698,6 +15705,10 @@ void MainWindow::previewPlaySong(int row) {
   previewRow_ = row;
 
   stopSongListPreview();
+  // A NEW PREVIEW NEVER INHERITS THE PREVIOUS ONE'S REPORT (a stale pitch-law/refusal string made the FFX check read an
+  // S-DSP preview's facts after a later engine preview refused).
+  previewPitchLawReport_.clear();
+  previewRendererRefusal_.clear();
 
   // THE PREVIEW MUST RENDER AT THE RATE THE DEVICE PLAYS AT, and there is exactly one place that knows it:
   // `Playback::audioSampleRate()`. The four branches below each build their own sandbox Player, and every
@@ -23115,6 +23126,10 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   // translated effects keep their stream's tempo, which their engine does use.
   if (snesStandaloneSfx_) {
     bridge.fixedTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+    // THE PLAN NEEDS THE SAME FIXED RATE THE PLAYER GETS (docs/189 189.24): the hub projection reads tempo events from the
+    // model, and an effect's stream carries the SFX-gated composer default instead of the driver's tick. Carrying the
+    // period on the model makes the native session and the engine preview run the rate the transport reports.
+    seq_.headTempoPeriod = bridge.fixedTempoPeriod;
     // THE SONG INFO KPI MUST AGREE WITH THE TRANSPORT (the user's "why don't SFX show tempos?"): the
     // document's own tempo is the composer default the driver ignores, so the card would print 83.01
     // while the effect played 157.04. Hand the played rate to the facts fill instead.

@@ -1815,14 +1815,36 @@ note(s) resolve) snesEcho[present,enabled],audible=3860"; actraiser2 audible=119
 the echo, pitch-law and VU checks with the engine's own numbers. selftests_all 20/20; ui/akseq-qt builds clean (zero warnings).
 
 **NAMED GAPS OF THIS INCREMENT**
-- FFX rows keep the Player today: the preview's bare FFX import bank is not decodable by the shared bank->PCM builder
-  (measured: spuDest 8192, first sample 8192, 484512 sample bytes, 0 rows decoded) although the session's bank decodes 20, so
-  the engine refuses by name and the documented Player fallback keeps the correct polyphonic/SPU2 sound. Fixing the preview
-  bank's sample-section layout is the next increment for that family.
-- SNES ROM-MODE previews (a cartridge session's Songs tab) still build their own Player from the ROM decode; the folder
-  `.spc` rows and the synthesised-cartridge path already take the engine preview. Routing the ROM branch through the
-  synthesised SPC image is the next increment.
-- The N-SPC sound-effect row stays on the Player (fixed SFX tempo is bridge-option data the hub plan does not carry).
+- FFX rows initially kept the Player: the preview's engine wrapper never copied the bank into `Spu2RendererConfig`, so the
+  engine refused with "no decodable bank material". FIXED in 189.24 - the FFX preview now runs `PS2 SPU2 engine (preview, 20
+  sample row(s), measured reverb)` with the song's own preset.
+- The N-SPC sound-effect row initially kept the Player because its fixed SFX tempo was bridge-only data; 189.24 carries it
+  on the model and the SFX preview runs the S-DSP engine at the measured 157.043 BPM.
+- SNES ROM-MODE previews: a V4 ROM session loads no SPC snapshot material either, so its session engine refuses and the
+  transport plays the Player; the preview's Player therefore MATCHES the session (not a divergence). Named here so the
+  parity claim is precise.
+
+### 189.24 Closing the last two preview fallbacks: the FFX bank copy and the N-SPC fixed effect tempo
+
+**FFX.** `startSpu2PreviewEngine` built `Spu2RendererConfig` without `config.bank`, so the engine was handed an EMPTY bank
+and correctly refused. With the bank copied (exactly as the sequencer's Spu2 branch does), the FFX preview runs the measured
+SPU2 engine: `session engine=PS2 SPU2 engine (preview, 20 sample row(s), measured reverb) voices=8 polyphonic=1 spu2=1
+L=6754 R=6752`, VU strip and effects fed by the engine, `--selftest-songlist-preview` PASS. The preview surfaces describe a
+PS2 engine preview with the source's polyphonic/SPU2 facts, and the pitch-law report is reset per preview and states the
+engine's own (non-S-DSP) law facts.
+
+**THE N-SPC SOUND EFFECT (ActRaiser/Quintet).** The driver advances an effect on its own SFX timer and its `$E7` is
+SFX-gated, so the bridge gives the Player a FIXED period (`ninSpcSfxFixedTempoPeriod()` = 33764, the measured 7.96 ms/unit =
+157.04 BPM). The native plan had no such fact: the unbridged model carries the stream's composer default (78.125 in the
+fixture / 126.95 on the game), so the session engine and the preview engine would play the effect at the wrong rate. FIX:
+the model carries `headTempoPeriod`, and the source-byte projection treats it as AUTHORITATIVE on this route - it REPLACES a
+tick-0 stream tempo (the SFX-gated default) and fills the gap when the stream has none. `openNinSpcSpc` sets it on the
+session document for a standalone SFX; the preview sets it on the model copy it projects. MEASURED: `songlist preview
+actr-sfx: bpm=157.043 expected=157.043 PASS`; the unit suite pins the law (`source_byte_projection` 56/56: the model's fixed
+period replaces the stream's 78.125 with 157.043).
+
+With these two, every native-engine family's Song List preview runs the SAME engine/plan as its session; the Player remains
+only for PS1/NDS sessions (whose declared engine IS the Player) and for the named no-tempo fallback.
 
 ## 189.8 Files / insertion points
 
