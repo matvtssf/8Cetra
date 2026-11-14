@@ -8793,6 +8793,9 @@ void MainWindow::onFileOpenRequested() {
         // first-class source beside a cartridge, so it gets its own row in the picker rather than hiding
         // behind "All files". The loader decides by content; the extension only routes.
         uiText("io.filter.isoImage"),  // *.iso *.bin *.cue *.img
+        // THE GAMECUBE DISC IMAGE (2026-11-14, docs/194/195): routed by its boot magic, not its extension,
+        // because `.iso` is shared with the PlayStation family; this row keeps `*.gcm` visible.
+        uiText("io.filter.gcDisc"),    // *.iso *.gcm
         // THE GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle, one file
         // for a whole disc's sequenced songs. An extracted tree opens through the Folder card.
         uiText("io.filter.gcSet"),     // *.gcset
@@ -8877,7 +8880,22 @@ void MainWindow::onFileOpenRequested() {
       // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.
       openGcSource(chosenPath, -1, nullptr);
     } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
-               extension == ".img") {
+               extension == ".img" || extension == ".gcm") {
+      // A GAMECUBE DISC IMAGE goes to the `gc` route; every other image keeps the PlayStation route below
+      // it. The discriminator is the boot magic (docs/124 W4's own extension-sharing rule: the loader
+      // decides by content, the extension only routes).
+      bool gameCubeDisc = false;
+      {
+        std::ifstream probe(chosenPath, std::ios::binary);
+        std::array<std::uint8_t, 0x440> header{};
+        probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        gameCubeDisc = probe.gcount() >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
+                       header[0x1E] == 0x9F && header[0x1F] == 0x3D;
+      }
+      if (gameCubeDisc) {
+        openGcSource(chosenPath, -1, nullptr);
+        return;
+      }
       // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
       // non-FF7 or malformed disc is refused by name in the status bar, never silently ignored.
       openIsoDisc(chosenPath);
@@ -21277,15 +21295,38 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     }
     bytes = std::move(serialised.value);
   } else {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    std::ifstream probe(path, std::ios::binary);
+    if (!probe) {
       if (error != nullptr) *error = QString::fromStdString("cannot open " + path.string());
       return false;
     }
-    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    if (bytes.size() < 12 || bytes[0] != 'G' || bytes[1] != 'C' || bytes[2] != 'J' || bytes[3] != '1') {
+    std::array<std::uint8_t, 0x440> header{};
+    probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    const auto headerBytes = static_cast<std::size_t>(probe.gcount());
+    const bool isSetImage = headerBytes >= 12 && header[0] == 'G' && header[1] == 'C' &&
+                            header[2] == 'J' && header[3] == '1';
+    const bool isGameCubeDisc = headerBytes >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
+                                header[0x1E] == 0x9F && header[0x1F] == 0x3D;
+    if (isSetImage) {
+      std::ifstream in(path, std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    } else if (isGameCubeDisc) {
+      // A DISC IMAGE IS STREAMED, NOT LOADED (gc_set.h): the loader reads the boot header and FST and seeks
+      // for the audio files, then the set is serialised for the driver.
+      auto built = akseq::codec::gc::buildSetFromDiscImageFile(path);
+      if (!built.ok()) {
+        if (error != nullptr) *error = QString::fromStdString(built.error.detail);
+        return false;
+      }
+      auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+      if (!serialised.ok()) {
+        if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
+        return false;
+      }
+      bytes = std::move(serialised.value);
+    } else {
       if (error != nullptr) {
-        *error = QStringLiteral("not a GameCube JAudio set image (the GCJ1 magic is missing)");
+        *error = QStringLiteral("not a GameCube JAudio set image or a GameCube disc image");
       }
       return false;
     }

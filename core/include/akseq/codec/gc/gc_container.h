@@ -85,6 +85,18 @@ struct ExtractedFile {
 // embedded image with its boot header at 0x8000 — the caller slices the span).
 [[nodiscard]] Result<std::vector<GcFileEntry>> parseDiscFilesystem(std::span<const std::uint8_t> image);
 
+// THE STREAMING HALF OF THE SAME FILESYSTEM (2026-11-14): a disc image is 1.4 GiB, so the loader reads the
+// 0x440-byte boot header and the FST region only and then seeks to the audio files it needs. `parseFstTable`
+// is the same walker `parseDiscFilesystem` uses, taking the FST bytes and the IMAGE SIZE so file bounds are
+// still validated; `readDiscGeometry` validates the boot magic and returns the FST location.
+struct GcDiscGeometry {
+  std::uint32_t fileSystemOffset = 0;
+  std::uint32_t fileSystemSize = 0;
+};
+[[nodiscard]] Result<GcDiscGeometry> readDiscGeometry(std::span<const std::uint8_t> bootHeader);
+[[nodiscard]] Result<std::vector<GcFileEntry>> parseFstTable(std::span<const std::uint8_t> fstBytes,
+                                                             std::uint64_t imageSize);
+
 // A JKRArchive, accepting either a raw RARC or a Yaz0-compressed one (the discs store both shapes).
 // Counts and sizes are bounded: a malformed archive is a named refusal, never an over-read.
 [[nodiscard]] Result<std::vector<ExtractedFile>> readRarc(std::span<const std::uint8_t> data,

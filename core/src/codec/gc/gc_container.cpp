@@ -19,6 +19,12 @@ constexpr std::uint32_t kMaxNameLength = 512;
   return offset <= data.size() && length <= data.size() - offset;
 }
 
+// THE STREAMING FORM: the same bound check against an image SIZE, for a loader that holds only the header and
+// the FST region of a 1.4 GiB disc (the file offsets still have to land inside the whole image).
+[[nodiscard]] bool inBounds(std::uint64_t size, std::uint64_t offset, std::uint64_t length) {
+  return offset <= size && length <= size - offset;
+}
+
 [[nodiscard]] std::uint32_t readBe32(std::span<const std::uint8_t> data, std::size_t offset) {
   return (static_cast<std::uint32_t>(data[offset]) << 24) | (static_cast<std::uint32_t>(data[offset + 1]) << 16) |
          (static_cast<std::uint32_t>(data[offset + 2]) << 8) | static_cast<std::uint32_t>(data[offset + 3]);
@@ -55,7 +61,7 @@ struct FstRecord {
 };
 
 // Try one FST layout. Returns the parsed entries, or empty + a reason.
-[[nodiscard]] Result<std::vector<GcFileEntry>> walkFst(std::span<const std::uint8_t> image,
+[[nodiscard]] Result<std::vector<GcFileEntry>> walkFst(std::uint64_t imageSize,
                                                        std::span<const std::uint8_t> fst,
                                                        std::uint32_t entryStart,
                                                        std::uint32_t count,
@@ -96,7 +102,7 @@ struct FstRecord {
       out.push_back({.path = paths[i], .directory = true});
       continue;
     }
-    if (!inBounds(image, rec.offset, rec.size)) {
+    if (!inBounds(imageSize, rec.offset, rec.size)) {
       return {.error = {.code = Code::CorruptHeader, .detail = "FST file is outside the image", .offset = i}};
     }
     const std::string path = paths[currentDir].empty() ? name : paths[currentDir] + "/" + name;
@@ -105,13 +111,11 @@ struct FstRecord {
   return {.value = std::move(out)};
 }
 
-[[nodiscard]] Result<std::vector<GcFileEntry>> parseFst(std::span<const std::uint8_t> image,
-                                                        std::uint32_t fstOffset,
-                                                        std::uint32_t fstSize) {
-  if (fstSize < 12 || !inBounds(image, fstOffset, fstSize)) {
-    return {.error = {.code = Code::CorruptHeader, .detail = "FST offset/size is outside the image"}};
+[[nodiscard]] Result<std::vector<GcFileEntry>> parseFstCore(std::span<const std::uint8_t> fst,
+                                                          std::uint64_t imageSize) {
+  if (fst.size() < 12) {
+    return {.error = {.code = Code::CorruptHeader, .detail = "FST region is too small"}};
   }
-  const std::span<const std::uint8_t> fst = image.subspan(fstOffset, fstSize);
   // Headerless shape: entry 0 is the root dir and its size field is the entry count.
   const std::uint32_t headerlessRootType = readBe32(fst, 0) >> 24;
   if (headerlessRootType == 1) {
@@ -119,7 +123,7 @@ struct FstRecord {
     if (count >= 2 && count <= kMaxFstEntries) {
       const std::uint64_t stringStart = static_cast<std::uint64_t>(count) * 12u;
       if (stringStart < fst.size()) {
-        return walkFst(image, fst, 0, count, static_cast<std::uint32_t>(stringStart));
+        return walkFst(imageSize, fst, 0, count, static_cast<std::uint32_t>(stringStart));
       }
     }
   }
@@ -128,11 +132,20 @@ struct FstRecord {
   if (count >= 2 && count <= kMaxFstEntries) {
     const std::uint64_t stringStart = 8u + static_cast<std::uint64_t>(count) * 12u;
     if (stringStart < fst.size()) {
-      auto documented = walkFst(image, fst, 8, count, static_cast<std::uint32_t>(stringStart));
+      auto documented = walkFst(imageSize, fst, 8, count, static_cast<std::uint32_t>(stringStart));
       if (documented.ok()) return documented;
     }
   }
   return {.error = {.code = Code::CorruptHeader, .detail = "FST is neither the headerless nor the documented GameCube layout"}};
+}
+
+[[nodiscard]] Result<std::vector<GcFileEntry>> parseFst(std::span<const std::uint8_t> image,
+                                                        std::uint32_t fstOffset,
+                                                        std::uint32_t fstSize) {
+  if (fstSize < 12 || !inBounds(image, fstOffset, fstSize)) {
+    return {.error = {.code = Code::CorruptHeader, .detail = "FST offset/size is outside the image"}};
+  }
+  return parseFstCore(image.subspan(fstOffset, fstSize), image.size());
 }
 
 }  // namespace
@@ -199,6 +212,24 @@ Result<std::vector<GcFileEntry>> parseDiscFilesystem(std::span<const std::uint8_
   const std::uint32_t fstOffset = readBe32(image, 0x424);
   const std::uint32_t fstSize = readBe32(image, 0x428);
   return parseFst(image, fstOffset, fstSize);
+}
+
+Result<GcDiscGeometry> readDiscGeometry(std::span<const std::uint8_t> bootHeader) {
+  if (bootHeader.size() < 0x440) {
+    return {.error = {.code = Code::TooSmall, .detail = "header is smaller than a GameCube boot header"}};
+  }
+  if (readBe32(bootHeader, 0x1C) != kDiscMagic) {
+    return {.error = {.code = Code::BadSignature, .detail = "not a GameCube disc image (boot magic missing)",
+                      .offset = 0x1C}};
+  }
+  GcDiscGeometry geometry;
+  geometry.fileSystemOffset = readBe32(bootHeader, 0x424);
+  geometry.fileSystemSize = readBe32(bootHeader, 0x428);
+  return {.value = geometry};
+}
+
+Result<std::vector<GcFileEntry>> parseFstTable(std::span<const std::uint8_t> fstBytes, std::uint64_t imageSize) {
+  return parseFstCore(fstBytes, imageSize);
 }
 
 Result<std::vector<ExtractedFile>> readRarc(std::span<const std::uint8_t> data, std::size_t maxFiles,

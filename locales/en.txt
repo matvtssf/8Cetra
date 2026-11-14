@@ -1382,6 +1382,7 @@ status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
 status.iso.unsupported = This disc image is not a PlayStation disc this build can read (Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX): {detail}
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 io.filter.gcSet = GameCube JAudio Sets (*.gcset)
+io.filter.gcDisc = GameCube Disc Images (*.iso *.gcm)
 status.gc.loaded = GameCube JAudio: {title} loaded ({engine})
 open.gc.title = Open GameCube JAudio Set
 open.gc.song = Which song of this set

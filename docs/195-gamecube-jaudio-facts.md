@@ -137,7 +137,8 @@ Edition shell `zeldamain.bms` loads as 4 tracks / 2,733 notes with its 6 baked P
 `akseq_render` seam recorded audible audio (8 s, peaks 4,126, RMS 187.5). Twilight Princess imports 166/168.
 The BMS tick model was corrected on the way (one clock per segment; the bug had inflated a 4-track song's
 length by its track count). Open correctness items: the tempo map is one default 120 point, the display model
-carries no loop markers yet, the ISO/RVZ loaders are not wired, and the WW demo JAI v1 bank is unsupported.
+carries no loop markers yet, the WW demo JAI v1 bank is unsupported, and RVZ needs zstd - but a raw ISO/GCM is
+wired now: the loader streams the boot header + FST and reads only the audio files (verified on the JP Collector Edition ISO: 1 sequence / 1 .baa / 1 .aw, audible MCP render), and the File picker routes an image to the gc route by its boot magic.
 
 `[GATE]` planned: `gc_codec`/`gc_container` synthetic tests; catalogue-row decode test. `[RECEIPT]`:
 census numbers above. `[REVIEW]`: report lines naming unprojected facts.

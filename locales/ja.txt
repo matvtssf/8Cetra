@@ -1157,6 +1157,7 @@ status.iso.loaded = {title}: {file} から {songs} 曲、{effects} 個の効果�
 status.iso.unsupported = このディスクイメージは、このビルドが読めるプレイステーションディスクではありません (ファイナルファンタジーVII AKAO、またはクロノ・トリガーPSXなどのTOSE SNTp作品): {detail}
 io.filter.isoImage = プレイステーションディスクイメージ (*.iso *.bin *.cue *.img)
 io.filter.gcSet = ゲームキューブ JAudio セット (*.gcset)
+io.filter.gcDisc = ゲームキューブ ディスクイメージ (*.iso *.gcm)
 status.gc.loaded = ゲームキューブ JAudio: {title} を読み込みました ({engine})
 open.gc.title = ゲームキューブ JAudio セットを開く
 open.gc.song = このセットの曲を選択

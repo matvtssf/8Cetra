@@ -327,6 +327,21 @@ int checkCorpus() {
       }
     }
   }
+  // THE STREAMING DISC-IMAGE LOADER (AKSEQ_GC_ISO = a raw GameCube ISO/GCM): boot header + FST only, then
+  // seeks for the audio files; the shell's open route reaches it for a disc image whose magic matches.
+  const std::string isoPath = readEnv("AKSEQ_GC_ISO");
+  if (!isoPath.empty()) {
+    const auto disc = akseq::codec::gc::buildSetFromDiscImageFile(isoPath);
+    check(disc.ok(), "a GameCube disc image builds a set (fixture)");
+    if (disc.ok()) {
+      std::printf("     disc set: sequences=%zu baa=%zu waves=%zu notes=%zu\n", disc.value.sequences.size(),
+                  disc.value.audioArchive.size(), disc.value.waveArchives.size(),
+                  disc.value.loaderNotes.size());
+      check(!disc.value.sequences.empty(), "the disc set carries the sequence documents");
+      check(!disc.value.audioArchive.empty(), "the disc set carries the audio archive");
+      check(!disc.value.waveArchives.empty(), "the disc set carries the wave archives");
+    }
+  }
   const auto tp = readFile(tpPath.c_str());
   const auto tpMembers = readRarc(tp);
   check(tpMembers.ok() && tpMembers.value.size() == 168, "TP archive yields 168 documents");

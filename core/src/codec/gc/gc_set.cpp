@@ -28,6 +28,10 @@ constexpr std::uint64_t kMaxBlobBytes = 512ull * 1024ull * 1024ull;
   return offset <= data.size() && length <= data.size() - offset;
 }
 
+[[nodiscard]] bool inBoundsSize(std::uint64_t size, std::uint64_t offset, std::uint64_t length) {
+  return offset <= size && length <= size - offset;
+}
+
 [[nodiscard]] std::uint32_t readU32(std::span<const std::uint8_t> data, std::size_t at) {
   return (static_cast<std::uint32_t>(data[at]) << 24) | (static_cast<std::uint32_t>(data[at + 1]) << 16) |
          (static_cast<std::uint32_t>(data[at + 2]) << 8) | static_cast<std::uint32_t>(data[at + 3]);
@@ -243,4 +247,109 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
   return {.value = std::move(image)};
 }
 
+
+Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail) {
+  const auto refuse = [&](Code code, std::string text) -> Result<GcSetImage> {
+    if (detail != nullptr) *detail = text;
+    return {.error = {.code = code, .detail = std::move(text), .offset = 0}};
+  };
+  std::ifstream in(imagePath, std::ios::binary | std::ios::ate);
+  if (!in) return refuse(Code::Io, "cannot open " + imagePath.string());
+  const auto end = in.tellg();
+  if (end < 0x440) return refuse(Code::TooSmall, "image is smaller than a GameCube boot header");
+  const std::uint64_t imageSize = static_cast<std::uint64_t>(end);
+  in.seekg(0);
+  std::vector<std::uint8_t> header(0x440);
+  in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+  if (in.gcount() != static_cast<std::streamsize>(header.size())) {
+    return refuse(Code::Io, "could not read the GameCube boot header");
+  }
+  auto geometry = readDiscGeometry(header);
+  if (!geometry.ok()) return refuse(geometry.error.code, geometry.error.detail);
+  if (geometry.value.fileSystemSize < 12 || geometry.value.fileSystemSize > (64u * 1024u * 1024u) ||
+      !inBoundsSize(static_cast<std::uint64_t>(geometry.value.fileSystemOffset), 0, geometry.value.fileSystemSize)) {
+    return refuse(Code::CorruptHeader, "the disc image's FST region is out of range");
+  }
+  std::vector<std::uint8_t> fst(geometry.value.fileSystemSize);
+  in.seekg(static_cast<std::streamoff>(geometry.value.fileSystemOffset));
+  in.read(reinterpret_cast<char*>(fst.data()), static_cast<std::streamsize>(fst.size()));
+  if (in.gcount() != static_cast<std::streamsize>(fst.size())) {
+    return refuse(Code::Io, "could not read the disc image's FST");
+  }
+  auto files = parseFstTable(fst, imageSize);
+  if (!files.ok()) return refuse(files.error.code, files.error.detail);
+  GcSetImage image;
+  image.provenance = "disc: " + imagePath.string();
+  const auto readRange = [&](std::uint32_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) -> bool {
+    if (size == 0 || !inBoundsSize(imageSize, offset, size)) return false;
+    out.resize(size);
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(offset));
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+    return in.gcount() == static_cast<std::streamsize>(size);
+  };
+  for (const GcFileEntry& entry : files.value) {
+    if (entry.directory) continue;
+    const std::string path = [&] {
+      std::string text = entry.path;
+      std::transform(text.begin(), text.end(), text.begin(),
+                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      return text;
+    }();
+    const std::string name = baseName(std::filesystem::path(entry.path));
+    std::vector<std::uint8_t> bytes;
+    if (endsWith(path, ".bms")) {
+      if (!readRange(entry.offset, entry.size, bytes)) continue;
+      image.sequences.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(path, ".arc")) {
+      if (path.find("seq") == std::string::npos) continue;  // a wave/UI archive, not the sequence archive
+      if (!readRange(entry.offset, entry.size, bytes)) continue;
+      auto members = readRarc(bytes);
+      if (!members.ok()) {
+        image.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
+        continue;
+      }
+      for (auto& member : members.value) {
+        if (!endsWith(member.path, ".bms")) continue;
+        const auto slash = member.path.find_last_of('/');
+        const std::string memberName = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
+        image.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
+      }
+    } else if (endsWith(path, ".baa")) {
+      if (!image.audioArchive.empty()) {
+        image.loaderNotes.push_back("additional .baa ignored: " + name);
+        continue;
+      }
+      readRange(entry.offset, entry.size, image.audioArchive);
+    } else if (endsWith(path, ".aw")) {
+      if (!readRange(entry.offset, entry.size, bytes)) continue;
+      image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+    }
+  }
+  std::vector<GcSequenceDocument> unique;
+  for (auto& document : image.sequences) {
+    const bool duplicate = std::any_of(unique.begin(), unique.end(), [&](const GcSequenceDocument& kept) {
+      return kept.name == document.name && kept.bytes == document.bytes;
+    });
+    if (duplicate) {
+      image.loaderNotes.push_back("duplicate sequence document ignored: " + document.name);
+      continue;
+    }
+    unique.push_back(std::move(document));
+  }
+  image.sequences = std::move(unique);
+  std::sort(image.sequences.begin(), image.sequences.end(),
+            [](const GcSequenceDocument& left, const GcSequenceDocument& right) { return left.name < right.name; });
+  std::sort(image.waveArchives.begin(), image.waveArchives.end(),
+            [](const GcWaveArchiveBlob& left, const GcWaveArchiveBlob& right) { return left.name < right.name; });
+  if (image.sequences.empty()) {
+    return refuse(Code::NoSequence, "no BMS sequences found in " + imagePath.string());
+  }
+  if (image.audioArchive.empty()) {
+    image.loaderNotes.push_back("no JAudio v2 .baa audio archive found on the disc image");
+  }
+  return {.value = std::move(image)};
+}
+
 }  // namespace akseq::codec::gc
+

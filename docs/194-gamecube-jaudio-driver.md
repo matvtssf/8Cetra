@@ -278,6 +278,17 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   point (default 120) - a real tempo command/tempo map is still to be measured - and the shell's loop state
   shows none although the hub projects 0..32767 (the display model has no loop markers yet); those are the
   next correctness items, not playback blockers.
+- **Disc-image route** (2026-11-14): `codec::gc::buildSetFromDiscImageFile` streams a raw ISO/GCM (boot
+  header + FST only, then seeks for the sequence archive / `.baa` / `.aw`; a 1.4 GiB image is never loaded
+  whole). The File picker routes an image by the GameCube boot magic at 0x1C (so a `.iso` still reaches the
+  PlayStation loader when it is not a GC disc), and `io.filter.gcDisc` keeps `*.gcm` visible; `--gc-set`
+  accepts the same image. Verified on the user's JP Collector's Edition ISO: `gc_codec` (AKSEQ_GC_ISO) ->
+  disc set 1 sequence / 1 `.baa` / 1 `.aw`, and the app loaded `zeldamain.bms` from the ISO and the MCP
+  render was audible (windows RMS 145.8 / 179.9 / 236.9). RVZ stays a named gap (needs zstd) and the WW
+  demo's JAI v1 bank is still unsupported.
+- **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
+  image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
+  PS1 SPU fallback (the transport/bank line says both).
 - **Packaged** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at 7f3bc817 produced
   `dist/8Cetra-7f3bc817-win64.zip` (SHA256
   `ECE961AD5D5A482C2A4F149A79BDCC8932F534AE5ED6B27E45B5792D3828EEB9`, 63 files / 64.6 MB) with every
