@@ -1485,6 +1485,29 @@ approximations; V3/SD2 re-encodes (1032-note round-trip); Suzuki/SD3/SMRPG re-en
 Lufia/Lufia II re-encode with the measured load-song entry and the L2 relative-pointer law. The unedited byte-exact native
 anchor is preserved for every one of them (verbatim-first path), and every limitation is named in its export report.
 
+
+## 189.13 P5 groundwork: the NES APU (2A03) sound core
+
+The first P5 engine's **generator** now exists behind no boundary yet: `chip::NesApu` (core/include/akseq/chip/nes_apu.h,
+core/src/chip/nes_apu.cpp), registered in the chip library. It renders the NTSC 2A03 at 44.1 kHz from the documented
+registers ($4000-$4017): two pulse channels (duty patterns, envelope/constant volume, length counters), triangle
+(32-step), noise (15/93-bit LFSR and the 16-entry NTSC period table), the 240 Hz frame sequencer, and the non-linear
+mixer. The laws are pinned by fixture-free known-answer checks in `unit_checks` (21/21, 9 new), and they are cited from
+the NESdev wiki ([APU Frame Counter](https://www.nesdev.org/wiki/APU_Frame_Counter),
+[APU Pulse](https://www.nesdev.org/wiki/APU_Pulse), [APU Triangle](https://www.nesdev.org/wiki/APU_Triangle),
+[APU Noise](https://www.nesdev.org/wiki/APU_Noise), [APU Mixer](https://www.nesdev.org/wiki/APU_Mixer)):
+- 4-step mode clocks the ENVELOPES on every step (240 Hz) and the length counters/sweeps on steps 2 and 4 (120 Hz);
+  5-step mode clocks envelopes on steps 1,2,3,5 and length on 2 and 5 (≈192/96 Hz). The first draft clocked the envelope
+  once per four steps; the checks caught the wrong rate (`15->3` expected, actual showed the doc table is 240 Hz).
+- Pulse f = CPU/(16·(timer+1)); triangle f = CPU/(32·(timer+1)); noise from the period table; the frame clock advances
+  on the FRACTIONAL CPU time so long renders do not drift (that bug made 50 ms decay 11 instead of 12 steps).
+- The mixer is unipolar with 0 = silence; a not-sounding triangle contributes nothing (a mid-point default had left a DC
+  term, caught by the exact-silence check).
+NAMED LIMITS of this increment: sweep units are parsed but not applied; the triangle linear counter is not applied; sample
+output steps sub-CPU-cycle time by truncation per sample (error below one CPU cycle); and this is a GENERATOR, not yet a
+`play::Renderer` adapter - wiring it to a `HubSchedule` (`NesApuRenderer`) and updating the declared-vs-running surface is
+the next step (docs/189 P5).
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

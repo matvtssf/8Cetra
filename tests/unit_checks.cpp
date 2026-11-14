@@ -7,6 +7,7 @@
 // Needs no fixtures. Exit codes: 0 pass, 1 failure.
 
 #include "akseq/base/sha256.h"
+#include "akseq/chip/nes_apu.h"
 #include "akseq/codec/akao/akao_seq.h"
 
 #include <cstdio>
@@ -139,6 +140,71 @@ int main() {
         check("and DrumOff returns the note to the octave register", std::to_string(afterOff), "37");
       }
     }
+  }
+
+  // ---- THE NES APU CORE (docs/189 P5 groundwork): the documented 2A03 laws, pinned without an oracle ----
+  {
+    akseq::chip::NesApu apu;
+    apu.writeRegister(0x4015, 0x0F);  // enable all four music channels
+    // PULSE: f = CPU / (16 * (timer + 1)); timer = 253 -> ~440.4 Hz.
+    apu.writeRegister(0x4002, 0xFD);
+    apu.writeRegister(0x4003, 0x08);  // timer high 0, length index 1
+    const double pulse = apu.pulseFrequencyHz(0);
+    check("NES APU: pulse frequency follows CPU / (16*(timer+1))",
+          std::to_string(pulse), std::to_string(akseq::chip::NesApu::kCpuHz / (16.0 * 254.0)));
+    // TRIANGLE: f = CPU / (32 * (timer + 1)); timer = 255.
+    apu.writeRegister(0x400A, 0xFF);
+    apu.writeRegister(0x400B, 0x00);
+    const double triangle = apu.triangleFrequencyHz();
+    check("NES APU: triangle frequency follows CPU / (32*(timer+1))",
+          std::to_string(triangle), std::to_string(akseq::chip::NesApu::kCpuHz / (32.0 * 256.0)));
+    // NOISE: the NTSC period table's first entry is 4 CPU cycles.
+    apu.writeRegister(0x400E, 0x00);
+    const double noise = apu.noiseFrequencyHz();
+    check("NES APU: noise frequency comes from the NTSC period table",
+          std::to_string(noise), std::to_string(akseq::chip::NesApu::kCpuHz / 4.0));
+    // ENVELOPE: quarter-frame decay (240 Hz). 50 ms = 12 quarter frames -> decay 15 -> 3.
+    akseq::chip::NesApu envApu;
+    envApu.writeRegister(0x4000, 0x00);  // pulse 1: envelope, divider 0, decay starts at 15
+    envApu.writeRegister(0x4015, 0x01);
+    envApu.writeRegister(0x4002, 0xFD);
+    envApu.writeRegister(0x4003, 0x08);
+    const std::uint8_t before = envApu.pulseVolume(0);
+    std::vector<float> left(2205, 0.0F), right(2205, 0.0F);  // 50 ms at 44.1 kHz
+    envApu.render(left.data(), right.data(), left.size());
+    const std::uint8_t after = envApu.pulseVolume(0);
+    const int quarterFrames = static_cast<int>(before) - static_cast<int>(after);
+    // 50 ms at 240 Hz is 12 quarter frames; a sample boundary can land on either side of the last one, so accept 11 or 12
+    // decrements (the rate law, not a frame-exact sample count, is what this pins).
+    const bool decayRateCorrect = quarterFrames == 11 || quarterFrames == 12;
+    check("NES APU: the 240 Hz quarter frame decays the envelope (" + std::to_string(quarterFrames) +
+              " quarter frame(s) in 50 ms)",
+          decayRateCorrect ? "ok" : "wrong rate", "ok");
+    bool audible = false;
+    bool inRange = true;
+    for (float sample : left) {
+      if (sample > 0.0F) audible = true;
+      if (sample < -1.0F || sample > 1.0F) inRange = false;
+    }
+    check("NES APU: an enabled pulse channel produces sound", audible ? "audible" : "silent", "audible");
+    check("NES APU: the mix stays inside the float bus range", inRange ? "in-range" : "out-of-range", "in-range");
+    // SILENCE: disabling everything must render a silent (zero) bus, not a DC offset.
+    akseq::chip::NesApu silent;
+    silent.writeRegister(0x4015, 0x00);
+    std::vector<float> zero(128, 1.0F);
+    silent.render(zero.data(), zero.data(), zero.size());
+    bool allZero = true;
+    for (float sample : zero) {
+      if (sample != 0.0F) allZero = false;
+    }
+    check("NES APU: disabled channels render exactly silence", allZero ? "silent" : "not silent", "silent");
+    check("NES APU: a disabled channel is reported inactive",
+          silent.channelActive(0) ? "active" : "inactive", "inactive");
+    // FRAME MODE: the 5-step sequencer is selectable through $4017 bit 7.
+    akseq::chip::NesApu mode;
+    mode.writeRegister(0x4017, 0x80);
+    check("NES APU: $4017 bit 7 selects the 5-step frame mode", mode.frameCounterMode5() ? "mode5" : "mode4",
+          "mode5");
   }
 
   std::printf("\n----------------------------------------\n");

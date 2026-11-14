@@ -25,6 +25,9 @@ add_library(akseq_chip STATIC
   # THE S-DSP ENVELOPE GENERATOR (docs/46 measured law, docs/189 P3c): attack/decay/sustain/release
   # in the chip's own 11-bit level and 32 kHz clock.
   snes_sdsp_envelope.cpp
+  # THE NES APU (2A03) CORE (docs/189 P5 groundwork): pulse/triangle/noise + frame sequencer + the non-linear
+  # mixer, so a native NES renderer has a deterministic generator to wrap.
+  nes_apu.cpp
 )
 
 # Source layout does not mirror the include layout: headers are core/include/akseq/chip/ and sources
