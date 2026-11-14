@@ -328,3 +328,13 @@ other claims). Exact integration:
    music list.
 5. **When RSEQ/RBNK/RWSD decoding lands**, the picker lists the 132 `SEQ_*` documents and feeds the hub
    the way `gc_import` does; this document's §196.6 order is the plan.
+
+
+---
+
+## Build / verification (2026-11-14)
+
+- Package: dist/8Cetra-ea7e1c33-win64.zip, SHA256 8092ED213D917E043D89005721CED5EE2541AD06DB20456D72F639F86E42CE1E.
+- Packaged app: GC engine still declared=running GC DSP, 1434/1434 notes resolve, 780 native samples; ui-strings en/ja 344/344.
+- wad_codec with AKSEQ_WAD_MM9: container half passes, keyed audio half SKIPs without AKSEQ_WAD_COMMON_KEY; without the fixture it SKIPs (exit 3). gate_ui, gate_song_info, loc_catalog, driver_registry, gc_codec, gc_driver, gc_engine pass. Full ctest not run.
+- Solo/mute (same build): gc_engine proves soloing track 1 equals a track-1-only plan and muting all tracks renders silence; Playback now pushes the effective mask to the native renderer.
