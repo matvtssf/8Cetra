@@ -190,6 +190,23 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   samples_.reserve(config_.samples.size());
   for (const SdspSampleSource& source : config_.samples) {
     DecodedSample decoded;
+    if (!source.pcm.empty()) {
+      // SOFTWARE-MIXER MATERIAL (docs/189 P5): the caller's already-decoded PCM, with sample-domain loop points. No
+      // format conversion happens here - the caller's decoder owns that - and the same pitch/envelope/mix code runs.
+      decoded.pcm.assign(source.pcm.begin(), source.pcm.end());
+      decoded.looping = source.looped && decoded.pcm.size() > 1;
+      if (decoded.looping) {
+        decoded.loopStart = std::min(source.loopStartSamples, decoded.pcm.size() - 2);
+        decoded.loopEnd = source.loopEndSamples > decoded.loopStart
+                             ? std::min(source.loopEndSamples, decoded.pcm.size())
+                             : decoded.pcm.size();
+        if (decoded.loopEnd <= decoded.loopStart + 1) decoded.looping = false;
+      }
+      decoded.sourceRate = kSdspRate;
+      decoded.rootKey = kDefaultRootKey;
+      samples_.push_back(std::move(decoded));
+      continue;
+    }
     const BrrStream stream = decodeBrr(source.brr);
     decoded.pcm = stream.pcm;
     decoded.looping = source.looped && stream.ended && !stream.pcm.empty();

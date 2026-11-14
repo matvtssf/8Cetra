@@ -7292,6 +7292,27 @@ QString MainWindow::nesApuEngineReportForCheck() {
       .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
 }
 
+QString MainWindow::softwareMixerEngineReportForCheck() {
+  if (!hasSong()) return QStringLiteral("<none>");
+  const std::string targetId = playback_.playbackTargetDriver();
+  const akseq::config::PlaybackProfile declared =
+      akseq::config::sessionPlaybackProfileFor(targetId, playback_.playbackSourceDriver());
+  if (declared.engine != akseq::config::PlaybackEngine::SoftwareMixer) {
+    return QStringLiteral("software-mixer: the session target '%1' does not declare the software mixer engine")
+        .arg(QString::fromStdString(targetId));
+  }
+  const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
+  return QStringLiteral("software-mixer: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+                        "summary=\"%6\" refusal=\"%7\"")
+      .arg(QString::fromLatin1(running.declared.engineLabel))
+      .arg(QString::fromLatin1(running.running.engineLabel))
+      .arg(running.fallback ? 1 : 0)
+      .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
+      .arg(playback_.sdspRendererActive() ? 1 : 0)
+      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+}
+
 QString MainWindow::lufiaEditedExportReportForCheck() {
   if (!hasSong() || seq_.tracks.empty()) return QStringLiteral("<none>");
   if (driverId_ != "lufia1" && driverId_ != "lufia2") {
@@ -31151,7 +31172,8 @@ akseq::config::RunningPlayback MainWindow::runningPlaybackForSession(
   akseq::config::RunningPlayback playback = akseq::config::runningPlaybackFor(declared);
   const bool nativeRendererRunning =
       (declared.engine == akseq::config::PlaybackEngine::Sdsp ||
-       declared.engine == akseq::config::PlaybackEngine::NesApu) &&
+       declared.engine == akseq::config::PlaybackEngine::NesApu ||
+       declared.engine == akseq::config::PlaybackEngine::SoftwareMixer) &&
       playback_.sdspRendererActive();
   if (playback.fallback && nativeRendererRunning) {
     playback.running = declared;

@@ -400,8 +400,9 @@ the **SD2, Suzuki (sd3/smrpg) and Lufia (lufia1/lufia2) re-encoders are live** f
 re-decoded in tests, while every UNEDITED same-driver export keeps the byte-exact native snapshot (verbatim-first).
 The editor's hub carrier is filled by the common open/edit funnel (gate-asserted per family), the planner's fidelity
 ledger is computed for every open session, and the `hub` row on Song Info names every gap. **What is NOT done, named:**
-the N64 RSP, software-mixer and native SPU2 renderers are not built, so those descendants still run the named PS1 SPU
-fallback (never a silent relabel); the Lufia adapter's `$F6` detune and Lufia II vibrato LFO are now PROJECTED from measured laws
+the N64 RSP renderer is blocked on another agent's claimed codec files and the native SPU2 renderer is not built (those
+descendants keep their named fallback, never a silent relabel), while the SOFTWARE MIXER IS LIVE for IT/NDS targets (docs/189 189.17);
+the Lufia adapter's `$F6` detune and Lufia II vibrato LFO are now PROJECTED from measured laws
 (detune folded into note pitches; vibrato rate = operand/8 Hz, depth = master*depth/20.9 cents p-p from four spcplay
 probes), leaving only tremolo LFO, L1's buggy ADSR commands and GAIN-mode envelopes named for that family; and not every
 editor gesture is hub-first yet. This paragraph exists so a reader of §158.9 cannot mistake the

@@ -57,6 +57,14 @@ struct SdspSampleSource {
   std::span<const std::uint8_t> brr{};  // 9-byte BRR blocks, the end-flagged block last
   std::size_t loopBlock = 0;            // the DIR loop address, in blocks from brr[0] (ignored when !looped)
   bool looped = false;
+  // ALTERNATE MATERIAL FOR A SOFTWARE MIXER (docs/189 P5): already-decoded PCM frames. When `pcm` is non-empty the
+  // engine sounds these frames and ignores `brr`; `loopStartSamples`/`loopEndSamples` are sample-domain positions
+  // (the caller converts its own byte addresses once). This exists so the seconds-based scheduling/envelope/mix code
+  // can serve a target whose samples are not BRR without a second engine, and the caller's format stays the
+  // caller's (a PSX-ADPCM bank decoded by the chip's own decoder). `looped` selects whether the loop is used.
+  std::span<const std::int16_t> pcm{};
+  std::size_t loopStartSamples = 0;
+  std::size_t loopEndSamples = 0;
 };
 
 // READ ONE S-DSP DIR ENTRY OUT OF A SAMPLE-MEMORY IMAGE (docs/189 P3c-2). The S-DSP's DIR register points at a

@@ -11,6 +11,7 @@
 #include <tuple>  // the plan-equivalence audit's per-note triples
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
 #include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
+#include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -1686,7 +1687,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   const bool engineRenderRequested =
       !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
       ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
-       declaredEngine == akseq::config::PlaybackEngine::NesApu);
+       declaredEngine == akseq::config::PlaybackEngine::NesApu ||
+       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()));
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -2731,7 +2733,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   const akseq::config::PlaybackEngine declaredEngine =
       akseq::config::sessionPlaybackProfileFor(playbackTargetDriverId_, playbackSourceDriverId_).engine;
   if (declaredEngine != akseq::config::PlaybackEngine::Sdsp &&
-      declaredEngine != akseq::config::PlaybackEngine::NesApu) {
+      declaredEngine != akseq::config::PlaybackEngine::NesApu &&
+      declaredEngine != akseq::config::PlaybackEngine::SoftwareMixer) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";
     return;
   }
@@ -2772,6 +2775,47 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
+    sdspEngine_ = std::move(engine);
+    sdspAramUsage_ = SdspAramUsage{};
+    sdspSoundingMask_.store(0, std::memory_order_relaxed);
+    for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
+      sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);
+      sdspVoiceTracks_[slot].store(0xFF, std::memory_order_relaxed);
+    }
+    sdspDropped_.store(0, std::memory_order_relaxed);
+    sdspScratchLeft_.assign(8192, 0.0f);
+    sdspScratchRight_.assign(8192, 0.0f);
+    sdspScratchInterleaved_.assign(8192 * 2, 0);
+    sdspFrames_.store(0, std::memory_order_relaxed);
+    if (startFrame > 0) sdspSeekToFrame(startFrame);
+    return;
+  }
+  // THE SOFTWARE-MIXER RENDERER (docs/189 P5): the IT/tracker target's own engine. Its material is the SESSION BANK's
+  // PSX-ADPCM sample sections (the one conversion the import already made), decoded here by the chip's own decoder; the
+  // plan is the hub's, and the same seconds-based envelope/level code the S-DSP engine uses keeps the two engines from
+  // disagreeing about a hub envelope. Named limits: no reverb bus, and the module's own envelope/NNA structures are not
+  // re-imported (the projection's report states that).
+  if (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer) {
+    if (bank_ == nullptr || bank_->empty()) {
+      sdspEngineRefusal_ = "the software mixer has no session bank material";
+      return;
+    }
+    akseq::play::SoftwareMixerConfig mixerConfig;
+    mixerConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    auto engine = std::make_unique<akseq::play::SoftwareMixerRenderer>(mixerConfig, *bank_);
+    std::string engineError;
+    if (!engine->configureFromPlan(plan, &engineError)) {
+      sdspEngineRefusal_ = engineError;
+      return;
+    }
+    std::size_t planNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) planNotes += track.notes.size();
+    sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
+                              " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
+                              std::to_string(plan.lengthTicks) + "; engine software mixer; " +
+                              std::to_string(engine->decodedSamples()) + " bank sample(s) decoded, " +
+                              std::to_string(engine->plannedNotesWithSample()) + "/" +
+                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve; no reverb bus (named)";
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);

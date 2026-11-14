@@ -687,6 +687,30 @@ int main(int argc, char** argv) {
       std::printf("  P5 NES SKIP: no fixture at %s\n", nesRom.string().c_str());
     }
   }
+  // ---- [P5] THE SOFTWARE-MIXER ENGINE BEHIND play::Renderer (docs/189 P5): a real Impulse Tracker module must run its
+  // OWN software mixer (not the PS1 SPU fallback), with the declared-vs-running surface agreeing. Fixture-gated on a
+  // root-level `.it` module.
+  {
+    const std::filesystem::path itFixture = "Awakening_edited.it";
+    if (std::filesystem::exists(itFixture, ec)) {
+      QString itError;
+      const bool itOpened = window.openSong(QString::fromStdString(itFixture.string()), &itError);
+      check(itOpened, "P5: a real Impulse Tracker module opens through the shipped import path", itError.toStdString());
+      if (itOpened) {
+        const QString mixerReport = window.softwareMixerEngineReportForCheck();
+        std::printf("  P5 software mixer: %s\n", qPrintable(mixerReport));
+        check(contains(mixerReport, "declared=\"software mixer\"") &&
+                  contains(mixerReport, "running=\"software mixer\"") && contains(mixerReport, "fallback=0") &&
+                  contains(mixerReport, "built=1") && contains(mixerReport, "active=1") &&
+                  contains(mixerReport, "engine software mixer") && contains(mixerReport, "no reverb bus") &&
+                  !contains(mixerReport, "0 bank sample(s) decoded"),
+              "P5: a real IT module plays on its OWN software mixer (declared == running, no PS1 fallback)",
+              mixerReport.toStdString());
+      }
+    } else {
+      std::printf("  P5 software-mixer SKIP: no fixture at %s\n", itFixture.string().c_str());
+    }
+  }
   }
 
 

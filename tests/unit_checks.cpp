@@ -11,8 +11,11 @@
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/nes_apu_renderer.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/software_mixer_renderer.h"
 #include "akseq/codec/akao/akao_seq.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <span>
@@ -276,6 +279,111 @@ int main() {
           settled < 1e-3F ? "settled" : "still ringing", "settled");
   }
 
+  // ---- THE SOFTWARE-MIXER RENDERER BEHIND play::Renderer (docs/189 P5, the IT target's own engine): a synthetic bank
+  // (one PSX-ADPCM sample encoded by the tree's own encoder) plus a synthetic hub plan must configure, sound, saturate
+  // and be deterministic twice. Fixture-free.
+  {
+    using namespace akseq;
+    std::vector<std::int16_t> sourcePcm(2048);
+    for (std::size_t i = 0; i < sourcePcm.size(); ++i) {
+      const double phase = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 44100.0;
+      sourcePcm[i] = static_cast<std::int16_t>(12000.0 * std::sin(phase));
+    }
+    const play::AdpcmStream encoded = play::encodeSpuAdpcm(sourcePcm, 0);  // LOOPED: the voice must sustain
+    play::AkaoBank bank;
+    bank.spuDest = 0x1000;
+    bank.samples = encoded.blocks;
+    play::AkaoSampleCollection collection;
+    collection.spuDest = 0x1000;
+    collection.samples = encoded.blocks;
+    play::AkaoArticulation articulation;
+    articulation.spuStart = 0x1000;
+    articulation.spuLoop = 0x1000;  // one-shot: the loop address equals the start
+    articulation.storedRateHz = 44100;
+    articulation.unityKey = 60;
+    collection.articulations.push_back(articulation);
+    bank.collections.push_back(collection);
+    bank.articulations.push_back(articulation);
+
+    play::HubSchedule plan;
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    plan.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.endTick = 96;
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 24;
+    note.pitch = 64.0;
+    note.velocity = 1.0;
+    note.instrumentId = "psx:art:0";
+    track.notes.push_back(note);
+    note.startTick = 48;
+    note.pitch = 67.0;
+    track.notes.push_back(note);
+    plan.tracks.push_back(track);
+    hub::HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    hub::HubRegion region;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    plan.instruments.push_back(instrument);
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 44100;
+    sample.rootKey = 60;
+    plan.samples.push_back(sample);
+    std::string planError;
+    check("software mixer: the synthetic plan is valid",
+          play::validateHubSchedule(plan, &planError) ? "ok" : planError, "ok");
+
+    play::SoftwareMixerConfig config;
+    play::SoftwareMixerRenderer renderer(config, bank);
+    std::string error;
+    const bool configured = renderer.configureFromPlan(plan, &error);
+    check("software mixer: a synthetic bank+plan configures", configured ? "ok" : error, "ok");
+    check("software mixer: the bank row decoded to a sample", std::to_string(renderer.decodedSamples()), "1");
+    check("software mixer: both planned notes resolve to a sample",
+          std::to_string(renderer.plannedNotes()) + "/" +
+              std::to_string(renderer.plannedNotesWithSample()),
+          "2/2");
+    std::vector<float> left(4410, 0.0F), right(4410, 0.0F);
+    renderer.render(left.data(), right.data(), left.size());
+    const play::RendererStatus after = renderer.status();
+    check("software mixer: notes actually start", after.notesStarted > 0 ? "started" : "none", "started");
+    check("software mixer: no sample is missing", std::to_string(after.missingSamples), "0");
+    bool audible = false;
+    bool bounded = true;
+    for (float value : left) {
+      if (std::abs(value) > 1e-4F) audible = true;
+      if (value < -1.0F || value > 1.0F) bounded = false;
+    }
+    check("software mixer: an assigned note renders audio", audible ? "audible" : "silent", "audible");
+    check("software mixer: the transport bus stays bounded", bounded ? "bounded" : "clipped", "bounded");
+    check("software mixer: soundingVoiceCount reports the voice",
+          renderer.soundingVoiceCount() > 0
+              ? "voices"
+              : ("none(sounding=" + std::to_string(renderer.soundingVoiceCount()) + ",active=" +
+                 std::to_string(after.activeVoices) + ",ended=" + std::to_string(after.notesEnded) + ",started=" +
+                 std::to_string(after.notesStarted) + ")"),
+          "voices");
+    check("software mixer: voiceView names the plan track", renderer.voiceView(0).track == 0 ? "track0" : "wrong",
+          "track0");
+    // DETERMINISM: the same bank+plan twice must be bit-identical.
+    play::SoftwareMixerRenderer twin(config, bank);
+    std::string twinError;
+    const bool twinConfigured = twin.configureFromPlan(plan, &twinError);
+    std::vector<float> twinLeft(4410, 0.0F), twinRight(4410, 0.0F);
+    twin.render(twinLeft.data(), twinRight.data(), twinLeft.size());
+    bool identical = twinConfigured && twinLeft.size() == left.size();
+    for (std::size_t i = 0; identical && i < left.size(); ++i) {
+      if (twinLeft[i] != left[i] || twinRight[i] != right[i]) identical = false;
+    }
+    check("software mixer: the render is deterministic twice", identical ? "identical" : "differs", "identical");
+  }
   std::printf("\n----------------------------------------\n");
   std::printf("utility tests: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

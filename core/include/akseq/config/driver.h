@@ -561,7 +561,7 @@ inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, Playback
                                               "N64 AL aux bus", false};
 inline constexpr PlaybackProfile kSoftwareMixerPlayback{PlaybackEngine::SoftwareMixer,
                                                         PlaybackSampleFormat::Pcm16, PlaybackReverb::None, 0,
-                                                        0, "software mixer", "dry", false};
+                                                        0, "software mixer", "dry", true};
 
 // THE USER'S MEMORY RULE AS A BUILD-TIME PIN: an engine that sounds in software declares NO fixed sample
 // ceiling (docs/189 D189-5). A future renderer may add its own intentional limit, but it may not inherit the

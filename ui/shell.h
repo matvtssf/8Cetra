@@ -1378,6 +1378,9 @@ class MainWindow : public QMainWindow {
   // P5 PROOF (docs/189 P5): what the selected NES-declaring target is DECLARED to run, what is actually running, whether
   // the 2A03 renderer built, and its build summary/refusal - the one report the gate asserts against.
   QString nesApuEngineReportForCheck();
+  // The IT/tracker target's own engine: declared vs running, built/active, the plan source and the named limits. Gate-
+  // asserted on a real `.it` module; the SAME session-profile answer the Playback funnel reads (docs/189 P5).
+  QString softwareMixerEngineReportForCheck();
   // THE LUFIA INPUT ADAPTER (docs/189 189.10.2): report the session hub projection (or the named refusal) for a real
   // Lufia (Neverland SPC700) document.
   QString lufiaHubProjectionReportForCheck();
