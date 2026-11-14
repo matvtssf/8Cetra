@@ -335,8 +335,11 @@ int main() {
         "bank: one instrument and one sample per articulation");
   check(score.instruments[0].id == "n-spc:art:0" && score.instruments[0].name == "strings",
         "bank: the ids are namespaced by the family and the bank's own name is kept");
-  check(score.samples[0].encoding == "psx_adpcm" && score.samples[0].sampleRate == 44100,
-        "bank: the transcoded bank is declared psx_adpcm at 44.1 kHz, which is what the bridge plays");
+  // THE SNES PITCH FIX (docs/189 189.19): a BRR source row is declared as source-rate BRR, not transcoded PSX-ADPCM at
+  // 44.1 kHz - the old declaration made every SNES note ~5.7 semitones sharp in the native engine. The fixture states no
+  // stored rate, so the articulation default (44.1 kHz) is the recorded source rate; the decoders set the measured one.
+  check(score.samples[0].encoding == "brr" && score.samples[0].sampleRate == 44100,
+        "bank: a BRR source row is declared source-rate BRR, which is what the S-DSP engine sounds");
   check(score.samples[0].rootKey == 60 && score.samples[0].tuneCents == 3 &&
             score.samples[0].encodedBytes == 288,
         "bank: unity key, fine tune and the recorded source BRR size are carried");

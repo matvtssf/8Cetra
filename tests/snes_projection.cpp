@@ -55,6 +55,13 @@ akseq::codec::akao::Sequence makeSequence() {
   sequence.snesEcho.source = "fixture registers";
   sequence.driverPitchSlides.resize(2);
   sequence.driverExpressionDecays.resize(1);
+  // A REAL decay cue (docs/189 189.21): the projection skips a zero-length or non-falling cue, so the fixture must state one
+  // for the "projected" report line to exist.
+  sequence.driverExpressionDecays[0].tick = 0;
+  sequence.driverExpressionDecays[0].track = 0;
+  sequence.driverExpressionDecays[0].from = 127;
+  sequence.driverExpressionDecays[0].to = 40;
+  sequence.driverExpressionDecays[0].length = 48;
 
   Track lead;
   lead.endTick = 96;
@@ -167,8 +174,10 @@ int main() {
         "report: the echo projection is stated");
   check(reportText.find("driver pitch-slide trajectory") != std::string::npos,
         "report: the driver pitch-slide lanes are named as not projected");
-  check(reportText.find("driver expression-decay") != std::string::npos,
-        "report: the driver expression-decay lanes are named as not projected");
+  // THE FF4 GAIN ENVELOPE IS NOW PROJECTED (docs/189 189.21): the decay lanes become per-note envelope lanes, so the
+  // report names them as projected instead of as a gap. The check asserts the PROJECTED claim.
+  check(reportText.find("driver expression-decay envelope(s) projected") != std::string::npos,
+        "report: the driver expression-decay lanes are projected, not named as a gap");
   check(reportText.find("NOT projected") != std::string::npos,
         "report: the generic control/effect ledger line is present");
 
