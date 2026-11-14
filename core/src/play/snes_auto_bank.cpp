@@ -3859,6 +3859,11 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     art.sourceBrrOffset = 0x100u + start;  // the .spc FILE offset, for the cross-SNES transplant
     art.sourceBrrLoop = loop > start ? loop - start : 0u;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    // THE DIR-SLOT JOIN (the same defect the Lufia builder fixed, docs/189 P4/P5): the native S-DSP engine's
+    // material is the DIR entry named here, while the hub's sample ids are ROW ORDINALS - N-SPC rows append in
+    // PROGRAM order and skip undecodable slots, so the legacy ordinal fallback sounded the wrong DIR entry for
+    // every row after the first skip (the user's "samples are all wrong, just like Lufia", 2026-11-14).
+    art.sourceDirSlot = static_cast<std::uint16_t>(slot.srcn);
     // The slot's own envelope. ADSR mode (ADSR1 bit 7 set) is the family's pair through docs/46's
     // tables; a GAIN-mode slot has no attack/decay pair to read - it keeps the family default and
     // is counted, because guessing an envelope is how a silent instrument looks like success.
@@ -4211,6 +4216,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     art.sourceBrrOffset = 0x100u + start;
     art.sourceBrrLoop = loop > start ? loop - start : 0u;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    // THE DIR-SLOT JOIN (the N-SPC builder's comment above carries the defect story): Suzuki rows also
+    // append in PROGRAM order with skips, so the engine's legacy-ordinal fallback sounded the wrong DIR
+    // entry - the user's "samples are all wrong, just like Lufia" covers this family too.
+    art.sourceDirSlot = static_cast<std::uint16_t>(row.srcn);
     if ((row.adsr1 & 0x80) != 0) {
       art.adsrFields = akaoSnesEnvelopeFor(row.adsr1, row.adsr2);
     } else {
