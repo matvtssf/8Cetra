@@ -387,6 +387,12 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   correctly stays 100% `Z2SeWave`. Report line now names both ids ("bank 11 (wave bank 1)"). Pinned by a new
   fixture-gated `gc_codec` check (`AKSEQ_GC_TP_BAA`). Reference: the dusklight JAudio docs
   (https://github.com/TwilitRealm/dusklight/blob/main/docs/jaudio.md).
+- **Wave-bank fix build (2026-11-14, HEAD 7ef17e39)**: `dist/8Cetra-7ef17e39-win64.zip`, SHA256
+  `9070B579922B4B22FD0D768A44E9EDC7FA63CFDC2FA676EA4897C2A90C373098`, 64 files; package isolation checks
+  green. Verified in the PACKAGED binary: TP RVZ song 0 prints `bank 13 (wave bank 1)` (music wave bank) and
+  the Collector's Edition RVZ prints `bank 0 (wave bank 0)` (its expected SE-backed dummy song). Per-push gate
+  `tools/verify_area.ps1 -Base HEAD~1`: 9 tests, 16.5 s, all passed after relinking the test tree; the full
+  suite was not re-run, per the user's instruction.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
