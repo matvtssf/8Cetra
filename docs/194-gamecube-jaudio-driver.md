@@ -368,6 +368,15 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   is suppressed in check runs. `gc_codec` asserts the reports reach 100% on the synthetic tree, the JP ISO and
   the JP RVZ. The first progress tick is "opening disc image" (factory/table parse), then one tick per audio
   file with its name.
+- **Picker/progress build (2026-11-14, HEAD 97ffc6a1)**. `tools/package_dist.ps1 -BuildDir build-ui` produced
+  `dist/8Cetra-97ffc6a1-win64.zip` (SHA256
+  `EA3B5F128B1672A5AAA2AD0C9089ED58C88B6A654F8F70D7C623E2304F137537`, 64 files / 64.8 MB) with every
+  isolation check green. The packaged binary was exercised directly: `--gc-set <TP RVZ> --shot-dialog songlist`
+  photographed the previewer modal over the 168-document catalogue, and the Collector's Edition RVZ still
+  loads its single song directly. The FULL suite was NOT re-run for this push: the user asked why every
+  feature push costs ~15 minutes, so the per-push gate is now `tools/verify_area.ps1` (change-scoped against
+  `origin/main`; measured 17 tests in 16.8 s for this push). The last full-suite release gate remains the
+  254-test run with only the documented pre-existing `driver_fit` red.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
