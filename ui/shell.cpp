@@ -6203,6 +6203,12 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       break;
     }
     case RackNodeEdit::Action::SetOperand: {
+      // HUB-FIRST IN-LANE VALUE EDIT (docs/158 D158-4 / docs/189 item B): for an AKAO level command the rack gesture edits
+      // the hub carrier and the differential bake writes the command back; every other opcode keeps the native path.
+      if (edit.operand == 0 && seq_.driver == akseq::codec::akao::SourceDriver::Akao &&
+          setAkaoLevelThroughHub(edit.track, edit.offsets.front(), edit.opcode, edit.value)) {
+        return true;
+      }
       auto result = akseq::edit::setControlEventOperand(seq_, track, edit.offsets.front(), edit.operand,
                                                         edit.value);
       ok = result.ok();
@@ -7099,6 +7105,126 @@ QString MainWindow::akaoEffectAddThroughHubReportForCheck() {
       .arg(tick)
       .arg(volumeRaw)
       .arg(volumeCommands);
+}
+
+bool MainWindow::setAkaoLevelThroughHub(int track, std::uint32_t eventOffset, std::uint8_t opcode,
+                                        int operandValue) {
+  // THE HUB-FIRST VALUE EDIT (docs/158 D158-4 / docs/189 item B): the rack node names an AKAO level command; its operand
+  // becomes a hub control-point value and the SAME AKAO-model bake that serves ADD writes the command back. The
+  // operand<->unit laws are the projection's own (0xA3/0xA8 = raw/127, 0xAA pan = raw/63.5 - 1), so the two directions
+  // cannot disagree about a value. Families/lanes the hub does not carry return false and the caller stays native.
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) return false;
+  if (track < 0 || track >= static_cast<int>(sessionHubScore_.tracks.size())) return false;
+  if (track >= static_cast<int>(seq_.tracks.size())) return false;
+  std::optional<akseq::hub::HubLevelParam> family;
+  const int raw = std::clamp(operandValue, 0, 127);
+  double value = 0.0;
+  switch (opcode) {
+    case 0xA3:
+      family = akseq::hub::HubLevelParam::Volume;
+      value = std::clamp(static_cast<double>(raw) / 127.0, 0.0, 1.0);
+      break;
+    case 0xA8:
+      family = akseq::hub::HubLevelParam::Expression;
+      value = std::clamp(static_cast<double>(raw) / 127.0, 0.0, 1.0);
+      break;
+    case 0xAA:
+      family = akseq::hub::HubLevelParam::Pan;
+      value = std::clamp(static_cast<double>(raw) / 63.5 - 1.0, -1.0, 1.0);
+      break;
+    default:
+      return false;
+  }
+  std::int32_t tick = -1;
+  for (const auto& event : seq_.tracks[static_cast<std::size_t>(track)].events) {
+    if (event.offset == eventOffset) {
+      tick = event.tick;
+      break;
+    }
+  }
+  if (tick < 0) return false;
+  akseq::hub::HubScore edited = sessionHubScore_;
+  const akseq::hub::HubEditResult set = akseq::hub::setControl(edited, track, *family, tick, value);
+  if (!set.ok) return false;
+  codec::akao::Sequence cooked = seq_;
+  const akseq::hub::AkaoEffectBakeResult baked = akseq::hub::bakeAkaoLevelLanes(cooked, edited);
+  if (!baked.ok) return false;
+  if (baked.updatedEvents == 0 && baked.insertedEvents == 0) return false;
+  seq_ = std::move(cooked);
+  // KEEP THE CARRIER AND THE DOCUMENT IN STEP: the hub IS the edited authority here, so adopt the edited score (the
+  // differential bake already wrote it into the native command); the signature reset still re-projects on the next refresh.
+  sessionHubScore_ = std::move(edited);
+  sessionHubSignature_ = 0;
+  applyModelChange(uiText("undo.label.rackValue").toStdString().c_str());
+  return true;
+}
+
+QString MainWindow::akaoLevelValueThroughHubReportForCheck() {
+  if (!hasSong() || !sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return QStringLiteral("<none>");
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    return QStringLiteral("akao-value-through-hub: not an AKAO-model document");
+  }
+  const int track = 0;
+  std::uint32_t offset = 0;
+  std::int32_t tick = -1;
+  int oldRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.category == akseq::codec::akao::Category::Control && event.opcode == 0xA3) {
+      offset = event.offset;
+      tick = event.tick;
+      oldRaw = event.raw[0];
+      break;
+    }
+  }
+  if (oldRaw < 0) return QStringLiteral("akao-value-through-hub: no Volume command on track 0 to edit");
+  const int newRaw = oldRaw == 127 ? 64 : std::min(127, oldRaw + 16);
+  const auto rackEdit = [&](int value, akseq::ui::RackNodeEdit* edit) {
+    edit->action = akseq::ui::RackNodeEdit::Action::SetOperand;
+    edit->track = track;
+    edit->offsets = {offset};
+    edit->operand = 0;
+    edit->value = value;
+    edit->opcode = 0xA3;
+  };
+  akseq::ui::RackNodeEdit edit;
+  rackEdit(newRaw, &edit);
+  const bool applied = applyRackNodeEdit(edit);
+  int afterRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.offset == offset) {
+      afterRaw = event.raw[0];
+      break;
+    }
+  }
+  double hubValue = -1.0;
+  for (const auto& control : sessionHubScore_.tracks.front().controls) {
+    if (control.param == akseq::hub::HubLevelParam::Volume && control.tick == tick) hubValue = control.value;
+  }
+  // Revert through the same hub-first handler so the check leaves the document as it found it.
+  akseq::ui::RackNodeEdit revert;
+  rackEdit(oldRaw, &revert);
+  const bool reverted = applyRackNodeEdit(revert);
+  int restoredRaw = -1;
+  for (const auto& event : seq_.tracks.front().events) {
+    if (event.offset == offset) {
+      restoredRaw = event.raw[0];
+      break;
+    }
+  }
+  const bool hubFirst = applied && afterRaw == newRaw && reverted && restoredRaw == oldRaw &&
+                        std::abs(hubValue - static_cast<double>(newRaw) / 127.0) < 0.01;
+  return QStringLiteral(
+             "akao-value-through-hub: hub-first=%1 opcode=0xA3 tick=%2 old=%3 new=%4 after=%5 hub=%6 reverted=%7 "
+             "restored=%8")
+      .arg(hubFirst ? 1 : 0)
+      .arg(tick)
+      .arg(oldRaw)
+      .arg(newRaw)
+      .arg(afterRaw)
+      .arg(hubValue, 0, 'f', 4)
+      .arg(reverted ? 1 : 0)
+      .arg(restoredRaw);
 }
 
 QString MainWindow::sd2ProfileReadinessReportForCheck() {

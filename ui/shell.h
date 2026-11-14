@@ -1387,6 +1387,13 @@ class MainWindow : public QMainWindow {
   // THE SHIPPED ADD HANDLER'S HUB-FIRST PATH (docs/189 C/D): add a level point through the hub and bake it into an
   // AKAO-model document. Returns false when the hub cannot carry the edit (the caller then uses the native path).
   bool addEffectThroughHub(int track, akseq::hub::HubLevelParam param);
+  // THE HUB-FIRST IN-LANE VALUE EDIT (docs/188 D158-4 / docs/189 item B): the rack node's operand change becomes a hub
+  // control-point value and the same AKAO-model bake writes the command back. Returns false for opcodes/families the hub
+  // does not carry (the caller then uses the native path).
+  bool setAkaoLevelThroughHub(int track, std::uint32_t eventOffset, std::uint8_t opcode, int operandValue);
+  // Gate check: drive the SHIPPED rack handler's SetOperand action on a real AKAO document and prove the value came from
+  // the hub (native operand updated, hub point updated) and that it reverts; `hub-first` is 1 only when that path ran.
+  QString akaoLevelValueThroughHubReportForCheck();
   // DRIVE THE ENGINE'S LOOP BRACKETS for a check (docs/189 P4): render through the live callback's own block function
   // until the playhead passes the marked loop end, and report whether it wrapped to the loop start.
   QString sdspLoopReportForCheck();

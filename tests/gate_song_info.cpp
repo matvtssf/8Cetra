@@ -196,6 +196,13 @@ int main(int argc, char** argv) {
                     contains(addReport, "volume-raw=102"),
                 "B0x: a hub-only volume point INSERTS an AKAO command (the ADD gesture's hub-first half)",
                 addReport.toStdString());
+          // HUB-FIRST IN-LANE VALUE EDIT on the same AKAO-model document (docs/189 item B): the SHIPPED rack SetOperand
+          // action goes through the hub carrier, the differential bake updates the AKAO command, and it reverts cleanly.
+          const QString valueReport = window.akaoLevelValueThroughHubReportForCheck();
+          std::printf("  B0y akao value through hub: %s\n", qPrintable(valueReport));
+          check(contains(valueReport, "hub-first=1") && contains(valueReport, "reverted=1") &&
+                    contains(valueReport, "restored="),
+                "B0y: a rack value edit goes hub-first and writes the AKAO command", valueReport.toStdString());
         }
       } else {
         std::printf("  B0x SKIP: no FF7 export fixture\n");
