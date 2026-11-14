@@ -393,6 +393,20 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   the Collector's Edition RVZ prints `bank 0 (wave bank 0)` (its expected SE-backed dummy song). Per-push gate
   `tools/verify_area.ps1 -Base HEAD~1`: 9 tests, 16.5 s, all passed after relinking the test tree; the full
   suite was not re-run, per the user's instruction.
+- **Fixed: one instrument for every note - JAudio v2 selects the bank PER TRACK** (2026-11-14, user report).
+  `0xE2` is not a document-wide bank select: TP `1vs1.bms` puts bank 13 on some tracks and bank 11 on
+  others, and each track's `0xE3` program belongs to that track's bank. The import used the document's
+  FIRST bank for every track (and the fallback display model carried NO `0xA1` events at all), so the PS1
+  fallback played one default articulation for every note. Now: `gc_import` builds material for every bank
+  any track selects, resolves each program change against the track's bank, and publishes
+  `GcInstrumentSlot` (bank, program) pairs in first-use order; the display model's `0xA1` operands are
+  those slot numbers. The fallback bake is correspondingly slot-based (`bakeGcSelectedInstruments`): it bakes
+  only the instruments the document uses, merges them into one `AkaoBank` (`programMap[slot]`), and the driver
+  rewrites the `0xA1` operands from slots to baked programs. The bake also resolves samples in the BANK's
+  wave bank now, so the fallback really sounds Z2BgmWave samples.
+  MEASURED on TP `1vs1.bms`: banks used {13, 11}, 11 instrument slots, 10 baked articulations, 11 rewritten
+  ProgramChange events; hub carries 264 instruments / 673 samples from both banks. Pinned in `gc_codec`
+  (`AKSEQ_GC_SET_DIR`): both banks carried, slots in range, every slot names one of the document's banks.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

@@ -425,6 +425,42 @@ int checkCorpus() {
       check(!set.value.audioArchive.empty(), "fixture set carries the audio archive");
       const auto roundTrip = serialiseSetImage(set.value);
       check(roundTrip.ok() && parseSetImage(roundTrip.value).ok(), "fixture set round trips");
+      // MULTI-BANK SONGS (2026-11-14): TP 1vs1.bms selects bank 13 on some tracks and bank 11 on others.
+      // The import must carry both banks and publish the (bank, program) slots its tracks use; the display
+      // model's 0xA1 operands are slot numbers, which the fallback bake rewrites to baked programs.
+      std::size_t multiBankSlot = set.value.sequences.size();
+      for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+        if (set.value.sequences[i].name == "1vs1.bms") multiBankSlot = i;
+      }
+      if (multiBankSlot < set.value.sequences.size()) {
+        const auto multi = akseq::codec::gc::importGcSong(set.value, multiBankSlot);
+        check(multi.ok(), "multi-bank TP song imports");
+        if (multi.ok()) {
+          check(multi.value.banksUsed.size() == 2 && multi.value.banksUsed[0] == 13 &&
+                    multi.value.banksUsed[1] == 11,
+                "the import carries both banks the document's tracks select (13 and 11)");
+          check(multi.value.instrumentSlots.size() >= 10,
+                "the import publishes the document's instrument slots");
+          const std::size_t slots = multi.value.instrumentSlots.size();
+          bool inRange = true;
+          std::size_t programEvents = 0;
+          for (const auto& track : multi.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+              if (event.opcode != 0xA1) continue;
+              ++programEvents;
+              inRange = inRange && event.operand >= 0 &&
+                        static_cast<std::size_t>(event.operand) < slots;
+            }
+          }
+          check(programEvents >= 2 && inRange,
+                "the display model carries slot-numbered ProgramChange events in range");
+          bool bothBanksMapped = true;
+          for (const auto& slot : multi.value.instrumentSlots) {
+            bothBanksMapped = bothBanksMapped && (slot.bankId == 13 || slot.bankId == 11);
+          }
+          check(bothBanksMapped, "every instrument slot names one of the document's banks");
+        }
+      }
       std::size_t songSlot = set.value.sequences.size();
       for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
         if (set.value.sequences[i].name == "zeldasong.bms") songSlot = i;

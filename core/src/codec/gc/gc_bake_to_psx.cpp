@@ -58,7 +58,10 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
       ++multiRegion;
     }
     const GcVelocityRegion& velocity = region.velocities.front();
-    const GcWave* wave = resolveWave(archive, velocity.wsysId, velocity.waveId);
+    // THE BANK'S WAVE BANK, not the velocity region's local wsysId: JAudio's own docs give TP wave
+    // bank 0 = sound effects, 1 = music, and every TP region carries wsysId 0. Using the region field
+    // here built the PS1 fallback bank from Z2SeWave samples for a music bank (docs/194).
+    const GcWave* wave = resolveWave(archive, source.waveBankId, velocity.waveId);
     if (wave == nullptr) {
       ++out.stats.wavesMissing;
       continue;
@@ -151,6 +154,101 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
   if (!archive.notProjected.empty()) {
     out.report.insert(out.report.end(), archive.notProjected.begin(), archive.notProjected.end());
   }
+  return {.value = std::move(out)};
+}
+
+
+Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
+                                                const std::vector<GcInstrumentRequest>& requests,
+                                                const GcWaveArchiveLoader& loadArchive,
+                                                const GcPsxBakeOptions& options) {
+  GcPsxBakeResult out;
+  out.bank.spuDest = options.spuDest;
+  out.report.push_back("GC envelopes are not measured: the transparent envelope (instant attack, full "
+                       "sustain, shortest release) is applied to every baked sample");
+  std::map<int, GcPsxBakeResult> bankCache;
+  std::vector<std::int32_t> programMap;
+  std::size_t mappedSlots = 0;
+  std::size_t banksBaked = 0;
+  for (std::size_t slot = 0; slot < requests.size(); ++slot) {
+    const GcInstrumentRequest& request = requests[slot];
+    const GcBank* source = nullptr;
+    for (const GcBank& candidate : archive.banks) {
+      if (candidate.id == request.bankId) { source = &candidate; break; }
+    }
+    if (source == nullptr) {
+      out.report.push_back("instrument slot " + std::to_string(slot) + " (bank " +
+                           std::to_string(request.bankId) + " program " + std::to_string(request.program) +
+                           ") is not in the archive: the slot stays silent");
+      continue;
+    }
+    auto cached = bankCache.find(request.bankId);
+    if (cached == bankCache.end()) {
+      auto baked = bakeGsBankToPsxAdpcm(archive, *source, loadArchive, options);
+      if (!baked.ok()) {
+        out.report.push_back("bank " + std::to_string(request.bankId) + " could not be baked: " +
+                             baked.error.detail);
+        continue;
+      }
+      ++banksBaked;
+      cached = bankCache.emplace(request.bankId, std::move(baked.value)).first;
+    }
+    const play::AkaoBank& bakedBank = cached->second.bank;
+    const std::vector<std::int32_t>& bakedProgramMap = bakedBank.programMap;
+    if (request.program < 0 || static_cast<std::size_t>(request.program) >= bakedProgramMap.size() ||
+        bakedProgramMap[static_cast<std::size_t>(request.program)] < 0) {
+      out.report.push_back("instrument slot " + std::to_string(slot) + " (bank " +
+                           std::to_string(request.bankId) + " program " + std::to_string(request.program) +
+                           ") has no mappable sample: the slot stays silent");
+      continue;
+    }
+    const std::size_t articulationIndex =
+        static_cast<std::size_t>(bakedProgramMap[static_cast<std::size_t>(request.program)]);
+    if (articulationIndex >= bakedBank.articulations.size()) continue;
+    const play::AkaoArticulation& sourceArticulation = bakedBank.articulations[articulationIndex];
+    // The articulation's byte range inside the baked bank's sample section (PSX ADPCM blocks): from its
+    // spuStart to the next articulation's start, or the section end.
+    if (sourceArticulation.spuStart < bakedBank.spuDest) continue;
+    const std::size_t sourceStart = sourceArticulation.spuStart - bakedBank.spuDest;
+    std::size_t sourceEnd = bakedBank.sampleSize;
+    for (const play::AkaoArticulation& other : bakedBank.articulations) {
+      if (other.spuStart <= sourceArticulation.spuStart || other.spuStart < bakedBank.spuDest) continue;
+      const std::size_t otherStart = other.spuStart - bakedBank.spuDest;
+      if (otherStart < sourceEnd) sourceEnd = otherStart;
+    }
+    if (sourceStart >= bakedBank.samples.size()) continue;
+    sourceEnd = std::min(sourceEnd, bakedBank.samples.size());
+    if (sourceEnd <= sourceStart) continue;
+    play::AkaoArticulation articulation = sourceArticulation;
+    const std::int64_t loopDelta = static_cast<std::int64_t>(sourceArticulation.spuLoop) -
+                                   static_cast<std::int64_t>(sourceArticulation.spuStart);
+    const std::uint32_t newStart =
+        options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+    articulation.spuStart = newStart;
+    articulation.spuLoop = newStart + static_cast<std::uint32_t>(std::max<std::int64_t>(0, loopDelta));
+    out.bank.samples.insert(out.bank.samples.end(), bakedBank.samples.begin() + static_cast<std::ptrdiff_t>(sourceStart),
+                            bakedBank.samples.begin() + static_cast<std::ptrdiff_t>(sourceEnd));
+    const auto newArticulation = static_cast<std::int32_t>(out.bank.articulations.size());
+    out.bank.articulations.push_back(std::move(articulation));
+    out.bank.articulationNames.push_back("GC bank " + std::to_string(request.bankId) + " program " +
+                                         std::to_string(request.program));
+    if (programMap.size() <= slot) programMap.resize(slot + 1, -1);
+    programMap[slot] = newArticulation;
+    ++mappedSlots;
+  }
+  out.bank.sampleSize = static_cast<std::uint32_t>(out.bank.samples.size());
+  out.bank.programMap = std::move(programMap);
+  if (out.bank.articulations.empty()) {
+    return {.error = {.code = Code::NoSequence,
+                      .detail = "no requested GameCube instrument produced a mappable sample", .offset = 0}};
+  }
+  out.stats.articulations = out.bank.articulations.size();
+  out.stats.instrumentsSeen = requests.size();
+  out.stats.encodedBytes = out.bank.samples.size();
+  out.report.push_back("selected bake: mapped " + std::to_string(mappedSlots) + " of " +
+                       std::to_string(requests.size()) + " instrument slot(s) from " +
+                       std::to_string(banksBaked) + " bank(s) to " +
+                       std::to_string(out.bank.samples.size()) + " encoded PSX-ADPCM bytes");
   return {.value = std::move(out)};
 }
 

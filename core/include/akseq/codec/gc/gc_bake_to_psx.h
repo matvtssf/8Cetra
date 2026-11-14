@@ -66,5 +66,19 @@ struct GcPsxBakeResult {
                                                         const GcWaveArchiveLoader& loadArchive,
                                                         const GcPsxBakeOptions& options = {});
 
+// ONE INSTRUMENT THE SONG ACTUALLY USES, named by the document's own (bank, program) pair.
+struct GcInstrumentRequest {
+  int bankId = -1;
+  int program = -1;
+};
+
+// Bake only the requested (bank, program) instruments into ONE bank whose program slots are the request
+// indices: `programMap[slot]` is the articulation the fallback Player should sound for that slot. This is the
+// multi-bank fallback (a TP document selects its bank per track), and it also keeps the baked bank to the
+// instruments the song uses instead of every row of every bank.
+[[nodiscard]] Result<GcPsxBakeResult> bakeGcSelectedInstruments(
+    const GcAudioArchive& archive, const std::vector<GcInstrumentRequest>& requests,
+    const GcWaveArchiveLoader& loadArchive, const GcPsxBakeOptions& options = {});
+
 
 }  // namespace akseq::codec::gc

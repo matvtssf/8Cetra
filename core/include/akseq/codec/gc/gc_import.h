@@ -39,6 +39,15 @@ struct GcImportOptions {
   int bankId = -1;
 };
 
+// ONE PLAYABLE INSTRUMENT OF THE DOCUMENT: the source's own (bank, program) pair, numbered by the order the
+// document first uses it. A TP song selects banks PER TRACK (`0xE2`), so one song can need rows from several
+// IBNK banks; the fallback bake numbers these pairs 0..N-1 and the display model's 0xA1 events carry that
+// slot, which keeps a single AKAO program byte meaningful across banks.
+struct GcInstrumentSlot {
+  int bankId = -1;
+  int program = -1;
+};
+
 struct GcImportResult {
   hub::HubScore score;             // AUTHORITATIVE: the hub projection the target engine plays
   GcHubMaterial material;          // the source-encoded samples a target engine converts; never PSX bytes here
@@ -50,7 +59,9 @@ struct GcImportResult {
   codec::akao::Sequence sequence;
   std::vector<std::string> report;
   std::string documentName;
-  int bankId = -1;
+  std::vector<int> banksUsed;             // every bank the document's per-track 0xE2 selects, first-use order
+  std::vector<GcInstrumentSlot> instrumentSlots;  // slot order === the display model's 0xA1 operand
+  int bankId = -1;                        // the first bank (the report's primary)
   std::size_t noteCount = 0;
   std::size_t trackCount = 0;
 };

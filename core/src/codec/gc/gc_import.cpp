@@ -57,28 +57,27 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   auto archive = parseAudioArchive(set.audioArchive);
   if (!archive.ok()) return refuse(archive.error.code, "audio archive: " + archive.error.detail);
 
-  // THE BANK: the document's first bank-select, unless the caller named one, else the first bank.
-  int bankId = options.bankId;
-  if (bankId < 0) {
+  // THE BANKS: a JAudio v2 document selects its bank PER TRACK (0xE2 comes on the track that will use it), so
+  // the song can need rows from several IBNK banks. The old code took the document's FIRST bank-select and used
+  // it for every track, which silently resolved the other tracks' programs against the wrong bank (measured on
+  // TP 1vs1.bms: tracks select bank 13 AND bank 11; the user's "same instrument for every note", 2026-11-14).
+  if (archive.value.banks.empty()) return refuse(Code::NoSequence, "the audio archive has no IBNK bank");
+  std::vector<int> banksUsed;
+  const auto addBank = [&](int id) {
+    if (findBank(archive.value, id) == nullptr) return;
+    if (std::find(banksUsed.begin(), banksUsed.end(), id) == banksUsed.end()) banksUsed.push_back(id);
+  };
+  if (options.bankId >= 0) {
+    addBank(options.bankId);
+  } else {
     for (const GcBmsCommand& command : sequence.commands) {
-      if (command.opcode == 0xE2 && command.operandCount >= 1) {
-        bankId = command.operands[0];
-        break;
-      }
+      if (command.opcode == 0xE2 && command.operandCount >= 1) addBank(static_cast<int>(command.operands[0]));
     }
   }
-  const GcBank* bank = nullptr;
-  if (bankId >= 0) bank = findBank(archive.value, bankId);
-  if (bank == nullptr) {
-    if (archive.value.banks.empty()) return refuse(Code::NoSequence, "the audio archive has no IBNK bank");
-    if (bankId >= 0) {
-      result.report.push_back("bank " + std::to_string(bankId) +
-                              " named by the sequence is not in the archive; the first bank is used");
-    }
-    bank = &archive.value.banks.front();
-    bankId = bank->id;
-  }
-  result.bankId = bankId;
+  if (banksUsed.empty()) banksUsed.push_back(archive.value.banks.front().id);
+  result.banksUsed = banksUsed;
+  const int primaryBankId = banksUsed.front();
+  result.bankId = primaryBankId;
   // Extracted trees prefix the archive file names (a flat extraction gives "AudioRes__Waves__X.aw" for the
   // wave system's "X.aw"), so a name is accepted verbatim, as a "_"-suffixed name, or as a plain suffix.
   const auto loader = [&set](std::string_view name) -> std::span<const std::uint8_t> {
@@ -100,10 +99,50 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     }
     return {};
   };
-  auto material = buildHubMaterial(archive.value, *bank, loader);
-  if (!material.ok()) return refuse(material.error.code, "bank " + std::to_string(bankId) + ": " + material.error.detail);
-  result.material = std::move(material.value);
+  for (int usedBankId : banksUsed) {
+    const GcBank* usedBank = findBank(archive.value, usedBankId);
+    auto material = buildHubMaterial(archive.value, *usedBank, loader);
+    if (!material.ok()) {
+      return refuse(material.error.code, "bank " + std::to_string(usedBankId) + ": " + material.error.detail);
+    }
+    result.material.samples.insert(result.material.samples.end(),
+                                   std::make_move_iterator(material.value.samples.begin()),
+                                   std::make_move_iterator(material.value.samples.end()));
+    result.material.instruments.insert(result.material.instruments.end(),
+                                       std::make_move_iterator(material.value.instruments.begin()),
+                                       std::make_move_iterator(material.value.instruments.end()));
+    for (const std::string& line : material.value.notProjected) {
+      if (std::find(result.material.notProjected.begin(), result.material.notProjected.end(), line) ==
+          result.material.notProjected.end()) {
+        result.material.notProjected.push_back(line);
+      }
+    }
+  }
   result.report.insert(result.report.end(), result.material.notProjected.begin(), result.material.notProjected.end());
+  // EACH TRACK'S BANK TIMELINE: 0xE2 changes the bank the track's later 0xE3 programs belong to.
+  std::map<int, std::vector<std::pair<std::int32_t, int>>> trackBanks;
+  for (const GcBmsCommand& command : sequence.commands) {
+    if (command.opcode != 0xE2 || command.operandCount < 1 || command.track == kRootTrackId) continue;
+    const int selected = static_cast<int>(command.operands[0]);
+    if (findBank(archive.value, selected) == nullptr) continue;
+    trackBanks[static_cast<int>(command.track)].push_back(
+        {static_cast<std::int32_t>(command.tick), selected});
+  }
+  for (auto& [track, timeline] : trackBanks) {
+    std::sort(timeline.begin(), timeline.end(),
+              [](const auto& left, const auto& right) { return left.first < right.first; });
+  }
+  const auto bankAt = [&](int track, std::int32_t tick) {
+    int selected = primaryBankId;
+    const auto found = trackBanks.find(track);
+    if (found != trackBanks.end()) {
+      for (const auto& [entryTick, bankId] : found->second) {
+        if (entryTick > tick) break;
+        selected = bankId;
+      }
+    }
+    return selected;
+  };
 
   hub::HubScore& score = result.score;
   score.provenance.sourceDriver = "gc";
@@ -157,9 +196,11 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   }
 
   // TRACKS + NOTES + PROGRAM TIMELINES. The root segment (sentinel track id) carries no music notes.
-  const auto instrumentIdForProgram = [&](int program) -> std::string {
+  const auto instrumentIdForProgram = [&](int program, int selectedBank) -> std::string {
     for (const GcHubInstrumentMaterial& instrument : result.material.instruments) {
-      if (instrument.program == program) return instrument.id;
+      if (instrument.program == program && instrument.id.rfind("gc:" + std::to_string(selectedBank) + ":", 0) == 0) {
+        return instrument.id;
+      }
     }
     return {};
   };
@@ -200,7 +241,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     hub::HubProgramChange change;
     change.tick = static_cast<std::int32_t>(command.tick);
     change.program = program;
-    change.instrumentId = instrumentIdForProgram(program);
+    change.instrumentId = instrumentIdForProgram(program, bankAt(static_cast<int>(command.track),
+                                                                  static_cast<std::int32_t>(command.tick)));
     track.programs.push_back(change);
   }
   for (auto& [id, track] : tracks) {
@@ -215,6 +257,18 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   std::sort(score.tracks.begin(), score.tracks.end(),
             [](const hub::HubTrack& left, const hub::HubTrack& right) { return left.id < right.id; });
   result.trackCount = score.tracks.size();
+  // THE SLOT TABLE the fallback bake and the display model share: (bank, program) in first-use order.
+  std::map<std::pair<int, int>, std::size_t> slotByBankProgram;
+  for (const hub::HubTrack& track : score.tracks) {
+    for (const hub::HubProgramChange& change : track.programs) {
+      const int selectedBank = bankAt(track.id, change.tick);
+      const std::pair<int, int> key{selectedBank, change.program};
+      if (slotByBankProgram.find(key) != slotByBankProgram.end()) continue;
+      const std::size_t slot = result.instrumentSlots.size();
+      slotByBankProgram.emplace(key, slot);
+      result.instrumentSlots.push_back({.bankId = selectedBank, .program = change.program});
+    }
+  }
   for (const hub::HubTrack& track : score.tracks) {
     score.timing.lengthTicks = std::max(score.timing.lengthTicks, track.endTick);
   }
@@ -228,13 +282,31 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.sequence.trackBits = (1ull << bits) - 1;
   }
   result.sequence.length = 0;  // image-less model: no byte length to state
+  std::size_t programEventCount = 0;
   for (const hub::HubTrack& hubTrack : score.tracks) {
     codec::akao::Track track;
     track.offset = static_cast<std::uint32_t>(hubTrack.id);
     track.endTick = hubTrack.endTick;
+    // THE PROGRAM TIMELINE IS PART OF THE MODEL, NOT ONLY OF THE HUB. Without these 0xA1 events the PS1
+    // fallback Player played the default articulation for every note on every track - the user's "every
+    // song was outputting the same instrument for all notes" (2026-11-14). The program numbers are the
+    // source's own, which is exactly what the bake's `programMap` indexes. A program that has no baked
+    // row (a track's 0xE3 above the bank's slot count) is still written: the Player's own lookup decides
+    // the fallback and the report counts it, rather than the import silently dropping the assignment.
+    std::vector<codec::akao::Event> events;
+    for (const hub::HubProgramChange& change : hubTrack.programs) {
+      codec::akao::Event event;
+      event.opcode = 0xA1;  // ProgramChange: the Player's cue reads `operand`
+      event.category = codec::akao::Category::Control;
+      event.mnemonic = "ProgramChange";
+      event.tick = change.tick;
+      const auto slot = slotByBankProgram.find({bankAt(hubTrack.id, change.tick), change.program});
+      event.operand = slot == slotByBankProgram.end() ? 0 : static_cast<int>(slot->second);
+      event.raw[0] = static_cast<std::uint8_t>(std::clamp(event.operand, 0, 255));
+      events.push_back(event);
+    }
     for (const hub::HubNote& hubNote : hubTrack.notes) {
       codec::akao::Event event;
-      event.offset = static_cast<std::uint32_t>(track.events.size());
       event.opcode = 0x80;  // a legal AKAO note opcode; the fields below are what every consumer reads
       event.category = codec::akao::Category::Note;
       event.mnemonic = "Note";
@@ -243,6 +315,16 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       event.duration = hubNote.durationTicks;
       event.key = std::clamp(static_cast<int>(std::lround(hubNote.pitch)), 0, 127);
       event.operand = event.key;
+      events.push_back(event);
+    }
+    // At the same tick the program change comes before the note: the Player applies a program cue to the
+    // note that follows it at that tick (the AKAO driver's own order).
+    std::stable_sort(events.begin(), events.end(), [](const codec::akao::Event& left, const codec::akao::Event& right) {
+      if (left.tick != right.tick) return left.tick < right.tick;
+      return left.opcode == 0xA1 && right.opcode != 0xA1;
+    });
+    for (codec::akao::Event& event : events) {
+      event.offset = static_cast<std::uint32_t>(track.events.size());
       track.events.push_back(event);
     }
     result.sequence.tracks.push_back(std::move(track));
@@ -255,14 +337,21 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     score.timing.loop.endTick = static_cast<std::int32_t>(sequence.loopEndTick);
   }
 
+  std::string bankList;
+  for (int usedBankId : banksUsed) {
+    if (!bankList.empty()) bankList += ", ";
+    bankList += std::to_string(usedBankId);
+  }
   result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
                           std::to_string(result.trackCount) + " tracks; " +
                           std::to_string(score.samples.size()) + " source-encoded samples, " +
-                          std::to_string(score.instruments.size()) + " instruments; bank " +
-                          std::to_string(bankId) + " (wave bank " + std::to_string(bank->waveBankId) + ")");
-  result.report.push_back("display model: " + std::to_string(result.sequence.tracks.size()) +
-                          " canonical track(s) built from the projected notes for the editor views; playback "
-                          "reads the hub score, not this model");
+                          std::to_string(result.material.instruments.size()) + " instruments from bank(s) " +
+                          bankList + " (" +
+                          std::to_string(result.instrumentSlots.size()) + " instrument slot(s))");
+  result.report.push_back("display/fallback model: " + std::to_string(result.sequence.tracks.size()) +
+                          " canonical track(s) with the program timeline (" + std::to_string(programEventCount) +
+                          " ProgramChange event(s)); the engine path reads the hub score, the PS1 SPU "
+                          "fallback plays this model");
   if (sequence.hasLoop) {
     result.report.push_back("loop projected: ticks " + std::to_string(score.timing.loop.startTick) + ".." +
                             std::to_string(score.timing.loop.endTick));

@@ -544,35 +544,66 @@ class GcInputDriver final : public InputDriver {
         "the display model is built from the hub notes; the hub score is authoritative for playback "
         "(docs/189 D189-1/D189-2)");
     // THE OUTPUT-SIDE FALLBACK BAKE (docs/189 D189-6): the declared GC DSP renderer does not exist yet, so the
-    // PS1 SPU fallback plays this song. That bake is the TARGET's conversion of the source-encoded material
-    // (the hub keeps gc_adpcm4 frames); a refusal is a named report line, never a silent empty bank.
-    if (!imported.value.material.samples.empty()) {
+    // PS1 SPU fallback plays this song. The document can need rows from SEVERAL banks (its 0xE2 bank-selects
+    // are per track), so the bake is over the document's own instrument slots - (bank, program) in first-use
+    // order - and the display model's 0xA1 operands (slots) are rewritten to the baked articulation programs.
+    if (!imported.value.instrumentSlots.empty()) {
       auto archive = codec::gc::parseAudioArchive(set.value.audioArchive);
-      const codec::gc::GcBank* bank =
-          archive.ok() ? codec::gc::findBank(archive.value, imported.value.bankId) : nullptr;
-      if (archive.ok() && bank != nullptr) {
-        const auto loader = [&set](std::string_view name) -> std::span<const std::uint8_t> {
-          const std::string wanted(name);
-          for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
-            if (wave.name == wanted) return {wave.bytes.data(), wave.bytes.size()};
+      const auto loader = [&set](std::string_view name) -> std::span<const std::uint8_t> {
+        const std::string wanted(name);
+        for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
+          if (wave.name == wanted) return {wave.bytes.data(), wave.bytes.size()};
+        }
+        for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
+          if (wave.name.size() > wanted.size() &&
+              wave.name.compare(wave.name.size() - wanted.size(), wanted.size(), wanted) == 0) {
+            return {wave.bytes.data(), wave.bytes.size()};
           }
-          for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
-            if (wave.name.size() > wanted.size() &&
-                wave.name.compare(wave.name.size() - wanted.size(), wanted.size(), wanted) == 0) {
-              return {wave.bytes.data(), wave.bytes.size()};
-            }
-          }
-          return {};
-        };
-        auto baked = codec::gc::bakeGsBankToPsxAdpcm(archive.value, *bank, loader);
+        }
+        return {};
+      };
+      if (!archive.ok()) {
+        song.report.push_back("PS1 fallback bake refused: audio archive did not parse: " + archive.error.detail);
+      } else {
+        std::vector<codec::gc::GcInstrumentRequest> requests;
+        requests.reserve(imported.value.instrumentSlots.size());
+        for (const codec::gc::GcInstrumentSlot& slot : imported.value.instrumentSlots) {
+          requests.push_back({.bankId = slot.bankId, .program = slot.program});
+        }
+        auto baked = codec::gc::bakeGcSelectedInstruments(archive.value, requests, loader);
         if (baked.ok()) {
           song.bank = std::move(baked.value.bank);
           for (const std::string& line : baked.value.report) song.report.push_back(line);
+          // SLOT -> BAKED PROGRAM: the display model already carries the slot number in each 0xA1 event.
+          std::size_t rewritten = 0;
+          std::size_t silentSlots = 0;
+          for (auto& track : song.sequence.tracks) {
+            for (auto& event : track.events) {
+              if (event.opcode != 0xA1) continue;
+              const int slot = event.operand;
+              if (slot >= 0 && static_cast<std::size_t>(slot) < song.bank.programMap.size() &&
+                  song.bank.programMap[static_cast<std::size_t>(slot)] >= 0) {
+                event.operand = song.bank.programMap[static_cast<std::size_t>(slot)];
+                event.raw[0] = static_cast<std::uint8_t>(std::clamp(event.operand, 0, 255));
+                ++rewritten;
+              } else {
+                event.operand = 0;
+                event.raw[0] = 0;
+                ++silentSlots;
+              }
+            }
+          }
+          if (silentSlots != 0) {
+            song.report.push_back(std::to_string(silentSlots) +
+                                  " instrument slot(s) had no baked row and play the default articulation");
+          }
+          if (rewritten != 0) {
+            song.report.push_back(std::to_string(rewritten) +
+                                  " ProgramChange event(s) rewritten from instrument slots to baked programs");
+          }
         } else {
           song.report.push_back("PS1 fallback bake refused: " + baked.error.detail);
         }
-      } else if (!archive.ok()) {
-        song.report.push_back("PS1 fallback bake refused: audio archive did not parse: " + archive.error.detail);
       }
     }
     song.bankLabel = "GC DSP declared; PS1 SPU fallback bake (" +
