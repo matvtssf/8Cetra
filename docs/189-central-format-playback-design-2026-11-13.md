@@ -1757,7 +1757,7 @@ resolved=34` (before the fix the same probe reported dir-slotted=0), and the gat
 **LUFIA STOP LAG.** The engine's stop tail already ends when the last voice releases (`soundingVoiceCount()==0`, shipped in
 189.19); the user still felt lag on Lufia specifically, so a measurable STOP-LATENCY check was added to the shipped route:
 play, render, stop, then render until the tail window closes and report the milliseconds (bounded under the 1.2 s window).
-The gate runs it on the Lufia fixture and fails if the window does not close inside the bound.
+The gate runs it on the Lufia fixture and fails if the window does not close inside the bound. (A whole-song RMS probe cannot prove FF4's envelope is audible - new notes raise a song-level RMS - so the ENGINE's decay application is pinned by a fixture-free unit test instead: a synthetic BRR sample and a plan with a 0.4 s decay to 10%% sustain must render a falling RMS; the first run of that test also caught its own wrong-codec material, so it is sensitive to both.)
 
 ## 189.8 Files / insertion points
 
