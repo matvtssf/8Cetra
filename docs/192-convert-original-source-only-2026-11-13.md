@@ -113,6 +113,33 @@ Which binaries, and what a broken build would show:
 marker-by-marker) and the canonical build/ctest above ran with it, so the follow-up commit carries the
 remaining files only.
 
+### 192.3.1 The packaged build — the binary the user runs
+
+`tools/package_dist.ps1` refused the shared `build-ui` tree correctly (another session edited the tree
+during the build: "the exe in build-ui is a mixture of two source states"), so the package was built from
+the **fixed pushed commit `7523d908`** in a checked-out worktree instead:
+
+```
+[1] launch + screenshot: exit 0
+[2] --selftest-edit on 901 The Special Pose!.minipsf: PASS
+[3] --selftest-ui: PASS
+[4] --locale en/ja --ui-strings: 344 of 344 resolved PASS
+[5] instrument catalogue from the package: [0] 000  Sine Wave Mid
+=== Zipping -> dist\8Cetra-7523d908-win64.zip  31.5 MB
+    SHA256 0027691E68EDE4B1AC0EF6DE29178122C8821641EF32505523C43897A09E25DE
+```
+
+And the SHIPPED `dist\8Cetra\8Cetra.exe` was measured directly:
+
+* `--selftest-mapping-matrix`: **456 pairs, 415 mapped, 18 same-system, 23 IT exceptions, 0 no-target-data,
+  323 convert-original passes, 0 convert failures, 0 failed → PASS**;
+* Xenogears → ff9 `--convert-original --export-psf`: source bank playing, `driver=ff9
+  form=self-contained`;
+* that exported file, reopened on the packaged exe: `bank="FF9 sample bank (21 channels, 13 programs)"` —
+  the XG bank's own samples, i.e. the reported "XG songs have FF9 samples" is measurably gone in the
+  shipped binary;
+* the packaged modal capture is **byte-identical** (sha256 `619d1779…f52f38`) to the screenshot above.
+
 ## 192.4 What this round does NOT claim
 
 * Convert Original still keeps *playback + file* for the writers listed in 192.1. ff8, n64 and the pending
