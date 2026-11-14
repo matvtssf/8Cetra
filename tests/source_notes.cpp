@@ -285,6 +285,80 @@ int main() {
     const std::size_t moved = transposeSourceNotes(sequence, -1, 12, &skipped);
     check(moved == 2 && skipped == 1, "transpose: a note that would leave the range is skipped and counted");
   }
+  // THE SUZUKI DIALECT (docs/134, docs/189 189.10.3): the note byte is durationIndex*14 + noteIndex, and the old AKAO
+  // law skipped everything below $80. These synthetic cases pin the dialect law without a fixture.
+  {
+    Sequence sequence;
+    sequence.ppqn = 48;
+    sequence.driver = SourceDriver::SuzukiSnes;
+    Track track;
+    track.voiceKind = akseq::codec::akao::VoiceKind::Melodic;
+    track.endTick = 48;
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "Note";
+    note.opcode = static_cast<std::uint8_t>(2 * 14 + 7);  // durationIndex 2, noteIndex 7
+    note.raw[0] = note.opcode;
+    note.key = 6 * 12 + 7;  // octave 6, index 7 = 79
+    note.tick = 0;
+    note.duration = 24;
+    note.deltaTime = 24;
+    track.events.push_back(note);
+    sequence.tracks = {track};
+    std::size_t skipped = 0;
+    const std::size_t moved = transposeSourceNotes(sequence, 0, 2, &skipped);
+    const Event& edited = sequence.tracks[0].events[0];
+    check(moved == 1 && skipped == 0,
+          "transpose suzuki: a melodic note below $80 moves (the AKAO law skipped it)");
+    check(edited.opcode == static_cast<std::uint8_t>(2 * 14 + 9) && edited.raw[0] == edited.opcode &&
+              edited.key == 6 * 12 + 9,
+          "transpose suzuki: the note INDEX moves inside its duration group and the key follows");
+  }
+  {
+    Sequence sequence;
+    sequence.ppqn = 48;
+    sequence.driver = SourceDriver::SuzukiSnes;
+    Track track;
+    track.voiceKind = akseq::codec::akao::VoiceKind::Melodic;
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "Note";
+    note.opcode = static_cast<std::uint8_t>(2 * 14 + 9);  // noteIndex 9
+    note.raw[0] = note.opcode;
+    note.key = 6 * 12 + 9;
+    note.duration = 24;
+    note.deltaTime = 24;
+    track.events.push_back(note);
+    sequence.tracks = {track};
+    std::size_t skipped = 0;
+    const std::size_t moved = transposeSourceNotes(sequence, 0, 6, &skipped);  // 9 + 6 > 11
+    check(moved == 0 && skipped == 1,
+          "transpose suzuki: a note crossing its octave boundary is skipped and counted, never guessed");
+    check(sequence.tracks[0].events[0].opcode == static_cast<std::uint8_t>(2 * 14 + 9) &&
+              sequence.tracks[0].events[0].key == 6 * 12 + 9,
+          "transpose suzuki: the skipped note is left exactly as it was");
+  }
+  {
+    Sequence sequence;
+    sequence.ppqn = 48;
+    sequence.driver = SourceDriver::SuzukiSnes;
+    Track track;
+    track.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "Percussion";
+    note.opcode = static_cast<std::uint8_t>(2 * 14 + 3);
+    note.raw[0] = note.opcode;
+    note.key = 60 + 3;  // the percussion key space is a fixed kit row
+    note.duration = 24;
+    note.deltaTime = 24;
+    track.events.push_back(note);
+    sequence.tracks = {track};
+    std::size_t skipped = 0;
+    const std::size_t moved = transposeSourceNotes(sequence, 0, 2, &skipped);
+    check(moved == 0 && skipped == 1,
+          "transpose suzuki: percussion notes are a fixed kit row and are skipped, counted");
+  }
 
   std::printf("source notes: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

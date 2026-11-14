@@ -501,6 +501,37 @@ std::size_t transposeSourceNotes(Sequence& sequence, int trackIndex, int semiton
         ++moved;
         continue;
       }
+      // THE SUZUKI DIALECT (docs/134, docs/189 189.10.3): a note byte is `durationIndex*14 + noteIndex`, where a
+      // MELODIC noteIndex is 0..11 and the absolute pitch is `octave*12 + noteIndex + transpose`. The AKAO law below
+      // (`opcode += semitones`, valid only for $80..$C5) skipped every Suzuki note below $80 and mis-shifted the rest.
+      // The model's `key` is the decoder's resolved absolute pitch, so the faithful edit is: shift the note INDEX inside
+      // its own duration group. A note that would cross the octave boundary would need an octave command that changes
+      // the meaning of every FOLLOWING note, so it is SKIPPED and counted rather than guessed (the gesture reports
+      // skipped notes). Percussion notes are a fixed per-index kit row and are skipped too.
+      if (sequence.driver == SourceDriver::SuzukiSnes) {
+        if (track.voiceKind == akseq::codec::akao::VoiceKind::Percussion) {
+          ++missed;
+          continue;
+        }
+        const int durationIndex = static_cast<int>(event.opcode) / 14;
+        const int noteIndex = static_cast<int>(event.opcode) % 14;
+        if (durationIndex == 13 || noteIndex >= 12) {
+          // The explicit-length group (durIndex 13) holds note/tie/rest with the SAME noteIndex, but raw index 12/13 are
+          // rest/tie, not pitched notes; only 0..11 are transposable.
+          ++missed;
+          continue;
+        }
+        const int shiftedIndex = noteIndex + semitones;
+        if (shiftedIndex < 0 || shiftedIndex > 11) {
+          ++missed;
+          continue;
+        }
+        event.opcode = static_cast<std::uint8_t>(durationIndex * 14 + shiftedIndex);
+        event.raw[0] = event.opcode;
+        event.key += semitones;
+        ++moved;
+        continue;
+      }
       const int opcode = static_cast<int>(event.opcode) + semitones;
       if (opcode < static_cast<int>(kLowestNoteOpcode) ||
           opcode > static_cast<int>(kHighestNoteOpcode)) {

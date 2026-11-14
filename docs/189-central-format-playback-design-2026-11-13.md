@@ -1443,9 +1443,13 @@ for a source-dialect encoder — measured: feeding it wrote 384 notes from a 188
 on real fixtures:** `sd3` → `exported=1 notes=49/49 first-key=59 (edited from 58) key-advanced=1`; `smrpg` →
 `exported=1 notes=188/188 first-key=60 (edited from 59) key-advanced=1`; **gate_song_info 114/114**. NAMED: hardware start
 behaviour is not oracle-verified here; loops are written UNROLLED; the base kit blocks and sample bank are kept; and a
-SEPARATE named defect found by this work: `edit::transposeSourceNotes` is AKAO-opcode-shaped (it skips Suzuki note bytes
-below `$80`), so the whole-song transpose GESTURE does not transpose a Suzuki document correctly — the writer proof edits
-the model directly plus `applyModelChange`, and the gesture gap is queued as its own fix. A CORE-LEVEL test now proves the
+SEPARATE defect found by this work, now FIXED: `edit::transposeSourceNotes` was AKAO-opcode-shaped (it skipped Suzuki note
+bytes below `$80`). It now has a SUZUKI DIALECT BRANCH (docs/134): a note byte is `durationIndex*14 + noteIndex`, so it
+shifts the note INDEX inside its own duration group and the `key` with it; a note whose index would cross the octave
+boundary needs an octave command that changes every FOLLOWING note, so it is SKIPPED AND COUNTED rather than guessed, and
+percussion notes (a fixed kit row) are skipped too. Verified by fixture-free synthetic unit tests in `source_notes`
+(40/40 checks: in-range +2 moves the byte and key, cross-boundary +6 is skipped untouched, percussion is skipped). The
+AKAO law remains for the other drivers; the writer proof still edits the model plus `applyModelChange`. A CORE-LEVEL test now proves the
 writer independently of the shell plumbing (`sd2_suzuki_export`: decode -> edit landed key -> `exportSuzukiSequence` -> PC
 equals the measured pattern + 9 -> re-decode -> note count preserved and the key advanced; both versions pass). One limit
 measured there and named: SMRPG `101 Happy Adventure` is TOO LARGE for the unrolled encoding (5094 bytes needed vs 4193
