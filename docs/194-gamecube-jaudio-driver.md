@@ -248,6 +248,12 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   the full CTest suite is **252/253 passed with only the documented pre-existing red `driver_fit`** (253
   tests; the 7 fixture-gated SKIPs are N64's and gc_codec's). Still to wire: the `gc` driver class/catalogue
   row + registration, the ISO disc loader, and the UI open route.
+- **Packaged** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at 7f3bc817 produced
+  `dist/8Cetra-7f3bc817-win64.zip` (SHA256
+  `ECE961AD5D5A482C2A4F149A79BDCC8932F534AE5ED6B27E45B5792D3828EEB9`, 63 files / 64.6 MB) with every
+  isolation check green: import audit, launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS,
+  `--ui-strings` 344/344 in en and ja, and the instrument catalogue.
+
 
 ## 194.9 Why there is no oracle here, and what replaces it
 
