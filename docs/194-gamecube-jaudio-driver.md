@@ -541,6 +541,14 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   97 / 8 / 84 / 1 / bank 13 23 / bank 11 0 (silent fallback for the drum kit's PS1 fallback) / bank 11 41),
   with sustained note lengths and distinct note colours. Shell: 2713/2713 notes resolve. This supersedes
   the 0605f7fb package from earlier the same day.
+- **SOLO/MUTE ON THE NATIVE ENGINE (2026-11-14, user: "I can't solo tracks").** The shell folds mute and
+  solo into one EFFECTIVE mute mask and gives it to the Player, but the native engine path (GcDspRenderer ->
+  SdspEngine) never received it, so S/M changed nothing under GC DSP. FIXED: `Renderer::setMutedTracks` is
+  part of the boundary (no-op for engines without a track model), SdspEngine skips note-ons of muted tracks
+  and releases voices that just became muted, SdspRenderer/GcDspRenderer forward it, and Playback pushes the
+  same mask to the active renderer (and after building one). Pinned in gc_engine: soloing track 1 renders
+  the SAME PCM as a track-1-only plan, and muting all tracks renders exact silence. This also covers mute,
+  since solo is expressed as mute-everything-else.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

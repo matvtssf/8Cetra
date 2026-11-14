@@ -34,6 +34,7 @@
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/hub_schedule.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -129,6 +130,11 @@ class SdspEngine {
   // KEY-OFF EVERY SOUNDING VOICE (docs/189 P3c-3 part 4): the renderer's ring-out tail. Each voice releases through
   // its own envelope (the hub's release law), so a pause/stop decays the music instead of cutting it dead.
   void releaseAll() noexcept;
+  // MUTE/SOLO: the shell's effective mask. A newly muted track's sounding voices are released and its future
+  // note-ons are skipped; unmuting lets the NEXT note start (a held note is not restarted, as on the Player).
+  void setMutedTracks(std::uint64_t mask) noexcept {
+    mutedTracks_.store(mask, std::memory_order_relaxed);
+  }
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept;
   // THE ECHO RETURN ENERGY the unit has emitted since configure()/reset() (sum of |L|+|R|). Verification access for the
   // preview, whose surfaces must show that the song's S-DSP echo is actually processing audio, not merely configured.
@@ -251,6 +257,12 @@ class SdspEngine {
   std::vector<std::vector<std::uint64_t>> vibratoFrames_;
   std::vector<std::size_t> nextVibrato_;
   std::vector<Voice> voices_;
+  std::atomic<std::uint64_t> mutedTracks_{0};
+  std::uint64_t muteMaskApplied_ = 0;
+  [[nodiscard]] bool isTrackMuted(int track) const noexcept {
+    return track >= 0 && track < 64 &&
+           (mutedTracks_.load(std::memory_order_relaxed) & (std::uint64_t{1} << track)) != 0;
+  }
   std::size_t nextNoteOn_ = 0;
   std::size_t nextNoteOff_ = 0;
   std::size_t nextControl_ = 0;

@@ -48,6 +48,9 @@ class Renderer {
   virtual void reset() noexcept = 0;
   // Key every sounding voice off: the renderer's ring-out, as the transport's pause/stop uses it.
   virtual void releaseAll() noexcept = 0;
+  // WHICH TRACKS ARE AUDIBLE (mute + solo folded by the shell into one mask). Tracks 0..63; engines without a
+  // track model may ignore it, but the ones that have one must not silently disagree with the mixer.
+  virtual void setMutedTracks(std::uint64_t mask) noexcept { (void)mask; }
   virtual void render(float* left, float* right, std::size_t frames) noexcept = 0;
 
   [[nodiscard]] virtual std::uint64_t frameAtTick(std::int32_t tick) const noexcept = 0;
@@ -67,6 +70,7 @@ class SdspRenderer final : public Renderer {
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
   void releaseAll() noexcept override;
+  void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;

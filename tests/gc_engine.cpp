@@ -159,6 +159,35 @@ int main() {
   }
   check(difference > 0.1, "two instruments render different PCM (the sample-id mapping is used)");
 
+  // MUTE/SOLO MUST REACH THE NATIVE ENGINE (user, 2026-11-14: "I can't solo tracks"). Solo is the shell's
+  // effective mask: every track but the soloed one is muted. The soloed track-1 render must equal a plan that only
+  // contains track 1, and muting all tracks must render silence.
+  renderer.reset();
+  renderer.setMutedTracks(~(std::uint64_t{1} << 1));  // solo track 1
+  std::vector<float> soloLeft(22050, 0.0f);
+  std::vector<float> soloRight(22050, 0.0f);
+  renderer.render(soloLeft.data(), soloRight.data(), soloLeft.size());
+  firstRenderer.reset();
+  std::vector<float> firstAgain(22050, 0.0f);
+  std::vector<float> firstAgainRight(22050, 0.0f);
+  firstRenderer.render(firstAgain.data(), firstAgainRight.data(), firstAgain.size());
+  double soloDifference = 0.0;
+  for (std::size_t i = 0; i < soloLeft.size(); ++i) {
+    soloDifference += std::abs(static_cast<double>(soloLeft[i]) - static_cast<double>(firstAgain[i]));
+  }
+  check(soloDifference < 0.001, "soloing track 1 renders the same PCM as a track-1-only plan");
+
+  renderer.reset();
+  renderer.setMutedTracks(~std::uint64_t{0});
+  std::vector<float> mutedLeft(11025, 0.0f);
+  std::vector<float> mutedRight(11025, 0.0f);
+  renderer.render(mutedLeft.data(), mutedRight.data(), mutedLeft.size());
+  double mutedEnergy = 0.0;
+  for (std::size_t i = 0; i < mutedLeft.size(); ++i) {
+    mutedEnergy += std::abs(mutedLeft[i]) + std::abs(mutedRight[i]);
+  }
+  check(mutedEnergy == 0.0, "muting every track renders silence on the GC engine");
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

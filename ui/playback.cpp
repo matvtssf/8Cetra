@@ -2966,6 +2966,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
+  if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3010,6 +3012,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->reverbPreset()) + " (measured SPU2 unit, core 0)";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
+  if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3055,6 +3059,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
+    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3096,6 +3101,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; no reverb bus (named)";
     sdspEngine_ = std::move(engine);
+    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3422,6 +3428,9 @@ bool Playback::looping() const { return player_ != nullptr && player_->looping()
 void Playback::setMutedMask(std::uint64_t mask) {
   mutedMask_ = mask;
   if (player_ != nullptr) player_->setMutedTracks(mask);
+  // THE NATIVE ENGINE PATH HAS ITS OWN VOICES. Solo/mute used to be a Player-only setting, so with GC DSP (or any
+  // native renderer) the S/M buttons changed nothing. Push the same effective mask to the renderer, if one exists.
+  if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mask);
 }
 
 void Playback::setTrackGain(int track, int gain) {

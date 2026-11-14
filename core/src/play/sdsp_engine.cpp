@@ -190,6 +190,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
+  muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
 
   // ---- the sample set: decode once, keep the loop the caller's DIR says ---------------------------------
   samples_.clear();
@@ -389,6 +390,7 @@ void SdspEngine::reset() noexcept {
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
+  muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
   renderedFrames_ = 0;
@@ -487,11 +489,27 @@ void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
 }
 
 void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
+  // A MASK CHANGE RELEASES THE TRACKS THAT JUST BECAME MUTED, once. Muting during a held note must stop it; an
+  // unmute must not restart it (the next note does that), which is the Player's own rule.
+  const std::uint64_t muteMask = mutedTracks_.load(std::memory_order_relaxed);
+  if (muteMask != muteMaskApplied_) {
+    for (Voice& voice : voices_) {
+      if (voice.active && voice.track >= 0 && voice.track < 64 &&
+          (muteMask & (std::uint64_t{1} << voice.track)) != 0) {
+        releaseNote(voice.noteId);
+      }
+    }
+    muteMaskApplied_ = muteMask;
+  }
   while (nextNoteOff_ < noteOffs_.size() && noteOffs_[nextNoteOff_].frame <= frameLimit) {
     releaseNote(noteOffs_[nextNoteOff_].noteId);
     ++nextNoteOff_;
   }
   while (nextNoteOn_ < noteOns_.size() && noteOns_[nextNoteOn_].frame <= frameLimit) {
+    if (isTrackMuted(noteOns_[nextNoteOn_].track)) {
+      ++nextNoteOn_;  // solo: a muted track spends no voice and starts no note
+      continue;
+    }
     startNote(noteOns_[nextNoteOn_]);
     ++nextNoteOn_;
   }
