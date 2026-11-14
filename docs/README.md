@@ -30,7 +30,7 @@ same change that creates it — an index that lags is worse than no index, becau
   export keeps the **byte-exact native snapshot** (verbatim-first). The EDITOR half is live via hub-backed
   views/undo/rack but not every gesture is hub-first yet. **Still named as not done:** the N64 RSP, software-mixer and
   native SPU2 renderers are not built (those descendants keep the named PS1 SPU fallback), and the Lufia adapter still
-  names the `$F6` detune lane and Lufia II LFO points as gaps (docs/189 §189.9/§189.14 say exactly what is and is not).
+  now projects the `$F6` detune and Lufia II vibrato LFO from measured laws (tremolo and the L1 buggy ADSR commands remain named; docs/189 §189.9/§189.14/§189.15 say exactly what is and is not).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).

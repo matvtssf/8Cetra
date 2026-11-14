@@ -9,6 +9,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <string>
 
@@ -62,6 +63,9 @@ void projectLevelLanes(const Sequence& sequence, std::size_t trackIndex, HubTrac
           track.controls.push_back(control);
           ++*levelPoints;
         }
+        break;
+      case edit::EffectKind::VibratoDepth:
+        // Projected from the raw L2 LFO commands with the MEASURED laws (see the vibrato report line); not a named gap.
         break;
       case edit::EffectKind::ReverbDepth:
         for (const edit::EffectPoint& point : lane.points) {
@@ -230,6 +234,9 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t envelopePoints = 0;
   std::size_t gainSkips = 0;
   std::size_t buggySkips = 0;
+  std::size_t detunedNotes = 0;
+  std::size_t vibratoPoints = 0;
+  std::size_t tremoloPoints = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -239,6 +246,32 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
+    // THE $F6 DETUNE OFFSET (docs/179 3.2; the law is the bridge's own, lufia_to_akao.cpp case 0xF6): the driver's pitch
+    // multiplier is `detune/0x80` in ratio (1200*log2(det/128) cents), with detune==0 meaning +12 semitones (2.0x).
+    // The hub carries absolute note pitches, so the offset is FOLDED INTO each following note's pitch. A mid-note retune
+    // of a still-sustained voice is not representable this way and is named in the report.
+    double detuneSemitones = 0.0;
+    std::size_t trackDetunedNotes = 0;
+    // THE LUFIA II LFO (docs/179 4.3; laws MEASURED with four controlled spcplay probes, see the report line): the
+    // driver has a 64 Hz half-sine LFO; `$F0` is the master depth, `$FF 16/$FF 18` the vibrato depth/rate and
+    // `$FF 15/$FF 17` the tremolo depth/rate. Measured: rateHz = rate/8 (16 -> 2.00 Hz, 8 -> 1.00 Hz); the pitch swing is
+    // linear in master*depth (96x64 -> 302 cents pp, halving either -> 143.7 cents pp), fitted here as master*depth/20.9
+    // (+-5%, stated). Tremolo has no hub volume-oscillation lane and is NAMED; the half-sine waveform is projected with
+    // shape 0 and named.
+    int lfoMasterDepth = 0;
+    int vibratoDepth = 0;
+    int vibratoRate = 0;
+    std::size_t trackVibratoPoints = 0;
+    const auto emitVibrato = [&](std::int32_t tick) {
+      if (vibratoDepth <= 0 || vibratoRate <= 0) return;
+      HubVibrato point;
+      point.tick = tick;
+      point.rateHz = static_cast<double>(vibratoRate) / 8.0;
+      point.depthCents = static_cast<double>(lfoMasterDepth) * static_cast<double>(vibratoDepth) / 20.9;
+      point.shape = 0;
+      track.vibratos.push_back(point);
+      ++trackVibratoPoints;
+    };
     for (const Event& event : source.events) {
       lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
       switch (event.category) {
@@ -247,7 +280,8 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           HubNote note;
           note.startTick = event.tick;
           note.durationTicks = std::max<std::int32_t>(1, event.duration);
-          note.pitch = static_cast<double>(event.key);
+          note.pitch = static_cast<double>(event.key) + detuneSemitones;
+          if (detuneSemitones != 0.0) ++trackDetunedNotes;
           note.velocity = 1.0;  // the Neverland stream has no per-note velocity in this model; stated in the report
           track.notes.push_back(note);
           ++notes;
@@ -268,7 +302,22 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           break;
         }
         case Category::Control: {
-          if (event.mnemonic != nullptr && std::string(event.mnemonic) == "prog") {
+          if (event.mnemonic != nullptr && std::string(event.mnemonic) == "lfo_depth") {
+            lfoMasterDepth = event.raw[1];
+            emitVibrato(event.tick);
+          } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "vib_depth") {
+            vibratoDepth = event.raw[1];
+            emitVibrato(event.tick);
+          } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "vib_rate") {
+            vibratoRate = event.raw[1];
+            emitVibrato(event.tick);
+          } else if (event.mnemonic != nullptr &&
+                     (std::string(event.mnemonic) == "trem_depth" || std::string(event.mnemonic) == "trem_rate")) {
+            ++tremoloPoints;
+          } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "detune") {
+            const std::uint8_t detune = event.raw[1];
+            detuneSemitones = (detune == 0) ? 12.0 : 12.0 * std::log2(static_cast<double>(detune) / 128.0);
+          } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "prog") {
             HubProgramChange change;
             change.tick = event.tick;
             change.program = static_cast<int>(event.raw[0]);
@@ -285,6 +334,10 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           break;
       }
     }
+    detunedNotes += trackDetunedNotes;
+    vibratoPoints += trackVibratoPoints;
+    std::stable_sort(track.vibratos.begin(), track.vibratos.end(),
+                     [](const HubVibrato& a, const HubVibrato& b) { return a.tick < b.tick; });
     projectLevelLanes(sequence, trackIndex, track, &levelPoints, &echoPoints, &namedLfoPoints);
     projectEnvelopeLane(sequence, trackIndex, track, bank, options.driverId == "lufia2", &envelopePoints,
                         &gainSkips, &buggySkips);
@@ -371,15 +424,28 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   result.report.push_back("lufia projection: " + std::to_string(envelopePoints) +
                           " envelope lane point(s) reconstructed from the ADSR1/ADSR2 bytes and the $FF ADSR commands "
                           "(S-DSP envelope simulated at 32 kHz; release fixed 8 ms)");
+  if (vibratoPoints > 0) {
+    result.report.push_back(
+        "lufia projection: " + std::to_string(vibratoPoints) +
+        " vibrato lane point(s) from the L2 LFO ($F0 master depth, $FF16 depth, $FF18 rate): rate = operand/8 Hz "
+        "(measured 16 -> 2.00 Hz, 8 -> 1.00 Hz) and peak-to-peak depth = master*depth/20.9 cents (linear product law "
+        "fitted from four spcplay probes, +-5%); the driver's half-sine waveform is projected with shape 0");
+  }
   if (ties > 0) {
     result.report.push_back("lufia projection: " + std::to_string(ties) +
                             " tie(s) folded into the preceding note's length");
   }
   result.report.push_back("lufia projection: the Neverland source has no per-note velocity; every hub note carries 1.0");
+  if (detunedNotes > 0) {
+    result.report.push_back("lufia projection: " + std::to_string(detunedNotes) +
+                            " note(s) carry the $F6 detune offset folded into their pitch (ratio = detune/0x80, "
+                            "1200*log2(det/128) cents; detune 0x00 = +12 semitones); a mid-note retune of a still-"
+                            "sustained voice is not represented by a note pitch and is named");
+  }
   result.report.push_back(
-      "lufia projection: NOT projected in this increment (named): the $F6 detune law as a level lane, and " +
-      std::to_string(namedLfoPoints) +
-      " Lufia II LFO lane point(s) (vibrato/tremolo have no measured hub-unit inverse here); " +
+      "lufia projection: NOT projected in this increment (named): " +
+      std::to_string(tremoloPoints) +
+      " Lufia II tremolo LFO point(s) (the hub has no volume-oscillation lane); " +
       std::to_string(buggySkips) + " L1 buggy ADSR command(s) and " + std::to_string(gainSkips) +
       " GAIN-mode envelope state(s) are skipped by name; the Lufia re-encoder writes edited exports from this "
       "projection's model (docs/189)");

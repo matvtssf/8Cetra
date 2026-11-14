@@ -1563,6 +1563,29 @@ options are kept below for the record:
    declared engine follows the session's own family in that case.
 Either route must land with the declared-vs-running surface telling the same story as the callback.
 
+
+### 189.15 The Lufia adapter''s last two named gaps are closed, from measured laws
+
+**`$F6` DETUNE (2026-11-15).** The pitch multiplier is the tree''s own bridge law (`lufia_to_akao.cpp` case `0xF6`):
+`ratio = detune/0x80`, i.e. `1200*log2(det/128)` cents, with `detune == 0` special-cased to **+12 semitones** (2.0x) - which
+reconciles docs/179''s "0x00 = 2.0x" with the measured probe values (`0x80`=0c, `0x88`=+105c arithmetic vs +107c measured,
+`0x40`=-1200c). The hub carries absolute pitches, so the projection FOLDS the offset into each following note''s pitch and
+NAMES the one thing that cannot be represented that way (a mid-note retune of a still-sustained voice). Proven
+fixture-free in `lufia_spc`: `0x88 -> +1.050 semitones`, `0x00 -> +12`, and the report line names the fold.
+
+**LUFIA II LFO -> HUB VIBRATO (2026-11-15).** The driver''s 64 Hz half-sine LFO was measured with FOUR controlled
+spcplay probes (each rendered through the oracle and analysed by a numpy autocorrelation tracker in
+`scratch/hub-rework/lufia-probes/analyze_lfo.py`): master depth 96 + vib depth 64 + rate 16 -> **302.1 cents p-p at
+~2.0 Hz**; rate 8 -> **~1.0 Hz**; half the vib depth -> **143.7 cents**; half the master depth -> **143.7 cents**. Laws:
+`rateHz = operand/8` (16 -> 2.00, 8 -> 1.00) and `peak-to-peak cents = master*vibDepth/20.9` (a linear product law fitted
+from the probes, +-5% stated). The projection emits `HubVibrato` points from `$F0`/`$FF16`/`$FF18`; the driver''s half-sine
+waveform is projected with shape 0 and NAMED, and **tremolo** is NAMED (the hub has no volume-oscillation lane). Proven
+fixture-free in `lufia_spc`: rate 2.00 Hz, depth 294.0 cents p-p (96*64/20.9), law line named.
+
+**Verification at this increment:** `gate_song_info` **118/118**, `lufia_spc` PASSES (synthetic + every corpus family),
+`unit_known_answers` PASSES. Remaining named for this family: tremolo LFO, L1''s documented-buggy `$0D/$0E` ADSR commands
+and GAIN-mode envelopes (all counted in the report, never silent).
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

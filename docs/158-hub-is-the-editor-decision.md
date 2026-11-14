@@ -401,6 +401,8 @@ re-decoded in tests, while every UNEDITED same-driver export keeps the byte-exac
 The editor's hub carrier is filled by the common open/edit funnel (gate-asserted per family), the planner's fidelity
 ledger is computed for every open session, and the `hub` row on Song Info names every gap. **What is NOT done, named:**
 the N64 RSP, software-mixer and native SPU2 renderers are not built, so those descendants still run the named PS1 SPU
-fallback (never a silent relabel); the Lufia adapter still names two gaps (`$F6` detune as a level lane, Lufia II LFO
-points); and not every editor gesture is hub-first yet. This paragraph exists so a reader of §158.9 cannot mistake the
+fallback (never a silent relabel); the Lufia adapter's `$F6` detune and Lufia II vibrato LFO are now PROJECTED from measured laws
+(detune folded into note pitches; vibrato rate = operand/8 Hz, depth = master*depth/20.9 cents p-p from four spcplay
+probes), leaving only tremolo LFO, L1's buggy ADSR commands and GAIN-mode envelopes named for that family; and not every
+editor gesture is hub-first yet. This paragraph exists so a reader of §158.9 cannot mistake the
 destination for the shipped state — and cannot mistake the shipped state for more than it is.

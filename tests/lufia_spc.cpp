@@ -1,6 +1,8 @@
 #include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/lufia_spc_encode.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/lufia_projection.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/target_effects.h"
@@ -9,6 +11,7 @@
 #include "akseq/play/player.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
@@ -833,6 +836,133 @@ int main() {
       std::printf("PASS: %s writer (unedited byte-identical, edited notes %zu->%zu, PC=$%04X)\n", driverId,
                   notesBefore, notesAfter, decoded.value.probe.loadSongAram);
     }
+  }
+
+  // ---- THE L2 LFO VIBRATO PROJECTION (fixture-free): the measured laws from four controlled spcplay probes ----
+  // rate = operand/8 Hz (16 -> 2.00 Hz, 8 -> 1.00 Hz) and peak-to-peak depth = master*depth/20.9 cents (linear product
+  // law, +-5%, named in the report). Tremolo has no hub volume-oscillation lane and is named, not silent.
+  {
+    using namespace akseq::codec::snes;
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    Sequence sequence;
+    sequence.driver = SourceDriver::LufiaSnes;
+    sequence.ppqn = 48;
+    Track track;
+    const auto control = [](const char* mnemonic, std::uint8_t a, std::uint8_t b) {
+      Event event;
+      event.category = Category::Control;
+      event.mnemonic = mnemonic;
+      event.raw = {a, b, 0};
+      return event;
+    };
+    track.events.push_back(control("lfo_depth", 0, 96));    // $F0 master depth
+    track.events.push_back(control("vib_depth", 0x16, 64)); // $FF 16 vibrato depth
+    track.events.push_back(control("vib_rate", 0x18, 16));  // $FF 18 vibrato rate
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "note";
+    note.key = 60;
+    note.duration = 10;
+    note.tick = 0;
+    track.events.push_back(note);
+    track.endTick = 10;
+    sequence.tracks.push_back(track);
+    akseq::hub::LufiaProjectionOptions options;
+    options.driverId = "lufia2";
+    const akseq::hub::LufiaProjectionResult result =
+        akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+    const bool named = [&result] {
+      for (const std::string& line : result.report) {
+        if (line.find("vibrato lane point(s) from the L2 LFO") != std::string::npos) return true;
+      }
+      return false;
+    }();
+    const bool ok = !result.score.tracks.empty() && !result.score.tracks[0].vibratos.empty() && named &&
+                    std::abs(result.score.tracks[0].vibratos.back().rateHz - 2.0) < 1e-9 &&
+                    std::abs(result.score.tracks[0].vibratos.back().depthCents - (96.0 * 64.0 / 20.9)) < 1e-9;
+    if (!ok) {
+      std::fprintf(stderr,
+                   "FAIL: the L2 LFO projection is wrong (points=%zu named=%d rate=%.6f depth=%.6f)\n",
+                   result.score.tracks.empty() ? 0 : result.score.tracks[0].vibratos.size(), named ? 1 : 0,
+                   result.score.tracks.empty() || result.score.tracks[0].vibratos.empty()
+                       ? 0.0
+                       : result.score.tracks[0].vibratos.back().rateHz,
+                   result.score.tracks.empty() || result.score.tracks[0].vibratos.empty()
+                       ? 0.0
+                       : result.score.tracks[0].vibratos.back().depthCents);
+      return 1;
+    }
+    std::printf("PASS: L2 LFO vibrato projected (rate %.2f Hz, depth %.1f cents p-p, law named)\n",
+                result.score.tracks[0].vibratos.back().rateHz,
+                result.score.tracks[0].vibratos.back().depthCents);
+  }
+
+  // ---- THE $F6 DETUNE FOLD (fixture-free, docs/179 3.2 + lufia_to_akao.cpp case 0xF6) ----
+  // The driver's pitch multiplier is `detune/0x80` in ratio (1200*log2(det/128) cents), and detune==0 means +12
+  // semitones (2.0x). The hub projection folds that offset into each FOLLOWING note's pitch; the corpus fixtures may
+  // carry no `$F6` at all, so this synthetic case is what proves the projection.
+  {
+    using namespace akseq::codec::snes;
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    const auto project = [](std::uint8_t detune, double* pitch, bool* named) {
+      Sequence sequence;
+      sequence.driver = SourceDriver::LufiaSnes;
+      sequence.ppqn = 48;
+      Track track;
+      Event detuneEvent;
+      detuneEvent.category = Category::Control;
+      detuneEvent.mnemonic = "detune";
+      detuneEvent.opcode = 0xF6;
+      detuneEvent.raw = {0, detune, 0};
+      track.events.push_back(detuneEvent);
+      Event note;
+      note.category = Category::Note;
+      note.mnemonic = "note";
+      note.opcode = 60;
+      note.key = 60;
+      note.duration = 10;
+      note.tick = 0;
+      note.raw = {10, 10, 100};
+      track.events.push_back(note);
+      track.endTick = 10;
+      sequence.tracks.push_back(track);
+      akseq::hub::LufiaProjectionOptions options;
+      options.driverId = "lufia2";
+      const akseq::hub::LufiaProjectionResult result =
+          akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+      *pitch = result.score.tracks.empty() || result.score.tracks[0].notes.empty()
+                   ? -999.0
+                   : result.score.tracks[0].notes[0].pitch;
+      *named = false;
+      for (const std::string& line : result.report) {
+        if (line.find("detune offset folded") != std::string::npos) *named = true;
+      }
+    };
+    double pitch88 = 0.0;
+    double pitchZero = 0.0;
+    bool named88 = false;
+    bool namedZero = false;
+    project(0x88, &pitch88, &named88);
+    project(0x00, &pitchZero, &namedZero);
+    const double expected88 = 60.0 + 12.0 * std::log2(136.0 / 128.0);
+    if (!named88 || !namedZero || std::abs(pitch88 - expected88) > 1e-6 ||
+        std::abs(pitchZero - 72.0) > 1e-6) {
+      std::fprintf(stderr,
+                   "FAIL: the $F6 detune fold is wrong (0x88 -> %.6f semitones, want %.6f; 0x00 -> %.6f, want 12; "
+                   "named=%d/%d)\n",
+                   pitch88, expected88, pitchZero - 60.0, named88 ? 1 : 0, namedZero ? 1 : 0);
+      return 1;
+    }
+    std::printf("PASS: $F6 detune folded (0x88 -> %.3f semitones, 0x00 -> +12, report names it)\n",
+                pitch88 - 60.0);
   }
 
   std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
