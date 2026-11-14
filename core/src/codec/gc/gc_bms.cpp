@@ -15,6 +15,10 @@ constexpr std::uint8_t kVariable = 0xFF;
 struct SegmentStart {
   std::uint32_t offset = 0;
   std::uint8_t track = kRootTrackId;
+  // THE TICK THIS SEGMENT STARTS AT (2026-11-14). A track opened from the root starts at the tick the
+  // openTrack ran; a jump target starts at the tick the jump ran. Without this the decoder accumulated
+  // one clock across every track and reported the sum as the song's length.
+  std::uint64_t tick = 0;
 };
 
 [[nodiscard]] std::uint16_t readBe16(std::span<const std::uint8_t> data, std::size_t at) {
@@ -167,9 +171,9 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
   GcBmsSequence sequence;
   std::vector<bool> visited(bytes.size(), false);
   std::vector<SegmentStart> worklist;
-  worklist.push_back({.offset = 0, .track = kRootTrackId});
+  worklist.push_back({.offset = 0, .track = kRootTrackId, .tick = 0});
   std::uint32_t steps = 0;
-  std::uint64_t tick = 0;
+  std::uint64_t tick = 0;  // the current segment's clock
   const auto recordCommand = [&](std::uint32_t at, std::uint8_t track, std::uint8_t opcode,
                                  std::span<const std::uint8_t> operands) {
     GcBmsCommand command;
@@ -188,6 +192,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
     if (segment.offset >= bytes.size() || visited[segment.offset]) continue;
     visited[segment.offset] = true;
     std::size_t pc = segment.offset;
+    tick = segment.tick;  // this segment's own clock
     while (true) {
       if (++steps > options.maxSteps) {
         return {.error = {.code = Code::EventLimit,
@@ -264,7 +269,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         pc += 4;
         recordCommand(at, segment.track, opcode, operands);
         sequence.tracks.push_back({.id = trackId, .start = address});
-        worklist.push_back({.offset = address, .track = trackId});
+        worklist.push_back({.offset = address, .track = trackId, .tick = tick});
         continue;
       }
       if (opcode == 0xC3) {  // call
@@ -275,7 +280,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         const std::uint32_t address = readBe24(bytes, pc);
         pc += 3;
         recordCommand(at, segment.track, opcode, operands);
-        worklist.push_back({.offset = address, .track = segment.track});
+        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
         continue;
       }
       if (opcode == 0xC4 || opcode == 0xC8) {  // conditional call/jump: flags + address
@@ -292,7 +297,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
           sequence.loopEndOffset = at;
           sequence.loopEndTick = tick;
         }
-        worklist.push_back({.offset = address, .track = segment.track});
+        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
         continue;
       }
       if (opcode == 0xC7) {  // jump
@@ -309,7 +314,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
           sequence.loopEndOffset = at;
           sequence.loopEndTick = tick;
         }
-        worklist.push_back({.offset = address, .track = segment.track});
+        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
         break;
       }
       if (opcode == 0xC5 || opcode == 0xC6) {  // return / return-conditional end this segment

@@ -283,6 +283,7 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.nesRomOption) ||
                         parser.isSet(opts.n64RomOption) ||
                         parser.isSet(opts.n64TestOption) ||
+                        parser.isSet(opts.gcSetOption) ||
                         parser.isSet(opts.songTabsOption) ||
                         parser.isSet(opts.isoOption) ||
                         parser.isSet(opts.nesSfxOption) ||
@@ -351,6 +352,25 @@ int main(int argc, char** argv) {
       std::printf("nes-sfx: opened sound effect %d\n", effectIndex);
       std::fflush(stdout);
     }
+  }
+
+  if (parser.isSet(opts.gcSetOption)) {
+    // THE GAMECUBE / WII JAUDIO OPEN ROUTE, END TO END (docs/194/195). One call runs the shipping path:
+    // assemble the GCJ1 set (an extracted tree) or read a `.gcset`, list the `gc` driver's catalogue,
+    // import the chosen document hub-first, adopt it (the funnel adopts the driver's hubScore) and load
+    // it into the Player through the declared-GC-DSP / running-PS1-SPU fallback. `-1` asks when the set
+    // offers more than one song; a headless run has suppressions on, so a script must pass --gc-song.
+    const int index = parser.isSet(opts.gcSongOption) ? parser.value(opts.gcSongOption).toInt() : -1;
+    QString gcError;
+    if (!window.openGcFileForCheck(akseq::ui::songPath(parser.value(opts.gcSetOption)), index, &gcError)) {
+      std::fprintf(stderr, "--gc-set: %s\n", gcError.toUtf8().constData());
+      return 1;
+    }
+    std::printf("gc-set: %s -> driver gc, song %d of %zu\n",
+                parser.value(opts.gcSetOption).toUtf8().constData(), window.gcActiveSongIndex(),
+                window.gcSongTitles().size());
+    for (const std::string& line : window.gcImportReport()) std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
   }
 
   if (parser.isSet(opts.n64RomOption)) {

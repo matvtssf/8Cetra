@@ -50,6 +50,10 @@ struct CommandLineOptions {
   QCommandLineOption n64RomOption{QStringLiteral("uninitialised")};
   QCommandLineOption n64SongOption{QStringLiteral("uninitialised")};
   QCommandLineOption n64TestOption{QStringLiteral("uninitialised")};
+  // THE GAMECUBE / WII JAUDIO OPEN ROUTE (2026-11-14, docs/194/195): the loader-built GCJ1 set image or
+  // an extracted GameCube tree, plus the member index. Same shipping body the Open picker calls.
+  QCommandLineOption gcSetOption{QStringLiteral("uninitialised")};
+  QCommandLineOption gcSongOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

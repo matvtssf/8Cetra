@@ -138,8 +138,10 @@ int main() {
     sourceEncoding = sourceEncoding && sample.encoding == "gc_adpcm4";
   }
   check(sourceEncoding, "every hub sample keeps the gc_adpcm4 source encoding");
-  check(imported.value.sequence.tracks.empty(),
-        "the canonical AKAO model is empty: the family is hub-first (the report says so)");
+  check(!imported.value.sequence.tracks.empty(),
+        "the display model carries the projected tracks for the editor views");
+  check(!imported.value.bank.empty(),
+        "the declared-GC-DSP / running-PS1-SPU fallback bank was baked from the source-encoded samples");
 
   // THE FUNNEL MUST ADOPT, NOT RE-PROJECT.
   const std::size_t tracksBefore = imported.value.hubScore.tracks.size();

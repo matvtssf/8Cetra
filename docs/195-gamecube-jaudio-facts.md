@@ -130,6 +130,15 @@ the named PSX fallback (docs/189 D189-6), (b) two TP documents still fail by nam
 opcodes, and (c) the GC envelopes/modulation laws are `[?]` and must be reported as not projected. `Future`
 is the kit's answer for exactly this state; it becomes `Current` when a receipt (S-05) can be filled.
 
+**Updated 2026-11-14 (in-app playback):** the row stays `Future` because (a) and (c) are still true, but the
+format is now PLAYABLE in the app through the declared GC DSP / running PS1 SPU fallback: Open > Folder on an
+extracted GameCube tree (or File > a `.gcset`) lists the set's own documents and loads one; the Collector's
+Edition shell `zeldamain.bms` loads as 4 tracks / 2,733 notes with its 6 baked PSX articulations and the MCP
+`akseq_render` seam recorded audible audio (8 s, peaks 4,126, RMS 187.5). Twilight Princess imports 166/168.
+The BMS tick model was corrected on the way (one clock per segment; the bug had inflated a 4-track song's
+length by its track count). Open correctness items: the tempo map is one default 120 point, the display model
+carries no loop markers yet, the ISO/RVZ loaders are not wired, and the WW demo JAI v1 bank is unsupported.
+
 `[GATE]` planned: `gc_codec`/`gc_container` synthetic tests; catalogue-row decode test. `[RECEIPT]`:
 census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 

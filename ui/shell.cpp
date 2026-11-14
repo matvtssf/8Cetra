@@ -25,7 +25,8 @@
 #include "midi_import_dialog.h"  // the MIDI import optimization modal, photographed by --shot-dialog midiimport
 #include "akseq/midi/midi_import.h"
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
-#include "n64_preview.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
+#include "n64_preview.h"
+#include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
@@ -168,6 +169,7 @@
 #include <QScreen>
 #include <QFileInfo>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QHBoxLayout>
 #include <QDoubleValidator>
 #include <QFont>
@@ -8653,6 +8655,40 @@ void MainWindow::onFileOpenRequested() {
     // directory, so EVERY folder (FF7PSF included) went to the N64 loader and stopped opening (regression
     // 2026-11-10, user: "did you break folder loading for other songs now?").
     const std::filesystem::path chosenDirectory = akseq::ui::songPath(chosen);
+    // A GAMECUBE TREE OPENS THROUGH THE GC ROUTE (docs/194/195): the family's input is a loader-built set
+    // image, so the tree is assembled into a GCJ1 set, its `gc` catalogue listed, and the chosen document is
+    // imported hub-first. The predicate is deliberately narrow (`.baa` / `.bms` / seq-named `.arc`), so PSF
+    // and SPC folders are untouched (the 2026-11-10 lesson: a too-wide folder predicate swallowed every
+    // folder).
+    bool looksLikeGcAudio = false;
+    {
+      std::error_code gcEc;
+      if (std::filesystem::is_directory(chosenDirectory, gcEc)) {
+        for (std::filesystem::recursive_directory_iterator it(chosenDirectory, gcEc), end;
+             it != end && !gcEc; it.increment(gcEc)) {
+          if (it.depth() > 3) {
+            it.disable_recursion_pending();
+            continue;
+          }
+          if (!it->is_regular_file(gcEc)) continue;
+          std::string fileName = it->path().filename().string();
+          std::transform(fileName.begin(), fileName.end(), fileName.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (fileName.size() > 4 &&
+              (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
+               fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
+               (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
+                fileName.find("seq") != std::string::npos))) {
+            looksLikeGcAudio = true;
+            break;
+          }
+        }
+      }
+    }
+    if (looksLikeGcAudio) {
+      openGcSource(chosenDirectory, -1, nullptr);
+      return;
+    }
     if (akseq::ui::isN64SourceFolder(chosenDirectory)) {
       openN64Rom(chosenDirectory);
       return;
@@ -8757,6 +8793,9 @@ void MainWindow::onFileOpenRequested() {
         // first-class source beside a cartridge, so it gets its own row in the picker rather than hiding
         // behind "All files". The loader decides by content; the extension only routes.
         uiText("io.filter.isoImage"),  // *.iso *.bin *.cue *.img
+        // THE GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle, one file
+        // for a whole disc's sequenced songs. An extracted tree opens through the Folder card.
+        uiText("io.filter.gcSet"),     // *.gcset
         // THE IMPULSE TRACKER MODULES (docs/138): one row of their own because they are a song family the
         // card opens; the description is the driver catalogue's own localized title, so no new locale key is
         // invented for it and the row cannot drift from the driver's name.
@@ -8833,6 +8872,10 @@ void MainWindow::onFileOpenRequested() {
       // and the adoption body shared with `--import-midi` lands the model. Cancel and decode failures
       // report through the same sentences the modal always used.
       importMidiFromOpen(chosen);
+    } else if (extension == ".gcset") {
+      // A GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle the `gc` driver
+      // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.
+      openGcSource(chosenPath, -1, nullptr);
     } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
                extension == ".img") {
       // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
@@ -21212,6 +21255,175 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   // a row lands on the Sequencer the way every other source's first load does — the no-song body is replaced
   // through `updateLoadedState` — and the Songs tab is there when the user visits it (`previewPlaySong`'s N64
   // branch makes every row audible).
+}
+
+bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSong, QString* error) {
+  if (error != nullptr) error->clear();
+  gcSetBytes_.clear();
+  gcSongTitles_.clear();
+  gcImportReport_.clear();
+  gcSourcePath_ = path;
+  std::vector<std::uint8_t> bytes;
+  if (std::filesystem::is_directory(path)) {
+    auto built = akseq::codec::gc::buildSetFromDirectory(path);
+    if (!built.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(built.error.detail);
+      return false;
+    }
+    auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+    if (!serialised.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
+      return false;
+    }
+    bytes = std::move(serialised.value);
+  } else {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      if (error != nullptr) *error = QString::fromStdString("cannot open " + path.string());
+      return false;
+    }
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (bytes.size() < 12 || bytes[0] != 'G' || bytes[1] != 'C' || bytes[2] != 'J' || bytes[3] != '1') {
+      if (error != nullptr) {
+        *error = QStringLiteral("not a GameCube JAudio set image (the GCJ1 magic is missing)");
+      }
+      return false;
+    }
+  }
+  gcSetBytes_ = std::move(bytes);
+  const akseq::driver::InputDriver* gcDriver = nullptr;
+  for (const akseq::driver::InputDriver* driver : akseq::driver::inputDrivers()) {
+    if (driver->id() == "gc") gcDriver = driver;
+  }
+  if (gcDriver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("the gc input driver is not registered in this build");
+    return false;
+  }
+  akseq::driver::InputBytes input;
+  input.kind = akseq::driver::InputKind::SetImage;
+  input.image = gcSetBytes_;
+  auto catalogue = gcDriver->list(input);
+  if (!catalogue.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(catalogue.error.detail);
+    return false;
+  }
+  for (const akseq::collection::CatalogSong& row : catalogue.value.music) gcSongTitles_.push_back(row.title);
+  int slot = requestedSong;
+  if (slot < 0) {
+    if (gcSongTitles_.empty()) {
+      if (error != nullptr) *error = QStringLiteral("the set lists no songs");
+      return false;
+    }
+    if (gcSongTitles_.size() == 1) {
+      slot = 0;
+    } else {
+      QStringList items;
+      items.reserve(static_cast<int>(gcSongTitles_.size()));
+      for (const std::string& title : gcSongTitles_) items << QString::fromStdString(title);
+      bool accepted = false;
+      const QString chosen = QInputDialog::getItem(this, uiText("open.gc.title"), uiText("open.gc.song"),
+                                                   items, 0, false, &accepted);
+      if (!accepted) return false;
+      slot = static_cast<int>(items.indexOf(chosen));
+    }
+  }
+  if (slot < 0 || slot >= static_cast<int>(gcSongTitles_.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("song index %1 is outside the set's %2 document(s)")
+                   .arg(slot)
+                   .arg(static_cast<int>(gcSongTitles_.size()));
+    }
+    return false;
+  }
+  akseq::driver::ImportOptions options;
+  options.sourceSlot = slot;
+  auto imported = gcDriver->read(input, options);
+  if (!imported.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(imported.error.detail);
+    return false;
+  }
+  const std::string provenance = "gc: " + path.string();
+  return loadGcImportedSong(std::move(imported.value), gcSongTitles_[static_cast<std::size_t>(slot)],
+                            provenance, slot, error);
+}
+
+bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
+                                    std::string provenance, int songIndex, QString* error) {
+  if (imported.sequence.tracks.empty()) {
+    if (error != nullptr) *error = QStringLiteral("the GameCube import produced no display tracks");
+    return false;
+  }
+  // THE HUB IS AUTHORITATIVE: the driver filled `hubScore` itself and the funnel adopts it (docs/189
+  // D189-1/D189-2). The shell then hands the SAME score to the Player for this load, which is the hub
+  // override the playback contract already provides (`setHubOverrideForNextLoad`).
+  (void)akseq::driver::attachHubProjection(imported, provenance);
+  sessionHubScore_ = imported.hubScore;
+  sessionHubAttempted_ = imported.hubProjectionAttempted;
+  sessionHubReport_ = imported.hubReport;
+  playback_.setHubOverrideForNextLoad(imported.hubScore);
+
+  clearVelocityExtension();
+  flattened_.clear();
+  seq_ = std::move(imported.sequence);
+  songPath_ = akseq::ui::pathText(gcSourcePath_);
+  songDisplayTitle_ = std::move(displayTitle);
+  if (gcSourcePath_.has_parent_path()) songFolder_ = gcSourcePath_.parent_path();
+  songFolderFilePath_ = songPath_;
+  driverId_ = imported.sourceDriverId.empty() ? std::string("gc") : imported.sourceDriverId;
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  const bool builtBank = !imported.bank.empty();
+  if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
+  const std::string bankLabel = imported.bankLabel;
+  std::vector<std::uint8_t> noImage;
+  std::string loadError;
+  if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
+                      /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
+                      /*n64ReverbSystem=*/0, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr)) {
+    if (error != nullptr) {
+      *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
+    }
+    return false;
+  }
+  velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
+      std::move(imported.instrumentModel));
+  playback_.setNoteVelocities(velocities_);
+  undo_.reset(seq_, *velocities_);
+  isNewSong_ = false;
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  playheadTick_ = 0;
+  lastTick_ = 0;
+  hexSequenceMatchesImage_ = false;
+  snesBankDetail_.clear();
+  replaceSnesBank_ = false;
+  gcActiveSongIndex_ = songIndex;
+
+  gcImportReport_.clear();
+  gcImportReport_.push_back("source: " + std::move(provenance));
+  if (!imported.versionText.empty()) gcImportReport_.push_back("version: " + imported.versionText);
+  gcImportReport_.push_back("bank: " + (builtBank ? (bankLabel.empty() ? std::string("built (unnamed)") : bankLabel)
+                                                 : std::string("EMPTY (named in the report)")));
+  for (const std::string& line : imported.report) gcImportReport_.push_back(line);
+  for (const std::string& line : imported.hubReport) gcImportReport_.push_back(line);
+
+  refreshEditActions();
+  refreshFromModel();
+  refreshSongListPane();
+  updateLoadedState();
+  // THE STATUS BAR FOLLOWS THE LOAD (the CLI route bypasses the status sentence the picker shows, and the
+  // screenshot check caught the stale launch message still sitting there).
+  statusBar()->showMessage(
+      uiText("status.gc.loaded", {{"title", songDisplayTitle_},
+                                  {"engine", "PS1 SPU fallback (GC DSP declared)"}}),
+      8000);
+  return true;
+}
+
+bool MainWindow::openGcFileForCheck(const std::filesystem::path& path, int songIndex, QString* error) {
+  return openGcSource(path, songIndex, error);
 }
 
 // THE ONE ADOPTION BODY (docs/167 §167.7 rule 2: a sound effect and a song are the SAME document type). The

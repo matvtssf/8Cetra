@@ -263,6 +263,21 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   catalogue = 168 named rows; `zeldasong.bms` through the driver = 2 tracks / 328 source-encoded samples,
   hub JSON round-trip; bank-less sets (the WW demo's JAI v1 container) refused by name. Still missing for a
   user-visible open: the UI route (folder/ISO/`.gcset` dialog and song list) and the ISO disc loader.
+- **In-app open route + AUDIBLE PLAYBACK** (2026-11-14): the Open > Folder card detects a GameCube tree
+  (`.baa` / `.bms` / seq-named `.arc`), the File card accepts a `.gcset`, and `--gc-set <path> [--gc-song N]`
+  drives the same `openGcSource` body headlessly. Measured in `build-ui/ui/akseq-qt.exe`: the Collector's
+  Edition extraction loads `zeldamain.bms` (4 tracks / 2,733 notes; bank line "GC DSP declared; PS1 SPU
+  fallback bake (6 articulation(s))"), the hub carrier is adopted, and the MCP `akseq_render` seam produced
+  a real recording (8 s, peaks 4,126, RMS 187.5 - not silence) through the PS1 SPU fallback; the screenshot
+  shows the 4 GC tracks and the note content. `--ui-strings` PASS in en and ja.
+- **BMS tick-model defect, found by that playback and fixed**: the decoder kept ONE clock across every
+  segment/track, so a 4-track song reported the sum of its tracks as its length (shell `zeldamain` reported
+  301,342 ticks / 1,255 s; first notes were minutes in, so the render was silent). `SegmentStart` now carries
+  the tick it starts at, each segment advances its own clock, and every branch captures it; the same song now
+  reports 45,481 ticks / 189.5 s at the projected 120 BPM and renders. OPEN: the tempo projection has one
+  point (default 120) - a real tempo command/tempo map is still to be measured - and the shell's loop state
+  shows none although the hub projects 0..32767 (the display model has no loop markers yet); those are the
+  next correctness items, not playback blockers.
 - **Packaged** (2026-11-14): `tools/package_dist.ps1 -BuildDir build-ui` at 7f3bc817 produced
   `dist/8Cetra-7f3bc817-win64.zip` (SHA256
   `ECE961AD5D5A482C2A4F149A79BDCC8932F534AE5ED6B27E45B5792D3828EEB9`, 63 files / 64.6 MB) with every

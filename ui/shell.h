@@ -894,6 +894,17 @@ class MainWindow : public QMainWindow {
   void openN64Rom(const std::filesystem::path& romOrSetPath);
   bool openN64Song(int songIndex, QString* error = nullptr);
   bool openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
+  // ---- GAMECUBE / WII JAUDIO (2026-11-14, docs/194/195) --------------------------------------------
+  // The family's whole input is a loader-built `GCJ1` set image (the N64 SetImage precedent). The Open picker
+  // accepts an extracted GameCube tree or a `.gcset` file; this route builds/serialises the set, lists the
+  // registered `gc` driver's catalogue (the set's own document names), imports the chosen member hub-first
+  // (the funnel adopts the driver's hubScore) and plays it through the declared GC DSP / running PS1 SPU
+  // fallback, with the source-encoded samples baked to PSX ADPCM for that fallback. The `ForCheck` twin runs
+  // the SAME body and returns the outcome instead of a status message (AGENTS.md section 5's wiring rule).
+  bool openGcFileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
+  [[nodiscard]] int gcActiveSongIndex() const { return gcActiveSongIndex_; }
+  [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
+  [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to
   // the same `ImportedSong` a song does, so the session cannot tell them apart). `sfxIndex` is the row's
   // position in `n64SfxRows_`; the decode itself is N7b's `decodeN64SoundEffect`.
@@ -2222,6 +2233,18 @@ class MainWindow : public QMainWindow {
   std::string n64AbiName_;
   int activeN64SongIndex_ = -1;
   int activeN64SfxRow_ = -1;
+
+  // ---- THE GAMECUBE / WII SOURCE (docs/194/195) -------------------------------------------------------
+  // `gcSetBytes_` is the serialised GCJ1 set the `gc` driver reads; `gcSongTitles_` is its catalogue in the
+  // driver's order; `gcActiveSongIndex_` is the document the session imported.
+  bool openGcSource(const std::filesystem::path& path, int requestedSong, QString* error);
+  bool loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
+                          std::string provenance, int songIndex, QString* error);
+  std::vector<std::uint8_t> gcSetBytes_;
+  std::vector<std::string> gcSongTitles_;
+  std::filesystem::path gcSourcePath_;
+  int gcActiveSongIndex_ = -1;
+  std::vector<std::string> gcImportReport_;
   // HOW MANY TIMES THE N64 OPEN BODY ASKED FOR THE SONG-LIST PICKER. The modal itself cannot run in a
   // headless check run (it would block the run), so `openN64Rom` records the request before the
   // suppression test and `--selftest-n64` asserts the count: a shipped path that forgot the picker fails

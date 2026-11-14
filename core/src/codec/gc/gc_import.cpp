@@ -219,6 +219,35 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     score.timing.lengthTicks = std::max(score.timing.lengthTicks, track.endTick);
   }
 
+  // THE DISPLAY MODEL (gc_import.h): the editor views draw the CANONICAL model, and this family has no
+  // AKAO-shaped source stream, so it is built from the projected notes. Playback reads `score`; these events
+  // exist only so the roll/lanes have something true to draw, and the report says so.
+  result.sequence.ppqn = score.timing.ticksPerQuarter;
+  if (!score.tracks.empty()) {
+    const std::size_t bits = std::min<std::size_t>(score.tracks.size(), 63);
+    result.sequence.trackBits = (1ull << bits) - 1;
+  }
+  result.sequence.length = 0;  // image-less model: no byte length to state
+  for (const hub::HubTrack& hubTrack : score.tracks) {
+    codec::akao::Track track;
+    track.offset = static_cast<std::uint32_t>(hubTrack.id);
+    track.endTick = hubTrack.endTick;
+    for (const hub::HubNote& hubNote : hubTrack.notes) {
+      codec::akao::Event event;
+      event.offset = static_cast<std::uint32_t>(track.events.size());
+      event.opcode = 0x80;  // a legal AKAO note opcode; the fields below are what every consumer reads
+      event.category = codec::akao::Category::Note;
+      event.mnemonic = "Note";
+      event.tick = hubNote.startTick;
+      event.deltaTime = hubNote.durationTicks;
+      event.duration = hubNote.durationTicks;
+      event.key = std::clamp(static_cast<int>(std::lround(hubNote.pitch)), 0, 127);
+      event.operand = event.key;
+      track.events.push_back(event);
+    }
+    result.sequence.tracks.push_back(std::move(track));
+  }
+
   // LOOP: the measured back-edge. Its start tick is the command at the loop-start offset.
   if (sequence.hasLoop && sequence.loopEndTick > 0) {
     score.timing.loop.kind = hub::HubLoopKind::Infinite;
@@ -231,6 +260,9 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                           std::to_string(score.samples.size()) + " source-encoded samples, " +
                           std::to_string(score.instruments.size()) + " instruments; bank " +
                           std::to_string(bankId));
+  result.report.push_back("display model: " + std::to_string(result.sequence.tracks.size()) +
+                          " canonical track(s) built from the projected notes for the editor views; playback "
+                          "reads the hub score, not this model");
   if (sequence.hasLoop) {
     result.report.push_back("loop projected: ticks " + std::to_string(score.timing.loop.startTick) + ".." +
                             std::to_string(score.timing.loop.endTick));

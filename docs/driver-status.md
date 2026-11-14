@@ -19,8 +19,8 @@ gate fix of docs/181, and every entry below is a short summary; the measurement 
 ## Nintendo GameCube / Wii
 
 ### GameCube JAudio (Zelda Collector's Edition, Wind Waker demo, Twilight Princess)
-en: the input driver is registered (id "gc", structural GCJ1 set images, catalogue from the sequence documents, import to the hub) and the hub-first projection is measured (the Collector's Edition shell and Twilight Princess sequence archives import: 166/168 TP documents, 95,855 notes; the shell's zeldamain.bms imports with its loop and 6 source-encoded samples). Not yet in the app: the UI open route (folder/ISO/.gcset picker and song list) is the next increment, and the GC DSP renderer is deferred, so playback would run the PS1 SPU fallback and the UI must say so.
-ja: コーデックと入力→ハブ変換は実装・計測済み（コレクターズエディションとトワイライトプリンセスのシーケンスを取り込み可能: TP 166/168、95,855 ノート。シェルの zeldamain.bms はループと 6 サンプルを保持）。アプリ未対応: 入力ドライバ行とカタログ、UI の開く経路が次の増分。GC DSP レンダラは延期のため、再生は PS1 SPU フォールバックで動作し UI はその両方を表示する必要があります。
+en: playable in the app through the declared-GC-DSP / running-PS1-SPU fallback. Open > Folder on an extracted GameCube tree (or File > a `.gcset`) and the set's own sequence documents are listed: the Collector's Edition shell loads `zeldamain.bms` (4 tracks, 2,733 notes) with its 6 baked samples and renders real audio (MCP render, 8 s: peaks 4,126 / RMS 187.5). Twilight Princess' 168 documents import through the same path (166 decode clean). Open: an ISO disc loader and RVZ/zstd so the user's disc files open directly; the tempo map and display loop markers still need the measured tempo command; the GC DSP renderer is deferred, so the UI says PS1 SPU fallback and GC DSP declared.
+ja: 宣言された GC DSP / 実行中の PS1 SPU フォールバックでアプリ内再生できます。フォルダから展開済み GC ツリー（または `.gcset` ファイル）を開くと、セット内のシーケンス文書が一覧表示されます。コレクターズエディションのシェルは `zeldamain.bms`（4 トラック、2,733 ノート）と 6 サンプルを読み込み、実音声をレンダリングします（MCP レンダリング 8 秒: ピーク 4,126 / RMS 187.5）。トワイライトプリンセスの 168 文書も同経路で取り込めます（166 が正常にデコード）。残項目: ISO ディスクローダと RVZ/zstd 対応（ユーザーのディスクを直接開くため）、テンポマップと表示用ループマーカー、GC DSP レンダラは延期のため UI は PS1 SPU フォールバックと GC DSP 宣言を併記します。
 
 ## AKAO PlayStation
 

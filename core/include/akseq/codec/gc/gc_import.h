@@ -25,6 +25,7 @@
 
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_set.h"
+#include "akseq/codec/akao/akao_seq.h"
 #include "akseq/hub/hub_score.h"
 
 #include <cstddef>
@@ -39,8 +40,14 @@ struct GcImportOptions {
 };
 
 struct GcImportResult {
-  hub::HubScore score;
-  GcHubMaterial material;      // the source-encoded samples a target engine converts; never PSX bytes here
+  hub::HubScore score;             // AUTHORITATIVE: the hub projection the target engine plays
+  GcHubMaterial material;          // the source-encoded samples a target engine converts; never PSX bytes here
+  // THE DOCUMENT THE EDITOR VIEWS DRAW (2026-11-14). This family has no AKAO-shaped source stream, so the
+  // canonical model is BUILT from the projected notes for display only: one note event per hub note (tick,
+  // key, written span and sounding duration), one canonical track per source track id, the measured
+  // ticks-per-quarter. It is not a decodable source and must never be re-encoded as one; playback reads
+  // `score` (docs/189 D189-1/D189-2), and the report says so.
+  codec::akao::Sequence sequence;
   std::vector<std::string> report;
   std::string documentName;
   int bankId = -1;

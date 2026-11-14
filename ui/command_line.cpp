@@ -72,6 +72,21 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Open the AKSEQ_N64_DIR fixtures through the shipping N64 route, report the located "
                      "songs/imported model/bank, then exit."));
   parser.addOption(opts.n64TestOption);
+  // THE GAMECUBE / WII JAUDIO ROUTE (2026-11-14, docs/194/195). The family's input is a loader-built
+  // GCJ1 set image, so the headless entry point takes the SOURCE (an extracted tree directory or a
+  // `.gcset`) and the member index; it runs the same `openGcSource` the Open picker and Folder card run.
+  opts.gcSetOption = QCommandLineOption(
+      QStringLiteral("gc-set"),
+      QStringLiteral("Open a GameCube JAudio source (an extracted GameCube tree or a `.gcset` image) and "
+                     "import a song."),
+      QStringLiteral("path"));
+  parser.addOption(opts.gcSetOption);
+  opts.gcSongOption = QCommandLineOption(
+      QStringLiteral("gc-song"),
+      QStringLiteral("With --gc-set, import document N (0-based; omitted = ask when the set offers more "
+                     "than one, else the first)."),
+      QStringLiteral("N"));
+  parser.addOption(opts.gcSongOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

@@ -11,6 +11,8 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
+#include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/n64/n64_import.h"
@@ -536,15 +538,48 @@ class GcInputDriver final : public InputDriver {
     song.sourceDriverId = std::string(id());
     song.songName = imported.value.documentName;
     song.versionText = "JSYSTEM JAudio (BMS v2)";
-    song.bankLabel = "GameCube JAudio bank (source-encoded gc_adpcm4, " +
-                     std::to_string(imported.value.material.samples.size()) + " sample(s))";
+    song.sequence = std::move(imported.value.sequence);  // the display model, not a decodable source
     song.report = imported.value.report;
+    song.report.push_back(
+        "the display model is built from the hub notes; the hub score is authoritative for playback "
+        "(docs/189 D189-1/D189-2)");
+    // THE OUTPUT-SIDE FALLBACK BAKE (docs/189 D189-6): the declared GC DSP renderer does not exist yet, so the
+    // PS1 SPU fallback plays this song. That bake is the TARGET's conversion of the source-encoded material
+    // (the hub keeps gc_adpcm4 frames); a refusal is a named report line, never a silent empty bank.
+    if (!imported.value.material.samples.empty()) {
+      auto archive = codec::gc::parseAudioArchive(set.value.audioArchive);
+      const codec::gc::GcBank* bank =
+          archive.ok() ? codec::gc::findBank(archive.value, imported.value.bankId) : nullptr;
+      if (archive.ok() && bank != nullptr) {
+        const auto loader = [&set](std::string_view name) -> std::span<const std::uint8_t> {
+          const std::string wanted(name);
+          for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
+            if (wave.name == wanted) return {wave.bytes.data(), wave.bytes.size()};
+          }
+          for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
+            if (wave.name.size() > wanted.size() &&
+                wave.name.compare(wave.name.size() - wanted.size(), wanted.size(), wanted) == 0) {
+              return {wave.bytes.data(), wave.bytes.size()};
+            }
+          }
+          return {};
+        };
+        auto baked = codec::gc::bakeGsBankToPsxAdpcm(archive.value, *bank, loader);
+        if (baked.ok()) {
+          song.bank = std::move(baked.value.bank);
+          for (const std::string& line : baked.value.report) song.report.push_back(line);
+        } else {
+          song.report.push_back("PS1 fallback bake refused: " + baked.error.detail);
+        }
+      } else if (!archive.ok()) {
+        song.report.push_back("PS1 fallback bake refused: audio archive did not parse: " + archive.error.detail);
+      }
+    }
+    song.bankLabel = "GC DSP declared; PS1 SPU fallback bake (" +
+                     std::to_string(song.bank.articulations.size()) + " articulation(s))";
     song.hubScore = std::move(imported.value.score);
     song.hubReport = imported.value.report;
     song.hubProjectionProvided = true;
-    song.report.push_back(
-        "the canonical AKAO event model is empty: this family is hub-first and the score travels in "
-        "hubScore (docs/189 D189-1/D189-2)");
     return {.value = std::move(song), .error = {}};
   }
 };
