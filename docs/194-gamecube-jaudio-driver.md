@@ -527,9 +527,20 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
     The view also reads the model's 0xA1 first (the expanded timeline carried a synthesized A1 operand 0).
   * Engine verification after all of it: TP 1vs1 `gc-engine declared="GC DSP" running="GC DSP" fallback=0
     built=1 active=1`, **1434/1434 planned notes resolve**, 780 native samples; shell 2713/2713.
+  * The PS1 fallback bake now gives every requested slot a named articulation: the drum kit (one articulation
+    per key in the GC engine) gets a 16-byte silent placeholder named "GC bank 11 program 0 (silent
+    fallback)", so the track row no longer reads slot 0. The GC engine still sounds the real drum keys.
   REMAINING (named): Pmap/instrument pitch+volume multipliers and multi-velocity layers are not carried;
   register-indirect track control flow (tobikusa) yields a zero-note document rather than fabricated tracks;
   the 3 three-note/source gaps from the earlier round stand.
+- **Second-round build (2026-11-14, HEAD ad26c098)**: `dist/8Cetra-ad26c098-win64.zip`, SHA256
+  `64BA5DE1C08B36E5E8F4007D92E8AD9C44109819AFEAE81CDEA50F0624801462`, 64 files; package isolation
+  checks green. Packaged-binary evidence: TP RVZ song 0 -> `bank: GC DSP engine (780 native sample(s))`,
+  gc-engine `declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, **1434/1434** notes
+  resolve, and the 11 track rows name their real instruments (bank 13 program 22 / bank 11 51 / 12 / 24 /
+  97 / 8 / 84 / 1 / bank 13 23 / bank 11 0 (silent fallback for the drum kit's PS1 fallback) / bank 11 41),
+  with sustained note lengths and distinct note colours. Shell: 2713/2713 notes resolve. This supersedes
+  the 0605f7fb package from earlier the same day.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).
