@@ -28,6 +28,9 @@ into a PSX-AKAO vocabulary, each output writer bakes from it with target-specifi
 capability layer or conversion planner, and nothing persists a working session. Projects and batch conversion do not
 exist at all.
 
+That verdict is the 2026-10-21 state and is kept as written; the neutral hub it asks for has since landed
+(docs/154, docs/158 §158.9, and docs/189 for the playback side), so read "still" in the paragraph above as "then".
+
 The plan below grows the existing hub rather than replacing it, and it keeps the native byte-exact path untouched
 (the round-trip gates must never regress).
 
@@ -60,7 +63,7 @@ These six answers are now requirements, not questions. Everything below is writt
 
 ## 120.1 What already exists (do not rebuild it)
 
-| Layer | Current state | Where |
+| Layer | State on 2026-10-21 | Where |
 |---|---|---|
 | Document model | Canonical score + source blob + format id + **fidelity map**; two export strategies (surgical patch vs regeneration); decompressed-stream round-trip guarantee | docs/03 §3.3 |
 | Hub decision | Master format grown on demand; NES forced eight fields: voice kinds, procedural articulations, per-track tempo, loop edges, period-linear modulator depth, source envelope programs, tick-domain timing, noise/pitch-mod flag events | docs/40 §3 |
@@ -70,7 +73,7 @@ These six answers are now requirements, not questions. Everything below is writt
 | Capability bits | `config::MusicSystemDriver`, `AkaoVersion`, multisample flag, allocation policy, FF9 base capability table | `core/include/akseq/config/driver.h`, `core/src/codec/akao/akao_v3_capabilities.*` |
 | Input families | SNES AKAO v1/v3/v4, NES 2A03 ×3, PSX AKAO V1.0/V3.1/V3.2, Sony SEQ+VAB, TOSE SNTp, Square SMD/WDS, NDS/Nitro (in flight) | docs/23–119 |
 | Outputs | FF7 V1.0 writer, FF8 V3.1 writer, FF9 V3.2 writer, SNES FF4/FF5/FF6 target bakes, PSF container writer | `core/src/codec/akao/`, `core/src/driver/` |
-| Playback | PSX-shaped Player (24 voices, PSX ADPCM) with the S-DSP echo path; other sources transcoded into it | docs/08, docs/77 |
+| Playback | The Player (PSX-shaped: 24 voices, PSX ADPCM) with the S-DSP echo path; other sources transcoded into it — playback is now the **selected output driver's own engine** (docs/189) | docs/08, docs/77 |
 | Persistence | Settings only. Sessions are ephemeral; export writes a target file. **No project format.** | — |
 | Batch | None. | — |
 

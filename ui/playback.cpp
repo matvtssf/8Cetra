@@ -2611,6 +2611,28 @@ double Playback::displayTickSmoothF() {
     interpAnchored_ = false;
     return heldTick_;
   }
+  // THE ENGINE IS THE SOUND (2026-11-14, the user's "playing back the music keeps the progress bar at Measure
+  // 0"). A native renderer session (S-DSP / NES / N64 / SPU2 / GC DSP) advances the ENGINE's own frame counter;
+  // the Player's cursor stays where the last Player load left it, so extrapolating from `player_->positionFrames()`
+  // here pinned the bar and the measure to 0 for the whole song. The atomic mirror the device callback publishes
+  // is the one source `currentTick()` already reads for this case.
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    const std::int64_t raw = sdspFrames_.load(std::memory_order_relaxed);
+    const std::uint64_t frames = static_cast<std::uint64_t>(raw < 0 ? 0 : raw);
+    const qint64 now = interpClock_.nsecsElapsed();
+    double estimate = static_cast<double>(frames);
+    constexpr double kMaxExtrapolationSeconds = 0.04;
+    if (interpAnchored_ && frames >= static_cast<std::uint64_t>(interpAnchorFrames_)) {
+      const double leadSeconds = static_cast<double>(now - interpAnchorNs_) * 1e-9;
+      if (leadSeconds >= 0.0 && leadSeconds <= kMaxExtrapolationSeconds) {
+        estimate = interpAnchorFrames_ + leadSeconds * audioRate_;
+      }
+    }
+    interpAnchored_ = true;
+    interpAnchorFrames_ = static_cast<double>(frames);
+    interpAnchorNs_ = now;
+    return static_cast<double>(sdspEngine_->tickAtFrame(static_cast<std::uint64_t>(estimate)));
+  }
   if (player_ == nullptr) return 0.0;
 
   // The device thread publishes the frame cursor once per period (~480 frames here), so the raw read

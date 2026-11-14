@@ -651,7 +651,7 @@ open.folder.desc = フォルダを開きます。その中の対応ファイル�
 #. この文が Song Info パンやドライバレジストリと食い違うことはない。末尾の一文はユーザー自身の言葉。
 #. PlayStation 2 の行は FINAL FANTASY X（ユーザー指示 2026-10-24「FFX を動作確認済みゲームに追加」）。SPU2 は
 #. 独自ドライバを持つ2つ目の PlayStation 系チップなので、PlayStation (SPU) にまとめず独立した系統として明記する。
-open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.psf2 / .minipsf2、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。
+open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.psf2 / .minipsf2、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。 ゲームキューブ / Wii (JAudio): {gc}
 open.driver_status.title = ドライバーステータス
 open.driver_status.hint = ドライバーステータスレポートを表示
 #. 1ファイルだけ・このビルドが読める種類ならどれでも。1枚のカードが従来の FC/NES、SFC/SNES、ファイルの
@@ -1160,6 +1160,7 @@ io.filter.gcSet = ゲームキューブ JAudio セット (*.gcset)
 io.filter.gcDisc = ゲームキューブ ディスクイメージ (*.iso *.gcm *.rvz)
 progress.gc.title = ゲームキューブのディスクイメージを読み込み中...
 progress.gc.done = ディスクイメージの準備ができました
+progress.gc.importing = ゲームキューブの曲を読み込み中: {title}...
 songlist.preview.gc = ゲームキューブの文書: 行を選択すると読み込んで再生します（サンドボックス試聴は未対応です）
 status.gc.loaded = ゲームキューブ JAudio: {title} を読み込みました ({engine})
 export.iso.noDriverBase = この曲はディスクイメージから読み込まれています。書き出しにはリッピングされた .psflib が供給する PSF ドライバーベースが必要ですが、まだ対応していません。書き出すには同じ曲を PSF セットから開いてください。
@@ -1183,6 +1184,8 @@ song.arch.ps1 = プレイステーション
 song.badge.ps2 = PS2 SPU2
 song.arch.ps2 = プレイステーション2
 song.badge.n64 = N64 RSP
+song.badge.gc = GC DSP
+song.arch.gc = ニンテンドー ゲームキューブ / Wii
 song.arch.n64 = ニンテンドウ64
 song.badge.modified = 変更あり
 song.badge.clean = デコード済み
@@ -2197,6 +2200,8 @@ song.value.doc.modified = 変更あり (未保存)
 song.value.reverb.button = {preset} ({delay} ms)  •  設定...
 song.value.reverb.buttonSpu2 = {preset} (SPU2 コア0 + コア1)  •  設定...
 song.value.reverb.bypassed = なし (バイパス)  •  設定...
+song.value.reverb.gcMirror = GC DSP リバーブ（未測定）
+song.value.reverb.modeGc = GC DSP リバーブは宣言のみで AX ルームテーブルは未測定のため、再生はドライです
 song.value.reverb.noHardware = {effect}は利用できません - このドライバにはリバーブがありません
 song.value.reverb.bytes = {bytes} バイト
 song.value.reverb.bytes2x = {bytes} バイト (2 x {span})
@@ -2260,6 +2265,8 @@ open.driver_status.game.ctpsx = クロノ・トリガー PSX
 open.driver_status.game.ff123 = ファイナルファンタジー 1/2/3 FC/NES
 open.driver_status.game.ff12psx = ファイナルファンタジー 1/2 PS1
 open.driver_status.game.ff34ds = ファイナルファンタジー III/IV DS
+open.driver_status.game.gc = ゲームキューブ / Wii JAudio（コレクターズエディション、トワイライトプリンセス）
+open.driver_status.gc = ベータ: トラックごとのバンク選択と独自の GC DSP エンジンは実装済み。サンプル/パッチ命令とエンベロープは調査中
 open.driver_status.game.ff456 = ファイナルファンタジー 4/5/6 SFC/SNES
 open.driver_status.game.ff7 = ファイナルファンタジー VII
 open.driver_status.game.ff8 = ファイナルファンタジー VIII

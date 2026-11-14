@@ -4,6 +4,12 @@ Date: 2026-11-08. Status: **spec / design** — a forward-looking design documen
 exist**. This is deliverable B of the N64 research round; the phased plan and its estimates are
 [docs/168](168-n64-implementation-plan.md).
 
+**Shipped since.** The design was implemented, and the N64 target now renders through its own
+`play::N64Renderer` (native VADPCM material, the AL aux bus — docs/189 §189.18), not through the PS1 SPU. Where
+this document routes playback through the shipped Player, that is its 2026-11-08 plan — chosen so the import
+would work on day one — and the engine that sounds an N64 session is now the N64 target's own, selected by the
+output driver like every other family's.
+
 **What this document decides.** How the first 8Cetra N64 input family — Nintendo EAD's *Music Macro
 Language* / *Audioseq* sequences (SM64 ABI; OoT/MM ABI) plus the soundfont / samplebank / VADPCM sample
 data that accompanies them — plugs into this checkout: module boundaries, data structures, exact insertion

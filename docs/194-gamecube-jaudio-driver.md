@@ -434,6 +434,36 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   "GC/Wii - NINTENDO GAMECUBE / WII (JAUDIO)" (PLAYABLE, 16 hardware channels), not FF9. Engine documented
   as a simulator (the user's rule): shared host-rate scheduler/envelope/mixer, source ADPCM4 samples, named
   envelope/reverb approximations. Per-push gate: 28 tests, 0 failed.
+- **THE 'ALL NOTES SAME SAMPLE' ROUND** (2026-11-14, the user's "the samples are still not loading for the
+  sequences, they're all the same sound" + "the blue note lines all mean they're playing the same sample").
+  A dedicated oracle harness (`scratch/gc/oracle/`, `gc_audio_oracle.py song --tree …`) measured 24 TP docs
+  (19,696 planned notes) and found the causes in the IMPORT, not the decoder: (a) TP's drum kit is bank 11
+  program 0/120, and `buildHubMaterial` skipped every percussion instrument, so those tracks' program changes
+  resolved to NO instrument and the engine's default-instrument rule played native sample 0 for 7,571/19,696
+  notes (38.4%); songs that are all drums (castle_town 1271/1271, church01/02, d_lv06/07, deathmountain02)
+  played exactly ONE sample id. (b) `buildHubMaterial` started an instrument's first key region at its first
+  baseKey instead of key 0, so 2,247/19,696 notes (11.4%) matched no region and were silent (zeldasong
+  77/81). (c) `gc_import` dropped `0xE3` operands >127 although bank 11 has programs 0..239 (335 commands /
+  20,769 notes kept a stale program). (d) a percussion note must sound its sample at the sample's root key
+  (a drum key selects a drum, it does not transpose it).
+  FIXED: the v2 `Perc`/`Pmap` key table is parsed (`+0x1C` = wsys<<8|waveId, `+0x4` = volume; one hub region
+  per drum key), percussion hub instruments are `Kind::Drum` and percussion tracks get `voiceKind =
+  "percussion"`; first key region spans 0..127 and the engine clamps an out-of-range key to the nearest
+  region (counted); program numbers are accepted to 255; percussion notes play unity pitch. MEASURED after:
+  TP 1vs1.bms 1434/1434 notes resolve to a sample (was 1185), 0 empty instrument ids (was 102), 11 distinct
+  instruments/samples for 11 tracks; zeldasong 81/81 (was 4); church01 136/136; castle_town now has its drum
+  kit. The oracle also CONFIRMED the opcode semantics: `0xE3` indexes the track's selected bank (max operand
+  239 = bank 11's count; never a bst id), all 166 docs select banks per track and 80 program changes sit at
+  ticks > 0 - so per-track bank/program timelines are right and were not the bug.
+- **The other 2026-11-14 reports** (user list): the VU strip now draws the GC target's own 16 cells instead of
+  the PSX 24 with 17-24 red (`kGcProfile`, `vuStripProfileForDriver`, mode 4); the Song Info chip/reverb cards
+  are GC-correct (GC DSP badge, "GC DSP reverb (unmeasured)… playback is DRY") and the PSX badge is now an
+  explicit branch (unknown chips draw no badge); the GC display/fallback model carries AKAO tempo period
+  events (BPM 0 -> 121.93 and the measure/playhead advance - the smooth playhead now extrapolates the ENGINE's
+  frame mirror, not the idle Player); load time fell from ~20 s to ~3 s by baking only the song's instrument
+  slots (was: whole bank 13 + bank 11) and an import progress dialog now covers the decode/project/bake phase;
+  and three docs subagents swept 18+13+5 documents/READMEs (26 docs files + both root READMEs + library link
+  fixes) for PlayStation-first framing.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

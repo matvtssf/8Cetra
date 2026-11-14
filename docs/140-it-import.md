@@ -4,7 +4,7 @@ Status: implemented and verified (2026-10-24). This document is the import mappi
 Impulse Tracker request ([docs/138](138-impulse-tracker.md)): which IT feature becomes which canonical-model
 event, what is baked, what is carried and what is dropped, with the source of every law. The other three
 documents in the family are [139](139-it-container.md) (container reader), [141](141-it-export.md) (output
-writer) and [142](142-it-bank.md) (samples/instruments → PSX bank + list model).
+writer) and [142](142-it-bank.md) (samples/instruments → canonical bank + list model).
 
 Files: `core/include/akseq/codec/it/it_import.h` (the contract), `core/src/codec/it/it_import.cpp` (the
 implementation), `tests/it_import.cpp` (the suite). Verification command:

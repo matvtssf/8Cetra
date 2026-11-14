@@ -26,16 +26,65 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
   std::uint64_t totalEncodedBytes = 0;
   std::size_t multiVelocity = 0;
   std::size_t percussionSkipped = 0;
+  // ONE SAMPLE PER (archive, wave) identity, shared by melodic regions and drum keys. A missing archive or a
+  // wave range outside it is a NAMED miss, never fabricated frames.
+  const auto ensureSample = [&](const GcWave& wave, std::string& sampleId) -> bool {
+    sampleId = "gc:" + std::to_string(source.id) + ":" + wave.archive + "#" + std::to_string(wave.waveIndex);
+    if (sampleIndexById.find(sampleId) != sampleIndexById.end()) return true;
+    if (totalEncodedBytes + wave.length > options.maxEncodedBytes) return false;
+    const std::span<const std::uint8_t> archiveBytes = loadArchive(wave.archive);
+    if (archiveBytes.empty() || wave.start > archiveBytes.size() ||
+        wave.length > archiveBytes.size() - wave.start) {
+      out.notProjected.push_back("wave " + sampleId + " is not present in its archive; the region is dropped");
+      return false;
+    }
+    GcHubSampleMaterial sample;
+    sample.id = sampleId;
+    sample.name = wave.archive + "#" + std::to_string(wave.waveIndex);
+    sample.encoding = "gc_adpcm4";
+    sample.sampleRate = static_cast<std::uint32_t>(std::lround(wave.sampleRate));
+    sample.rootKey = static_cast<int>(wave.baseKey);
+    sample.encodedBytes = wave.length;
+    sample.loops = wave.loops;
+    sample.loopStart = wave.loopStart;
+    sample.loopEnd = wave.loopEnd;
+    sample.sampleCount = wave.sampleCount;
+    sample.frames.assign(archiveBytes.begin() + static_cast<std::ptrdiff_t>(wave.start),
+                         archiveBytes.begin() + static_cast<std::ptrdiff_t>(wave.start + wave.length));
+    totalEncodedBytes += wave.length;
+    sampleIndexById.emplace(sampleId, out.samples.size());
+    out.samples.push_back(std::move(sample));
+    return true;
+  };
   for (const GcInstrument& instrument : source.instruments) {
     if (instrument.percussion) {
-      ++percussionSkipped;
+      // THE DRUM KIT (oracle 2026-11-14): one hub region per key of the Perc/Pmap table. The key's own wave is
+      // resolved in the BANK's wave bank. Before this the whole kit was skipped and every drum note played the
+      // engine's default sample - the user's "all the notes are the same sample".
+      GcHubInstrumentMaterial mapped;
+      mapped.id = "gc:" + std::to_string(source.id) + ":program" + std::to_string(instrument.program);
+      mapped.program = instrument.program;
+      mapped.percussion = true;
+      for (const GcPercussionKey& drum : instrument.drumKeys) {
+        const GcWave* wave = resolveWave(archive, source.waveBankId, drum.waveId);
+        if (wave == nullptr) {
+          ++percussionSkipped;
+          continue;
+        }
+        std::string sampleId;
+        if (!ensureSample(*wave, sampleId)) continue;
+        mapped.regions.push_back({.lowKey = drum.key, .highKey = drum.key, .sample = sampleId,
+                                  .volume = std::clamp(drum.volume, 0.0, 4.0)});
+      }
+      if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
+      if (instrument.drumKeys.empty()) ++percussionSkipped;
       continue;
     }
     if (instrument.keyRegions.empty()) continue;
     GcHubInstrumentMaterial mapped;
     mapped.id = "gc:" + std::to_string(source.id) + ":program" + std::to_string(instrument.program);
     mapped.program = instrument.program;
-    int previousKey = 0;
+    int previousBaseKey = -1;
     for (const GcKeyRegion& region : instrument.keyRegions) {
       if (region.velocities.empty()) continue;
       if (region.velocities.size() > 1) ++multiVelocity;
@@ -44,51 +93,22 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       // wave bank, not in whatever local wsysId its regions happen to carry (always 0 in TP).
       const GcWave* wave = resolveWave(archive, source.waveBankId, velocity.waveId);
       if (wave == nullptr) continue;
-      const std::string sampleId =
-          "gc:" + std::to_string(source.id) + ":" + wave->archive + "#" + std::to_string(wave->waveIndex);
-      if (sampleIndexById.find(sampleId) == sampleIndexById.end()) {
-        if (totalEncodedBytes + wave->length > options.maxEncodedBytes) {
-          return {.error = {.code = Code::CorruptHeader,
-                            .detail = "GC hub material exceeds the encoded-bytes cap",
-                            .offset = wave->start}};
-        }
-        std::span<const std::uint8_t> archiveBytes;
-        // The archive bytes are needed only to slice the wave's frames; the loader may return an empty span
-        // for an archive that is not present, which is a named miss rather than fabricated frames.
-        archiveBytes = loadArchive(wave->archive);
-        if (archiveBytes.empty() || wave->start > archiveBytes.size() ||
-            wave->length > archiveBytes.size() - wave->start) {
-          out.notProjected.push_back("wave " + sampleId + " is not present in its archive; the region is dropped");
-          continue;
-        }
-        GcHubSampleMaterial sample;
-        sample.id = sampleId;
-        sample.name = wave->archive + "#" + std::to_string(wave->waveIndex);
-        sample.encoding = "gc_adpcm4";
-        sample.sampleRate = static_cast<std::uint32_t>(std::lround(wave->sampleRate));
-        sample.rootKey = static_cast<int>(wave->baseKey);
-        sample.encodedBytes = wave->length;
-        sample.loops = wave->loops;
-        sample.loopStart = wave->loopStart;
-        sample.loopEnd = wave->loopEnd;
-        sample.sampleCount = wave->sampleCount;
-        sample.frames.assign(archiveBytes.begin() + static_cast<std::ptrdiff_t>(wave->start),
-                            archiveBytes.begin() + static_cast<std::ptrdiff_t>(wave->start + wave->length));
-        totalEncodedBytes += wave->length;
-        sampleIndexById.emplace(sampleId, out.samples.size());
-        out.samples.push_back(std::move(sample));
-      }
-      const int lowKey = std::max(previousKey, static_cast<int>(region.baseKey));
-      previousKey = static_cast<int>(region.baseKey) + 1;
+      std::string sampleId;
+      if (!ensureSample(*wave, sampleId)) continue;
+      // THE FIRST REGION SPANS FROM KEY 0 (oracle 2026-11-14): the source's first baseKey is the region's root,
+      // not its floor; JAudio clamps a lower note to this region rather than leaving it unmatched. The old
+      // `max(previousKey, baseKey)` made 11.4% of TP notes silent (zeldasong 77/81).
+      const int baseKey = static_cast<int>(region.baseKey);
+      const int lowKey = previousBaseKey < 0 ? 0 : std::max(previousBaseKey + 1, baseKey);
+      previousBaseKey = baseKey;
       const double volume = std::clamp(static_cast<double>(velocity.volume), 0.0, 1.0);
       mapped.regions.push_back({.lowKey = lowKey, .highKey = 127, .sample = sampleId, .volume = volume});
     }
     if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
   }
-  if (out.samples.empty() || out.instruments.empty()) {
-    return {.error = {.code = Code::NoSequence,
-                      .detail = "bank " + std::to_string(source.id) + " has no hub material",
-                      .offset = 0}};
+  if (percussionSkipped != 0) {
+    out.notProjected.push_back(std::to_string(percussionSkipped) +
+                               " percussion key(s) could not be resolved to a wave and stay silent");
   }
   // Close each instrument's key spans now that every region is known (the last one reaches 127).
   for (GcHubInstrumentMaterial& instrument : out.instruments) {

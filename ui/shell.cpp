@@ -5225,14 +5225,19 @@ std::vector<std::string> MainWindow::transportReport() const {
     const int state = transport_ == nullptr ? 0 : transport_->aramBudgetStateForCheck();
     const std::string readout =
         transport_ == nullptr ? std::string() : transport_->aramPaneReadout().toStdString();
-    char vu[96];
+    char vu[128];
     if (target.budget.channels >= 24) {
-      std::snprintf(vu, sizeof(vu), "VU channels 1-24 normal, none RED");
+      std::snprintf(vu, sizeof(vu), "VU channels 1-24 drawn (the target's 24-cell strip)");
     } else if (target.budget.channels <= 0) {
-      std::snprintf(vu, sizeof(vu), "VU channels 1-24 RED (the target declares no channels)");
+      std::snprintf(vu, sizeof(vu), "VU channels hidden (the target declares no channels)");
     } else {
-      std::snprintf(vu, sizeof(vu), "VU channels 1-%d normal, %d-24 RED", target.budget.channels,
-                    target.budget.channels + 1);
+      // A target whose strip draws its own voice count has no over-budget cells on screen at all (SFC 8, N64 16,
+      // GC 16): the old text described a 24-cell PSX view with the tail tinted red, which is exactly the
+      // presentation the user rejected for GC (2026-11-14).
+      std::snprintf(vu, sizeof(vu),
+                    "VU channels 1-%d drawn (the target's %d-cell strip; channels %d-24 are not drawn)",
+                    target.budget.channels, std::min(target.budget.channels, 24),
+                    std::min(target.budget.channels, 24) + 1);
     }
     char limit[832];
     std::snprintf(limit, sizeof(limit),
@@ -11799,11 +11804,10 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 }
 
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
-  // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2)
-  // two-row cells (the user's 2026-10-22 and 2026-11-11 spec). The mode is still recorded because the
-  // checks read it back and the handler forwards it; the strip no longer prints it — the ARAM pane beside
-  // it names the hardware, which is why the mode label was removed.
-  mode = std::clamp(mode, 0, 3);
+  // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2) /
+  // GC=16 (mode 4) single-row cells. The mode is still recorded because the checks read it back and the
+  // handler forwards it; the strip no longer prints it — the ARAM pane beside it names the hardware.
+  mode = std::clamp(mode, 0, 4);
   systemProfileMode_ = mode;
   if (channels_ != nullptr) channels_->setCellCount(voiceCount);
 }
@@ -11972,6 +11976,11 @@ VuStripProfile vuStripProfileForDriver(const akseq::config::MusicSystemDriver* d
   }
   if (akseq::config::driverChipLabel(*driver) == "N64") {
     return {3, static_cast<int>(akseq::config::kN64Profile.voices)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "GC") {
+    // A GAMECUBE TARGET DRAWS ITS OWN 16 CELLS (the user, 2026-11-14). Falling through to the 24-cell PSX view
+    // drew channels 17-24 only to tint them red; the other non-PS drivers draw their own voice count instead.
+    return {4, static_cast<int>(driver->budget.channels)};
   }
   return {1, 24};
 }
@@ -12406,17 +12415,21 @@ void MainWindow::pushOutputTargetToDisplays() {
       if (sessionProfile_->id == "ps2") mode = 2;
       else if (sessionProfile_->id == "sfc") mode = 0;
       else if (sessionProfile_->id == "n64") mode = 3;
+      else if (sessionProfile_->id == "gc") mode = 4;
     } else if (akseq::config::driverChipLabel(driver) == "SNES/SFC") {
       mode = 0;
     } else if (akseq::config::driverChipLabel(driver) == "PS2") {
       mode = 2;
     } else if (akseq::config::driverChipLabel(driver) == "N64") {
       mode = 3;
+    } else if (akseq::config::driverChipLabel(driver) == "GC") {
+      mode = 4;
     }
     const int voices =
         sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
                         : (mode == 0 ? static_cast<int>(driver.budget.channels)
-                                     : (mode == 3 ? 16 : (mode == 2 ? 48 : 24)));
+                                     : (mode == 4 ? static_cast<int>(driver.budget.channels)
+                                                  : (mode == 3 ? 16 : (mode == 2 ? 48 : 24))));
     transport_->setSystemProfile(mode, voices);
   }
   // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
@@ -12548,11 +12561,12 @@ void MainWindow::applyOutputTarget(const std::string& driverId) {
 // the Player's hardware voice ceiling for the next load. The OUTPUT driver stays whatever the
 // song resolved to; the profile is the hardware account the panes draw.
 void MainWindow::applySessionSystemMode(int mode) {
-  mode = std::clamp(mode, 0, 3);
+  mode = std::clamp(mode, 0, 4);
   const akseq::config::HardwareProfile& profile =
       mode == 0   ? akseq::config::kSfcProfile
       : mode == 2 ? akseq::config::kPs2Profile
       : mode == 3 ? akseq::config::kN64Profile
+      : mode == 4 ? akseq::config::kGcProfile
                   : akseq::config::kPs1Profile;
   sessionProfile_ = profile;
   // The strip's cell count and the button check-state (setSystemProfile is the one write that
@@ -21500,7 +21514,29 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
   input.image = gcSetBytes_;
   akseq::driver::ImportOptions options;
   options.sourceSlot = songIndex;
+  // THE IMPORT IS THE OTHER LONG PHASE (the user, 2026-11-14: "loading a song also takes like 20 seconds without
+  // a progress bar"). The set-assembly dialog covers the ISO/RVZ/tree read; this covers the decode/project/bake
+  // that follows, so a multi-second import is never a silent window. Suppressed in check runs like the other one.
+  std::unique_ptr<QProgressDialog> importProgress;
+  if (isVisible() && !suppressModals_) {
+    importProgress = std::make_unique<QProgressDialog>(
+        QString::fromStdString(akseq::loc::tr("progress.gc.importing",
+                                              {{"title", gcSongTitles_[static_cast<std::size_t>(songIndex)]}})),
+        QString(), 0, 0, this);
+    importProgress->setWindowTitle(importProgress->labelText());
+    importProgress->setWindowModality(Qt::WindowModal);
+    importProgress->setCancelButton(nullptr);
+    importProgress->setMinimumDuration(200);
+    importProgress->setAutoClose(false);
+    importProgress->setAutoReset(false);
+    importProgress->show();
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+  }
   auto imported = gcDriver->read(input, options);
+  if (importProgress != nullptr) {
+    importProgress->close();
+    importProgress.reset();
+  }
   if (!imported.ok()) {
     if (error != nullptr) *error = QString::fromStdString(imported.error.detail);
     return false;

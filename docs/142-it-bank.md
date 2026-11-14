@@ -1,13 +1,17 @@
-# 142 — Impulse Tracker (.it): samples → the PlayStation bank, and the Samples/Instruments model
+# 142 — Impulse Tracker (.it): samples → the canonical bank, and the Samples/Instruments model
 
 **Status:** implementation record for the SAMPLE/INSTRUMENT BUILD workstream of the Impulse Tracker round,
 2026-10-24. The product code is `core/src/codec/it/it_bank.cpp` against the frozen interface
 `core/include/akseq/codec/it/it_bank.h` (docs/83 §2: a driver is a pure function of its input). It consumes
-the decoded container (`codec::it::Module`, docs/139) and produces (a) the `play::AkaoBank` the existing
-Player sounds, (b) the `config::InstrumentModel` the Samples and Instruments tabs read, and (c) the per-note
+the decoded container (`codec::it::Module`, docs/139) and produces (a) the `play::AkaoBank` the playback engine
+sounds, (b) the `config::InstrumentModel` the Samples and Instruments tabs read, and (c) the per-note
 program/key resolver the importer calls. It is NOT the container reader (docs/139), NOT the mapping into the
 canonical `Sequence` (docs/140), and NOT the `.it` writer (docs/141) — although the writer re-uses this file's
 sample packaging law in reverse.
+
+The bank is the project's one `play::AkaoBank` (its sample encoding is PSX ADPCM, the model's stored encoding).
+The engine that sounds it is the **session target's**, not a fixed PlayStation one: the shared Player when this
+round landed, and the IT target's own software mixer since docs/189 §189.17.
 
 **The two user requirements it serves, verbatim** (docs/138 §1):
 

@@ -373,6 +373,29 @@ template <class VelocityReader>
         bank.instruments.push_back(std::move(instrument));
       } else if (std::memcmp(bytes.data() + at, "Perc", 4) == 0) {
         instrument.percussion = true;
+        // THE v2 PERCUSSION KEY TABLE (measured 2026-11-14 on TP bank 11): "Perc" + u32 keyCount + keyCount
+        // u32 offsets (relative to the IBNK base, 0 = no entry), each pointing at a 0x28-byte "Pmap" record.
+        // The Pmap's +0x1C word packs (waveSystemId << 8 | waveId); +0x4 is its volume scalar. Without this
+        // table the drum kits vanished from the hub and every drum note played the engine's default sample.
+        if (inBounds(bytes, at + 8, 4)) {
+          const std::uint32_t keyCount = readU32(bytes, at + 4);
+          if (keyCount <= 128 && inBounds(bytes, at + 8, static_cast<std::uint64_t>(keyCount) * 4)) {
+            for (std::uint32_t key = 0; key < keyCount; ++key) {
+              const std::uint32_t mapPointer = readU32(bytes, at + 8 + key * 4);
+              if (mapPointer == 0) continue;
+              const std::uint32_t pmap = base + mapPointer;
+              if (!inBounds(bytes, pmap, 0x28) || std::memcmp(bytes.data() + pmap, "Pmap", 4) != 0) continue;
+              const std::uint32_t packed = readU32(bytes, pmap + 0x1C);
+              GcPercussionKey entry;
+              entry.key = static_cast<int>(key);
+              entry.waveSystemId = static_cast<int>(packed >> 8);
+              entry.waveId = static_cast<int>(packed & 0xFFu);
+              const float volume = readF32(bytes, pmap + 4);
+              entry.volume = std::isfinite(volume) ? std::clamp(static_cast<double>(volume), 0.0, 4.0) : 1.0;
+              if (entry.waveId != 0) instrument.drumKeys.push_back(entry);
+            }
+          }
+        }
         bank.instruments.push_back(std::move(instrument));
         ++percussionInstruments;
       }

@@ -495,15 +495,18 @@ not paths to use.
 
 ## What the product is
 
-8Cetra is a sequencer and sound-driver tool for Squaresoft console music: PlayStation AKAO/PSF (FF7–FF9),
-Super Famicom AKAO V1/V3/V4/V5 (FF4–FF6), and NES drivers (FF1–FF3). The **8 is an octave mark**, not a
-version. AKAO is the format it reads.
+8Cetra is a sequencer and sound-driver tool for console and handheld game music: PlayStation AKAO/PSF
+(FF7–FF9, FF5 PSX, FF Origins, FF6/Chrono Trigger PSX), Super Famicom AKAO and N-SPC (FF4–FF6, SMW,
+ActRaiser, Lufia, SD2/Suzuki), NES 2A03 (FF1–FF3), Nintendo 64 Audioseq (SM64, OoT, MM), NDS/Nitro
+2SF, PS2/SPU2 (FFX), GameCube/Wii JAudio input, and Impulse Tracker modules. The **8 is an octave
+mark**, not a version. AKAO is one of the format families it reads, not the product's identity; the
+PlayStation SPU is one output engine among several, and playback follows the selected driver.
 
 ## Where the code lives
 
 | Path | What it is |
 |---|---|
-| `core/` | Portable engine: PSF container, AKAO decoders/encoder, playback, editing model, chip layer |
+| `core/` | Portable engine: the codec families (PSF/AKAO, SNES, NES, N64, NDS, PS2, IT), the neutral hub, one playback engine per output driver, editing model, chip layer |
 | `app/audio/` | The WASAPI audio backend. Added by the top-level `CMakeLists.txt`, deliberately not by a shell |
 | `ui/` | The Qt 6 shell — **the application** (`build-ui/ui/akseq-qt.exe`, one Theme, one way to build it) |
 | `tests/`, `tools/` | ctest suite, gates, diagnostics and packaging |

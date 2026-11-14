@@ -9,6 +9,11 @@ This document turns that research into the plugin contract, the playback allocat
 effect-mapping rules and the acceptance list. It is the architecture of record for "input and output
 drivers are plugins".
 
+> **Update (2026-11-14).** The plugin contract and driver model below still hold. The canonical song
+> model has since become the neutral hub (`core/include/akseq/hub/`; docs/158 and docs/189); the
+> FF7-shaped `Sequence` + `AkaoBank` described in §1 is now the **AKAO-PSX projection** of the hub,
+> not the product's centre. Read "canonical model" below with that projection in mind.
+
 The user's request, quoted so the deliverable can be checked against it:
 
 > "we need to start enabling FF8 and FF9 output drivers. That means we need to start using the dynamic

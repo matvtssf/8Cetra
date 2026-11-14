@@ -8,9 +8,11 @@ verification record (filled 2026-10-21, extended with the §8.6–8.9 follow-ups
 
 **Scope.** The three shipped 2SF sets — *Chrono Trigger DS* (JP), *Final Fantasy III DS* (US) and
 *Final Fantasy IV DS* (US): 71 + 59 + 56 = **186 `.mini2sf` songs** and three `.2sflib` libraries. The
-target is this project's FF7-shaped model, played by the PlayStation-SPU Player and exported to the FF9
-writer by default. Other 2SF rips, other NDS engines and other DS games are out of scope except where a
-rule must stay total (a different DS game must be refused by name, not mis-decoded).
+target is this project's canonical song model (AKAO/FF7-shaped at the time of writing), the default export is
+the FF9 writer, and playback follows the **selected output driver's engine** — the shared PS1 SPU Player when
+this round was written, and this family's own software mixer since docs/189 §189.17. Other 2SF rips, other NDS
+engines and other DS games are out of scope except where a rule must stay total (a different DS game must be
+refused by name, not mis-decoded).
 
 **Document numbering.** The universal-hub plan already occupies
 `docs/120-universal-hub-project-and-batch-plan.md`. This file's name is the one cited by

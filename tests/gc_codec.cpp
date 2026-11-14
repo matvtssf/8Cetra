@@ -24,6 +24,8 @@
 #include "akseq/codec/gc/gc_disc_image.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/play/gc_engine.h"
+#include "akseq/play/hub_schedule.h"
 #include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_container.h"
 
@@ -454,11 +456,60 @@ int checkCorpus() {
           }
           check(programEvents >= 2 && inRange,
                 "the display model carries slot-numbered ProgramChange events in range");
+          std::size_t tempoEvents = 0;
+          std::uint16_t firstPeriod = 0;
+          for (const auto& track : multi.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+              if (event.opcode != 0xE8) continue;
+              ++tempoEvents;
+              if (firstPeriod == 0) {
+                firstPeriod = static_cast<std::uint16_t>(event.raw[0] | (event.raw[1] << 8));
+              }
+            }
+          }
+          check(tempoEvents > 0 && firstPeriod != 0,
+                "the model carries an AKAO tempo period event (BPM/measure are not stuck at 0)");
           bool bothBanksMapped = true;
           for (const auto& slot : multi.value.instrumentSlots) {
             bothBanksMapped = bothBanksMapped && (slot.bankId == 13 || slot.bankId == 11);
           }
           check(bothBanksMapped, "every instrument slot names one of the document's banks");
+          // PERCUSSION + KEY-SPAN + PROGRAM-RANGE FIXES (oracle 2026-11-14): the drum kit is bank 11
+          // programs 0/120, whose Perc/Pmap keys are now hub instruments; every note must name an instrument
+          // and the schedule must resolve every planned note to a native sample.
+          const auto plan = akseq::play::scheduleFromHub(multi.value.score);
+          bool everyNoteHasInstrument = true;
+          std::size_t percussionTracks = 0;
+          for (const auto& track : plan.tracks) {
+            if (track.percussion) ++percussionTracks;
+            for (const auto& note : track.notes) {
+              everyNoteHasInstrument = everyNoteHasInstrument && !note.instrumentId.empty();
+            }
+          }
+          check(everyNoteHasInstrument, "every planned note names an instrument (the drum kit is projected)");
+          check(percussionTracks >= 1, "the drum track is marked percussion");
+          auto native = std::make_shared<akseq::play::GcNativeMaterial>();
+          for (const auto& sample : multi.value.material.samples) {
+            auto decoded = akseq::codec::gc::decodeAdpcm4(sample.frames);
+            if (!decoded.ok()) continue;
+            akseq::play::GcNativeSample entry;
+            entry.id = sample.id;
+            entry.pcm = std::move(decoded.value);
+            entry.looped = sample.loops;
+            entry.loopStart = sample.loopStart;
+            entry.loopEnd = sample.loopEnd;
+            entry.sampleRate = sample.sampleRate;
+            entry.rootKey = sample.rootKey;
+            native->samples.push_back(std::move(entry));
+          }
+          akseq::play::GcDspEngineConfig engineConfig;
+          engineConfig.sampleRate = 44100;
+          engineConfig.material = native;
+          akseq::play::GcDspRenderer engine(engineConfig);
+          std::string engineError;
+          check(engine.configureFromPlan(plan, &engineError), "the GC engine configures on the TP fixture");
+          check(engine.plannedNotes() > 0 && engine.plannedNotesWithSample() == engine.plannedNotes(),
+                "every planned TP note resolves to a sample through the GC engine");
         }
       }
       std::size_t songSlot = set.value.sequences.size();

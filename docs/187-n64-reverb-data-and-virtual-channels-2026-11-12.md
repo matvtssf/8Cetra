@@ -99,9 +99,10 @@ So:
 * **The N64 WRITER** emits one channel + one layer per model track, so its output ceiling really is 16
   tracks; the registry row's 16 is that writer ceiling (plus the source's per-player channel count), not a
   claim that the source has 16 tracks. The row's comment now says all of this explicitly.
-* Playback in this build happens through the PSX model as usual (up to 24 SPU voices), so a 64-lane import
-  is written to 64 model tracks and mixed by the Player's dynamic allocator — the same "more tracks than
-  voices" situation the IT round documented.
+* Playback in this build happened through the PSX model (up to 24 SPU voices) — the 2026-11-12 state, before the
+  N64 target got its own renderer (docs/189 §189.18) — so a 64-lane import is written to 64 model tracks and
+  mixed by the Player's dynamic allocator — the same "more tracks than voices" situation the IT round
+  documented.
 
 The MM 5th sequence player and the 24-note pools are recorded here as the measured answer to "how many
 virtual channels do these drivers actually support".

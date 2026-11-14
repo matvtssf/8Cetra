@@ -11,7 +11,7 @@ facts that the driver's claims depend on are measured (S-13).
 
 ## R0.0 — The pipeline the research feeds: input -> Hub -> Output (docs/189)
 
-A driver's output is not its own private model any more. Since [docs/189](../docs/189-central-format-playback-design-2026-11-13.md)
+A driver's output is not its own private model any more. Since [docs/189](../../docs/189-central-format-playback-design-2026-11-13.md)
 the build has ONE central format and a three-stage pipeline, and the research document must measure the
 source for all three stages, not just for its bytecode decoder:
 

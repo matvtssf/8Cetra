@@ -103,7 +103,8 @@ nodes (docs/115/116) is the vocabulary a PS2 driver's effects must map into.
 Introduce a first-class `HardwareProfile` distinct from the output driver: voices, cores, sample-RAM bytes,
 output rate, reverb architecture, channel-strip size. Two profiles at first:
 
-* **PS1** (today's behaviour, default): 24 voices, 512 KiB RAM, 44.1 kHz output path, PSX reverb.
+* **PS1** (the behaviour at the time of writing — the only profile then; the session's target driver now
+  selects the engine, docs/189): 24 voices, 512 KiB RAM, 44.1 kHz output path, PSX reverb.
 * **PS2/SPU2**: **48 voices (2 cores × 24)**, **2 MB sample RAM**, **48 kHz**, per-core registers and reverb
   (two cores, 24 voices each, same SPU-ADPCM/ADSR family), plus the session's own VU/ARAM presentations.
 

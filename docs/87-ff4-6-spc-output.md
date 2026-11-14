@@ -7,6 +7,11 @@ tree — `docs/24` (FF4), `docs/44`/`docs/58` (FF5), `docs/49`/`docs/50`/`docs/5
 should now be possible. The plugin contract is `docs/83`/`docs/84`; the previous output round is
 `docs/85`/`docs/86`.
 
+> **Update (2026-11-14).** §2's "the model is still the FF7-shaped `Sequence`" records the
+> 2026-10-18 architecture. The canonical model is now the neutral hub (docs/158, docs/189) and the
+> FF7-shaped sequence is its AKAO-PSX projection; the export rule, the hardware-limit displays and
+> the echo laws below are unchanged.
+
 The user's request, verbatim (2026-10-18):
 
 > we need to do output drivers for FF4, 5 and 6 … We have a definitive documentation and chart that

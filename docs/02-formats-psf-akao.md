@@ -1,8 +1,9 @@
 # 02 — Formats: PSF and AKAO
 
-This is the knowledge base for the project. The PSF container is **documented and verified**. The
-AKAO format is **not published** and must be derived. This asymmetry is the central fact of the
-project: the easy part is already solved, and all of the risk is in AKAO.
+This is the knowledge base for the project's **PSF/AKAO** format family (one of several — `README.md`
+indexes the others). The PSF container is **documented and verified**. The AKAO format is **not
+published** and must be derived. That asymmetry was the central fact when the project started: the
+easy part was already solved, and all of the risk was in AKAO.
 
 ---
 

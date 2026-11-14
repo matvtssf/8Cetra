@@ -5,8 +5,8 @@ here is either read out of the game's own data, measured across all 90 songs, or
 source. **Anything inferred is marked as inferred**, and anything unknown is listed as unknown at the
 end rather than left to look settled.
 
-When other AKAO games are supported, each gets its own section here. FF8 and FF9 are known to differ
-and are out of scope for now.
+FF8 and FF9 are supported now and have their own references (`docs/61`, `docs/69`–`docs/72`); this
+document remains the FF7 driver's reference.
 
 ---
 

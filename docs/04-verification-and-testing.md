@@ -1,5 +1,10 @@
 # 04 — Verification and Testing
 
+> **Scope (2026-11-14).** The doctrine in this document applies to every input and output family. The
+> four gates in §4.2 are **Phase 1's FF7/PSF gates**; later families carry their own gates and tests
+> (for example docs/121 NDS, docs/132 N-SPC, docs/167 N64, docs/194 GameCube), and the rules in §4.5
+> and §4.11 apply to all of them.
+
 ## 4.1 Why this document is the important one
 
 In normal software, a bug is usually caught by using the product. In format-reverse-engineering,

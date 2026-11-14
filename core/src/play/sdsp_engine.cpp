@@ -183,8 +183,13 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   renderedFrames_ = 0;
   noteOns_.clear();
   noteOffs_.clear();
+  controlEvents_.clear();
+  vibratoStates_.clear();
+  vibratoFrames_.clear();
+  nextVibrato_.clear();
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
+  nextControl_ = 0;
 
   // ---- the sample set: decode once, keep the loop the caller's DIR says ---------------------------------
   samples_.clear();
@@ -256,6 +261,36 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     dryGain_ = 1.0;
   }
 
+  // ---- the level lanes as TIME-VARYING EVENTS (measured defect, the Lufia corpus A/B) ---------------------
+  // The engine sampled a track's volume/pan once at each note's start and ignored the Expression lane
+  // entirely, so the Lufia $F1 volume contour and every mid-note fade/pan move never sounded. Each lane
+  // point becomes an event that updates every sounding voice of its track as it comes due.
+  int maxTrackId = -1;
+  for (const ScheduleTrack& track : schedule_.tracks) {
+    maxTrackId = std::max(maxTrackId, track.id);
+  }
+  vibratoStates_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, VibratoState{});
+  vibratoFrames_.assign(vibratoStates_.size(), {});
+  nextVibrato_.assign(vibratoStates_.size(), 0);
+  for (const ScheduleTrack& track : schedule_.tracks) {
+    if (track.id < 0 || static_cast<std::size_t>(track.id) >= vibratoStates_.size()) continue;
+    for (const hub::HubVibrato& point : track.vibratos) {
+      vibratoFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
+    }
+  }
+  for (const ScheduleTrack& track : schedule_.tracks) {
+    for (const hub::HubControlPoint& control : track.controls) {
+      ControlEvent event;
+      event.frame = frameAtTick(control.tick);
+      event.track = track.id;
+      event.param = control.param;
+      event.value = control.value;
+      controlEvents_.push_back(event);
+    }
+  }
+  std::stable_sort(controlEvents_.begin(), controlEvents_.end(),
+                   [](const ControlEvent& a, const ControlEvent& b) { return a.frame < b.frame; });
+
   // ---- schedule the notes: resolve the sample, the track's volume/pan, its ADSR lane ----------------------
   std::uint64_t nextNoteId = 1;
   for (const ScheduleTrack& track : schedule_.tracks) {
@@ -269,7 +304,10 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       double pan = 0.0;
       for (const hub::HubControlPoint& control : track.controls) {
         if (control.tick > note.startTick) break;
-        if (control.param == hub::HubLevelParam::Volume) on.gain *= std::clamp(control.value, 0.0, 1.0);
+        if (control.param == hub::HubLevelParam::Volume) on.volume *= std::clamp(control.value, 0.0, 1.0);
+        if (control.param == hub::HubLevelParam::Expression) {
+          on.expression *= std::clamp(control.value, 0.0, 1.0);
+        }
         if (control.param == hub::HubLevelParam::Pan) pan = std::clamp(control.value, -1.0, 1.0);
       }
       // The S-DSP's two per-voice volumes as a linear balance in the chip's own scale: the centre is 0.5/0.5 (a
@@ -287,8 +325,10 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       }
       on.sampleIndex = -1;
       const int key = static_cast<int>(std::lround(note.pitch));
+      const hub::HubInstrument* matchedInstrument = nullptr;
       for (const hub::HubInstrument& instrument : schedule_.instruments) {
         if (instrument.id != note.instrumentId) continue;
+        matchedInstrument = &instrument;
         for (const hub::HubRegion& region : instrument.regions) {
           if (key < region.lowKey || key > region.highKey) continue;
           if (const std::optional<int> ordinal = resolveSampleIndex(region.sample);
@@ -299,6 +339,23 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
           break;
         }
         break;
+      }
+      // JAudio CLAMPS A KEY OUTSIDE EVERY REGION TO THE NEAREST REGION; it does not go silent (oracle
+      // 2026-11-14: 11.4% of TP notes were silent from exactly this). Counted so a report can name it.
+      if (on.sampleIndex < 0 && matchedInstrument != nullptr && !matchedInstrument->regions.empty()) {
+        const auto& regions = matchedInstrument->regions;
+        const hub::HubRegion& nearest = key < regions.front().lowKey ? regions.front() : regions.back();
+        if (const std::optional<int> ordinal = resolveSampleIndex(nearest.sample);
+            ordinal.has_value() && *ordinal >= 0 && static_cast<std::size_t>(*ordinal) < samples_.size()) {
+          on.sampleIndex = *ordinal;
+          ++status_.notesKeyClamped;
+        }
+      }
+      // A PERCUSSION NOTE SOUNDS ITS SAMPLE AT THE SAMPLE'S OWN ROOT KEY: a drum key selects a drum, it does not
+      // transpose the sample (a kit's key 12 would otherwise play the wave four octaves down). The Pmap's own
+      // pitch/velocity fields are still unmeasured and named in the GC engine's report.
+      if (on.sampleIndex >= 0 && note.percussion) {
+        on.pitch = static_cast<double>(samples_[static_cast<std::size_t>(on.sampleIndex)].rootKey);
       }
       // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states no program has no
       // instrument id, and the target engine sounds its DEFAULT — the caller's sample 0 — instead of dropping the
@@ -331,6 +388,9 @@ void SdspEngine::reset() noexcept {
   noiseClock_ = 0.0;
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
+  nextControl_ = 0;
+  for (VibratoState& state : vibratoStates_) state = VibratoState{};
+  for (std::size_t& cursor : nextVibrato_) cursor = 0;
   renderedFrames_ = 0;
   status_ = SdspEngineStatus{};
   echoWetEnergy_ = 0.0;
@@ -390,6 +450,8 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->sampleIndex = note.sampleIndex;
   target->track = note.track;
   target->gain = note.gain;
+  target->volume = note.volume;
+  target->expression = note.expression;
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
   target->attackSeconds = note.attackSeconds;
@@ -432,6 +494,49 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
   while (nextNoteOn_ < noteOns_.size() && noteOns_[nextNoteOn_].frame <= frameLimit) {
     startNote(noteOns_[nextNoteOn_]);
     ++nextNoteOn_;
+  }
+  // THE LEVEL LANES, LIVE: a Volume/Expression/Pan point re-levels every sounding voice of its track (the
+  // pre-note values each note started with are replaced from here on - the lane is the authority).
+  while (nextControl_ < controlEvents_.size() && controlEvents_[nextControl_].frame <= frameLimit) {
+    const ControlEvent& event = controlEvents_[nextControl_];
+    for (Voice& voice : voices_) {
+      if (!voice.active || voice.track != event.track) continue;
+      if (event.param == hub::HubLevelParam::Volume) {
+        voice.volume = std::clamp(event.value, 0.0, 1.0);
+      } else if (event.param == hub::HubLevelParam::Expression) {
+        voice.expression = std::clamp(event.value, 0.0, 1.0);
+      } else if (event.param == hub::HubLevelParam::Pan) {
+        const double pan = std::clamp(event.value, -1.0, 1.0);
+        voice.panLeft = 0.5 * (1.0 - pan);
+        voice.panRight = 0.5 * (1.0 + pan);
+      }
+    }
+    ++nextControl_;
+  }
+  // THE VIBRATO LANE, per track: a lane point activates/retunes that track's oscillator for its sounding
+  // voices (the Lufia II LFO the projection carries; the phase anchors at the point's frame).
+  for (std::size_t t = 0; t < vibratoStates_.size() && t < vibratoFrames_.size(); ++t) {
+    auto& state = vibratoStates_[t];
+    auto& frames = vibratoFrames_[t];
+    auto& cursor = nextVibrato_[t];
+    // Find the LAST point at or before frameLimit (a lane re-tune replaces the running state wholesale).
+    std::size_t applied = cursor;
+    while (applied < frames.size() && frames[applied] <= frameLimit) ++applied;
+    if (applied > cursor) {
+      const ScheduleTrack* track = nullptr;
+      for (const ScheduleTrack& candidate : schedule_.tracks) {
+        if (candidate.id >= 0 && static_cast<std::size_t>(candidate.id) == t) track = &candidate;
+      }
+      const std::size_t pointIdx = applied - 1;
+      if (track != nullptr && pointIdx < track->vibratos.size()) {
+        const hub::HubVibrato& point = track->vibratos[pointIdx];
+        state.active = point.depthCents > 0.0 && point.rateHz > 0.0;
+        state.rateHz = point.rateHz;
+        state.depthCents = point.depthCents;
+        state.sinceFrame = frames[pointIdx];
+      }
+      cursor = applied;
+    }
   }
 }
 
@@ -571,6 +676,20 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
         const int modulated = (pitchRegister * factor) >> 10;
         step = (static_cast<double>(modulated) / 16384.0) * (32000.0 / config_.sampleRate);
       }
+      // THE TRACK'S VIBRATO (the hub vibrato lane - the projected Lufia II LFO): the sounding voice's pitch
+      // swings depth/2 cents either side of its base step at rate Hz, sine-shaped, phase continuous from the
+      // lane point's frame. (The driver's own LFO waveform is a half-sine; shape 0 names that approximation.)
+      if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < vibratoStates_.size()) {
+        const VibratoState& vibrato = vibratoStates_[static_cast<std::size_t>(voice.track)];
+        if (vibrato.active) {
+          const double seconds =
+              static_cast<double>(renderedFrames_ - vibrato.sinceFrame) / static_cast<double>(config_.sampleRate);
+          const double swing =
+              std::sin(2.0 * 3.14159265358979323846 * vibrato.rateHz * seconds) *
+              (vibrato.depthCents * 0.5);
+          step *= std::pow(2.0, swing / 1200.0);
+        }
+      }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;
       // NON: the voice still keeps its BRR cursor running (so an End+Mute block still ends it, as the hardware note
@@ -578,7 +697,8 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if ((config_.noiseMask & (1u << slot)) != 0u) {
         value = static_cast<float>(noise_.level() / 32768.0);
       }
-      const float level = static_cast<float>(voice.envelope * voice.gain);
+      const float level =
+          static_cast<float>(voice.envelope * voice.gain * voice.volume * voice.expression);
       outx[slot] = level;
       const float leftValue = value * level * static_cast<float>(voice.panLeft);
       const float rightValue = value * level * static_cast<float>(voice.panRight);

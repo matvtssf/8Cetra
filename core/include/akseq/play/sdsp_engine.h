@@ -104,6 +104,7 @@ struct SdspEngineStatus {
   std::size_t notesEnded = 0;
   std::size_t missingSamples = 0;  // a note whose sample the caller did not supply (counted)
   std::size_t notesStolen = 0;     // no free voice: the lowest-envelope voice was taken (the hardware's rule)
+  std::size_t notesKeyClamped = 0;  // key outside every region: the nearest region was used (JAudio's rule)
   // THE ENGINE'S OWN DEFAULT INSTRUMENT: a note that states NO program assignment (scheduleFromHub's "a target
   // engine must use its own default instrument") sounds the caller's sample 0 and is COUNTED here, never
   // dropped and never given another lane's instrument.
@@ -180,7 +181,9 @@ class SdspEngine {
     double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
     int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)
     double envelope = 0.0;  // 0..1
-    double gain = 1.0;      // velocity x the track's volume control
+    double gain = 1.0;      // velocity x the track's volume/expression controls at note start
+    double volume = 1.0;    // the track's Volume lane level, LIVE (control events update it mid-note)
+    double expression = 1.0;  // the track's Expression lane level, LIVE (the Lufia $F1 lane - was dropped)
     double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)
     double panRight = 1.0;
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
@@ -191,6 +194,24 @@ class SdspEngine {
     double releaseFactor = 0.995;  // the measured GAIN exponential-decay law, per host sample
     double stageSeconds = 0.0;
   };
+  // A TIME-VARYING CONTROL MOVE (the level lanes' points, as events). The engine used to sample a track's
+  // volume/pan once at each note's start, so a mid-note fade or pan move never sounded; these events apply to
+  // every sounding voice of the track as they come due.
+  struct ControlEvent {
+    std::uint64_t frame = 0;
+    int track = -1;
+    hub::HubLevelParam param = hub::HubLevelParam::Volume;
+    double value = 0.0;
+  };
+  // A TRACK'S ACTIVE VIBRATO (the hub vibrato lane; the Lufia II LFO was projected but never sounded). One
+  // state per plan track: while active, a sounding voice's pitch oscillates depth/2 cents either side of its
+  // base step at rate Hz, phase-continuous from the moment the lane turned on.
+  struct VibratoState {
+    bool active = false;
+    double rateHz = 0.0;
+    double depthCents = 0.0;
+    std::uint64_t sinceFrame = 0;
+  };
   struct NoteOn {
     std::uint64_t frame = 0;
     std::uint64_t noteId = 0;
@@ -198,6 +219,8 @@ class SdspEngine {
     int track = -1;  // copied into Voice::track for the VU strip
     double pitch = 60.0;
     double gain = 1.0;
+    double volume = 1.0;     // the track's Volume lane level at the note's start
+    double expression = 1.0;  // the track's Expression lane level at the note's start
     double attackSeconds = 0.001;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
@@ -222,9 +245,15 @@ class SdspEngine {
   std::vector<DecodedSample> samples_;
   std::vector<NoteOn> noteOns_;
   std::vector<NoteOff> noteOffs_;
+  std::vector<ControlEvent> controlEvents_;
+  std::vector<VibratoState> vibratoStates_;  // indexed by plan track id
+  // The plan's vibrato lane points, pre-converted to frames per track id (render-thread cursors advance them).
+  std::vector<std::vector<std::uint64_t>> vibratoFrames_;
+  std::vector<std::size_t> nextVibrato_;
   std::vector<Voice> voices_;
   std::size_t nextNoteOn_ = 0;
   std::size_t nextNoteOff_ = 0;
+  std::size_t nextControl_ = 0;
   std::uint64_t renderedFrames_ = 0;
   chip::SnesEcho echo_{};
   chip::snes::SdspNoise noise_{};

@@ -57,6 +57,10 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   report_.push_back("GC DSP engine: " + std::to_string(engineConfig.samples.size()) +
                     " native sample(s), " + std::to_string(engine_.plannedNotesWithSample()) + "/" +
                     std::to_string(engine_.plannedNotes()) + " planned note(s) resolve to a sample");
+  if (engine_.status().notesKeyClamped != 0) {
+    report_.push_back(std::to_string(engine_.status().notesKeyClamped) +
+                      " note(s) outside every key region were clamped to the nearest region (JAudio law)");
+  }
   return true;
 }
 

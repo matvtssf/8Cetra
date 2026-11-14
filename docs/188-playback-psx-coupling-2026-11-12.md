@@ -1,9 +1,16 @@
 # 188 — Playback's coupling to the PlayStation layer: the mechanisms, confirmed (2026-11-12)
 
-**What this file is.** A confirmation of the mechanisms that currently make all playback go out through the
-PlayStation layer, written for the session that is reworking this. **That session takes the lead on the
+**What this file is.** A confirmation of the mechanisms that, on 2026-11-12, made all playback go out through the
+PlayStation layer, written for the session that reworked this. **That session took the lead on the
 design.** This file does not propose a design, an interface, an order of work, or a target architecture; it
-records what the code does today, where each assumption is encoded, and what currently reads it.
+records what the code did on that date, where each assumption was encoded, and what then read it.
+
+**Status of this record: it is a snapshot of the state BEFORE the rework, not the product's architecture.** The
+rework landed (docs/189): playback relays a target-neutral plan through `play::Renderer` to the **selected
+output driver's own engine**, and the PS1 SPU is one engine among several — the native one for the ff7/ff8/ff9
+drivers, alongside the six S-DSP families, the NES 2A03 APU, the N64 RSP engine, the PS2 SPU2 engine, the
+GameCube DSP engine (`play::GcDspRenderer`, docs/194) and the IT/NDS software mixer. Read every present tense
+below as "as measured on 2026-11-12".
 
 **The requirement as the user stated it** (2026-11-12):
 

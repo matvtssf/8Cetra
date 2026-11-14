@@ -92,12 +92,25 @@ struct GcKeyRegion {
   std::vector<GcVelocityRegion> velocities;
 };
 
+// ONE DRUM-KEY ENTRY of a v2 percussion instrument (the `Perc` table points at a `Pmap` record per key).
+// Layout measured 2026-11-14 on TP Z2Sound.baa: the Pmap record's +0x1C word packs the wave system id in its
+// high byte and the wave id (C-DF) in its low byte; +0x4 is the entry's volume scalar. The key is the Perc
+// table slot index. The entry's pitch/velocity fields are not projected yet (named in the material report).
+struct GcPercussionKey {
+  int key = 0;
+  int waveSystemId = 0;
+  int waveId = 0;
+  double volume = 1.0;
+};
+
 struct GcInstrument {
   int program = 0;
   bool percussion = false;
   float pitch = 1.0F;
   float volume = 1.0F;
   std::vector<GcKeyRegion> keyRegions;
+  // v2 percussion key map, one entry per drum key that has a Pmap record (empty for melodic instruments).
+  std::vector<GcPercussionKey> drumKeys;
 };
 
 struct GcBank {

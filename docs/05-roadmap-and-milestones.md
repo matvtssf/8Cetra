@@ -1,5 +1,9 @@
 # 05 — Roadmap and Milestones
 
+> **Historical plan (Phase 0/1, 2026-10).** The milestone statuses and "future feature" statements below
+> are that plan's record. Input and/or output support for SNES, NES, N64, NDS, PS2/SPU2 and Impulse
+> Tracker has since shipped; `STATE.md` is the current state.
+
 ## 5.1 The organising principle: headless first
 
 Every milestone through M7 produces a **command-line tool and a test result**. No window is

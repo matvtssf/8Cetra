@@ -1,5 +1,10 @@
 # 08 — Playback fidelity: what we simulate, and what we do not yet
 
+> **Scope (2026-11-14).** This census measures the **AKAO-PSX (FF7) playback path**. Playback now
+> follows the selected output driver: the PS1 SPU is one engine among several (S-DSP, N64 RSP, SPU2,
+> and the IT/NDS software mixer; docs/189). The PS1 figures below are that engine's fidelity record,
+> not a description of the whole product's playback.
+
 This document exists because "as long as our playback is accurate" needs a number attached to it.
 Every figure below is measured from the 90 FF7 fixtures with
 `psfinfo --histogram FF7PSF`, so it is a census, not an estimate.
@@ -20,7 +25,8 @@ PCM → WASAPI
 ```
 
 The PSF's MIPS code is **never executed during playback**. The Qt shell (`ui/`) does not construct an
-`emu::Machine`; the Player drives `chip::spu::render()` directly.
+`emu::Machine`; for a PS1 target the Player drives `chip::spu::render()` directly, and every other
+target runs its own selected output driver's engine (docs/189).
 
 Why: a running MIPS program is opaque, and everything this application is *for* — the piano roll,
 editing, surgical export — needs a decoded, structured model. You cannot drag a note in a `lw`/`sw`

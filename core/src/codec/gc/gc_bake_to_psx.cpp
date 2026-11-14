@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -166,15 +167,23 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   out.bank.spuDest = options.spuDest;
   out.report.push_back("GC envelopes are not measured: the transparent envelope (instant attack, full "
                        "sustain, shortest release) is applied to every baked sample");
-  std::map<int, GcPsxBakeResult> bankCache;
+  std::map<std::string, std::span<const std::uint8_t>, std::less<>> archiveCache;
   std::vector<std::int32_t> programMap;
+  std::set<int> banksUsed;
   std::size_t mappedSlots = 0;
-  std::size_t banksBaked = 0;
+  std::size_t multiRegion = 0;
+  std::size_t percussionSkipped = 0;
+  std::size_t wavesMissing = 0;
+  std::size_t resampled = 0;
+  std::size_t looped = 0;
   for (std::size_t slot = 0; slot < requests.size(); ++slot) {
     const GcInstrumentRequest& request = requests[slot];
     const GcBank* source = nullptr;
     for (const GcBank& candidate : archive.banks) {
-      if (candidate.id == request.bankId) { source = &candidate; break; }
+      if (candidate.id == request.bankId) {
+        source = &candidate;
+        break;
+      }
     }
     if (source == nullptr) {
       out.report.push_back("instrument slot " + std::to_string(slot) + " (bank " +
@@ -182,58 +191,97 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                            ") is not in the archive: the slot stays silent");
       continue;
     }
-    auto cached = bankCache.find(request.bankId);
-    if (cached == bankCache.end()) {
-      auto baked = bakeGsBankToPsxAdpcm(archive, *source, loadArchive, options);
-      if (!baked.ok()) {
-        out.report.push_back("bank " + std::to_string(request.bankId) + " could not be baked: " +
-                             baked.error.detail);
-        continue;
+    const GcInstrument* instrument = nullptr;
+    for (const GcInstrument& candidate : source->instruments) {
+      if (candidate.program == request.program) {
+        instrument = &candidate;
+        break;
       }
-      ++banksBaked;
-      cached = bankCache.emplace(request.bankId, std::move(baked.value)).first;
     }
-    const play::AkaoBank& bakedBank = cached->second.bank;
-    const std::vector<std::int32_t>& bakedProgramMap = bakedBank.programMap;
-    if (request.program < 0 || static_cast<std::size_t>(request.program) >= bakedProgramMap.size() ||
-        bakedProgramMap[static_cast<std::size_t>(request.program)] < 0) {
+    if (instrument == nullptr) {
       out.report.push_back("instrument slot " + std::to_string(slot) + " (bank " +
                            std::to_string(request.bankId) + " program " + std::to_string(request.program) +
-                           ") has no mappable sample: the slot stays silent");
+                           ") has no instrument row: the slot stays silent");
       continue;
     }
-    const std::size_t articulationIndex =
-        static_cast<std::size_t>(bakedProgramMap[static_cast<std::size_t>(request.program)]);
-    if (articulationIndex >= bakedBank.articulations.size()) continue;
-    const play::AkaoArticulation& sourceArticulation = bakedBank.articulations[articulationIndex];
-    // The articulation's byte range inside the baked bank's sample section (PSX ADPCM blocks): from its
-    // spuStart to the next articulation's start, or the section end.
-    if (sourceArticulation.spuStart < bakedBank.spuDest) continue;
-    const std::size_t sourceStart = sourceArticulation.spuStart - bakedBank.spuDest;
-    std::size_t sourceEnd = bakedBank.sampleSize;
-    for (const play::AkaoArticulation& other : bakedBank.articulations) {
-      if (other.spuStart <= sourceArticulation.spuStart || other.spuStart < bakedBank.spuDest) continue;
-      const std::size_t otherStart = other.spuStart - bakedBank.spuDest;
-      if (otherStart < sourceEnd) sourceEnd = otherStart;
+    if (instrument->percussion) {
+      ++percussionSkipped;
+      continue;
     }
-    if (sourceStart >= bakedBank.samples.size()) continue;
-    sourceEnd = std::min(sourceEnd, bakedBank.samples.size());
-    if (sourceEnd <= sourceStart) continue;
-    play::AkaoArticulation articulation = sourceArticulation;
-    const std::int64_t loopDelta = static_cast<std::int64_t>(sourceArticulation.spuLoop) -
-                                   static_cast<std::int64_t>(sourceArticulation.spuStart);
-    const std::uint32_t newStart =
-        options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
-    articulation.spuStart = newStart;
-    articulation.spuLoop = newStart + static_cast<std::uint32_t>(std::max<std::int64_t>(0, loopDelta));
-    out.bank.samples.insert(out.bank.samples.end(), bakedBank.samples.begin() + static_cast<std::ptrdiff_t>(sourceStart),
-                            bakedBank.samples.begin() + static_cast<std::ptrdiff_t>(sourceEnd));
-    const auto newArticulation = static_cast<std::int32_t>(out.bank.articulations.size());
-    out.bank.articulations.push_back(std::move(articulation));
+    if (instrument->keyRegions.empty()) {
+      out.report.push_back("instrument slot " + std::to_string(slot) + " has no key region: the slot stays "
+                           "silent");
+      continue;
+    }
+    const GcKeyRegion& region = instrument->keyRegions.front();
+    if (region.velocities.empty()) {
+      out.report.push_back("instrument slot " + std::to_string(slot) + " has no velocity region: the slot stays "
+                           "silent");
+      continue;
+    }
+    if (instrument->keyRegions.size() > 1 || region.velocities.size() > 1) ++multiRegion;
+    const GcVelocityRegion& velocity = region.velocities.front();
+    // THE BANK'S WAVE BANK: JAudio's own docs give TP wave bank 0 = sound effects, 1 = music, and every TP region
+    // carries wsysId 0. The bank, not the region field, selects the sample archives.
+    const GcWave* wave = resolveWave(archive, source->waveBankId, velocity.waveId);
+    if (wave == nullptr) {
+      ++wavesMissing;
+      continue;
+    }
+    std::span<const std::uint8_t> archiveBytes;
+    const auto cached = archiveCache.find(wave->archive);
+    if (cached != archiveCache.end()) {
+      archiveBytes = cached->second;
+    } else {
+      archiveBytes = loadArchive(wave->archive);
+      archiveCache.emplace(wave->archive, archiveBytes);
+    }
+    if (archiveBytes.empty()) {
+      ++wavesMissing;
+      continue;
+    }
+    auto pcmResult = decodeWave(*wave, archiveBytes);
+    if (!pcmResult.ok()) {
+      out.report.push_back("sample for slot " + std::to_string(slot) + " was not mapped: " +
+                           pcmResult.error.detail);
+      continue;
+    }
+    std::vector<std::int16_t> pcm = std::move(pcmResult.value);
+    std::int64_t loopStart =
+        wave->loops ? static_cast<std::int64_t>(std::min(wave->loopStart, wave->sampleCount)) : -1;
+    if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
+    const bool loopedSample = loopStart >= 0;
+    if (loopedSample) ++looped;
+    if (options.targetRate > 0.0 && wave->sampleRate > 0.0F &&
+        std::abs(static_cast<double>(wave->sampleRate) - options.targetRate) > 0.5) {
+      const double ratio = options.targetRate / static_cast<double>(wave->sampleRate);
+      const std::int64_t resampledLoop =
+          loopedSample ? static_cast<std::int64_t>(static_cast<double>(loopStart) * ratio) : -1;
+      pcm = play::resamplePcm(pcm, static_cast<double>(wave->sampleRate), options.targetRate, resampledLoop,
+                              loopedSample);
+      loopStart = resampledLoop;
+      ++resampled;
+    }
+    const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
+    if (stream.blocks.empty()) continue;
+    play::AkaoArticulation articulation;
+    articulation.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+    articulation.spuLoop = stream.looped
+                               ? articulation.spuStart + static_cast<std::uint32_t>(stream.loopBlock * 16)
+                               : articulation.spuStart;
+    articulation.adsrFields = kTransparentAdsr;
+    articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
+    articulation.unityKey = static_cast<int>(wave->baseKey);
+    articulation.fineTuneCents = 0;
+    articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+    out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
+    const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
+    out.bank.articulations.push_back(articulation);
     out.bank.articulationNames.push_back("GC bank " + std::to_string(request.bankId) + " program " +
                                          std::to_string(request.program));
     if (programMap.size() <= slot) programMap.resize(slot + 1, -1);
-    programMap[slot] = newArticulation;
+    programMap[slot] = articulationIndex;
+    banksUsed.insert(request.bankId);
     ++mappedSlots;
   }
   out.bank.sampleSize = static_cast<std::uint32_t>(out.bank.samples.size());
@@ -242,13 +290,33 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
     return {.error = {.code = Code::NoSequence,
                       .detail = "no requested GameCube instrument produced a mappable sample", .offset = 0}};
   }
+  out.bank.id = static_cast<std::uint16_t>(requests.front().bankId);
   out.stats.articulations = out.bank.articulations.size();
   out.stats.instrumentsSeen = requests.size();
   out.stats.encodedBytes = out.bank.samples.size();
+  out.bank.programMap = programMap;
   out.report.push_back("selected bake: mapped " + std::to_string(mappedSlots) + " of " +
                        std::to_string(requests.size()) + " instrument slot(s) from " +
-                       std::to_string(banksBaked) + " bank(s) to " +
+                       std::to_string(banksUsed.size()) + " bank(s) to " +
                        std::to_string(out.bank.samples.size()) + " encoded PSX-ADPCM bytes");
+  if (resampled != 0) {
+    out.report.push_back(std::to_string(resampled) +
+                         " sample(s) were resampled to " + std::to_string(static_cast<int>(options.targetRate)) +
+                         " Hz (their GC wave rate differed)");
+  }
+  if (multiRegion != 0) {
+    out.report.push_back(std::to_string(multiRegion) +
+                         " instrument(s) have more than one key/velocity region; only the first region is "
+                         "projected in this increment");
+  }
+  if (percussionSkipped != 0) {
+    out.report.push_back(std::to_string(percussionSkipped) +
+                         " percussion instrument slot(s) are not projected (PER2/Pmap key maps unmeasured)");
+  }
+  if (wavesMissing != 0) {
+    out.report.push_back(std::to_string(wavesMissing) +
+                         " instrument region(s) referenced a wave that does not resolve in the wave systems");
+  }
   return {.value = std::move(out)};
 }
 

@@ -2,38 +2,44 @@
 
 # 8Cetra
 
-A sequencer and sound-driver tool for Squaresoft console music: PlayStation AKAO/PSF (FF7–FF9),
-Super Famicom AKAO (FF4–FF6), and NES drivers (FF1–FF3). The **8 is an octave mark**, not a
-version. AKAO is the format it reads.
+A sequencer and sound-driver tool for game music across the console families this tree supports:
+NES/2A03, Super Famicom AKAO and N-SPC, Nintendo 64 Audioseq, GameCube/Wii JAudio (GameCube discs
+today), PlayStation AKAO/PSF (FF7–FF9) and PS2/SPU2, NDS/Nitro 2SF, and Impulse Tracker modules. The
+**8 is an octave mark**, not a version. FF7 was the first format, not the definition: AKAO is one
+family it reads, and **playback follows the selected output driver** — the PlayStation SPU is one
+engine among several.
 
-It opens your own PSF/MiniPSF files and their `.psflib` sample library — or an SNES ROM, an SPC
-snapshot, or an NES ROM — decodes the music into an editable score, shows that score as a
-two-pane piano-roll sequencer, plays it back through an emulated sound chip using the original
-samples, and exports the edited result as a valid PSF — or as a WAV.
+It opens your own files — a PSF/MiniPSF set and its `.psflib` sample library, an SNES ROM or
+`.spc` snapshot, an NES ROM, an N64 ROM or a `.miniusf`/USF set, a GameCube/Wii extracted tree,
+`.gcset` or ISO/GCM/RVZ disc image, an NDS 2SF, or an IT module — decodes the music into one
+canonical editable song model, shows that score as a two-pane piano-roll sequencer, plays it back
+through the selected output driver's own engine using the original samples, and exports the
+edited result through that driver's writer, or as a WAV.
 
 The defining constraint is **fidelity**: editing happens on a model that re-encodes to the
 original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.5** (released 2026-11-05). Get `8Cetra-0.8.5-win64.zip` from `dist/` (or the release page),
-verify it with the sibling `.sha256`, unzip and run `8Cetra.exe`. Portable — no installer; the binary is
-unsigned, so Windows shows one SmartScreen warning. Release notes: `docs/releases/0.8.5.md`; self-update:
-Help ▸ Check for Updates (docs/146).
+**8Cetra 0.8.9** (released 2026-11-12). Download `8Cetra-0.8.9-win64.zip` from the release page (the
+verified portable folder is also in `dist/`), verify it with the sibling `.sha256`, unzip and run
+`8Cetra.exe`. Portable — no installer; the binary is unsigned, so Windows shows one SmartScreen warning.
+Release notes: `docs/releases/0.8.9.md`; self-update: Help ▸ Check for Updates (docs/146).
 
 ## What works
 
 This is a working desktop application, not a prototype. It reads every format below and is verified by the
-gate suite this tree ships (see `docs/STATE.md`): all 90 FF7 songs plus the SNES, NES, PS1, PS2, NDS and
-tracker formats listed.
+gate suite this tree ships (see `docs/STATE.md`): all 90 FF7 songs plus every SNES, NES, N64, GameCube/Wii,
+PS1, PS2, NDS and tracker format listed. Each family's own reference document is indexed in
+[docs/README.md](docs/README.md).
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears), MIDI, Impulse Tracker, byte-exact round-trip |
-| **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, plus the formats under **Read** |
-| **Play** | Emulated SPU with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears), MIDI, Impulse Tracker, byte-exact round-trip |
+| **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, N64 from a ROM or a USF set, GameCube/Wii from an extracted tree, a `.gcset` or a disc image, plus the formats under **Read** |
+| **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
-| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), IT module, WAV — through the same path that playback uses |
+| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, IT module, WAV — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
 | **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, folder picker |
 | **Language** | English and Japanese, complete — switch with F2 |
 | **Settings** | Window geometry, language, code page and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` |
@@ -51,10 +57,10 @@ Stated plainly, because a README that oversells is worse than none:
 
 ## You must supply your own fixtures
 
-This repository contains **no** music, sample, or PSF data. FF7's music and its sample bank are
-Square Enix property, and much of the original sample material is itself sourced from commercial
-sample libraries. We do not redistribute it in any form — not even as test fixtures. The
-repository ships a hash manifest instead.
+This repository contains **no** music, sample or game data — no PSF set, ROM, `.spc`, `.gcset`,
+2SF or module. FF7's music and its sample bank are Square Enix property, and much of the original
+sample material is itself sourced from commercial sample libraries. We do not redistribute it in any
+form — not even as test fixtures. The repository ships a hash manifest instead.
 
 Put the FF7 PSF set and its `.psflib` in `FF7PSF/` (git-ignored):
 
@@ -71,9 +77,10 @@ fixtures **skips loudly** rather than passing. The app starts in `FF7PSF/` too, 
 whichever folder you last opened. If your files live elsewhere, launch the app and use
 **Folder...** in the sidebar, or pass the folder on the command line.
 
-Other games' files are opened the same way — SNES ROMs (`.smc`), `.spc` snapshots, NES ROMs, and
-the FF8/FF9 PSF sets — from the **Folder...** picker or the command line. None of that data is
-distributed here either.
+Other games' files are opened the same way, from the **Folder...** picker or the command line:
+SNES ROMs (`.smc`) and `.spc` snapshots, NES ROMs, the FF8/FF9 PSF sets, N64 ROMs and
+`.miniusf`/USF sets, a GameCube/Wii extracted tree, a `.gcset` or ISO/GCM/RVZ image, NDS 2SF sets,
+and IT modules. None of that data is distributed here either.
 
 Tests that need fixtures **skip loudly** when they are absent, and a skipped test is never
 reported as a pass.
@@ -81,12 +88,12 @@ reported as a pass.
 ## Instrument definitions (included)
 
 The per-game instrument definitions — program and sample names, General MIDI numbers, drum flags and
-the sample libraries the application uses to name what a song plays — live in one tracked `instruments/`
+the sample libraries the application uses to name what a song plays — live in one tracked `library/banks/`
 directory (`ff7.instruments.json`, `ff4.names.json`, …). They are this project's own data and are the one
-kind of per-game data that ships with the application: they are copied into the portable package beside
-the exe. The file name is the game id the app detects from the file's **content**, never from the file's
-own name, so a renamed or differently downloaded ROM/SPC/PSF still picks the right catalogue; a game with
-no catalogue is left unnamed rather than borrowing another game's list. See
+kind of per-game data that ships with the application: `tools/package_dist.ps1` copies them into the
+package's `library/banks/`. The file name is the game id the app detects from the file's **content**,
+never from the file's own name, so a renamed or differently downloaded ROM/SPC/PSF still picks the right
+catalogue; a game with no catalogue is left unnamed rather than borrowing another game's list. See
 [docs/117-instrument-catalog.md](docs/117-instrument-catalog.md) for the layout, the search order
 (beside the executable, then the working directory, then the pre-migration locations) and the open item
 (there is no bank fingerprint yet, so a game sharing a driver with a known one could be shown that game's
@@ -127,9 +134,10 @@ build. The release packages from that tree with `tools/package_dist.ps1 -BuildDi
 
 ### The retired Win32 shell
 
-`app/` holds the original raw Win32/GDI shell — a single ~10,000-line `app/main.cpp`. **It is no longer
-built by default**; the Qt shell replaced it. It is kept so the port stays auditable, and it can still
-be built on request:
+`legacy/win32-shell/main.cpp` holds the original raw Win32/GDI shell — a single large file, moved out of
+`app/` by audit UI-26; `app/` now holds only the WASAPI audio backend. **It is no longer built by
+default**; the Qt shell replaced it. It is kept so the port stays auditable, and it can still be built on
+request:
 
 ```sh
 cmake -S . -B build -DAKSEQ_BUILD_WIN32_SHELL=ON
@@ -169,6 +177,15 @@ Everything is clickable. The transport ribbon at the top of the right pane has b
 play/stop, undo, redo, **Export WAV** and **Export PSF**. In the sidebar, **Folder...** picks a
 different song directory.
 
+**Export PSF keeps its PS1-era label but is not PSF-only:** it runs the selected output driver's
+own writer, so the file it produces is that driver's form — a MiniPSF for the PS1 families, an
+`.spc` for the SNES writers, PSF2 for the PS2 one, an N64 sequence file, an IT module — and a
+target with no writer yet refuses by name instead of writing a PSF anyway.
+
+The output driver is a per-song target: **Song Info ▸ Current Driver System ▸ Change** picks it
+(the New Song dialog and the MIDI/mapping targets use the same list), and every picker is grouped
+NES → SFC/SNES → PSX → PS2 → NDS → PC in release order, never PlayStation-first (docs/164).
+
 **Some controls are the readouts themselves, which is not obvious. Press `F1` in the app** for the
 same list below, over the piano roll:
 
@@ -188,7 +205,7 @@ same list below, over the piano roll:
 | `Delete` | remove the selected note, giving its time back to the note before it |
 | `[` / `]` | transpose the selection down / up a semitone; with `Shift`, the whole song |
 | `Ctrl+Z` | undo (`Ctrl+Shift+Z` and `Ctrl+Y` redo) |
-| `Ctrl+S` | export the edited song as a PSF |
+| `Ctrl+S` | export the edited song (the **Export PSF** path — the selected driver's own form) |
 | `N` | cycle the playhead snap: off → beat → measure |
 | `L` | toggle looping for this song |
 | `M` | mute / unmute the selected track |
@@ -216,21 +233,25 @@ build/tools/psfinfo.exe --tempo "FF7PSF/101 The Prelude.minipsf"
 build/tools/psfinfo.exe --render "FF7PSF/101 The Prelude.minipsf" 0
 ```
 
-`psfinfo --help` lists every mode. The tool and the application share the same core, so a fix
-in one is a fix in both.
+`psfinfo --help` lists every mode. It is named for the PSF container it started as; it also carries
+the N64 and NDS import/render seams (`--n64-*`, `--nds-*`). The tool and the application share the
+same core, so a fix in one is a fix in both.
 
 ## Layout
 
 ```
 core/       the engine: no UI, no toolkit types
   include/akseq/psf/     PSF1 container (read/write)
-  include/akseq/codec/   AKAO decode and re-encode
-  include/akseq/play/    the Player, the SPU, the sample bank
+  include/akseq/codec/   per-family decoders and encoders (AKAO, PSX, SMD, N-SPC, S-DSP, 2A03,
+                         N64, GC JAudio, SPU2, NDS, Impulse Tracker)
+  include/akseq/play/    the Player and the per-driver playback engines (SPU, S-DSP, 2A03, RSP,
+                         GC DSP, SPU2) with their sample banks
   include/akseq/edit/    the edit operations and the undo stack
   include/akseq/view/    piano-roll and song layout geometry
   include/akseq/loc/     localization
 ui/         the 8Cetra desktop application (Qt 6 shell)
-app/        the retired Win32 shell and audio subsystem
+app/audio/  the WASAPI/ASIO audio backend
+legacy/     the retired Win32 shell (not built by default)
 tools/      command-line front ends
 tests/      the gates
 locales/    en.txt and ja.txt, the source of truth for every user-visible string
@@ -239,9 +260,10 @@ docs/       the design dossier — read docs/README.md first
 
 ## Documentation
 
-Start at [docs/README.md](docs/README.md). Its decision log records every binding design
-decision, and its verification log distinguishes claims checked against primary sources from
-claims merely recalled.
+Start at [docs/README.md](docs/README.md) — the index that lists every document once, grouped by
+format family with a status stamp, and distinguishes checked claims from recalled ones. The
+decision log and verification log it used to hold moved to `docs/archive/`
+([archive/README-pre-taxonomy-2026-11-07.md](docs/archive/README-pre-taxonomy-2026-11-07.md)).
 
 Two documents are worth reading before changing anything: `docs/03-architecture.md` explains why
 this is a re-synthesiser rather than an emulator, and `docs/04-verification-and-testing.md` explains

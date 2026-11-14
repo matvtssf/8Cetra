@@ -1,5 +1,10 @@
 # 03 — Architecture
 
+> **Scope note (2026-11-14).** This is the Phase 1 core architecture, written when AKAO/PSF was the
+> only format. The layering principles below still govern, but the document model has since grown the
+> neutral hub (`core/include/akseq/hub/`; docs/158, docs/189), `codec/` covers further families, and
+> playback follows the selected output driver rather than one PlayStation Player.
+
 ## 3.1 Guiding principles
 
 1. **The core is headless and knows nothing about the UI.** It builds and runs as a command-line
@@ -227,7 +232,8 @@ decision is about UI, text, and typography — not about who owns the audio thre
 
 ## 3.10 Naming
 
-The product is **Akao Sequencer**. The namespace root is **`akseq`**, and component namespaces stay
+The product is **8Cetra** (originally *Akao Sequencer*, which the folder and `akseq` namespace still
+record). The namespace root is **`akseq`**, and component namespaces stay
 format- and chip-neutral (`D5`): `akseq::psf`, and later `akseq::codec::akao`, `akseq::chip::spu`,
 `akseq::emu::r3000` — never `akao::spu`. Renaming later is churn with no benefit, and the roadmap
 reaches SNES.

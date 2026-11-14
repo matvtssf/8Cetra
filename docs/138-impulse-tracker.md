@@ -3,7 +3,7 @@
 Status: **landed 2026-10-24** (commits `786a1f8`, `c309be4`, `122e1f1`, `6d2ab4e`, `a72b249`). This is the
 index for the workstream; the four codec files have their own documents: [139](139-it-container.md) (container
 reader), [140](140-it-import.md) (import mapping), [141](141-it-export.md) (output writer),
-[142](142-it-bank.md) (samples/instruments → PSX bank + list model).
+[142](142-it-bank.md) (samples/instruments → canonical bank + list model).
 
 ---
 

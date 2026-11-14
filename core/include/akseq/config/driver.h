@@ -306,6 +306,11 @@ inline constexpr HardwareProfile kPs2Profile{"ps2", 48, 2, 2u * 1024u * 1024u, 4
 inline constexpr HardwareProfile kSfcProfile{"sfc", 8, 1, 64u * 1024u, 32000, {0, 0, 0}, 0};
 // The Nintendo 64 view: 16 voices and 512 KiB ARAM ceiling.
 inline constexpr HardwareProfile kN64Profile{"n64", 16, 1, 512u * 1024u, 32000, {0, 0, 0}, 0};
+// The GameCube/Wii view: 16 voices and the GameCube's 16 MiB ARAM, the same hardware budget the
+// GC catalogue row carries. The VU strip draws 16 cells for it, so it never draws the PSX's
+// channels 17-24 (the user, 2026-11-14: "why are the output vu meters red for channels 17 to 24
+// instead of just removing them like all other drivers do?").
+inline constexpr HardwareProfile kGcProfile{"gc", 16, 1, 16u * 1024u * 1024u, 44100, {0, 0, 0}, 0};
 
 // The chip word the ARAM pane and the transport show for a profile — the same literal-hardware
 // convention driverChipLabel uses ("PSX"/"SNES/SFC"), three words because the surface now has
@@ -314,6 +319,7 @@ inline constexpr HardwareProfile kN64Profile{"n64", 16, 1, 512u * 1024u, 32000, 
   if (profile.id == "ps2") return "PS2";
   if (profile.id == "sfc") return "SFC";
   if (profile.id == "n64") return "N64";
+  if (profile.id == "gc") return "GC";
   return "PSX";
 }
 

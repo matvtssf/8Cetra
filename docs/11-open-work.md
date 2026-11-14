@@ -20,8 +20,12 @@ Current-round open work is tracked in `docs/STATE.md` (current sections), in
 `docs/handoff-deepseek-song-info.md` (the Song Info round's remaining item: the sequence-side reverb
 conversion), and in the audit trackers `docs/STATE.md` names. **The PLAYBACK architecture rework** — the
 user's 2026-11-12 direction to replace the PlayStation-centred playback layer with a central format relayed
-to the non-PlayStation output drivers — has its current-mechanism confirmation in
-`docs/188-playback-psx-coupling-2026-11-12.md`; the rework session leads the design.
+to the output drivers — is designed in `docs/189-central-format-playback-design-2026-11-13.md` (mechanism
+confirmation in `docs/188`) and has landed: the neutral hub is the central model, and playback follows the
+selected output driver's own engine. Its remaining named approximations are in `docs/189` and `STATE.md`.
+
+`docs/188-playback-psx-coupling-2026-11-12.md` describes the coupling it was written to remove; it is a
+historical confirmation, not the current architecture.
 
 **Known open defect with a user hypothesis, 2026-11-12:** some Zelda sample loops are still broken (the N64
 bank's loop work in docs/167 §167.5.5 placed 94 looped uses, with 6 snapped to the block grid and a worst

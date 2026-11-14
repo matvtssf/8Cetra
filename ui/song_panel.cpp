@@ -982,9 +982,24 @@ void SongPanel::refresh() {
     // The N64's sound is synthesised by the RSP running the audio microcode, so the badge names the RSP.
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.n64")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.n64")));
-  } else {
+  } else if (chipLabel == "GC") {
+    // THE GAMECUBE IS ITS OWN CHIP (user report 2026-11-14: "we have so many dumb little things ... that makes
+    // people think this is a playstation sound player"). `driverChipLabel` already answered "GC" from the
+    // JAudio generation, but this badge branch did not know it, so a GC/Wii session badged "PS1 SPU /
+    // PlayStation 1" over its GameCube DSP engine. Same defect class as the N64/SPU2 branches above.
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.gc")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.gc")));
+  } else if (chipLabel == "PSX") {
+    // PSX IS EXPLICIT NOW (the user's 2026-11-14 sweep request). The old final else branch defaulted every
+    // chip label it did not recognise to "PS1 SPU / PlayStation 1", which is how N64/SPU2/GC sessions ended
+    // up badged as a PlayStation; an unrecognised or absent driver must show NO chip rather than invent one.
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps1")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps1")));
+  } else {
+    // No catalogue row / no chip word: the pane already says the driver is unknown elsewhere; a badge that
+    // guessed PlayStation here is exactly the template defect this sweep exists to remove.
+    heroSystemBadge_->hide();
+    driverArchBadge_->hide();
   }
 
   heroStatusBadge_->setText(QString::fromStdString(
@@ -1156,7 +1171,20 @@ void SongPanel::refresh() {
   // SPU2 core windows, and the SPU2 rooms were the one machine the card named from where the file came
   // from. The Player configures the SPU2 from the TARGET (`useSpu2Reverb`, keyed on the playback
   // target id), so the card keys on the same id.
-  if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
+  if (facts_.currentDriverId == QStringLiteral("gc")) {
+    // THE GAMECUBE DSP REVERB IS DECLARED, NOT BUILT (the engine's own report says "plays DRY"; the AX room
+    // table is unmeasured, docs/195). Before this branch a GC session fell into the PlayStation preset branch
+    // below and the card read "Global SPU Hardware Reverb" - the user's 2026-11-14 "this is not a PS1 SPU
+    // decoder ... all output drivers should have that template fixed". The control is disabled because the
+    // build has no GC reverb unit for a preset to reach, and the card says exactly that.
+    reverbButton_->setEnabled(false);
+    reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.gcMirror")));
+    reverbDelayVal_->setText(QStringLiteral("—"));
+    reverbBufferVal_->setText(QStringLiteral("—"));
+    if (reverbModeLabel_ != nullptr) {
+      reverbModeLabel_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.modeGc")));
+    }
+  } else   if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
     // THE NINTENDO 64 SESSION RUNS THE SOURCE ENGINE'S OWN REVERB (docs/171 §171.3, docs/187): a cleanroom
     // simulation of the AL aux bus whose rows come from the game's own tables (SM64 `gAudioSessionPresets`,
     // Zelda64 `sReverbSettings`), not the PS1 SPU preset the generic branch below would name. The user,

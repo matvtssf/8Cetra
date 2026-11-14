@@ -130,6 +130,35 @@ int main() {
   renderer.render(left2.data(), right2.data(), left2.size());
   check(left == left2 && right == right2, "two renders of the same plan are identical");
 
+  // THE TWO INSTRUMENTS MUST SOUND DIFFERENT (the user's "all the same sound", 2026-11-14). A plan with only
+  // the second track's note names the second sample; if the engine ignored the sample-id table the two plans
+  // would render identical PCM. Compare a render of each single-note plan.
+  akseq::play::HubSchedule secondOnly = schedule;
+  secondOnly.tracks.clear();
+  secondOnly.tracks.push_back(two);
+  akseq::play::GcDspRenderer secondRenderer(config);
+  std::string secondError;
+  check(secondRenderer.configureFromPlan(secondOnly, &secondError),
+        "the engine configures a second instrument-only plan");
+  akseq::play::HubSchedule firstOnly = schedule;
+  firstOnly.tracks.clear();
+  firstOnly.tracks.push_back(one);
+  akseq::play::GcDspRenderer firstRenderer(config);
+  std::string firstError;
+  check(firstRenderer.configureFromPlan(firstOnly, &firstError),
+        "the engine configures a first instrument-only plan");
+  std::vector<float> firstLeft(22050, 0.0f);
+  std::vector<float> firstRight(22050, 0.0f);
+  std::vector<float> secondLeft(22050, 0.0f);
+  std::vector<float> secondRight(22050, 0.0f);
+  firstRenderer.render(firstLeft.data(), firstRight.data(), firstLeft.size());
+  secondRenderer.render(secondLeft.data(), secondRight.data(), secondLeft.size());
+  double difference = 0.0;
+  for (std::size_t i = 0; i < firstLeft.size(); ++i) {
+    difference += std::abs(static_cast<double>(firstLeft[i]) - static_cast<double>(secondLeft[i]));
+  }
+  check(difference > 0.1, "two instruments render different PCM (the sample-id mapping is used)");
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

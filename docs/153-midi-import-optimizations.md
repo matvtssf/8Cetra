@@ -162,8 +162,9 @@ structural periodic suffix, and are expressed as `0xC8`..`0xCA` on every track i
 ## 153.7 SF2 as a sound library
 
 `sf2::importSf2` parses RIFF/sfbk (INFO, sdta smpl/sm24, phdr/pbag/pmod/pgen/inst/ibag/imod/igen/shdr, global
-zones), decodes 16-bit PCM, resamples and encodes into the canonical PSX-ADPCM bank (the SNES/IT/ffx writers
-already transcode from it). Presets map to `generalMidiBank`/`generalMidiPatch`; sequential programs overflow
+zones), decodes 16-bit PCM, resamples and encodes into the project's canonical bank (its sample encoding is PSX
+ADPCM; the SNES/IT/ffx writers already transcode from it). Presets map to
+`generalMidiBank`/`generalMidiPatch`; sequential programs overflow
 past 128 with a report; percussion presets become Drum-kind instruments with `drumNote`; key zones become
 `Instrument::regions`; velocity layers keep the top layer or split into programs (reported); loops/tuning/rate
 are preserved or quantised with named losses; the ARAM budget is enforced with every dropped sample named.
@@ -387,8 +388,8 @@ the defect was reachable headlessly.
    value); a held one-shot CC 1 (set once before the notes) yields its value as depth instead of 0; depth is
    peak-to-peak for an oscillation and held-peak for a monotone/one-shot stream; the emission tracks the
    active value at every note onset, so pre-note values and between-note resets are written; and rows with no
-   honest cents law (ff4 V1, ff5 V3: 0.0) use the model's canonical PlayStation law for the canonical
-   `0xB5` operand instead of emitting 0. Tests: two new `midi_modulation` cases plus the ff4 case in
+   honest cents law (ff4 V1, ff5 V3: 0.0) use the canonical model's own vibrato law (the PSX AKAO `0xB5`
+   operand law) instead of emitting 0. Tests: two new `midi_modulation` cases plus the ff4 case in
    `testAuditRegressions` (3).
 8. **Native pitch slide accounting.** `emitNativeSlide` now writes the first point's state via `emitBend`,
    computes the landing from the LAST point (whole semitones in `0xA4`, the 9.375-cent residual in `0xD8` at

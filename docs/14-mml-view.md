@@ -5,7 +5,7 @@
 BRR890's donated compiler lives OUTSIDE this checkout, at
 `C:\AI_Work\helper_sources\AKAO_MML_Compiler_Source_v1.05\` (docs/20 §20.4 — it moved out of the repository
 so a build can never depend on it, and so a scratch or build cleanup cannot delete it). It is integrated as a
-**bidirectional view** of the one model Cetra already has, `codec::akao::Sequence`. The user's framing
+**bidirectional view** of the one model 8Cetra already has, `codec::akao::Sequence`. The user's framing
 is the specification, verbatim:
 
 > *"We'll be building MML from the loaded sequence data. We should treat the MML data as an alternative

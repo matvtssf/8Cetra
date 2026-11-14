@@ -133,7 +133,7 @@ class Renderer {
 | smw, smas, actraiser, actraiser2, sd2, sd3, smrpg, lufia1, lufia2 | S-DSP | 8 | BRR | S-DSP echo | **NATIVE since 2026-11-14** where the family has a source adapter; Lufia refused by name (no adapter) |
 | n64 | N64 audio engine (RSP) | engine/song: 16 SM64, 24 OoT+MM note pools | VADPCM | N64 AL aux bus | fallback → named in P0; N64 reverb unit already exists in `play::N64Reverb`; native samples in P5 |
 | it | software mixer | software pool (no hardware voices) | PCM16 / IT samples | none (dry) | fallback → named in P0, native in P4 |
-| NDS sources | no writer of their own; they target `ff9` by default, so a DS song plays the ff9 engine | | | | |
+| NDS sources | no writer of their own; they target `ff9` by default, but a DS song's PLAYBACK runs the software mixer (the NDS target's own engine, §189.17), not the ff9 engine | | | | |
 | D189-6a | The per-source "fallback" note above is the 2026-11-13 state; the S-DSP rows below are NATIVE since 2026-11-14 (P3/P4 shipped, gate-asserted per family). |
 
 **MEASURED 2026-11-14 — the 19 registered writers, from the build's own registry (`driver_registry` prints the ids):**

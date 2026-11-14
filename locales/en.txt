@@ -808,7 +808,7 @@ open.folder.desc = Open a folder; the collection is the supported files inside i
 #. THE PLAYSTATION 2 ROW IS FINAL FANTASY X (the user, 2026-10-24: "add FFX as a tested game"). The SPU2 is a
 #. second PlayStation-class chip with its own driver, so it is named as its own hardware family instead of being
 #. folded into PlayStation (SPU): the tooltip has to say what was actually tested.
-open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf.\n\nMore games that use a similar driver may also open.
+open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf, .gcset and GameCube ISO/GCM/RVZ disc images (JAudio).\n\nMore games that use a similar driver may also open.
 open.driver_status.title = Driver Status
 open.driver_status.hint = Show driver status reports
 #. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
@@ -1021,7 +1021,7 @@ about.version = Version {version}
 about.build = Release build
 about.ack.heading = Acknowledgements
 #. What was READ. No code from any of these is shipped; they are cited so a reader can check a claim.
-about.ack.sources = The PSF format was created and documented by Neill Corlett. Our AKAO knowledge owes the VGMTrans project (zlib licence), the Qhimm community's documentation, and psflib by Christopher Snowhill (MIT). The Nintendo 64 family's format knowledge was read from the matching decompilations (n64decomp/sm64, and zeldaret/oot / zeldaret/mm) and from hcs64's USF specification materials for the PSF-style container the miniUSF rips use; the seq64 ABI XML files were consulted for names and cross-checks only.
+about.ack.sources = The PSF format was created and documented by Neill Corlett. Our AKAO knowledge owes the VGMTrans project (zlib licence), the Qhimm community's documentation, and psflib by Christopher Snowhill (MIT). GameCube/Wii JAudio format knowledge was read from public JAudio format documentation (the dusklight project's JAudio notes and the JAMTools documentation) and is re-implemented as this project's own codec. The Nintendo 64 family's format knowledge was read from the matching decompilations (n64decomp/sm64, and zeldaret/oot / zeldaret/mm) and from hcs64's USF specification materials for the PSF-style container the miniUSF rips use; the seq64 ABI XML files were consulted for names and cross-checks only.
 #. What was DERIVED. These are ports and transcriptions that are still in our source today, so they are
 #. separated from the reading list above rather than mixed into it. Keep this in step with the
 #. provenance comments in core/: if a file header here and a file header there disagree, that is a defect.
@@ -1034,18 +1034,18 @@ about.dev.line = Developed by tssf. Created with AI — the code, not the creati
 about.more.link = Read the full story
 about.less.link = Fold it back up
 about.story.heading = How this was made
-about.story.origin = It started as an editor for AKAO sequences — the PlayStation format Final Fantasy VII's music uses — and grew from there, one reverse-engineered driver at a time, into a tool that opens, plays, edits, converts and exports music from several hardware families, from the NES and Super Famicom through Nintendo 64, PlayStation, PlayStation 2 and Nintendo DS. The AKAO knowledge stayed at the heart of it; the product grew around it.
+about.story.origin = It started as an editor for AKAO sequences — the PlayStation format Final Fantasy VII's music uses — and grew from there, one reverse-engineered driver at a time, into a tool that opens, plays, edits, converts and exports music from several hardware families, from the NES and Super Famicom through Nintendo 64, GameCube/Wii, PlayStation, PlayStation 2 and Nintendo DS. The AKAO knowledge stayed at the heart of it; the product grew around it.
 about.story.dev = 8Cetra is developed by tssf, and it was created with AI: DeepSeek, Gemini, GLM, MiMo, and a couple more whose names blur together at this point. Some of you have followed my work over the years, and a good number of you respect that work and want nothing to do with AI. That respect is earned and it matters, so this is said plainly here instead of buried in a footnote.
 about.story.slop = So, plainly: the AI wrote the code, and none of the creative aspects of this project are AI-generated — not the music it opens, not why it exists, not what it refuses to do. If 8Cetra is good, that belongs to the developers credited below, whose decades of hard, unglamorous reverse engineering made it possible. And if anything here reads like AI slop, that is mine to own: I chose to ship it.
 about.story.tools = This tool is not meant to replace any hard-working developer's application. Where it goes near them at all, it is being developed around supporting them — especially a certain Super Famicom-based VST.
 status.insert.tempo = inserted {bpm} bpm at tick {tick} on track {track}
 status.insert.meter = inserted time signature {meter} at tick {tick} on track {track}
 status.insert.cancelled = insert cancelled
-transport.channels.hint = the 24 SPU voices: lit means the voice is sounding. This is the hardware's own state, not the tracks': a released note stays lit while its envelope decays.
-transport.channels.adsr.hint = 24 hardware channel meters: ADSR envelope level
-transport.channels.vol.hint = 24 hardware channel meters: channel volume value
-transport.channels.full.hint = 24 hardware channel meters: actual output audio amplitude
-transport.channels.dyn.hint = 24 hardware channel meters, dynamic mode: the number under a channel is the TRACK it is playing. Accent marks a channel serving a track other than its own position (the dynamic assignment).
+transport.channels.hint = the target engine's hardware voices: lit means the voice is sounding. This is the hardware's own state, not the tracks': a released note stays lit while its envelope decays.
+transport.channels.adsr.hint = hardware channel meters: ADSR envelope level
+transport.channels.vol.hint = hardware channel meters: channel volume value
+transport.channels.full.hint = hardware channel meters: actual output audio amplitude
+transport.channels.dyn.hint = hardware channel meters, dynamic mode: the number under a channel is the TRACK it is playing. Accent marks a channel serving a track other than its own position (the dynamic assignment).
 transport.channels.dyn.drops = notes dropped by the dynamic allocator: %1
 
 insert.position = Position (measure:beat:tick)
@@ -1379,12 +1379,13 @@ songlist.count.effects = {count} sound effects in collection
 # ---- ISO sources (docs/124): the disc scan's progress and the load that follows it ----
 status.iso.scanning = Reading the disc image: {file}
 status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
-status.iso.unsupported = This disc image is not a PlayStation disc this build can read (Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX): {detail}
+status.iso.unsupported = This disc image is not a disc this build can read (PlayStation: Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX; GameCube/Wii: JAudio .baa/.aw audio): {detail}
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 io.filter.gcSet = GameCube JAudio Sets (*.gcset)
 io.filter.gcDisc = GameCube Disc Images (*.iso *.gcm *.rvz)
 progress.gc.title = Loading GameCube disc image...
 progress.gc.done = Disc image ready
+progress.gc.importing = Importing GameCube song: {title}...
 songlist.preview.gc = GameCube document: accept the row to load and play it (sandbox preview is not available yet)
 status.gc.loaded = GameCube JAudio: {title} loaded ({engine})
 export.iso.noDriverBase = This song is being read from a disc image. Exporting it needs the PSF driver base that only a ripped .psflib supplies, and that is not supported yet. Open the same song from a PSF set to export it.
@@ -1416,6 +1417,8 @@ song.arch.ps1 = PlayStation 1
 song.badge.ps2 = PS2 SPU2
 song.arch.ps2 = PlayStation 2
 song.badge.n64 = N64 RSP
+song.badge.gc = GC DSP
+song.arch.gc = Nintendo GameCube / Wii
 song.arch.n64 = Nintendo 64
 song.badge.modified = MODIFIED
 song.badge.clean = CLEAN DECODED
@@ -2431,6 +2434,8 @@ song.value.doc.modified = Modified (Unsaved)
 song.value.reverb.button = {preset} ({delay} ms)  •  Configure...
 song.value.reverb.buttonSpu2 = {preset} (SPU2 core 0 + core 1)  •  Configure...
 song.value.reverb.bypassed = None (Bypassed)  •  Configure...
+song.value.reverb.gcMirror = GC DSP reverb (unmeasured)
+song.value.reverb.modeGc = GC DSP reverb is declared but the AX room table is not measured; playback is DRY
 song.value.reverb.noHardware = {effect} not available - this driver has no reverb unit
 song.value.reverb.bytes = {bytes} Bytes
 song.value.reverb.bytes2x = {bytes} Bytes (2 x {span})
@@ -2494,6 +2499,8 @@ open.driver_status.game.ctpsx = Chrono Trigger PSX
 open.driver_status.game.ff123 = Final Fantasy 1/2/3 FC/NES
 open.driver_status.game.ff12psx = Final Fantasy 1/2 PS1
 open.driver_status.game.ff34ds = Final Fantasy 3/4 DS
+open.driver_status.game.gc = GameCube / Wii JAudio (Collector's Edition, Twilight Princess)
+open.driver_status.gc = beta: per-track bank selection + its own GC DSP engine are built; sample/patch opcodes and envelopes still under audit
 open.driver_status.game.ff456 = Final Fantasy 4/5/6 SFC/SNES
 open.driver_status.game.ff7 = Final Fantasy 7
 open.driver_status.game.ff8 = Final Fantasy 8

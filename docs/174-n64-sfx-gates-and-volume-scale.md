@@ -19,7 +19,7 @@ onset-flux drift, per-window RMS profiles ours-vs-oracle, and per-note duration 
 |---|---|---|
 | SM64 velocity law mismatch ("volumes far too sensitive") | decomp `seqplayer.c:736/:738` (`velocitySquare = vel·vel`) vs our `round(127·(v/127)²)` bake; mixer target law `velocity·vol >> 5` (playback.c:143) | **laws match** — the square bake is correct |
 | SM64 gate law mismatch ("notation too short") | decomp `layer->duration = noteDuration·delay/256` (seqplayer.c:756) vs our decode | **laws match** — and SM64's onset drift is ±0.3 s over 12 s, so the tempo map is right too (docs/171's 1.9 s "lag" was the old pitch A/B picking a wrong global lag, not tempo) |
-| Voice stealing (notes cut) | our model's sounding concurrency for Lon Lon: peak 13, mean 7.1 (new `psfinfo --n64-notes`) | **not polyphony** — the Player's 24 SPU voices never saturate |
+| Voice stealing (notes cut) | our model's sounding concurrency for Lon Lon: peak 13, mean 7.1 (new `psfinfo --n64-notes`) | **not polyphony** — the 24-voice PS1 pool it then ran on never saturates |
 | Wrong pitch (intro inaudible) | dominant frequency of the intro: ours 437.8 Hz vs oracle 438.9 Hz | **pitch is right** — the intro was quiet, not detuned |
 
 What remained, measured:

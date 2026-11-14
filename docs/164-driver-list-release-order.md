@@ -15,10 +15,10 @@
    instrument-destinations target picker, and (through `outputWritersInCatalogueOrder`) the Song List's
    output target and the MIDI-import target.
 2. **Every picker's item text is `"<system> - <game>"`.** `config::driverSystemName(driver)` supplies the
-   system word (derived from the registered format, not from the playback budget — an NDS import plays
-   through the PSX SPU but its games shipped on the DS), and `ui/driver_picker.h`'s `driverPickerLabel`
-   composes it with the catalogue's own translated `driver.title.*`. The New Song dialog keeps its status
-   suffix (`CURRENT` / `FUTURE`) after the label.
+   system word (derived from the registered format, not from the playback budget — an NDS import played
+   through the PSX SPU at the time of writing, and its games shipped on the DS), and `ui/driver_picker.h`'s
+   `driverPickerLabel` composes it with the catalogue's own translated `driver.title.*`. The New Song dialog
+   keeps its status suffix (`CURRENT` / `FUTURE`) after the label.
 3. The Song List and MIDI-import pickers take their **order** from the catalogue but their **membership**
    from the plugin registry (`outputWritersInCatalogueOrder`): registration order is the "lowest target"
    fallback rule (ff7 first), a different fact, and it is deliberately not the UI order.
@@ -73,7 +73,10 @@ hardware, and the line this build added last).
 
 * **The plugin registry's registration order** (`builtinOutputDrivers()`): its first entry is the "lowest
   target" fallback (ff7), and `outputTargetForSource` depends on it. The UI sorts by catalogue order; the
-  fallback rule is untouched, so an FF1–FF3 import still targets ff7.
+  fallback rule is untouched, so an FF1–FF3 import still targets ff7. **That fallback is a target-SELECTION
+  rule for sources with no native writer, not the product's playback engine**: the *selected* output driver
+  picks the engine (docs/189 D189-2), so an SNES, NES, N64, PS2, GameCube or tracker session runs its own
+  engine and only the PS1 drivers run the PS1 SPU.
 * **`driver.title.*` catalogue values.** They are used far beyond pickers (Song Info's DRIVER MODE, the
   export modal's Music System row, the driver-status document, the Open modal's info tooltip), so a prefix
   there would have changed every one of those surfaces. The prefix is composed only where the user reads a

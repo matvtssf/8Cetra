@@ -15,7 +15,7 @@ lands `Future`.
 | Direction | input |
 | Date and author | 2026-11-14, deepseek-flash:lead |
 | Kit version | Driver Kit v1 (2026-11-12) |
-| Proposed catalogue status | **`Future`** (no GameCube DSP renderer yet — the user's "we'll probably have to support the DSP but that seems like something we'd do later"; PSX fallback is the named engine, docs/189 D189-6) |
+| Catalogue status | **`Current`** (2026-11-14: the GC DSP output engine `play::GcDspRenderer` is built and `rendererBuilt = true`; the PS1 SPU remains a selectable output target/fallback but is no longer the GC session's engine) |
 | Research document | `docs/194-gamecube-jaudio-driver.md` |
 | This fact sheet | `docs/195-gamecube-jaudio-facts.md` |
 
@@ -72,7 +72,7 @@ lands `Future`.
 | `Sequence` events | decoded BMS command stream converted to the canonical event model (tracks with tick-stamped events) | `[V]` for notes/waits/tempo/timebase/jumps; `[?]` for the `0xA0..0xAF` register family |
 | `duration` and `key` | pitch from the note opcode; duration from the VLQ gate; rest = wait with no note | `[V]` |
 | tracks | each `0xC1` openTrack becomes a model track (track id byte) | `[V]` |
-| hub material | `HubSample`-style material in SOURCE encoding `gc_adpcm4` (frames, loop, rate, root key) + instrument regions from IBNK + WSYS; NO conversion at import (docs/189 D189-4). The `play::AkaoBank` PSX form is the OUTPUT-side bake of the PS1 fallback (`gc_bake_to_psx`), not the input's destination | `[V]` format, hub material `[V]` (harness: 6 shell melodic instruments, 6 wave samples in source encoding) |
+| hub material | `HubSample`-style material in SOURCE encoding `gc_adpcm4` (frames, loop, rate, root key) + instrument regions from IBNK + WSYS; NO conversion at import (docs/189 D189-4). The GC engine sounds those frames directly (decoded once in the driver read); the `play::AkaoBank` PSX form is only the OUTPUT-side bake of the PS1 fallback target (`gc_bake_to_psx`), not the input's destination | `[V]` format, hub material `[V]` (harness: 6 shell melodic instruments, 6 wave samples in source encoding) |
 | `bankLabel` | "GC JAudio bank (IBNK, N samples)" | `[V]` |
 | loop | from the measured back-edge; the label comment names it when present | `[V]` |
 | tempo points | `0xE0` events + `0xD8 0x62` timebase | `[V]` |
@@ -125,20 +125,17 @@ GameCube-only facts (envelopes, modulation, reverb) are not carried by that conv
 
 ## 9. Status decision
 
-**Why `Future`:** the format facts needed to decode sequences and banks are measured (the census imports 166/168 TP documents and 1/1 shell document, 95,855 notes in the clean set), but (a) the DSP renderer is not built — the honest engine is
-the named PSX fallback (docs/189 D189-6), (b) two TP documents still fail by name on condition-gated
-opcodes, and (c) the GC envelopes/modulation laws are `[?]` and must be reported as not projected. `Future`
-is the kit's answer for exactly this state; it becomes `Current` when a receipt (S-05) can be filled.
-
-**Updated 2026-11-14 (in-app playback):** the row stays `Future` because (a) and (c) are still true, but the
-format is now PLAYABLE in the app through the declared GC DSP / running PS1 SPU fallback: Open > Folder on an
-extracted GameCube tree (or File > a `.gcset`) lists the set's own documents and loads one; the Collector's
-Edition shell `zeldamain.bms` loads as 4 tracks / 2,733 notes with its 6 baked PSX articulations and the MCP
-`akseq_render` seam recorded audible audio (8 s, peaks 4,126, RMS 187.5). Twilight Princess imports 166/168.
-The BMS tick model was corrected on the way (one clock per segment; the bug had inflated a 4-track song's
-length by its track count). Open correctness items: the tempo map is one default 120 point, the display model
-carries no loop markers yet, the WW demo JAI v1 bank is unsupported, and RVZ needs zstd - but a raw ISO/GCM is
-wired now: the loader streams the boot header + FST and reads only the audio files (verified on the JP Collector Edition ISO: 1 sequence / 1 .baa / 1 .aw, audible MCP render), and the File picker routes an image to the gc route by its boot magic.
+**Why `Current` (2026-11-14, the user's "if the gamecube output driver does not exist, create it"):** the format
+facts are measured (census: 166/168 TP documents and 1/1 shell decode clean, 95,855 notes; the import promotes the
+tracks, program timeouts, per-track bank selection and tempo map), and the OUTPUT engine now exists:
+`play::GcDspRenderer` sounds the hub plan with the source's own ADPCM4-decoded samples through a 64-voice
+simulator of the GC's music system (the user's rule: "not creating an emulator ... just trying to sound like it").
+It is wired as the `gc` catalogue row's `rendererBuilt` engine and as a registered output target; the PS1 SPU is
+still selectable but is no longer a GC session's running engine. NAMED LIMITS, reported by the engine and the
+Song Info card rather than faked: GC envelopes/oscillator law unmeasured (hub ADSR lane/default), AX reverb room
+table unmeasured (plays dry), GC SET EXPORT a named refusal; two TP documents still fail on condition-gated
+opcodes, the WW demo JAI v1 bank is unsupported, and streamed BGM/streams are not decoded. Tempo: the display/
+fallback model now carries AKAO period events (BPM/measure advance); the RVZ/GCM disc loader is shipped.
 
 `[GATE]` planned: `gc_codec`/`gc_container` synthetic tests; catalogue-row decode test. `[RECEIPT]`:
 census numbers above. `[REVIEW]`: report lines naming unprojected facts.
@@ -147,13 +144,15 @@ census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 
 | # | open item | blocks `Current`? | plan |
 |---|---|---|---|
-| 1 | GC envelopes / pan / modulation / reverb laws | yes | measure from IBNK records + DSP renderer round |
+| 1 | GC envelopes / pan / modulation / reverb laws | no (named limits: hub ADSR/default, dry) | measure from IBNK records + DSP renderer round |
 | 2 | condition-gated opcodes (`0x90`, `0x93` in two TP docs) | no | condition/register laws (§194.8) |
-| 3 | GC envelope/oscillator laws (OSCT/ENVT; the v1 oscillator tables) | yes | measure vectors and project envelopes; bank regions are already parsed |
-| 4 | winding up the DSP renderer | no (named PSX fallback) | later, per user |
+| 3 | GC envelope/oscillator laws (OSCT/ENVT; the v1 oscillator tables) | no (named limit: hub ADSR/default) | measure vectors and project envelopes; bank regions are already parsed |
+| 4 | GC DSP renderer | DONE 2026-11-14: `play::GcDspRenderer` (64-voice simulator, source ADPCM4 material, shared scheduler/envelope/mixer); named limits: envelope/reverb laws unmeasured | shipped |
 | 5 | RVZ in the product (zstd dependency) | DONE: pinned zstd 1.5.7 (BSD 3-Clause, decompression only), `GcDiscImage` reader; RVZ==ISO byte equality verified | shipped |
 | 6 | JAS v1 command set (WW demo 93 BMS) | no | second command table, §194.8 |
 | 7 | voices/ARAM/track ceiling budgets | no (report unknown) | measure from the engine/DSP docs |
+| 8 | percussion Perc/Pmap projection, key-span clamp, program range >127, drum unity pitch | DONE 2026-11-14 (oracle: 38.4% notes were default-sampled, 11.4% silent, 335 program commands dropped) | pinned in gc_codec |
+| 9 | Pmap pitch/velocity fields and multi-velocity layers | no (first value used) | next oracle increment |
 
 ## 11. Write scope
 

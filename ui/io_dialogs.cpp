@@ -627,6 +627,10 @@ struct DriverStatusGroup {
            {"open.driver_status.game.ff34ds", "open.driver_status.ff34ds"},
            {"open.driver_status.game.ctds", "open.driver_status.ctds"},
        }},
+      {"GameCube / Wii (JAudio)",
+       {
+           {"open.driver_status.game.gc", "open.driver_status.gc"},
+       }},
   };
   std::vector<DriverStatusGroup> groups;
   for (const FallbackGroup& group : kGroups) {
@@ -1125,14 +1129,20 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     const auto* driver = akseq::config::driverById(id);
     return driver != nullptr && driver->akaoVersion == akseq::config::AkaoVersion::SquarePs2;
   };
+  const auto isGcSystem = [](std::string_view id) {
+    const auto* driver = akseq::config::driverById(id);
+    return driver != nullptr && driver->akaoVersion == akseq::config::AkaoVersion::JAudio;
+  };
   const std::string nesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Nes));
   const std::string snesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Snes));
+  const std::string gcList = registryList(isGcSystem);
   const std::string psxList = registryList(isPsxSystem);
   const std::string ps2List = registryList(isPs2System);
   const std::string ndsList = registryList(isNdsSystem);
   const std::string infoTip = akseq::loc::tr(
       "open.info", {{"nes", nesList},
                     {"snes", snesList},
+                    {"gc", gcList},
                     {"psx", psxList},
                     {"ps2", ps2List},
                     {"nds", ndsList}});

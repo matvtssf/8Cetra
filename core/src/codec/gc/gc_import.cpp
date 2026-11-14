@@ -185,7 +185,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     hub::HubInstrument hubInstrument;
     hubInstrument.id = instrument.id;
     hubInstrument.name = "GC program " + std::to_string(instrument.program);
-    hubInstrument.kind = hub::HubInstrument::Kind::Melodic;
+    hubInstrument.kind = instrument.percussion ? hub::HubInstrument::Kind::Drum
+                                              : hub::HubInstrument::Kind::Melodic;
     for (const GcHubRegion& region : instrument.regions) {
       hubInstrument.regions.push_back({.lowKey = region.lowKey,
                                        .highKey = region.highKey,
@@ -232,8 +233,10 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     if (command.opcode != 0xE3 || command.operandCount < 1) continue;  // program select
     if (command.track == kRootTrackId) continue;
     const int program = static_cast<int>(command.operands[0]);
-    if (program < 0 || program > 127) {
-      // The hub's program identity is 0..127; the shell's driver writes 0xFF where no instrument is selected.
+    if (program < 0 || program > 255) {
+      // JAudio program numbers are the bank's own instrument indices. Bank 11 carries 240 of them; the old
+      // 0..127 clamp dropped 335 TP commands (20,769 notes kept a stale program). The wire operand is one
+      // byte, so 0..255 is the widest true range; the shell's 0xFF = no instrument is still counted out.
       ++outOfRangePrograms;
       continue;
     }
@@ -256,6 +259,24 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   }
   std::sort(score.tracks.begin(), score.tracks.end(),
             [](const hub::HubTrack& left, const hub::HubTrack& right) { return left.id < right.id; });
+  // WHICH TRACKS ARE DRUM TRACKS (oracle 2026-11-14): a track whose program timeline resolves to percussion
+  // instruments in its banks. The hub track's voiceKind is the schema's melodic/percussion switch, and
+  // scheduleFromHub carries it to every note, so the engine can sound drums at their own root key.
+  const auto programIsPercussion = [&](int selectedBank, int program) {
+    for (const GcHubInstrumentMaterial& instrument : result.material.instruments) {
+      if (instrument.program != program || !instrument.percussion) continue;
+      if (instrument.id.rfind("gc:" + std::to_string(selectedBank) + ":program", 0) == 0) return true;
+    }
+    return false;
+  };
+  for (hub::HubTrack& track : score.tracks) {
+    if (track.programs.empty()) continue;
+    bool allPercussion = true;
+    for (const hub::HubProgramChange& change : track.programs) {
+      allPercussion = allPercussion && programIsPercussion(bankAt(track.id, change.tick), change.program);
+    }
+    if (allPercussion) track.voiceKind = "percussion";
+  }
   result.trackCount = score.tracks.size();
   // THE SLOT TABLE the fallback bake and the display model share: (bank, program) in first-use order.
   std::map<std::pair<int, int>, std::size_t> slotByBankProgram;
@@ -287,6 +308,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     codec::akao::Track track;
     track.offset = static_cast<std::uint32_t>(hubTrack.id);
     track.endTick = hubTrack.endTick;
+    if (hubTrack.voiceKind == "percussion") track.voiceKind = codec::akao::VoiceKind::Percussion;
     // THE PROGRAM TIMELINE IS PART OF THE MODEL, NOT ONLY OF THE HUB. Without these 0xA1 events the PS1
     // fallback Player played the default articulation for every note on every track - the user's "every
     // song was outputting the same instrument for all notes" (2026-11-14). The program numbers are the
@@ -330,6 +352,42 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.sequence.tracks.push_back(std::move(track));
   }
 
+  // TEMPO IN THE MODEL (2026-11-14, the user's "playing back the music keeps the progress bar at Measure 0").
+  // The hub carries the tempo map, but the canonical/display model carried no 0xE8 event, so `edit::findTempo`
+  // answered 0 BPM and the Song Info KPI and the transport's measure sat at zero. AKAO's operand is a 16-bit
+  // PERIOD, not a BPM (the editor's own periodForBpm law), and any track may carry it: write the map onto the
+  // first canonical track, whose events every reader already scans for a global tempo.
+  std::size_t tempoEvents = 0;
+  if (!result.sequence.tracks.empty() && !score.timing.tempoMap.empty()) {
+    codec::akao::Track& host = result.sequence.tracks.front();
+    const int ppqn = result.sequence.ppqn > 0 ? result.sequence.ppqn : 48;
+    for (const hub::HubTempoPoint& point : score.timing.tempoMap) {
+      if (point.bpm <= 0.0) continue;
+      constexpr double kFreqV1 = 0x43D1;
+      constexpr double kClockPer8 = 33868800.0 / 8.0;
+      const double periodValue =
+          65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8) * point.bpm / 60.0;
+      if (periodValue < 1.0) continue;
+      const auto period = static_cast<std::uint16_t>(std::min(65535.0, periodValue) + 0.5);
+      if (period == 0) continue;
+      codec::akao::Event event;
+      event.opcode = 0xE8;
+      event.category = codec::akao::Category::Tempo;
+      event.mnemonic = "Tempo";
+      event.tick = point.tick;
+      event.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      event.raw[1] = static_cast<std::uint8_t>(period >> 8);
+      event.operand = period;
+      host.events.push_back(event);
+      ++tempoEvents;
+    }
+    std::stable_sort(host.events.begin(), host.events.end(),
+                     [](const codec::akao::Event& left, const codec::akao::Event& right) {
+                       return left.tick < right.tick;
+                     });
+    for (std::size_t i = 0; i < host.events.size(); ++i) host.events[i].offset = static_cast<std::uint32_t>(i);
+  }
+
   // LOOP: the measured back-edge. Its start tick is the command at the loop-start offset.
   if (sequence.hasLoop && sequence.loopEndTick > 0) {
     score.timing.loop.kind = hub::HubLoopKind::Infinite;
@@ -357,6 +415,12 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                             std::to_string(score.timing.loop.endTick));
   } else {
     result.report.push_back("no loop back-edge found; the song plays once");
+  if (tempoEvents != 0) {
+    result.report.push_back(std::to_string(tempoEvents) +
+                            " tempo point(s) written to the model as AKAO period events");
+  } else if (!score.timing.tempoMap.empty()) {
+    result.report.push_back("tempo map present but no period event could be written");
+  }
   }
   if (outOfRangePrograms != 0) {
     result.report.push_back(std::to_string(outOfRangePrograms) +

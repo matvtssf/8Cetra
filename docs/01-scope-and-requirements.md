@@ -2,10 +2,17 @@
 
 ## 1.1 Product statement
 
-**Akao Sequencer** is a music editor for Final Fantasy VII's original PlayStation soundtrack.
-It opens the user's own PSF/MiniPSF files and their `.psflib` sample library, decodes the AKAO
-sequence into an editable score, presents that score as a piano-roll sequencer, plays it back
-through an emulated PlayStation SPU using the original sample bank, and exports the edited
+> **Current product, 2026-11-14.** 8Cetra reads many game sound families (PlayStation AKAO/PSF,
+> Super Famicom AKAO and N-SPC, NES 2A03, Nintendo 64, NDS, PS2/SPU2, GameCube/Wii and Impulse
+> Tracker) and plays each through the engine of the **selected output driver** — see `README.md` and
+> `STATE.md`. This document is the original **Phase 1** scope. Final Fantasy VII was the first game
+> supported, and the requirements below are what that phase was measured against; they are kept as
+> written.
+
+Phase 1 — the scope this document defines — targeted **Final Fantasy VII's original PlayStation
+soundtrack**. It opened the user's own PSF/MiniPSF files and their `.psflib` sample library, decoded
+the AKAO sequence into an editable score, presented that score as a piano-roll sequencer, played it
+back through an emulated PlayStation SPU using the original sample bank, and exported the edited
 result back to a valid PSF that other players can load.
 
 The defining constraint is **fidelity**. This is not a converter that approximates the original
@@ -15,8 +22,9 @@ image (and, under preserve-original-stream mode, an identical file — see 04-ve
 
 ## 1.2 Target user
 
-Someone who already owns the FF7 PSF set and its sample library, and wants to hear, study, and
-modify that music in its native engine — not someone looking for a general-purpose DAW.
+Phase 1's target user: someone who already owns the FF7 PSF set and its sample library, and wants
+to hear, study, and modify that music in its native engine — not someone looking for a
+general-purpose DAW.
 
 ## 1.3 In scope — Phase 1
 
