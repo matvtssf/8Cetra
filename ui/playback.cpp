@@ -13,6 +13,7 @@
 #include "akseq/play/nes_apu_renderer.h"  // the NES APU engine behind play::Renderer (docs/189 P5)
 #include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
 #include "akseq/play/n64_renderer.h"  // the N64 target's own engine (docs/189 189.18)
+#include "akseq/play/spc_material.h"  // the shared snapshot -> S-DSP material join (sequencer and preview)
 #include "akseq/play/spu2_renderer.h"  // the PS2 SPU2 target's own engine (docs/189 P5, docs/122)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
@@ -197,6 +198,32 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       }
       sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
                          std::memory_order_relaxed);
+      mixMetronome(interleaved, frames);
+      mixAudition(interleaved, frames);
+      return;
+    }
+    // THE RENDERER PREVIEW: the target's own engine, rendered as float and quantized into the device buffer. Same
+    // duty as the Player branch above (metronome/audition mix, peak for the check), no Player in the signal path.
+    if (lock.owns_lock() && sandboxRenderer_ != nullptr) {
+      const std::size_t capacity = std::min(frames, sandboxRendererLeft_.size());
+      std::fill_n(sandboxRendererLeft_.begin(), capacity, 0.0f);
+      std::fill_n(sandboxRendererRight_.begin(), capacity, 0.0f);
+      sandboxRenderer_->render(sandboxRendererLeft_.data(), sandboxRendererRight_.data(), capacity);
+      std::fill_n(interleaved, frames * 2, std::int16_t{0});
+      int peak = 0;
+      for (std::size_t frame = 0; frame < capacity; ++frame) {
+        const auto quantize = [](float value) {
+          return static_cast<std::int16_t>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+        };
+        const std::int16_t left = quantize(sandboxRendererLeft_[frame]);
+        const std::int16_t right = quantize(sandboxRendererRight_[frame]);
+        interleaved[frame * 2] = left;
+        interleaved[frame * 2 + 1] = right;
+        peak = std::max(peak, std::max(std::abs(static_cast<int>(left)), std::abs(static_cast<int>(right))));
+      }
+      sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
+                         std::memory_order_relaxed);
+      sandboxRendererFrames_.fetch_add(capacity, std::memory_order_relaxed);
       mixMetronome(interleaved, frames);
       mixAudition(interleaved, frames);
       return;
@@ -1029,6 +1056,49 @@ void Playback::stopSandbox() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   sandboxPlaying_.store(false, std::memory_order_relaxed);
   sandboxPlayer_.reset();
+  sandboxRenderer_.reset();
+  sandboxRendererLabel_.clear();
+  sandboxRendererSampleRate_ = 0;
+  sandboxRendererFrames_.store(0, std::memory_order_relaxed);
+}
+
+void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
+                                   unsigned sampleRate) {
+  if (renderer == nullptr) {
+    stopSandbox();
+    return;
+  }
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
+  // THE CALLBACK'S SCRATCH IS SIZED BEFORE THE RENDERER IS PUBLISHED (the audio path never allocates).
+  sandboxRendererLeft_.assign(8192, 0.0f);
+  sandboxRendererRight_.assign(8192, 0.0f);
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    sandboxPlayer_.reset();
+    sandboxRenderer_ = std::move(renderer);
+    sandboxRendererLabel_ = std::move(label);
+    sandboxRendererSampleRate_ = sampleRate;
+    sandboxRendererFrames_.store(0, std::memory_order_relaxed);
+    sandboxPlaying_.store(true, std::memory_order_relaxed);
+    ++sandboxPlayCount_;
+  }
+}
+
+std::string Playback::sandboxRendererLabelForCheck() const {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  return sandboxRenderer_ != nullptr ? sandboxRendererLabel_ : std::string("(no sandbox renderer)");
+}
+
+std::string Playback::sandboxRendererReportForCheck() const {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ == nullptr) return "sandbox-renderer: none";
+  const akseq::play::RendererStatus status = sandboxRenderer_->status();
+  return "sandbox-renderer: label=\"" + sandboxRendererLabel_ + "\" frames=" +
+         std::to_string(sandboxRendererFrames_.load(std::memory_order_relaxed)) + " voices=" +
+         std::to_string(sandboxRenderer_->soundingVoiceCount()) + " started=" +
+         std::to_string(status.notesStarted) + " ended=" + std::to_string(status.notesEnded) +
+         " stolen=" + std::to_string(status.notesStolen) + " missing=" +
+         std::to_string(status.missingSamples);
 }
 
 bool Playback::isSandboxPlaying() const {
@@ -1044,7 +1114,25 @@ bool Playback::isSandboxPlaying() const {
 Playback::SandboxMeterSnapshot Playback::sandboxMeterSnapshot() const {
   SandboxMeterSnapshot snapshot;
   snapshot.track.fill(0xFF);
-  if (!sandboxPlaying_.load(std::memory_order_relaxed) || sandboxPlayer_ == nullptr) return snapshot;
+  if (!sandboxPlaying_.load(std::memory_order_relaxed)) return snapshot;
+  // THE ENGINE PREVIEW FEEDS THE STRIP FROM ITS OWN VOICES (docs/189 P5): a sounding voice lights its cell; the three
+  // levels carry the engine's envelope, which is the only per-voice gain it publishes.
+  if (sandboxRenderer_ != nullptr) {
+    const akseq::play::RendererStatus status = sandboxRenderer_->status();
+    for (std::size_t voice = 0; voice < snapshot.track.size(); ++voice) {
+      const akseq::play::SdspVoiceView view = sandboxRenderer_->voiceView(voice);
+      if (!view.active) continue;
+      snapshot.sounding |= (1ull << voice);
+      const auto level = static_cast<std::uint16_t>(std::clamp(view.envelope, 0.0, 1.0) * 32767.0);
+      snapshot.adsr[voice] = level;
+      snapshot.full[voice] = level;
+      snapshot.volume[voice] = 32767;
+      snapshot.track[voice] = view.track < 0 ? 0xFF : static_cast<std::uint8_t>(view.track & 0xFF);
+    }
+    snapshot.drops = static_cast<std::uint32_t>(status.notesStolen);
+    return snapshot;
+  }
+  if (sandboxPlayer_ == nullptr) return snapshot;
   const akseq::play::Player& player = *sandboxPlayer_;
   snapshot.sounding = player.soundingVoices();
   snapshot.dynamicAllocation =
@@ -1066,15 +1154,29 @@ Playback::SandboxMeterSnapshot Playback::sandboxMeterSnapshot() const {
 
 unsigned Playback::sandboxSampleRate() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
-  return sandboxPlayer_ != nullptr ? sandboxPlayer_->sampleRate() : 0u;
+  if (sandboxPlayer_ != nullptr) return sandboxPlayer_->sampleRate();
+  return sandboxRenderer_ != nullptr ? sandboxRendererSampleRate_ : 0u;
 }
 
 int Playback::debugRenderSandboxPeak(int frames) {
   if (frames <= 0) return 0;
-  // THE SAME MUTEX THE DEVICE CALLBACK TRY-LOCKS. It does not block on it (a missed buffer is inaudible),
-  // so taking the lock here cannot deadlock against the audio thread; if a device IS running the callback
-  // simply skips the buffers rendered during this call, and the check ends straight after.
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  // THE ENGINE PREVIEW RENDERS AS FLOAT; the harness reads the same device-domain peak a Player preview reports.
+  if (sandboxRenderer_ != nullptr) {
+    std::vector<float> left(static_cast<std::size_t>(frames), 0.0F);
+    std::vector<float> right(static_cast<std::size_t>(frames), 0.0F);
+    sandboxRenderer_->render(left.data(), right.data(), static_cast<std::size_t>(frames));
+    int peak = 0;
+    for (std::size_t frame = 0; frame < static_cast<std::size_t>(frames); ++frame) {
+      for (const float value : {left[frame], right[frame]}) {
+        peak = std::max(peak, std::abs(static_cast<int>(std::lround(std::clamp(value, -1.0F, 1.0F) * 32767.0F))));
+      }
+    }
+    sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
+                       std::memory_order_relaxed);
+    sandboxRendererFrames_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+    return peak;
+  }
   if (sandboxPlayer_ == nullptr) return 0;
   std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
   sandboxPlayer_->render(buffer.data(), static_cast<std::size_t>(frames));
@@ -1092,6 +1194,20 @@ void Playback::debugRenderSandboxChannels(int frames, double* leftEnergy, double
   if (rightEnergy != nullptr) *rightEnergy = 0.0;
   if (frames <= 0) return;
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) {
+    std::vector<float> left(static_cast<std::size_t>(frames), 0.0F);
+    std::vector<float> right(static_cast<std::size_t>(frames), 0.0F);
+    sandboxRenderer_->render(left.data(), right.data(), static_cast<std::size_t>(frames));
+    double engineLeft = 0.0;
+    double engineRight = 0.0;
+    for (std::size_t frame = 0; frame < static_cast<std::size_t>(frames); ++frame) {
+      engineLeft += std::abs(static_cast<double>(left[frame]));
+      engineRight += std::abs(static_cast<double>(right[frame]));
+    }
+    if (leftEnergy != nullptr) *leftEnergy = engineLeft;
+    if (rightEnergy != nullptr) *rightEnergy = engineRight;
+    return;
+  }
   if (sandboxPlayer_ == nullptr) return;
   std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
   sandboxPlayer_->render(buffer.data(), static_cast<std::size_t>(frames));
@@ -1107,6 +1223,10 @@ void Playback::debugRenderSandboxChannels(int frames, double* leftEnergy, double
 
 std::string Playback::debugSandboxSession() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) {
+    return "engine=" + sandboxRendererLabel_ + " voices=" +
+           std::to_string(sandboxRenderer_->soundingVoiceCount());
+  }
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
   return std::string("polyphonic=") + (sandboxPlayer_->polyphonicTracksEnabled() ? "1" : "0") +
          " spu2=" + (sandboxPlayer_->spu2ReverbActive() ? "1" : "0") +
@@ -1115,6 +1235,17 @@ std::string Playback::debugSandboxSession() {
 
 std::string Playback::debugSandboxEffectsSummary() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) {
+    // THE ECHO IS MEASURED, NOT ASSUMED: the label says whether the plan carries the S-DSP echo state; the energy says
+    // whether the unit has actually emitted a wet tail (the N-SPC preview echo check).
+    std::string summary = "engine=" + sandboxRendererLabel_;
+    if (sandboxRendererLabel_.find("snesEcho[present") != std::string::npos) {
+      const auto* sdsp = dynamic_cast<const akseq::play::SdspRenderer*>(sandboxRenderer_.get());
+      const double energy = sdsp != nullptr ? sdsp->echoWetEnergy() : 0.0;
+      summary += ",audible=" + std::to_string(static_cast<std::uint64_t>(energy));
+    }
+    return summary;
+  }
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
   return sandboxPlayer_->effectsDebugSummary();
 }
@@ -1127,6 +1258,7 @@ double Playback::debugSandboxBpm() {
 
 std::string Playback::debugSandboxAllocation() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) return "OneToOne";
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
   return sandboxPlayer_->allocationPolicy() == akseq::config::ChannelAllocation::LowestPriority
              ? "LowestPriority"
@@ -1135,6 +1267,7 @@ std::string Playback::debugSandboxAllocation() {
 
 int Playback::debugSandboxVoiceCount() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxRenderer_ != nullptr) return static_cast<int>(sandboxRenderer_->soundingVoiceCount());
   if (sandboxPlayer_ == nullptr) return 0;
   return static_cast<int>(sandboxPlayer_->voiceCount());
 }
@@ -2726,31 +2859,12 @@ std::string Playback::sdspMaterialReportForCheck() const {
 }
 
 std::vector<akseq::play::SdspSampleSource> Playback::sdspSampleSources() const {
-  // THE JOB NAMED AT docs/189 P4: hub sample identities are BANK ROW ORDERS, while the engine's material is DIR
-  // ENTRIES. A bank built from a `.spc` snapshot records each row's DIR slot in `sourceDirSlot`, which is the join;
-  // the older rows (a cartridge-built bank, a synthesized bank) have no slot and fall back to their own ordinal only
-  // when such an entry resolves (the Suzuki/N-SPC case). Anything unknown stays empty so the engine reports it missing.
-  std::vector<akseq::play::SdspSampleSource> samples;
-  if (!hasSdspMaterial()) return samples;
-  const akseq::play::AkaoBank* bank = bank_.get();
-  const std::size_t rows = (bank != nullptr && !bank->articulations.empty()) ? bank->articulations.size() : 256u;
-  samples.resize(rows);
-  for (std::size_t row = 0; row < rows; ++row) {
-    std::optional<akseq::play::SdspSampleSource> source;
-    if (bank != nullptr && !bank->articulations.empty()) {
-      const akseq::play::AkaoArticulation& articulation = bank->articulations[row];
-      if (articulation.sourceDirSlot != 0xFFFF) {
-        source = akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_,
-                                                 static_cast<int>(articulation.sourceDirSlot));
-      }
-    }
-    if (!source) {
-      // THE LEGACY ORDINAL, when the row's own number is a valid DIR entry (the Suzuki/N-SPC builds).
-      if (row < 256) source = akseq::play::sdspSampleFromAram(sdspAram_, sdspDirectoryPage_, static_cast<int>(row));
-    }
-    if (source.has_value()) samples[row] = *source;
-  }
-  return samples;
+  // THE SHARED JOIN (spc_material.h): the Song List preview builds its S-DSP material with the same function, so a
+  // preview and a load can never disagree about which DIR entry a bank row means (docs/189 P4/P5).
+  if (!hasSdspMaterial()) return {};
+  const akseq::play::SpcSdspMaterial material =
+      akseq::play::buildSpcSdspMaterial(sdspAram_, sdspDirectoryPage_, bank_.get(), sdspDspRegisters_);
+  return material.samples;
 }
 
 void Playback::setHubOverrideForNextLoad(akseq::hub::HubScore score) noexcept {

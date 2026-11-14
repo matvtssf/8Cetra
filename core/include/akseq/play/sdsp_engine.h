@@ -124,6 +124,9 @@ class SdspEngine {
   // its own envelope (the hub's release law), so a pause/stop decays the music instead of cutting it dead.
   void releaseAll() noexcept;
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept;
+  // THE ECHO RETURN ENERGY the unit has emitted since configure()/reset() (sum of |L|+|R|). Verification access for the
+  // preview, whose surfaces must show that the song's S-DSP echo is actually processing audio, not merely configured.
+  [[nodiscard]] double echoWetEnergy() const noexcept { return echoWetEnergy_; }
 
   // Render `frames` stereo frames, ADDING into the buffers (the caller mixes stages). Deterministic.
   void render(float* left, float* right, std::size_t frames) noexcept;
@@ -222,6 +225,7 @@ class SdspEngine {
   chip::snes::SdspNoise noise_{};
   double noiseClock_ = 0.0;  // host-rate accumulator for the 32 kHz noise clock
   bool echoConfigured_ = false;
+  double echoWetEnergy_ = 0.0;
   std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
   double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity
   std::size_t plannedNotes_ = 0;

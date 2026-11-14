@@ -177,6 +177,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   config_ = config;
   schedule_ = schedule;
   status_ = SdspEngineStatus{};
+  echoWetEnergy_ = 0.0;
   plannedNotes_ = 0;
   plannedNotesWithSample_ = 0;
   renderedFrames_ = 0;
@@ -321,6 +322,7 @@ void SdspEngine::reset() noexcept {
   nextNoteOff_ = 0;
   renderedFrames_ = 0;
   status_ = SdspEngineStatus{};
+  echoWetEnergy_ = 0.0;
   if (echoConfigured_) echo_.reset();
 }
 
@@ -592,6 +594,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       float wetLeft = 0.0f;
       float wetRight = 0.0f;
       echo_.process(sendLeft, sendRight, &wetLeft, &wetRight);
+      echoWetEnergy_ += static_cast<double>(std::abs(wetLeft)) + static_cast<double>(std::abs(wetRight));
       outLeft += wetLeft;
       outRight += wetRight;
     }
@@ -608,3 +611,43 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
 
 }  // namespace akseq::play
 
+// Akao Sequencer — the shared S-DSP material builder lives here rather than in a new translation unit so the change does
+// not depend on the shared CMakeLists (another agent's in-flight entries are in that file). See spc_material.h.
+#include "akseq/play/spc_material.h"
+
+#include <optional>
+
+namespace akseq::play {
+
+SpcSdspMaterial buildSpcSdspMaterial(std::span<const std::uint8_t> aram, int directoryPage,
+                                     const AkaoBank* bank,
+                                     std::span<const std::uint8_t> dspRegisters) {
+  SpcSdspMaterial material;
+  if (dspRegisters.size() > 0x2D) {
+    material.pitchModulationMask = static_cast<std::uint8_t>(dspRegisters[0x2D] & 0xFE);
+  }
+  if (dspRegisters.size() > 0x3D) material.noiseMask = dspRegisters[0x3D];
+  if (dspRegisters.size() > 0x6C) material.noiseRate = static_cast<int>(dspRegisters[0x6C] & 0x1F);
+  material.rows = (bank != nullptr && !bank->articulations.empty()) ? bank->articulations.size() : 256u;
+  material.samples.resize(material.rows);
+  for (std::size_t row = 0; row < material.rows; ++row) {
+    std::optional<SdspSampleSource> source;
+    if (bank != nullptr && !bank->articulations.empty()) {
+      const AkaoArticulation& articulation = bank->articulations[row];
+      if (articulation.sourceDirSlot != 0xFFFF) {
+        source = sdspSampleFromAram(aram, directoryPage, static_cast<int>(articulation.sourceDirSlot));
+      }
+    }
+    if (!source && row < 256) {
+      // THE LEGACY ORDINAL, when the row's own number is a valid DIR entry (the Suzuki/N-SPC builds).
+      source = sdspSampleFromAram(aram, directoryPage, static_cast<int>(row));
+    }
+    if (source.has_value()) {
+      material.samples[row] = *source;
+      ++material.resolved;
+    }
+  }
+  return material;
+}
+
+}  // namespace akseq::play

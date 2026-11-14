@@ -1916,6 +1916,16 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] bool previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned sampleRate,
                                          const akseq::config::MusicSystemDriver* targetDriver,
                                          bool standaloneSfx = false);
+  // THE PREVIEW'S OWN ENGINE (docs/189 P5; user, 2026-11-16: "the preview and sequencer music should be the same, we
+  // shouldn't be using the old engine"). Builds the SAME hub plan and the SAME play::SdspRenderer the sequencer builds for
+  // this document + snapshot, and starts it as the sandbox renderer. The caller passes the model the sequencer's own open
+  // path would install (the family's unbridged canonical sequence, with its header facts already set). Returns false when
+  // this family/snapshot cannot build the native engine; the caller then keeps the documented Player fallback.
+  [[nodiscard]] bool startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequence,
+                                             const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                             const std::string& sourceDriverId,
+                                             const std::vector<std::uint8_t>& spcSnapshotBytes,
+                                             unsigned sampleRate);
   // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
   // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
   void applySessionSystemMode(int mode);

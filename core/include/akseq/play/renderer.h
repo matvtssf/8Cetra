@@ -78,6 +78,7 @@ class SdspRenderer final : public Renderer {
   // sample identities resolve to none of the caller's samples.
   [[nodiscard]] std::size_t plannedNotes() const noexcept { return engine_.plannedNotes(); }
   [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept { return engine_.plannedNotesWithSample(); }
+  [[nodiscard]] double echoWetEnergy() const noexcept { return engine_.echoWetEnergy(); }
 
   // The engine itself, for a caller that must reach an S-DSP-only facility (and for the check that proves the
   // adapter and the engine render the same PCM).

@@ -682,6 +682,15 @@ void triggerMetronomeClick(int sound);
   // Plays a preview song in an isolated Player without modifying the editor's
   // Sequence, Player, cursor or history.
   void playSandbox(std::unique_ptr<akseq::play::Player> player);
+  // THE PREVIEW THROUGH THE TARGET'S OWN ENGINE (docs/189 P5; user, 2026-11-16: "the preview and sequencer music should
+  // be the same, we shouldn't be using the old engine"). A Song List row builds the same hub plan and the same
+  // play::Renderer the sequencer uses and hands it here; a null renderer stops the preview. `label` is what the surfaces
+  // report (never a Player name when an engine is sounding).
+  void playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
+                           unsigned sampleRate);
+  [[nodiscard]] std::string sandboxRendererLabelForCheck() const;
+  // The renderer preview's own facts for a check: its label, frames rendered, and the engine's counters.
+  [[nodiscard]] std::string sandboxRendererReportForCheck() const;
   void stopSandbox();
   [[nodiscard]] bool isSandboxPlaying() const;
   // THE SANDBOX PREVIEW'S METER STATE, for the transport's hardware channel strip (the user, 2026-11-03:
@@ -1125,8 +1134,16 @@ void triggerMetronomeClick(int sound);
   bool hasTimeline_ = false;
 
   // Sandbox playback state
-  std::mutex sandboxMutex_;
+  mutable std::mutex sandboxMutex_;  // mutable: the renderer sandbox read-only checks take it
   std::unique_ptr<akseq::play::Player> sandboxPlayer_;
+  // THE RENDERER SANDBOX: the preview's own engine and its label, guarded by `sandboxMutex_` with the Player slot.
+  std::unique_ptr<akseq::play::Renderer> sandboxRenderer_;
+  std::string sandboxRendererLabel_;
+  unsigned sandboxRendererSampleRate_ = 0;
+  std::atomic<std::uint64_t> sandboxRendererFrames_{0};
+  // The callback's float scratch (resized before the renderer is published, so the audio path never allocates).
+  std::vector<float> sandboxRendererLeft_;
+  std::vector<float> sandboxRendererRight_;
   std::atomic<bool> sandboxPlaying_{false};
   int sandboxPlayCount_ = 0;
   std::atomic<int> sandboxPeak_{0};
