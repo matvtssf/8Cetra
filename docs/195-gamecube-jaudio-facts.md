@@ -77,7 +77,7 @@ lands `Future`.
 | loop | from the measured back-edge; the label comment names it when present | `[V]` |
 | tempo points | `0xE0` events + `0xD8 0x62` timebase | `[V]` |
 | effect lanes | none projected in this increment; the driver reports which source commands it did not project | `[?]` |
-| hub projection | implemented in `gc_import` (`importGcSong`): notes with source transpose and gate durations, per-track program timelines, tempo map, ticks-per-quarter, loop from the back-edge, and `HubSample`s in `gc_adpcm4` encoding with the instrument map; measured scores round-trip through hub JSON (TP `zeldasong.bms` 81 notes/2 tracks/328 samples; shell `zeldamain.bms` 2,733 notes/4 tracks/6 samples + loop) | `[V]` (harness, this session) |
+| hub projection | implemented in `gc_import` (`importGcSong`): notes with source transpose and gate durations, per-track program timelines, tempo map, ticks-per-quarter, loop from the back-edge, and `HubSample`s in `gc_adpcm4` encoding with the instrument map; measured scores round-trip through hub JSON (TP `zeldasong.bms` 81 notes/2 tracks/328 samples; shell `zeldamain.bms` 2,713 notes/4 tracks/6 samples + loop) | `[V]` (harness, this session) |
 | model extensions | `instrumentModel` from IBNK instruments with their names; `velocities` = the note's velocity byte (per-note velocity state) | `[V]` |
 
 ## 5. Capability obligations (Part D)
@@ -119,14 +119,14 @@ GameCube-only facts (envelopes, modulation, reverb) are not carried by that conv
 | Refusal fixtures | wrong magic, truncated FST/RARC, out-of-range sequence slot, unknown opcode → named errors |
 | Determinism | decode twice, compare sequence events + bank bytes |
 | Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive (the loader's document names). `gc_driver` asserts the catalogue row carries the document's own name and slot |
-| Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 166/168, shells 1/1) |
+| Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 168/168, shells 1/1) |
 | Adapter equivalence | n/a (no direct non-plugin path yet) |
 | ctest targets | `gc_codec` (registered 2026-11-14: synthetic always, corpus fixture-gated, `SKIP_RETURN_CODE 3`); `/W4 /permissive-`. Fixtures: `AKSEQ_GC_SET_DIR` (extracted tree), `AKSEQ_GC_SHELL_ARC`/`AKSEQ_GC_TP_ARC` (sequence archives), `AKSEQ_GC_SHELL_BAA`/`AKSEQ_GC_SHELL_AW` (bank) |
 
 ## 9. Status decision
 
 **Why `Current` (2026-11-14, the user's "if the gamecube output driver does not exist, create it"):** the format
-facts are measured (census: 166/168 TP documents and 1/1 shell decode clean, 95,855 notes; the import promotes the
+facts are measured (census: 168/168 TP documents and 1/1 shell decode clean, 96,015 TP notes / 2,713 shell notes; the import promotes the
 tracks, program timeouts, per-track bank selection and tempo map), and the OUTPUT engine now exists:
 `play::GcDspRenderer` sounds the hub plan with the source's own ADPCM4-decoded samples through a 64-voice
 simulator of the GC's music system (the user's rule: "not creating an emulator ... just trying to sound like it").
@@ -151,8 +151,8 @@ census numbers above. `[REVIEW]`: report lines naming unprojected facts.
 | 5 | RVZ in the product (zstd dependency) | DONE: pinned zstd 1.5.7 (BSD 3-Clause, decompression only), `GcDiscImage` reader; RVZ==ISO byte equality verified | shipped |
 | 6 | JAS v1 command set (WW demo 93 BMS) | no | second command table, §194.8 |
 | 7 | voices/ARAM/track ceiling budgets | no (report unknown) | measure from the engine/DSP docs |
-| 8 | percussion Perc/Pmap projection, key-span clamp, program range >127, drum unity pitch | DONE 2026-11-14 (oracle: 38.4% notes were default-sampled, 11.4% silent, 335 program commands dropped) | pinned in gc_codec |
-| 9 | Pmap pitch/velocity fields and multi-velocity layers | no (first value used) | next oracle increment |
+| 8 | percussion Perc/Pmap projection, key-span clamp, program range >127, drum unity pitch, u16 drum wave ids, note-off/gate lengths, decompiled command table, per-track display program map | DONE 2026-11-14 (oracle: 38.4% notes default-sampled, 11.4% silent, 335 program commands dropped; second round: all notes were one-tick blips, every track row read slot 0) | pinned in gc_codec |
+| 9 | Pmap/instrument pitch+volume multipliers, multi-velocity layers, register-indirect track control flow | no (first value used; tobikusa yields a zero-note document) | next oracle increment |
 
 ## 11. Write scope
 

@@ -128,11 +128,11 @@ Command: `python tools/gc_jaudio_probe.py census <archive-or-directory>`.
 
 | corpus | documents | decoded clean | unique notes | failures |
 |---|---|---|---|---|
-| TP `Z2SoundSeqs.arc` | 168 | **166** | **95,855** | `e_variant` (`unknown 0x90` @0x2E), `tobikusa` (`unknown 0x93` @0x161) — both are segments reached through a conditional path; they wait on the condition/register laws (§194.8) |
+| TP `Z2SoundSeqs.arc` | 168 | **168** | **96,015** | none after the decompiled command-table / 0x9n register-mask fix (2026-11-14 second round); 3 documents have zero notes |
 | shell `ZeldaPakSeqs.arc` | 1 | **1** | 2,733 | none |
 | WW demo `Seqs/` (JAS v1) | 93 | 27 (with the v2 table, expected) | 6,913 | the v1 command set differs; its own round (§194.8) |
 
-The 95,855 figure counts the notes of the 166 clean documents; the two failing documents' pre-failure prefixes (4 notes in `tobikusa`) are not counted, which is why the census total reads 95,859 when it includes them. The earlier 161/168 / 183,312-note figures from the first census were produced by the loop-following
+The 96,015 figure counts all notes of the 168 documents that decode in the corrected command table; the earlier 95,855/166-clean figure was the pre-fix table, and the original 161/168 / 183,312-note census came from the loop-following
 walker and are superseded: they double-counted notes on repeated loop passes and the 0xDC width bug cut
 several documents short. The pass criterion of the research protocol (S-IN-14) is "every document
 imports, or fails by name"; the two TP failures fail by document name and offset, and the open opcodes at
@@ -222,7 +222,7 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
 ## 194.10 Execution log (2026-11-14, the implementation session)
 
 - **Containers + BMS** (`gc_container`, `gc_bms`): measured layouts/opcode table, static-reachability
-  decode; census TP 166/168 documents and 95,855 notes in the clean set; shell 1/1 and 2,733 notes.
+  decode; census TP 168/168 documents and 96,015 notes; shell 1/1 and 2,713 notes (corrected command table).
 - **Bank** (`gc_audio_archive`): BAA chunk table, WSYS wave systems, IBNK v1 (shells: 8 records = 6 melodic
   at programs 0..5 + 2 PER2 percussion at programs 228/229) and IBNK v2 (TP: 8 banks, 931 instrument slots,
   231 named wave archives, 15,662 waves); GC ADPCM4 decode verified on real waves (RMS 5,297 on the shell's
@@ -238,7 +238,7 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   duration, per-track program timelines from `0xE3`, tempo from `0xE0` at their ticks, ticks-per-quarter from
   the `0x62` timebase, loop from the measured back-edge) plus the source-encoded `HubSample`/`HubInstrument`
   material. Measured: TP `zeldasong.bms` -> 81 notes / 2 tracks / 328 samples / 95 instruments / 20 tempo
-  points; shell `zeldamain.bms` -> 2,733 notes / 4 tracks / 6 samples, loop projected; both scores round-trip
+  points; shell `zeldamain.bms` -> 2,713 notes / 4 tracks / 6 samples, loop projected; both scores round-trip
   through `hubScoreToJson`/`hubScoreFromJson`. The WW demo refuses by name (no JAudio v2 bank; JAI v1 is a
   separate format).
 - **Build/tests registered** (2026-11-14, once the shared-file claim cleared): the seven codec sources are in
@@ -266,7 +266,7 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
 - **In-app open route + AUDIBLE PLAYBACK** (2026-11-14): the Open > Folder card detects a GameCube tree
   (`.baa` / `.bms` / seq-named `.arc`), the File card accepts a `.gcset`, and `--gc-set <path> [--gc-song N]`
   drives the same `openGcSource` body headlessly. Measured in `build-ui/ui/akseq-qt.exe`: the Collector's
-  Edition extraction loads `zeldamain.bms` (4 tracks / 2,733 notes; bank line "GC DSP declared; PS1 SPU
+  Edition extraction loads `zeldamain.bms` (4 tracks / 2,713 notes; bank line "GC DSP declared; PS1 SPU
   fallback bake (6 articulation(s))"), the hub carrier is adopted, and the MCP `akseq_render` seam produced
   a real recording (8 s, peaks 4,126, RMS 187.5 - not silence) through the PS1 SPU fallback; the screenshot
   shows the 4 GC tracks and the note content. `--ui-strings` PASS in en and ja.
@@ -496,6 +496,40 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   `gc-engine declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`, **1434/1434** planned notes
   resolve; the fallback-bake percussion line is now scoped to the fallback bank; Collector's Edition ->
   6 native samples, 2733/2733 notes resolve. This is the build for the user's 2026-11-14 list.
+- **NOTE LENGTHS + SAMPLE IDENTITY + PER-TRACK DISPLAY (2026-11-14, second GC round; user: "all notes are
+  little note blips so note lengths are incorrect too" and "songs are still not loading correct samples").**
+  The BMS decoder was checked against the decompiled v2 parser (dusklight `JASSeqParser`/`JASSeqReader`/
+  `JASBNKParser`, downloaded to `scratch/gc/refs/`):
+  * A note byte <0x80 is followed by a FLAGS byte and a VELOCITY byte. `flags & 7 == 0` is gate-style: a MIDI
+    variable-length gate follows and the track WAITS it. `flags & 7 != 0` is a note ID: the note has no gate
+    and lasts until a matching note-off (0x8n or the 0xB2 command). The decoder ignored note-offs and gave
+    every such note a ONE-TICK duration - the user's blips. FIXED: note IDs are recorded, note-offs are
+    collected per track and paired FIFO in tick order, gates advance the clock like JAS `wait(gate)`, and the
+    synthetic test now pins a gate-style note (16 ticks) and a MIDI note (8 ticks from its 0x81). Measured on
+    TP 1vs1.bms: 1427/1434 notes get their real note-off length, 7 sustain to track end; zero one-tick notes
+    (was: all 1434 at 1 tick). The screenshot shows sustained lines, not blips.
+  * The opcode widths are now the decompiled `sCmdInfo` table (0xA0-0xFF), including 0xE9 SimpleADSR = 10
+    bytes, 0xEC IIRSet = 8, 0xDC RegTblLoad = 6, 0xF1 wait-byte advances the clock, and 0x90-0x9F are
+    register-masked commands (mask byte + command byte + the command's operands, with mask-overridden
+    parameters consuming one register byte). The earlier census's 8 refusals/zero-note songs
+    (boomboss, e_dg02, e_octaeel02, e_variant, field_link_day, tobikusa) were this gap. Census after: TP
+    **168/168 documents decode**, **96,015 notes** (3 zero-note documents contribute none), 0 decode
+    failures; shell `zeldamain.bms` = **2,713 notes** (was 2,733 under the wrong widths).
+  * DRUM SAMPLE IDS: `JASDrumSet::TPerc::mWaveId` is a **u16** copied from the Pmap at +0x1C's LOW HALF; the
+    import had kept only the low 8 bits, so drum keys resolved to wrong/no waves. FIXED; the native material
+    grew from 716 to **780 samples** (the extra 64 are resolved drum-key waves).
+  * PER-TRACK NAMES/COLOURS: the baked fallback bank assigned `programMap = std::move(programMap)` and then
+    assigned it AGAIN from the moved-from (empty) vector, so every display 0xA1 slot resolved to 0: all 11
+    track rows said "GC bank 13 program 22" (slot 0) and every note had one colour - exactly the user's
+    "blue note lines all mean they're playing the same sample". FIXED (no second assignment) and pinned in
+    gc_codec: every canonical track carries its ProgramChange and the tracks name >=8 distinct slots. The
+    screenshot now shows eleven different track colours/names (GC bank 13 program 22, bank 11 program 51, ...).
+    The view also reads the model's 0xA1 first (the expanded timeline carried a synthesized A1 operand 0).
+  * Engine verification after all of it: TP 1vs1 `gc-engine declared="GC DSP" running="GC DSP" fallback=0
+    built=1 active=1`, **1434/1434 planned notes resolve**, 780 native samples; shell 2713/2713.
+  REMAINING (named): Pmap/instrument pitch+volume multipliers and multi-velocity layers are not carried;
+  register-indirect track control flow (tobikusa) yields a zero-note document rather than fabricated tracks;
+  the 3 three-note/source gaps from the earlier round stand.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

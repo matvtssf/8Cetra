@@ -86,8 +86,19 @@ struct GcBmsNote {
   std::uint8_t pitch = 0;
   std::uint8_t voice = 0;
   std::uint8_t velocity = 0;
+  // THE NOTE-ID BYTE (flags & 7): 0 = gate-style (gateTicks is the track's wait), 1..7 = MIDI-style, whose
+  // length comes from the matching note-off and is filled by the decoder's post-process (2026-11-14).
+  std::uint8_t noteId = 0;
   std::uint32_t gateTicks = 0;
   bool hasGate = false;
+};
+
+// One note-off command, kept so MIDI-style notes can be given their real duration after the walk.
+struct GcBmsNoteOff {
+  std::uint32_t tick = 0;
+  std::uint32_t offset = 0;
+  std::uint8_t track = kRootTrackId;
+  std::uint8_t noteId = 0;
 };
 
 // One decoded command, kept verbatim so the model mapping (a later increment) owns the semantics and the
@@ -109,6 +120,7 @@ struct GcBmsTrack {
 struct GcBmsSequence {
   std::vector<GcBmsTrack> tracks;        // opened tracks, root is the implicit first one
   std::vector<GcBmsNote> notes;
+  std::vector<GcBmsNoteOff> noteOffs;  // MIDI-style note ends (0x8n / 0xB2)
   std::vector<GcBmsCommand> commands;
   std::vector<std::string> labels;       // 0xFD comment operands in decode order
   std::vector<std::int16_t> tempos;      // BPM values seen through 0xE0, in order

@@ -31710,17 +31710,22 @@ std::pair<std::int32_t, std::int32_t> MainWindow::contentNoteRange() const {
 // isn't working"*. Both imports fail the same way for the same reason: at load there is no player, so the scan
 // was used and every row was right until the transport started.
 int MainWindow::programAtPlayhead(std::size_t track) const {
-  const akseq::codec::akao::Sequence& s = hasExpandedSeq_ ? expandedSeq_ : seq_;
-  if (track < s.tracks.size()) {
+  // THE MODEL'S 0xA1 IS THE AUTHORITATIVE PROGRAM TIMELINE FOR NAMING (2026-11-14). The expanded/unrolled
+  // timeline is note-focused: for GC it carried a synthesized 0xA1 with operand 0, so every track row read slot
+  // 0 ("GC bank 13 program 22" eleven times) and every note had one colour. Scan the model first, then the
+  // unrolled form (a loop's later passes), then the Player's live program.
+  const akseq::codec::akao::Sequence* sources[2] = {&seq_, hasExpandedSeq_ ? &expandedSeq_ : nullptr};
+  for (const akseq::codec::akao::Sequence* s : sources) {
+    if (s == nullptr || track >= s->tracks.size()) continue;
     int program = -1;
-    for (const auto& e : s.tracks[track].events) {
+    for (const auto& e : s->tracks[track].events) {
       if (e.tick > playheadTick_) break;
       if (e.opcode == 0xA1 && e.category == akseq::codec::akao::Category::Control) program = e.operand;
     }
     if (program >= 0) {
       if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
-        std::fprintf(stderr, "  program: track %zu from the score = %d (manifest space)\n", track + 1,
-                     program);
+        std::fprintf(stderr, "  program: track %zu from the %s score = %d (manifest space)\n", track + 1,
+                     s == &seq_ ? "model" : "expanded", program);
       }
       return program;
     }

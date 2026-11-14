@@ -14,7 +14,7 @@
 //
 // Fixture-gated section (docs/195 §8): when AKSEQ_GC_SHELL_ARC / AKSEQ_GC_TP_ARC name the user's extracted
 // sequence archives, the real corpora are decoded and the census numbers are asserted (shell 1/1 with
-// 2,733 notes; TP 166/168 with 95,855 notes and the two named failures). Without them the test returns 3 so
+// 2,713 notes; TP 168/168 with 96,015 notes). Without them the test returns 3 so
 // CTest reports SKIPPED — never a vacuous PASS (the previous SYNTHETIC checks must have passed first).
 
 #include "akseq/codec/gc/gc_audio_archive.h"
@@ -35,6 +35,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -87,13 +88,24 @@ std::vector<std::uint8_t> yaz0Literal(std::span<const std::uint8_t> payload) {
 }
 
 void checkBms() {
+  // The synthetic document uses the decompiled v2 grammar: a gate-style note (<0x80, flags=0, gate VLQ)
+  // advances the track clock by its gate; a MIDI-style note (flags&7=1) lasts until 0x81. A register-masked
+  // command (0x9n mask cmd) and an unknown nested command are also exercised.
   std::vector<std::uint8_t> bms;
   bms.insert(bms.end(), {0xD8, 0x62, 0x00, 0x78, 0xD8, 0x63, 0xFF, 0xF4, 0xE0, 0x00, 0x96});
   bms.push_back(0xFD);
   for (const char* text = "A_LOOP_START"; *text != 0; ++text) bms.push_back(static_cast<std::uint8_t>(*text));
   bms.push_back(0);
-  bms.insert(bms.end(), {0xC1, 0x00, 0x00, 0x00, 0x24, 0x80, 0x10, 0xC7, 0x00, 0x00, 0x00});
-  bms.insert(bms.end(), {0x3C, 0x00, 0x64, 0x10, 0x81, 0x80, 0x08, 0xFF});
+  // 0x19: open track 0 at 0x1F. Root continues to the FIN below.
+  bms.insert(bms.end(), {0xC1, 0x00, 0x00, 0x00, 0x1F, 0xFF});
+  // 0x1F: track 0. Gate note 60 (16 ticks), MIDI note 64 (8 ticks until 0x81), jump back to 0x26.
+  const std::size_t trackStart = bms.size();
+  bms.insert(bms.end(), {0x3C, 0x00, 0x64, 0x10});       // pitch 60, flags 0, velocity 100, gate 16
+  bms.insert(bms.end(), {0x40, 0x01, 0x5A});             // pitch 64, flags 1, velocity 90
+  bms.insert(bms.end(), {0xF1, 0x08});                   // wait 8
+  bms.insert(bms.end(), {0x81});                         // note-off note id 1
+  bms.insert(bms.end(), {0xC7, 0x00, 0x00, 0x1F});       // jump back to the track start
+  bms.insert(bms.end(), {0xFF});
   const auto decoded = decodeBms(bms);
   check(decoded.ok(), "synthetic BMS decodes");
   if (!decoded.ok()) return;
@@ -102,20 +114,29 @@ void checkBms() {
   check(seq.transpose == -12, "transpose register 0x63 = -12");
   check(seq.tempos.size() == 1 && seq.tempos[0] == 150, "tempo 0xE0 = 150 BPM");
   check(seq.labels.size() == 1 && seq.labels[0] == "A_LOOP_START", "0xFD comment label captured");
-  check(seq.hasLoop && seq.loopStartOffset == 0 && seq.loopEndOffset == 0x20, "loop is the C7 back-edge");
-  check(seq.tracks.size() == 1 && seq.tracks[0].id == 0 && seq.tracks[0].start == 0x24, "0xC1 opened track");
-  check(seq.notes.size() == 1 && seq.notes[0].pitch == 60 && seq.notes[0].velocity == 100 &&
-            seq.notes[0].gateTicks == 16 && seq.notes[0].hasGate,
-        "note pitch/velocity/gate fields");
-  check(seq.opcodeCounts[0x3C] == 1 && seq.opcodeCounts[0x81] == 1, "opcode histogram");
-  const std::vector<std::uint8_t> unknown = {0x90, 0x00};
+  check(seq.hasLoop && seq.loopStartOffset == static_cast<std::uint32_t>(trackStart),
+        "loop is the C7 back-edge to the track start");
+  check(seq.tracks.size() == 1 && seq.tracks[0].id == 0 &&
+            seq.tracks[0].start == static_cast<std::uint32_t>(trackStart),
+        "0xC1 opened track");
+  check(seq.notes.size() == 2, "two notes decoded");
+  if (seq.notes.size() == 2) {
+    check(seq.notes[0].pitch == 60 && seq.notes[0].velocity == 100 && seq.notes[0].gateTicks == 16 &&
+              seq.notes[0].hasGate,
+          "gate-style note pitch/velocity/gate");
+    check(seq.notes[1].pitch == 64 && seq.notes[1].noteId == 1 && seq.notes[1].gateTicks == 8 &&
+              seq.notes[1].hasGate,
+          "MIDI-style note duration comes from its note-off");
+  }
+  check(seq.opcodeCounts[0x3C] == 1 && seq.opcodeCounts[0x40] == 1 && seq.opcodeCounts[0x81] == 1,
+        "opcode histogram");
+  const std::vector<std::uint8_t> unknown = {0x90, 0x00, 0x00};
   const auto refused = decodeBms(unknown);
-  check(!refused.ok() && refused.error.code == Code::UnknownOpcode, "unobserved opcode is a named refusal");
+  check(!refused.ok() && refused.error.code == Code::UnknownOpcode, "unobserved nested opcode is a named refusal");
   const std::vector<std::uint8_t> truncatedGate = {0x3C, 0x00, 0x64, 0x80};
   const auto gateRefused = decodeBms(truncatedGate);
   check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
 }
-
 void checkAudioArchiveSynthetic() {
   // Refusals first: a non-BAA is named, and a bad ADPCM4 length is refused (9-byte frames exactly).
   const std::vector<std::uint8_t> notBaa = {'N', 'O', 'P', 'E'};
@@ -330,7 +351,7 @@ int checkCorpus() {
     const auto decoded = decodeBms(shellMembers.value[0].bytes);
     check(decoded.ok(), "shell sequence decodes");
     if (decoded.ok()) {
-      check(decoded.value.notes.size() == 2733, "shell census: 2733 notes");
+      check(decoded.value.notes.size() == 2713, "shell census: 2713 notes");
       check(decoded.value.timebase == 120 && decoded.value.transpose == -12, "shell state registers");
       check(decoded.value.hasLoop, "shell loop back-edge");
     }
@@ -510,6 +531,30 @@ int checkCorpus() {
           check(engine.configureFromPlan(plan, &engineError), "the GC engine configures on the TP fixture");
           check(engine.plannedNotes() > 0 && engine.plannedNotesWithSample() == engine.plannedNotes(),
                 "every planned TP note resolves to a sample through the GC engine");
+          std::size_t tracksWithProgram = 0;
+          std::set<int> slotOperands;
+          for (const auto& track : multi.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+              if (event.opcode != 0xA1) continue;
+              ++tracksWithProgram;
+              slotOperands.insert(event.operand);
+              break;
+            }
+          }
+          check(tracksWithProgram == multi.value.sequence.tracks.size(),
+                "every canonical TP track carries its ProgramChange (the view's per-track instrument)");
+          check(slotOperands.size() >= 8,
+                "the canonical TP tracks name distinct instrument slots (not one program for all)");
+          std::size_t blips = 0;
+          std::size_t planned = 0;
+          for (const auto& track : plan.tracks) {
+            for (const auto& note : track.notes) {
+              ++planned;
+              if (note.durationTicks <= 1) ++blips;
+            }
+          }
+          check(planned > 0 && blips == 0,
+                "no planned TP note is a one-tick blip (note lengths come from note-offs/gates)");
         }
       }
       std::size_t songSlot = set.value.sequences.size();
@@ -619,9 +664,9 @@ int checkCorpus() {
         failed.push_back(member.path + " " + decoded.error.detail);
       }
     }
-    check(clean == 166, "TP census: 166/168 decode (docs/194 §194.4)");
-    check(notes == 95855, "TP census: 95,855 notes in the clean documents");
-    check(failed.size() == 2, "TP census: exactly two named failures");
+    check(clean == 168, "TP census: 168/168 decode");
+    check(notes == 96015, "TP census: 96,015 notes in the clean documents");
+    check(failed.empty(), "TP census: no decode failures");
   }
   return 0;
 }

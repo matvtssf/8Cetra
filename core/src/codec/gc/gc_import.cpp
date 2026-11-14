@@ -325,6 +325,11 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       const auto slot = slotByBankProgram.find({bankAt(hubTrack.id, change.tick), change.program});
       event.operand = slot == slotByBankProgram.end() ? 0 : static_cast<int>(slot->second);
       event.raw[0] = static_cast<std::uint8_t>(std::clamp(event.operand, 0, 255));
+      // THE EXPANDED TIMELINE REBUILDS `operand` FROM THE RAW BYTES. Leaving raw[1] zero made every view read
+      // program 0: every track row said "GC bank 13 program 22" (slot 0) and every note had one colour, which is
+      // exactly what the user's "the blue note lines all mean the same sample" described.
+      event.raw[1] = event.raw[0];
+      ++programEventCount;
       events.push_back(event);
     }
     for (const hub::HubNote& hubNote : hubTrack.notes) {

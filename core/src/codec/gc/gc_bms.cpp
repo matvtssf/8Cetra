@@ -4,6 +4,7 @@
 #include "akseq/codec/gc/gc_bms.h"
 
 #include <algorithm>
+#include <map>
 #include <cstddef>
 #include <utility>
 
@@ -47,95 +48,135 @@ struct SegmentStart {
 
 }  // namespace
 
-std::uint8_t fixedOperandCount(std::uint8_t opcode) noexcept {
+std::uint8_t commandOperandCount(std::uint8_t opcode) noexcept {
+  // operand bytes = count + 1 extra for each u16 parameter + 2 for each u24 parameter; a register parameter
+  // occupies one byte (its register index). Table from the decompiled JASSeqParser::sCmdInfo.
   switch (opcode) {
-    case 0x80: return 1;   // wait8
-    case 0x88: return 2;   // wait16
-    case 0x91: return 4;
-    case 0x94: return 2;
-    case 0x96: return 3;
-    case 0x97: return 4;
-    case 0x98: return 2;
-    case 0x9A: return 3;
-    case 0x9B: return 4;
-    case 0x9C: return 3;
-    case 0x9E: return 4;
-    case 0x9F: return 5;
-    case 0xA0: return 2;
-    case 0xA1: return 2;
-    case 0xA2: return 2;
-    case 0xA3: return 2;
-    case 0xA4: return 2;
-    case 0xA5: return 2;
-    case 0xA6: return 2;
-    case 0xA7: return 2;
-    case 0xA9: return 4;
-    case 0xAA: return 4;
-    case 0xAB: return 2;
-    case 0xAC: return 3;
-    case 0xAD: return 3;
-    case 0xAE: return 3;
-    case 0xAF: return 3;
-    case 0xB8: return 2;   // set register u8
-    case 0xB9: return 3;   // set register s16
-    case 0xBA: return 4;   // measured: opcode + 4 operands, then a track open in both corpus hits
-    case 0xBC: return 0;
-    case 0xBE: return 2;
-    case 0xC2: return 1;   // openTrackBros
-    case 0xC3: return 3;   // call
-    case 0xC4: return 4;   // callConditional: flags + address
+    case 0xB1: return 3;   // NoteOn (reg, byte, byte)
+    case 0xB2: return 1;   // NoteOff
+    case 0xB3: return 5;   // Note (flags, note, velocity, u16 gate)
+    case 0xB4: return 1;   // SetLastNote
+    case 0xB8: return 2;   // ParamE
+    case 0xB9: return 3;   // ParamI
+    case 0xBA: return 4;   // ParamEI
+    case 0xBB: return 5;   // ParamII
+    case 0xC1: return 4;   // openTrack (id + u24)
+    case 0xC2: return 1;   // closeTrack
+    case 0xC3: return 3;   // call (u24)
+    case 0xC4: return 4;   // call-if (flags + u24)
     case 0xC5: return 0;   // return
-    case 0xC6: return 1;   // returnConditional
-    case 0xC7: return 3;   // jump
-    case 0xC8: return 4;   // jumpConditional: flags + address
-    case 0xC9: return 0;   // loop start
-    case 0xCA: return 0;   // loop end
-    case 0xCB: return 2;   // read port
-    case 0xCC: return 2;   // write port
-    case 0xCD: return 1;
-    case 0xCE: return 1;
-    case 0xCF: return 1;   // wait register
-    case 0xD0: return 2;
-    case 0xD1: return 2;
-    case 0xD2: return 2;
-    case 0xD3: return 1;
-    case 0xD4: return 2;
-    case 0xD5: return 1;
-    case 0xD6: return 1;
-    case 0xD7: return 2;
-    case 0xD8: return 3;   // load register: reg u8 + value s16
-    case 0xD9: return 3;
-    case 0xDA: return 3;
-    case 0xDB: return 4;
-    case 0xDC: return 11;  // measured (libJAudio skip(11) agrees)
-    case 0xDD: return 3;
-    case 0xDE: return 1;
-    case 0xDF: return 4;
-    case 0xE0: return 2;   // tempo s16
-    case 0xE1: return 1;
+    case 0xC6: return 1;   // return-if
+    case 0xC7: return 3;   // jump (u24)
+    case 0xC8: return 4;   // jump-if (flags + u24)
+    case 0xC9: return 2;   // loopStart (u16 count)
+    case 0xCA: return 0;   // loopEnd
+    case 0xCB: return 2;   // readPort
+    case 0xCC: return 2;   // writePort
+    case 0xD0: return 2;   // readPort into reg
+    case 0xD1: return 2;   // writePort
+    case 0xD2: return 1;   // checkPortImport
+    case 0xD3: return 1;   // checkPortExport
+    case 0xD4: return 2;   // parentWritePort
+    case 0xD5: return 2;   // childWritePort
+    case 0xD6: return 2;   // parentReadPort
+    case 0xD7: return 2;   // childReadPort
+    case 0xD8: return 3;   // load register (reg + s16)
+    case 0xD9: return 3;   // reg (byte, byte, reg)
+    case 0xDA: return 4;   // reg (byte, byte, u16)
+    case 0xDB: return 2;   // regUni
+    case 0xDC: return 6;   // regTblLoad (byte, byte, u24, reg)
+    case 0xE0: return 2;   // tempo (u16)
+    case 0xE1: return 2;   // bankPrg (u16)
     case 0xE2: return 1;   // bank
     case 0xE3: return 1;   // program
-    case 0xE4: return 1;
-    case 0xE5: return 0;
-    case 0xE6: return 2;
-    case 0xE7: return 2;
-    case 0xE9: return 13;
-    case 0xEA: return 3;
-    case 0xEB: return 2;
-    case 0xEC: return 1;
-    case 0xED: return 3;
-    case 0xEE: return 3;
-    case 0xEF: return 2;
-    case 0xF1: return 1;
-    case 0xF3: return 3;
-    case 0xF4: return 1;
-    case 0xF6: return 0;
-    case 0xF9: return 2;   // sync CPU
-    case 0xFF: return 0;   // FIN
-    default: return kVariable;
+    case 0xE7: return 3;   // envScaleSet (byte + u16)
+    case 0xE8: return 4;   // envSet (byte + u24)
+    case 0xE9: return 10;  // simpleADSR (5 x u16)
+    case 0xEA: return 3;   // busConnect (byte + u16)
+    case 0xEB: return 1;   // iirCutOff
+    case 0xEC: return 8;   // iirSet (4 x u16)
+    case 0xED: return 3;   // firSet (u24)
+    case 0xF1: return 1;   // wait byte
+    case 0xF3: return 3;   // setIntTable (u24)
+    case 0xF4: return 2;   // setInterrupt (u16)
+    case 0xF5: return 2;   // disInterrupt (u16)
+    case 0xF8: return 3;   // intTimer (byte + u16)
+    case 0xF9: return 2;   // syncCPU
+    case 0xF0: return kVariable;  // wait with MIDI value
+    case 0xFD: return kVariable;  // printf/comment string
+    case 0xB0: return 1;          // extension selector, no operands in the measured ext table
+    default: return 0;            // 0xA0-0xAF, most NULL table entries, 0xFE/0xFF
   }
 }
 
+// The register mask's parameter widths: for each parameter of the command, bit (0x80 >> i) set means a
+// register reference (one encoded byte); otherwise the default type (byte/u16/u24) applies.
+std::uint8_t maskedOperandCount(std::uint8_t opcode, std::uint8_t mask) noexcept {
+  const auto withTypes = [&](std::uint8_t count, std::uint16_t types) -> std::uint8_t {
+    std::uint8_t bytes = 0;
+    for (std::uint8_t i = 0; i < count; ++i) {
+      std::uint8_t type = static_cast<std::uint8_t>((types >> (2 * i)) & 3u);
+      if ((mask & static_cast<std::uint8_t>(0x80u >> i)) != 0) type = 3;
+      bytes = static_cast<std::uint8_t>(bytes + (type == 0 ? 1 : type == 1 ? 2 : type == 2 ? 3 : 1));
+    }
+    return bytes;
+  };
+  switch (opcode) {
+    case 0xB1: return withTypes(3, 0x0003);
+    case 0xB2: return withTypes(1, 0x0000);
+    case 0xB3: return withTypes(4, 0x0040);
+    case 0xB4: return withTypes(1, 0x0000);
+    case 0xB8: return withTypes(2, 0x0000);
+    case 0xB9: return withTypes(2, 0x0004);
+    case 0xBA: return withTypes(3, 0x0010);
+    case 0xBB: return withTypes(3, 0x0014);
+    case 0xC1: return withTypes(2, 0x0008);
+    case 0xC2: return withTypes(1, 0x0000);
+    case 0xC3: return withTypes(1, 0x0002);
+    case 0xC4: return withTypes(2, 0x0008);
+    case 0xC5: return 0;
+    case 0xC6: return withTypes(1, 0x0000);
+    case 0xC7: return withTypes(1, 0x0002);
+    case 0xC8: return withTypes(2, 0x0008);
+    case 0xC9: return withTypes(1, 0x0001);
+    case 0xCA: return 0;
+    case 0xCB: return withTypes(2, 0x0000);
+    case 0xCC: return withTypes(2, 0x000C);
+    case 0xD0: return withTypes(2, 0x0000);
+    case 0xD1: return withTypes(2, 0x000C);
+    case 0xD2: return withTypes(1, 0x0000);
+    case 0xD3: return withTypes(1, 0x0000);
+    case 0xD4: return withTypes(2, 0x000C);
+    case 0xD5: return withTypes(2, 0x000C);
+    case 0xD6: return withTypes(2, 0x0000);
+    case 0xD7: return withTypes(2, 0x0000);
+    case 0xD8: return withTypes(2, 0x0004);
+    case 0xD9: return withTypes(3, 0x0030);
+    case 0xDA: return withTypes(3, 0x0010);
+    case 0xDB: return withTypes(2, 0x0000);
+    case 0xDC: return withTypes(4, 0x00E0);
+    case 0xE0: return withTypes(1, 0x0001);
+    case 0xE1: return withTypes(1, 0x0001);
+    case 0xE2: return withTypes(1, 0x0000);
+    case 0xE3: return withTypes(1, 0x0000);
+    case 0xE7: return withTypes(2, 0x0004);
+    case 0xE8: return withTypes(2, 0x0008);
+    case 0xE9: return withTypes(5, 0x0155);
+    case 0xEA: return withTypes(2, 0x0004);
+    case 0xEB: return withTypes(1, 0x0000);
+    case 0xEC: return withTypes(4, 0x0055);
+    case 0xED: return withTypes(1, 0x0002);
+    case 0xF1: return withTypes(1, 0x0000);
+    case 0xF3: return withTypes(1, 0x0002);
+    case 0xF4: return withTypes(1, 0x0001);
+    case 0xF5: return withTypes(1, 0x0001);
+    case 0xF8: return withTypes(2, 0x0004);
+    case 0xF9: return withTypes(1, 0x0001);
+    default: return commandOperandCount(opcode);
+  }
+}
+
+std::uint8_t fixedOperandCount(std::uint8_t opcode) noexcept { return commandOperandCount(opcode); }
 std::string_view opcodeName(std::uint8_t opcode) noexcept {
   if (opcode < 0x80) return "note";
   switch (opcode) {
@@ -216,12 +257,15 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         note.pitch = opcode;
         const std::uint8_t flags = bytes[pc];
         note.velocity = bytes[pc + 1];
+        note.noteId = static_cast<std::uint8_t>(flags & 7u);
         pc += 2;
-        if ((flags & 7u) == 0) {
+        if (note.noteId == 0) {
           if (!readVlq(bytes, pc, note.gateTicks)) {
             return {.error = {.code = Code::CorruptHeader, .detail = "note gate VLQ is truncated", .offset = pc}};
           }
           note.hasGate = true;
+          // JAS: execNoteOnGate arms the note then WAITS the gate, so the track's next command is that far on.
+          tick += note.gateTicks;
         }
         if (sequence.notes.size() >= options.maxNotes) {
           return {.error = {.code = Code::EventLimit, .detail = "BMS document has too many notes", .offset = at}};
@@ -229,7 +273,67 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         sequence.notes.push_back(note);
         continue;
       }
-      if (opcode >= 0x81 && opcode <= 0x87) continue;  // note-off
+      if (opcode >= 0x90 && opcode <= 0x9F) {  // register-masked command: mask byte, command byte, operands
+        if (pc + 2 > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "register-command header past the file", .offset = pc}};
+        }
+        const std::array<std::uint8_t, 2> header = {bytes[pc], bytes[pc + 1]};
+        const std::uint8_t nested = bytes[pc + 1];
+        pc += 2;
+        recordCommand(at, segment.track, opcode, header);
+        // The nested command is decoded exactly as it would be at top level; the register mask only changes
+        // WHERE a parameter's value comes from, not how many bytes it occupies (a register parameter still
+        // occupies one byte: the register index).
+        if (nested == 0xF0) {  // wait with a MIDI value
+          std::uint32_t wait = 0;
+          if (!readVlq(bytes, pc, wait)) {
+            return {.error = {.code = Code::CorruptHeader, .detail = "register wait operand past the file", .offset = pc}};
+          }
+          tick += wait;
+          continue;
+        }
+        if (nested == 0xFD) {  // printf/comment string
+          const auto end = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(pc), bytes.end(), 0);
+          if (end == bytes.end()) {
+            return {.error = {.code = Code::CorruptHeader, .detail = "unterminated register comment", .offset = at}};
+          }
+          pc = static_cast<std::size_t>(std::distance(bytes.begin(), end)) + 1u;
+          continue;
+        }
+        if (nested < 0xA0) {
+          constexpr char digits[] = "0123456789ABCDEF";
+          std::string detail = "unobserved JAudio register command 0x";
+          detail.push_back(digits[(nested >> 4) & 0xFu]);
+          detail.push_back(digits[nested & 0xFu]);
+          return {.error = {.code = Code::UnknownOpcode, .detail = std::move(detail), .offset = at}};
+        }
+        const std::uint8_t nestedWidth = maskedOperandCount(nested, header[0]);
+        if (nestedWidth == kVariable) {
+          constexpr char digits[] = "0123456789ABCDEF";
+          std::string detail = "unobserved JAudio register command 0x";
+          detail.push_back(digits[(nested >> 4) & 0xFu]);
+          detail.push_back(digits[nested & 0xFu]);
+          return {.error = {.code = Code::UnknownOpcode, .detail = std::move(detail), .offset = at}};
+        }
+        if (pc + nestedWidth > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "register command operands past the file", .offset = pc}};
+        }
+        recordCommand(at, segment.track, nested, bytes.subspan(pc, nestedWidth));
+        if (nested == 0xF1) {
+          // The nested command's operand is a wait byte: advance this track's clock.
+          if (nestedWidth == 1) tick += bytes[pc];
+        }
+        pc += nestedWidth;
+        continue;
+      }
+      if (opcode >= 0x80 && opcode <= 0x8F) {  // note-off, low nibble = note id
+        const std::uint8_t noteId = static_cast<std::uint8_t>(opcode & 0x0Fu);
+        recordCommand(at, segment.track, opcode, {});
+        if (noteId != 0) sequence.noteOffs.push_back({.tick = static_cast<std::uint32_t>(std::min<std::uint64_t>(tick, 0xFFFFFFFFu)),
+                                                         .offset = at, .track = segment.track,
+                                                         .noteId = noteId});
+        continue;
+      }
       if (opcode == 0xFD) {                            // comment: NUL-terminated ASCII
         const auto end = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(pc), bytes.end(), 0);
         if (end == bytes.end()) {
@@ -244,6 +348,34 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         sequence.labels.push_back(std::move(label));
         recordCommand(at, segment.track, opcode, {});
         pc = static_cast<std::size_t>(std::distance(bytes.begin(), end)) + 1u;
+        continue;
+      }
+      if (opcode == 0xB3) {  // Note command: flags, note, velocity, u16 gate (JAS cmdNote)
+        if (pc + 5 > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "note command operands past the file", .offset = pc}};
+        }
+        const std::uint8_t flags = bytes[pc];
+        const std::uint8_t note = bytes[pc + 1];
+        const std::uint8_t velocity = bytes[pc + 2];
+        const std::uint16_t gate = readBe16(bytes, pc + 3);
+        recordCommand(at, segment.track, opcode, bytes.subspan(pc, 5));
+        pc += 5;
+        GcBmsNote decoded;
+        decoded.tick = static_cast<std::uint32_t>(std::min<std::uint64_t>(tick, 0xFFFFFFFFu));
+        decoded.offset = at;
+        decoded.track = segment.track;
+        decoded.pitch = note;
+        decoded.velocity = velocity;
+        decoded.noteId = static_cast<std::uint8_t>(flags & 7u);
+        if (decoded.noteId == 0) {
+          decoded.gateTicks = gate;
+          decoded.hasGate = true;
+          tick += gate;
+        }
+        if (sequence.notes.size() >= options.maxNotes) {
+          return {.error = {.code = Code::EventLimit, .detail = "BMS document has too many notes", .offset = at}};
+        }
+        sequence.notes.push_back(decoded);
         continue;
       }
       if (opcode == 0xF0) {  // wait VLQ
@@ -318,7 +450,12 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         break;
       }
       if (opcode == 0xC5 || opcode == 0xC6) {  // return / return-conditional end this segment
-        recordCommand(at, segment.track, opcode, {});
+        const std::uint8_t operandCount = opcode == 0xC6 ? 1 : 0;
+        if (pc + operandCount > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "return operand past the file", .offset = pc}};
+        }
+        recordCommand(at, segment.track, opcode, bytes.subspan(pc, operandCount));
+        if (operandCount != 0) pc += operandCount;
         break;
       }
       if (opcode == 0xE0) {  // tempo s16
@@ -344,26 +481,15 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         recordCommand(at, segment.track, opcode, operands);
         continue;
       }
-      if (opcode >= 0xB1 && opcode <= 0xB7) {  // flags byte, then 2 (0x40) / 4 (0x80) operand bytes
-        if (pc >= bytes.size()) {
-          return {.error = {.code = Code::CorruptHeader, .detail = "flag command operand past the file", .offset = pc}};
+      if (opcode == 0xB2) {  // NoteOff command: one byte = note id, same pairing as 0x8n
+        if (pc + 1 > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "noteOff operand past the file", .offset = pc}};
         }
-        const std::uint8_t flags = bytes[pc++];
-        std::size_t extra = 0;
-        if (flags == 0x40) {
-          extra = 2;
-        } else if (flags == 0x80) {
-          extra = 4;
-        }
-        if (pc + extra > bytes.size()) {
-          return {.error = {.code = Code::CorruptHeader, .detail = "flag command operands past the file", .offset = pc}};
-        }
-        std::vector<std::uint8_t> operands;
-        operands.reserve(1 + extra);
-        operands.push_back(flags);
-        for (std::size_t i = 0; i < extra; ++i) operands.push_back(bytes[pc + i]);
-        pc += extra;
-        recordCommand(at, segment.track, opcode, operands);
+        const std::array<std::uint8_t, 1> operand = {bytes[pc]};
+        recordCommand(at, segment.track, opcode, operand);
+        sequence.noteOffs.push_back({.tick = static_cast<std::uint32_t>(std::min<std::uint64_t>(tick, 0xFFFFFFFFu)),
+                                     .offset = at, .track = segment.track, .noteId = bytes[pc]});
+        pc += 1;
         continue;
       }
       const std::uint8_t operandCount = fixedOperandCount(opcode);
@@ -378,15 +504,82 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         return {.error = {.code = Code::CorruptHeader, .detail = "command operands past the file", .offset = pc}};
       }
       recordCommand(at, segment.track, opcode, bytes.subspan(pc, operandCount));
-      if (opcode == 0x80) {
-        tick += bytes[pc];
-      } else if (opcode == 0x88) {
-        tick += readBe16(bytes, pc);
-      } else if (opcode == 0xCF) {
-        sequence.notProjected.push_back("wait-register commands are not projected (register state unmeasured)");
-      }
+      if (opcode == 0xF1 && operandCount == 1) tick += bytes[pc];  // wait byte (JAS cmdWaitByte)
       pc += operandCount;
       if (opcode == 0xFF) break;
+    }
+  }
+  // GIVE MIDI-STYLE NOTES THEIR REAL LENGTH (2026-11-14). A note with noteId != 0 has no gate; JAS ends it at the
+  // matching note-off (0x8n or 0xB2). Without this every sustained note was 1 tick - the user's "all notes are
+  // little note blips". The static walk visits segments in DFS order, so BOTH sides are grouped per track and
+  // sorted by tick before the FIFO pairing; a single global cursor matched only 30 of 1434.
+  {
+    std::map<std::uint8_t, std::uint32_t> trackEnd;
+    std::map<std::uint8_t, std::vector<std::size_t>> notesByTrack;
+    for (std::size_t i = 0; i < sequence.notes.size(); ++i) {
+      const GcBmsNote& note = sequence.notes[i];
+      notesByTrack[note.track].push_back(i);
+      trackEnd[note.track] = std::max(trackEnd[note.track],
+                                      note.tick + (note.hasGate ? note.gateTicks : 1u));
+    }
+    for (const GcBmsNoteOff& off : sequence.noteOffs) {
+      trackEnd[off.track] = std::max(trackEnd[off.track], off.tick);
+    }
+    std::stable_sort(sequence.noteOffs.begin(), sequence.noteOffs.end(),
+                     [](const GcBmsNoteOff& left, const GcBmsNoteOff& right) {
+                       if (left.track != right.track) return left.track < right.track;
+                       return left.tick < right.tick;
+                     });
+    std::size_t offIndex = 0;
+    std::size_t paired = 0;
+    std::size_t unmatched = 0;
+    for (auto& [track, noteIndices] : notesByTrack) {
+      std::stable_sort(noteIndices.begin(), noteIndices.end(), [&](std::size_t left, std::size_t right) {
+        if (sequence.notes[left].tick != sequence.notes[right].tick) {
+          return sequence.notes[left].tick < sequence.notes[right].tick;
+        }
+        return sequence.notes[left].offset < sequence.notes[right].offset;
+      });
+      std::vector<std::size_t> open[8];  // FIFO queues per note id (1..7)
+      std::size_t noteCursor = 0;
+      while (offIndex < sequence.noteOffs.size() && sequence.noteOffs[offIndex].track < track) ++offIndex;
+      std::size_t trackOff = offIndex;
+      while (trackOff < sequence.noteOffs.size() && sequence.noteOffs[trackOff].track == track) {
+        const GcBmsNoteOff& off = sequence.noteOffs[trackOff];
+        // Open every MIDI-style note that starts at or before this note-off.
+        while (noteCursor < noteIndices.size() && sequence.notes[noteIndices[noteCursor]].tick <= off.tick) {
+          const std::size_t index = noteIndices[noteCursor++];
+          GcBmsNote& note = sequence.notes[index];
+          if (note.noteId == 0) continue;
+          if (note.noteId <= 7) open[note.noteId].push_back(index);
+        }
+        if (off.noteId >= 1 && off.noteId <= 7 && !open[off.noteId].empty()) {
+          const std::size_t index = open[off.noteId].front();
+          open[off.noteId].erase(open[off.noteId].begin());
+          GcBmsNote& note = sequence.notes[index];
+          note.gateTicks = std::max<std::uint32_t>(1, off.tick - note.tick);
+          note.hasGate = true;
+          ++paired;
+        }
+        ++trackOff;
+      }
+      offIndex = trackOff;
+      // Anything still open has no note-off: sustain to the track's end (named below).
+      for (std::uint8_t id = 1; id <= 7; ++id) {
+        for (const std::size_t index : open[id]) {
+          GcBmsNote& note = sequence.notes[index];
+          const auto end = trackEnd.find(track);
+          note.gateTicks = end == trackEnd.end() ? 1u : std::max<std::uint32_t>(1, end->second - note.tick);
+          note.hasGate = true;
+          ++unmatched;
+        }
+      }
+    }
+    if (paired != 0 || unmatched != 0) {
+      sequence.notProjected.push_back(std::to_string(paired) +
+                                      " MIDI-style note(s) got their length from a note-off; " +
+                                      std::to_string(unmatched) +
+                                      " had none and sustain to their track's end");
     }
   }
   const auto countRange = [&](std::uint8_t first, std::uint8_t last) {

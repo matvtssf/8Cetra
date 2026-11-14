@@ -387,8 +387,10 @@ template <class VelocityReader>
               const std::uint32_t packed = readU32(bytes, pmap + 0x1C);
               GcPercussionKey entry;
               entry.key = static_cast<int>(key);
-              entry.waveSystemId = static_cast<int>(packed >> 8);
-              entry.waveId = static_cast<int>(packed & 0xFFu);
+              // JASDrumSet::TPerc::mWaveId is a u16 copied from the Pmap at +0x1C's LOW HALF (decompiled
+              // JASBNKParser::Ver1); it is NOT an 8-bit wave index. The high half is not the wave system.
+              entry.waveSystemId = 0;
+              entry.waveId = static_cast<int>(packed & 0xFFFFu);
               const float volume = readF32(bytes, pmap + 4);
               entry.volume = std::isfinite(volume) ? std::clamp(static_cast<double>(volume), 0.0, 4.0) : 1.0;
               if (entry.waveId != 0) instrument.drumKeys.push_back(entry);

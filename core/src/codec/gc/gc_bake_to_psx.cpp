@@ -126,7 +126,6 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
     ++out.stats.articulations;
   }
   out.bank.sampleSize = static_cast<std::uint32_t>(out.bank.samples.size());
-  out.bank.programMap = std::move(programMap);
   if (out.bank.articulations.empty()) {
     return {.error = {.code = Code::NoSequence,
                       .detail = "bank " + std::to_string(source.id) + " has no mappable sample",
@@ -295,7 +294,6 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   out.stats.articulations = out.bank.articulations.size();
   out.stats.instrumentsSeen = requests.size();
   out.stats.encodedBytes = out.bank.samples.size();
-  out.bank.programMap = programMap;
   out.report.push_back("selected bake: mapped " + std::to_string(mappedSlots) + " of " +
                        std::to_string(requests.size()) + " instrument slot(s) from " +
                        std::to_string(banksUsed.size()) + " bank(s) to " +
