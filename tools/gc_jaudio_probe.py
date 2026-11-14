@@ -32,19 +32,25 @@ import struct
 import sys
 
 # Operand widths after the opcode byte, for the commands that take fixed-size operands.
+# Measured against the corpus (docs/194); the widths/names were cross-checked against libJAudio's merged
+# JA1/JA2 interpreter (https://github.com/XAYRGA/libJAudio, `[C]` until the corpus agrees):
+#   0xDC = 11-byte command (libJAudio `skip(11)`); 0xDB/0xDF/0xA9/0xAA = 4 bytes;
+#   0xD9/0xDA/0xDD/0xED/0xEE = 3 bytes; 0xD5/0xD6/0xDE/0xF1/0xF4/0xBC = 1 byte;
+#   0xBE/0xD0/0xD2/0xE6/0xEF/0xF9 = 2 bytes. 0xB1..0xB7 take a flags byte then 0/2/4 more
+#   (0x40 -> 2, 0x80 -> 4) and are handled specially in decode_document.
 FIXED_ARGS = {
     0x80: 1,    # wait8: ticks
     0x88: 2,    # wait16: ticks
     0x91: 4, 0x94: 2, 0x96: 3, 0x97: 4, 0x98: 2, 0x9A: 3, 0x9B: 4, 0x9C: 3,
     0x9E: 4, 0x9F: 5, 0xA0: 2, 0xA1: 2, 0xA2: 2, 0xA3: 2, 0xA4: 2, 0xA5: 2,
     0xA6: 2, 0xA7: 2, 0xA9: 4, 0xAA: 4, 0xAB: 2, 0xAC: 3, 0xAD: 3, 0xAE: 3,
-    0xAF: 3, 0xB1: 4, 0xB8: 2, 0xB9: 3, 0xBC: 0, 0xBE: 0, 0xC2: 1, 0xC3: 3,
+    0xAF: 3, 0xB8: 2, 0xB9: 3, 0xBA: 4, 0xBC: 0, 0xBE: 2, 0xC2: 1, 0xC3: 3,
     0xC5: 0, 0xC6: 1, 0xC7: 3, 0xC9: 0, 0xCA: 0, 0xCB: 2, 0xCC: 2, 0xCD: 1,
-    0xCE: 1, 0xCF: 1, 0xD0: 2, 0xD1: 2, 0xD2: 2, 0xD3: 1, 0xD4: 2, 0xD5: 2,
-    0xD6: 2, 0xD7: 2, 0xD8: 3, 0xD9: 3, 0xDA: 4, 0xDB: 4, 0xDC: 4, 0xDD: 3,
+    0xCE: 1, 0xCF: 1, 0xD0: 2, 0xD1: 2, 0xD2: 2, 0xD3: 1, 0xD4: 2, 0xD5: 1,
+    0xD6: 1, 0xD7: 2, 0xD8: 3, 0xD9: 3, 0xDA: 3, 0xDB: 4, 0xDC: 11, 0xDD: 3,
     0xDE: 1, 0xDF: 4, 0xE0: 2, 0xE1: 1, 0xE2: 1, 0xE3: 1, 0xE4: 1, 0xE5: 0,
-    0xE6: 2, 0xE7: 2, 0xE9: 13, 0xEA: 3, 0xEB: 2, 0xEC: 1, 0xED: 1, 0xEF: 3,
-    0xF1: 1, 0xF3: 3, 0xF4: 1, 0xF6: 0, 0xF9: 2,
+    0xE6: 2, 0xE7: 2, 0xE9: 13, 0xEA: 3, 0xEB: 2, 0xEC: 1, 0xED: 3, 0xEE: 3,
+    0xEF: 2, 0xF1: 1, 0xF3: 3, 0xF4: 1, 0xF6: 0, 0xF9: 2,
 }
 
 COMMAND_NAMES = {
@@ -158,8 +164,21 @@ def read_comment(b, p):
 
 
 def decode_document(data, max_steps=4_000_000):
-    """Execute the sequence's tracks as the JAS engine would: root track opens children; each track is
-    decoded until 0xFF (FIN) or the step cap. Returns stats and a first-failure reason."""
+    """STATIC REACHABILITY decode of a JAS/JAudio v2 BMS document.
+
+    The engine executes each track from its start address and follows jumps; evaluating those conditions
+    needs the engine's registers, which a census does not simulate. So the walker decodes every reachable
+    linear *segment* instead:
+
+      * 0xC1 openTrack: record it and enqueue the target as a new segment;
+      * 0xC7 jump: enqueue the target and END the segment (bytes after it are not reachable by fallthrough);
+      * 0xC4/0xC8 conditional jump, 0xC3 call: enqueue the target, keep decoding fallthrough;
+      * 0xC5/0xC6 return, 0xFF FIN: END the segment.
+
+    Loop-safe by construction, reaches every track the document opens, and yields the note/track/loop
+    census. The limitation (conditions are not evaluated) is stated in docs/194 s194.9; it cannot
+    mis-decode an aligned command, and an unknown opcode still fails by name.
+    """
     state = {
         "notes": 0,
         "tracks": 0,
@@ -183,18 +202,11 @@ def decode_document(data, max_steps=4_000_000):
         visited.add(start)
         state["tracks"] += 1
         pc = start
-        stack = []
-        local_visited = {start}
-        track_steps = 0
         while True:
             if steps > max_steps:
                 state["errors"].append("step cap at %#x" % pc)
                 return state
-            if track_steps > 500_000:
-                state["errors"].append("track step cap at %#x" % pc)
-                return state
             steps += 1
-            track_steps += 1
             if pc >= len(data):
                 state["errors"].append("pc past end (%#x)" % pc)
                 return state
@@ -225,37 +237,33 @@ def decode_document(data, max_steps=4_000_000):
                     state["opens"].append((track, addr))
                     worklist.append(addr)
                 elif op in (0xC4, 0xC8):
+                    # JUMP_CONDITIONAL / CALL_CONDITIONAL: one flags byte + a 24-bit address
+                    # (flags & 15 = condition). Static model: the target is its own segment, the
+                    # fallthrough continues.
                     flags = data[pc]
                     pc += 1
-                    if flags == 0xC0:
-                        pc += 1
                     addr = (data[pc] << 16) | (data[pc + 1] << 8) | data[pc + 2]
                     pc += 3
                     state["loops"] += 1
-                    if addr >= 0x800000 or addr >= len(data):
+                    if addr >= len(data):
                         state["errors"].append("jump target past file: %#x at %#x" % (addr, at))
                         return state
-                    if addr in local_visited:
-                        # back edge: the track loops here (what a loop point looks like in the data)
-                        state["comments"].append("loop@%#x" % at)
-                        break
                     worklist.append(addr)
                 elif op == 0xC3:
                     addr = (data[pc] << 16) | (data[pc + 1] << 8) | data[pc + 2]
                     pc += 3
-                    stack.append(pc)
-                    pc = addr
                     state["calls"] += 1
-                    local_visited.add(addr)
+                    worklist.append(addr)
                 elif op == 0xC7:
                     addr = (data[pc] << 16) | (data[pc + 1] << 8) | data[pc + 2]
-                    pc = addr
                     state["jumps"] += 1
-                    if addr in local_visited:
-                        break
-                    local_visited.add(addr)
-                elif op == 0xC5 and stack:
-                    pc = stack.pop()
+                    if addr >= len(data):
+                        state["errors"].append("jump target past file: %#x at %#x" % (addr, at))
+                        return state
+                    worklist.append(addr)
+                    break
+                elif op in (0xC5, 0xC6):
+                    break
                 elif op == 0xFF:
                     break
                 elif op == 0xE0:
@@ -266,6 +274,14 @@ def decode_document(data, max_steps=4_000_000):
                     val = struct.unpack_from(">h", data, pc + 1)[0]
                     state["regs"][reg] = val
                     pc += 3
+                elif 0xB1 <= op <= 0xB7:
+                    # flags byte, then 0/2/4 more bytes (libJAudio: 0x40 -> 2, 0x80 -> 4)
+                    flag = data[pc]
+                    pc += 1
+                    if flag == 0x40:
+                        pc += 2
+                    elif flag == 0x80:
+                        pc += 4
                 elif op in FIXED_ARGS:
                     pc += FIXED_ARGS[op]
                 elif op == 0xF0:

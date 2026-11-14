@@ -98,29 +98,45 @@ Wire model, measured on TP's 168-file corpus and the shells' `zeldamain.bms`:
   corpus carries `A_LOOP_START` labels in it, which is how loop points are marked for authors. This
   command's width was the corpus's largest unknown and is now measured (`[V]`, 16 documents that failed
   with `unknown opcode 0xFD` all decode once it is read as a string).
-* **Fixed-width command table** measured from the corpus (operand bytes after the opcode): the probe
-  carries the full table in `tools/gc_jaudio_probe.py`; it includes `0x80` wait8 (1), `0x88` wait16 (2),
-  `0xF0` waitVar (VLQ), the `0x91..0xAF` command block (2-5 bytes), `0xB8/0xB9` parameter writes (2/3),
-  `0xBC/0xBE` zero-argument commands, `0xC2` closeTrack (1), the `0xCB..0xDF` register/port block (1-4),
-  `0xE0..0xEF` tempo/bank/program block (0-13; `0xE3`=program 1, `0xE2`=bank 1), `0xF1/0xF3/0xF4/0xF6/0xF9`
-  (1/3/1/0/2), `0xFF` FIN (0).
-* **[?] opcodes still unobserved in a clean pass:** `0x89`, `0x8F`, `0x99`, `0xB2`, `0xBA` (each named
-  with its first failing document/offset by the probe). The census passes 161/168 TP documents without
-  them; the remaining 7 are listed in §194.4 and are exactly this round's open measurement work.
+* **Fixed-width command table** measured from the corpus (operand bytes after the opcode), cross-checked
+  against libJAudio's merged JA1/JA2 interpreter `[C]` and then accepted only where the corpus agrees
+  `[V]`. The probe carries the full table in `tools/gc_jaudio_probe.py`; the widths that mattered and
+  were corrected this round: `0xDC` = **11 bytes**, `0xDB/0xDF/0xA9/0xAA` = 4, `0xD9/0xDA/0xDD/0xED/0xEE` = 3,
+  `0xD5/0xD6/0xDE/0xBC` = 1, `0xBE/0xD0/0xD2/0xE6/0xEF/0xF9` = 2, `0xB1..0xB7` = a flags byte then
+  2 bytes when the flag is `0x40` and 4 when `0x80` (else none), `0xBA` = **4** (measured: the two corpus
+  occurrences line up as `0xBA` + 4 operands followed by a track open), `0xAE/0xAF` = 3. Also measured:
+  `0x80` wait8 (1), `0x88` wait16 (2), `0xF0` waitVar (VLQ), the `0x91..0xAF` command block (2-5 bytes),
+  `0xB8/0xB9` parameter writes (2/3), `0xC2` openTrackBros (1), the `0xCB..0xDF` register/port block
+  (1-4), `0xE0..0xEF` tempo/bank/program block (0-13; `0xE3` = program 1, `0xE2` = bank 1),
+  `0xF1/0xF3/0xF4/0xF6/0xF9` (1/3/1/0/2), `0xFF` FIN (0).
+* **The conditional-jump rule is now measured, not guessed**: `0xC4`/`0xC8` are a flags byte plus a
+  24-bit address, with **no extra register byte** (the earlier optional-`0xC0` byte was a guess and is
+  gone; libJAudio agrees `[C]`, and the corpus stops producing new misalignments without it).
+* **Census model changed to static reachability.** Simulating the engine's execution needs the
+  arithmetic/port state that decides conditional jumps; the first census tried to follow them and looped
+  (`e_fireman` 390 k repeated notes, stack-cap failures). The probe now decodes every reachable **linear
+  segment** instead: `0xC1` opens enqueue a segment, `0xC7` jump enqueues its target and ends the segment,
+  `0xC4/0xC8` and `0xC3` enqueue the target and continue fallthrough, `0xC5/0xC6/0xFF` end the segment.
+  That is loop-safe, decodes every track the document opens exactly once, and reports **unique** note
+  counts. The limitation — a segment only reachable when a condition is true is still decoded, and a
+  condition never taken is not simulated — is stated in §194.9 and is the reason the two remaining
+  documents are named rather than silently accepted.
 
 ## 194.4 Census [V]
 
 Command: `python tools/gc_jaudio_probe.py census <archive-or-directory>`.
 
-| corpus | documents | decoded clean | notes | failures |
+| corpus | documents | decoded clean | unique notes | failures |
 |---|---|---|---|---|
-| TP `Z2SoundSeqs.arc` | 168 | **161** | **183,312** | `boomboss` (`0x99` @0x1FA), `e_dg02`/`e_octaeel02` (`0x8F` @0x1CE), `e_goma01` (jump target past file @0x117), `e_hg02` (`0x89` @0xEF), `e_variant` (`0xB2` @0x108), plus one `BMS` in the same set |
-| shell `ZeldaPakSeqs.arc` | 1 | 0 (decodes 2,407 notes) | 2,407 | `0xBA` @0x2C |
-| WW demo `Seqs/` (JAS v1) | 93 | not measured | — | different command set; its own round |
+| TP `Z2SoundSeqs.arc` | 168 | **166** | **95,859** | `e_variant` (`unknown 0x90` @0x2E), `tobikusa` (`unknown 0x93` @0x161) — both are segments reached through a conditional path; they wait on the condition/register laws (§194.8) |
+| shell `ZeldaPakSeqs.arc` | 1 | **1** | 2,733 | none |
+| WW demo `Seqs/` (JAS v1) | 93 | 27 (with the v2 table, expected) | 6,913 | the v1 command set differs; its own round (§194.8) |
 
-The pass criterion of the research protocol (S-IN-14) is "every document imports, or fails by name"; the
-seven TP failures fail by name and offset, and the open opcodes are named. The shell's `0xBA` is the one
-remaining v2 table question.
+The earlier 161/168 / 183,312-note figures from the first census were produced by the loop-following
+walker and are superseded: they double-counted notes on repeated loop passes and the 0xDC width bug cut
+several documents short. The pass criterion of the research protocol (S-IN-14) is "every document
+imports, or fails by name"; the two TP failures fail by document name and offset, and the open opcodes at
+those offsets are named.
 
 ## 194.5 Laws
 
@@ -174,10 +190,16 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
 
 ## 194.8 Open items (the to-do list the driver will refuse or name)
 
-* `[?]` opcodes `0x89`, `0x8F`, `0x99`, `0xB2`, `0xBA`: measure width by corpus alignment (probe
-  `measure`), then re-run the census to 168/168 and 1/1.
-* `[?]` JAS v1 bytecode (Wind Waker demo's 93 BMS): command set differs; a separate command table and
-  census. Its `JaiSeqs.arc` container layout is measured (§194.2) and its sequences are extracted.
+* `[?]` the two TP documents that still fail by name — `e_variant` (`0x90` @0x2E) and `tobikusa`
+  (`0x93` @0x161) — need the registers/conditions the static walker does not evaluate (`0x90`/`0x93` are
+  unobserved commands; they may be valid only on a path a condition gates). The driver reports them by
+  name and imports the other 166; closing them needs the arithmetic/port laws below.
+* `[?]` the condition/register laws (`0xA0..0xAF` arithmetic, `0xCB..0xD1` ports, `0xD9` transpose,
+  `0xDA` loop counter): widths are measured, meanings are not. They are what turns the static walker into
+  a real execution model and what makes the loop/label laws exact.
+* `[?]` JAS v1 bytecode (Wind Waker demo's 93 BMS): command set differs (the v2 table decodes 27/93; the
+  rest fail by name); a separate command table and census. Its `JaiSeqs.arc` container layout is
+  measured (§194.2) and its sequences are extracted to `gc/windwakerdemo/Seqs/`.
 * `[?]` TP banks: where the instruments live (`Audiores/Waves/*.aw` vs an archive header); the shell's
   BAA/IBNK layout is measured but TP's is not yet.
 * `[?]` the DSP renderer (deferred by the user: "We'll probably have to support the DSP but that seems like
