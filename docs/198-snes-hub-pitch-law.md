@@ -114,7 +114,16 @@ wrong, just like Lufia." Measured on 1/02 Sky Palast through the exact engine ch
   clamps to 1.0; whatever the Earlier dialect's `ED` law is (bit 7 = a mode flag? a second byte?), the
   engine applies something the driver does not. Track 0 is the only track whose volume operand carries the
   bit, and (Sky Palast solo 1) the one with the largest level error (−16.7 dB).
-* Channel mapping is 1:1 here (ch1 ↔ track 0 — the +1735 c error is track-consistent, not scrambled).
+* **Channel mapping is NOT 1:1 for this family** (corrected the same day): the first-note arithmetic —
+  key 79 on row 0 under the driver's register law `(W×T(n))>>8` sounds ≈2113 Hz while our engine plays
+  2208 Hz (+76 c, the `4286/4096` constant's own offset — the two laws AGREE) — but the oracle's channel 1
+  plays a steady 783.8 Hz. Channel 1 is therefore a different part than our track 0: the N-SPC driver
+  assigns voices dynamically, so spcplay's solo channels do not map to track order the way Lufia's do.
+  Every ActRaiser f0 median in this round (+1420..1778 c, 100% of windows bad) is MAP-CONFOUNDED and must
+  be re-measured after a mapping-aware harness (match parts by note-grid structure, not by channel
+  number). The tracks' 4-7 dB level gaps stand as measured, but WHICH law produces them (the `$ED` volume
+  operand 0x82, the GAIN-mode sustain quantisation `(gain&0x7f)*7/127`, or missing per-instrument volume)
+  is open until the parts are paired.
 
 NEXT ROUND ORDER: disassemble the ActRaiser (Earlier) N-SPC driver's instrument-table load and `$ED`
 volume handler (the ARAM is in every snapshot; docs/132 names the dialect split), re-derive the slot
