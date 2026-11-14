@@ -77,7 +77,7 @@ lands `Future`.
 | loop | from the measured back-edge; the label comment names it when present | `[V]` |
 | tempo points | `0xE0` events + `0xD8 0x62` timebase | `[V]` |
 | effect lanes | none projected in this increment; the driver reports which source commands it did not project | `[?]` |
-| hub projection | via `driver::attachHubProjection` (input→Hub): source-encoded samples, instrument map, timing/loop; the target output driver bakes only what its engine cannot sound | `[V]` (docs/189 D189-2/4) |
+| hub projection | implemented in `gc_import` (`importGcSong`): notes with source transpose and gate durations, per-track program timelines, tempo map, ticks-per-quarter, loop from the back-edge, and `HubSample`s in `gc_adpcm4` encoding with the instrument map; measured scores round-trip through hub JSON (TP `zeldasong.bms` 81 notes/2 tracks/328 samples; shell `zeldamain.bms` 2,733 notes/4 tracks/6 samples + loop) | `[V]` (harness, this session) |
 | model extensions | `instrumentModel` from IBNK instruments with their names; `velocities` = the note's velocity byte (per-note velocity state) | `[V]` |
 
 ## 5. Capability obligations (Part D)

@@ -320,6 +320,7 @@ template <class VelocityReader>
   bool hasOscillators = false;
   std::uint32_t osctAt = 0;
   if (findChunk("OSCT", osctAt)) hasOscillators = true;
+  std::size_t percussionInstruments = 0;
   if (findChunk("LIST", listAt)) {
     if (!inBounds(bytes, listAt, 0x0C)) return {.error = fail(Code::CorruptHeader, "IBNK v2 LIST chunk is truncated", listAt)};
     const std::uint32_t count = readU32(bytes, listAt + 8);
@@ -368,10 +369,13 @@ template <class VelocityReader>
       } else if (std::memcmp(bytes.data() + at, "Perc", 4) == 0) {
         instrument.percussion = true;
         bank.instruments.push_back(std::move(instrument));
-        notProjected.push_back("v2 percussion key maps are not projected (Perc/Pmap instrument " +
-                               std::to_string(program) + ")");
+        ++percussionInstruments;
       }
     }
+  }
+  if (percussionInstruments != 0) {
+    notProjected.push_back(std::to_string(percussionInstruments) +
+                           " v2 percussion key maps are not projected (Perc/Pmap unmeasured)");
   }
   if (hasOscillators) {
     notProjected.push_back("oscillator/envelope material is not projected (GC envelope law unmeasured)");

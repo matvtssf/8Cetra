@@ -20,7 +20,9 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_hub_material.h"
+#include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_set.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_container.h"
 
@@ -306,6 +308,23 @@ int checkCorpus() {
       check(!set.value.audioArchive.empty(), "fixture set carries the audio archive");
       const auto roundTrip = serialiseSetImage(set.value);
       check(roundTrip.ok() && parseSetImage(roundTrip.value).ok(), "fixture set round trips");
+      std::size_t songSlot = set.value.sequences.size();
+      for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+        if (set.value.sequences[i].name == "zeldasong.bms") songSlot = i;
+      }
+      if (songSlot < set.value.sequences.size()) {
+        const auto imported = akseq::codec::gc::importGcSong(set.value, songSlot);
+        check(imported.ok(), "fixture song imports into the hub");
+        if (imported.ok()) {
+          bool sourceEncoding = !imported.value.score.samples.empty();
+          for (const auto& sample : imported.value.score.samples) sourceEncoding = sourceEncoding && sample.encoding == "gc_adpcm4";
+          check(sourceEncoding, "imported hub samples keep the gc_adpcm4 encoding");
+          std::string error;
+          const auto json = akseq::hub::hubScoreToJson(imported.value.score, &error);
+          check(json.has_value() && akseq::hub::hubScoreFromJson(*json, &error).has_value(),
+                "imported hub score round trips through JSON");
+        }
+      }
     }
   }
   const auto tp = readFile(tpPath.c_str());

@@ -219,6 +219,30 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
 * `[?]` streamed music (`.ast`/`.afc`): not the sequencer's job; the catalogue can list them but the
   sequencer only opens BMS.
 
+## 194.10 Execution log (2026-11-14, the implementation session)
+
+- **Containers + BMS** (`gc_container`, `gc_bms`): measured layouts/opcode table, static-reachability
+  decode; census TP 166/168 documents and 95,855 notes in the clean set; shell 1/1 and 2,733 notes.
+- **Bank** (`gc_audio_archive`): BAA chunk table, WSYS wave systems, IBNK v1 (shells: 8 records = 6 melodic
+  at programs 0..5 + 2 PER2 percussion at programs 228/229) and IBNK v2 (TP: 8 banks, 931 instrument slots,
+  231 named wave archives, 15,662 waves); GC ADPCM4 decode verified on real waves (RMS 5,297 on the shell's
+  first wave).
+- **Hub-first material + output bake** (`gc_hub_material`, `gc_bake_to_psx`): the input side hands the hub
+  samples in their SOURCE encoding (`gc_adpcm4` — frames, loop, rate, root key) with the instrument map; the
+  PSX-ADPCM conversion is the OUTPUT-side bake of the named PS1 fallback (shell: 6 articulations / 153,520
+  bytes / decode-back RMS 3,096; TP bank 50: 77 articulations / 1,726,752 bytes, 77 resampled).
+- **Set image + loader** (`gc_set`): deterministic `GCJ1` envelope carrying sequence documents, the `.baa`
+  and every `.aw`; extracted-tree loader with dedupe; measured TP 168/232/1, shells 1/1/1, WW demo 93/67/0
+  (JAI v1 reported by name); serialise->parse byte-identical.
+- **Input -> hub projection** (`gc_import`): BMS -> `HubScore` (notes with source transpose and gate-derived
+  duration, per-track program timelines from `0xE3`, tempo from `0xE0` at their ticks, ticks-per-quarter from
+  the `0x62` timebase, loop from the measured back-edge) plus the source-encoded `HubSample`/`HubInstrument`
+  material. Measured: TP `zeldasong.bms` -> 81 notes / 2 tracks / 328 samples / 95 instruments / 20 tempo
+  points; shell `zeldamain.bms` -> 2,733 notes / 4 tracks / 6 samples, loop projected; both scores round-trip
+  through `hubScoreToJson`/`hubScoreFromJson`. The WW demo refuses by name (no JAudio v2 bank; JAI v1 is a
+  separate format). Still to wire: the `gc` driver class/catalogue row and registration, the ISO disc loader,
+  and the CMake registration (blocked by the active shared-file claim).
+
 ## 194.9 Why there is no oracle here, and what replaces it
 
 The SNES work has the headless S-DSP oracle (docs/48/169), the N64 work has the USF/decomp MCP oracle
