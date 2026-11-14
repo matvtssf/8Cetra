@@ -337,13 +337,19 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/n64_usf.cpp
   src/codec/n64/n64_sfx.cpp
   src/codec/n64/n64_output.cpp
-  # GAMECUBE / WII JSYSTEM "JAudio" (2026-11-13, docs/190 the measured formats, docs/191 the plan). The user's
-  # Zelda Collection disc carries its main-menu music as a BMS sequence plus an IBNK bank and an AW wave
-  # archive; these files are the container half (GC disc FST, JSYSTEM Yaz0, JKRArchive/RARC). The JAudio
-  # archive/bank/sequence decoder and the AFC sample decoder follow in the same family directory.
-  src/codec/gc/gc_yaz0.cpp
-  src/codec/gc/gc_rarc.cpp
-  src/codec/gc/gc_disc.cpp
+  # GAMECUBE / WII JSYSTEM "JAudio" (2026-11-14). The measured formats and driver plan are docs/194/195; the
+  # codec is a pure function of bytes: the container chain (GameCube FST, Yaz0, JKRArchive, TGC embedded disc
+  # images), the BMS sequence bytecode, the BAA audio archive (sound table, WSYS wave systems, IBNK v1/v2 banks)
+  # with GC ADPCM4 decoding, the input-side hub material (samples kept in their source encoding, docs/189
+  # D189-4), the PS1-fallback output bake, the GCJ1 set image + extracted-tree loader, and the BMS -> HubScore
+  # input projection. CMake/tests registration was deferred while a shared-file claim held these files.
+  src/codec/gc/gc_container.cpp
+  src/codec/gc/gc_bms.cpp
+  src/codec/gc/gc_audio_archive.cpp
+  src/codec/gc/gc_hub_material.cpp
+  src/codec/gc/gc_bake_to_psx.cpp
+  src/codec/gc/gc_set.cpp
+  src/codec/gc/gc_import.cpp
   src/play/n64_reverb.cpp
   src/play/timeline_expand.cpp
 )

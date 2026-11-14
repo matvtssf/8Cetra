@@ -240,8 +240,14 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   material. Measured: TP `zeldasong.bms` -> 81 notes / 2 tracks / 328 samples / 95 instruments / 20 tempo
   points; shell `zeldamain.bms` -> 2,733 notes / 4 tracks / 6 samples, loop projected; both scores round-trip
   through `hubScoreToJson`/`hubScoreFromJson`. The WW demo refuses by name (no JAudio v2 bank; JAI v1 is a
-  separate format). Still to wire: the `gc` driver class/catalogue row and registration, the ISO disc loader,
-  and the CMake registration (blocked by the active shared-file claim).
+  separate format).
+- **Build/tests registered** (2026-11-14, once the shared-file claim cleared): the seven codec sources are in
+  `core/CMakeLists.txt` and `tests/gc_codec.cpp` is a CTest target (synthetic checks always, corpus checks
+  fixture-gated by `AKSEQ_GC_*`, `SKIP_RETURN_CODE 3`). Verified: `akseq_core` + `gc_codec` build under the
+  project flags (`/W4 /permissive-`), `gc_codec` exits 3 with no fixtures and 0 with the user's corpora, and
+  the full CTest suite is **252/253 passed with only the documented pre-existing red `driver_fit`** (253
+  tests; the 7 fixture-gated SKIPs are N64's and gc_codec's). Still to wire: the `gc` driver class/catalogue
+  row + registration, the ISO disc loader, and the UI open route.
 
 ## 194.9 Why there is no oracle here, and what replaces it
 

@@ -645,6 +645,7 @@ target_compile_definitions(lufia_spc PRIVATE
   "AKSEQ_LUFIA2_DIR=\"${CMAKE_SOURCE_DIR}/Lufia2SNES\"")
 add_test(NAME lufia_spc COMMAND lufia_spc)
 set_tests_properties(lufia_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE NEVERLAND EFFECT-LANE / TAB AUDIT GATE (2026-11-12, the user's "There are FF7 tabs in this driver
 # too, crossfade? Sample Offset? ... some misfiring opcodes"): a Lufia document's `Event::opcode` is the
 # Neverland driver's own byte, so short notes (0x80|note) and the F1/F2/F4/F6/F7 commands collided with
@@ -658,7 +659,6 @@ target_compile_definitions(lufia_lanes_audit PRIVATE
   "AKSEQ_LUFIA2_DIR=\"${CMAKE_SOURCE_DIR}/Lufia2SNES\"")
 add_test(NAME lufia_lanes_audit COMMAND lufia_lanes_audit)
 set_tests_properties(lufia_lanes_audit PROPERTIES SKIP_RETURN_CODE 3)
-
 
 # THE SUZUKI CORPUS AUDIT (the input-accuracy round's measurement instrument): per-mnemonic
 # landings, early-stop causes, unroll/loop-end truncations and bridge drops over every fixture.
@@ -2523,6 +2523,15 @@ target_include_directories(n64_dispatch PRIVATE ${CMAKE_SOURCE_DIR}/ui)
 target_compile_options(n64_dispatch PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME n64_dispatch COMMAND n64_dispatch)
 set_tests_properties(n64_dispatch PROPERTIES SKIP_RETURN_CODE 3)
+
+# GAMECUBE / WII JAUDIO (2026-11-14): the synthetic half builds the GameCube FST/Yaz0/RARC/TGC/BAA/ADPCM4
+# bytes, the set image and the BMS fixture in the test itself, so it runs in CI with no game data; the corpus
+# half is fixture-gated by AKSEQ_GC_* environment variables and exits 3 (CTest SKIP) when they are absent.
+add_executable(gc_codec gc_codec.cpp)
+target_link_libraries(gc_codec PRIVATE akseq_core)
+target_compile_options(gc_codec PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gc_codec COMMAND gc_codec)
+set_tests_properties(gc_codec PROPERTIES SKIP_RETURN_CODE 3)
 
 add_executable(driver_repository driver_repository.cpp)
 target_link_libraries(driver_repository PRIVATE akseq_core)

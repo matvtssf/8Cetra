@@ -121,7 +121,7 @@ GameCube-only facts (envelopes, modulation, reverb) are not carried by that conv
 | Catalogue test | shell sequence set lists 1 music row + 32 SFX; TP lists 168; names from the archive (the loader's document names) |
 | Corpus census | `python tools/gc_jaudio_probe.py census <archive-or-directory>`; pass criterion = every document decodes or fails by document name and offset (docs/194 §194.4: TP 166/168, shells 1/1) |
 | Adapter equivalence | n/a (no direct non-plugin path yet) |
-| ctest targets | `gc_codec`, `gc_container`, `gc_gate` (fixture-gated SKIP); `/W4 /permissive-`; `SKIP_RETURN_CODE 77` for the fixture-gated gate. Fixtures: `AKSEQ_GC_SET_DIR` (extracted tree), `AKSEQ_GC_SHELL_ARC`/`AKSEQ_GC_TP_ARC` (sequence archives), `AKSEQ_GC_SHELL_BAA`/`AKSEQ_GC_SHELL_AW` (bank) |
+| ctest targets | `gc_codec` (registered 2026-11-14: synthetic always, corpus fixture-gated, `SKIP_RETURN_CODE 3`); `/W4 /permissive-`. Fixtures: `AKSEQ_GC_SET_DIR` (extracted tree), `AKSEQ_GC_SHELL_ARC`/`AKSEQ_GC_TP_ARC` (sequence archives), `AKSEQ_GC_SHELL_BAA`/`AKSEQ_GC_SHELL_AW` (bank) |
 
 ## 9. Status decision
 
