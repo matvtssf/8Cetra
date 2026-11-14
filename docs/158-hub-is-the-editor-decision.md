@@ -388,15 +388,19 @@ This closes the ambiguity §158.8 left in the record (and that the driver kit re
   SHIPPED state — `python tools/check_driver_kit.py` passes), `docs/159` phase status, `docs/README.md`'s hub lines
   and `docs/STATE.md`. The migration's status lives in docs/189 §189.7 and is updated in the same commit as the code.
 
-**Status 2026-11-14 (the authoritative per-item table is docs/189 §189.9):** the PLAYBACK half of this migration is
-shipped and verified — the target-neutral plan is what the runtime sounds through the output driver's own engine (all
-six S-DSP families active, `play::Renderer` boundary, declared-vs-running surfaces flip only when the engine really
-renders), and the PS1 native anchors are proven note-for-note equal to the plan (ff7/ff8/ff9) with the packaged build
-verified on the shipped exe. The EDITOR and WRITER halves are NOT migrated and are not claimed: the editor still
-edits the decoded model for most views, and every `OutputDriver::encode` still takes the native anchor. The input
-CONTRACT now HAS a hub carrier (`ImportedSong::hubScore`, filled by `driver::attachHubProjection`) and the shell keeps
-a session projection refreshed from the common open/edit funnel, so EVERY open route now carries the hub (gate-asserted
-per family; Lufia refused by name; docs/189 item A input side). The planner's fidelity ledger is computed for every
-open session against the selected writer with its audit enforced (docs/189 item C first consumer), but the ledger is
-REPORTED, not consumed: no writer bakes from a planned score yet. This paragraph exists so a reader of §158.9 cannot
-mistake the destination for the shipped state.
+**Status 2026-11-15 (the authoritative per-item table is docs/189 §189.9):** the migration's core is shipped and
+verified. The hub IS the central model: every input family projects into it (the Lufia adapter landed — the old
+"refused by name" row is gone), `HUB0` is authoritative in `.8CT`, `SPC0` persists the S-DSP material, and a project's
+stored hub that diverges from its document drives BOTH engines. Playback relays the target-neutral plan through
+`play::Renderer` to the selected output driver's own engine: the six S-DSP families render natively, the PS1 Player is
+handed the hub's realization (ff7/ff8/ff9 plan-equivalence proven), and the **NES 2A03 renderer is live** — an NES-source
+session declares and runs `NES 2A03 APU` with `declared == running` and no PS1 fallback (measured on a real NES ROM).
+The WRITER half consumes the hub too: the PS1 writers bake `hub::realizePsxSequence` (with every approximation named), and
+the **SD2, Suzuki (sd3/smrpg) and Lufia (lufia1/lufia2) re-encoders are live** for EDITED songs — all measured, all
+re-decoded in tests, while every UNEDITED same-driver export keeps the byte-exact native snapshot (verbatim-first).
+The editor's hub carrier is filled by the common open/edit funnel (gate-asserted per family), the planner's fidelity
+ledger is computed for every open session, and the `hub` row on Song Info names every gap. **What is NOT done, named:**
+the N64 RSP, software-mixer and native SPU2 renderers are not built, so those descendants still run the named PS1 SPU
+fallback (never a silent relabel); the Lufia adapter still names two gaps (`$F6` detune as a level lane, Lufia II LFO
+points); and not every editor gesture is hub-first yet. This paragraph exists so a reader of §158.9 cannot mistake the
+destination for the shipped state — and cannot mistake the shipped state for more than it is.

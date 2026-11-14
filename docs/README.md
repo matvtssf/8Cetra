@@ -18,18 +18,19 @@ same change that creates it — an index that lags is worse than no index, becau
   **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** and
   **[189-central-format-playback-design-2026-11-13.md](189-central-format-playback-design-2026-11-13.md)** — the
   edit-model decision and the central-format/playback design of record: the neutral hub is the one central
-  document (the shipped editor still edits the decoded model until docs/158 §158.9's migration lands), input
-  drivers are adapters into it, and the selected output driver relays from it — playback to that driver's own
-  playback engine, not to the PlayStation layer (docs/189). **SHIPPED 2026-11-14:** the playback half — the hub plan
-  is what sounds through each S-DSP family's native engine (ff4/ff5/ff6/ct/rd/Suzuki), and the PS1 native anchors are
-  proven note-for-note equal to the plan; when a project's stored hub diverges from the document it is authoritative for
-  BOTH engines (the S-DSP engine plans the hub carrier, the PS1 Player is handed the hub's realization). **The WRITER
-  half now consumes the hub too:** an edited export through a PS1 writer is baked from `hub::realizePsxSequence` (notes,
-  programs, tempo, level lanes, counted loop, typed lanes and the ADSR envelope as NAMED approximations, the S-DSP echo
-  mapped onto the PS1 reverb by the measured law), and the report names the realization it used; the remaining writer gap
-  is the SPC (source-byte) families' Phase C re-encoder, which still refuses an edited same-driver document BY NAME. The
-  EDITOR half is live via hub-backed views/undo/rack but not every gesture is hub-first yet (docs/189 §189.9 tables
-  exactly what is and is not).
+  document, input drivers are adapters into it, and the selected output driver relays from it — playback to that
+  driver's own playback engine, not to the PlayStation layer (docs/189). **SHIPPED 2026-11-15:** every input family
+  projects into the hub (including Lufia/Lufia II, whose old named-refusal row is gone) and the hub plan is what sounds
+  through each selected output driver's own engine — the six S-DSP families render natively, the PS1 native anchors are
+  proven note-for-note equal to the plan, and the **NES 2A03 renderer is live** (a real NES import declares and runs
+  `NES 2A03 APU` with `declared == running`). When a project's stored hub diverges from the document it is authoritative
+  for BOTH engines. **The WRITER half consumes the hub too:** PS1 writers bake `hub::realizePsxSequence` (named
+  approximations for what the target cannot express), and the **SD2, Suzuki (sd3/smrpg) and Lufia (lufia1/lufia2)
+  re-encoders are live** for edited songs — all measured, all re-decoded in tests — while every unedited same-driver
+  export keeps the **byte-exact native snapshot** (verbatim-first). The EDITOR half is live via hub-backed
+  views/undo/rack but not every gesture is hub-first yet. **Still named as not done:** the N64 RSP, software-mixer and
+  native SPU2 renderers are not built (those descendants keep the named PS1 SPU fallback), and the Lufia adapter still
+  names the `$F6` detune lane and Lufia II LFO points as gaps (docs/189 §189.9/§189.14 say exactly what is and is not).
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).
