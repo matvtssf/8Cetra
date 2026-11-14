@@ -665,15 +665,15 @@ int main(int argc, char** argv) {
       const bool nesOpened = window.openNesRomForCheck(nesRom, 0, &nesError, /*askAboutMapping=*/false);
       check(nesOpened, "P5: a real NES ROM opens through the shipped import path", nesError.toStdString());
       if (nesOpened) {
-        // THE NAMED STATE OF P5 AT THIS HEAD (docs/189 P5): the 2A03 renderer is implemented and wired, but an NES import
-        // targets ff7 (the ff1/2/3 rows are Future source-only), so no session can DECLARE NesApu yet. The honest check
-        // is that nothing claims the native engine on such a session - the activation decision is recorded in docs/189.
-        const std::string nesTarget = window.setOutputDriverForCheck(QStringLiteral("ff1"));
-        check(nesTarget != "ff1", "P5: the NES row is NOT selectable as an output driver yet (recorded gap)", nesTarget);
+        // THE ACTIVATED STATE (docs/189 189.14, activation option b): an NES-source session declares its OWN 2A03
+        // machine even though its export target stays ff7 (there is no 2A03 writer), the renderer builds from the hub
+        // plan, and the declared-vs-running surface says declared == running with no PS1 fallback.
         const QString nesReport = window.nesApuEngineReportForCheck();
         std::printf("  P5 nes engine: %s\n", qPrintable(nesReport));
-        check(contains(nesReport, "does not declare the NES APU engine") && contains(nesReport, "ff7"),
-              "P5: an NES import does not CLAIM the 2A03 engine while its target is ff7 (no declared-vs-running lie)",
+        check(contains(nesReport, "declared=\"NES 2A03 APU\"") &&
+                  contains(nesReport, "running=\"NES 2A03 APU\"") && contains(nesReport, "fallback=0") &&
+                  contains(nesReport, "built=1") && contains(nesReport, "active=1"),
+              "P5: a real NES import plays on its OWN 2A03 renderer (declared == running, no PS1 fallback)",
               nesReport.toStdString());
       }
     } else {

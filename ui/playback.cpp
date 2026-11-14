@@ -1682,7 +1682,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // snapshot's own ARAM/DIR material, while the NES APU renderer is fed by the plan (synthesized 2A03 voices). The
   // env kill-switch still disables both.
   const akseq::config::PlaybackEngine declaredEngine =
-      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine;
+      akseq::config::sessionPlaybackProfileFor(playbackTargetDriverId_, playbackSourceDriverId_).engine;
   const bool engineRenderRequested =
       !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
       ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
@@ -2729,7 +2729,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // this build; any other target keeps the Player path, and the surfaces keep reporting the PS1 SPU as running because
   // that is what sounds the song. The engine path must never outlive its target.
   const akseq::config::PlaybackEngine declaredEngine =
-      akseq::config::playbackProfileForDriver(playbackTargetDriverId_).engine;
+      akseq::config::sessionPlaybackProfileFor(playbackTargetDriverId_, playbackSourceDriverId_).engine;
   if (declaredEngine != akseq::config::PlaybackEngine::Sdsp &&
       declaredEngine != akseq::config::PlaybackEngine::NesApu) {
     sdspEngineRefusal_ = "the selected output driver declares no native renderer engine";

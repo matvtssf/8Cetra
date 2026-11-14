@@ -7146,7 +7146,10 @@ QString MainWindow::nesApuEngineReportForCheck() {
   // THE ENGINE FOLLOWS THE SESSION'S OUTPUT TARGET, not the driver-in-force label: after an NES import the output target
   // is the NES row while `runningDriver()` answers the playback/bake driver. Read the same id `buildSdspEngine` reads.
   const std::string targetId = playback_.playbackTargetDriver();
-  const akseq::config::PlaybackProfile declared = akseq::config::playbackProfileForDriver(targetId);
+  // THE SAME ONE ANSWER THE PLAYBACK FUNNEL READS (docs/189 189.14): the target names the engine, except that an NES
+  // source family with no writer of its own declares its own 2A03 machine even while its export target is ff7.
+  const akseq::config::PlaybackProfile declared =
+      akseq::config::sessionPlaybackProfileFor(targetId, playback_.playbackSourceDriver());
   if (declared.engine != akseq::config::PlaybackEngine::NesApu) {
     return QStringLiteral("nes-engine: the session target '%1' does not declare the NES APU engine")
         .arg(QString::fromStdString(targetId));

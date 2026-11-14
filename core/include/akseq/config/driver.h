@@ -1127,6 +1127,20 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   return driver == nullptr ? kPsxSpuPlayback : playbackProfileForVersion(driver->akaoVersion);
 }
 
+// WHICH ENGINE A SESSION DECLARES (docs/189 189.14, P5 activation option b). The OUTPUT TARGET normally names the
+// engine, because playback follows the selected output driver. A source family with its own machine but NO output
+// writer of its own is the exception: an NES 2A03 document targets ff7 for EXPORT (there is no .spc writer for the
+// 2A03), yet it must play on its own machine. So when the target declares no native engine of its own (the PS1 SPU
+// fallback) and the SESSION'S SOURCE is a 2A03 family, the declared engine is the NES APU. One answer, read by the
+// Playback build funnel AND by every declared-vs-running surface, so they cannot disagree.
+[[nodiscard]] constexpr PlaybackProfile sessionPlaybackProfileFor(std::string_view targetDriverId,
+                                                                 std::string_view sourceDriverId) noexcept {
+  const PlaybackProfile target = playbackProfileForDriver(targetDriverId);
+  if (target.engine != PlaybackEngine::PsxSpu) return target;
+  const MusicSystemDriver* source = driverById(sourceDriverId);
+  if (source != nullptr && source->akaoVersion == AkaoVersion::Nes2A03) return kNesApuPlayback;
+  return target;
+}
 // =============================================================================
 // WHICH DRIVERS ARE THE SNES WRITER FAMILY
 // =============================================================================

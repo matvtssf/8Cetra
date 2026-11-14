@@ -1534,7 +1534,16 @@ profile that declares `NesApu` is reachable. Consequently `kNesApuPlayback.rende
 true would make `runningPlaybackFor` claim the 2A03 runs on a session where it cannot) and the new gate block asserts the
 honest state: the NES row is not selectable yet, and an NES import does not claim the 2A03 engine while its target is ff7.
 
-**THE ACTIVATION DECISION, recorded for the next increment (pick one):**
+**THE ACTIVATION DECISION - LANDED, OPTION (b) (2026-11-15):** NES-source sessions now declare and run their own 2A03
+machine independently of the export target. `config::sessionPlaybackProfileFor(targetDriverId, sourceDriverId)` is the one
+answer: the target names the engine, EXCEPT when the target declares the PS1 SPU fallback and the session source is a
+2A03 family - then the declared engine is the NES APU. `Playback` reads it in both the engine-request predicate and
+`buildSdspEngine`, so an NES import builds `NesApuRenderer` from its hub plan while its export target stays ff7; the flag
+`kNesApuPlayback.rendererBuilt` stays false and `runningPlaybackForSession` only upgrades declared->running when the
+renderer is actually active, so a plan that cannot be built still reports declared NES / running PS1 fallback=1. MEASURED
+on a real NES ROM (`FF123NES/Final Fantasy (USA).nes`): `declared="NES 2A03 APU" running="NES 2A03 APU" fallback=0
+built=1 active=1`, plan 384 note(s)/3 track(s) assigned to the 2A03 voices; gate_song_info 118/118. The two earlier
+options are kept below for the record:
 1. **Promote the NES rows to playback-capable targets** - a playback-only `OutputDriver` for `ff1`/`ff2`/`ff3` that
    `canEncode` false and refuses export by name ("the 2A03 has no .spc writer"); selecting it makes the target declare
    `NesApu`, the renderer builds from the hub plan, and declared == running.
