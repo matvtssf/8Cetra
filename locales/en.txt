@@ -281,6 +281,13 @@ instrument.env.caption = envelope, from the SPU engine
 instrument.env.none = (no envelope)
 
 instrument.source = Source
+#. THE FF4 PER-INSTRUMENT GAIN READOUT (docs/193). FF4 has no ADSR: each instrument's note decays on the S-DSP
+#. GAIN register at the rate measured for that instrument (docs/45 section 3). It is fixed bank calibration, not
+#. a song setting - the driver routine that loads the initial GAIN byte is unlocated (docs/27) - so this is a
+#. READOUT and deliberately not a control. {rate} is the 0..31 GAIN rate; {seconds} the chip-law -60 dB time.
+instrument.gain.readout = GAIN rate {rate} · exponential decay · -60 dB about {seconds} s (fixed per instrument)
+instrument.gain.hold = GAIN rate 0 · HOLD (this instrument does not decay; fixed per instrument)
+instrument.gain.tooltip = FF4's driver runs no ADSR: each note decays on the S-DSP GAIN register, and the GAIN rate is a fixed property of the game's instrument bank (measured, docs/45 section 3). The app shows it read-only because the driver routine that loads the initial per-voice GAIN byte has not been located (docs/27), so no song setting can author it.
 #. Free text: where this instrument was transcribed from.
 instrument.gmpatch = MIDI PRG#
 

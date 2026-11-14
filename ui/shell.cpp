@@ -6166,45 +6166,6 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
     statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", detail.toStdString()}}));
     return false;
   };
-  // THE FF4 GAIN TAB'S EDITS ARE MODEL EDITS (docs/193), so they are resolved BEFORE the byte-offset guard:
-  // the per-note decay lives in `Sequence::driverExpressionDecays` (no event owns it) and the track gain is
-  // written or inserted by the core primitive itself. Both land through the same undo funnel as every other
-  // rack edit, so one Ctrl+Z undoes either.
-  if (edit.action == RackNodeEdit::Action::Delete && edit.kind == akseq::edit::EffectKind::Gain) {
-    if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
-      return refuse(QStringLiteral("no such track"));
-    }
-    auto& decays = seq_.driverExpressionDecays;
-    if (edit.decayIndex >= decays.size() ||
-        decays[edit.decayIndex].track != static_cast<std::uint8_t>(edit.track)) {
-      return refuse(QStringLiteral("that GAIN decay no longer exists"));
-    }
-    decays.erase(decays.begin() + static_cast<std::ptrdiff_t>(edit.decayIndex));
-    applyModelChange(uiText("undo.label.gainDelete").toStdString().c_str());
-    return true;
-  }
-  if (edit.action == RackNodeEdit::Action::SetDriverDecay) {
-    if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
-      return refuse(QStringLiteral("no such track"));
-    }
-    if (!akseq::edit::setGainDecayLevel(seq_, static_cast<std::uint8_t>(edit.track), edit.decayIndex,
-                                        edit.decayEndLevel, edit.value)) {
-      return refuse(QStringLiteral("the GAIN decay cannot carry that level"));
-    }
-    applyModelChange(uiText("undo.label.gainDecay").toStdString().c_str());
-    return true;
-  }
-  if (edit.action == RackNodeEdit::Action::SetTrackGain) {
-    if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
-      return refuse(QStringLiteral("no such track"));
-    }
-    std::vector<akseq::edit::Shift> gainShifts;
-    if (!akseq::edit::setTrackGainLevel(seq_, static_cast<std::uint8_t>(edit.track), edit.value, &gainShifts)) {
-      return refuse(QStringLiteral("the track GAIN could not be written"));
-    }
-    applyModelChange(uiText("undo.label.gainTrack").toStdString().c_str(), std::move(gainShifts));
-    return true;
-  }
   if (edit.offsets.empty() && edit.action != RackNodeEdit::Action::Insert) {
     return refuse(QStringLiteral("no node"));
   }
@@ -6463,25 +6424,6 @@ void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) 
     auto result = akseq::edit::deleteSourceEffect(seq_, static_cast<std::size_t>(track), kind);
     if (!result.ok()) {
       statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", result.detail}}));
-      return;
-    }
-    applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
-    return;
-  }
-
-  // THE FF4 GAIN TAB IS MODEL DATA (docs/193): deleting it clears the decays this track carries, exactly the
-  // way the Velocity tab's delete clears its side table. No event is deleted and no byte moves, so the undo
-  // entry is a plain model change.
-  if (kind == akseq::edit::EffectKind::Gain) {
-    auto& decays = seq_.driverExpressionDecays;
-    const std::size_t before = decays.size();
-    decays.erase(std::remove_if(decays.begin(), decays.end(),
-                                [track](const akseq::codec::akao::Sequence::DriverExpressionDecay& decay) {
-                                  return decay.track == static_cast<std::uint8_t>(track);
-                                }),
-                 decays.end());
-    if (decays.size() == before) {
-      statusBar()->showMessage(uiText("effect.delete.noEvents", {{"effect", effectName.toStdString()}}));
       return;
     }
     applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
@@ -34041,96 +33983,6 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
         out.push_back(std::string("effect rack delete: ") +
                       (removed && tabGone ? "PASS" : "FAIL") +
                       ": deleting the tab removes exactly the events that created it");
-      }
-    }
-  }
-  // THE FF4 GAIN TAB (docs/193). This section runs only on a document whose model carries the driver's decays
-  // - every other song has no GAIN envelope, and the tab must not exist there - so it SKIPs otherwise. It drives
-  // the SHIPPED seam: select the page and a decay, write through `setSelectedFieldForCheck` (the same call the
-  // editor field makes, which reaches `applyRackNodeEdit`), read the MODEL back, then undo through the shipped
-  // undo action. A page whose control is not wired cannot pass: the value it wrote would not be in the model.
-  {
-    const int gainTrack = selectedTrack();
-    const auto decaysOf = [this, gainTrack]() {
-      return gainTrack >= 0 ? akseq::edit::gainDecays(seq_, static_cast<std::uint8_t>(gainTrack))
-                            : std::vector<akseq::edit::GainDecayInfo>();
-    };
-    std::vector<akseq::edit::GainDecayInfo> decays = decaysOf();
-    if (decays.empty()) {
-      out.push_back("effect rack GAIN tab: SKIP - this document carries no FF4 GAIN decays");
-    } else {
-      const QString gainTabName =
-          akseq::ui::effectDisplayName(akseq::edit::EffectKind::Gain, effectNameFamily());
-      int gainTab = -1;
-      for (int i = 0; i < rack_->tabCount(); ++i) {
-        if (rack_->tabText(i) == gainTabName) {
-          gainTab = i;
-          break;
-        }
-      }
-      out.push_back(std::string("effect rack GAIN tab: ") + (gainTab >= 0 ? "PASS" : "FAIL") +
-                    ": an FF4 document whose model carries GAIN decays gets a GAIN tab");
-      if (gainTab >= 0) {
-        rack_->selectTab(gainTab);
-        QCoreApplication::processEvents();
-        out.push_back("effect rack GAIN page: " + rack_->gainPageReport(gainTab).toStdString());
-        // ---- THE DECAY CONTROL ----
-        const akseq::edit::GainDecayInfo first = decays.front();
-        const int oldEnd = first.to;
-        int newEnd = -1;
-        if (first.from >= 4) {
-          newEnd = oldEnd > 2 ? oldEnd - 6 : first.from - 2;
-          newEnd = std::clamp(newEnd, 1, first.from - 1);
-          if (newEnd == oldEnd) newEnd = oldEnd > 1 ? oldEnd - 1 : first.from - 1;
-        }
-        const bool selected = rack_->selectFirstGainDecayForCheck(gainTab);
-        const bool decayWritten = selected && newEnd > 0 && rack_->setSelectedFieldForCheck("to", newEnd);
-        QCoreApplication::processEvents();
-        decays = decaysOf();
-        const int storedEnd = decays.empty() ? -1 : decays.front().to;
-        std::snprintf(line, sizeof(line),
-                      "effect rack GAIN decay edit: selected=%d wrote=%d stored=%d decay=%zu/%zu",
-                      selected ? 1 : 0, decayWritten ? newEnd : -1, storedEnd, decays.size(),
-                      akseq::edit::gainDecays(seq_, static_cast<std::uint8_t>(gainTrack)).size());
-        out.push_back(line);
-        out.push_back(std::string("effect rack GAIN decay edit: ") +
-                      (decayWritten && storedEnd == newEnd ? "PASS" : "FAIL") +
-                      ": the decay control writes the model through the shipped rack edit path");
-        if (decayWritten) {
-          undoEdit();
-          QCoreApplication::processEvents();
-          const auto restored = decaysOf();
-          const int undoEnd = restored.empty() ? -1 : restored.front().to;
-          std::snprintf(line, sizeof(line), "effect rack GAIN decay undo: end %d -> %d (was %d)",
-                        storedEnd, undoEnd, oldEnd);
-          out.push_back(line);
-          out.push_back(std::string("effect rack GAIN decay undo: ") +
-                        (undoEnd == oldEnd ? "PASS" : "FAIL") + ": the decay edit is one undo step");
-        }
-        // ---- THE TRACK-GAIN CONTROL (the exportable half) ----
-        const int gainBefore = akseq::edit::trackGainLevel(seq_, static_cast<std::uint8_t>(gainTrack));
-        const int gainTarget = gainBefore > 40 ? gainBefore - 25 : gainBefore + 25;
-        const bool gainWritten = rack_->setSelectedFieldForCheck("trackGain", gainTarget);
-        QCoreApplication::processEvents();
-        const int gainAfter = akseq::edit::trackGainLevel(seq_, static_cast<std::uint8_t>(gainTrack));
-        std::snprintf(line, sizeof(line), "effect rack GAIN track gain: before=%d wrote=%d stored=%d",
-                      gainBefore, gainWritten ? gainTarget : -1, gainAfter);
-        out.push_back(line);
-        out.push_back(std::string("effect rack GAIN track gain: ") +
-                      (gainWritten && gainAfter == gainTarget && gainAfter != gainBefore ? "PASS" : "FAIL") +
-                      ": the TRACK GAIN control writes the track's own level command");
-        if (gainWritten && gainAfter != gainBefore) {
-          undoEdit();
-          QCoreApplication::processEvents();
-          const int gainRestored = akseq::edit::trackGainLevel(seq_, static_cast<std::uint8_t>(gainTrack));
-          std::snprintf(line, sizeof(line), "effect rack GAIN track gain undo: %d -> %d (was %d)",
-                        gainAfter, gainRestored, gainBefore);
-          out.push_back(line);
-          out.push_back(std::string("effect rack GAIN track gain undo: ") +
-                        (gainRestored == gainBefore ? "PASS" : "FAIL") + ": the track-gain edit is one undo step");
-        }
-        out.push_back("effect rack GAIN export: track gain is written as $F2 volume; the per-note decay is the "
-                      "cartridge driver's own and is not written");
       }
     }
   }

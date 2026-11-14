@@ -50,6 +50,14 @@ measurement's own document (what was measured) → a round record (history) → 
 
 ---
 
+> **HUB-FIRST RULE (2026-11-14).** Since docs/189 the input stage's DESTINATION is the hub, not the AKAO-shaped
+> bank. A new input driver delivers `hub::HubScore` material (through `attachHubProjection`): events in source
+> ticks, the instrument map, and the source's samples **in their own encoding** (`HubSample::encoding`, e.g.
+> `"gc_adpcm4"`). `ImportedSong`'s `codec::akao::Sequence` / `play::AkaoBank` fields are the legacy carrier for
+> families that have not migrated yet; do not treat "make an Akao bank" as the input driver's job, and do not
+> down-convert samples at import time. The output target bakes what its engine cannot sound (docs/189
+> D189-2/D189-4/D189-6). A driver written against the old description is a defect in this kit.
+
 ## 185.1 The pipeline — where a driver's code runs, and does not
 
 ```

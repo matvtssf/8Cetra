@@ -396,6 +396,65 @@ void testBankBuilderAgreement() {
   std::printf("%s [7] bank-builder agreement\n", passFail(failuresBefore));
 }
 
+// =====================================================================================================
+// [8] THE FF4 PER-INSTRUMENT GAIN READOUT (docs/193)
+// =====================================================================================================
+//
+// FF4's GAIN rate is FIXED CALIBRATION DATA for the game's instrument bank (docs/45 section 3), not a song
+// setting: docs/27 section 2/5 records that the driver routine which loads the initial per-voice GAIN byte is
+// unlocated, so the app only READS it (the Instruments pane's readout). This pins:
+//   * the 22 measured rates, including the holds and the ids outside the table;
+//   * that the readout's rate and the ADSR fields the SAME bank plays agree for every instrument (the
+//     drift-catcher: a rate edited without its envelope, or the reverse, fails here);
+//   * the -60 dB time the readout quotes, computed by the chip law the codec's decay model already uses.
+void testFf4GainRateReadout() {
+  std::printf("\n[8] FF4 per-instrument GAIN rate readout (docs/193)\n");
+  int failuresBefore = akseq::chip::test::g_failures;
+  // docs/45 section 3: the three decaying groups, the one slower group, and the holds.
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(1), 3u);   // strings
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(4), 3u);   // harp
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(2), 17u);  // guit
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(3), 17u);  // piano
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(20), 17u); // cuica
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(7), 13u);  // flute
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(9), 13u);  // dbass
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(16), 13u); // crash
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(11), 10u); // bpianostr
+  for (const int id : {5, 6, 8, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22}) {
+    AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(id), 0u);  // a rate-0 HOLD, not "unknown"
+  }
+  // Ids outside 1..22 answer the hold value; the BANK's own unknown marker (0xFF) is what tells them apart,
+  // which is why this function cannot be used as an "is this an FF4 row" test.
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(0), 0u);
+  AKSEQ_CHECK_EQ(play::ff4InstrumentGainRate(23), 0u);
+
+  // THE READOUT AND THE ENVELOPE THE BANK PLAYS DESCRIBE THE SAME INSTRUMENT. `ff4InstrumentAdsrFields` folds
+  // the rate into the PSX sustain-rate/sustain-mode pair (73 for rate 3, 54 for 17, 56 for 13, 60 for 10, and
+  // the hold pair 127/1 for rate 0); the grouping must be identical or the pane would say "rate 17" over an
+  // instrument the player renders as a rate-13 decay.
+  for (int id = 1; id <= 22; ++id) {
+    const unsigned rate = play::ff4InstrumentGainRate(id);
+    const std::array<std::uint8_t, 8> fields = play::ff4InstrumentAdsrFields(id);
+    const std::uint8_t wantedSustainRate =
+        rate == 3 ? 73 : rate == 17 ? 54 : rate == 13 ? 56 : rate == 10 ? 60 : 127;
+    AKSEQ_CHECK_EQ(fields[3], wantedSustainRate);
+    AKSEQ_CHECK_EQ(fields[6], static_cast<std::uint8_t>(rate == 0 ? 1 : 6));
+  }
+
+  // THE -60 dB TIME THE READOUT QUOTES: the same chip law the codec's decay model uses, from the 32-entry
+  // period table (rate 0 is a HOLD and answers infinity).
+  AKSEQ_CHECK(std::isinf(play::ff4GainRateChipLawSilenceMs(0)));
+  AKSEQ_CHECK(std::abs(play::ff4GainRateChipLawSilenceMs(3) - 70735.0) < 10.0);   // 10.24 s tau
+  AKSEQ_CHECK(std::abs(play::ff4GainRateChipLawSilenceMs(13) - 7074.0) < 5.0);    // 1.024 s tau
+  AKSEQ_CHECK(std::abs(play::ff4GainRateChipLawSilenceMs(17) - 2653.0) < 5.0);    // 0.384 s tau
+  for (unsigned rate = 1; rate < 31; ++rate) {
+    AKSEQ_CHECK(play::ff4GainRateChipLawSilenceMs(rate + 1) < play::ff4GainRateChipLawSilenceMs(rate));
+  }
+  // The period table saturates at rate 31, so a larger value must clamp rather than read out of bounds.
+  AKSEQ_CHECK_EQ(play::ff4GainRateChipLawSilenceMs(32), play::ff4GainRateChipLawSilenceMs(31));
+  std::printf("%s [8] per-instrument GAIN readout\n", passFail(failuresBefore));
+}
+
 }  // namespace
 
 int main() {
@@ -407,5 +466,6 @@ int main() {
   testDocs46ReExport();
   testPsxAdsrReduction();
   testBankBuilderAgreement();
+  testFf4GainRateReadout();
   return akseq::chip::test::finish("test_conversion_table");
 }

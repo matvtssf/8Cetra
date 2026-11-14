@@ -1701,8 +1701,7 @@ std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
   return fields;
 }
 
-std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept {
-  std::uint8_t sr = 127;
+std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept {  std::uint8_t sr = 127;
   std::uint8_t sm = 1;  // hold
   switch (instrumentId) {
     case 1:   // strings (Sample 1): GAIN Rate 3 (32.5s decay) -> SPU SR 73 (32.22s decay)
@@ -1736,6 +1735,38 @@ std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept {
       sr = 127; sm = 1; break;
   }
   return {0x00, 0x0F, 0x0F, sr, 0x04, 0x01, sm, 0x04};
+}
+
+unsigned ff4InstrumentGainRate(int instrumentId) noexcept {
+  // THE INSTRUMENT GROUPS ARE THE SAME ONES `ff4InstrumentAdsrFields` ABOVE USES, from docs/45 §3's hardware
+  // measurement: strings/harp decay at rate 3, guit/piano/cuica at 17, flute/dbass/crash at 13, bpianostr at
+  // 10, and every other FF4 instrument HOLDS (rate 0). A test pins the two switches to the same grouping, so
+  // the displayed GAIN rate and the ADSR field the app plays cannot describe different instruments.
+  switch (instrumentId) {
+    case 1:   // strings
+    case 4:   // harp
+      return 3;
+    case 2:   // guit
+    case 3:   // piano
+    case 20:  // cuica
+      return 17;
+    case 7:   // flute
+    case 9:   // dbass
+    case 16:  // crash
+      return 13;
+    case 11:  // bpianostr
+      return 10;
+    default:  // every other FF4 instrument: the rate-0 hold
+      return 0;
+  }
+}
+
+double ff4GainRateChipLawSilenceMs(unsigned gainRate) noexcept {
+  // THE SAME LAW THE CODEC'S DECAY MODEL USES, so a readout cannot quote a different number from the audio.
+  // `chip::snes::gainDecayToSilenceMs` is the theoretical chip law; docs/45 §2 separately records a hardware
+  // measurement (its figures sit lower because the 11-bit envelope quantises to zero below about -42 dB).
+  // Rate 0 is a hold: infinity, and the callers render that as a word rather than a number.
+  return chip::snes::gainDecayToSilenceMs(gainRate);
 }
 
 double ff4ReleaseToSilenceMs(unsigned sampleRate) noexcept {
@@ -2286,6 +2317,10 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     row.snrDb = noise > 0.0 ? 10.0 * std::log10(signal / noise) : 100.0;
 
     AkaoArticulation articulation;
+    // THE INSTRUMENT'S CANONICAL GAIN RATE (docs/45 §3), carried for the interface's readout. It is measured
+    // calibration data, not a song setting - see the field's comment in akako_bank.h - so the builder only
+    // records it. `instrument.id` is the sample id 1..22 the table is keyed by.
+    articulation.gainRate = static_cast<std::uint8_t>(ff4InstrumentGainRate(instrument.id));
     articulation.spuStart = row.spuStart;
     articulation.spuLoop =
         looped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : row.spuStart;

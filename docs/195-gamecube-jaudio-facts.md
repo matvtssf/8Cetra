@@ -72,12 +72,12 @@ lands `Future`.
 | `Sequence` events | decoded BMS command stream converted to the canonical event model (tracks with tick-stamped events) | `[V]` for notes/waits/tempo/timebase/jumps; `[?]` for the `0xA0..0xAF` register family |
 | `duration` and `key` | pitch from the note opcode; duration from the VLQ gate; rest = wait with no note | `[V]` |
 | tracks | each `0xC1` openTrack becomes a model track (track id byte) | `[V]` |
-| bank / `AkaoBank` | IBNK programs + instruments + `.aw` samples, **transcoded ADPCM4 → PSX ADPCM** for the named PSX fallback engine | `[V]` format, transcode `[V]` (decoder validated this session) |
+| hub material | `HubSample`-style material in SOURCE encoding `gc_adpcm4` (frames, loop, rate, root key) + instrument regions from IBNK + WSYS; NO conversion at import (docs/189 D189-4). The `play::AkaoBank` PSX form is the OUTPUT-side bake of the PS1 fallback (`gc_bake_to_psx`), not the input's destination | `[V]` format, hub material `[V]` (harness: 6 shell melodic instruments, 6 wave samples in source encoding) |
 | `bankLabel` | "GC JAudio bank (IBNK, N samples)" | `[V]` |
 | loop | from the measured back-edge; the label comment names it when present | `[V]` |
 | tempo points | `0xE0` events + `0xD8 0x62` timebase | `[V]` |
 | effect lanes | none projected in this increment; the driver reports which source commands it did not project | `[?]` |
-| hub projection | via `driver::attachHubProjection` (input→Hub); the imported song carries the transcode material so the PSX fallback sounds the real samples | `[V]` (docs/189) |
+| hub projection | via `driver::attachHubProjection` (input→Hub): source-encoded samples, instrument map, timing/loop; the target output driver bakes only what its engine cannot sound | `[V]` (docs/189 D189-2/4) |
 | model extensions | `instrumentModel` from IBNK instruments with their names; `velocities` = the note's velocity byte (per-note velocity state) | `[V]` |
 
 ## 5. Capability obligations (Part D)

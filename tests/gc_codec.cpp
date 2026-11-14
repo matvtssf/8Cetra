@@ -18,6 +18,8 @@
 // CTest reports SKIPPED — never a vacuous PASS (the previous SYNTHETIC checks must have passed first).
 
 #include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/codec/gc/gc_bake_to_psx.h"
+#include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_bms.h"
 #include "akseq/codec/gc/gc_container.h"
 
@@ -36,6 +38,8 @@ using akseq::base::Code;
 using akseq::codec::gc::decodeBms;
 using akseq::codec::gc::decodeWave;
 using akseq::codec::gc::parseAudioArchive;
+using akseq::codec::gc::bakeGsBankToPsxAdpcm;
+using akseq::codec::gc::buildHubMaterial;
 using akseq::codec::gc::resolveWave;
 using akseq::codec::gc::decompressYaz0;
 using akseq::codec::gc::extractTgcFiles;
@@ -241,6 +245,25 @@ int checkCorpus() {
                                                    : decodeWave(archive.value.waves[0], aw);
       check(pcm.ok() && pcm.value.size() == 28352, "shell wave 0 decodes to 28352 samples");
       check(resolveWave(archive.value, 0, 1) != nullptr, "shell program 0's wave resolves");
+      const auto loader = [&](std::string_view name) -> std::span<const std::uint8_t> {
+        if (name != "ZeldaPakSE_0.aw") return {};
+        return {aw.data(), aw.size()};
+      };
+      const auto material = buildHubMaterial(archive.value, archive.value.banks[0], loader);
+      check(material.ok(), "shell hub material builds (fixture)");
+      if (material.ok()) {
+        check(!material.value.samples.empty(), "hub material carries source-encoded samples");
+        bool encoded = true;
+        for (const auto& sample : material.value.samples) {
+          encoded = encoded && sample.encoding == "gc_adpcm4" && sample.frames.size() == sample.encodedBytes;
+        }
+        check(encoded, "hub samples keep the gc_adpcm4 source encoding");
+        check(material.value.instruments.size() == 6,
+            "hub material has the 6 melodic instruments (2 PER2 percussion records reported)");
+      }
+      const auto baked = bakeGsBankToPsxAdpcm(archive.value, archive.value.banks[0], loader);
+      check(baked.ok() && baked.value.stats.articulations == 6,
+          "PS1 fallback bake produces the 6 melodic articulations");
     }
   }
   const auto tp = readFile(tpPath.c_str());

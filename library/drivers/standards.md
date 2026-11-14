@@ -128,7 +128,7 @@ that is absent is `SKIP`, not `PASS`. A review that was not done is `UNRUN`. *In
 
 ## Part B — input-driver standards
 
-An input driver turns container bytes into `ImportedSong` (the FF7-shaped model plus the optional bank,
+An input driver turns container bytes into hub material carried by `ImportedSong` (the FF7-shaped model plus the optional bank are the LEGACY carrier; new families supply the hub projection with source-encoded samples — docs/189 D189-4 —
 labels, instruments, velocities and report). The app then projects that song into the editor's document, plays
 it, and lists it. These standards are about behaving like every existing input driver when it does.
 

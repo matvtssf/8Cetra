@@ -1,0 +1,70 @@
+// Akao Sequencer — GameCube JAudio: the OUTPUT-SIDE PS1 bake (the named fallback target).
+//
+// WHERE THIS SITS IN THE PIPELINE. The input side does NOT convert samples: `gc_hub_material.h` hands the hub
+// the source's sample bytes in their own encoding ("gc_adpcm4"), and a target engine converts only what it
+// cannot sound (docs/189 D189-4). This module is that conversion for the PlayStation engine, i.e. the
+// OUTPUT-side bake used when a GC song plays through the named PS1 SPU fallback until a GameCube DSP renderer
+// exists (docs/189 D189-6, the user's "we'll probably have to support the DSP but that seems like something
+// we'd do later"). It decodes GC ADPCM4, resamples to the target rate, and re-encodes with
+// `play::encodeSpuAdpcm`.
+//
+// WHAT IS MEASURED AND WHAT IS NOT. The instrument/key-region/velocity-region/wave resolution and the
+// ADPCM4 both are measured (`[V]`); the GC envelope material (OSCT/ENVT, the v1 oscillator tables) is `[?]`,
+// so this mapping uses the same transparent envelope the IT import uses (a measured S-DSP shape: instant
+// attack, full sustain, shortest release — `it_bank.cpp`'s `noEnvelopeAdsrFields`) and reports it. The
+// velocity region's volume/pitch scaling and percussion maps are not projected in this increment either;
+// each is a named report line, never a silent default (S-13).
+//
+// Pure function of bytes plus a caller-supplied wave-archive loader (the loader owns file I/O; docs/83 §2).
+
+#pragma once
+
+#include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace akseq::codec::gc {
+
+struct GcPsxBakeOptions {
+  // The SPU RAM destination the mapped sample section is written at (the importers use 0x1010).
+  std::uint32_t spuDest = 0x1010;
+  // The rate the PSX engine sounds at; a GC wave at another rate is resampled to this one.
+  double targetRate = 44100.0;
+};
+
+// Returns a wave archive's bytes by its WSYS name ("ZeldaPakSE_0.aw", ...). The caller (the set loader)
+// owns the file I/O; the codec stays a pure function of the bytes it is given.
+using GcWaveArchiveLoader = std::function<std::span<const std::uint8_t>(std::string_view archiveName)>;
+
+struct GcPsxBakeStats {
+  std::size_t instrumentsSeen = 0;
+  std::size_t articulations = 0;     // instruments that produced a mapped sample
+  std::size_t instrumentsSkipped = 0;
+  std::size_t wavesMissing = 0;
+  std::size_t samplesResampled = 0;
+  std::size_t samplesLooped = 0;
+  std::size_t encodedBytes = 0;
+};
+
+struct GcPsxBakeResult {
+  play::AkaoBank bank;
+  GcPsxBakeStats stats;
+  std::vector<std::string> report;  // import-report lines: what was not projected, and the counts
+};
+
+// Bake one bank of an audio archive to PSX ADPCM for the PS1 fallback engine. A bank with no
+// mappable instrument is a named refusal.
+[[nodiscard]] Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive,
+                                                        const GcBank& source,
+                                                        const GcWaveArchiveLoader& loadArchive,
+                                                        const GcPsxBakeOptions& options = {});
+
+
+}  // namespace akseq::codec::gc

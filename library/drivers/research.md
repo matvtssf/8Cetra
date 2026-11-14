@@ -20,12 +20,15 @@ source for all three stages, not just for its bytecode decoder:
 ```
 
 1. **Input (the facts you are censusing).** The container, the driver's bytecode/field tables and laws
-   (§R2–R4) are what the input driver turns into the canonical model: `codec::akao::Sequence` (notes, tempo,
-   loop, effect state) + `play::AkaoBank` (programs, instruments, samples) + the source-material fields
-   (`ImportedSong::n64NativeBank`-style native bank when the source engine's renderer will need material the
-   canonical model cannot carry, docs/189 D189-4). The contract of record is
-   `core/include/akseq/driver/driver.h`; `InputBytes`, `ImportedSong`, `ImportOptions` and
-   `InputDriver::canRead/read/list` are what the research must be able to fill honestly.
+   (§R2–R4) are what the input driver turns into the **hub's material**: notes/tempo/loop/effect lanes, the
+   instrument map, and the source's SAMPLES KEPT IN THEIR OWN ENCODING (docs/189 D189-4 — "material keeps its
+   source encoding until an engine needs it"). A target converts only what it cannot sound; that conversion is
+   the OUTPUT side, never the input driver's job. The current carrier envelope is `ImportedSong`
+   (`core/include/akseq/driver/driver.h`), which the adoption funnel projects into `hub::HubScore`
+   (`attachHubProjection`); its `codec::akao::Sequence` / `play::AkaoBank` fields are the **legacy
+   AKAO-shaped projection** for families that have not migrated yet, and a new family must fill the hub
+   carrier from its own material rather than treat the Akao bank as the destination. `InputBytes`,
+   `ImportOptions` and `InputDriver::canRead/read/list` are what the research must be able to fill honestly.
 2. **Hub (the neutral projection).** The adoption funnel `driver::attachHubProjection`
    (`core/include/akseq/driver/import_hub.h`) projects the imported song into `hub::HubScore` — the one
    neutral model every output stage reads (`docs/120`, `docs/158`, `docs/189` D189-1/D189-2). Research must
@@ -37,11 +40,11 @@ source for all three stages, not just for its bytecode decoder:
    is not built yet is a NAMED fallback, never a silent relabel (docs/189 D189-6: "declared: N64 audio
    engine; running: PS1 SPU fallback"). So the research must answer: which engine will own this source's
    sound (the source's own hardware, or a fallback), and what does the source have to carry for the
-   fallback to sound it (e.g., samples kept in the source encoding until the target engine decodes them,
-   docs/189 D189-4; transcoded only when the target cannot sound them). An output *writer* for the family
-   is a separate decision: a source-only family imports into the canonical model and targets the default
-   writer; a source-and-target family registers an output driver too (`same-id target` rule, docs/122,
-   docs/167).
+   fallback to sound it (the samples in the source encoding, converted by the fallback's bake — e.g. the
+   GameCube family keeps GC ADPCM4 in the hub and the PS1 fallback bakes it to PSX ADPCM, docs/189 D189-4).
+   An output *writer* for the family is a separate decision: a family that has its own writer registers it
+   and the same-id rule prefers it; otherwise the hub routes to the user's chosen output driver, whose
+   default is the writer the session came from when one exists, else the standing default target.
 
 **Where an oracle exists, it is still the evidence for the laws** (R4 below). Where it does not — and the
 GameCube/Wii JAudio engine is the current example, docs/194 §194.9 — the research document must say so

@@ -247,6 +247,14 @@ instrument.env.caption = エンベロープ (SPU エンジンによる)
 instrument.env.none = (エンベロープなし)
 
 instrument.source = 出典
+#. FF4 の楽器ごとの GAIN 読み取り値 (docs/193)。FF4 には ADSR がなく、各楽器の音符はその楽器のために
+#. 実測されたレートで S-DSP の GAIN レジスタにより減衰します (docs/45 §3)。これは楽曲の設定ではなく、
+#. ゲームの音色バンクの固定キャリブレーションです（初期 GAIN バイトを書き込むドライバルーチンは未特定、
+#. docs/27）。したがって表示のみで、操作は意図的に用意していません。{rate} は 0..31 の GAIN レート、
+#. {seconds} はチップ法則での -60 dB 到達時間です。
+instrument.gain.readout = GAIN レート {rate} · 指数減衰 · -60 dB 約 {seconds} 秒（楽器ごとに固定）
+instrument.gain.hold = GAIN レート 0 · ホールド（この楽器は減衰しません。楽器ごとに固定）
+instrument.gain.tooltip = FF4 のドライバーには ADSR がありません。各音符は S-DSP の GAIN レジスタで減衰し、GAIN レートはゲームの音色バンクの固定プロパティです（実測、docs/45 §3）。初期の声部 GAIN バイトを書き込むドライバルーチンが未特定（docs/27）のため、楽曲側で指定できる設定はなく、表示のみです。
 #. 自由記述: この楽器の出典。
 instrument.gmpatch = MIDI プログラム#
 

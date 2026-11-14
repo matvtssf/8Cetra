@@ -75,6 +75,19 @@ struct AkaoArticulation {
   // bytes"; a non-zero driverAdsr1 is the register byte the projection should start from.
   std::uint8_t driverAdsr1 = 0;
   std::uint8_t driverAdsr2 = 0;
+  // THE INSTRUMENT'S GAIN EXPONENTIAL-DECREASE RATE (0..31), for the families whose driver has no ADSR.
+  //
+  // FF4 is the family this exists for (docs/45 §3): every FF4 instrument carries a canonical GAIN rate —
+  // strings/harp 3, guit/piano/cuica 17, flute/dbass/crash 13, bpianostr 10, the rest 0 (a HOLD) — measured on
+  // hardware, and the driver writes it to the voice at note-on (`$02E1+X`, docs/45 §4.1). It is a FIXED
+  // property of the game's instrument bank, not a per-song setting: the routine that loads the initial
+  // `$02E1` values has not been located (docs/27 §2, §5), so there is nothing in a song stream that could
+  // author it and nothing a writer could re-emit per instrument. The bank therefore CARRIES the measured
+  // value so the interface can show it honestly; nothing edits it.
+  //
+  // 0xFF = "this row does not carry a GAIN rate" (every non-FF4 bank, and hand-built rows). FF4's 0 is a real
+  // value (the hold), so it cannot double as the unknown marker.
+  std::uint8_t gainRate = 0xFF;
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
   // THE KEY A PERCUSSION ROW'S NOTES MUST CARRY, or -1 for an ordinary articulation. A VERSION_1_0 drum kit
@@ -809,6 +822,27 @@ struct Ff4Bank {
 // The calibrated eight ADSR fields for a specific FF4 instrument (1..22), derived from its canonical
 // S-DSP GAIN envelope. Written into the sample bank articulation records for both playback and PSF export.
 [[nodiscard]] std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept;
+
+// THE CANONICAL GAIN RATE OF AN FF4 INSTRUMENT (1..22), measured on hardware in docs/45 §3: strings and harp 3;
+// guit, piano and cuica 17; flute, dbass and crash 13; bpianostr 10; every other FF4 instrument 0 (a HOLD).
+// The rate is the S-DSP GAIN exponential-decrease rate the driver writes at note-on (`$02E1+X`, docs/45 §4.1).
+//
+// IT IS A FIXED PROPERTY OF THE GAME'S INSTRUMENT BANK, NOT A SONG SETTING. The routine that loads the initial
+// `$02E1` values has not been located (docs/27 §2/§5), so no stream command can author it per instrument and
+// no writer can re-emit an edited value per instrument; the FF4 bank carries the measured rate so the interface
+// can SHOW it, and nothing edits it. Ids outside 1..22 answer 0, which is also the hold value - a caller that
+// must tell "unknown" from "hold" checks the id itself (the bank's `AkaoArticulation::gainRate` is 0xFF for
+// unknown). The case groups here are the same instrument groups `ff4InstrumentAdsrFields` uses; a test pins
+// that they cannot drift apart.
+[[nodiscard]] unsigned ff4InstrumentGainRate(int instrumentId) noexcept;
+
+// THE -60 dB TIME OF A GAIN RATE, in milliseconds, AS THE APP RENDERS IT: `ff4GainDecayToSilenceMs`, the
+// theoretical chip law (256 periods of 32 kHz; tau*ln(1000)). INFINITY for rate 0 (a HOLD). This is the number
+// the codec's own decay model uses, so the interface and the audio cannot quote different laws. (docs/45 §2
+// also records a hardware measurement of the same law whose figures sit lower because the 11-bit envelope
+// quantises to zero below about -42 dB; the two are different facts and the readout names this one as the
+// chip law.)
+[[nodiscard]] double ff4GainRateChipLawSilenceMs(unsigned gainRate) noexcept;
 
 // AN S-DSP (ADSR1, ADSR2) PAIR AS THIS PROJECT'S EIGHT-FIELD ENVELOPE DESCRIPTOR, through docs/46's
 // tables. The S-DSP field order is documented and measured (docs/46 section 2.1): AR = ADSR1 bits 3-0,

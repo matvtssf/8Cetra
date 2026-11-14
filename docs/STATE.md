@@ -8,7 +8,25 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-**2026-11-13 23:06 (FF4 GAIN EFFECTS TAB):** the effect rack gained the FF4 driver's own envelope tab (docs/193). AKAO V1 runs no ADSR — a note's level is the S-DSP GAIN decay plus the driver's `$DC` volume programs — and the decoder records each note's decay in `Sequence::driverExpressionDecays`, which the Player applies and the hub projects (docs/189 189.21), so the Volume/ADSR pages had nothing describing it. The GAIN tab draws one falling segment per note (it appears only on a document whose model carries decays; its points own no sequence bytes) and carries TRACK GAIN, the track's own `0xA3 Volume` at tick 0 that the FF4 writer emits as the driver's `$F2` channel volume (`raw*2`) — exportable, re-valued in place or inserted after the tick-0 run so the writer's `$DC` program-pair recognition survives. The honest limit is on the tab (`effect.gain.export`/`effect.gain.help`): the per-note decay is model data, auditioned in-app through the Player and the native S-DSP engine, and is NOT written into an exported `.spc`. Verification is the MEASURED / to-run table in docs/193 §6 — the round fills it, and no measured number is claimed here.
+**2026-11-13 23:40 (FF4 GAIN IS PER INSTRUMENT — readout shipped, per-note tab rejected):** the answer to the
+user's "can we get a gain tab and controls for it" is that FF4's GAIN rate is FIXED PER-INSTRUMENT calibration
+data, not a song setting: the driver writes the instrument's canonical rate at note-on (`$02E1`; docs/45 §3
+measured all 22 — strings/harp 3, guit/piano/cuica 17, flute/dbass/crash 13, bpianostr 10, the rest 0/hold),
+note-off is fixed rate 17 unless `0xDD GainRelease` overrides it per track, and the per-note
+`Sequence::driverExpressionDecays` the decoder records are the derived result (the routine that initialises
+`$02E1` is unlocated, docs/27 §2/§5, so per-instrument GAIN is not authorable or exportable today). A GAIN
+effects tab with per-note nodes/editing was built, **rejected by the owner before commit** ("I feel like it's
+redundant having the gain node per note... I just don't want to lock this in if it's not right") and removed;
+shipped instead (docs/193): a READ-ONLY per-instrument readout in the Instruments pane —
+`AkaoArticulation::gainRate` (0xFF unknown, 0 = a real hold) filled by the FF4 bank builder,
+`ff4InstrumentGainRate` + `ff4GainRateChipLawSilenceMs` (the chip law the codec's decay model already uses, so
+readout and audio cannot quote different laws), the sentence `GAIN rate N · exponential decay · -60 dB about X s`
+(plus a HOLD variant and a tooltip naming the docs/27 gap), en+ja keys, and `conversion_table` section [8]
+(718/0: all 22 rates, readout↔ADSR grouping agreement, law times). The ROM/snapshot instrument bank carries the
+rate; a lone `.spc` DIR-slot bank shows none (named limit). **Tree note:** another agent's commit `51483910`
+swept the rejected `ui/shell.cpp` hunks into HEAD mid-work; this round's commit removes them again. Verification:
+`conversion_table` 718/0, ui-strings 344/344 en+ja, on-screen readout on the FF4 ROM, full ctest/package in the
+release step.
 
 **2026-11-13 (overnight window): the central-format playback rework is IN PROGRESS.** The owner's 2026-11-12
 direction — "everything outputting through a playstation layer is bad. because it should be using a central format

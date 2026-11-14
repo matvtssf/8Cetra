@@ -136,6 +136,11 @@ class InstrumentPanel : public QWidget {
   // The envelope PREVIEW's state, so a check can confirm the curve is the real generator rather than a
   // placeholder: a drawn curve with no points would look plausible and mean nothing.
   [[nodiscard]] QString envelopeSummary() const;
+  // THE PER-INSTRUMENT GAIN READOUT (docs/193): the sentence shown for the selected FF4 instrument (empty for
+  // every bank whose rows do not carry a measured GAIN rate), and the label update that shows/hides it. It
+  // reads the bank's own `AkaoArticulation::gainRate`, so the readout and the data cannot disagree.
+  [[nodiscard]] QString gainReadoutText() const;
+  void updateGainReadout();
   // The keyboard's own check: it hit-tests the centre of a black key and reports which key that resolved
   // to, plus the sample colours painted and where the numbers sit vertically. If drawing and hit-testing
   // ever drift, or the numbers are not bottom-aligned, these numbers are where it shows.
@@ -314,6 +319,11 @@ class InstrumentPanel : public QWidget {
   QWidget* typeBlock_ = nullptr;
   QLabel* nameLabel_ = nullptr;
   QLabel* sourceLabel_ = nullptr;
+  // THE PER-INSTRUMENT GAIN READOUT (docs/193). FF4's GAIN decay rate is a FIXED property of each instrument
+  // in the game's sound bank (docs/45 §3; the loader that initialises the per-voice GAIN byte is unlocated,
+  // docs/27 §2/§5), so this label STATES it - it is deliberately not a control. Hidden for every bank whose
+  // articulations do not carry a measured rate (AkaoArticulation::gainRate == 0xFF).
+  QLabel* gainReadoutLabel_ = nullptr;
   QLabel* gmLabel_ = nullptr;
   QLabel* typeLabel_ = nullptr;
   QToolButton* kindMelodic_ = nullptr;

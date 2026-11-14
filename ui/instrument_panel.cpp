@@ -339,6 +339,16 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   headerRow2->addWidget(gmDrumNoteLabel_);
   headerRow2->addWidget(gmDrumNote_);
   headerLayout->addLayout(headerRow2);
+  // THE GAIN READOUT ROW (docs/193). One sentence about the SELECTED instrument's GAIN rate, in the field
+  // block because it describes the same instrument the NAME/SOURCE rows do. It is a readout, not a control:
+  // FF4's GAIN rate is calibration data for the game's bank, not a song setting (docs/27's loader gap).
+  gainReadoutLabel_ = new QLabel(form_);
+  gainReadoutLabel_->setObjectName(QStringLiteral("formLabel"));
+  gainReadoutLabel_->setFont(theme_.uiFont(-3));
+  gainReadoutLabel_->setToolTip(
+      QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));
+  gainReadoutLabel_->setVisible(false);
+  headerLayout->addWidget(gainReadoutLabel_);
   // The block takes the slack (stretch 1); the switch stays its own width at the far right.
   fieldRowLayout->addWidget(form_, 1, Qt::AlignTop);
 
@@ -1033,6 +1043,9 @@ void InstrumentPanel::setTab(int tab) {
     showSample(model_.samples.front().id);
   }
   updateMapButtons();
+  // THE GAIN READOUT IS AN INSTRUMENTS-TAB FACT, so a tab change shows or hides it with the rest of that
+  // tab's block (the Samples tab has no instrument GAIN to state).
+  updateGainReadout();
 }
 
 void InstrumentPanel::setLoadedState(bool loaded) {
@@ -2395,6 +2408,11 @@ void InstrumentPanel::retranslate() {
     gmDrumNote_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote.set")));
   }
   if (typeLabel_ != nullptr) typeLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind")));
+  if (gainReadoutLabel_ != nullptr) {
+    gainReadoutLabel_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));
+    updateGainReadout();
+  }
   if (kindMelodic_ != nullptr) {
     kindMelodic_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.melodic")));
     kindMelodic_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.kind.set.melodic")));
@@ -2430,6 +2448,30 @@ void InstrumentPanel::retranslate() {
   updateSummary();
 }
 
+QString InstrumentPanel::gainReadoutText() const {
+  // THE PER-INSTRUMENT GAIN READOUT (docs/193). FF4's GAIN rate is a FIXED property of each instrument in the
+  // game's sound bank: docs/45 §3 measured all 22, and docs/27 §2/§5 records that the driver routine which
+  // loads the initial per-voice GAIN byte has not been located - so there is no song setting to author and
+  // nothing here is editable. The bank carries the measured rate; this sentence states it. Rate 0 is a real
+  // value (the HOLD), which is why the bank's "unknown" marker is 0xFF and every non-FF4 bank declines.
+  if (bank_ == nullptr || modelOwnsList_ || tab_ != 0) return QString();
+  if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(bank_->articulations.size())) return QString();
+  const unsigned rate = bank_->articulations[static_cast<std::size_t>(instrumentRow_)].gainRate;
+  if (rate == 0xFF) return QString();
+  if (rate == 0) return QString::fromStdString(akseq::loc::tr("instrument.gain.hold"));
+  const double seconds = akseq::play::ff4GainRateChipLawSilenceMs(rate) / 1000.0;
+  return QString::fromStdString(akseq::loc::tr(
+      "instrument.gain.readout",
+      {{"rate", std::to_string(rate)}, {"seconds", QString::number(seconds, 'f', 2).toStdString()}}));
+}
+
+void InstrumentPanel::updateGainReadout() {
+  if (gainReadoutLabel_ == nullptr) return;
+  const QString text = gainReadoutText();
+  gainReadoutLabel_->setText(text);
+  gainReadoutLabel_->setVisible(!text.isEmpty());
+}
+
 void InstrumentPanel::updateSummary() {
   // THE COUNT COMES FROM THE SAME DERIVATION THE LIST IS BUILT FROM, so a heading cannot describe a list
   // other than the one on screen. It described 128 FF7 instruments above 22 FF4 rows for exactly one build.
@@ -2438,6 +2480,8 @@ void InstrumentPanel::updateSummary() {
   // The same two words `rebuildList` headed the list with, from the same construction — the heading is
   // re-set here whenever a field commits, so it must not drift from the one the list was built with.
   heading_->setText(listHeading(shown));
+  // THE PER-INSTRUMENT GAIN READOUT FOLLOWS THE SAME SELECTION as the heading and the field block.
+  updateGainReadout();
 }
 
 QString InstrumentPanel::listHeading(int shown) const {
@@ -2561,7 +2605,8 @@ QString InstrumentPanel::summary() const {
              "  gmAssigned=%31/%32 gmJson=%33 cornersEmpty: nameField=%34/4"
              "  removedSections: assignedSamples=%35 sampleDetails=%36 envelopePane=%37"
              " destSection=%38 previewRightOfStrips=%39"
-             " listRows=%40 programs=%41 heading=\"%42\"")
+             " listRows=%40 programs=%41 heading=\"%42\""
+             " gain=\"%43\"")
       .arg(model_.instruments.size())
       .arg(model_.samples.size())
       .arg(tab_ == 0 ? QStringLiteral("instruments") : QStringLiteral("samples"))
@@ -2615,7 +2660,10 @@ QString InstrumentPanel::summary() const {
       // "no key map" note to PASS when the source regions landed).
       .arg(list_ != nullptr ? list_->count() : -1)
       .arg(static_cast<int>(listedPrograms().size()))
-      .arg(heading_ != nullptr ? heading_->text() : QString());
+      .arg(heading_ != nullptr ? heading_->text() : QString())
+      // THE FF4 PER-INSTRUMENT GAIN READOUT, as the label shows it (empty for every other bank). A headless
+      // check can therefore prove the sentence is built from the bank's own measured rate.
+      .arg(gainReadoutText());
 }
 
 }  // namespace akseq::ui

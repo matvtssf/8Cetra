@@ -86,12 +86,12 @@ One row per fact the driver depends on. This is the section that stops an LLM fr
 | `Sequence` events: opcode + raw operands per tick | | |
 | `duration` and `key` for every note/rest/tie event (the Player and every view read them) | | |
 | tracks and their identities | | |
-| `bank` / `AkaoBank` (samples, articulations, ADSR, programs) | | |
+| hub material: `HubSample` list in SOURCE encoding + instrument map (the `bank`/`AkaoBank` row is the legacy carrier and is not the destination, docs/189 D189-4) | | |
 | `bankLabel` (what the transport shows) | | |
 | loop (from the source's loop point; else none + report) | | |
 | tempo points | | |
 | effect lanes the driver-aware reader will derive (volume/pan/reverb-send/modulation/…) | | |
-| hub projection plan (`hub/*_projection`, docs/158) — which lanes project, which are "not projected" | | |
+| hub projection plan (`attachHubProjection` / `hub/*_projection`, docs/158/189) — which lanes project, which samples keep the source encoding, which facts are "not projected" | | |
 | model extensions: `instrumentModel` (own instruments?) / `velocities` (per-note velocity?) | | |
 
 ## 5. The capability obligations (Part D of the standards, answered for this family)

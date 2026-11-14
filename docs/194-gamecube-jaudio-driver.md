@@ -177,12 +177,16 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
    archive's BMS blobs, the bank (IBNK programs/instruments), the wave archive(s) (ADPCM4), and the sound
    table's name rows. From a disc image: find `Audiores/Seqs/*`, decompress, enumerate. From a directory:
    accept the extracted tree (the `gc/windwakerdemo/` layout is the WW instance).
-4. **Codec** (`codec/gc/gc_bms.cpp`, `gc_bank.cpp`, `gc_disc.cpp`): BMS decoder to the canonical
-   `codec::akao::Sequence`; IBNK -> `play::AkaoBank` with samples decoded from ADPCM4 and re-encoded to
-   PSX ADPCM; name rows from the sound table; a per-import report of unprojected commands.
+4. **Codec** (`codec/gc/`): BMS decoder to the canonical sequence model; audio-archive/bank parser;
+   **input-side hub material** (`gc_hub_material`) that keeps every sample in its SOURCE encoding
+   (`gc_adpcm4`) with loop/rate/root key and instrument regions — the hub converts, not the input
+   (docs/189 D189-4). The PS1-fallback conversion (`gc_bake_to_psx`) is the OUTPUT-side bake of the named
+   fallback engine (docs/189 D189-6), used only when that engine is the one running.
 5. **Driver** (`driver_id = "gc"`): InputKind::SetImage, catalogue = BMS rows by their own RARC names
    (S-IN-02), `ImportOptions::sourceSlot` = sequence index, report lines, and `attachHubProjection`
-   (input -> Hub) through the same funnel every other source uses.
+   (input -> Hub) through the same funnel every other source uses. The hub then routes to the user's
+   output driver: a writer the family has (none yet), else the session's default target — for this
+   source-only family the PS1 fallback, whose bake converts `gc_adpcm4` to PSX ADPCM.
 6. **Tests**: synthetic FST/Yaz0/RARC/BAA fixtures (no game data committed), a BMS decoder unit test with
    the measured opcode widths, a census test on a fixture (not the user's disc), and a gate that opens a
    disc only when a fixture path is present (SKIP otherwise). No MCP oracle exists, so the "law" tests are
