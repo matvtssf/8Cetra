@@ -1491,3 +1491,24 @@ send 1 -> -36.1 dB, send 2 -> -35.9, send 5 -> -35.2, send 20 -> -18.7 with peak
 The sequence decode itself is complete and verified: loop back-edge, key-region law, mono music, the full voice
 pool, 292 indoor notes resolved, live JAS positions walking our command starts, 26/26 verify_area. What remains is
 an unmodeled playback layer, not a note/instrument/pan decode error; the goal stays open for it.
+
+### Wii TP RVZ: same JAudio2 set, a different sequence bank (2026-11-15)
+
+The user's Wii image (`gc/twilight/wii/...rvz`, 1.0 GB) is a standard RVZ with `disc_type = 2`, two partitions:
+the update partition at ISO `0x50000` (type 1) and the **game partition at `0xF800000` (type 0)**, whose data starts
+at `0xF820000`. RVZ stores Wii partition data **decrypted and hashless** (0x7C00 of every 0x8000, per Dolphin's
+WiaAndRvz.md), indexed by a `wia_part_t` table (title key + two segment descriptors); each group is prefixed by a
+Wii exception list (u16 count + count*20) and may be RVZ-packed.
+
+The game partition's FST: the boot header pointer at +0x424 is `value << 2` (`0x483100`), FS size 25032; the
+entries begin **at** that pointer and the entry count is the root entry's size field (**3786**). The directory tree
+is the same JAudio2 layout as the GameCube disc - `Audiores/Seqs/Z2SoundSeqs.arc`, `Audiores/Stream/*.ast`,
+`Audiores/Waves` - so **the Wii sequences are the same BMS/JAudio2 format**, not a new sequence format. The Wii
+`Z2SoundSeqs.arc` is **449,792 bytes against the GC disc's 451,328** (a different bank version), while the streamed
+ASTs have identical byte sizes; the Wii bank is therefore a useful cross-check oracle for the GC sequences.
+
+Still to do for loader support: map the FST file offsets (~0x3F7A842D..) onto the partition's stored groups. The
+current candidate bases (partition-relative hashless, hashed-minus-0x400/sector, absolute disc) read zero/sparse
+groups, so the convention is not pinned yet; the Python research tool (`scratch/gc/wii_part.py`) parses the FST but
+cannot yet extract the ARC payload. The C++ `GcDiscImage` still refuses Wii RVZ by name; wiring the partition view
+into it is the next increment.
