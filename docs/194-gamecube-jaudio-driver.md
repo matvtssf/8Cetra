@@ -1363,3 +1363,9 @@ Still open from the same measurement: the game cue is **bass-heavy** (low band -
 render is **mid-heavy** (low -20.4 dB, centroid 955 Hz) and left-weighted (L/R RMS 0.089/0.030 where the game is
 centred). That is a timbre/mix difference (a streamed room-tone layer is a candidate) and the pan law, not note
 timing; it is the next item.
+
+**Packaged (2026-11-15, HEAD `9de3bfd7`):** `dist/8Cetra-9de3bfd7-win64.zip` (SHA256
+`21AC59BDF62BE2CD885D3A661DFBB677F5A558F88326E7055611B3F64043D395`). Verified in `dist\8Cetra\8Cetra.exe`:
+indoor.bms reports `plan 292 note(s), 10 track(s), length 19561`, `loop projected: ticks 430..19630`, and 292/292
+planned notes resolve; the Wii Shop `--play` reads `playing=1 0.00s/58.02s`. This package carries the loop
+back-edge fix (no duplicated loop passes) and the Sample/Instrument preview index fix.

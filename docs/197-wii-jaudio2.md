@@ -540,3 +540,7 @@ and the AX AUX delay with per-track sends, Shop `--play` `playing=1 0.00s/58.02s
 `ACAC7B9837E99AE2878E86062E699530C5775E5E73B024F432725D1AC0FED04D`). Verified: the per-song AUX effect flips the
 engine report as intended (`gc/auxEffect/shop04.bms = room` -> `reverb (key 'shop04.bms')`, removed -> `delay
 (key 'shop04.bms')`), gate_song_info 135/135, loc_catalog 14840/14840.
+
+**Repackaged (2026-11-15, HEAD `9de3bfd7`):** `dist/8Cetra-9de3bfd7-win64.zip` (SHA256
+`21AC59BDF62BE2CD885D3A661DFBB677F5A558F88326E7055611B3F64043D395`); packaged indoor.bms reports 292 notes /
+19,561 ticks with loop ticks 430..19,630, and the Wii Shop still plays.
