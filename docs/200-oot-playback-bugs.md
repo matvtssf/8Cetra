@@ -101,7 +101,21 @@ the OoT program→instrument→sample resolution for key-split and drum rows (`r
 Honest state: the user hears something real here, and this round has only proved it is not the plan's start time
 or the intro's absence from the model.
 
-## 200.3 "Only in the left speaker" (36 Dodongo's Cavern) — the pan law modelled, the imbalance measured [M, partly fixed]
+## 200.3 "Only in the left speaker" (36 Dodongo's Cavern) — the pan law modelled, the reverb route blocked [M, partly fixed]
+
+**The reverb route, measured and blocked (2026-11-14).** The reference's first Dodongo voice reads
+`dry 32767 / wet 65024`: most of that song's energy is its aux bus, which is exactly what spreads a hard-left dry
+voice across both speakers. The app's playback path decides which reverb unit to use from the **running renderer**
+(`ui/playback.cpp`: `declaredPlayback.reverb == N64AlAuxBus && n64ReverbSystem >= 0`), and OoT runs the PS1
+fallback, so an OoT song plays through the **PS1 preset network** and the source's own bus is never driven -
+`PlayerOptions::useN64Reverb` has exactly one reader in the whole tree and nothing in the shipping path sets it
+for an N64 *source*.
+
+Keying it on the source was tried and is **not safe yet**: with `useN64Reverb = true` (system 1, Zelda64) the
+ten-second render of Dodongo's Cavern has a **completely silent right channel** (the balance line cannot even be
+computed: `rightEnergy == 0`), while the same render through the PS1 unit gives L −29.9 / R −43.2 dB. So the
+N64-reverb render path goes measurably silent on one side in a path that has never been exercised, and the fix for the imbalance has to
+start there. Recorded here rather than wired blindly.
 
 **The pan law is now the engine's own.** The importer wrote the channel's pan and the layer's pan into the same
 `0xAA` lane, so the channel's pan won by construction and the layer's pan (and the stereo weight) were dropped:

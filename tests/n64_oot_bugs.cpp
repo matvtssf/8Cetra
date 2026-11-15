@@ -288,6 +288,12 @@ void runRenderedIntro(const Fixture& fixture) {
     play::PlayerOptions playerOptions;
     playerOptions.sampleRate = 44100;
     playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+    // THE SOURCE'S OWN REVERB BUS IS NOT USED HERE YET, AND THE MEASUREMENT IS WHY (docs/200 §200.3): turning
+    // `useN64Reverb` on for these OoT imports (system 1, the Zelda64 AL aux bus) makes the ten-second render's
+    // RIGHT channel completely silent - the balance line cannot even be computed (rightEnergy == 0) - while the
+    // same render with the PS1 unit gives L -29.9 / R -43.2 dB for Dodongo's Cavern. The app gates the N64 bus on
+    // the RUNNING unit (ui/playback.cpp), which for OoT is the PS1 fallback, so this path has never been driven;
+    // it needs fixing before the bus can be keyed on the source, which is what the imbalance wants.
     play::Player player(result.sequence, playerOptions);
     constexpr std::size_t kWindowFrames = 4410;  // 100 ms at 44.1 kHz
     constexpr std::size_t kWindows = 100;        // ten seconds (printed: the first two)
@@ -368,8 +374,7 @@ void runRenderedIntro(const Fixture& fixture) {
 // being manipulated by the map itself?" A whole song on one side is a PAN law, not a map effect: the plan's pan
 // lane drives the engine's per-note balance. This section prints every Pan point the projection emits for the
 // song, so an all-left lane (or a lane that starts left and never moves) is a number rather than an impression.
-void runPanLaw(const Fixture& fixture) {
-  std::printf("== [5] pan law (36 Dodongo's Cavern, the 'left speaker only' report) ==\n");
+void runPanLaw(const Fixture& fixture) {  std::printf("== [5] pan law (36 Dodongo's Cavern, the 'left speaker only' report) ==\n");
   n64::N64ImportOptions options;
   options.sequenceIndex = 24;
   const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
