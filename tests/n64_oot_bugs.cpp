@@ -1211,6 +1211,14 @@ void runShippingPath(const Fixture& fixture) {
             if (point.param == hub::HubLevelParam::Volume) ++envelopePoints;
           }
         }
+        for (const play::ScheduleTrack& engineTrack : plan.tracks) {
+          if (engineTrack.envelopes.empty()) continue;
+          const auto& lane = engineTrack.envelopes.front();
+          if (lane.attackSeconds + lane.decaySeconds + lane.releaseSeconds <= 0.0) continue;
+          std::printf("    %s: envelope A %.3f s / D %.3f s / S %.2f / R %.3f s (track %d)\n", song.title,
+                      lane.attackSeconds, lane.decaySeconds, lane.sustainLevel, lane.releaseSeconds, engineTrack.id);
+          break;
+        }
         std::printf("    %s: mean note %.1f ticks, %zu volume point(s), peak %zu voice(s)\n", song.title,
                     durationCount > 0 ? durationSum / static_cast<double>(durationCount) : 0.0, envelopePoints,
                     peakVoices);
