@@ -172,13 +172,28 @@ gap that decides the last one is named in §200.7.
 
 ## 200.7 The named gap that blocks Majora's Mask's release tails
 
-## 200.6 The named gap that blocks Majora's Mask's release tails
+## 200.7 The named gap that blocks Majora's Mask's release tails
 
 OoT/MM songs currently play on the **PlayStation SPU fallback**: the app's own hardware line says
 `playback 'PS1 SPU' (declared 'N64 RSP audio engine', PS1 SPU fallback)`, because `buildZelda64Bank` does not fill
-`N64BankBuild::nativeSamples` (the SM64 builder does). Filling it is not a copy: the hub plan declares each row at
-the rate its PSX-ADPCM copy is stored at (`HubSample.sampleRate = articulation.storedRateHz`, PSX-law unity key),
-while the native material is the SOURCE-rate decode — and the ARAM ladder resamples some rows. A naive fill plays
-every unchanged row 12·log2(32000/44100) = -5.7 semitones flat and every downshifted row at the ladder's rate. The
-native path needs the projection's BRR-arm treatment (declare the row at its source rate, unfold the rate shift
-out of the key), which is docs/189 P5's per-ABI engine work.
+`N64BankBuild::nativeSamples` (the SM64 builder does). That gap is the same one behind §200.3 (the game's own AL
+aux bus is what spreads a hard-panned dry voice into both speakers) and behind the same-channel release cut-offs:
+the fallback's model is not the game's 24-note pool.
+
+**Held back after measurement (2026-11-14).** The native bank, the renderer hand-over and an audio pitch
+comparison were all built this round and then withdrawn from the tree, because the pitch could not be verified:
+the plan declares each row at the PSX copy's rate while the native material is the source-rate decode, so the
+native path needs its own pitch declaration. The first derivation
+(`root = unityKey - 12*log2(encodedRate/sourceRate)`, the renderer re-declaring each row at the material's rate on
+a copy of the plan) rendered every flagged song on the native engine - audible, 1-8 voices, RMS -22..-27 dBFS -
+but against the PlayStation path's own render of the same song the dominant frequency came out **257, -438, -438,
+-1391, -1702, -464 and -1083 cents** away (Deku Tree, Goron City, Jabu-Jabu, Spirit Temple, Kakariko, Dodongo,
+Great Fairy). A transposition of that size cannot ship, and the numbers say the derivation is wrong somewhere -
+what is missing is the Player's *exact* step law as the reference for the equality (its `pitchFor` works in
+"source samples per output sample" units scaled by `kSpuNativeRate/outputRate` and the row's stored rate enters
+through the step limit, so the native root is not a plain rate-fold), not more plumbing.
+
+What is therefore needed to land §200.7: (1) write down the Player's step law from the code as an equation, (2)
+derive the native root key from it, (3) re-run the same audio comparison with a ≤1 semitone gate. The comparison
+machinery is in this round's report and is ~40 lines (Goertzel dominant-frequency scan over both engines'
+renders); it caught the error before it shipped.

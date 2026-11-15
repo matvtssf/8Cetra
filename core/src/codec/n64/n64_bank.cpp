@@ -4211,14 +4211,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   }
   // THE NATIVE MATERIAL IS NOT FILLED HERE YET, AND THAT IS WHY (2026-11-14, the OoT bug-list round). The SM64
   // builder fills `nativeSamples`; this one does not, so every OoT/MM song has no native material, the N64 engine
-  // refuses by name and the session uses the PlayStation model. Filling it is NOT a one-line copy: the hub plan
-  // declares each row at the rate the PSX ENCODED copy is stored at (`akao_projection` sets
-  // `HubSample.sampleRate = articulation.storedRateHz` and the PSX-law unity key), while the native material is
-  // the SOURCE-rate decode - and the ARAM ladder resamples some rows to 0.87x/0.75x..., so a copy would play
-  // every resampled row at the ladder's rate (up to an octave) and every unchanged row 12*log2(32000/44100)
-  // flat. The native path needs the projection's BRR-arm treatment (declare the row at its SOURCE rate and
-  // unfold the rate shift out of the key), which is docs/189 P5's per-ABI engine work; it is named open in
-  // docs/200 §200.6 rather than half-done here.
+  // refuses by name and the session uses the PlayStation model. Turning it on is NOT a copy: the plan declares
+  // each row at the rate its PSX-ADPCM copy is stored at while the native material is the SOURCE-rate decode, so
+  // the native path needs its own pitch declaration. A first attempt (root = unity - 12*log2(encoded/source),
+  // the renderer re-declaring each row at the material's rate) was BUILT AND MEASURED and then held back: against
+  // the PlayStation path's own render of the same songs the dominant frequency came out 257, -438, -438, -1391,
+  // -1702, -464 and -1083 cents away, i.e. the derivation is wrong somewhere and shipping it would transpose the
+  // whole OoT corpus. The native bank, the renderer hand-over and the audio comparison are in docs/200 §200.6;
+  // what is missing is the Player's exact step law as the reference for the equality, not more plumbing.
   build.bank.programMap.assign(kMaxPrograms, -1);
   for (const auto& [program, art] : programToArticulation) {
     if (program >= 0 && static_cast<std::size_t>(program) < build.bank.programMap.size()) {
