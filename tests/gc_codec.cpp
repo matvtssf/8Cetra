@@ -621,6 +621,22 @@ int checkCorpus() {
                 "imported hub score round trips through JSON");
         }
       }
+      // KAKARIKO PITCH BENDS (2026-11-14, user: "you can hear missing pitch bends"): the document carries
+      // B9 register-1 pitch bends on its melody track; the import must publish hub slides (and the engine
+      // applies them as a track pitch delta). A zero count is the regression.
+      std::size_t kakarikoSlot = set.value.sequences.size();
+      for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+        if (set.value.sequences[i].name == "kakariko.bms") kakarikoSlot = i;
+      }
+      if (kakarikoSlot < set.value.sequences.size()) {
+        const auto kakariko = akseq::codec::gc::importGcSong(set.value, kakarikoSlot);
+        check(kakariko.ok(), "kakariko imports");
+        std::size_t slideCount = 0;
+        if (kakariko.ok()) {
+          for (const auto& track : kakariko.value.score.tracks) slideCount += track.slides.size();
+        }
+        check(slideCount > 0, "kakariko's B9 pitch bends become hub slides");
+      }
     }
   }
   // THE STREAMING DISC-IMAGE LOADER (AKSEQ_GC_ISO = a raw GameCube ISO/GCM): boot header + FST only, then

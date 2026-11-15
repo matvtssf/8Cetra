@@ -184,12 +184,15 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   noteOns_.clear();
   noteOffs_.clear();
   controlEvents_.clear();
+  pitchSlideEvents_.clear();
+  trackPitchDelta_.clear();
   vibratoStates_.clear();
   vibratoFrames_.clear();
   nextVibrato_.clear();
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
+  nextPitchSlide_ = 0;
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
 
   // ---- the sample set: decode once, keep the loop the caller's DIR says ---------------------------------
@@ -291,6 +294,27 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   }
   std::stable_sort(controlEvents_.begin(), controlEvents_.end(),
                    [](const ControlEvent& a, const ControlEvent& b) { return a.frame < b.frame; });
+
+  // THE PITCH-SLIDE LANE (the hub pitch lane; JAS/gc pitch bends). The hub stores an absolute endPitch, so
+  // convert it here to a semitone delta against the last note on the track at that tick. `render` applies the
+  // current delta to every sounding voice of the track, the same way the vibrato lane does. Before this the
+  // engine ignored `ScheduleTrack::slides` entirely, so the imported GC pitch bends were never heard.
+  trackPitchDelta_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, 0.0);
+  for (const ScheduleTrack& track : schedule_.tracks) {
+    for (const hub::HubPitchSlide& slide : track.slides) {
+      double fromPitch = 60.0;
+      for (const ScheduleNote& note : track.notes) {
+        if (note.startTick <= slide.tick) fromPitch = note.pitch;
+      }
+      PitchSlideEvent event;
+      event.frame = frameAtTick(slide.tick);
+      event.track = track.id;
+      event.semitones = slide.endPitch - fromPitch;
+      pitchSlideEvents_.push_back(event);
+    }
+  }
+  std::stable_sort(pitchSlideEvents_.begin(), pitchSlideEvents_.end(),
+                   [](const PitchSlideEvent& a, const PitchSlideEvent& b) { return a.frame < b.frame; });
 
   // ---- schedule the notes: resolve the sample, the track's volume/pan, its ADSR lane ----------------------
   std::uint64_t nextNoteId = 1;
@@ -539,6 +563,16 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
     }
     ++nextControl_;
   }
+  // THE PITCH-SLIDE LANE: a lane point sets the semitone delta for every sounding voice of its track (and every
+  // note that starts later inherits it through `trackPitchDelta_` in render).
+  while (nextPitchSlide_ < pitchSlideEvents_.size() &&
+         pitchSlideEvents_[nextPitchSlide_].frame <= frameLimit) {
+    const PitchSlideEvent& event = pitchSlideEvents_[nextPitchSlide_];
+    if (event.track >= 0 && static_cast<std::size_t>(event.track) < trackPitchDelta_.size()) {
+      trackPitchDelta_[static_cast<std::size_t>(event.track)] = event.semitones;
+    }
+    ++nextPitchSlide_;
+  }
   // THE VIBRATO LANE, per track: a lane point activates/retunes that track's oscillator for its sounding
   // voices (the Lufia II LFO the projection carries; the phase anchors at the point's frame).
   for (std::size_t t = 0; t < vibratoStates_.size() && t < vibratoFrames_.size(); ++t) {
@@ -715,6 +749,10 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
               (vibrato.depthCents * 0.5);
           step *= std::pow(2.0, swing / 1200.0);
         }
+      }
+      // THE TRACK'S PITCH-SLIDE DELTA (JAS/gc pitch bends; the hub slide lane the engine ignored before).
+      if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < trackPitchDelta_.size()) {
+        step *= std::pow(2.0, trackPitchDelta_[static_cast<std::size_t>(voice.track)] / 12.0);
       }
       float value = 0.0f;
       if (!renderSample(voice, &value)) continue;

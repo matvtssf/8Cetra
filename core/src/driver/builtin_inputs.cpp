@@ -26,8 +26,87 @@
 #include "akseq/codec/psx/sony_seq_import.h"
 #include "akseq/psf/psf_file.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+
 namespace akseq::driver {
 namespace {
+
+// THE SONG'S NATIVE INSTRUMENTS AND SAMPLES, for the Instruments and Samples tabs (2026-11-14, user: "Loading
+// FF4's wads shows FF7's instruments ... I am seeing 0 samples in the sample list"). The hub score already
+// carries the source's own sample names/ids and its instrument->region map; this turns that graph into the
+// editor's InstrumentModel instead of leaving the panel on the FF7 fallback bank. Programs come from the
+// namespaced id (`gc:<bank>:programN` / `wii:<bank>:programN`); the display names are the source family's,
+// never a GM/FF7 label.
+config::InstrumentModel sourceInstrumentModelFromHub(const hub::HubScore& score, std::string_view family) {
+  config::InstrumentModel model;
+  std::map<std::string, int> sampleIds;
+  for (const hub::HubSample& sample : score.samples) {
+    config::Sample row;
+    row.id = static_cast<int>(model.samples.size());
+    row.name = sample.name.empty() ? sample.id : sample.name;
+    row.source = std::string(family) + " source sample";
+    row.unityKey = sample.rootKey;
+    sampleIds.emplace(sample.id, row.id);
+    model.samples.push_back(std::move(row));
+  }
+  for (const hub::HubInstrument& instrument : score.instruments) {
+    config::Instrument row;
+    int program = -1;
+    int bank = -1;
+    const std::string& id = instrument.id;
+    const std::size_t programAt = id.rfind("program");
+    if (programAt != std::string::npos) {
+      program = std::atoi(id.c_str() + programAt + 7);
+    }
+    if (id.rfind("gc:", 0) == 0) {
+      const std::size_t colon = id.find(':', 3);
+      if (colon != std::string::npos) bank = std::atoi(id.c_str() + 3);
+    }
+    row.program = program;
+    row.kind = instrument.kind == hub::HubInstrument::Kind::Drum ? config::InstrumentKind::Drum
+                                                                 : config::InstrumentKind::Melodic;
+    if (row.kind == config::InstrumentKind::Drum) {
+      row.name = std::string(family) + " drum kit (program " + std::to_string(program) + ")";
+    } else if (bank >= 0) {
+      row.name = std::string(family) + " bank " + std::to_string(bank) + " program " +
+                 std::to_string(program);
+    } else {
+      row.name = std::string(family) + " program " + std::to_string(program);
+    }
+    row.source = std::string(family) + " source instrument";
+    for (const hub::HubRegion& region : instrument.regions) {
+      const auto found = sampleIds.find(region.sample);
+      if (found == sampleIds.end()) continue;
+      config::InstrumentRegion mapped;
+      mapped.lowKey = region.lowKey;
+      mapped.highKey = region.highKey;
+      mapped.sample = found->second;
+      mapped.volume = static_cast<int>(std::lround(std::clamp(region.volume, 0.0, 1.0) * 127.0));
+      if (std::find(row.samples.begin(), row.samples.end(), mapped.sample) == row.samples.end()) {
+        row.samples.push_back(mapped.sample);
+      }
+      row.regions.push_back(mapped);
+    }
+    for (const hub::HubDrumRecord& record : instrument.drumRecords) {
+      const auto found = sampleIds.find(record.sample);
+      if (found == sampleIds.end()) continue;
+      config::InstrumentDrumRecord mapped;
+      mapped.key = record.key;
+      mapped.sample = found->second;
+      mapped.relUnityKey = record.relUnityKey;
+      mapped.volume = record.volume;
+      if (std::find(row.samples.begin(), row.samples.end(), mapped.sample) == row.samples.end()) {
+        row.samples.push_back(mapped.sample);
+      }
+      row.drumRecords.push_back(mapped);
+    }
+    model.instruments.push_back(std::move(row));
+  }
+  return model;
+}
 
 // ---- FF7 (VERSION_1_0) -------------------------------------------------------------------------
 //
@@ -559,19 +638,8 @@ class GcInputDriver final : public InputDriver {
       song.hubProjectionAttempted = true;
       song.gcNativeMaterial = std::move(imported.value.nativeMaterial);
       song.velocities = std::move(imported.value.velocities);
-      // The Instruments tab and the track rows name the Wii bank's own programs, never the FF7 catalogue.
-      for (const hub::HubInstrument& instrument : song.hubScore.instruments) {
-        config::Instrument row;
-        row.program = instrument.id.rfind("wii:0:program", 0) == 0
-                          ? std::atoi(instrument.id.c_str() + 13)
-                          : 0;
-        row.name = instrument.kind == hub::HubInstrument::Kind::Drum
-                       ? "Wii drum kit (program " + std::to_string(row.program) + ")"
-                       : "Wii program " + std::to_string(row.program);
-        row.kind = instrument.kind == hub::HubInstrument::Kind::Drum ? config::InstrumentKind::Drum
-                                                                    : config::InstrumentKind::Melodic;
-        song.instrumentModel.instruments.push_back(std::move(row));
-      }
+      // The Instruments/Samples tabs name the Wii bank's own programs and samples, never the FF7 catalogue.
+      song.instrumentModel = sourceInstrumentModelFromHub(song.hubScore, "Wii");
       return {.value = std::move(song), .error = {}};
     }
     auto set = codec::gc::parseSetImage(bytes.image);
@@ -697,6 +765,7 @@ class GcInputDriver final : public InputDriver {
     song.hubScore = std::move(imported.value.score);
     song.hubReport = imported.value.report;
     song.hubProjectionProvided = true;
+    song.instrumentModel = sourceInstrumentModelFromHub(song.hubScore, "GC");
     return {.value = std::move(song), .error = {}};
   }
 };

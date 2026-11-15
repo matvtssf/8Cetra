@@ -248,6 +248,138 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                                                                   static_cast<std::int32_t>(command.tick)));
     track.programs.push_back(change);
   }
+  // THE PERFORMANCE LANES (2026-11-14, user: "you can hear missing pitch bends and you can hear samples
+  // getting clobbered despite notes playing in the intro"). JAS 0x94..0x9F are the PERF commands and 0xB8/B9
+  // the register writes; libJAudio/JaiSeqX name register 1 as pitch bend (value / 8192 * the register-7 bend
+  // range), register 0 volume, register 3 pan and PERF param 9 vibrato depth. Carry them into the hub's slides,
+  // vibratos and level lanes instead of dropping them at the command scanner.
+  struct MappedEffect {
+    std::int32_t tick = 0;
+    std::uint8_t track = 0;
+    std::uint8_t opcode = 0;  // canonical display event to emit
+    int value = 0;
+  };
+  std::vector<MappedEffect> mappedEffects;
+  for (auto& [id, track] : tracks) {
+    double bendRange = 2.0;
+    for (const GcBmsCommand& command : sequence.commands) {
+      if (command.track != id) continue;
+      const auto pitchAt = [&]() {
+        double pitch = 60.0;
+        for (const hub::HubNote& note : track.notes) {
+          if (note.startTick <= static_cast<std::int32_t>(command.tick)) pitch = note.pitch;
+        }
+        return pitch;
+      };
+      const auto setPitchBend = [&](int raw, std::int32_t duration) {
+        const double semitones = static_cast<double>(raw) / 8192.0 * bendRange;
+        hub::HubPitchSlide slide;
+        slide.tick = static_cast<std::int32_t>(command.tick);
+        slide.durationTicks = std::max<std::int32_t>(1, duration);
+        slide.endPitch = pitchAt() + semitones;
+        track.slides.push_back(slide);
+        MappedEffect effect;
+        effect.tick = slide.tick;
+        effect.track = static_cast<std::uint8_t>(id);
+        effect.opcode = 0xC0;  // Pitch page's standing-pitch lane
+        effect.value = static_cast<int>(std::lround(semitones));
+        mappedEffects.push_back(effect);
+      };
+      const auto setVolume = [&](int value) {
+        track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::Volume,
+                                  std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+        MappedEffect effect;
+        effect.tick = static_cast<std::int32_t>(command.tick);
+        effect.track = static_cast<std::uint8_t>(id);
+        effect.opcode = 0xA3;
+        effect.value = std::clamp(value, 0, 127);
+        mappedEffects.push_back(effect);
+      };
+      const auto setPan = [&](int value) {
+        track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::Pan,
+                                  std::clamp((static_cast<double>(value) - 64.0) / 64.0, -1.0, 1.0), 0});
+        MappedEffect effect;
+        effect.tick = static_cast<std::int32_t>(command.tick);
+        effect.track = static_cast<std::uint8_t>(id);
+        effect.opcode = 0xAA;
+        effect.value = std::clamp(value, 0, 127);
+        mappedEffects.push_back(effect);
+      };
+      const auto operands = command.operandCount;
+      if (command.opcode == 0xB8 || command.opcode == 0xB9) {
+        if (operands < 1) continue;
+        const int reg = command.operands[0];
+        int value = 0;
+        if (command.opcode == 0xB8 && operands >= 2) {
+          value = static_cast<std::int8_t>(command.operands[1]);
+        } else if (operands >= 3) {
+          value = static_cast<std::int16_t>((command.operands[1] << 8) | command.operands[2]);
+        } else if (operands >= 2) {
+          value = command.operands[1];
+        }
+        if (reg == 1) setPitchBend(value, 0);
+        if (reg == 7) bendRange = std::max(0.0, static_cast<double>(value));
+        if (reg == 0) setVolume(value);
+        if (reg == 3) setPan(value);
+        continue;
+      }
+      if (command.opcode < 0x94 || command.opcode > 0x9F || operands < 2) continue;
+      const int param = command.operands[0];
+      std::int32_t duration = 0;
+      int raw = 0;
+      switch (command.opcode) {
+        case 0x94: raw = command.operands[1]; break;
+        case 0x98: raw = static_cast<std::int8_t>(command.operands[1]); break;
+        case 0x9C:
+          if (operands >= 4) raw = static_cast<std::int16_t>((command.operands[1] << 8) | command.operands[2]);
+          break;
+        case 0x96:
+          raw = command.operands[1];
+          if (operands >= 3) duration = command.operands[2];
+          break;
+        case 0x9A:
+          raw = static_cast<std::int8_t>(command.operands[1]);
+          if (operands >= 3) duration = command.operands[2];
+          break;
+        case 0x9E:
+          if (operands >= 4) raw = static_cast<std::int16_t>((command.operands[1] << 8) | command.operands[2]);
+          if (operands >= 5) duration = command.operands[4];
+          break;
+        case 0x97:
+          raw = command.operands[1];
+          if (operands >= 4) duration = (command.operands[2] << 8) | command.operands[3];
+          break;
+        case 0x9B:
+          raw = static_cast<std::int8_t>(command.operands[1]);
+          if (operands >= 4) duration = (command.operands[2] << 8) | command.operands[3];
+          break;
+        case 0x9F:
+          if (operands >= 5) raw = static_cast<std::int16_t>((command.operands[1] << 8) | command.operands[2]);
+          if (operands >= 6) duration = (command.operands[3] << 8) | command.operands[4];
+          break;
+        default: break;
+      }
+      if (param == 1) {
+        setPitchBend(raw, duration);
+      } else if (param == 9) {
+        hub::HubVibrato vibrato;
+        vibrato.tick = static_cast<std::int32_t>(command.tick);
+        vibrato.rateHz = 8.0;
+        vibrato.depthCents = std::abs(static_cast<double>(raw)) / 4096.0 * 100.0;
+        track.vibratos.push_back(vibrato);
+        MappedEffect effect;
+        effect.tick = vibrato.tick;
+        effect.track = static_cast<std::uint8_t>(id);
+        effect.opcode = 0xB5;
+        effect.value = std::clamp(static_cast<int>(std::lround(vibrato.depthCents)), 0, 127);
+        mappedEffects.push_back(effect);
+      } else if (param == 0) {
+        setVolume(64 + raw / 4);
+      } else if (param == 3) {
+        setPan(64 + raw / 4);
+      }
+    }
+  }
   for (auto& [id, track] : tracks) {
     std::sort(track.notes.begin(), track.notes.end(),
               [](const hub::HubNote& left, const hub::HubNote& right) { return left.startTick < right.startTick; });
@@ -342,6 +474,20 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       event.duration = hubNote.durationTicks;
       event.key = std::clamp(static_cast<int>(std::lround(hubNote.pitch)), 0, 127);
       event.operand = event.key;
+      events.push_back(event);
+    }
+    for (const MappedEffect& effect : mappedEffects) {
+      if (effect.track != hubTrack.id) continue;
+      codec::akao::Event event;
+      event.tick = effect.tick;
+      event.category = codec::akao::Category::Control;
+      event.opcode = effect.opcode;
+      event.raw[0] = static_cast<std::uint8_t>(std::clamp(effect.value, 0, 127));
+      event.operand = effect.value;
+      event.mnemonic = effect.opcode == 0xC0   ? "PitchBend"
+                       : effect.opcode == 0xB5 ? "VibratoDepth"
+                       : effect.opcode == 0xA3 ? "Volume"
+                                               : "Pan";
       events.push_back(event);
     }
     // At the same tick the program change comes before the note: the Player applies a program cue to the

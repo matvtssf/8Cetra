@@ -133,6 +133,16 @@ int main() {
   check(imported.value.hubProjectionProvided, "the import marks its hub projection as driver-supplied");
   check(!imported.value.hubScore.tracks.empty(), "the import carries a non-empty hub score");
   check(!imported.value.hubScore.samples.empty(), "the hub score carries the source-encoded samples");
+  check(!imported.value.instrumentModel.samples.empty(),
+        "the driver publishes the source samples for the Samples tab (not an empty FF7 fallback)");
+  check(imported.value.instrumentModel.samples.size() == imported.value.hubScore.samples.size(),
+        "the instrument model's sample count matches the hub score");
+  bool modelNamesAreSource = !imported.value.instrumentModel.instruments.empty();
+  for (const auto& instrument : imported.value.instrumentModel.instruments) {
+    modelNamesAreSource = modelNamesAreSource && instrument.name.find("FF7") == std::string::npos &&
+                          (instrument.name.rfind("Wii ", 0) == 0 || instrument.name.rfind("GC ", 0) == 0);
+  }
+  check(modelNamesAreSource, "the source model names are Wii/GC instruments, not the FF7 catalogue");
   bool sourceEncoding = true;
   for (const auto& sample : imported.value.hubScore.samples) {
     sourceEncoding = sourceEncoding && sample.encoding == "gc_adpcm4";

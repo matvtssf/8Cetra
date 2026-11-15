@@ -635,3 +635,23 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
 - Packaged previews: MM9 `previewSong 0: playing` with `previewMask=0x000001`; TP `previewSong 0: playing`
   with `previewMask=0x7FFFAF` (21 voices) and the `PASS: the play timer feeds the VU strip` line.
 - Tests: loc_catalog 14,777 checks; ui-strings en+ja 344/344; gate_ui/gate_song_info/driver_registry pass.
+
+
+### Native instruments/samples and the pitch lane (2026-11-14, user: "Loading FF4's wads shows FF7's instruments ... 0 samples ... FF4's notes are also getting cut prematurely ...")
+
+- **The pane's model is now the import's own.** The GC and Wii driver adapters build `InstrumentModel` from the
+  hub score: every source sample becomes a `Sample` (source names, e.g. `RWAR_000#156`), every hub instrument a
+  row with its key regions/drum records (`GC bank 11 program 37`, `Wii program 47`). `loadGcImportedSong` calls
+  `InstrumentPanel::setSourceModel` instead of leaving the FF7 bank-derived model in place, and every later
+  refresh goes through the same helper. Measured: TP `kakariko` 238 instruments / 684 samples; FF4 76 / 459;
+  MM9 19 / 72. There is no FF7 name in those rows.
+- **Pitch bends are projected AND heard.** GC BMS `0xB8/0xB9` register 1 is pitch bend (JaiSeqX/libJAudio), with
+  register 7 the bend range; `0x94..0x9F` PERF param 1 is the same and param 9 vibrato depth; register 0 is
+  volume and 3 pan. The importer now writes `HubPitchSlide`/`HubVibrato`/control points, and `SdspEngine` applies
+  the slide lane as a per-track semitone delta to every sounding voice (it previously copied the lane into the
+  schedule and then ignored it). Kakariko's B9 bends on track 9 are now a Pitch page lane and an audible pitch
+  path. `--track 10` reports 3 effect pages for that document.
+- **Remaining named causes of the attack/clobber report:** the JAS bank's envelope/oscillator tables and Pmap
+  pitch/volume multipliers are not projected (docs/194 REMAINING), and the sample waveform in the Samples tab
+  has no decoded AkaoBank to draw (`reason: no bank parsed`) even though the list and names are now present.
+  These are the next measurement, not hidden defaults.

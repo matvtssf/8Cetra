@@ -209,3 +209,12 @@ instead of building the native engine.
   VU strip (`previewMask=0x000F9D`).
 - Packaged parent-folder / preview behavior from fa5e705a is retained. The retail WAD refusal is unchanged.
 - Raw scan of the extraction: 75/75 decode, 75/75 import.
+
+
+### Wii source instruments/samples (2026-11-14)
+
+The Wii driver adapter now publishes the BRSAR's own `InstrumentModel`: 19 instruments / 72 samples for MM9 and
+76 / 459 for FF4 Wii, with the source sample names and the key/drum regions. The Instruments and Samples tabs
+therefore show the Wii source bank (`GameCube / Wii source bank`) rather than the FF7 fallback; the sample list
+is no longer zero. The Samples tab's waveform still needs a decoded AkaoBank (named), because GC/Wii material is
+PCM/ADPCM4 rather than an Akao articulation bank.

@@ -239,6 +239,14 @@ class SdspEngine {
     std::uint64_t frame = 0;
     std::uint64_t noteId = 0;
   };
+  // A TRACK PITCH-SLIDE EVENT (the hub pitch lane; JAS/gc pitch bends). The lane's endPitch is absolute, so the
+  // configure step converts it to a semitone DELTA from the track's last note; render applies the delta to every
+  // sounding voice of the track, which is the same shape the vibrato lane uses.
+  struct PitchSlideEvent {
+    std::uint64_t frame = 0;
+    int track = -1;
+    double semitones = 0.0;
+  };
 
   void applyEvents(std::uint64_t frameLimit) noexcept;
   void startNote(const NoteOn& note) noexcept;
@@ -252,6 +260,8 @@ class SdspEngine {
   std::vector<NoteOn> noteOns_;
   std::vector<NoteOff> noteOffs_;
   std::vector<ControlEvent> controlEvents_;
+  std::vector<PitchSlideEvent> pitchSlideEvents_;
+  std::vector<double> trackPitchDelta_;  // semitones currently in force per plan track
   std::vector<VibratoState> vibratoStates_;  // indexed by plan track id
   // The plan's vibrato lane points, pre-converted to frames per track id (render-thread cursors advance them).
   std::vector<std::vector<std::uint64_t>> vibratoFrames_;
@@ -266,6 +276,7 @@ class SdspEngine {
   std::size_t nextNoteOn_ = 0;
   std::size_t nextNoteOff_ = 0;
   std::size_t nextControl_ = 0;
+  std::size_t nextPitchSlide_ = 0;
   std::uint64_t renderedFrames_ = 0;
   chip::SnesEcho echo_{};
   chip::snes::SdspNoise noise_{};

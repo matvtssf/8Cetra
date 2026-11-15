@@ -1952,6 +1952,9 @@ class MainWindow : public QMainWindow {
       const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
       unsigned sampleRate);
   [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
+  // Push the loaded import's own instrument/sample model into the pane when it has one (GC/Wii, N64, IT);
+  // otherwise build the bank-derived model. Centralised so a later refresh cannot put the FF7 catalogue back.
+  void applyInstrumentPaneModel();
   [[nodiscard]] bool startGcPreviewEngine(const akseq::play::HubSchedule& plan,
                                           std::shared_ptr<const akseq::play::GcNativeMaterial> material,
                                           const std::string& label, unsigned sampleRate);

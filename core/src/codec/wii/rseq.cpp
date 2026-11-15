@@ -518,6 +518,7 @@ std::uint8_t operandCount(std::uint8_t opcode) noexcept {
     case 0xD1: return 1;  // ADSR decay
     case 0xD2: return 1;  // ADSR sustain
     case 0xD3: return 1;  // ADSR release
+    case 0xD4: return 0;  // loop-start marker (SSEQ/RSEQ: no operand; the loop end is 0xFC)
     case 0xD5: return 1;
     case 0xFC: return 0;  // loop end marker (FF4 Wii)
     case 0xE1: return 2;  // tempo u16 big-endian BPM
@@ -556,6 +557,7 @@ std::string_view opcodeName(std::uint8_t opcode) noexcept {
     case 0xD1: return "decay";
     case 0xD2: return "sustain";
     case 0xD3: return "release";
+    case 0xD4: return "loopStart";
     case 0xD5: return "param-D5";
     case 0xFC: return "loopEnd";
     case 0xE1: return "tempo";

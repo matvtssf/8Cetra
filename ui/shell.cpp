@@ -12680,7 +12680,7 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
                                 : std::shared_ptr<const akseq::play::AkaoBank>();
       std::string ignored;
       playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
-      if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+      if (instruments_ != nullptr) applyInstrumentPaneModel();
       applyMixer();
       applyMuteSolo();
     }
@@ -12765,7 +12765,7 @@ void MainWindow::onDriverChange(const QString& driverId) {
       // is freed with it. `rebuildInstrumentModelFromTargetManifest` below reads that pointer, which ASan
       // reported on 2026-10-18 as a heap-use-after-free (vector<AkaoArticulation>::size on freed memory).
       // Re-pointing the panel here closes the window between the load and `refreshFromModel`'s own setBank.
-      if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+      if (instruments_ != nullptr) applyInstrumentPaneModel();
       applyMixer();
       applyMuteSolo();
     }
@@ -21833,6 +21833,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
 
   refreshEditActions();
   refreshFromModel();
+  applyInstrumentPaneModel();
   refreshEffectRack();
   refreshSongListPane();
   updateLoadedState();
@@ -27616,7 +27617,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the same heap-use-after-free
   // ASan found in `onDriverChange`): the load above replaces the Player and frees the previous bank, and the
   // panel's `AkaoBank*` would otherwise dangle until `refreshFromModel` reaches its own `setBank`.
-  if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+  if (instruments_ != nullptr) applyInstrumentPaneModel();
   applyMixer();
   applyMuteSolo();
   targetBankMapApplied_ = true;
@@ -28146,7 +28147,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   }
   // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the heap-use-after-free ASan
   // found on 2026-10-18): the load above replaces the Player and frees the previous bank.
-  if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+  if (instruments_ != nullptr) applyInstrumentPaneModel();
   applyMixer();
   applyMuteSolo();
   convertedSourceBank_ = playback_.sharedBank();
@@ -30508,7 +30509,7 @@ void MainWindow::refreshFromModel() {
 
   // The instrument model is built from the BANK, which the Player parsed — so this is where the
   // samples side of the model gets its hardware numbers. names.json was already folded in at load.
-  instruments_->setBank(playback_.bank(), instrumentNames_);
+  applyInstrumentPaneModel();
 
   // AN FF8/FF9/NDS SOURCE INSTRUMENT SET BELONGS TO THE SONG THAT CARRIED IT. Cleared at the one place
   // every load path ends, so opening an FF7 song after an FF8 import cannot leave the tab describing the
@@ -32884,9 +32885,23 @@ void MainWindow::refreshHexLiveSpans(std::int32_t tick) {
 // `InstrumentPanel::bankCarriesNames` read `vector<AkaoArticulation>::size` of memory freed by
 // `Player::~Player` inside `applyModelChange`'s own load. The freed pointer only CRASHED on the NEXT song load,
 // which is why an edit looked harmless until it was followed by opening a file.
+void MainWindow::applyInstrumentPaneModel() {
+  if (instruments_ == nullptr) return;
+  // A SOURCE BANK'S OWN MODEL WINS. GC/Wii (and N64/IT) imports carry samples and instruments the Akao bank
+  // cannot describe; `setBank` on their empty fallback bank was what put the FF7 catalogue and "0 samples" in
+  // front of the user. The model is already built by the driver from the source's hub graph.
+  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
+    const QString heading = driverId_ == "gc" ? QStringLiteral("GameCube / Wii source bank")
+                                               : QStringLiteral("Imported source bank");
+    instruments_->setSourceModel(*importedInstrumentModel_, heading);
+    return;
+  }
+  instruments_->setBank(playback_.bank(), instrumentNames_);
+}
+
 void MainWindow::syncInstrumentPanelBank() {
   if (instruments_ == nullptr) return;
-  instruments_->setBank(playback_.bank(), instrumentNames_);
+  applyInstrumentPaneModel();
 }
 
 void MainWindow::refreshModelViewsForEdit() {
