@@ -651,7 +651,7 @@ open.folder.desc = フォルダを開きます。その中の対応ファイル�
 #. この文が Song Info パンやドライバレジストリと食い違うことはない。末尾の一文はユーザー自身の言葉。
 #. PlayStation 2 の行は FINAL FANTASY X（ユーザー指示 2026-10-24「FFX を動作確認済みゲームに追加」）。SPU2 は
 #. 独自ドライバを持つ2つ目の PlayStation 系チップなので、PlayStation (SPU) にまとめず独立した系統として明記する。
-open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.psf2 / .minipsf2、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。 ゲームキューブ / Wii (JAudio): {gc}
+open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.psf2 / .minipsf2、.2sf / .mini2sf、.gcset と ゲームキューブ ISO/GCM/RVZ ディスクイメージ (JAudio)、プレイステーションディスクイメージ (.iso / .bin / .cue / .img: FF7 AKAO と TOSE SNTp は開けます。開けないディスクは --disc-streams が収録ストリームを一覧します)、.wad (WiiWare コンテナ。音声を検査して名前を表示)。\n\n同系のドライバを使う他のゲームでも動く可能性があります。
 open.driver_status.title = ドライバーステータス
 open.driver_status.hint = ドライバーステータスレポートを表示
 #. 1ファイルだけ・このビルドが読める種類ならどれでも。1枚のカードが従来の FC/NES、SFC/SNES、ファイルの
@@ -1154,7 +1154,7 @@ songlist.count.effects = コレクション内に {count} 個の効果音
 # ---- ISO sources (docs/124) ----
 status.iso.scanning = ディスクイメージを読み込み中: {file}
 status.iso.loaded = {title}: {file} から {songs} 曲、{effects} 個の効果音
-status.iso.unsupported = このディスクイメージは、このビルドが読めるプレイステーションディスクではありません (ファイナルファンタジーVII AKAO、またはクロノ・トリガーPSXなどのTOSE SNTp作品): {detail}
+status.iso.unsupported = このディスクイメージは、このビルドが開けるプレイステーションディスクではありません (ファイナルファンタジーVII AKAO、またはクロノ・トリガーPSXなどのTOSE SNTp作品): {detail} 開けないプレイステーションディスクの場合、「8Cetra --disc-streams <file>」で、収録されている音楽・効果音ストリーム (AKAO V1_0/V3.x、Sony SEQ+VAB、TOSE SNTp) を一覧できます。
 io.filter.isoImage = プレイステーションディスクイメージ (*.iso *.bin *.cue *.img)
 io.filter.gcSet = ゲームキューブ JAudio セット (*.gcset)
 io.filter.gcBms = GAMECUBE JAUDIO シーケンス (*.bms)

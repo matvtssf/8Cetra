@@ -206,6 +206,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [144](144-ffx-ps2-support.md) / [157](157-open-consolidation.md) | FFX support execution; One Open consolidation |
 | [145](145-flat-knobs-svg-icons-and-maestro-background.md) / [147](147-lfo-scope-performance-and-thinned-measure-numbers.md) / [151](151-sidebar-view-icons-and-white-active-tab.md) | Flat knobs + SVG icons; LFO scope paint perf; sidebar view icons |
 | [179](179-lufia-snes-audio-drivers.md) | Lufia 1 (`SFC`) & Lufia II (`S2C`) SNES audio drivers — triangulated command-set research |
+| [201](201-psx-disc-stream-detection.md) | PlayStation disc stream detection: any disc's AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams, the FF7 LZSS carrier fix, `--disc-streams` (2026-11-15) |
 
 ## Unnumbered
 | Doc | What it is |

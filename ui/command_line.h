@@ -151,6 +151,11 @@ struct CommandLineOptions {
   QCommandLineOption isoOption{QStringLiteral("uninitialised")};
   QCommandLineOption isoSongOption{QStringLiteral("uninitialised")};
   QCommandLineOption isoSfxOption{QStringLiteral("uninitialised")};
+  // THE DISC STREAM SURVEY, WITHOUT THE WINDOW (2026-11-15, docs/201). Prints what an image carries for
+  // every family this build can recognise -- AKAO V1_0 / V3.x, Sony SEQ+VAB, TOSE SNTp -- over the ISO9660
+  // files AND the user-data space outside them, then exits. It is the answer to "will my PlayStation ISO
+  // work?" for a disc the router cannot open: the scan names what is there instead of refusing silently.
+  QCommandLineOption discStreamsOption{QStringLiteral("uninitialised")};
   // THE SOUND-EFFECT ROWS OF THE CARTRIDGE SOURCES, drivable without a mouse: with `--nes-rom N`,
   // `--nes-sfx K` opens effect K; with `--rom`, `--snes-sfx K` opens effect K. They exist so the new
   // tab's decode path is reachable by a check, not only by a click.

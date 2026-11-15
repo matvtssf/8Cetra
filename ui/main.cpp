@@ -8,6 +8,7 @@
 #include "io_dialogs.h"  // songPath: a CLI path argument is a QString, and path() must not narrow it
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
+#include "akseq/codec/psx/disc_streams.h"  // --disc-streams: the survey, before the window exists
 #include "akseq/loc/loc.h"
 #include "mcp/akseq_debug_seams.h"
 #include "mcp/akseq_mcp.h"
@@ -182,6 +183,43 @@ int main(int argc, char** argv) {
       dir = parent;
     }
     akseq::config::setInstrumentCatalogSearchDirs(std::move(catalogDirs));
+  }
+
+  // ---- THE DISC STREAM SURVEY (2026-11-15, docs/201), BEFORE THE WINDOW EXISTS ----------------------
+  //
+  // The answer to "will my PlayStation ISO work?" for a disc the `--iso` router cannot open: scan the image
+  // for every family signature this build knows (the ISO9660 files AND the data outside them) and print
+  // what is there. It runs before `MainWindow` for the same reason the update check does: a support run
+  // must get a deterministic textual answer without a GUI, and the survey is core code with no state.
+  // Exit codes: 0 = the image was read (even with zero streams; the detail says what was walked),
+  // 1 = the image itself could not be read (not ISO9660, unreadable extent).
+  if (parser.isSet(opts.discStreamsOption)) {
+    const std::string shownPath = parser.value(opts.discStreamsOption).toStdString();
+    auto scanned =
+        akseq::codec::psx::scanDiscStreams(akseq::ui::songPath(parser.value(opts.discStreamsOption)));
+    if (!scanned.ok()) {
+      std::fprintf(stderr, "disc-streams: %s: %s\n",
+                   akseq::base::codeName(scanned.error.code), scanned.error.detail.c_str());
+      return 1;
+    }
+    const auto hex = [](std::uint64_t value) {
+      char buffer[24];
+      std::snprintf(buffer, sizeof(buffer), "0x%llX", static_cast<unsigned long long>(value));
+      return std::string(buffer);
+    };
+    std::printf("disc-streams: %s\n", shownPath.c_str());
+    std::printf("detail: %s\n", scanned.value.detail.c_str());
+    for (const auto& stream : scanned.value.streams) {
+      const std::string where = (stream.carrier.empty() ? std::string("raw ") : stream.carrier + " ") +
+                                "+" + hex(stream.offset) + " (" + hex(stream.bytes) + " bytes)";
+      std::printf("  %-6s %-9s %-28s %s\n", stream.playable ? "play" : "detect",
+                  akseq::codec::psx::discStreamFamilyId(stream.family), stream.label.c_str(),
+                  where.c_str());
+      if (!stream.note.empty()) std::printf("         note: %s\n", stream.note.c_str());
+    }
+    std::printf("%zu stream(s)\n", scanned.value.streams.size());
+    std::fflush(stdout);
+    return 0;
   }
 
   akseq::ui::MainWindow window;

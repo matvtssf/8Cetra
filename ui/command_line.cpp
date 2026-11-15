@@ -543,6 +543,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("With --iso, open the Nth sound-effect row."),
       QStringLiteral("n"));
   parser.addOption(opts.isoSfxOption);
+  opts.discStreamsOption = QCommandLineOption(
+      QStringLiteral("disc-streams"),
+      QStringLiteral("Scan a PlayStation disc image for music and sound-effect streams of every family "
+                     "this build recognises (AKAO V1_0/V3.x, Sony SEQ+VAB, TOSE SNTp), over the ISO9660 "
+                     "files AND the data outside them, print what is found, and exit. Works on a disc the "
+                     "--iso route cannot open, and says what it carries instead of refusing."),
+      QStringLiteral("path"));
+  parser.addOption(opts.discStreamsOption);
   opts.nesSfxOption = QCommandLineOption(
       QStringLiteral("nes-sfx"),
       QStringLiteral("With --nes-rom, open the Nth sound effect from the Sound Effects tab."),

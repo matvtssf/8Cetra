@@ -35,7 +35,7 @@ PS1, PS2, NDS and tracker format listed. Each family's own reference document is
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears), MIDI, Impulse Tracker, byte-exact round-trip |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PlayStation disc images (ISO9660 `.iso`/`.bin`/`.cue`/`.img`: FF7 AKAO and TOSE SNTp discs open, and AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams are detected on any disc), N64 Audioseq/MML (`.n64` ROM, `.miniusf`/USF set), GameCube/Wii JAudio (GameCube discs: `.gcset`, extracted tree, ISO/GCM/RVZ), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears), MIDI, Impulse Tracker, byte-exact round-trip |
 | **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, N64 from a ROM or a USF set, GameCube/Wii from an extracted tree, a `.gcset` or a disc image, plus the formats under **Read** |
 | **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
@@ -79,8 +79,13 @@ whichever folder you last opened. If your files live elsewhere, launch the app a
 
 Other games' files are opened the same way, from the **Folder...** picker or the command line:
 SNES ROMs (`.smc`) and `.spc` snapshots, NES ROMs, the FF8/FF9 PSF sets, N64 ROMs and
-`.miniusf`/USF sets, a GameCube/Wii extracted tree, a `.gcset` or ISO/GCM/RVZ image, NDS 2SF sets,
-and IT modules. None of that data is distributed here either.
+`.miniusf`/USF sets, a GameCube/Wii extracted tree, a `.gcset` or ISO/GCM/RVZ image, PlayStation
+disc images, NDS 2SF sets, and IT modules. None of that data is distributed here either.
+
+A PlayStation disc the build cannot open is not a dead end: `8Cetra --disc-streams <image>` scans
+the whole image (the ISO9660 files and the data outside them) and prints every music and sound
+stream it carries — AKAO V1_0/V3.x, Sony SEQ+VAB, TOSE SNTp — with its family, offset and whether
+a decode path with an instrument bank exists.
 
 Tests that need fixtures **skip loudly** when they are absent, and a skipped test is never
 reported as a pass.

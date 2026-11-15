@@ -808,7 +808,7 @@ open.folder.desc = Open a folder; the collection is the supported files inside i
 #. THE PLAYSTATION 2 ROW IS FINAL FANTASY X (the user, 2026-10-24: "add FFX as a tested game"). The SPU2 is a
 #. second PlayStation-class chip with its own driver, so it is named as its own hardware family instead of being
 #. folded into PlayStation (SPU): the tooltip has to say what was actually tested.
-open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf, .gcset and GameCube ISO/GCM/RVZ disc images (JAudio), .wad (WiiWare container; its audio is inspected and named).\n\nMore games that use a similar driver may also open.
+open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nGameCube / Wii (JAudio): {gc}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf, .gcset and GameCube ISO/GCM/RVZ disc images (JAudio), PlayStation disc images (.iso / .bin / .cue / .img: FF7 AKAO and TOSE SNTp discs open; a disc this build cannot open is listed by --disc-streams), .wad (WiiWare container; its audio is inspected and named).\n\nMore games that use a similar driver may also open.
 open.driver_status.title = Driver Status
 open.driver_status.hint = Show driver status reports
 #. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
@@ -1379,7 +1379,7 @@ songlist.count.effects = {count} sound effects in collection
 # ---- ISO sources (docs/124): the disc scan's progress and the load that follows it ----
 status.iso.scanning = Reading the disc image: {file}
 status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
-status.iso.unsupported = This disc image is not a disc this build can read (PlayStation: Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX; GameCube/Wii: JAudio .baa/.aw audio): {detail}
+status.iso.unsupported = This disc image is not one this build can open (PlayStation: Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX; GameCube/Wii: JAudio .baa/.aw audio): {detail} For a PlayStation disc, "8Cetra --disc-streams <file>" lists every music and sound stream it carries (AKAO V1_0/V3.x, Sony SEQ+VAB, TOSE SNTp).
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 io.filter.gcSet = GameCube JAudio Sets (*.gcset)
 io.filter.gcBms = GAMECUBE JAUDIO SEQUENCE (*.bms)
