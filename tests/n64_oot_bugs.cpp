@@ -565,19 +565,22 @@ void runLoopSeam(const Fixture& fixture) {
     if (!imported.ok()) continue;
     const n64::N64Import& result = imported.value;
     std::string seamLine;
+    std::string loopPointLine;
     std::size_t loopLines = 0;
     for (const std::string& line : result.stats.diagnostics) {
       if (line.find("loop") != std::string::npos) {
         ++loopLines;
         if (loopLines <= 3) std::printf("    diag: %s\n", line.c_str());
       }
+      if (line.find("loop points:") != std::string::npos) loopPointLine = line;
+      if (line.find("loop points:") != std::string::npos) loopPointLine = line;
       if (line.find("loop seam:") != std::string::npos) {
         seamLine = line;
-        break;
       }
     }
     if (seamLine.empty()) std::printf("    (%zu diagnostic line(s) mention 'loop')\n", loopLines);
     std::printf("  %s: %s\n", song.title, seamLine.empty() ? "(no looped row measured)" : seamLine.c_str());
+    if (!loopPointLine.empty()) std::printf("    %s\n", loopPointLine.c_str());
     // HOW MANY ROWS LOOP AT ALL: a percussion-only bank (Goron City) is all one-shots, so there is no seam to
     // measure and the absence of the line is the honest answer there.
     std::size_t loopedUses = 0;
@@ -585,6 +588,10 @@ void runLoopSeam(const Fixture& fixture) {
       if (row.looped) ++loopedUses;
     }
     std::printf("    %zu looped use row(s) of %zu\n", loopedUses, result.samples.size());
+    // THE LOOP POINTS, PINNED AS A MEASUREMENT (docs/200 §200.4): the line must exist whenever rows loop, so the
+    // shift between the source's `AdpcmLoop.start` and the encoded loop start stays visible in the shipping report.
+    check(!loopPointLine.empty() || loopedUses == 0,
+          std::string(song.title) + ": the bank report carries the loop-point measurement when rows loop");
     check(!seamLine.empty() || loopedUses == 0,
           std::string(song.title) + ": the bank report carries the loop-seam measurement when rows loop");
     // THE CLICK LAW, PINNED (docs/200 §200.4). Before the seam crossfade in the primary loop-planning rung these

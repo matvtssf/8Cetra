@@ -393,6 +393,13 @@ struct N64BankBuild {
   // The same wrap step on the RAW VADPCM decode, before any resampling or encoding: if this is already large the
   // material jumps (or our decode of its loop does); if it is small, the transcode adds the click.
   double worstRawSeamRatio = 0.0;
+  // THE LOOP POINTS, MEASURED (docs/200 §200.4): how far the ENCODED loop start moved from the source's own
+  // `AdpcmLoop.start`, in source samples. The hardware never moves a loop point (it reseeds the ADPCM state at the
+  // recorded address); a transcode that does shifts the waveform phase at the wrap. <= one 28-sample block is a
+  // grid snap; more is a moved loop.
+  int loopPointRows = 0;
+  int loopPointShiftedRows = 0;
+  std::size_t worstLoopStartShift = 0;
   int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
   int loopExtendedSamples = 0;      // looped rows that needed body copies
   // THE LOOP-PLAN FALLBACK LADDER (docs/167 §167.5.5): the exact grid is the default, the block-grid snap is

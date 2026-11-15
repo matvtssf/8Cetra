@@ -1308,6 +1308,11 @@ struct EncodedRow {
   // 0 = not measured (a one-shot row); see the measurement in encodeRow for why this is the audible click.
   bool seamMeasured = false;
   double seamStepRatio = 0.0;
+  // THE LOOP POINT THIS ROW ACTUALLY ENCODED, in source samples (the plan's startSource), next to the source's own
+  // `AdpcmLoop.start`. A shift is the loop point MOVING, which the hardware never does (it reseeds the ADPCM state
+  // at the recorded address) - the measurement docs/200 §200.4 records per song.
+  std::size_t loopStartSource = 0;
+  std::size_t sourceLoopStart = 0;
   // The same metric on the encoder's INPUT (the resampled source PCM): the source's own wrap step. A large
   // input seam means the material itself jumps; a small one with a large `seamStepRatio` is the encoder's.
   double inputSeamStepRatio = 0.0;
@@ -1608,6 +1613,8 @@ constexpr double kQualityBandLog2 = 0.1375;
       out.blocks = encoded.blocks;
       out.loopBlock = encoded.loopBlock;
       out.looped = true;
+      out.loopStartSource = plan.startSource;
+      out.sourceLoopStart = static_cast<std::size_t>(loopStart);
       out.rateHz = static_cast<int>(std::lround(plan.rate));
       out.pcmSamples = static_cast<std::uint32_t>(plan.outputSamples);
       const double idealLoopSamples =
@@ -1727,6 +1734,9 @@ constexpr double kQualityBandLog2 = 0.1375;
         snapped.loopBlock = encoded.loopBlock;
         snapped.looped = true;
         snapped.loopFitted = true;
+        snapped.sourceLoopStart = static_cast<std::size_t>(std::max<std::int64_t>(0, loopStartSource));
+        snapped.loopStartSource = static_cast<std::size_t>(std::llround(
+            static_cast<double>(startOut) * sourceRate / (targetRate > 0.0 ? targetRate : sourceRate)));
         snapped.rateHz = static_cast<int>(std::lround(targetRate));
         snapped.pcmSamples = static_cast<std::uint32_t>(input.size());
         const double idealLoop =
@@ -2524,6 +2534,14 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
       build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
       build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      if (slot.encoded.looped) {
+        ++build.loopPointRows;
+        const std::size_t shift = slot.encoded.loopStartSource > slot.encoded.sourceLoopStart
+                                      ? slot.encoded.loopStartSource - slot.encoded.sourceLoopStart
+                                      : slot.encoded.sourceLoopStart - slot.encoded.loopStartSource;
+        build.worstLoopStartShift = std::max(build.worstLoopStartShift, shift);
+        if (shift > 28u) ++build.loopPointShiftedRows;
+      }
 
       if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
     }
@@ -2706,6 +2724,14 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
          << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
             "engine resets its predictor there; docs/200 §200.5)";
     build.diagnostics.push_back(seam.str());
+    if (build.loopPointRows > 0) {
+      std::ostringstream points;
+      points << "loop points: worst " << build.worstLoopStartShift << " source sample(s) of start shift over "
+             << build.loopPointRows << " looped row(s), " << build.loopPointShiftedRows
+             << " moved by more than one 28-sample block (the hardware never moves a loop point: it reseeds the "
+                "ADPCM state at the recorded address; docs/200 §200.4)";
+      build.diagnostics.push_back(points.str());
+    }
   }
   {
     std::map<std::string, int> loopDropReasons;
@@ -4304,6 +4330,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
       build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
       build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      if (slot.encoded.looped) {
+        ++build.loopPointRows;
+        const std::size_t shift = slot.encoded.loopStartSource > slot.encoded.sourceLoopStart
+                                      ? slot.encoded.loopStartSource - slot.encoded.sourceLoopStart
+                                      : slot.encoded.sourceLoopStart - slot.encoded.loopStartSource;
+        build.worstLoopStartShift = std::max(build.worstLoopStartShift, shift);
+        if (shift > 28u) ++build.loopPointShiftedRows;
+      }
       build.worstRawSeamRatio = std::max(build.worstRawSeamRatio, slot.rawSeamStepRatio);
       if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
     }
@@ -4485,6 +4519,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
          << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
             "engine resets its predictor there; docs/200 §200.5)";
     build.diagnostics.push_back(seam.str());
+    if (build.loopPointRows > 0) {
+      std::ostringstream points;
+      points << "loop points: worst " << build.worstLoopStartShift << " source sample(s) of start shift over "
+             << build.loopPointRows << " looped row(s), " << build.loopPointShiftedRows
+             << " moved by more than one 28-sample block (the hardware never moves a loop point: it reseeds the "
+                "ADPCM state at the recorded address; docs/200 §200.4)";
+      build.diagnostics.push_back(points.str());
+    }
   }
   {
     std::map<std::string, int> loopDropReasons;

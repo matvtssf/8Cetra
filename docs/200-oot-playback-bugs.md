@@ -200,6 +200,35 @@ The check reads the report's own numbers and requires the worst seam to be insid
 crossfade fails it (the values above 3x are what it would print). The OoT PCM checksum pin in `n64_playback` is
 re-pinned for the same reason: the encoded bytes change by design.
 
+**The loop POINTS, measured (2026-11-15, from the user: "the sample crossfade - I'm not sure the N64 did that").**
+It did not: the engine reseeds the ADPCM predictor state at the *recorded* loop address (the record's 16-entry
+`state` vector exists for exactly that), so it never needs a crossfade and never moves a loop point. The bank now
+reports how far our encode moved it - the star of `EncodedRow::loopStartSource` against the source's
+`AdpcmLoop.start`:
+
+| song | looped rows | rows moved > 1 block | worst shift |
+|---|---|---|---|
+| 12 Inside the Deku Tree | 9 | 9 | **16,375** samples |
+| 42 Inside Jabu-Jabu's Belly | 10 | 9 | 2,317 |
+| 69 Spirit Temple | 59 | 56 | 4,686 |
+| 30 Kakariko Village | 49 | 49 | 4,006 |
+| 36 Dodongo's Cavern | 23 | 0 | 22 (grid snap only) |
+| 40 Great Fairy's Fountain | 70 | 70 | 5,598 |
+
+The cause is the exact-period planner: it places the loop start on a period boundary chosen for the geometry, which
+moves the loop by WHOLE PERIODS. That is harmless when the measured period is right and the material is periodic
+(the loop sounds the same from a different phase), and it is wrong when the period estimate is not - which is when
+the wrap jumps, which is what the crossfade then hides. So the crossfade stays as the safety net, and the open
+question is now precise and measurable: **the per-row period confidence**, not the seam. Refusing every shifted plan
+was tried and reverted in the same round because it also refuses the exact-period placement that fixed the
++300-cent Title Theme loop-length defect; the rule has to be "keep the source's point only when the period is not
+trustworthy", and `measureLoopPeriodSource`'s correlation is the number to gate on.
+
+The oracle side now measures the same thing: the `usf-oracle` MCP server gained `usf.samples`, which reads the
+RDRAM after a render and decodes the loop records/state the RSP's loop command addressed (start/end/count/frames,
+loop length in samples and seconds, and the 16-entry predictor state the engine reloads). Its first use showed
+those addresses point at the *state blocks* the ucode copies at the loop - the direct evidence that the source
+reseeds rather than blending.
 **One incidental contract fix on the way.** The crossfade work surfaced that the round's pan law had made
 `panweight` state a pan by itself: a sequence with only a panweight emitted an invented centre-pan `0xAA`
 (`n64_import`'s "a dropped class emits no event (no invented pan)" caught it). A panweight now updates the

@@ -1120,7 +1120,7 @@ int main() {
           "bank model:", "uses:", "samples:", "loops:", "stored rates:", "encoder:", "envelopes:",
           "tuning:", "ARAM:"};
       const std::vector<std::string> optionalPrefixes{"loop fallback:", "loop dropped:",
-                                                      "loop seam:"};  // docs/200 §200.4, measured per row
+                                                      "loop seam:", "loop points:"};  // docs/200 §200.4, measured per row
       std::size_t requiredIndex = 0;
       bool reportOk = true;
       for (const std::string& line : build.diagnostics) {
