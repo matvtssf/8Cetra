@@ -322,8 +322,10 @@ fixture-gated half of `tests/mm9_import.cpp` (`AKSEQ_WIISHOP_APP_DIR`) pins all 
 document stays on the 11/11 pair; without the variable the test still SKIPs (exit 3).
 
 Reverb: neither the RBNK InstParam (0x30 bytes: wave, ADSR, note-off type, key, volume/pan, pitch, three ruint
-table refs) nor `SEQ_4` (params C0/C1/C4/C7) carries an FX send, and the reference has no reverb send either, so
-the dry renderer stays named rather than guessed.
+table refs) nor `SEQ_4` (params C0/C1/C4/C7) carries an FX send, and the reference has no reverb send either.
+The shared GC/Wii engine now runs a NAMED clean-room AUX room on the AX bus (docs/194 §194.13): the Wii target
+inherits it, with the same honest label ("clean-room stand-in; the game's AXFX parameters are not in the
+archive") and the source's send lanes honoured where a source states them.
 
 ### Package 8ff95401 (Wii Shop Channel bank/archive selection, 2026-11-14)
 
@@ -419,8 +421,9 @@ pins it. The JAS2 time law for the *other* byte values is still not measured —
 The SF2's preset zone also carries generator 16 = 700. Under the standard SF2 numbering that is
 `reverbEffectsSend` = 70%; this file's numbering is non-standard (sampleID at 53 instead of 52, root key at 58), so
 it could be the chorus send. It is the same constant on all 12 presets, so it reads as a converter default rather
-than a value read from the game; it is **not** used as a reverb source parameter, and the renderer stays dry with
-the reason named.
+than a value read from the game; it is **not** used as a reverb source parameter. The renderer's reverb is the
+clean-room AX AUX room stand-in of docs/194 §194.13 (named in the engine report and Song Info), not that
+constant.
 
 ### What is still different / not verified
 

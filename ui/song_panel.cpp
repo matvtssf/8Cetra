@@ -1172,11 +1172,12 @@ void SongPanel::refresh() {
   // from. The Player configures the SPU2 from the TARGET (`useSpu2Reverb`, keyed on the playback
   // target id), so the card keys on the same id.
   if (facts_.currentDriverId == QStringLiteral("gc")) {
-    // THE GAMECUBE DSP REVERB IS DECLARED, NOT BUILT (the engine's own report says "plays DRY"; the AX room
-    // table is unmeasured, docs/195). Before this branch a GC session fell into the PlayStation preset branch
-    // below and the card read "Global SPU Hardware Reverb" - the user's 2026-11-14 "this is not a PS1 SPU
-    // decoder ... all output drivers should have that template fixed". The control is disabled because the
-    // build has no GC reverb unit for a preset to reach, and the card says exactly that.
+    // THE GAMECUBE DSP REVERB IS THE ENGINE'S CLEAN-ROOM AUX ROOM (docs/194 §194.13). AX has no reverb of its own:
+    // the game mixes an AUX bus and supplies the effect's parameters at runtime, which are not in the archive, so
+    // the engine runs a NAMED clean-room stand-in room and the card says exactly that. The control stays disabled
+    // because there is no game preset to choose; the card must not read "declared but unmeasured" any more, since
+    // the effect now exists (before this branch a GC session fell into the PlayStation preset branch and the card
+    // read "Global SPU Hardware Reverb" - the user's 2026-11-14 report).
     reverbButton_->setEnabled(false);
     reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.gcMirror")));
     reverbDelayVal_->setText(QStringLiteral("—"));

@@ -8,10 +8,11 @@
 //
 // HONEST LIMITS, each in the report rather than faked: the JAS envelope is carried as the hub's seconds-based
 // ADSR lane (fitted from the bank's volume oscillator; a bank that states none gets the documented default), the
-// Pitch/Pan/FX oscillators are not sounded (their width/vertex unit is unmeasured), the AX reverb room table is
-// unmeasured, so playback is DRY (`PlaybackReverb::GcDspReverb` is declared, the unit is named not built); the
-// voice count (64) is the classic AX software model, not a measured hardware number (docs/195 §10), and the VU
-// strip still publishes eight slots until the meters widen.
+// Pitch/Pan/FX oscillators are not sounded (their width/vertex unit is unmeasured), the AX AUX reverb is a
+// CLEAN-ROOM stand-in room (the game's AXFX parameters are not in the archive; the AX bus layering is read from
+// the mh3-wii native-audio documentation as behaviour only, docs/194 §194.13), the voice count (64) is the
+// classic AX software model, not a measured hardware number (docs/195 §10), and the VU strip still publishes
+// eight slots until the meters widen.
 //
 // The renderer interface is the one every engine uses (docs/189 P1), so Playback does not grow a second audio
 // path for it: it is installed in the same native-engine slot as the S-DSP/N64/SPU2 renderers.
@@ -36,11 +37,23 @@ struct GcDspEngineConfig {
   // THE CLASSIC AX SOFTWARE MODEL, not a measured hardware count (docs/195 §10 keeps the AX number unmeasured).
   int maxVoices = 64;
   std::shared_ptr<const GcNativeMaterial> material;
+  // THE AX AUX BUS (docs/194 §194.13, 2026-11-14). AX mixes a dry voice sum and an AUX bus whose effect the game
+  // supplies at runtime; this engine renders a CLEAN-ROOM room on that bus. `auxReverb` off keeps the previous
+  // dry renderer (the A/B and the tests' silent-tail check use it). `auxSend` is the stand-in send level for a
+  // source that states none (kakariko and the Wii Shop documents state no reverb-send events), and is NAMED as a
+  // stand-in in the engine report, never presented as the game's own value.
+  bool auxReverb = true;
+  double auxSend = 0.25;
 };
+
+class GcAuxRoom;
 
 class GcDspRenderer final : public Renderer {
  public:
   explicit GcDspRenderer(const GcDspEngineConfig& config);
+  // OUT OF LINE: the AUX room is forward-declared here and complete only in the implementation, so the
+  // unique_ptr's deleter is instantiated there (a header-inline destructor would need the full type).
+  ~GcDspRenderer() override;
 
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
@@ -63,6 +76,14 @@ class GcDspRenderer final : public Renderer {
   GcDspEngineConfig config_{};
   SdspEngine engine_{};
   std::vector<std::string> report_;
+  // THE AUX BUS (docs/194 §194.13): the engine taps every voice BEFORE the main volume, the room runs on that
+  // send, and the return is added to the dry output at the main-volume gain. The buffers are members so a steady
+  // state block size never allocates in render().
+  std::unique_ptr<GcAuxRoom> auxRoom_;
+  std::vector<float> sendLeft_;
+  std::vector<float> sendRight_;
+  std::vector<float> wetLeft_;
+  std::vector<float> wetRight_;
 };
 
 }  // namespace akseq::play

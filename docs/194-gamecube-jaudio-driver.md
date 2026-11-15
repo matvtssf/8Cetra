@@ -955,5 +955,25 @@ explicitly.
    feature is an approximation by construction; the Song Info/engine report must say so, exactly as the dry
    renderer did before.
 
-The implementation itself follows in a later increment; this section records the reference, the clean-room
-rule and the plan.
+**Implemented (same day, this increment).** `GcDspRenderer` now runs the AUX bus and the room:
+
+- `GcDspEngineConfig::auxReverb` (default on) and `auxSend` (default 0.25; the named stand-in send for a source
+  that states none). `core/src/play/gc_engine.cpp` holds `GcAuxRoom`: 20 ms pre-delay, four damped comb filters
+  per side (29.7/37.1/41.1/43.7 ms, +1.5 ms on the right), two allpasses per side, feedback 0.72, damping 0.25,
+  wet gain 0.40.
+- `render()` calls the engine's `renderWithSend` (the tap is the voice sum BEFORE the main volume), runs the room
+  on that send, and adds the return at the main-volume gain (0.5) times `auxSend`; the sum saturates at ±1 as
+  before. `auxReverb=false` takes the exact previous dry path.
+- The room is deterministic, is cleared by `reset()`, and the engine report says
+  `GC AX AUX reverb: clean-room stand-in room (pre-delay, damped combs, allpasses; the game's AXFX parameters are
+  not in the archive, docs/194 §194.13) at send 0.250000`. The Song Info card's GC reverb row now reads
+  `GC AX AUX room (clean-room stand-in)` / `clean-room AX AUX room stand-in; the game's AXFX parameters are not in
+  the archive` (en+ja).
+- Tests (`tests/gc_engine.cpp`): the AUX-room render rings after the last note (tail RMS > 1e-5 in the 1.6-1.8 s
+  window), two room renders are identical, and `auxReverb=false` is silent in that window. The existing mute/solo
+  checks stay exact because `reset()` clears the room; the N64/SNES targets are untouched (the send-bus weighting
+  was NOT added to `SdspEngine`, so their paths are byte-for-byte what they were).
+
+**The honest limit is unchanged in kind:** the room's parameters are a named stand-in, not the game's AXFX preset,
+and both the engine report and the Song Info card say so. Fitting the room to a reference recording (or measuring
+a game's runtime parameters) is the next fidelity step, not a claim of this one.

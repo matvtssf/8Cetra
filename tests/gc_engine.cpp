@@ -261,6 +261,47 @@ int main() {
     check(rmsOf(13230, 441) < 0.01, "the quiet loop body is heard after the prefix (not instead of it)");
   }
 
+  // THE AX AUX ROOM (docs/194 §194.13). The engine taps every voice onto the AUX bus and the clean-room room's
+  // return rings after the last note; the same plan with `auxReverb = false` must be silent in the tail (the
+  // renderer's previous dry behaviour), and two renders of the room must be identical. The tail window is
+  // 1.6-1.8 s, after both example notes (0-1.0 s) and their 0.1 s release.
+  {
+    akseq::play::GcDspEngineConfig roomConfig;
+    roomConfig.sampleRate = 44100;
+    roomConfig.maxVoices = 8;
+    roomConfig.material = material;
+    roomConfig.auxReverb = true;
+    akseq::play::GcDspRenderer roomRenderer(roomConfig);
+    std::string roomError;
+    check(roomRenderer.configureFromPlan(schedule, &roomError), "the AUX room plan configures");
+    std::vector<float> roomLeft(110250, 0.0f);
+    std::vector<float> roomRight(110250, 0.0f);
+    roomRenderer.render(roomLeft.data(), roomRight.data(), roomLeft.size());
+    const auto rmsOf = [](const std::vector<float>& data, std::size_t first, std::size_t count) {
+      double sum = 0.0;
+      for (std::size_t i = first; i < first + count && i < data.size(); ++i) {
+        sum += static_cast<double>(data[i]) * data[i];
+      }
+      return std::sqrt(sum / static_cast<double>(count));
+    };
+    const double wetTail = rmsOf(roomLeft, 70560, 8820);
+    check(wetTail > 1e-5, "the AUX room rings after the last note (wet tail present)");
+    std::vector<float> roomLeft2(110250, 0.0f);
+    std::vector<float> roomRight2(110250, 0.0f);
+    roomRenderer.reset();
+    roomRenderer.render(roomLeft2.data(), roomRight2.data(), roomLeft2.size());
+    check(roomLeft == roomLeft2 && roomRight == roomRight2, "two AUX-room renders are identical");
+    akseq::play::GcDspEngineConfig dryConfig = roomConfig;
+    dryConfig.auxReverb = false;
+    akseq::play::GcDspRenderer dryRenderer(dryConfig);
+    std::string dryError;
+    check(dryRenderer.configureFromPlan(schedule, &dryError), "the dry plan configures");
+    std::vector<float> dryLeft(110250, 0.0f);
+    std::vector<float> dryRight(110250, 0.0f);
+    dryRenderer.render(dryLeft.data(), dryRight.data(), dryLeft.size());
+    check(rmsOf(dryLeft, 70560, 8820) < 1e-6, "with the AUX room disabled the tail is silent (dry path intact)");
+  }
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

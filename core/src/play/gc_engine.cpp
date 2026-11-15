@@ -1,9 +1,12 @@
 // Akao Sequencer — the GameCube DSP engine behind play::GcDspRenderer. See gc_engine.h for the contract and
-// the named limits (envelope law unmeasured, reverb dry, 64 voices as the classic AX software model).
+// the named limits (envelope law approximated, the AUX reverb is a clean-room stand-in, 64 voices as the classic AX
+// software model).
 
 #include "akseq/play/gc_engine.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <span>
 
 namespace akseq::play {
@@ -21,14 +24,151 @@ RendererStatus makeStatus(const SdspEngineStatus& engine) {
 
 }  // namespace
 
+// THE AX AUX ROOM (docs/194 §194.13, 2026-11-14). A CLEAN-ROOM feedback-delay reverb written from the published
+// behaviour of the GameCube/Wii audio stack: AX mixes a dry voice sum and an AUX bus, and the game runs the effect
+// on that bus with parameters IT supplies at runtime (the mh3-wii native-audio page documents the layering and the
+// port's own ReverbHi effect; no code from it or from any game is used here). The room is pre-delay + four damped
+// comb filters per side + two allpasses + a wet return; the numbers below are NAMED STAND-INS, not the game's
+// preset, and the engine report/Song Info say so. Deterministic: no randomness, no time-dependent state beyond the
+// sample history.
+class GcAuxRoom {
+ public:
+  // The published behaviour names pre-delay, decay/damping and a wet/dry mix; these are the stand-in values.
+  static constexpr double kPreDelayMs = 20.0;
+  static constexpr double kCombMs[4] = {29.7, 37.1, 41.1, 43.7};
+  static constexpr double kStereoSpreadMs = 1.5;
+  static constexpr double kAllpassMs[2] = {5.0, 1.7};
+  static constexpr double kCombFeedback = 0.72;
+  static constexpr double kCombDamping = 0.25;
+  static constexpr double kAllpassFeedback = 0.5;
+  static constexpr double kWetGain = 0.40;
+
+  void configure(double sampleRate) {
+    sampleRate_ = sampleRate;
+    preDelay_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(kPreDelayMs * sampleRate / 1000.0)));
+    preLeft_.assign(preDelay_, 0.0F);
+    preRight_.assign(preDelay_, 0.0F);
+    for (std::size_t i = 0; i < combLeft_.size(); ++i) {
+      combLeft_[i].configure(kCombMs[i] * sampleRate / 1000.0, kCombFeedback, kCombDamping);
+      combRight_[i].configure((kCombMs[i] + kStereoSpreadMs) * sampleRate / 1000.0, kCombFeedback, kCombDamping);
+    }
+    for (std::size_t i = 0; i < allpassLeft_.size(); ++i) {
+      allpassLeft_[i].configure((kAllpassMs[i]) * sampleRate / 1000.0, kAllpassFeedback);
+      allpassRight_[i].configure((kAllpassMs[i] + 0.4) * sampleRate / 1000.0, kAllpassFeedback);
+    }
+    reset();
+  }
+
+  void reset() noexcept {
+    std::fill(preLeft_.begin(), preLeft_.end(), 0.0F);
+    std::fill(preRight_.begin(), preRight_.end(), 0.0F);
+    preIndex_ = 0;
+    for (auto& comb : combLeft_) comb.reset();
+    for (auto& comb : combRight_) comb.reset();
+    for (auto& allpass : allpassLeft_) allpass.reset();
+    for (auto& allpass : allpassRight_) allpass.reset();
+  }
+
+  void process(const float* inLeft, const float* inRight, float* outLeft, float* outRight,
+               std::size_t frames) noexcept {
+    if (preDelay_ == 0 || preLeft_.size() != preDelay_) return;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+      preLeft_[preIndex_] = inLeft[frame];
+      preRight_[preIndex_] = inRight[frame];
+      const std::size_t read = (preIndex_ + 1) % preDelay_;
+      const double delayedLeft = preLeft_[read];
+      const double delayedRight = preRight_[read];
+      preIndex_ = read;
+      double wetLeft = 0.0;
+      double wetRight = 0.0;
+      for (std::size_t i = 0; i < combLeft_.size(); ++i) {
+        wetLeft += combLeft_[i].process(delayedLeft);
+        wetRight += combRight_[i].process(delayedRight);
+      }
+      wetLeft *= 0.25;
+      wetRight *= 0.25;
+      for (auto& allpass : allpassLeft_) wetLeft = allpass.process(wetLeft);
+      for (auto& allpass : allpassRight_) wetRight = allpass.process(wetRight);
+      outLeft[frame] = static_cast<float>(wetLeft * kWetGain);
+      outRight[frame] = static_cast<float>(wetRight * kWetGain);
+    }
+  }
+
+ private:
+  struct Comb {
+    std::vector<float> buffer;
+    std::size_t index = 0;
+    double feedback = 0.7;
+    double damping = 0.25;
+    double store = 0.0;
+    void configure(double samples, double feedbackIn, double dampingIn) {
+      buffer.assign(std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(samples))), 0.0F);
+      feedback = feedbackIn;
+      damping = dampingIn;
+      reset();
+    }
+    void reset() noexcept {
+      std::fill(buffer.begin(), buffer.end(), 0.0F);
+      index = 0;
+      store = 0.0;
+    }
+    double process(double input) noexcept {
+      const double output = buffer[index];
+      store = output * (1.0 - damping) + store * damping;
+      buffer[index] = static_cast<float>(input + store * feedback);
+      if (++index >= buffer.size()) index = 0;
+      return output;
+    }
+  };
+  struct Allpass {
+    std::vector<float> buffer;
+    std::size_t index = 0;
+    double feedback = 0.5;
+    void configure(double samples, double feedbackIn) {
+      buffer.assign(std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(samples))), 0.0F);
+      feedback = feedbackIn;
+      reset();
+    }
+    void reset() noexcept {
+      std::fill(buffer.begin(), buffer.end(), 0.0F);
+      index = 0;
+    }
+    double process(double input) noexcept {
+      const double stored = buffer[index];
+      const double output = -input + stored;
+      buffer[index] = static_cast<float>(input + stored * feedback);
+      if (++index >= buffer.size()) index = 0;
+      return output;
+    }
+  };
+
+  double sampleRate_ = 44100.0;
+  std::size_t preDelay_ = 0;
+  std::size_t preIndex_ = 0;
+  std::vector<float> preLeft_;
+  std::vector<float> preRight_;
+  std::array<Comb, 4> combLeft_{};
+  std::array<Comb, 4> combRight_{};
+  std::array<Allpass, 2> allpassLeft_{};
+  std::array<Allpass, 2> allpassRight_{};
+};
+
 GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) {
   report_.push_back("GC DSP engine: 64-voice software model (the AX voice count is unmeasured, docs/195)");
   report_.push_back("GC envelopes: the hub ADSR lane fitted from the JAS volume oscillator (or its documented "
                     "default when the bank states none) shapes each voice; the piecewise vector curve is "
                     "approximated (docs/194 §194.11)");
-  report_.push_back("GC reverb room table is unmeasured: this renderer plays DRY (the declared GcDspReverb unit "
-                    "is named, not built)");
+  if (config_.auxReverb) {
+    report_.push_back("GC AX AUX reverb: clean-room stand-in room (pre-delay, damped combs, allpasses; the game's "
+                      "AXFX parameters are not in the archive, docs/194 §194.13) at send " +
+                      std::to_string(config_.auxSend));
+  } else {
+    report_.push_back("GC AX AUX reverb: disabled for this engine (dry); the game's AXFX parameters are not in "
+                      "the archive (docs/194 §194.13)");
+  }
 }
+
+GcDspRenderer::~GcDspRenderer() = default;
 
 bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
   report_.erase(report_.begin() + std::min<std::size_t>(3, report_.size()), report_.end());
@@ -55,6 +195,12 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   // each schedule sample up in sampleIds, so the pitch law uses the GC wave's rate and base key, not the S-DSP's
   // 32 kHz default.
   if (!engine_.configure(engineConfig, schedule, error)) return false;
+  if (config_.auxReverb) {
+    auxRoom_ = std::make_unique<GcAuxRoom>();
+    auxRoom_->configure(static_cast<double>(config_.sampleRate));
+  } else {
+    auxRoom_.reset();
+  }
   report_.push_back("GC DSP engine: " + std::to_string(engineConfig.samples.size()) +
                     " native sample(s), " + std::to_string(engine_.plannedNotesWithSample()) + "/" +
                     std::to_string(engine_.plannedNotes()) + " planned note(s) resolve to a sample");
@@ -65,11 +211,32 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   return true;
 }
 
-void GcDspRenderer::reset() noexcept { engine_.reset(); }
+void GcDspRenderer::reset() noexcept {
+  engine_.reset();
+  if (auxRoom_ != nullptr) auxRoom_->reset();
+}
 void GcDspRenderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void GcDspRenderer::render(float* left, float* right, std::size_t frames) noexcept {
-  engine_.render(left, right, frames);
+  if (auxRoom_ == nullptr || left == nullptr || right == nullptr || frames == 0) {
+    engine_.render(left, right, frames);
+    return;
+  }
+  if (sendLeft_.size() < frames) {
+    sendLeft_.resize(frames);
+    sendRight_.resize(frames);
+    wetLeft_.resize(frames);
+    wetRight_.resize(frames);
+  }
+  // THE AUX BUS: the engine taps every voice BEFORE the main volume; the room's return is added to the dry output
+  // at the same main-volume gain (0.5, matching engineConfig.masterVolume) and scaled by the named stand-in send.
+  engine_.renderWithSend(left, right, sendLeft_.data(), sendRight_.data(), frames);
+  auxRoom_->process(sendLeft_.data(), sendRight_.data(), wetLeft_.data(), wetRight_.data(), frames);
+  const float returnGain = static_cast<float>(config_.auxSend * 0.5);
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    left[frame] = std::clamp(left[frame] + wetLeft_[frame] * returnGain, -1.0F, 1.0F);
+    right[frame] = std::clamp(right[frame] + wetRight_[frame] * returnGain, -1.0F, 1.0F);
+  }
 }
 
 std::uint64_t GcDspRenderer::frameAtTick(std::int32_t tick) const noexcept { return engine_.frameAtTick(tick); }
