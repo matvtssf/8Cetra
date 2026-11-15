@@ -1200,3 +1200,12 @@ output too loud?" is no. With a 128-voice pool the same score peaks at **111-118
 The pool is now **128** and named as a software pool: the hardware AX voice count is unmeasured (docs/195 §10), and
 the engine report/summary say so instead of claiming 64. A 64-voice model can return when the AX priority law is
 measured well enough to steal gracefully.
+
+**Packaged (2026-11-14, HEAD `a8e63ba0`):** `tools/package_dist.ps1 -BuildDir build-ui` produced
+`dist/8Cetra-a8e63ba0-win64.zip` (72 entries, SHA256
+`C8C0DC1D5882A4392423997AEBAB2F291795F38AE889C3533BE4D13922CE96EA`), superseding `3042039c`. Verified in
+`dist\8Cetra\8Cetra.exe`: kakariko's playback summary AND the engine report both read
+`128-voice software pool` with **661/661** notes resolved; shop04's report prints
+`5 source reverb-send point(s) (register 2) are projected; the AUX room's send is per-track where the source states
+one`; the Wii Shop with `--play` reads `playing=1 0.00s/58.02s`; the dry FF4 audition reads
+`playing=1 peak=3110`. (HEAD also carries another agent's committed `95689ad1`, the Zelda64 sample-bank fix.)

@@ -526,3 +526,8 @@ notice under `third-party`.
 unmeasured; 64 stole 55 voices in TP kakariko's dense half, 128 steals none at a demand of 111-118), and the AUX
 send is per-track when the source states a reverb register (TP shop04: 5 send points, one each on tracks 1/2/3/8/9; the Wii Shop's
 sequences state none and keep the uniform send). docs/194 §194.13 records the measurements and tests.
+
+**Repackaged (2026-11-14, HEAD `a8e63ba0`):** `dist/8Cetra-a8e63ba0-win64.zip` (SHA256
+`C8C0DC1D5882A4392423997AEBAB2F291795F38AE889C3533BE4D13922CE96EA`, 72 entries); packaged kakariko reports the
+128-voice pool with 661/661 notes, shop04 reports its 5 per-track reverb sends, Shop `--play` reads
+`playing=1 0.00s/58.02s`, dry audition `peak=3110`.
