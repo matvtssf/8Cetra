@@ -327,6 +327,54 @@ within ~3 dB; the three short ones (SMRPG, SD2, FF4) each have a named cause and
 5. **ActRaiser pitch to the pass bar** — the pairing harness reaches ~20% of hardware note-ons per 6 s capture;
    a longer capture or a faster sampler is what raises the coverage.
 
+## 6e. The NES oracle exists now: FF1's APU register trace (2026-11-14)
+
+The handoff's rule was "build the oracle before changing NES laws". The Mesen 2 MCP fork exposes
+`start_apu_trace` / `stop_apu_trace` / `dump_apu_trace`, which write one JSON object per APU register write with
+its master clock, and it loads `.nsf` fixtures. Captured from `FF123NES/Final Fantasy (1987-12-18)(Square).nsf`
+(headless, `tools/mesen_launch.ps1`, no window):
+
+```
+{"kind":"nes-apu-register-trace","clockRate":1789773,"writes":23902}
+{"c":110028723,"a":16384,"v":127}      -> $4000 = $7F
+{"c":110028729,"a":16385,"v":127}      -> $4001 = $7F
+{"c":110028736,"a":16386,"v":103}      -> $4002 = $67
+{"c":110028743,"a":16387,"v":1}        -> $4003 = $01
+...
+```
+
+`scratch/lufia/o/ff1_apu_trace.jsonl` holds the capture. What it already proves, measured over 23,902 writes:
+
+| register | writes | what the hardware does |
+|---|---|---|
+| `$4000` pulse 1 volume/duty | 4390 | rewritten **every 16.6 ms** (one per NES frame, 60.1 Hz), values counting DOWN from `$7F` (volume nibble 15) through `$7E/$7C/$7B/$79/...` - the driver's software envelope |
+| `$4001` pulse 1 sweep | 4390 | rewritten every frame, constant `$7F` - **the driver uses the sweep unit on every frame** |
+| `$4004`/`$4005` pulse 2 | 4390 each | same pattern |
+| `$4002`/`$4003`, `$4006`/`$4007` | 488 each | one timer write pair per note; 488 note starts, i.e. ~9 frames of envelope per note |
+| `$4008` triangle linear counter | 4390 | rewritten every frame with **`$80`**, not `$FF` |
+| `$400A`/`$400B` triangle timer | 0 | this default track is pulse-only |
+| `$400C`-`$400F` noise, `$4011` DMC, `$4015` enable | 0 | not used by this track |
+
+Consequences for our renderer, in order of size:
+
+1. **The level lane is the right model, and the hardware's cadence is one frame.** Our renderer now applies the
+   projected lane (commit `1fed19e0`), and its application cadence is one render block (1024 frames at the APU's
+   native rate) - about 1.4 NES frames. Named, not fixed: matching the hardware exactly means applying lane points
+   on a frame grid.
+2. **Sweep is not optional on this family.** The driver writes `$4001`/`$4005` every frame with `$7F`; our
+   renderer never writes them, so the sweep unit is off for every note. This is now MEASURED, not a guess - the
+   next change can write the driver's own byte.
+3. **`$4008` differs.** The hardware writes `$80` (control flag, reload 0) every frame; our renderer writes `$FF`.
+   The 2A03 core does not apply the linear counter today (the renderer's own header says so), so this is latent,
+   but the byte should match the driver's.
+4. `$4015` is never written by this track, so the hardware gates notes purely by zeroing the volume nibble. Our
+   renderer gates with `$4015` enable bits, which is a different mechanism with the same audible effect.
+
+**What still has to be built** before NES parity numbers exist: a headless NES probe (the SNES `engine_ab.exe`
+equivalent) that decodes an `.nsf` track -> hub plan -> `NesApuRenderer`, so our APU writes can be logged in the
+same (clock, register, value) form as this trace and diffed against it. The trace is the reference half of that
+comparison and is now captured and analysed.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
