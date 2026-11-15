@@ -132,9 +132,16 @@ void checkBms() {
   }
   check(seq.opcodeCounts[0x3C] == 1 && seq.opcodeCounts[0x40] == 1 && seq.opcodeCounts[0x81] == 1,
         "opcode histogram");
-  const std::vector<std::uint8_t> unknown = {0x90, 0x00, 0x00};
-  const auto refused = decodeBms(unknown);
-  check(!refused.ok() && refused.error.code == Code::UnknownOpcode, "unobserved nested opcode is a named refusal");
+  // THE DEMO'S REGISTER FORM (measured 2026-11-14): 0x90 with two operands is a [register][value] write in the
+  // Wind Waker demo, not a register mask with a nested command; it is consumed and counted, never interpreted.
+  const std::vector<std::uint8_t> registerWrite = {0x90, 0x00, 0x00, 0xFF};
+  const auto registerDoc = decodeBms(registerWrite);
+  check(registerDoc.ok(), "the demo's two-operand register write is consumed (not an unknown-opcode refusal)");
+  if (registerDoc.ok()) {
+    check(registerDoc.value.commands.size() == 2 && registerDoc.value.commands[0].opcode == 0x90 &&
+              registerDoc.value.commands[0].operandCount == 2,
+          "the register write is recorded with its two operands");
+  }
   const std::vector<std::uint8_t> truncatedGate = {0x3C, 0x00, 0x64, 0x80};
   const auto gateRefused = decodeBms(truncatedGate);
   check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
@@ -969,7 +976,9 @@ void checkBankPercussionPitchSynthetic() {
   putU32(bank, 0x28, 0x60);  // key 0 -> Pmap at 0x60
   putU32(bank, 0x2C, 0x90);  // key 1 -> Pmap at 0x90
   putPmap(bank, 0x60, 0.8F, 1.4983F, 7);
+  bank[0x60 + 0x0C] = 80;   // pan byte: 80 of 0..127, i.e. +0.25 with 64 as centre
   putPmap(bank, 0x90, 1.0F, 1.0F, 9);
+  bank[0x90 + 0x0C] = 64;   // the centre pan
   std::vector<std::uint8_t> baa(20 + bank.size(), 0);
   std::memcpy(baa.data(), "AA_<", 4);
   std::memcpy(baa.data() + 4, "bnk ", 4);
@@ -993,6 +1002,9 @@ void checkBankPercussionPitchSynthetic() {
   check(std::abs(instrument.drumKeys[0].pitch - 1.4983) < 1e-4,
         "the drum key's PITCH MULTIPLIER is read from Pmap +0x08 (the old parser stopped at volume)");
   check(std::abs(instrument.drumKeys[1].pitch - 1.0) < 1e-6, "a unity Pmap pitch stays 1.0");
+  check(std::abs(instrument.drumKeys[0].pan - 0.25) < 1e-6,
+        "the drum key's pan is read from Pmap +0x0C (80 = +0.25 around the 64 centre)");
+  check(std::abs(instrument.drumKeys[1].pan) < 1e-9, "a centre Pmap pan is 0.0");
 }
 
 // THE OSCILLATOR SHAPE TEST (docs/194 §194.7): the Pitch/Pan/FX targets are carried but not sounded; the corpus
@@ -1020,6 +1032,113 @@ void checkOscillatorUnityShape() {
   check(!akseq::codec::gc::oscillatorIsUnity(pitch), "a non-zero vertex is real modulation");
 }
 
+// THE JAS v1 GRAMMAR (docs/194 §194.8, adapted from Jasper's VGMTrans fork): a hand-built document with a 0xFE
+// tempo (148), a 0xFD timebase (48), a root voice-1 note closed by 0x81, an opened track 1 holding a voice-2 note
+// closed by 0x82. The v1 parser must report both notes with their real lengths; the v2 parser must not return the
+// same document, which is why the syntax is named by the caller instead of guessed.
+void checkBmsV1Synthetic() {
+  const std::vector<std::uint8_t> doc = {
+      0xFE, 0x00, 0x94,         // tempo 148
+      0xFD, 0x00, 0x30,         // timebase 48
+      0x6C, 0x01, 0x64,         // note 108, voice 1, velocity 100
+      0x80, 0x30,               // wait 48
+      0x81,                     // note-off voice 1
+      0xC1, 0x01, 0x00, 0x00, 0x12,  // open track 1 at 0x12 (track u8 + address u24)
+      0xFF,                          // FIN
+      0x40, 0x02, 0x50,              // note 64, voice 2, velocity 80
+      0x80, 0x10,                    // wait 16
+      0x82,                          // note-off voice 2
+      0xFF,                          // FIN
+  };
+  const auto v1 = akseq::codec::gc::decodeBmsV1(doc);
+  check(v1.ok(), "the synthetic JAS v1 document decodes");
+  if (!v1.ok()) {
+    std::printf("      v1 error: %s at %llu\n", v1.error.detail.c_str(),
+                static_cast<unsigned long long>(v1.error.offset));
+    return;
+  }
+  check(v1.value.timebase == 48, "v1 0xFD sets the timebase (48)");
+  check(v1.value.tempos.size() == 1 && v1.value.tempos[0] == 148, "v1 0xFE sets the tempo (148 BPM)");
+  check(v1.value.notes.size() == 2, "v1 decodes both notes");
+  check(v1.value.tracks.size() == 1 && v1.value.tracks[0].id == 1, "v1 0xC1 opens track 1");
+  if (v1.value.notes.size() == 2) {
+    check(v1.value.notes[0].pitch == 108 && v1.value.notes[0].velocity == 100 && v1.value.notes[0].noteId == 1,
+          "v1 note 1 is pitch 108 on voice 1");
+    check(v1.value.notes[0].hasGate && v1.value.notes[0].gateTicks == 48, "v1 note 1 lasts 48 ticks to its 0x81");
+    std::printf("      v1 note 2: track=%u hasGate=%d gate=%u tick=%u\n",
+                static_cast<unsigned>(v1.value.notes[1].track), v1.value.notes[1].hasGate ? 1 : 0,
+                v1.value.notes[1].gateTicks, v1.value.notes[1].tick);
+    check(v1.value.notes[1].track == 1 && v1.value.notes[1].hasGate && v1.value.notes[1].gateTicks == 16,
+          "v1 note 2 belongs to track 1 and lasts 16 ticks to its 0x82");
+  }
+  const auto v2 = akseq::codec::gc::decodeBms(doc);
+  check(!v2.ok() || v2.value.notes.size() != 2,
+        "the v2 grammar does not reinterpret the v1 document as the same two notes (syntax is named)");
+}
+
+// THE WIND WAKER v1 CORPUS (fixture-gated, AKSEQ_WW_SEQ_DIR = gc/windwakerdemo/Seqs): decode every .bms with the v1
+// grammar and print the census. The numbers are the deliverable; the assertion is that the corpus yields documents,
+// with the measured totals pinned once they stop moving.
+int checkWindWakerCensus() {
+  const std::string directory = readEnv("AKSEQ_WW_SEQ_DIR");
+  if (directory.empty()) {
+    std::printf("SKIP  WW v1 census (set AKSEQ_WW_SEQ_DIR to the extracted Seqs folder)\n");
+    return 0;
+  }
+  std::vector<std::filesystem::path> documents;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".bms") documents.push_back(entry.path());
+  }
+  std::sort(documents.begin(), documents.end());
+  std::size_t clean = 0;
+  std::size_t notes = 0;
+  std::size_t tracks = 0;
+  std::map<std::string, int> failures;
+  std::vector<std::string> examples;
+  for (const auto& path : documents) {
+    const auto bytes = readFile(path.string().c_str());
+    const auto decoded = akseq::codec::gc::decodeBmsV1(bytes);
+    if (decoded.ok()) {
+      ++clean;
+      notes += decoded.value.notes.size();
+      tracks += decoded.value.tracks.size();
+    } else {
+      ++failures[decoded.error.detail];
+      if (examples.size() < 8) {
+        examples.push_back(path.filename().string() + ": " + decoded.error.detail + " at " +
+                           std::to_string(decoded.error.offset));
+      }
+    }
+  }
+  std::printf("WW v1 census: %zu/%zu decode, %zu notes, %zu opened tracks\n", clean, documents.size(), notes, tracks);
+  // THE SAME CORPUS THROUGH THE v2 GRAMMAR: the files' first note bytes (6C 00 80) are [pitch][flags][vel], so the
+  // fork's v1 [pitch][voice][vel] rejects voice 0 - the demo is v2-shaped, and this comparison says so.
+  std::size_t v2Clean = 0;
+  std::size_t v2Notes = 0;
+  std::map<std::string, int> v2Failures;
+  for (const auto& path : documents) {
+    const auto decoded = akseq::codec::gc::decodeBms(readFile(path.string().c_str()));
+    if (decoded.ok()) {
+      ++v2Clean;
+      v2Notes += decoded.value.notes.size();
+    } else {
+      ++v2Failures[decoded.error.detail];
+    }
+  }
+  std::printf("WW v2 census: %zu/%zu decode, %zu notes\n", v2Clean, documents.size(), v2Notes);
+  for (const auto& [detail, count] : v2Failures) std::printf("  %d x %s\n", count, detail.c_str());
+  for (const auto& [detail, count] : failures) std::printf("  %d x %s\n", count, detail.c_str());
+  for (const auto& example : examples) std::printf("  e.g. %s\n", example.c_str());
+  check(!documents.empty(), "the WW directory yields .bms documents");
+  // PINNED CENSUS (2026-11-14): the demo is v2-shaped (note bytes [pitch][flags][vel]), so the v1 grammar does not
+  // fit it; the wait fix plus the fork-derived PERF/register forms moved the v2 decode from 45 documents / 6,806
+  // notes to the numbers below.
+  check(clean == 2 && notes == 0, "WW v1 grammar: 2/93 documents, 0 notes (the demo is not v1)");
+  check(v2Clean == 85 && v2Notes == 18838, "WW v2 census: 85/93 documents, 18,838 notes");
+  return 0;
+}
+
 int main() {
   checkSetImageSynthetic();
   checkDiscImageFactory();
@@ -1030,11 +1149,13 @@ int main() {
   checkOscillatorUnityShape();
   checkContainers();
   checkBms();
+  checkBmsV1Synthetic();
+  const int ww = checkWindWakerCensus();
   const int corpus = checkCorpus();
   if (failures != 0) {
     std::printf("%d FAILURE(S)\n", failures);
     return 1;
   }
   std::printf("all checks passed\n");
-  return corpus;
+  return corpus != 0 ? corpus : ww;
 }

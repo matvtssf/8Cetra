@@ -560,6 +560,11 @@ if (Test-Path -LiteralPath (Join-Path $repo 'LICENSE')) {
 if (Test-Path -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repo 'third_party\zstd\LICENSE') -Destination (Join-Path $tpDir 'zstd-LICENSE')
 }
+# JASPER'S VGMTRANS FORK: the JAS v1 command grammar and the drum-table Pmap field names are adapted (re-implemented,
+# not linked) in the GameCube/Wii decoder, so the zlib notice travels with the binary.
+if (Test-Path -LiteralPath (Join-Path $repo 'third_party\vgmtrans\LICENSE.txt')) {
+    Copy-Item -LiteralPath (Join-Path $repo 'third_party\vgmtrans\LICENSE.txt') -Destination (Join-Path $tpDir 'vgmtrans-LICENSE.txt')
+}
 $qtTextLine = if ($haveQtTexts) { 'The full texts are in Qt-LICENSES\.' }
               else { "The full texts are NOT bundled (this Qt installation does not ship them); read them at`n  https://www.gnu.org/licenses/lgpl-3.0.txt and https://www.gnu.org/licenses/gpl-3.0.txt" }
 $notice = @"
@@ -591,6 +596,11 @@ Microsoft Visual C++ runtime - Microsoft, redistributable under the Visual Studi
 zlib - linked statically into $ExeName (Jean-loup Gailly and Mark Adler, zlib licence).
 zstd 1.5.7 (Zstandard) - linked statically into $ExeName (Copyright (c) Meta Platforms, Inc. and
 affiliates; BSD 3-Clause licence, full text in zstd-LICENSE). Used only to decompress RVZ disc images.
+
+VGMTrans - Jasper St. Pierre's fork (https://github.com/magcius/vgmtrans, commit 8e34ddc2, zlib/libpng
+licence). The JAS v1 sequence command grammar and the drum-table Pmap field names are ADAPTED and
+re-implemented in 8Cetra's own GameCube/Wii decoder (not linked, no fork code is compiled in); the full
+notice, the provenance and the zlib licence are in vgmtrans-LICENSE.txt.
 "@
 Set-Content -LiteralPath (Join-Path $tpDir 'NOTICE.txt') -Value $notice -Encoding UTF8
 

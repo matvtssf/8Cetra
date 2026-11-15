@@ -177,6 +177,48 @@ std::uint8_t maskedOperandCount(std::uint8_t opcode, std::uint8_t mask) noexcept
 }
 
 std::uint8_t fixedOperandCount(std::uint8_t opcode) noexcept { return commandOperandCount(opcode); }
+
+namespace {
+// THE JAS v1 OPERAND WIDTHS (adapted from Jasper's VGMTrans fork, src/main/formats/JaiSeqScanner.cpp, the
+// ReadEvent switch; docs/194 §194.8). kV1Unknown is not a width: it means the opcode is not in the v1 grammar and
+// the decode stops by name at that offset. The note opcode is the pitch itself and carries [voice][velocity].
+constexpr std::uint8_t kV1Unknown = 0xFF;
+std::uint8_t v1OperandCount(std::uint8_t opcode) noexcept {
+  if (opcode < 0x80) return 2;
+  switch (opcode) {
+    case 0x80: return 1;
+    case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87: return 0;
+    case 0x88: return 2;
+    case 0x94: return 2;  // PERF: type, value u8
+    case 0x96: return 3;  // PERF: type, value u8, duration u8
+    case 0x97: return 4;  // PERF: type, value u8, duration u16
+    case 0x98: return 2;  // PERF: type, value s8
+    case 0x9A: return 3;
+    case 0x9B: return 4;
+    case 0x9C: return 3;
+    case 0x9E: return 4;
+    case 0x9F: return 5;
+    case 0xA4: return 2;  // param set: param, value u8 (0x20 bank, 0x21 program)
+    case 0xAC: return 3;  // param set: param, value u16
+    case 0xC1: return 4;  // open track: track u8, address u24
+    case 0xC2: return 1;
+    case 0xC3: return 3;  // call u24
+    case 0xC4: return 4;  // call conditional: mode u8, address u24
+    case 0xC5: return 0;
+    case 0xC6: return 1;
+    case 0xC7: return 3;  // jump u24
+    case 0xC8: return 4;
+    case 0xCB: return 2;
+    case 0xE6: case 0xE7: return 2;
+    case 0xF4: return 1;
+    case 0xF9: return 2;
+    case 0xFD: return 2;  // timebase u16 (v2: a comment string)
+    case 0xFE: return 2;  // tempo u16
+    case 0xFF: return 0;
+    default: return kV1Unknown;
+  }
+}
+}  // namespace
 std::string_view opcodeName(std::uint8_t opcode) noexcept {
   if (opcode < 0x80) return "note";
   switch (opcode) {
@@ -205,16 +247,21 @@ std::string_view opcodeName(std::uint8_t opcode) noexcept {
   }
 }
 
-Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBmsOptions& options) {
+Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const GcBmsOptions& options,
+                                     GcBmsSyntax syntax) {
+  const bool v1 = syntax == GcBmsSyntax::V1;
   if (bytes.size() < 2) {
     return {.error = {.code = Code::TooSmall, .detail = "BMS document is empty", .offset = 0}};
   }
   GcBmsSequence sequence;
+  if (v1) sequence.timebase = 48;  // JAS v1 default PPQN (the fork's GetHeaderInfo; 0xFD may override)
   std::vector<bool> visited(bytes.size(), false);
   std::vector<SegmentStart> worklist;
   worklist.push_back({.offset = 0, .track = kRootTrackId, .tick = 0});
   std::uint32_t steps = 0;
   std::uint64_t tick = 0;  // the current segment's clock
+  // The demo's two-operand register writes (0x90..0x93/0x95/0x99/0x9D) that the corpus measured: consumed, named.
+  std::size_t demoRegisterWrites = 0;
   const auto recordCommand = [&](std::uint32_t at, std::uint8_t track, std::uint8_t opcode,
                                  std::span<const std::uint8_t> operands) {
     GcBmsCommand command;
@@ -255,17 +302,29 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         note.offset = at;
         note.track = segment.track;
         note.pitch = opcode;
-        const std::uint8_t flags = bytes[pc];
-        note.velocity = bytes[pc + 1];
-        note.noteId = static_cast<std::uint8_t>(flags & 7u);
-        pc += 2;
-        if (note.noteId == 0) {
-          if (!readVlq(bytes, pc, note.gateTicks)) {
-            return {.error = {.code = Code::CorruptHeader, .detail = "note gate VLQ is truncated", .offset = pc}};
+        if (v1) {
+          // JAS v1: [pitch][voice 1..8][velocity]. The middle byte is a VOICE (0x81..0x87 later ends that voice's
+          // note); there are no note-id flags and no gate byte. A voice outside 1..8 is a corrupt document, not a
+          // command we silently reinterpret.
+          note.noteId = bytes[pc];
+          note.velocity = bytes[pc + 1];
+          pc += 2;
+          if (note.noteId < 1 || note.noteId > 8) {
+            return {.error = {.code = Code::CorruptHeader, .detail = "v1 note voice is outside 1..8", .offset = at}};
           }
-          note.hasGate = true;
-          // JAS: execNoteOnGate arms the note then WAITS the gate, so the track's next command is that far on.
-          tick += note.gateTicks;
+        } else {
+          const std::uint8_t flags = bytes[pc];
+          note.velocity = bytes[pc + 1];
+          note.noteId = static_cast<std::uint8_t>(flags & 7u);
+          pc += 2;
+          if (note.noteId == 0) {
+            if (!readVlq(bytes, pc, note.gateTicks)) {
+              return {.error = {.code = Code::CorruptHeader, .detail = "note gate VLQ is truncated", .offset = pc}};
+            }
+            note.hasGate = true;
+            // JAS: execNoteOnGate arms the note then WAITS the gate, so the track's next command is that far on.
+            tick += note.gateTicks;
+          }
         }
         if (sequence.notes.size() >= options.maxNotes) {
           return {.error = {.code = Code::EventLimit, .detail = "BMS document has too many notes", .offset = at}};
@@ -273,12 +332,39 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         sequence.notes.push_back(note);
         continue;
       }
-      if (opcode >= 0x90 && opcode <= 0x9F) {  // register-masked command: mask byte, command byte, operands
+      if (!v1 && opcode >= 0x90 && opcode <= 0x9F) {  // register-masked command: mask byte, command byte, operands
         if (pc + 2 > bytes.size()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "register-command header past the file", .offset = pc}};
         }
-        const std::array<std::uint8_t, 2> header = {bytes[pc], bytes[pc + 1]};
         const std::uint8_t nested = bytes[pc + 1];
+        // THE HYBRID FORM (measured on the Wind Waker demo, 2026-11-14): these documents use the v2 note shape
+        // but route 0x94..0x9F through the JAS v1 PERF form - the byte after the opcode is a PERF type (0..3),
+        // not a register mask, and the byte after THAT is a value, never a register command (>= 0xA0). When the
+        // second byte is not a valid nested command, decode the v1 PERF width instead of refusing the document;
+        // a real register command always has a nested opcode >= 0xA0 and keeps the existing path.
+        if (nested < 0xA0 && v1OperandCount(opcode) != kV1Unknown) {
+          const std::uint8_t perfWidth = v1OperandCount(opcode);
+          if (pc + perfWidth > bytes.size()) {
+            return {.error = {.code = Code::CorruptHeader, .detail = "PERF operands past the file", .offset = pc}};
+          }
+          recordCommand(at, segment.track, opcode, bytes.subspan(pc, perfWidth));
+          pc += perfWidth;
+          continue;
+        }
+        if (nested < 0xA0) {
+          // THE DEMO'S OTHER REGISTER FORM (measured 2026-11-14): 0x90..0x93/0x95/0x99/0x9D carry two operands -
+          // a register index and a value - in the Wind Waker demo. The fork's v1 grammar does not name them and
+          // the v2 register-mask form does not apply (its nested command is always >= 0xA0), so the corpus is the
+          // measurement: consume two operands and count the command, never interpret it.
+          if (pc + 2 > bytes.size()) {
+            return {.error = {.code = Code::CorruptHeader, .detail = "register write operands past the file", .offset = pc}};
+          }
+          recordCommand(at, segment.track, opcode, bytes.subspan(pc, 2));
+          ++demoRegisterWrites;
+          pc += 2;
+          continue;
+        }
+        const std::array<std::uint8_t, 2> header = {bytes[pc], bytes[pc + 1]};
         pc += 2;
         recordCommand(at, segment.track, opcode, header);
         // The nested command is decoded exactly as it would be at top level; the register mask only changes
@@ -303,6 +389,9 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         if (nested < 0xA0) {
           constexpr char digits[] = "0123456789ABCDEF";
           std::string detail = "unobserved JAudio register command 0x";
+          detail.push_back(digits[(opcode >> 4) & 0xFu]);
+          detail.push_back(digits[opcode & 0xFu]);
+          detail += " nested 0x";
           detail.push_back(digits[(nested >> 4) & 0xFu]);
           detail.push_back(digits[nested & 0xFu]);
           return {.error = {.code = Code::UnknownOpcode, .detail = std::move(detail), .offset = at}};
@@ -326,7 +415,18 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         pc += nestedWidth;
         continue;
       }
-      if (opcode >= 0x80 && opcode <= 0x8F) {  // note-off, low nibble = note id
+      if (opcode == 0x80 || opcode == 0x88) {  // WAIT: the clock advances, so the next note is later on the track
+        const std::uint8_t width = opcode == 0x80 ? 1 : 2;
+        if (pc + width > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "wait operand past the file", .offset = pc}};
+        }
+        const std::uint32_t wait = opcode == 0x80 ? bytes[pc] : readBe16(bytes, pc);
+        recordCommand(at, segment.track, opcode, bytes.subspan(pc, width));
+        tick += wait;
+        pc += width;
+        continue;
+      }
+      if (opcode >= 0x81 && opcode <= 0x87) {  // note-off, low nibble = note id (0x80/0x88 are waits)
         const std::uint8_t noteId = static_cast<std::uint8_t>(opcode & 0x0Fu);
         recordCommand(at, segment.track, opcode, {});
         if (noteId != 0) sequence.noteOffs.push_back({.tick = static_cast<std::uint32_t>(std::min<std::uint64_t>(tick, 0xFFFFFFFFu)),
@@ -334,7 +434,25 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
                                                          .noteId = noteId});
         continue;
       }
-      if (opcode == 0xFD) {                            // comment: NUL-terminated ASCII
+      if (v1 && opcode == 0xFD) {  // timebase: ticks per beat (v2 uses 0xFD for a comment label)
+        if (pc + 2 > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "v1 timebase operand past the file", .offset = pc}};
+        }
+        sequence.timebase = readBe16(bytes, pc);
+        recordCommand(at, segment.track, opcode, bytes.subspan(pc, 2));
+        pc += 2;
+        continue;
+      }
+      if (v1 && opcode == 0xFE) {  // tempo: BPM (v2 uses 0xE0)
+        if (pc + 2 > bytes.size()) {
+          return {.error = {.code = Code::CorruptHeader, .detail = "v1 tempo operand past the file", .offset = pc}};
+        }
+        sequence.tempos.push_back(static_cast<std::int16_t>(readBe16(bytes, pc)));
+        recordCommand(at, segment.track, opcode, bytes.subspan(pc, 2));
+        pc += 2;
+        continue;
+      }
+      if (!v1 && opcode == 0xFD) {                            // comment: NUL-terminated ASCII
         const auto end = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(pc), bytes.end(), 0);
         if (end == bytes.end()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "unterminated comment", .offset = at}};
@@ -350,7 +468,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         pc = static_cast<std::size_t>(std::distance(bytes.begin(), end)) + 1u;
         continue;
       }
-      if (opcode == 0xB3) {  // Note command: flags, note, velocity, u16 gate (JAS cmdNote)
+      if (!v1 && opcode == 0xB3) {  // Note command (v2): flags, note, velocity, u16 gate (JAS cmdNote)
         if (pc + 5 > bytes.size()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "note command operands past the file", .offset = pc}};
         }
@@ -401,7 +519,9 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         pc += 4;
         recordCommand(at, segment.track, opcode, operands);
         sequence.tracks.push_back({.id = trackId, .start = address});
-        worklist.push_back({.offset = address, .track = trackId, .tick = tick});
+        // JAS v1 tracks start their own clock at 0 (the fork opens each as an independent sequence); a v2 open
+        // inherits the opening track's clock, which is the measured v2 behaviour.
+        worklist.push_back({.offset = address, .track = trackId, .tick = v1 ? 0u : tick});
         continue;
       }
       if (opcode == 0xC3) {  // call
@@ -458,7 +578,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         if (operandCount != 0) pc += operandCount;
         break;
       }
-      if (opcode == 0xE0) {  // tempo s16
+      if (!v1 && opcode == 0xE0) {  // tempo s16 (v2; v1 uses 0xFE)
         if (pc + 2 > bytes.size()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "tempo operand past the file", .offset = pc}};
         }
@@ -468,7 +588,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         recordCommand(at, segment.track, opcode, operands);
         continue;
       }
-      if (opcode == 0xD8) {  // load register: reg u8 + value s16
+      if (!v1 && opcode == 0xD8) {  // load register (v2): reg u8 + value s16
         if (pc + 3 > bytes.size()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "loadRegister operands past the file", .offset = pc}};
         }
@@ -481,7 +601,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         recordCommand(at, segment.track, opcode, operands);
         continue;
       }
-      if (opcode == 0xB2) {  // NoteOff command: one byte = note id, same pairing as 0x8n
+      if (!v1 && opcode == 0xB2) {  // NoteOff command (v2): one byte = note id, same pairing as 0x8n
         if (pc + 1 > bytes.size()) {
           return {.error = {.code = Code::CorruptHeader, .detail = "noteOff operand past the file", .offset = pc}};
         }
@@ -492,7 +612,8 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         pc += 1;
         continue;
       }
-      const std::uint8_t operandCount = fixedOperandCount(opcode);
+      // v1 uses its own width table (unknown opcodes stop by name); v2 uses the measured table.
+      const std::uint8_t operandCount = v1 ? v1OperandCount(opcode) : fixedOperandCount(opcode);
       if (operandCount == kVariable) {
         constexpr char digits[] = "0123456789ABCDEF";
         std::string detail = "unobserved JAudio command 0x";
@@ -540,7 +661,7 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
         }
         return sequence.notes[left].offset < sequence.notes[right].offset;
       });
-      std::vector<std::size_t> open[8];  // FIFO queues per note id (1..7)
+      std::vector<std::size_t> open[9];  // FIFO per note id (v2 1..7; v1 1..8, where the id is the voice)
       std::size_t noteCursor = 0;
       while (offIndex < sequence.noteOffs.size() && sequence.noteOffs[offIndex].track < track) ++offIndex;
       std::size_t trackOff = offIndex;
@@ -551,9 +672,9 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
           const std::size_t index = noteIndices[noteCursor++];
           GcBmsNote& note = sequence.notes[index];
           if (note.noteId == 0) continue;
-          if (note.noteId <= 7) open[note.noteId].push_back(index);
+          if (note.noteId <= 8) open[note.noteId].push_back(index);
         }
-        if (off.noteId >= 1 && off.noteId <= 7 && !open[off.noteId].empty()) {
+        if (off.noteId >= 1 && off.noteId <= 8 && !open[off.noteId].empty()) {
           const std::size_t index = open[off.noteId].front();
           open[off.noteId].erase(open[off.noteId].begin());
           GcBmsNote& note = sequence.notes[index];
@@ -572,10 +693,10 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
       while (noteCursor < noteIndices.size()) {
         const std::size_t index = noteIndices[noteCursor++];
         GcBmsNote& note = sequence.notes[index];
-        if (note.noteId == 0 || note.noteId > 7) continue;
+        if (note.noteId == 0 || note.noteId > 8) continue;
         open[note.noteId].push_back(index);
       }
-      for (std::uint8_t id = 1; id <= 7; ++id) {
+      for (std::uint8_t id = 1; id <= 8; ++id) {
         for (const std::size_t index : open[id]) {
           GcBmsNote& note = sequence.notes[index];
           const auto end = trackEnd.find(track);
@@ -602,6 +723,11 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
   const std::uint32_t flags = countRange(0xB1, 0xB7);
   const std::uint32_t ports = countRange(0xCB, 0xCE) + sequence.opcodeCounts[0xD1] + sequence.opcodeCounts[0xD2] +
                               sequence.opcodeCounts[0xD3] + sequence.opcodeCounts[0xD4];
+  if (demoRegisterWrites != 0) {
+    sequence.notProjected.push_back(std::to_string(demoRegisterWrites) +
+                                    " register write(s) use the demo's two-operand [register][value] form; consumed, "
+                                    "not interpreted (docs/194 §194.8)");
+  }
   if (perf != 0) {
     sequence.notProjected.push_back(std::to_string(perf) +
                                     " performance/modulation commands are not projected (GC modulation law unmeasured)");
@@ -620,6 +746,14 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
     sequence.notProjected.push_back("no loop back-edge found; the song plays once");
   }
   return {.value = std::move(sequence)};
+}
+
+Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBmsOptions& options) {
+  return decodeBmsSyntax(bytes, options, GcBmsSyntax::V2);
+}
+
+Result<GcBmsSequence> decodeBmsV1(std::span<const std::uint8_t> bytes, const GcBmsOptions& options) {
+  return decodeBmsSyntax(bytes, options, GcBmsSyntax::V1);
 }
 
 }  // namespace akseq::codec::gc

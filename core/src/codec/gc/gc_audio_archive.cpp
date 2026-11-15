@@ -561,6 +561,9 @@ template <class VelocityReader>
               // engine applies it to the step (HubRegion::pitchRatio) after the drum key has selected the wave.
               const float pitch = readF32(bytes, pmap + 8);
               entry.pitch = std::isfinite(pitch) ? std::clamp(static_cast<double>(pitch), 0.1, 8.0) : 1.0;
+              // THE KEY'S PAN at +0x0C (the fork's JaiSeqScanner names it; measured over TP's corpus: 0..127 with
+              // 64 the centre on 3,755 of 3,859 records).
+              entry.pan = std::clamp((static_cast<double>(bytes[pmap + 0x0C]) - 64.0) / 64.0, -1.0, 1.0);
               if (entry.waveId != 0) instrument.drumKeys.push_back(entry);
             }
           }

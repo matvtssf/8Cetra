@@ -75,7 +75,8 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
         if (!ensureSample(*wave, sampleId)) continue;
         mapped.regions.push_back({.lowKey = drum.key, .highKey = drum.key, .sample = sampleId,
                                   .volume = std::clamp(drum.volume, 0.0, 4.0),
-                                  .pitchRatio = std::clamp(drum.pitch, 0.1, 8.0)});
+                                  .pitchRatio = std::clamp(drum.pitch, 0.1, 8.0),
+                                  .pan = drum.pan});
       }
       if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
       if (instrument.drumKeys.empty()) ++percussionSkipped;

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +64,9 @@ struct GcHubRegion {
   // The source's own pitch multiplier (the JAS drum table's `Pmap` +0x08; docs/194 §194.7). 1.0 everywhere else,
   // including every melodic region, so the hub's default is the old behaviour.
   double pitchRatio = 1.0;
+  // The drum key's pan (-1..1) from the Pmap byte at +0x0C; unset for melodic regions (the hub then inherits the
+  // track's pan).
+  std::optional<double> pan;
 };
 
 struct GcHubInstrumentMaterial {

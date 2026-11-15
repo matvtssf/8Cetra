@@ -79,6 +79,21 @@ struct GcBmsOptions {
   std::size_t maxNotes = 1'000'000u;
 };
 
+// WHICH JAS GENERATION A DOCUMENT IS. The v2 grammar (Twilight Princess / SMG, docs/194 §194.3) is the table the
+// walker was measured on; the v1 grammar (The Wind Waker, the JAI init generation) differs where it matters:
+//   note-on      v1: [pitch][voice 1..8][velocity] - the middle byte is a VOICE, and a note-off 0x81..0x87 names
+//                    the voice; there is no gate byte and no note-id flags (v2: [pitch][flags][velocity][gate]).
+//   waits        same opcodes (0x80 u8, 0x88 u16, 0xF0 VLQ).
+//   PERF         0x94/0x96/0x97/0x98/0x9A/0x9B/0x9C/0x9E/0x9F are type/value/[duration] forms (v2: register-masked
+//                commands at 0x90..0x9F).
+//   timebase     0xFD u16 (v2: 0xFD is a NUL-terminated comment label).
+//   tempo        0xFE u16 (v2: 0xE0 s16).
+//   params       0xA4 param,u8 / 0xAC param,u16; param 0x20 = bank, 0x21 = program (v2: 0xE2/0xE3).
+// The v1 table is adapted from Jasper's VGMTrans fork (github.com/magcius/vgmtrans, zlib licence), file
+// src/main/formats/JaiSeqScanner.cpp, whose comments name the commands after JASystem::TSeqParser from The Wind
+// Waker's framework.map; see docs/194 §194.8 and the About acknowledgement.
+enum class GcBmsSyntax : std::uint8_t { V2 = 0, V1 = 1 };
+
 struct GcBmsNote {
   std::uint32_t tick = 0;
   std::uint32_t offset = 0;
@@ -139,6 +154,15 @@ struct GcBmsSequence {
 // document exceeds the step/note budget, CorruptHeader when an operand leaves the file.
 [[nodiscard]] Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes,
                                               const GcBmsOptions& options = {});
+
+// The same walker with the JAS generation named by the caller (a v1 tree is known from its `.ibnk`/`.wsys` banks
+// or from the document's own grammar; the caller decides, the decoder does not guess).
+[[nodiscard]] Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes,
+                                                    const GcBmsOptions& options, GcBmsSyntax syntax);
+
+// The v1 grammar shortcut (decodeBmsSyntax with GcBmsSyntax::V1).
+[[nodiscard]] Result<GcBmsSequence> decodeBmsV1(std::span<const std::uint8_t> bytes,
+                                                const GcBmsOptions& options = {});
 
 // The command's stable name ("note", "wait8", "jump", "comment", ...); "unknown" for an unobserved opcode.
 [[nodiscard]] std::string_view opcodeName(std::uint8_t opcode) noexcept;

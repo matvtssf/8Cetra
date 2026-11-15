@@ -162,6 +162,9 @@ struct GcPercussionKey {
   int waveId = 0;
   double volume = 1.0;
   double pitch = 1.0;
+  // The key's PAN from the Pmap byte at +0x0C, a 0..127 value with 64 at centre (measured: 3,755 of TP's 3,859
+  // records are exactly 64); normalised here to -1..1 for the hub region. Jasper's VGMTrans fork names this field.
+  double pan = 0.0;
 };
 
 struct GcInstrument {

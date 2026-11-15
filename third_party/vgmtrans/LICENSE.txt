@@ -1,0 +1,50 @@
+8Cetra's use of Jasper's VGMTrans fork
+=======================================
+
+Source:  https://github.com/magcius/vgmtrans  (Jasper St. Pierre's fork of VGMTrans)
+Commit consulted: 8e34ddc2fb43948dc1e1a8759c739a0c1c7b62d7 (2017-06-19)
+Licence: zlib/libpng (the full text follows below)
+
+What 8Cetra adapts (altered source, plainly marked as such):
+
+- The JAS v1 sequence grammar in core/src/codec/gc/gc_bms.cpp: the command set and operand widths
+  (wait 0x80/0x88/0xF0, note [pitch][voice][velocity] and note-off 0x81..0x87, PERF 0x94..0x9F,
+  PARAM_SET 0xA4/0xAC with bank 0x20 / program 0x21, call/jump/return 0xC3..0xC8, timebase 0xFD,
+  tempo 0xFE, FIN 0xFF, the 48 tick-per-beat default) were read from
+  src/main/formats/JaiSeqScanner.cpp in that fork and re-implemented in C++ in this project's own
+  walker. The file's comments name the commands after JASystem::TSeqParser from The Wind Waker's
+  framework.map.
+- The drum table's Pmap field names: the frequency multiplier at +0x08 and the pan byte at +0x0C.
+- The engine's wait handling was corrected because the fork's grammar made the missing 0x80/0x88
+  branch visible (this project had folded waits into the note-off range).
+
+8Cetra does not include the fork's source code as a library, does not link against it, and does not
+ship its binaries; the adaptation is a re-implementation in this repository's own code, with the
+provenance recorded in core/src/codec/gc/gc_bms.cpp, docs/194 §194.15 and the About dialogue.
+
+The origin of the original software is not misrepresented: VGMTrans is the work of the VGMTrans
+project (Mike, the VGMTrans Team, and contributors); Jasper's fork adds the JaiSeq/AF/BA/BMS family.
+
+---------------------------------------------------------------------------------------------------
+The zlib/libpng License
+
+VGMTrans Copyright (c) 2002-2015 Mike, VGMTrans Team
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+    1. The origin of this software must not be misrepresented; you must not
+    claim that you wrote the original software. If you use this software
+    in a product, an acknowledgment in the product documentation would be
+    appreciated but is not required.
+
+    2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+    3. This notice may not be removed or altered from any source
+    distribution.

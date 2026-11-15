@@ -1108,3 +1108,58 @@ Verified in `dist\8Cetra\8Cetra.exe`: the kakariko engine report prints
 parameters are not in the archive, docs/194 §194.13)` with 661/661 notes resolved; the Wii Shop with `--play` reads
 `playing=1 tick=144/6870 0.00s/58.02s`; the Samples-tab audition is dry by design (`playing=1 peak=3110`) because
 the room belongs to sequence playback, not to a one-sample preview.
+
+---
+
+## 194.15 Jasper's VGMTrans fork: the JAS v1 grammar, a wait bug it exposed, and the Pmap pan (2026-11-14)
+
+The user pointed at **https://github.com/magcius/vgmtrans** ("this looks like it's jasper's gc/wii fork of
+vgmtrans") and asked whether it could improve this implementation. It can, and it did. The fork is zlib/libpng
+(third_party/vgmtrans/LICENSE.txt carries the notice, the commit `8e34ddc2fb43948dc1e1a8759c739a0c1c7b62d7` and the
+statement of what was adapted); it is read as a reference and re-implemented here, never linked or shipped.
+
+### What the fork states (src/main/formats/JaiSeqScanner.cpp)
+
+- **JAS v1 sequence grammar**, its comments naming the commands after `JASystem::TSeqParser` from The Wind Waker's
+  `framework.map`: note-on `[pitch][voice 1..8][velocity]` with note-off `0x81..0x87` by voice (no note-id flags, no
+  gate byte); waits `0x80` u8, `0x88` u16, `0xF0` VLQ; PERF `0x94/0x96/0x97/0x98/0x9A/0x9B/0x9C/0x9E/0x9F` as
+  type/value/[duration] (type 0 volume, 1 pitch, 2 reverb, 3 pan); `PARAM_SET 0xA4` (param u8, value u8) and
+  `0xAC` (u16) with param `0x20` bank / `0x21` program; call/jump/return `0xC3..0xC8` with a u24 file offset; timebase
+  `0xFD` u16; tempo `0xFE` u16; `FIN 0xFF`; default 48 ticks per beat.
+- The **Pmap record** layout that this project had measured independently: `+0x04` volume, **`+0x08` frequency
+  multiplier**, **`+0x0C` pan (0..127)**, `+0x1C` wave id (low u16) - the fork names fields this project had left
+  unnamed.
+- The **AAF/WSYS containers** (the Wind Waker init archive: chunk types 0/1/2/3/5/6/7, IBNK `BANK` at +0x20 with 245
+  instrument pointers, "INST"/"PER2" records) and the **IBNK v1 instrument envelope: four u16s (A, D, S, R) at the
+  envelope base** - a hard ADSR, unlike the v2 vector envelopes.
+
+### What it changed here, measured
+
+1. **A wait bug the v1 grammar exposed.** The walker's note-off range was `0x80..0x8F`, so **`0x80` (wait u8) and
+   `0x88` (wait u16) never advanced the clock and their operands were decoded as the next opcode**. Fixed: note-off
+   is `0x81..0x87`, and both waits advance the tick by their operand. On the Wind Waker demo corpus this alone moved
+   the v2 decode from 45 documents / 6,806 notes to 46 / 9,002.
+2. **The hybrid PERF/register forms.** The demo's documents use the v2 note shape (`6C 00 80` = pitch 108, flags 0,
+   velocity 0x80) but route `0x94..0x9F` through the **v1 PERF form** (the byte after the opcode is a type 0..3, not
+   a register mask with a nested command >= 0xA0), and `0x90..0x93/0x95/0x99/0x9D` through a two-operand
+   `[register][value]` write. Both are now consumed and counted ("register write(s) use the demo's two-operand form;
+   consumed, not interpreted"). The demo census after the three changes: **85/93 documents, 18,838 notes** (from
+   45/6,806 at the start of this work); the 8 remaining documents stop by name on
+   `0x8D`, `0x8F`, `0xA5`, `0xB7` (three documents), `0xBF`, `0xCA`, `0xDE`, `0xE0`, `0xF1` and are not guessed.
+3. **A v1 syntax mode** (`decodeBmsSyntax` / `decodeBmsV1`) implementing the fork's grammar, pinned by a synthetic
+   document (tempo 148, timebase 48, a voice-1 note lasting 48 ticks, an opened track 1 with a voice-2 note lasting
+   16 ticks). The **WW demo is not v1**: with the v1 grammar only **2/93** documents parse and they yield **0 notes**,
+   because the demo's note bytes are `[pitch][flags][velocity]`, not `[pitch][voice][velocity]`. The v1 mode is for
+   the retail Wind Waker-style generation whose tree carries `.ibnk`/`.wsys` banks (docs/194 §194.12); the demo
+   remains v2-shaped, and playing it still needs the JAI v1 bank loader.
+4. **The Pmap pan.** The fork's `+0x0C` byte was verified over all 3,859 TP records: **64 (centre) on 3,755**, 36
+   distinct values, range 0..127. It is now read as `GcPercussionKey::pan` (-1..1), carried through `GcHubRegion` to
+   `hub::HubRegion::pan`, and pinned by the synthetic drum test (80 = +0.25, 64 = 0.0).
+
+### Attribution and licence
+
+`third_party/vgmtrans/LICENSE.txt` records the fork, the commit, what was adapted, the altered-source statement the
+zlib licence requires, and the full zlib text; `tools/package_dist.ps1` copies it into the package's `third-party`
+folder and names it in `NOTICE.txt`; the About dialogue (en + ja) now says the fork was the inspiration for this
+family **and** the source of the JAS v1 grammar and Pmap field names that this project re-implements, replacing the
+older "none of its code is used here" sentence, which is no longer true.
