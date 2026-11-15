@@ -523,11 +523,13 @@ int main(int argc, char** argv) {
   } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
              !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption) &&
              !parser.isSet(opts.n64RomOption) && !parser.isSet(opts.n64TestOption) &&
-             !parser.isSet(opts.isoOption)) {
+             !parser.isSet(opts.isoOption) && !parser.isSet(opts.gcSetOption)) {
     // ONLY WHEN NOTHING WAS ASKED FOR. This branch used to fire for `--spc` and `--nes-rom` too, so the
     // status bar said "No song argument. Pass a .minipsf path." over a song those flags had just loaded —
     // visible in the packaged `--spc` screenshot of the hex viewer (docs/89 §4.6). `--iso` is the same
-    // defect for the disc source: its load was overwritten by the no-song notice.
+    // defect for the disc source: its load was overwritten by the no-song notice. `--gc-set` was the same
+    // again: the packaged Samples-tab screenshot (docs/194 §194.11) showed the no-song notice under a loaded
+    // GameCube/Wii bank, so the branch now excludes every load flag.
     window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
   }
 
