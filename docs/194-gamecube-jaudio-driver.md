@@ -861,7 +861,9 @@ The user's *"I also don't know if we're simulating the GC/Wii reverb ... ours is
   (not ramp) application, the four-number ADSR approximation, no FX-send/reverb (the source states none for
   kakariko), and the Wii RBNK InstParam ADSR bytes (docs/197 §197.11).
 
-**Superseded package, same GC/Wii fixes plus the Wii Shop Channel bank/archive fix:** `dist/8Cetra-8ff95401-win64.zip`,
-SHA256 `0CCE4A34F8E66BE7ADEE54032595A8EDE1ADA0D8A43834477FE3F4A7C90C5F5C` — see docs/197 §197.12. The GC
-verification above still stands (the loop-prefix engine, the OSCT/ENVT fit and the packaged Samples-tab readout are
-unchanged in it).
+**Superseded packages, same GC/Wii fixes plus the Wii work:** `dist/8Cetra-8ff95401-win64.zip`
+(SHA256 `0CCE4A34F8E66BE7ADEE54032595A8EDE1ADA0D8A43834477FE3F4A7C90C5F5C`, the Wii Shop bank/archive selection)
+and `dist/8Cetra-2f39552b-win64.zip`
+(SHA256 `54B98C53058C5E91EBEA391A155C4E99E048DEE5B021D7E11B9C07C721C61582`, the Shop conversion oracle and the
+measured RBNK envelope lanes) — see docs/197 §197.12/§197.13. The GC verification above still stands in both (the
+loop-prefix engine, the OSCT/ENVT fit and the packaged Samples-tab readout are unchanged).

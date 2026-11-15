@@ -428,3 +428,15 @@ the reason named.
 - The MIDI's 48-division playback speed is not adopted (see above).
 - The 12 MP3s in the DSi set are a different arrangement and are not used.
 
+### Package 2f39552b (Shop conversion oracle + RBNK envelope lanes, 2026-11-14)
+
+- `dist/8Cetra-2f39552b-win64.zip`, SHA256
+  `54B98C53058C5E91EBEA391A155C4E99E048DEE5B021D7E11B9C07C721C61582` (40.7 MB, 71 entries). It supersedes
+  `8ff95401` (the bank/archive fix is unchanged in it).
+- Packaged Wii Shop, `--gc-song 4 --gc-engine-report`: `bank: RBNK at BRSAR+1045920 (12 programs, 5
+  candidate(s))`, `archive: RWAR_006 is an exact fit for the bank's waves 0..9`, `RBNK envelope(s): 12 hub ADSR
+  lane point(s) from the measured byte family ...`, `plan 1326 note(s) ... 1326/1326 planned note(s) resolve`.
+- Tests: `tests/mm9_import.cpp` with `AKSEQ_WIISHOP_APP_DIR` — the Shop music's 1326/1326, bank/archive pair,
+  10 waves, 5 looped-with-prefix, 12 ADSR lanes, sustain 1.0, release 45 ms / 1.3 ms, and the SE document's
+  11/11 pair; the MM9 fixture import still passes (72 waves, 117/117 notes).
+
