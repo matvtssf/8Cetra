@@ -276,18 +276,19 @@ The next step is the envelope chooser's saturation policy for `hang` rows (the h
 decreasing-sustain fade ramp both exist, but neither is taken when the wanted decay is long and the hold level is
 high). Recorded with its numbers rather than guessed at.
 
-### 200.5.2 FOUND: the velocity was applied twice (2026-11-15)
+### 200.5.2 A real app-side defect found on the way: the velocity was applied twice
 
-The harp passage's 3-8 dB deficit is the velocity. The import bakes each source velocity into `0xA8 Expression`
+NOT the harp passage's explanation - the hole is unchanged after this fix (measured: same windows, same levels) -
+but a genuine defect on the same path. The import bakes each source velocity into `0xA8 Expression`
 (`round(127*(v/127)^2)`, because the canonical model has no per-note velocity) AND wrote the same velocity into the
 note-velocity LANE. The app enables that lane for the n64 target (`ui/playback.cpp`: `noteVelocityLane`), so every
-OoT note was attenuated twice - `expression x (v/127)^2` - which for the harp's expression 0.409 is an extra
--7.8 dB. The unit is now: with the bake on, the lane stays neutral (`-1` = no entry, so no consumer can double
-apply it); with the bake off, the lane is the only carrier.
+OoT note in the APP was attenuated twice - `expression x (v/127)^2` - an extra -7.8 dB wherever the source velocity
+is low (the harp's expression is 0.409). The unit is now: with the bake on the lane stays neutral (`-1`, no entry,
+so no consumer can double-apply it); with the bake off the lane is the only carrier. Pinned by a check counting
+non-default lane entries after a baked import: **0** with the fix, **3** without.
 
-Pinned by a check that counts non-default lane entries after a baked import: **0** with the fix, **3** without (it
-was made to fail deliberately before landing). The A/B rig was also corrected to enable the same lane the app
-enables, so its numbers now describe the shipped path.
+The A/B rig was corrected to enable the same lane the app enables, so its numbers describe the shipped path - which
+is how the hole was shown to be independent of this fix.
 ### 200.5.1 The harp passage, localised (2026-11-15)
 
 A/B against the oracle's own render of 40 Great Fairy's Fountain (L+R envelope, 100 ms windows, first 2 s):
