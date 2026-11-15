@@ -31,6 +31,8 @@
 #include "akseq/codec/gc/gc_audio_archive.h"  // decodeAdpcm4 for the GC preview material
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_import.h"  // GC preview: import the selected document into the hub
+#include "akseq/codec/gc/gc_stream.h"  // streamed AST rows (AudioRes/Stream/*.ast)
+#include "akseq/play/gc_stream_song.h"  // an AST as a two-track GC "song" for the preview engine
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/codec/wad/wad.h"    // WiiWare WAD container/TMD/U8/BRSAR discovery (docs/196)
@@ -16116,6 +16118,30 @@ void MainWindow::previewPlaySong(int row) {
       previewFailed(set.error.detail);
       return;
     }
+    // A STREAM ROW (2026-11-15): the catalogue's stream rows carry sourceIndex = sequence count + stream index.
+    // Decode the AST and hand the pseudo-song to the same GC preview engine the sequences use.
+    if (documentIndex >= static_cast<int>(set.value.sequences.size())) {
+      const std::size_t streamIndex = static_cast<std::size_t>(documentIndex) - set.value.sequences.size();
+      if (streamIndex >= set.value.streams.size()) {
+        previewFailed("the stream row is out of range");
+        return;
+      }
+      const auto& stream = set.value.streams[streamIndex];
+      const auto decoded = akseq::codec::gc::decodeGcStream(stream.bytes);
+      if (!decoded.ok()) {
+        previewFailed(decoded.error.detail);
+        return;
+      }
+      auto song = akseq::play::buildGcStreamSong(decoded.value, stream.name);
+      playback_.setGcDocumentKey("stream:" + stream.name);
+      auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
+      const std::string label =
+          "GC stream preview (" + std::to_string(decoded.value.info.totalSamples) + " frames)";
+      if (!startGcPreviewEngine(song.schedule, std::move(native), label, previewSampleRate)) {
+        previewFailed(previewRendererRefusal_);
+      }
+      return;
+    }
     const auto imported = akseq::codec::gc::importGcSong(set.value, static_cast<std::size_t>(documentIndex));
     if (!imported.ok()) {
       previewFailed(imported.error.detail);
@@ -21711,6 +21737,21 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     return false;
   }
   gcCatalog_ = std::move(catalogue.value);
+  // STREAMED MUSIC ROWS (2026-11-15): the set image carries AudioRes/Stream/*.ast. Each becomes a music row whose
+  // sourceIndex is the sequence count + stream index; the accept path decodes it into the GC preview engine.
+  if (!akseq::codec::wii::looksLikeWiiSet(gcSetBytes_)) {
+    auto streamSet = akseq::codec::gc::parseSetImage(gcSetBytes_);
+    if (streamSet.ok() && !streamSet.value.streams.empty()) {
+      const int streamBase = static_cast<int>(streamSet.value.sequences.size());
+      for (std::size_t i = 0; i < streamSet.value.streams.size(); ++i) {
+        akseq::collection::CatalogSong row;
+        row.kind = akseq::collection::SongKind::Music;
+        row.title = "Stream: " + streamSet.value.streams[i].name;
+        row.sourceIndex = streamBase + static_cast<int>(i);
+        gcCatalog_.music.push_back(row);
+      }
+    }
+  }
   for (const akseq::collection::CatalogSong& row : gcCatalog_.music) gcSongTitles_.push_back(row.title);
   if (gcSongTitles_.empty()) {
     if (error != nullptr) *error = QStringLiteral("the set lists no songs");

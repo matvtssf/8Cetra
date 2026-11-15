@@ -1696,3 +1696,12 @@ FST walk (`isGcAudioFile` now accepts `.ast`). `gc_render --set-info <tree|disc>
 re-parses it, then probes each stream. Verified: the extracted tree lists `zeldam16.ast`, and the **Zelda Collection
 RVZ itself** lists **1 sequence + 1 stream** (`zeldam16.ast`, 11,241,760 bytes, PCM16, 44.1 kHz, 2,805,964 frames)
 through the v2 round-trip. The app catalogue can now read the stream rows from the same set it already builds.
+
+### Stream rows in the GameCube song list (2026-11-15)
+
+The app's GC source open now appends the set's streams to the catalogue as music rows titled `Stream: <file>`,
+with `sourceIndex = sequence count + stream index`. The accept path detects an index past the sequences, decodes the
+AST (`decodeGcStream`), builds the two-track pseudo-song (`buildGcStreamSong`) and hands it to the same GC preview
+engine the sequences use (per-song key `stream:<file>`). The UI compiled; the final link/package is blocked by a
+running `akseq-qt.exe` (PID 2104) holding `build-ui\ui\akseq-qt.exe`. With the app closed, the Zelda Collection's
+song list will show `Stream: zeldam16.ast` alongside the (now warned-about) `zeldamain.bms`.
