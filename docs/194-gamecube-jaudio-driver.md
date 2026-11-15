@@ -1299,3 +1299,25 @@ kakariko summary and engine report both read **320-voice software pool**, **AX A
 feedback 0.35, wet 0.55)**, **per-track AUX send**, with 661/661 notes resolved; the Wii Shop with `--play` reads
 `playing=1 0.00s/58.02s`. This package carries the delay character, the 320-voice pool, the howl velocity-pitch fix
 and the reference-comparison tools.
+
+### The AUX effect is a per-song choice now (2026-11-15, the user's delay/reverb mismatch)
+
+The user's objection was decisive: *"songs that should have reverb are playing delay now, and songs that should have
+delay were playing reverb before"*. The archive states the **send amount** (register 2) but never the effect - the
+game picks delay or reverb at runtime - so any single default is wrong for part of the corpus. The effect is now a
+**per-document choice**:
+
+- The GC branch of the Song Info reverb row is enabled and cycles **delay -> reverb -> off**; the chosen state is
+  stored under `gc/auxEffect/<document title>` and shown on the row (with a tooltip naming the limitation).
+- Playback reads the same key when it builds `GcDspEngineConfig`; "off" disables the AUX bus. The choice applies
+  when the song restarts.
+- The key is set on the **shared load path** (`loadGcImportedSong`, from the document's display title), not from a
+  later facts refresh, so it is never empty; the engine summary prints `AUX effect per song: <effect> (key
+  '<document>')` so the wiring is visible.
+- Verified in the packaged build both ways: with `gc/auxEffect/shop04.bms = room` the report reads
+  `AUX effect per song: reverb (key 'shop04.bms')`; after removing the value it reads `delay (key 'shop04.bms')`.
+  (The test value was removed from the registry afterwards.)
+
+A classifier from a recording was attempted and **not shipped**: detrended-envelope autocorrelation on a full mix
+scored wet and dry renders identically (the note rhythm dominates), so it cannot tell the effect apart without an
+isolated tail. The per-song row is the reliable mechanism until an in-game capture with an isolated tail exists.

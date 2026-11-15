@@ -535,3 +535,8 @@ sequences state none and keep the uniform send). docs/194 §194.13 records the m
 **Repackaged (2026-11-15, HEAD `eac819f2`):** `dist/8Cetra-eac819f2-win64.zip` (SHA256
 `0DB7C2DE9BD409CDFF7BFF3AAF4E4BA11328393C611402A159764AAA2497F517`); packaged kakariko reports the 320-voice pool
 and the AX AUX delay with per-track sends, Shop `--play` `playing=1 0.00s/58.02s`.
+
+**Packaged (2026-11-15, HEAD `04ca4b81`):** `dist/8Cetra-04ca4b81-win64.zip` (SHA256
+`ACAC7B9837E99AE2878E86062E699530C5775E5E73B024F432725D1AC0FED04D`). Verified: the per-song AUX effect flips the
+engine report as intended (`gc/auxEffect/shop04.bms = room` -> `reverb (key 'shop04.bms')`, removed -> `delay
+(key 'shop04.bms')`), gate_song_info 135/135, loc_catalog 14840/14840.
