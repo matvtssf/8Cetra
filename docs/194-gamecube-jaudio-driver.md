@@ -1678,3 +1678,12 @@ schedule loop. `gc_render --stream-song <ast>` renders it through `GcDspRenderer
 decode over 10 s; the 0.14 level ratio is the calibrated 0.18 master volume. This is the playback path the app's
 catalogue will use; the remaining work is listing streams in the song list and marking unplayable BMS stubs such as
 `zeldamain.bms`.
+
+### Silent-stub warning in the import report (2026-11-15)
+
+When a sequence has notes but none of its program changes resolve to an instrument in the supplied bank(s), the
+import now reports: "WARNING: no instrument resolved for this sequence's program changes; it has no playable samples
+in the supplied bank(s) (the disc may not ship its music bank - this sequence plays silence)". Verified: it fires
+for the Zelda Collection's `zeldamain.bms` (programs 240/244, bank programs 0..5/228/229) and does not fire for
+indoor.bms. This is the marking step before the catalogue stops auto-loading such stubs; the stream list itself is
+still the next app-side increment.

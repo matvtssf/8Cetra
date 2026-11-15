@@ -681,6 +681,23 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                           " canonical track(s) with the program timeline (" + std::to_string(programEventCount) +
                           " ProgramChange event(s)); the engine path reads the hub score, the PS1 SPU "
                           "fallback plays this model");
+  // A SEQUENCE WHOSE PROGRAMS RESOLVE TO NOTHING IS A SILENT STUB, not a song (the Zelda Collection Japan
+  // zeldamain.bms: programs 240/244 while the disc only ships an SE bank with programs 0..5/228/229). Say so in
+  // the import report instead of loading silence with no explanation.
+  std::size_t resolvedProgramTracks = 0;
+  for (const auto& track : result.score.tracks) {
+    for (const auto& program : track.programs) {
+      if (!program.instrumentId.empty()) {
+        ++resolvedProgramTracks;
+        break;
+      }
+    }
+  }
+  if (result.noteCount > 0 && resolvedProgramTracks == 0) {
+    result.report.push_back(
+        "WARNING: no instrument resolved for this sequence's program changes; it has no playable samples in the "
+        "supplied bank(s) (the disc may not ship its music bank - this sequence plays silence)");
+  }
   if (sequence.hasLoop) {
     result.report.push_back("loop projected: ticks " + std::to_string(score.timing.loop.startTick) + ".." +
                             std::to_string(score.timing.loop.endTick));
