@@ -1016,3 +1016,12 @@ Verified against `dist\8Cetra\8Cetra.exe` (the binary the user runs), not the de
 Environment note for the next packager: the VS 18 toolset was briefly unavailable during this round (an
 update/repair removed `cl.exe`/`link.exe`); builds failed with `CreateProcess failed` until it returned. The
 toolchain, not the IDE, is the build dependency — the project never opens Visual Studio.
+
+**Repackaged for the Pmap increment (2026-11-14, HEAD `25f9a5d2`):** `tools/package_dist.ps1 -BuildDir build-ui`
+produced `dist/8Cetra-25f9a5d2-win64.zip` (40.7 MB, 71 entries, SHA256
+`4CC75EC03BF1B0A61C8194E74A827631E8382BDF503249BA2EB11BA8A4355957`), superseding and pruning `ddf06cef`.
+Verified against `dist\8Cetra\8Cetra.exe`: with `--play` the transport reads `playing=1 tick=142/6870
+0.00s/58.02s bpm=148.00 audio="WASAPI 44100 Hz stereo 16-bit"`; `--gc-audition-sample 0` on FF4 prints
+`playing=1 peak=3458`; the Samples tab draws `Z2BgmWave_0.aw#62` (32000 Hz, root 60, 126528 samples, LOOP END
+0x11a60) - screenshot `scratch/gc/shots/kakariko-samples-waveform.png`. The package carries the Pmap pitch
+multiplier (commit `25f9a5d2`).

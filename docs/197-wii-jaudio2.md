@@ -506,3 +506,8 @@ corrected values). The engine keeps reading from DATA+8, whose leading zero is i
 timebase Shop length (58.02 s), the PCM16 loop `-2` bias, the bare `.bms` open route and the clean-room AX AUX
 room (docs/194 §194.13/§194.14); the packaged Shop import and the 1326/1326 draw were re-verified there.
 `8Cetra-2f39552b-win64.zip` was pruned by the packager.
+
+**Repackaged (2026-11-14, HEAD `25f9a5d2`):** `dist/8Cetra-25f9a5d2-win64.zip` (SHA256
+`4CC75EC03BF1B0A61C8194E74A827631E8382BDF503249BA2EB11BA8A4355957`) supersedes `ddf06cef`; packaged Shop
+verification with `--play`: `playing=1 tick=142/6870 0.00s/58.02s`, audition `playing=1 peak=3458`, and the
+Samples-tab waveform draws (screenshot `scratch/gc/shots/kakariko-samples-waveform.png`).
