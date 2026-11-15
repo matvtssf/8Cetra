@@ -749,8 +749,13 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
     }
     // THE EIGHT VOICE OUTPUTS OF THIS FRAME, for PMON's OUTX(x-1) input (documents: fullsnes "Pitch Modulation"):
     // voice v (PMON bit v) is pitched by voice v-1's output. Slots are processed in hardware voice order.
+    // THE POOL IS NOT EIGHT VOICES (2026-11-15): the shared engine renders EVERY configured voice. The GC/Wii
+    // renderer configures up to 320; the old `slot < outx.size()` cap rendered only the first eight, so at most
+    // eight notes sounded at once - the user's "sequence corrupted" and the 9.4 dB density deficit against the
+    // in-game capture. PMON's OUTX array stays eight entries (it is the S-DSP's signal path); the GC config sets no
+    // PMON bits, and every other voice renders without it.
     std::array<float, 8> outx{};
-    for (std::size_t slot = 0; slot < voices_.size() && slot < outx.size(); ++slot) {
+    for (std::size_t slot = 0; slot < voices_.size(); ++slot) {
       Voice& voice = voices_[slot];
       if (!voice.active) continue;
       updateEnvelope(voice);
@@ -758,7 +763,7 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // PMON: Step' = (Step * ((OUTX(x-1) SAR 4) + 0x400)) SAR 10, with Step in the chip's 14-bit pitch domain.
       // The previous voice's OUTX is this frame's already-rendered output, as the hardware's signal path shows.
       double step = voice.step;
-      if ((config_.pitchModulationMask & (1u << slot)) != 0u && slot > 0) {
+      if (slot > 0 && slot < outx.size() && (config_.pitchModulationMask & (1u << slot)) != 0u) {
         const int outxPrev = static_cast<int>(std::clamp(outx[slot - 1], -1.0f, 1.0f) * 16384.0f);
         // SAR 4 on a signed value floors toward negative infinity, which is what an arithmetic shift does.
         const int shifted = outxPrev >= 0 ? (outxPrev >> 4) : -(((-outxPrev) + 15) >> 4);
@@ -790,17 +795,17 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if (!renderSample(voice, &value)) continue;
       // NON: the voice still keeps its BRR cursor running (so an End+Mute block still ends it, as the hardware note
       // says), but the sample going into the envelope is the shared noise generator's 15-bit level instead.
-      if ((config_.noiseMask & (1u << slot)) != 0u) {
+      if (slot < 32 && (config_.noiseMask & (1u << slot)) != 0u) {
         value = static_cast<float>(noise_.level() / 32768.0);
       }
       const float level =
           static_cast<float>(voice.envelope * voice.gain * voice.volume * voice.expression);
-      outx[slot] = level;
+      if (slot < outx.size()) outx[slot] = level;
       const float leftValue = value * level * static_cast<float>(voice.panLeft);
       const float rightValue = value * level * static_cast<float>(voice.panRight);
       dryLeft += leftValue;
       dryRight += rightValue;
-      if (tapSend || (echoConfigured_ && ((routing >> slot) & 1u) != 0u)) {
+      if (tapSend || (echoConfigured_ && slot < 8 && ((routing >> slot) & 1u) != 0u)) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
         // The GameCube/Wii AUX bus weights each voice by its track's source send; every other target sends 1.0.
         const double sendWeight = config_.weightedAuxSend ? std::clamp(voice.reverbSend, 0.0, 1.0) : 1.0;
