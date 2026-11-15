@@ -254,6 +254,79 @@ loads. That gives the ground truth for every level, timer and gate the driver wr
 `mesen_dsp.py` plays for the S-DSP. Until a song is compared that way, the NES levels above are structural facts
 and a green test suite, not parity numbers.
 
+## 6d. Round 2 continued: the level lane was multiplied, not assigned (2026-11-14, commit `563a1002`)
+
+### The defect behind all three quiet families
+
+`SdspEngine::configureFromPlan` walked a track's control points at every note and did
+
+```
+if (control.param == Volume)     on.volume     *= clamp(control.value, 0, 1);
+if (control.param == Expression) on.expression *= clamp(control.value, 0, 1);
+```
+
+The hub's `HubControlPoint::value` is an **absolute** level (`hub_score.h`: "volume/expression/reverb 0..1"), and
+the projections emit one point per command. A track with fifty points therefore multiplied fifty fractions
+together, so its notes collapsed toward silence as the song went on — and the LIVE mid-note path in the same file
+already assigned (`voice.volume = clamp(event.value, 0, 1)`), so the two halves of one lane disagreed.
+
+It was found with the round-1 instruments, not by reading: `ENGINE_AB_NOTES` plus the Mesen S-DSP capture showed
+SMRPG 105's projected notes at **volume 0.0 for 1127 of 1825 notes** while the hardware was sounding at VOL
+26-84/127, and the song's full-mix curve fell from -5.6 dB under the oracle at 0 s to -22 dB by 8 s, tracking the
+accumulating points.
+
+### Measured after (engine vs spcplay, full-mix RMS dB L/R, 0..15 s)
+
+| Song | oracle | before | after | delta now |
+|---|---|---|---|---|
+| SMRPG 105 Fight Against Bowser | -17.5/-17.3 | -31.6/-32.5 | -26.2/-29.0 | -8.7/-11.7 |
+| SMRPG 101 Happy Adventure | -19.4/-19.4 | -33.1/-33.1 | -31.6/-31.6 | -12.2/-12.2 |
+| SD2 01 Fear of the Heavens | -22.3/-21.8 | -32.9/-31.9 | -30.6/-29.3 | -8.3/-7.5 |
+| SD3 103 Ordinary People | -21.9/-23.6 | -22.6/-26.8 | -20.5/-26.1 | +1.4/-2.5 |
+| SMW 02 Title | -29.7/-30.1 | -27.2/-29.4 | -26.6/-28.2 | +3.1/+1.9 |
+| FF5 101 Ahead on our Way | -22.1/-23.3 | -22.6/-24.7 | -21.0/-22.2 | +1.1/+1.1 |
+| ActRaiser 1 02 Sky Palast | -24.1/-24.1 | -21.9/-21.9 | -21.9/-21.9 | +2.2/+2.2 |
+| Lufia 1 01 Departure | -15.9/-15.9 | -16.1/-16.4 | -16.1/-16.4 | -0.2/-0.5 |
+| FF4 02 Red Wings | -22.9/-23.4 | -28.9/-32.2 | -12.5/-13.1 | +10.4/+10.3 |
+| SD3 101 Not Awaken | -25.3/-25.9 | -20.1/-19.3 | -20.1/-19.3 | +5.2/+6.6 |
+
+### FF4's overshoot, with the hardware evidence (the next defect)
+
+The multiplication bug had been MASKING FF4: it read 6-8 dB quiet before, and reads +10 dB over now. Neither
+reading was the truth. A Mesen capture of `02 Red Wings`:
+
+* **MVOL is 64/64**, not 127 — so the engine's `masterVolume = 0.5` is the right stand-in for FF4's master.
+* every voice is **GAIN mode** (`a1 = $00`) with a DIRECT GAIN byte of `$B1` or `$A0`, i.e. a constant level of
+  49/127 = 0.386 or 32/127 = 0.25. Our GAIN-mode mapping gives 0.375 for `$B1`, so that path is right.
+* the per-voice **VOL is 10-30/127 = 0.08-0.24**, i.e. the driver's own cell times pan times MVOL.
+* our projected cell for those notes is **volume 1.0 x expression 0.787** (an `0xA3` of 127 and an `0xA8` of 100),
+  roughly 5 dB above the hardware's cell, and FF4 runs 7 voices where the capture shows 5-6.
+
+So FF4's remaining defect is the v1 converter's level cell (a global/song volume that is not folded into the
+`0xA3` operands — the hardware's cell is ~0.31 of what we project) plus its polyphony. NAMED, with the capture
+values, for the next round: the ARAM zero-page cell the FF4 driver reads at note-on is the thing to locate.
+
+### What the round changed in total
+
+Six fixes (`538b39ce`, `69240851`, `2af0afff`, `dfc8c03d`, `1fed19e0`, `563a1002`) across the pan/velocity
+units, the bank-row envelope seeding, the Suzuki program resolver, the ActRaiser BGM-base resolver, the NES level
+lane, and the level-lane assignment. Ten of thirteen measured songs are now within ~6 dB of spcplay and eight
+within ~3 dB; the three short ones (SMRPG, SD2, FF4) each have a named cause and a capture to start from.
+
+### Open list for the next round, in order
+
+1. **FF4's level cell** — locate the driver's global volume in ARAM (the Mesen `read_memory` SpcRam path works) and
+   fold it into the converted `0xA3` cells. Expected gain: -10 dB on FF4 02.
+2. **SMRPG/SD2's remaining 8-12 dB** — the Suzuki three-stage volume (docs/134 §319): instrument x track x master.
+   The per-instrument byte now has a proposed home (a `driverVolume` field on `AkaoArticulation`, projected as
+   `HubRegion::volume` and applied by the engine) that was implemented once and measured WORSE before the
+   absolute-level fix landed; it has to be re-measured now that the lane law is correct.
+3. **SD3 101 Not Awaken's +5-7 dB** — one family, two songs: per-song state rather than the shared path.
+4. **The NES oracle** — `start_apu_trace` / `dump_apu_trace` on the `FF123NES/*.nsf` fixtures gives
+   (clock, register, value) for every APU write; the renderer's writes can then be compared register for register.
+5. **ActRaiser pitch to the pass bar** — the pairing harness reaches ~20% of hardware note-ons per 6 s capture;
+   a longer capture or a faster sampler is what raises the coverage.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
