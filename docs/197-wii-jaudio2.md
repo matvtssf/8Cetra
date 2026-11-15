@@ -197,3 +197,15 @@ command's literal operand is used).
 The earlier "no music / no preview" symptoms had two independent causes, both fixed: the Songs tab had no GC
 catalogue (`SongListPane::Mode::Gc`, so its Preview button had no rows), and `previewPlaySong` refused GC rows
 instead of building the native engine.
+
+
+### Package 033db997 (FF4 Wii dialect, 2026-11-14)
+
+- `dist/8Cetra-033db997-win64.zip`, SHA256
+  `DC643C12E2695FB63E9DFA4B45814711DA47D18C709D18AC5CFFA82EF6B21389`.
+- Packaged FF4: `75 RSEQ document(s), 76 bank program(s), 459 wave(s)`; first document
+  `projected 728 notes over 11 track(s); 459 PCM sample(s)`; engine `declared/running GC DSP`, `fallback=0`,
+  **728/728** notes resolve. Preview of document 66 reports `previewSong 66: playing`; document 0 feeds the
+  VU strip (`previewMask=0x000F9D`).
+- Packaged parent-folder / preview behavior from fa5e705a is retained. The retail WAD refusal is unchanged.
+- Raw scan of the extraction: 75/75 decode, 75/75 import.
