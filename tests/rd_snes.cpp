@@ -366,6 +366,7 @@ int renderWav(const std::string& spcPath, const std::string& outPath, double sec
   }
   akseq::codec::snes::Ff6ConvertOptions convertOptions{};
   convertOptions.replaceSoundbank = true;
+  (void)akseq::codec::snes::ff6FillBsGameSlotEnvelopesFromAram(snapshot.value.aram(), 0x2380, convertOptions);
   auto converted = akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value, convertOptions);
   if (!converted.ok()) {
     std::printf("rd_snes wav: decode: %s\n", converted.error.detail.c_str());
@@ -398,12 +399,13 @@ int renderWav(const std::string& spcPath, const std::string& outPath, double sec
     std::size_t drumNotes = 0;
     std::size_t melodicNotes = 0;
     for (const akseq::play::ScheduleTrack& track : plan.tracks) {
+      if (!track.notes.empty()) {
+        const auto& n0 = track.notes[0];
+        std::printf("  first| track %d tick %d pitch %.0f prog %d inst %s (count=%zu)\n", track.id,
+                    n0.startTick, n0.pitch, n0.program, n0.instrumentId.c_str(), track.notes.size());
+      }
       for (const akseq::play::ScheduleNote& note : track.notes) {
-        if (printed < 8) {
-          std::printf("  first| track %d tick %d pitch %.0f prog %d inst %s\n", track.id, note.startTick,
-                      note.pitch, note.program, note.instrumentId.c_str());
-          ++printed;
-        }
+        (void)printed;
         if (note.instrumentId.rfind("psx:art:", 0) == 0) {
           const std::size_t row = static_cast<std::size_t>(std::atoi(note.instrumentId.c_str() + 8));
           if (row < bank->articulations.size() && bank->articulations[row].percussionIndex >= 0) {
