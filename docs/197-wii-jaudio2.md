@@ -552,3 +552,8 @@ loop 430..19630 / 10 pan points carried but not sounded (music is mono), and the
 **Repackaged (2026-11-15, HEAD `13436e72`):** `dist/8Cetra-13436e72-win64.zip` (SHA256
 `B43EDC44731007560BAF2934CDA63EF37F09A8FA37C1989346B3206DD7589357`); the package renders every configured voice
 (kakariko RMS -26.1 -> -19.2 dB) and indoor.bms still reports 292 notes / loop 430..19630; the Wii Shop plays.
+
+**Repackaged (2026-11-15, AFC fix commit `a95f6589`):** `dist/8Cetra-baf22e3e-win64.zip` (SHA256
+`BC9B4E93A158B471E348223D79D945F3116587EBA75F45C938C5A57CC1FE0F6B`) - streamed music rows (Japan PCM16 and
+English AFC both load), AFC format-0 decode, howl extreme-ratio law, release x2, echo->room settings key,
+silent-stub warning.
