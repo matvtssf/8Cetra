@@ -303,13 +303,21 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       on.pitch = note.pitch;
       on.gain = std::clamp(note.velocity, 0.0, 1.0);
       double pan = 0.0;
+      // A LANE POINT IS AN ABSOLUTE LEVEL, SO THE LAST ONE AT OR BEFORE THE NOTE WINS - it is NOT a factor to
+      // multiply in. These used to be `on.volume *= value` / `on.expression *= value`, which is only right for a
+      // track with ONE point: a track with fifty of them multiplied fifty fractions together and collapsed
+      // toward silence as the song went on (measured 2026-11-14: SMRPG 105 had 1127 of 1825 notes at volume 0,
+      // and its full-mix RMS fell from -5.6 dB under the oracle at 0 s to -22 dB by 8 s). The live ControlEvent
+      // path below always assigned, so the two halves of the same lane disagreed.
       for (const hub::HubControlPoint& control : track.controls) {
         if (control.tick > note.startTick) break;
-        if (control.param == hub::HubLevelParam::Volume) on.volume *= std::clamp(control.value, 0.0, 1.0);
-        if (control.param == hub::HubLevelParam::Expression) {
-          on.expression *= std::clamp(control.value, 0.0, 1.0);
+        if (control.param == hub::HubLevelParam::Volume) {
+          on.volume = std::clamp(control.value, 0.0, 1.0);
+        } else if (control.param == hub::HubLevelParam::Expression) {
+          on.expression = std::clamp(control.value, 0.0, 1.0);
+        } else if (control.param == hub::HubLevelParam::Pan) {
+          pan = std::clamp(control.value, -1.0, 1.0);
         }
-        if (control.param == hub::HubLevelParam::Pan) pan = std::clamp(control.value, -1.0, 1.0);
       }
       // The S-DSP's two per-voice volumes as a linear balance in the chip's own scale: the centre is 0.5/0.5 (a
       // voice at centre uses HALF of each side, as the hardware's typical 64/127 VOL pair does), hard left is
