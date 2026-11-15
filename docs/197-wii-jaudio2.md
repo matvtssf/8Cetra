@@ -557,3 +557,7 @@ loop 430..19630 / 10 pan points carried but not sounded (music is mono), and the
 `BC9B4E93A158B471E348223D79D945F3116587EBA75F45C938C5A57CC1FE0F6B`) - streamed music rows (Japan PCM16 and
 English AFC both load), AFC format-0 decode, howl extreme-ratio law, release x2, echo->room settings key,
 silent-stub warning.
+
+**Repackaged (2026-11-15, stream fixes):** `dist/8Cetra-9d8e9342-win64.zip` (SHA256
+`FBD1373C2591345B0EAD57F7F3D4B1BA37884FAD8B1DFD008E91E9E5B05871CB`) - AFC continuous-history decode (no
+block-boundary distortion, 0 clipped samples) and dry stream previews (no added echo, user-confirmed).

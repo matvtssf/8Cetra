@@ -15445,7 +15445,7 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
 
 bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
                                       std::shared_ptr<const akseq::play::GcNativeMaterial> material,
-                                      const std::string& label, unsigned sampleRate) {
+                                      const std::string& label, unsigned sampleRate, bool auxReverb) {
   // THE GC DSP PREVIEW (2026-11-14, user: "The music preview isn't playing either"). The GC rows used to
   // refuse a preview by name; the engine is already a play::Renderer, so the preview uses the SAME native
   // material and the SAME hub plan the sequencer does, not the PS1 bake.
@@ -15462,6 +15462,9 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
   config.sampleRate = sampleRate;
   config.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
   config.material = std::move(material);
+  // STREAMED AUDIO IS PRE-MIXED: its own reverb is already in the samples, so the preview's AUX bus is off for
+  // streams (the user heard our echo on them). Sequence previews keep the engine's room/delay.
+  config.auxReverb = auxReverb;
   auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
   if (!renderer->configureFromPlan(plan, &error)) {
     previewRendererRefusal_ = "GC preview engine refused the plan: " + error;
@@ -16137,7 +16140,7 @@ void MainWindow::previewPlaySong(int row) {
       auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
       const std::string label =
           "GC stream preview (" + std::to_string(decoded.value.info.totalSamples) + " frames)";
-      if (!startGcPreviewEngine(song.schedule, std::move(native), label, previewSampleRate)) {
+      if (!startGcPreviewEngine(song.schedule, std::move(native), label, previewSampleRate, false)) {
         previewFailed(previewRendererRefusal_);
       }
       return;
@@ -21836,7 +21839,7 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
     auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
     const std::string label =
         "GC stream preview (" + std::to_string(decoded.value.info.totalSamples) + " frames)";
-    if (!startGcPreviewEngine(song.schedule, std::move(native), label, playback_.audioSampleRate())) {
+    if (!startGcPreviewEngine(song.schedule, std::move(native), label, playback_.audioSampleRate(), false)) {
       if (error != nullptr) *error = QString::fromStdString(previewRendererRefusal_);
       return false;
     }

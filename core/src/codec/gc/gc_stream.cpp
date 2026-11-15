@@ -30,7 +30,9 @@ Error fail(Code code, std::string detail, std::size_t offset = 0) {
 
 // AFC (the GameCube's 9-byte-block ADPCM used by AST format 0), from the vgmstream reference decoder:
 // header high nibble = scale exponent (1 << n), low nibble = coefficient index; 16 signed nibbles per frame,
-// high nibble first. The predictor history is carried in the BLCK header per channel.
+// high nibble first. THE HISTORY IS THE DECODER'S OWN, carried continuously across BLCK blocks (initial 0): the
+// AST block layout ignores the 0x18 bytes of per-channel values in each BLCK header, and re-seeding from them
+// injects a discontinuity at every block boundary (measured as audible periodic distortion).
 constexpr std::array<std::array<int, 2>, 16> kAfcCoefs = {{
     {0, 0},        {2048, 0},      {0, 2048},     {1024, 1024},  {4096, -2048}, {3584, -1536},
     {3072, -1024}, {4608, -2560},  {4200, -2248}, {4800, -2300}, {5120, -3072}, {2048, -2048},
@@ -83,10 +85,9 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
     if (blockSize == 0 || pos + 0x20 + dataBytes > bytes.size()) {
       return {.error = fail(Code::CorruptHeader, "AST block data runs past the file", pos)};
     }
-    for (std::size_t channel = 0; channel < channels && channel < 6; ++channel) {
-      hist1[channel] = readBeS16(bytes, pos + 0x08 + channel * 4);
-      hist2[channel] = readBeS16(bytes, pos + 0x0A + channel * 4);
-    }
+    // The BLCK header's 0x18 bytes are NOT our decode history (the reference AST layout ignores them); the AFC
+    // decoder carries hist1/hist2 continuously from the previous block, which removes the block-boundary
+    // discontinuity that was audible as periodic distortion on every stream.
     const std::size_t blockFrames = frameLimit - frames;
     std::size_t blockDecoded = std::numeric_limits<std::size_t>::max();
     for (std::size_t channel = 0; channel < channels; ++channel) {

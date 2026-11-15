@@ -1964,7 +1964,8 @@ class MainWindow : public QMainWindow {
   void auditionNativeSample(int sampleId, int key, int velocity);
   [[nodiscard]] bool startGcPreviewEngine(const akseq::play::HubSchedule& plan,
                                           std::shared_ptr<const akseq::play::GcNativeMaterial> material,
-                                          const std::string& label, unsigned sampleRate);
+                                          const std::string& label, unsigned sampleRate,
+                                          bool auxReverb = true);
   [[nodiscard]] bool startNesPreviewEngine(const akseq::codec::akao::Sequence& sequence,
                                            const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                            unsigned sampleRate);

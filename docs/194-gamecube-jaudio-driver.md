@@ -1720,3 +1720,19 @@ Verified: the AFC-decoded `64zelda_gc.ast` correlates **0.901** in mean chroma w
 scale (a hot master; the engine's 0.18 master attenuates it). Both discs' stream rows now load in the packaged app
 (`gc-set ... --gc-song 1` -> "song 1 of 2", exit 0): Japan PCM16 and English AFC. Package
 `dist/8Cetra-baf22e3e-win64.zip`, SHA256 `BC9B4E93A158B471E348223D79D945F3116587EBA75F45C938C5A57CC1FE0F6B`.
+
+### Stream distortion and echo, corrected (2026-11-15)
+
+Two more defects on the stream path, both found from the user's ears and confirmed fixed:
+
+1. **AFC history.** The BLCK header's 0x18 bytes are not the decoder's history: the AST block layout ignores them
+   and the AFC decoder carries its own hist1/hist2 continuously across blocks. Re-seeding per block put a
+   discontinuity at every ~0.4 s boundary - the "distortion in the left and right speakers" and, on Twilight
+   Princess, on every stream. With continuous history: clipped samples 1.3% -> **0.0000**, peak 0.65 (was 1.0),
+   and the English stream's chroma still matches the trusted PCM16 Japanese stream (0.860).
+2. **Echo.** Streams are pre-mixed audio, so the GC preview now runs them with **auxReverb off** (the user: "I think
+   you have echo applied to it"); sequence previews keep the engine's room/delay.
+
+User confirmation after the repackage: "that's good". Package `dist/8Cetra-9d8e9342-win64.zip`, SHA256
+`FBD1373C2591345B0EAD57F7F3D4B1BA37884FAD8B1DFD008E91E9E5B05871CB`; both Collection discs' stream rows load
+(`--gc-song 1` -> "song 1 of 2", exit 0) and gc_codec/gc_engine pass.
