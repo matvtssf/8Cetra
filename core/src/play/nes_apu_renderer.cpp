@@ -122,16 +122,21 @@ bool NesApuRenderer::configureFromPlan(const HubSchedule& schedule, std::string*
   if (!assign(schedule, error)) return false;
   schedule_ = schedule;
   apu_.reset();
-  apu_.writeRegister(0x4015, 0x0F);  // enable all four music channels
+  writeRegister(0x4015, 0x0F);  // enable all four music channels
   renderedFrames_ = 0;
   dcX1_ = 0.0;
   dcY1_ = 0.0;
   return true;
 }
 
+void NesApuRenderer::writeRegister(std::uint16_t address, std::uint8_t value) noexcept {
+  apu_.writeRegister(address, value);
+  if (observer_) observer_(renderedFrames_, address, value);
+}
+
 void NesApuRenderer::reset() noexcept {
   apu_.reset();
-  apu_.writeRegister(0x4015, 0x0F);
+  writeRegister(0x4015, 0x0F);
   renderedFrames_ = 0;
   dcX1_ = 0.0;
   dcY1_ = 0.0;
@@ -145,7 +150,7 @@ void NesApuRenderer::reset() noexcept {
 }
 
 void NesApuRenderer::releaseAll() noexcept {
-  apu_.writeRegister(0x4015, 0x00);  // length counters to zero: every voice stops
+  writeRegister(0x4015, 0x00);  // length counters to zero: every voice stops
   for (Channel& channel : channels_) {
     channel.active = false;
   }
@@ -158,25 +163,25 @@ void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexc
     case VoiceKind::Pulse1:
     case VoiceKind::Pulse2: {
       const int timer = pulseTimerForPitch(note.pitch);
-      apu_.writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4000 : 0x4004),
+      writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4000 : 0x4004),
                          static_cast<std::uint8_t>(0x80 | 0x10 | volume));  // 50% duty, constant volume
-      apu_.writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4002 : 0x4006),
+      writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4002 : 0x4006),
                          static_cast<std::uint8_t>(timer & 0xFF));
-      apu_.writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4003 : 0x4007),
+      writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4003 : 0x4007),
                          static_cast<std::uint8_t>(((timer >> 8) & 0x07) | 0x08));
       break;
     }
     case VoiceKind::Triangle: {
       const int timer = triangleTimerForPitch(note.pitch);
-      apu_.writeRegister(0x4008, 0xFF);  // linear counter control (not applied by the core; named limit)
-      apu_.writeRegister(0x400A, static_cast<std::uint8_t>(timer & 0xFF));
-      apu_.writeRegister(0x400B, static_cast<std::uint8_t>(((timer >> 8) & 0x07) | 0x08));
+      writeRegister(0x4008, 0xFF);  // linear counter control (not applied by the core; named limit)
+      writeRegister(0x400A, static_cast<std::uint8_t>(timer & 0xFF));
+      writeRegister(0x400B, static_cast<std::uint8_t>(((timer >> 8) & 0x07) | 0x08));
       break;
     }
     case VoiceKind::Noise: {
-      apu_.writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
-      apu_.writeRegister(0x400E, noisePeriodIndexForPitch(note.pitch));
-      apu_.writeRegister(0x400F, 0x08);
+      writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
+      writeRegister(0x400E, noisePeriodIndexForPitch(note.pitch));
+      writeRegister(0x400F, 0x08);
       break;
     }
   }
@@ -196,13 +201,13 @@ void NesApuRenderer::applyVolume(Channel& channel) noexcept {
   channel.writtenVolume = static_cast<int>(volume);
   switch (channel.kind) {
     case VoiceKind::Pulse1:
-      apu_.writeRegister(0x4000, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
+      writeRegister(0x4000, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
       break;
     case VoiceKind::Pulse2:
-      apu_.writeRegister(0x4004, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
+      writeRegister(0x4004, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
       break;
     case VoiceKind::Noise:
-      apu_.writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
+      writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
       break;
     case VoiceKind::Triangle:
       break;  // no volume register: named above
@@ -214,8 +219,8 @@ void NesApuRenderer::stopChannel(Channel& channel) noexcept {
   // The gate: clear the channel's enable bit, then re-enable it for the next note (the length counter is silent while
   // the bit is 0, which is the 2A03's own note-off path).
   const std::uint8_t mask = static_cast<std::uint8_t>(1u << static_cast<unsigned>(channel.kind));
-  apu_.writeRegister(0x4015, static_cast<std::uint8_t>(0x0F & ~mask));
-  apu_.writeRegister(0x4015, 0x0F);
+  writeRegister(0x4015, static_cast<std::uint8_t>(0x0F & ~mask));
+  writeRegister(0x4015, 0x0F);
   channel.active = false;
   ++notesEnded_;
 }

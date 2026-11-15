@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -48,7 +49,20 @@ class NesApuRenderer final : public Renderer {
   // What the plan could not carry: deterministic lines the caller prints next to the engine's own counts.
   [[nodiscard]] const std::vector<std::string>& report() const noexcept { return report_; }
 
+  // THE REGISTER OBSERVER: every APU write this renderer makes, in order, as (frame, address, value).
+  //
+  // WHY IT EXISTS. The Mesen 2 MCP fork records the HARDWARE's APU writes (start_apu_trace/dump_apu_trace), and
+  // the only way to compare our renderer against that record is to log the same three fields from THIS path -
+  // the shipped one, not a re-implementation of its laws in a probe. `chip::NesApu` has no read-back, so the
+  // writes are observed as they are issued. Null (the default) costs one branch per write and changes nothing.
+  using RegisterObserver = std::function<void(std::uint64_t frame, std::uint16_t address, std::uint8_t value)>;
+  void setRegisterObserver(RegisterObserver observer) { observer_ = std::move(observer); }
+
  private:
+  // THE ONE PLACE A REGISTER IS WRITTEN, so the observer cannot miss a path (startNote, applyVolume,
+  // stopChannel, configureFromPlan).
+  void writeRegister(std::uint16_t address, std::uint8_t value) noexcept;
+  RegisterObserver observer_;
   enum class VoiceKind : std::uint8_t { Pulse1 = 0, Pulse2 = 1, Triangle = 2, Noise = 3 };
   struct Channel {
     VoiceKind kind = VoiceKind::Pulse1;

@@ -466,6 +466,60 @@ V3; this note is the explicit record.
 So the level work stands where §6f left it: three songs short by 6-12 dB, each with a measured per-note delta and
 a named candidate, and no single law change that improves all three.
 
+## 6h. The NES parity harness is built; its first diff is NEGATIVE and that is the result (2026-11-14, round 6)
+
+### What now exists
+
+* **`NesApuRenderer::setRegisterObserver`** (`core/include/akseq/play/nes_apu_renderer.h`): every APU write the
+  shipped renderer makes is routed through ONE private `writeRegister`, which can report `(frame, address, value)`.
+  Null by default, so the app's path is unchanged; `chip::NesApu` has no read-back, which is why the observer is
+  at the renderer's boundary.
+* **`scratch/lufia/nes_ab.cpp`** (+ `build_nes_ab.ps1`): the 2A03 counterpart of `engine_ab.exe`. It loads an
+  iNES image, probes it, decodes one song, projects to the hub, schedules, renders to WAV and - with
+  `NES_AB_TRACE=<path>` - writes the renderer's own APU register trace.
+* **`scratch/lufia/nes_diff.py`**: extracts pulse timer pairs (`$4002`+`$4003`, `$4006`+`$4007`) from the hardware
+  trace and from ours, and scores song identity by shared timer multiset plus a slide alignment.
+
+### The first measurement
+
+`nes_ab` on `Final Fantasy (USA).nes`: 24 songs, song 0 = 3 tracks / 384 notes / 3072 level points, rendered and
+traced (801 writes in 12 s). Against the hardware trace (976 pulse timer pairs, 40 distinct, 130.7-1833.8 Hz):
+
+| comparison | result |
+|---|---|
+| best slide alignment over all 24 ROM songs | **10%** (1 of 10 timers) |
+| shared timer multiset, both pulse channels, song 10 (best) | 13 of 100 (13%) |
+| shared timer multiset, song 0 / 15 / 20 | 4-7% |
+
+So NO FF1 ROM song reproduces the traced material, under an alignment search that allows any start point. This is
+not a small pitch error (which would still land many timers) and not channel swapping (the both-pulses multiset
+would then be ~100% shared; it is 4-13%).
+
+### The two candidate explanations, and the one that survives
+
+1. **The decoded song numbering/ordering differs from the NSF's.** FF1's `.nsf` header says 23 songs starting at
+   track 1; `probeNesRom` reports 24 songs for the ROM. The ROM route numbers songs "the engine's own" way, and
+   the trace's material matched none of the 24. That makes the *track identity*, not the pitch law, the thing to
+   pin down first - and the harness cannot pin it down by itself, because it starts from a song index in one
+   numbering and a free-running emulator in another.
+2. **Our pulse timer law differs.** Ruled out as the primary cause by the shape of the failure: our timers span
+   MIDI 48-94 and the hardware's 48-93.7 (the same range), and a law error would shift every note by a constant
+   interval, which would have produced a much higher than 4-13% multiset overlap - the multisets are nearly
+   disjoint, which is a different-music signature.
+
+**The decisive next step** is to make the oracle play a NAMED track rather than whatever the NSF boots: drive
+Mesen's `set_input` through the game's sound test, or capture from the `.nes` image after navigating to a song. A
+second, cheaper route is to identify the traced track from an independent signal - its note density (488 notes in
+73 s) and its 40-distinct-timer pitch histogram - against the 24 decoded songs, and only then compare timers.
+
+### A cadence fact the diff already produced
+
+The hardware rewrites `$4000` (pulse volume/duty) **once per frame** - 4390 writes in 73 s, 60/s - because FF1's
+driver runs a software envelope per frame. Our renderer writes it when a note starts or a projected level point
+moves: 160 writes for 160 notes in 12 s. That is a real behavioural difference in how the same level curve is
+produced, and it is the reason a write-for-write diff is the wrong shape here; the per-note timer grid is the
+right one.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
