@@ -1803,6 +1803,20 @@ void Playback::setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelociti
   noteVelocities_ = std::move(velocities);
 }
 
+namespace {
+// THE A/B SWITCH (docs/200 §200.16): `AKSEQ_N64_ENGINE=1` runs the unverified N64 engine for a listening test even
+// though `kN64Playback.rendererBuilt` is false. Unset - the default for every user and every test - nothing changes:
+// playback and the song-list preview stay on the PS1 SPU fallback. This exists so the engine can be judged by ear on a
+// real build without shipping it as the default, which is exactly what went wrong on 2026-11-15.
+bool n64EngineForcedByEnvironment() {
+  char* buffer = nullptr;
+  std::size_t size = 0;
+  const bool present = _dupenv_s(&buffer, &size, "AKSEQ_N64_ENGINE") == 0 && buffer != nullptr;
+  const bool forced = present && buffer[0] != '\0' && buffer[0] != '0';
+  std::free(buffer);
+  return forced;
+}
+}  // namespace
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
@@ -3051,7 +3065,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // session merely RELABELLED it as the fallback. The flag is the gate it was always meant to be: an unbuilt engine
   // leaves the PS1 SPU fallback in place, which is what "rendererBuilt = false" states.
   if (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
-      akseq::config::kN64Playback.rendererBuilt) {
+      (akseq::config::kN64Playback.rendererBuilt || n64EngineForcedByEnvironment())) {
     if (n64NativeBank_ == nullptr || n64NativeBank_->samples.empty()) {
       sdspEngineRefusal_ = "the N64 renderer has no native material (the bank path did not build)";
       return;

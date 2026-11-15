@@ -15517,7 +15517,15 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
   // native material, whatever `kN64Playback.rendererBuilt` said - so after the main path was put back on the PS1 SPU the
   // SONG LIST PREVIEW still ran the unverified engine, and the user heard both of its open defects: "the pitches are all
   // wrong and the echo is far too deep now". One gate, both paths.
-  if (!akseq::config::kN64Playback.rendererBuilt) return false;
+  // THE SAME A/B SWITCH AS PLAYBACK (docs/200 §200.16): AKSEQ_N64_ENGINE=1 exercises the unverified engine on purpose;
+  // unset, the preview stays on the documented Player fallback like the sequencer.
+  char* n64EngineOverride = nullptr;
+  std::size_t n64EngineOverrideSize = 0;
+  const bool n64EngineForced =
+      _dupenv_s(&n64EngineOverride, &n64EngineOverrideSize, "AKSEQ_N64_ENGINE") == 0 &&
+      n64EngineOverride != nullptr && n64EngineOverride[0] != '\0' && n64EngineOverride[0] != '0';
+  std::free(n64EngineOverride);
+  if (!akseq::config::kN64Playback.rendererBuilt && !n64EngineForced) return false;
   if (imported.n64NativeBank == nullptr || imported.n64NativeBank->samples.empty()) return false;
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   if (!imported.bank.empty()) bank = std::make_shared<const akseq::play::AkaoBank>(imported.bank);
