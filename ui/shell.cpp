@@ -16108,6 +16108,9 @@ void MainWindow::previewPlaySong(int row) {
       previewFailed(imported.error.detail);
       return;
     }
+    // THE PER-SONG AUX EFFECT'S KEY IS THE DOCUMENT NAME (2026-11-15): the Song Info row writes the choice and
+    // playback reads it; using the imported document's own name keeps the two in step whatever the title shows.
+    playback_.setGcDocumentKey(imported.value.documentName);
     auto native = std::make_shared<akseq::play::GcNativeMaterial>();
     for (const auto& sample : imported.value.material.samples) {
       auto decoded = akseq::codec::gc::decodeAdpcm4(sample.frames);
@@ -21805,6 +21808,10 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   // THE HUB IS AUTHORITATIVE: the driver filled `hubScore` itself and the funnel adopts it (docs/189
   // D189-1/D189-2). The shell then hands the SAME score to the Player for this load, which is the hub
   // override the playback contract already provides (`setHubOverrideForNextLoad`).
+  // THE PER-SONG AUX EFFECT IS KEYED BY THE DOCUMENT'S DISPLAY TITLE (2026-11-15): the Song Info row writes it and
+  // playback reads it when the hub override builds the engine. Set here, on the load path the CLI and the UI share,
+  // so the key is never empty.
+  playback_.setGcDocumentKey(displayTitle);
   (void)akseq::driver::attachHubProjection(imported, provenance);
   sessionHubScore_ = imported.hubScore;
   sessionHubAttempted_ = imported.hubProjectionAttempted;
