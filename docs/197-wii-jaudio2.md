@@ -424,8 +424,8 @@ the reason named.
 
 ### What is still different / not verified
 
-- The loop-point 2-sample offset above is not changed; the BRSAR's own value stays authoritative.
-- The MIDI's 48-division playback speed is not adopted (see above).
+- The MIDI's 48-division playback speed is not adopted as *the MIDI's* speed (see §197.14: the RSEQ default
+  timebase is now 48, which makes our 58.0 s match the conversion's 58.0 s).
 - The 12 MP3s in the DSi set are a different arrangement and are not used.
 
 ### Package 2f39552b (Shop conversion oracle + RBNK envelope lanes, 2026-11-14)
@@ -439,4 +439,61 @@ the reason named.
 - Tests: `tests/mm9_import.cpp` with `AKSEQ_WIISHOP_APP_DIR` — the Shop music's 1326/1326, bank/archive pair,
   10 waves, 5 looped-with-prefix, 12 ADSR lanes, sustain 1.0, release 45 ms / 1.3 ms, and the SE document's
   11/11 pair; the MM9 fixture import still passes (72 waves, 117/117 notes).
+
+
+### Inspiration and credit: Jasper's custom BRSAR VGMTrans build
+
+**Jasper's custom BRSAR-enabled VGMTrans build** was one of the inspirations for adding GameCube/Wii JAudio
+support to 8Cetra. It is an acknowledgement of the idea, not of code: **no code from that build is used here.**
+The Wii/GameCube codec in this project is written from the public JAudio format documentation named in
+§197.1/§197.2 (the dusklight JAudio notes, JAMTools, libJAudio, BrawlLib and mrst's RSEQ reader) and measured
+against the user's own decrypted archives; the About dialog's Acknowledgements paragraph names the build for the
+same reason. If a later change ever copies any of its code, that paragraph and the file provenance comments must
+say so explicitly — until then this is a credit, not a provenance claim.
+
+
+---
+
+## 197.14 The Shop music's speed and its PCM16 loops (user report, 2026-11-14)
+
+The user, after the package that added the measured RBNK envelope lanes: *"wii shop is working (some samples are
+not working properly and the speed is too fast but at least it's playing)"*. Two measured defects, both fixed.
+
+### The speed: the timebase-less form defaults to 48, not 96
+
+`SEQ_4`'s payload is `FE 0FFF` (track mask) followed directly by the `0x88` track table — no `0xB0` timebase
+command (verified byte by byte: `scratch/gc/wiishop/rseq_preamble.py`). The decoder had taken "the JAudio default"
+as 96 ticks per quarter, which played the document in 29.0 s. The user's own conversion of the same archive
+(`WIPL_BGM_SHOP.mid`) is SMF division **48** with the same tick numbers and tempo **148**, i.e. **58.0 s**, and
+the user's ear says ours was too fast. SSEQ, the NDS ancestor of RSEQ, defaults to 48 ticks per quarter. The
+decoder now uses **48** for both timebase-less forms (core/src/codec/wii/rseq.cpp); MM9 and the FF4 documents
+that state `0xB0 0x60` keep their explicit 96 (census: MM9 123/123 scanned bodies explicit 96, FF4 59 explicit
+96 + 13 default, Shop 2/2 scanned default). Measured: the packaged transport now reads **0.00s/58.02s** where it
+read 29.01 s.
+
+### The samples: the PCM16 loop start carries a two-sample bias
+
+The five looped waves of the selected archive (`RWAR_006`, all PCM16 44.1 kHz) stored loop starts
+756/4668/3243/10782/2853. Measured on the decoded PCM, the wrap at the stored point jumps 15-29x a typical
+sample step (for wave 4: |x[756] - x[1556]| = 7,400 against a median step of 259), while the wrap two samples
+earlier is seamless (|x[754] - x[1556]| = 11). The user's SF2 conversion stores exactly those lower values
+(754/4666/3241/10780/2851), so the field includes the PCM16 playback path's two-sample lookahead. The decoder
+now subtracts 2 from a looped PCM16 wave's loop start (core/src/codec/wii/rbnk.cpp); ADPCM4 loops and one-shots
+are unchanged (ADPCM4 is frame-based and its loop histories still match the MM9 WAV oracle).
+
+The decoded PCM was also compared with the SF2's `smpl` chunk sample for sample
+(`scratch/gc/wiishop/compare_samples.py`): the five **ADPCM4** one-shots are **bit-exact** (rms difference 0,
+correlation 1.00000), and the five **PCM16** waves match after one leading sample — the source carries a
+two-byte zero before the PCM16 data (the SF2 converter drops it; the SF2's loop points correspond to the
+corrected values). The engine keeps reading from DATA+8, whose leading zero is inaudible and whose loop seam at
+754 is the seamless one.
+
+### What was checked and what it did NOT change
+
+- The envelope lanes added in §197.13 are kept: an A/B render with and without them (58.0 s each,
+  `scratch/gc/ref/wiishop_env.wav` / `wiishop_noenv.wav`) is 1.6 dB louder with the lanes and has **no** added
+  clicks (0 sample-to-sample jumps over 0.20 full scale in either render; max jump 0.138 vs 0.131).
+- All ten samples audition (the new shipped-binary check below): peaks 2,520-3,225, none silent.
+- Tests: `mm9_rseq` pins the 48 default on a hand-built timebase-less preamble; `mm9_import` (with
+  `AKSEQ_WIISHOP_APP_DIR`) pins the five corrected loop starts. MM9/FF4 fixtures still pass.
 

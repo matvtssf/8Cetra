@@ -37,7 +37,9 @@
 // THE PAYLOAD IS MEASURED (132/132 files):
 //
 //   [ 0xFE, u16 trackMask ]        only when the sequence has more than one track
-//   u8 0xB0, u8 timebase           timebase = 96 in 132/132 files, and the MIDI oracle's PPQN is 96
+//   u8 0xB0, u8 timebase           timebase = 96 in 132/132 MM9 files, and the MIDI oracle's PPQN is 96;
+//                                  a document that omits the command takes the format default, 48 (measured on
+//                                  the Wii Shop Channel music against the user's MIDI conversion, docs/197 §197.14)
 //                                  in 110/110 songs — this is ticks per quarter note
 //   ( u8 0x88, u8 trackId, u24 offset ) *      one entry per track except track 0; 201 entries across
 //                                  the corpus and popcount(trackMask) == 1 + entryCount in 132/132
@@ -67,7 +69,7 @@
 //                                                        track, and every one of the corpus's 264
 //                                                        `*_LoopStart` LABL labels equals a jump operand)
 //   0x8A        call: [u24 payload offset]               (1763 occurrences, matched 1:1 by 0xFD returns)
-//   0xB0        timebase: [u8 ticks per quarter]          (96 everywhere; preamble only)
+//   0xB0        timebase: [u8 ticks per quarter]          (96 in MM9/FF4; absent = 48, docs/197 §197.14; preamble only)
 //   0xC0        [u8]                                     (236 occurrences, operand 0x40 in ALL of them)
 //   0xC1        [u8]                                     (264 occurrences, operand 100 in 211 of them)
 //   0xC4        [u8]                                     (2177 occurrences, operand 0x00..0xFF; 1812 are
@@ -205,7 +207,7 @@ struct RseqLabel {
 
 struct RseqSequence {
   std::uint16_t version = kRseqVersion;
-  std::uint16_t timebase = 0;    // ticks per quarter note from 0xB0 (96 in the whole corpus)
+  std::uint16_t timebase = 0;    // ticks per quarter note: 0xB0's value, or 48 when the document omits it
   std::uint16_t trackMask = 0x0001;
   std::uint32_t payloadOffset = 0;  // file offset of the DATA payload (0x2C in every member)
   std::uint32_t payloadSize = 0;

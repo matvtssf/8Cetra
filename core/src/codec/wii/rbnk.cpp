@@ -237,6 +237,12 @@ Result<WaveArchive> parseWaveArchive(std::span<const std::uint8_t> bytes, const 
     wave.dataLocation = be32(bytes, waveInfo + 0x14);
     wave.sampleCount = sampleCountFrom(wave.nibbles, wave.encoding);
     wave.loopStart = wave.loops ? sampleCountFrom(wave.loopStartNibbles, wave.encoding) : 0;
+    // THE PCM16 LOOP START CARRIES A TWO-SAMPLE BIAS (docs/197 §197.14, measured 2026-11-14). RWAR_006's five
+    // looped PCM16 waves store 756/4668/3243/10782/2853, but the wrap is only seamless two samples earlier
+    // (754/4666/3241/10780/2851; the jump at the stored point is 15-29x a typical sample step, which is an audible
+    // click every loop period - 18 ms for the shortest), and the user's SF2 conversion of the same bank stores
+    // exactly those lower values. The stored field includes the PCM16 playback path's two-sample lookahead.
+    if (wave.encoding == WaveEncoding::Pcm16 && wave.loops && wave.loopStart >= 2) wave.loopStart -= 2;
     if (wave.loopStart > wave.sampleCount) wave.loopStart = wave.sampleCount;
     wave.loopEnd = wave.loops ? wave.sampleCount : 0;
     wave.payloadOffset = static_cast<std::uint32_t>(payloadOffset);

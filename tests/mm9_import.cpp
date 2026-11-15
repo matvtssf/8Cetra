@@ -140,6 +140,14 @@ int main() {
           }
           check(looped >= 5 && withPrefix == looped,
                 "the Shop music's looped waves carry an attack prefix (loopStart > 0)");
+          // THE PCM16 LOOP BIAS (docs/197 §197.14): the stored starts are 756/4668/3243/10782/2853, but the wrap
+          // is only seamless and only matches the user's SF2 conversion two samples lower.
+          if (shopSong.value.nativeMaterial != nullptr && shopSong.value.nativeMaterial->samples.size() == 10) {
+            const auto& samples = shopSong.value.nativeMaterial->samples;
+            check(samples[4].loopStart == 754 && samples[5].loopStart == 4666 && samples[7].loopStart == 3241 &&
+                      samples[8].loopStart == 10780 && samples[9].loopStart == 2851,
+                  "the PCM16 loop starts take the measured two-sample bias (754/4666/3241/10780/2851)");
+          }
           bool namedChoice = false;
           for (const std::string& line : shopSong.value.report) {
             namedChoice = namedChoice || line.find("is an exact fit") != std::string::npos;

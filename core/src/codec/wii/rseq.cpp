@@ -211,18 +211,23 @@ class Decoder {
     }
     sequence_.trackMask = mask;
     if (at + 2 > payload_.size()) return fail(Code::CorruptHeader, "RSEQ preamble is truncated", at);
-    // TWO MEASURED PREAMBLE FORMS: most documents start with `0xB0 timebase`, but the FF4 Wii corpus
-    // (docs/197) has documents whose data payload starts directly with the `0x88` track table and carries
-    // no timebase command. JAudio's default is 96 ticks per quarter; use it and keep parsing the table.
+    // THREE MEASURED PREAMBLE FORMS: most documents start with `0xB0 timebase` (MM9 states 96 in every
+    // document), but documents can start directly with the `0x88` track table or with track 0's stream and carry
+    // no timebase command. MEASURED 2026-11-14 (docs/197 §197.14): the Wii Shop Channel BRSAR's music document is
+    // one of those, and the user's own MIDI/SF2 conversion of that bank (WIPL_BGM_SHOP.mid) uses SMF division 48
+    // with the same tick numbers and tempo 148; at 96 ticks per quarter our playback ran twice as fast as the
+    // conversion and the user reported exactly that ("the speed is too fast"). SSEQ, the NDS ancestor of RSEQ,
+    // defaults to 48 ticks per quarter, so the timebase-less form now takes that default instead of 96.
+    constexpr std::uint8_t kDefaultTimebase = 48;
     if (payload_[at] == kOpTimebase) {
       sequence_.timebase = payload_[at + 1];
       if (sequence_.timebase == 0) return fail(Code::CorruptHeader, "RSEQ timebase is zero", at + 1);
       at += 2;
     } else if (payload_[at] == kOpOpenTrack) {
-      sequence_.timebase = 96;
+      sequence_.timebase = kDefaultTimebase;
     } else if ((mask & 1u) != 0) {
       // THE THIRD MEASURED FORM: no timebase and no track table; track 0's stream starts here.
-      sequence_.timebase = 96;
+      sequence_.timebase = kDefaultTimebase;
     } else {
       return fail(Code::CorruptHeader,
                   "RSEQ preamble does not start with the timebase command 0xB0 or an openTrack 0x88 (found " +

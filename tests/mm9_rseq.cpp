@@ -375,6 +375,19 @@ void checkRefusals() {
     CHECK(!result.ok());
     CHECK(result.error.code == Code::CorruptHeader);
   }
+  // THE TIMEBASE-LESS FORM TAKES THE FORMAT DEFAULT (docs/197 §197.14): `FE mask` + track 0's stream, no 0xB0
+  // and no 0x88 table. The Wii Shop Channel music is this form; its own conversion (WIPL_BGM_SHOP.mid, SMF
+  // division 48, same ticks and tempo 148) and the user's ear both put our previous 96 at twice the speed.
+  {
+    RseqBuilder builder;
+    builder.raw({0xFE, 0x00, 0x01});
+    builder.note(60, 64, 48);
+    builder.rest(96);
+    builder.fin();
+    const auto result = decodeRseq(builder.build());
+    CHECK(result.ok());
+    if (result.ok()) CHECK(result.value.timebase == 48);
+  }
   // A mask that does not name track 0.
   {
     RseqBuilder builder;
