@@ -3136,7 +3136,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     akseq::play::GcDspEngineConfig gcConfig;
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
-    gcConfig.maxVoices = 128;  // the software pool; the hardware AX count is unmeasured (docs/195)
+    gcConfig.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
     gcConfig.material = gcNativeMaterial_;
     auto engine = std::make_unique<akseq::play::GcDspRenderer>(gcConfig);
     std::string engineError;

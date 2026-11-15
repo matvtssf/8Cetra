@@ -444,9 +444,9 @@ int main() {
   for (const std::string& line : renderer.report()) {
     reportNamesEnvelope = reportNamesEnvelope || line.find("envelope") != std::string::npos;
     reportNamesReverb = reportNamesReverb || line.find("DRY") != std::string::npos ||
-                        line.find("reverb") != std::string::npos;
+                        line.find("reverb") != std::string::npos || line.find("AUX") != std::string::npos;
   }
-  check(reportNamesEnvelope && reportNamesReverb, "the engine's report names the envelope and reverb gaps");
+  check(reportNamesEnvelope && reportNamesReverb, "the engine's report names the envelope and the AUX effect");
 
   std::printf(failures == 0 ? "all checks passed\n" : "%d check(s) failed\n", failures);
   return failures == 0 ? 0 : 1;

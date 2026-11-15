@@ -119,6 +119,14 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     }
   }
   result.report.insert(result.report.end(), result.material.notProjected.begin(), result.material.notProjected.end());
+  // THE DECODER'S OWN NOTES, INCLUDING THE UNMATCHED-NOTE LINE. Without this the report never said how many
+  // MIDI-style notes had no note-off and were sustained to their track's end - the line that explains voices piling
+  // up in the pool (2026-11-14, the Zora 256-voice measurement).
+  for (const std::string& line : sequence.notProjected) {
+    if (std::find(result.report.begin(), result.report.end(), line) == result.report.end()) {
+      result.report.push_back(line);
+    }
+  }
   // EACH TRACK'S BANK TIMELINE: 0xE2 changes the bank the track's later 0xE3 programs belong to.
   std::map<int, std::vector<std::pair<std::int32_t, int>>> trackBanks;
   for (const GcBmsCommand& command : sequence.commands) {

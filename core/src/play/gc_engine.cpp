@@ -41,9 +41,28 @@ class GcAuxRoom {
   static constexpr double kAllpassMs[2] = {5.0, 1.7};
   static constexpr double kAllpassFeedback = 0.5;
 
-  void configure(double sampleRate, double preDelayMs, double combFeedback, double combDamping, double wetGain) {
+  // THE DELAY (the user's ear for shop04: "it sounds like a delay"). Two stereo taps at 220 and 330 ms, the second
+  // damped into the feedback path at 0.35, wet 0.55 - a clean-room stand-in for the game's runtime effect.
+  static constexpr double kTap1Ms = 220.0;
+  static constexpr double kTap2Ms = 330.0;
+  static constexpr double kDelayFeedback = 0.35;
+  static constexpr double kDelayDamping = 0.30;
+  static constexpr double kDelayWet = 0.55;
+
+  void configure(double sampleRate, double preDelayMs, double combFeedback, double combDamping, double wetGain,
+                 bool delayMode) {
     sampleRate_ = sampleRate;
     wetGain_ = wetGain;
+    delayMode_ = delayMode;
+    delaySize_ = std::max<std::size_t>(
+        2, static_cast<std::size_t>(std::lround((kTap2Ms + 10.0) * sampleRate / 1000.0)));
+    delayLeft_.assign(delaySize_, 0.0F);
+    delayRight_.assign(delaySize_, 0.0F);
+    delayIndex_ = 0;
+    delayDampLeft_ = 0.0;
+    delayDampRight_ = 0.0;
+    tap1Samples_ = static_cast<std::size_t>(std::lround(kTap1Ms * sampleRate / 1000.0));
+    tap2Samples_ = static_cast<std::size_t>(std::lround(kTap2Ms * sampleRate / 1000.0));
     preDelay_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(preDelayMs * sampleRate / 1000.0)));
     preLeft_.assign(preDelay_, 0.0F);
     preRight_.assign(preDelay_, 0.0F);
@@ -59,6 +78,11 @@ class GcAuxRoom {
   }
 
   void reset() noexcept {
+    std::fill(delayLeft_.begin(), delayLeft_.end(), 0.0F);
+    std::fill(delayRight_.begin(), delayRight_.end(), 0.0F);
+    delayIndex_ = 0;
+    delayDampLeft_ = 0.0;
+    delayDampRight_ = 0.0;
     std::fill(preLeft_.begin(), preLeft_.end(), 0.0F);
     std::fill(preRight_.begin(), preRight_.end(), 0.0F);
     preIndex_ = 0;
@@ -71,6 +95,22 @@ class GcAuxRoom {
   void process(const float* inLeft, const float* inRight, float* outLeft, float* outRight,
                std::size_t frames) noexcept {
     if (preDelay_ == 0 || preLeft_.size() != preDelay_) return;
+    if (delayMode_) {
+      for (std::size_t frame = 0; frame < frames; ++frame) {
+        const std::size_t tap1 = (delayIndex_ + delaySize_ - tap1Samples_) % delaySize_;
+        const std::size_t tap2 = (delayIndex_ + delaySize_ - tap2Samples_) % delaySize_;
+        const double echoLeft = delayLeft_[tap1] * 0.70 + delayLeft_[tap2] * 0.50;
+        const double echoRight = delayRight_[tap1] * 0.70 + delayRight_[tap2] * 0.50;
+        delayDampLeft_ = delayLeft_[tap2] * (1.0 - kDelayDamping) + delayDampLeft_ * kDelayDamping;
+        delayDampRight_ = delayRight_[tap2] * (1.0 - kDelayDamping) + delayDampRight_ * kDelayDamping;
+        delayLeft_[delayIndex_] = static_cast<float>(inLeft[frame] + delayDampLeft_ * kDelayFeedback);
+        delayRight_[delayIndex_] = static_cast<float>(inRight[frame] + delayDampRight_ * kDelayFeedback);
+        delayIndex_ = (delayIndex_ + 1) % delaySize_;
+        outLeft[frame] = static_cast<float>(echoLeft * kDelayWet);
+        outRight[frame] = static_cast<float>(echoRight * kDelayWet);
+      }
+      return;
+    }
     for (std::size_t frame = 0; frame < frames; ++frame) {
       preLeft_[preIndex_] = inLeft[frame];
       preRight_[preIndex_] = inRight[frame];
@@ -143,6 +183,15 @@ class GcAuxRoom {
 
   double sampleRate_ = 44100.0;
   double wetGain_ = 0.70;
+  bool delayMode_ = false;
+  std::vector<float> delayLeft_;
+  std::vector<float> delayRight_;
+  std::size_t delaySize_ = 1;
+  std::size_t delayIndex_ = 0;
+  std::size_t tap1Samples_ = 1;
+  std::size_t tap2Samples_ = 2;
+  double delayDampLeft_ = 0.0;
+  double delayDampRight_ = 0.0;
   std::size_t preDelay_ = 0;
   std::size_t preIndex_ = 0;
   std::vector<float> preLeft_;
@@ -163,12 +212,20 @@ GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) 
                     "TP (full-scale attack/sustain, a release contour below it) and no Pan/FX; they are carried "
                     "and named, not sounded, because the Pitch level's unit is unmeasured (docs/194 §194.7)");
   if (config_.auxReverb) {
-    char room[256] = {};
-    std::snprintf(room, sizeof(room),
-                  "GC AX AUX reverb: clean-room stand-in room (pre-delay %.1f ms, feedback %.2f, damping %.2f, wet "
-                  "%.2f, send %.2f; the game's AXFX parameters are not in the archive, docs/194 §194.13)",
-                  config_.auxRoomPreDelayMs, config_.auxRoomFeedback, config_.auxRoomDamping,
-                  config_.auxRoomWetGain, config_.auxSend);
+    char room[320] = {};
+    if (config_.auxEffect == GcDspEngineConfig::AuxEffect::Delay) {
+      std::snprintf(room, sizeof(room),
+                    "GC AX AUX delay: clean-room stand-in (taps 220/330 ms, feedback 0.35, wet 0.55, send %.2f, "
+                    "per-track sends; the game's runtime effect is a delay for shop04 and the character is not in "
+                    "the archive, docs/194 §194.13)",
+                    config_.auxSend);
+    } else {
+      std::snprintf(room, sizeof(room),
+                    "GC AX AUX reverb: clean-room stand-in room (pre-delay %.1f ms, feedback %.2f, damping %.2f, "
+                    "wet %.2f, send %.2f; the game's AXFX parameters are not in the archive, docs/194 §194.13)",
+                    config_.auxRoomPreDelayMs, config_.auxRoomFeedback, config_.auxRoomDamping,
+                    config_.auxRoomWetGain, config_.auxSend);
+    }
     report_.push_back(room);
   } else {
     report_.push_back("GC AX AUX reverb: disabled for this engine (dry); the game's AXFX parameters are not in "
@@ -207,7 +264,8 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   if (config_.auxReverb) {
     auxRoom_ = std::make_unique<GcAuxRoom>();
     auxRoom_->configure(static_cast<double>(config_.sampleRate), config_.auxRoomPreDelayMs,
-                        config_.auxRoomFeedback, config_.auxRoomDamping, config_.auxRoomWetGain);
+                        config_.auxRoomFeedback, config_.auxRoomDamping, config_.auxRoomWetGain,
+                        config_.auxEffect == GcDspEngineConfig::AuxEffect::Delay);
   } else {
     auxRoom_.reset();
   }

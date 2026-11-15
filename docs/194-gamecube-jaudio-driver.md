@@ -1209,3 +1209,25 @@ measured well enough to steal gracefully.
 `5 source reverb-send point(s) (register 2) are projected; the AUX room's send is per-track where the source states
 one`; the Wii Shop with `--play` reads `playing=1 0.00s/58.02s`; the dry FF4 audition reads
 `playing=1 peak=3110`. (HEAD also carries another agent's committed `95689ad1`, the Zelda64 sample-bank fix.)
+
+### The AUX character becomes a delay, and the pool is sized from the score (2026-11-14, later the same day)
+
+The user, after hearing the fitted room: *"shop04.bms's sequence is off too ... the dsp effect should be more of a
+delay not a reverb"*. The source states the send **amount** (register 2) but never the effect character, so the
+character is a stand-in and the ear is the available evidence. `GcDspEngineConfig::auxEffect` now defaults to
+**Delay**: a clean-room two-tap delay (220 and 330 ms, feedback 0.35, damping 0.30, wet 0.55) on the same per-track
+AUX bus; `AuxEffect::Room` keeps the fitted room. The engine report names which one is running.
+
+**Zora's cut-off notes were the pool, measured.** Its ADSR lanes release over 1.2-1.8 s and its tracks are dense:
+the full score peaks at **258 simultaneous voices**. The 128-voice pool stole **130 voices** (each steal cutting a
+note - the user's "some notes get cut, soloing the track fixes it"); 256 voices left 2 steals, 512 left none. The
+pool is now **320** (measured peak plus headroom) in the engine and both UI configs, and the report states that the
+number is a software pool, not the unmeasured AX count. Kakariko's 118-voice peak still renders with 0 steals.
+
+**zeldasong's scream, measured.** 81 notes, peak **0.53**, no sample at +/-1 (the output is not clipping). Its
+program 11 is a single catch-all key region (baseKey 127) on wave `Z2SeWave_0.aw#543` whose own base key is 72, so
+the notes at pitch 60-76 play that sample 12 semitones down to 4 up - a low howl sample, which is what the
+"screaming" is. TP bank 11's programs carry one velocity region each in the dump (the choir programs are separated by
+key regions, not velocity layers), so the wrong-choir-sample report is **not** a collapsed velocity layer; it is
+still open and named. shop04 decodes 599 notes while the import plans 590: nine notes are dropped in the hub/import
+stage, also open and named.

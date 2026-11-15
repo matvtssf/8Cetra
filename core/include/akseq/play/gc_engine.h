@@ -35,12 +35,12 @@ namespace akseq::play {
 
 struct GcDspEngineConfig {
   unsigned sampleRate = 48000;
-  // THE SOFTWARE POOL, not a measured hardware count (docs/195 §10 keeps the AX number unmeasured). 128 is
-  // deliberate: the classic 64-voice model stole 55 voices in kakariko's dense second half (measured 2026-11-14,
-  // demand peaked at 118 with a 128 pool and the steals went to zero), and a stolen voice cuts a sounding note -
-  // the user's "starts off ok but then gets corrupted halfway". A 64-voice model with graceful stealing can come
-  // back when the AX priority law is measured.
-  int maxVoices = 128;
+  // THE SOFTWARE POOL, not a measured hardware count (docs/195 §10 keeps the AX number unmeasured). Sized from the
+  // corpus: kakariko peaks at 118, Zora at **258** (its ADSR lanes release over 1.2-1.8 s and its tracks are dense,
+  // measured 2026-11-14); 64 stole 55 voices in kakariko and 128 stole 130 in Zora, cutting sounding notes ("starts
+  // ok then gets corrupted halfway"). 320 is the measured peak plus headroom. A 64-voice model with graceful
+  // stealing can come back when the AX priority law is measured.
+  int maxVoices = 320;
   std::shared_ptr<const GcNativeMaterial> material;
   // THE AX AUX BUS (docs/194 §194.13, 2026-11-14). AX mixes a dry voice sum and an AUX bus whose effect the game
   // supplies at runtime; this engine renders a CLEAN-ROOM room on that bus. `auxReverb` off keeps the previous
@@ -56,6 +56,11 @@ struct GcDspEngineConfig {
   double auxRoomFeedback = 0.90;
   double auxRoomDamping = 0.25;
   double auxRoomWetGain = 0.70;
+  // THE AUX EFFECT'S CHARACTER. The source states the SEND AMOUNT (register 2) but not the effect: the game picks
+  // delay or reverb at runtime. The user's ear ("shop04 ... in the game it sounds like a delay honestly") is the
+  // best evidence available, so the default stand-in is a two-tap DELAY; the room remains selectable.
+  enum class AuxEffect : std::uint8_t { Delay = 0, Room = 1 };
+  AuxEffect auxEffect = AuxEffect::Delay;
 };
 
 class GcAuxRoom;
