@@ -566,3 +566,10 @@ block-boundary distortion, 0 clipped samples) and dry stream previews (no added 
 `450E89DBB28B774284D6761C90DD8C942652A63CF8CCDCAE5F7CED25CC0EDC9F`) - Wind Waker JAI v1 sequences preview from
 the RVZ (93 songs), the ARAM pane follows a preview's engine, the stream rows (Collection, TP) still play, and
 Twilight Princess' JAS2 catalogue (295 songs) loads unchanged.
+
+**Repackaged (2026-11-15, JAI v1 preview + import):** `dist/8Cetra-b74eb63e-win64.zip` (SHA256
+`5E9993317D83F87DA4CAD8FFFA47E10AB06FFB947C5AEA1D8B9685A903104D88`) - the Wind Waker (USA) RVZ's sequences
+preview and import into the sequencer (baachan: JAI v1 bank label, 6 canonical tracks, 319 notes drawn, 172.77 s at
+50 BPM, GC DSP engine); the Zelda Collection stream row still loads; Twilight Princess' JAS2 catalogue (295 songs,
+1,357 notes) is unchanged. The build tree also carried other agents' uncommitted edits (their check-in rows were
+active), so a rebuild from a clean HEAD is advisable for a release.

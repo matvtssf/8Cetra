@@ -1857,3 +1857,13 @@ slot-0 INST header is valid (volume/pitch 1.0, osci 0x4C0, 10 key regions). Ther
 that would redirect a program number to another slot. `d_wind.bms` assigns bank 61 programs 0-10, so programs
 4-9 legitimately resolve nothing; the reference decoder (wwsynth) treats a missing program as silence too. Whether
 the game mutes those tracks by a condition is still unverified (a game capture would answer it).
+
+### Verification status for the JAI import (2026-11-15)
+
+Structural verification is done: bank 61's sparse table explained, waves decode with 0 missing for baachan, the
+display model draws 319/319 notes in their key rows (alignment/consistency checks), tempo 50/timebase 120 gives
+172.77 s, and the packaged app loads it. An **audio comparison against the game itself is not yet possible in this
+environment**: the Gecko fork's MCP loads savestates (the TP house state exists) and there is no Wind Waker
+savestate or disc-boot path here, so no WW capture can be recorded. The remaining check is an ear/game test of a few
+Wind Waker songs (especially whether the ignored extreme region pitch values (8.0) and the sparse-bank programs sound
+right in-game).
