@@ -17,6 +17,7 @@
 #include "akseq/base/error.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <vector>
@@ -46,9 +47,23 @@ struct GcStream {
   std::vector<float> pcm;
 };
 
+// One streamed-audio file the catalogue can list (the bytes are the AST file verbatim).
+struct GcStreamDocument {
+  std::string name;                 // "zeldam16.ast"
+  std::vector<std::uint8_t> bytes;  // the AST bytes, verbatim
+};
+
+// Scan a directory tree for `*.ast` files (the disc layout keeps them in `AudioRes/Stream/`) and return them.
+// This is the catalogue seam for discs whose music is streamed (Zelda Collection Japan, Wind Waker demo cues).
+[[nodiscard]] Result<std::vector<GcStreamDocument>> listGcStreamsFromDirectory(
+    const std::filesystem::path& root);
+
 // Decode an AST/STRM file. Refuses by name: a non-STRM magic, an unsupported format/bit depth, a truncated block,
 // a block whose channel data is short, and an output larger than `maxFrames` (a decompression/bomb guard).
 [[nodiscard]] Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes,
                                               std::size_t maxFrames = 20u * 60u * 48000u);
+
+// Read only the STRM header (rate, channels, total samples, loop points) without decoding audio.
+[[nodiscard]] Result<GcStreamInfo> probeGcStream(std::span<const std::uint8_t> bytes);
 
 }  // namespace akseq::codec::gc

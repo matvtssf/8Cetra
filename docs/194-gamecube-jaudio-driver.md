@@ -1659,3 +1659,12 @@ program changes are **240/244**, while the only bank on the disc (`ZeldaPak.baa`
 programs **0,1,2,3,4,5,228,229** (and `execD.img` is a code overlay, `CNWaves.arc` is menu SE). That music bank is
 not shipped; the disc's music is the stream. The catalogue should stop auto-loading such stubs and list the stream
 instead (next increment).
+
+### Stream catalogue: scan and probe (2026-11-15)
+
+`listGcStreamsFromDirectory` (core `gc_stream`) scans a tree for `*.ast` (the disc layout puts them in
+`AudioRes/Stream/`), and `probeGcStream` reads only the STRM header. `gc_render --list-streams <tree>` exposes it.
+Verified on the Zelda Collection tree: **zeldam16.ast** - 11,241,760 bytes, **format 1 (PCM16)**, 2 channels,
+44,100 Hz, 2,805,964 frames (63.63 s), loop **829141..2805964**. (The TP `room_vol2.ast` is the format-0 BRR case;
+the decoder handles both.) The next increment is wiring this list into the app's catalogue and playback, and marking
+`zeldamain.bms` as an unplayable stub (its music bank is absent) instead of auto-loading it.

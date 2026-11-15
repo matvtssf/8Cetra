@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
   std::string song;
   std::string outPath;
   std::string streamPath;
+  std::string listStreamsPath;
   std::string dumpBms;
   std::string dumpBmsDir;
   double seconds = 30.0;
@@ -101,6 +102,8 @@ int main(int argc, char** argv) {
       song = value();
     } else if (arg == "--stream") {
       streamPath = value();
+    } else if (arg == "--list-streams") {
+      listStreamsPath = value();
     } else if (arg == "--seconds") {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
@@ -125,6 +128,27 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!listStreamsPath.empty()) {
+    auto listed = akseq::codec::gc::listGcStreamsFromDirectory(listStreamsPath);
+    if (!listed.ok()) {
+      std::fprintf(stderr, "streams: %s\n", listed.error.detail.c_str());
+      return 3;
+    }
+    for (const auto& document : listed.value) {
+      auto info = akseq::codec::gc::probeGcStream(document.bytes);
+      if (!info.ok()) {
+        std::printf("%s: %zu bytes, invalid: %s\n", document.name.c_str(), document.bytes.size(),
+                    info.error.detail.c_str());
+        continue;
+      }
+      const auto& s = info.value;
+      std::printf("%s: %zu bytes, format %u, %u ch, %u Hz, %u frames (%.2f s), loop=%s %u..%u\n",
+                  document.name.c_str(), document.bytes.size(), s.format, s.channels, s.sampleRate,
+                  s.totalSamples, static_cast<double>(s.totalSamples) / s.sampleRate,
+                  s.loops ? "yes" : "no", s.loopStart, s.loopEnd);
+    }
+    return 0;
+  }
   if (!streamPath.empty()) {
     if (outPath.empty() || seconds <= 0.0) {
       usage();

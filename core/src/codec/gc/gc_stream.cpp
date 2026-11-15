@@ -5,6 +5,9 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 
 namespace akseq::codec::gc {
@@ -137,6 +140,51 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
     out.info.loopStart = std::min(out.info.loopStart, out.info.totalSamples);
     out.info.loopEnd = std::min(out.info.loopEnd, out.info.totalSamples);
   }
+  return {.value = std::move(out)};
+}
+
+Result<GcStreamInfo> probeGcStream(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 0x40) return {.error = fail(Code::TooSmall, "AST is smaller than the STRM header")};
+  if (std::memcmp(bytes.data(), "STRM", 4) != 0) {
+    return {.error = fail(Code::BadSignature, "not an AST (the STRM magic is missing)")};
+  }
+  GcStreamInfo info;
+  info.format = readBe16(bytes, 0x08);
+  info.bitDepth = readBe16(bytes, 0x0A);
+  info.channels = readBe16(bytes, 0x0C);
+  info.loops = readBe16(bytes, 0x0E) == 0xFFFF;
+  info.sampleRate = readBe32(bytes, 0x10);
+  info.totalSamples = readBe32(bytes, 0x14);
+  info.loopStart = readBe32(bytes, 0x18);
+  info.loopEnd = readBe32(bytes, 0x1C);
+  if (info.channels == 0 || info.channels > 6) {
+    return {.error = fail(Code::UnsupportedValue, "AST channel count is out of range")};
+  }
+  if (info.sampleRate == 0) return {.error = fail(Code::CorruptHeader, "AST sample rate is zero")};
+  return {.value = info};
+}
+
+Result<std::vector<GcStreamDocument>> listGcStreamsFromDirectory(const std::filesystem::path& root) {
+  std::error_code ec;
+  if (!std::filesystem::exists(root, ec)) {
+    return {.error = fail(Code::Io, "stream directory does not exist: " + root.string())};
+  }
+  std::vector<GcStreamDocument> out;
+  for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    std::string extension = it->path().extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension != ".ast") continue;
+    std::ifstream in(it->path(), std::ios::binary);
+    if (!in) continue;
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 0x40) continue;
+    out.push_back({.name = it->path().filename().string(), .bytes = std::move(bytes)});
+  }
+  std::sort(out.begin(), out.end(), [](const GcStreamDocument& a, const GcStreamDocument& b) {
+    return a.name < b.name;
+  });
   return {.value = std::move(out)};
 }
 
