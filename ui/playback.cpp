@@ -1,3 +1,5 @@
+#include <QString>
+#include <QSettings>
 #include "playback.h"
 
 #include "akseq/audio/audio_output.h"
@@ -1980,15 +1982,21 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       akseq::config::runningPlaybackFor(declaredPlayback);
   // THE SPU2 UNIT: the target's engine owns it (and that renderer is built — `runningPlaybackFor` resolves it).
   options.useSpu2Reverb = playbackUnit.running.reverb == akseq::config::PlaybackReverb::Spu2;
-  // THE N64 AL AUX BUS: the target owns that stage AND the loaded material carries the engine preset
-  // (`n64ReverbSystem` is set from an N64 import). A non-N64 song re-targeted to n64 has no preset catalogue,
-  // so it keeps the PS1 unit — the honest state while the N64 engine has no renderer of its own. `unboundedPitch`
-  // follows the same rule: it is the N64 ENGINE's wide pitch range, not a property of the file.
-  if (declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus && n64ReverbSystem >= 0) {
+  // THE N64 AL AUX BUS BELONGS TO THE MATERIAL, NOT TO THE RENDERER (docs/200 §200.3, 2026-11-14). This used to
+  // require the RUNNING stage to be the AL aux bus, and OoT/MM sessions run the PS1 fallback, so an N64 song was
+  // rendered through the PS1 preset network and the source's own bus - the thing that spreads a hard-panned voice
+  // across both speakers - was never driven. Measured on 36 Dodongo's Cavern (all six tracks hard left at the
+  // start): PS1 unit L -29.9 / R -43.2 dB, the source's bus L -30.4 / R -37.0 dB, the oracle's render L -22.5 /
+  // R -23.2. Every other flagged song moves by <= 0.2 dB, so the rule is the source's: an N64 import carries the
+  // engine preset catalogue, a foreign source does not.
+  // `unboundedPitch` stays the RUNNING ENGINE's property - the N64 chip's wide pitch range, not the file's.
+  if (n64ReverbSystem >= 0) {
     options.useN64Reverb = true;
-    options.unboundedPitch = true;  // N64 sessions: the source pitch range, not the PSX register geometry
     options.n64ReverbSystem = n64ReverbSystem;
     options.n64ReverbPreset = n64ReverbPreset;
+  }
+  if (declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus) {
+    options.unboundedPitch = true;  // N64 sessions: the source pitch range, not the PSX register geometry
   }
   // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
   // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is
@@ -3135,6 +3143,19 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
       return;
     }
     akseq::play::GcDspEngineConfig gcConfig;
+    // PER-DOCUMENT AUX EFFECT (2026-11-15): the source states the send amount but not delay-vs-reverb, so the
+    // Song Info row stores the choice; "off" disables the AUX bus entirely.
+    const QString auxEffect = QSettings()
+                                  .value(QStringLiteral("gc/auxEffect/") + QString::fromStdString(gcDocumentKey_),
+                                         QStringLiteral("delay"))
+                                  .toString();
+    if (auxEffect == QStringLiteral("off")) {
+      gcConfig.auxReverb = false;
+    } else {
+      gcConfig.auxEffect = auxEffect == QStringLiteral("room")
+                               ? akseq::play::GcDspEngineConfig::AuxEffect::Room
+                               : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
+    }
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     gcConfig.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
     gcConfig.material = gcNativeMaterial_;

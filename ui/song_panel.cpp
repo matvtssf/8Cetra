@@ -1,3 +1,4 @@
+#include <QSettings>
 #include "song_panel.h"
 
 #include "akseq/config/driver.h"
@@ -1178,8 +1179,20 @@ void SongPanel::refresh() {
     // because there is no game preset to choose; the card must not read "declared but unmeasured" any more, since
     // the effect now exists (before this branch a GC session fell into the PlayStation preset branch and the card
     // read "Global SPU Hardware Reverb" - the user's 2026-11-14 report).
-    reverbButton_->setEnabled(false);
-    reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.gcMirror")));
+    // THE EFFECT IS PER SONG AND THE USER CHOOSES IT (2026-11-15): the source states the send amount, never
+    // delay-vs-reverb, and one global stand-in is wrong for half the corpus ("songs that should have reverb are
+    // playing delay now, and songs that should have delay were playing reverb before"). Clicking cycles
+    // delay -> reverb -> off; the choice is stored under gc/auxEffect/<document> and playback reads it on the next
+    // engine build.
+    const QString effect = QSettings()
+                               .value(QStringLiteral("gc/auxEffect/") + facts_.title, QStringLiteral("delay"))
+                               .toString();
+    const char* label = effect == QStringLiteral("room")   ? "song.value.reverb.gcRoom"
+                        : effect == QStringLiteral("off") ? "song.value.reverb.gcOff"
+                                                           : "song.value.reverb.gcDelay";
+    reverbButton_->setEnabled(true);
+    reverbButton_->setText(QString::fromStdString(akseq::loc::tr(label)));
+    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("song.value.reverb.gcEffectHint")));
     reverbDelayVal_->setText(QStringLiteral("—"));
     reverbBufferVal_->setText(QStringLiteral("—"));
     if (reverbModeLabel_ != nullptr) {

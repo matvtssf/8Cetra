@@ -289,6 +289,11 @@ class Playback {
   // the target's hardware voice count. The EDITING model is never mutated; the prepared copy is kept in
   // `playbackSequence_` so the transport/VU and the headless checks read what is actually playing.
   void setPlaybackTarget(std::string targetDriverId, std::string sourceDriverId);
+  // THE GC AUX EFFECT IS CHOSEN PER DOCUMENT (2026-11-15, the user: "songs that should have reverb are playing
+  // delay now, and songs that should have delay were playing reverb before"). The archive states the send amount,
+  // never the effect, so the effect is a per-song choice stored under `gc/auxEffect/<document>` and read when the
+  // engine is built.
+  void setGcDocumentKey(std::string key) { gcDocumentKey_ = std::move(key); }
   [[nodiscard]] std::string playbackTargetDriver() const { return playbackTargetDriverId_; }
   [[nodiscard]] std::string playbackSourceDriver() const { return playbackSourceDriverId_; }
   // THE N-SPC BRIDGE OPTIONS (docs/132 section 4). An N-SPC document lands with its own bytes; the
@@ -1003,6 +1008,7 @@ void triggerMetronomeClick(int sound);
   std::vector<std::uint8_t> sdspAram_;  // the .spc snapshot's ARAM (docs/189 P3c-3); empty when not captured
   int sdspDirectoryPage_ = -1;          // its DSP DIR register, 0xFF page
   std::vector<std::uint8_t> sdspDspRegisters_;  // the snapshot's 128 DSP registers (PMON lives at $2D)
+  std::string gcDocumentKey_;
   std::string sdspEngineRefusal_;  // named reason the engine path is inactive (docs/189 P4)
   std::string sdspEngineBuildSummary_;  // what the LOAD-BUILT engine resolved, for the probe's diagnostics
   // THE HUB AUTHORITY FOR ONE LOAD (docs/189 E+D): `pendingHubOverride_` is set by the shell before a load;

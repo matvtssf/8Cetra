@@ -150,6 +150,9 @@ class SongPanel : public QWidget {
   // readable from stdout as well as by eye.
   [[nodiscard]] QString effectCardReport() const;
   [[nodiscard]] QString summary() const;
+  // The per-song GC AUX effect row reads QSettings; the shell calls this after cycling the choice (refresh itself
+  // stays private because every other caller fills facts first).
+  void refreshGcAuxEffect() { refresh(); }
 
  signals:
   // THE PANE ASKS; THE SHELL OPENS THE MODAL. No id travels with this: the choice belongs to a modal the

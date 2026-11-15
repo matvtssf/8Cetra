@@ -1,3 +1,4 @@
+#include <QSettings>
 #include "shell.h"
 
 #include "aram_pane.h"
@@ -5755,6 +5756,8 @@ void MainWindow::refreshSongPanel() {
   // cannot disagree with each other.
   facts.title = QString::fromStdString(currentSongLabel());
   if (facts.title.isEmpty()) facts.title = QFileInfo(songPath_).completeBaseName();
+  // The per-song GC AUX effect is keyed by the title the Song Info row shows; playback reads the same key.
+  playback_.setGcDocumentKey(facts.title.toStdString());
   facts.fileName = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   facts.driverId = QString::fromStdString(driverId_);
 
@@ -33565,6 +33568,20 @@ std::vector<std::string> MainWindow::hexSelfTest(const QString& fixtureDir, cons
 // is the only evidence this build has) and the delay is reported as 0, which the dialog renders as "not
 // recorded" rather than as a zero-millisecond echo.
 void MainWindow::onReverbPresetChange() {
+  // THE GC AUX EFFECT IS A PER-SONG CHOICE, not a preset dialog: the archive states the send amount, never
+  // delay-vs-reverb, so this row cycles the clean-room stand-in per document and playback reads it when the
+  // engine is built (2026-11-15, the user's "songs that should have reverb are playing delay now").
+  if (currentDriverId_ == "gc") {
+    const QString key = QStringLiteral("gc/auxEffect/") + QString::fromStdString(currentSongLabel());
+    const QString current = QSettings().value(key, QStringLiteral("delay")).toString();
+    const QString next = current == QStringLiteral("delay") ? QStringLiteral("room")
+                         : current == QStringLiteral("room") ? QStringLiteral("off")
+                                                             : QStringLiteral("delay");
+    QSettings().setValue(key, next);
+    songPanel_->refreshGcAuxEffect();
+    statusBar()->showMessage(uiText("status.gc.auxEffect", {{"effect", next.toStdString()}}), 8000);
+    return;
+  }
   if (!hasSong()) {
     // `status.nothing.loaded` is the catalogue's own "no song loaded" line, reached here rather than a second
     // sentence invented for the same fact.
