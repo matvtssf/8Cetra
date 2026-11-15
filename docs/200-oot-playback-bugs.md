@@ -136,12 +136,31 @@ the first pan change is track 1's at tick 720), and only one voice sounds at tic
 is **late or missing in our plan**, not muted by a pan law — the same class as "missing intro" in §200.2, and
 the next thing to chase (note starts vs the reference's own note-on timeline).
 
-## 200.4 The remaining reports (open)
+## 200.4 "Harp notes go quiet" (40 Great Fairy's Fountain) — the envelope saturates 861x, measured [M, open]
 
-`40 Great Fairy's Fountain` (harp notes go quiet), the loop clicks, and the same-channel release cut-offs
-(Majora's Mask) are not yet diagnosed. The native-material gap that decides the last one is named in §200.6.
+The bank builder's own report for this song names the mechanism:
 
-## 200.5 Verification for §200.1 and §200.3
+```
+bank: envelopes: 3 row(s) converted by measured time (3 hang-sustain, 3 saturated); worst segment decay
+      861.4x wanted (script 137.49 s vs chosen 0.1595 s)
+```
+
+The source script asks for a decay of 137.49 s; the chosen PSX decay field delivers 0.1595 s, and the rows end in
+`hang`, so the voice falls to its sustain level in a sixth of a second and holds there — the user's "a couple of
+harp notes in the intro that go quiet". Measured against the oracle (10 s, 100 ms RMS windows): the two versions
+track each other within 1-2 dB up to about 0.9 s, then ours falls to -32..-34 dB while the reference holds
+-25..-29 dB.
+
+The next step is the envelope chooser's saturation policy for `hang` rows (the held-decay approximation and the
+decreasing-sustain fade ramp both exist, but neither is taken when the wanted decay is long and the hold level is
+high). Recorded with its numbers rather than guessed at.
+
+## 200.5 The remaining reports (open)
+
+The loop clicks and the same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material
+gap that decides the last one is named in §200.7.
+
+## 200.6 Verification for §200.1, §200.3 and this section
 
 - `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 88 checks**, sections
   [1] bad samples, [2] the sample-bank base law, [3] the intro plan, [4] the rendered intro + stereo balance,
@@ -149,15 +168,9 @@ the next thing to chase (note starts vs the reference's own note-on timeline).
 - The N64 family re-run green after both changes: `n64_soundfont`, `n64_bank` (403 checks), `n64_import` (580
   checks), `n64_set`, `n64_abi` (73), `n64_seq` (150), `n64_playback` (138, real SM64 ROM + OoT census).
 - A/B rig (opt-in, `AKSEQ_N64_AB_WAV=<dir>`): each rendered song is written as a 10 s WAV for comparison with the
-  miniUSF oracle's own render; every number in §200.2/§200.3 comes from it.
+  miniUSF oracle's own render; every number in §200.2-§200.4 comes from it.
 
-## 200.6 The report and its honest limits
-
-What this round changed is the sample-bank base (a real fix for four songs) and the stereo blend (the
-documented law, previously dropped). It does not claim Dodongo's Cavern now matches the reference: it claims the
-pan law is no longer the reason it is one-sided, and the measured imbalance is recorded. The instrumentation
-difference in §200.2 and the late/missing right-side voices are measured but unexplained, and the remaining
-reports are listed above rather than quietly closed.
+## 200.7 The named gap that blocks Majora's Mask's release tails
 
 ## 200.6 The named gap that blocks Majora's Mask's release tails
 

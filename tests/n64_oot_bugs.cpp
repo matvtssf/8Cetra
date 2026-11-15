@@ -276,6 +276,7 @@ void runRenderedIntro(const Fixture& fixture) {
       {"55 Kakariko Village Orchestral", 25},
       {"68 Gerudo Valley", 94},
       {"36 Dodongo's Cavern", 24},
+      {"40 Great Fairy's Fountain", 40},
   };
   for (const IntroSong& song : songs) {
     n64::N64ImportOptions options;
