@@ -4678,12 +4678,22 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           std::clamp(static_cast<float>(n64ReverbDepth_) / 10240.0f, 0.0f, 1.0f);
       const float sendScale = unitRunning ? (wetAmount / 32768.0f) : 0.0f;
       for (std::size_t f = 0; f < chunk; ++f) {
-        sendF[f * 2] = static_cast<float>(send[f * 2]) * sendScale;
-        sendF[f * 2 + 1] = static_cast<float>(send[f * 2 + 1]) * sendScale;
+        // THE AUX SEND IS A MONO SUM, NOT THE STEREO DRY MIX (docs/200 §200.3, measured 2026-11-14). The chip's
+        // send bus is pan-applied like the dry mix, so a hard-panned voice sends only into its own side's tank;
+        // the source engine's AL aux bus sums the channels and drives BOTH tanks, which is exactly what spreads a
+        // hard-left dry voice across the speakers. Measured consequence of the stereo send: 36 Dodongo's Cavern
+        // (six tracks, all initially hard left) rendered with a COMPLETELY SILENT right channel for all ten
+        // seconds through this bus (R -200 dB) while the PS1 unit's internal cross-feed gave R -43.2 dB. The AL
+        // row for this system has no leak, so nothing else would ever put energy in the right tank.
+        const float mono = 0.5f * (static_cast<float>(send[f * 2]) + static_cast<float>(send[f * 2 + 1])) *
+                           sendScale;
+        sendF[f * 2] = mono;
+        sendF[f * 2 + 1] = mono;
         mix[f * 2] = soloed ? 0.0f : static_cast<float>(out[f * 2]) / 32768.0f;
         mix[f * 2 + 1] = soloed ? 0.0f : static_cast<float>(out[f * 2 + 1]) / 32768.0f;
       }
       n64Reverb_->process(sendF, mix, chunk);
+
       for (std::size_t f = 0; f < chunk * 2; ++f) {
         out[f] = static_cast<std::int16_t>(std::clamp(
             static_cast<int>(mix[f] * 32768.0f), -32768, 32767));

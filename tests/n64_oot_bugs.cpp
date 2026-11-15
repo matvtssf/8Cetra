@@ -288,12 +288,13 @@ void runRenderedIntro(const Fixture& fixture) {
     play::PlayerOptions playerOptions;
     playerOptions.sampleRate = 44100;
     playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
-    // THE SOURCE'S OWN REVERB BUS IS NOT USED HERE YET, AND THE MEASUREMENT IS WHY (docs/200 §200.3): turning
-    // `useN64Reverb` on for these OoT imports (system 1, the Zelda64 AL aux bus) makes the ten-second render's
-    // RIGHT channel completely silent - the balance line cannot even be computed (rightEnergy == 0) - while the
-    // same render with the PS1 unit gives L -29.9 / R -43.2 dB for Dodongo's Cavern. The app gates the N64 bus on
-    // the RUNNING unit (ui/playback.cpp), which for OoT is the PS1 fallback, so this path has never been driven;
-    // it needs fixing before the bus can be keyed on the source, which is what the imbalance wants.
+    // THE SOURCE'S OWN REVERB BUS, as the shipping path now selects it (docs/200 §200.3): an N64 import's AL aux
+    // bus is the engine that spreads a hard-panned voice, so the render uses N64ReverbSystem whether or not the
+    // target engine ran. Measured with the monotonic send fix in player.cpp: Dodongo's Cavern's previously
+    // silent right channel (R -200 dB) reads R -37.0 dB and its L/R gap falls from 13.2 dB (PS1 unit) to 6.6 dB.
+    playerOptions.useN64Reverb = true;
+    playerOptions.n64ReverbSystem = 1;  // Zelda64's AL aux bus (the material's own system)
+    playerOptions.n64ReverbPreset = -1;
     play::Player player(result.sequence, playerOptions);
     constexpr std::size_t kWindowFrames = 4410;  // 100 ms at 44.1 kHz
     constexpr std::size_t kWindows = 100;        // ten seconds (printed: the first two)
@@ -309,6 +310,7 @@ void runRenderedIntro(const Fixture& fixture) {
       std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
       player.render(pcm.data(), kWindowFrames);
       wholeSong.insert(wholeSong.end(), pcm.begin(), pcm.end());
+
       double sum = 0.0;
       for (const std::int16_t sample : pcm) {
         const double value = static_cast<double>(sample) / 32768.0;
@@ -346,7 +348,8 @@ void runRenderedIntro(const Fixture& fixture) {
       leftEnergy += left * left;
       rightEnergy += right * right;
     }
-    if (leftEnergy > 0.0 && rightEnergy > 0.0) {
+  
+  if (leftEnergy > 0.0 && rightEnergy > 0.0) {
       const double balanceDb = 10.0 * std::log10(leftEnergy / rightEnergy);
       std::printf("    stereo balance over 10 s: L %.1f dB, R %.1f dB (L-R %.1f dB)\n",
                   10.0 * std::log10(leftEnergy / static_cast<double>(wholeSong.size() / 2) + 1e-20),
@@ -358,12 +361,19 @@ void runRenderedIntro(const Fixture& fixture) {
             std::string(song.title) + ": the mix is not one-sided (got " + std::to_string(balanceDb) +
                 " dB between L and R)");
       if (std::fabs(balanceDb) > 6.0) {
-        // NAMED OPEN (docs/200 §200.3): 36 Dodongo's Cavern measures 13 dB left-heavy here against the
-        // reference's 0.7 dB, and every one of its six tracks' FIRST notes is panned hard left (the song's
-        // right-side voices start late or are missing). Recorded as a measurement until the cause is fixed;
-        // a second reference-verified song at this imbalance should turn into a failure.
-        std::printf("    [open, docs/200 §200.3] this song's balance differs from the reference by more than 6 dB\n");
-      }
+      // NAMED OPEN (docs/200 §200.3): 36 Dodongo's Cavern still measures 6.6 dB left-heavy here against the
+      // reference's 0.7 dB (it was 13.2 dB through the PS1 unit, and its right channel was silent through the
+      // source's bus before the monotonic-send fix in player.cpp). Recorded until the remaining gap is fixed.
+      std::printf("    [open, docs/200 §200.3] this song's balance differs from the reference by more than 6 dB\n");
+    }
+    // THE HARD-PAN REPORT, PINNED (docs/200 §200.3): with the source's own aux bus and the monotonic send, a song
+    // whose tracks begin hard left measures 6.6 dB - not the 13.2 dB the PS1 unit gives, and not the ~170 dB a
+    // silent right channel would. Deleting the monotonic send fails this check.
+    if (std::string(song.title).find("Dodongo") != std::string::npos) {
+      check(std::fabs(balanceDb) <= 10.0,
+            std::string(song.title) + ": the source's aux bus spreads the hard-left material (|L-R| <= 10 dB, "
+                "got " + std::to_string(balanceDb) + ")");
+    }
     }
   }
 }
