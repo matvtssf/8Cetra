@@ -561,3 +561,8 @@ silent-stub warning.
 **Repackaged (2026-11-15, stream fixes):** `dist/8Cetra-9d8e9342-win64.zip` (SHA256
 `FBD1373C2591345B0EAD57F7F3D4B1BA37884FAD8B1DFD008E91E9E5B05871CB`) - AFC continuous-history decode (no
 block-boundary distortion, 0 clipped samples) and dry stream previews (no added echo, user-confirmed).
+
+**Repackaged (2026-11-15, JAI v1 preview):** `dist/8Cetra-294ebe88-win64.zip` (SHA256
+`450E89DBB28B774284D6761C90DD8C942652A63CF8CCDCAE5F7CED25CC0EDC9F`) - Wind Waker JAI v1 sequences preview from
+the RVZ (93 songs), the ARAM pane follows a preview's engine, the stream rows (Collection, TP) still play, and
+Twilight Princess' JAS2 catalogue (295 songs) loads unchanged.
