@@ -2177,3 +2177,10 @@ patch zero-page flags it has not measured for SD2; the export report must say th
 measured SD2 body” while “hardware start behaviour is not oracle-verified for SD2 (the FF5 flag patches are not
 applied)”. That is the honest bar this environment can prove, and it is recorded now so the implementation cannot
 quietly overclaim.
+
+- **Suzuki slur law (`fa5e053a`)**: `source_byte_projection.cpp` now tracks `SlurOn`/`SlurOff` per track and extends `track.notes.back().durationTicks` when a same-key note occurs inside the span, instead of re-attacking. Verified with `source_byte_projection.exe` (66/66, including new Suzuki slur test).
+- **Radical Dreamers `$2380` envelopes (`32469765`)**: `MainWindow::openV4Spc` in `ui/shell.cpp` now calls `ff6FillBsGameSlotEnvelopesFromAram(spc.aram, probe.adsrTableAram, options)` when `radicalDreamers && probe.adsrTableAram != 0`. Built `akseq-qt.exe` with 0 warnings.
+- **Remaining**:
+  1. RD `13 Final Confrontation.spc` vs oracle (`rd13_oracle.wav` vs `rd13_ours.wav`): ours is ~4x louder at 0.5s (`0.1013` vs `0.0252` RMS), both share ~330–370 Hz around 0.6–1.4s.
+  2. `core/src/play/sdsp_engine.cpp` one-shot PCM end vs gate release (deferred while `deepseek-flash:lead/oot-bugs` claims `sdsp_engine.cpp`).
+  3. NES parity vs Mesen 2 (`start_apu_trace`/`dump_apu_trace` on `FF123NES/*.nsf` vs `nes_ab.exe` / `scratch/lufia/nes_diff.py`).
