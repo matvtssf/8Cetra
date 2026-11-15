@@ -622,6 +622,39 @@ The effect on total level is small - 82a's engine render moves from -32.9 dB to 
 energy, not level - so the audible difference has to be judged by ear. The engine remains behind `rendererBuilt = false`
 until that listening happens on a build whose every path is gated (both `ui/playback.cpp` and the song-list preview,
 §200.11.3).
+## 200.13 The listening test the engine has to pass, as files (2026-11-15)
+
+The engine will not be judged again by a package surprise. `AKSEQ_N64_AB_WAV=<dir> AKSEQ_N64_AB_PAIR=1` makes
+`n64_oot_bugs` write, for every flagged song, the SAME ten seconds through both paths:
+
+```
+<dir>/<blob>-fallback.wav     the PS1 SPU fallback (what ships today)
+<dir>/<blob>-n64engine.wav    the N64 engine (what rendererBuilt = true would ship)
+```
+
+Measured, ten seconds each (RMS L/R, and a 12-band spectral correlation between the two):
+
+| song | fallback | engine | spectrum r |
+|---|---|---|---|
+| 12 Inside the Deku Tree | -30.3 / -32.6 | **-40.7 / -44.4** | 0.48 |
+| 33 Goron City | -31.5 / -31.6 | -30.3 / -29.0 | 0.44 |
+| 42 Inside Jabu-Jabu's Belly | -29.8 / -37.0 | -23.5 / -28.0 | 0.86 |
+| 69 Spirit Temple | -21.0 / -22.2 | -19.5 / -20.9 | 0.63 |
+| 30 Kakariko Village | -30.9 / -33.3 | -26.6 / -28.2 | 0.32 |
+| 36 Dodongo's Cavern | -30.4 / -37.0 | -24.5 / -29.8 | **0.92** |
+| 40 Great Fairy's Fountain | -35.0 / -34.6 | -32.1 / -31.5 | 0.78 |
+| 39 Zora's Domain | -31.7 / -30.5 | -29.3 / -27.0 | 0.76 |
+| 68 Gerudo Valley | -28.2 / -29.0 | -25.7 / -25.4 | **0.14** |
+
+Two facts stand out and both are engine defects, not taste:
+
+* **12 Inside the Deku Tree renders 10 dB QUIETER on the engine** (-30.3 -> -40.7), which is the shape of notes being
+  dropped or silenced, not of a mix difference - and item 1 on the user's list is that same song.
+* **68 Gerudo Valley's spectrum correlation is 0.14** and Kakariko's 0.32: the two paths are playing substantially
+  different material there, which is what "missing intro" would look like from the inside.
+
+Dodongo (0.92) is the closest pair, and it is also the song whose item 3 the aux-bus fix already closed - a useful
+sanity check that the pair measurement tracks what the user actually reported.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

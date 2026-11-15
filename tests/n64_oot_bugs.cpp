@@ -1146,6 +1146,38 @@ void runShippingPath(const Fixture& fixture) {
       const std::string path = abDir + "/" + std::to_string(song.sequenceIndex) + "-n64engine.wav";
       play::writeWav(path, pcm, 44100);
     }
+    // THE PAIR THE USER CAN LISTEN TO (docs/200 §200.13): the SAME ten seconds through the PS1 SPU fallback, written
+    // beside the engine's render, so the judgement is a listening test on files rather than a package surprise. This is
+    // how the engine gets evaluated from here on: AKSEQ_N64_AB_PAIR=1 writes <blob>-fallback.wav next to
+    // <blob>-n64engine.wav.
+    if (!environmentText("AKSEQ_N64_AB_PAIR").empty() && !abDir.empty()) {
+      play::PlayerOptions fallbackOptions;
+      fallbackOptions.sampleRate = 44100;
+      fallbackOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+      fallbackOptions.useN64Reverb = true;
+      fallbackOptions.n64ReverbSystem = 1;
+      fallbackOptions.n64ReverbPreset = -1;
+      fallbackOptions.noteVelocityLane = true;
+      fallbackOptions.unboundedPitch = true;
+      play::Player fallback(result.sequence, fallbackOptions);
+      std::vector<std::int16_t> fallbackPcm(2 * kFrames, 0);
+      fallback.render(fallbackPcm.data(), kFrames);
+      const std::string pairPath = abDir + "/" + std::to_string(song.sequenceIndex) + "-fallback.wav";
+      play::writeWav(pairPath, fallbackPcm, 44100);
+      double fl = 0.0;
+      double fr = 0.0;
+      for (std::size_t i = 0; i < kFrames; ++i) {
+        const double l = static_cast<double>(fallbackPcm[2 * i]) / 32768.0;
+        const double r = static_cast<double>(fallbackPcm[2 * i + 1]) / 32768.0;
+        fl += l * l;
+        fr += r * r;
+      }
+      std::printf("    pair written: %s and %s (fallback L %.1f / R %.1f dB vs engine L %.1f / R %.1f dB)\n",
+                  pairPath.c_str(), (abDir + "/" + std::to_string(song.sequenceIndex) + "-n64engine.wav").c_str(),
+                  10.0 * std::log10(fl / frames + 1e-20), 10.0 * std::log10(fr / frames + 1e-20),
+                  10.0 * std::log10(leftEnergy / frames + 1e-20),
+                  10.0 * std::log10(rightEnergy / frames + 1e-20));
+    }
   }
 }
 
