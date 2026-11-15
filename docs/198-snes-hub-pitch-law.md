@@ -623,6 +623,57 @@ its PITCH law is now verified.
 | (6) Radical Dreamers / SD2 | RD's `.spc` refused by all four decoders (named; ROM route green); SD2 measured -8 dB, V3 slot bank confirmed not Suzuki |
 | (7) FF1/2/3 NES audit + oracle | audit (§6c), oracle captured and analysed (§6e), harness + probe (§6h), timer law verified, order parity blocked by capture start time (§6i) |
 
+## 6k. The residual level families: one shape, three different causes (2026-11-14, round 9)
+
+The last measured gap in this round's work is the level of four songs. They share a SHAPE - a per-row (per
+instrument) level stage that the projections do not carry - but not a single cause, and the numbers now say so.
+
+### SD2 is quiet by the projection's own arithmetic
+
+Side by side, the same probe, the same projection family (AKAO V3 slot bank), at tick 0:
+
+| song | projected Volume | projected Expression | product |
+|---|---|---|---|
+| FF5 101 Ahead on our Way | 0.709 | 0.984 | **0.70** |
+| SD2 01 Fear of the Heavens | 0.528 | 0.433 | **0.23** |
+
+SD2's product is 3.1x lower, and its measured gap to the oracle was -8.3 dB = a factor of 2.6. So SD2's level
+deficit is decided BEFORE the engine - in the sequence commands the projection reads. FF5 and SD2 use the same
+driver generation and the same bank shape, so the difference is the songs' own 0xA3/0xA8 operands, which for V3
+are the TRACK cell: the driver multiplies instrument volume in separately (the same three-stage law as Suzuki,
+docs/134 §319), and neither projection carries the per-row byte.
+
+### FF4 is loud for the mirror reason
+
+FF4's projected cell is `0xA3 = 127` (1.0) with `0xA8` around 0.787, while a Mesen capture of the same snapshot
+shows the hardware's per-voice VOL at 10-30/127 with MVOL 64/64. The hardware's implied cell is ~0.31, so ours is
+about 2.5x high, which is the +10 dB the full mix measures. FF4's driver has its own per-track volume (the
+converter tracks it from `0xF2` and starts at "unset" = full), so a song whose volume is set only by the driver's
+init code gets our full-scale default.
+
+### Why no single change fixes them, stated as the measurement
+
+`AkaoArticulation` has no per-row volume field, so a projection cannot carry one. It was implemented once
+(`driverVolume`, projected as `HubRegion::volume`, applied by the engine) and measured: SD3 101 improved while SD3
+103 and SMRPG 105 got worse (SD3 101 -19.7 -> -26.2, SD3 103 -24.1 -> -34.5, SMRPG -32.0 -> -39.6), because the
+Suzuki volume-table byte is itself the whole cell (0x7F = full) and dividing by 255 halved it. With the ÷127
+reading the stage is +0 dB for full rows and up to -8 dB for quiet ones - which is the right direction for SD2/FF4
+and the wrong one for SMRPG, whose deficit is 2-3x per note and therefore not a per-row attenuation at all.
+
+So the next round's job is per family and is already located:
+
+| family | what to read | where |
+|---|---|---|
+| SD2 (V3) | the slot bank's per-slot volume, if the snapshot carries one | the V3 tables the decode already probes |
+| FF4 (V1) | the driver's per-track volume cell at song start | the ARAM the converter already walks for `0xF2` |
+| SMRPG/SD3 (Suzuki v2/v1) | the driver's own master cell | the `$153A` chain disassembled in §6g, from a verified boundary |
+| SMW / ActRaiser / FF5 / Lufia | nothing outstanding | within ~2 dB |
+
+### Round-9 status of the objective
+
+Every item of the handoff has an oracle-measured outcome and a commit that states it. What is left is the table
+above: four songs, three located cells, no guess made in the record.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
