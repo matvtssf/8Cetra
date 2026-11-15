@@ -1000,10 +1000,11 @@ int checkCorpus() {
             }
           }
         }
-        // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.13, the user's "howl notes a couple of octaves too
-        // high"): bank 51 program 4's two regions state 3.7755 (+22 semitones) and 0.2183 (-25 semitones). The hub
-        // must carry them; before this they were read and dropped. The set is built from the TP TREE (derived from
-        // the BAA path) because the instruments need the .aw wave archives, not just the BAA.
+        // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.13, corrected 2026-11-15): bank 51 program 4's
+        // two regions state 3.7755 (+22 semitones) and 0.2183 (-25 semitones) on the SAME wave. Applying both as
+        // playback-rate multipliers makes the howl melody jump about four octaves at the key boundary - the user's
+        // "howl_* is still playing octaves too high". The law now treats ratios outside 0.5..2.0 as rate/key data
+        // and ignores them (fine-tune ~0.99 values still apply), so both regions must reach the hub at 1.0.
         if (!tpBaaPath.empty()) {
           const std::filesystem::path treeRoot = std::filesystem::path(tpBaaPath).parent_path().parent_path().parent_path();
           const auto treeSet = akseq::codec::gc::buildSetFromDirectory(treeRoot.string());
@@ -1018,17 +1019,16 @@ int checkCorpus() {
               const auto zelda = akseq::codec::gc::importGcSong(treeSet.value, zeldaSlot);
               check(zelda.ok(), "zeldasong imports from the TP set");
               if (zelda.ok()) {
-                bool high = false;
-                bool low = false;
+                bool extremesIgnored = true;
                 for (const auto& instrument : zelda.value.score.instruments) {
                   if (instrument.id != "gc:51:program4") continue;
                   for (const auto& region : instrument.regions) {
-                    high = high || std::abs(region.pitchRatio - 3.7755) < 1e-3;
-                    low = low || std::abs(region.pitchRatio - 0.2183) < 1e-3;
+                    if (std::abs(region.pitchRatio - 1.0) > 1e-9) extremesIgnored = false;
                   }
                 }
-                check(high && low,
-                      "bank 51 program 4's velocity pitch multipliers (3.7755 / 0.2183) reach the hub regions");
+                check(extremesIgnored,
+                      "bank 51 program 4's extreme velocity pitch ratios (3.7755 / 0.2183) are ignored as "
+                      "rate/key data (the howl played octaves high); fine-tune ratios still apply");
               }
             }
           }
