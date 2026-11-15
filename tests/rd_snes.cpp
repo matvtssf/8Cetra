@@ -392,6 +392,30 @@ int renderWav(const std::string& spcPath, const std::string& outPath, double sec
   engineConfig.noiseMask = material.noiseMask;
   engineConfig.noiseRate = material.noiseRate;
   engineConfig.samples = material.samples;
+  // THE FIRST NOTES, printed so an oracle A/B can say WHAT differs rather than only that it does.
+  {
+    std::size_t printed = 0;
+    std::size_t drumNotes = 0;
+    std::size_t melodicNotes = 0;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) {
+      for (const akseq::play::ScheduleNote& note : track.notes) {
+        if (printed < 8) {
+          std::printf("  first| track %d tick %d pitch %.0f prog %d inst %s\n", track.id, note.startTick,
+                      note.pitch, note.program, note.instrumentId.c_str());
+          ++printed;
+        }
+        if (note.instrumentId.rfind("psx:art:", 0) == 0) {
+          const std::size_t row = static_cast<std::size_t>(std::atoi(note.instrumentId.c_str() + 8));
+          if (row < bank->articulations.size() && bank->articulations[row].percussionIndex >= 0) {
+            ++drumNotes;
+          } else {
+            ++melodicNotes;
+          }
+        }
+      }
+    }
+    std::printf("  notes: %zu drum row(s), %zu melodic row(s)\n", drumNotes, melodicNotes);
+  }
   akseq::play::SdspEngine engine;
   std::string engineError;
   if (!engine.configure(engineConfig, plan, &engineError)) {
