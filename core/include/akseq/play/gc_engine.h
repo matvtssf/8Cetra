@@ -45,6 +45,13 @@ struct GcDspEngineConfig {
   // stand-in in the engine report, never presented as the game's own value.
   bool auxReverb = true;
   double auxSend = 0.25;
+  // THE ROOM'S OWN PARAMETERS, exposed so a measurement can fit them to a reference recording instead of editing
+  // constants (docs/194 §194.13). The defaults are the first clean-room stand-in; a fitted set stays a clean-room
+  // approximation of the effect AX would run, not the game's runtime preset.
+  double auxRoomPreDelayMs = 20.0;
+  double auxRoomFeedback = 0.90;
+  double auxRoomDamping = 0.25;
+  double auxRoomWetGain = 0.70;
 };
 
 class GcAuxRoom;

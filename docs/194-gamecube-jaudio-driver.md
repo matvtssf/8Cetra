@@ -1005,6 +1005,34 @@ explicitly.
 and both the engine report and the Song Info card say so. Fitting the room to a reference recording (or measuring
 a game's runtime parameters) is the next fidelity step, not a claim of this one.
 
+### Fitting the room to the kakariko reference (2026-11-14, after the user asked for GC/Wii reverb)
+
+The reference from §194.11 (`scratch/gc/ref/kakariko_20s.wav`, 0.56 s lead-in) was used to fit the room instead of
+leaving the first stand-in unmeasured. Method: render kakariko for 10 s through the shipping probe with the room's
+parameters supplied on the command line (`scratch/gc/wiishop/fit_room.py`), compare 20 ms RMS envelopes after the
+0.56 s alignment, and score both the whole-envelope RMSE (dB) and the level in the **12 frames (0.24 s) where our
+DRY render is silent** - the only place the reference's room can be seen without note content.
+
+| measurement | value |
+|---|---|
+| reference level in the dry-silent frames | **-37.1 dB** |
+| our dry render there | -57.8 dB |
+| first stand-in (feedback 0.72, wet 0.40, send 0.25) | -50.5 dB, envelope RMSE 4.42 dB |
+| fitted grid best (feedback 0.90, wet 0.70) | **-38.2 dB**, envelope RMSE **3.66 dB** |
+| alternative (feedback 0.93, wet 0.65) | -36.8 dB, RMSE 3.72 dB |
+| note-frame mean, reference vs fitted | -27.8 vs -28.1 dB |
+
+**Adopted defaults:** pre-delay 20 ms, feedback 0.90, damping 0.25, wet 0.70, send 0.25 (all in
+`GcDspEngineConfig`, named in the engine report). The room now reaches the reference's tail within ~1 dB instead of
+8-9 dB short.
+
+**What the fit is and is not:** it is an envelope-domain fit over a 10 s intro with only 0.24 s of dry-silent
+frames; the reference still carries about 1 dB more energy there than the room produces, and a T60/spectral fit
+needs a longer passage without notes than this intro has. The parameters remain a clean-room approximation of the
+effect AX would run, not the game's runtime preset, and the report says so. The loop-prefix regression test now
+renders with `auxReverb=false`, because the room's wet tail of its loud attack prefix would otherwise turn that
+check into a room-level measurement.
+
 ---
 
 ## 194.14 Package ddf06cef (2026-11-14): the AUX room, the bare `.bms` route and the speed fixes verified in the shipped binary

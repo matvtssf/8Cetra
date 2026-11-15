@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <span>
 
 namespace akseq::play {
@@ -33,24 +34,22 @@ RendererStatus makeStatus(const SdspEngineStatus& engine) {
 // sample history.
 class GcAuxRoom {
  public:
-  // The published behaviour names pre-delay, decay/damping and a wet/dry mix; these are the stand-in values.
-  static constexpr double kPreDelayMs = 20.0;
+  // The published behaviour names pre-delay, decay/damping and a wet/dry mix; the values come from the engine
+  // config so a reference measurement can fit them (docs/194 §194.13) - the defaults are the first stand-in.
   static constexpr double kCombMs[4] = {29.7, 37.1, 41.1, 43.7};
   static constexpr double kStereoSpreadMs = 1.5;
   static constexpr double kAllpassMs[2] = {5.0, 1.7};
-  static constexpr double kCombFeedback = 0.72;
-  static constexpr double kCombDamping = 0.25;
   static constexpr double kAllpassFeedback = 0.5;
-  static constexpr double kWetGain = 0.40;
 
-  void configure(double sampleRate) {
+  void configure(double sampleRate, double preDelayMs, double combFeedback, double combDamping, double wetGain) {
     sampleRate_ = sampleRate;
-    preDelay_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(kPreDelayMs * sampleRate / 1000.0)));
+    wetGain_ = wetGain;
+    preDelay_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(preDelayMs * sampleRate / 1000.0)));
     preLeft_.assign(preDelay_, 0.0F);
     preRight_.assign(preDelay_, 0.0F);
     for (std::size_t i = 0; i < combLeft_.size(); ++i) {
-      combLeft_[i].configure(kCombMs[i] * sampleRate / 1000.0, kCombFeedback, kCombDamping);
-      combRight_[i].configure((kCombMs[i] + kStereoSpreadMs) * sampleRate / 1000.0, kCombFeedback, kCombDamping);
+      combLeft_[i].configure(kCombMs[i] * sampleRate / 1000.0, combFeedback, combDamping);
+      combRight_[i].configure((kCombMs[i] + kStereoSpreadMs) * sampleRate / 1000.0, combFeedback, combDamping);
     }
     for (std::size_t i = 0; i < allpassLeft_.size(); ++i) {
       allpassLeft_[i].configure((kAllpassMs[i]) * sampleRate / 1000.0, kAllpassFeedback);
@@ -89,8 +88,8 @@ class GcAuxRoom {
       wetRight *= 0.25;
       for (auto& allpass : allpassLeft_) wetLeft = allpass.process(wetLeft);
       for (auto& allpass : allpassRight_) wetRight = allpass.process(wetRight);
-      outLeft[frame] = static_cast<float>(wetLeft * kWetGain);
-      outRight[frame] = static_cast<float>(wetRight * kWetGain);
+      outLeft[frame] = static_cast<float>(wetLeft * wetGain_);
+      outRight[frame] = static_cast<float>(wetRight * wetGain_);
     }
   }
 
@@ -143,6 +142,7 @@ class GcAuxRoom {
   };
 
   double sampleRate_ = 44100.0;
+  double wetGain_ = 0.70;
   std::size_t preDelay_ = 0;
   std::size_t preIndex_ = 0;
   std::vector<float> preLeft_;
@@ -161,9 +161,13 @@ GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) 
                     "TP (full-scale attack/sustain, a release contour below it) and no Pan/FX; they are carried "
                     "and named, not sounded, because the Pitch level's unit is unmeasured (docs/194 §194.7)");
   if (config_.auxReverb) {
-    report_.push_back("GC AX AUX reverb: clean-room stand-in room (pre-delay, damped combs, allpasses; the game's "
-                      "AXFX parameters are not in the archive, docs/194 §194.13) at send " +
-                      std::to_string(config_.auxSend));
+    char room[256] = {};
+    std::snprintf(room, sizeof(room),
+                  "GC AX AUX reverb: clean-room stand-in room (pre-delay %.1f ms, feedback %.2f, damping %.2f, wet "
+                  "%.2f, send %.2f; the game's AXFX parameters are not in the archive, docs/194 §194.13)",
+                  config_.auxRoomPreDelayMs, config_.auxRoomFeedback, config_.auxRoomDamping,
+                  config_.auxRoomWetGain, config_.auxSend);
+    report_.push_back(room);
   } else {
     report_.push_back("GC AX AUX reverb: disabled for this engine (dry); the game's AXFX parameters are not in "
                       "the archive (docs/194 §194.13)");
@@ -199,7 +203,8 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   if (!engine_.configure(engineConfig, schedule, error)) return false;
   if (config_.auxReverb) {
     auxRoom_ = std::make_unique<GcAuxRoom>();
-    auxRoom_->configure(static_cast<double>(config_.sampleRate));
+    auxRoom_->configure(static_cast<double>(config_.sampleRate), config_.auxRoomPreDelayMs,
+                        config_.auxRoomFeedback, config_.auxRoomDamping, config_.auxRoomWetGain);
   } else {
     auxRoom_.reset();
   }

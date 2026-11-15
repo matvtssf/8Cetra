@@ -217,6 +217,9 @@ int main() {
     loopConfig.sampleRate = 44100;
     loopConfig.maxVoices = 4;
     loopConfig.material = loopMaterial;
+    // THE LOOP LAW IS TESTED DRY: the AUX room's wet tail of the loud prefix would raise the quiet loop-body
+    // window and turn this check into a room-level measurement (the room has its own checks below).
+    loopConfig.auxReverb = false;
     akseq::play::HubSchedule loopPlan;
     loopPlan.ticksPerQuarter = 48;
     loopPlan.lengthTicks = 96;
