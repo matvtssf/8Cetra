@@ -1369,3 +1369,28 @@ timing; it is the next item.
 indoor.bms reports `plan 292 note(s), 10 track(s), length 19561`, `loop projected: ticks 430..19630`, and 292/292
 planned notes resolve; the Wii Shop `--play` reads `playing=1 0.00s/58.02s`. This package carries the loop
 back-edge fix (no duplicated loop passes) and the Sample/Instrument preview index fix.
+
+### Open investigation: indoor.bms note content (goal-c9cafd58, 2026-11-15)
+
+The loop back-edge fix made the note TIMING match the game (0.917 envelope correlation against a headless capture
+of the user's house savestate) and confirmed the document is byte-identical in RAM (`0x806c8420`), but the note
+CONTENT still differs: the best chroma correlation anywhere in the song is **0.436** (envelope-only alignment
+misleads), the game cue is **bass-heavy** (low band -0.9 dB, centroid 208 Hz) and centred while our render is
+**mid-heavy** (low -20.4 dB, centroid 955 Hz) and left-weighted (L/R RMS 0.089/0.030). The sequence's pan
+registers are varied (values 14, 25, 32, 44, 56, 104), so the linear 0/1 pan law is a suspect for the stereo image;
+the pitch content difference is a note/instrument mapping problem, not a global transposition (best chroma rotation
+is 0 with r=0.444).
+
+Live JAS state, located with the MCP memory tools (`load_state` + `dump_memory`/`search_bytes`):
+- The sequence object sits at `0x806965C4`: +0x000 sequence base (`0x806C8420`), +0x004 current position, +0x12C a
+  self/parent pointer, +0x130 a **14-entry track table**.
+- Track objects (e.g. `0x80699C84`) hold the sequence base at +0x000 and their current sequence position at
+  +0x004. Positions sampled every 2 frames map to our command offsets (mostly command starts or in-flight
+  operands), and one track advances over the trace.
+- After a state load the scene re-initialises and these structures only appear ~160 frames later; the position
+  sampler needs the warm-up (`scratch/gc/gecko_track_positions.py --warmup 240`).
+
+Next steps for the goal: sample the track positions over a longer window, reconstruct which commands each track
+actually executes (especially the note commands), diff that order against our decode to find the corrupted notes,
+and fit the pan law to the game's centred output; then fix, verify against the capture and tests, package and
+record the result.
