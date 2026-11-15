@@ -1582,3 +1582,17 @@ old walk truncated calls); WW v2 is unchanged at **85/93 documents / 18,568 note
 Package `8Cetra-17a48bf2` (SHA256 `7B8D12B39D7B0C0B9E38F893C966EF71678E54BF97A5DB5C7BFDBF5C539D1245`) carries
 stereo pan, the room default and the call-time decoder; the packaged indoor report shows 694 notes, 10 sounding pan
 points and loop 430..19630, and the Wii Shop plays.
+
+### Octave audit after the call-time fix (2026-11-15)
+
+The bank dump now prints each played region's **wave sample rate**. BGM waves really do use several rates:
+32 kHz (833 region lines), 22.05 kHz (262), 24 kHz (29), 16 kHz (17), 8 kHz (14), 28 kHz (1). The engine
+propagates the wave's own rate into `sourceRate` and roots at the **wave** baseKey, so the rate is handled, not
+ignored. The wave-vs-region base-key deltas are large (2,143 of 2,463 regions differ by >= 2; indoor plays -1..-3
+plus catch-alls at -51/-69), but indoor is the song the user now hears as mostly correct with the wave root; rooting
+at the region baseKey instead would shift indoor by 1-3 semitones, so that hypothesis is rejected for now.
+
+The live JAS track objects do not expose a current pitch/ratio field at 10-frame sampling (only a decaying
+volume-like byte at +0x28a and a pointer-like counter), so the sounding pitch is probably in the AX voice structures,
+which we have not located yet. To target the remaining octave errors efficiently we need either the song/instrument
+names where they are heard (the user's ear is the only oracle we have for that) or the AX voice table address.
