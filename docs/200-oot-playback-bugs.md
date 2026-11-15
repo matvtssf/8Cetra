@@ -536,7 +536,32 @@ arithmetic, wrong harmonic content, chroma decorrelated even with the reverb off
 also needs a real value before the engine ships (1.0 feeds the whole mix into the AL unit); the dry/wet fit above says
 the wet has to come down, which is the next knob after the sample mapping.
 
-The engine stays behind `rendererBuilt = false` until the sample mapping is measured and the chroma lands at 0.
+### 200.11.1 The single-note probe found a real pitch bug - and retired the song-level chroma as a gate
+
+The probe (one plan note, key 60, plus the row's raw PCM dumped beside it) measured the engine's output fundamental
+against the material's own:
+
+| | ratio | expected 2^((60-39)/12) | error |
+|---|---|---|---|
+| before | 3.8286 | 3.3636 | **+224 cents** |
+| after fixing the root/cents split | 3.4097 | 3.3636 | **+24 cents** |
+
+The cause was in `N64Renderer`'s declaration: `rootKeyFull` is 38.999999 for a row whose true root is 39, and the code
+did `floor` + a POSITIVE residual, so it handed the engine `root 38, cents +100`. The engine's step is
+`2^((pitch-root)/12) * 2^(cents/1200)`, so that pair means an effective root of 37 - a whole tone sharp, which is the
++224 cents measured. Rounding the key and using a SIGNED residual fixes it: the report now says
+`root 39 cents 0`, and the error drops to +24 cents (the remainder is inside the probe's own Goertzel resolution).
+
+`N64Renderer` also counts and reports rows it could not declare natively (`0 row(s) LEFT ON THE PSX DECLARATION` on
+82a), because a row left on the PSX declaration is a wrong-pitch row, not a silent one.
+
+**The song-level chroma gate is retired.** After the fix the full-song chroma against the oracle did not move at all
+(-0.177 at 0, best 0.561 at +5) even though the same material's single note moved 200 cents. A chroma vector over
+1-3 s of a twelve-row mix is therefore not a pitch metric here - it is dominated by which rows' spectra are present -
+and it cannot be used to judge the engine. The gate has to be per-note pitch against the material (the probe above,
+repeated per articulation) plus the oracle comparison for level and balance.
+
+The engine stays behind `rendererBuilt = false`.
 
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the

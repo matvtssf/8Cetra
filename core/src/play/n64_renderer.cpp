@@ -48,6 +48,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // plan is what makes the native render agree with the PlayStation one instead of transposing the corpus.
   HubSchedule nativePlan = schedule;
   std::size_t declaredSamples = 0;
+  std::size_t skippedRows = 0;  // rows whose material cannot sound them (they keep the PSX declaration)
   for (hub::HubSample& sample : nativePlan.samples) {
     const std::size_t colon = sample.id.rfind(':');
     if (colon == std::string::npos || colon + 1 >= sample.id.size()) continue;
@@ -64,12 +65,23 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     const codec::n64::N64NativeSample& native = material_->samples[static_cast<std::size_t>(ordinal)];
     if (native.pcm.empty() || !std::isfinite(native.rootKeyFull) || native.rootKeyFull < 1.0 ||
         native.rootKeyFull > 126.0) {
+      // A ROW THE MATERIAL CANNOT SOUND KEEPS THE PSX DECLARATION (docs/200 §200.11). That is a WRONG-PITCH row, not a
+      // silent one: it plays at 2^((pitch-unity)/12) over the source-rate PCM instead of at the native root. Counted
+      // and named, so it can never hide behind "N row(s) declared" again - one such row put a whole song 23.47
+      // semitones out.
+      ++skippedRows;
       continue;
     }
     sample.sampleRate = static_cast<std::uint32_t>(std::lround(std::max(1.0, native.sourceRateHz)));
-    const double rootFloor = std::floor(native.rootKeyFull);
-    sample.rootKey = static_cast<int>(std::lround(rootFloor));
-    sample.tuneCents = static_cast<int>(std::lround((native.rootKeyFull - rootFloor) * 100.0));
+    // ROUND THE KEY, THEN STATE THE SIGNED RESIDUE - NEVER FLOOR PLUS A POSITIVE RESIDUE (2026-11-15, measured with the
+    // single-note probe, docs/200 §200.11). `rootKeyFull` is 38.999999 in floating point for a row whose true root is
+    // 39: flooring it to 38 and pairing it with +100 cents means, in the engine's law
+    // (`2^((pitch-root)/12) * 2^(cents/1200)`), an effective root of 37 - TWO SEMITONES SHARP, which is exactly the
+    // +224 cents the probe measured between the engine's note and the material's own fundamental. The signed residual
+    // fixes it: root 39, cents 0.
+    const int rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+    sample.rootKey = rootKey;
+    sample.tuneCents = static_cast<int>(std::lround((native.rootKeyFull - static_cast<double>(rootKey)) * 100.0));
     ++declaredSamples;
   }
   if (!engine_.configure(engineConfig, nativePlan, &engineError)) {
@@ -102,7 +114,9 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     }
     report_.push_back("pitch first: " + firstDeclared);
   }
-  report_.push_back("pitch: " + std::to_string(declaredSamples) + " row(s) declared at the native material's own root key (docs/200 §200.6)");
+  report_.push_back("pitch: " + std::to_string(declaredSamples) +
+                        " row(s) declared at the native material's own root key (docs/200 §200.6), " +
+                        std::to_string(skippedRows) + " row(s) LEFT ON THE PSX DECLARATION (no material)");
   report_.push_back("native material: " + std::to_string(nativeSamples_) +
                     " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
   if (reverbConfigured) {

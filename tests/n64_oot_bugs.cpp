@@ -18,6 +18,7 @@
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
+#include <cstdio>
 #include <map>
 
 #include <algorithm>
@@ -1289,6 +1290,83 @@ void runOraclePair(const Fixture& fixture) {
                   sample.rootKey, sample.tuneCents);
     }
   }
+  // THE SINGLE-NOTE PROBE (docs/200 §200.11): one plan note, one articulation, one key - and the row's raw PCM
+  // beside it. Comparing the engine's rendered fundamental with the material's own tells us whether the engine is
+  // faithful to the material (then the material is the wrong row) or misapplies the step (then the engine is).
+  {
+    play::HubSchedule oneNote;
+    oneNote.ticksPerQuarter = 48;
+    oneNote.lengthTicks = 96;
+    oneNote.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.name = "probe";
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 32000;
+    sample.rootKey = 39;
+    oneNote.samples.push_back(sample);
+    hub::HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    instrument.name = "probe";
+    hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    oneNote.instruments.push_back(instrument);
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.endTick = 96;
+    play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 96;
+    note.pitch = 60.0;
+    note.velocity = 1.0;
+    note.program = 0;
+    note.instrumentId = "psx:art:0";
+    track.notes.push_back(note);
+    oneNote.tracks.push_back(track);
+    play::N64RendererConfig probeConfig;
+    probeConfig.sampleRate = 44100;
+    probeConfig.maxVoices = result.notePoolSize;
+    probeConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+    play::N64Renderer probe(probeConfig);
+    std::string probeError;
+    if (!probe.configureFromPlan(oneNote, &probeError)) {
+      std::printf("    probe refused: %s\n", probeError.c_str());
+    }
+    if (probe.configureFromPlan(oneNote, &probeError)) {
+      constexpr std::size_t kProbeFrames = 44100 / 2;
+      std::vector<float> pLeft(kProbeFrames, 0.0f);
+      std::vector<float> pRight(kProbeFrames, 0.0f);
+      constexpr std::size_t kChunk = 1024;
+      for (std::size_t done = 0; done < kProbeFrames; done += kChunk) {
+        probe.render(pLeft.data() + done, pRight.data() + done, std::min(kChunk, kProbeFrames - done));
+      }
+      const std::string probeDir = environmentText("AKSEQ_N64_AB_WAV");
+      if (!probeDir.empty()) {
+        std::vector<std::int16_t> pcm(2 * kProbeFrames, 0);
+        for (std::size_t i = 0; i < kProbeFrames; ++i) {
+          pcm[2 * i] = static_cast<std::int16_t>(std::clamp(pLeft[i], -1.0f, 1.0f) * 32767.0f);
+          pcm[2 * i + 1] = static_cast<std::int16_t>(std::clamp(pRight[i], -1.0f, 1.0f) * 32767.0f);
+        }
+        play::writeWav(probeDir + "/one-note-engine.wav", pcm, 44100);
+        if (!result.nativeBank.samples.empty() && !result.nativeBank.samples[0].pcm.empty()) {
+          std::FILE* raw = std::fopen((probeDir + "/one-note-pcm0.raw").c_str(), "wb");
+          if (raw != nullptr) {
+            std::fwrite(result.nativeBank.samples[0].pcm.data(), sizeof(std::int16_t),
+                        result.nativeBank.samples[0].pcm.size(), raw);
+            std::fclose(raw);
+          }
+        }
+        std::printf("    probe: one note (key 60) rendered to one-note-engine.wav, row 0 PCM to one-note-pcm0.raw "
+                    "(root %.2f, rate %.0f)\n",
+                    result.nativeBank.samples.empty() ? 0.0 : result.nativeBank.samples[0].rootKeyFull,
+                    result.nativeBank.samples.empty() ? 0.0 : result.nativeBank.samples[0].sourceRateHz);
+      }
+    }
+  }
   const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
   // THE SAME SONG THROUGH THE N64 ENGINE (the gate's other side): the engine is behind `rendererBuilt = false` in
   // the app, but this section measures it directly so both engines and the oracle can be compared on one song.
@@ -1312,6 +1390,27 @@ void runOraclePair(const Fixture& fixture) {
   bool engineSounds = false;
   if (engineProjection.projected) {
     const play::HubSchedule enginePlan = play::scheduleFromHub(engineProjection.score);
+    // program -> the bank's `programMap`. If those two disagree, the engine sounds a different row - right pitch
+    // arithmetic, wrong harmonic content - which is the one link left after the pitch law and the plan's pitches
+    // were both verified.
+    {
+      std::size_t total = 0;
+      std::size_t agree = 0;
+      std::size_t empty = 0;
+      for (const play::ScheduleTrack& track : enginePlan.tracks) {
+        for (const play::ScheduleNote& note : track.notes) {
+          ++total;
+          if (note.instrumentId.empty()) {
+            ++empty;
+            continue;
+          }
+          if (note.program >= 0 && note.instrumentId == "psx:art:" + std::to_string(note.program)) ++agree;
+        }
+      }
+      std::printf("    instrument/program: %zu of %zu note(s) name the articulation their program implies (%zu "
+                  "empty)\n",
+                  agree, total, empty);
+    }
     std::string engineError;
     if (engineRenderer.configureFromPlan(enginePlan, &engineError)) {
       std::vector<float> eLeft(kFrames, 0.0f);
@@ -1329,6 +1428,21 @@ void runOraclePair(const Fixture& fixture) {
         eR += static_cast<double>(eRight[i]) * eRight[i];
       }
       engineSounds = eL + eR > 0.0;
+      engineSounds = eL + eR > 0.0;
+      // THE DECLARATION IS THE RENDERER'S OWN REPORT, NOT A RE-DERIVATION (docs/200 §200.11). The plan is a COPY the
+      // renderer rewrites privately, so comparing the plan against the material measured the PSX declaration and
+      // reported a 23.47-semitone "defect" that did not exist. The report is the honest witness.
+      {
+        bool everyRowDeclared = false;
+        for (const std::string& entry : engineRenderer.report()) {
+          if (entry.rfind("pitch:", 0) == 0 &&
+              entry.find("0 row(s) LEFT ON THE PSX DECLARATION") != std::string::npos) {
+            everyRowDeclared = true;
+          }
+        }
+        check(everyRowDeclared,
+              "82a End Credits A: the engine declares every row natively and leaves none on the PSX declaration");
+      }
       for (const std::string& entry : engineRenderer.report()) {
         if (entry.rfind("pitch", 0) == 0) std::printf("    engine report: %s\n", entry.c_str());
       }
