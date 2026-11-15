@@ -619,6 +619,25 @@ void testBakeOff() {
   checkEq(countOpcode(result.sequence.tracks[1], 0xA8), 0, "bake-off: track 1 has no 0xA8 either");
   checkEq(result.stats.expressionEvents, 0, "bake-off: expressionEvents is zero");
   checkEq(result.stats.velocityBakedNotes, 4, "bake-off: the source velocities are still counted");
+  // THE VELOCITY IS IN ONE PLACE ONLY (docs/200 §200.5.1): with the bake on, 0xA8 Expression carries the source
+  // velocity, so the note-velocity LANE must stay neutral - a Player that applies both attenuates by
+  // expression x (v/127)^2, which measured 3-8 dB too quiet on OoT's low-velocity passages. The lane carries the
+  // value only when the bake is off.
+  {
+    const N64Import& baked = importN64SequenceOnly(buildSong(), abiOf(MmlAbiId::Sm64), songOptions()).value;
+    int bakedLaneValues = 0;
+    for (std::size_t t = 0; t < baked.sequence.tracks.size(); ++t) {
+      for (const Event& event : baked.sequence.tracks[t].events) {
+        if (event.category != Category::Note) continue;
+        if (baked.velocities.get(static_cast<std::uint8_t>(t), event.offset) !=
+            akseq::edit::NoteVelocities::kDefault) {
+          ++bakedLaneValues;
+        }
+      }
+    }
+    checkEq(static_cast<long long>(bakedLaneValues), 0,
+            "the bake writes Expression only: no note-velocity lane entry survives");
+  }
   const std::vector<std::string> expected = {
       "velocity: 4 source velocity field(s) NOT baked (bakeVelocity=false); the canonical model has no "
       "per-note velocity (P1/G1), so they are counted and the notes keep the track's current Expression"};

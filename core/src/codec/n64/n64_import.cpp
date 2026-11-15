@@ -1067,7 +1067,12 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       note.deltaTime = std::max(plan.noteTicks, 1);
       note.operandBytes = 0;
       track.events.push_back(note);
-      track.noteVelocities.push_back(command.velocity);
+      // THE VELOCITY GOES INTO EXACTLY ONE PLACE (docs/200 §200.5.1). The bake above writes the source velocity
+      // into 0xA8 Expression because the canonical model has no per-note velocity; pushing it into the note lane as
+      // well makes a Player that applies the lane (the n64 target sets `noteVelocityLane`) attenuate TWICE - the
+      // expression value times (v/127)^2 - which measured 7-8 dB too quiet exactly where the sources velocity is
+      // low. With the bake on, the lane stays neutral (-1 = no entry); with it off, the lane is the only carrier.
+      track.noteVelocities.push_back(options.bakeVelocity ? -1 : command.velocity);
       ++track.notes;
       ++stats.notes;
       // THE PORTAMENTO GLIDE (seqplayer.c:951-1014, recorded above the switch): the note sounds from

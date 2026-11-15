@@ -285,12 +285,24 @@ void dumpPlannedNotes(const Fixture& fixture, int sequenceIndex, const char* tit
   const double bpm = plan.tempoMap.empty() ? 120.0 : plan.tempoMap.front().bpm;
   const double secondsPerTick = 60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(plan.ticksPerQuarter);
   std::printf("  [notes] %s, %.2f..%.2f s:\n", title, fromSeconds, toSeconds);
+  // THE LEVEL LANES in the same window - the velocity bake lands on Expression, so a dip here is the other way a
+  // passage can go quiet without any note being dropped (docs/200 §200.5).
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    for (const hub::HubControlPoint& point : track.controls) {
+      const double at = static_cast<double>(point.tick) * secondsPerTick;
+      if (at < fromSeconds || at >= toSeconds) continue;
+      if (point.param != hub::HubLevelParam::Expression && point.param != hub::HubLevelParam::Volume) continue;
+      std::printf("    lane t=%.3f track %d %s %.3f (fade %d)\n", at, track.id,
+                  point.param == hub::HubLevelParam::Expression ? "expression" : "volume", point.value,
+                  point.fadeTicks);
+    }
+  }
   for (const play::ScheduleTrack& track : plan.tracks) {
     for (const play::ScheduleNote& note : track.notes) {
       const double at = static_cast<double>(note.startTick) * secondsPerTick;
       if (at < fromSeconds || at >= toSeconds) continue;
-      std::printf("    t=%.3f track %d pitch %.1f program %d dur %d vel %.3f\n", at, track.id, note.pitch,
-                  note.program, note.durationTicks, note.velocity);
+      std::printf("    t=%.3f track %d pitch %.1f program %d dur %d vel %.3f inst %s\n", at, track.id,
+                  note.pitch, note.program, note.durationTicks, note.velocity, note.instrumentId.c_str());
     }
   }
 }
@@ -326,6 +338,10 @@ void runRenderedIntro(const Fixture& fixture) {
     playerOptions.useN64Reverb = true;
     playerOptions.n64ReverbSystem = 1;  // Zelda64's AL aux bus (the material's own system)
     playerOptions.n64ReverbPreset = -1;
+    // THE VELOCITY LANE, as the app enables it for n64 (ui/playback.cpp's noteVelocityLane). Without it this A/B
+    // render is not the shipped behaviour - and the lane is what doubled the velocity while the import also baked
+    // it into Expression (docs/200 §200.5.1).
+    playerOptions.noteVelocityLane = true;
     play::Player player(result.sequence, playerOptions);
     constexpr std::size_t kWindowFrames = 4410;  // 100 ms at 44.1 kHz
     constexpr std::size_t kWindows = 100;        // ten seconds (printed: the first two)
@@ -368,6 +384,17 @@ void runRenderedIntro(const Fixture& fixture) {
     check(firstSecond > -50.0,
           std::string(song.title) + ": the intro is audible in the first second (got peak window " +
               std::to_string(firstSecond) + " dBFS)");
+    // VOICE PRESSURE (docs/200 §200.5/§200.6): the same metrics the voice allocator exposes. A non-zero steal
+    // count means notes were cut to make room - the game's 24-note pool against the PSX model's own ceiling - and
+    // that is the mechanism that would hollow out a busy passage like Great Fairy's 0.6-1.0 s window.
+    {
+      std::uint32_t steals = 0;
+      for (std::size_t v = 0; v < 32; ++v) steals += player.voiceStatus(v).steals;
+      const std::uint32_t drops = player.dynamicDrops();
+      if (steals > 0 || drops > 0) {
+        std::printf("    voice pressure: %u steal(s), %u drop(s) over the ten seconds\n", steals, drops);
+      }
+    }
     // THE STEREO BALANCE of the whole ten seconds (docs/200 §200.3): the reference's own renders are
     // L/R within a decibel for every one of these songs, so a side that carries far less energy is the
     // "only in one speaker" symptom as a number. Computed from the PCM already rendered.
