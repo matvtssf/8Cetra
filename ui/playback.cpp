@@ -3044,7 +3044,14 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // THE N64 ENGINE (docs/189 189.18): the target's own N64 audio renderer, fed the import's NATIVE VADPCM-decoded PCM
   // (parallel to the bank rows) and the set's own AL aux reverb system/preset. The plan is the hub's. A session with no
   // native material (a degraded N64 bank) REFUSES by name here, and the declared-vs-running surface keeps saying so.
-  if (declaredEngine == akseq::config::PlaybackEngine::N64Audio) {
+  // THE ENGINE IS ALWAYS THE DECLARED ONE, EXCEPT WHERE THE TREE SAYS ITS RENDERER IS UNBUILT (2026-11-15, the
+  // user's report on the 1e045ef0 package: "output is horribly regressed, lots of echo. some notes and pitches are
+  // all wrong"). Until this line the N64 renderer ran whenever the native material existed, whatever
+  // `kN64Playback.rendererBuilt` said - so flipping that flag back was not a revert: the engine kept running and the
+  // session merely RELABELLED it as the fallback. The flag is the gate it was always meant to be: an unbuilt engine
+  // leaves the PS1 SPU fallback in place, which is what "rendererBuilt = false" states.
+  if (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
+      akseq::config::kN64Playback.rendererBuilt) {
     if (n64NativeBank_ == nullptr || n64NativeBank_->samples.empty()) {
       sdspEngineRefusal_ = "the N64 renderer has no native material (the bank path did not build)";
       return;
