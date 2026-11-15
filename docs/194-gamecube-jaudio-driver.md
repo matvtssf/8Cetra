@@ -698,3 +698,15 @@ project them; `GcDspRenderer` is documented as DRY. A matching reverb therefore 
 not a generic reverb guessed here. The bank's oscillator/envelope tables and Pmap pitch/volume multipliers are
 also still unprojected; those are the remaining causes of the attack/clobber report, and they are the next
 measurement.
+
+
+### Package 753d6852 (source waveform/audition + bend scale, 2026-11-14)
+
+- `dist/8Cetra-753d6852-win64.zip`, SHA256
+  `B762E3C0C39E2E0A1D7254F943D8323ABF50C0DDEED39DDB8F5EB6558CD74275`.
+- Packaged FF4 Samples tab: `samples=76748 hasWaveform=1 loop=72736..76748 repeat=1`, 459 rows.
+- Packaged kakariko track 10: 6 effect tabs, 3 lanes (Volume/Pan/Pitch), now with the 12-semitone default bend
+  range so B9 values are +/-2 semitones rather than +/-0.33.
+- Remaining named: no GC/Wii FX-send/reverb emulation (AX has AUX buses and the game's CPU/AXFX supplies the
+  effect); bank oscillator/envelope and Pmap multipliers remain unprojected, which is the remaining attack/clobber
+  work. JaiSeqX was not brought up, so no MCP was installed into it.
