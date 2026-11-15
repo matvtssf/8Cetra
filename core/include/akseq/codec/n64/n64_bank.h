@@ -359,6 +359,15 @@ struct N64NativeSample {
   bool looped = false;
   double sourceRateHz = 32000.0;
   int rootKey = 60;
+  // THE NATIVE PITCH DECLARATION (docs/200 §200.6): the key at which this PCM plays at its OWN rate, exact, in the
+  // engine law `speed = 2^((pitch - rootKeyFull)/12)`. Derived from the articulation's PSX declaration by EQUATING
+  // THE TWO SPEEDS, which is what the earlier attempts got wrong:
+  //   PSX:    speed = 2^((K - (unityKey - fine/100))/12) * 44100 / storedRateHz
+  //   native: speed = 2^((K - rootKeyFull)/12)
+  //   => rootKeyFull = (unityKey - fine/100) + 12*log2(storedRateHz / 44100)
+  // The first attempt used the SLOT's encoded rate instead of the ARTICULATION's stored rate; the two differ by the
+  // row's tuning (up to 5.7 semitones), which is exactly the transposition the oracle measured.
+  double rootKeyFull = 60.0;
 };
 
 struct N64NativeBank {

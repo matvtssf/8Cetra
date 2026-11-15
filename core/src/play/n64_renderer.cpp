@@ -42,7 +42,37 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     ++nativeSamples_;
   }
   std::string engineError;
-  if (!engine_.configure(engineConfig, schedule, &engineError)) {
+  // THE MATERIAL'S OWN PITCH DECLARATION (docs/200 §200.6). The plan states each row at the PSX copy's rate and
+  // unity key; the material this engine sounds is the SOURCE-rate VADPCM decode, and `N64NativeSample::rootKeyFull`
+  // is the key at which it plays at its own rate (the two engines' speeds equated). Declaring it on a COPY of the
+  // plan is what makes the native render agree with the PlayStation one instead of transposing the corpus.
+  HubSchedule nativePlan = schedule;
+  std::size_t declaredSamples = 0;
+  for (hub::HubSample& sample : nativePlan.samples) {
+    const std::size_t colon = sample.id.rfind(':');
+    if (colon == std::string::npos || colon + 1 >= sample.id.size()) continue;
+    int ordinal = 0;
+    bool digits = true;
+    for (std::size_t i = colon + 1; i < sample.id.size(); ++i) {
+      if (sample.id[i] < '0' || sample.id[i] > '9') {
+        digits = false;
+        break;
+      }
+      ordinal = ordinal * 10 + (sample.id[i] - '0');
+    }
+    if (!digits || ordinal < 0 || static_cast<std::size_t>(ordinal) >= material_->samples.size()) continue;
+    const codec::n64::N64NativeSample& native = material_->samples[static_cast<std::size_t>(ordinal)];
+    if (native.pcm.empty() || !std::isfinite(native.rootKeyFull) || native.rootKeyFull < 1.0 ||
+        native.rootKeyFull > 126.0) {
+      continue;
+    }
+    sample.sampleRate = static_cast<std::uint32_t>(std::lround(std::max(1.0, native.sourceRateHz)));
+    const double rootFloor = std::floor(native.rootKeyFull);
+    sample.rootKey = static_cast<int>(std::lround(rootFloor));
+    sample.tuneCents = static_cast<int>(std::lround((native.rootKeyFull - rootFloor) * 100.0));
+    ++declaredSamples;
+  }
+  if (!engine_.configure(engineConfig, nativePlan, &engineError)) {
     return fail("the N64 engine refused the plan: " + engineError);
   }
   // THE N64 AL AUX BUS (docs/167 §167.5.9, docs/171): the measured unit for the set's own system/preset. A refusal
@@ -60,6 +90,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   report_.clear();
   report_.push_back("engine: N64 RSP audio (software model, " + std::to_string(config_.maxVoices) +
                     "-voice AL channel pool)");
+  report_.push_back("pitch: " + std::to_string(declaredSamples) + " row(s) declared at the native material's own root key (docs/200 §200.6)");
   report_.push_back("native material: " + std::to_string(nativeSamples_) +
                     " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
   if (reverbConfigured) {

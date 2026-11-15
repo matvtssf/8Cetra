@@ -2575,6 +2575,28 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     sample.fineTuneCents = slot.encoded.fineTuneCents;
     sample.snrDb = slot.encoded.snrDb;
     sample.label = use.label;
+    // THE NATIVE MATERIAL (docs/200 §200.6, the gap that has kept every OoT session on the PS1 fallback): the same
+    // decoded VADPCM PCM the transcode consumed, in articulation order, with the EXACT native root key - derived by
+    // equating the two engines' speeds (see N64NativeSample::rootKeyFull), which is the correction the earlier
+    // attempts needed: they used the slot's encoded rate where the articulation's stored rate belongs, a
+    // tuning-sized error the oracle measured as a transposition.
+    if (artIndex >= 0 && static_cast<std::size_t>(artIndex) < build.nativeSamples.size() &&
+        build.nativeSamples[static_cast<std::size_t>(artIndex)].pcm.empty()) {
+      N64NativeSample& native = build.nativeSamples[static_cast<std::size_t>(artIndex)];
+      native.pcm = slot.pcm;
+      native.sourceRateHz = slot.sourceRateHz;
+      const play::AkaoArticulation& articulation = build.bank.articulations[static_cast<std::size_t>(artIndex)];
+      native.rootKeyFull = (static_cast<double>(articulation.unityKey) -
+                            static_cast<double>(articulation.fineTuneCents) / 100.0) +
+                           12.0 * std::log2(static_cast<double>(articulation.storedRateHz) / 44100.0);
+      native.rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+      native.looped = slot.encoded.looped && slot.loopStart >= 0 &&
+                      static_cast<std::size_t>(slot.loopStart) + 1 < native.pcm.size();
+      if (native.looped) {
+        native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
+        native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
+      }
+    }
     build.samples.push_back(std::move(sample));
     if (slot.encoded.looped) {
       ++build.loopedSamples;
@@ -4252,6 +4274,9 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   // degrades those to the engine default envelope and NAMES them in the report (docs/166 §7.2: offset 0 is
   // the default; any other offset must have been parsed into FontSlotMap::envelopes at parse time).
   std::map<std::pair<int, int>, int> unmappedEnvelopeRows;
+  // THE NATIVE MATERIAL, sized to the articulations (docs/200 §200.6) BEFORE the per-use loop that fills it: a row
+  // shared by several programs keeps one decode, and the fill below only accepts an index that exists.
+  build.nativeSamples.assign(build.bank.articulations.size(), N64NativeSample{});
   for (std::size_t i = 0; i < uses.size(); ++i) {
     const OotResolved& use = resolved[i];
     if (!use.ok) {
@@ -4284,6 +4309,9 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     auto artIt = articulationByKey.find(artKey);
     if (artIt == articulationByKey.end()) {
       const int artIndex = static_cast<int>(build.bank.articulations.size());
+      // KEEP THE NATIVE BANK IN STEP WITH THE ARTICULATIONS (docs/200 §200.6): the row is appended just below, so
+      // the native slot must exist from the same moment.
+      build.nativeSamples.resize(build.bank.articulations.size() + 1);
       if (artIndex >= std::min<int>(options.maxArticulations, static_cast<int>(kMaxPrograms))) {
         return fail("this song resolves to more than " + std::to_string(options.maxArticulations) +
                     " articulations; the model's 0xA1 program operand is one byte");
@@ -4373,6 +4401,26 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     sample.fineTuneCents = build.bank.articulations[static_cast<std::size_t>(artIndex)].fineTuneCents;
     sample.snrDb = slot.encoded.snrDb;
     sample.label = use.label;
+    // THE NATIVE MATERIAL (docs/200 §200.6): the same decoded VADPCM PCM, in articulation order, with the EXACT
+    // native root key derived by equating the two engines' speeds (see N64NativeSample::rootKeyFull). This is what
+    // lets the N64 target sound the source's own samples instead of the PSX re-encode - the gap named in §200.6.
+    if (artIndex >= 0 && static_cast<std::size_t>(artIndex) < build.nativeSamples.size() &&
+        build.nativeSamples[static_cast<std::size_t>(artIndex)].pcm.empty()) {
+      N64NativeSample& native = build.nativeSamples[static_cast<std::size_t>(artIndex)];
+      native.pcm = slot.pcm;
+      native.sourceRateHz = slot.sourceRateHz;
+      const play::AkaoArticulation& articulation = build.bank.articulations[static_cast<std::size_t>(artIndex)];
+      native.rootKeyFull = (static_cast<double>(articulation.unityKey) -
+                            static_cast<double>(articulation.fineTuneCents) / 100.0) +
+                           12.0 * std::log2(static_cast<double>(articulation.storedRateHz) / 44100.0);
+      native.rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+      native.looped = slot.encoded.looped && slot.loopStart >= 0 &&
+                      static_cast<std::size_t>(slot.loopStart) + 1 < native.pcm.size();
+      if (native.looped) {
+        native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
+        native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
+      }
+    }
     build.samples.push_back(std::move(sample));
     if (slot.encoded.looped) ++build.loopedSamples;
     if (slot.encoded.seamMeasured) {

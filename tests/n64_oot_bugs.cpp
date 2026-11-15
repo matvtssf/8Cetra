@@ -16,6 +16,7 @@
 #include "akseq/codec/n64/n64_soundfont.h"
 #include "akseq/hub/document.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -714,8 +715,71 @@ void runPerPitchLevel(const Fixture& fixture) {
   check(projection.projected, "40 Great Fairy's Fountain: the document projects for the per-pitch level");
   if (!projection.projected) return;
   const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+  // THE NATIVE MATERIAL EXISTS (docs/200 §200.6): the bank fills it now, so a future regression that empties it -
+  // which would put every OoT session back on the PS1 fallback - fails here rather than being found by ear.
+  {
+    std::size_t nativeWithPcm = 0;
+    for (const n64::N64NativeSample& sample : result.nativeBank.samples) {
+      if (!sample.pcm.empty()) ++nativeWithPcm;
+    }
+    check(nativeWithPcm == result.bank.articulations.size() && nativeWithPcm > 0,
+          "40 Great Fairy's Fountain: every articulation carries native PCM (" + std::to_string(nativeWithPcm) +
+              " of " + std::to_string(result.bank.articulations.size()) + ")");
+  }
   const double bpm = plan.tempoMap.empty() ? 120.0 : plan.tempoMap.front().bpm;
   const double secondsPerTick = 60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(plan.ticksPerQuarter);
+  // THE NATIVE MATERIAL EXISTS (docs/200 §200.6): the bank fills it now, so a future regression that empties it -
+  // which would put every OoT session back on the PS1 fallback - fails here rather than being found by ear.
+  {
+    std::size_t nativeWithPcm = 0;
+    for (const n64::N64NativeSample& sample : result.nativeBank.samples) {
+      if (!sample.pcm.empty()) ++nativeWithPcm;
+    }
+    check(nativeWithPcm == result.bank.articulations.size() && nativeWithPcm > 0,
+          "40 Great Fairy's Fountain: every articulation carries native PCM (" + std::to_string(nativeWithPcm) +
+              " of " + std::to_string(result.bank.articulations.size()) + ")");
+  }
+  // THE NATIVE PATH ON THE SAME MATERIAL (docs/200 §200.6): render the song through the N64 engine with the bank's
+  // native VADPCM material and dump it, so the pitch can be compared with the PlayStation path and the oracle.
+  const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
+  if (!abDir.empty() && !result.nativeBank.samples.empty()) {
+  
+  std::printf("    native bank: %zu sample(s)\n", result.nativeBank.samples.size());
+    for (std::size_t i = 0; i < result.nativeBank.samples.size(); ++i) {
+      const n64::N64NativeSample& s = result.nativeBank.samples[i];
+      std::printf("      [%zu] pcm %zu, rate %.0f, rootFull %.2f, looped %d\n", i, s.pcm.size(), s.sourceRateHz,
+                  s.rootKeyFull, s.looped ? 1 : 0);
+    }
+    play::N64RendererConfig nativeConfig;
+    nativeConfig.sampleRate = 44100;
+    nativeConfig.releaseScale = 0.5;
+    nativeConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+    play::N64Renderer nativeRenderer(nativeConfig);
+    std::string nativeError;
+    if (nativeRenderer.configureFromPlan(plan, &nativeError)) {
+      constexpr std::size_t kNativeFrames = 44100 * 4;
+      std::vector<float> left(kNativeFrames, 0.0f);
+      std::vector<float> right(kNativeFrames, 0.0f);
+      constexpr std::size_t kChunk = 1024;
+      for (std::size_t done = 0; done < kNativeFrames; done += kChunk) {
+        nativeRenderer.render(left.data() + done, right.data() + done, std::min(kChunk, kNativeFrames - done));
+      }
+      std::vector<std::int16_t> nativePcm(2 * kNativeFrames, 0);
+      for (std::size_t i = 0; i < kNativeFrames; ++i) {
+        nativePcm[2 * i] = static_cast<std::int16_t>(std::clamp(left[i], -1.0f, 1.0f) * 32767.0f);
+        nativePcm[2 * i + 1] = static_cast<std::int16_t>(std::clamp(right[i], -1.0f, 1.0f) * 32767.0f);
+      }
+      for (const std::string& line : nativeRenderer.report()) {
+        if (line.find("pitch:") != std::string::npos || line.find("voice") != std::string::npos)
+          std::printf("    native report: %s\n", line.c_str());
+      }
+      const std::string path = abDir + "/40-native.wav";
+      std::printf("    A/B WAV (native): 40 Great Fairy's Fountain -> %s\n",
+                  play::writeWav(path, nativePcm, 44100) ? path.c_str() : "(write refused)");
+    } else {
+      std::printf("    native path refused: %s\n", nativeError.c_str());
+    }
+  }
   // Solo track 0 in the Player; the plan's track ids and the model's are the same order for this song (both come
   // from the same model track list), which the printed note times confirm when the test runs.
   play::PlayerOptions playerOptions;

@@ -331,6 +331,30 @@ while the passage that matches (t=0.0-0.3) is on 31-41, which is the shape of a 
 upper range to a different (quieter) sample, or of the converted ADSR decaying over the note's 0.25 s where the
 source rings. The next measurement is per-pitch: render one note at 37 and one at 46 through the same articulation
 and compare their envelopes - and if they differ, dump the bank's key-split resolution for this font.
+### 200.8.1 The native material exists now; its pitch is measured but not yet right (2026-11-15)
+
+The bank fills `N64NativeBank` for every OoT articulation (3 rows for 40 Great Fairy's Fountain, 27,578 / 31,472 /
+27,693 PCM samples, all looped), with the exact native root key derived by EQUATING the two engines' speeds:
+
+```
+PSX:    speed = 2^((K - (unityKey - fine/100))/12) * 44100 / storedRateHz
+native: speed = 2^((K - rootKeyFull)/12)         =>  rootKeyFull = (unityKey - fine/100) + 12*log2(storedRateHz/44100)
+```
+
+For these rows that lands on **39.00**, the source engine's own unity - which is the check that the derivation is
+the same law and not a new one. `N64Renderer` now declares it on a copy of the plan (rate = the material's source
+rate, root key + cents from `rootKeyFull`) and reports `pitch: N row(s) declared`.
+
+Two earlier bugs in that path are fixed: the fill was wiped by a late `nativeSamples.assign` (the same call that
+made every earlier attempt see an empty bank), and the earlier derivation used the SLOT's encoded rate where the
+ARTICULATION's stored rate belongs.
+
+**The pitch is still not right**: rendered against the PlayStation path and against the oracle's render, the native
+WAV's chroma prefers a 5-semitone shift, and a dominant-frequency comparison gives +194 / -360 cents (the two
+disagree because a mix's peak hops between partials). That is not shippable, so the app still runs the PS1 fallback
+(the fallback is architectural in `runningPlaybackFor`, not material-driven, so filling the material does not flip
+it). The next measurement has to be a SINGLE note through both engines - one articulation, one key, no mix - where a
+pitch difference cannot hide in a partial.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
