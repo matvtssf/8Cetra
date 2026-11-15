@@ -14,6 +14,9 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/gc/gc_import.h"
+#include "akseq/codec/gc/gc_jai.h"
+#include "akseq/codec/gc/gc_jai_seq.h"
+#include "akseq/codec/gc/gc_jai_song.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/wii/wii_import.h"
@@ -652,6 +655,37 @@ class GcInputDriver final : public InputDriver {
                         .detail = "gc sequence slot " + std::to_string(options.sourceSlot) +
                                   " is outside the set's " + std::to_string(set.value.sequences.size()) +
                                   " document(s)"}};
+    }
+    // JAI v1 (WIND WAKER): a set with no JAS2 `.baa` carries `JaiInit.aaf` instead. Build the bank + the
+    // selected sequence into the hub score and native material the sequencer loads and the GC engine sounds.
+    if (!set.value.jaiInit.empty()) {
+      const auto aaf = codec::gc::parseJaiAaf(set.value.jaiInit);
+      if (!aaf.ok()) return {.value = std::move(song), .error = aaf.error};
+      const auto sequence = codec::gc::parseJaiSequence(
+          set.value.sequences[static_cast<std::size_t>(options.sourceSlot)].bytes);
+      if (!sequence.ok()) return {.value = std::move(song), .error = sequence.error};
+      const auto provider = [&set](const std::string& awFile)
+          -> codec::gc::Result<std::span<const std::uint8_t>> {
+        for (const codec::gc::GcWaveArchiveBlob& wave : set.value.waveArchives) {
+          if (wave.name == awFile) return {.value = std::span<const std::uint8_t>(wave.bytes.data(), wave.bytes.size())};
+        }
+        return {.error = {.code = base::Code::Io, .detail = "missing .aw " + awFile}};
+      };
+      auto jai = codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
+      if (!jai.ok()) return {.value = std::move(song), .error = jai.error};
+      song.sourceDriverId = std::string(id());
+      song.songName = set.value.sequences[static_cast<std::size_t>(options.sourceSlot)].name;
+      song.versionText = "JSYSTEM JAudio v1 (JAI)";
+      song.bankLabel = "JAI v1 bank (" + std::to_string(aaf.value.banks.size()) + " banks, " +
+                       std::to_string(aaf.value.waves.size()) + " waves)";
+      song.hubScore = std::move(jai.value.score);
+      song.hubReport = jai.value.report;
+      song.hubProjectionProvided = true;
+      song.hubProjectionAttempted = true;
+      song.report = jai.value.report;
+      song.gcNativeMaterial = std::make_shared<play::GcNativeMaterial>(std::move(jai.value.material));
+      song.instrumentModel = sourceInstrumentModelFromHub(song.hubScore, "GC");
+      return {.value = std::move(song)};
     }
     auto imported = codec::gc::importGcSong(set.value, static_cast<std::size_t>(options.sourceSlot));
     if (!imported.ok()) return {.value = std::move(song), .error = imported.error};

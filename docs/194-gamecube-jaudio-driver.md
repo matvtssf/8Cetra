@@ -1818,3 +1818,19 @@ engine. Verified headless: `akseq-qt --gc-set "<Wind Waker (USA).rvz>" --gc-song
 "song 0 of 93" and exits 0 with no error, so `baachan.bms` is built and previewed through the engine. The remaining
 JAI work is the full sequencer import (session/document load, not only the preview engine), the bank-61 sparse
 program question, a game-audio capture comparison, and packaging.
+
+### JAI v1 hub score and driver import (2026-11-15)
+
+`buildJaiSong` now emits the full hub model (`hub::HubScore`: tracks with notes/programs/controls, the bank's
+instruments and the decoded wave samples) and the native material; the schedule is `scheduleFromHub(score)`.
+The GC driver's read has a JAI branch: a set with `JaiInit.aaf` parses the bank + the selected sequence, builds
+that hub score/material, and fills `ImportedSong` (`hubProjectionProvided = true`, version "JSYSTEM JAudio v1
+(JAI)", a real bank label). The shell's display-track check accepts a hub-only song, and `attachHubProjection`
+now adopts the driver's score ("hub: adopted the driver-supplied projection") instead of re-projecting the empty
+canonical sequence.
+
+Verified through the app: `--gc-set "<Wind Waker (USA).rvz>" --gc-song 0 --report` exits 0, imports
+`baachan.bms` (6 tracks, 319 notes, 16 samples, 6 instruments, 0 missing) and adopts the hub. The missing piece is
+the SEQUENCER DISPLAY model: the session's document is built from the canonical AKAO sequence, which a hub-first
+JAI song does not have yet, so the arrangement/note rows are still empty even though the hub/material are loaded
+(next increment: a display model from the JAI tracks/notes, or a session path that builds from the hub score).

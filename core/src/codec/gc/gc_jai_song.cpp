@@ -50,7 +50,7 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   const auto resolveInstrument = [&](std::uint16_t bankId, std::uint16_t program) -> std::string {
     const std::uint32_t key = (static_cast<std::uint32_t>(bankId) << 8) | program;
     const auto known = instrumentIndex.find(key);
-    if (known != instrumentIndex.end()) return song.schedule.instruments[known->second].id;
+    if (known != instrumentIndex.end()) return song.score.instruments[known->second].id;
     const auto bankIt = banks.find(bankId);
     if (bankIt == banks.end()) {
       ++missingInstruments;
@@ -122,7 +122,7 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
           hubSample.loop.start = wave.loopStart;
           hubSample.loop.end = wave.loopEnd;
           hubSample.loop.repeat = wave.looped;
-          song.schedule.samples.push_back(std::move(hubSample));
+          song.score.samples.push_back(std::move(hubSample));
         }
         akseq::hub::HubRegion hubRegion;
         hubRegion.lowKey = source.percussion ? region.maxKey : previousMaxKey + 1;
@@ -150,9 +150,9 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
                             " resolved no region");
       return {};
     }
-    instrumentIndex.emplace(key, song.schedule.instruments.size());
-    song.schedule.instruments.push_back(std::move(instrument));
-    return song.schedule.instruments[instrumentIndex[key]].id;
+    instrumentIndex.emplace(key, song.score.instruments.size());
+    song.score.instruments.push_back(std::move(instrument));
+    return song.score.instruments[instrumentIndex[key]].id;
   };
 
   // Resolve every note's instrument first (this builds the material/instruments), then the tracks.
@@ -162,33 +162,41 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
 
   const std::int32_t timebase = sequence.timebase != 0 ? sequence.timebase : 48;
   const double tempo = sequence.tempo != 0 ? sequence.tempo : 120.0;
-  song.schedule.ticksPerQuarter = timebase;
-  song.schedule.tempoMap.push_back({.tick = 0, .bpm = tempo});
-  song.schedule.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
+  song.score.provenance.sourceDriver = "gc";
+  song.score.provenance.sourceName = "JAI v1";
+  song.score.timing.ticksPerQuarter = timebase;
+  song.score.timing.tempoMap.push_back({.tick = 0, .bpm = tempo});
+  song.score.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
   std::int32_t lengthTicks = 0;
   std::size_t notes = 0;
   for (const auto& source : sequence.tracks) {
     if (source.notes.empty()) continue;
-    play::ScheduleTrack track;
+    akseq::hub::HubTrack track;
     track.id = source.id;
     track.name = "JAI track " + std::to_string(source.id);
+    std::string currentInstrument;
+    bool percussion = false;
     for (const auto& note : source.notes) {
-      play::ScheduleNote out;
-      out.track = source.id;
+      akseq::hub::HubNote out;
       out.startTick = static_cast<std::int32_t>(note.startTick);
       out.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, note.durationTicks));
       out.pitch = note.pitch;
       out.velocity = static_cast<double>(note.velocity) / 127.0;
-      out.program = note.program;
-      out.instrumentId = resolveInstrument(note.bank, note.program);
+      const std::string instrumentId = resolveInstrument(note.bank, note.program);
+      if (instrumentId != currentInstrument) {
+        track.programs.push_back({.tick = out.startTick, .program = note.program, .instrumentId = instrumentId});
+        currentInstrument = instrumentId;
+      }
       const auto bankIt = banks.find(note.bank);
-      if (bankIt != banks.end() && note.program < kJaiInstrumentCount) {
-        out.percussion = bankIt->second->instruments[note.program].percussion;
+      if (bankIt != banks.end() && note.program < kJaiInstrumentCount &&
+          bankIt->second->instruments[note.program].percussion) {
+        percussion = true;
       }
       lengthTicks = std::max(lengthTicks, out.startTick + out.durationTicks);
       track.notes.push_back(std::move(out));
       ++notes;
     }
+    track.voiceKind = percussion ? "percussion" : "melodic";
     for (const auto& control : source.controls) {
       if (control.type == 0) {
         track.controls.push_back({.tick = static_cast<std::int32_t>(control.tick),
@@ -209,14 +217,15 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     }
     track.endTick = static_cast<std::int32_t>(source.endTick);
     lengthTicks = std::max(lengthTicks, track.endTick);
-    song.schedule.tracks.push_back(std::move(track));
+    song.score.tracks.push_back(std::move(track));
   }
-  song.schedule.lengthTicks = lengthTicks;
+  song.score.timing.lengthTicks = lengthTicks;
+  song.schedule = play::scheduleFromHub(song.score);
   song.report.push_back("JAI song: tempo " + std::to_string(sequence.tempo) + ", timebase " +
-                        std::to_string(sequence.timebase) + ", " + std::to_string(song.schedule.tracks.size()) +
+                        std::to_string(sequence.timebase) + ", " + std::to_string(song.score.tracks.size()) +
                         " track(s), " + std::to_string(notes) + " note(s), " +
                         std::to_string(song.material.samples.size()) + " sample(s), " +
-                        std::to_string(song.schedule.instruments.size()) + " instrument(s), " +
+                        std::to_string(song.score.instruments.size()) + " instrument(s), " +
                         std::to_string(missingWaves) + " missing wave(s), " +
                         std::to_string(missingInstruments) + " missing instrument(s)");
   return {.value = std::move(song)};

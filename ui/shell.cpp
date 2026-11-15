@@ -21863,47 +21863,6 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
     }
     return false;
   }
-  // JAI v1 (WIND WAKER): a set that carries JaiInit.aaf has no `.baa`, so the driver import cannot run; build the
-  // bank + the selected sequence and start the same preview engine the dialog's accept path uses.
-  const auto jaiSet = akseq::codec::gc::parseSetImage(gcSetBytes_);
-  if (jaiSet.ok() && !jaiSet.value.jaiInit.empty() &&
-      songIndex < static_cast<int>(jaiSet.value.sequences.size())) {
-    const auto aaf = akseq::codec::gc::parseJaiAaf(jaiSet.value.jaiInit);
-    if (!aaf.ok()) {
-      if (error != nullptr) *error = QString::fromStdString(aaf.error.detail);
-      return false;
-    }
-    const auto sequence =
-        akseq::codec::gc::parseJaiSequence(jaiSet.value.sequences[static_cast<std::size_t>(songIndex)].bytes);
-    if (!sequence.ok()) {
-      if (error != nullptr) *error = QString::fromStdString(sequence.error.detail);
-      return false;
-    }
-    const auto provider = [&jaiSet](const std::string& awFile)
-        -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
-      for (const auto& archive : jaiSet.value.waveArchives) {
-        if (archive.name == awFile) {
-          return {.value = std::span<const std::uint8_t>(archive.bytes.data(), archive.bytes.size())};
-        }
-      }
-      return {.error = {.code = akseq::base::Code::Io, .detail = "missing .aw " + awFile}};
-    };
-    auto song = akseq::codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
-    if (!song.ok()) {
-      if (error != nullptr) *error = QString::fromStdString(song.error.detail);
-      return false;
-    }
-    const std::string name = jaiSet.value.sequences[static_cast<std::size_t>(songIndex)].name;
-    playback_.setGcDocumentKey("jai:" + name);
-    auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.value.material));
-    const std::string label = "JAI v1 preview (" + std::to_string(native->samples.size()) + " sample(s))";
-    if (!startGcPreviewEngine(song.value.schedule, std::move(native), label, playback_.audioSampleRate())) {
-      if (error != nullptr) *error = QString::fromStdString(previewRendererRefusal_);
-      return false;
-    }
-    gcActiveSongIndex_ = songIndex;
-    return true;
-  }
   // A STREAM ROW (2026-11-15): rows past the sequences are the set's AudioRes/Stream/*.ast files. They are not
   // documents the GC driver can import, so decode the AST and start the same preview engine the dialog's accept
   // path uses.
@@ -21981,7 +21940,9 @@ akseq::collection::SongCatalog MainWindow::gcCollectionCatalog() const { return 
 
 bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                                     std::string provenance, int songIndex, QString* error) {
-  if (imported.sequence.tracks.empty()) {
+  // A HUB-FIRST FAMILY (GC JAS2, and JAI v1) may carry its display tracks only in the hub score; the legacy
+  // canonical sequence is the PS1/SNES path's model.
+  if (imported.sequence.tracks.empty() && imported.hubScore.tracks.empty()) {
     if (error != nullptr) *error = QStringLiteral("the GameCube import produced no display tracks");
     return false;
   }

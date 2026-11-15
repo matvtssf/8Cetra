@@ -8,6 +8,7 @@
 
 #include "akseq/codec/gc/gc_jai.h"
 #include "akseq/codec/gc/gc_jai_seq.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/play/gc_material.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -19,6 +20,7 @@
 namespace akseq::codec::gc {
 
 struct JaiSong {
+  hub::HubScore score;
   play::HubSchedule schedule;
   play::GcNativeMaterial material;
   std::vector<std::string> report;
