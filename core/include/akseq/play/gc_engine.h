@@ -7,12 +7,13 @@
 // shared engine does not have to believe the GC ids are "psx:smp:N" ordinals.
 //
 // HONEST LIMITS, each in the report rather than faked: the JAS envelope is carried as the hub's seconds-based
-// ADSR lane (fitted from the bank's volume oscillator; a bank that states none gets the documented default), the
-// Pitch/Pan/FX oscillators are not sounded (their width/vertex unit is unmeasured), the AX AUX reverb is a
-// CLEAN-ROOM stand-in room (the game's AXFX parameters are not in the archive; the AX bus layering is read from
-// the mh3-wii native-audio documentation as behaviour only, docs/194 §194.13), the voice count (64) is the
-// classic AX software model, not a measured hardware number (docs/195 §10), and the VU strip still publishes
-// eight slots until the meters widen.
+// ADSR lane (fitted from the bank's volume oscillator; a bank that states none gets the documented default); the
+// corpus's non-volume oscillators are 6 Pitch records in TP (full-scale attack/sustain, a release contour below it)
+// with no Pan/FX record, and they are carried and named rather than sounded because the Pitch level's unit is not
+// measured (docs/194 §194.7); the AX AUX reverb is a CLEAN-ROOM stand-in room (the game's AXFX parameters are not
+// in the archive; the AX bus layering is read from the mh3-wii native-audio documentation as behaviour only,
+// docs/194 §194.13), the voice count (64) is the classic AX software model, not a measured hardware number
+// (docs/195 §10), and the VU strip still publishes eight slots until the meters widen.
 //
 // The renderer interface is the one every engine uses (docs/189 P1), so Playback does not grow a second audio
 // path for it: it is installed in the same native-engine slot as the S-DSP/N64/SPU2 renderers.

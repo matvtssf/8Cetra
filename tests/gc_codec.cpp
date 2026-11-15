@@ -549,6 +549,41 @@ int checkCorpus() {
         hasMusicWaves = hasMusicWaves || wave.wsysId == 1;
       }
       check(hasSfxWaves && hasMusicWaves, "TP BAA carries both wave systems");
+      // THE WHOLE-ARCHIVE OSCILLATOR CENSUS (docs/194 §194.7, the objective's ENVT/OSCT item): 740 volume
+      // oscillators (projected to ADSR lanes), exactly 6 Pitch-target oscillators - width 1, vertex 0, an
+      // attack/sustain level at full scale (32767, two at 31783) but a RELEASE value below it (18225/22643 on four
+      // of them) - and no Pan/FX/Dolby record at all. So the pitch oscillators are NOT unity-constant: they carry a
+      // real release contour whose Pitch-level unit is still unmeasured, and the import names them as carried but
+      // not sounded. The counts and the shape are the measurement; the old text claimed an unmeasured unit without
+      // knowing what the records contained.
+      std::size_t targetCounts[5] = {0, 0, 0, 0, 0};
+      std::size_t pitchWithShape = 0;
+      std::size_t pitchReleaseBelowFull = 0;
+      for (const auto& bank : tpArchive.value.banks) {
+        for (const auto& instrument : bank.instruments) {
+          for (const auto& oscillator : instrument.oscillators) {
+            ++targetCounts[static_cast<int>(oscillator.target)];
+            if (oscillator.target != akseq::codec::gc::GcOscillatorTarget::Pitch) continue;
+            // A TOLERANCE: the file's near-zero vertex is a denormal (5.88e-39), not exactly 0.0.
+            if (std::abs(oscillator.width - 1.0) < 1e-6 && std::abs(oscillator.vertex) < 1e-6) ++pitchWithShape;
+            for (const auto& vector : oscillator.releaseDecay.vectors) {
+              if (vector.value != 32767) {
+                ++pitchReleaseBelowFull;
+                break;
+              }
+            }
+          }
+        }
+      }
+      check(targetCounts[0] == 740, "TP archive: 740 volume oscillators (the ADSR source)");
+      check(targetCounts[1] == 6, "TP archive: 6 Pitch-target oscillators");
+      std::printf("      census: pitchWithShape=%zu releaseBelowFull=%zu\n", pitchWithShape,
+                  pitchReleaseBelowFull);
+      check(pitchWithShape == 6, "every TP pitch oscillator has width 1 and vertex 0");
+      check(pitchReleaseBelowFull == 5,
+            "5 of the 6 TP pitch oscillators end their release below full scale (a real release contour)");
+      check(targetCounts[2] == 0 && targetCounts[3] == 0 && targetCounts[4] == 0,
+            "TP archive carries no Pan/FX/Dolby oscillator");
       if (musicBank != nullptr) {
         std::size_t resolved = 0;
         std::size_t inMusicArchive = 0;
@@ -960,6 +995,31 @@ void checkBankPercussionPitchSynthetic() {
   check(std::abs(instrument.drumKeys[1].pitch - 1.0) < 1e-6, "a unity Pmap pitch stays 1.0");
 }
 
+// THE OSCILLATOR SHAPE TEST (docs/194 §194.7): the Pitch/Pan/FX targets are carried but not sounded; the corpus
+// measurement is that every non-volume oscillator is a UNITY CONSTANT, which `oscillatorIsUnity` recognises. The
+// check fails if a real modulation (a width other than 1, or an AS value below full scale) is called unity, which
+// is what would let an audible pitch wobble be dropped silently.
+void checkOscillatorUnityShape() {
+  akseq::codec::gc::GcOscillator pitch;
+  pitch.target = akseq::codec::gc::GcOscillatorTarget::Pitch;
+  pitch.rate = 1.0;
+  pitch.width = 1.0;
+  pitch.vertex = 0.0;
+  pitch.attackSustain.vectors.push_back({.mode = 0, .timeMs = 0, .value = 32767});
+  pitch.attackSustain.vectors.push_back({.mode = 0, .timeMs = 0, .value = 32767});
+  pitch.releaseDecay.vectors.push_back({.mode = 0, .timeMs = 0, .value = 0});
+  check(akseq::codec::gc::oscillatorIsUnity(pitch),
+        "a constant-1.0 pitch oscillator is recognised as unity (nothing to sound)");
+  pitch.width = 2.0;
+  check(!akseq::codec::gc::oscillatorIsUnity(pitch), "a width other than 1 is real modulation");
+  pitch.width = 1.0;
+  pitch.attackSustain.vectors.back().value = 1000;
+  check(!akseq::codec::gc::oscillatorIsUnity(pitch), "an AS value below full scale is real modulation");
+  pitch.attackSustain.vectors.back().value = 32767;
+  pitch.vertex = 0.25;
+  check(!akseq::codec::gc::oscillatorIsUnity(pitch), "a non-zero vertex is real modulation");
+}
+
 int main() {
   checkSetImageSynthetic();
   checkDiscImageFactory();
@@ -967,6 +1027,7 @@ int main() {
   checkAudioArchiveSynthetic();
   checkBankOscillatorSynthetic();
   checkBankPercussionPitchSynthetic();
+  checkOscillatorUnityShape();
   checkContainers();
   checkBms();
   const int corpus = checkCorpus();

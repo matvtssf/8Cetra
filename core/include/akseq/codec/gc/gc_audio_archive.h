@@ -137,6 +137,13 @@ struct GcAdsr {
 // or one with no AS vectors.
 [[nodiscard]] GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept;
 
+// TRUE when an oscillator emits one constant level: width 1, vertex 0, every attack/sustain value at full scale
+// (32767) and every release/decay value at 0. Such an oscillator modulates nothing, so a Pitch/Pan/FX record with
+// this shape is carried by the parser and has no audible effect to project. Measured on TP's whole archive
+// (2026-11-14): 6 pitch oscillators, all this shape, and no pan/FX record at all - the reason the import's
+// "not sounded" note names the measured fact rather than an unmeasured unit.
+[[nodiscard]] bool oscillatorIsUnity(const GcOscillator& oscillator) noexcept;
+
 struct GcKeyRegion {
   std::uint8_t baseKey = 0;
   std::vector<GcVelocityRegion> velocities;

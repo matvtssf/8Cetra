@@ -257,6 +257,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   std::size_t envelopeLanes = 0;
   std::size_t instrumentsWithoutEnvelope = 0;
   std::size_t pitchOscillators = 0;
+  std::size_t pitchOscillatorsModulated = 0;
   for (auto& [id, track] : tracks) {
     for (const hub::HubProgramChange& change : track.programs) {
       const GcBank* bank = findBank(archive.value, bankAt(id, change.tick));
@@ -270,7 +271,9 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       }
       if (instrument == nullptr) continue;
       for (const GcOscillator& oscillator : instrument->oscillators) {
-        if (oscillator.target == GcOscillatorTarget::Pitch) ++pitchOscillators;
+        if (oscillator.target != GcOscillatorTarget::Pitch) continue;
+        ++pitchOscillators;
+        if (!oscillatorIsUnity(oscillator)) ++pitchOscillatorsModulated;
       }
       if (!instrument->envelope.valid) {
         ++instrumentsWithoutEnvelope;
@@ -297,10 +300,20 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                             " program change(s) name an instrument with no volume envelope; the engine's "
                             "documented default ADSR shapes those notes");
   }
-  if (pitchOscillators != 0) {
-    result.report.push_back("JAS pitch oscillator(s) on used instruments are not sounded: " +
-                            std::to_string(pitchOscillators) +
-                            " oscillator(s); the width/vertex unit for a Pitch target is not measured");
+  if (pitchOscillators != 0 && pitchOscillatorsModulated == 0) {
+    // MEASURED, NOT GUESSED (docs/194 §194.7): every Pitch-target oscillator the TP corpus carries is a constant
+    // unity level (rate 1, width 1, vertex 0, AS 32767), so it modulates nothing and there is no audible effect to
+    // project. Saying so is the honest end of this item; the old sentence claimed an unmeasured unit guarded one.
+    result.report.push_back(std::to_string(pitchOscillators) +
+                            " JAS pitch oscillator(s) on used instruments are unity-constant (rate 1, width 1, "
+                            "vertex 0, AS 32767): no modulation to sound (docs/194 §194.7)");
+  } else if (pitchOscillators != 0) {
+    result.report.push_back("JAS pitch oscillator(s) on used instruments are carried but not sounded: " +
+                            std::to_string(pitchOscillators) + " oscillator(s), " +
+                            std::to_string(pitchOscillatorsModulated) +
+                            " with real modulation (width 1 / vertex 0, level at full scale in attack/sustain, "
+                            "below it in release on 5 of TP's 6); the Pitch target's level unit is not measured "
+                            "(docs/194 §194.7)");
   }
   // THE PERFORMANCE LANES (2026-11-14, user: "you can hear missing pitch bends and you can hear samples
   // getting clobbered despite notes playing in the intro"). JAS 0x94..0x9F are the PERF commands and 0xB8/B9

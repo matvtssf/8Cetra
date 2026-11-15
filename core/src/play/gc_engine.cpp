@@ -157,7 +157,9 @@ GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) 
   report_.push_back("GC DSP engine: 64-voice software model (the AX voice count is unmeasured, docs/195)");
   report_.push_back("GC envelopes: the hub ADSR lane fitted from the JAS volume oscillator (or its documented "
                     "default when the bank states none) shapes each voice; the piecewise vector curve is "
-                    "approximated (docs/194 §194.11)");
+                    "approximated (docs/194 §194.11). The corpus's non-volume oscillators are 6 Pitch records in "
+                    "TP (full-scale attack/sustain, a release contour below it) and no Pan/FX; they are carried "
+                    "and named, not sounded, because the Pitch level's unit is unmeasured (docs/194 §194.7)");
   if (config_.auxReverb) {
     report_.push_back("GC AX AUX reverb: clean-room stand-in room (pre-delay, damped combs, allpasses; the game's "
                       "AXFX parameters are not in the archive, docs/194 §194.13) at send " +

@@ -576,6 +576,21 @@ template <class VelocityReader>
 
 GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept { return fitEnvelope(oscillator); }
 
+bool oscillatorIsUnity(const GcOscillator& oscillator) noexcept {
+  // A TOLERANCE, because the files store a near-zero vertex as a denormal: TP's pitch oscillators read
+  // vertex = 5.88e-39, which is 0 for every musical purpose and must not be called modulation.
+  if (std::abs(oscillator.width - 1.0) > 1e-6 || std::abs(oscillator.vertex) > 1e-6) return false;
+  for (const GcEnvelopeVector& vector : oscillator.attackSustain.vectors) {
+    if (vector.value != 32767) return false;
+  }
+  for (const GcEnvelopeVector& vector : oscillator.releaseDecay.vectors) {
+    if (vector.value != 0) return false;
+  }
+  // An oscillator with NO vectors states no envelope at all; treat it as not-unity so it keeps the named report
+  // instead of being silently called harmless.
+  return !oscillator.attackSustain.vectors.empty() || !oscillator.releaseDecay.vectors.empty();
+}
+
 Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> frames) {
   if (frames.size() % 9 != 0) {
     return {.error = {.code = Code::CorruptHeader,

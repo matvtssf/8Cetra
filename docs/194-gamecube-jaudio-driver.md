@@ -806,9 +806,17 @@ report names the projection. Measured on TP bank 11 (110 oscillators: 107 Volume
 
 Kakariko imports **10 ADSR lane points** (one per melodic program change; track 10 is the percussion kit, which
 states no oscillator). The archive reports 739 fitted instruments / 740 volume oscillators; the remaining named
-approximation is that a piecewise vector curve becomes four numbers (and the hub lane has no separate peak level),
-plus the three Pitch oscillators, which are carried but **not sounded** because the width/vertex unit for a Pitch
-target is not measured.
+approximation is that a piecewise vector curve becomes four numbers (and the hub lane has no separate peak level).
+
+**The oscillator census, measured over the whole TP archive (2026-11-14, closing the ENVT/OSCT item):** 740
+**Volume** oscillators (all projected to ADSR lanes), **6 Pitch** oscillators and **0 Pan/FX/Dolby** records. The
+six Pitch records are not unity-constant: width 1, vertex 0, attack/sustain at full scale (32767, two at 31783),
+and a **release level of 18225/22643 on four of them** (31783, 32767 on the other two) - a real release pitch
+contour. Because the Pitch target's level unit (a frequency ratio, a cents offset, or a bipolar value) is not
+measured, they are **carried and named, not sounded**; the import report says so with the measured shape, and
+`oscillatorIsUnity` recognises the constant-unity case a different bank might state. That is the honest end of the
+objective's oscillator item: the only oscillator material this corpus contains is either projected (volume) or
+measured and named (the Pitch release contour) - not invented.
 
 ### Reverb: measured, and still dry by the source's own data
 
