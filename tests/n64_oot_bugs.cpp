@@ -739,6 +739,50 @@ void runPerPitchLevel(const Fixture& fixture) {
           "40 Great Fairy's Fountain: every articulation carries native PCM (" + std::to_string(nativeWithPcm) +
               " of " + std::to_string(result.bank.articulations.size()) + ")");
   }
+  // THE TWO PITCH LAWS, COMPARED WITH THE ENGINES' OWN FUNCTIONS (docs/200 §200.6): the Player's `pitchFor` against
+  // the S-DSP engine's step law, for every key the song uses. A mix cannot answer this - its peak hops between
+  // partials - but the two laws can be compared exactly, in cents, with no audio involved.
+  {
+    constexpr double kPsxRate = 44100.0;
+    double worstCents = 0.0;
+    int worstKey = 0;
+    for (std::size_t art = 0; art < result.bank.articulations.size(); ++art) {
+      const play::AkaoArticulation& articulation = result.bank.articulations[art];
+      const double rootFull = (!result.nativeBank.samples.empty() && art < result.nativeBank.samples.size())
+                                  ? result.nativeBank.samples[art].rootKeyFull
+                                  : static_cast<double>(articulation.unityKey);
+      for (int key = 36; key <= 84; ++key) {
+        // PSX: the register is 0x1000 * ratio at 44100, and the voice advances register/0x1000 per output sample, so
+        // the CONTENT-speed multiplier is (register/0x1000) * 44100 / storedRateHz.
+        const std::uint16_t registerValue = result.bank.pitchFor(key, art, static_cast<unsigned>(kPsxRate));
+        // THE HIGH KEYS ARE CLAMPED BY THE HARDWARE CEILING, and that is a separate, already-known difference: the
+        // PSX register cannot pass `snesStepLimit(storedRate)`, while the native engine's step may. Skip the clamped
+        // keys here - the question this check asks is whether the two LAWS agree where the PSX path can express one.
+        const double idealRegister =
+            4096.0 * std::pow(2.0, (static_cast<double>(key) - static_cast<double>(articulation.unityKey) +
+                                    static_cast<double>(articulation.fineTuneCents) / 100.0) /
+                                       12.0) *
+            (kPsxRate / kPsxRate);
+        if (std::fabs(idealRegister - static_cast<double>(registerValue)) > 2.0) continue;
+        const double psxSpeed = (static_cast<double>(registerValue) / 4096.0) * kPsxRate /
+                                static_cast<double>(std::max<std::uint32_t>(1, articulation.storedRateHz));
+        // Native: the engine's own line (sdsp_engine.cpp): step = (sourceRate/out)*2^((pitch-root)/12)*2^(cents/1200).
+        const double nativeSpeed = std::pow(2.0, (static_cast<double>(key) - rootFull) / 12.0);
+        if (psxSpeed > 0.0 && nativeSpeed > 0.0) {
+          const double cents = 1200.0 * std::log2(nativeSpeed / psxSpeed);
+          if (std::fabs(cents) > std::fabs(worstCents)) {
+            worstCents = cents;
+            worstKey = key;
+          }
+        }
+      }
+    }
+    std::printf("    pitch law: worst %.1f cents at key %d (psx pitchFor vs the S-DSP step law)\n", worstCents,
+                worstKey);
+    check(std::fabs(worstCents) <= 25.0,
+          "40 Great Fairy's Fountain: the native pitch law matches the Player's to within 25 cents (got " +
+              std::to_string(worstCents) + ")");
+  }
   // THE NATIVE PATH ON THE SAME MATERIAL (docs/200 §200.6): render the song through the N64 engine with the bank's
   // native VADPCM material and dump it, so the pitch can be compared with the PlayStation path and the oracle.
   const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");

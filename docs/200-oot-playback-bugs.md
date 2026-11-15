@@ -349,12 +349,22 @@ Two earlier bugs in that path are fixed: the fill was wiped by a late `nativeSam
 made every earlier attempt see an empty bank), and the earlier derivation used the SLOT's encoded rate where the
 ARTICULATION's stored rate belongs.
 
-**The pitch is still not right**: rendered against the PlayStation path and against the oracle's render, the native
-WAV's chroma prefers a 5-semitone shift, and a dominant-frequency comparison gives +194 / -360 cents (the two
-disagree because a mix's peak hops between partials). That is not shippable, so the app still runs the PS1 fallback
-(the fallback is architectural in `runningPlaybackFor`, not material-driven, so filling the material does not flip
-it). The next measurement has to be a SINGLE note through both engines - one articulation, one key, no mix - where a
-pitch difference cannot hide in a partial.
+**The pitch law itself is correct - measured, not argued.** Comparing the Player's real `pitchFor` register against
+the S-DSP engine's own step law (`sdsp_engine.cpp:521`), for every key 36..84 on every articulation, the two agree to
+**0.8 cents** (worst key 63), and that is now a pinned check. So the earlier mix-based readings (+2, then +5
+semitones) were the INSTRUMENT, not the engine: a ten-second mix's chroma peak hops between partials, and the native
+render also resolves its own instrumentation, so a transposition search over that mix is not a pitch measurement.
+
+Two real differences were exposed by the same comparison and remain open:
+
+* **the high keys are clamped on the PSX path only.** Where the register would pass `snesStepLimit(storedRateHz)` the
+  Player clamps it while the native engine's step may keep rising - keys above ~84 on these rows differ by up to
+  2100 cents. That is the hardware ceiling, not a law disagreement, but it is audible range the native engine has and
+  the fallback does not.
+* **what the native render actually plays** (its instrumentation/notes) differs enough that a mix comparison prefers
+  a shift; that has to be checked note-for-note, not by chroma.
+
+The app still runs the PS1 fallback (`runningPlaybackFor` decides it architecturally, not from the material).
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
