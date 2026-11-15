@@ -375,6 +375,46 @@ equivalent) that decodes an `.nsf` track -> hub plan -> `NesApuRenderer`, so our
 same (clock, register, value) form as this trace and diffed against it. The trace is the reference half of that
 comparison and is now captured and analysed.
 
+## 6f. The Suzuki level question, now measured per note (2026-11-14, round 4)
+
+With the level-lane bug fixed (`563a1002`), the mapping-aware pairing gives the first **per-note** level delta
+rather than only a full-mix one. SMRPG 105, 212 of 1032 hardware note-ons paired (21%), rate gate 300 c:
+
+```
+pitch |cents| median 99.5  p90 263.0  signed median -0.2   within +/-30 c: 69/212 (33%)
+level ours-hardware dB: L median -6.6  R median -9.7   (positive = ours louder)
+hardware SRCNs [11, 12, 14, 15, 16, 17, 18] vs our DIR slots [10, 11, 12, 14, 16, 17, 18]
+```
+
+So SMRPG's gap is per VOICE, not structure: ours is ~2-3x quieter for the same note. Decomposing it:
+
+| stage | ours | hardware | ratio |
+|---|---|---|---|
+| track/master cell | the projected lane (operand 0x28/0x6E -> product 0.157/0.43) | the driver's cell, which the DSP VOL implies is 0.6-1.0 | 2-4x low |
+| pan at centre | 0.5 | the table's centre `$51`/`$7F` = 0.64 | 1.28x low |
+| main volume | the engine's fixed 0.5 | MVOL 64/64 = 0.504 (Mesen capture) | equal |
+
+Two candidate laws produce the first row's factor:
+
+* **the Suzuki track operand is a 0..127 cell, not the 0..255 member of an N-SPC master x track pair.** The bridge
+  writes `0xA3 {(v/2) & 0x7F}` for `$E0/$E2/$E3` (docs/134 §158), which is what `derived` as the product; taking
+  the operand raw instead gives +6 dB. MEASURED, and it does NOT settle the family: SMRPG 105 improves toward the
+  oracle while SD3 101 Not Awaken (already +5.2 dB over) goes to +11 dB. **No Suzuki song in this tree carries a
+  `MasterVolume` command at all** (checked on SMRPG 105, SD3 101 and SD3 103), so the reconciling factor is the
+  DRIVER's own master cell in ARAM, not a stream command - and that cell is what the next round has to locate.
+* **the pan shape.** Our engine maps the lane's -1..+1 to `0.5(1-/+p)`, a linear balance; the drivers use their
+  21-entry table, whose centre is `$51`/`$7F` = 0.64 and whose steps are not linear. That accounts for the
+  -2.2 dB common term AND the 3 dB L/R asymmetry in the measured delta. Re-expressing the engine's pan through
+  the driver's table is a contained change in `sdsp_engine.cpp` and is the safer half of the two.
+
+### What would make the next round decisive
+
+The pairing covers 21% of hardware note-ons per 6 s capture, and its 300 c rate gate admits wrong-note pairs. Both
+come from the capture: `mesen_dsp.py` samples the register file over a 6 s window while the song runs 55 s, and
+`note_pair.py`'s offset search has one grid to lock onto. A longer capture (or sampling while stepping frames so
+the window starts at tick 0) raises coverage, and with it the per-note level median becomes trustworthy enough to
+choose between the two laws above instead of reporting both.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
