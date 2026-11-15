@@ -1194,6 +1194,27 @@ void runOraclePair(const Fixture& fixture) {
   check(leftEnergy > 0.0 && rightEnergy > 0.0 &&
             10.0 * std::log10(leftEnergy / rightEnergy) <= 12.0,
         "82a End Credits A: the shipping path is not one-sided");
+  // ONE ROW'S NUMBERS (docs/200 §200.11): the articulation facts the native root key is derived from, against what
+  // the plan declares for each sample. This is the exact input that decides the engine's pitch.
+  {
+    hub::DocumentProjectionOptions rowsOptions;
+    rowsOptions.sourceDriver = "n64";
+    rowsOptions.nativeAnchor = true;
+    const hub::DocumentProjectionResult rowsProjection =
+        hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, rowsOptions);
+    for (std::size_t i = 0; i < result.bank.articulations.size(); ++i) {
+      const play::AkaoArticulation& articulation = result.bank.articulations[i];
+      const n64::N64NativeSample& native =
+          i < result.nativeBank.samples.size() ? result.nativeBank.samples[i] : n64::N64NativeSample{};
+      std::printf("    row %zu: unityKey %d, fine %d c, storedRate %u Hz, pcm %zu, rootFull %.2f\n", i,
+                  static_cast<int>(articulation.unityKey), static_cast<int>(articulation.fineTuneCents),
+                  articulation.storedRateHz, native.pcm.size(), native.rootKeyFull);
+    }
+    for (const hub::HubSample& sample : rowsProjection.score.samples) {
+      std::printf("    plan sample %s: rate %u, rootKey %d, cents %d\n", sample.id.c_str(), sample.sampleRate,
+                  sample.rootKey, sample.tuneCents);
+    }
+  }
   const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
   // THE SAME SONG THROUGH THE N64 ENGINE (the gate's other side): the engine is behind `rendererBuilt = false` in
   // the app, but this section measures it directly so both engines and the oracle can be compared on one song.
@@ -1228,6 +1249,9 @@ void runOraclePair(const Fixture& fixture) {
         eR += static_cast<double>(eRight[i]) * eRight[i];
       }
       engineSounds = eL + eR > 0.0;
+      for (const std::string& entry : engineRenderer.report()) {
+        if (entry.rfind("pitch", 0) == 0) std::printf("    engine report: %s\n", entry.c_str());
+      }
       std::printf("  82a End Credits A (N64 engine): L %.1f dB, R %.1f dB (L-R %.1f dB)\n",
                   10.0 * std::log10(eL / frames + 1e-20), 10.0 * std::log10(eR / frames + 1e-20),
                   10.0 * std::log10(eL / (eR + 1e-20)));

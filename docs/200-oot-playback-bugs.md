@@ -498,12 +498,27 @@ left), and its STEREO BALANCE is the closer one too - but its PITCH is wrong by 
 is precisely the user's "some notes and pitches are all wrong". The arithmetic law check in §200.8.1 could not see it
 because it compared the plan's DECLARED rate against the engine's formula; the render disagrees with both.
 
-The +5 semitones is the size of a ROW TUNING on this score, so the defect is in how the native root key accounts for
-it: `rootKeyFull = (unityKey - fine/100) + 12*log2(storedRateHz/44100)` assumes `storedRateHz` carries the tuning
-(`storedRate = encodedRate * tuning`). The next measurement is one row's three numbers - `unityKey`,
-`storedRateHz`, and the slot's encoded rate with its `tuningPpm` - which tells us whether that assumption holds on
-this bank or whether the fold has to come from the encoded rate instead. The engine stays behind
-`rendererBuilt = false` until the chroma lands at 0.
+**The row numbers say the pitch law is NOT the problem.** Printing every articulation's facts and the renderer's first
+declaration for 82a:
+
+```
+row 0: unityKey 58, fine -37 c, storedRate 14405 Hz   ->  rootFull 39.00
+row 5: unityKey 54, fine -36 c, storedRate 18162 Hz   ->  rootFull 39.00
+engine report: pitch first: psx:smp:0 rate 32000 root 38 cents 100
+```
+
+Every row derives `rootFull = (unityKey - fine/100) + 12*log2(storedRateHz/44100) = 39.00`, and the engine reads
+`rate 32000, root 38 + 100 cents` = effective root 39 - which is exactly the key at which the PLAYER's own law plays
+the row at its own rate. The algebra is right, the declaration is right, and the PSX path - the same law - scores
+0.940 against the oracle. So the engine's pitch difference cannot be a rate or root-key error.
+
+What is left is TIMING: a chroma vector over 1-3 s compares whatever is sounding then, and the engine plays the HUB
+PLAN while the Player plays the SEQUENCE. If the plan's note times differ (tempo/track mapping), the same song is
+being compared at different moments - which decorrelates the chroma and can make a spurious +5 the best fit. The next
+measurement is an ONSET comparison (energy envelope over the first second, both files) and, if the onsets differ, a
+single sustained note through both engines where timing cannot matter.
+
+The engine stays behind `rendererBuilt = false` until that is settled.
 
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the

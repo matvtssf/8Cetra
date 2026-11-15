@@ -90,6 +90,18 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   report_.clear();
   report_.push_back("engine: N64 RSP audio (software model, " + std::to_string(config_.maxVoices) +
                     "-voice AL channel pool)");
+  {
+    // WHAT THE ENGINE WILL ACTUALLY READ (docs/200 §200.11): the first rewritten declaration, so a mismatch between
+    // the plan's PSX row and the native root is visible instead of inferred.
+    std::string firstDeclared;
+    for (const hub::HubSample& sample : nativePlan.samples) {
+      if (sample.sampleRate == 0) continue;
+      firstDeclared = sample.id + " rate " + std::to_string(sample.sampleRate) + " root " +
+                      std::to_string(sample.rootKey) + " cents " + std::to_string(sample.tuneCents);
+      break;
+    }
+    report_.push_back("pitch first: " + firstDeclared);
+  }
   report_.push_back("pitch: " + std::to_string(declaredSamples) + " row(s) declared at the native material's own root key (docs/200 §200.6)");
   report_.push_back("native material: " + std::to_string(nativeSamples_) +
                     " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
