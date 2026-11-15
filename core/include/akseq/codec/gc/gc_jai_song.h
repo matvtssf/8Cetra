@@ -6,6 +6,7 @@
 // a `HubSchedule` and the native material whose samples it references.
 #pragma once
 
+#include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/gc/gc_jai.h"
 #include "akseq/codec/gc/gc_jai_seq.h"
 #include "akseq/hub/hub_score.h"
@@ -23,6 +24,9 @@ struct JaiSong {
   hub::HubScore score;
   play::HubSchedule schedule;
   play::GcNativeMaterial material;
+  // The editor's display model (canonical AKAO events); JAI has no AKAO source stream, so it is synthesized from
+  // the hub tracks exactly as the JAS2 import's display/fallback model is. Playback never reads it.
+  codec::akao::Sequence displaySequence;
   std::vector<std::string> report;
 };
 

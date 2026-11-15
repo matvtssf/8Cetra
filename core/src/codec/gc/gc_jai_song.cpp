@@ -221,6 +221,89 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   }
   song.score.timing.lengthTicks = lengthTicks;
   song.schedule = play::scheduleFromHub(song.score);
+
+  // THE DISPLAY MODEL (the JAS2 import's display/fallback pattern): the editor draws the canonical AKAO model,
+  // and a JAI song has no AKAO-shaped source stream, so synthesize the events from the hub tracks. Playback
+  // never reads this; it exists so the arrangement/piano-roll rows and the tempo/meter readouts have true data.
+  song.displaySequence.ppqn = timebase;
+  if (!song.score.tracks.empty()) {
+    const std::size_t bits = std::min<std::size_t>(song.score.tracks.size(), 63);
+    song.displaySequence.trackBits = (1ull << bits) - 1;
+  }
+  song.displaySequence.length = 0;
+  for (const auto& hubTrack : song.score.tracks) {
+    akseq::codec::akao::Track track;
+    track.offset = static_cast<std::uint32_t>(hubTrack.id);
+    track.endTick = hubTrack.endTick;
+    if (hubTrack.voiceKind == "percussion") track.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+    std::vector<akseq::codec::akao::Event> events;
+    for (const auto& change : hubTrack.programs) {
+      akseq::codec::akao::Event event;
+      event.opcode = 0xA1;
+      event.category = akseq::codec::akao::Category::Control;
+      event.mnemonic = "ProgramChange";
+      event.tick = change.tick;
+      event.operand = change.program;
+      event.raw[0] = static_cast<std::uint8_t>(std::clamp(change.program, 0, 255));
+      event.raw[1] = event.raw[0];
+      events.push_back(event);
+    }
+    for (const auto& note : hubTrack.notes) {
+      akseq::codec::akao::Event event;
+      event.opcode = 0x80;
+      event.category = akseq::codec::akao::Category::Note;
+      event.mnemonic = "Note";
+      event.tick = note.startTick;
+      event.deltaTime = note.durationTicks;
+      event.duration = note.durationTicks;
+      event.key = std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127);
+      event.operand = event.key;
+      events.push_back(event);
+    }
+    std::stable_sort(events.begin(), events.end(),
+                     [](const akseq::codec::akao::Event& left, const akseq::codec::akao::Event& right) {
+                       if (left.tick != right.tick) return left.tick < right.tick;
+                       return left.opcode == 0xA1 && right.opcode != 0xA1;
+                     });
+    for (auto& event : events) {
+      event.offset = static_cast<std::uint32_t>(track.events.size());
+      track.events.push_back(event);
+    }
+    song.displaySequence.tracks.push_back(std::move(track));
+  }
+  if (!song.displaySequence.tracks.empty()) {
+    akseq::codec::akao::Event meter;
+    meter.opcode = 0xFD;
+    meter.category = akseq::codec::akao::Category::Control;
+    meter.mnemonic = "TimeSignature";
+    meter.tick = 0;
+    meter.raw[0] = static_cast<std::uint8_t>(timebase);
+    meter.raw[1] = 4;
+    meter.operand = meter.raw[0];
+    song.displaySequence.tracks.front().events.push_back(meter);
+    akseq::codec::akao::Track& host = song.displaySequence.tracks.front();
+    for (const auto& point : song.score.timing.tempoMap) {
+      if (point.bpm <= 0.0) continue;
+      constexpr double kFreqV1 = 0x43D1;
+      constexpr double kClockPer8 = 33868800.0 / 8.0;
+      const double periodValue =
+          65536.0 * static_cast<double>(timebase) * (kFreqV1 / kClockPer8) * point.bpm / 60.0;
+      if (periodValue < 1.0) continue;
+      const auto period = static_cast<std::uint16_t>(std::min(65535.0, periodValue) + 0.5);
+      if (period == 0) continue;
+      akseq::codec::akao::Event tempoEvent;
+      tempoEvent.opcode = 0xE8;
+      tempoEvent.category = akseq::codec::akao::Category::Tempo;
+      tempoEvent.mnemonic = "Tempo";
+      tempoEvent.tick = point.tick;
+      tempoEvent.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      tempoEvent.raw[1] = static_cast<std::uint8_t>(period >> 8);
+      tempoEvent.operand = period;
+      host.events.push_back(tempoEvent);
+    }
+  }
+  song.report.push_back("display model: " + std::to_string(song.displaySequence.tracks.size()) +
+                        " canonical track(s) synthesized from the JAI notes (playback reads the hub)");
   song.report.push_back("JAI song: tempo " + std::to_string(sequence.tempo) + ", timebase " +
                         std::to_string(sequence.timebase) + ", " + std::to_string(song.score.tracks.size()) +
                         " track(s), " + std::to_string(notes) + " note(s), " +

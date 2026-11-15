@@ -676,6 +676,7 @@ class GcInputDriver final : public InputDriver {
       song.sourceDriverId = std::string(id());
       song.songName = set.value.sequences[static_cast<std::size_t>(options.sourceSlot)].name;
       song.versionText = "JSYSTEM JAudio v1 (JAI)";
+      song.sequence = std::move(jai.value.displaySequence);  // the display model, not a decodable source
       song.bankLabel = "JAI v1 bank (" + std::to_string(aaf.value.banks.size()) + " banks, " +
                        std::to_string(aaf.value.waves.size()) + " waves)";
       song.hubScore = std::move(jai.value.score);

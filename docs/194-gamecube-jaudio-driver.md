@@ -1834,3 +1834,16 @@ Verified through the app: `--gc-set "<Wind Waker (USA).rvz>" --gc-song 0 --repor
 the SEQUENCER DISPLAY model: the session's document is built from the canonical AKAO sequence, which a hub-first
 JAI song does not have yet, so the arrangement/note rows are still empty even though the hub/material are loaded
 (next increment: a display model from the JAI tracks/notes, or a session path that builds from the hub score).
+
+### Wind Waker songs import into the sequencer (2026-11-15)
+
+`buildJaiSong` now also synthesizes the canonical **display model** (`codec::akao::Sequence`) from the JAI hub
+tracks - note events (0x80, tick/duration/key), program changes (0xA1), a 4/4 meter (0xFD) and AKAO-period tempo
+events (0xE8) from the hub tempo map - the same display/fallback pattern the JAS2 import uses. The GC driver
+hands it to `ImportedSong.sequence`, so the shell's session loads it as a document.
+
+Verified through the app: `--gc-set "<Wind Waker (USA).rvz>" --gc-song 0 --report` exits 0 and loads
+`baachan.bms`: version "JSYSTEM JAudio v1 (JAI)", bank "JAI v1 bank (65 banks, 2042 waves)", **6 canonical
+tracks / 319 notes**, the roll drawn (noteOrder drawn=319, ALIGNMENT/CONSISTENCY pass), timeline
+**0.00 s / 172.77 s at 50 BPM**, and the hardware row shows output target 'gc', 6 tracks, 16384 KiB ARAM,
+playback 'GC DSP' with the hub adopted. Wind Waker songs now preview AND import into the sequencer.
