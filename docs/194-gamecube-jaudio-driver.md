@@ -1736,3 +1736,23 @@ Two more defects on the stream path, both found from the user's ears and confirm
 User confirmation after the repackage: "that's good". Package `dist/8Cetra-9d8e9342-win64.zip`, SHA256
 `FBD1373C2591345B0EAD57F7F3D4B1BA37884FAD8B1DFD008E91E9E5B05871CB`; both Collection discs' stream rows load
 (`--gc-song 1` -> "song 1 of 2", exit 0) and gc_codec/gc_engine pass.
+
+### Wind Waker is JAI v1, not JAS2 (2026-11-15)
+
+The user's `gc/windwaker/Legend of Zelda, The - The Wind Waker (USA).rvz` refuses every sequence with
+"the set has no JAudio v2 audio archive". That is not a regression: Wind Waker uses the older **JAI v1** audio
+system. Its layout, measured from the disc's FST:
+
+- `Audiores/Seqs/JaiSeqs.arc` - a RARC holding exactly **93 `.bms` sequences** (no bank member);
+- `Audiores/Banks/*.aw` - **67 wave/bank files** of raw sample data (no JAS2 header; first bytes are ADPCM);
+- `Audiores/Banks/JaiInit.aaf` - **540,416 bytes**, the JAI init container that must hold the instrument banks
+  (version word 1, then offset/size pairs: 1648, 38080, 39728, 8288, 48016, 5952, ...; the body has float
+  parameter tables);
+- `Audiores/Banks/JaiRoom.tbl` - 192 bytes of room/reverb ids (`0x57`, `0x2c`, then 1,2,3,...);
+- `Audiores/Stream/*.afc` - the demo/streamed audio, `.afc` (header: file size 0x0022D2DA, data size 0x001EF450,
+  then a small parameter header) - **not `.ast`**, so the stream catalogue does not list them either.
+
+Diagnostic tooling added: `gc_render --list-disc-files <image>`, `--read-disc-file <image> <disc-path> <out>` and
+`--list-rarc <file>`, plus the set-info wave hex/names. The JAI v1 bank parser is the next goal increment
+(`goal-5c173696`): parse `JaiInit.aaf` into programs/regions/samples and map the `.aw` waves, then feed the 93
+sequences through the existing hub/GC engine.

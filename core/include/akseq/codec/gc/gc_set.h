@@ -88,6 +88,16 @@ struct GcSetImage {
 
 [[nodiscard]] Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes);
 
+// List every FILE on a GameCube disc image (read-only diagnostic). The JAI v1 discs (Wind Waker) keep their bank
+// in an init container that is neither `.baa` nor `.aw`, so the set's audio-file filter never sees it; this returns
+// the full FST list by name so that container can be found and parsed.
+[[nodiscard]] Result<std::vector<std::string>> listGcDiscFiles(const std::filesystem::path& imagePath);
+
+// Read one file from a GameCube disc image by its FST path (read-only diagnostic). Refuses a path that is not a
+// file on the disc by name.
+[[nodiscard]] Result<std::vector<std::uint8_t>> readGcDiscFile(const std::filesystem::path& imagePath,
+                                                               const std::string& discPath);
+
 // Build the set from a GameCube disc image FILE: a raw ISO/GCM or an RVZ (zstd-compressed, Dolphin WIA-v2;
 // `gc_disc_image.h`). Streams the 0x440-byte boot header and the FST region, then reads ONLY the audio files
 // it needs (the sequence archive inside `.../Seqs/`, the `.baa` and every `.aw`); a 1.4 GiB image is never

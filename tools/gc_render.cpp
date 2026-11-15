@@ -7,6 +7,7 @@
 //
 // Exit codes: 0 rendered, 2 usage, 3 the set/song could not be opened (the reason is printed).
 #include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/codec/gc/gc_container.h"
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_stream.h"
@@ -89,6 +90,11 @@ int main(int argc, char** argv) {
   std::string streamSongPath;
   std::string listStreamsPath;
   std::string setInfoPath;
+  std::string discFilesPath;
+  std::string readDiscImage;
+  std::string readDiscPath;
+  std::string readDiscOut;
+  std::string listRarcPath;
   std::string dumpBms;
   std::string dumpBmsDir;
   double seconds = 30.0;
@@ -112,6 +118,14 @@ int main(int argc, char** argv) {
       listStreamsPath = value();
     } else if (arg == "--set-info") {
       setInfoPath = value();
+    } else if (arg == "--list-disc-files") {
+      discFilesPath = value();
+    } else if (arg == "--read-disc-file") {
+      readDiscImage = value();
+      readDiscPath = value();
+      readDiscOut = value();
+    } else if (arg == "--list-rarc") {
+      listRarcPath = value();
     } else if (arg == "--seconds") {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
@@ -136,6 +150,49 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!listRarcPath.empty()) {
+    std::ifstream in(listRarcPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "rarc: cannot open %s\n", listRarcPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto members = akseq::codec::gc::readRarc(bytes);
+    if (!members.ok()) {
+      std::fprintf(stderr, "rarc: %s\n", members.error.detail.c_str());
+      return 3;
+    }
+    std::printf("%zu member(s):\n", members.value.size());
+    for (const auto& member : members.value) {
+      std::printf("  %s (%zu bytes)\n", member.path.c_str(), member.bytes.size());
+    }
+    return 0;
+  }
+  if (!readDiscImage.empty()) {
+    auto bytes = akseq::codec::gc::readGcDiscFile(readDiscImage, readDiscPath);
+    if (!bytes.ok()) {
+      std::fprintf(stderr, "disc file: %s\n", bytes.error.detail.c_str());
+      return 3;
+    }
+    std::ofstream out(readDiscOut, std::ios::binary);
+    if (!out) {
+      std::fprintf(stderr, "disc file: cannot write %s\n", readDiscOut.c_str());
+      return 3;
+    }
+    out.write(reinterpret_cast<const char*>(bytes.value.data()), static_cast<std::streamsize>(bytes.value.size()));
+    std::printf("wrote %s (%zu bytes)\n", readDiscOut.c_str(), bytes.value.size());
+    return 0;
+  }
+  if (!discFilesPath.empty()) {
+    auto listed = akseq::codec::gc::listGcDiscFiles(discFilesPath);
+    if (!listed.ok()) {
+      std::fprintf(stderr, "disc files: %s\n", listed.error.detail.c_str());
+      return 3;
+    }
+    std::printf("%zu file(s):\n", listed.value.size());
+    for (const auto& path : listed.value) std::printf("  %s\n", path.c_str());
+    return 0;
+  }
   if (!setInfoPath.empty()) {
     std::error_code ec;
     const bool directory = std::filesystem::is_directory(setInfoPath, ec);
@@ -148,6 +205,21 @@ int main(int argc, char** argv) {
     }
     std::printf("set %s: %zu sequence(s), %zu stream(s), %zu wave archive(s)\n", setInfoPath.c_str(),
                 built.value.sequences.size(), built.value.streams.size(), built.value.waveArchives.size());
+    for (const auto& note : built.value.loaderNotes) std::printf("note: %s\n", note.c_str());
+    for (std::size_t i = 0; i < std::min<std::size_t>(built.value.sequences.size(), 6); ++i) {
+      std::printf("seq: %s (%zu bytes)\n", built.value.sequences[i].name.c_str(),
+                  built.value.sequences[i].bytes.size());
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(built.value.waveArchives.size(), 10); ++i) {
+      std::printf("wave: %s (%zu bytes)\n", built.value.waveArchives[i].name.c_str(),
+                  built.value.waveArchives[i].bytes.size());
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(built.value.waveArchives.size(), 3); ++i) {
+      const auto& blob = built.value.waveArchives[i].bytes;
+      std::printf("wave hex %s:", built.value.waveArchives[i].name.c_str());
+      for (std::size_t k = 0; k < std::min<std::size_t>(blob.size(), 32); ++k) std::printf(" %02x", blob[k]);
+      std::printf("\n");
+    }
     auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
     if (!serialised.ok()) {
       std::fprintf(stderr, "set serialise: %s\n", serialised.error.detail.c_str());

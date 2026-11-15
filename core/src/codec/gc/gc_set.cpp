@@ -433,6 +433,69 @@ namespace {
 
 }  // namespace
 
+Result<std::vector<std::string>> listGcDiscFiles(const std::filesystem::path& imagePath) {
+  auto opened = openGcDiscImage(imagePath);
+  if (!opened.ok()) return {.error = opened.error};
+  GcDiscImage& image = *opened.value;
+  std::vector<std::uint8_t> header(0x440);
+  if (!image.read(0, header)) {
+    return {.error = fail(Code::Io, "could not read the disc image's boot header")};
+  }
+  auto geometry = readDiscGeometry(header);
+  if (!geometry.ok()) return {.error = geometry.error};
+  if (geometry.value.fileSystemSize < 12 || geometry.value.fileSystemSize > (64u * 1024u * 1024u) ||
+      !inBoundsSize(image.size(), geometry.value.fileSystemOffset, geometry.value.fileSystemSize)) {
+    return {.error = fail(Code::CorruptHeader, "the disc image's filesystem bounds are implausible")};
+  }
+  std::vector<std::uint8_t> fst(geometry.value.fileSystemSize);
+  if (!image.read(geometry.value.fileSystemOffset, fst)) {
+    return {.error = fail(Code::Io, "could not read the disc image's FST")};
+  }
+  auto files = parseFstTable(fst, image.size());
+  if (!files.ok()) return {.error = files.error};
+  std::vector<std::string> out;
+  out.reserve(files.value.size());
+  for (const GcFileEntry& entry : files.value) {
+    if (!entry.directory) out.push_back(entry.path);
+  }
+  return {.value = std::move(out)};
+}
+
+Result<std::vector<std::uint8_t>> readGcDiscFile(const std::filesystem::path& imagePath,
+                                                 const std::string& discPath) {
+  auto opened = openGcDiscImage(imagePath);
+  if (!opened.ok()) return {.error = opened.error};
+  GcDiscImage& image = *opened.value;
+  std::vector<std::uint8_t> header(0x440);
+  if (!image.read(0, header)) return {.error = fail(Code::Io, "could not read the disc image's boot header")};
+  auto geometry = readDiscGeometry(header);
+  if (!geometry.ok()) return {.error = geometry.error};
+  if (geometry.value.fileSystemSize < 12 || geometry.value.fileSystemSize > (64u * 1024u * 1024u) ||
+      !inBoundsSize(image.size(), geometry.value.fileSystemOffset, geometry.value.fileSystemSize)) {
+    return {.error = fail(Code::CorruptHeader, "the disc image's filesystem bounds are implausible")};
+  }
+  std::vector<std::uint8_t> fst(geometry.value.fileSystemSize);
+  if (!image.read(geometry.value.fileSystemOffset, fst)) {
+    return {.error = fail(Code::Io, "could not read the disc image's FST")};
+  }
+  auto files = parseFstTable(fst, image.size());
+  if (!files.ok()) return {.error = files.error};
+  const GcFileEntry* found = nullptr;
+  for (const GcFileEntry& entry : files.value) {
+    if (entry.directory) continue;
+    if (entry.path == discPath || lowerAscii(entry.path) == lowerAscii(discPath)) {
+      found = &entry;
+      break;
+    }
+  }
+  if (found == nullptr) {
+    return {.error = fail(Code::Io, "not a file on the disc: " + discPath)};
+  }
+  std::vector<std::uint8_t> bytes(found->size);
+  if (!image.read(found->offset, bytes)) return {.error = fail(Code::Io, "could not read " + discPath)};
+  return {.value = std::move(bytes)};
+}
+
 Result<GcSetImage> buildSetFromDiscImageFile(const std::filesystem::path& imagePath, std::string* detail,
                                              const GcSetLoadProgressFn& progress) {
   GcSetLoadProgress opening;
