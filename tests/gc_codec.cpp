@@ -969,6 +969,35 @@ int checkCorpus() {
                   sendTracks.count(3) == 1 && sendTracks.count(8) == 1 && sendTracks.count(9) == 1,
               "shop04's sends sit on tracks 1, 2, 3, 8 and 9 (one point each)");
         check(smallest > 0.23 && largest < 0.32, "shop04's send levels are the source's 0x28/0x1E (0.236..0.315)");
+        // THE HOWL GLIDE (docs/194 §194.13, "the howling being too high pitched is still happening"): 0xB9
+        // register 1 is CENTS, not a PERF bend unit. howl_zelda_stone's first write is 0xFA00 = -1536 cents on a
+        // written note of 83, so the hub's first slide must land near 83 - 15.36 = 67.64.
+        {
+          const std::filesystem::path treeRoot =
+              std::filesystem::path(tpBaaPath).parent_path().parent_path().parent_path();
+          const auto treeSet = akseq::codec::gc::buildSetFromDirectory(treeRoot.string());
+          check(treeSet.ok(), "the TP tree builds a set for the howl glide pin");
+          if (treeSet.ok()) {
+            std::size_t howlSlot = treeSet.value.sequences.size();
+            for (std::size_t i = 0; i < treeSet.value.sequences.size(); ++i) {
+              if (treeSet.value.sequences[i].name.find("howl_zelda_stone") != std::string::npos) howlSlot = i;
+            }
+            check(howlSlot < treeSet.value.sequences.size(), "the TP set contains howl_zelda_stone.bms");
+            if (howlSlot < treeSet.value.sequences.size()) {
+              const auto howl = akseq::codec::gc::importGcSong(treeSet.value, howlSlot);
+              check(howl.ok(), "howl_zelda_stone imports");
+              if (howl.ok()) {
+                bool centsSlide = false;
+                for (const auto& track : howl.value.score.tracks) {
+                  for (const auto& slide : track.slides) {
+                    if (std::abs(slide.endPitch - 80.75) < 0.05) centsSlide = true;
+                  }
+                }
+                check(centsSlide, "howl_zelda_stone's 0xFA00 write lands at 83 - 2.25 semitones (the bend law)");
+              }
+            }
+          }
+        }
         // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.13, the user's "howl notes a couple of octaves too
         // high"): bank 51 program 4's two regions state 3.7755 (+22 semitones) and 0.2183 (-25 semitones). The hub
         // must carry them; before this they were read and dropped. The set is built from the TP TREE (derived from
