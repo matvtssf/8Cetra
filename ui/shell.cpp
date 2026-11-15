@@ -16114,7 +16114,16 @@ void MainWindow::previewPlaySong(int row) {
     auto native = std::make_shared<akseq::play::GcNativeMaterial>();
     for (const auto& sample : imported.value.material.samples) {
       auto decoded = akseq::codec::gc::decodeAdpcm4(sample.frames);
-      if (!decoded.ok()) continue;
+      if (!decoded.ok()) {
+        // KEEP THE INDEX EQUAL TO THE HUB SAMPLE LIST (2026-11-15): the Samples tab pairs the model rows with this
+        // material by index, so a skipped sample makes every later row preview another sound. Silent is correct.
+        akseq::play::GcNativeSample placeholder;
+        placeholder.id = sample.id;
+        placeholder.sampleRate = sample.sampleRate;
+        placeholder.rootKey = sample.rootKey;
+        native->samples.push_back(std::move(placeholder));
+        continue;
+      }
       akseq::play::GcNativeSample entry;
       entry.id = sample.id;
       entry.pcm = std::move(decoded.value);

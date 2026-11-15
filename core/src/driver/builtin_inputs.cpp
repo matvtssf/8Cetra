@@ -670,6 +670,16 @@ class GcInputDriver final : public InputDriver {
       auto pcm = codec::gc::decodeAdpcm4(sample.frames);
       if (!pcm.ok()) {
         native->report.push_back("GC native sample " + sample.name + " was not decoded: " + pcm.error.detail);
+        // A PLACEHOLDER, NOT A SKIP (2026-11-15). The Samples tab pairs the hub's sample list with the native
+        // material BY INDEX; skipping an undecodable sample shifted every later index, so the tab previewed (and
+        // the audition played) another sound than the selected row - the user's "the samples playing in the
+        // sample tab and instrument tabs are incorrect compared to what's selected". Empty PCM is silent, never
+        // the wrong sample.
+        play::GcNativeSample placeholder;
+        placeholder.id = sample.id;
+        placeholder.sampleRate = sample.sampleRate;
+        placeholder.rootKey = sample.rootKey;
+        native->samples.push_back(std::move(placeholder));
         continue;
       }
       play::GcNativeSample decoded;
