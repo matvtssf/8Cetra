@@ -353,6 +353,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/gc/gc_stream.cpp
   src/codec/gc/gc_jai.cpp
   src/codec/gc/gc_jai_seq.cpp
+  src/codec/gc/gc_jai_song.cpp
   src/codec/gc/gc_bms.cpp
   src/codec/gc/gc_audio_archive.cpp
   src/codec/gc/gc_hub_material.cpp

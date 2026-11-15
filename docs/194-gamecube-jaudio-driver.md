@@ -1791,3 +1791,19 @@ loop; `baachan.bms` is tempo 50, 7 tracks, 17,280 ticks. Landed the bank-id dist
 value is the **AAF chunk record id** (0..64), while the IBNK header's id is the **wave-system** id (bank 2 ->
 wsys 128), and each parsed wave now carries its wsys id. The remaining JAI work is the hub material (bank ->
 samples/instruments) and the sequence -> hub schedule/import path.
+
+### JAI v1 bank/sequence -> hub song, third increment (2026-11-15)
+
+`gc_jai_song.h/.cpp` turns one parsed JAI sequence plus its bank into the same pair the JAS2 import produces:
+a hub schedule and the native material. Waves decode from the `.aw` files; INST regions become hub regions with
+key spans and the velocity entry's volume/pitch; PER2 becomes drum regions/drum records; notes carry pitch,
+velocity, duration and the track's bank/program; set-perf volume/pan/reverb become track controls.
+
+Measured with `gc_render --jai-song <aaf> <seq> --aw-dir <banks>`: `baachan.bms` renders **6 tracks, 319 notes,
+16 samples, 6 instruments, 0 missing**, engine **17 notes started, peak 0.105, rms 0.0170**; `d_wind.bms` renders
+11 tracks/1214 notes but only **5 instruments** resolve, because its bank 61 only carries slots
+0-3,10,11,13 - programs 4-9 are absent from that bank (0 missing waves otherwise). Two format rules landed:
+the bank's wave reference is **(wave-system id, wave index within that system)**, not the per-`.aw` C-DF local id
+(the reference does `getWave(0, waveid)`), and region pitch values outside 0.5..2.0 (observed 8.0) are treated as
+rate/key data and ignored, as with the howl. The remaining work is the app import/preview wiring and the sparse
+bank-61 program question.

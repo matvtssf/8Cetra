@@ -11,6 +11,7 @@
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_jai.h"
 #include "akseq/codec/gc/gc_jai_seq.h"
+#include "akseq/codec/gc/gc_jai_song.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_stream.h"
 #include "akseq/play/gc_engine.h"
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -98,7 +100,11 @@ int main(int argc, char** argv) {
   std::string readDiscOut;
   std::string listRarcPath;
   std::string jaiInfoPath;
+  int jaiBankId = 0;
   std::string jaiSeqPath;
+  std::string jaiSongAaf;
+  std::string jaiSongSeq;
+  std::string jaiAwDir;
   std::string extractRarcPath;
   std::string extractRarcDir;
   std::string jaiWaveAaf;
@@ -139,8 +145,15 @@ int main(int argc, char** argv) {
       listRarcPath = value();
     } else if (arg == "--jai-info") {
       jaiInfoPath = value();
+    } else if (arg == "--jai-bank-id") {
+      jaiBankId = std::atoi(value().c_str());
     } else if (arg == "--jai-seq") {
       jaiSeqPath = value();
+    } else if (arg == "--jai-song") {
+      jaiSongAaf = value();
+      jaiSongSeq = value();
+    } else if (arg == "--aw-dir") {
+      jaiAwDir = value();
     } else if (arg == "--extract-rarc") {
       extractRarcPath = value();
       extractRarcDir = value();
@@ -174,6 +187,79 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!jaiSongAaf.empty()) {
+    std::ifstream aafIn(jaiSongAaf, std::ios::binary);
+    std::ifstream seqIn(jaiSongSeq, std::ios::binary);
+    if (!aafIn || !seqIn || jaiAwDir.empty() || outPath.empty()) {
+      std::fprintf(stderr, "jai song: needs the aaf, the sequence, --aw-dir and --out\n");
+      return 3;
+    }
+    std::vector<std::uint8_t> aafBytes((std::istreambuf_iterator<char>(aafIn)), std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> seqBytes((std::istreambuf_iterator<char>(seqIn)), std::istreambuf_iterator<char>());
+    auto parsedAaf = akseq::codec::gc::parseJaiAaf(aafBytes);
+    if (!parsedAaf.ok()) {
+      std::fprintf(stderr, "jai song: %s\n", parsedAaf.error.detail.c_str());
+      return 3;
+    }
+    auto parsedSeq = akseq::codec::gc::parseJaiSequence(seqBytes);
+    if (!parsedSeq.ok()) {
+      std::fprintf(stderr, "jai song: %s\n", parsedSeq.error.detail.c_str());
+      return 3;
+    }
+    std::map<std::string, std::vector<std::uint8_t>> awCache;
+    const auto provider = [&](const std::string& awFile) -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
+      auto cached = awCache.find(awFile);
+      if (cached == awCache.end()) {
+        std::ifstream in(std::filesystem::path(jaiAwDir) / awFile, std::ios::binary);
+        if (!in) {
+          return {.error = {.code = akseq::base::Code::Io, .detail = "cannot open " + awFile}};
+        }
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        cached = awCache.emplace(awFile, std::move(bytes)).first;
+      }
+      return {.value = std::span<const std::uint8_t>(cached->second.data(), cached->second.size())};
+    };
+    auto built = akseq::codec::gc::buildJaiSong(parsedAaf.value, parsedSeq.value, provider);
+    if (!built.ok()) {
+      std::fprintf(stderr, "jai song: %s\n", built.error.detail.c_str());
+      return 3;
+    }
+    for (const auto& line : built.value.report) std::printf("  %s\n", line.c_str());
+    akseq::play::GcDspEngineConfig config;
+    config.sampleRate = rate;
+    config.maxVoices = 32;
+    config.material = std::make_shared<akseq::play::GcNativeMaterial>(std::move(built.value.material));
+    config.auxReverb = !dry;
+    if (master >= 0.0) config.masterVolume = master;
+    akseq::play::GcDspRenderer renderer(config);
+    std::string error;
+    if (!renderer.configureFromPlan(built.value.schedule, &error)) {
+      std::fprintf(stderr, "jai song engine: %s\n", error.c_str());
+      return 3;
+    }
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<float> left(frames, 0.0F);
+    std::vector<float> right(frames, 0.0F);
+    for (std::size_t at = 0; at < frames; at += 1024) {
+      const std::size_t count = std::min<std::size_t>(1024, frames - at);
+      renderer.render(left.data() + at, right.data() + at, count);
+    }
+    const auto status = renderer.status();
+    double peak = 0.0;
+    double energy = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+      peak = std::max(peak, static_cast<double>(std::max(std::abs(left[i]), std::abs(right[i]))));
+      energy += static_cast<double>(left[i]) * left[i];
+    }
+    std::printf("jai song engine: %zu note(s) started, peak %.3f, rms %.4f\n", status.notesStarted, peak,
+                std::sqrt(energy / static_cast<double>(std::max<std::size_t>(1, frames))));
+    if (!writeWav(outPath, left, right, rate)) {
+      std::fprintf(stderr, "out: cannot write %s\n", outPath.c_str());
+      return 3;
+    }
+    std::printf("wrote %s (%.2f s, %u Hz stereo)\n", outPath.c_str(), seconds, rate);
+    return 0;
+  }
   if (!extractRarcPath.empty()) {
     std::ifstream in(extractRarcPath, std::ios::binary);
     if (!in) {
@@ -295,15 +381,27 @@ int main(int argc, char** argv) {
       std::printf("  bank %zu: aaf id %u, wsys %u, %zu instrument(s), %zu key region(s)\n", i, bank.aafId,
                   bank.wsysId, present, regions);
     }
-    for (std::size_t i = 0; i < std::min<std::size_t>(parsed.value.waves.size(), 12); ++i) {
+    for (std::size_t i = 0; i < parsed.value.waves.size(); ++i) {
       const auto& wave = parsed.value.waves[i];
-      std::printf("  wave %zu: %s aw=%u wave=%u fmt=%u key=%u rate=%.0f loop=%d %u..%u samples=%u data=%u+%u\n",
-                  i, wave.awFile.c_str(), wave.awId, wave.waveId, wave.format, wave.baseKey, wave.sampleRate,
-                  wave.looped ? 1 : 0, wave.loopStart, wave.loopEnd, wave.sampleCount, wave.dataOffset,
-                  wave.dataSize);
+      std::printf("  wave %zu: wsys=%u %s aw=%u wave=%u fmt=%u key=%u rate=%.0f loop=%d %u..%u samples=%u data=%u+%u\n",
+                  i, wave.wsysId, wave.awFile.c_str(), wave.awId, wave.waveId, wave.format, wave.baseKey,
+                  wave.sampleRate, wave.looped ? 1 : 0, wave.loopStart, wave.loopEnd, wave.sampleCount,
+                  wave.dataOffset, wave.dataSize);
+    }
+    {
+      std::map<std::uint32_t, std::size_t> wsysCounts;
+      for (const auto& wave : parsed.value.waves) ++wsysCounts[wave.wsysId];
+      for (const auto& [id, count] : wsysCounts) std::printf("  wsys %u: %zu wave(s)\n", id, count);
+      for (const auto& bank : parsed.value.banks) {
+        std::printf("  bank aaf=%u wsys=%u\n", bank.aafId, bank.wsysId);
+      }
     }
     if (!parsed.value.banks.empty()) {
-      const auto& bank = parsed.value.banks.front();
+      if (static_cast<std::size_t>(jaiBankId) >= parsed.value.banks.size()) {
+        std::fprintf(stderr, "jai: bank %d is out of range\n", jaiBankId);
+        return 3;
+      }
+      const auto& bank = parsed.value.banks[static_cast<std::size_t>(jaiBankId)];
       for (std::size_t i = 0; i < akseq::codec::gc::kJaiInstrumentCount; ++i) {
         const auto& inst = bank.instruments[i];
         if (!inst.present) continue;
