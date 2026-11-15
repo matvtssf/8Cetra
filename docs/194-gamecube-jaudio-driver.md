@@ -1292,3 +1292,10 @@ The attempt to decode a called subroutine at every call tick (an `(offset, tick)
 **reverted**: cargogame_tw's call graph is self-referential enough that the walk exploded to 8,162 notes and 662,866
 ticks, so the one-visit-per-offset rule stays. `tools/gc_render` gained `--dump-bms` and a note histogram, which is
 how the independent file and the gaps were obtained.
+
+**Packaged (2026-11-15, HEAD `eac819f2`):** `dist/8Cetra-eac819f2-win64.zip` (72 entries, SHA256
+`0DB7C2DE9BD409CDFF7BFF3AAF4E4BA11328393C611402A159764AAA2497F517`). Verified in `dist\8Cetra\8Cetra.exe`: the
+kakariko summary and engine report both read **320-voice software pool**, **AX AUX delay stand-in (taps 220/330 ms,
+feedback 0.35, wet 0.55)**, **per-track AUX send**, with 661/661 notes resolved; the Wii Shop with `--play` reads
+`playing=1 0.00s/58.02s`. This package carries the delay character, the 320-voice pool, the howl velocity-pitch fix
+and the reference-comparison tools.

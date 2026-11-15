@@ -531,3 +531,7 @@ sequences state none and keep the uniform send). docs/194 §194.13 records the m
 `C8C0DC1D5882A4392423997AEBAB2F291795F38AE889C3533BE4D13922CE96EA`, 72 entries); packaged kakariko reports the
 128-voice pool with 661/661 notes, shop04 reports its 5 per-track reverb sends, Shop `--play` reads
 `playing=1 0.00s/58.02s`, dry audition `peak=3110`.
+
+**Repackaged (2026-11-15, HEAD `eac819f2`):** `dist/8Cetra-eac819f2-win64.zip` (SHA256
+`0DB7C2DE9BD409CDFF7BFF3AAF4E4BA11328393C611402A159764AAA2497F517`); packaged kakariko reports the 320-voice pool
+and the AX AUX delay with per-track sends, Shop `--play` `playing=1 0.00s/58.02s`.
