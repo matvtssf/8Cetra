@@ -631,6 +631,17 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
           break;
         case Category::Control:
           if (mnemonic == "Volume") {
+            // THE DRIVER'S OWN LEVEL PROGRAM, PROJECTED (2026-11-14). The NES decoders emit one Volume event
+            // per master tick the APU level actually changes (FF1's envelope program, ff1EnvelopeVolumeAt;
+            // the model's contract is the RAW 0..15 constant-volume nibble). This walk used to COUNT them and
+            // emit nothing, and the 2A03 renderer writes a constant volume per note, so every NES note rang at
+            // one level for its whole gate: no attack, no decay, no release. The hub's Volume lane carries
+            // 0..1, so the nibble lands as value/15.
+            HubControlPoint point;
+            point.tick = event.tick;
+            point.param = HubLevelParam::Volume;
+            point.value = std::clamp(static_cast<double>(event.operand & 0x0F) / 15.0, 0.0, 1.0);
+            track.controls.push_back(point);
             ++levelEvents;
           } else if (mnemonic == "PitchSlide") {
             ++pitchSlides;
@@ -726,10 +737,11 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
   }
   if (levelEvents > 0 || otherControlEvents > 0 || pitchSlides > 0) {
     result.report.push_back(
-        "nes projection: NOT projected in this increment (named rather than silently dropped): " +
-        std::to_string(levelEvents) + " volume/envelope level event(s), " +
+        "nes projection: " + std::to_string(levelEvents) +
+        " APU level event(s) projected as the hub's Volume lane (the driver's own 0..15 envelope nibble, "
+        "value/15); NOT projected in this increment (named rather than silently dropped): " +
         std::to_string(otherControlEvents) + " other control event(s), " + std::to_string(pitchSlides) +
-        " pitch-slide event(s); the hub has no 2A03 level/duty lane and the landed slide is relative to its "
+        " pitch-slide event(s); the hub has no 2A03 duty lane and the landed slide is relative to its "
         "note");
   }
   return result;

@@ -58,12 +58,20 @@ class NesApuRenderer final : public Renderer {
     std::int32_t endTick = 0;
     int track = -1;
     double velocity = 1.0;
+    // THE DRIVER'S LEVEL LANE (projectNesSequence's `Volume` points, 0..1). The 2A03 pulse/noise channels have a
+    // 4-bit constant-volume field, so the level is applied as the song plays; `levelNow` is the level in force
+    // when a note keys on.
+    std::vector<hub::HubControlPoint> levels;
+    std::size_t nextLevel = 0;
+    double levelNow = 1.0;
+    int writtenVolume = -1;  // the nibble last written to this channel's register (-1 = none yet)
   };
 
   [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;
   [[nodiscard]] bool assign(const HubSchedule& schedule, std::string* error);
   void startNote(Channel& channel, const ScheduleNote& note) noexcept;
   void stopChannel(Channel& channel) noexcept;
+  void applyVolume(Channel& channel) noexcept;
 
   unsigned sampleRate_ = chip::NesApu::kNativeSampleRate;
   chip::NesApu apu_;

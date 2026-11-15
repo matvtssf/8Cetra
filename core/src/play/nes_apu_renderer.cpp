@@ -56,6 +56,18 @@ bool NesApuRenderer::assign(const HubSchedule& schedule, std::string* error) {
   notesEnded_ = 0;
   std::size_t melodic = 0;
   bool noiseUsed = false;
+  const auto takeLevels = [](Channel& channel, const ScheduleTrack& track) {
+    // THE LEVEL LANE IS THE DRIVER'S OWN ENVELOPE (projectNesSequence projects the 0..15 nibble as value/15).
+    // Until this existed the renderer wrote one constant volume per note, so every NES note was flat for its
+    // whole gate.
+    for (const hub::HubControlPoint& control : track.controls) {
+      if (control.param == hub::HubLevelParam::Volume) channel.levels.push_back(control);
+    }
+    std::stable_sort(channel.levels.begin(), channel.levels.end(),
+                     [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) {
+                       return a.tick < b.tick;
+                     });
+  };
   for (const ScheduleTrack& track : schedule.tracks) {
     if (track.percussion) {
       if (noiseUsed) {
@@ -69,6 +81,7 @@ bool NesApuRenderer::assign(const HubSchedule& schedule, std::string* error) {
       Channel& channel = channels_[3];
       channel.track = track.id;
       channel.notes = track.notes;
+      takeLevels(channel, track);
       continue;
     }
     if (melodic >= 3) {
@@ -81,7 +94,16 @@ bool NesApuRenderer::assign(const HubSchedule& schedule, std::string* error) {
     Channel& channel = channels_[melodic];
     channel.track = track.id;
     channel.notes = track.notes;
+    takeLevels(channel, track);
     ++melodic;
+  }
+  std::size_t levelPoints = 0;
+  for (const Channel& channel : channels_) levelPoints += channel.levels.size();
+  if (levelPoints > 0) {
+    report_.push_back("nes: " + std::to_string(levelPoints) +
+                      " level point(s) applied to the 2A03 constant-volume nibble as the song plays "
+                      "(the driver's own envelope); the triangle has no volume register, so its lane is "
+                      "named, not applied");
   }
   for (Channel& channel : channels_) {
     std::stable_sort(channel.notes.begin(), channel.notes.end(),
@@ -130,7 +152,8 @@ void NesApuRenderer::releaseAll() noexcept {
 }
 
 void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexcept {
-  const std::uint8_t volume = constantVolumeFor(note.velocity);
+  const std::uint8_t volume = constantVolumeFor(note.velocity * channel.levelNow);
+  channel.writtenVolume = volume;
   switch (channel.kind) {
     case VoiceKind::Pulse1:
     case VoiceKind::Pulse2: {
@@ -161,6 +184,29 @@ void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexc
   channel.endTick = note.startTick + std::max<std::int32_t>(1, note.durationTicks);
   channel.velocity = note.velocity;
   ++notesStarted_;
+}
+
+void NesApuRenderer::applyVolume(Channel& channel) noexcept {
+  // THE 2A03'S CONSTANT-VOLUME FIELD, updated mid-note with the driver's own envelope level. Pulse 1/2 carry it
+  // in $4000/$4004 bits 3-0 and the noise channel in $400C bits 3-0, alongside the same duty/envelope-mode bits
+  // startNote writes; the TRIANGLE has no volume register at all (a driver controls it with $4011 and the
+  // length/linear counters), so its lane is named in the report instead of being faked here.
+  const std::uint8_t volume = constantVolumeFor(channel.velocity * channel.levelNow);
+  if (volume == channel.writtenVolume) return;
+  channel.writtenVolume = static_cast<int>(volume);
+  switch (channel.kind) {
+    case VoiceKind::Pulse1:
+      apu_.writeRegister(0x4000, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
+      break;
+    case VoiceKind::Pulse2:
+      apu_.writeRegister(0x4004, static_cast<std::uint8_t>(0x80 | 0x10 | volume));
+      break;
+    case VoiceKind::Noise:
+      apu_.writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
+      break;
+    case VoiceKind::Triangle:
+      break;  // no volume register: named above
+  }
 }
 
 void NesApuRenderer::stopChannel(Channel& channel) noexcept {
@@ -228,6 +274,13 @@ std::int32_t NesApuRenderer::lengthTicks() const noexcept { return schedule_.len
 void NesApuRenderer::render(float* left, float* right, std::size_t frames) noexcept {
   const std::int32_t blockEndTick = tickAtFrame(renderedFrames_ + frames);
   for (Channel& channel : channels_) {
+    // THE LEVEL LANE, ADVANCED BEFORE THE NOTES: a note keys on with the level its own tick holds.
+    while (channel.nextLevel < channel.levels.size() &&
+           channel.levels[channel.nextLevel].tick <= blockEndTick) {
+      channel.levelNow = std::clamp(channel.levels[channel.nextLevel].value, 0.0, 1.0);
+      ++channel.nextLevel;
+      if (channel.active) applyVolume(channel);
+    }
     if (channel.active && blockEndTick >= channel.endTick) stopChannel(channel);
     while (channel.next < channel.notes.size()) {
       const ScheduleNote& note = channel.notes[channel.next];
