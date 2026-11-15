@@ -211,14 +211,24 @@ class Decoder {
     }
     sequence_.trackMask = mask;
     if (at + 2 > payload_.size()) return fail(Code::CorruptHeader, "RSEQ preamble is truncated", at);
-    if (payload_[at] != kOpTimebase) {
+    // TWO MEASURED PREAMBLE FORMS: most documents start with `0xB0 timebase`, but the FF4 Wii corpus
+    // (docs/197) has documents whose data payload starts directly with the `0x88` track table and carries
+    // no timebase command. JAudio's default is 96 ticks per quarter; use it and keep parsing the table.
+    if (payload_[at] == kOpTimebase) {
+      sequence_.timebase = payload_[at + 1];
+      if (sequence_.timebase == 0) return fail(Code::CorruptHeader, "RSEQ timebase is zero", at + 1);
+      at += 2;
+    } else if (payload_[at] == kOpOpenTrack) {
+      sequence_.timebase = 96;
+    } else if ((mask & 1u) != 0) {
+      // THE THIRD MEASURED FORM: no timebase and no track table; track 0's stream starts here.
+      sequence_.timebase = 96;
+    } else {
       return fail(Code::CorruptHeader,
-                  "RSEQ preamble does not start with the timebase command 0xB0 (found " + hexByte(payload_[at]) + ")",
+                  "RSEQ preamble does not start with the timebase command 0xB0 or an openTrack 0x88 (found " +
+                      hexByte(payload_[at]) + ")",
                   at);
     }
-    sequence_.timebase = payload_[at + 1];
-    if (sequence_.timebase == 0) return fail(Code::CorruptHeader, "RSEQ timebase is zero", at + 1);
-    at += 2;
     std::vector<TrackStart> table;
     while (at < payload_.size() && payload_[at] == kOpOpenTrack) {
       if (at + 5 > payload_.size()) return fail(Code::CorruptHeader, "RSEQ track table entry is truncated", at);
@@ -233,15 +243,18 @@ class Decoder {
       table.push_back(entry);
       at += 5;
     }
-    if ((mask & 1u) == 0) return fail(Code::CorruptHeader, "RSEQ track mask does not include track 0", 0);
-    if (popcount16(mask) != static_cast<int>(1 + table.size())) {
+    if (popcount16(mask) != static_cast<int>(table.size()) + ((mask & 1u) != 0 ? 1 : 0)) {
       return fail(Code::CorruptHeader,
                   "RSEQ track mask popcount " + std::to_string(popcount16(mask)) + " does not match " +
-                      std::to_string(1 + table.size()) + " tracks",
+                      std::to_string(table.size() + ((mask & 1u) != 0 ? 1 : 0)) + " tracks",
                   0);
     }
-    // Track 0's stream starts where the table ends; the other tracks start at their table offsets.
-    pending_.push_back(TrackStart{.id = 0, .offset = static_cast<std::uint32_t>(at), .tick = 0});
+    // TRACK 0 IS OPTIONAL (FF4 Wii's timebase-less form opens every track from the table and gives the mask
+    // no bit 0). When it is present, its stream starts where the table ends; the other tracks start at their
+    // table offsets.
+    if ((mask & 1u) != 0) {
+      pending_.push_back(TrackStart{.id = 0, .offset = static_cast<std::uint32_t>(at), .tick = 0});
+    }
     for (const TrackStart& entry : table) {
       if (entry.offset >= payload_.size()) {
         return fail(Code::TrackOutOfRange, "RSEQ track " + std::to_string(entry.id) + " starts outside the payload",
@@ -458,6 +471,10 @@ class Decoder {
         {0xC5, "u8; operands 2..24 (role not established)"},
         {0xC7, "u8; 0x00 in every occurrence (the BRSAR has a single RBNK, so a bank select would read 0 here; role not established)"},
         {0xCA, "u8; operands 0..127 (role not established)"},
+        {0xD0, "ADSR attack (u8)"},
+        {0xD1, "ADSR decay (u8)"},
+        {0xD2, "ADSR sustain (u8)"},
+        {0xD3, "ADSR release (u8)"},
         {0xD5, "u8; operands 0..127 (expression-shaped; role not established)"},
     };
     for (const Role& role : kRoles) {
@@ -496,12 +513,26 @@ std::uint8_t operandCount(std::uint8_t opcode) noexcept {
     case 0xC5: return 1;
     case 0xC7: return 1;
     case 0xCA: return 1;
+    case 0xA1: return 0;  // variable prefix: the next command follows (FF4 Wii); no operand of its own
+    case 0xD0: return 1;  // ADSR attack
+    case 0xD1: return 1;  // ADSR decay
+    case 0xD2: return 1;  // ADSR sustain
+    case 0xD3: return 1;  // ADSR release
     case 0xD5: return 1;
+    case 0xFC: return 0;  // loop end marker (FF4 Wii)
     case 0xE1: return 2;  // tempo u16 big-endian BPM
+    case 0xF0: return 4;  // extended command: subcommand u8 + three argument bytes (BrawlLib MML_EX_COMMAND)
     case 0xFD: return 0;  // return
     case 0xFF: return 0;  // fin
+    // THE 0xB0/0xC0/0xD0 FAMILIES ALL TAKE ONE u8, and the 0xE0 family two bytes (mrst's RSEQ reader:
+    // status 0xB0/0xC0/0xD0 -> U8, 0xE0 -> S16). FF4 Wii's sequences use commands this decoder had not
+    // listed (C6 priority, D0-D3 ADSR, ...); treating the whole measured family uniformly lets the FF4 set
+    // decode instead of failing at its first unlisted parameter command.
     case 0x80: return kVariableOperands;  // rest: a tick VLQ follows
-    default: return opcode < 0x80 ? kVariableOperands : kUnobserved;
+    default:
+      if (opcode >= 0xB0 && opcode <= 0xDF) return 1;
+      if (opcode >= 0xE0 && opcode <= 0xEF) return 2;
+      return opcode < 0x80 ? kVariableOperands : kUnobserved;
   }
 }
 
@@ -520,8 +551,15 @@ std::string_view opcodeName(std::uint8_t opcode) noexcept {
     case 0xC5: return "param-C5";
     case 0xC7: return "param-C7";
     case 0xCA: return "param-CA";
+    case 0xA1: return "variable";
+    case 0xD0: return "attack";
+    case 0xD1: return "decay";
+    case 0xD2: return "sustain";
+    case 0xD3: return "release";
     case 0xD5: return "param-D5";
+    case 0xFC: return "loopEnd";
     case 0xE1: return "tempo";
+    case 0xF0: return "extended";
     case 0xFD: return "return";
     case 0xFF: return "fin";
     default: return "unknown";

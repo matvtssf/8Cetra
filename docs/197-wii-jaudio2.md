@@ -170,3 +170,30 @@ The `.app` folder route now works from **Open Folder** (the detector used to req
 the Songs tab has a GC/Wii catalogue so its Preview button has rows. The preview builds a `GcDspRenderer` from
 the WJ2S set's BRSAR and the same 72 PCM samples the sequencer plays; `--preview-song 0` reports `playing` and
 feeds the VU strip. Opening the parent of the extraction also finds the nested `.app` folder.
+
+
+### FF4 Wii: the second RSEQ dialect (2026-11-14, user: "C:\...\gc\ff4_wii\ff4 ... detected sequences aren't previewing or opening ... any reason why?")
+
+The FF4 Wii extraction (75 RSEQ documents, one RBNK with **76 programs / 459 waves**) is a legal JAudio2 BRSAR
+but a different RSEQ dialect from MM9. The first error was `unobserved RSEQ command 0xD0 on track 1`; after each
+command was added the next one appeared, so the decoder now supports the measured family layout rather than a
+per-corpus list:
+
+- **0xB0/0xC0/0xD0 families take one u8; 0xE0 takes two** (mrst/BrawlLib's RSEQ reader). This covers FF4's
+  `C6` priority, `D0–D3` ADSR, `D5`, `E3` sweep, etc. The names are recorded; roles not projected are named.
+- **0xA1 variable prefix**: skipped as a prefix; the following command is decoded normally. FF4's
+  `A1 D5 00` (volume2 from variable 0) therefore keeps its command stream aligned. **0xF0 extended command**
+  consumes its subcommand plus three argument bytes; **0xFC loop-end marker** has no operands.
+- **Two more preamble forms**: FF4 documents can omit `0xB0` and start directly with the `0x88` track table, or
+  start directly with track 0's command stream and no table. Both use JAudio's default **96** ticks per quarter.
+  A mask with no bit 0 (all tracks opened from the table) is accepted; MM9's track-0 form is unchanged.
+
+Measured: all **75/75 documents decode and import**; the first document has 728 notes over 11 tracks and 459
+native PCM samples. `--gc-set` opens it, and `--preview-song N` reports `playing` through the same
+`GcDspRenderer`. The `mm9_rseq` public-table checks now pin C6/D0–D3/A1/F0/FC widths. Named limits: ADSR/priority/
+extended-command roles are decoded and named but not projected; the A1 variable indirection is ignored (the
+command's literal operand is used).
+
+The earlier "no music / no preview" symptoms had two independent causes, both fixed: the Songs tab had no GC
+catalogue (`SongListPane::Mode::Gc`, so its Preview button had no rows), and `previewPlaySong` refused GC rows
+instead of building the native engine.

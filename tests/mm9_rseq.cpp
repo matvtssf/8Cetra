@@ -713,6 +713,16 @@ void checkStream() {
     CHECK(operandCount(0x8A) == 3);
     CHECK(operandCount(0xB0) == 1);
     CHECK(operandCount(0xE1) == 2);
+    CHECK(operandCount(0xC6) == 1);
+    CHECK(operandCount(0xD0) == 1);
+    CHECK(operandCount(0xD1) == 1);
+    CHECK(operandCount(0xD2) == 1);
+    CHECK(operandCount(0xD3) == 1);
+    CHECK(operandCount(0xA1) == 0);
+    CHECK(operandCount(0xF0) == 4);
+    CHECK(operandCount(0xFC) == 0);
+    CHECK(opcodeName(0xD0) == "attack");
+    CHECK(opcodeName(0xF0) == "extended");
     CHECK(operandCount(0xFD) == 0);
     CHECK(operandCount(0xFF) == 0);
     CHECK(operandCount(0x80) == 0xFE);
