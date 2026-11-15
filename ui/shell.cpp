@@ -21815,6 +21815,34 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
     }
     return false;
   }
+  // A STREAM ROW (2026-11-15): rows past the sequences are the set's AudioRes/Stream/*.ast files. They are not
+  // documents the GC driver can import, so decode the AST and start the same preview engine the dialog's accept
+  // path uses.
+  const auto streamSet = akseq::codec::gc::parseSetImage(gcSetBytes_);
+  if (streamSet.ok() && songIndex >= static_cast<int>(streamSet.value.sequences.size())) {
+    const std::size_t streamIndex = static_cast<std::size_t>(songIndex) - streamSet.value.sequences.size();
+    if (streamIndex >= streamSet.value.streams.size()) {
+      if (error != nullptr) *error = QStringLiteral("the stream row is out of range");
+      return false;
+    }
+    const auto& stream = streamSet.value.streams[streamIndex];
+    const auto decoded = akseq::codec::gc::decodeGcStream(stream.bytes);
+    if (!decoded.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(decoded.error.detail);
+      return false;
+    }
+    auto song = akseq::play::buildGcStreamSong(decoded.value, stream.name);
+    playback_.setGcDocumentKey("stream:" + stream.name);
+    auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
+    const std::string label =
+        "GC stream preview (" + std::to_string(decoded.value.info.totalSamples) + " frames)";
+    if (!startGcPreviewEngine(song.schedule, std::move(native), label, playback_.audioSampleRate())) {
+      if (error != nullptr) *error = QString::fromStdString(previewRendererRefusal_);
+      return false;
+    }
+    gcActiveSongIndex_ = songIndex;
+    return true;
+  }
   const akseq::driver::InputDriver* gcDriver = nullptr;
   for (const akseq::driver::InputDriver* driver : akseq::driver::inputDrivers()) {
     if (driver->id() == "gc") gcDriver = driver;

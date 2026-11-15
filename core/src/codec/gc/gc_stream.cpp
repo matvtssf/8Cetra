@@ -28,8 +28,14 @@ Error fail(Code code, std::string detail, std::size_t offset = 0) {
   return Error{.code = code, .detail = std::move(detail), .offset = offset};
 }
 
-// The SNES BRR coefficient table, scaled by 1/64 in the prediction (`>> 6`).
-constexpr std::array<std::array<int, 2>, 4> kBrrCoef = {{{0, 0}, {60, 0}, {115, -52}, {98, -55}}};
+// AFC (the GameCube's 9-byte-block ADPCM used by AST format 0), from the vgmstream reference decoder:
+// header high nibble = scale exponent (1 << n), low nibble = coefficient index; 16 signed nibbles per frame,
+// high nibble first. The predictor history is carried in the BLCK header per channel.
+constexpr std::array<std::array<int, 2>, 16> kAfcCoefs = {{
+    {0, 0},        {2048, 0},      {0, 2048},     {1024, 1024},  {4096, -2048}, {3584, -1536},
+    {3072, -1024}, {4608, -2560},  {4200, -2248}, {4800, -2300}, {5120, -3072}, {2048, -2048},
+    {1024, -1024}, {-1024, 1024},  {-1024, 0},    {-2048, 0},
+}};
 
 }  // namespace
 
@@ -97,22 +103,25 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
         blockDecoded = std::min(blockDecoded, count);
         continue;
       }
-      // BRR ADPCM: 9-byte blocks of 16 samples (range in the high nibble, filter in bits 3..2).
+      // AFC ADPCM: 9-byte frames of 16 samples. Header high nibble = scale exponent, low nibble = coefficient
+      // index (the 16-entry AFC table); `((nibble*scale) << 11 + c1*h1 + c2*h2) >> 11`, high nibble first.
       std::size_t produced = 0;
       for (std::size_t at = 0; at + 9 <= blockSize && produced < blockFrames; at += 9) {
         const std::uint8_t header = bytes[base + at];
-        const int range = header >> 4;
-        const int filter = (header >> 2) & 3;
-        const auto [c0, c1] = kBrrCoef[static_cast<std::size_t>(filter)];
+        const int scale = 1 << ((header >> 4) & 0x0F);
+        const int index = header & 0x0F;
+        const auto [c0, c1] = kAfcCoefs[static_cast<std::size_t>(index)];
         for (int nibbleIndex = 0; nibbleIndex < 16 && produced < blockFrames; ++nibbleIndex) {
           const std::uint8_t byte = bytes[base + at + 1 + nibbleIndex / 2];
           int nibble = (nibbleIndex % 2 == 0) ? (byte >> 4) : (byte & 0x0F);
           if (nibble >= 8) nibble -= 16;
-          const int value = (nibble << 12) >> range;
-          const int predicted = (c0 * hist1[channel] + c1 * hist2[channel]) >> 6;
-          int sample = std::clamp(value + predicted, -32768, 32767);
+          std::int64_t sample = (static_cast<std::int64_t>(nibble) * scale) << 11;
+          sample = (sample + static_cast<std::int64_t>(c0) * hist1[channel] +
+                    static_cast<std::int64_t>(c1) * hist2[channel]) >>
+                   11;
+          sample = std::clamp<std::int64_t>(sample, -32768, 32767);
           hist2[channel] = hist1[channel];
-          hist1[channel] = sample;
+          hist1[channel] = static_cast<std::int32_t>(sample);
           pcm.push_back(static_cast<float>(sample) / 32768.0F);
           ++produced;
         }

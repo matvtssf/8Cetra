@@ -3,10 +3,11 @@
 // THE FORMAT. An AST is a 0x40-byte `STRM` header followed by `BLCK` chunks. Each BLCK holds one slice of every
 // channel: `BLCK`, a u32 data size PER CHANNEL, six per-channel ADPCM history pairs (last, penult) at +0x08..+0x1F,
 // then the channel data at +0x20: channel 0's bytes, channel 1's bytes, and so on. The ADPCM payload is a sequence
-// of 9-byte BRR blocks (1 header byte + 8 data bytes = 16 nibbles): header bits 7..4 range, bits 3..2 filter,
-// decoded against the SNES BRR coefficient table. This was measured on `room_vol2.ast`: 10080 bytes per channel
-// divide into 1120 blocks of 9, and 1120 x 16 x 155 blocks matches the header's 2,776,096 samples (8-byte DSP
-// frames fall ~42k short).
+// of 9-byte AFC frames (1 header byte + 8 data bytes = 16 nibbles): the header's high nibble is a scale exponent
+// and the low nibble selects one of 16 predictor coefficient pairs (the GameCube AFC table), decoded as
+// `((nibble * scale) << 11 + c1*hist1 + c2*hist2) >> 11` with the frame's histories carried per channel. This was
+// measured on `room_vol2.ast`: 10080 bytes per channel divide into 1120 frames of 9, and 1120 x 16 x 155 blocks
+// matches the header's 2,776,096 samples.
 //
 // PCM16 streams (format 1) are decoded as interleaved s16; the AST corpus examined so far uses format 0.
 //

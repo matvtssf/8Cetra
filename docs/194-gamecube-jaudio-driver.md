@@ -1705,3 +1705,18 @@ AST (`decodeGcStream`), builds the two-track pseudo-song (`buildGcStreamSong`) a
 engine the sequences use (per-song key `stream:<file>`). The UI compiled; the final link/package is blocked by a
 running `akseq-qt.exe` (PID 2104) holding `build-ui\ui\akseq-qt.exe`. With the app closed, the Zelda Collection's
 song list will show `Stream: zeldam16.ast` alongside the (now warned-about) `zeldamain.bms`.
+
+### AFC is the stream law (the English Collector's Edition garble, 2026-11-15)
+
+The user's report "stream for the japanese zelda collection sounds good, for english one it's all garbled and
+distorted" was the format-0 path: the Japan disc's `zeldam16.ast` is **PCM16**, while the English Collector's
+Edition's `64zelda_gc.ast` is **format 0 (ADPCM)**. The decoder had applied the SNES BRR law; AST format 0 is
+**AFC** (9-byte frames, header high nibble = scale exponent, low nibble = one of 16 coefficient pairs):
+`sample = ((nibble*scale) << 11 + c1*hist1 + c2*hist2) >> 11`, high nibble first (vgmstream's `afc_decoder.c`).
+Fixed in `gc_stream.cpp`; the BLCK per-channel histories are the frame histories.
+
+Verified: the AFC-decoded `64zelda_gc.ast` correlates **0.901** in mean chroma with the trusted PCM16 Japanese
+`zeldam16.ast` (the same theme), where the BRR decode did not; the English stream clips 1.3% of samples at full
+scale (a hot master; the engine's 0.18 master attenuates it). Both discs' stream rows now load in the packaged app
+(`gc-set ... --gc-song 1` -> "song 1 of 2", exit 0): Japan PCM16 and English AFC. Package
+`dist/8Cetra-baf22e3e-win64.zip`, SHA256 `BC9B4E93A158B471E348223D79D945F3116587EBA75F45C938C5A57CC1FE0F6B`.
