@@ -1471,3 +1471,23 @@ indoor.bms reports 292 notes over 10 tracks, `loop projected: ticks 430..19630`,
 but not sounded; the Wii Shop `--play` reads `playing=1 0.00s/58.02s`. This package carries the voice-pool fix
 (every configured voice renders; kakariko RMS -26.1 -> -19.2 dB, peak 0.250 -> 0.842) plus the loop, key-region,
 mono-music and Sample/Instrument preview fixes. `verify_area`: 26/26 tests passed.
+
+### Round 5: the stream codec, and why the last 9.4 dB is not the sequence (2026-11-15)
+
+**The AST stream codec is 9-byte BRR blocks, not 8-byte DSP frames.** The BLCK data size (10080) divides by 9
+exactly; 1120 blocks x 16 samples x 155 blocks = 2,776,112 against the STRM header's 2,776,096 samples, while
+8-byte frames fall ~42,000 short. Decoding `room_vol2.ast` with the SNES BRR filter table gives 62.95 s of
+low-dominant audio (sub -8.1 / low -5.6 / mid -5.3 / high -13.2 dB, centroid 777 Hz). That decoder is
+`scratch/gc/brr_decode.py`; it is a research tool, not yet shipped.
+
+**The room tone is not proven to be in the house cue.** Its envelope correlation with the capture is 0.15 and its
+low-band PSD correlation is 0.02 (the cue's own low shape does not match ours either), so adding stream playback
+would be guessing at the association. The density gap is left as an unmodeled game layer for now.
+
+**The stand-in reverb cannot close the gap either.** AUX send sweep against the cue (RMS -26.7 dB, peak 0.357):
+send 1 -> -36.1 dB, send 2 -> -35.9, send 5 -> -35.2, send 20 -> -18.7 with peak 1.0 (clipping). The game's
++9.4 dB at equal peak is not reachable by the room return.
+
+The sequence decode itself is complete and verified: loop back-edge, key-region law, mono music, the full voice
+pool, 292 indoor notes resolved, live JAS positions walking our command starts, 26/26 verify_area. What remains is
+an unmodeled playback layer, not a note/instrument/pan decode error; the goal stays open for it.
