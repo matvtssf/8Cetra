@@ -78,6 +78,10 @@ class InstrumentPanel : public QWidget {
   // unsaved marker, so both entry points leave the pane in the same consistent state.
   void setSourceModel(const akseq::config::InstrumentModel& model,
                       const QString& headingNote = QString());
+  // THE DECODED SOURCE PCM for the Samples tab (GC/Wii): the model names the rows, this supplies the waveform
+  // and the audition bytes. `setSourceModel` alone leaves the pane on the AkaoBank decode path, which has no
+  // bank for a GC/Wii import.
+  void setNativeSamples(std::vector<SampleViewPane::NativeSample> samples);
   // WHICH DRIVER THIS BUILD PLAYS, as a fact from the shell: called on song load and on driver change.
   // It is shown in the EFFECT DESTINATIONS modal's OUTPUT DRIVER line and used as that dialog's default
   // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to

@@ -3484,6 +3484,10 @@ void MainWindow::buildUi() {
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
   connect(instruments_, &InstrumentPanel::auditionRequested, this,
           [this](int sampleId, int key, int velocity, const std::array<std::uint8_t, 8>& adsr) {
+            if (!nativeSamples_.empty() && driverId_ == "gc") {
+              auditionNativeSample(sampleId, key, velocity);
+              return;
+            }
             const int track = selectedTrack();
             const TrackAuditionState st = auditionStateForTrack(track);
             playback_.playAuditionForSample(sampleId, key, velocity, adsr, st.reverbType, st.volume, st.pan);
@@ -21809,6 +21813,27 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
     instrumentModel_ = *importedInstrumentModel_;
   }
+  // SOURCE PCM FOR THE SAMPLES TAB and its audition. The model rows use the sample ids 0..N-1; the native
+  // material is in the same source order. Without this the list was populated but clicking a row asked the
+  // (null) AkaoBank path for a waveform and played nothing.
+  nativeSamples_.clear();
+  if (imported.gcNativeMaterial != nullptr && importedInstrumentModel_ != nullptr) {
+    const std::size_t count = std::min(imported.gcNativeMaterial->samples.size(),
+                                       importedInstrumentModel_->samples.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      const akseq::play::GcNativeSample& native = imported.gcNativeMaterial->samples[i];
+      SampleViewPane::NativeSample sample;
+      sample.id = importedInstrumentModel_->samples[i].id;
+      sample.samples = native.pcm;
+      sample.loopStart = static_cast<int>(native.loopStart);
+      sample.loopEnd = static_cast<int>(native.loopEnd);
+      sample.loopRepeats = native.looped;
+      sample.rootKey = native.rootKey;
+      sample.sampleRate = static_cast<int>(native.sampleRate);
+      nativeSamples_.push_back(std::move(sample));
+    }
+  }
+  if (instruments_ != nullptr) instruments_->setNativeSamples(nativeSamples_);
   playback_.setNoteVelocities(velocities_);
   undo_.reset(seq_, *velocities_);
   isNewSong_ = false;
@@ -32897,6 +32922,69 @@ void MainWindow::applyInstrumentPaneModel() {
     return;
   }
   instruments_->setBank(playback_.bank(), instrumentNames_);
+}
+
+void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {
+  const auto found = std::find_if(nativeSamples_.begin(), nativeSamples_.end(),
+                                  [sampleId](const SampleViewPane::NativeSample& sample) {
+                                    return sample.id == sampleId;
+                                  });
+  if (found == nativeSamples_.end() || found->samples.empty()) return;
+  auto material = std::make_shared<akseq::play::GcNativeMaterial>();
+  akseq::play::GcNativeSample native;
+  native.id = "audition";
+  native.pcm = found->samples;
+  native.looped = found->loopRepeats && found->samples.size() > 1;
+  native.loopStart = found->loopStart >= 0 ? static_cast<std::size_t>(found->loopStart) : 0;
+  native.loopEnd = found->loopEnd > 0 ? static_cast<std::size_t>(found->loopEnd) : found->samples.size();
+  native.sampleRate = found->sampleRate;
+  native.rootKey = found->rootKey;
+  material->samples.push_back(std::move(native));
+
+  akseq::hub::HubScore score;
+  score.timing.ticksPerQuarter = 96;
+  score.timing.tempoMap.push_back({0, 120.0});
+  score.timing.meterMap.push_back({0, 4, 4});
+  score.timing.lengthTicks = 192;
+  akseq::hub::HubSample sample;
+  sample.id = "audition";
+  sample.name = "audition";
+  sample.encoding = "gc_adpcm4";
+  sample.sampleRate = static_cast<std::uint32_t>(found->sampleRate);
+  sample.rootKey = found->rootKey;
+  score.samples.push_back(std::move(sample));
+  akseq::hub::HubInstrument instrument;
+  instrument.id = "audition";
+  instrument.name = "audition";
+  akseq::hub::HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "audition";
+  instrument.regions.push_back(std::move(region));
+  score.instruments.push_back(std::move(instrument));
+  akseq::hub::HubTrack track;
+  track.id = 0;
+  akseq::hub::HubProgramChange program;
+  program.program = 0;
+  program.instrumentId = "audition";
+  track.programs.push_back(std::move(program));
+  akseq::hub::HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 192;
+  note.pitch = static_cast<double>(key);
+  note.velocity = std::clamp(static_cast<double>(velocity) / 127.0, 0.0, 1.0);
+  track.notes.push_back(std::move(note));
+  track.endTick = 192;
+  score.tracks.push_back(std::move(track));
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(score);
+  akseq::play::GcDspEngineConfig config;
+  config.sampleRate = playback_.audioSampleRate();
+  config.maxVoices = 8;
+  config.material = std::move(material);
+  auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
+  std::string error;
+  if (!renderer->configureFromPlan(plan, &error)) return;
+  playback_.playSandboxRenderer(std::move(renderer), "GC/Wii source sample", playback_.audioSampleRate(), 120.0);
 }
 
 void MainWindow::syncInstrumentPanelBank() {

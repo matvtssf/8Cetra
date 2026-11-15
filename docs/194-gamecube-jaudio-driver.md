@@ -667,3 +667,34 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
 - Still named, not fixed in this package: JAS bank oscillator/envelope and Pmap pitch/volume multipliers; the
   Samples tab waveform needs an AkaoBank (the list and source names are present). Those are the remaining
   causes to measure for the attack/clobber report.
+
+
+### Source PCM waveforms/auditions and the bend scale (2026-11-14, user: "there's no waveforms in the sample view ... preview ... no sound ... pitch wheel commands ... flat")
+
+- **The Samples tab now has source PCM.** The GC/Wii import's `GcNativeMaterial` is handed to the sample view by
+  model sample id (the same order the driver's source model uses). The waveform, loop marker, sample rate and
+  root key come from the decoded GC/Wii sample, not from an AkaoBank. Measured: RWAR_000#156 is 76,748 samples
+  at 44,100 Hz, root 29, loop 72,736..76,748; the pane reports `samples=76748 hasWaveform=1`.
+- **Sample audition** builds a one-note `GcDspRenderer` plan over the selected decoded sample (its PCM, loop,
+  root key and rate) and plays it in the sandbox renderer. It no longer calls the AkaoBank audition with a null
+  bank, which is why the preview was silent.
+- **Bend scale:** JaiSeqX initializes a track's bend range (`TrackRegisters[7]`) to **12** semitones. The
+  importer had assumed 2, making kakariko's `0x0555`/`0xFAAB` B9 bends only +/-0.33 semitone - effectively
+  flat. The default is now 12, so those commands are +/-2 semitones and the Pitch page's integer lane has a
+  value to draw.
+- **The engine applies the slide lane** (see 3c62d031): absolute hub `endPitch` becomes a semitone delta from
+  the track's last note and is applied to every sounding voice. The display lane and the audible path now use
+  the same projected slide.
+
+### Why the sound is still dry, and the attack/clobber caveat
+
+`AkaoBank` is an internal, historically named sample-bank container (the AKAO/PS1 articulation bank). GC/Wii do
+not use the AKAO driver; their source PCM is carried as `GcNativeMaterial`, and the source instrument/sample
+model is `InstrumentModel`. The name is internal only; the UI says "GameCube / Wii source bank".
+
+The GC AX DSP has **no dedicated reverb unit**: it has AUX A/B buses. The game's CPU runs an effect (AXFX or its
+JAudio2 FX send) over those buses. JAudio2 sequences can carry FX-send commands, and our importer does not
+project them; `GcDspRenderer` is documented as DRY. A matching reverb therefore needs the game's FX parameters,
+not a generic reverb guessed here. The bank's oscillator/envelope tables and Pmap pitch/volume multipliers are
+also still unprojected; those are the remaining causes of the attack/clobber report, and they are the next
+measurement.

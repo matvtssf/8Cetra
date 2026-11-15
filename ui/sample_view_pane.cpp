@@ -431,6 +431,11 @@ void SampleViewPane::setBank(const akseq::play::AkaoBank* bank) {
   clear();
 }
 
+void SampleViewPane::setNativeSamples(std::vector<NativeSample> samples) {
+  nativeSamples_ = std::move(samples);
+  if (articulationId_ >= 0) setArticulation(articulationId_);
+}
+
 void SampleViewPane::clear() {
   samples_.clear();
   loopStart_ = loopEnd_ = -1;
@@ -481,6 +486,30 @@ void SampleViewPane::rebuild() {
   loopRepeats_ = false;
   sampleStartAddr_ = sampleEndAddr_ = 0;
   emptyReason_.clear();
+
+  // GC/WII SOURCE PCM FIRST. These samples are decoded PCM, not PSX ADPCM blocks; there is no AkaoBank to
+  // parse, which is why the Samples tab used to show 459 names beside "no bank parsed".
+  for (const NativeSample& native : nativeSamples_) {
+    if (native.id != articulationId_) continue;
+    samples_ = native.samples;
+    loopStart_ = native.loopStart;
+    loopEnd_ = native.loopEnd >= 0 ? native.loopEnd : static_cast<int>(samples_.size());
+    loopRepeats_ = native.loopRepeats;
+    sampleStartAddr_ = 0;
+    sampleEndAddr_ = static_cast<std::uint32_t>(samples_.size() * 2);
+    title_->setText(QStringLiteral("  %1  %2 Hz  root %3")
+                        .arg(QString::fromStdString(akseq::loc::tr("instrument.sample")))
+                        .arg(native.sampleRate)
+                        .arg(native.rootKey));
+    metadataHardware_ = QStringLiteral("%1 Hz · root key %2 · %3 sample(s) · %4")
+                            .arg(native.sampleRate)
+                            .arg(native.rootKey)
+                            .arg(samples_.size())
+                            .arg(loopRepeats_ ? QStringLiteral("looped") : QStringLiteral("one-shot"));
+    updateMetadata();
+    setLoopStartBlock(loopStart_ >= 0 ? loopStart_ : 0, loopRepeats_);
+    return;
+  }
 
   if (bank_ == nullptr || bank_->empty()) {
     emptyReason_ = QStringLiteral("no bank parsed");

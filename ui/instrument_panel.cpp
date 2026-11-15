@@ -806,6 +806,10 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
   updateSummary();
 }
 
+void InstrumentPanel::setNativeSamples(std::vector<SampleViewPane::NativeSample> samples) {
+  if (sampleView_ != nullptr) sampleView_->setNativeSamples(std::move(samples));
+}
+
 void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   if (jsonText.empty()) {
     jsonStatus_ = QStringLiteral("(no file)");

@@ -261,7 +261,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   };
   std::vector<MappedEffect> mappedEffects;
   for (auto& [id, track] : tracks) {
-    double bendRange = 2.0;
+    double bendRange = 12.0;  // JaiSeqX's TrackRegisters[7] default (semitones per full bend)
     for (const GcBmsCommand& command : sequence.commands) {
       if (command.track != id) continue;
       const auto pitchAt = [&]() {

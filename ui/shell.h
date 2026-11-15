@@ -1955,6 +1955,9 @@ class MainWindow : public QMainWindow {
   // Push the loaded import's own instrument/sample model into the pane when it has one (GC/Wii, N64, IT);
   // otherwise build the bank-derived model. Centralised so a later refresh cannot put the FF7 catalogue back.
   void applyInstrumentPaneModel();
+  // Decoded source PCM for the GC/Wii Samples tab and its audition; empty for every other family.
+  std::vector<SampleViewPane::NativeSample> nativeSamples_;
+  void auditionNativeSample(int sampleId, int key, int velocity);
   [[nodiscard]] bool startGcPreviewEngine(const akseq::play::HubSchedule& plan,
                                           std::shared_ptr<const akseq::play::GcNativeMaterial> material,
                                           const std::string& label, unsigned sampleRate);

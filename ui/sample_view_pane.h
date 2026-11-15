@@ -49,6 +49,19 @@ class SampleViewPane : public QWidget {
   // may not keep the strings it was built with).
   void retranslate();
   void setBank(const akseq::play::AkaoBank* bank);
+  // SOURCE PCM SAMPLES (GC/Wii): these are decoded PCM, not PSX ADPCM blocks, so the AkaoBank path cannot draw
+  // them. The caller hands the model's sample id, the PCM, and the source loop/root metadata; `setArticulation`
+  // uses this lane whenever the bank is null. Without it the Samples tab listed 459 names and said "no bank".
+  struct NativeSample {
+    int id = -1;
+    std::vector<std::int16_t> samples;
+    int loopStart = -1;
+    int loopEnd = -1;
+    bool loopRepeats = false;
+    int rootKey = 60;
+    int sampleRate = 44100;
+  };
+  void setNativeSamples(std::vector<NativeSample> samples);
 
   // One row of the left column: the sample id and the text to show for it. The TEXT comes from the caller
   // because the names are the MODEL's documentation, not the bank's hardware — this pane holds the bank,
@@ -136,6 +149,7 @@ class SampleViewPane : public QWidget {
 
   Theme theme_ = Theme::dark();
   const akseq::play::AkaoBank* bank_ = nullptr;
+  std::vector<NativeSample> nativeSamples_;
   int articulationId_ = -1;
 
   std::vector<std::int16_t> samples_;
