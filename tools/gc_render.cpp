@@ -86,6 +86,7 @@ int main(int argc, char** argv) {
   unsigned rate = 44100;
   bool dry = false;
   bool room = false;
+  double master = -1.0;
   double auxSend = -1.0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -110,6 +111,8 @@ int main(int argc, char** argv) {
       room = true;
     } else if (arg == "--aux-send") {
       auxSend = std::atof(value().c_str());
+    } else if (arg == "--master") {
+      master = std::atof(value().c_str());
     } else {
       usage();
       return 2;
@@ -229,6 +232,7 @@ int main(int argc, char** argv) {
   config.maxVoices = 320;
   config.material = native;
   config.auxReverb = !dry;
+  if (master >= 0.0) config.masterVolume = master;
   if (auxSend >= 0.0) config.auxSend = auxSend;
   config.auxEffect = room ? akseq::play::GcDspEngineConfig::AuxEffect::Room
                           : akseq::play::GcDspEngineConfig::AuxEffect::Delay;

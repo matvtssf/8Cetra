@@ -244,7 +244,7 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   SdspEngineConfig engineConfig;
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = std::max(1, config_.maxVoices);
-  engineConfig.masterVolume = 0.5;  // the shared output stage's stand-in for MVOL; it saturates at +/-1
+  engineConfig.masterVolume = config_.masterVolume;  // calibrated against the in-game capture; the GC mix clips at 1.0
   engineConfig.weightedAuxSend = true;  // the GC/Wii AUX bus follows each track's source send (register 2)
   engineConfig.samples.reserve(config_.material->samples.size());
   engineConfig.sampleIds.reserve(config_.material->samples.size());
@@ -300,7 +300,7 @@ void GcDspRenderer::render(float* left, float* right, std::size_t frames) noexce
   // at the same main-volume gain (0.5, matching engineConfig.masterVolume) and scaled by the named stand-in send.
   engine_.renderWithSend(left, right, sendLeft_.data(), sendRight_.data(), frames);
   auxRoom_->process(sendLeft_.data(), sendRight_.data(), wetLeft_.data(), wetRight_.data(), frames);
-  const float returnGain = static_cast<float>(config_.auxSend * 0.5);
+  const float returnGain = static_cast<float>(config_.auxSend * config_.masterVolume);
   for (std::size_t frame = 0; frame < frames; ++frame) {
     left[frame] = std::clamp(left[frame] + wetLeft_[frame] * returnGain, -1.0F, 1.0F);
     right[frame] = std::clamp(right[frame] + wetRight_[frame] * returnGain, -1.0F, 1.0F);

@@ -1512,3 +1512,17 @@ current candidate bases (partition-relative hashless, hashed-minus-0x400/sector,
 groups, so the convention is not pinned yet; the Python research tool (`scratch/gc/wii_part.py`) parses the FST but
 cannot yet extract the ARC payload. The C++ `GcDiscImage` still refuses Wii RVZ by name; wiring the partition view
 into it is the next increment.
+
+### Gain staging: the all-voice mix clips (2026-11-15)
+
+With every voice sounding, `indoor.bms` reaches **peak 1.000** (hard clipping at the engine's +/-1 output) at the
+previous 0.5 master gain; the in-game cue peaks at 0.357. A sweep of the new `GcDspEngineConfig::masterVolume`
+(`gc_render --master`) gives, for the aligned 10 s window: master 0.50 -> peak 1.000 (clipped); 0.35 -> 0.857;
+0.25 -> 0.612; 0.18 -> 0.441; 0.12 -> 0.294. The window crest is **26.6 dB** at every gain, against the game's
+**17.7 dB**: scaling cannot fix the difference, because the game has a **sustained layer** (room/reverb/stream)
+that raises RMS without raising peaks. Mixing the decoded `room_vol2` room tone in raises RMS and lowers crest
+(-16 dB mix: RMS -26.9 vs the game's -26.7, crest 22.2 dB), but the room tone also lifts mid/high, which then sit
+~6.5 dB above the cue, so the association and spectral weighting are not yet proven.
+
+The master-volume control is exposed for calibration; the default is unchanged until the sustained layer is
+identified. Tests remain green (gc_engine, gc_codec).

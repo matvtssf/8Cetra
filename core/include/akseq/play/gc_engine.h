@@ -49,6 +49,10 @@ struct GcDspEngineConfig {
   // stand-in in the engine report, never presented as the game's own value.
   bool auxReverb = true;
   double auxSend = 0.25;
+  // THE OUTPUT HEADROOM (2026-11-15): the GC mix can exceed full scale now that every voice sounds, while the
+  // game's AI output peaks well below 1.0. This is the master gain applied to the voice sum (the shared engine's
+  // MVOL stand-in); gc_render exposes it as --master for calibration against an in-game capture.
+  double masterVolume = 0.5;
   // THE ROOM'S OWN PARAMETERS, exposed so a measurement can fit them to a reference recording instead of editing
   // constants (docs/194 §194.13). The defaults are the first clean-room stand-in; a fitted set stays a clean-room
   // approximation of the effect AX would run, not the game's runtime preset.
