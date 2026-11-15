@@ -256,6 +256,13 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
   GcBmsSequence sequence;
   if (v1) sequence.timebase = 48;  // JAS v1 default PPQN (the fork's GetHeaderInfo; 0xFD may override)
   std::vector<bool> visited(bytes.size(), false);
+  // THE TICK AT WHICH EACH COMMAND OFFSET WAS FIRST WALKED (2026-11-15). The visited flag above only marks
+  // SEGMENT STARTS, so a jump back into the middle of an already-walked segment (a music loop) looked like a new
+  // segment and the whole loop body was decoded a SECOND time - indoor.bms planned 38,761 ticks against its
+  // 19,630-tick back-edge, and the song played twice. A jump into a walked command is the loop's start; its first
+  // tick is the loop's start tick.
+  constexpr std::uint64_t kUnvisited = ~std::uint64_t{0};
+  std::vector<std::uint64_t> firstTick(bytes.size(), kUnvisited);
   std::vector<SegmentStart> worklist;
   worklist.push_back({.offset = 0, .track = kRootTrackId, .tick = 0});
   std::uint32_t steps = 0;
@@ -291,6 +298,7 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         return {.error = {.code = Code::CorruptHeader, .detail = "BMS segment ran past the file", .offset = pc}};
       }
       const std::uint32_t at = static_cast<std::uint32_t>(pc);
+      if (firstTick[at] == kUnvisited) firstTick[at] = tick;
       const std::uint8_t opcode = bytes[pc++];
       ++sequence.opcodeCounts[opcode];
       if (opcode < 0x80) {
@@ -549,6 +557,10 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
           sequence.loopEndOffset = at;
           sequence.loopEndTick = tick;
         }
+        // A BACK-EDGE INTO WALKED CODE IS THE LOOP, not a second pass through the body.
+        if (address < bytes.size() && firstTick[address] != kUnvisited) {
+          continue;
+        }
         worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
         continue;
       }
@@ -565,6 +577,10 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
           sequence.loopStartOffset = address;
           sequence.loopEndOffset = at;
           sequence.loopEndTick = tick;
+        }
+        // The unconditional back-edge: record the loop and stop this path; do not walk the body again.
+        if (address < bytes.size() && firstTick[address] != kUnvisited) {
+          break;
         }
         worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
         break;

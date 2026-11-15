@@ -1321,3 +1321,45 @@ game picks delay or reverb at runtime - so any single default is wrong for part 
 A classifier from a recording was attempted and **not shipped**: detrended-envelope autocorrelation on a full mix
 scored wet and dry renders identically (the note rhythm dominates), so it cannot tell the effect apart without an
 isolated tail. The per-song row is the reliable mechanism until an in-game capture with an isolated tail exists.
+
+### howl_zelda_stone: the pitch measures correct; the scream is the noise layer (2026-11-15)
+
+The user: *"the howling being too high pitched is still happening"*. Measured, with the reference
+(`https://www.youtube.com/watch?v=EZBdd_zEPhM`, "Howling Stone"): after the velocity-pitch fix the howl's median
+f0 is **900 Hz, identical to the reference's 900 Hz**, and the aligned envelope correlation is 0.77. The pitch is
+right; the timbre is not: our high band (2-8 kHz) is **+33 dB** above the reference's.
+
+The cause is a second sequence track. howl_zelda_stone has two notes: track 0 plays program 196, a **75 ms noise
+wave** (`Z2BgmWave_0.aw#60`, root 59, velocity pitch 0.25) and track 1 plays program 197, the howl voice
+(`#89`, root 83). Soloed, track 0's energy is almost entirely above 2 kHz (high band -0.2 dB) and track 1 is the
+voice (mid band -0.1 dB). The sequence writes volume register 0 on **both** tracks, 118 points each, starting
+`0x7F` then `0x03` and ramping up - our render does not appear to hold track 0 down at that 3/127 start, so the
+noise layer dominates. That volume-lane application is the open item.
+
+The `0xB9` register-1 writes are a dense glide (`0xFA00` upward). Treating them as cents was measured and
+**wrong** (it dropped the howl to 455 Hz); they stay under the PERF bend law (-2.25 semitones at `0xFA00`), and a
+fixture pins that the slide lands at 80.75 for the written pitch 83. The engine's slide lane now sounds them.
+
+### The loop back-edge: looping songs were decoded twice (2026-11-15, the user's indoor.bms report)
+
+The user saved a state inside a house where **indoor.bms** plays and reported our sequence "very badly parsed". The
+modified Gecko MCP server (`load_state`) loaded that state headlessly, and the 24 MB RAM dump contained the document
+**byte-identical** at `0x806c8420`, so the file and the extraction are right. Matching a 10 s capture of the cue
+against our render found an envelope correlation of **0.913** - but at **75 s**, not 0, and our plan was
+**38,761 ticks** against the document's **19,630-tick back-edge**.
+
+The cause was the walk's visited set: it marked only SEGMENT STARTS, so a jump back into the middle of an
+already-walked segment (a music loop) looked like a new segment and the whole loop body was decoded a **second
+time**. Every command offset now records the tick it was first walked; a jump (or conditional jump) into walked code
+is recognised as the loop's back-edge, its first tick becomes the loop start, and the body is not walked again.
+indoor.bms now plans **19,561 ticks / 292 notes** (was 38,761 / 386), and the corrected render aligns with the game
+cue at **0.917** with matching peaks (0.355 vs 0.357).
+
+The corpus census fell accordingly, and the pins were re-measured: **TP 61,499 notes** (was 96,015), **WW v2 18,568**
+(was 18,838), **WW set shell 1,416** (was 2,713). The duplicate passes were the old counts' extra notes, not lost
+music. gc_codec passes with the new pins.
+
+Still open from the same measurement: the game cue is **bass-heavy** (low band -0.9 dB, centroid 208 Hz) while our
+render is **mid-heavy** (low -20.4 dB, centroid 955 Hz) and left-weighted (L/R RMS 0.089/0.030 where the game is
+centred). That is a timbre/mix difference (a streamed room-tone layer is a candidate) and the pan law, not note
+timing; it is the next item.

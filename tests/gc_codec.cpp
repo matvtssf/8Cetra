@@ -483,7 +483,8 @@ int checkCorpus() {
     const auto decoded = decodeBms(shellMembers.value[0].bytes);
     check(decoded.ok(), "shell sequence decodes");
     if (decoded.ok()) {
-      check(decoded.value.notes.size() == 2713, "shell census: 2713 notes");
+      check(decoded.value.notes.size() == 1416,
+            ("shell census: " + std::to_string(decoded.value.notes.size()) + " notes").c_str());
       check(decoded.value.timebase == 120 && decoded.value.transpose == -12, "shell state registers");
       check(decoded.value.hasLoop, "shell loop back-edge");
     }
@@ -928,7 +929,8 @@ int checkCorpus() {
       }
     }
     check(clean == 168, "TP census: 168/168 decode");
-    check(notes == 96015, "TP census: 96,015 notes in the clean documents");
+    check(notes == 61499,
+          ("TP census: " + std::to_string(notes) + " notes in the clean documents").c_str());
     check(failed.empty(), "TP census: no decode failures");
     // SHOP04'S PER-TRACK REVERB SENDS (docs/194 §194.13, the user's "shop04 has a lot of reverb but in the game it
     // sounds like a delay"): register 2 at 0x28/0x1E on tracks 3, 8 and 9 - five points in the document. The import
@@ -1238,7 +1240,8 @@ int checkWindWakerCensus() {
   // fit it; the wait fix plus the fork-derived PERF/register forms moved the v2 decode from 45 documents / 6,806
   // notes to the numbers below.
   check(clean == 2 && notes == 0, "WW v1 grammar: 2/93 documents, 0 notes (the demo is not v1)");
-  check(v2Clean == 85 && v2Notes == 18838, "WW v2 census: 85/93 documents, 18,838 notes");
+  check(v2Clean == 85 && v2Notes == 18568,
+        ("WW v2 census: " + std::to_string(v2Clean) + "/93 documents, " + std::to_string(v2Notes) + " notes").c_str());
   return 0;
 }
 
