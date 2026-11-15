@@ -566,6 +566,63 @@ apparent negative was a capture-window problem rather than a pitch-law defect.
 * Parity: **partially verified** - the timer/pitch law is confirmed against hardware register values; note order
   and level parity are not yet, and the next step is named above.
 
+## 6j. ActRaiser's pitch constant is verified, not presumed (2026-11-14, round 8)
+
+The handoff's item 3 asked for the `4286/4096` constant in `ninSpcTuningForScale` to be re-derived, on the theory
+that it puts every ActRaiser note ~79 cents sharp. The measurement now says otherwise.
+
+### The measurement
+
+A 25 s hardware DSP capture of `AR 1/02 Sky Palast` (1013 register samples at 200 Hz) against our engine's full
+note dump (`ENGINE_AB_NOTES`, 123 notes over 60 s), paired by `note_pair.py` - rate first, then time:
+
+```
+capture alignment: +18175 ms of song time at the first sample
+notes 123  hardware events 149  paired 13 (9% of events)
+pitch |cents| median 1.9  p90 3.3  max 7.3  signed median -0.4
+within +/-30 c: 13/13 (100%)
+hardware SRCNs [12] vs our DIR slots [12]
+```
+
+Every note the pairing can trust matches the hardware's own read rate (`32000 x P/0x1000`) to a few cents, with a
+signed median of -0.4. A constant +79 c error would have shown as +79 on all thirteen.
+
+### Why the earlier number was so wrong, and why the fix was not a constant
+
+Round 1 measured ActRaiser's f0 medians at +1420..+1778 cents over 100% of windows. Two separate defects produced
+that, and neither was the tuning constant:
+
+1. **the sample resolver** - program bytes were read as row ordinals, so program 0 played SRCN `$00` (pitch word
+   `$03D2`) where the hardware plays SRCN `$0C` (pitch word `$0300`), a different sample at a different tuning.
+   Fixed and hardware-confirmed in `dfc8c03d`.
+2. **channel-map confounding** - spcplay's solo channels are not track order for N-SPC, so comparing a solo to
+   "the same" track compared different parts. The pairing harness (rate-first, no channel identity) removes it.
+
+### What the tightened gate also shows
+
+The default 300-cent gate admitted mis-pairs: the same capture scores a 7.3-cent median with a 40-cent gate, but
+200-cent outliers with the loose one (the outliers are one semitone away, i.e. a different note). `note_pair.py`
+now takes `--max-cents` so a caller states the gate it used; a 100-cent outlier is a wrong pair, not a detune.
+
+### One thing this does NOT say
+
+The same pairing reports a level median of -11.8 dB (ours quieter per note) while the full mix measures +2.2 dB
+LOUDER than the oracle - so we sound more notes than the hardware does at those instants, and the per-note level
+comparison at 9% coverage cannot choose between the two readings. ActRaiser's LEVEL law is therefore still open;
+its PITCH law is now verified.
+
+### Handoff item status after this round
+
+| item | state |
+|---|---|
+| (1) pan normalization | fixed, oracles measured (`538b39ce`) |
+| (2) FF5/SD2/FF4 near-silence | FF5 fixed to -1.1 dB (`69240851`); SD2/FF4 residual levels named with per-note numbers |
+| (3) ActRaiser volume law + tuning constant | `$ED` law read from the driver's own handler and the product law confirmed against it; **tuning constant verified to ~2 cents** |
+| (4) mapping-aware harness | built (note dump + Mesen DSP capture + rate-first pairing, `--max-cents`) |
+| (5) SMRPG after the DIR joins | re-measured: programs now resolve 37/37, sample 0 fallback gone; residual -6.6/-9.7 dB per note named |
+| (6) Radical Dreamers / SD2 | RD's `.spc` refused by all four decoders (named; ROM route green); SD2 measured -8 dB, V3 slot bank confirmed not Suzuki |
+| (7) FF1/2/3 NES audit + oracle | audit (§6c), oracle captured and analysed (§6e), harness + probe (§6h), timer law verified, order parity blocked by capture start time (§6i) |
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
