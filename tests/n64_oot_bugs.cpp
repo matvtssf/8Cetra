@@ -1693,6 +1693,51 @@ void runOraclePair(const Fixture& fixture) {
   }
 }
 
+// ---- [13] THE OPENING: does playback start where the song starts? ---------------------------------------
+//
+// The user, 2026-11-15: "it starts at a later point of the song, the entire beginning is missing" - for 30
+// Kakariko, 39 Zora, 56 the orchestral Kakariko and 68 Gerudo. A song cannot lose its beginning unless something
+// starts it later, so this section prints the first events and any loop/jump structure at the top of each sequence,
+// and the first tick the player actually sounds.
+void runOpening(const Fixture& fixture) {
+  std::printf("== [13] the opening: where each flagged song actually starts ==\n");
+  struct Song {
+    const char* title;
+    int sequenceIndex;
+  };
+  const Song songs[] = {
+      {"30 Kakariko Village", 39}, {"39 Zora's Domain", 80}, {"68 Gerudo Valley", 94},
+      {"12 Inside the Deku Tree", 28},  // a control: not reported as missing its beginning
+  };
+  for (const Song& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    if (!imported.ok()) continue;
+    const akseq::codec::akao::Sequence& sequence = imported.value.sequence;
+    std::printf("  %s: %zu track(s), first events:\n", song.title, sequence.tracks.size());
+    for (std::size_t t = 0; t < sequence.tracks.size() && t < 4; ++t) {
+      const akseq::codec::akao::Track& track = sequence.tracks[t];
+      std::size_t shown = 0;
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (shown >= 3) break;
+        std::printf("    track %zu event %zu: tick %d, opcode 0x%02X, category %d\n", t, shown, event.tick,
+                    static_cast<unsigned>(event.opcode), static_cast<int>(event.category));
+        ++shown;
+      }
+    }
+    // THE FIRST NOTE THAT ACTUALLY SOUNDS: the earliest note event in the whole sequence.
+    std::int32_t firstNoteTick = -1;
+    for (const akseq::codec::akao::Track& track : sequence.tracks) {
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        if (firstNoteTick < 0 || event.tick < firstNoteTick) firstNoteTick = event.tick;
+      }
+    }
+    std::printf("    first note tick: %d\n", firstNoteTick);
+  }
+}
+
 void runSampleBankBaseLaw(const Fixture& fixture) {
   std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
   const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
@@ -1807,6 +1852,7 @@ int main() {
   runVoicePool(fixture);
   runShippingPath(fixture);
   runOraclePair(fixture);
+  runOpening(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
