@@ -7,7 +7,7 @@ nothing here deletes, moves or rewrites it.
 **Code:** `core/include/akseq/codec/wad/wad.h` + `core/src/codec/wad/wad.cpp` (new, pure functions of
 their bytes), `tests/wad_codec.cpp` (synthetic always, fixture-gated).
 
-**UI (2026-11-14):** the Open picker now offers WiiWare WAD (*.wad); choosing one parses the container and shows a dialog with the title ID, content count and the audio-discovery notes/unsupported message. An encrypted retail WAD says a common key is required; the file is **never** routed into the GameCube BMS/BAA importer. The extracted-folder route is now the KEY-FREE playback route: selecting any `.app` builds a WJ2S set and opens the 132 RSEQ documents through docs/197. The single-file `.wad` route remains metadata-only for retail encrypted WADs.
+**UI (2026-11-14):** the Open picker now offers WiiWare WAD (*.wad); choosing one parses the container and shows a dialog with the title ID, content count and the audio-discovery notes/unsupported message. An encrypted retail WAD says a common key is required; the file is **never** routed into the GameCube BMS/BAA importer. The extracted-folder route is the KEY-FREE playback route: selecting any `.app` builds a WJ2S set and opens the 132 RSEQ documents through docs/197. The single-file `.wad` route now refuses in one sentence: WADs must be extracted and decrypted before their contents can be loaded. There is no unencrypted-WAD path and the app never asks for or stores a Wii key.
 
 This document is the measured layout and the honest verdict. The short version: **the container parses,
 the audio is a Wii JAudio2 BRSAR inside a U8 archive inside an AES-encrypted content, and the GameCube

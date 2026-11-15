@@ -181,11 +181,12 @@ std::vector<std::uint8_t> buildWad(const std::vector<SyntheticContent>& contents
   return wad;
 }
 
-// The known-answer vectors: TEST COMMON KEY = 00 01 .. 0F, TITLE ID = 00010001-"test",
+// The known-answer vectors use a SYNTHETIC TEST KEY (00 01 .. 0F) -- not a Wii console key, not usable
+// against a retail WAD -- and TITLE ID = 00010001-"test",
 // TITLE KEY = 10 11 .. 1F, plaintext 0 = bytes 00..1F (index 0), plaintext 1 = "AKSEQWADTEST!!!!"
 // (index 1). The three ciphertexts were produced outside this codec (PowerShell AES-CBC) so a wrong
 // S-box, key schedule or IV shows up as a failed digest, not as a self-consistent round trip.
-constexpr std::string_view kTestCommonKey = "000102030405060708090a0b0c0d0e0f";
+constexpr std::string_view kSyntheticTestKey = "000102030405060708090a0b0c0d0e0f";
 constexpr std::uint64_t kTestTitleId = 0x0001000174657374ull;
 constexpr std::string_view kEncryptedTitleKey = "F0693FD2FDD4ED894D5DB57381476C82";
 constexpr std::string_view kCipher0 = "9C54D571702CFA0F03F36215676BAB789A63A498DC7C686744FB94A9243E9409";
@@ -219,7 +220,7 @@ std::vector<std::uint8_t> buildEncryptedTestWad() {
 
 WadKeys testKeys() {
   WadKeys keys;
-  const auto key = fromHex(kTestCommonKey);
+  const auto key = fromHex(kSyntheticTestKey);
   std::copy(key.begin(), key.end(), keys.commonKey.begin());
   return keys;
 }

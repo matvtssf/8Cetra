@@ -1160,6 +1160,7 @@ io.filter.gcSet = ゲームキューブ JAudio セット (*.gcset)
 io.filter.wad = WiiWare WAD (*.wad)
 io.filter.wadApps = WiiWare 展開済みコンテンツ (*.app)
 wad.info.title = WiiWare WAD
+wad.extract.body = WAD ファイルは内容を読み込む前に展開と復号が必要です。WAD を展開し（例: ShowMiiWads）、展開された .app フォルダーを開いてください。
 wad.info.body = タイトルID: {id}\n{contents} 個のコンテンツ\n\n{detail}
 io.filter.gcDisc = ゲームキューブ ディスクイメージ (*.iso *.gcm *.rvz)
 progress.gc.title = ゲームキューブのディスクイメージを読み込み中...

@@ -62,6 +62,20 @@ int main() {
             meterNumerator == 4 && meterDenominator == 4,
         "the display model declares the 4/4 meter");
 
+  // A SECOND SONG: the boss sequence carries the pitch-bend and vibrato commands, so its effect rack must
+  // expose both pages (the user's "there's no pitch bend tabs or vibrato being used").
+  auto boss = akseq::codec::wii::importBrsarSong(brsar.value, 40);
+  check(boss.ok(), "SEQ_BOSS_S1 imports into the hub");
+  if (boss.ok()) {
+    bool pitchTab = false;
+    bool vibratoTab = false;
+    for (const auto& row : akseq::edit::effectRack(boss.value.sequence, 0, &boss.value.velocities)) {
+      if (!row.inUse) continue;
+      pitchTab = pitchTab || row.kind == akseq::edit::EffectKind::PitchWheel;
+      vibratoTab = vibratoTab || row.kind == akseq::edit::EffectKind::VibratoDepth;
+    }
+    check(pitchTab && vibratoTab, "the boss sequence exposes Pitch and Vibrato tabs");
+  }
   auto schedule = akseq::play::scheduleFromHub(song.value.score);
   std::size_t scheduledNotes = 0;
   for (const auto& track : schedule.tracks) scheduledNotes += track.notes.size();

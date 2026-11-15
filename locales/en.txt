@@ -1385,6 +1385,7 @@ io.filter.gcSet = GameCube JAudio Sets (*.gcset)
 io.filter.wad = WiiWare WAD (*.wad)
 io.filter.wadApps = WiiWare Extracted Contents (*.app)
 wad.info.title = WiiWare WAD
+wad.extract.body = WAD files must be extracted and decrypted before their contents can be loaded. Extract the WAD (for example with ShowMiiWads) and open the extracted .app folder.
 wad.info.body = Title ID: {id}\n{contents} content(s)\n\n{detail}
 io.filter.gcDisc = GameCube Disc Images (*.iso *.gcm *.rvz)
 progress.gc.title = Loading GameCube disc image...

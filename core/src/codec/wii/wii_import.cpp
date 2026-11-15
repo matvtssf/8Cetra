@@ -561,11 +561,12 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
         event.raw[0] = static_cast<std::uint8_t>(value);
         break;
       case 0xC4:
-        event.opcode = 0xA4;
-        event.mnemonic = "PitchWheel";
-        event.raw[0] = 1;  // one tick
-        event.raw[1] = static_cast<std::uint8_t>(value);
-        event.operand = 1;
+        // The pitch lane's standing form. The audio hub still carries the gesture as a HubPitchSlide; the
+        // canonical Pitch page reads the signed semitone value without a synthetic A4 gesture length.
+        event.opcode = 0xC0;
+        event.mnemonic = "PitchBend";
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        event.operand = static_cast<std::int8_t>(value);
         break;
       default:
         continue;

@@ -8912,41 +8912,11 @@ void MainWindow::onFileOpenRequested() {
       // report through the same sentences the modal always used.
       importMidiFromOpen(chosen);
     } else if (extension == ".wad") {
-      // WIIWARE WAD (2026-11-14, docs/196): parse the container, report the title and contents, and NAME the
-      // discovered audio. Mega Man 9's music is a BRSAR (Wii JAudio2: RSEQ/RBNK/RWSD/RWAR), which this build does
-      // not decode yet; a retail WAD is encrypted and says so. This is the first, honest WAD step - it must not
-      // fall through to the GameCube BMS/BAA importer.
-      std::ifstream wadFile(chosenPath, std::ios::binary);
-      std::vector<std::uint8_t> wadBytes{std::istreambuf_iterator<char>(wadFile),
-                                         std::istreambuf_iterator<char>()};
-      const auto parsed = akseq::codec::wad::parseWad(wadBytes);
-      if (!parsed.ok()) {
-        statusBar()->showMessage(uiText("status.load.failed", {{"detail", parsed.error.detail}}));
-      } else {
-        QString detail;
-        const auto discovery = akseq::codec::wad::discoverWadAudio(parsed.value, wadBytes);
-        if (!discovery.ok()) {
-          detail = QString::fromStdString(discovery.error.detail);
-        } else {
-          if (discovery.value.contentsEncrypted) {
-            detail += QStringLiteral("Contents are encrypted; a common key is required to read them.\n");
-          }
-          for (const std::string& line : discovery.value.notes) {
-            detail += QString::fromStdString(line) + QLatin1Char('\n');
-          }
-          for (const std::string& line : discovery.value.unsupported) {
-            detail += QString::fromStdString(line) + QLatin1Char('\n');
-          }
-          if (detail.isEmpty()) detail = QStringLiteral("No audio was recognised in this WAD.");
-        }
-        QMessageBox::information(
-            this, uiText("wad.info.title"),
-            uiText("wad.info.body",
-                   {{"id", QString::asprintf("%016llX", static_cast<unsigned long long>(parsed.value.title.titleId))
-                              .toStdString()},
-                    {"contents", std::to_string(parsed.value.contents.size())},
-                    {"detail", detail.trimmed().toStdString()}}));
-      }
+      // WADs must be extracted and decrypted first. This is the whole behaviour of the single-file route now:
+      // a plain sentence, no key prompt and no attempt to parse the container's contents.
+      QMessageBox::information(
+          this, uiText("wad.info.title"),
+          QString::fromStdString(akseq::loc::tr("wad.extract.body")));
     } else if (extension == ".app") {
       // WIIWARE EXTRACTED CONTENTS (2026-11-14, docs/197): ShowMiiWads writes plaintext `.app` files plus
       // metadata. Selecting any of them opens the FOLDER as a Wii JAudio2 source: build the WJ2S envelope from
@@ -21487,7 +21457,17 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     // discriminator, and the factory below decompresses/validates the embedded GameCube disc.
     const bool isEvz = headerBytes >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
                        header[3] == 0x01;
-    if (isSetImage) {
+    // WIIWARE WAD (2026-11-14): WADs must be extracted and decrypted before their contents can be loaded.
+    // The product does not read the encrypted container and does not ask for/handle a Wii common key; the
+    // extracted `.app` folder is the supported route. Keep the refusal one sentence long.
+    const bool isWad = headerBytes >= 8 && header[0] == 0x00 && header[1] == 0x00 && header[2] == 0x00 &&
+                       header[3] == 0x20 && header[4] == 'I' && header[5] == 's';
+    if (isWad) {
+      if (error != nullptr) {
+        *error = QString::fromStdString(akseq::loc::tr("wad.extract.body"));
+      }
+      return false;
+    } else if (isSetImage) {
       std::ifstream in(path, std::ios::binary);
       bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     } else if (isGameCubeDisc || isEvz) {

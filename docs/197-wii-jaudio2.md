@@ -9,9 +9,11 @@
 
 Retail WADs encrypt their contents with a title key that is itself encrypted by the Wii Common Key. ShowMiiWads
 decrypts on extraction because it carries/handles that key internally; that is why the `.app` files start with
-plaintext (`rm9_...`, `55 AA 38 2D`, a DOL header) and not ciphertext. 8Cetra does **not** embed the key and does
-not need it for this path: the user's extracted `.app` files are already decrypted. The `.wad` Open route still
-reports an encrypted retail WAD as requiring a caller-supplied key; that route is metadata-only.
+plaintext (`rm9_...`, `55 AA 38 2D`, a DOL header) and not ciphertext. 8Cetra does **not** embed, ask for or
+store any Wii key. Its `.wad` Open route now gives one sentence: **WAD files must be extracted and decrypted
+before their contents can be loaded**; open the extracted `.app` folder. No `WadKeys` value is used by the
+product path, and the only key-like constant in the tree is the synthetic AES known-answer vector in the WAD
+codec test (00 01 .. 0F, explicitly not a console key).
 
 ## 197.2 What was implemented
 
@@ -68,10 +70,13 @@ to 402/33,845, so the check can fail.
 ## 197.6 Named limits
 
 - The RSEQ parameter lanes ARE projected: C0 Pan, C1 Volume, C3 Transpose, C4 Pitch Bend (signed), CA Mod
-  Depth, CB Mod Speed and D5 Volume2/Expression become the canonical AA/A3/C0/A4/B5/A8 events and the hub's
+  Depth, CB Mod Speed and D5 Volume2/Expression become the canonical AA/A3/C0/B5/A8 events and the hub's
   Pan/Volume/Expression/Vibrato/Pitch-slide lanes. The AX modulation law is approximated (rate = 8 Hz +
   0.1 Hz per speed byte, depth in cents); C5 Bend Range is read but the bend is carried as the source's signed
-  semitone byte. ADSR (D0–D3), portamento, tie, priority and the LFO waveform tables are still not projected.
+  semitone byte. C4 is represented on the Pitch page as a standing signed pitch value (the A4 gesture form
+  rebuilt the page against a moved model and crashed on a second-track selection); the audio hub still carries
+  the bend as a HubPitchSlide. ADSR (D0–D3), portamento, tie, priority and the LFO waveform tables are still
+  not projected.
 - Bank LFO/graph-envelope/randomizer tables, velocity layers beyond the first InstParam, `waveDataLocationType`
   1/2, and ADPCM gain/8.24 channel-volume laws are not projected.
 - Sound effects are the RWSD one-note wave sounds (20/19/14/34/9 in five archives) and are NOT listed as
@@ -129,8 +134,8 @@ The same pass gives both families a **4/4 meter**: a `0xFD` TimeSignature event 
 `HubTiming::meterMap` entry, because neither BMS nor RSEQ carries a meter command in this corpus. The transport
 now shows `4/4`, and the Tempo tab reads it through `edit::findTimeSignature`.
 
-Verified on `SEQ_BOSS_S1` (index 40): **8 tabs** — Main, Tempo, Markers, Volume, Pan, Vibrato, Velocity,
-Pitch Wheel — with the Pitch page using the 302 C4 pitch-bend commands and the Vibrato page the 94 CA depth
-commands. The stage-select screenshot `scratch/mm9/mm9-effects.png` shows the tabs plus the `4/4` transport
-readout. `tests/mm9_import.cpp` now also asserts the 4/4 meter; `tests/gc_codec.cpp` asserts the GC model's
+Verified on `SEQ_BOSS_S1` (index 40): the first track shows **8 tabs** (Main, Tempo, Markers, Volume, Pan,
+Vibrato, Velocity, Pitch Wheel) and the second track **7** (no per-note velocity variation there); the Pitch
+page uses the 302 C4 pitch-bend commands and the Vibrato page the 94 CA depth commands. The stage-select
+screenshot `scratch/mm9/mm9-effects.png` shows the tabs plus the `4/4` transport readout. `tests/mm9_import.cpp` now also asserts the 4/4 meter; `tests/gc_codec.cpp` asserts the GC model's
 4/4 meter.

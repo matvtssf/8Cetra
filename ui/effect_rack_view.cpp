@@ -6335,15 +6335,19 @@ void EffectRackView::rebuildTabs() {
   pages_.push_back(markerPage);
 
   // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
-  for (const EffectKind kind : kinds_) {    tabs_->addTab(effectDisplayName(kind, effectNameFamily_));
+  for (const EffectKind kind : kinds_) {
+    tabs_->addTab(effectDisplayName(kind, effectNameFamily_));
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
     page->setSnesSlideIsV4(snesSlideIsV4_);
     page->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
     page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
-    page->setKind(kind);
+    // THE MODEL FIRST. `setKind` rebuilds the page's lanes immediately; doing that before the new track's
+    // model is attached meant a PitchWheel page could rebuild against the previous track/sequence (the MM9
+    // pitch page crashed on a second-track selection when this order was reversed).
     page->setModel(seq_, track_);
+    page->setKind(kind);
     page->setVerticalZoom(verticalZoom_);
     page->setTimeline(originX_, pixelsPerTick_, scrollX_);
     stack_->addWidget(page);

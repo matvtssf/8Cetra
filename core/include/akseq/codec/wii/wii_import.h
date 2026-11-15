@@ -66,6 +66,7 @@ struct WiiImportResult {
 [[nodiscard]] Result<std::vector<std::uint8_t>> buildWiiSetFromExtractedFolder(
     const std::filesystem::path& folder, std::string* error = nullptr);
 
+
 // The WJ2S envelope: magic/version/BRSAR bytes. `parseWiiSet` returns the BRSAR span.
 [[nodiscard]] bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept;
 [[nodiscard]] Result<std::span<const std::uint8_t>> parseWiiSet(std::span<const std::uint8_t> bytes);
