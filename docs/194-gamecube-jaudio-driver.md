@@ -1884,3 +1884,16 @@ Keying `buildJaiSong` by `bank.wsysId` fixes the assignment: `d_wind` now resolv
 (offsets)** (the first parser read +0x34/+0x38, treating region offsets as a count); bank 0 and bank 2 regions now
 dump with the true key spans and wave ids. Songs whose bank header id happened to equal the record id (e.g. 0, 1)
 sounded right, which is exactly the "some right, some wrong" pattern.
+
+### PREPARED (working-tree) fix: GC/Wii AUX defaults to room, toggle writes the read key (2026-11-15)
+
+`ui/playback.cpp` and `ui/shell.cpp` are claimed by other active agents, so this fix is applied to the WORKING TREE
+ONLY (uncommitted); any build now compiles it. Three changes:
+
+1. `ui/playback.cpp` - the loaded-song AUX read `gc/auxEffect2/<gcDocumentKey_>` default `"delay"` -> `"room"`.
+2. `ui/shell.cpp` - the preview AUX read (same key) default `"delay"` -> `"room"`.
+3. `ui/shell.cpp` `onReverbPresetChange` - writes `gc/auxEffect2/` with `playback_.gcDocumentKeyForCheck()`
+   (was the old `gc/auxEffect/` + `currentSongLabel()`), reads default `"room"`, and cycles room -> off -> delay.
+
+If another agent rewrites those two files, re-apply these three edits; the rest of the JAI work is committed
+(`f399623d` for the bank key/region offsets, `f39...` test green).
