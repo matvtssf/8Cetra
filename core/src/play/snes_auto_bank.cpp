@@ -4061,12 +4061,29 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
-  // THE BANK'S OWN PROGRAM MAP, mirrored from the builder's (the same member the Lufia builder fills and for
-  // the same measured reason): `articulationForProgram` is what the hub projection and the Player resolve a
-  // program through, and the ordinal fallback (`program % articulations`) only agrees while the rows are one
-  // per program in order - which they are NOT once a slot is skipped (docs/198 §6b: SD3/SMRPG played sample 0
-  // for every note because no program map existed at all).
-  bank.programMap = maps->programMap;
+  // THE BANK'S OWN PROGRAM MAP, AND IT IS KEYED BY THE SOURCE BYTE (the same member the Lufia builder fills).
+  // THE OFF-BY-THE-BGM-BASE DEFECT this fixes, measured on the hardware 2026-11-14: Quintet's `$E0` handler
+  // resolves a program byte through `logical = byte + [$11FF]` (ActRaiser 1: base 12, docs/132 §2.4), and the
+  // instrument table is indexed by that LOGICAL. A Mesen capture of 1/02 Sky Palast shows every voice playing
+  // SRCN $0C with ADSR $FF/$E0 - table entry 12, which is `0C FF E0 B8 03 00`. Our bank rows were built in
+  // LOGICAL order and the projection resolved the raw byte as a row ordinal, so program 0 selected row 0
+  // (SRCN $00, a different sample and a pitch word of $03D2 instead of $0300): the user's "samples are all
+  // wrong, just like Lufia". `art.logicalForByte` is the decode's own byte->logical resolver, so the map below
+  // is the driver's own two-step lookup, not a second guess.
+  bank.programMap.assign(0x80, -1);
+  for (int byte = 0; byte < 0x80; ++byte) {
+    // A PERCUSSION STATUS BYTE IS A DRUM KEY, NOT A PROGRAM: its rows come from `slotToArticulation`.
+    const bool percussionByte =
+        byte >= song.probe.percussionStatusMin && byte <= song.probe.percussionStatusMax;
+    if (percussionByte) continue;
+    const int logical = byte < static_cast<int>(song.logicalForByte.size())
+                            ? static_cast<int>(song.logicalForByte[static_cast<std::size_t>(byte)])
+                            : -1;
+    if (logical >= 0 && logical < 0x80 &&
+        static_cast<std::size_t>(logical) < maps->programMap.size()) {
+      bank.programMap[static_cast<std::size_t>(byte)] = maps->programMap[static_cast<std::size_t>(logical)];
+    }
+  }
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
 
