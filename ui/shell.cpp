@@ -24151,6 +24151,12 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   // translate, the song's own samples ARE the answer. The CT/FF6 variant's per-slot tuning is already in
   // the bank.
   options.replaceSoundbank = replaceSnesBank_;
+  if (radicalDreamers && probe.adsrTableAram != 0) {
+    // The fill reports how many slots it applied; the route uses all of them, and the range-for-style [[nodiscard]]
+    // needs a name here (MSVC /WX otherwise fails C4834).
+    [[maybe_unused]] const auto appliedEnvelopes =
+        snes::ff6FillBsGameSlotEnvelopesFromAram(spc.aram, probe.adsrTableAram, options);
+  }
   auto converted = snes::decodeFf6SpcToFf7(snapshot.value, options);
   if (!converted.ok()) {
     if (error != nullptr) {
