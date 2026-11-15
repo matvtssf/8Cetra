@@ -1442,3 +1442,25 @@ return can be calibrated against a capture.
 
 Next for the goal: decide between (a) a streamed room-tone layer (decode the STRM/AST and mix it), and (b) an
 envelope-sustain calibration for the sequence's pads, then re-measure the levels and chroma and package.
+
+### Round 3: the render pool was capped at eight voices, and the stream is a separate layer (2026-11-15)
+
+While chasing indoor.bms's density gap (equal peaks, game 9.4 dB denser), the shared `SdspEngine::renderWithSend`
+turned out to render only `slot < outx.size()` - the first **eight** voices - while the GC/Wii renderer configures a
+pool of up to 320. Every dense song was therefore playing at most eight notes at once. The loop now renders every
+configured voice; PMON's eight-entry OUTX array, the 32-bit noise mask and the eight-bit echo routing are guarded
+so they still apply only to the S-DSP's first eight slots. Verified on kakariko.bms (11 tracks, 429 notes):
+RMS **-26.1 -> -19.2 dB**, peak **0.250 -> 0.842**. indoor.bms never exceeds eight simultaneous voices, so this cap
+was not its density gap.
+
+The indoor density gap is therefore the game's extra layer, not the sequence: the per-frame live JAS trace (1-frame
+sampling of the track positions) shows the game walking our decoded command starts (structure validated), and note
+opcodes are transient between frames, so no note command is ever the current position. The streamed room tone is a
+separate feature: `room_vol2.ast` follows the documented STRM/BLCK format (ADPCM, 2 channels, 44.1 kHz, 62.95 s,
+loop 308672..2776096, per-channel ADPCM histories in the block header), but its payload is not plain 8-byte DSP
+frames under either header-nibble convention (~60% valid headers at every alignment), so it is either another
+encoding or encrypted; decoding it remains open and is not a sequence-decode error.
+
+The voice-pool change lives in `core/src/play/sdsp_engine.cpp`, which another active agent currently claims (see
+`AGENT_CHECKIN.md` COORD); it is left in the working tree, saved as `scratch/gc/voice-pool-render.patch`, and is
+not swept into this commit.
