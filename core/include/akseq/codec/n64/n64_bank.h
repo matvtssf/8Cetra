@@ -380,6 +380,16 @@ struct N64BankBuild {
   int sfxInstruments = 0;             // Zelda64 0x7E font SFX entries (SM64 has none)
   int syntheticWaveInstruments = 0;
   int loopedSamples = 0;
+  // THE LOOP SEAM, MEASURED (docs/200 §200.5, the user's "most of the sample loops are bad... clicks
+  // everywhere"): every looped row's decoded wrap step divided by its loop body's median adjacent step, and how
+  // many of them exceed the project's 3x click law. The count is reported, so a song full of seams names itself.
+  int loopSeamRows = 0;
+  int loopSeamRowsAbove3x = 0;
+  double worstLoopSeamRatio = 0.0;
+  double worstInputSeamRatio = 0.0;  // the same metric on the encoder's input: the SOURCE's own wrap step
+  // The same wrap measured at the next 16-sample frame boundary, where the stored loop state seeds the hardware's
+  // decode (docs/165 §11.4) - the value a loop point at that boundary would play.
+  double worstNextFrameSeamRatio = 0.0;
   int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
   int loopExtendedSamples = 0;      // looped rows that needed body copies
   // THE LOOP-PLAN FALLBACK LADDER (docs/167 §167.5.5): the exact grid is the default, the block-grid snap is

@@ -25,10 +25,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1302,6 +1304,16 @@ struct EncodedRow {
   int fineTuneCents = 0;
   int loopResidualCents = 0;
   double snrDb = 0.0;
+  // THE LOOP SEAM (docs/200 §200.5): the decoded wrap step divided by the loop body's median adjacent step.
+  // 0 = not measured (a one-shot row); see the measurement in encodeRow for why this is the audible click.
+  bool seamMeasured = false;
+  double seamStepRatio = 0.0;
+  // The same metric on the encoder's INPUT (the resampled source PCM): the source's own wrap step. A large
+  // input seam means the material itself jumps; a small one with a large `seamStepRatio` is the encoder's.
+  double inputSeamStepRatio = 0.0;
+  // The wrap measured at the next 16-sample frame boundary instead of `loop.start` (see the hypothesis note in
+  // encodeRow): the value the stored loop state seeds the hardware's decode to.
+  double seamNextFrameStepRatio = 0.0;
   std::uint32_t pcmSamples = 0;
 };
 
@@ -1772,6 +1784,50 @@ constexpr double kQualityBandLog2 = 0.1375;
   std::vector<std::int16_t> padded(finalInput.begin(), finalInput.end());
   padded.resize(row.blocks.size() / 16u * 28u, 0);
   row.snrDb = measureEncodeSnr(row.blocks, padded);
+  // THE LOOP SEAM (docs/200 §200.5, the user's "most of the sample loops are bad... I'm hearing clicks
+  // everywhere"). The player wraps at the loop block and the ADPCM history carries ACROSS the wrap, while the
+  // source engine resets its predictor state there (the loop record's stored state exists for exactly that). So
+  // the wrap step of the DECODED stream is what a listener hears, and it is measured here the way the project's
+  // other families measure it: the discontinuity across the wrap divided by the loop body's own median adjacent
+  // step. 1.0 = no worse than the material itself; a click law is usually quoted at 3x.
+  if (row.looped && row.blocks.size() >= 16u) {
+    const std::vector<std::int16_t> decoded = play::decodeSpuAdpcm(row.blocks);
+    const std::size_t loopStartSample = row.loopBlock * 28u;
+    if (decoded.size() >= 28u && loopStartSample + 28u < decoded.size()) {
+      const std::size_t last = decoded.size() - 1;
+      const double seam = std::fabs(static_cast<double>(decoded[loopStartSample]) - static_cast<double>(decoded[last]));
+      std::vector<int> steps;
+      steps.reserve(decoded.size() - loopStartSample);
+      for (std::size_t i = loopStartSample; i + 1 < decoded.size(); ++i) {
+        steps.push_back(std::abs(static_cast<int>(decoded[i + 1]) - static_cast<int>(decoded[i])));
+      }
+      if (!steps.empty()) {
+        std::sort(steps.begin(), steps.end());
+        const double median = static_cast<double>(steps[steps.size() / 2]);
+        row.seamMeasured = true;
+        row.seamStepRatio = median > 0.0 ? seam / median : (seam > 0.0 ? 1e6 : 0.0);
+        // THE FRAME-BOUNDARY HYPOTHESIS (docs/165 §11.4): the stored loop state is the state AFTER the frame
+        // that contains `loop.start`, so the hardware's wrap resumes at the NEXT frame boundary with a seeded
+        // decode, while the frame containing the start is only ever played linearly once. The player wraps to
+        // `loop.start` itself, where our PCM holds that linear frame - a mismatch. This measures the wrap at the
+        // next frame boundary (where the seeded decode begins) so the two can be compared before changing the
+        // loop point: a small value here is the evidence for the fix.
+        const std::size_t nextFrame = (loopStartSample / 16u + 1u) * 16u;
+        if (median > 0.0 && nextFrame + 16u < decoded.size()) {
+          row.seamNextFrameStepRatio =
+              std::fabs(static_cast<double>(decoded[nextFrame]) - static_cast<double>(decoded[last])) / median;
+        }
+        // THE SAME METRIC ON THE ENCODER'S OWN INPUT (the resampled source PCM): a large input seam is the
+        // SOURCE's discontinuity (nothing to encode away); a small input seam with a large decoded one is the
+        // encoder's - which is the case that can be fixed here rather than blamed on the material.
+        if (finalInput.size() == decoded.size()) {
+          const double inputSeam =
+              std::fabs(static_cast<double>(finalInput[loopStartSample]) - static_cast<double>(finalInput[last]));
+          row.inputSeamStepRatio = median > 0.0 ? inputSeam / median : 0.0;
+        }
+      }
+    }
+  }
   return row;
 }
 
@@ -2441,6 +2497,13 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     if (slot.encoded.looped) {
       ++build.loopedSamples;
     }
+    if (slot.encoded.seamMeasured) {
+      ++build.loopSeamRows;
+      build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
+      build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
+      build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
+    }
     if (slot.encoded.loopFitted) {
       ++build.loopFitSamples;
       build.worstLoopSnapCents =
@@ -2611,6 +2674,15 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
         " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
         "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
         " cents, a loop-length metric, not folded into pitch; docs/167 §167.5.5)");
+  }  if (build.loopSeamRows > 0) {
+    // THE SEAM, MEASURED (docs/200 §200.5): what a listener hears at the wrap, against the body's own step.
+    std::ostringstream seam;
+    seam << std::fixed << std::setprecision(2);
+    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
+         << build.loopSeamRows << " measured looped row(s), " << build.loopSeamRowsAbove3x
+         << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
+            "engine resets its predictor there; docs/200 §200.5)";
+    build.diagnostics.push_back(seam.str());
   }
   {
     std::map<std::string, int> loopDropReasons;
@@ -4182,6 +4254,13 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     sample.label = use.label;
     build.samples.push_back(std::move(sample));
     if (slot.encoded.looped) ++build.loopedSamples;
+    if (slot.encoded.seamMeasured) {
+      ++build.loopSeamRows;
+      build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
+      build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
+      build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
+    }
     if (slot.encoded.loopFitted) {
       ++build.loopFitSamples;
       build.worstLoopSnapCents =
@@ -4351,6 +4430,15 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
         " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
         "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
         " cents, a loop-length metric, not folded into pitch; docs/167 §167.5.5)");
+  }  if (build.loopSeamRows > 0) {
+    // THE SEAM, MEASURED (docs/200 §200.5): what a listener hears at the wrap, against the body's own step.
+    std::ostringstream seam;
+    seam << std::fixed << std::setprecision(2);
+    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
+         << build.loopSeamRows << " measured looped row(s), " << build.loopSeamRowsAbove3x
+         << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
+            "engine resets its predictor there; docs/200 §200.5)";
+    build.diagnostics.push_back(seam.str());
   }
   {
     std::map<std::string, int> loopDropReasons;

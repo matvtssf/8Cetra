@@ -136,7 +136,43 @@ the first pan change is track 1's at tick 720), and only one voice sounds at tic
 is **late or missing in our plan**, not muted by a pan law — the same class as "missing intro" in §200.2, and
 the next thing to chase (note starts vs the reference's own note-on timeline).
 
-## 200.4 "Harp notes go quiet" (40 Great Fairy's Fountain) — the envelope saturates 861x, measured [M, open]
+## 200.4 "Most of the sample loops are bad... clicks everywhere" (item 5) — measured per row [M, diagnosed]
+
+**The metric now exists in the shipping bank build.** Every looped row's decoded wrap step (the last sample of
+the stream -> the loop address, which is what the player plays across the wrap) is divided by the loop body's own
+median adjacent step; the bank reports the worst and how many rows exceed the project's 3x click law:
+
+```
+bank: loop seam: worst 31.66x the loop body's median adjacent step (source 29.65x, next frame 25.47x) over
+      9 measured looped row(s), 9 above the 3x click law
+```
+
+Measured on the seven flagged songs (the census set):
+
+| song | looped uses | worst seam | source-domain seam | rows above 3x |
+|---|---|---|---|---|
+| 12 Inside the Deku Tree | 9 of 9 | **31.66x** | 29.65x | 9 of 9 |
+| 33 Goron City | 0 of 22 (percussion-only) | — | — | — |
+| 42 Inside Jabu-Jabu's Belly | 10 of 26 | 7.97x | 7.91x | 9 of 10 |
+| 69 Spirit Temple | 59 of 66 | 7.97x | 7.91x | 56 of 59 |
+| 30 Kakariko Village | 49 of 49 | 3.64x | 3.64x | 6 of 49 |
+| 36 Dodongo's Cavern | 23 of 28 | 2.22x | 2.22x | 0 of 23 |
+| 40 Great Fairy's Fountain | 70 of 70 | 6.36x | 6.33x | 8 of 70 |
+
+**What the numbers already rule out.** The ENCODED seam equals the SOURCE seam (31.66 vs 29.65, 3.64 vs 3.64),
+so the transcode is not adding the jump: the decoded source PCM itself is discontinuous at the loop address. Two
+explanations were tested and one is excluded:
+
+* moving the loop point to the next 16-sample frame boundary (where docs/165 §11.4 says the stored loop state
+  seeds the hardware's decode) makes it WORSE, not better: the same column reads 25.47x, 16.71x, 13.01x, 20.41x,
+  9.92x, 11.15x. So a frame-aligned loop start is not the fix.
+* what remains is the difference the measurement names: the hardware decodes the loop frame with the loop
+  record's stored state while our PCM holds the LINEAR first-play decode, and only the frames after
+  `loop.start/16 + 1` are seeded by the decoder's `useLoopState`. Whether the remaining jump is our decode or the
+  material's own periodicity needs the oracle's own wrap (its channel/ADPCM state around the loop) to compare -
+  that is the next measurement, and the per-row metric above is what makes it checkable.
+
+## 200.5 "Harp notes go quiet" (40 Great Fairy's Fountain) — the envelope saturates 861x [M, open]
 
 The bank builder's own report for this song names the mechanism:
 
@@ -155,24 +191,24 @@ The next step is the envelope chooser's saturation policy for `hang` rows (the h
 decreasing-sustain fade ramp both exist, but neither is taken when the wanted decay is long and the hold level is
 high). Recorded with its numbers rather than guessed at.
 
-## 200.5 The remaining reports (open)
+## 200.6 The remaining reports (open)
 
-The loop clicks and the same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material
-gap that decides the last one is named in §200.7.
+The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
+them is named in §200.8. The loop seam is measured and its mechanism narrowed in §200.4.
 
-## 200.6 Verification for §200.1, §200.3 and this section
+## 200.7 Verification for §200.1, §200.3-§200.5
 
-- `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 88 checks**, sections
+- `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 105 checks**, sections
   [1] bad samples, [2] the sample-bank base law, [3] the intro plan, [4] the rendered intro + stereo balance,
-  [5] the pan law (with the §200.3 imbalance printed as the named-open measurement).
+  [5] the pan law (with the §200.3 imbalance printed as the named-open measurement), [7] the loop seam.
 - The N64 family re-run green after both changes: `n64_soundfont`, `n64_bank` (403 checks), `n64_import` (580
   checks), `n64_set`, `n64_abi` (73), `n64_seq` (150), `n64_playback` (138, real SM64 ROM + OoT census).
 - A/B rig (opt-in, `AKSEQ_N64_AB_WAV=<dir>`): each rendered song is written as a 10 s WAV for comparison with the
   miniUSF oracle's own render; every number in §200.2-§200.4 comes from it.
 
-## 200.7 The named gap that blocks Majora's Mask's release tails
+## 200.8 The named gap that blocks Majora's Mask's release tails
 
-## 200.7 The named gap that blocks Majora's Mask's release tails
+
 
 OoT/MM songs currently play on the **PlayStation SPU fallback**: the app's own hardware line says
 `playback 'PS1 SPU' (declared 'N64 RSP audio engine', PS1 SPU fallback)`, because `buildZelda64Bank` does not fill

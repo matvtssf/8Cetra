@@ -525,6 +525,56 @@ void runPanLaw(const Fixture& fixture) {
             std::to_string(panMin) + ".." + std::to_string(panMax) + ")");
 }
 
+// ---- [7] THE LOOP SEAM (item 5 "most of the sample loops are bad... clicks everywhere") ----------------
+//
+// The player wraps at the loop block with the ADPCM history carried ACROSS the wrap, while the source engine
+// resets its predictor state there, so the decoded wrap step is what a listener hears. The bank now measures it
+// per looped row (wrap step / the loop body's median adjacent step) and reports the worst - the number this
+// section prints, so the click class has a size before it has a fix.
+void runLoopSeam(const Fixture& fixture) {
+  std::printf("== [7] the loop seam (measured per encoded row) ==\n");
+  struct Song {
+    const char* title;
+    int sequenceIndex;
+  };
+  const Song songs[] = {
+      {"12 Inside the Deku Tree", 28}, {"33 Goron City", 48}, {"42 Inside Jabu-Jabu's Belly", 38},
+      {"69 Spirit Temple", 63},        {"30 Kakariko Village", 39}, {"36 Dodongo's Cavern", 24},
+      {"40 Great Fairy's Fountain", 40},
+  };
+  for (const Song& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    check(imported.ok(), std::string(song.title) + ": the sequence imports for the seam measurement");
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    std::string seamLine;
+    std::size_t loopLines = 0;
+    for (const std::string& line : result.stats.diagnostics) {
+      if (line.find("loop") != std::string::npos) {
+        ++loopLines;
+        if (loopLines <= 3) std::printf("    diag: %s\n", line.c_str());
+      }
+      if (line.find("loop seam:") != std::string::npos) {
+        seamLine = line;
+        break;
+      }
+    }
+    if (seamLine.empty()) std::printf("    (%zu diagnostic line(s) mention 'loop')\n", loopLines);
+    std::printf("  %s: %s\n", song.title, seamLine.empty() ? "(no looped row measured)" : seamLine.c_str());
+    // HOW MANY ROWS LOOP AT ALL: a percussion-only bank (Goron City) is all one-shots, so there is no seam to
+    // measure and the absence of the line is the honest answer there.
+    std::size_t loopedUses = 0;
+    for (const n64::N64TranscodedSample& row : result.samples) {
+      if (row.looped) ++loopedUses;
+    }
+    std::printf("    %zu looped use row(s) of %zu\n", loopedUses, result.samples.size());
+    check(!seamLine.empty() || loopedUses == 0,
+          std::string(song.title) + ": the bank report carries the loop-seam measurement when rows loop");
+  }
+}
+
 // ---- [2] THE CAUSE, PINNED: a non-zero sample bank has a non-zero base --------------------------------
 //
 // A song-level check (section [1]) catches the symptom; this section pins the law so a future refactor of the
@@ -640,6 +690,7 @@ int main() {
   runMissingIntros(fixture);
   runRenderedIntro(fixture);
   runPanLaw(fixture);
+  runLoopSeam(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
