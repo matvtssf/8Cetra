@@ -722,14 +722,15 @@ int main() {
             gcRun.running.engine == PlaybackEngine::GcDsp,
         "the GC DSP engine runs as declared (the PS1 SPU is no longer the fallback for a GC session)");
   const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
-  // THE N64 ENGINE NOW RUNS AS DECLARED (docs/200 §200.9): the renderer is part of this build, the bank fills the
-  // native material it sounds, and its pitch law is verified against the Player's to 0.8 cents - so declared and
-  // running are the same machine, exactly as for the GC DSP above. This asserted the OPPOSITE (a PS1 SPU fallback)
-  // until 2026-11-15, which is why every OoT/MM session rendered on the PlayStation model.
-  Check(!n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
-            n64Run.running.engine == PlaybackEngine::N64Audio && n64Run.running.rendererBuilt &&
-            n64Run.running.sampleBytes == 0,
-        "the N64 engine runs as declared (the PS1 SPU is no longer the fallback for an N64 session)");
+  // BACK ON THE FALLBACK (2026-11-15, after the user's report on 1e045ef0: "output is horribly regressed, lots of
+  // echo. some notes and pitches are all wrong"). The switch was landed before the engine's output had been compared
+  // with the reference, and it is not ready: the echo is the aux send feeding the whole mix, and the wrong pitches
+  // point at per-row source rates in the native material (the ARAM ladder resamples rows while
+  // N64NativeSample::sourceRateHz is the base for every row). The flag is false until both are measured; the engine,
+  // the pool wiring and the monotonic send stay in the tree, unreachable.
+  Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
+            n64Run.running.engine == PlaybackEngine::PsxSpu && n64Run.running.sampleBytes == 512u * 1024u,
+        "the N64 engine is DECLARED but the PS1 SPU is what runs until its output is verified against the reference");
   const RunningPlayback ff7Run = runningPlaybackFor(playbackProfileForDriver("ff7"));
   Check(!ff7Run.fallback && ff7Run.running.engine == PlaybackEngine::PsxSpu,
         "a built engine (PS1 SPU) runs as declared with no fallback");
