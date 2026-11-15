@@ -22,6 +22,8 @@
 #include "target_library.h"  // one target sound library per registered output driver (the 2026-11-12 rule)
 #include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
 #include "akseq/codec/gc/gc_set.h"  // the GameCube set catalogue + open-route state (docs/194)
+#include "akseq/play/gc_engine.h"  // the GC DSP preview engine (docs/195)
+#include "akseq/play/hub_schedule.h"
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
 #include "song_panel.h"
@@ -1950,6 +1952,9 @@ class MainWindow : public QMainWindow {
       const std::function<std::unique_ptr<akseq::play::Renderer>(std::string*)>& makeRenderer,
       unsigned sampleRate);
   [[nodiscard]] bool startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate);
+  [[nodiscard]] bool startGcPreviewEngine(const akseq::play::HubSchedule& plan,
+                                          std::shared_ptr<const akseq::play::GcNativeMaterial> material,
+                                          const std::string& label, unsigned sampleRate);
   [[nodiscard]] bool startNesPreviewEngine(const akseq::codec::akao::Sequence& sequence,
                                            const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                            unsigned sampleRate);

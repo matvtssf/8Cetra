@@ -442,6 +442,9 @@ void SongListPane::retranslate() {
       // names the family exactly as the SNES/NES modes name theirs.
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.n64")));
       break;
+    case Mode::Gc:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.gc")));
+      break;
   }
   // THE CATALOGUE OWNS THE COUNT LINE when one is set: it belongs to the tab on show, not to a single
   // legacy list. The badge above is the source's family and does not change with the tab.
@@ -475,6 +478,7 @@ void SongListPane::retranslate() {
         break;
       case Mode::Iso:
       case Mode::N64:
+      case Mode::Gc:
       case Mode::Empty:
         break;
     }
@@ -759,6 +763,9 @@ void SongListPane::syncCatalogChrome() {
       break;
     case Mode::N64:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.n64")));
+      break;
+    case Mode::Gc:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.gc")));
       break;
     case Mode::Empty:
     case Mode::Folder:

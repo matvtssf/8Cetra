@@ -27,6 +27,11 @@
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "n64_preview.h"
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
+#include "akseq/codec/gc/gc_audio_archive.h"  // decodeAdpcm4 for the GC preview material
+#include "akseq/codec/gc/gc_hub_material.h"
+#include "akseq/codec/gc/gc_import.h"  // GC preview: import the selected document into the hub
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/gc_engine.h"
 #include "akseq/codec/wad/wad.h"    // WiiWare WAD container/TMD/U8/BRSAR discovery (docs/196)
 #include "akseq/codec/wii/wii_import.h"  // Wii JAudio2 BRSAR/RSEQ -> hub (docs/197)
 #include "tracker_view.h"
@@ -8690,6 +8695,10 @@ void MainWindow::onFileOpenRequested() {
     // and SPC folders are untouched (the 2026-11-10 lesson: a too-wide folder predicate swallowed every
     // folder).
     bool looksLikeGcAudio = false;
+    // A SHOWMIIWADS EXTRACTION IS A FOLDER OF `.app` FILES, not a `.baa`/`.bms` tree (2026-11-14, user:
+    // "when you open a folder with .app files, it detects no music to play"). Pass the folder that actually
+    // holds the `.app` contents, whether the user selected it or its parent.
+    std::filesystem::path wiiContentsFolder;
     {
       std::error_code gcEc;
       if (std::filesystem::is_directory(chosenDirectory, gcEc)) {
@@ -8703,16 +8712,23 @@ void MainWindow::onFileOpenRequested() {
           std::string fileName = it->path().filename().string();
           std::transform(fileName.begin(), fileName.end(), fileName.begin(),
                          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (fileName.size() > 4 && fileName.compare(fileName.size() - 4, 4, ".app") == 0) {
+            wiiContentsFolder = it->path().parent_path();
+            break;
+          }
           if (fileName.size() > 4 &&
               (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
                fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
                (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
                 fileName.find("seq") != std::string::npos))) {
             looksLikeGcAudio = true;
-            break;
           }
         }
       }
+    }
+    if (!wiiContentsFolder.empty()) {
+      openGcSource(wiiContentsFolder, -1, nullptr);
+      return;
     }
     if (looksLikeGcAudio) {
       openGcSource(chosenDirectory, -1, nullptr);
@@ -14784,6 +14800,16 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
+  // 2c. GAMECUBE / WII JAUDIO2 SET mode (docs/194/197, 2026-11-14). Its music rows are the set's own
+  //     documents; without this branch a GC session fell through to Folder mode, whose file listing has no
+  //     `.bms`/`.rseq` files, so the Songs tab was empty and its Preview button had no row to play.
+  if (!gcCatalog_.music.empty()) {
+    songListPane_->setCatalogSongs(gcCollectionCatalog(), SongListPane::Mode::Gc, {}, "gc",
+                                   songListPane_->musicRow(), gcActiveSongIndex_,
+                                   songListPane_->soundEffectRow(), -1);
+    return;
+  }
+
   // 4. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots, `.nes`
   //    cartridges and — since docs/148 — standalone Impulse Tracker `.it` modules)
   const auto paths = folderSongPaths();
@@ -15397,6 +15423,45 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   return true;
 }
 
+bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
+                                      std::shared_ptr<const akseq::play::GcNativeMaterial> material,
+                                      const std::string& label, unsigned sampleRate) {
+  // THE GC DSP PREVIEW (2026-11-14, user: "The music preview isn't playing either"). The GC rows used to
+  // refuse a preview by name; the engine is already a play::Renderer, so the preview uses the SAME native
+  // material and the SAME hub plan the sequencer does, not the PS1 bake.
+  if (material == nullptr || material->samples.empty()) {
+    previewRendererRefusal_ = "the GC preview has no native material (no decoded ADPCM4 sample)";
+    return false;
+  }
+  std::string error;
+  if (!akseq::play::validateHubSchedule(plan, &error)) {
+    previewRendererRefusal_ = "GC preview plan invalid: " + error;
+    return false;
+  }
+  akseq::play::GcDspEngineConfig config;
+  config.sampleRate = sampleRate;
+  config.maxVoices = 64;
+  config.material = std::move(material);
+  auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
+  if (!renderer->configureFromPlan(plan, &error)) {
+    previewRendererRefusal_ = "GC preview engine refused the plan: " + error;
+    return false;
+  }
+  if (renderer->plannedNotes() > 0 && renderer->plannedNotesWithSample() == 0) {
+    previewRendererRefusal_ = "the GC preview plan resolves no notes to a sample";
+    return false;
+  }
+  previewRendererRefusal_.clear();
+  previewPitchLawReport_ = "engine=gc native=1";
+  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
+  previewPlaying_ = true;
+  if (transport_ != nullptr) transport_->setHasSong(false);
+  songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+  if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+  return true;
+}
+
 bool MainWindow::startPreviewPlanRenderer(
     const akseq::codec::akao::Sequence& sequence,
     const std::shared_ptr<const akseq::play::AkaoBank>& bank, const std::string& sourceDriverId,
@@ -15974,8 +16039,75 @@ void MainWindow::previewPlaySong(int row) {
   // add. Accepting the row loads and plays it, so the picker stays useful and says which verb works.
   if (rowMode == SongListDialog::Mode::Gc ||
       (!rowsFromDialog && driverId_ == "gc" && gcActiveSongIndex_ >= 0)) {
-    if (songListPane_ != nullptr) {
-      songListPane_->setPreviewStatus(false, uiText("songlist.preview.gc"));
+    // GAMECUBE / WII PREVIEW (2026-11-14, user: "The music preview isn't playing either"): the old branch
+    // refused by name. Build the SAME hub plan and the SAME native material the sequencer uses, then hand the
+    // GC DSP engine to the sandbox. Nothing is imported into the session and no file is written.
+    const int documentIndex =
+        picked != nullptr
+            ? picked->sourceIndex
+            : (row >= 0 && row < static_cast<int>(gcCatalog_.music.size())
+                   ? gcCatalog_.music[static_cast<std::size_t>(row)].sourceIndex
+                   : gcActiveSongIndex_);
+    const auto previewFailed = [this](const std::string& reason) {
+      previewRendererRefusal_ = reason;
+      if (songListPane_ != nullptr) {
+        songListPane_->setPreviewStatus(
+            false, QString::fromStdString(reason.empty() ? std::string("GC preview refused") : reason));
+      }
+    };
+    if (gcSetBytes_.empty() || documentIndex < 0) {
+      previewFailed("no GameCube/Wii set is installed for this preview");
+      return;
+    }
+    if (akseq::codec::wii::looksLikeWiiSet(gcSetBytes_)) {
+      const auto brsar = akseq::codec::wii::parseWiiSet(gcSetBytes_);
+      if (!brsar.ok()) {
+        previewFailed(brsar.error.detail);
+        return;
+      }
+      const auto imported = akseq::codec::wii::importBrsarSong(brsar.value, documentIndex);
+      if (!imported.ok()) {
+        previewFailed(imported.error.detail);
+        return;
+      }
+      const auto plan = akseq::play::scheduleFromHub(imported.value.score);
+      const std::string label = "Wii JAudio2 preview (" + std::to_string(imported.value.nativeMaterial
+                                                                           ? imported.value.nativeMaterial->samples.size()
+                                                                           : 0) +
+                                " PCM sample(s))";
+      if (!startGcPreviewEngine(plan, imported.value.nativeMaterial, label, previewSampleRate)) {
+        previewFailed(previewRendererRefusal_);
+      }
+      return;
+    }
+    const auto set = akseq::codec::gc::parseSetImage(gcSetBytes_);
+    if (!set.ok()) {
+      previewFailed(set.error.detail);
+      return;
+    }
+    const auto imported = akseq::codec::gc::importGcSong(set.value, static_cast<std::size_t>(documentIndex));
+    if (!imported.ok()) {
+      previewFailed(imported.error.detail);
+      return;
+    }
+    auto native = std::make_shared<akseq::play::GcNativeMaterial>();
+    for (const auto& sample : imported.value.material.samples) {
+      auto decoded = akseq::codec::gc::decodeAdpcm4(sample.frames);
+      if (!decoded.ok()) continue;
+      akseq::play::GcNativeSample entry;
+      entry.id = sample.id;
+      entry.pcm = std::move(decoded.value);
+      entry.looped = sample.loops;
+      entry.loopStart = sample.loopStart;
+      entry.loopEnd = sample.loopEnd;
+      entry.sampleRate = sample.sampleRate;
+      entry.rootKey = sample.rootKey;
+      native->samples.push_back(std::move(entry));
+    }
+    const auto plan = akseq::play::scheduleFromHub(imported.value.score);
+    const std::string label = "GC DSP preview (" + std::to_string(native->samples.size()) + " native sample(s))";
+    if (!startGcPreviewEngine(plan, std::move(native), label, previewSampleRate)) {
+      previewFailed(previewRendererRefusal_);
     }
     return;
   }
@@ -21405,7 +21537,9 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   if (std::filesystem::is_directory(path)) {
     // A SHOWMIIWADS EXTRACTION IS A WII JAUDIO2 SOURCE, not a GameCube tree (docs/197): the folder's `.app`
     // contents are already plaintext, and content 2's U8 holds `rockman9.brsar`. Build the WJ2S envelope; only
-    // a folder WITHOUT `.app` files falls through to the GC tree loader.
+    // a folder WITHOUT `.app` files falls through to the GC tree loader. If the caller passed the parent of the
+    // extraction, descend one level to the folder that actually holds the `.app` files.
+    std::filesystem::path wiiRoot = path;
     bool hasAppContents = false;
     {
       std::error_code dirError;
@@ -21418,10 +21552,27 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
           break;
         }
       }
+      if (!hasAppContents) {
+        for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
+          if (!entry.is_directory()) continue;
+          std::error_code innerError;
+          for (const auto& inner : std::filesystem::directory_iterator(entry.path(), innerError)) {
+            std::string extension = akseq::ui::pathUtf8(inner.path().extension());
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (inner.is_regular_file() && extension == ".app") {
+              wiiRoot = entry.path();
+              hasAppContents = true;
+              break;
+            }
+          }
+          if (hasAppContents) break;
+        }
+      }
     }
     if (hasAppContents) {
       std::string wiiError;
-      auto built = akseq::codec::wii::buildWiiSetFromExtractedFolder(path, &wiiError);
+      auto built = akseq::codec::wii::buildWiiSetFromExtractedFolder(wiiRoot, &wiiError);
       if (!built.ok()) {
         if (error != nullptr) *error = QString::fromStdString(wiiError.empty() ? built.error.detail : wiiError);
         return false;

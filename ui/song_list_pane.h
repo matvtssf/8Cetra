@@ -35,7 +35,7 @@ class SongListPane : public QWidget {
   // Nintendo 64 set image (a ROM's audio, or an extracted set), whose songs are the set's Sequence blobs
   // (docs/167 §167.2.8). Only the catalogue modes show the Music / Sound Effects tabs - the folder list has
   // no sound-effect source and keeps its single list.
-  enum class Mode { Empty, Folder, Rom, Nes, Iso, N64 };
+  enum class Mode { Empty, Folder, Rom, Nes, Iso, N64, Gc };
 
   explicit SongListPane(const Theme& theme, QWidget* parent = nullptr);
 

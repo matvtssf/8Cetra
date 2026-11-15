@@ -2632,6 +2632,7 @@ score.inst_changes.hint = Show or hide instrument switch directions (-> Instrume
 io.filter.n64Rom = N64 ROM files (*.z64 *.n64 *.v64)
 io.filter.usf = N64 USF sets (*.miniusf *.usf *.usflib)
 status.n64.loaded = N64: {title} — {songs} song(s) from {file}; choose another song in the Song List
+songlist.badge.gc = GAMECUBE / WII
 songlist.badge.n64 = N64
 
 # --- the local library cache question (the user, 2026-11-12) -------------------------------

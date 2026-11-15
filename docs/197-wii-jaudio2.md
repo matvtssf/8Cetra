@@ -162,3 +162,11 @@ screenshot `scratch/mm9/mm9-effects.png` shows the tabs plus the `4/4` transport
   (161 synthetic + 189 oracle), `mm9_bank`, `wad_codec` (synthetic; fixture-gated sections SKIP without
   `AKSEQ_WAD_MM9`), `gc_codec`/`gc_driver`/`gc_engine`, `gate_ui`, `gate_song_info`, `loc_catalog` (14,770
   checks), `driver_registry`, `ui-strings` en+ja 344/344.
+
+
+### Folder open / preview follow-up (2026-11-14)
+
+The `.app` folder route now works from **Open Folder** (the detector used to require `.baa/.bms/seq*.arc`), and
+the Songs tab has a GC/Wii catalogue so its Preview button has rows. The preview builds a `GcDspRenderer` from
+the WJ2S set's BRSAR and the same 72 PCM samples the sequencer plays; `--preview-song 0` reports `playing` and
+feeds the VU strip. Opening the parent of the extraction also finds the nested `.app` folder.

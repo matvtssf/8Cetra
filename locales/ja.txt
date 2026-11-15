@@ -2397,6 +2397,7 @@ score.inst_changes.hint = 譜面上の楽器切り替え指示 (-> 楽器名) �
 io.filter.n64Rom = N64 ROM ファイル (*.z64 *.n64 *.v64)
 io.filter.usf = N64 USF セット (*.miniusf *.usf *.usflib)
 status.n64.loaded = N64: {file} から {title} — {songs} 曲。ほかの曲はソングリストから選べます
+songlist.badge.gc = ゲームキューブ / Wii
 songlist.badge.n64 = N64
 
 # --- ローカルライブラリーキャッシュの確認 (2026-11-12 ユーザー要望) -------------------------

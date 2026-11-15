@@ -606,3 +606,21 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
 - `gc_codec` now asserts: max same-track chord >=2, GC engine >=2 voices for the chord, d_lv07's post-last-off
   tail chord at tick 16598 has duration >1. gc_driver/gc_engine/gc_codec pass; docs/194 records the remaining
   source one-tick (staccato/tail) cases rather than silently stretching them.
+
+
+### Folder open and music preview (2026-11-14, user: "when you open a folder with .app files, it detects no music to play. The music preview isn't playing either.")
+
+- The Open Folder detector only recognised `.baa` / `.bms` / sequence-named `.arc`; a ShowMiiWads folder
+  (`.app` contents) fell through to the generic PSF/SPC folder list, which found no songs. The detector now
+  recognises `.app` and passes the folder that actually holds it (the selected folder or one level below) to
+  `openGcSource`.
+- `refreshSongListPane` had no GameCube branch, so even when the set was installed the Songs tab stayed on the
+  folder list (empty for a set). It now installs `gcCollectionCatalog()` in a new `SongListPane::Mode::Gc`;
+  the Songs tab, its Preview button and the GC/Wii picker all show the same 132/168 rows.
+- The GC/Wii preview was a named refusal ("GAMECUBE ROWS HAVE NO SANDBOX PREVIEW YET"). `previewPlaySong` now
+  builds the selected document's hub plan and native material and starts a `GcDspRenderer` in the sandbox,
+  exactly the engine the sequencer uses. Verified with `--preview-song 0`: TP reports `previewSong 0: playing`,
+  the strip is fed 21 voices (`previewMask=0x7FFFAF`) and the audio rate is the device rate; MM9 reports the
+  same with its 72 PCM samples.
+- `--gc-set <parent of an extraction>` now finds the nested `.app` folder too; before it only accepted the
+  exact contents folder.
