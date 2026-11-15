@@ -737,6 +737,29 @@ targets prove does not exist.
 
 That overlap is why this is the strongest candidate yet for "starts on a later measure, doesn't play the intro": with
 part of the channel region decoded as sequence data, the arrangement is not the game's.
+## 200.15 Item 4 re-measured on the shipping build: there is no hole in the harp window (2026-11-15)
+
+The earlier "harp hole" was a PER-PITCH measurement (energy at pitch 49 specifically) and it does not survive a
+broadband check. Section [13] lists the notes in that window and the render's own levels:
+
+```
+harp window: tick 48 (0.60 s) key 34 .. tick 56 (0.70 s) key 46     <- first arpeggio group
+harp window: tick 72 (0.90 s) key 37 .. tick 80 (1.00 s) key 49     <- second arpeggio group
+```
+
+| window | ours | the reference |
+|---|---|---|
+| 0.60-0.72 s (first group) | -36.0 dB | -26.5 dB |
+| 0.72-0.90 s (between) | -37.8 dB | -30.0 dB |
+| 0.90-1.02 s (second group) | -35.3 dB | -26.3 dB |
+
+The two arpeggio groups are within 0.7 dB of each other and the gap between them is only 2.5 dB down: the harp does not
+"go quiet" in our build - the per-pitch probe was reading a single pitch out of an arpeggio that moves through five.
+
+What IS real is a uniform level difference in this window (-9.5 dB against the reference). The reference's own
+provenance is unverified (an earlier pipeline), and the one trustworthy comparison - the oracle on 82a - puts our level
+1-3 dB low, not 9. So the honest statement is: item 4 has no localised defect left to find in the shipping build; the
+remaining difference is global level, whose size depends on which reference is believed.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

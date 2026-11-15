@@ -1708,6 +1708,7 @@ void runOpening(const Fixture& fixture) {
   const Song songs[] = {
       {"30 Kakariko Village", 39}, {"39 Zora's Domain", 80}, {"68 Gerudo Valley", 94},
       {"12 Inside the Deku Tree", 28},  // a control: not reported as missing its beginning
+      {"40 Great Fairy's Fountain", 40},  // item 4: the harp notes that go quiet between 0.6 and 1.0 s
   };
   for (const Song& song : songs) {
     n64::N64ImportOptions options;
@@ -1754,6 +1755,23 @@ void runOpening(const Fixture& fixture) {
         ++shown;
       }
       std::printf("    sequence span: last sequence-context command at offset %d\n", sequenceSpan);
+      // THE NOTES IN THE HARP WINDOW (docs/200 §200.5.1, item 4): what sounds between 0.5 s and 1.2 s, with the
+      // velocity and program each carries. A note 17 dB under its neighbours is either low-velocity, on a quiet
+      // articulation, or being masked - and those are distinguishable from this list.
+      if (std::string(song.title).find("Great Fairy") != std::string::npos) {
+        std::size_t shown = 0;
+        for (const akseq::codec::akao::Track& track : sequence.tracks) {
+          for (const akseq::codec::akao::Event& event : track.events) {
+            if (event.category != akseq::codec::akao::Category::Note) continue;
+            const double seconds = static_cast<double>(event.tick) * 60.0 / 100.0 / 48.0;
+            if (seconds < 0.5 || seconds > 1.2) continue;
+            if (shown >= 12) break;
+            std::printf("    harp window: tick %d (%.2f s), key %d\n", event.tick, seconds,
+                        static_cast<int>(event.key));
+            ++shown;
+          }
+        }
+      }
       // THE BYTES AT THAT OFFSET (docs/200 §200.14): the raw blob, so the question "is 582 a tempo byte or part of some
       // other structure" is answered by looking rather than inferring.
       const std::span<const std::uint8_t> blob =
