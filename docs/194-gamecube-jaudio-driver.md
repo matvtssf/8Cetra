@@ -1464,3 +1464,10 @@ encoding or encrypted; decoding it remains open and is not a sequence-decode err
 The voice-pool change lives in `core/src/play/sdsp_engine.cpp`, which another active agent currently claims (see
 `AGENT_CHECKIN.md` COORD); it is left in the working tree, saved as `scratch/gc/voice-pool-render.patch`, and is
 not swept into this commit.
+
+**Packaged (2026-11-15, HEAD `13436e72`):** `dist/8Cetra-13436e72-win64.zip` (SHA256
+`B43EDC44731007560BAF2934CDA63EF37F09A8FA37C1989346B3206DD7589357`). Verified in `dist\8Cetra\8Cetra.exe`:
+indoor.bms reports 292 notes over 10 tracks, `loop projected: ticks 430..19630`, and the 10 pan points are carried
+but not sounded; the Wii Shop `--play` reads `playing=1 0.00s/58.02s`. This package carries the voice-pool fix
+(every configured voice renders; kakariko RMS -26.1 -> -19.2 dB, peak 0.250 -> 0.842) plus the loop, key-region,
+mono-music and Sample/Instrument preview fixes. `verify_area`: 26/26 tests passed.

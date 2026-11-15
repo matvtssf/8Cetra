@@ -548,3 +548,7 @@ engine report as intended (`gc/auxEffect/shop04.bms = room` -> `reverb (key 'sho
 **Repackaged (2026-11-15, HEAD `e470c7f7`):** `dist/8Cetra-e470c7f7-win64.zip` (SHA256
 `54B80D7EB502BF8171A3367AF9E513CCFF29434584568444CF3467FD148026A3`); packaged indoor.bms reports 292 notes /
 loop 430..19630 / 10 pan points carried but not sounded (music is mono), and the Wii Shop plays.
+
+**Repackaged (2026-11-15, HEAD `13436e72`):** `dist/8Cetra-13436e72-win64.zip` (SHA256
+`B43EDC44731007560BAF2934CDA63EF37F09A8FA37C1989346B3206DD7589357`); the package renders every configured voice
+(kakariko RMS -26.1 -> -19.2 dB) and indoor.bms still reports 292 notes / loop 430..19630; the Wii Shop plays.
