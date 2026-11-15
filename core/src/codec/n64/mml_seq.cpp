@@ -667,14 +667,12 @@ void Walker::applyState(Script& script, const MmlCommand& command, const MmlOpRu
       }
       break;
     case MmlCommandKind::Tempo:
-      // SEQUENCE CONTEXT ONLY - the guard `InitChannels` below has always had (docs/200 §200.14). `0xDD` means `tempo`
-      // in the SEQUENCE table and `pan` in the CHANNEL table (docs/166 §6: "| 0xDD | pan | pan:u8 (0..127) |"), so a
-      // channel-context command landing here would write a pan byte as a tempo. MEASURED 2026-11-15: this guard alone
-      // does NOT remove 30 Kakariko's 204 tempo points - they survive it, which means the walker is already reporting
-      // `kMmlSectionSequence` while decoding CHANNEL data. The values are the evidence: "BPM" 100/104/105/94/85, one per
-      // bar, are pan operands (0x64/0x68/0x69/0x5E/0x55). The section bookkeeping is the defect; this guard is the
-      // correct invariant to keep while that is fixed.
-      if (script.section == kMmlSectionSequence) {
+      // SEQUENCE CONTEXT ONLY (docs/200 §200.14). `0xDD` is `tempo` in SEQUENCE context and `pan` in CHANNEL context
+      // (docs/166 §6), and 30 Kakariko's 204 "tempo" points are its per-bar PAN commands: "BPM" 100/104/105/94/85 are
+      // the pan operands 0x64/0x68/0x69/0x5E/0x55. Guarding on `script.section` did NOT stop them - the walker records
+      // those commands with `command.section == kMmlSectionChannel` while `script.section` is still the sequence, so the
+      // COMMAND's own recorded context is the honest test. With this guard the map holds only the song's real tempi.
+      if (command.section == kMmlSectionSequence) {
         out_.tempo.push_back(MmlTempo{script.tick, static_cast<int>(command.args[0])});
       }
       break;
