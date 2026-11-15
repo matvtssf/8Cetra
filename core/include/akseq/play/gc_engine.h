@@ -52,7 +52,10 @@ struct GcDspEngineConfig {
   // THE OUTPUT HEADROOM (2026-11-15): the GC mix can exceed full scale now that every voice sounds, while the
   // game's AI output peaks well below 1.0. This is the master gain applied to the voice sum (the shared engine's
   // MVOL stand-in); gc_render exposes it as --master for calibration against an in-game capture.
-  double masterVolume = 0.5;
+  // CALIBRATED 0.18 from the house capture: at 0.5 indoor's loud section clipped at peak 1.000; at 0.18 it peaks
+  // 0.44 with RMS/crest matching the cue (loud window -27.2 dB RMS / 20.1 dB crest vs the game's -26.7 / 17.7),
+  // and dense kakariko peaks 0.307. The game's AI output is similarly quiet (cue peak 0.357).
+  double masterVolume = 0.18;
   // THE ROOM'S OWN PARAMETERS, exposed so a measurement can fit them to a reference recording instead of editing
   // constants (docs/194 §194.13). The defaults are the first clean-room stand-in; a fitted set stays a clean-room
   // approximation of the effect AX would run, not the game's runtime preset.

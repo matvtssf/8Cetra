@@ -1526,3 +1526,17 @@ that raises RMS without raising peaks. Mixing the decoded `room_vol2` room tone 
 
 The master-volume control is exposed for calibration; the default is unchanged until the sustained layer is
 identified. Tests remain green (gc_engine, gc_codec).
+
+### The gain calibration that removes the clipping (2026-11-15)
+
+The GC engine now defaults its master gain to **0.18**, calibrated against the house capture. At the previous 0.5,
+indoor.bms's loud section clipped at **peak 1.000**; at 0.18 it peaks **0.441** with no clipping, and its loud
+window matches the cue's level/crest (RMS **-27.2 dB** / crest **20.1 dB** against the game's **-26.7 / 17.7**).
+Dense kakariko.bms peaks 0.307 at the same gain. The game's AI output is similarly quiet (cue peak 0.357).
+
+The alignment is still approximate: the cue's exact song position could not be pinned from the live JAS state (the
+only 4.24/frame field in the trace is a track position pointer, not a clock), so level/crest comparisons use the
+loud section. The remaining timbre difference is the **high band** (our -56.6 dB vs the cue's -46.8 on the loud
+window) and the cue's continuity; no streamed payload from the 127 ASTs is resident in the house RAM or ARAM (the
+only hit is leftover demo01_02 cutscene data), so the residual is most likely game-triggered sound effects/ambience
+rather than a missed sequence layer.
