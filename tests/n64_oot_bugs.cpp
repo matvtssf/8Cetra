@@ -1147,6 +1147,60 @@ void runShippingPath(const Fixture& fixture) {
   }
 }
 
+// ---- [12] THE ORACLE PAIR: 82a End Credits A (the one OoT set the mu MiniUSF oracle has) ---------------
+//
+// docs/200 §200.11: the user's gate for any engine change is "compare our output with the usf mcp oracle". This
+// section renders the same song the oracle renders - census blob 102, member 83 "82a End Credits A" - through the
+// SHIPPING path (the Player, i.e. the PS1 SPU fallback today) and dumps it beside the oracle's render, so the two
+// can be compared with the same scripts whether or not the N64 engine is enabled. The oracle's WAV is at 32006 Hz
+// (its own AI rate); this one is 44100, so a comparison must resample or use per-file rates.
+void runOraclePair(const Fixture& fixture) {
+  std::printf("== [12] the oracle pair: 82a End Credits A (blob 102) through the shipping path ==\n");
+  n64::N64ImportOptions options;
+  options.sequenceIndex = 102;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+  check(imported.ok(), "82a End Credits A: the sequence imports for the oracle pair");
+  if (!imported.ok()) return;
+  const n64::N64Import& result = imported.value;
+  play::PlayerOptions playerOptions;
+  playerOptions.sampleRate = 44100;
+  playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+  playerOptions.useN64Reverb = true;
+  playerOptions.n64ReverbSystem = 1;
+  playerOptions.n64ReverbPreset = -1;
+  playerOptions.noteVelocityLane = true;
+  playerOptions.unboundedPitch = true;
+  play::Player player(result.sequence, playerOptions);
+  constexpr std::size_t kFrames = 44100 * 10;
+  std::vector<std::int16_t> pcm(2 * kFrames, 0);
+  player.render(pcm.data(), kFrames);
+  double leftEnergy = 0.0;
+  double rightEnergy = 0.0;
+  double windows[20] = {};
+  for (std::size_t i = 0; i < kFrames; ++i) {
+    const double l = static_cast<double>(pcm[2 * i]) / 32768.0;
+    const double r = static_cast<double>(pcm[2 * i + 1]) / 32768.0;
+    leftEnergy += l * l;
+    rightEnergy += r * r;
+    if (i < 2 * 44100) windows[i / 4410] += l * l + r * r;
+  }
+  const double frames = static_cast<double>(kFrames);
+  std::printf("  82a End Credits A: L %.1f dB, R %.1f dB (L-R %.1f dB); first 2 s:",
+              10.0 * std::log10(leftEnergy / frames + 1e-20), 10.0 * std::log10(rightEnergy / frames + 1e-20),
+              10.0 * std::log10(leftEnergy / (rightEnergy + 1e-20)));
+  for (const double window : windows) std::printf(" %.0f", 10.0 * std::log10(window / 4410.0 + 1e-20));
+  std::printf("\n");
+  check(leftEnergy + rightEnergy > 0.0, "82a End Credits A: the shipping path produces audio");
+  check(leftEnergy > 0.0 && rightEnergy > 0.0 &&
+            10.0 * std::log10(leftEnergy / rightEnergy) <= 12.0,
+        "82a End Credits A: the shipping path is not one-sided");
+  const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
+  if (!abDir.empty()) {
+    const std::string path = abDir + "/102-player.wav";
+    check(play::writeWav(path, pcm, 44100), "82a End Credits A: the A/B WAV was written");
+  }
+}
+
 void runSampleBankBaseLaw(const Fixture& fixture) {
   std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
   const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
@@ -1260,6 +1314,7 @@ int main() {
   runClampedNotes(fixture);
   runVoicePool(fixture);
   runShippingPath(fixture);
+  runOraclePair(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;

@@ -463,6 +463,31 @@ game's 24-note pool would have released, and the PS1 preset network in place of 
 
 What is still open: item 2's timbre question (which instrument the intros resolve to) and the same-channel
 retrigger/click item 6 on MM, both of which need their own A/B on this path.
+## 200.11 The oracle comparison the engine switch should have had first (2026-11-15)
+
+The user's gate after the 1e045ef0 regression: *"please compare our output with the usf mcp oracle."* The mu MiniUSF
+oracle has exactly one OoT set, **82a End Credits A** (member 83, census blob 102), so that is the pair. Both renders
+are ten seconds; the oracle's is at its own 32006 Hz AI rate, ours at 44100, and section [12] of `n64_oot_bugs` dumps
+ours beside it.
+
+| measure | oracle | ours (shipping path: the PS1 SPU fallback) |
+|---|---|---|
+| RMS L / R | -33.7 / -35.6 dB | -37.1 / -36.0 dB |
+| L-R | +1.9 dB | -1.1 dB |
+| first 2 s, 100 ms windows | -30 -28 -33 -33 -28 -29 -30 -27 ... | -30 -32 -36 -32 -31 -32 -31 -29 ... |
+| **chroma, 2 s window** | - | **r = 0.940 at 0 semitones** (equal at -12, the octave ambiguity) |
+
+So on the song the oracle can render, the shipping path plays **the same pitch material** (r 0.94 at zero shift, no
+transposition), with the same envelope shape, about 2-3 dB quieter and 3 dB less left-heavy. That is a usable
+baseline, and it is the gate the N64 engine has to pass before its flag goes back to true:
+
+* chroma >= 0.90 at **0** semitones (a transposition is a failure, not a tuning difference),
+* per-channel RMS within 3 dB of the oracle,
+* L-R within 2 dB of the oracle's.
+
+The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
+32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the
+engine is re-enabled on the strength of arithmetic alone again.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
