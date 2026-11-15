@@ -1071,3 +1071,12 @@ Verified against `dist\8Cetra\8Cetra.exe`: with `--play` the transport reads `pl
 `playing=1 peak=3458`; the Samples tab draws `Z2BgmWave_0.aw#62` (32000 Hz, root 60, 126528 samples, LOOP END
 0x11a60) - screenshot `scratch/gc/shots/kakariko-samples-waveform.png`. The package carries the Pmap pitch
 multiplier (commit `25f9a5d2`).
+
+**Repackaged with the fitted AUX room and the dry sample audition (2026-11-14, HEAD `0f5716af`):**
+`dist/8Cetra-0f5716af-win64.zip` (40.7 MB, 71 entries, SHA256
+`66CF73BEABDE91F6E84F01B94497B6ACA859BD2091D0EEF2625D31D1FD9E8ABF`), superseding and pruning `a5f793f2`.
+Verified in `dist\8Cetra\8Cetra.exe`: the kakariko engine report prints
+`clean-room stand-in room (pre-delay 20.0 ms, feedback 0.90, damping 0.25, wet 0.70, send 0.25; the game's AXFX
+parameters are not in the archive, docs/194 §194.13)` with 661/661 notes resolved; the Wii Shop with `--play` reads
+`playing=1 tick=144/6870 0.00s/58.02s`; the Samples-tab audition is dry by design (`playing=1 peak=3110`) because
+the room belongs to sequence playback, not to a one-sample preview.

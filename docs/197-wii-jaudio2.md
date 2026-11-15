@@ -511,3 +511,8 @@ room (docs/194 §194.13/§194.14); the packaged Shop import and the 1326/1326 dr
 `4CC75EC03BF1B0A61C8194E74A827631E8382BDF503249BA2EB11BA8A4355957`) supersedes `ddf06cef`; packaged Shop
 verification with `--play`: `playing=1 tick=142/6870 0.00s/58.02s`, audition `playing=1 peak=3458`, and the
 Samples-tab waveform draws (screenshot `scratch/gc/shots/kakariko-samples-waveform.png`).
+
+**Repackaged with the fitted AUX room (2026-11-14, HEAD `0f5716af`):** `dist/8Cetra-0f5716af-win64.zip` (SHA256
+`66CF73BEABDE91F6E84F01B94497B6ACA859BD2091D0EEF2625D31D1FD9E8ABF`) supersedes `a5f793f2`; packaged Shop
+`--play` reads `playing=1 0.00s/58.02s`, the engine report prints the fitted room parameters, and the Samples-tab
+audition stays dry (`peak=3110`).
