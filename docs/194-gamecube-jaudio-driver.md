@@ -1270,3 +1270,25 @@ suspect, and the same walk produced shop04's 599-decoded/590-planned discrepancy
 **The howl octaves were a real sample-law bug** and are fixed: the v2 velocity region's +0x0C float is a frequency
 ratio that this project read and never applied (TP bank 51 program 4: 3.7755 = +22 semitones, 0.2183 = -25
 semitones). It now scales the hub region's pitch (commit `9d7a9140`), so the howl samples play at the source's octave.
+
+### cargogame_tw: the independent decoder agrees, so the holes are in the source as both read it (2026-11-15)
+
+The user asked how to continue on the "sequence is corrupted" report. The next check was an independent decode, and it
+settled the parser question: `scratch/gc/oracle/gc_bms_scan.py` on the extracted `cargogame_tw.bms` reports **412
+notes, 7 tracks opened, timebase 120**, with per-track counts **72 / 96 / 64 / 132 / 16 / 32** and programs
+163/0/221/37/70 - **identical** to this project's decoder. A byte-stream desync is therefore ruled out for this
+document: both implementations walk the same events.
+
+What the comparison against the reference shows: the YouTube video is
+**"Twilight Cargo Game - The Legend of Zelda: Twilight Princess OST"**, 158 s, and our plan is also 158 s at
+40,773 ticks. Our render peaks at 0.66 (no clipping) and the segments where it plays correlate 0.28-0.64 with the
+reference, but the plan has empty windows (ticks 6,000-10,000, 17,000-20,000, 27,000-30,000) where the OST track
+keeps playing. Since the note stream is what an independent decoder also reads, those windows are either the source
+cue's rests or material the OST mix adds (a streamed layer or an arranged version); the TP extraction has no
+`Stream` folder extracted, so a streamed layer cannot yet be tested. This is the next question, not a parse bug:
+extract the disc's streams (or capture the in-game cue) and check whether a stream covers those windows.
+
+The attempt to decode a called subroutine at every call tick (an `(offset, tick)` visitation guard) was measured and
+**reverted**: cargogame_tw's call graph is self-referential enough that the walk exploded to 8,162 notes and 662,866
+ticks, so the one-visit-per-offset rule stays. `tools/gc_render` gained `--dump-bms` and a note histogram, which is
+how the independent file and the gaps were obtained.

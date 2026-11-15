@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
   std::string setPath;
   std::string song;
   std::string outPath;
+  std::string dumpBms;
   double seconds = 30.0;
   unsigned rate = 44100;
   bool dry = false;
@@ -94,6 +95,8 @@ int main(int argc, char** argv) {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
       outPath = value();
+    } else if (arg == "--dump-bms") {
+      dumpBms = value();
     } else if (arg == "--rate") {
       rate = static_cast<unsigned>(std::atoi(value().c_str()));
     } else if (arg == "--dry") {
@@ -134,6 +137,12 @@ int main(int argc, char** argv) {
     return 3;
   }
   std::printf("document: %s\n", set.value.sequences[index].name.c_str());
+  if (!dumpBms.empty()) {
+    std::ofstream dump(dumpBms, std::ios::binary);
+    const auto& bytes = set.value.sequences[index].bytes;
+    dump.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    std::printf("dumped %zu bytes to %s\n", bytes.size(), dumpBms.c_str());
+  }
   auto imported = akseq::codec::gc::importGcSong(set.value, index);
   if (!imported.ok()) {
     std::fprintf(stderr, "import: %s\n", imported.error.detail.c_str());
