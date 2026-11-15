@@ -1627,3 +1627,21 @@ instruments too (the bank has 1,218 such velocity regions).
 now stored under `gc/auxEffect2/<document>` (old `gc/auxEffect/` keys are ignored), with **room** as the default;
 the user can still cycle delay/room/off per song. This does not yet read the effect type from the game's opcodes -
 the FX-type opcode/source is still unknown, so the default is a clean-room room and the per-song choice is manual.
+
+### Zelda Collection (Japan): the music is streamed, not BMS (2026-11-15)
+
+`gc/Zelda Collection (Japan).rvz` contains a very different audio set from the Collector's Edition discs:
+`AudioRes/Seqs/ZeldaPakSeqs.arc` is only **1,376 bytes** (Yaz0-compressed U8), `AudioRes/Waves/ZeldaPak.baa` is
+9,920 bytes, `ZeldaPakSE_0.aw` holds six 44.1 kHz waves, `CNWaves.arc` is menu SE (cursor/logo), and the actual music
+is the stream **`AudioRes/Stream/zeldam16.ast` (11,241,760 bytes)**.
+
+The set loader catalogs `zeldamain.bms` (1,416 notes) and the engine starts **0 notes**: the sequence's program
+changes are **240/244 (0xF0/0xF4)**, which do not exist in the disc's six-instrument SE bank (the loader even reports
+"additional .baa ignored: ZeldaPak.baa"). This is a silent stub, not a music bank mismatch we can fix by mapping -
+the disc does not ship the music as a BMS bank. The Wind Waker demo's music on this disc is likewise **streamed**
+movie audio, so it never appears in the BMS catalogue.
+
+Loading this disc's music therefore requires a **streamed-audio player** (AST: 9-byte BRR blocks, 44.1 kHz, loop
+points - the research decoder `scratch/gc/brr_decode.py` already decodes it). The BMS catalogue should also stop
+presenting the unplayable `zeldamain.bms` as a song (or mark it "missing bank"). This is a new feature, not a
+sequence-decode fix.
