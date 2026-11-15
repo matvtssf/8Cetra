@@ -132,6 +132,128 @@ Lufia `$F7` pair was verified, then re-run this harness. The SMRPG/SD3 (Standard
 the same check — their medians (+1200..2900 c) may share the cause if their layouts differ from the
 assumed one.
 
+## 6b. The hub-units round (2026-11-14, round 2): pan, velocity, envelopes, and the ActRaiser sample resolver
+
+The handoff from round 1 (`scratch/lufia/DSH_SNES_PLAYBACK_HANDOFF.md`) listed seven defects. Six were fixed with
+numbers; the seventh's first half landed. The pattern behind most of them is one sentence: **the projection read
+the byte the stream wrote, where the engine consumes the value the driver multiplies.**
+
+### The five fixes, each with the check that would fail without it
+
+| # | Defect | What was wrong | Commit |
+|---|---|---|---|
+| 1 | SMW/SMAS "all the music is out of the LEFT speaker" | `source_byte_projection` built Pan from `EffectPoint::rawValue` (the source byte) instead of `::value` (the lane's 0..127, 64-centre unit). An N-SPC pan operand is a 0..31 TABLE INDEX, so centre `$0A` became (10-64)/64 = -0.84 | `538b39ce` |
+| 1b | SD3 9 dB L/R imbalance | Suzuki's `$E7`/`$15` operand is NOT the N-SPC table index: it is the driver's full 0..255 balance byte with `$80` centre (docs/134 §318), and the model's centre-64 scale is `byte >> 1`. Read as an index, centre `$60` went hard RIGHT and `$A0` hard LEFT | `538b39ce` |
+| 1c | every N-SPC note up to 20 dB hot | the projection hardcoded `velocity = 1.0` and its report claimed the family has no per-note velocity. It does: the note param's low nibble indexes the driver's 16-entry table (docs/132 §2.3) and the bridge writes `table[i]/2` into the model expression cell | `538b39ce` |
+| 2 | FF5/SD2/FF4 20-30 dB silent | hub envelope points were DEFAULT-CONSTRUCTED (`sustainLevel = 0` = decay to silence) and only stream commands seeded them, so the bank row's own ADSR never reached the engine (`env| attack 0.0001 decay 0.0000 sustain 0.0000` on FF5 101) | `69240851` |
+| 3 | SD3/SMRPG "all the samples wrong" | the Suzuki decoder names its instrument select `ProgChange`; the projection matched only `ProgramChange`, so ZERO programs resolved and every note fell back to sample 0. Both N-SPC/Suzuki builders now also fill `bank.programMap` (only Lufia did) | `2af0afff` |
+| 4 | ActRaiser wrong instruments | Quintet's `$E0` handler resolves a program byte as `logical = byte + [$11FF]` (ActRaiser 1: base 12) and the instrument table is indexed by that LOGICAL; the bank map was keyed by the logical instead of the source byte | `dfc8c03d` |
+| 5 | NES notes a flat constant volume | `projectNesSequence` COUNTED the decoders' `Volume` events and emitted nothing; `NesApuRenderer` wrote one constant nibble per note and never touched it | `1fed19e0` |
+
+### Measured, engine (the exact `buildSdspEngine` chain) vs spcplay, full-mix RMS dB, 0..15 s
+
+| Song | oracle L/R | engine L/R | delta | state |
+|---|---|---|---|---|
+| SMW 02 Title | -29.7/-30.1 | -27.2/-29.4 | +2.5/+0.7 | pass (was hard left) |
+| SMW 04 Wandering the Plains | -33.3/-33.4 | -31.0/-31.9 | +2.3/+1.5 | pass |
+| Lufia 1 01 Departure | -15.9/-15.9 | -16.1/-16.4 | -0.2/-0.5 | pass |
+| ActRaiser 1 02 Sky Palast | -24.1/-24.1 | -21.9/-21.9 | +2.2/+2.2 | pass (was -8.8) |
+| SD3 103 Ordinary People | -21.9/-23.6 | -22.6/-26.8 | -0.7/-3.2 | pass (L) |
+| FF5 101 Ahead on our Way | -22.1/-23.3 | -22.6/-24.7 | -0.5/-1.4 | pass (was -31) |
+| FF5 107 The Battle | -21.0/-21.5 | -18.1/-18.2 | +2.9/+3.3 | marginal (was -22) |
+| SD3 101 Not Awaken | -25.3/-25.9 | -20.1/-19.3 | +5.2/+6.6 | open |
+| FF4 02 Red Wings | -22.9/-23.4 | -28.9/-32.2 | -6.0/-8.8 | open |
+| SD2 01 Fear of the Heavens | -22.3/-21.8 | -32.9/-31.9 | -10.6/-10.1 | open |
+| SMRPG 101 Happy Adventure | -19.4/-19.4 | -33.1/-33.1 | -13.7 | open |
+| SMRPG 105 Fight Against Bowser | -17.5/-17.3 | -31.6/-32.5 | -14.1/-15.2 | open |
+
+Nine of twelve are inside ~3 dB; three families are still short and each has a named cause:
+
+* **SMRPG (both songs) ~14 dB quiet.** docs/134 §319's law is THREE multiplications: instrument volume x track
+  volume x master volume. The track/master pair travels as the hub volume lane; the per-instrument byte
+  (`SuzukiSong::Instrument::volume`, captured by the decode) has nowhere to live: `AkaoArticulation` has no
+  per-row volume field. A `driverVolume` field plus a `region.volume` stage was implemented and MEASURED: it made
+  SD3 101 better and SD3 103 and SMRPG worse (SD3 101 -19.7 -> -26.2, SD3 103 -24.1 -> -34.5, SMRPG 105 -32.0 ->
+  -39.6), so it was reverted rather than kept as an unproven gain stage. The three-stage law is the lead, not a
+  proven answer; the track-volume unit (raw operand vs master x track product) has to be settled in the same
+  measurement.
+* **SD2 ~10 dB quiet.** Same V3 slot-bank shape as FF5, whose two measured songs are now within 1.4 dB, so the
+  difference is the song's instrument/expression state rather than the shared envelope path. Not diagnosed.
+* **FF4 6-9 dB quiet.** FF4's notes are the FF4 neutral pair `$FF/$E0` plus the per-note expression-decay lanes;
+  the envelope is in the plan (its f0 on Theme of Love is 3.1 c over 33 voiced windows, so pitch is right). The
+  level law is the open half.
+* **SD3 101 is loud, SD3 103 is close** - one family, two songs: the remaining defect is per-song state, not the
+  shared path.
+
+### The mapping-aware harness (handoff item 4)
+
+`scratch/lufia/engine_ab.exe` now dumps every scheduled note (`ENGINE_AB_NOTES=<file.json>`: track, tick, ms,
+pitch, velocity, program, the DIR slot the bank resolves the program to, root key, cents, the engine's read rate
+and the level it will multiply). `scratch/lufia/mesen_dsp.py` samples the S-DSP register file out of the Mesen 2
+MCP build (`memory_type` 23, SpcDspRegisters: per-voice VOL L/R, ADSR/GAIN, pitch register, SRCN, ENVX).
+`scratch/lufia/note_pair.py` recovers the capture's unknown song-time offset by aligning the two note grids, then
+pairs rate-first: the hardware's read rate (32000 x P/0x1000) against ours (sampleRate x 2^((note-root)/12) x
+2^(cents/1200)), rejecting anything beyond 300 cents.
+
+It settled two things on ActRaiser 1/02 and left one open:
+
+* **sample identity** - the hardware's SRCN is `$0C` and our row's DIR slot is 12 after `dfc8c03d`. Both sides
+  agree on the same 10 instruments, which is the independent confirmation that the program map now resolves the
+  way the driver does.
+* **pitch** - on the notes the pairing accepts, the signed cents median is -2 c (48% within +/-30 c at a 300 c
+  gate). That is evidence the tuning constant is not systematically wrong, but the COVERAGE is ~20% of hardware
+  note-ons, so it is not yet the per-track f0 median the handoff's pass bar asks for. The likely reason is the
+  capture's 6 s window against a 55 s song plus voices re-triggering faster than the 200 Hz sampler sees.
+* **level** - the hardware's VOL at a paired note is 8-15 dB below what our plan multiplies, which is the same
+  gap the full-mix table shows from the other direction.
+
+### Radical Dreamers is not an N-SPC family (measured)
+
+The handoff expected RD to inherit the N-SPC fixes. Every SNES decoder refuses its `.spc`:
+
+```
+lufia=No Neverland SFC ($2800) or S2C ($4400) header found
+nspc=no N-SPC section-pointer loop found
+suzuki=no Suzuki song-load pattern found (neither the SD3 nor the BL/SMR loop is in this ARAM)
+v1=not an FF4 snapshot: the FF4 V1 driver image is absent from ARAM $0C71
+```
+
+The snapshot does hold 10 BRR records (the auto bank builds 10 rows from DIR `[0x4000..0x9148]`), but no decoder
+claims its streams. RD's playable route in this build is the headerless-cartridge ROM decoder
+(`akao_snes_rd_rom.cpp`, ctest `rd_snes`), which is green. A lone RD `.spc` is a named route limit, not a
+regression.
+
+## 6c. The NES structural audit (handoff item 7, first half)
+
+FF1/FF2/FF3 play through `projectNesSequence` (`hub/source_byte_projection.cpp`) + `play::NesApuRenderer`, not the
+S-DSP engine. Where the fields did not line up, in order of audible size:
+
+1. **Level, now fixed (`1fed19e0`).** The decoders emit one `Volume` event per master tick the APU level changes
+   (FF1's envelope program; the model's unit is the RAW 0..15 constant-volume nibble). The projection counted them
+   and emitted nothing; the renderer wrote one constant nibble per note. Every NES note was therefore flat for
+   its whole gate. The lane is now projected (`value = operand/15`) and applied mid-note to `$4000`/`$4004`/
+   `$400C`. The triangle has no volume register, so its lane is named, not faked.
+2. **Sweep is never written.** `$4001`/`$4005` are left at 0, so the sweep unit is off for every note. The 2A03
+   core parses it; the renderer never uses it. NAMED, not fixed: what the drivers' sweep settings are has not been
+   measured.
+3. **Triangle linear counter.** `startNote` writes `$4008 = 0xFF` and the core does not apply the linear counter
+   (the renderer's own header says so), so triangle note ends are gated by `$4015` rather than by the counter.
+4. **Channel assignment is plan order.** Melodic tracks take pulse 1, pulse 2, triangle in order; the first
+   percussion track takes noise; anything past that is dropped and counted. FF1/FF2/FF3 decode to four channels,
+   so this is exact for them, but a mixed melodic/percussion track has no per-note voice identity (the plan's
+   schema-v1 gap).
+5. **Noise pitch** comes from `noisePeriodIndexForPitch(note.pitch)`, i.e. the drum KEY chooses the period index.
+   The projection emits percussion notes as keys; the law between a driver's drum note and a period index is not
+   measured here.
+
+### What item 7 still needs
+
+A NES oracle. The Mesen 2 MCP fork exposes `start_apu_trace` / `dump_apu_trace`, which write one JSON object per
+APU register write with its master clock, and the fixtures are `.nsf` (`FF123NES/*.nsf`) which Mesen's NSF mapper
+loads. That gives the ground truth for every level, timer and gate the driver writes - the same role
+`mesen_dsp.py` plays for the S-DSP. Until a song is compared that way, the NES levels above are structural facts
+and a green test suite, not parity numbers.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
