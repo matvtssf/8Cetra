@@ -520,6 +520,52 @@ moves: 160 writes for 160 notes in 12 s. That is a real behavioural difference i
 produced, and it is the reason a write-for-write diff is the wrong shape here; the per-note timer grid is the
 right one.
 
+## 6i. What the NES diff actually proves, and what it does not (2026-11-14, round 7)
+
+Round 6 recorded the first NES diff as "negative, diagnosed as track identity". Chasing that down produced a more
+precise answer, and it corrects one number that looked stronger than it was.
+
+### The measurements, in the order they were taken
+
+| test | result | what it means |
+|---|---|---|
+| contiguous slide alignment of our pulse timers inside the hardware's | best 10% over 24 ROM songs | no song reproduces the traced sequence from any start point |
+| shared timer multiset (both pulses) | 4-13% | the multisets are nearly disjoint |
+| pitch-class histogram, cosine, transpose-searched | 0.92-0.97 for every song | USELESS as a discriminator: diatonic music all looks alike in pitch-class space |
+| our notes' MIDI values vs the hardware's MIDI note set, global offset search | **all 160 of song 0's notes land on hardware timer values** at offset 0 | our pitch/timer law lands on the hardware's own register values |
+| per-channel greedy subsequence, all four pulse pairings | 0-4% | no channel's NOTE ORDER appears in the trace |
+
+The containment result is real but narrower than it first reads: our song 0 has 26 distinct timer values and the
+hardware's 73 s capture has 40, so "26 inside 40" is close to what any in-key melody from the same game would
+give. It confirms the TIMER LAW (both sides land on `CPU/(16*(t+1))` values for integer MIDI notes) and that our
+decoded pitches sit in the hardware's scale; it does NOT confirm note order, timing, or which track the trace is.
+
+### Why the order test cannot succeed yet
+
+The Mesen capture spans about **73 s of emulated music** (4390 writes of `$4000` at 60/s) - several songs - while
+the MCP port answers only after the emulator has already booted, so the capture starts mid-song. The `.nsf` header
+says 23 songs starting at track 1 while `probeNesRom` reports 24 for the ROM, and there is no way to ask Mesen
+which track it is playing or to start it at tick 0 through this API. Comparing an arbitrary window of a playlist
+against one whole decoded song is why every order test fails, and no amount of matching arithmetic fixes it.
+
+### The two ways to close it, both concrete
+
+1. **Patch the NSF's starting-song byte** (header offset 7) into a copy under `scratch/` and launch Mesen on that
+   copy - the player passes the header value to INIT, so each capture then covers ONE named track from its first
+   frame. That removes both unknowns (identity and start time) in one step.
+2. **Record the audio instead** (`start_recording`/`stop_recording`), which gives a NES WAV oracle for the same
+   track, and compare levels/spectrum the way the SNES A/B does - no register identity needed.
+
+Both are small; neither was attempted in this round because the round's budget went into establishing that the
+apparent negative was a capture-window problem rather than a pitch-law defect.
+
+### Standing result for item 7 of the handoff
+
+* Structural audit: done (docs/198 §6c), with the renderer's constant-volume and missing-sweep gaps.
+* NES oracle: captured and analysed (§6e), plus the register-observer harness and the headless probe (§6h).
+* Parity: **partially verified** - the timer/pitch law is confirmed against hardware register values; note order
+  and level parity are not yet, and the next step is named above.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
