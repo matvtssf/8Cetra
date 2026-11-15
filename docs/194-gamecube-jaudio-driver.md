@@ -818,6 +818,16 @@ measured, they are **carried and named, not sounded**; the import report says so
 objective's oscillator item: the only oscillator material this corpus contains is either projected (volume) or
 measured and named (the Pitch release contour) - not invented.
 
+Where the six records live: **bank 51** (the howl/SE bank) programs 4, 14 and 34, and **bank 11** (the music bank)
+programs 23, 98 and 200. Program 23's release is the largest (18225/32767 = 0.556 of full scale; a 10-semitone
+drop if the level is a ratio), while programs 98/200 move only to 31783 (about half a semitone). Kakariko's own
+instrument slots (0, 3, 11, 37, 71, 91, 94, 96, 102, 109) do not include any of them, so the kakariko reference
+cannot measure the law. The available references were checked the same day: libJAudio's C# converter defines
+`JOscillator.target/Width/Vertex` but never applies an oscillator to a voice, JaiSeqX carries no Pitch-oscillator
+law, and the dusklight `JASBNKParser` parses the bank structures only. The unit therefore needs a recording of a
+document that uses bank 11 programs 23/98/200 (or bank 51's 4/14/34) before the contour can be projected; until
+then the records stay carried and named, which is what the import report and the engine report both say.
+
 ### Reverb: measured, and still dry by the source's own data
 
 The user's *"I also don't know if we're simulating the GC/Wii reverb ... ours is super dry"*. Answer, with numbers:
