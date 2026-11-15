@@ -21670,6 +21670,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
     return false;
   }
   velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  if (!imported.velocities.empty()) *velocities_ = std::move(imported.velocities);
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
       std::move(imported.instrumentModel));
   // THE TRACK ROWS AND THE INSTRUMENTS TAB NAME THE SONG'S OWN INSTRUMENTS, not the FF7 fallback catalogue:
@@ -21701,6 +21702,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
 
   refreshEditActions();
   refreshFromModel();
+  refreshEffectRack();
   refreshSongListPane();
   updateLoadedState();
   // THE STATUS BAR FOLLOWS THE LOAD (the CLI route bypasses the status sentence the picker shows, and the
@@ -28779,8 +28781,12 @@ void MainWindow::onTrackSelected(int track) {
   arrangement_->setSelectedTrack(track);
   // A lane is per-track by construction, so the lanes and the rack follow the selection too — and the rack
   // rebuilds its tabs, because "which effects has this track inserted" is a different answer per track.
-  if (lanes_ != nullptr) lanes_->setTrack(track);
-  if (rack_ != nullptr) rack_->setTrack(track);
+  if (lanes_ != nullptr) {
+    lanes_->setTrack(track);
+  }
+  if (rack_ != nullptr) {
+    rack_->setTrack(track);
+  }
   refreshEffectRack();
   // The row names are the instrument AT THE PLAYHEAD, so a selection change can change them.
   pushTrackInstrumentNames();
@@ -32019,7 +32025,11 @@ void MainWindow::refreshEffectRack() {
     }
     rack_->setProgramLabels(names);
   }
-  const int track = selectedTrack();
+  int track = selectedTrack();
+  // A freshly loaded song may have no track selected yet; show the first track's rack instead of only Main. The
+  // user's MM9 report ("why are there no effect tabs?") was this state: the effects existed, but refreshEffectRack
+  // ran with track < 0 and cleared the strip.
+  if (track < 0 && !seq_.tracks.empty()) track = 0;
   // THE MARKERS-TAB LOOP POLICY (docs/175 WP-H), pushed from the Player on every load/reload: OFF for an
   // imported ff4/ff5/ff6/ct/sd2 song (the source-family default in `applySourcePitchPolicy`: show the loop
   // points, play straight through) and whatever the user last asked for otherwise.

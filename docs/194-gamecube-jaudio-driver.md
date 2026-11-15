@@ -549,6 +549,10 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   same mask to the active renderer (and after building one). Pinned in gc_engine: soloing track 1 renders
   the SAME PCM as a track-1-only plan, and muting all tracks renders exact silence. This also covers mute,
   since solo is expressed as mute-everything-else.
+- **GC meter (2026-11-14)**: JAudio BMS has no meter command in the TP corpus, so the display model and hub
+  now state the source's default **4/4** explicitly (a canonical `0xFD` TimeSignature event +
+  `HubTiming::meterMap`). The transport/Tempo tab no longer report "no time signature"; `gc_codec`
+  asserts it.
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

@@ -67,9 +67,15 @@ to 402/33,845, so the check can fail.
 
 ## 197.6 Named limits
 
-- RSEQ parameter commands C0/C1/C4/C5/C7/CA/D5 are decoded but their roles are not projected (reported per song).
+- The RSEQ parameter lanes ARE projected: C0 Pan, C1 Volume, C3 Transpose, C4 Pitch Bend (signed), CA Mod
+  Depth, CB Mod Speed and D5 Volume2/Expression become the canonical AA/A3/C0/A4/B5/A8 events and the hub's
+  Pan/Volume/Expression/Vibrato/Pitch-slide lanes. The AX modulation law is approximated (rate = 8 Hz +
+  0.1 Hz per speed byte, depth in cents); C5 Bend Range is read but the bend is carried as the source's signed
+  semitone byte. ADSR (D0–D3), portamento, tie, priority and the LFO waveform tables are still not projected.
 - Bank LFO/graph-envelope/randomizer tables, velocity layers beyond the first InstParam, `waveDataLocationType`
   1/2, and ADPCM gain/8.24 channel-volume laws are not projected.
+- Sound effects are the RWSD one-note wave sounds (20/19/14/34/9 in five archives) and are NOT listed as
+  editable songs yet; the picker lists the 132 RSEQ music documents.
 - The standalone `.wad` route remains metadata-only for encrypted retail WADs; the extracted `.app` route is the
   key-free playback route.
 - `SEQ_WILY2_S1`'s SMF oracle is a different arrangement; the RSEQ decode is the game's data.
@@ -100,3 +106,31 @@ checks the folder -> BRSAR -> hub -> GC engine chain. Without fixture env vars e
   including an audible-render assertion); `gate_ui`, `gate_song_info`, `loc_catalog`, `wad_codec`, `driver_registry`,
   `gc_codec`, `gc_driver`, `gc_engine` pass. Without fixture env vars the MM9 tests SKIP (exit 3). Full ctest not run.
 - The extracted `.app` files are the user's local data and are not committed or packaged.
+
+
+---
+
+## 197.9 Effect lanes and the 4/4 meter (2026-11-14, second product pass)
+
+The user's report "why are there no effect tabs? velocity is obviously being used but you're not representing
+it. there's no pitch bend tabs or vibrato being used" had two causes:
+
+1. The imported display model carried only notes and A1/E8, so `edit::effectRack` had nothing to make a tab
+   from. The RSEQ parameter commands now emit the canonical events:
+   - `C0 Pan` -> `0xAA Pan`; `C1 Volume` -> `0xA3 Volume`; `D5 Volume2` -> `0xA8 Expression`
+   - `CA Mod Depth` -> `0xB5 VibratoDepth`; `CB Mod Speed` -> the hub vibrato rate
+   - `C4 Pitch Bend` -> `0xA4 PitchWheel` (raw[0] length 1, raw[1] signed delta); `C3 Transpose` -> `0xC0`
+   - the per-note RSEQ velocity byte is the `edit::NoteVelocities` side table, keyed by the final display note
+     offset (so the Velocity tab exists and is editable).
+2. `refreshEffectRack()` ran during the load before any track was selected and cleared the strip. It now falls
+   back to track 0 and is refreshed again after the load, so the tabs appear without a click.
+
+The same pass gives both families a **4/4 meter**: a `0xFD` TimeSignature event (ticksPerBeat, 4) and
+`HubTiming::meterMap` entry, because neither BMS nor RSEQ carries a meter command in this corpus. The transport
+now shows `4/4`, and the Tempo tab reads it through `edit::findTimeSignature`.
+
+Verified on `SEQ_BOSS_S1` (index 40): **8 tabs** — Main, Tempo, Markers, Volume, Pan, Vibrato, Velocity,
+Pitch Wheel — with the Pitch page using the 302 C4 pitch-bend commands and the Vibrato page the 94 CA depth
+commands. The stage-select screenshot `scratch/mm9/mm9-effects.png` shows the tabs plus the `4/4` transport
+readout. `tests/mm9_import.cpp` now also asserts the 4/4 meter; `tests/gc_codec.cpp` asserts the GC model's
+4/4 meter.

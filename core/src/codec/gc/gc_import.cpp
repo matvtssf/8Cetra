@@ -357,6 +357,23 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.sequence.tracks.push_back(std::move(track));
   }
 
+  // A 4/4 TIME SIGNATURE (2026-11-14, user: "your GC music has no time signature meter"). JAudio's BMS has no
+  // meter command in this corpus, and the first meter is the source's default 4/4; state it explicitly so the
+  // notation ruler and the Tempo tab report a meter instead of "none". The canonical event is 0xFD
+  // (ticksPerBeat, beatsPerMeasure), the one every meter reader already scans for.
+  result.score.timing.meterMap.push_back({0, 4, 4});
+  if (!result.sequence.tracks.empty()) {
+    codec::akao::Event meter;
+    meter.opcode = 0xFD;
+    meter.category = codec::akao::Category::Control;
+    meter.mnemonic = "TimeSignature";
+    meter.tick = 0;
+    meter.raw[0] = static_cast<std::uint8_t>(result.sequence.ppqn > 0 ? result.sequence.ppqn : 48);
+    meter.raw[1] = 4;
+    meter.operand = meter.raw[0];
+    result.sequence.tracks.front().events.push_back(meter);
+  }
+
   // TEMPO IN THE MODEL (2026-11-14, the user's "playing back the music keeps the progress bar at Measure 0").
   // The hub carries the tempo map, but the canonical/display model carried no 0xE8 event, so `edit::findTempo`
   // answered 0 BPM and the Song Info KPI and the transport's measure sat at zero. AKAO's operand is a 16-bit

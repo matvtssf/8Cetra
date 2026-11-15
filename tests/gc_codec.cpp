@@ -23,6 +23,7 @@
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_disc_image.h"
 #include "akseq/codec/gc/gc_set.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/play/hub_schedule.h"
@@ -507,6 +508,11 @@ int checkCorpus() {
               everyNoteHasInstrument = everyNoteHasInstrument && !note.instrumentId.empty();
             }
           }
+          int gcTicksPerBeat = 0, gcMeterNumerator = 0, gcMeterDenominator = 0;
+          check(akseq::edit::findTimeSignature(multi.value.sequence, &gcTicksPerBeat, &gcMeterNumerator,
+                                               &gcMeterDenominator) &&
+                    gcMeterNumerator == 4 && gcMeterDenominator == 4,
+                "the GC display model declares the 4/4 meter");
           check(everyNoteHasInstrument, "every planned note names an instrument (the drum kit is projected)");
           check(percussionTracks >= 1, "the drum track is marked percussion");
           auto native = std::make_shared<akseq::play::GcNativeMaterial>();

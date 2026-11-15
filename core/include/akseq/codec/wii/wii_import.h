@@ -18,6 +18,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/wii/rseq.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/gc_material.h"
 
@@ -44,6 +45,8 @@ struct WiiImportResult {
   codec::akao::Sequence sequence;  // display-only canonical model (notes + A1 + E8)
   std::shared_ptr<const play::GcNativeMaterial> nativeMaterial;  // decoded PCM for the GC DSP engine
   std::vector<std::string> report;
+  // Per-note velocity (the RSEQ velocity byte), keyed by the display note's byte offset.
+  edit::NoteVelocities velocities;
   std::string title;
   std::string versionText;
   std::string bankLabel;

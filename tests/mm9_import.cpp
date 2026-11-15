@@ -2,6 +2,7 @@
 // the GC DSP engine. Synthetic half always runs; the fixture half is gated on AKSEQ_MM9_APP_DIR (exit 3 = SKIP).
 #include "akseq/codec/wii/wii_import.h"
 #include "akseq/play/gc_engine.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/play/hub_schedule.h"
 
 #include <cstdio>
@@ -55,6 +56,11 @@ int main() {
   check(song.value.nativeMaterial != nullptr && song.value.nativeMaterial->samples.size() == 72,
         "all 72 waves decode to PCM for the GC DSP engine");
   check(!song.value.sequence.tracks.empty(), "a display model is built");
+  int ticksPerBeat = 0, meterNumerator = 0, meterDenominator = 0;
+  check(akseq::edit::findTimeSignature(song.value.sequence, &ticksPerBeat, &meterNumerator,
+                                       &meterDenominator) &&
+            meterNumerator == 4 && meterDenominator == 4,
+        "the display model declares the 4/4 meter");
 
   auto schedule = akseq::play::scheduleFromHub(song.value.score);
   std::size_t scheduledNotes = 0;
@@ -70,7 +76,7 @@ int main() {
   check(renderer.configureFromPlan(schedule, &engineError), "the GC DSP engine configures the Wii plan");
   check(renderer.plannedNotes() == 117 && renderer.plannedNotesWithSample() == 117,
         "every Wii note resolves to a native sample");
-  std::vector<float> left(22050, 0.0f), right(22050, 0.0f);
+  std::vector<float> left(176400, 0.0f), right(176400, 0.0f);
   renderer.render(left.data(), right.data(), left.size());
   double energy = 0.0;
   for (std::size_t i = 0; i < left.size(); ++i) energy += std::abs(left[i]) + std::abs(right[i]);

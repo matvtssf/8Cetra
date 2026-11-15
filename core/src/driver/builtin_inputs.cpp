@@ -558,6 +558,7 @@ class GcInputDriver final : public InputDriver {
       song.hubProjectionProvided = true;
       song.hubProjectionAttempted = true;
       song.gcNativeMaterial = std::move(imported.value.nativeMaterial);
+      song.velocities = std::move(imported.value.velocities);
       // The Instruments tab and the track rows name the Wii bank's own programs, never the FF7 catalogue.
       for (const hub::HubInstrument& instrument : song.hubScore.instruments) {
         config::Instrument row;

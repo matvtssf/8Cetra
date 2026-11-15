@@ -384,6 +384,74 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   }
   if (result.score.tracks.empty()) return {.error = refuse(base::Code::NoSequence, "the RSEQ document produced no tracks")};
 
+  // THE PARAMETER COMMANDS, PROJECTED AS THE EDITOR'S LANES (2026-11-14, user: "velocity is obviously being used
+  // but you're not representing it. there's no pitch bend tabs or vibrato being used"). Roles from the measured
+  // JAudio2 MML map (mrst/BrawlLib): C0 Pan, C1 Volume, C3 Transpose, C4 Pitch Bend (signed), C5 Bend Range,
+  // CA Mod Depth, CB Mod Speed, D5 Volume2/Expression. The values are the source's own 0..127; the vibrato rate
+  // uses the measured speed byte as a 0.1 Hz unit and its depth is carried in cents (a named approximation - the
+  // Wii AX modulation law is unmeasured). A4 is the canonical pitch-wheel event; B5 the vibrato depth; AA/A3/A8
+  // the pan/volume/expression lanes.
+  std::map<int, std::vector<const RseqCommand*>> commandsByTrack;
+  for (const auto& command : rseq.commands) commandsByTrack[command.track].push_back(&command);
+  for (auto& [trackId, commands] : commandsByTrack) {
+    std::stable_sort(commands.begin(), commands.end(), [](const auto* a, const auto* b) { return a->tick < b->tick; });
+    hub::HubTrack* track = nullptr;
+    for (auto& candidate : result.score.tracks) {
+      if (candidate.id == trackId) track = &candidate;
+    }
+    if (track == nullptr) continue;
+    double modSpeed = 8.0;
+    for (const RseqCommand* command : commands) {
+      if (command->operandCount < 1) continue;
+      const int value = command->operands[0];
+      switch (command->opcode) {
+        case 0xC0:  // Pan: 0..127, 64 centre
+          track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::Pan,
+                                     std::clamp((static_cast<double>(value) - 64.0) / 63.0, -1.0, 1.0), 0});
+          break;
+        case 0xC1:  // Volume
+          track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::Volume,
+                                     std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+          break;
+        case 0xD5:  // Volume2 / expression
+          track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::Expression,
+                                     std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+          break;
+        case 0xCB:  // Mod speed -> vibrato rate, 0.1 Hz units around the 8 Hz default
+          modSpeed = 8.0 + static_cast<double>(value) * 0.1;
+          break;
+        case 0xCA: {  // Mod depth -> vibrato depth in cents (named approximation)
+          hub::HubVibrato vibrato;
+          vibrato.tick = static_cast<std::int32_t>(command->tick);
+          vibrato.rateHz = modSpeed;
+          vibrato.depthCents = static_cast<double>(value);
+          track->vibratos.push_back(vibrato);
+          break;
+        }
+        case 0xC3: {  // Transpose: a standing signed semitone offset, represented as a pitch slide point
+          const auto signedValue = static_cast<std::int8_t>(value);
+          double lastPitch = 60.0;
+          for (const auto& note : track->notes) {
+            if (note.startTick <= static_cast<std::int32_t>(command->tick)) lastPitch = note.pitch;
+          }
+          track->slides.push_back({static_cast<std::int32_t>(command->tick), 1, lastPitch + signedValue});
+          break;
+        }
+        case 0xC4: {  // Pitch bend: signed semitones, represented as the canonical pitch-wheel slide
+          const auto signedValue = static_cast<std::int8_t>(value);
+          double lastPitch = 60.0;
+          for (const auto& note : track->notes) {
+            if (note.startTick <= static_cast<std::int32_t>(command->tick)) lastPitch = note.pitch;
+          }
+          track->slides.push_back({static_cast<std::int32_t>(command->tick), 1, lastPitch + signedValue});
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
   result.score.timing.ticksPerQuarter = rseq.timebase == 0 ? 96 : rseq.timebase;
   result.score.timing.lengthTicks = static_cast<std::int32_t>(rseq.hasLoop ? rseq.loopEndTick : 0);
   for (const auto& track : result.score.tracks) {
@@ -452,6 +520,85 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     }
     result.sequence.tracks.push_back(std::move(display));
   }
+  // THE EDITOR'S EFFECT EVENTS, from the same commands. Without these the rack only offers Main/Tempo/Markers:
+  // `effectRack` reads the canonical events, not the hub. A4 = pitch wheel (raw[0] length, raw[1] signed delta),
+  // B5 = vibrato depth, AA pan, A3 volume, A8 expression, C0 standing transpose. Velocity is the side table below.
+  for (const auto& command : rseq.commands) {
+    if (command.operandCount < 1) continue;
+    codec::akao::Event event;
+    event.tick = static_cast<std::int32_t>(command.tick);
+    event.category = codec::akao::Category::Control;
+    const int value = command.operands[0];
+    switch (command.opcode) {
+      case 0xC0:
+        event.opcode = 0xAA;
+        event.mnemonic = "Pan";
+        event.operand = value;
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        break;
+      case 0xC1:
+        event.opcode = 0xA3;
+        event.mnemonic = "Volume";
+        event.operand = value;
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        break;
+      case 0xD5:
+        event.opcode = 0xA8;
+        event.mnemonic = "Expression";
+        event.operand = value;
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        break;
+      case 0xCA:
+        event.opcode = 0xB5;
+        event.mnemonic = "VibratoDepth";
+        event.operand = value;
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        break;
+      case 0xC3:
+        event.opcode = 0xC0;
+        event.mnemonic = "Transpose";
+        event.operand = static_cast<std::int8_t>(value);
+        event.raw[0] = static_cast<std::uint8_t>(value);
+        break;
+      case 0xC4:
+        event.opcode = 0xA4;
+        event.mnemonic = "PitchWheel";
+        event.raw[0] = 1;  // one tick
+        event.raw[1] = static_cast<std::uint8_t>(value);
+        event.operand = 1;
+        break;
+      default:
+        continue;
+    }
+    for (auto& display : result.sequence.tracks) {
+      if (display.offset != static_cast<std::uint32_t>(command.track)) continue;
+      display.events.push_back(event);
+      break;
+    }
+  }
+  for (auto& display : result.sequence.tracks) {
+    std::stable_sort(display.events.begin(), display.events.end(), [](const auto& a, const auto& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return a.opcode == 0xA1 && b.opcode != 0xA1;
+    });
+    for (std::size_t i = 0; i < display.events.size(); ++i) {
+      display.events[i].offset = static_cast<std::uint32_t>(i);
+    }
+  }
+  // A 4/4 meter: RSEQ carries no meter command and every MM9 document is 4/4 in the SMF oracle, so the model
+  // states the default explicitly (the rack/notation otherwise reports "no time signature").
+  result.score.timing.meterMap.push_back({0, 4, 4});
+  if (!result.sequence.tracks.empty()) {
+    codec::akao::Event meter;
+    meter.opcode = 0xFD;
+    meter.category = codec::akao::Category::Control;
+    meter.mnemonic = "TimeSignature";
+    meter.tick = 0;
+    meter.raw[0] = static_cast<std::uint8_t>(result.sequence.ppqn > 0 ? result.sequence.ppqn : 96);
+    meter.raw[1] = 4;
+    meter.operand = meter.raw[0];
+    result.sequence.tracks.front().events.push_back(meter);
+  }
   if (!result.sequence.tracks.empty() && !result.score.timing.tempoMap.empty()) {
     codec::akao::Track& host = result.sequence.tracks.front();
     const int ppqn = result.sequence.ppqn > 0 ? result.sequence.ppqn : 48;
@@ -477,6 +624,21 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
       return a.tick < b.tick;
     });
     for (std::size_t i = 0; i < host.events.size(); ++i) host.events[i].offset = static_cast<std::uint32_t>(i);
+  }
+  // VELOCITY IS A SIDE TABLE (docs/138 §4.6): the RSEQ note's byte is the source's velocity, keyed by the
+  // display note event's final offset. Without it the Velocity tab is not built even though the notes carry it.
+  for (const auto& display : result.sequence.tracks) {
+    for (const auto& hubTrack : result.score.tracks) {
+      if (hubTrack.id != static_cast<int>(display.offset)) continue;
+      std::size_t velocityNoteIndex = 0;
+      for (const auto& event : display.events) {
+        if (event.opcode != 0x80 || velocityNoteIndex >= hubTrack.notes.size()) continue;
+        const auto& note = hubTrack.notes[velocityNoteIndex++];
+        const int velocity = std::clamp(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127);
+        result.velocities.set(static_cast<std::uint8_t>(display.offset), event.offset, velocity);
+      }
+      break;
+    }
   }
   result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
                           std::to_string(result.trackCount) + " track(s); " +
