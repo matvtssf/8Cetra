@@ -1100,6 +1100,11 @@ void runShippingPath(const Fixture& fixture) {
     config.sampleRate = 44100;
     config.maxVoices = result.notePoolSize;
     config.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+    // THE ENVELOPE SCALE IS NOW THE SOURCE'S OWN LANE (docs/200 §200.12), so the historical `releaseScale = 0.5` doubles
+    // the error instead of halving a default. Measurement switch, not a default change.
+    if (!environmentText("AKSEQ_N64_RELEASE_SCALE").empty()) {
+      config.releaseScale = std::atof(environmentText("AKSEQ_N64_RELEASE_SCALE").c_str());
+    }
     play::N64Renderer renderer(config);
     std::string error;
     if (!renderer.configureFromPlan(plan, &error)) {
@@ -1597,6 +1602,11 @@ void runOraclePair(const Fixture& fixture) {
   engineConfig.sampleRate = 44100;
   engineConfig.maxVoices = result.notePoolSize;
   engineConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+  // THE ENVELOPE IS NOW THE SOURCE'S OWN LANE (docs/200 §200.12), so the historical `releaseScale = 0.5` doubles the
+  // error instead of halving a default. Measurement switch, not a default change.
+  if (!environmentText("AKSEQ_N64_RELEASE_SCALE").empty()) {
+    engineConfig.releaseScale = std::atof(environmentText("AKSEQ_N64_RELEASE_SCALE").c_str());
+  }
   // THE WET AMOUNT IS MEASURED, NOT ASSUMED (docs/200 §200.11): `reverbSendGain` defaults to 1.0 and the engine taps
   // the full voice sum, which is the "lots of echo" the user heard. AKSEQ_N64_REVERB_GAIN lets the comparison fit it
   // against the oracle instead of guessing: 0 = dry, 1 = the current default.
