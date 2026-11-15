@@ -714,7 +714,21 @@ So the channel scripts live at 4191+, the sequence script legitimately spans 0..
 data by our own decode - not channel data being misread. The 204 `0xDD` per-bar values there are therefore either a
 nested sequence's body that the walker is running in the wrong context, or a genuine (if surprising) tempo pattern.
 
-This is still the live lead for item 2, but the next measurement is different from the one named above: what the bytes
+**THE LEAD IS DEAD (round 37, measured).** The raw bytes at Kakariko's offset 570 settle it:
+
+```
+90 10 5F  91 18 07  92 18 4B  93 18 BB   DD 64  CC 05 DB 46 73  FD 30  DD 64  FD 30  DD 68  FD 30  DD ...
+ldchan 0..3 (targets 4191/6151/6219/6331)  tempo 100         delay 48  tempo 100  delay 48  tempo 104
+```
+
+`DD 64` IS `settempo 100` and `FD 30` IS a 48-tick delay: the sequence genuinely re-states its tempo every bar with
+values 100/104/105. Our tempo map is faithful to the ROM, so the "204 invented tempo points" were never a misparse -
+the lead that consumed rounds 32-36 was wrong, and the correction stands rather than being quietly dropped.
+
+That leaves item 2 with no found cause beyond the measured facts: the sequences start at tick 0, every track sounds in
+the opening, the tempo map matches the data, and the only OoT set the oracle can render (82a) matches our output
+(spectral r 0.947, level within 3.4 dB). What is still unexplained is the user's "starts on a later measure".
+ what the bytes
 at 582.. are - a nested script reached through `ldseq`/`runseq` (whose census shows `0xB0 ldseq` with
 `seqId:u8, ptr:u16`), or the tail of the sequence script itself. The "overlap" hypothesis is retired.
 

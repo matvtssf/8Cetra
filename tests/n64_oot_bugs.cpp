@@ -1754,6 +1754,17 @@ void runOpening(const Fixture& fixture) {
         ++shown;
       }
       std::printf("    sequence span: last sequence-context command at offset %d\n", sequenceSpan);
+      // THE BYTES AT THAT OFFSET (docs/200 §200.14): the raw blob, so the question "is 582 a tempo byte or part of some
+      // other structure" is answered by looking rather than inferring.
+      const std::span<const std::uint8_t> blob =
+          fixture.set.blob(n64::N64BlobKind::Sequence, static_cast<int>(song.sequenceIndex));
+      if (blob.size() > 600) {
+        std::printf("    bytes 570..599:");
+        for (std::size_t i = 570; i < 600 && i < blob.size(); ++i) std::printf(" %02X", blob[i]);
+        std::printf("\n");
+      } else {
+        std::printf("    sequence blob is %zu byte(s) for index %d\n", blob.size(), song.sequenceIndex);
+      }
     }
     // THE TEMPO WE PARSE (docs/200 §200.14): the sequence header carries the song's own tempo; if every song reports the
     // same number, the parse is reading a default rather than the source.
