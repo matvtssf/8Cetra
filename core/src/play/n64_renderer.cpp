@@ -129,6 +129,8 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   } else {
     report_.push_back("reverb: REFUSED by the AL aux bus model (dry voice mix)");
   }
+  report_.push_back("reverb send: " + std::to_string(config_.reverbSendGain) +
+                    " of the voice sum (the game's own wet fraction, wet 20480 / dry 32767 = 0.625; docs/200 §200.12)");
   report_.push_back("named: no per-voice send amount in the plan (the bus send is the unit's gain); the N64 envelope "
                     "tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
   // THE RELEASE LAW, STATED (docs/199): the one place this target deviates from the lane's own seconds. The number

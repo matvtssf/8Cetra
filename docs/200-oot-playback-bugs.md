@@ -603,6 +603,25 @@ The engine stays behind `rendererBuilt = false`.
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the
 engine is re-enabled on the strength of arithmetic alone again.
+## 200.12 The echo: the AL send is the game's own wet fraction, not the whole voice (2026-11-15)
+
+The user, on the engine build: *"the echo is far too deep now."* The oracle names the number. `usf.channels` on 82a
+End Credits A reports EVERY channel as:
+
+```
+dry 32767   wet 20480
+```
+
+so the game's per-voice wet fraction is `20480 / 32767 = 0.625` of the voice's own dry level. Our engine fed the **whole
+voice sum** into the AL unit (`reverbSendGain = 1.0`), i.e. it sent **1.6x** the game's send - which is what a reverb
+that is "far too deep" measures. `N64RendererConfig::reverbSendGain` now defaults to that measured 0.625, the renderer's
+report states it (`reverb send: 0.625 of the voice sum ... wet 20480 / dry 32767`), and a check fails if the number ever
+drifts away from the oracle's measurement again.
+
+The effect on total level is small - 82a's engine render moves from -32.9 dB to -33.1 dB, because a reverb tail is tail
+energy, not level - so the audible difference has to be judged by ear. The engine remains behind `rendererBuilt = false`
+until that listening happens on a build whose every path is gated (both `ui/playback.cpp` and the song-list preview,
+§200.11.3).
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

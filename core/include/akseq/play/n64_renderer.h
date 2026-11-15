@@ -49,7 +49,11 @@ struct N64RendererConfig {
   std::shared_ptr<const codec::n64::N64NativeBank> material;
   N64ReverbSystem reverbSystem = N64ReverbSystem::Sm64;
   int reverbPreset = -1;  // -1 = the engine catalogue's default for the system
-  float reverbSendGain = 1.0f;
+  // THE SEND LEVEL IS THE GAME'S OWN PER-VOICE WET FRACTION (2026-11-15, docs/200 §200.12). The mu MiniUSF oracle
+  // reports every OoT channel at `dry 32767, wet 20480` - a wet fraction of 20480/32767 = 0.625 - so an engine that
+  // feeds the full voice sum into the AL unit sends 1.6x too much and sounds like "the echo is far too deep" (the user's
+  // report). 0.625 is that measurement, not a taste knob; the report names it.
+  float reverbSendGain = 0.625f;
 };
 
 class N64Renderer final : public Renderer {

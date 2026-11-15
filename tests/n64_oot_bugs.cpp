@@ -1577,6 +1577,14 @@ void runOraclePair(const Fixture& fixture) {
             everyRowDeclared = true;
           }
         }
+        // THE SEND LEVEL IS THE ORACLE'S OWN MEASUREMENT (docs/200 §200.12): every OoT channel reports wet 20480
+        // against dry 32767, so the engine's send must be 0.625 of the voice sum, not 1.0. This is the check that would
+        // have stopped the "echo far too deep" build.
+        bool sendNamed = false;
+        for (const std::string& entry : engineRenderer.report()) {
+          if (entry.rfind("reverb send: 0.625000", 0) == 0) sendNamed = true;
+        }
+        check(sendNamed, "82a End Credits A: the AL send is the game's own wet fraction (0.625 of the voice sum)");
         check(everyRowDeclared,
               "82a End Credits A: the engine declares every row natively and leaves none on the PSX declaration");
       }
