@@ -27,11 +27,17 @@ int main() {
   if (failures != 0) return 1;
 
   const char* folder = std::getenv("AKSEQ_MM9_APP_DIR");
-  if (folder == nullptr || *folder == '\0') {
-    std::printf("SKIP fixture section (set AKSEQ_MM9_APP_DIR to the extracted MM9 folder)\n");
+  const char* shopFolder = std::getenv("AKSEQ_WIISHOP_APP_DIR");
+  const bool haveMm9 = folder != nullptr && *folder != '\0';
+  const bool haveShop = shopFolder != nullptr && *shopFolder != '\0';
+  if (!haveMm9 && !haveShop) {
+    std::printf("SKIP fixture section (set AKSEQ_MM9_APP_DIR and/or AKSEQ_WIISHOP_APP_DIR)\n");
     return 3;
   }
   std::string error;
+  if (!haveMm9) {
+    std::printf("SKIP MM9 fixture section (set AKSEQ_MM9_APP_DIR)\n");
+  } else {
   auto set = akseq::codec::wii::buildWiiSetFromExtractedFolder(folder, &error);
   check(set.ok(), "the decrypted .app folder builds a WJ2S set");
   if (!set.ok()) {
@@ -95,5 +101,67 @@ int main() {
   double energy = 0.0;
   for (std::size_t i = 0; i < left.size(); ++i) energy += std::abs(left[i]) + std::abs(right[i]);
   check(energy > 1.0, "the GC DSP engine renders the Wii song audibly");
+  }  // haveMm9
+
+  // THE MULTI-BANK BRSAR (docs/197 §197.12). The Wii Shop Channel BRSAR holds 5 RBNKs and 7 RWARs; the music
+  // document's programs 0..11 belong to the 12-program bank and its waves 0..9 to the 10-wave archive, not to the
+  // first bank / largest archive the loader used to take. A wrong pair gives 6-194 ms one-shot samples to notes
+  // whose gates are longer (the user's "notes cut short / silent") and leaves program 11 unresolved.
+  if (haveShop) {
+    auto shopSet = akseq::codec::wii::buildWiiSetFromExtractedFolder(shopFolder, &error);
+    check(shopSet.ok(), "the Wii Shop extracted folder builds a WJ2S set");
+    if (shopSet.ok()) {
+      auto shopBrsar = akseq::codec::wii::parseWiiSet(shopSet.value);
+      check(shopBrsar.ok(), "the Shop WJ2S set carries a BRSAR");
+      if (shopBrsar.ok()) {
+        auto shopSequences = akseq::codec::wii::listBrsarSequences(shopBrsar.value);
+        check(shopSequences.ok() && shopSequences.value.size() == 5,
+              "the Shop BRSAR lists 5 RSEQ documents");
+        auto shopSong = akseq::codec::wii::importBrsarSong(shopBrsar.value, 4);
+        check(shopSong.ok(), "the Shop music document imports");
+        if (shopSong.ok()) {
+          check(shopSong.value.noteCount == 1326 && shopSong.value.trackCount == 12,
+                "the Shop music has 1326 notes over 12 tracks");
+          const std::string& label = shopSong.value.bankLabel;
+          const std::string bankText =
+              "the Shop music selects the 12-program bank and its 10-wave archive (" + label + ")";
+          check(label.find("10 waves, 12 programs") != std::string::npos, bankText.c_str());
+          check(shopSong.value.nativeMaterial != nullptr &&
+                    shopSong.value.nativeMaterial->samples.size() == 10,
+                "all 10 waves of that archive decode to PCM");
+          std::size_t looped = 0;
+          std::size_t withPrefix = 0;
+          if (shopSong.value.nativeMaterial != nullptr) {
+            for (const auto& sample : shopSong.value.nativeMaterial->samples) {
+              if (!sample.looped) continue;
+              ++looped;
+              if (sample.loopStart > 0) ++withPrefix;
+            }
+          }
+          check(looped >= 5 && withPrefix == looped,
+                "the Shop music's looped waves carry an attack prefix (loopStart > 0)");
+          bool namedChoice = false;
+          for (const std::string& line : shopSong.value.report) {
+            namedChoice = namedChoice || line.find("is an exact fit") != std::string::npos;
+          }
+          check(namedChoice, "the import report names the exact bank/archive fit");
+          const akseq::play::HubSchedule shopPlan = akseq::play::scheduleFromHub(shopSong.value.score);
+          akseq::play::GcDspEngineConfig shopConfig;
+          shopConfig.sampleRate = 44100;
+          shopConfig.maxVoices = 64;
+          shopConfig.material = shopSong.value.nativeMaterial;
+          akseq::play::GcDspRenderer shopRenderer(shopConfig);
+          std::string shopError;
+          check(shopRenderer.configureFromPlan(shopPlan, &shopError),
+                "the GC DSP engine configures the Shop music plan");
+          check(shopRenderer.plannedNotesWithSample() == 1326 && shopRenderer.plannedNotes() == 1326,
+                "every Shop music note resolves to a native sample (1326/1326)");
+        }
+        auto shopSfx = akseq::codec::wii::importBrsarSong(shopBrsar.value, 0);
+        check(shopSfx.ok() && shopSfx.value.bankLabel.find("11 waves, 11 programs") != std::string::npos,
+              "a Shop sound-effect document stays on the 11-program bank and its 11-wave archive");
+      }
+    }
+  }
   return failures == 0 ? 0 : 1;
 }

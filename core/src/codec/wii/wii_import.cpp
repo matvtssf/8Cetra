@@ -204,11 +204,11 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   if (!bodies.ok()) return {.error = bodies.error};
 
   std::vector<const BrsarBody*> sequences;
-  const BrsarBody* bankBody = nullptr;
+  std::vector<const BrsarBody*> bankBodies;
   std::vector<const BrsarBody*> archives;
   for (const BrsarBody& body : bodies.value) {
     if (std::strcmp(body.magic, "RSEQ") == 0) sequences.push_back(&body);
-    else if (std::strcmp(body.magic, "RBNK") == 0 && bankBody == nullptr) bankBody = &body;
+    else if (std::strcmp(body.magic, "RBNK") == 0) bankBodies.push_back(&body);
     else if (std::strcmp(body.magic, "RWAR") == 0) archives.push_back(&body);
   }
   if (sequenceIndex < 0 || static_cast<std::size_t>(sequenceIndex) >= sequences.size()) {
@@ -216,7 +216,7 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
                   "Wii sequence slot " + std::to_string(sequenceIndex) + " is outside the BRSAR's " +
                       std::to_string(sequences.size()) + " document(s)")};
   }
-  if (bankBody == nullptr) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RBNK bank")};
+  if (bankBodies.empty()) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RBNK bank")};
   if (archives.empty()) return {.error = refuse(base::Code::NoSequence, "the BRSAR has no RWAR wave archive")};
 
   auto decoded = decodeRseq(brsar.subspan(sequences[sequenceIndex]->offset, sequences[sequenceIndex]->size));
@@ -224,32 +224,125 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   const RseqSequence& rseq = decoded.value;
   if (rseq.notes.empty()) return {.error = refuse(base::Code::NoSequence, "the RSEQ document has no notes")};
 
-  auto bank = parseBank(brsar.subspan(bankBody->offset, bankBody->size));
-  if (!bank.ok()) return {.error = bank.error};
-  // The bank references wave indices; choose the archive that can contain them (MM9: RWAR_004, 72 waves).
+  // WHICH BANK IS THIS DOCUMENT'S? (measured 2026-11-14 on the Wii Shop Channel BRSAR, which has several RBNKs;
+  // docs/197 §197.12). The old loader took the FIRST RBNK body, so a document whose programs belong to a later
+  // bank played another bank's instruments: the Shop music (programs 0..11) got the 11-program SFX bank, track
+  // 11's program was missing, and the engine's default-instrument fallback covered it silently. A JAudio2
+  // document states its programs (0xE3 per track); the bank that serves it is the one whose program span matches
+  // and which has an instrument for every program the document names. "Span" is the bank's highest program + 1,
+  // which is how the BRSAR numbers these banks (12 programs 0..11, 23 programs 0..22, ...).
+  std::vector<int> usedPrograms;
+  for (const RseqProgram& change : rseq.programs) {
+    if (std::find(usedPrograms.begin(), usedPrograms.end(), change.program) == usedPrograms.end()) {
+      usedPrograms.push_back(change.program);
+    }
+  }
+  if (usedPrograms.empty()) usedPrograms.push_back(0);
+  int maxProgram = 0;
+  for (const int program : usedPrograms) maxProgram = std::max(maxProgram, program);
+  struct BankChoice {
+    const BrsarBody* body = nullptr;
+    RbnkBank parsed;
+    int span = 0;
+    std::size_t covered = 0;
+  };
+  std::vector<BankChoice> choices;
+  std::vector<std::string> bankNotes;
+  for (const BrsarBody* candidate : bankBodies) {
+    auto parsed = parseBank(brsar.subspan(candidate->offset, candidate->size));
+    if (!parsed.ok()) {
+      bankNotes.push_back("an RBNK body was not parsed: " + parsed.error.detail);
+      continue;
+    }
+    BankChoice choice;
+    choice.body = candidate;
+    for (const RbnkProgram& slot : parsed.value.programs) {
+      choice.span = std::max(choice.span, slot.program + 1);
+    }
+    for (const int program : usedPrograms) {
+      for (const RbnkProgram& slot : parsed.value.programs) {
+        if (slot.program == program) {
+          ++choice.covered;
+          break;
+        }
+      }
+    }
+    choice.parsed = std::move(parsed.value);
+    choices.push_back(std::move(choice));
+  }
+  if (choices.empty()) {
+    return {.error = refuse(base::Code::NoSequence, "none of the BRSAR's RBNK banks parsed")};
+  }
+  // Rank: every used program covered first; then an exact program span (programs 0..N usually mean span N+1);
+  // then the smallest span that still covers (the music bank rather than a larger multi-purpose one); then the
+  // most covered programs. The chosen bank and the rejection reason are reported.
+  const std::size_t usedCount = usedPrograms.size();
+  std::stable_sort(choices.begin(), choices.end(), [&](const BankChoice& left, const BankChoice& right) {
+    const bool leftAll = left.covered == usedCount;
+    const bool rightAll = right.covered == usedCount;
+    if (leftAll != rightAll) return leftAll;
+    const bool leftExact = leftAll && left.span == maxProgram + 1;
+    const bool rightExact = rightAll && right.span == maxProgram + 1;
+    if (leftExact != rightExact) return leftExact;
+    if (leftAll && rightAll) {
+      const bool leftFits = left.span >= maxProgram + 1;
+      const bool rightFits = right.span >= maxProgram + 1;
+      if (leftFits != rightFits) return leftFits;
+      if (left.span != right.span) return left.span < right.span;
+    }
+    if (left.covered != right.covered) return left.covered > right.covered;
+    return left.span < right.span;
+  });
+  const BankChoice& chosenBank = choices.front();
+  const BrsarBody* bankBody = chosenBank.body;
+  const RbnkBank& bank = chosenBank.parsed;
+
+  // WHICH WAVE ARCHIVE? The bank's wave indices are local to the archive its BRSAR group names. The old rule took
+  // the LARGEST archive that could hold them, which on the Shop BRSAR chose a 23-wave SFX archive for a 10-wave
+  // music bank (and gave every note the wrong sample, many of them 6-194 ms one-shots cut by their gates). The
+  // rule now is: an EXACT fit (an archive whose wave count is the bank's highest index + 1) first, else the
+  // smallest archive that still holds every index; ties keep the earlier body.
+  std::size_t maximumWaveIndex = 0;
+  for (const int wave : bank.usedWaveIndices) {
+    if (wave < 0) continue;
+    maximumWaveIndex = std::max(maximumWaveIndex, static_cast<std::size_t>(wave) + 1);
+  }
   const BrsarBody* chosenArchive = nullptr;
   WaveArchive chosenParsed;
   std::size_t chosenIndex = 0;
+  bool chosenExact = false;
   for (std::size_t i = 0; i < archives.size(); ++i) {
     auto parsed = parseWaveArchive(brsar.subspan(archives[i]->offset, archives[i]->size));
     if (!parsed.ok()) continue;
     bool fits = true;
-    for (const int wave : bank.value.usedWaveIndices) {
+    for (const int wave : bank.usedWaveIndices) {
       if (wave < 0 || static_cast<std::size_t>(wave) >= parsed.value.waves.size()) fits = false;
     }
     if (!fits) continue;
-    if (chosenArchive == nullptr || parsed.value.waves.size() > chosenParsed.waves.size()) {
+    const bool exact = parsed.value.waves.size() == maximumWaveIndex;
+    if (chosenArchive == nullptr) {
       chosenArchive = archives[i];
       chosenParsed = std::move(parsed.value);
       chosenIndex = i;
+      chosenExact = exact;
+      continue;
     }
+    if (exact != chosenExact) {
+      if (!exact) continue;
+    } else if (parsed.value.waves.size() >= chosenParsed.waves.size()) {
+      continue;
+    }
+    chosenArchive = archives[i];
+    chosenParsed = std::move(parsed.value);
+    chosenIndex = i;
+    chosenExact = exact;
   }
   if (chosenArchive == nullptr) {
     return {.error = refuse(base::Code::NoSequence, "no RWAR archive can hold the bank's wave indices")};
   }
   const std::string archiveName = "RWAR_" + std::string(chosenIndex < 10 ? "00" : "0") +
                                   std::to_string(chosenIndex);
-  auto material = buildHubMaterial(bank.value, chosenParsed,
+  auto material = buildHubMaterial(bank, chosenParsed,
                                    brsar.subspan(chosenArchive->offset, chosenArchive->size), 0, archiveName);
   if (!material.ok()) return {.error = material.error};
 
@@ -263,12 +356,28 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
                      : "SEQ_" + std::to_string(sequenceIndex);
   result.versionText = "Wii JAudio2 (BRSAR 1.4, RSEQ)";
   result.bankLabel = "Wii JAudio2 BGM bank (RBNK, " + std::to_string(chosenParsed.waves.size()) +
-                     " waves, " + std::to_string(bank.value.programs.size()) + " programs)";
+                     " waves, " + std::to_string(bank.programs.size()) + " programs)";
   result.report.push_back("Wii JAudio2: " + std::to_string(sequences.size()) + " RSEQ document(s), " +
-                          std::to_string(bank.value.programs.size()) + " bank program(s), " +
+                          std::to_string(bank.programs.size()) + " bank program(s), " +
                           std::to_string(chosenParsed.waves.size()) + " wave(s) in " + archiveName);
+  // THE BANK/ARCHIVE CHOICE IS REPORTED, not just used: a BRSAR can hold several RBNKs and RWARs, and the
+  // document's programs are what pick one (docs/197 §197.12).
+  result.report.push_back("bank: RBNK at BRSAR+" + std::to_string(bankBody->offset) + " (" +
+                          std::to_string(bank.programs.size()) + " programs, " +
+                          std::to_string(bankBodies.size()) + " candidate(s)) serves the document's program(s)");
+  if (chosenBank.covered != usedCount) {
+    result.report.push_back("bank: " + std::to_string(usedCount - chosenBank.covered) +
+                            " of the document's " + std::to_string(usedCount) +
+                            " program(s) have no instrument in any bank; their notes fall back to the engine's "
+                            "default and are counted");
+  }
+  if (chosenExact) {
+    result.report.push_back("archive: " + archiveName + " is an exact fit for the bank's waves 0.." +
+                            std::to_string(maximumWaveIndex == 0 ? 0 : maximumWaveIndex - 1));
+  }
+  for (const std::string& line : bankNotes) result.report.push_back("bank " + line);
   for (const auto& item : decoded.value.notProjected) result.report.push_back(std::string("RSEQ ") + item.detail);
-  for (const auto& line : bank.value.notProjected) result.report.push_back(std::string("RBNK ") + line);
+  for (const auto& line : bank.notProjected) result.report.push_back(std::string("RBNK ") + line);
   for (const auto& line : material.value.notProjected) result.report.push_back(std::string("Wii material ") + line);
 
   // The hub's samples/instruments.
@@ -321,6 +430,10 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     native->samples.push_back(std::move(decodedSample));
   }
   if (native->samples.empty()) return {.error = refuse(base::Code::NoSequence, "none of the bank's waves decoded to PCM")};
+  // A WAVE THAT DID NOT DECODE IS NAMED IN THE IMPORT REPORT (docs/197 §197.12): the shared decoder refuses a
+  // multi-channel wave (the Wii Shop BRSAR has 20 two-channel waves), and this list used to be dropped, which
+  // hid exactly the reason a note had no sample.
+  for (const std::string& line : native->report) result.report.push_back("Wii " + line);
   result.nativeMaterial = std::move(native);
 
   // Notes, programs and tracks.
@@ -353,7 +466,7 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
         program = change.program;
       }
     }
-    if (program == bank.value.drumProgram) percussionTrack[note.track] = true;
+    if (program == bank.drumProgram) percussionTrack[note.track] = true;
   }
   for (auto& [id, track] : tracks) {
     std::stable_sort(track.notes.begin(), track.notes.end(),

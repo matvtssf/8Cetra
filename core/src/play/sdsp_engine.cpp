@@ -390,10 +390,13 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       if (on.sampleIndex >= 0 && note.percussion) {
         on.pitch = static_cast<double>(samples_[static_cast<std::size_t>(on.sampleIndex)].rootKey);
       }
-      // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states no program has no
+      // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states NO PROGRAM has no
       // instrument id, and the target engine sounds its DEFAULT — the caller's sample 0 — instead of dropping the
-      // note or borrowing another lane's instrument. Counted, never silent.
-      if (on.sampleIndex < 0 && note.instrumentId.empty() && !config_.samples.empty()) {
+      // note or borrowing another lane's instrument. Counted, never silent. A note that DOES state a program but
+      // whose bank has no instrument for it is NOT this case: it stays missing and counted, because sounding
+      // sample 0 there is a wrong note, not a default (measured 2026-11-14 on the Wii Shop Channel BRSAR, where a
+      // wrongly-chosen bank left track 11's program 11 unresolved and 39 notes played sample 0 silently).
+      if (on.sampleIndex < 0 && note.instrumentId.empty() && note.program < 0 && !config_.samples.empty()) {
         on.sampleIndex = 0;
         on.defaultInstrument = true;
       }

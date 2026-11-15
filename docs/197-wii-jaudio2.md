@@ -252,3 +252,75 @@ FF4 Wii document 0 imports as `SEQ_0`, 459 native samples, 728/728 notes resolve
 72736..76748) and the status bar `GameCube JAudio: SEQ_0 loaded (GC DSP)`
 (`scratch/gc/shots/ff4-samples-890f0ba4.png`).
 
+
+---
+
+## 197.12 The Wii Shop Channel BRSAR: the bank was the wrong one (2026-11-14)
+
+The user found the Shop Channel music in an extracted WiiWare channel and an old "midi and seq" conversion:
+
+- fixture (READ-ONLY): `gc/wiishop/Wii Shop Channel (World) (v20) (Channel)`, 17 `.app` files; the BRSAR is in
+  `00000002.app` at offset 0x1CFB40 (1,505,216 bytes, RSAR 1.4): **5 RSEQ, 5 RBNK, 7 RWAR** bodies.
+- reference: `i:\music work\wiishop`, 60 files / 18,987,910 bytes — **`TWL_SHOP_BGM.mid`** (SMF type 1, 16 tracks,
+  48 PPQN, 150 BPM, 1737 notes, 168 beats), `TWL_SHOP_BGM.sf2` (13 presets incl. a drum kit, 24 samples),
+  25 FastTracker `.xi`, 22 `.wav` (32 kHz, `_PMX` chunks) and 12 MP3s.
+
+**The reference is the DSi (TWL) shop-theme recreation, not a conversion of this BRSAR**: no file in the folder
+starts with `RSEQ`/`BMS`/`JAS`, the SF2's sample lengths/rates match none of this BRSAR's 69 waves, and its
+envelopes are converter constants (attack 5.2 ms, decay 1 ms, sustain 0 dB, release 1 ms looped / 8 s one-shot,
+no reverb send). Exact (tick,pitch,velocity) overlap against `SEQ_4` is **0/1326** at as-is, half and double tick
+scaling; the best pitch-sequence prefix over all 12x16 track pairings is **1 note**. It stays out of the
+verification loop; the 12 MP3s are the audible reference for a future listen test.
+
+Measured `SEQ_4` (96 tpq, **148 BPM**, 12 tracks, **1326 notes**, loop 768..6912, programs 0..11, one per track;
+six tracks are one-pitch (60) one-shot lines, six are pitched). The document names are product indices: SYMB has
+no `SEQ_*` names (the file's own BGM names are `WIPL_BGM_SHOP` / `WIPL_BGM_MUTEKI`), so the picker says
+`SEQ_0..SEQ_4` and docs 0..3 are the one-note SE documents.
+
+### The defect: "the first RBNK" and "the largest archive"
+
+The importer took the BRSAR's **first** RBNK body and then the **largest** RWAR that could hold its wave
+indices. For this file that is the 11-program SFX bank plus the 23-wave `RWAR_005`, while the Shop music's
+programs 0..11 belong to the **12-program bank at 0xFF5A0** and its waves 0..9 to **`RWAR_006` (10 waves)**.
+Measured consequence of the wrong pair (before): 10 material samples of **198..6,211 frames (6..194 ms)**, none
+looped; **455 of 1326 notes have a gate longer than the sample they play** (hard cut); 43 notes (tracks 7/11) hit
+a missing or default sample; track 11's program 11 had `instrumentId=(EMPTY)`; the engine's default-instrument
+fallback then sounded sample 0 for those notes silently. With the right pair, 818 notes land on looped 44.1 kHz
+PCM16 waves.
+
+### What changed (core/src/codec/wii/wii_import.cpp, core/src/play/sdsp_engine.cpp)
+
+1. **Bank selection by the document's programs.** All RBNK bodies are parsed and ranked: every program the RSEQ
+   names must be present; then an exact program span (the highest program number + 1 — drums are 0..N here); then
+   the smallest span that still covers; then the most covered programs. The chosen body, its candidate count and
+   any uncovered program are report lines.
+2. **Archive selection by exact fit.** An archive whose wave count equals the bank's highest index + 1 wins; else
+   the smallest archive that still holds every index. `RWAR_006` is reported as `an exact fit for the bank's
+   waves 0..9`.
+3. **Wave-decode failures are printed.** `decodeWave` refuses multi-channel waves (20 of these 69 are stereo);
+   that list used to be dropped, which hid the reason a note had no sample. It now appears as `Wii <line>` in
+   the import report. Stereo decoding itself is still a named gap (the mono decoder refuses; the Shop music
+   bank's 10 waves are all mono, so the music resolves without it).
+4. **The default instrument no longer covers a named-but-missing program.** `SdspEngine` sounds its default
+   sample 0 only for a note that states **no program** (`program < 0`); a note naming a program the bank does not
+   have stays missing and is counted (the Shop track 11 case above).
+
+### Measured after
+
+| | before | after |
+|---|---|---|
+| bank | 11 programs / 23 waves | **12 programs / 10 waves (`RWAR_006`)** |
+| notes resolving to a sample | 1322/1326 | **1326/1326** |
+| native samples | 10 (6-194 ms one-shots) | **10 (5 looped PCM16 44.1 kHz with an attack prefix)** |
+| Shop SE document 0 | 11-program bank RWAR_005 (largest) | **11-program bank + 11-wave `RWAR_000` (exact)** |
+
+Verified in the dev build: `--gc-set "<shop folder>" --gc-song 4 --gc-engine-report` prints `bank: RBNK at
+BRSAR+1045920 (12 programs, 5 candidate(s))`, `archive: RWAR_006 is an exact fit for the bank's waves 0..9`,
+`projected 1326 notes over 12 track(s); 10 PCM sample(s)`, and `1326/1326 planned note(s) resolve`. The new
+fixture-gated half of `tests/mm9_import.cpp` (`AKSEQ_WIISHOP_APP_DIR`) pins all of it, plus that a Shop SE
+document stays on the 11/11 pair; without the variable the test still SKIPs (exit 3).
+
+Reverb: neither the RBNK InstParam (0x30 bytes: wave, ADSR, note-off type, key, volume/pan, pitch, three ruint
+table refs) nor `SEQ_4` (params C0/C1/C4/C7) carries an FX send, and the reference has no reverb send either, so
+the dry renderer stays named rather than guessed.
+
