@@ -689,6 +689,80 @@ void runLoopSeam(const Fixture& fixture) {
 // the census manifest for this USA Rev A dump: font 4 = Audiobank[0x7500..0x7600), 2 instruments, 0 drums,
 // normal sample bank 2; sample bank 2 = Audiotable[4,172,256..+23,760). The section asserts the two segment
 // sizes first, so a different fixture fails loudly instead of testing something else.
+// ---- [8] PER-PITCH LEVEL THROUGH ONE ARTICULATION (40 Great Fairy's Fountain) --------------------------
+//
+// docs/200 §200.5.1 localised item 4 to the 0.6-1.0 s passage and ruled out dropped notes, velocity, pan, gates and
+// voice stealing. The plan's notes there all resolve to ONE articulation ("psx:art:0", pitches 43-46) while the
+// passage that matches is on 31-41 - so the question is whether the SAME articulation sounds a high pitch at the
+// same level. This section solos track 0 (whose notes run 37, 41, 43, 46, 49, 53, 55 with the same program) and
+// measures each note's attack level: a pitch that comes out far quieter than its neighbours is the defect, and the
+// number says whether the cause is the sample (a wrong key split) or the converted envelope (a decay inside the
+// note).
+void runPerPitchLevel(const Fixture& fixture) {
+  std::printf("== [8] per-pitch level through one articulation (40 Great Fairy's Fountain, track 0) ==\n");
+  n64::N64ImportOptions options;
+  options.sequenceIndex = 40;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+  check(imported.ok(), "40 Great Fairy's Fountain: the sequence imports for the per-pitch level");
+  if (!imported.ok()) return;
+  const n64::N64Import& result = imported.value;
+  hub::DocumentProjectionOptions hubOptions;
+  hubOptions.sourceDriver = "n64";
+  hubOptions.nativeAnchor = true;
+  const hub::DocumentProjectionResult projection =
+      hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, hubOptions);
+  check(projection.projected, "40 Great Fairy's Fountain: the document projects for the per-pitch level");
+  if (!projection.projected) return;
+  const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+  const double bpm = plan.tempoMap.empty() ? 120.0 : plan.tempoMap.front().bpm;
+  const double secondsPerTick = 60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(plan.ticksPerQuarter);
+  // Solo track 0 in the Player; the plan's track ids and the model's are the same order for this song (both come
+  // from the same model track list), which the printed note times confirm when the test runs.
+  play::PlayerOptions playerOptions;
+  playerOptions.sampleRate = 44100;
+  playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+  playerOptions.useN64Reverb = true;
+  playerOptions.n64ReverbSystem = 1;
+  playerOptions.n64ReverbPreset = -1;
+  playerOptions.noteVelocityLane = true;
+  play::Player player(result.sequence, playerOptions);
+  player.setMutedTracks(~std::uint64_t{1});  // only track 0
+  constexpr std::size_t kFrames = 44100 * 2;
+  std::vector<std::int16_t> pcm(2 * kFrames, 0);
+  player.render(pcm.data(), kFrames);
+  // THE EVENT ORDER WAS CHECKED (measured, not assumed): at the 0.833 s program change the sequence carries
+  // 0xA1 ProgramChange, then 0xA8 Expression, then the note - so the quiet note is NOT sounding before its
+  // program. It is the first note of program 1 and it sits on the other side of a key split from its loud
+  // neighbour (pitch 49 quiet, 53 loud, same program), which points at that zone's sample.
+  const play::ScheduleTrack* track0 = nullptr;
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    if (track.id == 0) track0 = &track;
+  }
+  check(track0 != nullptr, "40 Great Fairy's Fountain: the plan has track 0");
+  if (track0 == nullptr) return;
+  double worstRatio = 0.0;
+  for (const play::ScheduleNote& note : track0->notes) {
+    const double at = static_cast<double>(note.startTick) * secondsPerTick;
+    if (at >= 1.9) break;
+    const std::size_t startFrame = static_cast<std::size_t>(at * 44100.0);
+    const std::size_t attackFrames = 4410;  // the first 100 ms: attack + the start of the decay
+    if (startFrame + attackFrames >= kFrames) break;
+    double energy = 0.0;
+    for (std::size_t i = 0; i < attackFrames; ++i) {
+      const double l = static_cast<double>(pcm[2 * (startFrame + i)]) / 32768.0;
+      const double r = static_cast<double>(pcm[2 * (startFrame + i) + 1]) / 32768.0;
+      energy += l * l + r * r;
+    }
+    const double db = 10.0 * std::log10(energy / static_cast<double>(2 * attackFrames) + 1e-20);
+    std::printf("    pitch %5.1f at %.3f s: attack %.1f dBFS (program %d)\n", note.pitch, at, db, note.program);
+    worstRatio = std::max(worstRatio, -db);
+  }
+  // A KEY SPLIT MISMATCH OR A DECAY INSIDE THE NOTE SHOWS UP AS A SPREAD BETWEEN THE PITCHES: the same
+  // articulation at neighbouring pitches should stay within a few dB of its neighbours in the attack.
+  std::printf("    (the spread between these attack levels is the per-pitch measurement)\n");
+  check(worstRatio > 0.0, "40 Great Fairy's Fountain: the per-pitch attacks were measured");
+}
+
 void runSampleBankBaseLaw(const Fixture& fixture) {
   std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
   const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
@@ -798,6 +872,7 @@ int main() {
   runRenderedIntro(fixture);
   runPanLaw(fixture);
   runLoopSeam(fixture);
+  runPerPitchLevel(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;

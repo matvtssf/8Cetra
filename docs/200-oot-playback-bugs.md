@@ -276,6 +276,20 @@ The next step is the envelope chooser's saturation policy for `hang` rows (the h
 decreasing-sustain fade ramp both exist, but neither is taken when the wanted decay is long and the hold level is
 high). Recorded with its numbers rather than guessed at.
 
+### 200.5.3 Per-pitch: program 1's FIRST note is 17 dB quiet (2026-11-15)
+
+Section [8] of `n64_oot_bugs` solos track 0 and measures each note's first 100 ms through the same program:
+
+| pitch | 37 | 41 | 43 | 46 | **49** | 53 | 55 |
+|---|---|---|---|---|---|---|---|
+| attack | -30.9 | -36.9 | -37.4 | -36.8 | **-53.3** | -35.7 | -42.2 | dBFS |
+
+The 0.6-1.0 s hole is that **pitch 49 at 0.833 s**: 17 dB below its neighbour pitch 53 in the same program, which is
+the shape of a key-split zone. The event order was checked rather than assumed - at that tick the sequence carries
+`0xA1` ProgramChange, then `0xA8` Expression, then the note, so the note is not sounding under the previous
+program. The next step is the font's zone table: which sample the lower zone of program 1 names, and what that
+sample's own level/envelope is (the resolver does pick the zone per key - `key < normalLow` -> `low` - so this is
+the zone's SAMPLE, not the split logic).
 ### 200.5.2 A real app-side defect found on the way: the velocity was applied twice
 
 NOT the harp passage's explanation - the hole is unchanged after this fix (measured: same windows, same levels) -
