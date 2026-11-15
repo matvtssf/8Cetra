@@ -516,3 +516,8 @@ Samples-tab waveform draws (screenshot `scratch/gc/shots/kakariko-samples-wavefo
 `66CF73BEABDE91F6E84F01B94497B6ACA859BD2091D0EEF2625D31D1FD9E8ABF`) supersedes `a5f793f2`; packaged Shop
 `--play` reads `playing=1 0.00s/58.02s`, the engine report prints the fitted room parameters, and the Samples-tab
 audition stays dry (`peak=3110`).
+
+**Repackaged (2026-11-14, HEAD `f05d89ab`):** `dist/8Cetra-f05d89ab-win64.zip` (SHA256
+`62B6DF97D2A462F2A3A5A7F7ECC02F17A79B1995CDEBCECF277174F570648102`, 72 entries) supersedes `0f5716af`; packaged
+Shop `--play` `playing=1 0.00s/58.02s`, dry audition `peak=3110`, and the package now carries the VGMTrans zlib
+notice under `third-party`.

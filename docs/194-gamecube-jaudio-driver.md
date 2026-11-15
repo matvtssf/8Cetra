@@ -1163,3 +1163,11 @@ zlib licence requires, and the full zlib text; `tools/package_dist.ps1` copies i
 folder and names it in `NOTICE.txt`; the About dialogue (en + ja) now says the fork was the inspiration for this
 family **and** the source of the JAS v1 grammar and Pmap field names that this project re-implements, replacing the
 older "none of its code is used here" sentence, which is no longer true.
+
+**Packaged (2026-11-14, HEAD `f05d89ab`):** `tools/package_dist.ps1 -BuildDir build-ui` produced
+`dist/8Cetra-f05d89ab-win64.zip` (42.7 MB, **72 entries**, SHA256
+`62B6DF97D2A462F2A3A5A7F7ECC02F17A79B1995CDEBCECF277174F570648102`), superseding and pruning `0f5716af`. The
+extra entry is `third-party\vgmtrans-LICENSE.txt`, and `NOTICE.txt` names the fork and the adaptation. Verified in
+`dist\8Cetra\8Cetra.exe`: TP kakariko still resolves **661/661** notes with the fitted AUX room in the report;
+Wii Shop `--play` reads `playing=1 0.00s/58.02s`; the dry FF4 audition reads `playing=1 peak=3110`; the Wind
+Waker demo still refuses to import by name (no JAI v1 bank), which is the named next increment.
