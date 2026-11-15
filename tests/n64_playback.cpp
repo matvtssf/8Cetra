@@ -927,8 +927,10 @@ constexpr std::uint64_t kUsRomSequence1Checksum = 0xD2C6A438F3BCA42Aull;  // blo
 constexpr std::uint64_t kUsRomSequence2Checksum = 0xBF0352C8DF0F5836ull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
-// Re-pinned 2026-11-12 for the release-envelope level fix + the general exact-loop rate law (see the SM64 pins).
-constexpr std::uint64_t kOotMusicChecksum = 0xF9DC6ED13CE122F5ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+// Re-pinned 2026-11-14 for the loop-seam crossfade in the primary loop-planning rung (docs/200 §200.4): every
+// planned looped row's last block is now blended into the pre-start samples, so the encoded PCM changes by
+// design and the seam metric that motivates it reads 1.4-2.3x instead of 3.6-31.7x.
+constexpr std::uint64_t kOotMusicChecksum = 0x4929548918380F2Dull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 // (was 0xD307BD56AF9B8A15 pre docs/173's envelope fixes; moved for the same reason as the SM64 pins)
 
 struct SongRender {

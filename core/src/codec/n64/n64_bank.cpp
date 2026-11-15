@@ -1571,6 +1571,28 @@ constexpr double kQualityBandLog2 = 0.1375;
         return false;
       }
       input.resize(plan.outputSamples);
+      // THE SEAM CROSSFADE THE FALLBACK RUNG ALREADY HAD (docs/200 §200.4). This rung places the loop start on a
+      // period boundary chosen for its geometry, which only coincides with the source's own start when the
+      // divisors allow it - and when it does not, the wrap lands on a different part of the waveform: measured,
+      // the RAW VADPCM decode's wrap step is 1.4-3.5x the loop body's median adjacent step while this rung's
+      // encoded rows reach 3.6-31.7x, which is the click the user reports on "most of the sample loops". The
+      // fallback rung below has blended the tail into the pre-start samples since it was written; doing the same
+      // here makes the wrap continuous for every planned row, at the price of up to one block of blended tail.
+      {
+        const std::size_t startOut = plan.startOutput;
+        const std::size_t fadeLen = std::min<std::size_t>(28u, startOut);
+        if (fadeLen > 0 && input.size() >= startOut + fadeLen) {
+          const std::size_t endOut = input.size();
+          for (std::size_t i = 0; i < fadeLen; ++i) {
+            const double alpha = static_cast<double>(i + 1) / static_cast<double>(fadeLen);
+            const std::size_t tailIdx = endOut - fadeLen + i;
+            const std::size_t leadIdx = startOut - fadeLen + i;
+            const double blended =
+                (1.0 - alpha) * static_cast<double>(input[tailIdx]) + alpha * static_cast<double>(input[leadIdx]);
+            input[tailIdx] = static_cast<std::int16_t>(std::lround(std::clamp(blended, -32768.0, 32767.0)));
+          }
+        }
+      }
       const play::AdpcmStream encoded =
           play::encodeSpuAdpcm(input, static_cast<std::int64_t>(plan.startOutput));
       if (!encoded.looped) {
@@ -2502,6 +2524,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
       build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
       build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+
       if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
     }
     if (slot.encoded.loopFitted) {
@@ -2678,7 +2701,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     // THE SEAM, MEASURED (docs/200 §200.5): what a listener hears at the wrap, against the body's own step.
     std::ostringstream seam;
     seam << std::fixed << std::setprecision(2);
-    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
+    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (raw decode " << build.worstRawSeamRatio << "x, source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
          << build.loopSeamRows << " measured looped row(s), " << build.loopSeamRowsAbove3x
          << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
             "engine resets its predictor there; docs/200 §200.5)";
@@ -3590,6 +3613,10 @@ struct OotSlot {
   std::string error;
   std::vector<std::int16_t> pcm;
   std::int64_t loopStart = -1;
+  // THE RAW DECODE'S OWN WRAP STEP (docs/200 §200.4): |pcm[loopStart] - pcm[end-1]| divided by the loop body's
+  // median adjacent step, measured BEFORE any resampling or encoding. Comparing it with the encoded row's seam
+  // says whether the transcode adds the click (small raw, large encoded) or the material already has it.
+  double rawSeamStepRatio = 0.0;
   double sourceRateHz = 32000.0;
   std::uint32_t sourceBytes = 0;
   bool synthetic = false;
@@ -3945,6 +3972,24 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     }
     slot.pcm.resize(playable);
     slot.loopStart = static_cast<std::int64_t>(sample.loop.start);
+    // THE RAW DECODE'S WRAP STEP (docs/200 §200.4), measured before any resampling: the yardstick is the loop
+    // body's median adjacent step.
+    {
+      const std::size_t start = static_cast<std::size_t>(slot.loopStart);
+      if (start + 32u < slot.pcm.size()) {
+        std::vector<int> steps;
+        steps.reserve(slot.pcm.size() - start);
+        for (std::size_t i = start; i + 1 < slot.pcm.size(); ++i) {
+          steps.push_back(std::abs(static_cast<int>(slot.pcm[i + 1]) - static_cast<int>(slot.pcm[i])));
+        }
+        std::sort(steps.begin(), steps.end());
+        const double median = steps.empty() ? 0.0 : static_cast<double>(steps[steps.size() / 2]);
+        if (median > 0.0) {
+          slot.rawSeamStepRatio =
+              std::fabs(static_cast<double>(slot.pcm[start]) - static_cast<double>(slot.pcm.back())) / median;
+        }
+      }
+    }
   } else if (sample.loopNumFrames != 0 && sample.loopNumFrames < decoded) {
     slot.pcm.resize(sample.loopNumFrames);
   }
@@ -4259,6 +4304,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
       build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
       build.worstNextFrameSeamRatio = std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      build.worstRawSeamRatio = std::max(build.worstRawSeamRatio, slot.rawSeamStepRatio);
       if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
     }
     if (slot.encoded.loopFitted) {
@@ -4434,7 +4480,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     // THE SEAM, MEASURED (docs/200 §200.5): what a listener hears at the wrap, against the body's own step.
     std::ostringstream seam;
     seam << std::fixed << std::setprecision(2);
-    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
+    seam << "loop seam: worst " << build.worstLoopSeamRatio << "x the loop body's median adjacent step (raw decode " << build.worstRawSeamRatio << "x, source " << build.worstInputSeamRatio << "x, next frame " << build.worstNextFrameSeamRatio << "x) over "
          << build.loopSeamRows << " measured looped row(s), " << build.loopSeamRowsAbove3x
          << " above the 3x click law (the player carries the ADPCM history across the wrap while the source "
             "engine resets its predictor there; docs/200 §200.5)";

@@ -655,6 +655,9 @@ struct PanLawPoint {
   std::int32_t tick = 0;
   int pan = 64;     // 0..127
   int weight = 0;   // 0..128: 0 = the layer's pan only, 128 = the channel's pan only
+  // False for a panweight: it re-blends the pans that exist but must not state a pan of its own (the "no invented
+  // pan" contract; a sequence with only a panweight carries no 0xAA at all).
+  bool statesPan = true;
 };
 struct LayerPanPoint {
   std::int32_t tick = 0;
@@ -707,7 +710,11 @@ void applyPanLaw(PendingTrack& track, const std::vector<PanLawPoint>& channelPan
   ticks.reserve(channelPan.size() + track.layerPan.size() + 1);
   for (const PanLawPoint& point : channelPan) ticks.push_back(point.tick);
   for (const LayerPanPoint& point : track.layerPan) ticks.push_back(point.tick);
-  ticks.push_back(0);
+  // NO PAN STATED, NO PAN EMITTED (2026-11-14, restoring the contract test "a dropped class emits no event (no
+  // invented pan)"). This used to seed tick 0 unconditionally, so every track got a centre-pan 0xAA even when the
+  // source states no pan at all - one invented event per track, which the report then counted. Only the ticks the
+  // source actually states are considered now; a panweight that arrives with no pan has nothing to blend.
+  if (ticks.empty()) return;
   std::sort(ticks.begin(), ticks.end());
   ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
   int lastOut = -1;
@@ -716,16 +723,22 @@ void applyPanLaw(PendingTrack& track, const std::vector<PanLawPoint>& channelPan
   int channelValue = 64;
   int weight = 0x80;
   int layerValue = 64;
+  bool panStated = false;  // a Pan (channel or layer) has been seen; a panweight alone never sets it
   for (const std::int32_t tick : ticks) {
     while (channelIndex < channelPan.size() && channelPan[channelIndex].tick <= tick) {
       channelValue = channelPan[channelIndex].pan;
       weight = channelPan[channelIndex].weight;
+      panStated = panStated || channelPan[channelIndex].statesPan;
       ++channelIndex;
     }
     while (layerIndex < track.layerPan.size() && track.layerPan[layerIndex].tick <= tick) {
       layerValue = track.layerPan[layerIndex].pan;
+      panStated = true;
       ++layerIndex;
     }
+    // A panweight that arrives before any pan has nothing to blend, and inventing a centre pan for it is the
+    // event the contract forbids; the weight is already recorded for the pans that do follow.
+    if (!panStated) continue;
     const int notePan = (channelValue * weight + layerValue * (0x80 - weight)) >> 7;
     if (notePan == lastOut) continue;
     track.events.push_back(makeControl(tick, 0xAA, Category::Control, "Pan", {notePan}));
@@ -761,15 +774,16 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
     state.lastVolumeOut = out;
     ++stats.volumeEvents;
   };
-  const auto emitPan = [&](int tick) {
+  const auto emitPan = [&](int tick, bool statesPan = true) {
     // The channel's pan register is NOT the note's pan: the note's pan is the blend with the layer's register
-    // (effects.c:22/38), computed per track in `applyPanLaw`. Record the register's timeline here.
+    // (effects.c:22/38), computed per track in `applyPanLaw`. Record the register's timeline here. `statesPan`
+    // is false for a panweight, which re-blends the pans that exist but does not state one itself.
     if (channelPan == nullptr) return;
     if (!channelPan->empty() && channelPan->back().pan == state.pan &&
         channelPan->back().weight == state.panWeight) {
       return;
     }
-    channelPan->push_back(PanLawPoint{tick, state.pan, state.panWeight});
+    channelPan->push_back(PanLawPoint{tick, state.pan, state.panWeight, statesPan});
   };
   const auto emitReverb = [&](int tick) {
     if (state.reverbSend > 0) {
@@ -834,8 +848,12 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
       case MmlCommandKind::PanWeight:
         // THE STEREO WEIGHT (0xDC `panweight`): 0 = the layer's pan wins, 128 = the channel's pan wins
         // (effects.c:22/38). The game sets it per scene; when the sequence states it, it is the truth.
+        //
+        // A WEIGHT IS NOT A PAN (2026-11-14): it re-blends the pans that exist, so it updates the recorded
+        // weight (see `emitPan` below) but must not by itself state a pan - a sequence with only a panweight has
+        // no pan to carry, and emitting a centre-pan 0xAA there is the "invented pan" the contract forbids.
         state.panWeight = clampInt(argAt(command, 0), 0, 128);
-        emitPan(command.tick);
+        emitPan(command.tick, /*statesPan=*/false);
         break;
       case MmlCommandKind::Reverb:
         state.reverbSend = clampInt(argAt(command, 0), 0, 127);

@@ -572,6 +572,18 @@ void runLoopSeam(const Fixture& fixture) {
     std::printf("    %zu looped use row(s) of %zu\n", loopedUses, result.samples.size());
     check(!seamLine.empty() || loopedUses == 0,
           std::string(song.title) + ": the bank report carries the loop-seam measurement when rows loop");
+    // THE CLICK LAW, PINNED (docs/200 §200.4). Before the seam crossfade in the primary loop-planning rung these
+    // rows measured 31.66x / 7.97x / 7.97x / 3.64x / 6.36x with 9 of 9, 9 of 10, 56 of 59, 6 of 49 and 8 of 70
+    // rows above 3x. The check reads the report's own numbers, so removing the crossfade fails it here.
+    if (!seamLine.empty()) {
+      const std::size_t worstAt = seamLine.find("worst ");
+      if (worstAt != std::string::npos) {
+        const double worst = std::atof(seamLine.c_str() + worstAt + 6);
+        std::printf("    worst seam %.2fx (the line above names how many rows exceed 3x)\n", worst);
+        check(worst <= 3.0, std::string(song.title) + ": the worst loop seam is inside the 3x click law (got " +
+                                std::to_string(worst) + "x)");
+      }
+    }
   }
 }
 

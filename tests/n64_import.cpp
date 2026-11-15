@@ -704,7 +704,7 @@ std::vector<std::string> gapReport() {
       "delay*time/258 ticks, non-special = ceil(0.744*time) updates at 180 Hz; the ramp is linear where the "
       "engine's is the bend table's convex curve - endpoints exact, shape approximated - the 2026-11-10 "
       "audit's SFX-rate fix)",
-      "per-note pan: 2 layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
+      "per-note pan: 1 layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
       "per-note or blended pan has no home and is dropped (G9)",
       "random/variation: 1 command(s) dropped; they are runtime properties, not byte functions (G10)",
       "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
@@ -731,7 +731,8 @@ void testGaps() {
   checkEq(result.stats.vibratoEvents, 2, "gaps: vibratoEvents");
   checkEq(result.stats.adsrEvents, 2, "gaps: adsrEvents (envelope select + release rate)");
   checkEq(result.stats.portamentoEvents, 1, "gaps: portamentoEvents");
-  checkEq(result.stats.perNotePanEvents, 2, "gaps: perNotePanEvents (pan weight + layer stereo)");
+  checkEq(result.stats.perNotePanEvents, 1,
+          "gaps: perNotePanEvents (layer stereo; the panweight is CARRIED now, not a gap - docs/200 §200.3)");
   checkEq(result.stats.randomEvents, 1, "gaps: randomEvents");
   checkEq(result.stats.engineEvents, 1, "gaps: engineEvents");
   checkEq(result.stats.filterEvents, 1, "gaps: filterEvents");
@@ -741,8 +742,9 @@ void testGaps() {
   checkEq(result.stats.unmappedEvents, 2, "gaps: unmappedEvents (mute + unknown)");
   checkEq(result.stats.unknownCommands, 1, "gaps: unknownCommands");
   checkEq(result.stats.programSites, 1, "gaps: programSites (the soundfont summary)");
-  checkEq(result.stats.droppedEvents, 9,
-          "gaps: droppedEvents totals the dropped classes (the bend site is carried now, not dropped)");
+  checkEq(result.stats.droppedEvents, 8,
+          "gaps: droppedEvents totals the dropped classes (the bend site AND the panweight are carried now, "
+          "not dropped)");
   checkEq(result.stats.bendCarryEvents, 2,
           "gaps: the bend carry wrote 0xC0 + 0xD8 (bend 10 -> 12*10/127 = 0.9449 st -> whole 1, raw -1)");
   checkEq(result.stats.velocityBakedNotes, 2, "gaps: velocityBakedNotes");

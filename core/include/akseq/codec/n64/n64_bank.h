@@ -390,6 +390,9 @@ struct N64BankBuild {
   // The same wrap measured at the next 16-sample frame boundary, where the stored loop state seeds the hardware's
   // decode (docs/165 §11.4) - the value a loop point at that boundary would play.
   double worstNextFrameSeamRatio = 0.0;
+  // The same wrap step on the RAW VADPCM decode, before any resampling or encoding: if this is already large the
+  // material jumps (or our decode of its loop does); if it is small, the transcode adds the click.
+  double worstRawSeamRatio = 0.0;
   int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
   int loopExtendedSamples = 0;      // looped rows that needed body copies
   // THE LOOP-PLAN FALLBACK LADDER (docs/167 §167.5.5): the exact grid is the default, the block-grid snap is
