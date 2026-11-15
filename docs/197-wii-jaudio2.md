@@ -324,3 +324,20 @@ Reverb: neither the RBNK InstParam (0x30 bytes: wave, ADSR, note-off type, key, 
 table refs) nor `SEQ_4` (params C0/C1/C4/C7) carries an FX send, and the reference has no reverb send either, so
 the dry renderer stays named rather than guessed.
 
+### Package 8ff95401 (Wii Shop Channel bank/archive selection, 2026-11-14)
+
+- `dist/8Cetra-8ff95401-win64.zip`, SHA256
+  `0CCE4A34F8E66BE7ADEE54032595A8EDE1ADA0D8A43834477FE3F4A7C90C5F5C` (40.7 MB, 71 entries). It supersedes
+  `890f0ba4`, whose GC loop-attack/envelope fixes and verification (docs/194 §194.11) are unchanged in it.
+- Packaged Wii Shop Channel, `--gc-song 4 --gc-engine-report`: `bank: RBNK at BRSAR+1045920 (12 programs, 5
+  candidate(s))`, `archive: RWAR_006 is an exact fit for the bank's waves 0..9`, `projected 1326 notes over 12
+  track(s); 10 PCM sample(s)`, and `plan 1326 note(s) ... 1326/1326 planned note(s) resolve` (was 1322/1326 on
+  the first bank + RWAR_005). The piano-roll audit also reads `drawn=1326 ... rows: 1326/1326 notes inside their
+  row`.
+- Tests: `tests/mm9_import.cpp` with `AKSEQ_WIISHOP_APP_DIR` (12 checks on the Shop set, + the SE-document
+  pair), the MM9 fixture import (72 waves, 117/117 notes), `gc_engine`/`gc_codec`/`gc_driver` with their
+  fixtures, and `pwsh -File tools/verify_area.ps1` 21/21 passed (12.1 s).
+- Named gaps kept: stereo RWAR waves are refused by name (20/69 in this BRSAR; the Shop music bank's 10 are
+  mono, so the music resolves), the RBNK InstParam ADSR bytes stay unprojected, and the document names remain
+  `SEQ_<n>` (the BRSAR's own `WIPL_BGM_SHOP` name is not tied to a sequence by the parsed tables yet).
+

@@ -860,3 +860,8 @@ The user's *"I also don't know if we're simulating the GC/Wii reverb ... ours is
 - Remaining named: the reference's extra arpeggio layer, the slower-than-reference attack glide, the B8/B9 step
   (not ramp) application, the four-number ADSR approximation, no FX-send/reverb (the source states none for
   kakariko), and the Wii RBNK InstParam ADSR bytes (docs/197 §197.11).
+
+**Superseded package, same GC/Wii fixes plus the Wii Shop Channel bank/archive fix:** `dist/8Cetra-8ff95401-win64.zip`,
+SHA256 `0CCE4A34F8E66BE7ADEE54032595A8EDE1ADA0D8A43834477FE3F4A7C90C5F5C` — see docs/197 §197.12. The GC
+verification above still stands (the loop-prefix engine, the OSCT/ENVT fit and the packaged Samples-tab readout are
+unchanged in it).
