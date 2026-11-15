@@ -33078,6 +33078,9 @@ void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {
   config.sampleRate = playback_.audioSampleRate();
   config.maxVoices = 8;
   config.material = std::move(material);
+  // THE AUDITION IS A SAMPLE PREVIEW, NOT A ROOM (docs/194 §194.13): one sample at its root key, dry, so the
+  // Samples tab shows what the wave contains. The sequence playback keeps the fitted AUX room.
+  config.auxReverb = false;
   auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
   std::string error;
   if (!renderer->configureFromPlan(plan, &error)) return;
