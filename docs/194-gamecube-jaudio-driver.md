@@ -1243,3 +1243,30 @@ semitones) - exactly the two-octave range the user heard. The import now sets ea
 octave. Pinned by importing zeldasong from the full TP tree and asserting both ratios reach
 `hub::HubRegion::pitchRatio` (bank 51 program 4). The instrument-level multiplier was 1.0 in the corpus measured
 here but is applied for completeness.
+
+### The reference-comparison tool, and cargogame_tw's silent holes (2026-11-14, later still)
+
+The user supplied a Twilight Princess reference for `cargogame_tw.bms`
+(`https://www.youtube.com/watch?v=5SaRkBRS5H8`) and said our version has distorted samples and "the sequence is also
+completely off later". There was no tool for this, so one now exists:
+
+- `tools/gc_render.cpp` (+ `tools/build_gc_render.ps1`) renders one document of an extracted tree to a 16-bit stereo
+  WAV through the shipping path (`buildSetFromDirectory` -> `importGcSong` -> `scheduleFromHub` -> `GcDspRenderer`),
+  and prints the plan's per-track tick ranges and a 1,000-tick note histogram.
+- `tools/gc_reference_compare.py` downloads a YouTube reference with yt-dlp, decodes it with the bundled ffmpeg,
+  renders the song **dry** for the note-content comparison, aligns the two by their 20 ms RMS envelopes (6.32 s
+  lead-in found for this recording), and prints per-10 s envelope correlation, level and octave-band differences,
+  and onset counts. A raw-waveform correlation was the tool's first bug and read ~0 even when the notes matched;
+  envelopes are what correlate.
+
+**Measured on cargogame_tw:** our render peaks at **0.66** (no clipping), and the segments where we do play
+correlate 0.28-0.64 with the reference. But the plan has **empty stretches**: tracks 0-2 end by tick 2,900 while
+tracks 3 and 5 run to 40,773, and the histogram is empty from ticks 6,000-9,999 (about 16 s at this tempo), again at
+17,000-19,999 (about 3 s) and at 27,000-29,999. The reference plays continuously through those windows, so the source
+must contain notes we are not decoding there - not a gain or sample problem. The next diagnostic is the raw command
+trace at the first hole (ticks 4,000-12,000): a conditional branch, a call, or a loop edge in that range is the
+suspect, and the same walk produced shop04's 599-decoded/590-planned discrepancy.
+
+**The howl octaves were a real sample-law bug** and are fixed: the v2 velocity region's +0x0C float is a frequency
+ratio that this project read and never applied (TP bank 51 program 4: 3.7755 = +22 semitones, 0.2183 = -25
+semitones). It now scales the hub region's pitch (commit `9d7a9140`), so the howl samples play at the source's octave.

@@ -1,0 +1,230 @@
+// Akao Sequencer — tools/gc_render: render one GameCube/Wii JAudio song of an extracted tree to a WAV through the
+// shipping codec and engine. This is the measurement seam behind tools/gc_reference_compare.py: it takes the same
+// path the application does (buildSetFromDirectory -> importGcSong -> scheduleFromHub -> GcDspRenderer) and writes
+// 16-bit stereo at the audio rate, so a downloaded reference can be compared with the product's own output.
+//
+// usage: gc_render --set <tree> --song <name-or-index> --seconds <n> --out <wav> [--dry] [--room] [--rate 44100]
+//
+// Exit codes: 0 rendered, 2 usage, 3 the set/song could not be opened (the reason is printed).
+#include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/codec/gc/gc_import.h"
+#include "akseq/codec/gc/gc_set.h"
+#include "akseq/play/gc_engine.h"
+#include "akseq/play/hub_schedule.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace {
+
+void usage() {
+  std::fprintf(stderr,
+               "usage: gc_render --set <tree|gcset> --song <name-or-index> --seconds <n> --out <wav>\n"
+               "                 [--dry] [--room] [--rate 44100]\n");
+}
+
+std::string lower(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return text;
+}
+
+bool writeWav(const std::string& path, const std::vector<float>& left, const std::vector<float>& right,
+              unsigned rate) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return false;
+  const auto u32 = [&](std::uint32_t value) {
+    const char bytes[4] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF),
+                           static_cast<char>((value >> 16) & 0xFF), static_cast<char>((value >> 24) & 0xFF)};
+    out.write(bytes, 4);
+  };
+  const auto u16 = [&](std::uint16_t value) {
+    const char bytes[2] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF)};
+    out.write(bytes, 2);
+  };
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(left.size() * 4);
+  out.write("RIFF", 4);
+  u32(36 + dataBytes);
+  out.write("WAVEfmt ", 8);
+  u32(16);
+  u16(1);  // PCM
+  u16(2);  // stereo
+  u32(rate);
+  u32(rate * 4);
+  u16(4);
+  u16(16);
+  out.write("data", 4);
+  u32(dataBytes);
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    const auto sample = [](float value) {
+      return static_cast<std::int16_t>(std::clamp(value, -1.0F, 1.0F) * 32767.0F);
+    };
+    const std::int16_t l = sample(left[i]);
+    const std::int16_t r = sample(right[i]);
+    out.write(reinterpret_cast<const char*>(&l), 2);
+    out.write(reinterpret_cast<const char*>(&r), 2);
+  }
+  return out.good();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string setPath;
+  std::string song;
+  std::string outPath;
+  double seconds = 30.0;
+  unsigned rate = 44100;
+  bool dry = false;
+  bool room = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    const auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+    if (arg == "--set") {
+      setPath = value();
+    } else if (arg == "--song") {
+      song = value();
+    } else if (arg == "--seconds") {
+      seconds = std::atof(value().c_str());
+    } else if (arg == "--out") {
+      outPath = value();
+    } else if (arg == "--rate") {
+      rate = static_cast<unsigned>(std::atoi(value().c_str()));
+    } else if (arg == "--dry") {
+      dry = true;
+    } else if (arg == "--room") {
+      room = true;
+    } else {
+      usage();
+      return 2;
+    }
+  }
+  if (setPath.empty() || song.empty() || outPath.empty() || seconds <= 0.0 || rate < 8000 || rate > 192000) {
+    usage();
+    return 2;
+  }
+  auto set = akseq::codec::gc::buildSetFromDirectory(setPath);
+  if (!set.ok()) {
+    std::fprintf(stderr, "set: %s\n", set.error.detail.c_str());
+    return 3;
+  }
+  std::size_t index = set.value.sequences.size();
+  const std::string wanted = lower(song);
+  for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+    if (lower(set.value.sequences[i].name).find(wanted) != std::string::npos) {
+      index = i;
+      break;
+    }
+  }
+  if (index == set.value.sequences.size()) {
+    const long asIndex = std::strtol(song.c_str(), nullptr, 10);
+    if (asIndex >= 0 && static_cast<std::size_t>(asIndex) < set.value.sequences.size()) {
+      index = static_cast<std::size_t>(asIndex);
+    }
+  }
+  if (index == set.value.sequences.size()) {
+    std::fprintf(stderr, "song: no document matches \"%s\" (%zu document(s))\n", song.c_str(),
+                 set.value.sequences.size());
+    return 3;
+  }
+  std::printf("document: %s\n", set.value.sequences[index].name.c_str());
+  auto imported = akseq::codec::gc::importGcSong(set.value, index);
+  if (!imported.ok()) {
+    std::fprintf(stderr, "import: %s\n", imported.error.detail.c_str());
+    return 3;
+  }
+  // The import carries the SOURCE-ENCODED samples; the engine takes decoded PCM, so build the native material the
+  // same way the application does (decodeAdpcm4, loop points clamped to the decoded length).
+  auto native = std::make_shared<akseq::play::GcNativeMaterial>();
+  for (const auto& sample : imported.value.material.samples) {
+    const auto pcm = akseq::codec::gc::decodeAdpcm4(sample.frames);
+    if (!pcm.ok()) continue;
+    akseq::play::GcNativeSample decoded;
+    decoded.id = sample.id;
+    decoded.pcm = std::move(pcm.value);
+    decoded.looped = sample.loops && decoded.pcm.size() > 1;
+    decoded.loopStart = sample.loops ? std::min<std::size_t>(sample.loopStart, decoded.pcm.size() - 1) : 0;
+    decoded.loopEnd = sample.loops ? std::min<std::size_t>(sample.loopEnd, decoded.pcm.size()) : decoded.pcm.size();
+    if (decoded.loopEnd <= decoded.loopStart) decoded.looped = false;
+    decoded.sampleRate = sample.sampleRate;
+    decoded.rootKey = sample.rootKey;
+    native->samples.push_back(std::move(decoded));
+  }
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(imported.value.score);
+  std::printf("plan: %d ticks/quarter, %d ticks, %zu track(s), %zu note(s)\n", plan.ticksPerQuarter,
+              plan.lengthTicks, plan.tracks.size(),
+              std::accumulate(plan.tracks.begin(), plan.tracks.end(), std::size_t{0},
+                              [](std::size_t sum, const auto& track) { return sum + track.notes.size(); }));
+  // THE PLAN'S SHAPE: per-track note ranges and a 1,000-tick histogram. A silent stretch in the render is visible
+  // here as an empty bucket, and a track whose notes stop early is visible as a short range.
+  for (const auto& track : plan.tracks) {
+    if (track.notes.empty()) {
+      std::printf("track %d: no notes\n", track.id);
+      continue;
+    }
+    std::uint32_t first = track.notes.front().startTick;
+    std::uint32_t last = 0;
+    for (const auto& note : track.notes) {
+      first = std::min<std::uint32_t>(first, note.startTick);
+      last = std::max<std::uint32_t>(last, note.startTick + note.durationTicks);
+    }
+    std::printf("track %d: %zu note(s), ticks %u..%u\n", track.id, track.notes.size(), first, last);
+  }
+  {
+    const std::int32_t buckets = plan.lengthTicks / 1000 + 1;
+    std::vector<std::size_t> histogram(static_cast<std::size_t>(std::max(1, buckets)), 0);
+    for (const auto& track : plan.tracks) {
+      for (const auto& note : track.notes) {
+        const std::size_t bucket = static_cast<std::size_t>(note.startTick / 1000);
+        if (bucket < histogram.size()) ++histogram[bucket];
+      }
+    }
+    std::printf("note histogram (1,000-tick buckets):");
+    for (std::size_t i = 0; i < histogram.size(); ++i) {
+      if (i % 10 == 0) std::printf("\n  %5zu:", i * 1000);
+      std::printf(" %zu", histogram[i]);
+    }
+    std::printf("\n");
+  }
+  akseq::play::GcDspEngineConfig config;
+  config.sampleRate = rate;
+  config.maxVoices = 320;
+  config.material = native;
+  config.auxReverb = !dry;
+  config.auxEffect = room ? akseq::play::GcDspEngineConfig::AuxEffect::Room
+                          : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
+  akseq::play::GcDspRenderer renderer(config);
+  std::string error;
+  if (!renderer.configureFromPlan(plan, &error)) {
+    std::fprintf(stderr, "engine: %s\n", error.c_str());
+    return 3;
+  }
+  const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+  std::vector<float> left(frames, 0.0F);
+  std::vector<float> right(frames, 0.0F);
+  for (std::size_t at = 0; at < frames; at += 1024) {
+    const std::size_t count = std::min<std::size_t>(1024, frames - at);
+    renderer.render(left.data() + at, right.data() + at, count);
+  }
+  const akseq::play::RendererStatus status = renderer.status();
+  double peak = 0.0;
+  double energy = 0.0;
+  for (std::size_t i = 0; i < frames; ++i) {
+    peak = std::max(peak, static_cast<double>(std::max(std::abs(left[i]), std::abs(right[i]))));
+    energy += static_cast<double>(left[i]) * left[i];
+  }
+  std::printf("engine: %zu note(s) started, %zu stolen, peak %.3f, rms %.4f\n", status.notesStarted,
+              status.notesStolen, peak, std::sqrt(energy / static_cast<double>(std::max<std::size_t>(1, frames))));
+  if (!writeWav(outPath, left, right, rate)) {
+    std::fprintf(stderr, "out: cannot write %s\n", outPath.c_str());
+    return 3;
+  }
+  std::printf("wrote %s (%.2f s, %u Hz stereo)\n", outPath.c_str(), seconds, rate);
+  return 0;
+}
