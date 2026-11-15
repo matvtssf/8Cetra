@@ -3168,7 +3168,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     // PER-DOCUMENT AUX EFFECT (2026-11-15): the source states the send amount but not delay-vs-reverb, so the
     // Song Info row stores the choice; "off" disables the AUX bus entirely.
     const QString auxEffect = QSettings()
-                                  .value(QStringLiteral("gc/auxEffect/") + QString::fromStdString(gcDocumentKey_),
+                                  .value(QStringLiteral("gc/auxEffect2/") + QString::fromStdString(gcDocumentKey_),
                                          QStringLiteral("delay"))
                                   .toString();
     if (auxEffect == QStringLiteral("off")) {

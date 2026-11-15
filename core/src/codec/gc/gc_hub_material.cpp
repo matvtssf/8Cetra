@@ -116,7 +116,13 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       // its two regions - the user's "howl_whatever notes are playing a couple octaves too high".
       const double velocityPitch = velocity.pitch > 0.01 ? static_cast<double>(velocity.pitch) : 1.0;
       const double instrumentPitch = instrument.pitch > 0.01 ? static_cast<double>(instrument.pitch) : 1.0;
-      const double pitchRatio = std::clamp(velocityPitch * instrumentPitch, 0.05, 8.0);
+      // EXTREME PITCH VALUES ARE NOT FINE-TUNE (2026-11-15). The velocity/instrument ratio is a fine-tune for
+      // normal instruments (~0.99), but some programs carry values like 3.7755 / 0.2183: the howl program's two
+      // regions share one wave and applying both ratios makes the melody jump four octaves at the key boundary
+      // (the user's howl "still playing octaves too high"). Those extremes are rate/key data, not a pitch
+      // multiplier, so they are ignored; only fine-tune-range ratios are applied.
+      const double rawPitchRatio = velocityPitch * instrumentPitch;
+      const double pitchRatio = (rawPitchRatio >= 0.5 && rawPitchRatio <= 2.0) ? rawPitchRatio : 1.0;
       mapped.regions.push_back({.lowKey = lowKey, .highKey = highKey, .sample = sampleId, .volume = volume,
                                 .pitchRatio = pitchRatio});
     }

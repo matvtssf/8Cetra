@@ -1610,3 +1610,20 @@ The remaining octave complaints are song/instrument-specific (a played region wh
 bank whose convention differs), and the fastest way to isolate them is the user naming the affected songs. The AX
 voice table, which would give a general pitch oracle, has not been located: the wave data is resident in ARAM, but
 neither RAM nor ARAM contains a reference to those sample addresses in a form that identifies the voice structs.
+
+### Howl octaves, the release, and the echo (2026-11-15)
+
+**Extreme "pitch" ratios are not fine-tune.** The howl program (bank 51 program 4) has two regions that share one
+wave: region 59 with velocity pitch **3.7755** and region 127 with **0.2183**. Applying both as playback-rate
+multipliers makes the melody jump about four octaves at the key boundary, which is the user's "howl_* is still
+playing octaves too high" and part of the "wrong samples" report. Ratios outside **0.5..2.0** are now ignored (they
+are rate/key data, not fine-tune); fine-tune-range ratios (~0.99) still apply. This affects the other extreme-ratio
+instruments too (the bank has 1,218 such velocity regions).
+
+**The ADSR release was too tight** (user: "ADSR R is a bit tight"); the fitted four-point release is doubled
+(`gc_import.cpp`), because the bank's volume oscillator has a longer tail than the four-point fit keeps.
+
+**Everything echoed because the per-song effect settings held the old delay default.** The per-song AUX choice is
+now stored under `gc/auxEffect2/<document>` (old `gc/auxEffect/` keys are ignored), with **room** as the default;
+the user can still cycle delay/room/off per song. This does not yet read the effect type from the game's opcodes -
+the FX-type opcode/source is still unknown, so the default is a clean-room room and the per-song choice is manual.

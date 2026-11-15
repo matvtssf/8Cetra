@@ -1182,10 +1182,10 @@ void SongPanel::refresh() {
     // THE EFFECT IS PER SONG AND THE USER CHOOSES IT (2026-11-15): the source states the send amount, never
     // delay-vs-reverb, and one global stand-in is wrong for half the corpus ("songs that should have reverb are
     // playing delay now, and songs that should have delay were playing reverb before"). Clicking cycles
-    // delay -> reverb -> off; the choice is stored under gc/auxEffect/<document> and playback reads it on the next
+    // delay -> reverb -> off; the choice is stored under gc/auxEffect2/<document> and playback reads it on the next
     // engine build.
     const QString effect = QSettings()
-                               .value(QStringLiteral("gc/auxEffect/") + facts_.title, QStringLiteral("room"))
+                               .value(QStringLiteral("gc/auxEffect2/") + facts_.title, QStringLiteral("room"))
                                .toString();
     const char* label = effect == QStringLiteral("room")   ? "song.value.reverb.gcRoom"
                         : effect == QStringLiteral("off") ? "song.value.reverb.gcOff"
