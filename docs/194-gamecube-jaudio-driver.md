@@ -1807,3 +1807,14 @@ the bank's wave reference is **(wave-system id, wave index within that system)**
 (the reference does `getWave(0, waveid)`), and region pitch values outside 0.5..2.0 (observed 8.0) are treated as
 rate/key data and ignored, as with the howl. The remaining work is the app import/preview wiring and the sparse
 bank-61 program question.
+
+### Wind Waker in the app: JAI v1 preview (2026-11-15)
+
+The GC set image is now **version 3**: it carries the JAI init container (`JaiInit.aaf`) as `jaiInit`, and both the
+directory and disc loaders collect `.aaf` files (set v1/v2 still parse). The app's GC preview path and the
+`--gc-song` open path detect a set with `jaiInit` and build the JAI song (bank from the aaf, sequence from the
+selected document, waves from the set's `.aw` archives) and hand the schedule/material to the same GC preview
+engine. Verified headless: `akseq-qt --gc-set "<Wind Waker (USA).rvz>" --gc-song 0 --report` prints
+"song 0 of 93" and exits 0 with no error, so `baachan.bms` is built and previewed through the engine. The remaining
+JAI work is the full sequencer import (session/document load, not only the preview engine), the bank-61 sparse
+program question, a game-audio capture comparison, and packaging.

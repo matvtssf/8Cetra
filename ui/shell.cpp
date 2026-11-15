@@ -32,6 +32,9 @@
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_import.h"  // GC preview: import the selected document into the hub
 #include "akseq/codec/gc/gc_stream.h"  // streamed AST rows (AudioRes/Stream/*.ast)
+#include "akseq/codec/gc/gc_jai.h"  // JAI v1 (Wind Waker) banks/init
+#include "akseq/codec/gc/gc_jai_seq.h"  // JAI v1 sequence bytecode
+#include "akseq/codec/gc/gc_jai_song.h"  // JAI bank+sequence -> hub schedule/material
 #include "akseq/play/gc_stream_song.h"  // an AST as a two-track GC "song" for the preview engine
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/gc_engine.h"
@@ -16126,6 +16129,43 @@ void MainWindow::previewPlaySong(int row) {
       previewFailed(set.error.detail);
       return;
     }
+    // JAI v1 (WIND WAKER): the set carries `JaiInit.aaf` instead of a `.baa`. Build the bank + the selected
+    // sequence and hand the result to the same GC preview engine the JAS2 songs use.
+    if (!set.value.jaiInit.empty() && documentIndex < static_cast<int>(set.value.sequences.size())) {
+      const auto aaf = akseq::codec::gc::parseJaiAaf(set.value.jaiInit);
+      if (!aaf.ok()) {
+        previewFailed(aaf.error.detail);
+        return;
+      }
+      const auto sequence = akseq::codec::gc::parseJaiSequence(
+          set.value.sequences[static_cast<std::size_t>(documentIndex)].bytes);
+      if (!sequence.ok()) {
+        previewFailed(sequence.error.detail);
+        return;
+      }
+      const auto provider = [&set](const std::string& awFile)
+          -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
+        for (const auto& archive : set.value.waveArchives) {
+          if (archive.name == awFile) {
+            return {.value = std::span<const std::uint8_t>(archive.bytes.data(), archive.bytes.size())};
+          }
+        }
+        return {.error = {.code = akseq::base::Code::Io, .detail = "missing .aw " + awFile}};
+      };
+      auto song = akseq::codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
+      if (!song.ok()) {
+        previewFailed(song.error.detail);
+        return;
+      }
+      const std::string name = set.value.sequences[static_cast<std::size_t>(documentIndex)].name;
+      playback_.setGcDocumentKey("jai:" + name);
+      auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.value.material));
+      const std::string label = "JAI v1 preview (" + std::to_string(native->samples.size()) + " sample(s))";
+      if (!startGcPreviewEngine(song.value.schedule, std::move(native), label, previewSampleRate)) {
+        previewFailed(previewRendererRefusal_);
+      }
+      return;
+    }
     // A STREAM ROW (2026-11-15): the catalogue's stream rows carry sourceIndex = sequence count + stream index.
     // Decode the AST and hand the pseudo-song to the same GC preview engine the sequences use.
     if (documentIndex >= static_cast<int>(set.value.sequences.size())) {
@@ -21822,6 +21862,47 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
                    .arg(static_cast<int>(gcSongTitles_.size()));
     }
     return false;
+  }
+  // JAI v1 (WIND WAKER): a set that carries JaiInit.aaf has no `.baa`, so the driver import cannot run; build the
+  // bank + the selected sequence and start the same preview engine the dialog's accept path uses.
+  const auto jaiSet = akseq::codec::gc::parseSetImage(gcSetBytes_);
+  if (jaiSet.ok() && !jaiSet.value.jaiInit.empty() &&
+      songIndex < static_cast<int>(jaiSet.value.sequences.size())) {
+    const auto aaf = akseq::codec::gc::parseJaiAaf(jaiSet.value.jaiInit);
+    if (!aaf.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(aaf.error.detail);
+      return false;
+    }
+    const auto sequence =
+        akseq::codec::gc::parseJaiSequence(jaiSet.value.sequences[static_cast<std::size_t>(songIndex)].bytes);
+    if (!sequence.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(sequence.error.detail);
+      return false;
+    }
+    const auto provider = [&jaiSet](const std::string& awFile)
+        -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
+      for (const auto& archive : jaiSet.value.waveArchives) {
+        if (archive.name == awFile) {
+          return {.value = std::span<const std::uint8_t>(archive.bytes.data(), archive.bytes.size())};
+        }
+      }
+      return {.error = {.code = akseq::base::Code::Io, .detail = "missing .aw " + awFile}};
+    };
+    auto song = akseq::codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
+    if (!song.ok()) {
+      if (error != nullptr) *error = QString::fromStdString(song.error.detail);
+      return false;
+    }
+    const std::string name = jaiSet.value.sequences[static_cast<std::size_t>(songIndex)].name;
+    playback_.setGcDocumentKey("jai:" + name);
+    auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.value.material));
+    const std::string label = "JAI v1 preview (" + std::to_string(native->samples.size()) + " sample(s))";
+    if (!startGcPreviewEngine(song.value.schedule, std::move(native), label, playback_.audioSampleRate())) {
+      if (error != nullptr) *error = QString::fromStdString(previewRendererRefusal_);
+      return false;
+    }
+    gcActiveSongIndex_ = songIndex;
+    return true;
   }
   // A STREAM ROW (2026-11-15): rows past the sequences are the set's AudioRes/Stream/*.ast files. They are not
   // documents the GC driver can import, so decode the AST and start the same preview engine the dialog's accept

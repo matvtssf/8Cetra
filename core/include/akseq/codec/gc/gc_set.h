@@ -79,6 +79,9 @@ struct GcSetImage {
   // Streamed music files (`AudioRes/Stream/*.ast`). Set-image version 2 appends this section; a version-1 image
   // reads as an empty list. These are rows the catalogue can list for discs whose music is streamed.
   std::vector<GcSequenceDocument> streams;
+  // JAI v1 (Wind Waker) init container (`Audiores/Banks/JaiInit.aaf`). Present instead of `audioArchive` on a
+  // JAI disc; the import parses it as the bank. Set-image version 3 appends it as a blob.
+  std::vector<std::uint8_t> jaiInit;
   std::vector<std::uint8_t> audioArchive;     // the `.baa` bytes; empty = no JAudio v2 bank in the tree
   std::vector<GcWaveArchiveBlob> waveArchives;
   std::vector<std::string> loaderNotes;  // what the loader could not find (report lines)

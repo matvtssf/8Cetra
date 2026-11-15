@@ -19,7 +19,7 @@
 namespace akseq::codec::gc {
 namespace {
 
-constexpr std::uint32_t kSetVersion = 2;
+constexpr std::uint32_t kSetVersion = 3;
 constexpr std::uint32_t kMaxDocuments = 4096;
 constexpr std::uint32_t kMaxWaveArchives = 2048;
 constexpr std::uint32_t kMaxNameLength = 260;
@@ -79,7 +79,7 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
 // the audio archive and the wave archives. Everything else in a disc/tree is skipped without reporting.
 [[nodiscard]] bool isGcAudioFile(const std::string& lowerNameU8) {
   if (endsWith(lowerNameU8, ".bms") || endsWith(lowerNameU8, ".baa") || endsWith(lowerNameU8, ".aw") ||
-      endsWith(lowerNameU8, ".ast")) {
+      endsWith(lowerNameU8, ".ast") || endsWith(lowerNameU8, ".aaf")) {
     return true;
   }
   return endsWith(lowerNameU8, ".arc") && lowerNameU8.find("seq") != std::string::npos;
@@ -126,6 +126,7 @@ Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image) {
     appendName(out, stream.name);
     appendBlob(out, stream.bytes);
   }
+  appendBlob(out, image.jaiInit);
   return {.value = std::move(out)};
 }
 
@@ -134,7 +135,7 @@ Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
     return {.error = fail(Code::BadSignature, "not a GameCube JAudio set image (the \"GCJ1\" magic is missing)")};
   }
   const std::uint32_t version = readU32(bytes, 4);
-  if (version != 1 && version != kSetVersion) {
+  if (version < 1 || version > kSetVersion) {
     return {.error = fail(Code::UnsupportedVersion, "unsupported GameCube JAudio set image version")};
   }
   GcSetImage image;
@@ -193,6 +194,9 @@ Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
       }
       image.streams.push_back(std::move(stream));
     }
+  }
+  if (version >= 3) {
+    if (!readBlob(image.jaiInit)) return {.error = fail(Code::CorruptHeader, "set image JAI init is truncated")};
   }
   if (pos != bytes.size()) return {.error = fail(Code::CorruptHeader, "set image has trailing bytes")};
   return {.value = std::move(image)};
@@ -282,6 +286,10 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
       image.streams.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(lower, ".aaf")) {
+      auto bytes = readFileBytes(path, &ignoredArchiveNote);
+      if (bytes.empty()) continue;
+      image.jaiInit = std::move(bytes);
     }
     if (audioFile) {
       ++report.filesDone;
@@ -400,6 +408,9 @@ namespace {
     } else if (endsWith(path, ".ast")) {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.streams.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(path, ".aaf")) {
+      if (!readRange(entry.offset, entry.size, bytes)) continue;
+      set.jaiInit = std::move(bytes);
     }
     ++report.filesDone;
     report.file = name;
