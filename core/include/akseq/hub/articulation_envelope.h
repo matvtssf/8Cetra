@@ -18,6 +18,7 @@
 #include "akseq/hub/adsr_time_law.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,26 +44,26 @@ inline HubAdsrLane neutralEnvelopeLane() noexcept {
   return lane;
 }
 
-// `articulation.adsrFields` -> the hub lane, in seconds and levels.
+// THE INVERSE IS THE DESCRIPTOR'S OWN MEASUREMENT, not the S-DSP's field laws. `adsrFields` is the project's
+// EIGHT-FIELD AKAO/PSX descriptor (`adsrFromFields`, `hub/envelope_projection.cpp buildFields`): its attack and
+// decay bytes are PSX rate fields (the SNES builders rewrite the S-DSP pair through the measured conversion
+// tables `kFf5AttackRateToFf7Exp`/`kFf5DecayRateToFf7`), and its release byte is a family constant rather than
+// the S-DSP release nibble. Feeding those bytes to `spuAttackSeconds`/`spuReleaseSeconds` (S-DSP laws) therefore
+// invents times. `measurePsxEnvelope` is the one measurement that matches the descriptor, and it is the function
+// the hub's PSX REALIZE direction already uses, so both directions read the same law.
 inline HubAdsrLane envelopeLaneFromArticulation(const play::AkaoArticulation& articulation) noexcept {
-  const std::array<std::uint8_t, 8>& field = articulation.adsrFields;
+  const play::PsxEnvelopeTimes measured = play::measurePsxEnvelope(articulation.adsrFields);
   HubAdsrLane lane;
-  const bool attackExponential = envelopeFieldExponential(field[5]);
-  const std::uint8_t decayShift = static_cast<std::uint8_t>(field[1] & 0x0Fu);
-  const std::uint8_t sustainNibble = static_cast<std::uint8_t>(field[2] & 0x0Fu);
-  lane.attackSeconds = spuAttackSeconds(static_cast<std::uint8_t>(field[0] & 0x7Fu), attackExponential);
-  lane.decaySeconds = spuDecaySeconds(decayShift, sustainNibble);
-  // The lane's level is the PSX cell the same nibble names (`sustainLevelOf` = (n+1)*0x800 of 0x7FFF): for
-  // the descriptor's odd indices (2*SL+1 it is, from `akaoSnesEnvelopeFor`) that is exactly (SL+1)/8.
-  lane.sustainLevel = static_cast<double>(sustainNibble + 1) / 16.0;
-  lane.releaseSeconds = spuReleaseSeconds(static_cast<std::uint8_t>(field[4] & 0x1Fu));
-  lane.exponentialAttack = attackExponential;
-  // A "never ticks" field simulates to infinity. A lane cannot carry infinity, and the honest finite reading
-  // is the segment's own intent: an instant attack (rate 0x7F asks for a fade-in too long to hear as a note)
-  // and a decay that does not finish inside any note.
-  if (!std::isfinite(lane.attackSeconds)) lane.attackSeconds = 0.0001;
+  lane.attackSeconds = measured.attackSeconds;
+  lane.decaySeconds = measured.decaySeconds;
+  lane.sustainLevel = measured.sustainLevel;
+  lane.releaseSeconds = measured.releaseSeconds;
+  lane.exponentialAttack = envelopeFieldExponential(articulation.adsrFields[5]);
+  // A "never ticks" field measures as infinite. A lane cannot carry infinity, and the honest finite reading is
+  // the segment's own intent: an instant attack, and a decay/release that does not finish inside any note.
+  if (!std::isfinite(lane.attackSeconds) || lane.attackSeconds <= 0.0) lane.attackSeconds = 0.0001;
   if (!std::isfinite(lane.decaySeconds)) lane.decaySeconds = 60.0;
-  if (!std::isfinite(lane.releaseSeconds)) lane.releaseSeconds = 60.0;
+  if (measured.releaseHolds || !std::isfinite(lane.releaseSeconds)) lane.releaseSeconds = 60.0;
   return lane;
 }
 

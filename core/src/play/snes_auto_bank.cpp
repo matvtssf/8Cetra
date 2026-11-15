@@ -4061,7 +4061,12 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
-  // NO programMap (see the block comment), and the drum rows are last by construction.
+  // THE BANK'S OWN PROGRAM MAP, mirrored from the builder's (the same member the Lufia builder fills and for
+  // the same measured reason): `articulationForProgram` is what the hub projection and the Player resolve a
+  // program through, and the ordinal fallback (`program % articulations`) only agrees while the rows are one
+  // per program in order - which they are NOT once a slot is skipped (docs/198 §6b: SD3/SMRPG played sample 0
+  // for every note because no program map existed at all).
+  bank.programMap = maps->programMap;
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
 
@@ -4381,6 +4386,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // THE BANK'S OWN PROGRAM MAP (see the N-SPC builder's note): Suzuki program numbers are the game's
+  // instrument/SRCN values, not row ordinals, so without this map `articulationForProgram` answered
+  // `program % rows` and every note sounded the wrong row (docs/198 §6b, SMRPG/SD3 "all the samples wrong").
+  bank.programMap = maps->programMap;
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
 

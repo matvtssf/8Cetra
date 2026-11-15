@@ -8,6 +8,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/hub/articulation_envelope.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
@@ -204,6 +205,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int tempoPoints = 0;
   int tempoUnprojected = 0;
   int controlPoints = 0;
+  int envelopePoints = 0;
   int programChanges = 0;
   int resolvedPrograms = 0;    // a program inside the bank's rows, named by the row's own id
   int unresolvedPrograms = 0;  // a program past the bank's rows (named, never pointed at a wrong row)
@@ -261,18 +263,48 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // inside the bank therefore names the row's OWN id — the row's id, not an invented mapping. A program
           // past the bank's rows stays unresolved and the report counts it, so a gap is visible rather than
           // silently pointing at the wrong articulation.
-          if (mnemonicOf(event) == "ProgramChange" && event.operandBytes >= 1) {
+          // THE MNEMONIC IS PER FAMILY, not one word: the N-SPC decoder names 0x00 `ProgramChange`, the
+          // Suzuki decoder names its own select `ProgChange` (suzuki_spc.cpp). Matching only the first word
+          // dropped EVERY Suzuki program change, so no track resolved an instrument and the engine fell back
+          // to sample 0 for every note - the user's "sawtooth waves / all the samples are wrong" on SMRPG and
+          // SD3. Both spellings name the same event.
+          const bool isProgramChange = mnemonicOf(event) == "ProgramChange" ||
+                                       mnemonicOf(event) == "ProgChange";
+          if (isProgramChange && event.operandBytes >= 1) {
             HubProgramChange change;
             change.tick = event.tick;
             change.program = event.raw[0];
-            if (bank != nullptr && event.raw[0] < bank->articulations.size()) {
-              change.instrumentId = instrumentNamespace + ":art:" + std::to_string(event.raw[0]);
+            // THE ROW THE BANK ACTUALLY BUILT for this program, through the bank's own map (the builders
+            // record it; `articulationForProgram` falls back to the ordinal only when no map exists). The
+            // raw operand is the SOURCE's program number, which for Suzuki is a game instrument/SRCN value
+            // far above the row count - reading it as a row ordinal resolved nothing.
+            const std::size_t row = bank != nullptr ? bank->articulationForProgram(event.raw[0]) : 0;
+            if (bank != nullptr && !bank->articulations.empty()) {
+              change.instrumentId = instrumentNamespace + ":art:" + std::to_string(row);
               ++resolvedPrograms;
             } else {
               ++unresolvedPrograms;
             }
             track.programs.push_back(std::move(change));
             ++programChanges;
+            // THE ROW'S OWN ENVELOPE, seeded where the program takes effect (articulation_envelope.h). The
+            // N-SPC/Suzuki instrument tables carry (ADSR1, ADSR2) per row and the builders convert them into
+            // `adsrFields`; without this the engine sounded every note with its own default envelope, so the
+            // family's per-instrument attack/decay/sustain never reached the audio at all (docs/198 §6b).
+            if (bank != nullptr && row < bank->articulations.size()) {
+              HubAdsrLane seeded = hub::envelopeLaneFromArticulation(bank->articulations[row]);
+              seeded.tick = event.tick;
+              bool replaced = false;
+              for (HubAdsrLane& lane : track.envelopes) {
+                if (lane.tick == event.tick) {
+                  lane = seeded;
+                  replaced = true;
+                  break;
+                }
+              }
+              if (!replaced) track.envelopes.push_back(seeded);
+              ++envelopePoints;
+            }
           }
           break;
         }
@@ -310,7 +342,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             HubControlPoint control;
             control.tick = point.tick;
             control.param = HubLevelParam::Volume;
-            control.value = std::clamp(static_cast<double>(point.rawValue) / 127.0, 0.0, 1.0);
+            // THE LANE'S OWN UNIT, not the source operand. `EffectPoint::value` for Volume is the level the
+            // DRIVER multiplies - the N-SPC master x track product folded into 0..127 (`ninSpcVolumeProduct`)
+            // - while `rawValue` keeps the operand byte (0..255, and for Suzuki the driver's own scale). Read
+            // as rawValue/127 an operand of $41 became 0.51 instead of the product's 0.25, so every N-SPC and
+            // Suzuki voice played ~6 dB hot (docs/198 §6b, measured on SD3 101 and SMW 02).
+            control.value = std::clamp(static_cast<double>(point.value) / 127.0, 0.0, 1.0);
             if (point.fadeStart && p + 1 < lane.points.size()) {
               control.fadeTicks = std::max(0, lane.points[p + 1].tick - point.tick);
             }
@@ -368,6 +405,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     }
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
+    std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
+                     [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
     score.tracks.push_back(std::move(track));
   }
 
@@ -434,6 +473,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     result.report.push_back(label + " projection: " + std::to_string(ties) +
                             " tie(s) are folded into the preceding note's audible length");
   }
+  result.report.push_back(label + " projection: " + std::to_string(envelopePoints) +
+                          " envelope point(s) seeded from the bank row each program change selects "
+                          "(the row's own ADSR1/ADSR2 through the S-DSP time law)");
   result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
                           " note(s) carry the note param's velocity nibble through the driver's 16-entry table "
                           "(gain = table[index]/2 over the cell scale); the rest keep the hub default 1.0");

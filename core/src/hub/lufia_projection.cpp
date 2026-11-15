@@ -49,7 +49,10 @@ void projectLevelLanes(const Sequence& sequence, std::size_t trackIndex, HubTrac
           HubControlPoint control;
           control.tick = point.tick;
           control.param = HubLevelParam::Expression;
-          control.value = std::clamp(static_cast<double>(point.rawValue) / 127.0, 0.0, 1.0);
+          // THE LANE'S OWN UNIT: `value` is the expression cell the Player multiplies (the `$F1` operand
+          // masked to seven bits, with L1's 0x7F overflow already folded to 0x7E); `rawValue` keeps the byte
+          // the stream wrote, which can carry flag bits above 0x7F.
+          control.value = std::clamp(static_cast<double>(point.value) / 127.0, 0.0, 1.0);
           track.controls.push_back(control);
           ++*levelPoints;
         }
