@@ -308,7 +308,110 @@ void runHubRouteCensus(const std::vector<std::filesystem::path>& files) {
 }
 
 
-int main() {
+
+// A 16-bit stereo WAV writer, so an RD render can be handed to the spcplay oracle for the A/B the ground rules
+// require (docs/175: "a symptom is not understood until the oracle render and ours are time-aligned"). The app's
+// own chain is reproduced exactly as `openV4Spc` runs it.
+void writeWav16(const std::string& path, const std::vector<float>& left, const std::vector<float>& right,
+                unsigned rate) {
+  std::ofstream out(path, std::ios::binary);
+  const std::uint32_t frames = static_cast<std::uint32_t>(std::min(left.size(), right.size()));
+  const std::uint32_t dataBytes = frames * 4;
+  char header[44];
+  std::memcpy(header, "RIFF", 4);
+  const std::uint32_t riff = 36 + dataBytes;
+  std::memcpy(header + 4, &riff, 4);
+  std::memcpy(header + 8, "WAVEfmt ", 8);
+  const std::uint32_t fmt = 16;
+  std::memcpy(header + 16, &fmt, 4);
+  const std::uint16_t pcm = 1, channels = 2;
+  std::memcpy(header + 20, &pcm, 2);
+  std::memcpy(header + 22, &channels, 2);
+  std::memcpy(header + 24, &rate, 4);
+  const std::uint32_t byteRate = rate * 4;
+  std::memcpy(header + 28, &byteRate, 4);
+  const std::uint16_t align = 4, bits = 16;
+  std::memcpy(header + 32, &align, 2);
+  std::memcpy(header + 34, &bits, 2);
+  std::memcpy(header + 36, "data", 4);
+  std::memcpy(header + 40, &dataBytes, 4);
+  out.write(header, 44);
+  std::vector<std::int16_t> interleaved(frames * 2);
+  for (std::uint32_t i = 0; i < frames; ++i) {
+    interleaved[i * 2] = static_cast<std::int16_t>(std::lrint(std::clamp(left[i], -1.0f, 1.0f) * 32767.0f));
+    interleaved[i * 2 + 1] = static_cast<std::int16_t>(std::lrint(std::clamp(right[i], -1.0f, 1.0f) * 32767.0f));
+  }
+  out.write(reinterpret_cast<const char*>(interleaved.data()),
+            static_cast<std::streamsize>(interleaved.size() * sizeof(std::int16_t)));
+}
+
+// `rd_snes wav <spc> <out.wav> [seconds]`: one RD song through the app's chain, rendered by the S-DSP engine.
+int renderWav(const std::string& spcPath, const std::string& outPath, double seconds) {
+  const std::vector<std::uint8_t> bytes = readFile(spcPath);
+  if (bytes.empty()) {
+    std::printf("rd_snes wav: cannot read %s\n", spcPath.c_str());
+    return 1;
+  }
+  const auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+  if (!snapshot.ok()) {
+    std::printf("rd_snes wav: not an .spc snapshot\n");
+    return 1;
+  }
+  std::string bankDetail;
+  const std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+  if (bank == nullptr || bank->empty()) {
+    std::printf("rd_snes wav: %s\n", bankDetail.c_str());
+    return 1;
+  }
+  akseq::codec::snes::Ff6ConvertOptions convertOptions{};
+  convertOptions.replaceSoundbank = true;
+  auto converted = akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value, convertOptions);
+  if (!converted.ok()) {
+    std::printf("rd_snes wav: decode: %s\n", converted.error.detail.c_str());
+    return 1;
+  }
+  akseq::hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "rd";
+  projectionOptions.nativeAnchor = true;
+  const akseq::hub::DocumentProjectionResult projected =
+      akseq::hub::projectDocument(converted.value, bank.get(), projectionOptions);
+  if (!projected.projected) {
+    std::printf("rd_snes wav: %s\n", projected.reason.c_str());
+    return 1;
+  }
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projected.score);
+  const auto dspRegisters = snapshot.value.dsp();
+  const std::span<const std::uint8_t> aram = snapshot.value.aram();
+  const akseq::play::SpcSdspMaterial material = akseq::play::buildSpcSdspMaterial(
+      aram, static_cast<int>(dspRegisters[0x5D]), bank.get(), dspRegisters);
+  akseq::play::SdspEngineConfig engineConfig;
+  engineConfig.sampleRate = 32000;
+  engineConfig.masterVolume = 0.5;
+  engineConfig.pitchModulationMask = material.pitchModulationMask;
+  engineConfig.noiseMask = material.noiseMask;
+  engineConfig.noiseRate = material.noiseRate;
+  engineConfig.samples = material.samples;
+  akseq::play::SdspEngine engine;
+  std::string engineError;
+  if (!engine.configure(engineConfig, plan, &engineError)) {
+    std::printf("rd_snes wav: engine: %s\n", engineError.c_str());
+    return 1;
+  }
+  const std::size_t frames = static_cast<std::size_t>(seconds * 32000.0);
+  std::vector<float> left(frames, 0.0f), right(frames, 0.0f);
+  engine.render(left.data(), right.data(), frames);
+  writeWav16(outPath, left, right, 32000);
+  std::printf("rd_snes wav: %zu frames, %zu/%zu note(s) with a sample -> %s\n", frames,
+              engine.plannedNotesWithSample(), engine.plannedNotes(), outPath.c_str());
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc >= 4 && std::string(argv[1]) == "wav") {
+    return renderWav(argv[2], argv[3], argc >= 5 ? std::atof(argv[4]) : 12.0);
+  }
+
   using namespace akseq;
   using namespace akseq::codec::snes;
 

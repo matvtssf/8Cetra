@@ -1930,6 +1930,15 @@ through `python scratch/spc_oracle.py` (`render`/`info`/`f0`/`f0_compare`). Two 
   slot; (b) `SD3SNES/101 Not Awaken` still reports **43/49 notes with a sample** - six notes name program 50, which this
   bank has no row for, and they are counted and silent rather than pointed at a wrong row.
 
+- **RD against the oracle**: `tests/rd_snes.cpp` now has a `wav <spc> <out.wav> [seconds]` mode that renders one RD song
+  through the app's chain with the S-DSP engine, so RD can be A/B'd like the other families. `RDSNES/01 Summer Day.spc`
+  (934/934 notes on a sample): envelope-aligned at -500 ms with **correlation 0.554**, and the centroid tracks the oracle
+  within 10-20 % in every window (oracle 196-433 Hz, ours 276-356 Hz; high band within 1-3 dB) - the same music, the same
+  register, which is what the "nylon guitars" report was NOT. `RDSNES/13 Final Confrontation.spc` (2404/2404 notes) is the
+  exception: correlation only **0.211** and an f0 median of 897 cents, with our render 2.6-5.2x louder. That song was one of
+  the five the modulo fallback broke, and it is the NAMED OPEN item below - the program->row join is measurably right, so
+  what remains is something else (the kit's key/pan encoding, or a mid-song capture).
+
 **A MIXED TRACK CAN NO LONGER INHERIT THE DRUM ROW.** A program change is stateful (`scheduleFromHub` applies the latest at
 or before each note), so the per-hit drum change the Suzuki/N-SPC fix emits would have reached every later melodic note of a
 mixed track (a different sample with the kit's pitch cents and pan folded in - the audit's D3). The projection now re-states
@@ -1979,11 +1988,19 @@ sample**. The five songs the modulo fallback broke - 05 Gale, 06 Viper Mansion, 
 Ending - are the ones with drum programs (Gale: programs 64/66/68-74 previously resolved to rows 0..6 and 13/15 by modulo).
 `tests/rd_snes.cpp` pins all of it (450 -> 451 checks); `ct_snes` 655/655 confirms CT is unchanged.
 
-**NAMED OPEN (RD, smaller).** The per-program ADSR page `$2380` and the per-slot tuning page `$2300` are read by the
-DECODER/writer but the app's RD open route does not fill them (`Ff6ConvertOptions::haveBsGameSlotEnvelopes` is left
-unset), so RD rows keep the family's neutral cartridge envelope and unity tuning rather than the song's own - docs/137
-section 6 already records this as the pending integration. It is an envelope/tuning refinement, not the instrument
-identity the report was about.
+**NAMED OPEN AFTER THE ORACLE ROUND (2026-11-15, each with the measurement that opened it).**
+1. `RDSNES/13 Final Confrontation.spc` (and possibly the other songs the modulo broke) still disagrees with spcplay
+   (corr 0.211, f0 median 897 cents) although its program->row join and its sample bytes are measurably right — the kit
+   encoding or the capture position is the next thing to measure.
+2. The Suzuki mix level/spectrum: `SMRPGSNES/101 Happy Adventure.spc` aligns (corr 0.563) but ours is 1.4-2.7x quieter and
+   lacks the oracle's low band at 2.5-5.0 s. Leads: the S-DSP NON mask is applied by the engine's allocation slot rather
+   than by instrument (`sdsp_engine.cpp`'s `noiseMask & (1u << slot)`), and `SD3SNES/101 Not Awaken` has six notes naming
+   program 50, which that bank has no row for (counted and silent).
+3. The Suzuki audit's two other findings, both code-proven and neither in the reported symptoms: the SLUR law never reaches
+   the hub plan (a `$F8` slur note should become a tie so the envelope keeps running; every slur re-attacks instead), and a
+   voice is killed when its PCM runs out rather than at its gate, so an instrument whose loop test fails plays once.
+4. Radical Dreamers' `$2380` ADSR / `$2300` tuning pages are decoded but not filled on the `.spc` open route, so RD rows keep
+   the neutral cartridge envelope and unity tuning (docs/137 section 6's pending integration).
 
 
 ## 189.8 Files / insertion points
