@@ -145,8 +145,14 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
   std::fill_n(dryRight_.begin(), frames, 0.0f);
   engine_.renderWithSend(dryLeft_.data(), dryRight_.data(), sendLeft_.data(), sendRight_.data(), frames);
   for (std::size_t frame = 0; frame < frames; ++frame) {
-    sendInterleaved_[frame * 2] = sendLeft_[frame];
-    sendInterleaved_[frame * 2 + 1] = sendRight_[frame];
+    // THE AUX SEND IS THE AL'S SUMMED BUS, NOT THE STEREO DRY MIX (docs/200 §200.3, measured on the shipping path
+    // 2026-11-15). The engine's per-voice send is pan-applied, so a song whose tracks are hard-panned left drives only
+    // the left tank: 36 Dodongo's Cavern rendered with a COMPLETELY SILENT right channel (R -200 dB) on this path,
+    // and 42 Jabu-Jabu sat 15.6 dB left-heavy. The source engine sums the channels into one aux bus and drives both
+    // tanks, which is what spreads a hard-panned dry voice - the same fix the Player's N64 branch needed.
+    const float aux = 0.5f * (sendLeft_[frame] + sendRight_[frame]);
+    sendInterleaved_[frame * 2] = aux;
+    sendInterleaved_[frame * 2 + 1] = aux;
     stereoInterleaved_[frame * 2] = dryLeft_[frame];
     stereoInterleaved_[frame * 2 + 1] = dryRight_[frame];
   }

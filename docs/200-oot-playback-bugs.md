@@ -424,6 +424,45 @@ invisible).
 Consequence: OoT and MM sessions now render on the engine their target names. That is the switch items 2-6 needed;
 what it sounds like has to be judged with the app rebuilt, which is why this is recorded as the architectural fix and
 not as "everything above is fixed".
+## 200.10 The shipping path, measured: items 3 and 4 close on the N64 engine (2026-11-15)
+
+With the engine switch (`rendererBuilt`, §200.9) and the source's 24-note pool (§200.9.1) live, section [11] of
+`n64_oot_bugs` renders ten seconds of every flagged song **through the shipping renderer** - `play::N64Renderer`, the
+game's own VADPCM samples and AL aux bus.
+
+**The first measurement found item 3 reproduced exactly**: 36 Dodongo's Cavern had a **completely silent right
+channel** (R -200 dB) and 42 Jabu-Jabu sat 15.6 dB left-heavy, because the engine's per-voice send is pan-applied, so
+a hard-panned song drove only the left reverb tank - the same defect the Player's N64 branch had, in the engine's own
+aux tap. Feeding the AL's SUMMED bus (`n64_renderer.cpp`) fixed it:
+
+| song | L-R before | L-R after | the oracle's render |
+|---|---|---|---|
+| 12 Inside the Deku Tree | 9.6 dB | **2.0 dB** | - |
+| 33 Goron City | -0.4 | **0.1** | - |
+| 42 Inside Jabu-Jabu's Belly | 15.6 | **2.5** | - |
+| 69 Spirit Temple | 3.8 | **0.8** | - |
+| 30 Kakariko Village | 3.9 | **0.7** | 3.7 dB |
+| 36 Dodongo's Cavern | **silent right** | **2.8** | 0.7 dB |
+| 40 Great Fairy's Fountain | -1.6 | **-0.3** | 0.8 dB |
+| 39 Zora's Domain | -6.7 | **-1.5** | 1.0 dB |
+| 68 Gerudo Valley | -1.0 | **-0.2** | - |
+
+All nine are now within ~3 dB of the reference's own balance, where the fallback was up to 237 dB out.
+
+**Item 4's hole is gone on this path.** The same ten-second envelopes, first 2 s in 100 ms windows, 40 Great Fairy's
+Fountain:
+
+| | 0.6 s | 0.7 | 0.8 | 0.9 |
+|---|---|---|---|---|
+| PS1 fallback (§200.5.1) | -35.8 | -36.7 | -38.8 | -35.5 |
+| **N64 engine (now)** | **-21** | **-23** | **-24** | **-26** |
+| the oracle | -23.0 | -25.4 | -27.3 | -23.1 |
+
+The 9-10 dB hole became a 2 dB difference. The mechanism was the fallback itself: 16 PSX voices stealing notes the
+game's 24-note pool would have released, and the PS1 preset network in place of the AL aux bus.
+
+What is still open: item 2's timbre question (which instrument the intros resolve to) and the same-channel
+retrigger/click item 6 on MM, both of which need their own A/B on this path.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

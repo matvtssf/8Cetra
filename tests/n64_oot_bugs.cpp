@@ -1063,6 +1063,90 @@ void runVoicePool(const Fixture& fixture) {
   }
 }
 
+// ---- [11] THE SHIPPING PATH: the six songs on the N64 engine (docs/200 §200.10) --------------------------
+//
+// Since 1e045ef0 OoT/MM render on play::N64Renderer - the game's own VADPCM samples, the AL aux bus, a 24-note pool -
+// so every earlier measurement of items 2/3/4 was taken on the PS1 fallback that no longer runs. This section is the
+// first A/B of the shipping path: ten seconds per song, the same window and balance numbers section [4] prints for
+// the Player, plus the WAVs when AKSEQ_N64_AB_WAV is set so they can be compared with the reference renders.
+void runShippingPath(const Fixture& fixture) {
+  std::printf("== [11] the shipping path: the N64 engine sounds the flagged songs ==\n");
+  struct Song {
+    const char* title;
+    int sequenceIndex;
+  };
+  const Song songs[] = {
+      {"12 Inside the Deku Tree", 28}, {"33 Goron City", 48}, {"42 Inside Jabu-Jabu's Belly", 38},
+      {"69 Spirit Temple", 63},        {"30 Kakariko Village", 39}, {"36 Dodongo's Cavern", 24},
+      {"40 Great Fairy's Fountain", 40}, {"39 Zora's Domain", 80}, {"68 Gerudo Valley", 94},
+  };
+  const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
+  for (const Song& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    hub::DocumentProjectionOptions hubOptions;
+    hubOptions.sourceDriver = "n64";
+    hubOptions.nativeAnchor = true;
+    const hub::DocumentProjectionResult projection =
+        hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, hubOptions);
+    if (!projection.projected) continue;
+    const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = result.notePoolSize;
+    config.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+    play::N64Renderer renderer(config);
+    std::string error;
+    if (!renderer.configureFromPlan(plan, &error)) {
+      std::printf("  %s: the N64 engine refused the plan (%s)\n", song.title, error.c_str());
+      check(false, std::string(song.title) + ": the shipping engine accepts the plan (" + error + ")");
+      continue;
+    }
+    constexpr std::size_t kFrames = 44100 * 10;
+    std::vector<float> left(kFrames, 0.0f);
+    std::vector<float> right(kFrames, 0.0f);
+    constexpr std::size_t kChunk = 1024;
+    for (std::size_t done = 0; done < kFrames; done += kChunk) {
+      renderer.render(left.data() + done, right.data() + done, std::min(kChunk, kFrames - done));
+    }
+    double leftEnergy = 0.0;
+    double rightEnergy = 0.0;
+    // The first two seconds in 100 ms windows, the same shape as section [4], so the two engines can be read side by
+    // side in one log.
+    double windows[20] = {};
+    for (std::size_t i = 0; i < kFrames; ++i) {
+      const double l = static_cast<double>(left[i]);
+      const double r = static_cast<double>(right[i]);
+      leftEnergy += l * l;
+      rightEnergy += r * r;
+      if (i < 2 * 44100) windows[i / 4410] += l * l + r * r;
+    }
+    const double frames = static_cast<double>(kFrames);
+    std::printf("  %s: L %.1f dB, R %.1f dB (L-R %.1f dB); first 2 s:", song.title,
+                10.0 * std::log10(leftEnergy / frames + 1e-20), 10.0 * std::log10(rightEnergy / frames + 1e-20),
+                10.0 * std::log10(leftEnergy / (rightEnergy + 1e-20)));
+    for (const double window : windows) std::printf(" %.0f", 10.0 * std::log10(window / 4410.0 + 1e-20));
+    std::printf("\n");
+    const double total = leftEnergy + rightEnergy;
+    check(total > 0.0, std::string(song.title) + ": the shipping N64 path produces audio");
+    check(leftEnergy > 0.0 && rightEnergy > 0.0 &&
+              10.0 * std::log10(leftEnergy / rightEnergy) <= 12.0,
+          std::string(song.title) + ": the shipping path is not one-sided (L-R <= 12 dB)");
+    if (!abDir.empty()) {
+      std::vector<std::int16_t> pcm(2 * kFrames, 0);
+      for (std::size_t i = 0; i < kFrames; ++i) {
+        pcm[2 * i] = static_cast<std::int16_t>(std::clamp(left[i], -1.0f, 1.0f) * 32767.0f);
+        pcm[2 * i + 1] = static_cast<std::int16_t>(std::clamp(right[i], -1.0f, 1.0f) * 32767.0f);
+      }
+      const std::string path = abDir + "/" + std::to_string(song.sequenceIndex) + "-n64engine.wav";
+      play::writeWav(path, pcm, 44100);
+    }
+  }
+}
+
 void runSampleBankBaseLaw(const Fixture& fixture) {
   std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
   const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
@@ -1175,6 +1259,7 @@ int main() {
   runPerPitchLevel(fixture);
   runClampedNotes(fixture);
   runVoicePool(fixture);
+  runShippingPath(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
