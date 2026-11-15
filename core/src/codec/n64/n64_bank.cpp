@@ -1559,12 +1559,64 @@ constexpr double kQualityBandLog2 = 0.1375;
     // resets it at the repeat address), then measure the residual against the source's own loop duration.
     // Shared by both solvers, so the 32000 Hz route and the general route cannot drift apart in what they
     // accept or in the facts they report.
+    // THE WRAP AT THE SOURCE'S OWN LOOP POINT, as the yardstick for any candidate that moves it (docs/200 §200.4).
+    // `pcm[loopStart]` against `pcm.back()` is exactly the discontinuity a listener hears when the player wraps,
+    // divided by the body's median adjacent step - the same metric the bank reports. Computed once here; the
+    // candidate check below is O(1) per plan.
+    double baselineSeamRatio = 0.0;
+    double bodyMedianStep = 0.0;
+    {
+      const std::size_t start = static_cast<std::size_t>(std::max<std::int64_t>(0, loopStart));
+      if (start + 32u < pcm.size()) {
+        std::vector<int> steps;
+        steps.reserve(pcm.size() - start);
+        for (std::size_t i = start; i + 1 < pcm.size(); ++i) {
+          steps.push_back(std::abs(static_cast<int>(pcm[i + 1]) - static_cast<int>(pcm[i])));
+        }
+        if (!steps.empty()) {
+          std::sort(steps.begin(), steps.end());
+          bodyMedianStep = static_cast<double>(steps[steps.size() / 2]);
+          if (bodyMedianStep > 0.0) {
+            baselineSeamRatio =
+                std::fabs(static_cast<double>(pcm[start]) - static_cast<double>(pcm.back())) / bodyMedianStep;
+          }
+        }
+      }
+    }
+    // (1a) THE GENERAL RATE LAW, QUALITY-FIRST (2026-11-12, the low-quality-previews regression fix): R =
+    // 28*sourceRate/d keeps the loop's duration exact at ANY source rate, and the planner now prefers the d
     const auto acceptPlan = [&](const play::ExactLoopPlan& plan, EncodedRow& out) -> bool {
       if (plan.startSource >= pcm.size() + plan.copies * body) {
         exactFailure = "the loop solver placed the start past the material it built";
         return false;
       }
       std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
+      // THE SHIFT MUST NOT MAKE THE WRAP WORSE (docs/200 §200.4, the gate the first attempt at this lacked).
+      // These planners place the loop start on a period boundary, which MOVES the loop by whole periods. That is
+      // inaudible when the measured period holds - the wave at the shifted start is the same as at the source's -
+      // and it is exactly wrong when the period estimate does not hold, where the shifted start lands on a
+      // different part of the wave and the wrap jumps. Comparing the source-domain wrap step at the plan's start
+      // against the source's own is a direct, per-row test: a periodic loop's two agree (so the exact-period law
+      // that fixed the +300-cent Title Theme defect stays available), a broken one's is worse (so the ladder
+      // reaches the block-grid snap, which keeps the source's point).
+      if (bodyMedianStep > 0.0 && baselineSeamRatio > 0.0) {
+        std::size_t mappedStart = plan.startSource;
+        if (mappedStart >= pcm.size() && body > 0) {
+          mappedStart = static_cast<std::size_t>(std::max<std::int64_t>(0, loopStart)) +
+                        (mappedStart - pcm.size()) % body;
+        }
+        if (mappedStart < pcm.size()) {
+          const double candidateSeam =
+              std::fabs(static_cast<double>(pcm[mappedStart]) - static_cast<double>(pcm.back())) / bodyMedianStep;
+          if (candidateSeam > 2.0 * baselineSeamRatio + 0.5) {
+            exactFailure = "the exact plan's loop start (" + std::to_string(plan.startSource) + ", moved from " +
+                           std::to_string(loopStart) + ") wraps " + std::to_string(candidateSeam) +
+                           "x against the source point''s " + std::to_string(baselineSeamRatio) +
+                           "x (docs/200 §200.4)";
+            return false;
+          }
+        }
+      }
       for (std::size_t copy = 0; copy < plan.copies; ++copy) {
         extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStart), pcm.end());
       }
@@ -1638,8 +1690,6 @@ constexpr double kQualityBandLog2 = 0.1375;
     // start placement this round's measured route counts name.)
     const double period = static_cast<double>(play::measureLoopPeriodSource(
         pcm.subspan(loopStart), static_cast<std::size_t>(2), options.loopPeriodMinCorrelation));
-    // (1a) THE GENERAL RATE LAW, QUALITY-FIRST (2026-11-12, the low-quality-previews regression fix): R =
-    // 28*sourceRate/d keeps the loop's duration exact at ANY source rate, and the planner now prefers the d
     // closest to 28 - i.e. the stored rate closest to the source's own - instead of the smallest output (which
     // was always the band floor, d=40, 0.70x). It is run FIRST for every rate: for a 32000 Hz source its law is
     // the same `R = 896000/d` arithmetic, with the extra freedom that d need not divide 896000, and it carries

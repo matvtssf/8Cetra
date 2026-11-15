@@ -224,6 +224,28 @@ was tried and reverted in the same round because it also refuses the exact-perio
 +300-cent Title Theme loop-length defect; the rule has to be "keep the source's point only when the period is not
 trustworthy", and `measureLoopPeriodSource`'s correlation is the number to gate on.
 
+**The gate (2026-11-15, after the measurement above).** A plan that moves the loop start is now accepted only if the
+wrap at the shifted start is no worse than at the source's own: the source-domain wrap step at `plan.startSource`
+is compared against the one at `AdpcmLoop.start` (both over the body's median adjacent step) and a plan more than
+2x worse is refused, so the loop-plan ladder reaches the block-grid snap, which keeps the source's point within
+one 28-sample block and reports its period residual. That is the narrow rule the first attempt lacked: periodic
+loops keep the exact-period law (it is what fixed the +300-cent Title Theme loop-length defect), and loops whose
+measured period does not hold keep the source's point.
+
+| song | loop start shift, before -> after | rows moved | period residual where snapped |
+|---|---|---|---|
+| 12 Inside the Deku Tree | 16,375 -> **24** samples | 9 -> **0** of 9 | 3 cents |
+| 42 Inside Jabu-Jabu's Belly | 2,317 -> **7** | 9 -> **0** of 10 | 1 cent |
+| 36 Dodongo's Cavern | 22 -> 22 | 0 -> 0 of 23 | 5 cents |
+| 69 Spirit Temple | 4,686 -> 4,686 | 56 -> **30** of 59 | 3 cents |
+| 30 Kakariko Village | 4,006 (unchanged) | 49 of 49 | - (its shifted wrap is NOT worse) |
+| 40 Great Fairy's Fountain | 5,598 (unchanged) | 70 of 70 | - (same) |
+
+The seam improved where the gate fired rather than regressed: the Deku Tree 1.40x -> **1.15x**, Jabu-Jabu 1.24 ->
+1.49 (both inside the law), and Spirit Temple 1.50 -> 1.69 with 0 rows above 3x. Kakariko's and Great Fairy's
+loops are periodic at the shifted start - the gate measures that, and those loops sound the same from either
+phase - so they keep the exact-period placement. `n64_playback`'s SM64 checksums are re-pinned for the rows whose
+bytes changed.
 The oracle side now measures the same thing: the `usf-oracle` MCP server gained `usf.samples`, which reads the
 RDRAM after a render and decodes the loop records/state the RSP's loop command addressed (start/end/count/frames,
 loop length in samples and seconds, and the 16-entry predictor state the engine reloads). Its first use showed

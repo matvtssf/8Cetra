@@ -923,10 +923,12 @@ void runN64ReleaseSection() {
 // pitch fold changed; round 2 added the exact-zero-sustain fade ramp): the release-envelope fix (the PSX candidate release ladder is now fitted from the
 // key-off LEVEL, so a half-level hold releases over the script's own time instead of half of it) and the
 // general exact-loop rate law change every sustained row's tail and many looped samples' bytes.
-constexpr std::uint64_t kUsRomSequence1Checksum = 0xD2C6A438F3BCA42Aull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0xBF0352C8DF0F5836ull;  // blob 2, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence1Checksum = 0x7A4F53689EB765B4ull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0x01F543630607B699ull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
+// ALSO re-pinned 2026-11-15 for the wrap gate: a loop plan that moves the loop start and makes the wrap worse is
+// now refused (docs/200 §200.4), so the encoded bytes change for exactly those rows.
 // Re-pinned 2026-11-14 for the loop-seam crossfade in the primary loop-planning rung (docs/200 §200.4): every
 // planned looped row's last block is now blended into the pre-start samples, so the encoded PCM changes by
 // design and the seam metric that motivates it reads 1.4-2.3x instead of 3.6-31.7x.

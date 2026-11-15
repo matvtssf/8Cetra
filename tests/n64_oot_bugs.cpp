@@ -588,6 +588,20 @@ void runLoopSeam(const Fixture& fixture) {
       if (row.looped) ++loopedUses;
     }
     std::printf("    %zu looped use row(s) of %zu\n", loopedUses, result.samples.size());
+    // THE WRAP GATE, PINNED WHERE IT MATTERS (docs/200 §200.4). 12 Inside the Deku Tree and 42 Inside Jabu-Jabu
+    // had loop starts moved by whole periods whose shifted wrap was measurably worse (worst 16,375 and 2,317
+    // source samples); the gate refuses those plans, so their loops keep the source's point. Songs whose loops are
+    // periodic at the shifted start keep the exact-period law, which is why the shift is not pinned for them.
+    if (std::string(song.title).find("Deku Tree") != std::string::npos ||
+        std::string(song.title).find("Jabu-Jabu") != std::string::npos) {
+      const std::size_t at = loopPointLine.find("worst ");
+      if (at != std::string::npos) {
+        const long long worstShift = std::atoll(loopPointLine.c_str() + at + 6);
+        check(worstShift <= 28, std::string(song.title) +
+                                    ": the loop start stays on the source's point (<= 28 samples, got " +
+                                    std::to_string(worstShift) + ")");
+      }
+    }
     // THE LOOP POINTS, PINNED AS A MEASUREMENT (docs/200 §200.4): the line must exist whenever rows loop, so the
     // shift between the source's `AdpcmLoop.start` and the encoded loop start stays visible in the shipping report.
     check(!loopPointLine.empty() || loopedUses == 0,
