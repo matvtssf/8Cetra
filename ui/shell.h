@@ -2256,7 +2256,13 @@ class MainWindow : public QMainWindow {
   // ---- THE GAMECUBE / WII SOURCE (docs/194/195) -------------------------------------------------------
   // `gcSetBytes_` is the serialised GCJ1 set the `gc` driver reads; `gcSongTitles_` is its catalogue in the
   // driver's order; `gcActiveSongIndex_` is the document the session imported.
-  bool openGcSource(const std::filesystem::path& path, int requestedSong, QString* error);
+  bool openGcSource(const std::filesystem::path& path, int requestedSong, QString* error,
+                    const QString& preferredDocument = QString());
+  // A BARE GAMECUBE JAUDIO SEQUENCE (docs/194 §194.12): a `.bms` file is one document of an extracted tree, so
+  // this finds the nearest ancestor that carries the tree's `.baa` bank and opens that tree with this file's own
+  // name as the document to import. A `.bms` with no bank in its tree is refused by name - it cannot resolve
+  // instruments, and opening it as a set would silently list nothing.
+  bool openGcBmsFile(const std::filesystem::path& file, QString* error);
   bool loadGcImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
                           std::string provenance, int songIndex, QString* error);
   std::vector<std::uint8_t> gcSetBytes_;

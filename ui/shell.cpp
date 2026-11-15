@@ -8848,6 +8848,9 @@ void MainWindow::onFileOpenRequested() {
         // THE GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle, one file
         // for a whole disc's sequenced songs. An extracted tree opens through the Folder card.
         uiText("io.filter.gcSet"),     // *.gcset
+        // THE BARE GAMECUBE JAUDIO SEQUENCE (2026-11-14, docs/194 §194.12): one document of an extracted tree.
+        // The file carries no bank, so the open route finds the tree's `.baa` and imports this document by name.
+        uiText("io.filter.gcBms"),     // *.bms
         // WIIWARE WAD (2026-11-14, docs/196): the container is parsed and its audio is identified; Mega Man 9's
         // music is a BRSAR (Wii JAudio2), a different generation from the GC family, so the route reports the
         // named unsupported message rather than pretending to import it.
@@ -8949,6 +8952,14 @@ void MainWindow::onFileOpenRequested() {
       // A GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle the `gc` driver
       // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.
       openGcSource(chosenPath, -1, nullptr);
+    } else if (extension == ".bms") {
+      // A BARE GAMECUBE JAUDIO SEQUENCE (docs/194 §194.12): a .bms carries no bank, so the tree's `.baa` is
+      // located from the file's ancestors and the file's own name selects the document. A tree with only JAI v1
+      // `.ibnk`/`.wsys` banks is refused by name instead of opening an empty song list.
+      QString gcBmsError;
+      if (!openGcBmsFile(chosenPath, &gcBmsError) && !gcBmsError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", gcBmsError.toStdString()}}));
+      }
     } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
                extension == ".img" || extension == ".gcm" || extension == ".rvz") {
       // A GAMECUBE DISC IMAGE goes to the `gc` route; every other image keeps the PlayStation route below
@@ -21492,7 +21503,8 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   // branch makes every row audible).
 }
 
-bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSong, QString* error) {
+bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSong, QString* error,
+                              const QString& preferredDocument) {
   if (error != nullptr) error->clear();
   gcSetBytes_.clear();
   gcSongTitles_.clear();
@@ -21677,6 +21689,24 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     return false;
   }
   int slot = requestedSong;
+  if (slot < 0 && !preferredDocument.isEmpty()) {
+    // A BARE .bms IS ONE DOCUMENT OF THIS TREE (docs/194 §194.12): the caller names the file it opened, so the
+    // import is that document and the picker is not raised. The catalogue's titles are the documents' own names,
+    // which is exactly what the loader collected.
+    for (std::size_t i = 0; i < gcSongTitles_.size(); ++i) {
+      if (QString::fromStdString(gcSongTitles_[i]).compare(preferredDocument, Qt::CaseInsensitive) == 0) {
+        slot = static_cast<int>(i);
+        break;
+      }
+    }
+    if (slot < 0) {
+      if (error != nullptr) {
+        *error = QString::fromStdString(
+            akseq::loc::tr("gc.bms.notInTree", {{"name", preferredDocument.toStdString()}}));
+      }
+      return false;
+    }
+  }
   if (slot < 0) {
     if (gcSongTitles_.size() == 1) {
       slot = 0;
@@ -21872,7 +21902,74 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   return true;
 }
 
+// A BARE .bms IS ONE DOCUMENT OF AN EXTRACTED TREE (docs/194 §194.12). The GameCube JAudio sequence files do
+// not carry their bank: the bank is a `.baa` (JAudio v2) somewhere in the same extraction, often a sibling folder
+// (`Audiores/Waves/` beside `Audiores/Seqs/`). This walks up from the chosen file to the nearest ancestor whose
+// tree has a `.baa`, then opens that tree with the file's own name as the document. A tree whose banks are only
+// separate JAI v1 `.ibnk`/`.wsys` files (the Wind Waker demo layout) is refused by name, because that bank form
+// is not parsed yet - opening it as "no songs" would hide the actual reason.
+bool MainWindow::openGcBmsFile(const std::filesystem::path& file, QString* error) {
+  if (error != nullptr) error->clear();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(file, ec)) {
+    if (error != nullptr) *error = QStringLiteral("the chosen .bms is not a readable file");
+    return false;
+  }
+  const auto lowerName = [](std::string name) {
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name;
+  };
+  const auto hasSuffix = [](const std::string& value, const std::string& suffix) {
+    return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+  };
+  std::filesystem::path probe = file.parent_path();
+  std::filesystem::path baaRoot;
+  std::filesystem::path jaiRoot;
+  for (int level = 0; level < 6 && !probe.empty(); ++level) {
+    bool hasBaa = false;
+    bool hasIbnk = false;
+    bool hasWsys = false;
+    std::error_code scanError;
+    for (std::filesystem::recursive_directory_iterator it(probe, scanError), end;
+         it != end && !scanError; it.increment(scanError)) {
+      if (it.depth() > 3) {
+        it.disable_recursion_pending();
+        continue;
+      }
+      if (!it->is_regular_file(scanError)) continue;
+      const std::string name = lowerName(it->path().filename().string());
+      if (hasSuffix(name, ".baa")) {
+        hasBaa = true;
+        break;
+      }
+      if (hasSuffix(name, ".ibnk")) hasIbnk = true;
+      if (hasSuffix(name, ".wsys")) hasWsys = true;
+    }
+    if (hasBaa && baaRoot.empty()) baaRoot = probe;
+    if (hasIbnk && hasWsys && jaiRoot.empty()) jaiRoot = probe;
+    if (!baaRoot.empty()) break;  // the nearest JAudio v2 tree wins
+    const std::filesystem::path parent = probe.parent_path();
+    if (parent.empty() || parent == probe) break;
+    probe = parent;
+  }
+  if (!baaRoot.empty()) {
+    return openGcSource(baaRoot, -1, error, QString::fromStdString(file.filename().string()));
+  }
+  if (error != nullptr) {
+    *error = QString::fromStdString(akseq::loc::tr(jaiRoot.empty() ? "gc.bms.noBank" : "gc.bms.jaiV1"));
+  }
+  return false;
+}
+
 bool MainWindow::openGcFileForCheck(const std::filesystem::path& path, int songIndex, QString* error) {
+  std::error_code ec;
+  std::string extension = akseq::ui::pathUtf8(path.extension());
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (std::filesystem::is_regular_file(path, ec) && extension == ".bms") {
+    return openGcBmsFile(path, error);
+  }
   return openGcSource(path, songIndex, error);
 }
 

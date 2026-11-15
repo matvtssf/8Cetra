@@ -867,3 +867,49 @@ and `dist/8Cetra-2f39552b-win64.zip`
 (SHA256 `54B98C53058C5E91EBEA391A155C4E99E048DEE5B021D7E11B9C07C721C61582`, the Shop conversion oracle and the
 measured RBNK envelope lanes) — see docs/197 §197.12/§197.13. The GC verification above still stands in both (the
 loop-prefix engine, the OSCT/ENVT fit and the packaged Samples-tab readout are unchanged).
+
+
+---
+
+## 194.12 Opening a bare `.bms` file (2026-11-14, user: "add file format bms support")
+
+A `.bms` is ONE document of an extracted GameCube tree; it carries no bank. The Open picker's new
+**GAMECUBE JAUDIO SEQUENCE (*.bms)** row (and `--gc-set <file>.bms`) runs `openGcBmsFile`:
+
+1. walk up from the file's folder (at most six ancestors), scanning each level's tree to depth 3 for a `.baa`;
+2. the nearest ancestor with a `.baa` is the set root; `openGcSource` builds the set and imports the document
+   whose catalogue title equals the file's name (case-insensitive), so no picker is raised;
+3. no `.baa` anywhere → a named refusal in the status bar: either the tree is a JAI v1 standalone-bank layout
+   (`.ibnk`/`.wsys`), which is not parsed yet, or there is no bank at all.
+
+Measured on the TP extraction: `scratch/gc/discs/tp/Audiores/Seqs/kakariko.bms` walks `Seqs` -> `Audiores` (whose
+`Waves/Z2Sound.baa` is found) and imports kakariko directly. This is the "banks are in a different folder" case
+for the JAudio v2 trees.
+
+### The Wind Waker demo, measured (the user's "no sound, banks are in a different folder")
+
+The WW demo extraction is **not** a v2 tree; its families are laid out as:
+
+| path | content |
+|---|---|
+| `Seqs/*.bms` (93) | JAS **v1** sequences, unpacked from `Audiores/Seqs/JaiSeqs.arc` |
+| `Banks/jai_bank_NN.ibnk` (65) + `Banks/jai_wsys_NN.wsys` (65) | the standalone JAI v1 instrument banks and wave systems, unpacked from the same archive |
+| `Audiores/Banks/*.aw` (67) | the GC ADPCM4 wave archives the wave systems name |
+
+The pairing is exact and was measured over all 65 files: `bank[N].maxWaveId == wsys[N].waveCount - 1` for
+**65/65** pairs, i.e. `jai_bank_NN` belongs to `jai_wsys_NN`. So the bank data itself is complete, and a
+standalone-bank loader could synthesize the `.baa`-style archive from these files.
+
+Two increments are still needed before the WW sequences can sound, and both are named:
+
+- **The JAS v1 bank layout is not parsed.** The loader only reads a `.baa`; `.ibnk`/`.wsys` are refused by name
+  (the new message says so). The two parsers that would be reused already exist (`readBankV1` for the IBNK at
+  base 0 and `readWaveSystem` for each WSYS), and the pairing above is the evidence a synthesized archive would
+  be coherent.
+- **The v1 sequences and their bank mapping.** Our BMS decoder is the v2 command table; it decodes 27 of the 93
+  v1 documents and refuses the rest by opcode (docs/194 §194.8). Separately, a JAI v1 sequence does not name its
+  bank (no `0xE2` bank-select in the corpus); the game's sequence-to-bank table lives in the JAI init data,
+  which the extraction's own notes record as not located (`manifest_true.json` `jaiinit.status`). A synthesized
+  archive would therefore need that mapping before it could pick the right bank per song.
+
+Neither is claimed as supported. The `.bms` open route above is the part that works today, for v2 trees.
