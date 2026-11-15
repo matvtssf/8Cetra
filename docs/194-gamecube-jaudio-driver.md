@@ -1231,3 +1231,15 @@ the notes at pitch 60-76 play that sample 12 semitones down to 4 up - a low howl
 key regions, not velocity layers), so the wrong-choir-sample report is **not** a collapsed velocity layer; it is
 still open and named. shop04 decodes 599 notes while the import plans 590: nine notes are dropped in the hub/import
 stage, also open and named.
+
+### The howl octaves: the velocity-region pitch multiplier (2026-11-14, later the same day)
+
+The user: *"the howl_whatever notes are playing a couple octaves too high, maybe that's what that 'Scream' was"*. The
+v2 **velocity region's +0x0C float is a FREQUENCY RATIO**, not a placeholder - Jasper's fork reads the same field
+and applies it as fine-tune (`FrequencyRatioToCents`). This project read it into `GcVelocityRegion::pitch` and never
+applied it. Measured on TP bank 51: program 4's two regions state **3.7755** (+22.4 semitones) and **0.2183** (-24.8
+semitones) - exactly the two-octave range the user heard. The import now sets each melodic hub region's
+`pitchRatio = velocity.pitch x instrument.pitch` (clamped 0.05..8.0), so the howl samples play at the source's
+octave. Pinned by importing zeldasong from the full TP tree and asserting both ratios reach
+`hub::HubRegion::pitchRatio` (bank 51 program 4). The instrument-level multiplier was 1.0 in the corpus measured
+here but is applied for completeness.

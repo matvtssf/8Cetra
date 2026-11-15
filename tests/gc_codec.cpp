@@ -969,6 +969,39 @@ int checkCorpus() {
                   sendTracks.count(3) == 1 && sendTracks.count(8) == 1 && sendTracks.count(9) == 1,
               "shop04's sends sit on tracks 1, 2, 3, 8 and 9 (one point each)");
         check(smallest > 0.23 && largest < 0.32, "shop04's send levels are the source's 0x28/0x1E (0.236..0.315)");
+        // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.13, the user's "howl notes a couple of octaves too
+        // high"): bank 51 program 4's two regions state 3.7755 (+22 semitones) and 0.2183 (-25 semitones). The hub
+        // must carry them; before this they were read and dropped. The set is built from the TP TREE (derived from
+        // the BAA path) because the instruments need the .aw wave archives, not just the BAA.
+        if (!tpBaaPath.empty()) {
+          const std::filesystem::path treeRoot = std::filesystem::path(tpBaaPath).parent_path().parent_path().parent_path();
+          const auto treeSet = akseq::codec::gc::buildSetFromDirectory(treeRoot.string());
+          check(treeSet.ok(), "the TP tree builds a set for the howl pitch pin");
+          if (treeSet.ok()) {
+            std::size_t zeldaSlot = treeSet.value.sequences.size();
+            for (std::size_t i = 0; i < treeSet.value.sequences.size(); ++i) {
+              if (treeSet.value.sequences[i].name.find("zeldasong") != std::string::npos) zeldaSlot = i;
+            }
+            check(zeldaSlot < treeSet.value.sequences.size(), "the TP set contains zeldasong.bms");
+            if (zeldaSlot < treeSet.value.sequences.size()) {
+              const auto zelda = akseq::codec::gc::importGcSong(treeSet.value, zeldaSlot);
+              check(zelda.ok(), "zeldasong imports from the TP set");
+              if (zelda.ok()) {
+                bool high = false;
+                bool low = false;
+                for (const auto& instrument : zelda.value.score.instruments) {
+                  if (instrument.id != "gc:51:program4") continue;
+                  for (const auto& region : instrument.regions) {
+                    high = high || std::abs(region.pitchRatio - 3.7755) < 1e-3;
+                    low = low || std::abs(region.pitchRatio - 0.2183) < 1e-3;
+                  }
+                }
+                check(high && low,
+                      "bank 51 program 4's velocity pitch multipliers (3.7755 / 0.2183) reach the hub regions");
+              }
+            }
+          }
+        }
       }
     }
   }

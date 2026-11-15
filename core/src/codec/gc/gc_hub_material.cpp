@@ -104,7 +104,15 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       const int lowKey = previousBaseKey < 0 ? 0 : std::max(previousBaseKey + 1, baseKey);
       previousBaseKey = baseKey;
       const double volume = std::clamp(static_cast<double>(velocity.volume), 0.0, 1.0);
-      mapped.regions.push_back({.lowKey = lowKey, .highKey = 127, .sample = sampleId, .volume = volume});
+      // THE SOURCE'S PITCH MULTIPLIERS. The velocity region's +0x0C float is a FREQUENCY RATIO (Jasper's fork
+      // applies it as fine-tune: FrequencyRatioToCents), and the instrument's tail carries its own; both were read
+      // and never applied. Measured on TP bank 51 program 4: 3.7755 (+22 semitones) and 0.2183 (-25 semitones) on
+      // its two regions - the user's "howl_whatever notes are playing a couple octaves too high".
+      const double velocityPitch = velocity.pitch > 0.01 ? static_cast<double>(velocity.pitch) : 1.0;
+      const double instrumentPitch = instrument.pitch > 0.01 ? static_cast<double>(instrument.pitch) : 1.0;
+      const double pitchRatio = std::clamp(velocityPitch * instrumentPitch, 0.05, 8.0);
+      mapped.regions.push_back({.lowKey = lowKey, .highKey = 127, .sample = sampleId, .volume = volume,
+                                .pitchRatio = pitchRatio});
     }
     if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
   }
