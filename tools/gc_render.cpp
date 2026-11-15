@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
   std::string streamPath;
   std::string streamSongPath;
   std::string listStreamsPath;
+  std::string setInfoPath;
   std::string dumpBms;
   std::string dumpBmsDir;
   double seconds = 30.0;
@@ -109,6 +110,8 @@ int main(int argc, char** argv) {
       streamSongPath = value();
     } else if (arg == "--list-streams") {
       listStreamsPath = value();
+    } else if (arg == "--set-info") {
+      setInfoPath = value();
     } else if (arg == "--seconds") {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
@@ -133,6 +136,41 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!setInfoPath.empty()) {
+    std::error_code ec;
+    const bool directory = std::filesystem::is_directory(setInfoPath, ec);
+    std::string detail;
+    auto built = directory ? akseq::codec::gc::buildSetFromDirectory(setInfoPath, &detail)
+                           : akseq::codec::gc::buildSetFromDiscImageFile(setInfoPath, &detail);
+    if (!built.ok()) {
+      std::fprintf(stderr, "set: %s\n", built.error.detail.c_str());
+      return 3;
+    }
+    std::printf("set %s: %zu sequence(s), %zu stream(s), %zu wave archive(s)\n", setInfoPath.c_str(),
+                built.value.sequences.size(), built.value.streams.size(), built.value.waveArchives.size());
+    auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+    if (!serialised.ok()) {
+      std::fprintf(stderr, "set serialise: %s\n", serialised.error.detail.c_str());
+      return 3;
+    }
+    auto parsed = akseq::codec::gc::parseSetImage(serialised.value);
+    if (!parsed.ok()) {
+      std::fprintf(stderr, "set parse: %s\n", parsed.error.detail.c_str());
+      return 3;
+    }
+    std::printf("round-trip: %zu sequence(s), %zu stream(s)\n", parsed.value.sequences.size(),
+                parsed.value.streams.size());
+    for (const auto& stream : parsed.value.streams) {
+      auto info = akseq::codec::gc::probeGcStream(stream.bytes);
+      if (!info.ok()) {
+        std::printf("  %s: invalid (%s)\n", stream.name.c_str(), info.error.detail.c_str());
+        continue;
+      }
+      std::printf("  %s: %zu bytes, format %u, %u ch, %u Hz, %u frames\n", stream.name.c_str(), stream.bytes.size(),
+                  info.value.format, info.value.channels, info.value.sampleRate, info.value.totalSamples);
+    }
+    return 0;
+  }
   if (!listStreamsPath.empty()) {
     auto listed = akseq::codec::gc::listGcStreamsFromDirectory(listStreamsPath);
     if (!listed.ok()) {

@@ -19,7 +19,7 @@
 namespace akseq::codec::gc {
 namespace {
 
-constexpr std::uint32_t kSetVersion = 1;
+constexpr std::uint32_t kSetVersion = 2;
 constexpr std::uint32_t kMaxDocuments = 4096;
 constexpr std::uint32_t kMaxWaveArchives = 2048;
 constexpr std::uint32_t kMaxNameLength = 260;
@@ -78,7 +78,10 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
 // The files the loader actually reads (the progress bar's denominator): BMS documents, the sequence RARC,
 // the audio archive and the wave archives. Everything else in a disc/tree is skipped without reporting.
 [[nodiscard]] bool isGcAudioFile(const std::string& lowerNameU8) {
-  if (endsWith(lowerNameU8, ".bms") || endsWith(lowerNameU8, ".baa") || endsWith(lowerNameU8, ".aw")) return true;
+  if (endsWith(lowerNameU8, ".bms") || endsWith(lowerNameU8, ".baa") || endsWith(lowerNameU8, ".aw") ||
+      endsWith(lowerNameU8, ".ast")) {
+    return true;
+  }
   return endsWith(lowerNameU8, ".arc") && lowerNameU8.find("seq") != std::string::npos;
 }
 
@@ -91,7 +94,8 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
 }  // namespace
 
 Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image) {
-  if (image.sequences.size() > kMaxDocuments || image.waveArchives.size() > kMaxWaveArchives) {
+  if (image.sequences.size() > kMaxDocuments || image.streams.size() > kMaxDocuments ||
+      image.waveArchives.size() > kMaxWaveArchives) {
     return {.error = fail(Code::CorruptHeader, "set image has too many documents or wave archives")};
   }
   std::vector<std::uint8_t> out = {'G', 'C', 'J', '1'};
@@ -113,6 +117,15 @@ Result<std::vector<std::uint8_t>> serialiseSetImage(const GcSetImage& image) {
     appendName(out, archive.name);
     appendBlob(out, archive.bytes);
   }
+  // VERSION 2: the streamed-audio rows. Appended last so a version-1 image stays parseable.
+  appendU32(out, static_cast<std::uint32_t>(image.streams.size()));
+  for (const GcSequenceDocument& stream : image.streams) {
+    if (stream.name.size() > kMaxNameLength || stream.bytes.size() > kMaxBlobBytes) {
+      return {.error = fail(Code::CorruptHeader, "set image stream is too large: " + stream.name)};
+    }
+    appendName(out, stream.name);
+    appendBlob(out, stream.bytes);
+  }
   return {.value = std::move(out)};
 }
 
@@ -120,7 +133,8 @@ Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < 12 || std::memcmp(bytes.data(), "GCJ1", 4) != 0) {
     return {.error = fail(Code::BadSignature, "not a GameCube JAudio set image (the \"GCJ1\" magic is missing)")};
   }
-  if (readU32(bytes, 4) != kSetVersion) {
+  const std::uint32_t version = readU32(bytes, 4);
+  if (version != 1 && version != kSetVersion) {
     return {.error = fail(Code::UnsupportedVersion, "unsupported GameCube JAudio set image version")};
   }
   GcSetImage image;
@@ -164,6 +178,21 @@ Result<GcSetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
       return {.error = fail(Code::CorruptHeader, "set image wave archive " + std::to_string(i) + " is truncated")};
     }
     image.waveArchives.push_back(std::move(archive));
+  }
+  if (version >= 2) {
+    if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "set image stream count is missing")};
+    const std::uint32_t streamCount = readU32(bytes, pos);
+    pos += 4;
+    if (streamCount > kMaxDocuments) {
+      return {.error = fail(Code::CorruptHeader, "set image stream count is implausible")};
+    }
+    for (std::uint32_t i = 0; i < streamCount; ++i) {
+      GcSequenceDocument stream;
+      if (!readName(stream.name) || !readBlob(stream.bytes)) {
+        return {.error = fail(Code::CorruptHeader, "set image stream " + std::to_string(i) + " is truncated")};
+      }
+      image.streams.push_back(std::move(stream));
+    }
   }
   if (pos != bytes.size()) return {.error = fail(Code::CorruptHeader, "set image has trailing bytes")};
   return {.value = std::move(image)};
@@ -249,6 +278,10 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
       image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(lower, ".ast")) {
+      auto bytes = readFileBytes(path, &ignoredArchiveNote);
+      if (bytes.empty()) continue;
+      image.streams.push_back({.name = name, .bytes = std::move(bytes)});
     }
     if (audioFile) {
       ++report.filesDone;
@@ -364,6 +397,9 @@ namespace {
     } else if (endsWith(path, ".aw")) {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
+    } else if (endsWith(path, ".ast")) {
+      if (!readRange(entry.offset, entry.size, bytes)) continue;
+      set.streams.push_back({.name = name, .bytes = std::move(bytes)});
     }
     ++report.filesDone;
     report.file = name;

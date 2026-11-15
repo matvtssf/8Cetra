@@ -76,6 +76,9 @@ struct GcWaveArchiveBlob {
 struct GcSetImage {
   std::string provenance;                     // what the loader read ("directory: ..."), report only
   std::vector<GcSequenceDocument> sequences;  // the catalogue rows, in a deterministic order
+  // Streamed music files (`AudioRes/Stream/*.ast`). Set-image version 2 appends this section; a version-1 image
+  // reads as an empty list. These are rows the catalogue can list for discs whose music is streamed.
+  std::vector<GcSequenceDocument> streams;
   std::vector<std::uint8_t> audioArchive;     // the `.baa` bytes; empty = no JAudio v2 bank in the tree
   std::vector<GcWaveArchiveBlob> waveArchives;
   std::vector<std::string> loaderNotes;  // what the loader could not find (report lines)

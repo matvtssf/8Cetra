@@ -1687,3 +1687,12 @@ in the supplied bank(s) (the disc may not ship its music bank - this sequence pl
 for the Zelda Collection's `zeldamain.bms` (programs 240/244, bank programs 0..5/228/229) and does not fire for
 indoor.bms. This is the marking step before the catalogue stops auto-loading such stubs; the stream list itself is
 still the next app-side increment.
+
+### The set image now carries streamed music (v2, 2026-11-15)
+
+`GcSetImage` gained `streams`, and the set image is **version 2**: the stream section is appended last, while a
+version-1 image still parses with an empty list. Both loaders collect `*.ast`: the directory walk and the disc-image
+FST walk (`isGcAudioFile` now accepts `.ast`). `gc_render --set-info <tree|disc>` builds the set, serialises and
+re-parses it, then probes each stream. Verified: the extracted tree lists `zeldam16.ast`, and the **Zelda Collection
+RVZ itself** lists **1 sequence + 1 stream** (`zeldam16.ast`, 11,241,760 bytes, PCM16, 44.1 kHz, 2,805,964 frames)
+through the v2 round-trip. The app catalogue can now read the stream rows from the same set it already builds.
