@@ -519,9 +519,24 @@ the Player's -37.1) and the plan does carry the intro (earliest note tick 0, 19 
 never fires on them, while the same detector fires on the Player's sharper PSX envelopes. Timing is therefore NOT
 proven different, and the plan is not missing the intro.
 
-So the chroma mismatch at 0 is still unexplained, and every bulk measurement tried so far has been too indirect:
-the next one has to be a SINGLE SUSTAINED NOTE through both engines, same articulation, same key, where neither timing
-nor instrumentation can confound the answer. The engine stays behind `rendererBuilt = false` until that lands at 0.
+**Two more hypotheses eliminated with data, same day:**
+
+* **The projection does not transpose.** 954 of 985 sequence notes are found in the plan at the SAME tick with a
+  median key offset of **+0** (a +-12 search, so a transposition would have shown up as a non-zero mode). The plan's
+  pitches ARE the source's keys.
+* **The echo is not what decorrelates the chroma.** The plan's reverb lane is genuinely 1.000 at every point (12
+  points, mean and max 1.0), so the source really does send at full - but rendering the engine fully DRY
+  (`reverbSendGain = 0`) gives chroma **-0.146** at 0 semitones against the oracle, no better than the wet -0.176.
+  The reverb explains the "lots of echo" the user heard; it does not explain the pitch-content difference.
+
+That leaves exactly one unexplored link: **which SAMPLE each note resolves to inside the engine.** The engine matches
+`note.instrumentId` against `schedule_.instruments` and then the region's sample id; the pitch law and the plan's
+pitches are both verified, so a note sounding the wrong row would produce precisely this pattern - correct pitch
+arithmetic, wrong harmonic content, chroma decorrelated even with the reverb off. `N64RendererConfig::reverbSendGain`
+also needs a real value before the engine ships (1.0 feeds the whole mix into the AL unit); the dry/wet fit above says
+the wet has to come down, which is the next knob after the sample mapping.
+
+The engine stays behind `rendererBuilt = false` until the sample mapping is measured and the chroma lands at 0.
 
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the

@@ -18,6 +18,7 @@
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
+#include <map>
 
 #include <algorithm>
 #include <cmath>
@@ -1228,6 +1229,58 @@ void runOraclePair(const Fixture& fixture) {
           if (static_cast<double>(note.startTick) * secondsPerTick < 2.4) ++earlyNotes;
         }
       }
+      // IS THE PLAN'S PITCH THE SOURCE'S PITCH? A pure-data check that removes audio, timing and engines from the
+      // question: every plan note should match a sequence note at the same tick with the same key. If the plan is
+      // transposed (a projected transposition applied twice, or a channel transpose folded in), the offset is exact
+      // and visible here (docs/200 §200.11).
+      {
+        std::map<std::pair<std::int32_t, int>, int> planNotes;
+        for (const hub::HubTrack& track : rowsProjection.score.tracks) {
+          for (const hub::HubNote& note : track.notes) {
+            ++planNotes[{note.startTick, static_cast<int>(std::lround(note.pitch))}];
+          }
+        }
+        std::vector<int> offsets;
+        std::size_t matched = 0;
+        std::size_t compared = 0;
+        for (const auto& track : result.sequence.tracks) {
+          for (const auto& event : track.events) {
+            if (event.category != akseq::codec::akao::Category::Note) continue;
+            ++compared;
+            bool exact = false;
+            for (int shift = -12; shift <= 12 && !exact; ++shift) {
+              const auto it = planNotes.find({event.tick, event.key + shift});
+              if (it != planNotes.end() && it->second > 0) {
+                --it->second;
+                exact = true;
+                offsets.push_back(shift);
+              }
+            }
+            if (exact) ++matched;
+          }
+        }
+        std::sort(offsets.begin(), offsets.end());
+        const int medianOffset = offsets.empty() ? 0 : offsets[offsets.size() / 2];
+        // THE SOURCE'S OWN REVERB SEND: the plan's reverb lane is what the AL bus would be fed with. The engine's tap is
+      // the full voice output at `reverbSendGain = 1.0`, which is why the mix reverbed so hard (docs/200 §200.11).
+      {
+        double sum = 0.0;
+        double maximum = 0.0;
+        std::size_t count = 0;
+        for (const hub::HubTrack& track : rowsProjection.score.tracks) {
+          for (const hub::HubControlPoint& point : track.controls) {
+            if (point.param != hub::HubLevelParam::ReverbSend) continue;
+            sum += point.value;
+            maximum = std::max(maximum, point.value);
+            ++count;
+          }
+        }
+        std::printf("    reverb lane: %zu point(s), mean %.3f, max %.3f\n", count,
+                    count > 0 ? sum / static_cast<double>(count) : 0.0, maximum);
+      }
+      std::printf("    pitch map: %zu of %zu sequence note(s) found in the plan; median key offset %+d\n",
+                    matched, compared, medianOffset);
+      }
       std::printf("    plan timing: earliest tick %d (%.3f s), %zu of %zu note(s) before 2.4 s\n", earliestTick,
                   static_cast<double>(earliestTick) * secondsPerTick, earlyNotes, totalNotes);
     }
@@ -1243,6 +1296,12 @@ void runOraclePair(const Fixture& fixture) {
   engineConfig.sampleRate = 44100;
   engineConfig.maxVoices = result.notePoolSize;
   engineConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+  // THE WET AMOUNT IS MEASURED, NOT ASSUMED (docs/200 §200.11): `reverbSendGain` defaults to 1.0 and the engine taps
+  // the full voice sum, which is the "lots of echo" the user heard. AKSEQ_N64_REVERB_GAIN lets the comparison fit it
+  // against the oracle instead of guessing: 0 = dry, 1 = the current default.
+  if (!environmentText("AKSEQ_N64_REVERB_GAIN").empty()) {
+    engineConfig.reverbSendGain = static_cast<float>(std::atof(environmentText("AKSEQ_N64_REVERB_GAIN").c_str()));
+  }
   play::N64Renderer engineRenderer(engineConfig);
   hub::DocumentProjectionOptions engineHubOptions;
   engineHubOptions.sourceDriver = "n64";
