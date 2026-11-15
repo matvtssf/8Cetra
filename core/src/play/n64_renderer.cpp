@@ -3,6 +3,7 @@
 #include "akseq/play/n64_renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace akseq::play {
@@ -21,6 +22,10 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
   engineConfig.masterVolume = config_.masterVolume;
+  // THE N64 RELEASE-SPEED LAW (docs/199): the plan's lane carries the source's release seconds, and this target
+  // plays them at `config_.releaseScale` (0.5 by default - the user's measured-by-ear "2x too long" report). The
+  // engine applies the product when it schedules each note, so the measured GAIN rate follows it.
+  engineConfig.releaseScale = config_.releaseScale;
   engineConfig.samples.resize(material_->samples.size());
   nativeSamples_ = 0;
   for (std::size_t index = 0; index < material_->samples.size(); ++index) {
@@ -69,6 +74,15 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   }
   report_.push_back("named: no per-voice send amount in the plan (the bus send is the unit's gain); the N64 envelope "
                     "tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
+  // THE RELEASE LAW, STATED (docs/199): the one place this target deviates from the lane's own seconds. The number
+  // is a whole percent so the line is stable for a check to read; 50 % is the shipping default.
+  {
+    const int percent =
+        static_cast<int>(std::lround(std::max(0.0, config_.releaseScale) * 100.0));
+    report_.push_back("envelope: release played at " + std::to_string(percent) +
+                      "% of the hub lane's stated seconds (the N64 release-speed law, docs/199; the lane keeps "
+                      "the source's value for export and for the PSX path)");
+  }
   return true;
 }
 

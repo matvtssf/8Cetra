@@ -58,6 +58,7 @@
 // adapter for that model is the PSX/neutral projection, so this gate tests that seam with the real API
 // rather than inventing a module the Lead's task scoped out.
 
+#include "akseq/codec/n64/n64_bank.h"
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
@@ -66,6 +67,8 @@
 #include "akseq/hub/planner.h"
 #include "akseq/hub/project_hub.h"
 #include "akseq/hub/psx_projection.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
 #include "akseq/project/project_file.h"
 
@@ -744,6 +747,152 @@ void runN64ReverbSection() {
         "reverb: without a 0xC2 send the N64 unit adds no wet (the send bus is its input)");
 }
 
+// ---- [8] the N64 target's release-speed law (fixture-free, docs/199) --------------------------------
+//
+// WHAT THIS GATE IS. The user, listening to N64 playback on 2026-11-14: "the release speed might be a bit too
+// long, maybe 2x slower than it should be? can you half the speed?" The plan's ADSR lane states the SOURCE's
+// release seconds; the N64 target plays them at `N64RendererConfig::releaseScale` (0.5 by default). This section
+// MEASURES the difference through the shipped engine instead of trusting the multiplication: it renders the same
+// one-note plan twice, at scale 1.0 and 0.5, and times each note's release with the engine's own published voice
+// envelope (`N64Renderer::voiceView`), i.e. the number that ends the sound.
+//
+// WHY THE CHECK IS SENSITIVE. The engine maps a wanted release time onto the measured S-DSP GAIN rate ladder
+// (`releaseFactorFor`, -60 dB per rate), so a 1.0 s lane is played at 1.105 s and a 0.5 s lane at 0.553 s - an
+// exact 2x in the ladder's own terms. If `releaseScale` were not applied (the pre-change behaviour), BOTH renders
+// would measure 1.105 s and the ratio check below fails at 1.0; if it were applied twice, the ratio would be 4.0.
+// The check also pins the absolute full-scale time, so it cannot pass by two equally-wrong numbers.
+// The fixture's one note: 48 ticks at 120 BPM / 48 PPQN = 0.5 s held, then released. The measurement times the
+// release FROM that note-off, using the renderer's own `frameAtTick`, so the two cannot disagree about the clock.
+constexpr std::int32_t kReleaseFixtureNoteTicks = 48;
+
+play::HubSchedule buildReleaseFixture(double laneReleaseSeconds) {
+  play::HubSchedule schedule;
+  schedule.ticksPerQuarter = 48;
+  schedule.lengthTicks = 96;
+  schedule.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+  play::ScheduleTrack track;
+  track.id = 0;
+  track.endTick = 96;
+  play::ScheduleNote note;
+  note.track = 0;
+  note.startTick = 0;
+  note.durationTicks = kReleaseFixtureNoteTicks;  // 0.5 s at 120 BPM / 48 PPQN
+  note.pitch = 60.0;
+  note.velocity = 1.0;
+  note.program = 0;
+  note.instrumentId = "psx:smp:0";
+  track.notes.push_back(note);
+  hub::HubAdsrLane lane;
+  lane.tick = 0;
+  lane.attackSeconds = 0.0001;  // instant, so the release starts from full level
+  lane.decaySeconds = 0.0;
+  lane.sustainLevel = 1.0;      // hold: the voice is at 1.0 when the note-off arrives
+  lane.releaseSeconds = laneReleaseSeconds;
+  track.envelopes.push_back(lane);
+  schedule.tracks.push_back(std::move(track));
+  hub::HubInstrument instrument;
+  instrument.id = "psx:smp:0";
+  hub::HubRegion region;
+  region.lowKey = 0;
+  region.highKey = 127;
+  region.sample = "psx:smp:0";
+  instrument.regions.push_back(region);
+  schedule.instruments.push_back(std::move(instrument));
+  hub::HubSample sample;
+  sample.id = "psx:smp:0";
+  sample.encoding = "pcm_s16";
+  sample.sampleRate = 44100;
+  schedule.samples.push_back(std::move(sample));
+  return schedule;
+}
+
+// A one-cycle sine, looped over its whole body: the voice must not run out of material before the release ends,
+// or `renderSample` would end it for the wrong reason and the measurement would be of the sample, not the law.
+std::shared_ptr<const n64::N64NativeBank> buildReleaseMaterial() {
+  auto bank = std::make_shared<n64::N64NativeBank>();
+  n64::N64NativeSample sample;
+  sample.pcm.resize(441);
+  for (std::size_t i = 0; i < sample.pcm.size(); ++i) {
+    const double phase = 2.0 * 3.14159265358979323846 * static_cast<double>(i) / 441.0;
+    sample.pcm[i] = static_cast<std::int16_t>(std::sin(phase) * 12000.0);
+  }
+  sample.looped = true;
+  sample.loopStartSamples = 0;
+  sample.loopEndSamples = 441;
+  sample.sourceRateHz = 44100.0;
+  sample.rootKey = 60;
+  bank->samples.push_back(std::move(sample));
+  return bank;
+}
+
+// THE MEASUREMENT: frames from the note-off to the frame the engine's voice goes inactive (its release reaches its
+// own 0.001 floor), divided by the output rate. Polled every 16 frames, so the answer is within 0.4 ms of the
+// engine's own frame. The note-off instant comes from the renderer's `frameAtTick`, not from arithmetic here.
+double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, std::string* reportOut) {
+  const play::HubSchedule schedule = buildReleaseFixture(laneReleaseSeconds);
+  play::N64RendererConfig config;
+  config.sampleRate = 44100;
+  config.maxVoices = 8;
+  config.releaseScale = releaseScale;
+  config.material = buildReleaseMaterial();
+  config.reverbSendGain = 0.0f;  // dry: the envelope is read from the voice, the reverb has nothing to say
+  play::N64Renderer renderer(config);
+  std::string error;
+  if (!renderer.configureFromPlan(schedule, &error)) {
+    std::printf("  release: the renderer refused the fixture plan: %s\n", error.c_str());
+    return -1.0;
+  }
+  if (reportOut != nullptr) {
+    *reportOut = renderer.report().empty() ? std::string() : renderer.report().back();
+  }
+  constexpr std::size_t kBlockFrames = 16;
+  constexpr std::size_t kMaxFrames = 44100 * 4;
+  const double noteOffSeconds =
+      static_cast<double>(renderer.frameAtTick(kReleaseFixtureNoteTicks)) / 44100.0;
+  std::vector<float> left(kBlockFrames, 0.0f);
+  std::vector<float> right(kBlockFrames, 0.0f);
+  std::size_t rendered = 0;
+  bool sawVoice = false;
+  while (rendered < kMaxFrames) {
+    std::fill(left.begin(), left.end(), 0.0f);  // the renderer ADDS; the audio is not the measurement here
+    std::fill(right.begin(), right.end(), 0.0f);
+    renderer.render(left.data(), right.data(), kBlockFrames);
+    rendered += kBlockFrames;
+    const play::SdspVoiceView voice = renderer.voiceView(0);
+    if (voice.active) {
+      sawVoice = true;
+    } else if (sawVoice) {
+      return static_cast<double>(rendered) / 44100.0 - noteOffSeconds;
+    }
+  }
+  std::printf("  release: the voice never released inside 4.0 s (scale %.2f)\n", releaseScale);
+  return -1.0;
+}
+
+void runN64ReleaseSection() {
+  std::printf("== [8] fixture-free: the N64 target's release-speed law (docs/199) ==\n");
+  // THE SHIPPING DEFAULT IS THE LAW UNDER TEST, not a number the check passes to itself.
+  checkNear(play::N64RendererConfig{}.releaseScale, 0.5, 1e-9,
+            "release: the N64 target ships the 0.5x release law (the user's 2x-too-long report)");
+  std::string halfReport;
+  const double full = measureN64ReleaseSeconds(1.0, 1.0, nullptr);
+  const double half = measureN64ReleaseSeconds(1.0, 0.5, &halfReport);
+  std::printf("  release: lane 1.000 s -> scale 1.0 measures %.4f s, scale 0.5 measures %.4f s (ratio %.3f)\n",
+              full, half, half > 0.0 ? full / half : 0.0);
+  // The S-DSP ladder's own numbers for a 1.0 s lane: rate 21 = 1.105 s. Pinned, so a change to the ladder or to
+  // the scheduling shows up here rather than passing as "roughly half".
+  checkNear(full, 1.105, 0.02, "release: the un-scaled lane measures the GAIN ladder's own 1.105 s (rate 21)");
+  check(half > 0.0 && std::fabs(full / half - 2.0) <= 0.1,
+        "release: the N64 target's 0.5x law HALVES the audible release (got ratio " +
+            std::to_string(half > 0.0 ? full / half : 0.0) + ", want 2.0 +/- 0.1)");
+  check(halfReport.find("50%") != std::string::npos && halfReport.find("release") != std::string::npos,
+        "release: the engine report names the 50% release law (got \"" + halfReport + "\")");
+  // THE FALSIFICATION HALF, measured rather than argued: the SAME plan at scale 1.0 is the pre-change sound, and
+  // it must be the longer one. Without the scale the two renders would be identical and this fails.
+  check(full > half * 1.5,
+        "release: the pre-change release (1.0x) is measurably longer than the shipping one, so the check can fail");
+}
+
 // ---- [4] the real SM64 fixture --------------------------------------------------------------------
 // PINNED REGRESSION VALUES. Fixture identity: `Mario64N64/Super Mario 64 (USA).z64`, game code NSME,
 // 8,388,608 bytes (the US retail build docs/165 section 2.2 measures). Measured 2026-11-09 by this gate:
@@ -1289,6 +1438,7 @@ int main() {
   runHubProjectionSection();
   runSyntheticPlaybackSection();
   runN64ReverbSection();
+  runN64ReleaseSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);

@@ -354,7 +354,11 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
         on.decaySeconds = std::max(0.0, lane.decaySeconds);
         on.sustainLevel = std::clamp(lane.sustainLevel, 0.0, 1.0);
-        on.releaseSeconds = std::max(0.0, lane.releaseSeconds);
+        // THE RELEASE-TIME SCALE (docs/199): the lane states the SOURCE's release seconds, and the target may play
+        // it at a multiple of that - the N64 target halves it (config_.releaseScale), every other caller keeps 1.0
+        // and therefore the lane's own value. Applied HERE, at scheduling, so the voice's `releaseFactor` (the
+        // measured GAIN rate chosen in startNote from this same number) is the one the scale chose.
+        on.releaseSeconds = std::max(0.0, lane.releaseSeconds * config_.releaseScale);
       }
       on.sampleIndex = -1;
       const int key = static_cast<int>(std::lround(note.pitch));

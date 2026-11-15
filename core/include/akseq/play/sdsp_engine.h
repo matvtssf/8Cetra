@@ -90,6 +90,13 @@ struct SdspEngineConfig {
   // after it, as the hardware does). The final output SATURATES at ±1: a real eight-voice plan peaked at 3.79
   // before the output stage existed (docs/189 P3c-3).
   double masterVolume = 0.5;
+  // THE RELEASE-TIME SCALE, per note: the hub lane's `releaseSeconds` is applied as `releaseSeconds * this`
+  // (docs/199). 1.0 is "play the lane's own statement", which is what every existing caller gets; the N64 target
+  // sets 0.5 because its release read 2x too long by ear (the user, 2026-11-14: "the release speed might be a bit
+  // too long, maybe 2x slower than it should be"). The knob exists on the ENGINE rather than by editing a plan
+  // because the lane states the source's seconds and the deviation is the TARGET's law: an exported bank or a
+  // PSX playback of the same song must keep the lane's own value, or the export stops matching the source.
+  double releaseScale = 1.0;
   // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's
   // documented law (factor = (OUTX SAR 4) + 0x400; step = (step * factor) SAR 10). 0/bit0 are unused by the chip.
   std::uint8_t pitchModulationMask = 0;
