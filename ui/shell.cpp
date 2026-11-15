@@ -22047,7 +22047,9 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/n64AbiName_ == "sm64" ? 0 : 1,
                       /*n64ReverbPreset=*/-1,
-                      /*n64NativeBank=*/imported.n64NativeBank)) {
+                      /*n64NativeBank=*/imported.n64NativeBank,
+                      /*gcNativeMaterial=*/nullptr,
+                      /*n64NotePoolSize=*/imported.n64NotePoolSize)) {
     if (error != nullptr) {
       *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
     }

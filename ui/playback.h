@@ -162,14 +162,17 @@ class Playback {
             // playback engine, not by the source: the shell passes both from the set's ABI, and a load whose
             // selected target does not own the AL aux bus keeps that target's own stage (the PS1 SPU reverb
             // while the engine is a fallback).
-            int n64ReverbSystem = -1, int n64ReverbPreset = -1,
+  int n64ReverbSystem = -1, int n64ReverbPreset = -1,
             // THE SOURCE ENGINE'S OWN RENDERER MATERIAL (docs/189 189.18): the N64 import's VADPCM-decoded PCM, parallel
             // to the bank rows. nullptr for every other family and for a degraded N64 bank; the native N64 renderer
             // REFUSES BY NAME without it rather than playing silence.
             std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank = nullptr,
             // THE GAMECUBE DSP RENDERER'S MATERIAL (2026-11-14): the GC import's ADPCM4 frames decoded to PCM.
             // nullptr for every other family; the GC engine REFUSES BY NAME without it and the PS1 fallback runs.
-            std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial = nullptr);
+            std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial = nullptr,
+            // THE SOURCE'S NOTE POOL (docs/200 §200.9): OoT/MM 24 (gAudioSpecs[0]), else 16. The N64 renderer is
+            // sized from it; 0 = keep the renderer's default.
+            int n64NotePoolSize = 16);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
   //
@@ -996,6 +999,9 @@ void triggerMetronomeClick(int sound);
   // nullptr on every other family, where it is never read.
   std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial_;
   int n64ReverbSystem_ = -1;
+  // THE SOURCE'S NOTE POOL (docs/200 §200.9): OoT/MM 24, everything else 16. The N64 renderer is sized from it so
+  // an OoT song keeps the eight notes the game's spec gives it instead of stealing them.
+  int n64NotePoolSize_ = 16;
   int n64ReverbPreset_ = -1;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.

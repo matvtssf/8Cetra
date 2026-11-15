@@ -829,6 +829,8 @@ void runPerPitchLevel(const Fixture& fixture) {
     }
     play::N64RendererConfig nativeConfig;
     nativeConfig.sampleRate = 44100;
+    // THE SOURCE'S POOL, exactly as the app now passes it (docs/200 §200.9): OoT's spec is 24 notes.
+    nativeConfig.maxVoices = result.notePoolSize;
     nativeConfig.releaseScale = 0.5;
     nativeConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
     play::N64Renderer nativeRenderer(nativeConfig);
@@ -847,7 +849,8 @@ void runPerPitchLevel(const Fixture& fixture) {
         nativePcm[2 * i + 1] = static_cast<std::int16_t>(std::clamp(right[i], -1.0f, 1.0f) * 32767.0f);
       }
       for (const std::string& line : nativeRenderer.report()) {
-        if (line.find("pitch:") != std::string::npos || line.find("voice") != std::string::npos)
+        if (line.find("pitch:") != std::string::npos || line.find("voice") != std::string::npos ||
+            line.find("pool") != std::string::npos)
           std::printf("    native report: %s\n", line.c_str());
       }
       const std::string path = abDir + "/40-native.wav";

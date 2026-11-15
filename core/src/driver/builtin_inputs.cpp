@@ -516,6 +516,7 @@ class N64InputDriver final : public InputDriver {
     song.sequence = std::move(imported.value.sequence);
     song.bank = std::move(imported.value.bank);
     song.n64NativeBank = std::move(nativeBank);
+    song.n64NotePoolSize = imported.value.notePoolSize;
     song.bankLabel = std::move(imported.value.bankLabel);
     song.velocities = std::move(imported.value.velocities);
     song.sourceDriverId = std::string(id());

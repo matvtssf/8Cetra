@@ -117,6 +117,10 @@ struct ImportedSong {
   // whose bank path degraded (its report names the reason). Shared because the shell hands it to Playback while the
   // imported value is moved/copied by the adoption funnel.
   std::shared_ptr<const codec::n64::N64NativeBank> n64NativeBank;
+  // THE SOURCE'S NOTE POOL (docs/200 §200.9): OoT/MM's audio spec is 24 notes (`gAudioSpecs[0]`), SM64 keeps the
+  // renderer's 16. `Playback::load` sizes the N64 renderer from it instead of from the renderer's own default,
+  // because a 16-voice engine steals the notes the game would have released into a free one (measured: 16 of 20).
+  int n64NotePoolSize = 16;
   // THE GAMECUBE DSP RENDERER'S OWN MATERIAL (2026-11-14): the import's GC ADPCM4 frames decoded to PCM, one
   // entry per hub sample identity. The GC engine sounds these directly (no PSX bake), exactly as the N64 renderer
   // sounds its VADPCM-decoded PCM above. nullptr for every other family and for a GC import whose decode failed

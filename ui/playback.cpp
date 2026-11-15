@@ -1809,12 +1809,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     const std::string& bankOverrideLabel, bool carrySoundingState,
                     bool allowPreviewBankWhenNoBank, int n64ReverbSystem, int n64ReverbPreset,
                     std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank,
-                    std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial) {
-  // THE SOURCE ENGINE'S OWN MATERIAL AND REVERB FACTS (docs/189 189.18) are remembered for the ENGINE BUILD, which happens
+                    std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial,
+                    int n64NotePoolSize) {
   // later in this call: the native N64 renderer is handed the import's VADPCM-decoded PCM and the AL aux bus system/preset.
   n64NativeBank_ = std::move(n64NativeBank);
   gcNativeMaterial_ = std::move(gcNativeMaterial);
   n64ReverbSystem_ = n64ReverbSystem;
+  n64NotePoolSize_ = n64NotePoolSize > 0 ? n64NotePoolSize : 16;
   n64ReverbPreset_ = n64ReverbPreset;
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
@@ -3051,6 +3052,9 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     akseq::play::N64RendererConfig n64Config;
     n64Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     n64Config.material = n64NativeBank_;
+  // THE SOURCE'S POOL, not the renderer's default (docs/200 §200.9): OoT/MM say 24 notes in their audio spec, and
+  // a 16-voice engine steals/mutes the difference (measured: 16 of 20 notes on a synthetic chord vs 20 of 20).
+  n64Config.maxVoices = n64NotePoolSize_;
     n64Config.reverbSystem = n64ReverbSystem_ >= 0
                                  ? static_cast<akseq::play::N64ReverbSystem>(n64ReverbSystem_)
                                  : akseq::play::N64ReverbSystem::Sm64;
