@@ -54,7 +54,11 @@ struct CommandLineOptions {
   // an extracted GameCube tree, plus the member index. Same shipping body the Open picker calls.
   QCommandLineOption gcSetOption{QStringLiteral("uninitialised")};
   QCommandLineOption gcSongOption{QStringLiteral("uninitialised")};
-QCommandLineOption gcEngineReportOption{QStringLiteral("uninitialised")};
+  QCommandLineOption gcEngineReportOption{QStringLiteral("uninitialised")};
+  // THE SAMPLE-AUDITION CHECK (2026-11-14, docs/194 §194.11 item 5): with --gc-set, audition one row of the
+  // Samples tab through the shipping audition path (the same one the keyboard strip triggers) and report
+  // whether the sandbox renderer is playing and how loud the rendered audio is.
+  QCommandLineOption gcAuditionSampleOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

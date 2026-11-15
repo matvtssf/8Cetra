@@ -94,6 +94,15 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("gc-engine-report"),
       QStringLiteral("With --gc-set, print the GC DSP engine's declared/running/build summary."));
   parser.addOption(opts.gcEngineReportOption);
+  // THE SAMPLE AUDITION, CHECKED IN THE SHIPPED BINARY (docs/194 §194.11 item 5). The Samples tab's keyboard
+  // audition is the one shipped path a headless run could not reach; this flag calls the SAME
+  // `auditionNativeSample` the key strip emits into, then renders the sandbox and prints the peak.
+  opts.gcAuditionSampleOption = QCommandLineOption(
+      QStringLiteral("gc-audition-sample"),
+      QStringLiteral("With --gc-set, audition Samples-tab row N through the shipping sample-audition path and "
+                     "print whether the sandbox is playing and its rendered peak."),
+      QStringLiteral("N"));
+  parser.addOption(opts.gcAuditionSampleOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

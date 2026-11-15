@@ -373,6 +373,16 @@ int main(int argc, char** argv) {
     if (parser.isSet(opts.gcEngineReportOption)) {
       std::printf("%s\n", window.gcEngineReportForCheck().toUtf8().constData());
     }
+    // THE SHIPPED SAMPLE AUDITION (docs/194 §194.11 item 5): the same call the Samples tab's keyboard makes,
+    // measured by the sandbox renderer's peak rather than by "playing" alone.
+    if (parser.isSet(opts.gcAuditionSampleOption)) {
+      std::string auditionReport;
+      const bool auditionOk = window.auditionNativeSampleForCheck(
+          parser.value(opts.gcAuditionSampleOption).toInt(), -1, &auditionReport);
+      std::printf("%s\n", auditionReport.c_str());
+      std::fflush(stdout);
+      if (!auditionOk) return 1;
+    }
     std::fflush(stdout);
   }
 

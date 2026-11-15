@@ -909,6 +909,10 @@ class MainWindow : public QMainWindow {
   // The GC DSP engine's declared-vs-running facts for a check: same shape as the other engine
   // reports, so a script reads one vocabulary. Added when the engine landed (2026-11-14).
   [[nodiscard]] QString gcEngineReportForCheck() const;
+  // THE SAMPLES TAB'S AUDITION, CHECKED IN THE SHIPPED BINARY (docs/194 §194.11 item 5): calls the SAME
+  // `auditionNativeSample` the keyboard strip emits into, then reports whether the sandbox renderer is playing
+  // and its rendered peak (a peak of 0 would be a silent audition that `playing` alone would pass).
+  [[nodiscard]] bool auditionNativeSampleForCheck(int index, int key, std::string* report);
   [[nodiscard]] std::vector<std::string> gcSongTitles() const { return gcSongTitles_; }
   [[nodiscard]] std::vector<std::string> gcImportReport() const { return gcImportReport_; }
   // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to

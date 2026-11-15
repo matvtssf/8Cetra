@@ -32987,6 +32987,32 @@ void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {
   playback_.playSandboxRenderer(std::move(renderer), "GC/Wii source sample", playback_.audioSampleRate(), 120.0);
 }
 
+// THE SAMPLES TAB'S AUDITION, CHECKED IN THE SHIPPED BINARY (docs/194 §194.11 item 5). The keyboard strip is
+// the one shipped path a headless run cannot click (its widget has no object name), so this seam calls the SAME
+// `auditionNativeSample` its keyPressed signal emits into, then measures the sandbox renderer the audition
+// built: `isSandboxPlaying` alone would pass on a silent renderer, so the peak is the verdict (the lesson of
+// AGENTS.md §5). The sample is auditioned at its own root key unless the caller names one.
+bool MainWindow::auditionNativeSampleForCheck(int index, int key, std::string* report) {
+  if (report == nullptr) return false;
+  *report = "audition-sample:";
+  if (index < 0 || static_cast<std::size_t>(index) >= nativeSamples_.size()) {
+    *report += " row " + std::to_string(index) + " is outside the " + std::to_string(nativeSamples_.size()) +
+               " sample(s) of this import";
+    return false;
+  }
+  const SampleViewPane::NativeSample& sample = nativeSamples_[static_cast<std::size_t>(index)];
+  const int note = key > 0 ? key : sample.rootKey;
+  auditionNativeSample(sample.id, note, 100);
+  const unsigned rate = playback_.sandboxSampleRate();
+  const bool playing = playback_.isSandboxPlaying();
+  const int peak = rate == 0 ? 0 : playback_.debugRenderSandboxPeak(static_cast<int>(rate) / 2);
+  *report += " index=" + std::to_string(index) + " id=" + std::to_string(sample.id) + " key=" +
+             std::to_string(note) + " frames=" + std::to_string(sample.samples.size()) +
+             " rate=" + std::to_string(rate) + " playing=" + (playing ? "1" : "0") +
+             " peak=" + std::to_string(peak);
+  return playing && peak > 0;
+}
+
 void MainWindow::syncInstrumentPanelBank() {
   if (instruments_ == nullptr) return;
   applyInstrumentPaneModel();
