@@ -25,6 +25,7 @@
 #include "akseq/play/gc_material.h"
 #include "akseq/play/sdsp_engine.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -83,6 +84,13 @@ class GcDspRenderer final : public Renderer {
   void reset() noexcept override;
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
+  // THE TRANSPORT'S REVERB BYPASS/SOLO on the AUX bus (the Player's law; see Renderer's comment).
+  void setReverbBypassed(bool bypassed) noexcept override {
+    reverbBypassed_.store(bypassed, std::memory_order_relaxed);
+  }
+  void setReverbSoloed(bool soloed) noexcept override {
+    reverbSoloed_.store(soloed, std::memory_order_relaxed);
+  }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
@@ -101,6 +109,8 @@ class GcDspRenderer final : public Renderer {
  private:
   GcDspEngineConfig config_{};
   SdspEngine engine_{};
+  std::atomic<bool> reverbBypassed_{false};
+  std::atomic<bool> reverbSoloed_{false};
   std::vector<std::string> report_;
   // THE AUX BUS (docs/194 §194.13): the engine taps every voice BEFORE the main volume, the room runs on that
   // send, and the return is added to the dry output at the main-volume gain. The buffers are members so a steady

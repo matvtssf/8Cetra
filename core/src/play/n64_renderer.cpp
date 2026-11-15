@@ -161,6 +161,11 @@ void N64Renderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept {
   if (left == nullptr || right == nullptr || frames == 0) return;
+  // THE TRANSPORT'S REVERB BUTTONS (the Player's N64-branch law; see Renderer::setReverbBypassed): bypass
+  // feeds the aux bus nothing so the tail freezes rather than sounding, solo sounds the wet return only.
+  const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
+  const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
+  const bool auxRunning = reverb_.configured() && (reverbSolo || !reverbBypass);
   if (dryLeft_.size() < frames) {
     dryLeft_.assign(frames, 0.0f);
     dryRight_.assign(frames, 0.0f);
@@ -181,10 +186,11 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
     const float aux = 0.5f * (sendLeft_[frame] + sendRight_[frame]);
     sendInterleaved_[frame * 2] = aux;
     sendInterleaved_[frame * 2 + 1] = aux;
-    stereoInterleaved_[frame * 2] = dryLeft_[frame];
-    stereoInterleaved_[frame * 2 + 1] = dryRight_[frame];
+    // SOLO SOUNDS THE WET ONLY (the Player's `mix = soloed ? 0 : dry` before the unit adds its return).
+    stereoInterleaved_[frame * 2] = reverbSolo ? 0.0f : dryLeft_[frame];
+    stereoInterleaved_[frame * 2 + 1] = reverbSolo ? 0.0f : dryRight_[frame];
   }
-  if (reverb_.configured()) {
+  if (auxRunning) {
     reverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
   }
   for (std::size_t frame = 0; frame < frames; ++frame) {

@@ -286,8 +286,19 @@ void GcDspRenderer::reset() noexcept {
 void GcDspRenderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void GcDspRenderer::render(float* left, float* right, std::size_t frames) noexcept {
-  if (auxRoom_ == nullptr || left == nullptr || right == nullptr || frames == 0) {
+  // THE TRANSPORT'S REVERB BUTTONS (the Player's law; see Renderer::setReverbBypassed): bypass hears the dry
+  // mix only (the AUX room is not fed, so its tail freezes), solo sounds the AUX return only.
+  const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
+  const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
+  const bool auxAudible = auxRoom_ != nullptr && (reverbSolo || !reverbBypass);
+  if (!auxAudible || left == nullptr || right == nullptr || frames == 0) {
     engine_.render(left, right, frames);
+    // SOLO WITH NO ROOM (a dry-only config): the wet-only request has nothing to sound, so the block is
+    // silence rather than the dry mix — the same answer the Player's wet-only branch gives without a unit.
+    if (reverbSolo && left != nullptr && right != nullptr && frames != 0) {
+      std::fill_n(left, frames, 0.0F);
+      std::fill_n(right, frames, 0.0F);
+    }
     return;
   }
   if (sendLeft_.size() < frames) {
@@ -302,8 +313,14 @@ void GcDspRenderer::render(float* left, float* right, std::size_t frames) noexce
   auxRoom_->process(sendLeft_.data(), sendRight_.data(), wetLeft_.data(), wetRight_.data(), frames);
   const float returnGain = static_cast<float>(config_.auxSend * config_.masterVolume);
   for (std::size_t frame = 0; frame < frames; ++frame) {
-    left[frame] = std::clamp(left[frame] + wetLeft_[frame] * returnGain, -1.0F, 1.0F);
-    right[frame] = std::clamp(right[frame] + wetRight_[frame] * returnGain, -1.0F, 1.0F);
+    // SOLO SOUNDS THE WET ONLY (the Player's mix law): the dry voices are muted for as long as the button is held.
+    if (reverbSolo) {
+      left[frame] = std::clamp(wetLeft_[frame] * returnGain, -1.0F, 1.0F);
+      right[frame] = std::clamp(wetRight_[frame] * returnGain, -1.0F, 1.0F);
+    } else {
+      left[frame] = std::clamp(left[frame] + wetLeft_[frame] * returnGain, -1.0F, 1.0F);
+      right[frame] = std::clamp(right[frame] + wetRight_[frame] * returnGain, -1.0F, 1.0F);
+    }
   }
 }
 

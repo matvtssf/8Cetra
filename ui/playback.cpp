@@ -208,6 +208,38 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     // THE RENDERER PREVIEW: the target's own engine, rendered as float and quantized into the device buffer. Same
     // duty as the Player branch above (metronome/audition mix, peak for the check), no Player in the signal path.
     if (lock.owns_lock() && sandboxRenderer_ != nullptr) {
+      // THE SANDBOX LOOPS LIKE THE LOADED SONG (2026-11-15 parity): the session engine wraps at its loop marks
+      // when the transport's loop toggle is on (`sdspLoopRequested_`, default on), and the OLD preview Player did
+      // the same (options.loop = true). The renderer sandbox had no loop at all, so an engine preview played the
+      // song once through and fell silent where the sequencer kept looping — the user's "no longer playing
+      // exactly like the loaded song". The wrap is a seek: reset + silent pre-roll to the loop start, the same
+      // cost the session engine's wrap pays (renderSdspBlock). A negative loop end (a sample audition) never wraps.
+      const bool loopRequested = sandboxRendererLoopEndTick_ >= 0 &&
+                                 sdspLoopRequested_.load(std::memory_order_relaxed);
+      const bool marked = sandboxRendererLoopEndTick_ > sandboxRendererLoopStartTick_;
+      if (loopRequested && (marked || sandboxRenderer_->lengthTicks() > 0)) {
+        const std::int32_t startTick = marked ? sandboxRendererLoopStartTick_ : 0;
+        const std::int32_t endTick = marked ? sandboxRendererLoopEndTick_ : sandboxRenderer_->lengthTicks();
+        if (endTick > startTick) {
+          const std::uint64_t endFrame = sandboxRenderer_->frameAtTick(endTick);
+          if (endFrame > 0 &&
+              sandboxRendererFrames_.load(std::memory_order_relaxed) >= endFrame) {
+            const std::uint64_t startFrame = sandboxRenderer_->frameAtTick(startTick);
+            sandboxRenderer_->reset();
+            std::uint64_t remaining = startFrame;
+            while (remaining > 0) {
+              const std::size_t chunk = static_cast<std::size_t>(
+                  std::min<std::uint64_t>(remaining, sandboxRendererLeft_.size()));
+              std::fill_n(sandboxRendererLeft_.begin(), static_cast<std::ptrdiff_t>(chunk), 0.0f);
+              std::fill_n(sandboxRendererRight_.begin(), static_cast<std::ptrdiff_t>(chunk), 0.0f);
+              sandboxRenderer_->render(sandboxRendererLeft_.data(), sandboxRendererRight_.data(), chunk);
+              remaining -= chunk;
+            }
+            sandboxRendererFrames_.store(startFrame, std::memory_order_relaxed);
+            sandboxRendererWraps_.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
       const std::size_t capacity = std::min(frames, sandboxRendererLeft_.size());
       std::fill_n(sandboxRendererLeft_.begin(), capacity, 0.0f);
       std::fill_n(sandboxRendererRight_.begin(), capacity, 0.0f);
@@ -1063,11 +1095,15 @@ void Playback::stopSandbox() {
   sandboxRendererLabel_.clear();
   sandboxRendererSampleRate_ = 0;
   sandboxRendererTempoBpm_ = 0.0;
+  sandboxRendererLoopStartTick_ = 0;
+  sandboxRendererLoopEndTick_ = 0;
   sandboxRendererFrames_.store(0, std::memory_order_relaxed);
+  sandboxRendererWraps_.store(0, std::memory_order_relaxed);
 }
 
 void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
-                                   unsigned sampleRate, double tempoBpm) {
+                                   unsigned sampleRate, double tempoBpm, std::int32_t loopStartTick,
+                                   std::int32_t loopEndTick) {
   if (renderer == nullptr) {
     stopSandbox();
     return;
@@ -1080,10 +1116,18 @@ void Playback::playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> render
     std::lock_guard<std::mutex> lock(sandboxMutex_);
     sandboxPlayer_.reset();
     sandboxRenderer_ = std::move(renderer);
+    // THE PREVIEW ANSWERS THE TRANSPORT'S REVERB BUTTONS EXACTLY LIKE THE LOADED SONG (2026-11-15 parity):
+    // the session engine is pushed this state at build and live, so a preview that ignored it would sound a
+    // different mix. (The buttons keep a SOUNDING sandbox in step through the same setters.)
+    sandboxRenderer_->setReverbBypassed(reverbBypassed_);
+    sandboxRenderer_->setReverbSoloed(reverbSoloed_);
     sandboxRendererLabel_ = std::move(label);
     sandboxRendererSampleRate_ = sampleRate;
     sandboxRendererTempoBpm_ = tempoBpm;
+    sandboxRendererLoopStartTick_ = loopStartTick;
+    sandboxRendererLoopEndTick_ = loopEndTick;
     sandboxRendererFrames_.store(0, std::memory_order_relaxed);
+    sandboxRendererWraps_.store(0, std::memory_order_relaxed);
     sandboxPlaying_.store(true, std::memory_order_relaxed);
     ++sandboxPlayCount_;
   }
@@ -2262,7 +2306,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // silent for 1.2 s while the same mapping from the final bank started its notes).
   hubOverride_ = std::move(pendingHubOverride_);
   pendingHubOverride_.reset();
-  buildSdspEngine(seq, previousSdspActive ? previousSdspFrames : 0);
+  // THE SAME MUSIC THE PLAYER WALKS (2026-11-15, preview parity): the engine plans the VELOCITY-PREPARED copy
+  // when one exists, not the raw document. The Player above walks `playbackSequence_` (the user's velocity
+  // lane / merge law applied at 2235), and the Song List's IT preview applies the same law before its engine —
+  // so an engine built from the raw `seq` was the one path in the app that ignored the velocity edits, and a
+  // preview of the same module did not sound like the session that had loaded it.
+  buildSdspEngine(playbackSequence_ != nullptr ? *playbackSequence_ : seq,
+                  previousSdspActive ? previousSdspFrames : 0);
   hubOverride_.reset();
   if (engineRenderRequested && sdspEngine_ != nullptr) {
     sdspRendererActive_.store(true, std::memory_order_relaxed);
@@ -2993,8 +3043,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(plan.lengthTicks) + "; engine NES 2A03 APU";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
-  if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
-    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3039,8 +3088,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->reverbPreset()) + " (measured SPU2 unit, core 0)";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
-  if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
-    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3096,7 +3144,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
-    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3138,7 +3186,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; no reverb bus (named)";
     sdspEngine_ = std::move(engine);
-    if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mutedMask_);
+    pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3169,7 +3217,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     // Song Info row stores the choice; "off" disables the AUX bus entirely.
     const QString auxEffect = QSettings()
                                   .value(QStringLiteral("gc/auxEffect2/") + QString::fromStdString(gcDocumentKey_),
-                                         QStringLiteral("delay"))
+                                         QStringLiteral("room"))
                                   .toString();
     if (auxEffect == QStringLiteral("off")) {
       gcConfig.auxReverb = false;
@@ -3206,6 +3254,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               " (key '" + gcDocumentKey_ + "')";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
+    pushTransientStateToEngine();
     sdspAramUsage_ = SdspAramUsage{};
     sdspSoundingMask_.store(0, std::memory_order_relaxed);
     for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
@@ -3278,6 +3327,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     return;
   }
   sdspEngine_ = std::move(engine);
+  pushTransientStateToEngine();
   // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved DIR rows' BRR bytes plus the echo
   // delay line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when
   // this engine is the running unit, instead of the PS1 SPU's 512 KiB.
@@ -3491,6 +3541,17 @@ void Playback::setMutedMask(std::uint64_t mask) {
   if (sdspEngine_ != nullptr) sdspEngine_->setMutedTracks(mask);
 }
 
+void Playback::pushTransientStateToEngine() {
+  // THE STATE A FRESHLY BUILT ENGINE STARTS WITH (2026-11-15): the mixer's mute/solo mask and the transport's
+  // reverb bypass/solo. Without the reverb half, an engine built while the button was held (a reverb reload,
+  // a target change, an edit) sounded the echo whatever the button said — the same defect the live forwards
+  // in `setReverbBypassed`/`setReverbSoloed` fix for a running engine.
+  if (sdspEngine_ == nullptr) return;
+  sdspEngine_->setMutedTracks(mutedMask_);
+  sdspEngine_->setReverbBypassed(reverbBypassed_);
+  sdspEngine_->setReverbSoloed(reverbSoloed_);
+}
+
 void Playback::setTrackGain(int track, int gain) {
   if (player_ != nullptr) player_->setTrackGain(track, gain);
 }
@@ -3502,11 +3563,25 @@ void Playback::setTrackPan(int track, int pan) {
 void Playback::setReverbBypassed(bool bypassed) {
   reverbBypassed_ = bypassed;
   if (player_ != nullptr) player_->setReverbBypassed(bypassed);
+  // THE NATIVE ENGINE PATH HAS ITS OWN REVERB STAGE (2026-11-15: the buttons used to move state on a Player
+  // that no longer renders — the S-DSP echo / GC AUX / SPU2 / N64 aux kept sounding whatever the button said).
+  // The session renderer gets the same law the Player gets, and so does a sounding preview's sandbox renderer
+  // (the preview must answer the buttons exactly like the loaded song does).
+  if (sdspEngine_ != nullptr) sdspEngine_->setReverbBypassed(bypassed);
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    if (sandboxRenderer_ != nullptr) sandboxRenderer_->setReverbBypassed(bypassed);
+  }
 }
 
 void Playback::setReverbSoloed(bool soloed) {
   reverbSoloed_ = soloed;
   if (player_ != nullptr) player_->setReverbSoloed(soloed);
+  if (sdspEngine_ != nullptr) sdspEngine_->setReverbSoloed(soloed);
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    if (sandboxRenderer_ != nullptr) sandboxRenderer_->setReverbSoloed(soloed);
+  }
 }
 
 void Playback::setReverbWet(int percent) { reverbWet_ = percent; }

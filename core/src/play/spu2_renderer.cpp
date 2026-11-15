@@ -66,6 +66,11 @@ void Spu2Renderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void Spu2Renderer::render(float* left, float* right, std::size_t frames) noexcept {
   if (left == nullptr || right == nullptr || frames == 0) return;
+  // THE TRANSPORT'S REVERB BUTTONS (the Player's law; see Renderer::setReverbBypassed): bypass hears the dry
+  // mix only (the core-0 unit is not fed, so its tail freezes), solo sounds the wet return only.
+  const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
+  const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
+  const bool unitFed = reverbSolo || !reverbBypass;
   if (dryLeft_.size() < frames) {
     dryLeft_.assign(frames, 0.0f);
     dryRight_.assign(frames, 0.0f);
@@ -79,9 +84,15 @@ void Spu2Renderer::render(float* left, float* right, std::size_t frames) noexcep
   for (std::size_t frame = 0; frame < frames; ++frame) {
     float wetLeft = 0.0f;
     float wetRight = 0.0f;
-    room.process(sendLeft_[frame], sendRight_[frame], &wetLeft, &wetRight);
-    left[frame] += std::clamp(dryLeft_[frame] + wetLeft, -1.0f, 1.0f);
-    right[frame] += std::clamp(dryRight_[frame] + wetRight, -1.0f, 1.0f);
+    if (unitFed) room.process(sendLeft_[frame], sendRight_[frame], &wetLeft, &wetRight);
+    // SOLO SOUNDS THE WET ONLY (the Player's mix law): the dry voices are muted for as long as the button is held.
+    if (reverbSolo) {
+      left[frame] += std::clamp(wetLeft, -1.0f, 1.0f);
+      right[frame] += std::clamp(wetRight, -1.0f, 1.0f);
+    } else {
+      left[frame] += std::clamp(dryLeft_[frame] + wetLeft, -1.0f, 1.0f);
+      right[frame] += std::clamp(dryRight_[frame] + wetRight, -1.0f, 1.0f);
+    }
   }
 }
 

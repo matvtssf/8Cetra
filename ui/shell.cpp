@@ -15437,8 +15437,12 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   // THE SOURCE'S OWN PITCH LAWS ARE THE ENGINE'S (docs/189 P5): the native engine carries the hub's additive slide lane
   // and the snapshot's PMON routing, so the preview's law report is these facts, not a Player option.
   previewPitchLawReport_ = "engine=1 additive=1 pmon=1 wrap=1";
+  // THE PLAN'S OWN LOOP MARKS (2026-11-15 parity): the sandbox wraps at exactly the brackets the session
+  // engine wraps at, under the same loop toggle — a preview loops like the loaded song instead of playing
+  // once through and falling silent.
   playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
-                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm,
+                                plan.loop.startTick, plan.loop.endTick);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15470,9 +15474,29 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
     previewAramBytes_ += static_cast<long long>(sample.pcm.size()) * 2;
   }
   config.material = std::move(material);
-  // STREAMED AUDIO IS PRE-MIXED: its own reverb is already in the samples, so the preview's AUX bus is off for
-  // streams (the user heard our echo on them). Sequence previews keep the engine's room/delay.
-  config.auxReverb = auxReverb;
+  // THE PER-SONG AUX EFFECT, THE SAME ANSWER THE LOADED SONG GETS (2026-11-15 parity): the session's engine
+  // build reads `gc/auxEffect2/<document key>` (Playback::buildSdspEngine), so a song whose Song Info row says
+  // room or off previewed as the delay default — part of the "preview doesn't play like the sequencer" report.
+  // The key is the one the preview path installed through `setGcDocumentKey` (display title / jai:<name> /
+  // stream:<name>), the same convention the open path uses.
+  if (auxReverb) {
+    const QString auxEffect =
+        QSettings()
+            .value(QStringLiteral("gc/auxEffect2/") + QString::fromStdString(playback_.gcDocumentKeyForCheck()),
+                   QStringLiteral("room"))
+            .toString();
+    if (auxEffect == QStringLiteral("off")) {
+      config.auxReverb = false;
+    } else {
+      config.auxEffect = auxEffect == QStringLiteral("room")
+                             ? akseq::play::GcDspEngineConfig::AuxEffect::Room
+                             : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
+    }
+  } else {
+    // STREAMED AUDIO IS PRE-MIXED: its own reverb is already in the samples, so the preview's AUX bus is off
+    // for streams (the user heard our echo on them). The caller's explicit no-AUX request stands.
+    config.auxReverb = false;
+  }
   auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
   if (!renderer->configureFromPlan(plan, &error)) {
     previewRendererRefusal_ = "GC preview engine refused the plan: " + error;
@@ -15485,7 +15509,8 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
   previewRendererRefusal_.clear();
   previewPitchLawReport_ = "engine=gc native=1";
   playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
-                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm,
+                                plan.loop.startTick, plan.loop.endTick);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15516,8 +15541,11 @@ bool MainWindow::startPreviewPlanRenderer(
   if (renderer == nullptr) return refuse("renderer not built: " + error);
   if (!renderer->configureFromPlan(plan, &error)) return refuse("engine refused the plan: " + error);
   previewRendererRefusal_.clear();
+  // THE PLAN'S OWN LOOP MARKS (2026-11-15 parity, see startSdspPreviewEngine): the sandbox wraps where the
+  // session engine wraps, under the same loop toggle.
   playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
-                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm);
+                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm,
+                                plan.loop.startTick, plan.loop.endTick);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15554,6 +15582,10 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         config.sampleRate = sampleRate;
         config.material = imported.n64NativeBank;
         config.reverbSystem = system;
+        // THE SOURCE'S POOL, THE SESSION'S OWN NUMBER (2026-11-15 parity; docs/200 §200.9): the loaded song's
+        // engine sizes the pool from the import (`imported.n64NotePoolSize` — OoT/MM say 24), and the preview's
+        // default 16 stole voices the session did not, so the audition sounded thinner than the sequencer.
+        config.maxVoices = imported.n64NotePoolSize > 0 ? imported.n64NotePoolSize : 16;
         return std::make_unique<akseq::play::N64Renderer>(config);
       },
       sampleRate);
@@ -16113,6 +16145,12 @@ void MainWindow::previewPlaySong(int row) {
       if (!imported.ok()) {
         previewFailed(imported.error.detail);
         return;
+      }
+      // THE PER-SONG AUX KEY THE SESSION USES (the open path keys it on the display title in
+      // `loadGcImportedSong`): set before the engine is built so the preview reads the same
+      // gc/auxEffect2/<title> choice the loaded song does.
+      if (documentIndex >= 0 && documentIndex < static_cast<int>(gcSongTitles_.size())) {
+        playback_.setGcDocumentKey(gcSongTitles_[static_cast<std::size_t>(documentIndex)]);
       }
       const auto plan = akseq::play::scheduleFromHub(imported.value.score);
       const std::string label = "Wii JAudio2 preview (" + std::to_string(imported.value.nativeMaterial
@@ -33256,7 +33294,9 @@ void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {
   auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
   std::string error;
   if (!renderer->configureFromPlan(plan, &error)) return;
-  playback_.playSandboxRenderer(std::move(renderer), "GC/Wii source sample", playback_.audioSampleRate(), 120.0);
+  // A SAMPLE AUDITION PLAYS ONCE (the negative loop end), never wraps: it is not a song row.
+  playback_.playSandboxRenderer(std::move(renderer), "GC/Wii source sample", playback_.audioSampleRate(), 120.0,
+                                0, -1);
 }
 
 // THE SAMPLES TAB'S AUDITION, CHECKED IN THE SHIPPED BINARY (docs/194 §194.11 item 5). The keyboard strip is
@@ -33741,11 +33781,12 @@ void MainWindow::onReverbPresetChange() {
   // delay-vs-reverb, so this row cycles the clean-room stand-in per document and playback reads it when the
   // engine is built (2026-11-15, the user's "songs that should have reverb are playing delay now").
   if (currentDriverId_ == "gc") {
-    const QString key = QStringLiteral("gc/auxEffect/") + QString::fromStdString(currentSongLabel());
-    const QString current = QSettings().value(key, QStringLiteral("delay")).toString();
-    const QString next = current == QStringLiteral("delay") ? QStringLiteral("room")
-                         : current == QStringLiteral("room") ? QStringLiteral("off")
-                                                             : QStringLiteral("delay");
+    const QString key = QStringLiteral("gc/auxEffect2/") +
+                        QString::fromStdString(playback_.gcDocumentKeyForCheck());
+    const QString current = QSettings().value(key, QStringLiteral("room")).toString();
+    const QString next = current == QStringLiteral("room")  ? QStringLiteral("off")
+                         : current == QStringLiteral("off") ? QStringLiteral("delay")
+                                                            : QStringLiteral("room");
     QSettings().setValue(key, next);
     songPanel_->refreshGcAuxEffect();
     statusBar()->showMessage(uiText("status.gc.auxEffect", {{"effect", next.toStdString()}}), 8000);

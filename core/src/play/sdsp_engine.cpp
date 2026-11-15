@@ -263,6 +263,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     // MVOL is the DRY path's gain on the hardware (`out = MVOL*voiceSum + echoReturn`, docs/175 WP-G); the hub
     // carries no MVOL field yet, so the stage runs at unity and the gap is named rather than invented.
     dryGain_ = 1.0;
+    // THE PLAN'S OWN ECHO-WRITE ENABLE (FLG bit 5, carried by the hub echo state): the transport's reverb
+    // bypass/solo buttons restore this state when they let go, exactly as the Player's `songReverbEnabled_` does.
+    planEchoEnabled_ = echoConfigured_ && echo_.enabled();
   }
 
   // ---- the level lanes as TIME-VARYING EVENTS (measured defect, the Lufia corpus A/B) ---------------------
@@ -750,6 +753,13 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
   if (left == nullptr || right == nullptr) return;
   const bool tapSend = sendLeftOut != nullptr && sendRightOut != nullptr;
   const std::uint8_t routing = echoRoutingMask_;
+  // THE TRANSPORT'S REVERB BUTTONS, READ ONCE PER CALL (the Player reads its atomics once per render chunk,
+  // player.cpp — a press lands on the next block, not the next frame). Solo forces the unit on for the block
+  // and sounds the wet return only; bypass silences the unit so the tail freezes rather than sounding; with
+  // neither, the unit keeps the plan's own FLG enable. Solo wins when both are held.
+  const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
+  const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
+  echo_.setEnabled(echoConfigured_ && (reverbSolo || (!reverbBypass && planEchoEnabled_)));
   for (std::size_t frame = 0; frame < frames; ++frame) {
     applyEvents(renderedFrames_);
     float dryLeft = 0.0f;
@@ -844,8 +854,16 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       float wetRight = 0.0f;
       echo_.process(sendLeft, sendRight, &wetLeft, &wetRight);
       echoWetEnergy_ += static_cast<double>(std::abs(wetLeft)) + static_cast<double>(std::abs(wetRight));
-      outLeft += wetLeft;
-      outRight += wetRight;
+      // SOLO IS THE WET ONLY (the Player's mix law, `soloed ? wetL : dryL*dryGain + wetL`): the dry voices
+      // are muted for as long as the button is held, so the user hears exactly the song's echo return.
+      // Bypass hears only the dry, because the unit was disabled for this block above.
+      if (reverbSolo) {
+        outLeft = wetLeft;
+        outRight = wetRight;
+      } else {
+        outLeft += wetLeft;
+        outRight += wetRight;
+      }
     }
     left[frame] += std::clamp(outLeft, -1.0f, 1.0f);
     right[frame] += std::clamp(outRight, -1.0f, 1.0f);

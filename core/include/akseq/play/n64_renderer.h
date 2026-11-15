@@ -25,6 +25,7 @@
 #include "akseq/play/n64_reverb.h"
 #include "akseq/play/renderer.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,6 +64,13 @@ class N64Renderer final : public Renderer {
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
   void releaseAll() noexcept override;
+  // THE TRANSPORT'S REVERB BYPASS/SOLO on the AL aux bus (the Player's law; see Renderer's comment).
+  void setReverbBypassed(bool bypassed) noexcept override {
+    reverbBypassed_.store(bypassed, std::memory_order_relaxed);
+  }
+  void setReverbSoloed(bool soloed) noexcept override {
+    reverbSoloed_.store(soloed, std::memory_order_relaxed);
+  }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
@@ -82,6 +90,8 @@ class N64Renderer final : public Renderer {
   std::shared_ptr<const codec::n64::N64NativeBank> material_;
   SdspEngine engine_{};
   N64Reverb reverb_{};
+  std::atomic<bool> reverbBypassed_{false};
+  std::atomic<bool> reverbSoloed_{false};
   std::vector<std::string> report_;
   std::size_t nativeSamples_ = 0;
   // Scratch owned by the renderer (no allocation on the audio path once grown).

@@ -146,6 +146,14 @@ class SdspEngine {
   void setMutedTracks(std::uint64_t mask) noexcept {
     mutedTracks_.store(mask, std::memory_order_relaxed);
   }
+  // THE TRANSPORT'S REVERB BUTTONS (the Player's law is the contract, player.cpp's render chunk): SOLO forces
+  // the echo unit on and sounds the wet return only; BYPASS silences the unit (the dry path keeps the song's
+  // main volume, the tail freezes); with neither, the unit follows the plan's own enable. Solo wins when both
+  // are held. Read once per render call, so a press lands on the next block like it does on the Player.
+  void setReverbBypassed(bool bypassed) noexcept {
+    reverbBypassed_.store(bypassed, std::memory_order_relaxed);
+  }
+  void setReverbSoloed(bool soloed) noexcept { reverbSoloed_.store(soloed, std::memory_order_relaxed); }
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept;
   // THE ECHO RETURN ENERGY the unit has emitted since configure()/reset() (sum of |L|+|R|). Verification access for the
   // preview, whose surfaces must show that the song's S-DSP echo is actually processing audio, not merely configured.
@@ -291,6 +299,8 @@ class SdspEngine {
   std::vector<std::size_t> nextVibrato_;
   std::vector<Voice> voices_;
   std::atomic<std::uint64_t> mutedTracks_{0};
+  std::atomic<bool> reverbBypassed_{false};
+  std::atomic<bool> reverbSoloed_{false};
   std::uint64_t muteMaskApplied_ = 0;
   [[nodiscard]] bool isTrackMuted(int track) const noexcept {
     return track >= 0 && track < 64 &&
@@ -305,6 +315,7 @@ class SdspEngine {
   chip::snes::SdspNoise noise_{};
   double noiseClock_ = 0.0;  // host-rate accumulator for the 32 kHz noise clock
   bool echoConfigured_ = false;
+  bool planEchoEnabled_ = false;  // the plan's own FLG echo-write enable, restored when solo/bypass let go
   double echoWetEnergy_ = 0.0;
   std::uint8_t echoRoutingMask_ = 0;  // EON: bit v = voice slot v sends to the echo
   double dryGain_ = 1.0;  // MVOL/127; the hub carries no MVOL field yet (named gap) so it stays unity

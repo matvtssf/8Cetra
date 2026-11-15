@@ -785,6 +785,61 @@ int main() {
     check(wetTail > dryTail * 4.0 && wetTail > 0.01,
           "sdsp: the S-DSP echo stage leaves a wet tail after the dry path is silent (dry " +
               std::to_string(dryTail) + ", wet " + std::to_string(wetTail) + ")");
+
+    // ---- THE TRANSPORT'S REVERB BUTTONS ON THE ENGINE (2026-11-15: they used to reach only the dormant
+    // Player, so the engine path kept sounding the echo whatever the button said). The Player's law is the
+    // contract: bypass removes the wet (the dry path is byte-identical to an echo-less engine), solo sounds
+    // the wet return only, solo wins when both are held, and letting go restores the plan's own enable.
+    {
+      SdspEngine bypassedEngine;
+      std::string bypassedError;
+      check(bypassedEngine.configure(config, akseq::play::scheduleFromHub(echoHub), &bypassedError),
+            "sdsp: the bypassed echo plan configures");
+      bypassedEngine.setReverbBypassed(true);
+      std::vector<float> bypassedLeft(dryLeft.size(), 0.0f);
+      std::vector<float> bypassedRight(dryLeft.size(), 0.0f);
+      bypassedEngine.render(bypassedLeft.data(), bypassedRight.data(), bypassedLeft.size());
+      check(bypassedLeft == dryLeft && bypassedRight == dryRight,
+            "sdsp: reverb bypass renders the dry path byte-identically (the wet return is gone)");
+      check(bypassedEngine.echoWetEnergy() == 0.0, "sdsp: reverb bypass leaves the echo unit silent");
+
+      SdspEngine soloEngine;
+      std::string soloError;
+      check(soloEngine.configure(config, akseq::play::scheduleFromHub(echoHub), &soloError),
+            "sdsp: the soloed echo plan configures");
+      soloEngine.setReverbSoloed(true);
+      std::vector<float> soloLeft(wetLeft.size(), 0.0f);
+      std::vector<float> soloRight(wetLeft.size(), 0.0f);
+      soloEngine.render(soloLeft.data(), soloRight.data(), soloLeft.size());
+      double soloTail = 0.0;
+      for (std::size_t i = 0; i < soloLeft.size(); ++i) {
+        soloTail += std::abs(static_cast<double>(soloLeft[i])) + std::abs(static_cast<double>(soloRight[i]));
+      }
+      check(soloLeft != wetLeft && soloLeft != dryLeft && soloTail > 0.0,
+            "sdsp: reverb solo sounds its own wet-only mix (energy " + std::to_string(soloTail) + ")");
+
+      SdspEngine bothEngine;
+      std::string bothError;
+      check(bothEngine.configure(config, akseq::play::scheduleFromHub(echoHub), &bothError),
+            "sdsp: the bypassed+soloed plan configures");
+      bothEngine.setReverbBypassed(true);
+      bothEngine.setReverbSoloed(true);
+      std::vector<float> bothLeft(wetLeft.size(), 0.0f);
+      std::vector<float> bothRight(wetLeft.size(), 0.0f);
+      bothEngine.render(bothLeft.data(), bothRight.data(), bothLeft.size());
+      check(bothLeft == soloLeft && bothRight == soloRight,
+            "sdsp: solo wins when bypass and solo are both held");
+
+      // LETTING GO RESTORES THE PLAN'S OWN ENABLE: the same engine re-rendered without the buttons is the
+      // normal echo mix again (a press does not consume the plan state).
+      soloEngine.setReverbSoloed(false);
+      soloEngine.reset();
+      std::vector<float> restoredLeft(wetLeft.size(), 0.0f);
+      std::vector<float> restoredRight(wetLeft.size(), 0.0f);
+      soloEngine.render(restoredLeft.data(), restoredRight.data(), restoredLeft.size());
+      check(restoredLeft == wetLeft && restoredRight == wetRight,
+            "sdsp: releasing the buttons restores the plan's own echo mix");
+    }
   }
 
   // ---- P3c-2: the DIR/ARAM reader — a sample-memory image becomes playable samples ------------------

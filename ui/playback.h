@@ -700,12 +700,24 @@ void triggerMetronomeClick(int sound);
   // THE PREVIEW THROUGH THE TARGET'S OWN ENGINE (docs/189 P5; user, 2026-11-16: "the preview and sequencer music should
   // be the same, we shouldn't be using the old engine"). A Song List row builds the same hub plan and the same
   // play::Renderer the sequencer uses and hands it here; a null renderer stops the preview. `label` is what the surfaces
-  // report (never a Player name when an engine is sounding).
+  // report (never a Player name when an engine is sounding). `loopStartTick`/`loopEndTick` are the plan's own loop marks
+  // (the session engine wraps at exactly these; 0/0 wraps the whole length — the session's own rule for a song
+  // with no marked range — all under the transport's loop toggle, `sdspLoopRequested_`, exactly as the session
+  // is governed). A NEGATIVE `loopEndTick` plays once and never wraps: a sample audition is not a song row.
   void playSandboxRenderer(std::unique_ptr<akseq::play::Renderer> renderer, std::string label,
-                           unsigned sampleRate, double tempoBpm = 0.0);
+                           unsigned sampleRate, double tempoBpm = 0.0,
+                           std::int32_t loopStartTick = 0, std::int32_t loopEndTick = 0);
   [[nodiscard]] std::string sandboxRendererLabelForCheck() const;
   // The renderer preview's own facts for a check: its label, frames rendered, and the engine's counters.
   [[nodiscard]] std::string sandboxRendererReportForCheck() const;
+  // HOW MANY TIMES the sandbox renderer wrapped at its loop brackets (the preview-parity check reads it: a
+  // preview rendered past the loop end with the loop toggle on must have wrapped, not fallen silent).
+  [[nodiscard]] std::uint32_t sandboxRendererWrapsForCheck() const {
+    return sandboxRendererWraps_.load(std::memory_order_relaxed);
+  }
+  // THE PER-SONG GC AUX KEY the preview's engine build reads (the loaded song reads the same key in
+  // `buildSdspEngine`; a preview that answered a different key would audition a different effect).
+  [[nodiscard]] const std::string& gcDocumentKeyForCheck() const noexcept { return gcDocumentKey_; }
   void stopSandbox();
   [[nodiscard]] bool isSandboxPlaying() const;
   // THE SANDBOX PREVIEW'S METER STATE, for the transport's hardware channel strip (the user, 2026-11-03:
@@ -896,6 +908,10 @@ void triggerMetronomeClick(int sound);
   // THE ENGINE IS BUILT FROM THE DOCUMENT ARGUMENT (the caller's own sequence), not from the bridged playback
   // copy: the hub projection dispatches on the DOCUMENT's source family, exactly as the session probe does.
   void buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uint64_t startFrame);
+  // THE TRANSIENT STATE A FRESHLY BUILT ENGINE STARTS WITH: the mixer's mute/solo mask AND the transport's
+  // reverb bypass/solo (2026-11-15: an engine built while the reverb was bypassed still sounded the echo).
+  // Called once per engine install in `buildSdspEngine`, and by `setMutedMask`/`setReverb*` for the live one.
+  void pushTransientStateToEngine();
   // THE LIVE ENGINE BLOCK (docs/189 P3c-3 part 2b): render one device period through the engine, applying the
   // pending seek request and the loop wrap, and mixing the metronome/audition the Player path mixes. Returns
   // false only for a buffer larger than the engine scratch (a NAMED fall-through to the Player for that buffer).
@@ -1167,9 +1183,15 @@ void triggerMetronomeClick(int sound);
   // The callback's float scratch (resized before the renderer is published, so the audio path never allocates).
   std::vector<float> sandboxRendererLeft_;
   std::vector<float> sandboxRendererRight_;
+  // THE SANDBOX'S LOOP BRACKETS (the plan's own marks, set by playSandboxRenderer): the session engine wraps
+  // at exactly these ticks when the loop toggle is on, and the preview does the same — the callback reads
+  // `sdspLoopRequested_` for both.
+  std::int32_t sandboxRendererLoopStartTick_ = 0;
+  std::int32_t sandboxRendererLoopEndTick_ = 0;
   std::atomic<bool> sandboxPlaying_{false};
   int sandboxPlayCount_ = 0;
   std::atomic<int> sandboxPeak_{0};
+  std::atomic<std::uint32_t> sandboxRendererWraps_{0};
 };
 
 }  // namespace akseq::ui

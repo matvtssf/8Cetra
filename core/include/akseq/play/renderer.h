@@ -51,6 +51,14 @@ class Renderer {
   // WHICH TRACKS ARE AUDIBLE (mute + solo folded by the shell into one mask). Tracks 0..63; engines without a
   // track model may ignore it, but the ones that have one must not silently disagree with the mixer.
   virtual void setMutedTracks(std::uint64_t mask) noexcept { (void)mask; }
+  // THE TRANSPORT'S REVERB BYPASS/SOLO, ON THE ENGINE PATH (2026-11-15: the buttons moved state on a dormant
+  // Player while a native renderer sounded the song). The Player's law is the contract (player.cpp's render
+  // chunk): SOLO forces the stage on and sounds the wet return only (the dry voices are muted); BYPASS removes
+  // the wet return (the dry path keeps the song's main volume, the tail freezes rather than sounding); with
+  // neither, the stage follows the song's own sends/enable. Solo wins when both are held. Engines without a
+  // reverb/echo output stage keep the default no-op and say so nowhere — there is nothing to bypass.
+  virtual void setReverbBypassed(bool bypassed) noexcept { (void)bypassed; }
+  virtual void setReverbSoloed(bool soloed) noexcept { (void)soloed; }
   virtual void render(float* left, float* right, std::size_t frames) noexcept = 0;
 
   [[nodiscard]] virtual std::uint64_t frameAtTick(std::int32_t tick) const noexcept = 0;
@@ -71,6 +79,8 @@ class SdspRenderer final : public Renderer {
   void reset() noexcept override;
   void releaseAll() noexcept override;
   void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
+  void setReverbBypassed(bool bypassed) noexcept override { engine_.setReverbBypassed(bypassed); }
+  void setReverbSoloed(bool soloed) noexcept override { engine_.setReverbSoloed(soloed); }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
