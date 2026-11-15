@@ -253,6 +253,8 @@ add_test(NAME driver_registry COMMAND driver_registry)
 # MIDI import/export and SF2 export.
 add_executable(test_midi_sf2 test_midi_sf2.cpp)
 target_link_libraries(test_midi_sf2 PRIVATE akseq_core)
+target_compile_definitions(test_midi_sf2 PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\""
+                                                   "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 target_compile_options(test_midi_sf2 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME test_midi_sf2 COMMAND test_midi_sf2)
 
@@ -1784,6 +1786,9 @@ endforeach()
 # refusals (SequenceBlock, Overlay without a library).
 add_executable(psf_writer psf_writer.cpp)
 target_link_libraries(psf_writer PRIVATE akseq_core)
+target_compile_definitions(psf_writer PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\""
+                                              "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\""
+                                              "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DIR}/FF9PSF\"")
 target_compile_options(psf_writer PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME psf_writer COMMAND psf_writer)
 
@@ -2486,7 +2491,9 @@ foreach(it_target it_module it_bank it_import it_write)
   target_compile_options(${it_target} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   target_compile_definitions(${it_target} PRIVATE
     "AKSEQ_IT_DIR=\"I:/music work\""
-    "AKSEQ_IT_SCRATCH=\"${CMAKE_CURRENT_BINARY_DIR}/it_scratch\"")
+    "AKSEQ_IT_SCRATCH=\"${CMAKE_CURRENT_BINARY_DIR}/it_scratch\""
+    "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\""
+    "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
   add_test(NAME ${it_target} COMMAND ${it_target})
   set_tests_properties(${it_target} PROPERTIES SKIP_RETURN_CODE 3)
 endforeach()

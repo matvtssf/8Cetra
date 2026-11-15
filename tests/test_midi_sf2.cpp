@@ -3,11 +3,17 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/midi/midi_io.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/timeline_expand.h"
+#include "akseq/psf/psf_file.h"
 #include "akseq/sf2/sf2_export.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -328,6 +334,9 @@ void testTheSf2CarriesARealDrumBank() {
   check(sawKeyRangeForKick,
         "the drum zone is pinned to key 35, so note 35 IS the kick and other keys do not transpose it");
   check(sawDrumInstrumentGen, "and that zone names the instrument to play for it");
+  const std::string bytesStr(bytes.begin(), bytes.end());
+  check(bytesStr.find("sm24") != std::string::npos,
+        "the SF2 includes the sm24 sub-chunk required by Sonar / VSTSynthFont");
 
   std::printf("  sf2 drum bank: bank128=%d program0=%d keyRange35=%d instrumentGen=%d (%zu bytes)\n",
               sawDrumBank ? 1 : 0, sawDrumProgram0 ? 1 : 0, sawKeyRangeForKick ? 1 : 0,
@@ -603,6 +612,271 @@ void testDrumInstrumentExportsToChannelTen() {
   fs::remove(tmpMidi);
 }
 
+void testFf7BattleThemeMidiAndSf2() {
+#if defined(AKSEQ_FF7PSF_DIR) && defined(AKSEQ_SOURCE_DIR)
+  const fs::path minipsfPath = fs::path(AKSEQ_FF7PSF_DIR) / "110 Fighting.minipsf";
+  const fs::path jsonPath = fs::path(AKSEQ_SOURCE_DIR) / "library" / "banks" / "ff7.instruments.json";
+  if (!fs::exists(minipsfPath) || !fs::exists(jsonPath)) {
+    std::printf("  ff7 battle theme test skipped (fixture missing)\n");
+    return;
+  }
+
+  auto chain = akseq::psf::loadChain(minipsfPath);
+  check(chain.ok(), "loadChain(110 Fighting.minipsf)");
+  if (!chain.ok()) return;
+  auto flat = akseq::psf::flatten(chain.value);
+  check(flat.ok(), "flatten(110 Fighting.minipsf)");
+  if (!flat.ok()) return;
+  auto decoded = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+  check(decoded.ok(), "decode(110 Fighting)");
+  if (!decoded.ok()) return;
+  auto bankOpt = akseq::play::AkaoBank::find(flat.value.image);
+  check(bankOpt.has_value(), "AkaoBank::find(110 Fighting)");
+  if (!bankOpt.has_value()) return;
+
+  const auto& seq = decoded.value;
+  const auto& bank = *bankOpt;
+
+  akseq::config::InstrumentNames emptyNames;
+  auto model = akseq::config::modelFromBank(bank.articulations.size(), emptyNames);
+  {
+    std::ifstream in(jsonPath, std::ios::binary);
+    const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string jsonErr;
+    check(akseq::config::loadInstrumentJson(jsonText, model, &jsonErr), "load ff7.instruments.json");
+  }
+
+  // 1. Export SF2 and verify real-world SoundFont invariants.
+  const fs::path tmpSf2 = "akseq_test_ff7_fighting.sf2";
+  std::string sf2Err;
+  const bool sf2Ok = akseq::sf2::exportSf2(tmpSf2.string(), bank, model, &sf2Err);
+  if (!sf2Ok) std::printf("  sf2Err=%s path=%s\n", sf2Err.c_str(), tmpSf2.string().c_str());
+  check(sf2Ok, "exportSf2(FF7 110 Fighting)");
+
+  {
+    std::ifstream in(tmpSf2, std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(bytes.size() > 100000, "FF7 sf2 is non-trivial");
+
+    auto findChunk = [&](const char tag[4], std::size_t& outOffset, std::uint32_t& outSize) -> bool {
+      for (std::size_t i = 0; i + 8 <= bytes.size(); ++i) {
+        if (bytes[i] == static_cast<std::uint8_t>(tag[0]) &&
+            bytes[i + 1] == static_cast<std::uint8_t>(tag[1]) &&
+            bytes[i + 2] == static_cast<std::uint8_t>(tag[2]) &&
+            bytes[i + 3] == static_cast<std::uint8_t>(tag[3])) {
+          outSize = static_cast<std::uint32_t>(bytes[i + 4]) |
+                    (static_cast<std::uint32_t>(bytes[i + 5]) << 8) |
+                    (static_cast<std::uint32_t>(bytes[i + 6]) << 16) |
+                    (static_cast<std::uint32_t>(bytes[i + 7]) << 24);
+          outOffset = i + 8;
+          return outOffset + outSize <= bytes.size();
+        }
+      }
+      return false;
+    };
+
+    auto u16At = [&](std::size_t p) -> std::uint16_t {
+      return static_cast<std::uint16_t>(bytes[p]) | (static_cast<std::uint16_t>(bytes[p + 1]) << 8);
+    };
+
+    std::size_t smplOff = 0, sm24Off = 0, shdrOff = 0, phdrOff = 0, pbagOff = 0, pgenOff = 0;
+    std::size_t instOff = 0, ibagOff = 0, igenOff = 0;
+    std::uint32_t smplSz = 0, sm24Sz = 0, shdrSz = 0, phdrSz = 0, pbagSz = 0, pgenSz = 0;
+    std::uint32_t instSz = 0, ibagSz = 0, igenSz = 0;
+
+    check(findChunk("smpl", smplOff, smplSz), "FF7 sf2 has smpl");
+    check(findChunk("sm24", sm24Off, sm24Sz), "FF7 sf2 has sm24 (VSTSynthFont/Sonar requirement)");
+    check(sm24Sz == smplSz / 2, "FF7 sf2 sm24 size == smpl size / 2");
+
+    check(findChunk("shdr", shdrOff, shdrSz), "FF7 sf2 has shdr");
+    const std::size_t shdrCount = shdrSz / 46;
+    bool allPitchCorrZero = true;
+    for (std::size_t s = 0; s + 1 < shdrCount; ++s) {
+      if (bytes[shdrOff + s * 46 + 41] != 0) allPitchCorrZero = false;
+    }
+    check(allPitchCorrZero, "FF7 sf2 chPitchCorrection == 0 (no 2x detune)");
+
+    check(findChunk("phdr", phdrOff, phdrSz) && findChunk("pbag", pbagOff, pbagSz) &&
+              findChunk("pgen", pgenOff, pgenSz) && findChunk("inst", instOff, instSz) &&
+              findChunk("ibag", ibagOff, ibagSz) && findChunk("igen", igenOff, igenSz),
+          "FF7 sf2 has all pdta subchunks");
+
+    bool sawReleaseGen = false;
+    bool sawAttackOrDecayGen = false;
+    std::vector<int> instFirstBag;
+    for (std::size_t ii = 0; ii + 22 <= instSz; ii += 22) {
+      instFirstBag.push_back(u16At(instOff + ii + 20));
+    }
+    std::vector<int> instBagFirstGen;
+    for (std::size_t bi = 0; bi + 4 <= ibagSz; bi += 4) {
+      instBagFirstGen.push_back(u16At(ibagOff + bi));
+    }
+    for (std::size_t gi = 0; gi + 4 <= igenSz; gi += 4) {
+      const std::uint16_t op = u16At(igenOff + gi);
+      if (op == 38) sawReleaseGen = true;
+      if (op == 34 || op == 36) sawAttackOrDecayGen = true;
+    }
+    check(sawReleaseGen, "FF7 sf2 emits releaseVolEnv (gen 38)");
+    check(sawAttackOrDecayGen, "FF7 sf2 emits attack/decay envelope generators (gen 34/36)");
+
+    std::set<int> drumPresets;
+    std::map<std::pair<int, int>, int> drumKeyCountPerPreset;
+    bool allDrumRootsMatchKey = true;
+    const std::size_t phdrCount = phdrSz / 38;
+    for (std::size_t pi = 0; pi + 1 < phdrCount; ++pi) {
+      const std::uint16_t preset = u16At(phdrOff + pi * 38 + 20);
+      const std::uint16_t bankNum = u16At(phdrOff + pi * 38 + 22);
+      if (bankNum != 128) continue;
+      drumPresets.insert(preset);
+      const std::uint16_t bagStart = u16At(phdrOff + pi * 38 + 24);
+      const std::uint16_t bagEnd = u16At(phdrOff + (pi + 1) * 38 + 24);
+      for (std::uint16_t b = bagStart; b < bagEnd; ++b) {
+        const std::uint16_t gStart = u16At(pbagOff + b * 4);
+        const std::uint16_t gEnd = u16At(pbagOff + (b + 1) * 4);
+        int keyNote = -1;
+        int instIndex = -1;
+        for (std::uint16_t g = gStart; g < gEnd; ++g) {
+          const std::uint16_t op = u16At(pgenOff + g * 4);
+          const std::uint16_t amt = u16At(pgenOff + g * 4 + 2);
+          if (op == 43) keyNote = amt & 0xFF;
+          if (op == 41) instIndex = amt;
+        }
+        if (keyNote >= 0) {
+          drumKeyCountPerPreset[{preset, keyNote}]++;
+        }
+        if (keyNote >= 0 && instIndex >= 0 && static_cast<std::size_t>(instIndex + 1) < instFirstBag.size()) {
+          const int ib = instFirstBag[instIndex];
+          const int igStart = instBagFirstGen[ib];
+          const int igEnd = instBagFirstGen[ib + 1];
+          int rootKey = -1;
+          for (int ig = igStart; ig < igEnd; ++ig) {
+            if (u16At(igenOff + ig * 4) == 58) {
+              rootKey = u16At(igenOff + ig * 4 + 2);
+            }
+          }
+          if (rootKey != keyNote) allDrumRootsMatchKey = false;
+        }
+      }
+    }
+    check(drumPresets.count(0) == 1 && drumPresets.count(1) == 1,
+          "FF7 sf2 splits colliding drum keys across bank 128 presets 0 and 1+");
+    bool noDrumKeyCollisionInAnyPreset = true;
+    for (const auto& [pk, cnt] : drumKeyCountPerPreset) {
+      if (cnt != 1) noDrumKeyCollisionInAnyPreset = false;
+    }
+    check(noDrumKeyCollisionInAnyPreset, "FF7 sf2 has zero keyRange collisions inside any bank 128 kit preset");
+    check(allDrumRootsMatchKey, "FF7 sf2 drum zone overridingRootKey == keyRange note (never pitched at 72)");
+  }
+  fs::remove(tmpSf2);
+
+  // 2. Export MIDI and verify loop unrolling, mixed track splitting, and CCs.
+  const fs::path tmpMidi = "akseq_test_ff7_fighting.mid";
+  std::string midiErr;
+  const bool midiOk = akseq::midi::exportMidi(tmpMidi.string(), seq, model, nullptr, &midiErr);
+  if (!midiOk) std::printf("  midiErr=%s path=%s\n", midiErr.c_str(), tmpMidi.string().c_str());
+  check(midiOk, "exportMidi(FF7 110 Fighting)");
+
+  const auto expanded = akseq::play::buildExpandedTimeline(seq);
+  std::uint32_t expectedMaxTick = 0;
+  for (const auto& et : expanded.tracks) {
+    if (!et.events.empty() && et.events.back().tick > 0) {
+      expectedMaxTick = std::max(expectedMaxTick, static_cast<std::uint32_t>(et.events.back().tick));
+    }
+  }
+
+  {
+    std::ifstream in(tmpMidi, std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(bytes.size() > 1000, "FF7 MIDI is non-trivial");
+
+    auto be32 = [&](std::size_t p) -> std::uint32_t {
+      return (static_cast<std::uint32_t>(bytes[p]) << 24) |
+             (static_cast<std::uint32_t>(bytes[p + 1]) << 16) |
+             (static_cast<std::uint32_t>(bytes[p + 2]) << 8) |
+             static_cast<std::uint32_t>(bytes[p + 3]);
+    };
+    auto readVarLen = [&](std::size_t& p, std::size_t end) -> std::uint32_t {
+      std::uint32_t val = 0;
+      while (p < end) {
+        const std::uint8_t b = bytes[p++];
+        val = (val << 7) | (b & 0x7F);
+        if ((b & 0x80) == 0) break;
+      }
+      return val;
+    };
+
+    std::uint32_t maxMidiTick = 0;
+    int ch10Notes = 0;
+    int melodicNotes = 0;
+    bool sawCc11Expr = false;
+    bool sawCc1Mod = false;
+    bool sawCc68Legato = false;
+    std::set<int> non10Programs;
+
+    std::size_t pos = 14;  // past MThd
+    while (pos + 8 <= bytes.size()) {
+      const std::uint32_t trkLen = be32(pos + 4);
+      const std::size_t trkEnd = std::min(bytes.size(), pos + 8 + trkLen);
+      std::size_t p = pos + 8;
+      std::uint32_t tick = 0;
+      std::uint8_t runningStatus = 0;
+      while (p < trkEnd) {
+        tick += readVarLen(p, trkEnd);
+        if (tick > maxMidiTick) maxMidiTick = tick;
+        if (p >= trkEnd) break;
+        std::uint8_t status = bytes[p];
+        if (status < 0x80) {
+          status = runningStatus;
+        } else {
+          ++p;
+          if (status < 0xF0) runningStatus = status;
+        }
+        if (status == 0xFF) {
+          if (p < trkEnd) ++p;  // meta type
+          const std::uint32_t len = readVarLen(p, trkEnd);
+          p += len;
+        } else if (status == 0xF0 || status == 0xF7) {
+          const std::uint32_t len = readVarLen(p, trkEnd);
+          p += len;
+        } else {
+          const std::uint8_t hi = status & 0xF0;
+          const std::uint8_t ch = status & 0x0F;
+          if (hi == 0xC0 || hi == 0xD0) {
+            const std::uint8_t d1 = p < trkEnd ? bytes[p++] : 0;
+            if (hi == 0xC0 && ch != 9) non10Programs.insert(d1);
+          } else {
+            const std::uint8_t d1 = p < trkEnd ? bytes[p++] : 0;
+            const std::uint8_t d2 = p < trkEnd ? bytes[p++] : 0;
+            if (hi == 0x90 && d2 > 0) {
+              if (ch == 9) ++ch10Notes;
+              else ++melodicNotes;
+            } else if (hi == 0xB0) {
+              if (d1 == 11) sawCc11Expr = true;
+              if (d1 == 1) sawCc1Mod = true;
+              if (d1 == 68) sawCc68Legato = true;
+            }
+          }
+        }
+      }
+      pos = trkEnd;
+    }
+
+    std::printf("  FF7 110 Fighting: maxMidiTick=%u (expanded=%u) ch10=%d melodic=%d\n",
+                maxMidiTick, expectedMaxTick, ch10Notes, melodicNotes);
+    check(maxMidiTick > 1000 && maxMidiTick + 48 >= expectedMaxTick,
+          "FF7 MIDI unrolls 0xC8/0xC9 loops to full expanded timeline length");
+    check(ch10Notes > 50, "FF7 MIDI sends drum hits to ch 10");
+    check(melodicNotes > 500, "FF7 MIDI preserves melodic notes");
+    check(non10Programs.count(73) == 1 && non10Programs.count(48) == 1,
+          "FF7 MIDI splits mixed drum+melodic tracks so flute (73) and strings (48) reach melodic channels");
+    check(sawCc11Expr, "FF7 MIDI emits CC 11 Expression (0xA8/0xA9)");
+    check(sawCc1Mod, "FF7 MIDI emits CC 1 Modulation (0xB5/0xB6)");
+    check(sawCc68Legato, "FF7 MIDI emits CC 68 Legato (0xCC/0xCD)");
+  }
+  fs::remove(tmpMidi);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -622,6 +896,7 @@ int main() {
     testTheSf2CarriesARealDrumBank();
     testClampedKeyIsReported();
     testDrumInstrumentExportsToChannelTen();
+    testFf7BattleThemeMidiAndSf2();
   } catch (const std::exception& e) {
     std::printf("THREW std::exception: %s\n", e.what());
     return 2;

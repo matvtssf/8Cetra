@@ -671,8 +671,9 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   // through the EXE header. That is an easy and expensive confusion, and the reload check below
   // caught it: the reloaded file reported a text size of 0x34462218.
   constexpr std::size_t kPsxExeHeaderSize = 0x800;
+  const bool haveExeOffset = edited.vma >= songExe.value.textVma;
   const std::size_t sequenceInExe =
-      kPsxExeHeaderSize + (edited.vma - songExe.value.textVma);
+      haveExeOffset ? kPsxExeHeaderSize + static_cast<std::size_t>(edited.vma - songExe.value.textVma) : 0;
 
   // The overlay: the bytes the model does not determine, taken from the source it was decoded from.
   // AN IMAGE-LESS MODEL IS LAID OUT BEFORE MEASURING IT: there is no source image for the overlay path, and
@@ -798,7 +799,8 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   }
   const bool rebuildsFromImage = wantSelfContained && chain.value.size() > 1;
   const bool fitsSourceProgram =
-      sequenceInExe <= song.exe.size() && encoded.value.size() <= song.exe.size() - sequenceInExe;
+      haveExeOffset && sequenceInExe <= song.exe.size() &&
+      encoded.value.size() <= song.exe.size() - sequenceInExe;
   // THE HOST'S OWN SONG ID TRAVELS WITH THE PATCH. The AKAO header's u16 at +4 is the song id the
   // FF7 driver loads its per-song config by (voice/channel setup for the song slot the host's boot
   // state plays), and the encoder writes the MODEL's id — 0 or 1 for an imported image-less model.
@@ -810,7 +812,7 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   std::uint8_t hostIdLo = 0;
   std::uint8_t hostIdHi = 0;
   bool haveHostId = false;
-  if (sequenceInExe + 6 <= song.exe.size() && song.exe[sequenceInExe] == 'A' &&
+  if (haveExeOffset && sequenceInExe + 6 <= song.exe.size() && song.exe[sequenceInExe] == 'A' &&
       song.exe[sequenceInExe + 1] == 'K' && song.exe[sequenceInExe + 2] == 'A' &&
       song.exe[sequenceInExe + 3] == 'O') {
     hostIdLo = song.exe[sequenceInExe + 4];

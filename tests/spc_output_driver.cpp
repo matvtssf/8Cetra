@@ -18,6 +18,8 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/psf/psf_file.h"
 
 #include <cmath>
 #include <cstdio>
@@ -75,6 +77,14 @@ std::size_t noteCount(const Sequence& sequence) {
   return n;
 }
 
+bool g_dumpAudit = false;
+
+void writeAuditFile(const std::string& name, const std::vector<std::uint8_t>& bytes) {
+  if (!g_dumpAudit) return;
+  std::ofstream out(name, std::ios::binary | std::ios::trunc);
+  if (out) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
 // One driver's whole round trip. `model` is what the app's importer produces, `basePath` the user's
 // unedited snapshot, `decode` the same importer called on the exported bytes.
 void roundTrip(const std::string& driverId, const Sequence& model, const fs::path& basePath,
@@ -102,6 +112,7 @@ void roundTrip(const std::string& driverId, const Sequence& model, const fs::pat
   auto written = driver->encode(request);
   check(written.ok(), driverId + " encode succeeds" + (written.ok() ? "" : ": " + written.error.detail));
   if (!written.ok()) return;
+  writeAuditFile("_audit_" + driverId + ".spc", written.value.bytes);
   check(written.value.form == akseq::driver::OutputForm::SpcSnapshot,
         driverId + " returns an SpcSnapshot form");
   check(written.value.bytes.size() == akseq::codec::snes::kSpcSnapshotSize,
@@ -125,10 +136,15 @@ void roundTrip(const std::string& driverId, const Sequence& model, const fs::pat
   const std::uint16_t expectedPc = driverId == "ff4" ? 0x1530
                                    : driverId == "ff5" ? 0x0DA8
                                    : driverId == "ff6" ? 0x0A3F
+                                   : driverId == "ct"  ? 0x0C08
                                                        : baseSnapshot.value.pc();
-  if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
+  if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6" || driverId == "ct") {
     check(snapshot.value.pc() == expectedPc,
           driverId + " resumes at its driver's start-song entry, not the base's mid-song PC");
+  } else if (driverId == "rd") {
+    check(snapshot.value.pc() != baseSnapshot.value.pc() &&
+              snapshot.value.pc() >= 0x0200 && snapshot.value.pc() < 0x2000,
+          driverId + " resumes in its driver start-song routine, not the base's mid-song PC");
   } else {
     check(snapshot.value.pc() == baseSnapshot.value.pc(),
           driverId + " keeps the base's PC (follows the unedited driver)");
@@ -160,8 +176,11 @@ void roundTrip(const std::string& driverId, const Sequence& model, const fs::pat
 
 }  // namespace
 
-int main() {
-  std::printf("spc_output_driver: the FF4/FF5/FF6 writers through the driver interface (docs/87)\n");
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--dump") g_dumpAudit = true;
+  }
+  std::printf("spc_output_driver: the FF4/FF5/FF6/CT/RD writers through the driver interface (docs/87)\n");
 
   const fs::path root(AKSEQ_SOURCE_DIR);
   const fs::path ff4Base = root / "FF4SNES" / "01 The Prelude.spc";
@@ -219,6 +238,90 @@ int main() {
                     }
                     return akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value);
                   });
+      }
+    }
+  }
+
+  // CT: V4-CT native output driver.
+  const fs::path ctBase = root / "CTSNES" / "101 Presentiment.spc";
+  if (fs::exists(ctBase)) {
+    const auto base = readFile(ctBase);
+    auto baseSnapshot = akseq::codec::snes::SpcSnapshot::fromBytes(base);
+    check(baseSnapshot.ok(), "CT fixture parses as a .spc");
+    if (baseSnapshot.ok()) {
+      auto model = akseq::codec::snes::decodeFf6SpcToFf7(baseSnapshot.value);
+      check(model.ok(), "CT snapshot decodes to a model");
+      if (model.ok()) {
+        roundTrip("ct", model.value, ctBase, base,
+                  [](std::span<const std::uint8_t> bytes) {
+                    auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+                    if (!snapshot.ok()) {
+                      return akseq::base::Result<Sequence>{Sequence{}, snapshot.error};
+                    }
+                    return akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value);
+                  });
+      }
+    }
+  }
+
+  // RD: V4-BSGAME native output driver.
+  const fs::path rdBase = root / "RDSNES" / "01 Summer Day.spc";
+  if (fs::exists(rdBase)) {
+    const auto base = readFile(rdBase);
+    auto baseSnapshot = akseq::codec::snes::SpcSnapshot::fromBytes(base);
+    check(baseSnapshot.ok(), "RD fixture parses as a .spc");
+    if (baseSnapshot.ok()) {
+      auto model = akseq::codec::snes::decodeFf6SpcToFf7(baseSnapshot.value);
+      check(model.ok(), "RD snapshot decodes to a model");
+      if (model.ok()) {
+        roundTrip("rd", model.value, rdBase, base,
+                  [](std::span<const std::uint8_t> bytes) {
+                    auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+                    if (!snapshot.ok()) {
+                      return akseq::base::Result<Sequence>{Sequence{}, snapshot.error};
+                    }
+                    return akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value);
+                  });
+      }
+    }
+  }
+
+  // PS1 -> SNES Convert: FF7 110 Fighting -> FF5 with transcodeSourceSamples = true.
+  const fs::path ff7Fight = root / "FF7PSF" / "110 Fighting.minipsf";
+  if (fs::exists(ff7Fight)) {
+    auto chain = akseq::psf::loadChain(ff7Fight);
+    check(chain.ok(), "FF7->FF5 transcode: loadChain(110 Fighting)");
+    if (chain.ok()) {
+      auto flat = akseq::psf::flatten(chain.value);
+      check(flat.ok(), "FF7->FF5 transcode: flatten(110 Fighting)");
+      if (flat.ok()) {
+        auto seqRes = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+        auto bankOpt = akseq::play::AkaoBank::find(flat.value.image);
+        check(seqRes.ok() && bankOpt.has_value(), "FF7->FF5 transcode: decode + bank 110 Fighting");
+        if (seqRes.ok() && bankOpt.has_value()) {
+          const OutputDriver* ff5Driver = akseq::driver::outputDriverById("ff5");
+          const auto ff5Bytes = readFile(ff5Base);
+          OutputRequest req;
+          req.sequence = &seqRes.value;
+          req.bank = &(*bankOpt);
+          req.driverBase = ff5Bytes;
+          req.sourceDriverId = "ff7";
+          req.transcodeSourceSamples = true;
+          req.title = "ff7-to-ff5";
+          auto res = ff5Driver->encode(req);
+          check(res.ok(), "FF7->FF5 transcode encode succeeds" +
+                             (res.ok() ? "" : ": " + res.error.detail));
+          if (res.ok()) {
+            writeAuditFile("_audit_ff7_to_ff5.spc", res.value.bytes);
+            auto snap = akseq::codec::snes::SpcSnapshot::fromBytes(res.value.bytes);
+            check(snap.ok(), "FF7->FF5 transcode produces valid .spc");
+            if (snap.ok()) {
+              auto reread = akseq::codec::snes::decodeFf5SpcToFf7(res.value.bytes);
+              check(reread.ok() && noteCount(reread.value) > 100,
+                    "FF7->FF5 transcode re-imports real note events");
+            }
+          }
+        }
       }
     }
   }

@@ -37,6 +37,7 @@
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/psf/psf_file.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1921,8 +1922,143 @@ void testQRetriggerImportMinimal() {
   checkEq(notes, 13, "the Q probe re-keys once per row at A3 (the interval == the row span)");
 }
 
+void testStereoPlanarSampleRoundTrip() {
+  using namespace akseq::codec::it;
+  Module mod;
+  mod.header.songName = "Stereo Planar";
+  mod.orders = {0};
+  Pattern pat;
+  pat.present = true;
+  pat.rows = 16;
+  mod.patterns.push_back(std::move(pat));
+
+  Sample s;
+  s.present = true;
+  s.name = "Stereo";
+  s.sixteenBit = true;
+  s.stereo = true;
+  s.channels = 2;
+  s.lengthFrames = 4;
+  s.c5Speed = 44100;
+  // Interleaved canonical PCM: [L0, R0, L1, R1, L2, R2, L3, R3]
+  s.pcm = {100, -100, 200, -200, 300, -300, 400, -400};
+  mod.samples.push_back(s);
+
+  auto bytes = writeItFile(mod);
+  check(bytes.ok(), "writeItFile(stereo sample) succeeds");
+  if (!bytes.ok()) return;
+
+  // Verify IMPS sample data on disk is planar (L0, L1, L2, L3, R0, R1, R2, R3).
+  const std::uint16_t ordNum = readU16(bytes.value, 0x20);
+  const std::uint32_t sampleHdrOff =
+      readU32(bytes.value, 0xC0 + ordNum);  // after OrdNum order bytes
+  const std::uint32_t dataPtr = readU32(bytes.value, sampleHdrOff + 0x48);
+  const std::array<std::int16_t, 8> expectedDisk = {100, 200, 300, 400, -100, -200, -300, -400};
+  bool diskPlanarOk = dataPtr + 16 <= bytes.value.size();
+  if (diskPlanarOk) {
+    for (std::size_t k = 0; k < 8; ++k) {
+      const auto raw = static_cast<std::int16_t>(readU16(bytes.value, dataPtr + k * 2));
+      if (raw != expectedDisk[k]) diskPlanarOk = false;
+    }
+  }
+  check(diskPlanarOk, "stereo 16-bit IT sample data on disk is planar [all L][all R] per ITTECH.TXT");
+
+#if AKSEQ_IT_PARSER_READY
+  auto parsed = readItFile(bytes.value);
+  check(parsed.ok() && parsed.value.samples.size() == 1, "readItFile(stereo sample) succeeds");
+  if (parsed.ok() && !parsed.value.samples.empty()) {
+    check(parsed.value.samples[0].stereo && parsed.value.samples[0].channels == 2,
+          "re-parsed stereo sample keeps stereo=true, channels=2");
+    check(parsed.value.samples[0].pcm == s.pcm,
+          "re-parsed stereo PCM matches original interleaved [L0,R0,...] samples identically");
+  }
+#endif
+}
+
+void testFf7BattleThemeItExport() {
+#if AKSEQ_IT_PARSER_READY && defined(AKSEQ_FF7PSF_DIR) && defined(AKSEQ_SOURCE_DIR)
+  namespace fs = std::filesystem;
+  const fs::path minipsfPath = fs::path(AKSEQ_FF7PSF_DIR) / "110 Fighting.minipsf";
+  const fs::path jsonPath = fs::path(AKSEQ_SOURCE_DIR) / "library" / "banks" / "ff7.instruments.json";
+  if (!fs::exists(minipsfPath) || !fs::exists(jsonPath)) {
+    std::printf("  ff7 battle theme IT test skipped (fixture missing)\n");
+    return;
+  }
+
+  auto chain = akseq::psf::loadChain(minipsfPath);
+  check(chain.ok(), "IT FF7: loadChain(110 Fighting.minipsf)");
+  if (!chain.ok()) return;
+  auto flat = akseq::psf::flatten(chain.value);
+  check(flat.ok(), "IT FF7: flatten(110 Fighting.minipsf)");
+  if (!flat.ok()) return;
+  auto decoded = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+  check(decoded.ok(), "IT FF7: decode(110 Fighting)");
+  if (!decoded.ok()) return;
+  auto bankOpt = akseq::play::AkaoBank::find(flat.value.image);
+  check(bankOpt.has_value(), "IT FF7: AkaoBank::find(110 Fighting)");
+  if (!bankOpt.has_value()) return;
+
+  const auto& seq = decoded.value;
+  const auto& bank = *bankOpt;
+
+  akseq::config::InstrumentNames emptyNames;
+  auto model = akseq::config::modelFromBank(bank.articulations.size(), emptyNames);
+  {
+    std::ifstream in(jsonPath, std::ios::binary);
+    const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string jsonErr;
+    check(akseq::config::loadInstrumentJson(jsonText, model, &jsonErr), "IT FF7: load ff7.instruments.json");
+  }
+
+  akseq::codec::it::WriteOptions writeOptions;
+  writeOptions.songName = "FF7 Fighting";
+  akseq::codec::it::ExportReport report;
+  auto bytes = akseq::codec::it::exportItFile(seq, bank, &model, nullptr, writeOptions, &report);
+  check(bytes.ok(), "IT FF7: exportItFile succeeds: " + bytes.error.detail);
+  if (!bytes.ok()) return;
+
+  check(bytes.value.size() > 50000, "IT FF7: exported IT module is non-trivial");
+  check(report.patternCount > 0 && report.orderCount > 0, "IT FF7: report has patterns and orders");
+  check(report.instrumentCount > 0 && report.sampleCount > 0, "IT FF7: report has instruments and samples");
+  check(report.noteCells > 500, "IT FF7: exported IT preserves real battle-theme notes");
+
+  auto parsed = akseq::codec::it::readItFile(bytes.value);
+  check(parsed.ok(), "IT FF7: readItFile round-trips exported bytes");
+  if (!parsed.ok()) return;
+  checkEq(static_cast<int>(parsed.value.samples.size()), report.sampleCount,
+          "IT FF7: sample count survives readItFile");
+  checkEq(static_cast<int>(parsed.value.instruments.size()), report.instrumentCount,
+          "IT FF7: instrument count survives readItFile");
+  checkEq(static_cast<int>(parsed.value.patterns.size()), report.patternCount,
+          "IT FF7: pattern count survives readItFile");
+
+  bool allSamplesNonEmpty = true;
+  for (const auto& smp : parsed.value.samples) {
+    if (!smp.present || smp.lengthFrames == 0 || smp.pcm.empty()) allSamplesNonEmpty = false;
+  }
+  check(allSamplesNonEmpty, "IT FF7: every exported IT sample decodes to non-empty PCM");
+
+  auto reimported = akseq::codec::it::importIt(parsed.value);
+  check(reimported.ok(), "IT FF7: importIt succeeds on exported FF7 module");
+  if (reimported.ok()) {
+    int reNotes = 0;
+    for (const auto& tr : reimported.value.sequence.tracks) {
+      for (const auto& ev : tr.events) {
+        if (ev.category == Category::Note) ++reNotes;
+      }
+    }
+    check(reNotes > 500, "IT FF7: re-imported sequence retains real note events");
+  }
+  std::printf("  FF7 110 Fighting -> IT: %u bytes, %d pats, %d ords, %d insts, %d smps, %lld notes\n",
+              static_cast<unsigned>(bytes.value.size()), report.patternCount, report.orderCount,
+              report.instrumentCount, report.sampleCount, static_cast<long long>(report.noteCells));
+#endif
+}
+
 int main() {
   checkTuningLaws();
+  testStereoPlanarSampleRoundTrip();
+  testFf7BattleThemeItExport();
   testQRetriggerImportMinimal();
   testDrumKitNotesUseTheKitRecords();
   testTiedNoteUnderVolumeSlideKeepsItsLength();

@@ -4,11 +4,16 @@
 #include "akseq/sf2/sf2_export.h"
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace akseq::sf2 {
@@ -151,6 +156,47 @@ DecodedSample decodeArticulation(const play::AkaoBank& bank, std::size_t index, 
   return res;
 }
 
+std::int16_t secondsToSf2Timecents(double seconds) {
+  const double clamped = std::clamp(seconds, 0.001, 100.0);
+  const long tc = std::lround(1200.0 * std::log2(clamped));
+  return static_cast<std::int16_t>(std::clamp(tc, -12000L, 8000L));
+}
+
+void appendEnvelopeGenerators(std::vector<std::pair<std::uint16_t, std::uint16_t>>& gens,
+                              const akseq::play::AkaoArticulation& art) {
+  const auto env = akseq::play::measurePsxEnvelope(art.adsr);
+  if (!env.attackHolds && env.attackSeconds > 0.002) {
+    gens.emplace_back(std::uint16_t{34}, static_cast<std::uint16_t>(secondsToSf2Timecents(env.attackSeconds)));
+  }
+  if (env.decaySeconds > 0.002 && env.sustainLevel < 0.99) {
+    gens.emplace_back(std::uint16_t{36}, static_cast<std::uint16_t>(secondsToSf2Timecents(env.decaySeconds)));
+    const double level = std::max(env.sustainLevel, 1e-5);
+    const long attenCb = std::lround(-200.0 * std::log10(level));
+    gens.emplace_back(std::uint16_t{37}, static_cast<std::uint16_t>(std::clamp(attenCb, 0L, 1000L)));
+  }
+  const double relSec = env.releaseHolds ? 5.0 : std::max(env.releaseSeconds, 0.015);
+  gens.emplace_back(std::uint16_t{38}, static_cast<std::uint16_t>(secondsToSf2Timecents(relSec)));
+}
+
+void appendTuningGenerators(std::vector<std::pair<std::uint16_t, std::uint16_t>>& gens,
+                            int rootKey, int totalFineTuneCents) {
+  const int clampedRoot = std::clamp(rootKey, 0, 127);
+  gens.emplace_back(std::uint16_t{58}, static_cast<std::uint16_t>(clampedRoot));  // overridingRootKey
+  int coarse = totalFineTuneCents / 100;
+  int fine = totalFineTuneCents % 100;
+  if (fine > 50) {
+    fine -= 100;
+    ++coarse;
+  } else if (fine < -50) {
+    fine += 100;
+    --coarse;
+  }
+  if (coarse != 0) {
+    gens.emplace_back(std::uint16_t{51}, static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp(coarse, -120, 120))));
+  }
+  gens.emplace_back(std::uint16_t{52}, static_cast<std::uint16_t>(static_cast<std::int16_t>(fine)));  // fineTune
+}
+
 }  // namespace
 
 bool exportSf2(const std::string& path,
@@ -169,6 +215,10 @@ bool exportSf2(const std::string& path,
   }
 
   const std::size_t artCount = bank.articulationCount();
+  if (artCount == 0) {
+    if (error) *error = "Cannot export SF2: bank has no articulations";
+    return false;
+  }
   std::vector<DecodedSample> samples;
   samples.reserve(artCount);
 
@@ -225,6 +275,11 @@ bool exportSf2(const std::string& path,
   }
 
   writeChunk(sdtaBody, "smpl", smplChunk);
+  // Some SF2 2.04 loaders (e.g. Sonar / VSTSynthFont) require the sm24 sub-chunk to be present.
+  // Per SF2 2.04 §7.2, ckSize is exactly half of smpl's ckSize (1 byte per 16-bit sample);
+  // writeChunk appends the RIFF even-byte pad automatically when odd.
+  std::vector<std::uint8_t> sm24Chunk(smplChunk.size() / 2, 0);
+  writeChunk(sdtaBody, "sm24", sm24Chunk);
 
   // 3. Build pdta list
   std::vector<std::uint8_t> pdtaBody;
@@ -240,11 +295,11 @@ bool exportSf2(const std::string& path,
       writeU32LE(shdrChunk, b.endWord);
       writeU32LE(shdrChunk, b.startLoopWord);
       writeU32LE(shdrChunk, b.endLoopWord);
-      writeU32LE(shdrChunk, 44100);                         // dwSampleRate
-      shdrChunk.push_back(static_cast<std::uint8_t>(s.unityKey));  // byOriginalPitch
-      shdrChunk.push_back(static_cast<std::uint8_t>(s.fineTuneCents));  // chPitchCorrection
-      writeU16LE(shdrChunk, 0);                             // wSampleLink
-      writeU16LE(shdrChunk, 1);                             // sfSampleType: monoSample (1)
+      writeU32LE(shdrChunk, 44100);  // dwSampleRate
+      shdrChunk.push_back(static_cast<std::uint8_t>(std::clamp(s.unityKey, 0, 127)));  // byOriginalPitch
+      shdrChunk.push_back(0);  // chPitchCorrection (tuning carried in igen coarseTune/fineTune, no 2x detune)
+      writeU16LE(shdrChunk, 0);  // wSampleLink
+      writeU16LE(shdrChunk, 1);  // sfSampleType: monoSample (1)
     }
     // Terminal sample EOS
     writeFixedString(shdrChunk, "EOS", 20);
@@ -255,69 +310,70 @@ bool exportSf2(const std::string& path,
     std::vector<std::uint8_t> ibagChunk;
     std::vector<std::uint8_t> imodChunk;  // terminal only
     std::vector<std::uint8_t> igenChunk;
+    std::size_t ibagCount = 0;
+    std::size_t igenCount = 0;
+
+    auto emitInstrumentZone = [&](const std::string& name, std::size_t sampleIdx, int rootKey,
+                                  int fineTuneCents, bool loopRepeat) {
+      writeFixedString(instChunk, name, 20);
+      writeU16LE(instChunk, static_cast<std::uint16_t>(ibagCount));  // wInstBagNdx
+      writeU16LE(ibagChunk, static_cast<std::uint16_t>(igenCount));  // wInstGenNdx
+      writeU16LE(ibagChunk, 0);                                      // wInstModNdx
+
+      std::vector<std::pair<std::uint16_t, std::uint16_t>> gens;
+      appendEnvelopeGenerators(gens, bank.articulations[sampleIdx]);
+      appendTuningGenerators(gens, rootKey, fineTuneCents);
+      gens.emplace_back(std::uint16_t{54}, static_cast<std::uint16_t>(loopRepeat ? 1 : 0));  // sampleModes
+      gens.emplace_back(std::uint16_t{53}, static_cast<std::uint16_t>(sampleIdx));           // sampleID (must be last)
+      for (const auto& [op, val] : gens) {
+        writeU16LE(igenChunk, op);
+        writeU16LE(igenChunk, val);
+      }
+      ++ibagCount;
+      igenCount += gens.size();
+    };
 
     // MELODIC INSTRUMENTS FIRST, then the drum zones. The `phdr`/`pbag`/`inst`/`ibag` index fields must be
     // MONOTONICALLY NON-DECREASING, and the old order wrote drums before the melodic entries while their
     // bag indices already pointed past the melodic ones (audit finding: a strict reader rejects the file).
     for (std::size_t i = 0; i < samples.size(); ++i) {
       const auto& s = samples[i];
-
-      // inst
-      writeFixedString(instChunk, s.name, 20);
-      writeU16LE(instChunk, static_cast<std::uint16_t>(i));  // wInstBagNdx
-
-      // ibag
-      writeU16LE(ibagChunk, static_cast<std::uint16_t>(i * 4));  // wInstGenNdx
-      writeU16LE(ibagChunk, 0);                                  // wInstModNdx
-
-      // igen (4 generators per instrument zone)
-      // 1. overridingRootKey (58 — 43 is keyRange, audit finding)
-      writeU16LE(igenChunk, 58);
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
-      // 2. fineTune (52)
-      writeU16LE(igenChunk, 52);
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.fineTuneCents));
-      // 3. sampleModes (54)
-      writeU16LE(igenChunk, 54);
-      writeU16LE(igenChunk, s.loopRepeat ? 1 : 0);
-      // 4. sampleID (53)
-      writeU16LE(igenChunk, 53);
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(i));
+      emitInstrumentZone(s.name, i, s.unityKey, s.fineTuneCents, s.loopRepeat);
     }
 
     // THE DRUM ZONES, AFTER the melodic instruments: each drum row gets one instrument zone whose sample is
-    // the row's own first assigned sample, and its index continues the melodic indices (so wInstBagNdx is
+    // the row's own assigned sample, and its index continues the melodic indices (so wInstBagNdx is
     // monotonic). Key range on the drum zones is carried by the PRESET zone, not by these generators.
-    std::vector<std::pair<int, std::uint16_t>> drumZones;  // (gm note, instrument index)
+    // Colliding drum notes (multiple programs assigned to the same GM drum note) are placed into
+    // sequential presets in bank 128 (`kitPreset = 0, 1, 2...`) so they never layer simultaneously.
+    struct DrumZoneEntry {
+      int note = 0;
+      int kitPreset = 0;
+      std::uint16_t instIndex = 0;
+    };
+    std::vector<DrumZoneEntry> drumZones;
+    std::map<int, int> drumNoteOccurrences;
     for (const config::Instrument& instrument : model.instruments) {
       if (instrument.kind != config::InstrumentKind::Drum) continue;
-      if (instrument.samples.empty()) continue;
       const std::size_t sampleIndex =
-          static_cast<std::size_t>(instrument.samples.front()) % samples.size();
+          !instrument.samples.empty()
+              ? (static_cast<std::size_t>(instrument.samples.front()) % samples.size())
+              : (bank.articulationForProgram(instrument.program) % samples.size());
       const int note = model.drumNoteForProgram(instrument.program);
       if (note < kSf2DrumNoteFirst || note > kSf2DrumNoteLast) continue;
-      const std::uint16_t index = static_cast<std::uint16_t>(samples.size() + drumZones.size());
-      writeFixedString(instChunk, instrument.name, 20);
-      writeU16LE(instChunk, index);  // wInstBagNdx
-      // ibag: generator index in PAIRS, because every generator below is a two-word entry.
-      writeU16LE(ibagChunk, static_cast<std::uint16_t>(index * 4));
-      writeU16LE(ibagChunk, 0);  // wInstModNdx
+      const int kitPreset = drumNoteOccurrences[note]++;
+      const std::uint16_t index = static_cast<std::uint16_t>(ibagCount);
       const auto& s = samples[sampleIndex];
-      writeU16LE(igenChunk, 58);  // overridingRootKey (43 is keyRange)
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
-      writeU16LE(igenChunk, 52);  // fineTune
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.fineTuneCents));
-      writeU16LE(igenChunk, 54);  // sampleModes
-      writeU16LE(igenChunk, s.loopRepeat ? 1 : 0);
-      writeU16LE(igenChunk, 53);  // sampleID
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(sampleIndex));
-      drumZones.emplace_back(note, index);
+      const auto& art = bank.articulations[sampleIndex];
+      const int rootKey = art.drumUnityKey >= 0 ? note + (s.unityKey - art.drumUnityKey) : note;
+      emitInstrumentZone(instrument.name, sampleIndex, rootKey, s.fineTuneCents, s.loopRepeat);
+      drumZones.push_back(DrumZoneEntry{note, kitPreset, index});
     }
     // Terminal inst
     writeFixedString(instChunk, "EOI", 20);
-    writeU16LE(instChunk, static_cast<std::uint16_t>(samples.size() + drumZones.size()));
+    writeU16LE(instChunk, static_cast<std::uint16_t>(ibagCount));
     // Terminal ibag
-    writeU16LE(ibagChunk, static_cast<std::uint16_t>((samples.size() + drumZones.size()) * 4));
+    writeU16LE(ibagChunk, static_cast<std::uint16_t>(igenCount));
     writeU16LE(ibagChunk, 0);
     // Terminal imod
     for (int k = 0; k < 10; ++k) imodChunk.push_back(0);
@@ -335,22 +391,49 @@ bool exportSf2(const std::string& path,
     std::size_t pgenCount = 0;  // total preset generators (two-word entries) written so far
     const std::size_t maxProg = std::min<std::size_t>(128, std::max(model.instruments.size(), artCount));
 
+    struct MelodicPresetEntry {
+      int bank = 0;
+      int patch = 0;
+      std::size_t instIndex = 0;
+      std::string name;
+      bool explicitGm = false;
+    };
+    std::vector<MelodicPresetEntry> candidates;
     for (std::size_t p = 0; p < maxProg; ++p) {
       const auto* inst = model.instrumentForProgram(static_cast<int>(p));
-      int patch = inst && inst->generalMidiPatch >= 0 ? inst->generalMidiPatch : static_cast<int>(p);
-      int bankNum = inst ? inst->generalMidiBank : 0;
-      std::string presetName = model.labelForProgram(static_cast<int>(p));
-
-      // Link to instrument matching assigned sample or program index
-      int instIndex = static_cast<int>(p % samples.size());
+      if (inst && inst->kind == config::InstrumentKind::Drum) continue;
+      const bool explicitGm = inst && inst->generalMidiPatch >= 0 && inst->generalMidiPatch <= 127;
+      const int patch = explicitGm ? inst->generalMidiPatch : static_cast<int>(p);
+      const int bankNum = inst ? std::clamp(inst->generalMidiBank, 0, 127) : 0;
+      std::size_t instIndex = bank.articulationForProgram(static_cast<std::int32_t>(p)) % samples.size();
       if (inst && !inst->samples.empty()) {
-        instIndex = inst->samples.front() % static_cast<int>(samples.size());
+        instIndex = static_cast<std::size_t>(inst->samples.front()) % samples.size();
       }
+      candidates.push_back(MelodicPresetEntry{
+          bankNum, patch, instIndex, model.labelForProgram(static_cast<int>(p)), explicitGm});
+    }
 
+    // Reserve explicit GM mappings first so unmapped fallback slots (-1) never collide with them.
+    std::set<std::pair<int, int>> usedPresets;
+    std::vector<MelodicPresetEntry> melodicPresets;
+    for (const auto& entry : candidates) {
+      if (!entry.explicitGm) continue;
+      if (usedPresets.insert({entry.bank, entry.patch}).second) {
+        melodicPresets.push_back(entry);
+      }
+    }
+    for (const auto& entry : candidates) {
+      if (entry.explicitGm) continue;
+      if (usedPresets.insert({entry.bank, entry.patch}).second) {
+        melodicPresets.push_back(entry);
+      }
+    }
+
+    for (const auto& entry : melodicPresets) {
       // phdr: wPresetBagNdx is the index of this preset's FIRST pbag zone.
-      writeFixedString(phdrChunk, presetName, 20);
-      writeU16LE(phdrChunk, static_cast<std::uint16_t>(patch));
-      writeU16LE(phdrChunk, static_cast<std::uint16_t>(bankNum));
+      writeFixedString(phdrChunk, entry.name, 20);
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(entry.patch));
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(entry.bank));
       writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
       writeU32LE(phdrChunk, 0);  // dwLibrary
       writeU32LE(phdrChunk, 0);  // dwGenre
@@ -360,24 +443,28 @@ bool exportSf2(const std::string& path,
       writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));  // wGenNdx
       writeU16LE(pbagChunk, 0);                                      // wModNdx
       writeU16LE(pgenChunk, 41);  // instrument
-      writeU16LE(pgenChunk, static_cast<std::uint16_t>(instIndex));
+      writeU16LE(pgenChunk, static_cast<std::uint16_t>(entry.instIndex));
       ++pbagCount;
       ++pgenCount;
     }
 
-    // THE DRUM PRESET, ON BANK 128 (audit finding: this used to be one phdr PER PIECE, which is not a
-    // SoundFont — a preset header names one preset, and that preset's zones do the key split). ONE "Drum
-    // Kit" preset now owns one pbag zone per kit piece, each zone carrying keyRange + instrument. The
-    // terminal records use the exact pbag/pgen counts, not the preset count.
-    if (!drumZones.empty()) {
-      writeFixedString(phdrChunk, "Drum Kit", 20);
-      writeU16LE(phdrChunk, 0);             // wPreset: program 0
+    // THE DRUM PRESETS, ON BANK 128: preset 0 ("Drum Kit") holds the primary drum for each GM key,
+    // and preset 1, 2... hold any additional drum instruments assigned to the same GM key.
+    std::map<int, std::vector<std::pair<int, std::uint16_t>>> kitsByPreset;
+    for (const auto& dz : drumZones) {
+      kitsByPreset[dz.kitPreset].emplace_back(dz.note, dz.instIndex);
+    }
+    for (const auto& [kitPreset, zones] : kitsByPreset) {
+      const std::string kitName =
+          kitPreset == 0 ? std::string("Drum Kit") : ("Drum Kit " + std::to_string(kitPreset + 1));
+      writeFixedString(phdrChunk, kitName, 20);
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(kitPreset));
       writeU16LE(phdrChunk, kSf2DrumBank);  // wBank 128: percussion
       writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
       writeU32LE(phdrChunk, 0);  // dwLibrary
       writeU32LE(phdrChunk, 0);  // dwGenre
       writeU32LE(phdrChunk, 0);  // dwMorphology
-      for (const auto& [note, instrumentIndex] : drumZones) {
+      for (const auto& [note, instrumentIndex] : zones) {
         writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));  // wGenNdx
         writeU16LE(pbagChunk, 0);                                      // wModNdx
         writeU16LE(pgenChunk, 43);  // keyRange: this zone answers ONE note

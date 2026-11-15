@@ -3537,17 +3537,19 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
     writeInstrumentHeader(out, (*instruments)[i], static_cast<int>(sampleCount));
   }
 
-  // ---- sample data (signed 16-bit little-endian, interleaved when stereo) ----
+  // ---- sample data (signed 16-bit little-endian; stereo is PLANAR: all L frames then all R frames per ITTECH.TXT) ----
   for (std::size_t i = 0; i < samples.size(); ++i) {
     const Sample& source = module.samples[samples[i].sourceIndex];
     if (!samples[i].present) continue;
     const int channels = samples[i].stereo ? 2 : 1;
-    const std::size_t values = static_cast<std::size_t>(samples[i].lengthFrames) *
-                               static_cast<std::size_t>(channels);
-    for (std::size_t v = 0; v < values; ++v) {
-      const std::int16_t value = v < source.pcm.size() ? source.pcm[v] : 0;
-      out.u8(static_cast<std::uint32_t>(static_cast<std::uint16_t>(value) & 0xFF));
-      out.u8(static_cast<std::uint32_t>((static_cast<std::uint16_t>(value) >> 8) & 0xFF));
+    const std::size_t frames = static_cast<std::size_t>(samples[i].lengthFrames);
+    for (int ch = 0; ch < channels; ++ch) {
+      for (std::size_t f = 0; f < frames; ++f) {
+        const std::size_t idx = f * static_cast<std::size_t>(channels) + static_cast<std::size_t>(ch);
+        const std::int16_t value = idx < source.pcm.size() ? source.pcm[idx] : 0;
+        out.u8(static_cast<std::uint32_t>(static_cast<std::uint16_t>(value) & 0xFF));
+        out.u8(static_cast<std::uint32_t>((static_cast<std::uint16_t>(value) >> 8) & 0xFF));
+      }
     }
   }
 

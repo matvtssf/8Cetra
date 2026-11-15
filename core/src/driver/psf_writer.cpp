@@ -125,25 +125,35 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
     zonedSequence = play::bakeNoiseKeyZonesIntoSequence(*effective.sequence, *effective.bank, &fitLines);
     effective.sequence = &zonedSequence;
   }
-  if (request.driver->id() == "ff9" && effective.bank != nullptr) {
+  const std::string_view drvId = request.driver->id();
+  if ((drvId == "ff9" || drvId == "ff8") && effective.bank != nullptr) {
     const play::AkaoBank& sourceBank = *effective.bank;
-    std::size_t budget = play::kFf9UsableSampleBudgetBytes;
+    constexpr std::size_t kFf8UsableSampleBudgetBytes = 320u * 1024u;
+    constexpr std::size_t kFf8MaxSongArticulations = 64u;
+    constexpr std::size_t kFf9MaxSongArticulations = 256u;
+    std::size_t budget =
+        drvId == "ff8" ? kFf8UsableSampleBudgetBytes : play::kFf9UsableSampleBudgetBytes;
+    const std::size_t maxArts =
+        drvId == "ff8" ? kFf8MaxSongArticulations : kFf9MaxSongArticulations;
     if (!sourceBank.streamedSamples.empty()) {
       const play::StreamedSampleExportPlan plan = play::buildStreamedSampleExportPlan(
           sourceBank, play::StreamedSampleExportTarget::PlayStation1);
       budget = plan.cost.addedSampleBytes >= budget ? 0 : budget - plan.cost.addedSampleBytes;
       if (plan.cost.addedSampleBytes > 0) {
         fitLines.push_back("bank fit: reserved " + std::to_string(plan.cost.addedSampleBytes) +
-                           " B of the " + std::to_string(play::kFf9UsableSampleBudgetBytes) +
-                           "-byte ff9 profile for the target-aware streamed sample");
+                           " B of the " +
+                           std::to_string(drvId == "ff8" ? kFf8UsableSampleBudgetBytes
+                                                         : play::kFf9UsableSampleBudgetBytes) +
+                           "-byte " + std::string(drvId) +
+                           " profile for the target-aware streamed sample");
       }
     }
-    if (sourceBank.samples.size() > budget) {
+    if (sourceBank.samples.size() > budget || sourceBank.articulations.size() > maxArts) {
       play::BankFitReport fit;
       fittedBank = play::fitBankToSampleBudget(sourceBank, *effective.sequence, budget, &fit);
       effective.bank = &fittedBank;
       fitLines.insert(fitLines.begin(), fit.diagnostics.begin(), fit.diagnostics.end());
-      if (!fit.fits()) {
+      if (!fit.fits() || fittedBank.articulations.size() > maxArts) {
         // A FIT THAT STILL DOES NOT FIT MUST FAIL THE EXPORT, not hand the user a file the target cannot
         // load -- the same precedent as the PS1->SNES transcode ("a transcode that cannot be done FAILS
         // the export with its reason"). The ledger lines and the size that blocks it travel with the
@@ -151,12 +161,13 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
         PsfWriteResult refused;
         refused.report.diagnostics = fitLines;
         const std::string reason =
-            "ff9 bank fit: this song's samples cannot fit the target's " + std::to_string(budget) +
-            "-byte usable sample profile: the fitted bank still needs " +
-            std::to_string(fit.sampleBytesAfter) + " B (largest surviving sample " +
-            std::to_string(fit.largestKeptSampleBytes) + " B) even after keeping " +
-            std::to_string(fit.artsAfter) +
-            " articulation(s); the export was NOT written because it could not load on the target";
+            std::string(drvId) + " bank fit: this song's samples cannot fit the target's " +
+            std::to_string(budget) + "-byte / " + std::to_string(maxArts) +
+            "-art usable profile: the fitted bank still needs " +
+            std::to_string(fit.sampleBytesAfter) + " B and " +
+            std::to_string(fittedBank.articulations.size()) +
+            " articulation(s) (largest kept " + std::to_string(fit.largestKeptSampleBytes) +
+            " B); the export was NOT written because it could not load on the target";
         refused.report.diagnostics.push_back(reason);
         return Result<PsfWriteResult>{std::move(refused),
                                       Error{Code::UnsupportedValue, reason}};
