@@ -3153,7 +3153,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; " +
                               std::to_string(engine->voiceCapacity()) +
-                              "-voice software pool, envelopes approximated, AX AUX room stand-in (named), "
+                              "-voice software pool, envelopes approximated, AX AUX delay stand-in (named), "
                               "per-track AUX send";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
