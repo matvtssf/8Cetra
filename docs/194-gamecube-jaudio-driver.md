@@ -913,3 +913,47 @@ Two increments are still needed before the WW sequences can sound, and both are 
   archive would therefore need that mapping before it could pick the right bank per song.
 
 Neither is claimed as supported. The `.bms` open route above is the part that works today, for v2 trees.
+
+
+---
+
+## 194.13 GC/Wii reverb: the clean-room plan and the mh3-wii reference (2026-11-14)
+
+The user asked for GameCube/Wii reverb support and supplied a reference to read:
+**https://github.com/Grarak/mh3-wii/blob/main/docs/optimizations/system/native-audio.md** (Grarak's
+`mh3-wii`, the native-audio page). What that page documents, and what it does not:
+
+- It describes the **AX layering**: the game's own sound engine called from an `AXRegisterCallback` frame
+  (about every 3 ms), the SDK's MIX/SEQ/SYN, **AX** keeping a parameter block per voice (`AXPB`) in main
+  memory and sending a command list to the **DSP** every frame, and the DSP microcode decoding ADPCM/PCM,
+  resampling, applying envelopes/filters, **mixing the main and AUX buses and running aux effects**, with the
+  result reaching the audio interface at **32 kHz**.
+- The **aux reverb is an effect run by the mixer/microcode, with the game supplying its parameters at
+  runtime**. The page describes the port's own `AXFX ReverbHi` implementation and its approximations; it does
+  not publish a game's reverb preset, and none of it is in the `.baa`/`.brsar`/sequence data this importer
+  reads (see §194.11: kakariko projects 0 reverb-send events; the Wii Shop's `SEQ_4` and its RBNK carry no FX
+  send either).
+
+**Clean-room rule.** 8Cetra's GameCube/Wii audio path is a clean-room implementation. The mh3-wii page is
+read as a **behavioural description only**: no decompiled game code, no port code and no machine-code
+decompilation from that project or from any game is copied, linked or transcribed into 8Cetra. That
+statement is also in the About dialog's Acknowledgements (both locales) and must stay there; if any future
+change copies code from such a source, the About text and the file provenance comments must say so
+explicitly.
+
+**Plan (the increment this section starts).**
+
+1. **The AUX bus in `GcDspRenderer`.** A per-voice send into a send bus, then a return added to the dry mix;
+   a track's send level comes from the source where the source states one (`HubLevelParam::ReverbSend`), and
+   a named default otherwise. The bus is the part the mh3-wii page confirms AX and the DSP provide.
+2. **The room itself, clean-room and named.** A reverb effect written from the published behaviour (a
+   feedback-delay network with pre-delay, damping and a wet/dry mix), with its parameters either fitted to a
+   measured reference recording or left as a documented stand-in until the game's own values are measurable.
+   It is named "AX AUX room (clean-room stand-in)" in the engine report and Song Info, never presented as the
+   game's reverb.
+3. **The honest limits stay visible.** The game's runtime reverb parameters are not in the archive, so the
+   feature is an approximation by construction; the Song Info/engine report must say so, exactly as the dry
+   renderer did before.
+
+The implementation itself follows in a later increment; this section records the reference, the clean-room
+rule and the plan.
