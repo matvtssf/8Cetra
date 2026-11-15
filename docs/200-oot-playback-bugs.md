@@ -276,6 +276,34 @@ The next step is the envelope chooser's saturation policy for `hang` rows (the h
 decreasing-sustain fade ramp both exist, but neither is taken when the wanted decay is long and the hold level is
 high). Recorded with its numbers rather than guessed at.
 
+### 200.5.1 The harp passage, localised (2026-11-15)
+
+A/B against the oracle's own render of 40 Great Fairy's Fountain (L+R envelope, 100 ms windows, first 2 s):
+
+| window | 0.0-0.1 | 0.1-0.2 | 0.5-0.6 | 0.6-0.7 | 0.7-0.8 | 0.8-0.9 | 0.9-1.0 |
+|---|---|---|---|---|---|---|---|
+| ours (L+R) | -25.3 | -25.0 | -25.0 | **-32.5** | **-33.4** | **-35.5** | **-32.1** |
+| oracle | -25.6 | -22.4 | -20.9 | -23.0 | -25.4 | -27.3 | -23.1 |
+
+The first 100 ms match to 0.3 dB and then ours falls 2.6-4.9 dB behind, with a **9-10 dB hole at 0.6-1.0 s** - so it is
+not "the intro is missing", it is one passage where our notes are weak.
+
+Ruled OUT by measurement this round:
+
+* **dropped notes**: the plan is dense across the hole - track 0 at t=0.583/0.833, track 1 at 0.562/0.812, track 3
+  at 0.542/0.792, track 4 at 0.521/0.771, i.e. a note every ~25 ms of musical time, no gap (the new env-gated
+  `AKSEQ_N64_NOTE_DUMP` dump in `n64_oot_bugs` prints this);
+* **velocity**: every note in the passage carries velocity 1.000 in the plan, so the velocity bake is not quieting
+  them;
+* **pan**: L and R in the hole are both about -35 dB, so the energy is not being moved to one side;
+* **note gates**: the notes there are 24 ticks (0.25 s) - the spacing exactly - and the import's gate report rounds
+  *up*, never down.
+
+So the remaining suspects are the SAMPLE/ENVELOPE those specific pitches resolve to: the hole is on pitches 43-46
+while the passage that matches (t=0.0-0.3) is on 31-41, which is the shape of a key-split instrument resolving the
+upper range to a different (quieter) sample, or of the converted ADSR decaying over the note's 0.25 s where the
+source rings. The next measurement is per-pitch: render one note at 37 and one at 46 through the same articulation
+and compare their envelopes - and if they differ, dump the bank's key-split resolution for this font.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

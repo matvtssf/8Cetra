@@ -264,6 +264,37 @@ void runMissingIntros(const Fixture& fixture) {
 // the engine dropping them. This section renders the song through the same `play::Player` + bank the shipped
 // session uses and prints the level of each 100 ms window over the first two seconds: an intro that is not
 // sounded shows up as silence/very low level where the reference is already loud.
+// A one-off dump of the plan's notes in a time window, for the "harp goes quiet" measurement (docs/200 §200.5):
+// a hole in this list where the reference has sound is a DROPPED note, not a quiet one.
+void dumpPlannedNotes(const Fixture& fixture, int sequenceIndex, const char* title, double fromSeconds,
+                      double toSeconds) {
+  const std::string only = environmentText("AKSEQ_N64_NOTE_DUMP");
+  if (only.empty() || only != std::to_string(sequenceIndex)) return;
+  n64::N64ImportOptions options;
+  options.sequenceIndex = sequenceIndex;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+  if (!imported.ok()) return;
+  hub::DocumentProjectionOptions hubOptions;
+  hubOptions.sourceDriver = "n64";
+  hubOptions.nativeAnchor = true;
+  const hub::DocumentProjectionResult projection =
+      hub::projectDocument(imported.value.sequence, imported.value.hasBank ? &imported.value.bank : nullptr,
+                           hubOptions);
+  if (!projection.projected) return;
+  const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+  const double bpm = plan.tempoMap.empty() ? 120.0 : plan.tempoMap.front().bpm;
+  const double secondsPerTick = 60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(plan.ticksPerQuarter);
+  std::printf("  [notes] %s, %.2f..%.2f s:\n", title, fromSeconds, toSeconds);
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    for (const play::ScheduleNote& note : track.notes) {
+      const double at = static_cast<double>(note.startTick) * secondsPerTick;
+      if (at < fromSeconds || at >= toSeconds) continue;
+      std::printf("    t=%.3f track %d pitch %.1f program %d dur %d vel %.3f\n", at, track.id, note.pitch,
+                  note.program, note.durationTicks, note.velocity);
+    }
+  }
+}
+
 void runRenderedIntro(const Fixture& fixture) {
   std::printf("== [4] the intro in the render (the shipped Player on the built bank) ==\n");
   struct IntroSong {
@@ -733,6 +764,7 @@ int main() {
     std::printf("SKIP: the extracted OoT census is not readable under %s\n", root.c_str());
     return 3;
   }
+  dumpPlannedNotes(fixture, 40, "40 Great Fairy's Fountain", 0.0, 2.0);
   runBadSampleSongs(fixture);
   runSampleBankBaseLaw(fixture);
   runMissingIntros(fixture);
