@@ -360,7 +360,12 @@ Two real differences were exposed by the same comparison and remain open:
 * **the high keys are clamped on the PSX path only.** Where the register would pass `snesStepLimit(storedRateHz)` the
   Player clamps it while the native engine's step may keep rising - keys above ~84 on these rows differ by up to
   2100 cents. That is the hardware ceiling, not a law disagreement, but it is audible range the native engine has and
-  the fallback does not.
+  the fallback does not. The range report in the [7] section now prints, per song, the highest note key next to the
+  earliest ceiling key: 40 Great Fairy's Fountain reaches **75** while its rows' earliest ceiling is **64**, and the
+  other six songs stay below their ceiling (51-61 against 63). Whether that clamp is what the user hears on the high
+  harp notes still needs the per-note articulation join (each note's own row has its own ceiling), so it is recorded
+  as a lead, not a claim. `ui/playback.cpp` now keys `unboundedPitch` on the SOURCE as well as the running stage - an
+  N64 import was authored for the N64's pitch range, so the fallback stops applying the PSX register ceiling to it.
 * **what the native render actually plays** (its instrumentation/notes) differs enough that a mix comparison prefers
   a shift; that has to be checked note-for-note, not by chroma.
 

@@ -1986,17 +1986,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // require the RUNNING stage to be the AL aux bus, and OoT/MM sessions run the PS1 fallback, so an N64 song was
   // rendered through the PS1 preset network and the source's own bus - the thing that spreads a hard-panned voice
   // across both speakers - was never driven. Measured on 36 Dodongo's Cavern (all six tracks hard left at the
-  // start): PS1 unit L -29.9 / R -43.2 dB, the source's bus L -30.4 / R -37.0 dB, the oracle's render L -22.5 /
-  // R -23.2. Every other flagged song moves by <= 0.2 dB, so the rule is the source's: an N64 import carries the
-  // engine preset catalogue, a foreign source does not.
-  // `unboundedPitch` stays the RUNNING ENGINE's property - the N64 chip's wide pitch range, not the file's.
-  if (n64ReverbSystem >= 0) {
-    options.useN64Reverb = true;
-    options.n64ReverbSystem = n64ReverbSystem;
-    options.n64ReverbPreset = n64ReverbPreset;
-  }
-  if (declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus) {
-    options.unboundedPitch = true;  // N64 sessions: the source pitch range, not the PSX register geometry
+  // `unboundedPitch` IS THE SOURCE'S RANGE, NOT THE RENDERER'S (docs/200 §200.8.1, measured 2026-11-15). It used to
+  // be set only when the N64 stage RAN, so an OoT song on the PS1 fallback had its notes clamped at the PSX register
+  // ceiling: 40 Great Fairy's Fountain plays up to key 75 while its rows' `snesStepLimit` starts at key 64, i.e.
+  // ELEVEN semitones of the song's range were clamped - the wrong pitch (and the odd level) on exactly the high
+  // harp notes the user reported. An N64 import was authored for the N64's pitch range; the fallback is a rendering
+  // choice, so the range follows the source.
+  if (n64ReverbSystem >= 0 || declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus) {
+    options.unboundedPitch = true;
   }
   // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
   // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is

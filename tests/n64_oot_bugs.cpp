@@ -343,6 +343,9 @@ void runRenderedIntro(const Fixture& fixture) {
     // render is not the shipped behaviour - and the lane is what doubled the velocity while the import also baked
     // it into Expression (docs/200 §200.5.1).
     playerOptions.noteVelocityLane = true;
+    // THE SOURCE'S PITCH RANGE, as the app now sets it for an N64 import (docs/200 §200.8.1): without this the
+    // PSX register ceiling clamps every note above the row's snesStepLimit.
+    playerOptions.unboundedPitch = true;
     play::Player player(result.sequence, playerOptions);
     constexpr std::size_t kWindowFrames = 4410;  // 100 ms at 44.1 kHz
     constexpr std::size_t kWindows = 100;        // ten seconds (printed: the first two)
@@ -638,7 +641,37 @@ void runLoopSeam(const Fixture& fixture) {
       }
     }
     if (seamLine.empty()) std::printf("    (%zu diagnostic line(s) mention 'loop')\n", loopLines);
-    std::printf("  %s: %s\n", song.title, seamLine.empty() ? "(no looped row measured)" : seamLine.c_str());
+    // DOES THE PSX PATH'S STEP CEILING CLAMP THIS SONG? For every articulation, find the first key whose register would
+  // pass `snesStepLimit(storedRateHz)` and compare it with the highest key the plan actually plays: a song above its
+  // clamp is range the PS1 fallback cannot reproduce (docs/200 §200.8.1).
+  {
+    double maxPitch = 0.0;
+    for (const auto& track : result.sequence.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        maxPitch = std::max(maxPitch, static_cast<double>(event.key));
+      }
+    }
+    int clampKey = 127;
+    for (std::size_t art = 0; art < result.bank.articulations.size(); ++art) {
+      const play::AkaoArticulation& articulation = result.bank.articulations[art];
+      for (int key = 36; key <= 127; ++key) {
+        const std::uint16_t registerValue = result.bank.pitchFor(key, art, 44100);
+        const double ideal = 4096.0 * std::pow(2.0, (static_cast<double>(key) -
+                                                    static_cast<double>(articulation.unityKey) +
+                                                    static_cast<double>(articulation.fineTuneCents) / 100.0) /
+                                                       12.0);
+        if (std::fabs(ideal - static_cast<double>(registerValue)) > 2.0) {
+          clampKey = std::min(clampKey, key);
+          break;
+        }
+      }
+    }
+    // THE CLAMP IS PER ARTICULATION, so this is reported as the span the song covers rather than a verdict: the
+    // coarse "min clamp key" above is only a hint of where a row's snesStepLimit begins (docs/200 §200.8.1).
+    std::printf("    range: highest note key %.1f, earliest PSX step ceiling at key %d\n", maxPitch, clampKey);
+  }
+  std::printf("  %s: %s\n", song.title, seamLine.empty() ? "(no looped row measured)" : seamLine.c_str());
     if (!loopPointLine.empty()) std::printf("    %s\n", loopPointLine.c_str());
     // HOW MANY ROWS LOOP AT ALL: a percussion-only bank (Goron City) is all one-shots, so there is no seam to
     // measure and the absence of the line is the honest answer there.
