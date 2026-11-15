@@ -838,3 +838,25 @@ The user's *"I also don't know if we're simulating the GC/Wii reverb ... ours is
   `ours_kakariko_after_loopfix.wav`, `ours_kakariko_env.wav`; measurement scripts
   `scratch/gc/ref/{compare_kakariko,f0_compare,f0_fine,dump_ibank_env,dump_kakariko_programs}.py`; probe
   `scratch/gc/kakariko_render_probe.cpp`.
+
+### Package 890f0ba4 (loop attacks + JAS envelope + --gc-set status line, 2026-11-14)
+
+- `dist/8Cetra-890f0ba4-win64.zip`, SHA256
+  `281ED9CE4CED7CEBADC9A02A7AC90DBF44A9EB7E06C81CF824A38549C8984D47` (40.7 MB, 71 entries).
+- Code commits in it: `e3039051` (the engine loop-prefix fix, the OSCT/ENVT parser and the hub ADSR projection,
+  the three tests, docs §194.11/§197.11) and `890f0ba4` (a `--gc-set` load no longer gets the "No song argument"
+  notice on top of it: the packaged Samples screenshot showed that stale line).
+- Packaged kakariko.bms (index 116): the import report prints
+  `JAS bank envelope(s): 10 ADSR lane point(s) projected from the bank's volume oscillator ...`; the engine
+  summary reads `GC envelopes: the hub ADSR lane fitted from the JAS volume oscillator (or its documented
+  default when the bank states none) shapes each voice ...`, **661/661** planned notes resolve over 11 tracks,
+  684 native samples, `declared="GC DSP" running="GC DSP" fallback=0`, 171.86 s.
+- Packaged Samples tab (FF4 Wii, `--rail 4 --screenshot scratch/gc/shots/ff4-samples-890f0ba4.png`): heading
+  `SAMPLES (459) · GAMECUBE / WII SOURCE BANK`, the source PCM waveform with the `LOOP 0xa250 ... 72736..76748`
+  markers, `76748 sample(s) · looped`, 459 rows; the status bar reads
+  `GameCube JAudio: SEQ_0 loaded (GC DSP)`.
+- Tests: `gc_engine`, `gc_codec` (with all six `AKSEQ_GC_*` fixtures), `gc_driver` (with `AKSEQ_GC_SET_DIR`)
+  all pass; `pwsh -File tools/verify_area.ps1` 20/20 passed (29.6 s).
+- Remaining named: the reference's extra arpeggio layer, the slower-than-reference attack glide, the B8/B9 step
+  (not ramp) application, the four-number ADSR approximation, no FX-send/reverb (the source states none for
+  kakariko), and the Wii RBNK InstParam ADSR bytes (docs/197 §197.11).

@@ -245,3 +245,10 @@ but not interpreted**: the RSAR/RBNK format states them as bytes whose envelope-
 the hub keeps the engine's documented default ADSR rather than inventing seconds from them. That is named in the
 import report (`RBNK ...` lines) and is the next Wii envelope measurement.
 
+Package `dist/8Cetra-890f0ba4-win64.zip` (SHA256
+`281ED9CE4CED7CEBADC9A02A7AC90DBF44A9EB7E06C81CF824A38549C8984D47`) carries the fix. Packaged verification:
+FF4 Wii document 0 imports as `SEQ_0`, 459 native samples, 728/728 notes resolve, and the Samples tab reads
+`SAMPLES (459) · GAMECUBE / WII SOURCE BANK` with the native waveform (`76748 sample(s) · looped`, loop
+72736..76748) and the status bar `GameCube JAudio: SEQ_0 loaded (GC DSP)`
+(`scratch/gc/shots/ff4-samples-890f0ba4.png`).
+
