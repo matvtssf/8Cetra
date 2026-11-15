@@ -426,8 +426,11 @@ void SampleViewPane::setLoopStartBlock(int block, bool repeats) {
   loopStartSyncing_ = false;
 }
 
-void SampleViewPane::setBank(const akseq::play::AkaoBank* bank) {
-  bank_ = bank;
+void SampleViewPane::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank) {
+  // THE OWNER GOES WITH THE VIEW (2026-11-15): the drawing code keeps its raw view of the bank, and the
+  // owning handle keeps that view's object alive across the caller's reloads (see the header's note).
+  bankOwner_ = std::move(bank);
+  bank_ = bankOwner_.get();
   clear();
 }
 

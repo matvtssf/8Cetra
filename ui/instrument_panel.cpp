@@ -681,9 +681,12 @@ void InstrumentPanel::setTheme(const Theme& theme) {
 }
 
 
-void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
+void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
                               const akseq::config::InstrumentNames& names) {
-  bank_ = bank;
+  // THE OWNER GOES WITH THE VIEW (2026-11-15): the body keeps its raw `bank_` view of the object, and the
+  // owning handle keeps that object alive across the shell's reloads (see the header's note).
+  bankOwner_ = std::move(bank);
+  bank_ = bankOwner_.get();
   // A BANK-DERIVED MODEL: the list describes the BANK's programs again (the FF7 catalogue or the
   // importing game's own names). `setSourceModel` is the other shape, and it sets this false's opposite.
   modelOwnsList_ = false;
@@ -694,8 +697,8 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
   // anything — the first version of this forgot to forward it and the pane reported "no bank parsed"
   // while the panel happily listed 99 samples. A pane with a dependency the parent holds has to be given
   // it in the same call that gives the parent its own.
-  if (sampleView_ != nullptr) sampleView_->setBank(bank);
-  const std::size_t count = bank == nullptr ? 0 : bank->articulationCount();
+  if (sampleView_ != nullptr) sampleView_->setBank(bankOwner_);
+  const std::size_t count = bank_ == nullptr ? 0 : bank_->articulationCount();
 
   // THE BANK'S OWN NAMES WIN WHEN IT HAS THEM -- and this is the defect the user reported as "the instrument
   // bank itself only shows what song is loaded which is not how FF4 or FF7 does it".

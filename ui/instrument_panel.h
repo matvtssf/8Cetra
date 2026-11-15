@@ -48,6 +48,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 class QLabel;
@@ -69,8 +70,12 @@ class InstrumentPanel : public QWidget {
   explicit InstrumentPanel(const Theme& theme, QWidget* parent = nullptr);
 
   // Build the model from the bank. `sampleCount` is the bank's articulation count, which is what makes
-  // the migration lossless: each name in names.json attaches to the SAMPLE at that index.
-  void setBank(const akseq::play::AkaoBank* bank, const akseq::config::InstrumentNames& names);
+  // the migration lossless: each name in names.json attaches to the SAMPLE at that index. THE OWNING
+  // HANDLE (2026-11-15): the panel renders the bank across reloads, and every `Playback::load` replaces
+  // the bank's shared_ptr and destroys the previous object — a borrowed raw pointer here read freed
+  // memory on the first use after a session switch (the SMW-to-IT open crash). The handle keeps the
+  // bank alive for as long as the panel describes it; the raw `bank_` view is unchanged for the body.
+  void setBank(std::shared_ptr<const akseq::play::AkaoBank> bank, const akseq::config::InstrumentNames& names);
   // REPLACE THE MODEL WITH ONE THE CALLER BUILT. The shell builds this from an FF8/FF9 import's SOURCE
   // instrument set (`instrumentModelFromSourceInstruments` in shell.cpp) — the song's real key-split
   // instruments, which the synthesized bank's programs cannot describe. `setBank` stays the path for a
@@ -387,6 +392,7 @@ class InstrumentPanel : public QWidget {
   QString jsonStatus_;
   // The ADSR bytes come from the bank, not from the model's Sample: they are hardware, and the model
   // deliberately carries documentation rather than hardware.
+  std::shared_ptr<const akseq::play::AkaoBank> bankOwner_;  // keeps the borrowed view alive
   const akseq::play::AkaoBank* bank_ = nullptr;
 };
 

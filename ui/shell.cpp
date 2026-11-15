@@ -3593,8 +3593,9 @@ void MainWindow::buildUi() {
     applyMixer();
     applyMuteSolo();
     // THE PANE REDRAWS FROM THE NEW BANK, so the loop marker on the waveform moves with the number -- the
-    // control and the picture are two views of one fact and must not disagree.
-    instruments_->setBank(edited.get(), instrumentNames_);
+    // control and the picture are two views of one fact and must not disagree. THE OWNING HANDLE: the pane
+    // keeps the bank alive across reloads (a borrowed raw pointer read freed memory after a session switch).
+    instruments_->setBank(edited, instrumentNames_);
     statusBar()->showMessage(
         tr("Loop start: block %1 (SPU 0x%2)").arg(block).arg(address, 0, 16), 5000);
   });
@@ -33225,10 +33226,18 @@ void MainWindow::applyInstrumentPaneModel() {
   if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
     const QString heading = driverId_ == "gc" ? QStringLiteral("GameCube / Wii source bank")
                                                : QStringLiteral("Imported source bank");
+    // THE BANK VIEW STAYS CURRENT (2026-11-15): `setSourceModel` alone never touched the pane's bank view,
+    // so it kept naming the PREVIOUS session's bank — stale for this document, and (before the panes held
+    // the owning handle) freed memory, which was the SMW-to-IT open crash. Feed this document's bank first,
+    // then the model: the list describes the model, the waveform decodes this document's own samples.
+    instruments_->setBank(playback_.sharedBank(), instrumentNames_);
     instruments_->setSourceModel(*importedInstrumentModel_, heading);
     return;
   }
-  instruments_->setBank(playback_.bank(), instrumentNames_);
+  // THE OWNING HANDLE (2026-11-15): the pane renders the bank across reloads, so it must hold the shared
+  // owner, not a raw pointer into this load's bank — the next load destroys the object the pointer names
+  // (the SMW-to-IT open crash was exactly that read).
+  instruments_->setBank(playback_.sharedBank(), instrumentNames_);
 }
 
 void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {

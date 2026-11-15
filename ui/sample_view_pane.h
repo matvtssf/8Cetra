@@ -28,6 +28,7 @@
 #include <QWidget>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class QLabel;
@@ -48,7 +49,12 @@ class SampleViewPane : public QWidget {
   // Re-read every word from the catalog in the current language (see EnvelopePane::retranslate for why a pane
   // may not keep the strings it was built with).
   void retranslate();
-  void setBank(const akseq::play::AkaoBank* bank);
+  // THE OWNING HANDLE (2026-11-15): the pane renders the bank across reloads, and every `Playback::load`
+  // replaces the bank's shared_ptr and destroys the previous object — a borrowed raw pointer here read
+  // freed memory on the first use after a session switch (the SMW-to-IT open crash). The owner keeps the
+  // bank alive for as long as the pane describes it; `bank()` stays a raw view for the drawing code.
+  void setBank(std::shared_ptr<const akseq::play::AkaoBank> bank);
+  [[nodiscard]] const akseq::play::AkaoBank* bank() const noexcept { return bank_; }
   // SOURCE PCM SAMPLES (GC/Wii): these are decoded PCM, not PSX ADPCM blocks, so the AkaoBank path cannot draw
   // them. The caller hands the model's sample id, the PCM, and the source loop/root metadata; `setArticulation`
   // uses this lane whenever the bank is null. Without it the Samples tab listed 459 names and said "no bank".
@@ -148,6 +154,7 @@ class SampleViewPane : public QWidget {
   void selectRowSilently(int id);
 
   Theme theme_ = Theme::dark();
+  std::shared_ptr<const akseq::play::AkaoBank> bankOwner_;  // keeps the borrowed view alive
   const akseq::play::AkaoBank* bank_ = nullptr;
   std::vector<NativeSample> nativeSamples_;
   int articulationId_ = -1;
