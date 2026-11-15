@@ -101,7 +101,13 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       // not its floor; JAudio clamps a lower note to this region rather than leaving it unmatched. The old
       // `max(previousKey, baseKey)` made 11.4% of TP notes silent (zeldasong 77/81).
       const int baseKey = static_cast<int>(region.baseKey);
-      const int lowKey = previousBaseKey < 0 ? 0 : std::max(previousBaseKey + 1, baseKey);
+      // THE KEY REGIONS ARE (previous baseKey, baseKey] (2026-11-15). JAudio orders an instrument's key regions
+      // by baseKey, the ROOT of that region's sample and its upper key bound. The old law treated baseKey as the
+      // FLOOR, so with the common final `127` catch-all every note below 127 used the first region's sample and
+      // root. Measured on indoor.bms against a headless in-game capture: the render's low band went from -20.4 dB
+      // to -2.4 dB (the game's -0.9 dB) and its centroid from 955 Hz to 437 Hz (the game's 208 Hz).
+      const int lowKey = previousBaseKey < 0 ? 0 : previousBaseKey + 1;
+      const int highKey = std::clamp(std::max(lowKey, baseKey), 0, 127);
       previousBaseKey = baseKey;
       const double volume = std::clamp(static_cast<double>(velocity.volume), 0.0, 1.0);
       // THE SOURCE'S PITCH MULTIPLIERS. The velocity region's +0x0C float is a FREQUENCY RATIO (Jasper's fork
@@ -111,7 +117,7 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       const double velocityPitch = velocity.pitch > 0.01 ? static_cast<double>(velocity.pitch) : 1.0;
       const double instrumentPitch = instrument.pitch > 0.01 ? static_cast<double>(instrument.pitch) : 1.0;
       const double pitchRatio = std::clamp(velocityPitch * instrumentPitch, 0.05, 8.0);
-      mapped.regions.push_back({.lowKey = lowKey, .highKey = 127, .sample = sampleId, .volume = volume,
+      mapped.regions.push_back({.lowKey = lowKey, .highKey = highKey, .sample = sampleId, .volume = volume,
                                 .pitchRatio = pitchRatio});
     }
     if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
@@ -120,11 +126,13 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
     out.notProjected.push_back(std::to_string(percussionSkipped) +
                                " percussion key(s) could not be resolved to a wave and stay silent");
   }
-  // Close each instrument's key spans now that every region is known (the last one reaches 127).
+  // Spans are closed per region (baseKey is the upper bound); the last region reaches key 127, because JAudio
+  // clamps a note above the highest region to that region rather than leaving it silent.
   for (GcHubInstrumentMaterial& instrument : out.instruments) {
     for (std::size_t i = 0; i + 1 < instrument.regions.size(); ++i) {
       instrument.regions[i].highKey = instrument.regions[i + 1].lowKey - 1;
     }
+    if (!instrument.regions.empty()) instrument.regions.back().highKey = 127;
   }
   out.notProjected.push_back(
       "this material carries samples and key/velocity regions only; the instrument envelope is projected by the "

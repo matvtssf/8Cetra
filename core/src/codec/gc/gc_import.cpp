@@ -337,6 +337,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   };
   std::vector<MappedEffect> mappedEffects;
   std::size_t reverbSendPoints = 0;
+  std::size_t panPoints = 0;
   for (auto& [id, track] : tracks) {
     double bendRange = 12.0;  // JaiSeqX's TrackRegisters[7] default (semitones per full bend)
     for (const GcBmsCommand& command : sequence.commands) {
@@ -380,8 +381,12 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
         ++reverbSendPoints;
       };
       const auto setPan = [&](int value) {
-        track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::Pan,
-                                  std::clamp((static_cast<double>(value) - 64.0) / 64.0, -1.0, 1.0), 0});
+        // THE GAME'S MUSIC OUTPUT IS MONO (2026-11-15). Three independent captures of Twilight Princess (boot/title,
+        // the Illia cutscene and the house) have left and right identical (correlation 1.000, level ratio 0.99-1.00),
+        // so the sequence's pan register does not reach the stereo output. It is carried as a display effect (the
+        // editor's pan lane) but NOT sounded, otherwise our mix is left-weighted where the game is centred. The
+        // report counts the points; docs/194 records the measurement.
+        ++panPoints;
         MappedEffect effect;
         effect.tick = static_cast<std::int32_t>(command.tick);
         effect.track = static_cast<std::uint8_t>(id);
@@ -588,6 +593,11 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.sequence.tracks.push_back(std::move(track));
   }
 
+  if (panPoints != 0) {
+    result.report.push_back(std::to_string(panPoints) +
+                            " pan register point(s) are carried for display but not sounded: the game's music "
+                            "output is mono (three captures, L/R identical; docs/194 194.13)");
+  }
   if (reverbSendPoints != 0) {
     result.report.push_back(std::to_string(reverbSendPoints) +
                             " source reverb-send point(s) (register 2) are projected; the AUX room's send is "

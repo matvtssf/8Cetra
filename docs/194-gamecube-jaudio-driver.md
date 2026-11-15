@@ -1394,3 +1394,27 @@ Next steps for the goal: sample the track positions over a longer window, recons
 actually executes (especially the note commands), diff that order against our decode to find the corrupted notes,
 and fit the pan law to the game's centred output; then fix, verify against the capture and tests, package and
 record the result.
+
+### The key-region law, and music is mono (2026-11-15, indoor.bms against the game)
+
+The in-game comparison against the user's house savestate (headless Gecko MCP: `load_state`, audio capture, RAM/ARAM
+dumps) exposed two mapping laws, not a note parse:
+
+1. **A bank's key regions are `(previous baseKey, baseKey]`.** JAudio orders an instrument's key regions by baseKey,
+   the ROOT of that region's sample and its upper key bound. This project treated baseKey as the region's FLOOR, so
+   with TP's common final `127` catch-all nearly every note below 127 played the FIRST region's sample and root -
+   the bright, thin sound the user called "corrupted". Switching to the upper-bound law, with the last region
+   clamped to 127 (JAudio clamps a higher note rather than leaving it silent), moved indoor.bms's render from low
+   band -20.4 dB / centroid 955 Hz to low **-2.4 dB** / centroid **437 Hz** against the game's **-0.9 dB / 208 Hz**,
+   and raised the best chroma correlation from 0.436 to **0.499**. All 386 notes still resolve; the oracle reports
+   **0 notes outside every region**.
+
+2. **The game's music output is mono.** Three independent captures (boot/title, the Illia cutscene and the house)
+   have left and right identical - correlation **1.000**, level ratio 0.99-1.00. The sequence's pan register
+   therefore does not reach the stereo output; it is now carried as a display effect but **not sounded**, and the
+   report counts the points ("N pan register point(s) are carried for display but not sounded"). Our render is now
+   mono and centred (L/R 0.0157/0.0157, correlation 1.000) like the game.
+
+Still open after both fixes: the best chroma is 0.499, our mid band is several dB hotter than the game's and the
+overall level is lower (the aligned window is ~9 dB quieter), so sample/volume-law work or a missing streamed layer
+remains. The next round continues with the live JAS state and the capture.
