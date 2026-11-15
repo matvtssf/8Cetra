@@ -512,13 +512,16 @@ Every row derives `rootFull = (unityKey - fine/100) + 12*log2(storedRateHz/44100
 the row at its own rate. The algebra is right, the declaration is right, and the PSX path - the same law - scores
 0.940 against the oracle. So the engine's pitch difference cannot be a rate or root-key error.
 
-What is left is TIMING: a chroma vector over 1-3 s compares whatever is sounding then, and the engine plays the HUB
-PLAN while the Player plays the SEQUENCE. If the plan's note times differ (tempo/track mapping), the same song is
-being compared at different moments - which decorrelates the chroma and can make a spurious +5 the best fit. The next
-measurement is an ONSET comparison (energy envelope over the first second, both files) and, if the onsets differ, a
-single sustained note through both engines where timing cannot matter.
+What was left was TIMING - and that lead is now measured and RETIRED as well: an onset comparison said the engine's
+first onset was at 2.42 s while the Player's was at 0.005 s, but the engine's ten-second RMS is -32.9 dB (louder than
+the Player's -37.1) and the plan does carry the intro (earliest note tick 0, 19 of 985 notes before 2.4 s). The
+2.42 s figure is the ONSET DETECTOR's artifact: the engine's pads have smooth attacks, so a 6 dB-per-hop rising edge
+never fires on them, while the same detector fires on the Player's sharper PSX envelopes. Timing is therefore NOT
+proven different, and the plan is not missing the intro.
 
-The engine stays behind `rendererBuilt = false` until that is settled.
+So the chroma mismatch at 0 is still unexplained, and every bulk measurement tried so far has been too indirect:
+the next one has to be a SINGLE SUSTAINED NOTE through both engines, same articulation, same key, where neither timing
+nor instrumentation can confound the answer. The engine stays behind `rendererBuilt = false` until that lands at 0.
 
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the

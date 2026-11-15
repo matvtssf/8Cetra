@@ -1210,6 +1210,27 @@ void runOraclePair(const Fixture& fixture) {
                   static_cast<int>(articulation.unityKey), static_cast<int>(articulation.fineTuneCents),
                   articulation.storedRateHz, native.pcm.size(), native.rootKeyFull);
     }
+    // DOES THE PLAN KEEP THE INTRO? The engine's render had its first onset at 2.42 s while the Player's was at 0.005 s,
+    // so the question is whether the HUB PLAN carries those notes at all (docs/200 §200.2's "missing intros" would be
+    // exactly this on every plan-driven engine).
+    {
+      const auto& tempo = rowsProjection.score.timing.tempoMap;
+      const double bpm = tempo.empty() ? 120.0 : tempo.front().bpm;
+      const double secondsPerTick =
+          60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(rowsProjection.score.timing.ticksPerQuarter);
+      std::int32_t earliestTick = -1;
+      std::size_t earlyNotes = 0;
+      std::size_t totalNotes = 0;
+      for (const hub::HubTrack& track : rowsProjection.score.tracks) {
+        for (const hub::HubNote& note : track.notes) {
+          ++totalNotes;
+          if (earliestTick < 0 || note.startTick < earliestTick) earliestTick = note.startTick;
+          if (static_cast<double>(note.startTick) * secondsPerTick < 2.4) ++earlyNotes;
+        }
+      }
+      std::printf("    plan timing: earliest tick %d (%.3f s), %zu of %zu note(s) before 2.4 s\n", earliestTick,
+                  static_cast<double>(earliestTick) * secondsPerTick, earlyNotes, totalNotes);
+    }
     for (const hub::HubSample& sample : rowsProjection.score.samples) {
       std::printf("    plan sample %s: rate %u, rootKey %d, cents %d\n", sample.id.c_str(), sample.sampleRate,
                   sample.rootKey, sample.tuneCents);
