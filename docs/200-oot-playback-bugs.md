@@ -699,11 +699,27 @@ Four measurements later, the cause is not the start position and not a silent in
    decoded by the SEQUENCE script, from offsets that lie in what must be channel data. The sequence walk does not stop
    at its own boundary; it runs on into the channel region and decodes it with the sequence table.
 
-Point 4 is the defect to fix, and it is bigger than the tempo map: in that region every channel command (instrument,
-volume, pan) is being read as a sequence command. `walkChannelSpawn` correctly sets `kMmlSectionChannel`, and the `End`
-handler does terminate at depth 0, so the overrun is in how the sequence script's own range/branch targets are
-resolved - the next measurement is the channel-start commands' targets against the sequence span (Kakariko's last
-sequence-context command is at offset 791, while the invented tempo points begin at 582: the two regions overlap).
+**CORRECTION (same day, measured).** The "the two regions overlap" reading above was wrong. The `ldchan` commands carry
+absolute `start:u16` targets (docs/166 §5.1) and they are far BEYOND the sequence span:
+
+```
+ldchan: at offset 570, target 4191, tick 0
+ldchan: at offset 573, target 6151, tick 0
+ldchan: at offset 576, target 6219, tick 0
+ldchan: at offset 579, target 6331, tick 0
+sequence span: last sequence-context command at offset 791
+```
+
+So the channel scripts live at 4191+, the sequence script legitimately spans 0..791, and offsets 582..791 are SEQUENCE
+data by our own decode - not channel data being misread. The 204 `0xDD` per-bar values there are therefore either a
+nested sequence's body that the walker is running in the wrong context, or a genuine (if surprising) tempo pattern.
+
+This is still the live lead for item 2, but the next measurement is different from the one named above: what the bytes
+at 582.. are - a nested script reached through `ldseq`/`runseq` (whose census shows `0xB0 ldseq` with
+`seqId:u8, ptr:u16`), or the tail of the sequence script itself. The "overlap" hypothesis is retired.
+
+The correction matters because the earlier text would have sent the next round looking for a channel-entry bug that the
+targets prove does not exist.
 
 That overlap is why this is the strongest candidate yet for "starts on a later measure, doesn't play the intro": with
 part of the channel region decoded as sequence data, the arrangement is not the game's.

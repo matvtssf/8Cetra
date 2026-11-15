@@ -1735,6 +1735,26 @@ void runOpening(const Fixture& fixture) {
       }
     }
     std::printf("    first note tick: %d\n", firstNoteTick);
+    // WHERE THE CHANNEL SCRIPTS LIVE (docs/200 §200.14): `ldchan` takes an absolute `start:u16` (docs/166 §5.1), so the
+    // targets say whether the channel region begins after the sequence script or overlaps it. The sequence span and the
+    // first invented tempo offset decide whether the two regions are being confused.
+    {
+      std::int32_t sequenceSpan = 0;
+      for (const akseq::codec::n64::MmlCommand& command : imported.value.mml.commands) {
+        if (command.section == akseq::codec::n64::kMmlSectionSequence) {
+          sequenceSpan = std::max(sequenceSpan, static_cast<std::int32_t>(command.offset));
+        }
+      }
+      std::size_t shown = 0;
+      for (const akseq::codec::n64::MmlCommand& command : imported.value.mml.commands) {
+        if (command.kind != akseq::codec::n64::MmlCommandKind::LoadChannel) continue;
+        if (shown >= 6) break;
+        std::printf("    ldchan: at offset %u, target %u, tick %d, section %u\n", command.offset, command.target,
+                    command.tick, static_cast<unsigned>(command.section));
+        ++shown;
+      }
+      std::printf("    sequence span: last sequence-context command at offset %d\n", sequenceSpan);
+    }
     // THE TEMPO WE PARSE (docs/200 §200.14): the sequence header carries the song's own tempo; if every song reports the
     // same number, the parse is reading a default rather than the source.
     std::printf("    header tempo: %zu point(s)", imported.value.mml.tempo.size());
