@@ -904,6 +904,162 @@ void runPerPitchLevel(const Fixture& fixture) {
   check(worstRatio > 0.0, "40 Great Fairy's Fountain: the per-pitch attacks were measured");
 }
 
+// ---- [9] THE PSX STEP CEILING, PER NOTE (docs/200 §200.8.1) --------------------------------------------
+//
+// The range report in [7] compares a song's highest key with the EARLIEST ceiling among its rows, which is only a
+// hint: each note belongs to its own articulation and each row has its own `snesStepLimit`. This section does the
+// join the fallback actually does - plan note -> program -> articulation -> `pitchFor` - and counts the notes whose
+// register is clamped. Those are notes the PS1 fallback cannot reproduce at pitch, and they are what
+// `unboundedPitch` exists to stop.
+void runClampedNotes(const Fixture& fixture) {
+  std::printf("== [9] the PSX step ceiling, note by note (the fallback's clamped range) ==\n");
+  struct Song {
+    const char* title;
+    int sequenceIndex;
+  };
+  const Song songs[] = {
+      {"12 Inside the Deku Tree", 28}, {"33 Goron City", 48}, {"42 Inside Jabu-Jabu's Belly", 38},
+      {"69 Spirit Temple", 63},        {"30 Kakariko Village", 39}, {"36 Dodongo's Cavern", 24},
+      {"40 Great Fairy's Fountain", 40}, {"39 Zora's Domain", 80}, {"68 Gerudo Valley", 94},
+  };
+  for (const Song& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    hub::DocumentProjectionOptions hubOptions;
+    hubOptions.sourceDriver = "n64";
+    hubOptions.nativeAnchor = true;
+    const hub::DocumentProjectionResult projection =
+        hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, hubOptions);
+    if (!projection.projected) continue;
+    const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+    std::size_t notes = 0;
+    std::size_t clamped = 0;
+    double worstKey = 0.0;
+    for (const play::ScheduleTrack& track : plan.tracks) {
+      for (const play::ScheduleNote& note : track.notes) {
+        ++notes;
+        const int program = note.program;
+        if (program < 0 || static_cast<std::size_t>(program) >= result.bank.programMap.size()) continue;
+        const int art = result.bank.programMap[static_cast<std::size_t>(program)];
+        if (art < 0 || static_cast<std::size_t>(art) >= result.bank.articulations.size()) continue;
+        const play::AkaoArticulation& articulation = result.bank.articulations[static_cast<std::size_t>(art)];
+        const int key = static_cast<int>(std::lround(note.pitch));
+        const std::uint16_t registerValue = result.bank.pitchFor(key, static_cast<std::size_t>(art), 44100);
+        const double ideal = 4096.0 * std::pow(2.0, (static_cast<double>(key) -
+                                                    static_cast<double>(articulation.unityKey) +
+                                                    static_cast<double>(articulation.fineTuneCents) / 100.0) /
+                                                       12.0);
+        if (std::fabs(ideal - static_cast<double>(registerValue)) > 2.0) {
+          if (clamped == 0 && std::string(song.title).find("Great Fairy") != std::string::npos) {
+            const double bpm = plan.tempoMap.empty() ? 120.0 : plan.tempoMap.front().bpm;
+            const double secondsPerTick =
+                60.0 / (bpm > 0.0 ? bpm : 120.0) / static_cast<double>(plan.ticksPerQuarter);
+            std::printf("    first clamped note: track %d, key %.0f, t=%.2f s, art %d, ceiling-step row\n", note.track,
+                        note.pitch, static_cast<double>(note.startTick) * secondsPerTick, art);
+          }
+          ++clamped;
+          worstKey = std::max(worstKey, note.pitch);
+        }
+      }
+    }
+    std::printf("  %s: %zu note(s), %zu clamped%s\n", song.title, notes, clamped,
+                clamped > 0 ? (" (highest clamped key " + std::to_string(static_cast<int>(worstKey)) + ")").c_str()
+                            : "");
+    if (std::string(song.title).find("Great Fairy") != std::string::npos) {
+      check(clamped > 0, "40 Great Fairy's Fountain: the fallback clamps notes above the row's ceiling (the range "
+                         "defect §200.8.1 names)");
+    }
+  }
+}
+
+// ---- [10] THE VOICE POOL: the source's 24 notes against the engine's default 16 -----------------------
+//
+// docs/200 §200.9, docs/166 §5: OoT/MM's audio spec sizes the note pool at 24 (`gAudioSpecs[0]`), the N64 renderer
+// defaults to 16, and the user's item 6 is notes being cut off instead of released into a free note. This section
+// does three things: the import reports the source's pool, the engine actually sounds more than 16 when it is given
+// the pool, and a 16-voice engine is shown to fall short on the same material.
+void runVoicePool(const Fixture& fixture) {
+  std::printf("== [10] the source's note pool (24) against the engine's default (16) ==\n");
+  n64::N64ImportOptions options;
+  options.sequenceIndex = 40;  // 40 Great Fairy's Fountain
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+  check(imported.ok(), "40 Great Fairy's Fountain: the sequence imports for the voice pool");
+  if (!imported.ok()) return;
+  checkEq(imported.value.notePoolSize, 24,
+          "the OoT import reports the source's note pool (gAudioSpecs[0]: 24 notes)");
+
+  // A SYNTHETIC 20-NOTE CHORD on one articulation: the engine's allocator either finds a voice for each note or it
+  // steals one, and `soundingVoiceCount()` reports which happened. 20 notes sit between the default 16 and OoT's 24,
+  // so the two configurations differ by construction.
+  constexpr int kChordNotes = 20;
+  auto makePlan = []() {
+    play::HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.lengthTicks = 96;
+    schedule.tempoMap.push_back(hub::HubTempoPoint{0, 120.0});
+    hub::HubSample sample;
+    sample.id = "psx:smp:0";
+    sample.name = "synthetic";
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 32000;
+    sample.rootKey = 39;
+    schedule.samples.push_back(sample);
+    hub::HubInstrument instrument;
+    instrument.id = "psx:art:0";
+    instrument.name = "synthetic";
+    hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = "psx:smp:0";
+    instrument.regions.push_back(region);
+    schedule.instruments.push_back(instrument);
+    play::ScheduleTrack track;
+    track.id = 0;
+    track.endTick = 96;
+    for (int i = 0; i < kChordNotes; ++i) {
+      play::ScheduleNote note;
+      note.track = 0;
+      note.startTick = 0;
+      note.durationTicks = 96;
+      note.pitch = 40.0 + static_cast<double>(i);
+      note.velocity = 1.0;
+      note.program = 0;
+      note.instrumentId = "psx:art:0";
+      track.notes.push_back(note);
+    }
+    schedule.tracks.push_back(track);
+    return schedule;
+  };
+  const auto material = std::make_shared<const n64::N64NativeBank>(imported.value.nativeBank);
+  for (const int voices : {16, 24}) {
+    play::N64RendererConfig config;
+    config.sampleRate = 44100;
+    config.maxVoices = voices;
+    config.material = material;
+    play::N64Renderer renderer(config);
+    std::string error;
+    if (!renderer.configureFromPlan(makePlan(), &error)) {
+      check(false, "the synthetic chord configures on the N64 engine at " + std::to_string(voices) + " voices (" +
+                       error + ")");
+      continue;
+    }
+    constexpr std::size_t kFrames = 4410;
+    std::vector<float> left(kFrames, 0.0f);
+    std::vector<float> right(kFrames, 0.0f);
+    renderer.render(left.data(), right.data(), kFrames);
+    const std::size_t sounding = renderer.soundingVoiceCount();
+    std::printf("    %d-voice engine: %zu of %d notes sounding\n", voices, sounding, kChordNotes);
+    if (voices == 16) {
+      check(sounding <= 16, "the 16-voice engine cannot sound all 20 notes (it steals, which is item 6)");
+    } else {
+      check(sounding >= 20, "the 24-voice engine sounds all 20 notes (the source's pool leaves headroom)");
+    }
+  }
+}
+
 void runSampleBankBaseLaw(const Fixture& fixture) {
   std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
   const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
@@ -1014,6 +1170,8 @@ int main() {
   runPanLaw(fixture);
   runLoopSeam(fixture);
   runPerPitchLevel(fixture);
+  runClampedNotes(fixture);
+  runVoicePool(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;

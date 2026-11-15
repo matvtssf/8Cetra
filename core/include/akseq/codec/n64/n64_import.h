@@ -396,6 +396,13 @@ struct N64Import {
   std::vector<codec::akao::SourceInstrument> instrumentRows; // the Instrument pane's rows (docs/150)
   std::vector<int> programArtIds;  // parallel to bank.articulations: the source use index, -1 = none
   akseq::edit::NoteVelocities velocities;  // per-note velocity table (native velocity lane)
+  // THE SOURCE'S NOTE POOL (docs/200 §200.9, docs/166 §5): the game's audio spec sizes the note pool the sequence
+  // players allocate from - OoT/MM's is 24 (session_config.c, `gAudioSpecs[0]`: "32000 Hz, 1 tick-set, 24 notes, 4
+  // players"). The N64 renderer's own default is 16, so an OoT song rendered there has eight fewer voices than the
+  // game and steals notes the source would have released into a free one - the user's "notes are getting prematurely
+  // cut off instead of using virtual channels". This carries the source's number so the renderer can be sized by it;
+  // 16 stays for a source whose spec is not cited here (SM64).
+  int notePoolSize = 16;
 };
 
 // THE SEQUENCE-ONLY IMPORT (docs/168 N1's acceptance path).

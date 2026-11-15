@@ -2289,7 +2289,11 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
                         const N64ProgramBakePlan* bake = nullptr) {
   N64ImportStats& stats = out.stats;
   out.abi = abi.id;
-  out.mml = mml;
+  out.abi = abi.id;
+  // THE SOURCE'S NOTE POOL, FROM THE ABI'S OWN AUDIO SPEC (docs/200 §200.9): OoT/MM allocate 24 notes
+  // (`gAudioSpecs[0]`: "32000 Hz, 1 tick-set, 24 notes, 4 players", docs/166 §5), SM64's spec is not cited here so
+  // it keeps the renderer's 16. The renderer is sized from this instead of its own default.
+  out.notePoolSize = (abi.id == MmlAbiId::Oot || abi.id == MmlAbiId::Mm) ? 24 : 16;
   out.versionText = "N64 MML (" + abiLabel(abi) + " ABI)";
 
   // ---- 2. what the source carried ---------------------------------------------------------------

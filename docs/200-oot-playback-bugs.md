@@ -370,6 +370,27 @@ Two real differences were exposed by the same comparison and remain open:
   a shift; that has to be checked note-for-note, not by chroma.
 
 The app still runs the PS1 fallback (`runningPlaybackFor` decides it architecturally, not from the material).
+### 200.9.1 Item 6's mechanism, measured: 16 voices steal what OoT's 24 would have released
+
+OoT/MM's own audio spec sizes the note pool at **24** (`docs/166` §5, `session_config.c`: `gAudioSpecs[0]` = "32000 Hz,
+1 tick-set, 24 notes, 4 players"), while `play::N64RendererConfig::maxVoices` defaults to **16** and nothing in the
+app overrides it. Section [10] of `n64_oot_bugs` renders a synthetic 20-note chord - between the two numbers - through
+the same material:
+
+```
+16-voice engine: 16 of 20 notes sounding
+24-voice engine: 20 of 20 notes sounding
+```
+
+That is exactly the user's "notes are getting prematurely cut off instead of using virtual channels": with a 16-voice
+pool the allocator steals four of those twenty, and the game would have had eight free notes left.
+
+The import now carries the source's number (`N64Import::notePoolSize`: 24 for OoT/MM, 16 where the spec is not cited),
+so the app can size the engine from the SOURCE rather than from the renderer's default. **The app wiring is the one
+remaining step**: `ui/playback.cpp:3047` (the main path) and `ui/shell.cpp:15516` (the preview path) construct
+`N64RendererConfig` without `maxVoices`; both need `config.maxVoices = import.notePoolSize`. It is left unwired in
+this round because the app cannot be relinked while the user's instance holds `ui\akseq-qt.exe` (LNK1104), and an
+unverifiable UI edit is worse than a named next step.
 ## 200.9 "Our output driver is N64" - and why every session actually ran the PS1 SPU (2026-11-15)
 
 The user asked the question that names the root cause of the remaining items: *why are you referring to a "PSX step
