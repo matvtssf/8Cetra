@@ -930,6 +930,47 @@ int checkCorpus() {
     check(clean == 168, "TP census: 168/168 decode");
     check(notes == 96015, "TP census: 96,015 notes in the clean documents");
     check(failed.empty(), "TP census: no decode failures");
+    // SHOP04'S PER-TRACK REVERB SENDS (docs/194 §194.13, the user's "shop04 has a lot of reverb but in the game it
+    // sounds like a delay"): register 2 at 0x28/0x1E on tracks 3, 8 and 9 - five points in the document. The import
+    // must project them as ReverbSend controls; before this it dropped register 2 and the renderer sprayed its
+    // global send over every track.
+    const auto shopMember = std::find_if(tpMembers.value.begin(), tpMembers.value.end(), [](const auto& member) {
+      return member.path.find("shop04") != std::string::npos;
+    });
+    check(shopMember != tpMembers.value.end(), "the TP archive contains shop04.bms");
+    if (shopMember != tpMembers.value.end() && !tpBaaPath.empty()) {
+      GcSetImage shopSet;
+      shopSet.audioArchive = readFile(tpBaaPath.c_str());
+      shopSet.sequences.push_back({.name = "shop04.bms", .bytes = shopMember->bytes});
+      const auto shopImport = akseq::codec::gc::importGcSong(shopSet, 0);
+      check(shopImport.ok(), "shop04 imports from the TP BAA");
+      if (shopImport.ok()) {
+        std::size_t sendPoints = 0;
+        std::set<int> sendTracks;
+        double smallest = 1.0;
+        double largest = 0.0;
+        for (const auto& track : shopImport.value.score.tracks) {
+          for (const auto& control : track.controls) {
+            if (control.param != akseq::hub::HubLevelParam::ReverbSend) continue;
+            ++sendPoints;
+            sendTracks.insert(track.id);
+            smallest = std::min(smallest, control.value);
+            largest = std::max(largest, control.value);
+          }
+        }
+        std::string idList;
+        for (int id : sendTracks) idList += std::to_string(id) + ",";
+        std::printf("      shop04 sends: points=%zu tracks=%s values %.3f..%.3f\n", sendPoints,
+                    idList.c_str(), smallest, largest);
+        check(sendPoints == 5, "shop04 projects its 5 source reverb-send points (register 2)");
+        // MEASURED: five hub tracks carry one send point each (1, 2, 3, 8, 9) - the earlier raw dump's first
+        // screen only showed the writes from track 9 downward at tick 0; the fixture sees the whole document.
+        check(sendTracks.size() == 5 && sendTracks.count(1) == 1 && sendTracks.count(2) == 1 &&
+                  sendTracks.count(3) == 1 && sendTracks.count(8) == 1 && sendTracks.count(9) == 1,
+              "shop04's sends sit on tracks 1, 2, 3, 8 and 9 (one point each)");
+        check(smallest > 0.23 && largest < 0.32, "shop04's send levels are the source's 0x28/0x1E (0.236..0.315)");
+      }
+    }
   }
   return 0;
 }

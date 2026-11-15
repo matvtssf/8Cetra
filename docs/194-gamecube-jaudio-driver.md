@@ -1179,8 +1179,9 @@ like a delay honestly"*, and earlier *"TP sequences start off ok but then get co
 were measured, and both had a source-side explanation.
 
 **shop04's send is per track, not global.** Its sequence's `0xB8` register writes include **register 2 (reverb
-send)**: `0x28` (40/127 = 0.315) and `0x1E` (30/127 = 0.236), on tracks 3, 8 and 9 only - **5 send points** across
-the document, while the other nine tracks send nothing. The import previously mapped registers 0/1/3/7 (volume,
+send)**: `0x28` (40/127 = 0.315) and `0x1E` (30/127 = 0.236) - **5 send points, one each on tracks 1, 2, 3, 8 and
+9** (the first screen of the raw dump showed only the tick-0 writes from track 9 downward; the fixture test reads
+the whole document), while the other seven tracks send nothing. The import previously mapped registers 0/1/3/7 (volume,
 pitch, pan, bend range) and dropped register 2, while the renderer applied its one global 0.25 send to every track:
 that is exactly "a lot of reverb" on tracks the game does not send. Now `gc_import` projects register 2 as
 `HubLevelParam::ReverbSend`, and `SdspEngine` weights each voice's AUX contribution by its track's send when
