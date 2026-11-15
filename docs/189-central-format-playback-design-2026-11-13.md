@@ -1911,6 +1911,32 @@ fade is approximated by one step to its target tempo"). The projection now lands
 tempo law and names the unmodelled ramp. MEASURED on `ActRaiser1and2/1/03 Descent.spc`: 1 tempo point before, **6** after (4
 fades projected); `08 Aitos ~ Temple` and `12 All over the World` each gain their one fade.
 
+**THE SPCPLAY ORACLE, USED (2026-11-15, the user's own instruction: "we really care about spcplay mcp")**. The oracle is
+the hand-built SNESAPU build at `C:/ai_tools/spcplay/spcplay.exe` behind `spc_oracle_mcp.py` on 127.0.0.1:8799, driven here
+through `python scratch/spc_oracle.py` (`render`/`info`/`f0`/`f0_compare`). Two measurements:
+
+- **N-SPC pitch parity, MEASURED**: `ActRaiser1and2/1/02 Sky Palast.spc`, the oracle's channel 1 against our soloed track 0
+  over 1.0-8.0 s: **1696 aligned windows, median 1.1 cents**, 68.4 % within 5 cents and 76.1 % within 20 (the windows
+  outside that band are where the snapshot's replay position and our tick-0 render are playing different bars - the .spc
+  resumes from a captured state, so only the overlapping region is comparable). The first windows read 777.6 Hz (oracle) vs
+  777.19 Hz (ours), -0.9 to -1.2 cents. There is no tuning defect in the N-SPC hub path.
+- **Suzuki mix, MEASURED AND NOT YET EXPLAINED**: `SMRPGSNES/101 Happy Adventure.spc`, full mix, envelope-aligned at
+  -1380 ms with **correlation 0.563** (the same music at the same time), but our render is **1.4-2.7x quieter** (rms 1088-1258
+  vs 1793-3369) and **lacks the oracle's low-frequency energy** between 2.5 and 5.0 s (oracle centroid 271-419 Hz vs ours
+  754-1009 Hz; the oracle's spectral flatness 0.028-0.052 vs ours 0.009-0.032, i.e. the hardware has the noise-like
+  percussion content we do not). Two named leads, neither yet proven: (a) the S-DSP NON (noise) mask is applied by the
+  ENGINE'S VOICE SLOT (`sdsp_engine.cpp`'s `config_.noiseMask & (1u << slot)`) while the snapshot's NON bits are per DSP
+  voice and our slots are allocation order, so the noise generator lands on whichever instrument happens to occupy a masked
+  slot; (b) `SD3SNES/101 Not Awaken` still reports **43/49 notes with a sample** - six notes name program 50, which this
+  bank has no row for, and they are counted and silent rather than pointed at a wrong row.
+
+**A MIXED TRACK CAN NO LONGER INHERIT THE DRUM ROW.** A program change is stateful (`scheduleFromHub` applies the latest at
+or before each note), so the per-hit drum change the Suzuki/N-SPC fix emits would have reached every later melodic note of a
+mixed track (a different sample with the kit's pitch cents and pan folded in - the audit's D3). The projection now re-states
+the track's own instrument at the first melodic note after a hit (`drumProgramRestores` in the report), keeping every routed
+hit: SMRPG 101 2866/2866, 107 689/689, ActRaiser 04 Fillmoa 1012/1012, with 0 restores needed on those songs because their
+drum tracks are drum-only - the restore is a safety net, not a behavioural change.
+
 **CHECKS.** `unit_checks` 69/69 (new: duty per program, noise code, kick 127->0 inside the render, no track dropped, the DMC
 term at the documented 0.574, and the RENDERED triangle's pitch measured from the audio - the law function cannot see that
 defect); `source_byte_projection` 63/63 (new: the NES instrument timeline; a negative EVOL becomes its magnitude; a tempo fade's

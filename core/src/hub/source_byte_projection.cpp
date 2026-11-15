@@ -291,6 +291,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int otherLanePoints = 0;
   int invertedEchoVolumes = 0;
   int drumHitsRouted = 0;
+  int drumProgramRestores = 0;
   int drumHitsUnrouted = 0;
   std::int32_t lengthTicks = 0;
 
@@ -306,6 +307,13 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // driver starts a track at the table's top (the note param is what lowers a voice), so a stream that
     // never writes one keeps the hub's full-velocity default.
     int velocityIndex = 15;
+    // THE TRACK'S OWN INSTRUMENT, and whether a DRUM row is currently in force. A program change is STATEFUL:
+    // `scheduleFromHub` applies the latest one at or before each note, so a drum-hit change would otherwise
+    // reach every later melodic note of a mixed track (a different sample, with the kit's pitch cents and pan
+    // folded in). The track's own select commands set `trackProgram`; the next MELODIC note after a hit
+    // re-states it.
+    int trackProgram = -1;
+    bool drumProgramInForce = false;
 
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
@@ -331,7 +339,16 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           // the TRACK's melodic instrument, so every drum was a pitched sample (the user's "sawtooth").
           //
           // The bank row is the identity: the projection emits a program change AT THE HIT'S TICK, before the
-          // note, so `scheduleFromHub` gives this note the drum row while the rest of the track keeps its own.
+          // note, so `scheduleFromHub` gives this note the drum row.
+          //
+          // ONLY ON A PERCUSSION-KIND TRACK (2026-11-15, the audit that followed the drum change). A program change
+          // is STATEFUL: `scheduleFromHub` applies the latest one at or before each note, so on a MIXED track (a
+          // song that toggles `$FB`/`$FC` percussion mode) every melodic note after a hit would inherit the drum row -
+          // a different sample with the kit's pitch cents and pan folded in. The decoder already draws this line:
+          // `voiceKind` is Percussion only when the track had drums and NO melodic notes (`suzuki_spc.cpp`), so a
+          // mixed track stays on its melodic program exactly as before and the drum hits it carries keep the old
+          // timbre. That is the conservative read; a mixed-track kit needs a per-note instrument identity the hub
+          // schema does not have yet.
           if (mnemonicOf(event) == "Percussion" && bank != nullptr) {
             const int drumIndex = event.key - 60;
             std::size_t drumRow = 0;
@@ -341,10 +358,24 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               hit.program = static_cast<int>(drumRow & 0x7F);
               hit.instrumentId = instrumentNamespace + ":art:" + std::to_string(drumRow);
               track.programs.push_back(std::move(hit));
+              drumProgramInForce = true;
               ++drumHitsRouted;
             } else {
               ++drumHitsUnrouted;
             }
+          } else if (drumProgramInForce && trackProgram >= 0) {
+            // BACK TO THE TRACK'S OWN INSTRUMENT. Exactly the row the track's own select names; if the bank
+            // cannot answer it the note keeps the drum row rather than inventing one (counted).
+            std::size_t melodicRow = 0;
+            HubProgramChange restore;
+            restore.tick = event.tick;
+            restore.program = trackProgram;
+            if (resolveBankRow(bank, trackProgram, &melodicRow)) {
+              restore.instrumentId = instrumentNamespace + ":art:" + std::to_string(melodicRow);
+              ++drumProgramRestores;
+            }
+            track.programs.push_back(std::move(restore));
+            drumProgramInForce = false;
           }
           track.notes.push_back(note);
           ++notes;
@@ -391,6 +422,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             }
             track.programs.push_back(std::move(change));
             ++programChanges;
+            trackProgram = event.raw[0];
+            drumProgramInForce = false;
             // THE ROW'S OWN ENVELOPE, seeded where the program takes effect (articulation_envelope.h). The
             // N-SPC/Suzuki instrument tables carry (ADSR1, ADSR2) per row and the builders convert them into
             // `adsrFields`; without this the engine sounded every note with its own default envelope, so the
@@ -641,7 +674,10 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                             " route to their own bank DRUM row (a program change at the hit's tick, so the "
                             "engine sounds the kit's sample, pan and pitch key), " +
                             std::to_string(drumHitsUnrouted) +
-                            " keep the track's melodic program because this bank carries no row for them");
+                            " keep the track's melodic program because this bank carries no row for them; " +
+                            std::to_string(drumProgramRestores) +
+                            " later note(s) re-state the track's own instrument after a hit (a program change "
+                            "is stateful, so a mixed track would otherwise inherit the drum row)");
   }
   if (vibratoPoints > 0 || tremoloPoints > 0 || pitchPoints > 0 || otherLanePoints > 0) {
     result.report.push_back(
