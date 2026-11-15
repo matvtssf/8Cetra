@@ -1559,3 +1559,26 @@ cannot reproduce it.
 So the sequence itself now matches the emulator's level, crest, low band, rhythm and broad tonal content as closely
 as the source allows; the residual is non-sequence game content. The gain calibration is committed (`eff74d16`);
 the package is still waiting for the running `akseq-qt.exe` (PID 55420) to release the link.
+
+### CORRECTION: stereo restored, and the real indoor.bms corruption (2026-11-15)
+
+**The mono inference was wrong and is withdrawn.** The three captured cues happened to have identical left/right
+channels, but the user confirmed the game's music is stereo. Register 3 (pan) is projected and SOUNDED again, and
+the GC per-song AUX default is **room** (not delay) with a stronger send, restoring the reverb path. The earlier
+"music is mono" paragraph above is superseded; the pan report now reads "projected and sounded (stereo; the earlier
+mono inference is withdrawn)".
+
+**The indoor.bms corruption was the CALL TIMING, not the notes.** The v2 walker pushed every `0xC3` call as a
+separate worklist segment at the call's tick and then continued the caller at that SAME tick. indoor.bms track 1
+calls six subroutines at tick 490 (one per bar); the old decoder ran all six at tick 490, stacking their notes on one
+tick (the user's "slamming fists on a piano") and never advancing the caller, so the rest of the song desynced and
+was truncated to 292 notes. The walker now walks calls **inline with a return stack**: the callee's waits advance
+the caller's clock, the caller resumes at the return tick, and forward jumps stay inline so the return path
+survives. Verified against the live game: the subroutines' calls run **490, 970, 1450, 1930, 2410, 2890, ...** -
+one bar apart - which is exactly the new decode's call ticks.
+
+indoor.bms now plans **694 notes / 19,617 ticks** (was 292 / 19,561); TP corpus **108,028 notes** (was 61,499, the
+old walk truncated calls); WW v2 is unchanged at **85/93 documents / 18,568 notes**; gc_codec and gc_engine pass.
+Package `8Cetra-17a48bf2` (SHA256 `7B8D12B39D7B0C0B9E38F893C966EF71678E54BF97A5DB5C7BFDBF5C539D1245`) carries
+stereo pan, the room default and the call-time decoder; the packaged indoor report shows 694 notes, 10 sounding pan
+points and loop 430..19630, and the Wii Shop plays.

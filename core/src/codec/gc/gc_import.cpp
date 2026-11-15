@@ -381,11 +381,12 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
         ++reverbSendPoints;
       };
       const auto setPan = [&](int value) {
-        // THE GAME'S MUSIC OUTPUT IS MONO (2026-11-15). Three independent captures of Twilight Princess (boot/title,
-        // the Illia cutscene and the house) have left and right identical (correlation 1.000, level ratio 0.99-1.00),
-        // so the sequence's pan register does not reach the stereo output. It is carried as a display effect (the
-        // editor's pan lane) but NOT sounded, otherwise our mix is left-weighted where the game is centred. The
-        // report counts the points; docs/194 records the measurement.
+        // THE PAN REGISTER IS SOUNDED (2026-11-15, correcting the mono inference). The earlier "the game's music is
+        // mono" conclusion was drawn from three captured cues whose left and right happened to be identical; the
+        // user confirmed that was wrong and that GC music is stereo with panning, so register 3 is projected as a
+        // sounding pan control again. The captures were also not a valid mono measurement of the mix.
+        track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::Pan,
+                                  std::clamp((static_cast<double>(value) - 64.0) / 64.0, -1.0, 1.0), 0});
         ++panPoints;
         MappedEffect effect;
         effect.tick = static_cast<std::int32_t>(command.tick);
@@ -595,8 +596,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
 
   if (panPoints != 0) {
     result.report.push_back(std::to_string(panPoints) +
-                            " pan register point(s) are carried for display but not sounded: the game's music "
-                            "output is mono (three captures, L/R identical; docs/194 194.13)");
+                            " pan register point(s) (register 3) are projected and sounded (stereo; the earlier "
+                            "mono inference is withdrawn)");
   }
   if (reverbSendPoints != 0) {
     result.report.push_back(std::to_string(reverbSendPoints) +

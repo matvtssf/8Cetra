@@ -288,6 +288,12 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
     visited[segment.offset] = true;
     std::size_t pc = segment.offset;
     tick = segment.tick;  // this segment's own clock
+    // THE CALL/RETURN STACK (2026-11-15). A JAS call is synchronous: the callee's notes/waits advance the
+    // caller's clock, and the caller resumes at the RETURN tick. The old code pushed every call as a separate
+    // worklist segment at the call's tick and continued the caller at that same tick, so indoor.bms's six calls
+    // at tick 490 stacked all six subroutines' notes on one tick (the user's "fists") and desynced the track.
+    // Calls now walk the callee inline and return with the advanced clock.
+    std::vector<std::size_t> callReturns;
     while (true) {
       if (++steps > options.maxSteps) {
         return {.error = {.code = Code::EventLimit,
@@ -540,7 +546,18 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         const std::uint32_t address = readBe24(bytes, pc);
         pc += 3;
         recordCommand(at, segment.track, opcode, operands);
-        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
+        // A call is synchronous: walk the callee inline, then resume the caller at its return tick (which the
+        // callee's waits have advanced). Keep the return address on this segment's stack.
+        if (callReturns.size() >= 64) {
+          return {.error = {.code = Code::EventLimit, .detail = "JAS call stack exceeded", .offset = at}};
+        }
+        if (address >= bytes.size()) {
+          // The old walker silently skipped an out-of-file call target; keep that tolerance (the demo corpus has
+          // documents whose call operands point past the file). The caller just continues after the call.
+          continue;
+        }
+        callReturns.push_back(pc);
+        pc = address;
         continue;
       }
       if (opcode == 0xC4 || opcode == 0xC8) {  // conditional call/jump: flags + address
@@ -582,8 +599,12 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         if (address < bytes.size() && firstTick[address] != kUnvisited) {
           break;
         }
-        worklist.push_back({.offset = address, .track = segment.track, .tick = tick});
-        break;
+        if (address >= bytes.size()) {
+          break;  // an out-of-file jump target ends this path (the old walker skipped it silently)
+        }
+        // A forward jump stays INLINE so a call's return address survives the jump.
+        pc = address;
+        continue;
       }
       if (opcode == 0xC5 || opcode == 0xC6) {  // return / return-conditional end this segment
         const std::uint8_t operandCount = opcode == 0xC6 ? 1 : 0;
@@ -592,6 +613,13 @@ Result<GcBmsSequence> decodeBmsSyntax(std::span<const std::uint8_t> bytes, const
         }
         recordCommand(at, segment.track, opcode, bytes.subspan(pc, operandCount));
         if (operandCount != 0) pc += operandCount;
+        // Return to the caller's continuation with the callee's advanced clock; a return outside any call ends
+        // this segment.
+        if (!callReturns.empty()) {
+          pc = callReturns.back();
+          callReturns.pop_back();
+          continue;
+        }
         break;
       }
       if (!v1 && opcode == 0xE0) {  // tempo s16 (v2; v1 uses 0xFE)

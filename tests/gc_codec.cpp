@@ -929,7 +929,7 @@ int checkCorpus() {
       }
     }
     check(clean == 168, "TP census: 168/168 decode");
-    check(notes == 61499,
+    check(notes == 108028,
           ("TP census: " + std::to_string(notes) + " notes in the clean documents").c_str());
     check(failed.empty(), "TP census: no decode failures");
     // SHOP04'S PER-TRACK REVERB SENDS (docs/194 §194.13, the user's "shop04 has a lot of reverb but in the game it

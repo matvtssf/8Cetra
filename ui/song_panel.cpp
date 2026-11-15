@@ -1185,7 +1185,7 @@ void SongPanel::refresh() {
     // delay -> reverb -> off; the choice is stored under gc/auxEffect/<document> and playback reads it on the next
     // engine build.
     const QString effect = QSettings()
-                               .value(QStringLiteral("gc/auxEffect/") + facts_.title, QStringLiteral("delay"))
+                               .value(QStringLiteral("gc/auxEffect/") + facts_.title, QStringLiteral("room"))
                                .toString();
     const char* label = effect == QStringLiteral("room")   ? "song.value.reverb.gcRoom"
                         : effect == QStringLiteral("off") ? "song.value.reverb.gcOff"
