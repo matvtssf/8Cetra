@@ -1735,6 +1735,43 @@ void runOpening(const Fixture& fixture) {
       }
     }
     std::printf("    first note tick: %d\n", firstNoteTick);
+    // THE TEMPO WE PARSE (docs/200 §200.14): the sequence header carries the song's own tempo; if every song reports the
+    // same number, the parse is reading a default rather than the source.
+    std::printf("    header tempo: %zu point(s)", imported.value.mml.tempo.size());
+    for (const akseq::codec::n64::MmlTempo& point : imported.value.mml.tempo) {
+      std::printf(" [tick %d: %d BPM]", point.tick, point.bpm);
+    }
+    std::printf("\n");
+    // WHICH TRACK IS SILENT IN THE OPENING (docs/200 §200.14): each track soloed through the SHIPPING player for two
+    // seconds. A track that carries notes in those two seconds and produces no energy is the missing intro.
+    for (std::size_t t = 0; t < sequence.tracks.size() && t < 8; ++t) {
+      std::size_t notesInOpening = 0;
+      for (const akseq::codec::akao::Event& event : sequence.tracks[t].events) {
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        if (event.tick < 192) ++notesInOpening;  // ~2 s at 120 BPM / 48 PPQN
+      }
+      if (notesInOpening == 0) continue;
+      akseq::codec::akao::Sequence solo = sequence;
+      solo.tracks.clear();
+      solo.tracks.push_back(sequence.tracks[t]);
+      play::PlayerOptions soloOptions;
+      soloOptions.sampleRate = 44100;
+      soloOptions.bank = std::make_shared<const play::AkaoBank>(imported.value.bank);
+      soloOptions.noteVelocityLane = true;
+      soloOptions.unboundedPitch = true;
+      play::Player soloPlayer(solo, soloOptions);
+      constexpr std::size_t kSoloFrames = 44100 * 2;
+      std::vector<std::int16_t> soloPcm(2 * kSoloFrames, 0);
+      soloPlayer.render(soloPcm.data(), kSoloFrames);
+      double energy = 0.0;
+      for (std::size_t i = 0; i < kSoloFrames; ++i) {
+        const double l = static_cast<double>(soloPcm[2 * i]) / 32768.0;
+        const double r = static_cast<double>(soloPcm[2 * i + 1]) / 32768.0;
+        energy += l * l + r * r;
+      }
+      std::printf("    track %zu: %zu note(s) in the first 2 s, solo RMS %.1f dB\n", t, notesInOpening,
+                  10.0 * std::log10(energy / (2.0 * static_cast<double>(kSoloFrames)) + 1e-20));
+    }
   }
 }
 
