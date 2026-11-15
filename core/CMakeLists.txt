@@ -301,6 +301,12 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # table), the sample payload identified by content, embedded SNES cartridges listed on a full header, and
   # the flattened image the PSX importer already reads assembled at decode time.
   src/codec/psx/sntp_iso.cpp
+  # THE DISC STREAM SURVEY (2026-11-15, docs/201): every family signature the build knows, scanned over
+  # the whole image (ISO9660 files AND the user-data space outside them). This is what turns "this disc is
+  # not a disc this build can read" into "here is what it carries": AKAO V1_0 / V3_x anywhere, Sony
+  # SEQ+VAB packs, and SNTp overlays outside the game the SNTp scanner expects. Detection only -- the
+  # per-family scanners keep ownership of their own catalogues and decodes.
+  src/codec/psx/disc_streams.cpp
   # THE FFX / SQUARE PS2 INPUT DRIVER (docs/123): BGM event walk + WD bank, pure function of the
   # two minipsf2 member spans (the container half lives in src/psf/psf_file.cpp).
   src/codec/ps2/square_ps2_import.cpp
@@ -346,6 +352,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/gc/gc_container.cpp
   src/codec/gc/gc_stream.cpp
   src/codec/gc/gc_jai.cpp
+  src/codec/gc/gc_jai_seq.cpp
   src/codec/gc/gc_bms.cpp
   src/codec/gc/gc_audio_archive.cpp
   src/codec/gc/gc_hub_material.cpp

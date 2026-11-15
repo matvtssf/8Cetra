@@ -10,6 +10,7 @@
 #include "akseq/codec/gc/gc_container.h"
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_jai.h"
+#include "akseq/codec/gc/gc_jai_seq.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_stream.h"
 #include "akseq/play/gc_engine.h"
@@ -97,6 +98,9 @@ int main(int argc, char** argv) {
   std::string readDiscOut;
   std::string listRarcPath;
   std::string jaiInfoPath;
+  std::string jaiSeqPath;
+  std::string extractRarcPath;
+  std::string extractRarcDir;
   std::string jaiWaveAaf;
   std::string jaiWaveAw;
   std::string jaiWaveOut;
@@ -135,6 +139,11 @@ int main(int argc, char** argv) {
       listRarcPath = value();
     } else if (arg == "--jai-info") {
       jaiInfoPath = value();
+    } else if (arg == "--jai-seq") {
+      jaiSeqPath = value();
+    } else if (arg == "--extract-rarc") {
+      extractRarcPath = value();
+      extractRarcDir = value();
     } else if (arg == "--jai-wave") {
       jaiWaveAaf = value();
       jaiWaveAw = value();
@@ -165,6 +174,60 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!extractRarcPath.empty()) {
+    std::ifstream in(extractRarcPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "rarc: cannot open %s\n", extractRarcPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto members = akseq::codec::gc::readRarc(bytes);
+    if (!members.ok()) {
+      std::fprintf(stderr, "rarc: %s\n", members.error.detail.c_str());
+      return 3;
+    }
+    std::filesystem::create_directories(extractRarcDir);
+    std::size_t written = 0;
+    for (const auto& member : members.value) {
+      std::filesystem::path name = std::filesystem::path(member.path).filename();
+      if (name.empty()) continue;
+      std::ofstream out(std::filesystem::path(extractRarcDir) / name, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(member.bytes.data()), static_cast<std::streamsize>(member.bytes.size()));
+      ++written;
+    }
+    std::printf("extracted %zu member(s) to %s\n", written, extractRarcDir.c_str());
+    return 0;
+  }
+  if (!jaiSeqPath.empty()) {
+    std::ifstream in(jaiSeqPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "jai seq: cannot open %s\n", jaiSeqPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = akseq::codec::gc::parseJaiSequence(bytes);
+    if (!parsed.ok()) {
+      std::fprintf(stderr, "jai seq: %s\n", parsed.error.detail.c_str());
+      return 3;
+    }
+    std::printf("%s: tempo %u, timebase %u, %zu track(s), %u ticks (%.2f s at 32000 Hz)\n", jaiSeqPath.c_str(),
+                parsed.value.tempo, parsed.value.timebase, parsed.value.tracks.size(), parsed.value.lengthTicks,
+                parsed.value.tempo != 0 && parsed.value.timebase != 0
+                    ? static_cast<double>(parsed.value.lengthTicks) * 60.0 /
+                          (parsed.value.tempo * parsed.value.timebase)
+                    : 0.0);
+    for (const auto& line : parsed.value.report) std::printf("  %s\n", line.c_str());
+    for (const auto& track : parsed.value.tracks) {
+      std::printf("  track %u: %zu note(s), %zu control(s), end %u, bank %u program %u\n", track.id,
+                  track.notes.size(), track.controls.size(), track.endTick, track.bank, track.program);
+      for (std::size_t i = 0; i < std::min<std::size_t>(track.notes.size(), 4); ++i) {
+        const auto& note = track.notes[i];
+        std::printf("    note %zu: tick %u dur %u pitch %u vel %u bank %u prog %u voice %u\n", i, note.startTick,
+                    note.durationTicks, note.pitch, note.velocity, note.bank, note.program, note.voice);
+      }
+    }
+    return 0;
+  }
   if (!jaiWaveAaf.empty()) {
     std::ifstream aafIn(jaiWaveAaf, std::ios::binary);
     std::ifstream awIn(jaiWaveAw, std::ios::binary);
@@ -229,8 +292,8 @@ int main(int argc, char** argv) {
         if (inst.present) ++present;
         regions += inst.regions.size();
       }
-      std::printf("  bank %zu: wsys %u, %zu instrument(s), %zu key region(s)\n", i, bank.wsysId, present,
-                  regions);
+      std::printf("  bank %zu: aaf id %u, wsys %u, %zu instrument(s), %zu key region(s)\n", i, bank.aafId,
+                  bank.wsysId, present, regions);
     }
     for (std::size_t i = 0; i < std::min<std::size_t>(parsed.value.waves.size(), 12); ++i) {
       const auto& wave = parsed.value.waves[i];

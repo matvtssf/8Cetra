@@ -1773,3 +1773,21 @@ Measured on the real file: **65 banks, 2,042 waves**; e.g. `n_zelda_0.aw` wave 1
 10695..33836, and decodes to **33,840 samples** (1.06 s) through `gc_render --jai-wave`. The remaining JAI work is
 the **v1 sequence bytecode** (wwsynth's parser/track) -> hub schedule, then mapping banks/instruments into the GC
 engine's material and the app's import path.
+
+### JAI v1 sequence parsing (Wind Waker), second increment (2026-11-15)
+
+`gc_jai_seq.h/.cpp` parses the JAI v1 sequence bytecode into a neutral track/note model:
+
+- no header: **pc 0 is the root track (id 255)**; its `0xC1` commands open the music tracks;
+- notes `0x00-0x7F` with voice (1-7) and velocity; voice-off `0x81-0x87` closes a note's duration; waits
+  `0x80/0x88/0xF0/0xF1`; `0x94-0x9F` set-perf (volume/pitch/reverb/pan, optional slide); `0xA4/0xAC` set-param
+  where **type 0x20 = bank, 0x21 = program**; `0xC3-0xC8` call/jump; `0xFD` tempo and `0xFE` timebase (wwsynth's
+  parser.cpp, which is authoritative where its header comments disagree); `0xFF` ends a track;
+- JAI timing: one tick = 60 / (tempo * timebase) seconds.
+
+Verified on the disc's own sequences: `d_wind.bms` parses as tempo 95, timebase 120, **12 tracks, 362+ notes**
+(track 0: 362 notes, bank 61 program 0; tracks use programs 0-10), 22,320 ticks (117.5 s at 32 kHz) before its
+loop; `baachan.bms` is tempo 50, 7 tracks, 17,280 ticks. Landed the bank-id distinction too: a sequence's bank
+value is the **AAF chunk record id** (0..64), while the IBNK header's id is the **wave-system** id (bank 2 ->
+wsys 128), and each parsed wave now carries its wsys id. The remaining JAI work is the hub material (bank ->
+samples/instruments) and the sequence -> hub schedule/import path.

@@ -33,6 +33,7 @@ template <class T>
 using Result = base::Result<T>;
 
 struct JaiWaveInfo {
+  std::uint32_t wsysId = 0;  // the WSYS chunk this wave belongs to (a bank selects its waves by this id)
   std::string awFile;  // the 0x70-byte name, NUL-terminated
   std::uint32_t dataOffset = 0;
   std::uint32_t dataSize = 0;
@@ -74,6 +75,7 @@ inline constexpr std::size_t kJaiInstrumentCount = 245;
 
 struct JaiBank {
   std::uint32_t wsysId = 0;
+  std::uint32_t aafId = 0xFFFFFFFF;  // the AAF chunk record id (the id a sequence bank-select names)
   std::array<JaiInstrument, kJaiInstrumentCount> instruments{};
 };
 

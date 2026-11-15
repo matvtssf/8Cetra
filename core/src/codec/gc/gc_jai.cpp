@@ -58,6 +58,7 @@ Result<std::vector<JaiWaveInfo>> parseWsys(std::span<const std::uint8_t> bytes, 
   }
   const std::uint32_t winfOffset = be32(bytes, at(0x10));
   const std::uint32_t wbctOffset = be32(bytes, at(0x14));
+  const std::uint32_t wsysId = be32(bytes, at(0x08));
   if (!has(bytes, at(winfOffset), 8) || std::memcmp(bytes.data() + at(winfOffset), "WINF", 4) != 0) {
     return {.error = fail(Code::BadSignature, "WINF magic is missing", at(winfOffset))};
   }
@@ -112,6 +113,7 @@ Result<std::vector<JaiWaveInfo>> parseWsys(std::span<const std::uint8_t> bytes, 
         return {.error = fail(Code::CorruptHeader, "WSYS wave entry is out of bounds")};
       }
       JaiWaveInfo wave;
+      wave.wsysId = wsysId;
       wave.awFile = awFile;
       wave.format = bytes[at(waveOffset + 1)];
       wave.baseKey = bytes[at(waveOffset + 2)];
@@ -291,6 +293,7 @@ Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes) {
     } else if (chunk.type == 2) {
       auto bank = parseIbnk(bytes, chunk.offset, chunk.size);
       if (!bank.ok()) return {.error = bank.error};
+      bank.value.aafId = chunk.id;
       aaf.banks.push_back(std::move(bank.value));
     }
   }
