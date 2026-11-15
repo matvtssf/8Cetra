@@ -1,0 +1,54 @@
+// Akao Sequencer — GameCube/Wii JAudio streamed audio: the AST (STRM/BLCK) decoder.
+//
+// THE FORMAT. An AST is a 0x40-byte `STRM` header followed by `BLCK` chunks. Each BLCK holds one slice of every
+// channel: `BLCK`, a u32 data size PER CHANNEL, six per-channel ADPCM history pairs (last, penult) at +0x08..+0x1F,
+// then the channel data at +0x20: channel 0's bytes, channel 1's bytes, and so on. The ADPCM payload is a sequence
+// of 9-byte BRR blocks (1 header byte + 8 data bytes = 16 nibbles): header bits 7..4 range, bits 3..2 filter,
+// decoded against the SNES BRR coefficient table. This was measured on `room_vol2.ast`: 10080 bytes per channel
+// divide into 1120 blocks of 9, and 1120 x 16 x 155 blocks matches the header's 2,776,096 samples (8-byte DSP
+// frames fall ~42k short).
+//
+// PCM16 streams (format 1) are decoded as interleaved s16; the AST corpus examined so far uses format 0.
+//
+// The decoder returns interleaved float PCM at the stream's own rate and carries the loop points, so the player can
+// loop the ambience without resampling metadata.
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::gc {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+struct GcStreamInfo {
+  std::uint16_t format = 0;      // 0 = BRR ADPCM, 1 = PCM16
+  std::uint16_t bitDepth = 0;
+  std::uint16_t channels = 0;
+  std::uint32_t sampleRate = 0;
+  std::uint32_t totalSamples = 0;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  bool loops = false;
+};
+
+struct GcStream {
+  GcStreamInfo info;
+  // Interleaved float samples in [-1, 1], `info.channels` values per frame.
+  std::vector<float> pcm;
+};
+
+// Decode an AST/STRM file. Refuses by name: a non-STRM magic, an unsupported format/bit depth, a truncated block,
+// a block whose channel data is short, and an output larger than `maxFrames` (a decompression/bomb guard).
+[[nodiscard]] Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes,
+                                              std::size_t maxFrames = 20u * 60u * 48000u);
+
+}  // namespace akseq::codec::gc

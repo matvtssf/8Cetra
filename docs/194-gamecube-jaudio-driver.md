@@ -1645,3 +1645,17 @@ Loading this disc's music therefore requires a **streamed-audio player** (AST: 9
 points - the research decoder `scratch/gc/brr_decode.py` already decodes it). The BMS catalogue should also stop
 presenting the unplayable `zeldamain.bms` as a song (or mark it "missing bank"). This is a new feature, not a
 sequence-decode fix.
+
+### Streamed audio: the AST decoder is now in the product core (2026-11-15)
+
+`gc_stream.h/.cpp` decodes `STRM/BLCK` AST streams: 0x40 header, per-block channel histories, 9-byte BRR blocks
+(range/filter + 16 nibbles, SNES coefficient table), PCM16 fallback, loop points. `tools/gc_render --stream <ast>
+--seconds <n> --out <wav>` exposes it. Verified: `room_vol2.ast` decodes **2,776,096 frames** at 44.1 kHz stereo
+(loop 308672..2776096), matching the research Python decoder; the Zelda Collection's `zeldam16.ast` decodes
+**2,805,964 frames** (loop 829141..2805964).
+
+The Zelda Collection (Japan) `zeldamain.bms` silence is now fully explained and is not fixable by mapping: its
+program changes are **240/244**, while the only bank on the disc (`ZeldaPak.baa`) parses to eight instruments at
+programs **0,1,2,3,4,5,228,229** (and `execD.img` is a code overlay, `CNWaves.arc` is menu SE). That music bank is
+not shipped; the disc's music is the stream. The catalogue should stop auto-loading such stubs and list the stream
+instead (next increment).

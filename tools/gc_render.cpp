@@ -9,6 +9,7 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_set.h"
+#include "akseq/codec/gc/gc_stream.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -27,7 +29,8 @@ namespace {
 void usage() {
   std::fprintf(stderr,
                "usage: gc_render --set <tree|gcset> --song <name-or-index> --seconds <n> --out <wav>\n"
-               "                 [--dry] [--room] [--rate 44100]\n");
+               "                 [--dry] [--room] [--rate 44100]\n"
+               "       gc_render --stream <file.ast> --seconds <n> --out <wav>\n");
 }
 
 std::string lower(std::string text) {
@@ -80,6 +83,7 @@ int main(int argc, char** argv) {
   std::string setPath;
   std::string song;
   std::string outPath;
+  std::string streamPath;
   std::string dumpBms;
   std::string dumpBmsDir;
   double seconds = 30.0;
@@ -95,6 +99,8 @@ int main(int argc, char** argv) {
       setPath = value();
     } else if (arg == "--song") {
       song = value();
+    } else if (arg == "--stream") {
+      streamPath = value();
     } else if (arg == "--seconds") {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
@@ -119,6 +125,43 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!streamPath.empty()) {
+    if (outPath.empty() || seconds <= 0.0) {
+      usage();
+      return 2;
+    }
+    std::ifstream in(streamPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "stream: cannot open %s\n", streamPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto decoded = akseq::codec::gc::decodeGcStream(bytes);
+    if (!decoded.ok()) {
+      std::fprintf(stderr, "stream: %s\n", decoded.error.detail.c_str());
+      return 3;
+    }
+    const auto& stream = decoded.value;
+    const std::size_t channels = std::max<std::size_t>(1, stream.info.channels);
+    std::size_t frames = stream.pcm.size() / channels;
+    const std::size_t wanted = static_cast<std::size_t>(seconds * stream.info.sampleRate);
+    frames = std::min(frames, wanted);
+    std::vector<float> left(frames);
+    std::vector<float> right(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+      left[i] = stream.pcm[i * channels];
+      right[i] = channels > 1 ? stream.pcm[i * channels + 1] : left[i];
+    }
+    if (!writeWav(outPath, left, right, stream.info.sampleRate)) {
+      std::fprintf(stderr, "stream: cannot write %s\n", outPath.c_str());
+      return 4;
+    }
+    std::printf("stream: %u Hz, %u ch, %zu/%u frames (%.2f s), loop=%s %u..%u -> %s\n",
+                stream.info.sampleRate, stream.info.channels, frames, stream.info.totalSamples,
+                static_cast<double>(frames) / stream.info.sampleRate, stream.info.loops ? "yes" : "no",
+                stream.info.loopStart, stream.info.loopEnd, outPath.c_str());
+    return 0;
+  }
   if (setPath.empty() || (!dumpingAll && (song.empty() || outPath.empty())) || seconds <= 0.0 || rate < 8000 ||
       rate > 192000) {
     usage();
