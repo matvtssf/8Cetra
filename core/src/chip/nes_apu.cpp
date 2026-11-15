@@ -28,7 +28,6 @@ void NesApu::reset() noexcept {
   noise_ = {};
   dmcLevel_ = 0;
   dmcHoldSamples_ = 0.0;
-  cpuCarry_ = 0.0;
   frameCarry_ = 0.0;
   frameStep_ = 0;
   mode5_ = false;
@@ -77,7 +76,7 @@ void NesApu::writeRegister(std::uint16_t address, std::uint8_t value) noexcept {
       break;
     }
     case 0x4008:
-      // Triangle linear counter: parsed but not applied (named limit).
+      triangle_.lengthHalt = (value & 0x80) != 0;
       break;
     case 0x400A:
       triangle_.timer = static_cast<std::uint16_t>((triangle_.timer & 0x0700) | value);
@@ -185,26 +184,55 @@ void NesApu::stepFrameSequencer() noexcept {
 
 void NesApu::stepLengthCounters() noexcept {
   for (Pulse& pulse : pulses_) {
-    if (pulse.enabled && pulse.lengthCounter > 0) --pulse.lengthCounter;
+    if (pulse.enabled && !pulse.envelopeLoop && pulse.lengthCounter > 0) --pulse.lengthCounter;
   }
-  if (triangle_.enabled && triangle_.lengthCounter > 0) --triangle_.lengthCounter;
-  if (noise_.enabled && noise_.lengthCounter > 0) --noise_.lengthCounter;
+  if (triangle_.enabled && !triangle_.lengthHalt && triangle_.lengthCounter > 0) --triangle_.lengthCounter;
+  if (noise_.enabled && !noise_.envelopeLoop && noise_.lengthCounter > 0) --noise_.lengthCounter;
 }
 
-void NesApu::clockPulse(Pulse& pulse, int cpuCycles) noexcept {
+void NesApu::clockPulse(Pulse& pulse, double cpuCycles) noexcept {
   if (!pulse.enabled || pulse.lengthCounter == 0) {
     pulse.output = 0.0F;
     return;
   }
   const double period = 2.0 * (static_cast<double>(pulse.timer) + 1.0);  // CPU cycles per sequencer step
-  pulse.phase += static_cast<double>(cpuCycles) / (period * 8.0);
-  while (pulse.phase >= 1.0) pulse.phase -= 1.0;
+  const double dPhase = cpuCycles / (period * 8.0);
+  const std::uint8_t pattern = kDutyPatterns[static_cast<std::size_t>(pulse.duty & 0x03)];
+  const double u0 = pulse.phase * 8.0;
+  const double u1 = u0 + dPhase * 8.0;
+  double dutyAvg = 0.0;
+  if (dPhase <= 0.0) {
+    dutyAvg = static_cast<double>((pattern >> (static_cast<int>(std::floor(u0)) & 7)) & 1);
+  } else {
+    const int kStart = static_cast<int>(std::floor(u0));
+    const int kEnd = static_cast<int>(std::floor(u1));
+    double acc = 0.0;
+    if (kStart == kEnd) {
+      acc = static_cast<double>((pattern >> (kStart & 7)) & 1) * (u1 - u0);
+    } else {
+      acc += static_cast<double>((pattern >> (kStart & 7)) & 1) * (static_cast<double>(kStart + 1) - u0);
+      const int fullSteps = kEnd - (kStart + 1);
+      const int fullCycles = fullSteps >> 3;
+      if (fullCycles > 0) {
+        int ones = 0;
+        for (int b = 0; b < 8; ++b) ones += (pattern >> b) & 1;
+        acc += static_cast<double>(fullCycles * ones);
+      }
+      const int remSteps = fullSteps & 7;
+      for (int s = 0; s < remSteps; ++s) {
+        acc += static_cast<double>((pattern >> ((kStart + 1 + fullCycles * 8 + s) & 7)) & 1);
+      }
+      acc += static_cast<double>((pattern >> (kEnd & 7)) & 1) * (u1 - static_cast<double>(kEnd));
+    }
+    dutyAvg = acc / (u1 - u0);
+  }
+  pulse.phase = std::fmod(pulse.phase + dPhase, 1.0);
+  if (pulse.phase < 0.0) pulse.phase += 1.0;
   const std::uint8_t volume = pulse.constantVolume ? pulse.volume : pulse.envelopeDecay;
-  pulse.output = static_cast<float>((kDutyPatterns[pulse.duty] >> (static_cast<int>(pulse.phase * 8.0) & 7)) & 1) *
-                 static_cast<float>(volume);
+  pulse.output = static_cast<float>(dutyAvg) * static_cast<float>(volume);
 }
 
-void NesApu::clockTriangle(int cpuCycles) noexcept {
+void NesApu::clockTriangle(double cpuCycles) noexcept {
   if (!triangle_.enabled || triangle_.lengthCounter == 0) {
     triangle_.output = 0.0F;
     triangle_.sounding = false;
@@ -218,18 +246,18 @@ void NesApu::clockTriangle(int cpuCycles) noexcept {
   // and the audio was wrong (the NES landing also drops the triangle by 12 semitones because "channel 3 sounds
   // an octave lower than the squares", which turned the same slip into two octaves).
   const double period = static_cast<double>(triangle_.timer) + 1.0;  // CPU cycles per sequencer step
-  triangle_.phase += static_cast<double>(cpuCycles) / (period * 32.0);
-  while (triangle_.phase >= 1.0) triangle_.phase -= 1.0;
+  triangle_.phase = std::fmod(triangle_.phase + cpuCycles / (period * 32.0), 1.0);
+  if (triangle_.phase < 0.0) triangle_.phase += 1.0;
   const int index = static_cast<int>(triangle_.phase * 32.0) & 31;
   triangle_.output = static_cast<float>(kTriangleSequence[static_cast<std::size_t>(index)] - 7.5) / 7.5F;
 }
 
-void NesApu::clockNoise(int cpuCycles) noexcept {
+void NesApu::clockNoise(double cpuCycles) noexcept {
   if (!noise_.enabled || noise_.lengthCounter == 0) {
     noise_.output = 0.0F;
     return;
   }
-  noise_.phase += static_cast<double>(cpuCycles) /
+  noise_.phase += cpuCycles /
                   static_cast<double>(kNoisePeriodTable[static_cast<std::size_t>(noise_.periodIndex)]);
   while (noise_.phase >= 1.0) {
     noise_.phase -= 1.0;
@@ -266,12 +294,7 @@ void NesApu::holdDmcLevel(double seconds) noexcept {
 
 void NesApu::render(float* left, float* right, std::size_t frames) noexcept {
   for (std::size_t i = 0; i < frames; ++i) {
-    // Fractional CPU-cycle stepping: accumulate, run whole cycles, keep the remainder.
-    cpuCarry_ += cyclesPerSample_;
-    int cycles = static_cast<int>(cpuCarry_);
-    cpuCarry_ -= static_cast<double>(cycles);
-    // The frame clock advances on the FULL fractional CPU time (not the truncated per-sample cycle count), so a
-    // long render does not drift below the documented 240 Hz.
+    // The frame clock advances on exact fractional CPU time per sample so long renders stay locked to 240 Hz.
     frameCarry_ += cyclesPerSample_ * (240.0 / kCpuHz);
     while (frameCarry_ >= 1.0) {
       frameCarry_ -= 1.0;
@@ -286,10 +309,10 @@ void NesApu::render(float* left, float* right, std::size_t frames) noexcept {
         dmcLevel_ = 0;
       }
     }
-    clockPulse(pulses_[0], cycles);
-    clockPulse(pulses_[1], cycles);
-    clockTriangle(cycles);
-    clockNoise(cycles);
+    clockPulse(pulses_[0], cyclesPerSample_);
+    clockPulse(pulses_[1], cyclesPerSample_);
+    clockTriangle(cyclesPerSample_);
+    clockNoise(cyclesPerSample_);
     mix();
     left[i] = lastMix_;
     right[i] = lastMix_;

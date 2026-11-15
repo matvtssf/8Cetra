@@ -16,7 +16,9 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/lfo_forms.h"
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
+#include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -72,8 +74,75 @@ std::uint32_t articulationSampleRate(const play::AkaoArticulation& articulation,
                                      const FamilyProfile& profile) {
   // The S-DSP runs at 32 kHz and its BRR rows are stored at that rate; a non-BRR row in an SNES bank was
   // converted by the bank builder, so its PSX ADPCM form is 44.1 kHz.
-  if (profile.snes && articulation.sourceBrrBytes > 0) return 32000;
+  if (profile.snes) return articulation.sourceBrrBytes > 0 ? 32000 : 44100;
   return 44100;
+}
+
+bool needsPerTrackExpansion(const codec::akao::Sequence& sequence) noexcept {
+  bool hasAnyInfinite = false;
+  bool hasLoopSig = false;
+  std::int32_t globalC8 = -1;
+  std::int32_t globalC9 = -1;
+  int globalCount = -1;
+  std::int32_t maxNonLoopEndTick = 0;
+  for (const codec::akao::Track& track : sequence.tracks) {
+    int c9Count = 0;
+    bool trackHasInfinite = false;
+    std::vector<std::int32_t> stackC8;
+    std::int32_t trackLastC9 = -1;
+    for (const codec::akao::Event& event : track.events) {
+      if (event.category == codec::akao::Category::Note ||
+          event.category == codec::akao::Category::Control ||
+          event.category == codec::akao::Category::Tempo) {
+        maxNonLoopEndTick = std::max(maxNonLoopEndTick, event.tick + std::max(0, event.duration));
+        if (trackLastC9 >= 0 && event.tick >= trackLastC9) return true;
+      }
+      if (event.opcode == 0xF0) return true;
+      if (event.opcode == 0xC8) {
+        stackC8.push_back(event.tick);
+      } else if (event.opcode == 0xC9) {
+        ++c9Count;
+        if (c9Count > 1) return true;
+        const std::int32_t start = stackC8.empty() ? 0 : stackC8.back();
+        if (!stackC8.empty()) stackC8.pop_back();
+        const int count = (event.operand & 0xFF) == 0 ? 256 : (event.operand & 0xFF);
+        if (!hasLoopSig) {
+          hasLoopSig = true;
+          globalC8 = start;
+          globalC9 = event.tick;
+          globalCount = count;
+        } else if (start != globalC8 || event.tick != globalC9 || count != globalCount) {
+          return true;
+        }
+        trackLastC9 = event.tick;
+      } else if (event.opcode == 0xCA) {
+        trackHasInfinite = true;
+        hasAnyInfinite = true;
+        if (!stackC8.empty()) stackC8.pop_back();
+      }
+    }
+    if (c9Count > 0 && trackHasInfinite) return true;
+  }
+  if (hasLoopSig && maxNonLoopEndTick > globalC9) return true;
+  if (hasAnyInfinite) {
+    for (const codec::akao::Track& track : sequence.tracks) {
+      std::int32_t caTick = -1;
+      for (const codec::akao::Event& event : track.events) {
+        if (event.opcode == 0xCA) caTick = event.tick;
+      }
+      if (caTick >= 0 && caTick < maxNonLoopEndTick) return true;
+    }
+  }
+  return false;
+}
+
+double akaoLfoRateHzForProjection(int code, int shape) noexcept {
+  const play::LfoForm* form = play::lfoForm(static_cast<unsigned>(shape));
+  const double loopLength =
+      (form != nullptr && form->count > 3 && form->count - 3 > form->loopStart)
+          ? static_cast<double>(form->count - 3 - form->loopStart)
+          : 39.0;
+  return (6.25 * 39.0) / (static_cast<double>(code <= 0 ? 1 : code) * loopLength);
 }
 
 // The common walk. `echo` is filled only for the SNES profile when the model carries S-DSP state.
@@ -109,14 +178,77 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int projectedTypedPoints = 0;
   std::int32_t lengthTicks = 0;
 
+  const bool expandPerTrack = needsPerTrackExpansion(sequence);
+  play::ExpandedTimeline expanded;
+  std::int32_t maxTrackEndTick = 0;
+  for (const codec::akao::Track& t : sequence.tracks) {
+    maxTrackEndTick = std::max(maxTrackEndTick, t.endTick);
+    for (const codec::akao::Event& ev : t.events) {
+      maxTrackEndTick = std::max(maxTrackEndTick, ev.tick + std::max(0, ev.duration));
+    }
+  }
+  if (expandPerTrack) expanded = play::buildExpandedTimeline(sequence);
+
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
-    const codec::akao::Track& source = sequence.tracks[trackIndex];
+    codec::akao::Track expandedTrack;
+    if (expandPerTrack && trackIndex < expanded.tracks.size()) {
+      expandedTrack = sequence.tracks[trackIndex];
+      expandedTrack.events = expanded.tracks[trackIndex].events;
+      for (const codec::akao::Event& ev : expandedTrack.events) {
+        expandedTrack.endTick = std::max(expandedTrack.endTick, ev.tick + std::max(0, ev.duration));
+      }
+      // When a track ends with a single 1-pass `0xC8..0xC9(1)` loop whose body is shorter than the song's
+      // shared `maxTrackEndTick` (e.g. an endless track left at 1 pass by `nesToAkao`'s intro guard when a
+      // sibling track has an intro), repeat the loop body up to `maxTrackEndTick` so the shorter track does
+      // not fall silent after its first pass.
+      int c8Count = 0;
+      int c9Count = 0;
+      std::int32_t c8Tick = 0;
+      std::int32_t c9Tick = -1;
+      int c9Passes = 0;
+      for (const codec::akao::Event& ev : sequence.tracks[trackIndex].events) {
+        if (ev.opcode == 0xC8) {
+          ++c8Count;
+          c8Tick = ev.tick;
+        } else if (ev.opcode == 0xC9) {
+          ++c9Count;
+          c9Tick = ev.tick;
+          c9Passes = (ev.operand & 0xFF) == 0 ? 256 : (ev.operand & 0xFF);
+        } else if (ev.opcode == 0xCA) {
+          c9Count = 99;
+        }
+      }
+      const std::int32_t bodyTicks = c9Tick - c8Tick;
+      if (c8Count <= 1 && c9Count == 1 && c9Passes == 1 && c8Tick == 0 && bodyTicks > 0 &&
+          c9Tick < maxTrackEndTick) {
+        std::vector<codec::akao::Event> bodyEvents;
+        for (const codec::akao::Event& ev : expandedTrack.events) {
+          if (ev.tick >= c8Tick && ev.tick < c9Tick) bodyEvents.push_back(ev);
+        }
+        for (std::int32_t offset = bodyTicks; c8Tick + offset < maxTrackEndTick; offset += bodyTicks) {
+          for (codec::akao::Event copy : bodyEvents) {
+            copy.tick += offset;
+            if (copy.tick >= maxTrackEndTick) continue;
+            if (copy.category == codec::akao::Category::Note &&
+                copy.tick + copy.duration > maxTrackEndTick) {
+              copy.duration = maxTrackEndTick - copy.tick;
+            }
+            expandedTrack.events.push_back(copy);
+            expandedTrack.endTick =
+                std::max(expandedTrack.endTick, copy.tick + std::max(0, copy.duration));
+          }
+        }
+      }
+    }
+    const codec::akao::Track& source =
+        (expandPerTrack && trackIndex < expanded.tracks.size()) ? expandedTrack : sequence.tracks[trackIndex];
     HubTrack track;
     track.id = static_cast<int>(trackIndex);
     track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
     double lastNotePitch = 60.0;
+    double pitchSlideOffset = 0.0;
     std::map<std::int32_t, std::uint8_t> attackRates;
     std::map<std::int32_t, std::uint8_t> decayShifts;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
@@ -144,6 +276,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.pitch = static_cast<double>(event.key);
           note.velocity = 1.0;  // the AKAO model has no per-note velocity; the default is stated
           lastNotePitch = note.pitch;
+          pitchSlideOffset = 0.0;
           track.notes.push_back(note);
           ++notes;
           break;
@@ -252,10 +385,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               // operand order); the fade length goes to the hub point's fadeTicks and the target to its value. AKAO has
               // no volume fade, so a 0xA9 point projects as Expression (the closest level path).
               case 0xA9:
-                pushLevel(HubLevelParam::Expression, unit(event.raw[1]), event.raw[0]);
+                pushLevel(HubLevelParam::Expression, unit(event.raw[1]),
+                          event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]));
                 break;
               case 0xAB:
-                pushLevel(HubLevelParam::Pan, panUnit(event.raw[1]), event.raw[0]);
+                pushLevel(HubLevelParam::Pan, panUnit(event.raw[1]),
+                          event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]));
                 break;
               case 0xC2: pushLevel(HubLevelParam::ReverbSend, 1.0, 0); break;
               case 0xC3: pushLevel(HubLevelParam::ReverbSend, 0.0, 0); break;
@@ -273,16 +408,22 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               vibrato.tick = event.tick;
               vibrato.delayTicks = event.raw[0];
               const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
-              vibrato.rateHz = 6.25 / static_cast<double>(code);  // Player::kAkaoVibratoRate1Hz
               vibrato.shape = event.raw[2];
+              vibrato.rateHz = akaoLfoRateHzForProjection(code, vibrato.shape);
               track.vibratos.push_back(vibrato);
               ++projectedVibratos;
               ++projectedTypedPoints;
               break;
             }
             case 0xB5: {
-              if (!track.vibratos.empty() && track.vibratos.back().tick <= event.tick) {
+              if (!track.vibratos.empty() && track.vibratos.back().tick == event.tick) {
                 track.vibratos.back().depthCents = static_cast<double>(event.raw[0]);
+              } else if (!track.vibratos.empty() && track.vibratos.back().tick < event.tick) {
+                HubVibrato next = track.vibratos.back();
+                next.tick = event.tick;
+                next.depthCents = static_cast<double>(event.raw[0]);
+                track.vibratos.push_back(next);
+                ++projectedTypedPoints;
               } else {
                 HubVibrato vibrato;
                 vibrato.tick = event.tick;
@@ -292,11 +433,23 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               }
               break;
             }
+            case 0xB6: {
+              HubVibrato off;
+              off.tick = event.tick;
+              off.delayTicks = 0;
+              off.rateHz = 0.0;
+              off.depthCents = 0.0;
+              off.shape = 0;
+              track.vibratos.push_back(off);
+              ++projectedTypedPoints;
+              break;
+            }
             case 0xA4: {
               HubPitchSlide slide;
               slide.tick = event.tick;
               slide.durationTicks = event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]);
-              slide.endPitch = lastNotePitch + static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
+              pitchSlideOffset += static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
+              slide.endPitch = lastNotePitch + pitchSlideOffset;
               track.slides.push_back(slide);
               ++projectedSlides;
               ++projectedTypedPoints;

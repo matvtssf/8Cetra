@@ -2,6 +2,8 @@
 
 #include "akseq/play/nes_apu_renderer.h"
 
+#include "akseq/play/lfo_forms.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -12,6 +14,13 @@ constexpr double kDefaultBpm = 120.0;
 
 // THE NES PROGRAM CONTRACT's divisor: `program = voice * 16 + instrument index` (nes_bank.h owns the numbers).
 constexpr int kNesProgramsPerVoice = 16;
+// Higher-rooted octave copies occupy the Kick voice's spare slots (`nes_bank.h`: 97..101 = +1 oct, 102..106 = +2 oct).
+constexpr int kNesHighProgramBase = 97;
+constexpr int kNesHighProgramOctaveStep = 5;
+constexpr int kNesHighProgramCount = 10;
+
+// Continuous modulation cadence cap (~5.8 ms at 44.1 kHz); deterministic frame grid preserves buffer-size invariance.
+constexpr std::uint64_t kMaxModulationStrideFrames = 256;
 
 // The DMC's direct DAC is seven bits wide.
 constexpr std::uint8_t kDmcFullLevel = 127;
@@ -33,6 +42,20 @@ std::uint8_t constantVolumeFor(double velocity) noexcept {
   return static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(velocity * 15.0)), 0, 15));
 }
 
+double evaluateLfoWave(int shape, double rateHz, double elapsedSeconds) noexcept {
+  if (shape > 0 && shape < kLfoFormCount) {
+    if (const LfoForm* form = lfoForm(static_cast<unsigned>(shape)); form != nullptr && form->count > 3) {
+      const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+      if (loopLength > 0.0) {
+        const double phase = std::max(0.0, elapsedSeconds * rateHz * loopLength);
+        const double bounded = phase < 4.0e9 ? phase : 4.0e9;
+        return static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32768.0;
+      }
+    }
+  }
+  return std::sin(6.283185307179586 * rateHz * std::max(0.0, elapsedSeconds));
+}
+
 }  // namespace
 
 NesApuRenderer::NesApuRenderer(unsigned sampleRate) : sampleRate_(sampleRate), apu_(sampleRate) {
@@ -48,6 +71,16 @@ NesApuRenderer::NesApuRenderer(unsigned sampleRate) : sampleRate_(sampleRate), a
 // instrument index only picks which of that voice's sixteen rows the bank holds.
 NesApuRenderer::Voice NesApuRenderer::voiceOfProgram(int program) noexcept {
   if (program < 0) return Voice::Unknown;
+  if (program >= kNesHighProgramBase && program < kNesHighProgramBase + kNesHighProgramCount) {
+    switch ((program - kNesHighProgramBase) % kNesHighProgramOctaveStep) {
+      case 0: return Voice::Pulse12;
+      case 1: return Voice::Pulse25;
+      case 2: return Voice::Pulse50;
+      case 3: return Voice::Pulse75;
+      case 4: return Voice::Triangle;
+      default: return Voice::Unknown;
+    }
+  }
   switch (program / kNesProgramsPerVoice) {
     case 0: return Voice::Pulse12;
     case 1: return Voice::Pulse25;
@@ -77,22 +110,35 @@ bool NesApuRenderer::assign(const HubSchedule& schedule, std::string* error) {
   notesInstrumentDriven_ = 0;
   notesPlanOrder_ = 0;
   dmcArmed_ = false;
+  nextModulationFrame_ = 0;
   std::size_t melodicTracks = 0;
   std::size_t pulseTracks = 0;
   std::size_t noiseTracks = 0;
   std::size_t kickTracks = 0;
   std::size_t planOrderTracks = 0;
-  const auto takeLevels = [](Channel& channel, const ScheduleTrack& track) {
-    // THE LEVEL LANE IS THE DRIVER'S OWN ENVELOPE (projectNesSequence projects the 0..15 nibble as value/15).
-    // Until this existed the renderer wrote one constant volume per note, so every NES note was flat for its
-    // whole gate.
+  const auto takeLanes = [](Channel& channel, const ScheduleTrack& track) {
+    // BOTH Volume (channel level / FF2-3 $E1-$EE) and Expression (0xA8/0xA9 envelopes from nesToAkao)
+    // modulate the 2A03 constant-volume nibble. `stable_sort` preserves emission order on tied ticks
+    // (nesToAkao emits an attack set before a same-tick fade ramp).
     for (const hub::HubControlPoint& control : track.controls) {
-      if (control.param == hub::HubLevelParam::Volume) channel.levels.push_back(control);
+      if (control.param == hub::HubLevelParam::Volume) {
+        channel.volumeLane.points.push_back(control);
+      } else if (control.param == hub::HubLevelParam::Expression) {
+        channel.expressionLane.points.push_back(control);
+      }
     }
-    std::stable_sort(channel.levels.begin(), channel.levels.end(),
-                     [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) {
-                       return a.tick < b.tick;
-                     });
+    const auto byControlTick = [](const hub::HubControlPoint& a, const hub::HubControlPoint& b) {
+      return a.tick < b.tick;
+    };
+    std::stable_sort(channel.volumeLane.points.begin(), channel.volumeLane.points.end(), byControlTick);
+    std::stable_sort(channel.expressionLane.points.begin(), channel.expressionLane.points.end(), byControlTick);
+
+    channel.vibratos = track.vibratos;
+    std::stable_sort(channel.vibratos.begin(), channel.vibratos.end(),
+                     [](const hub::HubVibrato& a, const hub::HubVibrato& b) { return a.tick < b.tick; });
+    channel.slides = track.slides;
+    std::stable_sort(channel.slides.begin(), channel.slides.end(),
+                     [](const hub::HubPitchSlide& a, const hub::HubPitchSlide& b) { return a.tick < b.tick; });
   };
   // THE TRACK'S VOICE comes from its OWN notes: the first note that states a program decides it (a 2A03 track is one
   // channel for the whole song, so a later change of voice cannot move it anyway - `startNote` still follows each
@@ -151,11 +197,26 @@ bool NesApuRenderer::assign(const HubSchedule& schedule, std::string* error) {
     channel.track = track.id;
     channel.voice = voice;
     channel.notes = track.notes;
-    takeLevels(channel, track);
+    takeLanes(channel, track);
     if (voice != Voice::Unknown) ++melodicTracks;
   }
+  const bool isNesSource =
+      schedule.sourceDriver == "nes" || schedule.sourceDriver == "ff1" ||
+      schedule.sourceDriver == "ff2" || schedule.sourceDriver == "ff3";
+  if (isNesSource && channels_[3].track >= 0 && !channels_[3].expressionLane.points.empty()) {
+    const bool allHalved =
+        std::all_of(channels_[3].expressionLane.points.begin(), channels_[3].expressionLane.points.end(),
+                    [](const hub::HubControlPoint& point) { return point.value <= (64.0 / 127.0) + 1e-6; });
+    if (allHalved) {
+      // `nesToAkao` halves `isNoiseTrack` expression `(v+1)/2` solely to balance the PS1 SPU noise waveform;
+      // undo that SPU compensation here so the 2A03 `$400C` register receives all 16 original nibbles `0..15`.
+      channels_[3].noiseExpressionScale = 127.0 / 64.0;
+    }
+  }
   std::size_t levelPoints = 0;
-  for (const Channel& channel : channels_) levelPoints += channel.levels.size();
+  for (const Channel& channel : channels_) {
+    levelPoints += channel.volumeLane.points.size() + channel.expressionLane.points.size();
+  }
   if (levelPoints > 0) {
     report_.push_back("nes: " + std::to_string(levelPoints) +
                       " level point(s) applied to the 2A03 constant-volume nibble as the song plays "
@@ -197,6 +258,7 @@ bool NesApuRenderer::configureFromPlan(const HubSchedule& schedule, std::string*
   writeRegister(0x4015, 0x0F);  // enable all four music channels
   writeRegister(0x4011, 0x00);  // the DMC's direct DAC starts at zero
   renderedFrames_ = 0;
+  nextModulationFrame_ = 0;
   dcX1_ = 0.0;
   dcY1_ = 0.0;
   return true;
@@ -212,6 +274,7 @@ void NesApuRenderer::reset() noexcept {
   writeRegister(0x4015, 0x0F);
   writeRegister(0x4011, 0x00);
   renderedFrames_ = 0;
+  nextModulationFrame_ = 0;
   dcX1_ = 0.0;
   dcY1_ = 0.0;
   dmcArmed_ = false;
@@ -219,6 +282,34 @@ void NesApuRenderer::reset() noexcept {
     channel.next = 0;
     channel.active = false;
     channel.endTick = 0;
+    channel.velocity = 1.0;
+    channel.duty = -1;
+    channel.volumeLane.next = 0;
+    channel.volumeLane.current = 1.0;
+    channel.volumeLane.rampStart = 1.0;
+    channel.volumeLane.rampTarget = 1.0;
+    channel.volumeLane.rampStartTick = 0;
+    channel.volumeLane.rampEndTick = 0;
+    channel.volumeLane.ramping = false;
+    channel.expressionLane.next = 0;
+    channel.expressionLane.current = 1.0;
+    channel.expressionLane.rampStart = 1.0;
+    channel.expressionLane.rampTarget = 1.0;
+    channel.expressionLane.rampStartTick = 0;
+    channel.expressionLane.rampEndTick = 0;
+    channel.expressionLane.ramping = false;
+    channel.writtenVolume = -1;
+    channel.nextVibrato = 0;
+    channel.hasVibrato = false;
+    channel.activeVibrato = {};
+    channel.nextSlide = 0;
+    channel.activeSlide = false;
+    channel.currentSlide = {};
+    channel.slideStartPitch = 60.0;
+    channel.noteBasePitch = 60.0;
+    channel.noteStartTick = 0;
+    channel.writtenPitchLo = -1;
+    channel.writtenPitchHi = -1;
   }
   notesStarted_ = 0;
   notesEnded_ = 0;
@@ -234,8 +325,18 @@ void NesApuRenderer::releaseAll() noexcept {
 }
 
 void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexcept {
-  const std::uint8_t volume = constantVolumeFor(note.velocity * channel.levelNow);
+  const double volLevel = std::clamp(channel.volumeLane.current, 0.0, 1.0);
+  const double exprLevel =
+      std::clamp(channel.expressionLane.current * channel.noiseExpressionScale, 0.0, 1.0);
+  const std::uint8_t volume = constantVolumeFor(note.velocity * volLevel * exprLevel);
   channel.writtenVolume = volume;
+  channel.noteStartTick = note.startTick;
+  channel.noteBasePitch = note.pitch;
+  channel.slideStartPitch = note.pitch;
+  channel.activeSlide = false;
+  channel.currentSlide = {};
+  channel.writtenPitchLo = -1;
+  channel.writtenPitchHi = -1;
   // THE NOTE'S OWN VOICE, from the program the import emitted. A note that states none keeps the channel's.
   const Voice voice = note.program >= 0 ? voiceOfProgram(note.program) : channel.voice;
   switch (channel.kind) {
@@ -249,21 +350,25 @@ void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexc
       }
       channel.duty = duty;
       const int timer = pulseTimerForPitch(note.pitch);
-      // bit 5 (length halt) + bit 4 (constant volume) + the nibble; bits 7-6 are the duty.
+      channel.writtenPitchLo = timer & 0xFF;
+      channel.writtenPitchHi = (timer >> 8) & 0x07;
+      // bit 5 (length halt = 0x20) + bit 4 (constant volume = 0x10) + the nibble; bits 7-6 are the duty.
       const std::uint8_t control =
-          static_cast<std::uint8_t>(((duty & 0x03) << 6) | 0x10 | volume);
+          static_cast<std::uint8_t>(((duty & 0x03) << 6) | 0x30 | volume);
       writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4000 : 0x4004), control);
       writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4002 : 0x4006),
-                         static_cast<std::uint8_t>(timer & 0xFF));
+                         static_cast<std::uint8_t>(channel.writtenPitchLo));
       writeRegister(static_cast<std::uint16_t>(channel.kind == VoiceKind::Pulse1 ? 0x4003 : 0x4007),
-                         static_cast<std::uint8_t>(((timer >> 8) & 0x07) | 0x08));
+                         static_cast<std::uint8_t>(channel.writtenPitchHi | 0x08));
       break;
     }
     case VoiceKind::Triangle: {
       const int timer = triangleTimerForPitch(note.pitch);
-      writeRegister(0x4008, 0xFF);  // linear counter control (not applied by the core; named limit)
-      writeRegister(0x400A, static_cast<std::uint8_t>(timer & 0xFF));
-      writeRegister(0x400B, static_cast<std::uint8_t>(((timer >> 8) & 0x07) | 0x08));
+      channel.writtenPitchLo = timer & 0xFF;
+      channel.writtenPitchHi = (timer >> 8) & 0x07;
+      writeRegister(0x4008, 0xFF);  // linear counter control + length counter halt
+      writeRegister(0x400A, static_cast<std::uint8_t>(channel.writtenPitchLo));
+      writeRegister(0x400B, static_cast<std::uint8_t>(channel.writtenPitchHi | 0x08));
       break;
     }
     case VoiceKind::Noise: {
@@ -315,15 +420,18 @@ void NesApuRenderer::applyVolume(Channel& channel) noexcept {
   // startNote writes; the TRIANGLE has no volume register at all (a driver controls it with $4011 and the
   // length/linear counters), so its lane is named in the report instead of being faked here. The DMC's level is the
   // kick's own rectangle, which no lane scales.
-  const std::uint8_t volume = constantVolumeFor(channel.velocity * channel.levelNow);
-  if (volume == channel.writtenVolume) return;
+  const double volLevel = std::clamp(channel.volumeLane.current, 0.0, 1.0);
+  const double exprLevel =
+      std::clamp(channel.expressionLane.current * channel.noiseExpressionScale, 0.0, 1.0);
+  const std::uint8_t volume = constantVolumeFor(channel.velocity * volLevel * exprLevel);
+  if (static_cast<int>(volume) == channel.writtenVolume) return;
   channel.writtenVolume = static_cast<int>(volume);
   switch (channel.kind) {
     case VoiceKind::Pulse1:
-      writeRegister(0x4000, static_cast<std::uint8_t>(((channel.duty & 0x03) << 6) | 0x10 | volume));
+      writeRegister(0x4000, static_cast<std::uint8_t>(((channel.duty & 0x03) << 6) | 0x30 | volume));
       break;
     case VoiceKind::Pulse2:
-      writeRegister(0x4004, static_cast<std::uint8_t>(((channel.duty & 0x03) << 6) | 0x10 | volume));
+      writeRegister(0x4004, static_cast<std::uint8_t>(((channel.duty & 0x03) << 6) | 0x30 | volume));
       break;
     case VoiceKind::Noise:
       writeRegister(0x400C, static_cast<std::uint8_t>(0x30 | volume));
@@ -332,6 +440,77 @@ void NesApuRenderer::applyVolume(Channel& channel) noexcept {
     case VoiceKind::Dmc:
       break;  // no volume register the lane can own: named above
   }
+}
+
+void NesApuRenderer::applyPitch(Channel& channel, double exactTick) noexcept {
+  if (!channel.active) return;
+  if (channel.kind != VoiceKind::Pulse1 && channel.kind != VoiceKind::Pulse2 &&
+      channel.kind != VoiceKind::Triangle) {
+    return;
+  }
+  double pitch = channel.noteBasePitch;
+  if (channel.activeSlide) {
+    const std::int32_t slideEndTick =
+        channel.currentSlide.tick + std::max<std::int32_t>(1, channel.currentSlide.durationTicks);
+    if (exactTick >= static_cast<double>(slideEndTick)) {
+      pitch = channel.currentSlide.endPitch;
+    } else {
+      const double span =
+          static_cast<double>(std::max<std::int32_t>(1, channel.currentSlide.durationTicks));
+      const double frac =
+          std::clamp((exactTick - static_cast<double>(channel.currentSlide.tick)) / span, 0.0, 1.0);
+      pitch = channel.slideStartPitch + (channel.currentSlide.endPitch - channel.slideStartPitch) * frac;
+    }
+  }
+  if (channel.hasVibrato && channel.activeVibrato.depthCents > 0.0 && channel.activeVibrato.rateHz > 0.0) {
+    const std::uint64_t delayEndFrame =
+        frameAtTick(channel.noteStartTick + std::max(0, channel.activeVibrato.delayTicks));
+    if (renderedFrames_ >= delayEndFrame) {
+      const double elapsedSeconds =
+          static_cast<double>(renderedFrames_ - delayEndFrame) / static_cast<double>(sampleRate_);
+      const double wave =
+          evaluateLfoWave(channel.activeVibrato.shape, channel.activeVibrato.rateHz, elapsedSeconds);
+      pitch += wave * (channel.activeVibrato.depthCents * 0.5) / 100.0;
+    }
+  }
+  const int timer =
+      channel.kind == VoiceKind::Triangle ? triangleTimerForPitch(pitch) : pulseTimerForPitch(pitch);
+  const int lo = timer & 0xFF;
+  const int hi = (timer >> 8) & 0x07;
+  if (lo == channel.writtenPitchLo && hi == channel.writtenPitchHi) return;
+  if (channel.kind == VoiceKind::Pulse1) {
+    writeRegister(0x4002, static_cast<std::uint8_t>(lo));
+    if (hi != channel.writtenPitchHi) {
+      writeRegister(0x4003, static_cast<std::uint8_t>(hi | 0x08));
+    }
+  } else if (channel.kind == VoiceKind::Pulse2) {
+    writeRegister(0x4006, static_cast<std::uint8_t>(lo));
+    if (hi != channel.writtenPitchHi) {
+      writeRegister(0x4007, static_cast<std::uint8_t>(hi | 0x08));
+    }
+  } else {
+    writeRegister(0x400A, static_cast<std::uint8_t>(lo));
+    if (hi != channel.writtenPitchHi) {
+      writeRegister(0x400B, static_cast<std::uint8_t>(hi | 0x08));
+    }
+  }
+  channel.writtenPitchLo = lo;
+  channel.writtenPitchHi = hi;
+}
+
+bool NesApuRenderer::needsModulationTick(const Channel& channel, std::uint64_t frameNow) const noexcept {
+  if (!channel.active) return false;
+  if (channel.volumeLane.ramping || channel.expressionLane.ramping) return true;
+  if (channel.kind == VoiceKind::Pulse1 || channel.kind == VoiceKind::Pulse2 ||
+      channel.kind == VoiceKind::Triangle) {
+    if (channel.activeSlide) return true;
+    if (channel.hasVibrato && channel.activeVibrato.depthCents > 0.0 && channel.activeVibrato.rateHz > 0.0) {
+      const std::uint64_t delayEndFrame =
+          frameAtTick(channel.noteStartTick + std::max(0, channel.activeVibrato.delayTicks));
+      if (frameNow >= delayEndFrame) return true;
+    }
+  }
+  return false;
 }
 
 void NesApuRenderer::stopChannel(Channel& channel) noexcept {
@@ -381,7 +560,7 @@ std::uint64_t NesApuRenderer::frameAtTick(std::int32_t tick) const noexcept {
   return static_cast<std::uint64_t>(std::llround(frames));
 }
 
-std::int32_t NesApuRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
+double NesApuRenderer::exactTickAtFrame(std::uint64_t frame) const noexcept {
   const double ppqn = std::max(1, schedule_.ticksPerQuarter);
   const double target = static_cast<double>(frame);
   double frames = 0.0;
@@ -391,55 +570,218 @@ std::int32_t NesApuRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
     return static_cast<double>(sampleRate_) * 60.0 / (currentBpm * ppqn);
   };
   for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
-    const double segment = (point.bpm > 0.0) ? static_cast<double>(point.tick - tick) * framesPerTick(bpm) : 0.0;
+    const double segment =
+        (point.bpm > 0.0 && point.tick > tick)
+            ? static_cast<double>(point.tick - tick) * framesPerTick(bpm)
+            : 0.0;
     if (frames + segment > target) break;
     frames += segment;
-    tick = point.tick;
+    tick = std::max(tick, point.tick);
     if (point.bpm > 0.0) bpm = point.bpm;
   }
-  const double left = target - frames;
-  return tick + static_cast<std::int32_t>(std::floor(left / framesPerTick(bpm)));
+  const double left = std::max(0.0, target - frames);
+  return static_cast<double>(tick) + left / framesPerTick(bpm);
+}
+
+std::int32_t NesApuRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
+  return static_cast<std::int32_t>(std::floor(exactTickAtFrame(frame)));
 }
 
 std::int32_t NesApuRenderer::lengthTicks() const noexcept { return schedule_.lengthTicks; }
 
-void NesApuRenderer::renderSegment(float* left, float* right, std::size_t frames) noexcept {
-  const std::int32_t blockEndTick = tickAtFrame(renderedFrames_ + frames);
-  for (Channel& channel : channels_) {
-    // THE LEVEL LANE, ADVANCED BEFORE THE NOTES: a note keys on with the level its own tick holds.
-    while (channel.nextLevel < channel.levels.size() &&
-           channel.levels[channel.nextLevel].tick <= blockEndTick) {
-      channel.levelNow = std::clamp(channel.levels[channel.nextLevel].value, 0.0, 1.0);
-      ++channel.nextLevel;
-      if (channel.active) applyVolume(channel);
-    }
-    if (channel.active && blockEndTick >= channel.endTick) stopChannel(channel);
-    while (channel.next < channel.notes.size()) {
-      const ScheduleNote& note = channel.notes[channel.next];
-      if (note.startTick >= blockEndTick) break;
-      if (channel.active) stopChannel(channel);  // one voice per channel: a new note preempts (counted as started)
-      startNote(channel, note);
-      ++channel.next;
-    }
-  }
-  apu_.render(left, right, frames);
-}
-
-void NesApuRenderer::render(float* left, float* right, std::size_t frames) noexcept {
-  std::size_t offset = 0;
-  while (offset < frames) {
-    // THE KICK'S RECTANGLE ENDS ON ITS OWN FRAME (the core owns that), so a block is cut where the fall lands to keep
-    // the note scheduler's view of the block boundary honest; the strip below reports the fall.
-    std::size_t chunk = frames - offset;
-    renderSegment(left + offset, right + offset, chunk);
-    renderedFrames_ += chunk;
-    offset += chunk;
-  }
-  if (dmcArmed_ && renderedFrames_ >= dmcFallFrame_) {
+void NesApuRenderer::stepEventsAtCurrentFrame() noexcept {
+  const std::uint64_t fNow = renderedFrames_;
+  const double exactTick = exactTickAtFrame(fNow);
+  const bool modDue = (fNow >= nextModulationFrame_);
+  if (dmcArmed_ && fNow >= dmcFallFrame_) {
     dmcArmed_ = false;
     // The core already dropped the level on the sample boundary; this is the driver's second `$4011` write in the trace.
     if (observer_) observer_(dmcFallFrame_, 0x4011, 0x00);
   }
+  for (Channel& channel : channels_) {
+    if (channel.active && fNow >= frameAtTick(channel.endTick)) stopChannel(channel);
+
+    bool volumeTouched = false;
+    const auto advanceLane = [&](Channel::LevelLane& lane) {
+      if (lane.ramping) {
+        const std::uint64_t endFrame = frameAtTick(lane.rampEndTick);
+        if (fNow >= endFrame) {
+          lane.current = lane.rampTarget;
+          lane.ramping = false;
+          volumeTouched = true;
+        } else if (modDue) {
+          const double span =
+              static_cast<double>(std::max<std::int32_t>(1, lane.rampEndTick - lane.rampStartTick));
+          const double frac =
+              std::clamp((exactTick - static_cast<double>(lane.rampStartTick)) / span, 0.0, 1.0);
+          lane.current = lane.rampStart + (lane.rampTarget - lane.rampStart) * frac;
+          volumeTouched = true;
+        }
+      }
+      while (lane.next < lane.points.size()) {
+        const hub::HubControlPoint& point = lane.points[lane.next];
+        if (frameAtTick(point.tick) > fNow) break;
+        ++lane.next;
+        const double target = std::clamp(point.value, 0.0, 1.0);
+        if (point.fadeTicks <= 0) {
+          lane.current = target;
+          lane.ramping = false;
+        } else {
+          const std::int32_t endTick = point.tick + point.fadeTicks;
+          if (fNow >= frameAtTick(endTick)) {
+            lane.current = target;
+            lane.ramping = false;
+          } else {
+            lane.rampStart = lane.current;
+            lane.rampTarget = target;
+            lane.rampStartTick = point.tick;
+            lane.rampEndTick = endTick;
+            lane.ramping = true;
+            const double span = static_cast<double>(point.fadeTicks);
+            const double frac =
+                std::clamp((exactTick - static_cast<double>(point.tick)) / span, 0.0, 1.0);
+            lane.current = lane.rampStart + (lane.rampTarget - lane.rampStart) * frac;
+          }
+        }
+        volumeTouched = true;
+      }
+    };
+    advanceLane(channel.volumeLane);
+    advanceLane(channel.expressionLane);
+
+    bool pitchTouched = false;
+    while (channel.nextVibrato < channel.vibratos.size()) {
+      const hub::HubVibrato& vibrato = channel.vibratos[channel.nextVibrato];
+      if (frameAtTick(vibrato.tick) > fNow) break;
+      ++channel.nextVibrato;
+      channel.activeVibrato = vibrato;
+      channel.hasVibrato = (vibrato.depthCents > 0.0 && vibrato.rateHz > 0.0);
+      pitchTouched = true;
+    }
+
+    if (channel.active && channel.hasVibrato && channel.activeVibrato.depthCents > 0.0 &&
+        channel.activeVibrato.rateHz > 0.0 && channel.activeVibrato.delayTicks > 0 &&
+        fNow == frameAtTick(channel.noteStartTick + channel.activeVibrato.delayTicks)) {
+      pitchTouched = true;
+    }
+    if (channel.active && channel.activeSlide) {
+      const std::uint64_t slideEndFrame = frameAtTick(
+          channel.currentSlide.tick + std::max<std::int32_t>(1, channel.currentSlide.durationTicks));
+      if (fNow >= slideEndFrame) {
+        channel.noteBasePitch = channel.currentSlide.endPitch;
+        channel.activeSlide = false;
+        pitchTouched = true;
+      }
+    }
+
+    bool noteStarted = false;
+    while (channel.next < channel.notes.size()) {
+      const ScheduleNote& note = channel.notes[channel.next];
+      const std::uint64_t noteFrame = frameAtTick(note.startTick);
+      if (noteFrame > fNow) break;
+      while (channel.nextSlide < channel.slides.size() &&
+             frameAtTick(channel.slides[channel.nextSlide].tick) < noteFrame) {
+        ++channel.nextSlide;
+      }
+      if (channel.active) stopChannel(channel);  // one voice per channel: a new note preempts (counted as started)
+      startNote(channel, note);
+      ++channel.next;
+      noteStarted = true;
+    }
+
+    while (channel.nextSlide < channel.slides.size()) {
+      const hub::HubPitchSlide& slide = channel.slides[channel.nextSlide];
+      if (frameAtTick(slide.tick) > fNow) break;
+      ++channel.nextSlide;
+      if (!channel.active) continue;
+      if (slide.durationTicks <= 0 || fNow >= frameAtTick(slide.tick + slide.durationTicks)) {
+        channel.noteBasePitch = slide.endPitch;
+        channel.activeSlide = false;
+      } else {
+        double base = channel.noteBasePitch;
+        if (channel.activeSlide) {
+          const double span =
+              static_cast<double>(std::max<std::int32_t>(1, channel.currentSlide.durationTicks));
+          const double frac =
+              std::clamp((exactTick - static_cast<double>(channel.currentSlide.tick)) / span, 0.0, 1.0);
+          base = channel.slideStartPitch + (channel.currentSlide.endPitch - channel.slideStartPitch) * frac;
+        }
+        channel.slideStartPitch = base;
+        channel.currentSlide = slide;
+        channel.activeSlide = true;
+      }
+      pitchTouched = true;
+    }
+
+    if (channel.active) {
+      if (volumeTouched) applyVolume(channel);
+      const bool needPitch =
+          pitchTouched ||
+          (modDue && (channel.activeSlide ||
+                      (channel.hasVibrato && channel.activeVibrato.depthCents > 0.0 &&
+                       channel.activeVibrato.rateHz > 0.0))) ||
+          (noteStarted && channel.hasVibrato && channel.activeVibrato.delayTicks <= 0 &&
+           channel.activeVibrato.depthCents > 0.0 && channel.activeVibrato.rateHz > 0.0);
+      if (needPitch) applyPitch(channel, exactTick);
+    }
+  }
+
+  bool anyMod = false;
+  for (const Channel& channel : channels_) {
+    if (needsModulationTick(channel, fNow)) {
+      anyMod = true;
+      break;
+    }
+  }
+  if (anyMod && nextModulationFrame_ <= fNow) {
+    const std::int32_t nextTick = static_cast<std::int32_t>(std::floor(exactTick + 1e-9)) + 1;
+    const std::uint64_t nextTickFrame = frameAtTick(nextTick);
+    nextModulationFrame_ =
+        std::max<std::uint64_t>(fNow + 1, std::min(nextTickFrame, fNow + kMaxModulationStrideFrames));
+  }
+}
+
+std::uint64_t NesApuRenderer::nextEventFrame(std::uint64_t limitFrame) const noexcept {
+  const std::uint64_t fNow = renderedFrames_;
+  std::uint64_t nextFrame = limitFrame;
+  const auto consider = [&](std::uint64_t candidate) noexcept {
+    if (candidate > fNow && candidate < nextFrame) nextFrame = candidate;
+  };
+  if (dmcArmed_) consider(dmcFallFrame_);
+  for (const Channel& channel : channels_) {
+    if (channel.active) consider(frameAtTick(channel.endTick));
+    if (channel.next < channel.notes.size()) consider(frameAtTick(channel.notes[channel.next].startTick));
+    if (channel.volumeLane.next < channel.volumeLane.points.size()) {
+      consider(frameAtTick(channel.volumeLane.points[channel.volumeLane.next].tick));
+    }
+    if (channel.volumeLane.ramping) consider(frameAtTick(channel.volumeLane.rampEndTick));
+    if (channel.expressionLane.next < channel.expressionLane.points.size()) {
+      consider(frameAtTick(channel.expressionLane.points[channel.expressionLane.next].tick));
+    }
+    if (channel.expressionLane.ramping) consider(frameAtTick(channel.expressionLane.rampEndTick));
+    if (channel.nextVibrato < channel.vibratos.size()) {
+      consider(frameAtTick(channel.vibratos[channel.nextVibrato].tick));
+    }
+    if (channel.active && channel.hasVibrato && channel.activeVibrato.depthCents > 0.0 &&
+        channel.activeVibrato.rateHz > 0.0 && channel.activeVibrato.delayTicks > 0) {
+      consider(frameAtTick(channel.noteStartTick + channel.activeVibrato.delayTicks));
+    }
+    if (channel.nextSlide < channel.slides.size()) {
+      consider(frameAtTick(channel.slides[channel.nextSlide].tick));
+    }
+    if (channel.active && channel.activeSlide) {
+      consider(frameAtTick(
+          channel.currentSlide.tick + std::max<std::int32_t>(1, channel.currentSlide.durationTicks)));
+    }
+    if (needsModulationTick(channel, fNow)) {
+      consider(nextModulationFrame_);
+    }
+  }
+  return nextFrame;
+}
+
+void NesApuRenderer::renderSegment(float* left, float* right, std::size_t frames) noexcept {
+  apu_.render(left, right, frames);
   // The APU mixer is unipolar; a one-pole DC blocker centres the signal on the transport's bus.
   for (std::size_t i = 0; i < frames; ++i) {
     const double x = static_cast<double>(left[i]);
@@ -449,6 +791,24 @@ void NesApuRenderer::render(float* left, float* right, std::size_t frames) noexc
     const float sample = static_cast<float>(std::clamp(y, -1.0, 1.0));
     left[i] = sample;
     right[i] = sample;
+  }
+}
+
+void NesApuRenderer::render(float* left, float* right, std::size_t frames) noexcept {
+  std::size_t offset = 0;
+  while (offset < frames) {
+    stepEventsAtCurrentFrame();
+    const std::uint64_t nextFrame = nextEventFrame(renderedFrames_ + (frames - offset));
+    const std::size_t chunk = static_cast<std::size_t>(
+        std::min<std::uint64_t>(frames - offset, nextFrame - renderedFrames_));
+    renderSegment(left + offset, right + offset, chunk);
+    renderedFrames_ += chunk;
+    offset += chunk;
+  }
+  if (dmcArmed_ && renderedFrames_ >= dmcFallFrame_) {
+    dmcArmed_ = false;
+    // The core already dropped the level on the sample boundary; this is the driver's second `$4011` write in the trace.
+    if (observer_) observer_(dmcFallFrame_, 0x4011, 0x00);
   }
 }
 

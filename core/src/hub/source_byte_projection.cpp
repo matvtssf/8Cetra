@@ -832,7 +832,11 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
             HubControlPoint point;
             point.tick = event.tick;
             point.param = HubLevelParam::Volume;
-            point.value = std::clamp(static_cast<double>(event.operand & 0x0F) / 15.0, 0.0, 1.0);
+            // FF3's Volume landing uses opcode 0 with pre-scaled 0..127 values (nes_to_akao.cpp:731); FF1/FF2 carry
+            // raw 4-bit 0..15 nibbles on nonzero opcodes.
+            point.value = event.opcode == 0
+                              ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
+                              : std::clamp(static_cast<double>(event.operand & 0x0F) / 15.0, 0.0, 1.0);
             track.controls.push_back(point);
             ++levelEvents;
           } else if (mnemonic == "Instrument" || mnemonic == "EnvPattern" || mnemonic == "NoiseOn") {

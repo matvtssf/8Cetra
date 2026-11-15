@@ -79,6 +79,7 @@ class NesApu {
   struct Triangle {
     std::uint16_t timer = 0;
     std::uint8_t lengthCounter = 0;
+    bool lengthHalt = false;
     bool enabled = false;
     bool sounding = false;  // clocked channel with a non-zero length counter (the mixer's t term)
     int cycle = 0;
@@ -105,21 +106,20 @@ class NesApu {
 
   static constexpr std::array<std::uint16_t, 16> kNoisePeriodTable = {
       4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068};
-  static constexpr std::array<std::uint8_t, 8> kDutyPatterns = {0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF};
+  static constexpr std::array<std::uint8_t, 4> kDutyPatterns = {0x02, 0x06, 0x1E, 0xF9};
 
   void stepFrameSequencer() noexcept;
   void clockEnvelopes() noexcept;
   void stepEnvelope(std::uint8_t& divider, std::uint8_t& decay, std::uint8_t volume,
                     bool constantVolume, bool loop, bool& enabled) noexcept;
   void stepLengthCounters() noexcept;
-  void clockPulse(Pulse& pulse, int cpuCycles) noexcept;
-  void clockTriangle(int cpuCycles) noexcept;
-  void clockNoise(int cpuCycles) noexcept;
+  void clockPulse(Pulse& pulse, double cpuCycles) noexcept;
+  void clockTriangle(double cpuCycles) noexcept;
+  void clockNoise(double cpuCycles) noexcept;
   void mix() noexcept;
 
   std::uint32_t sampleRate_ = kNativeSampleRate;
   double cyclesPerSample_ = kCpuHz / static_cast<double>(kNativeSampleRate);
-  double cpuCarry_ = 0.0;
   double frameCarry_ = 0.0;
   bool mode5_ = false;
   int frameStep_ = 0;

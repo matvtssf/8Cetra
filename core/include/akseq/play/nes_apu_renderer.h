@@ -115,20 +115,49 @@ class NesApuRenderer final : public Renderer {
     // The duty last written to this channel (0..3, -1 = none): the pulse register holds it, so a note at the same duty
     // does not rewrite the same byte.
     int duty = -1;
-    // THE DRIVER'S LEVEL LANE (projectNesSequence's `Volume` points, 0..1). The 2A03 pulse/noise channels have a
-    // 4-bit constant-volume field, so the level is applied as the song plays; `levelNow` is the level in force
-    // when a note keys on.
-    std::vector<hub::HubControlPoint> levels;
-    std::size_t nextLevel = 0;
-    double levelNow = 1.0;
+    // THE DRIVER'S LEVEL LANES (Volume 0xA3 / raw NES Volume, and Expression 0xA8/0xA9 with fadeTicks).
+    // Both multiply (`volume * expression`), matching Player's VOLL law and the 2A03 4-bit constant-volume DAC.
+    struct LevelLane {
+      std::vector<hub::HubControlPoint> points;
+      std::size_t next = 0;
+      double current = 1.0;
+      double rampStart = 1.0;
+      double rampTarget = 1.0;
+      std::int32_t rampStartTick = 0;
+      std::int32_t rampEndTick = 0;
+      bool ramping = false;
+    };
+    LevelLane volumeLane;
+    LevelLane expressionLane;
+    double noiseExpressionScale = 1.0;  // 127/64 when nesToAkao halved SPU noise expression
     int writtenVolume = -1;  // the nibble last written to this channel's register (-1 = none yet)
+
+    // Pitch modulation state (`track.vibratos` & `track.slides`).
+    std::vector<hub::HubVibrato> vibratos;
+    std::size_t nextVibrato = 0;
+    bool hasVibrato = false;
+    hub::HubVibrato activeVibrato{};
+    std::vector<hub::HubPitchSlide> slides;
+    std::size_t nextSlide = 0;
+    bool activeSlide = false;
+    hub::HubPitchSlide currentSlide{};
+    double slideStartPitch = 60.0;
+    double noteBasePitch = 60.0;
+    std::int32_t noteStartTick = 0;
+    int writtenPitchLo = -1;
+    int writtenPitchHi = -1;
   };
 
   [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;
+  [[nodiscard]] double exactTickAtFrame(std::uint64_t frame) const noexcept;
   [[nodiscard]] bool assign(const HubSchedule& schedule, std::string* error);
   void startNote(Channel& channel, const ScheduleNote& note) noexcept;
   void stopChannel(Channel& channel) noexcept;
   void applyVolume(Channel& channel) noexcept;
+  void applyPitch(Channel& channel, double exactTick) noexcept;
+  [[nodiscard]] bool needsModulationTick(const Channel& channel, std::uint64_t frameNow) const noexcept;
+  void stepEventsAtCurrentFrame() noexcept;
+  [[nodiscard]] std::uint64_t nextEventFrame(std::uint64_t limitFrame) const noexcept;
   void renderSegment(float* left, float* right, std::size_t frames) noexcept;
 
   unsigned sampleRate_ = chip::NesApu::kNativeSampleRate;
@@ -136,6 +165,7 @@ class NesApuRenderer final : public Renderer {
   HubSchedule schedule_{};
   std::array<Channel, 5> channels_{};
   std::uint64_t renderedFrames_ = 0;
+  std::uint64_t nextModulationFrame_ = 0;
   double dcX1_ = 0.0;
   double dcY1_ = 0.0;
   std::size_t notesStarted_ = 0;

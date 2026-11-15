@@ -678,17 +678,41 @@ void seedChannelVoiceIfUnnamed(Track& track, NesVoiceIndex voice, NesImportTally
 void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
   NesImportTally& tally = out.tally;
 
+  // If a finite counted loop changes octave or tempo table inside its body without restoring it before
+  // `bodyBegin` (e.g. FF1 Song 15 ch2 `0x96D7..0x96FD`), Pass 2's decoded notes in `source.notes` have
+  // different keys or lengths than Pass 1's. Collapsing such a loop into `LoopStart`/`LoopUntil` would
+  // replay Pass 1's keys on every pass; unrolling that specific counted loop preserves the exact hardware
+  // pitches across all passes while keeping ordinary loops folded.
+  std::map<std::uint16_t, std::vector<const Ff1Note*>> notesByOffset;
+  for (const Ff1Note& note : source.notes) notesByOffset[note.offset].push_back(&note);
+  std::map<std::uint16_t, std::size_t> noteTakeIndex;
+  std::set<std::uint16_t> unrollLoopAtOffset;
+  for (const Ff1LoopEdge& edge : source.loopEdges) {
+    if (edge.infinite) continue;
+    bool variesAcrossPasses = false;
+    for (const auto& [off, vec] : notesByOffset) {
+      if (off >= edge.bodyBegin && off < edge.atOffset && vec.size() > 1) {
+        for (std::size_t i = 1; i < vec.size(); ++i) {
+          if (vec[i]->key != vec[0]->key || vec[i]->lengthFrames != vec[0]->lengthFrames) {
+            variesAcrossPasses = true;
+            break;
+          }
+        }
+      }
+      if (variesAcrossPasses) break;
+    }
+    if (variesAcrossPasses) unrollLoopAtOffset.insert(edge.atOffset);
+  }
+
   // Where each loop's `LoopStart` landed, so its closing command can point at it.
   std::map<std::uint16_t, std::uint32_t> loopStartIndex;
   std::map<std::uint16_t, const Ff1LoopEdge*> edgeByCommand;
   std::map<std::uint16_t, std::vector<const Ff1LoopEdge*>> edgesByBodyBegin;
   for (const Ff1LoopEdge& edge : source.loopEdges) {
+    if (unrollLoopAtOffset.count(edge.atOffset) != 0) continue;
     edgeByCommand[edge.atOffset] = &edge;
     edgesByBodyBegin[edge.bodyBegin].push_back(&edge);
   }
-  // The decoder records a note beside its event, and the note carries what the event does not.
-  std::map<std::uint16_t, const Ff1Note*> noteByOffset;
-  for (const Ff1Note& note : source.notes) noteByOffset[note.offset] = &note;
 
   std::set<std::uint16_t> visited;
   std::int32_t tick = 0;  // MASTER ticks, single pass
@@ -706,7 +730,20 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
   int framesIntoEnvelope = 0;
 
   for (const Ff1Event& entry : source.events) {
-    if (!visited.insert(entry.offset).second) continue;  // a replay: the loop edge carries it
+    const bool inUnrolledCountedLoop = std::any_of(
+        source.loopEdges.begin(), source.loopEdges.end(), [&](const Ff1LoopEdge& e) {
+          return unrollLoopAtOffset.count(e.atOffset) != 0 && entry.offset >= e.bodyBegin &&
+                 entry.offset <= e.atOffset;
+        });
+    if (!inUnrolledCountedLoop) {
+      if (!visited.insert(entry.offset).second) continue;  // a replay: the loop edge carries it
+    } else {
+      visited.insert(entry.offset);
+      if (entry.opcode >= 0xD1 && entry.opcode < 0xD8 &&
+          unrollLoopAtOffset.count(entry.offset) != 0) {
+        continue;
+      }
+    }
     const std::uint8_t opcode = entry.opcode;
 
     // The volume macro's two halves, kept as the walk passes them (see the declaration above).
@@ -727,12 +764,14 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
     if (opcode < 0xC0 || opcode < 0xD0) {
       if (opcode < 0xC0) {
         // NOTE (docs/36 §2.2): key and written span come from the decoder's note record.
-        const auto found = noteByOffset.find(entry.offset);
-        if (found == noteByOffset.end()) {
+        const auto found = notesByOffset.find(entry.offset);
+        if (found == notesByOffset.end() || found->second.empty()) {
           out.tally.losses.push_back("a note event had no note record");
           continue;
         }
-        const Ff1Note& note = *found->second;
+        std::size_t& takeIdx = noteTakeIndex[entry.offset];
+        const Ff1Note& note = *found->second[std::min(takeIdx, found->second.size() - 1)];
+        ++takeIdx;
         const std::int32_t span = masterTick(note.lengthFrames);
         Event event = landedEvent(Category::Note, "Note", opcode, note.lengthCode, tick, span);
         event.duration = span;  // a NES note sounds its whole written span (no driver cut)
@@ -847,13 +886,17 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
         // the level may sit still where the hardware would step, but the channel no longer goes SILENT,
         // which was 24.7 s of missing audio across the corpus (docs/67 §12.4 #3).
         Event* sounding = nullptr;
+        bool loopIntervened = false;
         for (auto it = track.events.rbegin(); it != track.events.rend(); ++it) {
+          if (it->category == Category::Loop || it->category == Category::Jump) {
+            loopIntervened = true;
+          }
           if (it->category == Category::Note) {
             sounding = &*it;
             break;
           }
         }
-        if (sounding != nullptr) {
+        if (sounding != nullptr && !loopIntervened) {
           sounding->duration += span;
           sounding->deltaTime += span;
           ++tally.squareRestsAsTies;
@@ -862,6 +905,22 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
                         static_cast<int>(tick), static_cast<int>(span),
                         static_cast<int>(sounding->duration));
           }
+        } else if (sounding != nullptr && loopIntervened) {
+          // A loop boundary (`LoopStart`/`LoopUntil`) sits between the sounding note and this square rest:
+          // extending the note across the boundary would shift the loop marker in `nesToAkao`. Emitting a
+          // `Tie` at `tick` keeps the loop boundary at `tick` while sustaining the sounding note.
+          Event tie = landedEvent(Category::Tie, "Tie", opcode, opcode & 0x0F, tick, span);
+          tie.duration = span;
+          track.events.push_back(tie);
+          ++tally.squareRestsAsTies;
+        } else {
+          // No note has sounded on this square channel yet (e.g. Prelude's canon offset on Square 2,
+          // Overworld's pickup rest on Squares 1 & 2, Ship's opening rest on Square 2). Emit an actual
+          // `Rest` so `nesToAkao` advances the channel's tick cursor instead of starting early at tick 0.
+          Event rest = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
+          rest.duration = span;
+          track.events.push_back(rest);
+          ++tally.rests;
         }
       }
       framesIntoEnvelope += restFrames;
@@ -1798,6 +1857,8 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       Event event = landedEvent(Category::Control,
                                 opcode == 0xF9 ? "HiHatPreset" : "SnarePreset", opcode, 0, tick, 0);
       event.operandBytes = 0;
+      volumeEnvelope = opcode == 0xF9 ? 0 : 1;
+      channelVolumeNow = opcode == 0xF9 ? 8 : 15;
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = landedIndex;
       continue;

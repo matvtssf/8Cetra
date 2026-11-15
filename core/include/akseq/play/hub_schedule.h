@@ -63,6 +63,7 @@ struct ScheduleTrack {
 };
 
 struct HubSchedule {
+  std::string sourceDriver;
   std::int32_t ticksPerQuarter = 48;
   std::int32_t lengthTicks = 0;
   std::vector<hub::HubTempoPoint> tempoMap;

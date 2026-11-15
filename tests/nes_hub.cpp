@@ -16,9 +16,15 @@
 
 #include "akseq/codec/nes/nes_hub.h"
 
+#include "akseq/chip/nes_apu.h"
 #include "akseq/codec/nes/nes_bank.h"
 #include "akseq/codec/nes/nes_ff1.h"
+#include "akseq/codec/nes/nes_to_akao.h"
+#include "akseq/hub/document.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/nes_apu_renderer.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -815,6 +821,129 @@ void pitchSlideTests() {
   }
 }
 
+void centralFormatParityTests() {
+  std::printf(" central format parity (2A03 duty, preset envelopes, renderer chunk invariance)\n");
+
+  // 1. 2A03 50% duty symmetry & length-counter halt.
+  {
+    akseq::chip::NesApu apu(44100);
+    apu.writeRegister(0x4015, 0x01);
+    apu.writeRegister(0x4000, 0xB8);  // duty 2 (50%), length halt (0x20), constant volume (0x10), vol 8
+    apu.writeRegister(0x4002, 100);
+    apu.writeRegister(0x4003, 0x08);
+    // Render 2 seconds (> 2 frames of 60 Hz length counter) and verify voice stays alive & symmetric.
+    std::vector<float> left(88200, 0.0f), right(88200, 0.0f);
+    apu.render(left.data(), right.data(), left.size());
+    float minS = 1.0f, maxS = 0.0f;
+    double sum = 0.0;
+    for (std::size_t i = 44100; i < left.size(); ++i) {
+      minS = std::min(minS, left[i]);
+      maxS = std::max(maxS, left[i]);
+      sum += left[i];
+    }
+    const double mean = sum / 44100.0;
+    const double mid = 0.5 * (static_cast<double>(minS) + static_cast<double>(maxS));
+    check(maxS > 0.05f, "2A03 pulse length-halt bit ($4000 bit 5) keeps sustained note alive past length counter");
+    check(std::abs(mean - mid) < 0.002,
+          "2A03 50% duty sub-sample integration has symmetric 50/50 high/low duty cycle");
+  }
+
+  // 2. FF3 $F9 (HiHatPreset) and $FA (SnarePreset) select volume envelopes 0 (vol 8) and 1 (vol 15).
+  {
+    std::vector<akseq::codec::nes::Ff3AsrEnvelope> envs(2);
+    envs[0].attack = {15, 8, 2};
+    envs[1].attack = {15, 12, 9, 6, 3};
+
+    auto bank = makeBank();
+    place(bank, 0x200, {0xEF, 0xF9, 0x50, 0xFA, 0x50, 0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0xFFFF, 0xFFFF, 0xFFFF, 0x8200, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x07);
+    check(song.ok(), "FF3 noise preset envelope fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff3ToHub(*song, &envs, nullptr);
+      int firstHitMax = 0;
+      int secondHitMax = 0;
+      for (const Event& ev : landed.sequence.tracks[3].events) {
+        if (ev.category == Category::Control && ev.mnemonic != nullptr &&
+            std::string(ev.mnemonic) == "Volume") {
+          if (ev.tick < 192) firstHitMax = std::max(firstHitMax, ev.operand);
+          else secondHitMax = std::max(secondHitMax, ev.operand);
+        }
+      }
+      checkEq(firstHitMax, (15 * 8 * 127) / (15 * 15),
+              "HiHatPreset ($F9) scales envelope 0 by channelVolume=8");
+      checkEq(secondHitMax, 127,
+              "SnarePreset ($FA) scales envelope 1 by channelVolume=15 (full 127)");
+    }
+  }
+
+  // 3. NesApuRenderer chunk-size invariance (render(1) == render(4096)) and expression fade.
+  {
+    akseq::play::HubSchedule plan;
+    plan.sourceDriver = "ff1";
+    plan.ticksPerQuarter = 48;
+    plan.lengthTicks = 96;
+    plan.tempoMap.push_back({0, 120.0});
+    akseq::play::ScheduleTrack tr;
+    tr.id = 0;
+    tr.voiceKind = "melodic";
+    tr.endTick = 96;
+    akseq::play::ScheduleNote note;
+    note.track = 0;
+    note.startTick = 0;
+    note.durationTicks = 96;
+    note.pitch = 69.0;
+    note.velocity = 1.0;
+    note.program = 32;  // Pulse 50%
+    tr.notes.push_back(note);
+    tr.controls.push_back({0, akseq::hub::HubLevelParam::Expression, 1.0, 0});
+    tr.controls.push_back({0, akseq::hub::HubLevelParam::Expression, 0.2, 48});
+    plan.tracks.push_back(tr);
+
+    akseq::play::NesApuRenderer r1(44100), r2(44100);
+    std::string err;
+    check(r1.configureFromPlan(plan, &err) && r2.configureFromPlan(plan, &err),
+          "NesApuRenderer configures from central HubSchedule");
+    constexpr std::size_t kFrames = 8192;
+    std::vector<float> l1(kFrames, 0.0f), r1Buf(kFrames, 0.0f);
+    std::vector<float> l2(kFrames, 0.0f), r2Buf(kFrames, 0.0f);
+    for (std::size_t i = 0; i < kFrames; ++i) r1.render(&l1[i], &r1Buf[i], 1);
+    r2.render(l2.data(), r2Buf.data(), kFrames);
+    double maxDiff = 0.0;
+    for (std::size_t i = 0; i < kFrames; ++i) {
+      maxDiff = std::max(maxDiff, static_cast<double>(std::abs(l1[i] - l2[i])));
+    }
+    check(maxDiff < 1e-6, "NesApuRenderer is sample-accurate across buffer sizes: render(1) == render(8192)");
+  }
+
+  // 4. FF1 leading Square Rests preserve channel entry delay (e.g. Prelude Square 2 canon offset, Overworld pickup).
+  {
+    auto bank = makeBank();
+    // Square 1 starts immediately at tick 0 with C4; Square 2 starts with two $C7 rests (9+9=18 frames = 36 ticks)
+    // before playing C4 in canon.
+    place(bank, 0x100, {0xFA, 0xDA, 0xE2, 0xF8, 0x05, 0x07, 0x07, 0xFF});
+    place(bank, 0x200, {0xFA, 0xDA, 0xE2, 0xF8, 0x05, 0xC7, 0xC7, 0x07, 0xFF});
+    place(bank, 0x300, {0xFA, 0xC0, 0xFF});
+    const auto song = decodeFf1Song(bank, {0x8100, 0x8200, 0x8300}, 0x01);
+    check(song.ok(), "FF1 leading Square 2 rest fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff1ToHub(*song);
+      const akseq::codec::nes::NesTargetSong target =
+          akseq::codec::nes::nesToAkao(landed.sequence);
+      std::int32_t sq1FirstTick = -1;
+      std::int32_t sq2FirstTick = -1;
+      for (const Event& ev : target.sequence.tracks[0].events) {
+        if (ev.category == Category::Note) { sq1FirstTick = ev.tick; break; }
+      }
+      for (const Event& ev : target.sequence.tracks[1].events) {
+        if (ev.category == Category::Note) { sq2FirstTick = ev.tick; break; }
+      }
+      checkEq(sq1FirstTick, 0, "Square 1 first note starts at tick 0");
+      checkEq(sq2FirstTick, 80, "Square 2 first note starts at tick 80 after two $C7 rests in table $FA (not tick 0)");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -826,6 +955,7 @@ int main() {
   triangleOctaveTests();
   ff3Tests();
   pitchSlideTests();
+  centralFormatParityTests();
   std::printf("nes_hub: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
