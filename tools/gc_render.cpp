@@ -11,6 +11,7 @@
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_stream.h"
 #include "akseq/play/gc_engine.h"
+#include "akseq/play/gc_stream_song.h"
 #include "akseq/play/hub_schedule.h"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -84,6 +86,7 @@ int main(int argc, char** argv) {
   std::string song;
   std::string outPath;
   std::string streamPath;
+  std::string streamSongPath;
   std::string listStreamsPath;
   std::string dumpBms;
   std::string dumpBmsDir;
@@ -102,6 +105,8 @@ int main(int argc, char** argv) {
       song = value();
     } else if (arg == "--stream") {
       streamPath = value();
+    } else if (arg == "--stream-song") {
+      streamSongPath = value();
     } else if (arg == "--list-streams") {
       listStreamsPath = value();
     } else if (arg == "--seconds") {
@@ -147,6 +152,59 @@ int main(int argc, char** argv) {
                   s.totalSamples, static_cast<double>(s.totalSamples) / s.sampleRate,
                   s.loops ? "yes" : "no", s.loopStart, s.loopEnd);
     }
+    return 0;
+  }
+  if (!streamSongPath.empty()) {
+    if (outPath.empty() || seconds <= 0.0) {
+      usage();
+      return 2;
+    }
+    std::ifstream in(streamSongPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "stream: cannot open %s\n", streamSongPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto decoded = akseq::codec::gc::decodeGcStream(bytes);
+    if (!decoded.ok()) {
+      std::fprintf(stderr, "stream: %s\n", decoded.error.detail.c_str());
+      return 3;
+    }
+    auto song = akseq::play::buildGcStreamSong(
+        decoded.value, std::filesystem::path(streamSongPath).filename().string());
+    const unsigned outRate = decoded.value.info.sampleRate != 0 ? decoded.value.info.sampleRate : rate;
+    akseq::play::GcDspEngineConfig config;
+    config.sampleRate = outRate;
+    config.maxVoices = 8;
+    config.material = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
+    config.auxReverb = false;
+    akseq::play::GcDspRenderer renderer(config);
+    std::string error;
+    if (!renderer.configureFromPlan(song.schedule, &error)) {
+      std::fprintf(stderr, "stream engine: %s\n", error.c_str());
+      return 3;
+    }
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(outRate));
+    std::vector<float> left(frames, 0.0F);
+    std::vector<float> right(frames, 0.0F);
+    for (std::size_t at = 0; at < frames; at += 1024) {
+      const std::size_t count = std::min<std::size_t>(1024, frames - at);
+      renderer.render(left.data() + at, right.data() + at, count);
+    }
+    const auto status = renderer.status();
+    double peak = 0.0;
+    double energy = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+      peak = std::max(peak, static_cast<double>(std::max(std::abs(left[i]), std::abs(right[i]))));
+      energy += static_cast<double>(left[i]) * left[i];
+    }
+    std::printf("stream-song engine: %zu note(s) started, peak %.3f, rms %.4f\n", status.notesStarted, peak,
+                std::sqrt(energy / static_cast<double>(std::max<std::size_t>(1, frames))));
+    if (!writeWav(outPath, left, right, outRate)) {
+      std::fprintf(stderr, "out: cannot write %s\n", outPath.c_str());
+      return 3;
+    }
+    std::printf("wrote %s (%.2f s, %u Hz stereo)\n", outPath.c_str(), seconds, outRate);
     return 0;
   }
   if (!streamPath.empty()) {

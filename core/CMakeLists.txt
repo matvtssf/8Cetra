@@ -377,6 +377,7 @@ if(NOT AKSEQ_NO_CHIP)
     src/play/software_mixer_renderer.cpp
     src/play/bank_pcm_material.cpp
  src/play/gc_engine.cpp
+  src/play/gc_stream_song.cpp
     src/play/spu2_renderer.cpp
     src/play/n64_renderer.cpp
     src/play/nes_apu_renderer.cpp

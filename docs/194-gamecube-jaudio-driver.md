@@ -1668,3 +1668,13 @@ Verified on the Zelda Collection tree: **zeldam16.ast** - 11,241,760 bytes, **fo
 44,100 Hz, 2,805,964 frames (63.63 s), loop **829141..2805964**. (The TP `room_vol2.ast` is the format-0 BRR case;
 the decoder handles both.) The next increment is wiring this list into the app's catalogue and playback, and marking
 `zeldamain.bms` as an unplayable stub (its music bank is absent) instead of auto-loading it.
+
+### Streams through the GC engine (2026-11-15)
+
+`buildGcStreamSong` (play/gc_stream_song) turns a decoded AST into a normal hub song: two mono PCM samples
+(left/right) played by two tracks with one long note each, hard pan, and the stream's own loop points as the
+schedule loop. `gc_render --stream-song <ast>` renders it through `GcDspRenderer`. Verified on
+`zeldam16.ast`: **2 notes started**, and the engine output correlates **0.991 (L) / 0.965 (R)** with the direct
+decode over 10 s; the 0.14 level ratio is the calibrated 0.18 master volume. This is the playback path the app's
+catalogue will use; the remaining work is listing streams in the song list and marking unplayable BMS stubs such as
+`zeldamain.bms`.
