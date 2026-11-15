@@ -205,12 +205,22 @@ bool resolveBankRow(const play::AkaoBank* bank, int program, std::size_t* row) n
   return false;
 }
 
-// THE ROW A DRUM HIT ANSWERS: the articulation whose `percussionIndex` is the kit note index the hit names
-// (`60 + index`). The Suzuki bank builder appends exactly one alias row per kit entry, so this is a read of the
-// bank's own identity rather than a guess; a bank with no percussion rows leaves the hit on the track's melodic
-// program, which the caller counts. The FIRST match wins (a kit index is unique in a kit).
-bool findPercussionRow(const play::AkaoBank* bank, int drumIndex, std::size_t* row) noexcept {
-  if (bank == nullptr || row == nullptr || drumIndex < 0) return false;
+// THE ROW A DRUM HIT ANSWERS. Two families, one identity: the bank row a percussion hit belongs to is the one whose
+// `drumUnityKey` IS the hit's key. That is the 2A03-style "the drum key names the drum" law both builders write -
+// N-SPC's row is `naturalKey = (48 or 36) + slot` and its decoder sends exactly that key; Suzuki's kit alias rows carry
+// `60 + noteIndex`. A row without `drumUnityKey` is not a drum row. `percussionIndex` is the secondary match (the kit
+// index a hit names), kept because a bank may carry it without the key. The FIRST match wins.
+bool findPercussionRow(const play::AkaoBank* bank, int drumKey, int drumIndex, std::size_t* row) noexcept {
+  if (bank == nullptr || row == nullptr) return false;
+  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+    const play::AkaoArticulation& articulation = bank->articulations[i];
+    if (articulation.percussionIndex < 0) continue;
+    if (articulation.drumUnityKey == drumKey) {
+      *row = i;
+      return true;
+    }
+  }
+  if (drumIndex < 0) return false;
   for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
     if (bank->articulations[i].percussionIndex == drumIndex) {
       *row = i;
@@ -325,7 +335,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           if (mnemonicOf(event) == "Percussion" && bank != nullptr) {
             const int drumIndex = event.key - 60;
             std::size_t drumRow = 0;
-            if (drumIndex >= 0 && findPercussionRow(bank, drumIndex, &drumRow)) {
+            if (findPercussionRow(bank, event.key, drumIndex, &drumRow)) {
               HubProgramChange hit;
               hit.tick = event.tick;
               hit.program = static_cast<int>(drumRow & 0x7F);

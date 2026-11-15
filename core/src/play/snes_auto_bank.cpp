@@ -4032,9 +4032,18 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       slot.pitchScale = record.pitchWord;  // 6-byte records carry the full 16-bit pitch word
       slot.used = true;
       maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
-      if (!appendRow(slot, "Drum " + std::to_string(s),
-                     /*naturalKey=*/drumNaturalKeyBase + static_cast<int>(s))) {
+      const int naturalKey = drumNaturalKeyBase + static_cast<int>(s);
+      if (!appendRow(slot, "Drum " + std::to_string(s), /*naturalKey=*/naturalKey)) {
         maps->slotToArticulation[s] = -1;
+      } else {
+        // THE DRUM'S IDENTITY ON THE ROW (user report 2026-11-15: "drums no longer play (they play as sawtooth
+        // notes)"). The hub playback path reads only the PLAN, so a percussion hit can only reach its own drum if the
+        // BANK says which row answers it. `percussionIndex` is the kit slot; `drumUnityKey` is the key the decoder's
+        // `Percussion` event carries (`percussionKeyBase + slot`, snes_auto_bank's own base) - the identity the
+        // projection matches a hit on. Nothing in the Player's live path reads `drumUnityKey`, so the bridge's
+        // program->row law is untouched.
+        bank.articulations.back().percussionIndex = static_cast<std::int16_t>(s);
+        bank.articulations.back().drumUnityKey = naturalKey;
       }
       if (fatal) return nullptr;
     }
@@ -4055,6 +4064,10 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
                      "Drum " + std::to_string(s), /*naturalKey=*/drumNaturalKey)) {
         maps->slotToArticulation[s] = -1;
+      } else {
+        // The row's drum identity - see the 6-byte-record branch above for why the hub path needs it.
+        bank.articulations.back().percussionIndex = static_cast<std::int16_t>(s);
+        bank.articulations.back().drumUnityKey = drumNaturalKey;
       }
       if (fatal) return nullptr;
     }

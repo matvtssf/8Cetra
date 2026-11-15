@@ -1923,11 +1923,20 @@ target landing);
 unnoticed; `tests/source_byte_projection.cpp` still asserted the pre-538b39ce "no per-note velocity" text and a 1.0 default
 velocity that the driver's own table law replaced.
 
-**NAMED OPEN.** (1) N-SPC percussion hits still play their track's melodic row: their drum key is a PITCH and the slot is the
-driver's percussion-status state, so the Suzuki shape does not transfer. (2) Radical Dreamers' `.spc` route decodes with the
-FF6 V4 converter and builds its bank with the generic snapshot slot bank; there is no RD bank builder reading the `$2300`
-instrument page (the ROM route has its own tables), so RD's programs resolve by the slot bank's modulo/oridnal law rather
-than per-song, which is the "every note is one wrong instrument" report. Both need a real increment, not a one-line edit.
+**N-SPC DRUMS TOO, WITH THE SAME IDENTITY.** The N-SPC bank's drum rows existed (built for the bridge's percussion-status
+programs) but carried no `percussionIndex`/`drumUnityKey`, so `projectBank` saw them as melodic rows and a hit could not be
+matched. Both N-SPC drum loops now stamp the slot and the key the decoder's `Percussion` event carries
+(`percussionKeyBase + slot`), and the projection matches a hit on `drumUnityKey == the hit's key` (the Suzuki rows use the
+same identity: `60 + noteIndex`), falling back to `percussionIndex`. MEASURED: `ActRaiser1and2/1/01 Opening.spc` 172/172
+hits routed, `04 Fillmoa.spc` 1012/1012, `SMW/05 Vanilla Dome.spc` 197/197; `03 Descent` 1 and `09 Powerful Enemy` 6 stay
+on the melodic row (their bank has no row for those keys) and the report counts them.
+
+**NAMED OPEN.** (1) Radical Dreamers' `.spc` route decodes with the FF6 V4 converter and builds its bank with the generic
+snapshot slot bank; there is no RD bank builder reading the `$2300` instrument page (the ROM route has its own tables), so
+RD's programs resolve by the slot bank's law rather than per-song. MEASURED on `RDSNES/01 Summer Day.spc` through the
+shipped gate: 934 notes but only **10 program changes** for 7 tracks, so most notes reach the engine with no instrument id
+and take its default sample 0 - "all notes are ... nylon string guitars". That needs a real bank/instrument-page
+increment, not a one-line edit.
 
 
 ## 189.8 Files / insertion points
