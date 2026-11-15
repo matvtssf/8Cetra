@@ -783,6 +783,34 @@ Gaussian resampler's look-behind taps clamp at sample 0 instead of `loopStart`. 
   952 -> 981 -> 986 Hz over ~0.10 s. The glide is slower than the reference's (named, not claimed: the exact
   B8/portamento law that shapes it is still unmeasured).
 
+### The spectrum, measured against the reference (the objective's item 3)
+
+`scratch/gc/wiishop/spectrum_compare.py` compares the reference (0.56 s lead-in) with a fresh **dry** render by
+Hann-windowed spectra: octave-band share of total power in dB, spectral centroid, and the dominant peak.
+
+**The intro (first 2.5 s after the lead-in) matches almost exactly:**
+
+| band (Hz) | reference dB | ours dB | delta |
+|---|---|---|---|
+| 500-1000 | -0.9 | -0.9 | -0.0 |
+| 1000-2000 | -7.7 | -7.5 | +0.2 |
+| 2000-4000 | -18.2 | -18.8 | -0.6 |
+| 4000-8000 | -27.3 | -27.3 | -0.0 |
+| 8000-16000 | -30.1 | -33.1 | -2.9 |
+| centroid | 950 Hz | 945 Hz | -5 Hz |
+| dominant peak | 987 Hz | 986 Hz | -1 Hz |
+
+Every band carrying the intro's notes is within 0.6 dB and the dominant peak is 1 Hz apart; our only deficit is
+2.9 dB of 8-16 kHz air, which the lossy YouTube source (opus/AAC) and the room's top end can both explain. The
+intro is a timbre match, not an approximation.
+
+**The whole 10 s window is not:** our render is brighter - centroid **597 Hz vs 457 Hz**, +5.0 dB in 500-1000 Hz and
++3.5 dB in 2-4 kHz - while the reference is 2.5-5.5 dB stronger in the 63-500 Hz body and 6.4 dB stronger in
+8-16 kHz. That is a later-section difference (bass/body weight and air), not the intro; it is named here as the
+next timbre item rather than claimed fixed. FF4 has no external reference recording: its attack defect was
+measured from the loop-prefix corpus (295/459 looped samples, all with a prefix) and fixed in the engine, which is
+the waveform-side re-test; a spectrum comparison there needs a recording the user has not supplied.
+
 ### The JAS envelope is now projected (ENVT/OSCT)
 
 Layout (libJAudio `JA_IBankLoader_V2`, validated against TP's `Z2Sound.baa`): the bank's `OSCT` chunk is
