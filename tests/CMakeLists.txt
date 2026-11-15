@@ -2417,6 +2417,21 @@ target_compile_definitions(sntp_iso PRIVATE "AKSEQ_CTPSX_ISO_DIR=\"${CMAKE_SOURC
 add_test(NAME sntp_iso COMMAND sntp_iso)
 set_tests_properties(sntp_iso PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
 
+# THE DISC STREAM SURVEY (codec/psx/disc_streams.h, 2026-11-15, docs/201): every family signature over the
+# whole image, files AND the user-data space outside them. Fixture-free synthetic disc (AKAO V1_0 in a
+# file, AKAO V3.x in a gap, SNTp overlay, complete Sony SEQ+VAB pack) plus the FF7 LZSS-carrier regression
+# (a retail-shaped .DAT with data after its stream). The three retail discs are measured when present
+# (FF7: full soundtrack; Chrono Cross: AKAO V3 streams instead of a refusal; Chrono Trigger: SNTp intact).
+add_executable(psx_disc_streams psx_disc_streams.cpp)
+target_link_libraries(psx_disc_streams PRIVATE akseq_core)
+target_compile_options(psx_disc_streams PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(psx_disc_streams PRIVATE
+    "AKSEQ_FF7_DISC_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF/disc\""
+    "AKSEQ_CCPSX_DIR=\"${CMAKE_SOURCE_DIR}/CCPSX\""
+    "AKSEQ_CTPSX_ISO_DIR=\"${CMAKE_SOURCE_DIR}/CTPSX/iso\"")
+add_test(NAME psx_disc_streams COMMAND psx_disc_streams)
+set_tests_properties(psx_disc_streams PROPERTIES TIMEOUT 600)
+
 # THE SNES NOISE CLOCK (2026-10-22, docs/128): the user's report that FF4's noise clock did not match CT's.
 # Pins the 0x80|NCK encoding for all four drivers (FF4 V1 / FF5 V3 were bare operands the Player read as a
 # PSX clock), the write-side inverse used by the SPC writers, the per-game decoded-corpus event/raw pins for

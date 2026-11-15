@@ -379,12 +379,17 @@ std::optional<ByteVec> decompressLzssPayload(std::span<const std::uint8_t> file)
       }
     }
   }
-  // A real LZSS carrier's compressed stream is the whole file; a short random decode that happens to reach a
-  // plausible declared size would otherwise be scanned as if it were data. Refuse one that leaves most of the
-  // file unread (that is the signature of a false positive, not of FF7's encoder).
-  if (static_cast<std::uint64_t>(at) * 10u < static_cast<std::uint64_t>(file.size() - 4u) * 9u) {
-    return std::nullopt;
-  }
+  // THE 90 %-OF-THE-FILE RULE IS GONE, and this comment records why (measured 2026-11-15).
+  //
+  // It used to refuse a decode that left most of the file unread, on the theory that a real LZSS carrier's
+  // stream is the whole file. FF7's own per-file `.DAT` carriers are not like that: a retail
+  // `FIELD/4SBWY_1.DAT` (6187 B) declares 6183 output bytes and its stream ends at byte 3712 -- 60 % of the
+  // file -- because the carrier has data after the stream. The rule therefore rejected every retail
+  // carrier, and the scan listed 12 songs on `Final Fantasy VII (Japan) (Disc 1)` while 79 distinct AKAO
+  // ids sit in those payloads. The false positive the rule guarded against is now rejected by CONTENT in
+  // `decompressedPayload`: an LZSS decode is accepted only when the payload actually holds a structurally
+  // valid AKAO header, and every candidate is then validated by decoding it.
+  if (at < 0x40) return std::nullopt;  // too few compressed bytes to be one of these carriers
   return out;
 }
 
@@ -404,7 +409,14 @@ std::optional<DecompressedCarrier> decompressedPayload(std::span<const std::uint
     return DecompressedCarrier{std::move(*gzip), Ff7SequenceSource::AkaoGzip};
   }
   if (auto lzss = decompressLzssPayload(file)) {
-    return DecompressedCarrier{std::move(*lzss), Ff7SequenceSource::AkaoLzss};
+    // THE FALSE-POSITIVE GUARD THAT MATTERS IS CONTENT. A random file that happens to decode is not a
+    // carrier unless the decoded payload holds a structural AKAO header; the old consumed-fraction rule
+    // rejected real FF7 `.DAT` payloads (see decompressLzssPayload). Every candidate is still validated by
+    // decoding it in `scanPayloadForSequences`, so this only keeps garbage out of that walk.
+    if (!akseq::codec::akao::findSequences(*lzss).empty()) {
+      return DecompressedCarrier{std::move(*lzss), Ff7SequenceSource::AkaoLzss};
+    }
+    return std::nullopt;
   }
   return std::nullopt;
 }

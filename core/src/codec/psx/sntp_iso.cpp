@@ -477,6 +477,21 @@ base::Result<SntpIsoScan> scanSntpDisc(const std::filesystem::path& imagePath) {
   return scanImage(imagePath, true);
 }
 
+std::vector<SntpOverlayRef> findSntpOverlays(std::span<const std::uint8_t> bytes) {
+  std::vector<SntpOverlayRef> refs;
+  for (const Overlay& overlay : overlaysIn(bytes)) {
+    SntpOverlayRef ref;
+    ref.offset = overlay.offset;
+    ref.sequenceOffset = overlay.sequenceOffset;
+    ref.version = overlay.version;
+    ref.ppqn = overlay.ppqn;
+    ref.tempo = overlay.tempo;
+    ref.tracks = overlay.tracks;
+    refs.push_back(ref);
+  }
+  return refs;
+}
+
 base::Result<SntpIsoDecodedSong> decodeSntpDiscSong(const std::filesystem::path& imagePath,
                                                     const SntpIsoScan& scan,
                                                     std::size_t songIndex) {

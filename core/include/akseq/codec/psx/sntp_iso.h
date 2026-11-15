@@ -106,10 +106,25 @@ struct SntpIsoScan {
   std::size_t songsNeedingGlobalTable = 0;
 };
 
+// ONE OVERLAY a raw byte span carries. This is the cheap, allocation-light half of the SNTp scan, for a
+// caller that surveys a disc WITHOUT wanting the whole SNTp catalogue (`disc_streams.h`). `offset` is the
+// 12-byte descriptor's offset in the span, so `offset + 0x0C` is the `SNTp` bank, and `sequenceOffset` is
+// the sequence header's offset. Nothing is decoded or validated beyond the overlay predicate itself.
+struct SntpOverlayRef {
+  std::uint32_t offset = 0;
+  std::uint32_t sequenceOffset = 0;
+  std::uint8_t version = 0;
+  std::uint8_t ppqn = 0;
+  std::uint8_t tempo = 0;
+  std::uint8_t tracks = 0;
+};
+
+// Every validated overlay in `bytes`, in offset order.
+[[nodiscard]] std::vector<SntpOverlayRef> findSntpOverlays(std::span<const std::uint8_t> bytes);
+
 // A CHEAP PROBE for the Open flow: reads a handful of candidate files and stops at the first valid overlay
 // (and a valid cartridge header). `songs` in the result is partial -- the full scan is what lists them.
 [[nodiscard]] base::Result<SntpIsoScan> probeSntpDisc(const std::filesystem::path& imagePath);
-
 // THE FULL SCAN: walk every file, find/validate/dedupe overlays, name them, identify the payload, and list
 // embedded cartridges. A non-SNTp disc is a structured error (BadSignature with the walk evidence).
 [[nodiscard]] base::Result<SntpIsoScan> scanSntpDisc(const std::filesystem::path& imagePath);
