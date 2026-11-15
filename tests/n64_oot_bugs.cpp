@@ -1111,8 +1111,12 @@ void runShippingPath(const Fixture& fixture) {
     std::vector<float> left(kFrames, 0.0f);
     std::vector<float> right(kFrames, 0.0f);
     constexpr std::size_t kChunk = 1024;
+    // PEAK VOICE USE (docs/200 §200.13): a song that renders 10 dB quiet has to say whether it SOUNDS fewer voices or
+    // the same voices quieter. Sampled after every chunk, so a stolen note shows up as a plateau.
+    std::size_t peakVoices = 0;
     for (std::size_t done = 0; done < kFrames; done += kChunk) {
       renderer.render(left.data() + done, right.data() + done, std::min(kChunk, kFrames - done));
+      peakVoices = std::max(peakVoices, renderer.soundingVoiceCount());
     }
     double leftEnergy = 0.0;
     double rightEnergy = 0.0;
@@ -1151,6 +1155,11 @@ void runShippingPath(const Fixture& fixture) {
     // how the engine gets evaluated from here on: AKSEQ_N64_AB_PAIR=1 writes <blob>-fallback.wav next to
     // <blob>-n64engine.wav.
     if (!environmentText("AKSEQ_N64_AB_PAIR").empty() && !abDir.empty()) {
+      // WHAT THE ENGINE COULD NOT SOUND ON THIS SONG (docs/200 §200.13): the row count it declared and the rows left on
+      // the PSX declaration, printed beside the pair. A song that renders 10 dB quiet has to say why.
+      for (const std::string& entry : renderer.report()) {
+        if (entry.rfind("pitch:", 0) == 0) std::printf("    %s: %s\n", song.title, entry.c_str());
+      }
       play::PlayerOptions fallbackOptions;
       fallbackOptions.sampleRate = 44100;
       fallbackOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
@@ -1172,11 +1181,48 @@ void runShippingPath(const Fixture& fixture) {
         fl += l * l;
         fr += r * r;
       }
-      std::printf("    pair written: %s and %s (fallback L %.1f / R %.1f dB vs engine L %.1f / R %.1f dB)\n",
+      // WHY A SONG SOUNDS THREE VOICES (docs/200 §200.13): the engine resolves a note through its instrument's REGIONS, so
+      // a key outside every region of the instrument the note names is a note that never starts - no error, no sound.
+      {
+        std::size_t dropped = 0;
+        std::size_t total = 0;
+        for (const play::ScheduleTrack& engineTrack : plan.tracks) {
+          for (const play::ScheduleNote& engineNote : engineTrack.notes) {
+            ++total;
+            bool sounded = false;
+            for (const hub::HubInstrument& instrument : plan.instruments) {
+              if (instrument.id != engineNote.instrumentId) continue;
+              for (const hub::HubRegion& region : instrument.regions) {
+                if (engineNote.pitch >= region.lowKey && engineNote.pitch <= region.highKey) sounded = true;
+              }
+            }
+            if (!sounded) ++dropped;
+          }
+        }
+        double durationSum = 0.0;
+        std::size_t durationCount = 0;
+        std::size_t envelopePoints = 0;
+        for (const play::ScheduleTrack& engineTrack : plan.tracks) {
+          for (const play::ScheduleNote& engineNote : engineTrack.notes) {
+            durationSum += static_cast<double>(engineNote.durationTicks);
+            ++durationCount;
+          }
+          for (const hub::HubControlPoint& point : engineTrack.controls) {
+            if (point.param == hub::HubLevelParam::Volume) ++envelopePoints;
+          }
+        }
+        std::printf("    %s: mean note %.1f ticks, %zu volume point(s), peak %zu voice(s)\n", song.title,
+                    durationCount > 0 ? durationSum / static_cast<double>(durationCount) : 0.0, envelopePoints,
+                    peakVoices);
+        std::printf("    %s: %zu of %zu note(s) fall outside their instrument''s regions (the engine never starts them)\n",
+                    song.title, dropped, total);
+      }
+      std::printf("    pair written: %s and %s (fallback L %.1f / R %.1f dB vs engine L %.1f / R %.1f dB, peak %zu "
+                  "voices of %d)\n",
                   pairPath.c_str(), (abDir + "/" + std::to_string(song.sequenceIndex) + "-n64engine.wav").c_str(),
                   10.0 * std::log10(fl / frames + 1e-20), 10.0 * std::log10(fr / frames + 1e-20),
                   10.0 * std::log10(leftEnergy / frames + 1e-20),
-                  10.0 * std::log10(rightEnergy / frames + 1e-20));
+                  10.0 * std::log10(rightEnergy / frames + 1e-20), peakVoices, result.notePoolSize);
     }
   }
 }

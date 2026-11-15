@@ -655,6 +655,33 @@ Two facts stand out and both are engine defects, not taste:
 
 Dodongo (0.92) is the closest pair, and it is also the song whose item 3 the aux-bus fix already closed - a useful
 sanity check that the pair measurement tracks what the user actually reported.
+
+### 200.13.1 The 10 dB Deku Tree gap is NOT dropped notes - it is the envelope
+
+Measured per song on the engine (peak simultaneous voices, mean note length, and a region check):
+
+| song | peak voices | mean note | notes outside their regions |
+|---|---|---|---|
+| 12 Inside the Deku Tree | **3** of 24 | 15.2 ticks | 0 of 218 |
+| 33 Goron City | 4 | 23.7 | 0 of 1198 |
+| 42 Jabu-Jabu | 18 | 64.8 | 0 of 568 |
+| 69 Spirit Temple | 17 | 89.7 | 0 of 1349 |
+| 30 Kakariko | 8 | 56.3 | 0 of 651 |
+| 36 Dodongo | 3 | 165.3 | 0 of 82 |
+| 40 Great Fairy | 14 | 25.7 | 0 of 510 |
+| 39 Zora | **24** (saturated) | 36.7 | 0 of 1476 |
+| 68 Gerudo | **24** (saturated) | 8.2 | 0 of 7465 |
+
+Nothing is dropped: every note resolves inside its instrument's regions. The voice count is just note density x note
+length (Deku Tree's 22 notes/s at 0.156 s each is 3.4 simultaneous voices, which is what the engine reports). So the
+10 dB gap is ENERGY PER NOTE, and the mechanism is the envelope: the PS1 fallback plays the bank's PSX ADSR, while the
+engine plays the hub's seconds-based lane at `releaseScale = 0.5` and states in its own report that "the N64 envelope
+tables are not re-derived". Short notes plus a halved release is ~10 dB less tail energy on a sparse song.
+
+That is the engine's remaining structural gap, and it is the honest reason it is not shippable: **the source's envelope
+(the N64 ADSR tables) has to be projected and played, not approximated by a halved seconds lane.** Zora and Gerudo
+saturating at 24 voices is the other side of the same coin - 24 simultaneous sources is item 6's "prematurely cut off"
+territory as soon as the pool runs dry.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
