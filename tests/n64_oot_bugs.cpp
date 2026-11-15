@@ -1,0 +1,453 @@
+// Akao Sequencer — the Zelda 64 playback bug list (docs/200), fixture-gated on the extracted OoT census.
+//
+// WHY IT EXISTS. The user's 2026-11-14 report listed ten songs and two global defects while listening to the
+// shipped N64 engine. Each section names one reported symptom, the mechanism, and the check that would fail
+// without the fix. The fixture is the extracted census (`scratch/n64/work/census/oot`, gitignored): the set
+// loader reads it, and each song is imported by its SEQUENCE ORDINAL (the census names them `seq_<n>.aseq`,
+// with 0..2 the engine's `.prg` program blobs). Every section asserts the imported note count too, so a
+// wrong ordinal fails loudly instead of quietly testing a different song.
+//
+// EXIT CODES (the n64 family's contract): 1 on any failure; 3 when the census is absent, so CTest reports
+// SKIP rather than a vacuous PASS; 0 when every check ran.
+
+#include "akseq/codec/n64/n64_bank.h"
+#include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/n64_soundfont.h"
+#include "akseq/hub/document.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/player.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace n64 = akseq::codec::n64;
+namespace hub = akseq::hub;
+namespace play = akseq::play;
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++gChecks;
+  if (condition) return;
+  ++gFailures;
+  std::printf("  FAIL: %s\n", what.c_str());
+}
+
+void checkEq(long long got, long long want, const std::string& what) {
+  ++gChecks;
+  if (got == want) return;
+  ++gFailures;
+  std::printf("  FAIL: %s: expected %lld got %lld\n", what.c_str(), want, got);
+}
+
+std::string environmentText(const char* name) {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+  std::string text(value);
+  std::free(value);
+  return text;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+int countNotes(const akseq::codec::akao::Sequence& sequence) {
+  int notes = 0;
+  for (const auto& track : sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note && event.key >= 0) ++notes;
+    }
+  }
+  return notes;
+}
+
+// The census set, loaded once for every section.
+struct Fixture {
+  bool available = false;
+  n64::N64SetImage set;
+};
+
+Fixture loadFixture(const std::string& root) {
+  Fixture fixture;
+  const std::filesystem::path directory =
+      std::filesystem::path(root) / "scratch" / "n64" / "work" / "census" / "oot";
+  if (!std::filesystem::is_directory(directory)) return fixture;
+  std::string detail;
+  akseq::base::Result<n64::N64SetImage> built =
+      n64::buildSetFromExtractedFiles(directory, n64::MmlAbiId::Unknown, &detail);
+  if (!built.ok()) return fixture;
+  fixture.available = true;
+  fixture.set = std::move(built.value);
+  return fixture;
+}
+
+// One expected song: the census sequence ordinal, the user's own title, and the model's note count (the
+// identity check: the app printed these counts for the same songs on 2026-11-14).
+struct Song {
+  const char* title;
+  int sequenceIndex;
+  int expectedNotes;
+};
+
+const Song kBadSampleSongs[] = {
+    {"12 Inside the Deku Tree", 28, 218},
+    {"33 Goron City", 48, 1198},
+    {"42 Inside Jabu-Jabu's Belly", 38, 568},
+    {"69 Spirit Temple", 63, 1349},
+};
+
+// ---- [1] THE BAD-SAMPLE SONGS: every use must resolve, through the RIGHT sample bank ------------------
+//
+// THE DEFECT (2026-11-14). `buildZelda64Bank` sliced the payload at `SampleSpan::bankOffset` inside the WHOLE
+// Audiotable instead of at the SAMPLE BANK's base plus that offset. OoT fonts name sample banks 0..6 and only
+// entries 0 and its alias 1 start at offset 0, so every font whose normal bank is 2/3/5/6 decoded another
+// bank's bytes: the first such sample failed with `vadpcm: frame 164 predictor page 2 is not below
+// npredictors 2`, all nine uses of the Deku Tree's font failed, the bank came out EMPTY, and the song played
+// with wrong material - the user's "bad intro samples". Goron City, Jabu-Jabu and Spirit Temple are the same
+// mechanism (fonts 14, 7 and 16: banks 5, 3 and 6).
+void runBadSampleSongs(const Fixture& fixture) {
+  std::printf("== [1] bad intro samples (12/33/42/69): every use resolves through its own sample bank ==\n");
+  for (const Song& song : kBadSampleSongs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    check(imported.ok(), std::string(song.title) + ": the sequence imports");
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    const int notes = countNotes(result.sequence);
+    std::printf("  %s: seq %d, %d note(s), hasBank=%d, uses %d/%d resolved, %zu native sample(s), label=\"%s\"\n",
+                song.title, song.sequenceIndex, notes, result.hasBank ? 1 : 0,
+                result.stats.bankUsesResolved, result.stats.bankUses,
+                result.nativeBank.samples.size(), result.bankLabel.c_str());
+    checkEq(notes, song.expectedNotes,
+            std::string(song.title) + ": the census sequence ordinal is the song the user named");
+    check(result.hasBank, std::string(song.title) + ": the Zelda64 bank BUILDS (not the degraded empty one)");
+    check(result.stats.bankUses > 0, std::string(song.title) + ": the song states program uses");
+    checkEq(result.stats.bankUsesUnresolved, 0,
+            std::string(song.title) + ": every program use resolves (the bad-sample defect left 0 resolved)");
+    checkEq(result.stats.bankUsesResolved, result.stats.bankUses,
+            std::string(song.title) + ": resolved uses == stated uses");
+    // The material the session actually sounds (the PlayStation bank this target still builds; the native
+    // material is a named gap, docs/200 §200.6) must be real audio, not an empty decode.
+    std::size_t withPcm = 0;
+    std::size_t encodedBytes = 0;
+    for (const n64::N64TranscodedSample& row : result.samples) {
+      if (row.pcmSamples > 0) ++withPcm;
+      encodedBytes += row.encodedBytes;
+    }
+    check(!result.bank.samples.empty(), std::string(song.title) + ": the bank carries PSX-ADPCM sample bytes");
+    check(withPcm > 0, std::string(song.title) + ": at least one use decoded to real PCM");
+    check(encodedBytes > 0, std::string(song.title) + ": at least one use encoded into the bank");
+    std::printf("    material: %zu use(s) with PCM, %zu encoded byte(s), %zu bank sample(s)\n", withPcm,
+                encodedBytes, result.bank.samples.size());
+  }
+}
+
+// ---- [3] MISSING INTROS: the plan must start where the source does -----------------------------------
+//
+// The user's second group: "30 Kakariko Village: missing intro", "39 Zora's domain is missing its intro",
+// "56 Kakariko Village Orchestral Version missing intro", "68 Gerudo Valley missing intro". The reference
+// (`usf_notes` on each song's miniUSF) has a note-on at sample 0 / 0 ms, so the song's INTRO must be audible
+// from the first frame. This section projects each song the way the shipped session does and prints the first
+// scheduled notes with their seconds, so a plan that starts at the loop body (or at a nonzero tick) is visible
+// as a number rather than a guess. The check pins the reference's law: the first note starts inside the first
+// 0.5 s at 120 BPM-equivalent (a full bar at the slowest OoT tempo is still under 0.5 s for these songs).
+void runMissingIntros(const Fixture& fixture) {
+  std::printf("== [3] missing intros (30/39/55/68): the plan starts where the source does ==\n");
+  struct IntroSong {
+    const char* title;
+    int sequenceIndex;
+    int expectedNotes;
+  };
+  const IntroSong songs[] = {
+      {"30 Kakariko Village", 39, 651},
+      {"39 Zora's Domain", 80, 1476},
+      {"55 Kakariko Village Orchestral", 25, 567},
+      {"68 Gerudo Valley", 94, 7465},
+  };
+  for (const IntroSong& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    check(imported.ok(), std::string(song.title) + ": the sequence imports");
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    const int notes = countNotes(result.sequence);
+    std::printf("  %s: seq %d, %d note(s), hasBank=%d\n", song.title, song.sequenceIndex, notes,
+                result.hasBank ? 1 : 0);
+    checkEq(notes, song.expectedNotes, std::string(song.title) + ": the census ordinal is the song named");
+    akseq::hub::DocumentProjectionOptions hubOptions;
+    hubOptions.sourceDriver = "n64";
+    hubOptions.nativeAnchor = true;
+    const akseq::hub::DocumentProjectionResult projection =
+        akseq::hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, hubOptions);
+    check(projection.projected, std::string(song.title) + ": the document projects to the hub");
+    if (!projection.projected) continue;
+    const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+    // Seconds for a tick from the plan's own tempo map (the engine's `frameAtTick` law, in seconds).
+    const auto secondsAt = [&plan](std::int32_t tick) {
+      double seconds = 0.0;
+      std::int32_t at = 0;
+      double bpm = 120.0;
+      for (const hub::HubTempoPoint& point : plan.tempoMap) {
+        if (point.tick > tick) break;
+        if (point.tick > at) seconds += (point.tick - at) * 60.0 / (bpm * plan.ticksPerQuarter);
+        at = point.tick;
+        if (point.bpm > 0.0) bpm = point.bpm;
+      }
+      seconds += (tick - at) * 60.0 / (bpm * plan.ticksPerQuarter);
+      return seconds;
+    };
+    std::vector<std::pair<std::int32_t, const play::ScheduleNote*>> firstNotes;
+    for (const play::ScheduleTrack& track : plan.tracks) {
+      for (const play::ScheduleNote& note : track.notes) {
+        firstNotes.emplace_back(note.startTick, &note);
+      }
+    }
+    std::stable_sort(firstNotes.begin(), firstNotes.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::printf("    plan: %zu track(s), %zu note(s), loop %d..%d of %d tick(s)\n", plan.tracks.size(),
+                firstNotes.size(), static_cast<int>(plan.loop.startTick),
+                static_cast<int>(plan.loop.endTick), static_cast<int>(plan.lengthTicks));
+    for (std::size_t i = 0; i < firstNotes.size() && i < 6; ++i) {
+      const play::ScheduleNote& note = *firstNotes[i].second;
+      // What the engine will multiply the note by at its start: the LAST Volume/Expression point at or before the
+      // note's tick (a missing lane means the engine's default 1.0).
+      double volume = 1.0;
+      double expression = 1.0;
+      for (const play::ScheduleTrack& track : plan.tracks) {
+        if (track.id != note.track) continue;
+        for (const hub::HubControlPoint& control : track.controls) {
+          if (control.tick > note.startTick) break;
+          if (control.param == hub::HubLevelParam::Volume) {
+            volume = control.value;
+          } else if (control.param == hub::HubLevelParam::Expression) {
+            expression = control.value;
+          }
+        }
+        break;
+      }
+      std::printf("      note %zu: tick %d (%.3f s), pitch %.2f, program %d, instrument \"%s\", "
+                  "volume %.3f, expression %.3f\n",
+                  i, note.startTick, secondsAt(note.startTick), note.pitch, note.program,
+                  note.instrumentId.c_str(), volume, expression);
+    }
+    check(!firstNotes.empty(), std::string(song.title) + ": the plan has notes");
+    if (firstNotes.empty()) continue;
+    const double firstSeconds = secondsAt(firstNotes.front().first);
+    std::printf("    first note at %.3f s (the reference's first note-on is at 0.000 s)\n", firstSeconds);
+    check(firstSeconds <= 0.5,
+          std::string(song.title) + ": the plan's first note starts inside the intro (<= 0.5 s, got " +
+              std::to_string(firstSeconds) + " s)");
+  }
+}
+
+// ---- [4] THE INTRO IN THE RENDER: the shipped Player must sound the first second ----------------------
+//
+// The plan carries the intro notes at tick 0 (section [3]) with usable volumes, so "missing intro" can only be
+// the engine dropping them. This section renders the song through the same `play::Player` + bank the shipped
+// session uses and prints the level of each 100 ms window over the first two seconds: an intro that is not
+// sounded shows up as silence/very low level where the reference is already loud.
+void runRenderedIntro(const Fixture& fixture) {
+  std::printf("== [4] the intro in the render (the shipped Player on the built bank) ==\n");
+  struct IntroSong {
+    const char* title;
+    int sequenceIndex;
+  };
+  const IntroSong songs[] = {
+      {"30 Kakariko Village", 39},
+      {"39 Zora's Domain", 80},
+      {"55 Kakariko Village Orchestral", 25},
+      {"68 Gerudo Valley", 94},
+  };
+  for (const IntroSong& song : songs) {
+    n64::N64ImportOptions options;
+    options.sequenceIndex = song.sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+    check(imported.ok(), std::string(song.title) + ": the sequence imports for the render");
+    if (!imported.ok()) continue;
+    const n64::N64Import& result = imported.value;
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = 44100;
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+    play::Player player(result.sequence, playerOptions);
+    constexpr std::size_t kWindowFrames = 4410;  // 100 ms at 44.1 kHz
+    constexpr std::size_t kWindows = 100;        // ten seconds (printed: the first two)
+    std::vector<double> windows(kWindows, 0.0);
+    std::vector<std::int16_t> pcm(2 * kWindowFrames, 0);
+    // THE A/B RIG (opt-in, like the other manual probes): AKSEQ_N64_AB_WAV names a directory and each song's
+    // full first 10 s is written there, so it can be compared with the miniUSF oracle's own render. Off by
+    // default, so CI writes nothing.
+    const std::string abDirectory = environmentText("AKSEQ_N64_AB_WAV");
+    std::vector<std::int16_t> wholeSong;
+    if (!abDirectory.empty()) wholeSong.reserve(2 * 44100 * 10);
+    for (std::size_t w = 0; w < kWindows; ++w) {
+      std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
+      player.render(pcm.data(), kWindowFrames);
+      if (!abDirectory.empty()) wholeSong.insert(wholeSong.end(), pcm.begin(), pcm.end());
+      double sum = 0.0;
+      for (const std::int16_t sample : pcm) {
+        const double value = static_cast<double>(sample) / 32768.0;
+        sum += value * value;
+      }
+      windows[w] = 10.0 * std::log10(std::max(sum / static_cast<double>(pcm.size()), 1e-20));
+    }
+    if (!abDirectory.empty()) {
+      const std::string title(song.title);
+      const std::size_t firstSpace = title.find(' ');
+      const std::string file = abDirectory + "/" + (firstSpace == std::string::npos ? title
+                                                                                   : title.substr(0, firstSpace)) +
+                               ".wav";
+      const bool wrote = play::writeWav(file, wholeSong, 44100);
+      std::printf("  A/B WAV: %s -> %s\n", song.title, wrote ? file.c_str() : "(write refused)");
+    }
+    std::printf("  %s: first 2 s in 100 ms RMS windows (dBFS):\n   ", song.title);
+    for (std::size_t w = 0; w < 20 && w < windows.size(); ++w) std::printf(" %.1f", windows[w]);
+    std::printf("\n");
+    // THE FIRST SECOND MUST CARRY MUSIC. -50 dBFS is far above digital silence and far below the rendered
+    // level of these songs (-30..-12 dBFS), so a dropped intro cannot pass and a quiet intro can.
+    double firstSecond = 0.0;
+    for (std::size_t w = 0; w < 10; ++w) firstSecond = std::max(firstSecond, windows[w]);
+    check(firstSecond > -50.0,
+          std::string(song.title) + ": the intro is audible in the first second (got peak window " +
+              std::to_string(firstSecond) + " dBFS)");
+  }
+}
+
+// ---- [2] THE CAUSE, PINNED: a non-zero sample bank has a non-zero base --------------------------------
+//
+// A song-level check (section [1]) catches the symptom; this section pins the law so a future refactor of the
+// slicing cannot reintroduce it silently. It uses the census's soundfont-table row 4 (the Deku Tree's font) and
+// sample-bank row 2, whose values are the ROM's own and are identical in docs/166 Appendix B.1 (ntsc-1.1) and
+// the census manifest for this USA Rev A dump: font 4 = Audiobank[0x7500..0x7600), 2 instruments, 0 drums,
+// normal sample bank 2; sample bank 2 = Audiotable[4,172,256..+23,760). The section asserts the two segment
+// sizes first, so a different fixture fails loudly instead of testing something else.
+void runSampleBankBaseLaw(const Fixture& fixture) {
+  std::printf("== [2] the sample-bank base law (the cause of [1], pinned) ==\n");
+  const std::span<const std::uint8_t> soundfontBlob = fixture.set.blob(n64::N64BlobKind::Soundfont);
+  const std::span<const std::uint8_t> audiotable = fixture.set.blob(n64::N64BlobKind::SampleBank);
+  checkEq(static_cast<long long>(soundfontBlob.size()), 117328,
+          "the fixture's Audiobank segment is 117,328 bytes (OoT, docs/166 §3.5)");
+  checkEq(static_cast<long long>(audiotable.size()), 4590288,
+          "the fixture's Audiotable segment is 4,590,288 bytes (OoT, docs/166 §3.5)");
+
+  n64::AudioTableEntry fontRow;
+  fontRow.romAddr = 0x7500;
+  fontRow.size = 0x100;
+  fontRow.medium = 2;
+  fontRow.cachePolicy = 2;
+  fontRow.shortData1 = static_cast<std::int16_t>((2 << 8) | 0xFF);  // normal bank 2, no DD bank
+  fontRow.shortData2 = static_cast<std::int16_t>((2 << 8) | 0);     // 2 instruments, 0 drums
+  fontRow.shortData3 = 0;
+  const n64::SoundfontDescriptor descriptor = n64::describeSoundfont(fontRow, 4);
+  checkEq(descriptor.sampleBankIds[0], 2, "font 4 selects normal sample bank 2 (the [1] mechanism)");
+
+  n64::AudioTables tables;
+  // The sample-bank table's own rows (docs/166 Appendix B). `resolveSampleSpan` indexes BY BANK ID, so ids 0, 1
+  // and 2 must all be present: id 1 is the ROM's alias of entry 0, and id 2 is the bank font 4 names.
+  n64::AudioTableEntry bankZero;
+  bankZero.romAddr = 0;
+  bankZero.size = 4172256;
+  bankZero.medium = 2;
+  bankZero.cachePolicy = 4;
+  n64::AudioTableEntry bankTwo;
+  bankTwo.romAddr = 4172256;
+  bankTwo.size = 23760;
+  bankTwo.medium = 2;
+  bankTwo.cachePolicy = 4;
+  tables.sampleBankTable.entries = {bankZero, bankZero, bankTwo};
+
+  const auto parsed = n64::parseSoundfont(soundfontBlob.subspan(descriptor.segmentOffset, descriptor.segmentSize),
+                                          descriptor);
+  check(parsed.ok(), "font 4 parses (2 instruments, 1 sample header)");
+  if (!parsed.ok()) return;
+  checkEq(static_cast<long long>(parsed->instruments.size()), 2, "font 4 carries 2 instruments");
+  checkEq(static_cast<long long>(parsed->samples.size()), 1, "font 4 carries 1 sample header");
+  if (parsed->samples.empty()) return;
+  const n64::SoundfontSample& sample = parsed->samples.front();
+  const auto span = n64::resolveSampleSpan(sample, descriptor, tables, audiotable);
+  check(span.ok(), "font 4's sample span resolves against sample bank 2");
+  if (!span.ok()) {
+    std::printf("  (span refused: %s)\n", span.error.detail.c_str());
+    return;
+  }
+  std::printf("  font 4 sample: codec %d, bank %d, base 0x%llX, offset 0x%llX, %llu byte(s)\n", span->codec,
+              span->sampleBank, static_cast<unsigned long long>(span->bankBase),
+              static_cast<unsigned long long>(span->bankOffset), static_cast<unsigned long long>(span->bytes));
+  checkEq(span->sampleBank, 2, "the sample resolves to sample bank 2");
+  checkEq(static_cast<long long>(span->bankBase), 4172256,
+          "the resolved span carries sample bank 2's base inside the Audiotable (0 = the [1] defect)");
+
+  // THE FIXED SLICE decodes; THE DISCARDED SLICE does not. Both go through the shipping decoder with the sample's
+  // own book, so this is the same decode the bank builder runs.
+  n64::VadpcmDecodeOptions decodeOptions;
+  decodeOptions.useLoopState = true;
+  decodeOptions.maxSamples = 1u << 20;
+  const std::uint64_t frameBytes = span->codec == 3 ? 5u : 9u;
+  const std::uint64_t wholeBytes = static_cast<std::uint64_t>(span->vadpcmFrames) * frameBytes;
+  const std::uint64_t fixedAt = span->bankBase + span->bankOffset;
+  check(fixedAt + wholeBytes <= audiotable.size(), "the fixed payload slice fits the Audiotable segment");
+  if (fixedAt + wholeBytes > audiotable.size()) return;
+  const auto fixedDecode = n64::decodeVadpcm(
+      audiotable.subspan(static_cast<std::size_t>(fixedAt), static_cast<std::size_t>(wholeBytes)),
+      sample.book, &sample.loop, decodeOptions);
+  check(fixedDecode.ok(), "the payload at the sample bank's base DECODES with the sample's own book");
+  if (fixedDecode.ok()) {
+    std::printf("  fixed slice: %zu sample(s) decoded\n", fixedDecode->pcm.size());
+    check(fixedDecode->pcm.size() == span->pcmSamples,
+          "the fixed decode produces the span's whole-frame sample count");
+  }
+  // The defect, reproduced deliberately: the same bank-relative offset taken from the segment start.
+  if (span->bankOffset + wholeBytes <= audiotable.size()) {
+    const auto wrongDecode = n64::decodeVadpcm(
+        audiotable.subspan(static_cast<std::size_t>(span->bankOffset), static_cast<std::size_t>(wholeBytes)),
+        sample.book, &sample.loop, decodeOptions);
+    check(!wrongDecode.ok(),
+          "the bank-relative offset taken from the segment start does NOT decode (the [1] defect; if this lines "
+          "ever decodes, section [1] could pass by luck)");
+    if (!wrongDecode.ok()) std::printf("  discarded slice refuses: %s\n", wrongDecode.error.detail.c_str());
+  }
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("n64_oot_bugs: the Zelda 64 playback bug list (docs/200)\n");
+  const std::string root = environmentText("AKSEQ_N64_DIR");
+  if (root.empty()) {
+    std::printf("SKIP: AKSEQ_N64_DIR is not set (the extracted OoT census lives behind it)\n");
+    return 3;
+  }
+  const Fixture fixture = loadFixture(root);
+  if (!fixture.available) {
+    std::printf("SKIP: the extracted OoT census is not readable under %s\n", root.c_str());
+    return 3;
+  }
+  runBadSampleSongs(fixture);
+  runSampleBankBaseLaw(fixture);
+  runMissingIntros(fixture);
+  runRenderedIntro(fixture);
+  if (gFailures != 0) {
+    std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
+    return 1;
+  }
+  std::printf("n64_oot_bugs: PASS - %d check(s), 0 failure(s)\n", gChecks);
+  return 0;
+}

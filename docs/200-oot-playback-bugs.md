@@ -1,0 +1,135 @@
+# 200 — The Ocarina of Time playback bug list (2026-11-14)
+
+**Status: in progress.** The user listened to the shipped N64 target and reported ten songs and two global
+defects. This document records each report, its mechanism, the fix and the measurement — one section per item,
+landed incrementally.
+
+The reports, verbatim:
+
+> "in zelda 64, the 69 Spirit Temple song's intro notes are using bad samples There are a number of them. Here's a
+> quick bug list you can work through. Most of the sample loops are bad too. I'm hearing clicks everywhere... also
+> when notes play in the same channel (like in majora's mask) notes are getting prematurely cut off instead of
+> using virtual channels for release causing clicks"
+
+> "12 Inside the Deku Tree: bad intro samples / 69 Spirit Temple: bad intro samples / 42 Inside Jabu-Jabu's belly
+> :bad intro samples / 30 Kakariko Village: missing intro / 33 Goron City: bad intro samples (I think it might be
+> percussion actually since the guiro is used in the intro and all I'm hearing bad tones. In fact all the samples
+> in this song are bad, could be a bank issue?) / 36 dodongo's cavern: only playing in left speaker. it could be
+> due to the sounds and music and such being manipulated by the map itself? / 39 Zora's domain is missing its
+> intro / 40 Great Fiary's Fountain: there's a couple of harp notes in the intro that go quiet / 56 Kakariko Village
+> Orchestral Version missing intro as well as the other. Maybe there's a marker in there that offsets the music say
+> when a player is coming out of a house? / 68 Gerudo Valley missing intro"
+
+About the numbering: the song list prints `member N: <title>`, and the census set names each sequence
+`seq_<n>.aseq`. The list below is the one this round measured against (the app's own `--n64-rom` member list,
+2026-11-14), not the file-name number:
+
+| the user's title | app member | census sequence | model notes |
+|---|---|---|---|
+| 12 Inside the Deku Tree | 11 | seq 28 | 218 |
+| 30 Kakariko Village | 31 | seq 39 | 651 |
+| 33 Goron City | 34 | seq 48 | 1198 |
+| 36 Dodongo's Cavern | 37 | seq 24 | 82 |
+| 39 Zora's Domain | 40 | seq 80 | 1476 |
+| 40 Great Fairy's Fountain | 41 | seq 40 | 510 |
+| 42 Inside Jabu-Jabu's Belly | 43 | seq 38 | 568 |
+| 55/56 Kakariko Village Orchestral | 56 | seq 25 | 567 |
+| 68 Gerudo Valley | 69 | seq 94 (see §200.3) | 7465 |
+| 69 Spirit Temple | 70 | seq 63 | 1349 |
+
+Reproduce any of them headlessly with:
+
+```
+build-ui\ui\akseq-qt.exe --n64-rom <repo>\Zelda64N64 --n64-song <member> --exit-after 15000
+```
+
+and the import report prints the bank, the resolved use counts and any refusal by name.
+
+## 200.1 "Bad intro samples" (12, 33, 42, 69) — the sample bank's base was ignored [M, fixed]
+
+**Mechanism.** `buildZelda64Bank` sliced each sample payload at `SampleSpan::bankOffset` **inside the whole
+Audiotable segment** instead of at the sample BANK's base plus that offset. OoT's soundfonts name sample banks
+0..6 (`SoundfontDescriptor::sampleBankIds`), and only entry 0 and its alias 1 start at offset 0, so every font
+whose normal bank is 2/3/5/6 decoded another bank's bytes. The first such sample in the Deku Tree's font failed
+with
+
+```
+vadpcm: frame 164 predictor page 2 is not below npredictors 2
+```
+
+— bank 0's first 1476 bytes happen to be a valid two-predictor VADPCM stream, and the frame after them belongs to a
+different sample whose book has more predictors. Every use of the font failed, the bank came out EMPTY
+(`0 of 9 resolved`), and the song played with wrong material: the user's "bad intro samples". Goron City, Jabu-Jabu
+and Spirit Temple are the identical mechanism (fonts 14, 7 and 16: sample banks 5, 3 and 6).
+
+The correlation is exact: all four failing songs use a font whose normal bank is NOT 0/1 (measured from the ROM's
+own `gSoundFontTable` rows: font 4 bank 2, font 14 bank 5, font 7 bank 3, font 16 bank 6), and every song that
+built a bank uses bank 0/1.
+
+**Fix.** `SampleSpan::bankBase` now carries the chosen bank's start inside the Audiotable segment
+(`resolveSampleSpan`), and the bank builder slices `bankBase + bankOffset`. The bank-relative `bankOffset` keeps
+its documented meaning.
+
+**Measured after the fix** (the census set, `tests/n64_oot_bugs.exe` section [1]):
+
+| song | before | after |
+|---|---|---|
+| 12 Inside the Deku Tree | 0 of 9 uses resolved, bank EMPTY | 9/9, 2 articulations, 1 sample, 264,240 encoded bytes |
+| 33 Goron City | 0 of 22, EMPTY | 22/22, 6 articulations, 6 samples, 529,440 bytes |
+| 42 Inside Jabu-Jabu's Belly | 0 of 26, EMPTY | 26/26, 5 articulations, 5 samples, 753,568 bytes |
+| 69 Spirit Temple | 0 of 66, EMPTY | 66/66, 12 articulations, 7 samples, 1,998,704 bytes |
+
+The cause is pinned separately (section [2] of the same test): font 4's sample resolves to bank 2 with base
+`0x3FA9E0`; the payload at that base decodes 42,224 samples, and the same bank-relative offset taken from the
+segment start refuses with the exact `frame 164 predictor page 2` error above. That pair fails on the pre-fix code
+(`bankBase` is 0 there) and passes now, so the check cannot pass by luck.
+
+## 200.2 "Missing intro" (30, 39, 55, 68) — measured, not yet reproduced [M, open]
+
+The plan is NOT missing the intro. For all four songs the shipped projection schedules notes at **tick 0**
+(section [3] of the test prints them with their seconds, pitches, programs and the volume/expression in force),
+and a render through the shipped `play::Player` + built bank is audible from the first 100 ms window at
+-25..-36 dBFS (section [4]). The reference agrees: `usf_notes` on each miniUSF has a note-on at sample 0 / 0 ms,
+and for Kakariko its second note-on (297 ms) matches our planned second note (tick 24 = 0.300 s).
+
+What the A/B DOES show is an instrumentation difference, not a missing section: our Kakariko render's spectral
+centroid is ~2,020 Hz against the reference's ~916 Hz (2.2x brighter), and its partials are a harmonic series at
+~156 Hz where the reference's are at ~116.7 Hz (a perfect fourth lower) with strong 80/116 Hz content we lack.
+That is a sample/program mapping difference, not a timing one, and it is the next item to chase: the candidate is
+the OoT program→instrument→sample resolution for key-split and drum rows (`resolveOotUse`), not the intro.
+
+Honest state: the user hears something real here, and this round has only proved it is not the plan's start time
+or the intro's absence from the model.
+
+## 200.3 The remaining reports (open)
+
+`36 Dodongo's Cavern` (left speaker only), `40 Great Fairy's Fountain` (harp notes go quiet), the loop clicks,
+and the same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
+the last one is named in §200.6.
+
+## 200.4 Verification for §200.1
+
+- `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 77 checks**, sections [1]
+  [2] [3] [4].
+- The N64 family re-run green: `n64_soundfont`, `n64_bank` (403 checks), `n64_import`, `n64_set`, `n64_playback`
+  (138 checks, real SM64 ROM + OoT census).
+- A/B rig (opt-in, `AKSEQ_N64_AB_WAV=<dir>`): each rendered song is written as a 10 s WAV so it can be compared
+  with the miniUSF oracle's own render; the Kakariko numbers in §200.2 come from it.
+
+## 200.5 The report and its honest limits
+
+What this round changed is the sample-bank base and a regression test that fails on the old code. It does not
+claim the four songs now match the reference: it claims they no longer play another bank's bytes. The
+instrumentation difference in §200.2 is measured but unexplained, and the remaining reports are listed above
+rather than quietly closed.
+
+## 200.6 The named gap that blocks Majora's Mask's release tails
+
+OoT/MM songs currently play on the **PlayStation SPU fallback**: the app's own hardware line says
+`playback 'PS1 SPU' (declared 'N64 RSP audio engine', PS1 SPU fallback)`, because `buildZelda64Bank` does not fill
+`N64BankBuild::nativeSamples` (the SM64 builder does). Filling it is not a copy: the hub plan declares each row at
+the rate its PSX-ADPCM copy is stored at (`HubSample.sampleRate = articulation.storedRateHz`, PSX-law unity key),
+while the native material is the SOURCE-rate decode — and the ARAM ladder resamples some rows. A naive fill plays
+every unchanged row 12·log2(32000/44100) = -5.7 semitones flat and every downshifted row at the ladder's rate. The
+native path needs the projection's BRR-arm treatment (declare the row at its source rate, unfold the rate shift
+out of the key), which is docs/189 P5's per-ABI engine work.

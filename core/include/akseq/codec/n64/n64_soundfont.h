@@ -297,6 +297,13 @@ struct SampleSpan {
   int codec = 0;                 // SampleCodec value (docs/166 §7.3)
   int sampleBank = -1;           // the resolved bank id (or -1 when the caller supplied raw spans)
   std::uint64_t bankOffset = 0;  // byte offset of the payload inside the chosen bank blob
+  // WHERE THE CHOSEN BANK STARTS INSIDE THE AUDIOTABLE SEGMENT (0 when the caller supplied raw bank spans, or
+  // when the descriptor names bank table entry 0). `bankOffset` is bank-RELATIVE for both overloads, so a
+  // caller that slices the whole Audiotable must add this first: doing so is the fix for the 2026-11-14
+  // "bad intro samples" report (fonts whose normal bank is 2/3/5/6 - OoT's Deku Tree, Spirit Temple,
+  // Jabu-Jabu and Goron City - decoded ANOTHER bank's bytes and refused the sample, so the whole bank
+  // came out EMPTY and the song played with wrong material).
+  std::uint64_t bankBase = 0;
   std::uint64_t bytes = 0;       // payload length (SoundfontSample::size)
   std::uint32_t vadpcmFrames = 0;   // whole frames the decoder consumes (payload / 9 or / 5)
   std::uint32_t pcmSamples = 0;     // decoded sample count (frames * 16 or uncompressed bytes per sample)

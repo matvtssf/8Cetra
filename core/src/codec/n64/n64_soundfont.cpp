@@ -927,6 +927,10 @@ Result<SampleSpan> resolveSampleSpan(const SoundfontSample& sample,
                                  : resolveSampleSpan(sample, {}, bank);
   if (span.ok()) {
     span->sampleBank = bankId;
+    // THE BANK'S PLACE IN THE SEGMENT (2026-11-14): the slicing offset above is bank-RELATIVE, and a caller that
+    // slices the whole Audiotable has to add this base or it reads another bank's bytes. OoT fonts name banks
+    // 0..6; only entries 0 and its alias 1 sit at offset 0, so this is not a no-op for the majority of fonts.
+    span->bankBase = base;
   }
   return span;
 }

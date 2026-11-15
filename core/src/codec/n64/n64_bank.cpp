@@ -3781,12 +3781,22 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
                  sampleCodecName(sample.codec) + ": " + span.error.detail;
     return slot;
   }
-  if (!fitsBlob(set.audiotableBytes, span->bankOffset, span->bytes)) {
+  // THE PAYLOAD STARTS AT THE BANK'S OWN BASE PLUS THE BANK-RELATIVE OFFSET (2026-11-14, the user's "bad intro
+  // samples" report for 12 Inside the Deku Tree / 69 Spirit Temple / 42 Inside Jabu-Jabu / 33 Goron City). The
+  // slice used to start at `span->bankOffset` alone, i.e. that offset inside the WHOLE Audiotable, so every
+  // sample whose font names sample bank 2/3/5/6 was decoded from bank 0's bytes: the first ~164 frames of
+  // bank 0 happen to be a valid VADPCM stream and the frames after it are another sample's, whose predictor
+  // pages exceed the book's - "vadpcm: frame 164 predictor page 2 is not below npredictors 2". Every use
+  // failed, the bank came out EMPTY and those four songs played with wrong material. Sample banks 0 and its
+  // alias 1 start at offset 0, which is why every song whose font uses bank 0/1 was unaffected.
+  const std::uint64_t payloadAt = span->bankBase + span->bankOffset;
+  if (!fitsBlob(set.audiotableBytes, payloadAt, span->bytes)) {
     slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
-                 " payload leaves the Audiotable segment";
+                 " payload leaves the Audiotable segment (bank " + std::to_string(span->sampleBank) +
+                 " at " + std::to_string(span->bankBase) + " + " + std::to_string(span->bankOffset) + ")";
     return slot;
   }
-  const std::span<const std::uint8_t> payload(set.audiotableBytes.data() + span->bankOffset,
+  const std::span<const std::uint8_t> payload(set.audiotableBytes.data() + payloadAt,
                                               static_cast<std::size_t>(span->bytes));
   VadpcmDecodeOptions decodeOptions;
   decodeOptions.useLoopState = true;
@@ -4199,6 +4209,16 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     build.bank.articulations[a].spuStart = layout->second.first;
     build.bank.articulations[a].spuLoop = layout->second.second;
   }
+  // THE NATIVE MATERIAL IS NOT FILLED HERE YET, AND THAT IS WHY (2026-11-14, the OoT bug-list round). The SM64
+  // builder fills `nativeSamples`; this one does not, so every OoT/MM song has no native material, the N64 engine
+  // refuses by name and the session uses the PlayStation model. Filling it is NOT a one-line copy: the hub plan
+  // declares each row at the rate the PSX ENCODED copy is stored at (`akao_projection` sets
+  // `HubSample.sampleRate = articulation.storedRateHz` and the PSX-law unity key), while the native material is
+  // the SOURCE-rate decode - and the ARAM ladder resamples some rows to 0.87x/0.75x..., so a copy would play
+  // every resampled row at the ladder's rate (up to an octave) and every unchanged row 12*log2(32000/44100)
+  // flat. The native path needs the projection's BRR-arm treatment (declare the row at its SOURCE rate and
+  // unfold the rate shift out of the key), which is docs/189 P5's per-ABI engine work; it is named open in
+  // docs/200 §200.6 rather than half-done here.
   build.bank.programMap.assign(kMaxPrograms, -1);
   for (const auto& [program, art] : programToArticulation) {
     if (program >= 0 && static_cast<std::size_t>(program) < build.bank.programMap.size()) {
