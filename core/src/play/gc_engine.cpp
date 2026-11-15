@@ -23,8 +23,9 @@ RendererStatus makeStatus(const SdspEngineStatus& engine) {
 
 GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) {
   report_.push_back("GC DSP engine: 64-voice software model (the AX voice count is unmeasured, docs/195)");
-  report_.push_back("GC envelopes are not measured: the hub ADSR lane (or its documented default) shapes each "
-                    "voice");
+  report_.push_back("GC envelopes: the hub ADSR lane fitted from the JAS volume oscillator (or its documented "
+                    "default when the bank states none) shapes each voice; the piecewise vector curve is "
+                    "approximated (docs/194 §194.11)");
   report_.push_back("GC reverb room table is unmeasured: this renderer plays DRY (the declared GcDspReverb unit "
                     "is named, not built)");
 }

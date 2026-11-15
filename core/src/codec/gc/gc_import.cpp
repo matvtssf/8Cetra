@@ -248,6 +248,59 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                                                                   static_cast<std::int32_t>(command.tick)));
     track.programs.push_back(change);
   }
+  // THE JAS INSTRUMENT ENVELOPES -> HUB ADSR LANES (docs/194 §194.11, the user's "the samples do sound like they
+  // have no attacks"). Every program change states an instrument; the bank's volume oscillator fits that
+  // instrument's attack/decay/sustain/release. The lane is emitted at the program change's own tick, so the
+  // engine (which takes the last lane at or before a note) and any lane view read the same numbers. A track whose
+  // instrument states no volume oscillator keeps the engine's documented default and says so in the report.
+  std::size_t envelopeLanes = 0;
+  std::size_t instrumentsWithoutEnvelope = 0;
+  std::size_t pitchOscillators = 0;
+  for (auto& [id, track] : tracks) {
+    for (const hub::HubProgramChange& change : track.programs) {
+      const GcBank* bank = findBank(archive.value, bankAt(id, change.tick));
+      if (bank == nullptr) continue;
+      const GcInstrument* instrument = nullptr;
+      for (const GcInstrument& candidate : bank->instruments) {
+        if (candidate.program == change.program) {
+          instrument = &candidate;
+          break;
+        }
+      }
+      if (instrument == nullptr) continue;
+      for (const GcOscillator& oscillator : instrument->oscillators) {
+        if (oscillator.target == GcOscillatorTarget::Pitch) ++pitchOscillators;
+      }
+      if (!instrument->envelope.valid) {
+        ++instrumentsWithoutEnvelope;
+        continue;
+      }
+      hub::HubAdsrLane lane;
+      lane.tick = change.tick;
+      lane.attackSeconds = instrument->envelope.attackSeconds;
+      lane.decaySeconds = instrument->envelope.decaySeconds;
+      lane.sustainLevel = instrument->envelope.sustainLevel;
+      lane.releaseSeconds = instrument->envelope.releaseSeconds;
+      lane.exponentialAttack = false;
+      track.envelopes.push_back(lane);
+      ++envelopeLanes;
+    }
+  }
+  if (envelopeLanes != 0) {
+    result.report.push_back("JAS bank envelope(s): " + std::to_string(envelopeLanes) +
+                            " ADSR lane point(s) projected from the bank's volume oscillator (the piecewise "
+                            "vector curve is fitted to attack/decay/sustain/release, docs/194 §194.11)");
+  }
+  if (instrumentsWithoutEnvelope != 0 && envelopeLanes == 0) {
+    result.report.push_back(std::to_string(instrumentsWithoutEnvelope) +
+                            " program change(s) name an instrument with no volume envelope; the engine's "
+                            "documented default ADSR shapes those notes");
+  }
+  if (pitchOscillators != 0) {
+    result.report.push_back("JAS pitch oscillator(s) on used instruments are not sounded: " +
+                            std::to_string(pitchOscillators) +
+                            " oscillator(s); the width/vertex unit for a Pitch target is not measured");
+  }
   // THE PERFORMANCE LANES (2026-11-14, user: "you can hear missing pitch bends and you can hear samples
   // getting clobbered despite notes playing in the intro"). JAS 0x94..0x9F are the PERF commands and 0xB8/B9
   // the register writes; libJAudio/JaiSeqX name register 1 as pitch bend (value / 8192 * the register-7 bend

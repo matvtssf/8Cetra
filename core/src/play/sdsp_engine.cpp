@@ -646,7 +646,15 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     return false;
   }
   if (voice.position < 0.0) voice.position = 0.0;
-  const double end = static_cast<double>(sample.pcm.size());
+  // A LOOPING SAMPLE PLAYS ITS ATTACK FIRST (measured 2026-11-14, the user's "the samples do sound like they
+  // have no attacks" / "a lot of notes have silence before they play"). A looped source is a one-shot PREFIX
+  // [0, loopStart) followed by the loop [loopStart, loopEnd). The old code wrapped the cursor to loopStart
+  // whenever it was BELOW it, so every looped GC/Wii sample began at its loop point: the attack (and any pitch
+  // motion recorded in it) was replaced by one frozen loop-point value until the cursor reached loopStart -
+  // measured on kakariko.bms track 6, whose first note was silent for 0.25 s and then entered the loop. The
+  // voice now runs the prefix and wraps only at loopEnd.
+  const double end = sample.looping ? static_cast<double>(sample.loopEnd)
+                                    : static_cast<double>(sample.pcm.size());
   if (voice.position >= end) {
     if (!sample.looping) {
       voice.active = false;
@@ -670,8 +678,8 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   // THE S-DSP'S 4-POINT GAUSSIAN RESAMPLER (docs/189 P3c-5), replacing the stated linear approximation. The four
   // most recent samples are (oldest, older, old, newest) = [i-2, i-1, i, i+1] - the chip applies the kernel to the
   // sample it is about to leave and the one arriving, with a one-sample group delay - read through the loop wrap
-  // (or clamped at a one-shot's ends). The phase is the fractional position; SdspGaussian performs the hardware's
-  // exact per-term shifted arithmetic.
+  // (or clamped at the ends of a one-shot / the sample's start). The phase is the fractional position;
+  // SdspGaussian performs the hardware's exact per-term shifted arithmetic.
   const auto sampleAt = [&sample](std::ptrdiff_t at) -> double {
     if (sample.pcm.empty()) return 0.0;
     std::ptrdiff_t indexAt = at;
@@ -679,9 +687,12 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
       const std::ptrdiff_t regionStart = static_cast<std::ptrdiff_t>(sample.loopStart);
       const std::ptrdiff_t regionLength = static_cast<std::ptrdiff_t>(sample.loopEnd - sample.loopStart);
       if (regionLength <= 0) return static_cast<double>(sample.pcm[0]);
-      if (indexAt < regionStart) indexAt = regionStart;  // a one-shot prefix before the loop
-      const std::ptrdiff_t offset = (indexAt - regionStart) % regionLength;
-      indexAt = regionStart + (offset < 0 ? offset + regionLength : offset);
+      if (indexAt >= static_cast<std::ptrdiff_t>(sample.loopEnd)) {
+        const std::ptrdiff_t offset = (indexAt - regionStart) % regionLength;
+        indexAt = regionStart + (offset < 0 ? offset + regionLength : offset);
+      } else if (indexAt < 0) {
+        indexAt = 0;  // the resampler's two look-behind taps at the very start
+      }
     } else {
       indexAt = std::clamp<std::ptrdiff_t>(indexAt, 0, static_cast<std::ptrdiff_t>(sample.pcm.size()) - 1);
     }

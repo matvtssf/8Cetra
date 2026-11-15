@@ -697,7 +697,8 @@ JAudio2 FX send) over those buses. JAudio2 sequences can carry FX-send commands,
 project them; `GcDspRenderer` is documented as DRY. A matching reverb therefore needs the game's FX parameters,
 not a generic reverb guessed here. The bank's oscillator/envelope tables and Pmap pitch/volume multipliers are
 also still unprojected; those are the remaining causes of the attack/clobber report, and they are the next
-measurement.
+measurement. **MEASURED 2026-11-14: the attack/clobber cause was the shared engine's loop-prefix handling, and the
+envelope tables are now projected — see §194.11.**
 
 
 ### Package 753d6852 (source waveform/audition + bend scale, 2026-11-14)
@@ -710,3 +711,130 @@ measurement.
 - Remaining named: no GC/Wii FX-send/reverb emulation (AX has AUX buses and the game's CPU/AXFX supplies the
   effect); bank oscillator/envelope and Pmap multipliers remain unprojected, which is the remaining attack/clobber
   work. JaiSeqX was not brought up, so no MCP was installed into it.
+
+
+---
+
+## 194.11 Attacks, the kakariko intro, and the JAS envelope (2026-11-14, the third product pass)
+
+The user's report, verbatim: *"The samples do sound like they have no attacks. the intro in kakariko has no bends
+in the initial notes like it should."* and, from the FF4 Wii round, *"FF4's notes are also getting cut prematurely
+in their attacks so a lot of notes have silence before they play" / "samples getting clobbered despite notes
+playing in the intro."* This section records what the reference measurement found, the one shared-engine defect
+behind all three sentences, the fresh reference alignment, and the JAS envelope projection that follows from it.
+
+### The reference extraction and its alignment
+
+- Reference: `https://www.youtube.com/watch?v=EwmUPNgs_x8` — yt-dlp reports
+  **"Kakariko Village - The Legend of Zelda: Twilight Princess OST"**, 186 s. Downloaded with
+  `yt-dlp --no-playlist -f bestaudio` (format 251, webm/opus), decoded with the bundled ffmpeg 7.1 to a 44.1 kHz
+  mono 16-bit WAV (`scratch/gc/ref/kakariko_20s.wav`, first 20 s).
+- Our render: `scratch/gc/obj/kakariko_render_probe.exe scratch/gc/discs/tp 116 10 <out.wav>` — the shipping
+  codec (`buildSetFromDirectory` -> `importGcSong(116)` = `kakariko.bms`) decoded with `decodeAdpcm4` and sounded
+  by the shipping `GcDspRenderer` (64 voices, 44.1 kHz), no product-only path.
+- **The recording has a 0.56 s lead-in.** Anchoring our note onsets to the reference's spectral-flux onsets gives
+  one constant offset: our 0.00/0.34/1.37/1.70 s notes land at the reference 0.56/0.90/1.93/2.26 s. Earlier
+  sessions used 0.32 s; 0.56 s is the value the aligned onset table supports.
+- The reference's first two notes are F#5 (~735-740 Hz) then B5 (~952-990 Hz); the B5 note's pitch **rises**
+  952 -> 981 -> 986 Hz over its first ~0.10 s. That rise is the "bend in the initial notes".
+
+### The defect: a looped sample started at its loop point
+
+`SdspEngine::renderSample` wrapped every read whose index was **below** `loopStart` back to `loopStart` (the
+comment called it "a one-shot prefix before the loop") and only wrapped the cursor at `pcm.size()`. A looped
+sample is a one-shot prefix `[0, loopStart)` followed by the loop; the clamp therefore **skipped the prefix
+entirely** and started the voice at the loop point. Measured on the kakariko import:
+
+| measurement | value |
+|---|---|
+| kakariko-set native samples | 684 |
+| looped samples | 358 |
+| looped samples with `loopStart > 0` (i.e. an attack prefix) | **358** |
+| longest prefix | 132,930 frames |
+| sample #67 (program 96, the intro bell's region) | loop 13,660..32,595 of 32,608 |
+
+The consequence, before the fix, on track 6 (program 96, the first bell note at tick 0):
+
+- the note's first **12 x 20 ms windows were RMS 0.0001** (digital near-silence) and the first audible window was
+  0.0089 at 0.24-0.26 s — the note is 55 ticks (0.31 s) long, so it was heard only in its last 50 ms, and then
+  released. The loop-point sample value is what the voice read until its cursor reached `loopStart`. This is the
+  user's *"silence before they play"* and *"samples getting clobbered"*;
+- the intro's pitch motion was gone: the B5 note played a **flat 985 Hz** (the loop body) instead of the sample's
+  attack glide;
+- on the FF4 Wii import the blast radius is larger still: **295 of 459** native samples are looped and **all 295**
+  carry a prefix (longest 75,302 frames), which is why every FF4 note began at its loop point and lost its attack.
+
+**FIXED** in `core/src/play/sdsp_engine.cpp`: the voice now plays `[0, loopEnd)` and wraps only at `loopEnd`; the
+Gaussian resampler's look-behind taps clamp at sample 0 instead of `loopStart`. Measured after the fix:
+
+- the first bell note is audible **from frame 0** (first 20 ms window RMS **0.0102**), and the loop body follows
+  the prefix (the new `gc_engine` check renders a loud prefix + quiet loop and fails if the clamp returns —
+  sensitivity verified by restoring the old clamp: the attack-window check went red);
+- the B5 note's attack now **glides 960 -> 989 Hz over ~0.25 s**, the same direction and shape as the reference's
+  952 -> 981 -> 986 Hz over ~0.10 s. The glide is slower than the reference's (named, not claimed: the exact
+  B8/portamento law that shapes it is still unmeasured).
+
+### The JAS envelope is now projected (ENVT/OSCT)
+
+Layout (libJAudio `JA_IBankLoader_V2`, validated against TP's `Z2Sound.baa`): the bank's `OSCT` chunk is
+`"OSCT" + length + count`, then `count` 0x1C-byte records at +0x0C: `"Osci"`, target u8 (v2 0..4 =
+Volume/Pitch/Pan/FX/Dolby; the v1 form stores 1..5 and no marker), 3 pad, rate f32, AS-table offset u32,
+RD-table offset u32 (both **relative to ENVT + 8**), width f32, vertex f32. The `ENVT` data is a run of 6-byte
+vectors `{s16 mode, s16 time, s16 value}` ended by a 2-byte terminator mode (13 Loop / 14 Hold / 15 Stop). The
+player values a voice as `vertex + width * value/32767`, and one envelope step is `time / rate` milliseconds
+(JaiSeqX's `JAIDSPEnvelope::update(ms * rate)`).
+
+The volume oscillator's AS/RD pair is fitted to the hub's `HubAdsrLane` at each program change: attack = time to
+the envelope's first maximum, decay = time from it to the last vector, sustain = the last level, release = the RD
+table's total time. The lane is what the engine reads (the same lane the edit side can show), and the import
+report names the projection. Measured on TP bank 11 (110 oscillators: 107 Volume, 3 Pitch):
+
+| program | AS vectors | RD vectors | fitted lane |
+|---|---|---|---|
+| 96 (kakariko's intro bell) | (0, 17 ms, 32767), (0, 1800 ms, 0), HOLD | (3, 24 ms, 0), STOP | attack 0.017 s, decay 1.800 s, sustain 0.0, release 0.024 s |
+| 37 (kakariko's melodic track) | (0, 0, 32767), (0, 300 ms, 32767), HOLD | (3, 100 ms, 0), STOP | attack 0, decay 0.300 s, sustain 1.0, release 0.100 s |
+| 102 | (0, 0, 32767), (0, 30 ms, 19660), HOLD | (3, 420 ms, 0), STOP | attack 0, decay 0.030 s, sustain 0.600, release 0.420 s |
+
+Kakariko imports **10 ADSR lane points** (one per melodic program change; track 10 is the percussion kit, which
+states no oscillator). The archive reports 739 fitted instruments / 740 volume oscillators; the remaining named
+approximation is that a piecewise vector curve becomes four numbers (and the hub lane has no separate peak level),
+plus the three Pitch oscillators, which are carried but **not sounded** because the width/vertex unit for a Pitch
+target is not measured.
+
+### Reverb: measured, and still dry by the source's own data
+
+The user's *"I also don't know if we're simulating the GC/Wii reverb ... ours is super dry"*. Answer, with numbers:
+
+- kakariko.bms projects **4,171 volume, 14 pan and 0 reverb-send** control points. The document states no FX send
+  at all, so there is no per-track send value to drive an effect with.
+- The AX DSP has no reverb unit (AUX A/B buses); the room in the game is the CPU's AXFX or JAudio2 FX send, whose
+  parameters live in the game code, not in the BAA/IBNK/RSEQ data this importer reads. A generic reverb here would
+  be invented, not the source's.
+- The renderer therefore stays **DRY**, and the Song Info card says so. The remaining option is a named
+  reference-fitted room, which needs a tail measurement from the recording (not attempted this pass); the source
+  data route needs the game's AXFX preset, which the archive does not carry.
+
+### Remaining measured differences against the reference
+
+- The reference has onsets at 2.50/2.76/2.91/3.07/3.45/3.76/3.92 s (about ticks 341-591) that `kakariko.bms` does
+  **not** contain: the document's early notes are at ticks 0, 60, 240, 270, 300, 480, 540, 780. That is an extra
+  arpeggio layer (the game can run a second sequence, or the OST is a different mix), named as a measured
+  difference rather than "fixed".
+- The B5 attack glide is slower than the reference's, and the B8/B9 bend writes are still applied as a step delta
+  (not a ramp), so the shape is right but not the timing.
+- The envelope fit is a four-number approximation of a five-curve vector table (above).
+
+### Tests and verification
+
+- `gc_engine`: the looped-attack-prefix check (loud prefix + quiet loop; fails if the prefix is skipped; the
+  quiet-loop check pins that the loop still sounds), plus the existing report/voice checks.
+- `gc_codec`: a hand-built IBNK v2 with OSCT/ENVT (offset 0 means "no table", so the AS table sits at offset 2)
+  pins the record layout, both terminators, the 17/1800/0/24 ms fit, the rate scaling, and the report; the TP
+  fixture pins program 96 and 37 against the real bank and that >100 instruments fit.
+- `gc_driver`: the imported TP song carries ADSR lanes with a real shape (not an empty lane list).
+- `pwsh -File tools/verify_area.ps1`: **20/20 tests passed** (29.6 s) with `gc_codec`/`gc_driver` skipping
+  without fixtures; with all six `AKSEQ_GC_*` fixtures set, `gc_codec` and `gc_driver` pass too (exit 0).
+- Reference artifacts: `scratch/gc/ref/kakariko_20s.wav`, `ours_kakariko_before.wav`,
+  `ours_kakariko_after_loopfix.wav`, `ours_kakariko_env.wav`; measurement scripts
+  `scratch/gc/ref/{compare_kakariko,f0_compare,f0_fine,dump_ibank_env,dump_kakariko_programs}.py`; probe
+  `scratch/gc/kakariko_render_probe.cpp`.

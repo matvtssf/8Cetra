@@ -26,8 +26,9 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
   GcPsxBakeResult out;
   out.bank.id = static_cast<std::uint16_t>(source.id);
   out.bank.spuDest = options.spuDest;
-  out.report.push_back("GC envelopes are not measured: the transparent envelope (instant attack, full "
-                       "sustain, shortest release) is applied to every baked sample");
+  out.report.push_back("the PS1 fallback bake cannot carry the JAS envelope: a transparent envelope (instant "
+                       "attack, full sustain, shortest release) is applied to every baked sample; the GC DSP "
+                       "engine reads the import's hub ADSR lane instead (docs/194 §194.11)");
   std::size_t multiRegion = 0;
   std::size_t percussionSkipped = 0;
   std::map<std::string, std::span<const std::uint8_t>, std::less<>> archiveCache;
@@ -165,8 +166,9 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                                                 const GcPsxBakeOptions& options) {
   GcPsxBakeResult out;
   out.bank.spuDest = options.spuDest;
-  out.report.push_back("GC envelopes are not measured: the transparent envelope (instant attack, full "
-                       "sustain, shortest release) is applied to every baked sample");
+  out.report.push_back("the PS1 fallback bake cannot carry the JAS envelope: a transparent envelope (instant "
+                       "attack, full sustain, shortest release) is applied to every baked sample; the GC DSP "
+                       "engine reads the import's hub ADSR lane instead (docs/194 §194.11)");
   std::map<std::string, std::span<const std::uint8_t>, std::less<>> archiveCache;
   std::vector<std::int32_t> programMap;
   std::set<int> banksUsed;

@@ -11,8 +11,9 @@
 // instrument/key-region/velocity-region records name (wsysId, waveId); the wave system maps that to an `.aw`
 // archive plus start/length/rate/loop/root key; the frames are GC ADPCM4 (9 bytes / 16 samples).
 //
-// WHAT IS NOT REPRESENTED (named, never defaulted): the GC envelope/oscillator material (OSCT/ENVT and the v1
-// oscillator tables — the law is `[?]`), velocity-region volume/pitch scaling, and percussion key maps. Each is
+// WHAT IS NOT REPRESENTED (named, never defaulted): this module carries samples and key/velocity regions only;
+// the instrument envelope is projected by `gc_import` as hub ADSR lanes (docs/194 §194.11) and the JAS
+// pitch/pan/FX oscillators are still not sounded. Velocity-region pitch scaling is a separate named gap. Each is
 // a report line; a later increment either measures them or the hub projection records them as not projected.
 //
 // Pure function of bytes plus a caller-supplied wave-archive loader.

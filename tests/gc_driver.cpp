@@ -133,6 +133,19 @@ int main() {
   check(imported.value.hubProjectionProvided, "the import marks its hub projection as driver-supplied");
   check(!imported.value.hubScore.tracks.empty(), "the import carries a non-empty hub score");
   check(!imported.value.hubScore.samples.empty(), "the hub score carries the source-encoded samples");
+  // THE JAS ENVELOPE REACHES THE HUB (docs/194 §194.11): the bank's volume oscillators become ADSR lane points,
+  // so the GC engine's note shape is the source's rather than the engine default. A projection that dropped them
+  // would leave every track's `envelopes` empty.
+  std::size_t adsrLanes = 0;
+  std::size_t lanesWithShape = 0;
+  for (const auto& track : imported.value.hubScore.tracks) {
+    for (const auto& lane : track.envelopes) {
+      ++adsrLanes;
+      if (lane.attackSeconds > 0.0 || lane.decaySeconds > 0.0 || lane.sustainLevel < 1.0) ++lanesWithShape;
+    }
+  }
+  check(adsrLanes > 0, "the import carries the JAS envelope as hub ADSR lane(s)");
+  check(lanesWithShape > 0, "at least one ADSR lane states a real attack/decay/sustain (not a flat default)");
   check(!imported.value.instrumentModel.samples.empty(),
         "the driver publishes the source samples for the Samples tab (not an empty FF7 fallback)");
   check(imported.value.instrumentModel.samples.size() == imported.value.hubScore.samples.size(),

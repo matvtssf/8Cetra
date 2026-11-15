@@ -6,11 +6,12 @@
 // SPU), the hub's instrument regions selecting samples by the plan's own ids, and explicit sample ids so the
 // shared engine does not have to believe the GC ids are "psx:smp:N" ordinals.
 //
-// HONEST LIMITS, each in the report rather than faked: the GC ENVT/OSCT envelope law is unmeasured, so the
-// engine uses the hub's seconds-based ADSR lane (or the shared default); the AX reverb room table is unmeasured,
-// so playback is DRY (`PlaybackReverb::GcDspReverb` is declared, the unit is named not built); the voice count
-// (64) is the classic AX software model, not a measured hardware number (docs/195 §10), and the VU strip still
-// publishes eight slots until the meters widen.
+// HONEST LIMITS, each in the report rather than faked: the JAS envelope is carried as the hub's seconds-based
+// ADSR lane (fitted from the bank's volume oscillator; a bank that states none gets the documented default), the
+// Pitch/Pan/FX oscillators are not sounded (their width/vertex unit is unmeasured), the AX reverb room table is
+// unmeasured, so playback is DRY (`PlaybackReverb::GcDspReverb` is declared, the unit is named not built); the
+// voice count (64) is the classic AX software model, not a measured hardware number (docs/195 §10), and the VU
+// strip still publishes eight slots until the meters widen.
 //
 // The renderer interface is the one every engine uses (docs/189 P1), so Playback does not grow a second audio
 // path for it: it is installed in the same native-engine slot as the S-DSP/N64/SPU2 renderers.

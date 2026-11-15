@@ -67,6 +67,113 @@ constexpr std::int16_t kCoefficients[16][2] = {
   return {.code = code, .detail = std::move(detail), .offset = offset};
 }
 
+// ONE JAS ENVELOPE TABLE (docs/194 §194.11): six-byte vectors {s16 mode, s16 time, s16 value} ended by a two-byte
+// terminator mode (13 Loop / 14 Hold / 15 Stop). The vectors are stored out of time order (libJAudio sorts them),
+// so the fit sorts a copy; the raw order is preserved here.
+[[nodiscard]] GcEnvelope readEnvelope(std::span<const std::uint8_t> bytes, std::uint32_t at) {
+  GcEnvelope envelope;
+  for (int i = 0; i < 16; ++i) {
+    if (!inBounds(bytes, at, 2)) break;
+    const int mode = readS16(bytes, at);
+    at += 2;
+    if (mode >= 0xB) {
+      envelope.terminator = mode;
+      break;
+    }
+    if (!inBounds(bytes, at, 4)) break;
+    GcEnvelopeVector vector;
+    vector.mode = mode;
+    vector.timeMs = readS16(bytes, at);
+    vector.value = readS16(bytes, at + 2);
+    at += 4;
+    envelope.vectors.push_back(vector);
+  }
+  return envelope;
+}
+
+// ONE OSCILLATOR RECORD. The v2 table (OSCT) stores "Osci" + target u8 + 3 pad + rate f32 + AS offset u32 + RD
+// offset u32 + width f32 + vertex f32 (0x1C bytes), with the two envelope offsets relative to ENVT + 8. The v1 form
+// is the same 0x1C-byte record WITHOUT the "Osci" marker, its target is 1..5 (v2 uses 0..4), and its envelope
+// offsets are relative to the IBNK base. `environmentBase` is where the envelope offsets are measured from.
+[[nodiscard]] bool readOscillator(std::span<const std::uint8_t> bytes, std::uint32_t at,
+                                  std::uint32_t environmentBase, bool v2, std::uint32_t bankEnd,
+                                  GcOscillator& oscillator) {
+  if (!inBounds(bytes, at, 0x1C)) return false;
+  std::uint32_t pos = at;
+  if (v2) {
+    if (std::memcmp(bytes.data() + pos, "Osci", 4) != 0) return false;
+    pos += 4;
+  }
+  unsigned target = bytes[pos];
+  if (v2) {
+    if (target > 4) return false;
+    oscillator.target = static_cast<GcOscillatorTarget>(target);
+  } else {
+    if (target < 1 || target > 5) return false;
+    oscillator.target = static_cast<GcOscillatorTarget>(target - 1);
+  }
+  oscillator.rate = static_cast<double>(readF32(bytes, pos + 4));
+  if (!std::isfinite(oscillator.rate) || oscillator.rate <= 0.0) oscillator.rate = 1.0;
+  const std::uint32_t attackOffset = readU32(bytes, pos + 8);
+  const std::uint32_t releaseOffset = readU32(bytes, pos + 12);
+  oscillator.width = static_cast<double>(readF32(bytes, pos + 16));
+  oscillator.vertex = static_cast<double>(readF32(bytes, pos + 20));
+  if (!std::isfinite(oscillator.width)) oscillator.width = 1.0;
+  if (!std::isfinite(oscillator.vertex)) oscillator.vertex = 0.0;
+  if (attackOffset > 0 && attackOffset < bankEnd) {
+    oscillator.attackSustain = readEnvelope(bytes, environmentBase + attackOffset);
+  }
+  if (releaseOffset > 0 && releaseOffset < bankEnd) {
+    oscillator.releaseDecay = readEnvelope(bytes, environmentBase + releaseOffset);
+  }
+  return true;
+}
+
+// THE VOLUME ENVELOPE -> ADSR FIT. See the contract in gc_audio_archive.h: the attack is the time to the first
+// maximum, the decay the time from it to the last vector, the sustain its level, and the release the RD table's
+// total time. Levels go through the oscillator's own vertex + width law so a table whose top is not full scale
+// keeps its level (the hub lane has no separate peak field; the difference is named in the report).
+[[nodiscard]] GcAdsr fitEnvelope(const GcOscillator& oscillator) {
+  GcAdsr adsr;
+  if (oscillator.target != GcOscillatorTarget::Volume || oscillator.attackSustain.vectors.empty()) return adsr;
+  std::vector<GcEnvelopeVector> vectors = oscillator.attackSustain.vectors;
+  std::stable_sort(vectors.begin(), vectors.end(),
+                   [](const GcEnvelopeVector& left, const GcEnvelopeVector& right) {
+                     return left.timeMs < right.timeMs;
+                   });
+  const auto levelOf = [&oscillator](int value) {
+    return std::clamp(oscillator.vertex + oscillator.width * static_cast<double>(value) / 32767.0, 0.0, 4.0);
+  };
+  std::vector<double> levels;
+  std::vector<double> seconds;
+  levels.reserve(vectors.size());
+  seconds.reserve(vectors.size());
+  for (const GcEnvelopeVector& vector : vectors) {
+    levels.push_back(levelOf(vector.value));
+    seconds.push_back(std::max(0, vector.timeMs) / 1000.0 / oscillator.rate);
+  }
+  std::size_t peak = 0;
+  for (std::size_t i = 1; i < levels.size(); ++i) {
+    if (levels[i] > levels[peak]) peak = i;
+  }
+  double attackSeconds = 0.0;
+  for (std::size_t i = 0; i <= peak; ++i) attackSeconds += seconds[i];
+  double decaySeconds = 0.0;
+  for (std::size_t i = peak + 1; i < levels.size(); ++i) decaySeconds += seconds[i];
+  adsr.valid = true;
+  adsr.attackSeconds = std::clamp(attackSeconds, 0.0, 30.0);
+  adsr.decaySeconds = std::clamp(decaySeconds, 0.0, 30.0);
+  adsr.sustainLevel = std::clamp(levels.back(), 0.0, 1.0);
+  // The release/decay table: its total time is the release. A table with no vectors falls back to the engine's
+  // documented 0.1 s default rather than an instant cut the source never stated.
+  double releaseSeconds = 0.0;
+  for (const GcEnvelopeVector& vector : oscillator.releaseDecay.vectors) {
+    releaseSeconds += std::max(0, vector.timeMs) / 1000.0 / oscillator.rate;
+  }
+  adsr.releaseSeconds = releaseSeconds > 0.0 ? std::clamp(releaseSeconds, 0.0, 30.0) : 0.1;
+  return adsr;
+}
+
 struct BaaSection {
   std::string id;
   std::uint32_t start = 0;
@@ -283,6 +390,23 @@ template <class VelocityReader>
       if (!inBounds(bytes, at, 0x30)) return {.error = fail(Code::CorruptHeader, "INST record is truncated", at)};
       instrument.pitch = readF32(bytes, at + 8);
       instrument.volume = readF32(bytes, at + 0x0C);
+      // THE v1 OSCILLATORS (docs/194 §194.11): two optional pointers at +0x10/+0x14, each to a 0x1C-byte
+      // oscillator record whose envelope offsets are relative to the IBNK base (libJAudio's v1 loader).
+      const std::uint32_t bankEnd = 0xFFFFFFFFu;  // the offsets are bounded by the file, checked by readEnvelope
+      for (const std::uint32_t pointerAt : {at + 0x10, at + 0x14}) {
+        const std::uint32_t oscillatorOffset = readU32(bytes, pointerAt);
+        if (oscillatorOffset == 0) continue;
+        GcOscillator oscillator;
+        // A v1 INST's two oscillator pointers are optional and are not present in every corpus; a record that does
+        // not validate is skipped (the instrument keeps the engine default) rather than failing the whole bank.
+        if (!readOscillator(bytes, base + oscillatorOffset, base, /*v2=*/false, bankEnd, oscillator)) continue;
+        instrument.oscillators.push_back(std::move(oscillator));
+      }
+      for (const GcOscillator& oscillator : instrument.oscillators) {
+        if (oscillator.target != GcOscillatorTarget::Volume) continue;
+        instrument.envelope = fitEnvelope(oscillator);
+        if (instrument.envelope.valid) break;
+      }
       const std::uint32_t keyCount = readU32(bytes, at + 0x28);
       auto regions = readKeyRegionsV1<GcVelocityRegion>(bytes, base, at + 0x2C, keyCount);
       if (!regions.ok()) return {.error = regions.error};
@@ -299,8 +423,7 @@ template <class VelocityReader>
 
 // IBNK v2 (Twilight Princess): a chunk table whose LIST chunk points at Inst/Perc instrument records.
 [[nodiscard]] Result<GcBank> readBankV2(std::span<const std::uint8_t> bytes, std::uint32_t base,
-                                        std::uint32_t bankId, int waveBankId,
-                                        std::vector<std::string>& notProjected) {
+                                        std::uint32_t bankId, int waveBankId) {
   GcBank bank;
   bank.id = static_cast<int>(bankId);
   bank.waveBankId = waveBankId;
@@ -324,7 +447,30 @@ template <class VelocityReader>
   std::uint32_t listAt = 0;
   bool hasOscillators = false;
   std::uint32_t osctAt = 0;
+  std::uint32_t envtAt = 0;
   if (findChunk("OSCT", osctAt)) hasOscillators = true;
+  const bool hasEnvelopes = findChunk("ENVT", envtAt) && hasOscillators;
+  // THE BANK'S OSCILLATOR TABLE (the JAS "Osci" records the instrument list indexes). libJAudio loads the ENVT
+  // chunk first because an oscillator's two vector offsets are measured from ENVT + 8.
+  std::vector<GcOscillator> bankOscillators;
+  if (hasOscillators) {
+    if (!inBounds(bytes, osctAt, 0x0C)) {
+      return {.error = fail(Code::CorruptHeader, "IBNK v2 OSCT chunk is truncated", osctAt)};
+    }
+    const std::uint32_t oscillatorCount = readU32(bytes, osctAt + 8);
+    if (oscillatorCount > kMaxInstruments || !inBounds(bytes, osctAt + 0x0C, oscillatorCount * 0x1C)) {
+      return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator count is implausible", osctAt + 8)};
+    }
+    const std::uint32_t envelopeBase = hasEnvelopes ? envtAt + 8 : 0;
+    for (std::uint32_t i = 0; i < oscillatorCount; ++i) {
+      GcOscillator oscillator;
+      const std::uint32_t at = osctAt + 0x0C + i * 0x1C;
+      if (!hasEnvelopes || !readOscillator(bytes, at, envelopeBase, /*v2=*/true, end - base, oscillator)) {
+        return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator record is invalid", at)};
+      }
+      bankOscillators.push_back(std::move(oscillator));
+    }
+  }
   if (findChunk("LIST", listAt)) {
     if (!inBounds(bytes, listAt, 0x0C)) return {.error = fail(Code::CorruptHeader, "IBNK v2 LIST chunk is truncated", listAt)};
     const std::uint32_t count = readU32(bytes, listAt + 8);
@@ -343,6 +489,22 @@ template <class VelocityReader>
         const std::uint32_t oscillatorCount = readU32(bytes, pos);
         if (oscillatorCount > kMaxInstruments || !inBounds(bytes, pos + 4, static_cast<std::uint64_t>(oscillatorCount) * 4)) {
           return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator list is outside the file", pos)};
+        }
+        // THE INSTRUMENT'S OSCILLATORS (docs/194 §194.11): indices into the bank's OSCT table. The volume
+        // oscillator's envelope becomes the hub ADSR lane; a pitch/pan/FX oscillator is carried and reported, not
+        // guessed into the mix.
+        for (std::uint32_t o = 0; o < oscillatorCount; ++o) {
+          const std::uint32_t oscillatorIndex = readU32(bytes, pos + 4 + o * 4);
+          if (oscillatorIndex >= bankOscillators.size()) {
+            return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator index is outside the OSCT table",
+                                  pos + 4 + o * 4)};
+          }
+          instrument.oscillators.push_back(bankOscillators[oscillatorIndex]);
+        }
+        for (const GcOscillator& oscillator : instrument.oscillators) {
+          if (oscillator.target != GcOscillatorTarget::Volume) continue;
+          instrument.envelope = fitEnvelope(oscillator);
+          if (instrument.envelope.valid) break;
         }
         pos += 4 + static_cast<std::size_t>(oscillatorCount) * 4;
         if (!inBounds(bytes, pos, 4)) return {.error = fail(Code::CorruptHeader, "IBNK v2 instrument is truncated", pos)};
@@ -401,13 +563,12 @@ template <class VelocityReader>
       }
     }
   }
-  if (hasOscillators) {
-    notProjected.push_back("oscillator/envelope material is not projected (GC envelope law unmeasured)");
-  }
   return {.value = std::move(bank)};
 }
 
 }  // namespace
+
+GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept { return fitEnvelope(oscillator); }
 
 Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> frames) {
   if (frames.size() % 9 != 0) {
@@ -497,8 +658,7 @@ Result<GcAudioArchive> parseAudioArchive(std::span<const std::uint8_t> bytes) {
         if (!bank.ok()) return {.error = bank.error};
         archive.banks.push_back(std::move(bank.value));
       } else {
-        auto bank = readBankV2(bytes, bankBase, bankId, static_cast<int>(section.number),
-                             archive.notProjected);
+        auto bank = readBankV2(bytes, bankBase, bankId, static_cast<int>(section.number));
         if (!bank.ok()) return {.error = bank.error};
         archive.banks.push_back(std::move(bank.value));
       }
@@ -511,6 +671,34 @@ Result<GcAudioArchive> parseAudioArchive(std::span<const std::uint8_t> bytes) {
   }
   if (hasSequenceCollection) {
     archive.notProjected.push_back("BSC sound-effect sequences are not projected in this increment");
+  }
+  // THE OSCILLATOR/ENVELOPE SUMMARY, once over the whole archive (docs/194 §194.11).
+  std::size_t volumeOscillators = 0;
+  std::size_t otherOscillators = 0;
+  std::size_t fittedInstruments = 0;
+  for (const GcBank& bank : archive.banks) {
+    for (const GcInstrument& instrument : bank.instruments) {
+      if (instrument.envelope.valid) ++fittedInstruments;
+      for (const GcOscillator& oscillator : instrument.oscillators) {
+        if (oscillator.target == GcOscillatorTarget::Volume) {
+          ++volumeOscillators;
+        } else {
+          ++otherOscillators;
+        }
+      }
+    }
+  }
+  if (fittedInstruments != 0) {
+    archive.notProjected.push_back("JAS volume envelope(s) fitted to the hub ADSR lane: " +
+                                   std::to_string(fittedInstruments) + " instrument(s), " +
+                                   std::to_string(volumeOscillators) +
+                                   " volume oscillator(s); the piecewise vector curve is approximated by the "
+                                   "four-number lane (docs/194 §194.11)");
+  }
+  if (otherOscillators != 0) {
+    archive.notProjected.push_back("JAS pitch/pan/FX oscillator(s) are carried but not sounded: " +
+                                   std::to_string(otherOscillators) +
+                                   " oscillator(s); the width/vertex unit for those targets is not measured");
   }
   return {.value = std::move(archive)};
 }

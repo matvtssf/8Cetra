@@ -218,3 +218,30 @@ The Wii driver adapter now publishes the BRSAR's own `InstrumentModel`: 19 instr
 therefore show the Wii source bank (`GameCube / Wii source bank`) rather than the FF7 fallback; the sample list
 is no longer zero. The Samples tab's waveform still needs a decoded AkaoBank (named), because GC/Wii material is
 PCM/ADPCM4 rather than an Akao articulation bank.
+
+
+---
+
+## 197.11 Looped-sample attacks on the Wii side (2026-11-14)
+
+The user's *"FF4's notes are also getting cut prematurely in their attacks so a lot of notes have silence before
+they play" / "samples getting clobbered despite notes playing in the intro"* was the **shared** renderer, not the
+RSEQ/RBNK decode. The engine started a looped sample at its loop point instead of playing the one-shot prefix
+`[0, loopStart)` first (docs/194 §194.11 has the full measurement and the fix in `core/src/play/sdsp_engine.cpp`).
+Measured through the shipping Wii import (`scratch/gc/obj/wii_render_probe.exe "gc\ff4_wii\ff4" 0 8 out.wav`):
+
+| FF4 Wii document 0 (SEQ_0) | value |
+|---|---|
+| native PCM samples | 459 |
+| looped samples | 295 |
+| looped with `loopStart > 0` (an attack prefix) | **295** |
+| longest prefix | 75,302 frames |
+| notes | 728 over 11 tracks, all resolved |
+| bank | RBNK, 459 waves, 76 programs |
+
+So every looped FF4 instrument lost its attack before the fix; the fix is engine-side and therefore applies to
+MM9 and the Shop Channel too. The RBNK InstParam `attack/decay/sustain/release/hold` bytes are still **carried
+but not interpreted**: the RSAR/RBNK format states them as bytes whose envelope-rate law is not measured here, so
+the hub keeps the engine's documented default ADSR rather than inventing seconds from them. That is named in the
+import report (`RBNK ...` lines) and is the next Wii envelope measurement.
+

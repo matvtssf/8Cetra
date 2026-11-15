@@ -38,9 +38,11 @@
 //   nibble, coefficient index in the low nibble; 8 data bytes = 16 samples), the 16-pair coefficient table,
 //   history carried ACROSS frames/blocks (measured this session; docs/194 §194.5).
 //
-// WHAT THIS MODULE DOES NOT DO: decode envelopes/oscillators (the bank's "Osci"/"ENVT" material), the
-// sound-table rows, or the BSC sound effects — each is reported as a named "not projected" line instead of
-// being defaulted (S-13). Those arrive in later increments.
+// WHAT THIS MODULE DOES NOT DO: decode the sound-table rows or the BSC sound effects (each is a named "not
+// projected" line instead of being defaulted, S-13), and interpret the pitch/pan/FX oscillators as sound (only the
+// Volume oscillator's table is fitted to the hub's ADSR lane; a Pitch oscillator is carried but named unprojected
+// — the unit of its width/vertex is not measured, so guessing one would be an invented law). Those arrive in
+// later increments.
 //
 // Pure functions of bytes: no file I/O, no UI, no globals (docs/83 §2).
 
@@ -87,6 +89,54 @@ struct GcVelocityRegion {
   float pitch = 1.0F;
 };
 
+// ONE JAS ENVELOPE VECTOR (the OSCT/ENVT material, docs/194 §194.11). `mode` 0..9 selects the interpolation curve
+// (0 linear, 1 square, 2 square root, 3 sample cell; the rest behave linearly in the player we validated
+// against); 13/14/15 are the LOOP/HOLD/STOP terminators. `timeMs` is in milliseconds at oscillator rate 1.0 (the
+// player scales it by the oscillator's rate), `value` is the 0..32767 envelope level.
+struct GcEnvelopeVector {
+  int mode = 0;
+  int timeMs = 0;
+  int value = 0;
+};
+
+struct GcEnvelope {
+  std::vector<GcEnvelopeVector> vectors;
+  int terminator = 15;  // 13 = Loop (the value names the loop vector), 14 = Hold, 15 = Stop
+  [[nodiscard]] bool empty() const noexcept { return vectors.empty(); }
+};
+
+// WHAT AN OSCILLATOR MODULATES. The v2 layout stores 0..4 (libJAudio's conversion LUT); the v1 layout stores
+// 1..5. Both are normalised to this enum by the parser.
+enum class GcOscillatorTarget : std::uint8_t { Volume = 0, Pitch = 1, Pan = 2, Fx = 3, Dolby = 4 };
+
+// ONE JAS OSCILLATOR: a rate, a width/vertex pair and the attack/sustain + release/decay envelope tables.
+// The level a player emits is `vertex + width * value/32767`; for a Volume target that is the voice gain.
+struct GcOscillator {
+  GcOscillatorTarget target = GcOscillatorTarget::Volume;
+  double rate = 1.0;    // envelope time is divided by this (the player steps `ms * rate`)
+  double width = 1.0;
+  double vertex = 0.0;
+  GcEnvelope attackSustain;
+  GcEnvelope releaseDecay;
+};
+
+// THE VOLUME ENVELOPE FITTED TO THE HUB'S ADSR LANE. JAS envelopes are piecewise (up to ten vectors with five
+// curves); the hub lane is a four-number ADSR, so this fit keeps the segment times and the final level and NAMES
+// the approximation in the import report. The attack is the time to the envelope's first maximum, the decay is
+// the time from that maximum to the table's last value, the sustain is that last level, and the release is the
+// total time of the release/decay table.
+struct GcAdsr {
+  bool valid = false;
+  double attackSeconds = 0.0;
+  double decaySeconds = 0.0;
+  double sustainLevel = 1.0;
+  double releaseSeconds = 0.1;  // the shared engine's documented default when a table states no release
+};
+
+// Fit a volume-target oscillator's AS/RD tables to ADSR seconds. Returns `valid=false` for a non-volume oscillator
+// or one with no AS vectors.
+[[nodiscard]] GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept;
+
 struct GcKeyRegion {
   std::uint8_t baseKey = 0;
   std::vector<GcVelocityRegion> velocities;
@@ -111,6 +161,12 @@ struct GcInstrument {
   std::vector<GcKeyRegion> keyRegions;
   // v2 percussion key map, one entry per drum key that has a Pmap record (empty for melodic instruments).
   std::vector<GcPercussionKey> drumKeys;
+  // THE JAS OSCILLATOR/ENVELOPE TABLES (OSCT/ENVT for v2, the INST oscillator pointers for v1). Empty when the
+  // bank states none for this instrument (every percussion instrument).
+  std::vector<GcOscillator> oscillators;
+  // The volume oscillator's envelope fitted to ADSR seconds (fitVolumeEnvelope). `valid=false` when there is no
+  // volume oscillator; the importer then leaves the hub's default ADSR lane in place and says so.
+  GcAdsr envelope;
 };
 
 struct GcBank {

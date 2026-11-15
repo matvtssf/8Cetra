@@ -116,7 +116,9 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       instrument.regions[i].highKey = instrument.regions[i + 1].lowKey - 1;
     }
   }
-  out.notProjected.push_back("GC envelopes/oscillators are not measured, so the hub carries no envelope lane");
+  out.notProjected.push_back(
+      "this material carries samples and key/velocity regions only; the instrument envelope is projected by the "
+      "import as hub ADSR lanes (docs/194 §194.11), and the JAS pitch/pan/FX oscillators are still not sounded");
   if (multiVelocity != 0) {
     out.notProjected.push_back(std::to_string(multiVelocity) +
                                " key regions have several velocity layers; only the first layer is projected");

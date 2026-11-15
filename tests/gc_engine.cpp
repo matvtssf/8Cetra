@@ -188,6 +188,79 @@ int main() {
   }
   check(mutedEnergy == 0.0, "muting every track renders silence on the GC engine");
 
+  // A LOOPED SAMPLE'S ATTACK PREFIX MUST BE SOUNDED (docs/194 §194.11, the user's "the samples do sound like they
+  // have no attacks" and "a lot of notes have silence before they play"). The sample below is a loud 4000-frame
+  // attack followed by a quiet loop [4000,12000). The engine used to wind every read below loopStart to loopStart,
+  // so the note began at the loop point: the first window was the quiet loop level, and on a real bank whose loop
+  // point sits at a zero crossing the whole note started with silence. The checks fail if that clamp returns.
+  {
+    auto loopMaterial = std::make_shared<akseq::play::GcNativeMaterial>();
+    akseq::play::GcNativeSample looped;
+    looped.id = "gc:1:attack-loop";
+    looped.pcm.resize(12000);
+    for (std::size_t i = 0; i < 4000; ++i) {
+      looped.pcm[i] = static_cast<std::int16_t>(
+          20000.0 * std::sin(2.0 * 3.141592653589793 * 440.0 * static_cast<double>(i) / 44100.0));
+    }
+    for (std::size_t i = 4000; i < looped.pcm.size(); ++i) {
+      looped.pcm[i] = static_cast<std::int16_t>(
+          100.0 * std::sin(2.0 * 3.141592653589793 * 440.0 * static_cast<double>(i) / 44100.0));
+    }
+    looped.looped = true;
+    looped.loopStart = 4000;
+    looped.loopEnd = 12000;
+    looped.sampleRate = 44100;
+    looped.rootKey = 60;
+    loopMaterial->samples.push_back(std::move(looped));
+
+    akseq::play::GcDspEngineConfig loopConfig;
+    loopConfig.sampleRate = 44100;
+    loopConfig.maxVoices = 4;
+    loopConfig.material = loopMaterial;
+    akseq::play::HubSchedule loopPlan;
+    loopPlan.ticksPerQuarter = 48;
+    loopPlan.lengthTicks = 96;
+    loopPlan.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+    akseq::play::ScheduleTrack loopTrack;
+    loopTrack.id = 0;
+    akseq::play::ScheduleNote loopNote;
+    loopNote.track = 0;
+    loopNote.startTick = 0;
+    loopNote.durationTicks = 96;
+    loopNote.pitch = 60.0;
+    loopNote.velocity = 1.0;
+    loopNote.program = 0;
+    loopNote.instrumentId = "gc:1:loop-program";
+    loopTrack.notes.push_back(loopNote);
+    loopPlan.tracks.push_back(loopTrack);
+    akseq::hub::HubInstrument loopInstrument;
+    loopInstrument.id = "gc:1:loop-program";
+    loopInstrument.regions.push_back(
+        {.lowKey = 0, .highKey = 127, .sample = "gc:1:attack-loop", .volume = 1.0});
+    loopPlan.instruments.push_back(loopInstrument);
+    akseq::hub::HubSample loopSample;
+    loopSample.id = "gc:1:attack-loop";
+    loopSample.encoding = "gc_adpcm4";
+    loopSample.sampleRate = 44100;
+    loopSample.rootKey = 60;
+    loopPlan.samples.push_back(loopSample);
+    akseq::play::GcDspRenderer loopRenderer(loopConfig);
+    std::string loopError;
+    check(loopRenderer.configureFromPlan(loopPlan, &loopError), "the looped-attack plan configures");
+    std::vector<float> loopLeft(17640, 0.0f);
+    std::vector<float> loopRight(17640, 0.0f);
+    loopRenderer.render(loopLeft.data(), loopRight.data(), loopLeft.size());
+    const auto rmsOf = [&loopLeft](std::size_t first, std::size_t count) {
+      double sum = 0.0;
+      for (std::size_t i = first; i < first + count && i < loopLeft.size(); ++i) {
+        sum += static_cast<double>(loopLeft[i]) * loopLeft[i];
+      }
+      return std::sqrt(sum / static_cast<double>(count));
+    };
+    check(rmsOf(0, 441) > 0.02, "a looped sample's attack prefix is heard at the note's start");
+    check(rmsOf(13230, 441) < 0.01, "the quiet loop body is heard after the prefix (not instead of it)");
+  }
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

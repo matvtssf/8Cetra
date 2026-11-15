@@ -139,8 +139,131 @@ void checkBms() {
   const auto gateRefused = decodeBms(truncatedGate);
   check(!gateRefused.ok() && gateRefused.error.code == Code::CorruptHeader, "truncated gate VLQ refused");
 }
-void checkAudioArchiveSynthetic() {
-  // Refusals first: a non-BAA is named, and a bad ADPCM4 length is refused (9-byte frames exactly).
+// THE JAS OSCILLATOR/ENVELOPE TABLES (docs/194 §194.11, the user's "the samples do sound like they have no
+// attacks"). A hand-built IBNK v2 with one "Osci" record and an ENVT holding an AS table (17 ms rise to full,
+// 1800 ms fall to zero, HOLD) plus an RD table (24 ms to zero). The checks fail if the parser stops at the chunk
+// header, if the envelope offsets are measured from the wrong base, or if the fit loses the attack/decay.
+void checkBankOscillatorSynthetic() {
+  const auto putU32 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+    out[at] = static_cast<std::uint8_t>(value >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(value >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(value >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(value);
+  };
+  const auto putF32 = [](std::vector<std::uint8_t>& out, std::size_t at, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    out[at] = static_cast<std::uint8_t>(bits >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(bits >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(bits >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(bits);
+  };
+  const auto putU16 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint16_t value) {
+    out[at] = static_cast<std::uint8_t>(value >> 8);
+    out[at + 1] = static_cast<std::uint8_t>(value);
+  };
+  std::vector<std::uint8_t> bank(0xA0, 0);
+  std::memcpy(bank.data(), "IBNK", 4);
+  putU32(bank, 4, static_cast<std::uint32_t>(bank.size() - 8));
+  putU32(bank, 8, 11);
+  // ENVT at 0x10: data starts at +8. Two pad bytes, then the AS table at offset 2 (17 ms rise, 1800 ms fall,
+  // HOLD) and the RD table at offset 16 (24 ms to zero, STOP). A zero offset means "no table", so the AS table
+  // deliberately does not sit at 0 - that is how the real TP bank stores it too.
+  std::memcpy(bank.data() + 0x10, "ENVT", 4);
+  putU32(bank, 0x14, 40);
+  putU16(bank, 0x1A, 0);  // mode linear
+  putU16(bank, 0x1C, 17);
+  putU16(bank, 0x1E, 32767);
+  putU16(bank, 0x20, 0);
+  putU16(bank, 0x22, 1800);
+  putU16(bank, 0x24, 0);
+  putU16(bank, 0x26, 14);  // HOLD
+  putU16(bank, 0x28, 3);   // sample-cell release
+  putU16(bank, 0x2A, 24);
+  putU16(bank, 0x2C, 0);
+  putU16(bank, 0x2E, 15);  // STOP
+  // OSCT at 0x34: one "Osci" at +0x0C.
+  std::memcpy(bank.data() + 0x34, "OSCT", 4);
+  putU32(bank, 0x38, 8 + 0x0C + 0x1C);
+  putU32(bank, 0x3C, 1);
+  std::memcpy(bank.data() + 0x40, "Osci", 4);
+  bank[0x44] = 0;  // target 0 = Volume (the v2 layout)
+  putF32(bank, 0x48, 1.0F);
+  putU32(bank, 0x4C, 2);   // AS offset 2 from ENVT + 8
+  putU32(bank, 0x50, 16);  // RD offset 16
+  putF32(bank, 0x54, 1.0F);
+  putF32(bank, 0x58, 0.0F);
+  // LIST at 0x5C: one instrument pointer, relative to the IBNK base.
+  std::memcpy(bank.data() + 0x5C, "LIST", 4);
+  putU32(bank, 0x60, 12 + 4);
+  putU32(bank, 0x64, 1);
+  putU32(bank, 0x68, 0x6C);
+  // Inst at 0x6C: one oscillator index, no effects, one key region with one velocity region, gain/pitch last.
+  std::memcpy(bank.data() + 0x6C, "Inst", 4);
+  putU32(bank, 0x70, 1);  // oscillator count
+  putU32(bank, 0x74, 0);  // oscillator index
+  putU32(bank, 0x78, 0);  // extra word count
+  putU32(bank, 0x7C, 1);  // key region count
+  bank[0x80] = 60;        // base key
+  putU32(bank, 0x84, 1);  // velocity region count
+  bank[0x88] = 0;         // base velocity
+  putU16(bank, 0x8C, 0);
+  putU16(bank, 0x8E, 0);
+  putF32(bank, 0x90, 1.0F);
+  putF32(bank, 0x94, 1.0F);
+  putF32(bank, 0x98, 1.0F);  // instrument volume
+  putF32(bank, 0x9C, 1.0F);  // instrument pitch
+  std::vector<std::uint8_t> baa(20 + bank.size(), 0);
+  std::memcpy(baa.data(), "AA_<", 4);
+  std::memcpy(baa.data() + 4, "bnk ", 4);
+  putU32(baa, 8, 1);   // wave bank id
+  putU32(baa, 12, 20);
+  std::memcpy(baa.data() + 16, ">_AA", 4);
+  std::memcpy(baa.data() + 20, bank.data(), bank.size());
+  const auto archive = akseq::codec::gc::parseAudioArchive(baa);
+  check(archive.ok(), "the synthetic IBNK v2 with OSCT/ENVT parses");
+  if (!archive.ok()) {
+    std::printf("      refusal: %s at %llu\n", archive.error.detail.c_str(),
+                static_cast<unsigned long long>(archive.error.offset));
+    return;
+  }
+  check(archive.value.banks.size() == 1 && archive.value.banks[0].instruments.size() == 1,
+        "the synthetic bank has one instrument");
+  if (archive.value.banks.empty() || archive.value.banks[0].instruments.empty()) return;
+  const akseq::codec::gc::GcInstrument& instrument = archive.value.banks[0].instruments[0];
+  check(instrument.oscillators.size() == 1 &&
+            instrument.oscillators[0].target == akseq::codec::gc::GcOscillatorTarget::Volume,
+        "the Oscillator record is read and its target is Volume");
+  check(instrument.oscillators[0].attackSustain.vectors.size() == 2 &&
+            instrument.oscillators[0].attackSustain.terminator == 14 &&
+            instrument.oscillators[0].releaseDecay.vectors.size() == 1 &&
+            instrument.oscillators[0].releaseDecay.terminator == 15,
+        "both envelope tables (and their terminator modes) are read through the ENVT base");
+  check(instrument.envelope.valid, "the volume oscillator fits an ADSR envelope");
+  check(std::abs(instrument.envelope.attackSeconds - 0.017) < 1e-6 &&
+            std::abs(instrument.envelope.decaySeconds - 1.8) < 1e-6 &&
+            std::abs(instrument.envelope.sustainLevel) < 1e-9 &&
+            std::abs(instrument.envelope.releaseSeconds - 0.024) < 1e-6,
+        "the fitted envelope is attack 17 ms / decay 1800 ms / sustain 0 / release 24 ms");
+  bool named = false;
+  for (const std::string& line : archive.value.notProjected) {
+    if (line.find("fitted to the hub ADSR lane") != std::string::npos) named = true;
+  }
+  check(named, "the archive report names the envelope projection");
+  // THE FIT LAW ON ITS OWN: a non-volume target has no ADSR, and the oscillator rate scales the times.
+  akseq::codec::gc::GcOscillator pitch;
+  pitch.target = akseq::codec::gc::GcOscillatorTarget::Pitch;
+  pitch.attackSustain.vectors.push_back({0, 100, 32767});
+  check(!akseq::codec::gc::fitVolumeEnvelope(pitch).valid, "a Pitch oscillator does not fit a volume ADSR");
+  akseq::codec::gc::GcOscillator fast = instrument.oscillators[0];
+  fast.rate = 2.0;
+  const auto fastEnvelope = akseq::codec::gc::fitVolumeEnvelope(fast);
+  check(std::abs(fastEnvelope.attackSeconds - 0.0085) < 1e-6 &&
+            std::abs(fastEnvelope.decaySeconds - 0.9) < 1e-6,
+        "the oscillator rate halves the envelope times");
+}
+
+void checkAudioArchiveSynthetic() {  // Refusals first: a non-BAA is named, and a bad ADPCM4 length is refused (9-byte frames exactly).
   const std::vector<std::uint8_t> notBaa = {'N', 'O', 'P', 'E'};
   const auto refused = parseAudioArchive(notBaa);
   check(!refused.ok() && refused.error.code == Code::BadSignature, "non-BAA refused by name");
@@ -362,6 +485,10 @@ int checkCorpus() {
     const auto baa = readFile(shellBaaPath.c_str());
     const auto aw = readFile(shellAwPath.c_str());
     const auto archive = parseAudioArchive(baa);
+    if (!archive.ok()) {
+      std::printf("      shell BAA refusal: %s at %llu\n", archive.error.detail.c_str(),
+                  static_cast<unsigned long long>(archive.error.offset));
+    }
     check(archive.ok() && !aw.empty(), "shell BAA parses (fixture)");
     if (archive.ok()) {
       std::size_t instruments = 0;
@@ -437,7 +564,38 @@ int checkCorpus() {
         }
         check(resolved >= 500 && inMusicArchive == resolved,
               "every TP music-bank wave resolves in the music wave bank (not the SE archives)");
+        // THE JAS ENVELOPE PROJECTION (docs/194 §194.11). Bank 11 program 96 is kakariko.bms' bell: a 17 ms rise,
+        // an 1800 ms fall to zero, HOLD, and a 24 ms release. Program 37 holds full level for 300 ms with a 100 ms
+        // release. These numbers are the bank's own tables; a parser that stopped at the OSCT header or measured
+        // offsets from the wrong base would report no envelope at all.
+        const akseq::codec::gc::GcInstrument* bell = nullptr;
+        const akseq::codec::gc::GcInstrument* pad = nullptr;
+        for (const auto& instrument : musicBank->instruments) {
+          if (instrument.program == 96) bell = &instrument;
+          if (instrument.program == 37) pad = &instrument;
+        }
+        check(bell != nullptr && bell->envelope.valid, "TP program 96 states a volume envelope");
+        if (bell != nullptr && bell->envelope.valid) {
+          check(std::abs(bell->envelope.attackSeconds - 0.017) < 0.002 &&
+                    std::abs(bell->envelope.decaySeconds - 1.8) < 0.01 &&
+                    bell->envelope.sustainLevel < 1e-9 &&
+                    std::abs(bell->envelope.releaseSeconds - 0.024) < 0.002,
+                "TP program 96 envelope fits 17 ms attack / 1800 ms decay / sustain 0 / 24 ms release");
+        }
+        check(pad != nullptr && pad->envelope.valid && std::abs(pad->envelope.sustainLevel - 1.0) < 1e-9 &&
+                  std::abs(pad->envelope.releaseSeconds - 0.1) < 0.002,
+              "TP program 37 envelope holds full level with a 100 ms release");
+        std::size_t fitted = 0;
+        for (const auto& instrument : musicBank->instruments) fitted += instrument.envelope.valid ? 1 : 0;
+        const std::string fittedText = "most TP music-bank instruments carry a fitted envelope (" +
+                                       std::to_string(fitted) + ")";
+        check(fitted > 100, fittedText.c_str());
       }
+      bool namedEnvelope = false;
+      for (const std::string& line : tpArchive.value.notProjected) {
+        if (line.find("fitted to the hub ADSR lane") != std::string::npos) namedEnvelope = true;
+      }
+      check(namedEnvelope, "the TP archive report names the JAS envelope projection");
     }
   }
 
@@ -741,6 +899,7 @@ int main() {
   checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();
   checkAudioArchiveSynthetic();
+  checkBankOscillatorSynthetic();
   checkContainers();
   checkBms();
   const int corpus = checkCorpus();
