@@ -1756,3 +1756,20 @@ Diagnostic tooling added: `gc_render --list-disc-files <image>`, `--read-disc-fi
 `--list-rarc <file>`, plus the set-info wave hex/names. The JAI v1 bank parser is the next goal increment
 (`goal-5c173696`): parse `JaiInit.aaf` into programs/regions/samples and map the `.aw` waves, then feed the 93
 sequences through the existing hub/GC engine.
+
+### JAI v1 bank parsing (Wind Waker), first increment (2026-11-15)
+
+`gc_jai.h/.cpp` parses the JAI v1 init container (`JaiInit.aaf`) and its bank/wave data, using wwsynth's JAI v1
+reference and the Wind Waker (USA) disc:
+
+- AAF: chunk lists (offset, size[, id]) per type; type 2 = IBNK bank, type 3 = WSYS wave system;
+- WSYS: WINF groups name an `.aw` file and list waves (format, base key, float sample rate, data offset/size in
+  that `.aw`, loop flag/start/end, sample count); WBCT/SCNE/C-DF maps each wave to (aw id, wave id);
+- IBNK: 245 slots, INST/PER2 instruments with key regions (max key) and velocity regions (max velocity, aw/wave
+  id, volume, pitch);
+- wave data: format 0 ADPCM4 (same AFC law as the AST decoder), 2 PCM8, 3 PCM16BE.
+
+Measured on the real file: **65 banks, 2,042 waves**; e.g. `n_zelda_0.aw` wave 1 is format 0, 32 kHz, looped
+10695..33836, and decodes to **33,840 samples** (1.06 s) through `gc_render --jai-wave`. The remaining JAI work is
+the **v1 sequence bytecode** (wwsynth's parser/track) -> hub schedule, then mapping banks/instruments into the GC
+engine's material and the app's import path.

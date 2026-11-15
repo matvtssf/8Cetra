@@ -1,0 +1,94 @@
+// Akao Sequencer — Wind Waker / JAI v1 (JAudio 1) bank data: the `JaiInit.aaf` container and its IBNK/WSYS chunks.
+//
+// THE FORMAT (measured against wwsynth's JAI v1 reference and the Wind Waker (USA) disc):
+//   AAF: a list of chunk types. For each type id: u32 count is implied by (offset, size[, id]) records terminated
+//        by offset == 0; type 0 ends the file. type 2 = IBNK (bank), type 3 = WSYS (wave system), type 1/5/6/7 = other
+//        (skipped). The IBNK record's `id` is the WSYS id the bank uses.
+//   WSYS: "WSYS", file size, wsys id, unknown, winf offset, wbct offset. WINF holds groups; each group names an
+//        `.aw` file (0x70-byte name) and lists waves. Each wave: format, base key, sample rate (float), wave-data
+//        offset/size in that `.aw`, loop flag/start/end, sample count. WBCT/SCNE/C-DF maps each wave to (aw id,
+//        wave id).
+//   IBNK: "IBNK", size, wsys id, ... "BANK" at +0x20, then 245 instrument offsets. INST: volume/pitch floats,
+//        oscillator offset, key-region count/offsets; each key region has a max key and velocity regions, each
+//        velocity region names (aw id, wave id), max velocity, volume, pitch. PER2: percussion, 128 key offsets.
+//
+// Wave data: format 0 = 4-bit ADPCM (9-byte frames, the same AFC law as the AST decoder), 2 = PCM8, 3 = PCM16
+// (big-endian). The bank never carries the samples; they are at the offsets inside the named `.aw` file.
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::gc {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+struct JaiWaveInfo {
+  std::string awFile;  // the 0x70-byte name, NUL-terminated
+  std::uint32_t dataOffset = 0;
+  std::uint32_t dataSize = 0;
+  std::uint8_t format = 0;  // 0 ADPCM4, 2 PCM8, 3 PCM16
+  std::uint8_t baseKey = 60;
+  float sampleRate = 44100.0F;
+  bool looped = false;
+  std::uint32_t loopStart = 0;
+  std::uint32_t loopEnd = 0;
+  std::uint32_t sampleCount = 0;
+  std::uint16_t awId = 0;
+  std::uint16_t waveId = 0;
+};
+
+struct JaiVelocityRegion {
+  std::uint8_t maxVel = 127;
+  std::uint16_t awId = 0;
+  std::uint16_t waveId = 0;
+  float volume = 1.0F;
+  float pitch = 1.0F;
+};
+
+struct JaiKeyRegion {
+  std::uint8_t maxKey = 127;
+  float volume = 1.0F;
+  float pitch = 1.0F;
+  std::vector<JaiVelocityRegion> keys;
+};
+
+struct JaiInstrument {
+  bool percussion = false;
+  bool present = false;
+  float volume = 1.0F;
+  float pitch = 1.0F;
+  std::vector<JaiKeyRegion> regions;
+};
+
+inline constexpr std::size_t kJaiInstrumentCount = 245;
+
+struct JaiBank {
+  std::uint32_t wsysId = 0;
+  std::array<JaiInstrument, kJaiInstrumentCount> instruments{};
+};
+
+struct JaiAaf {
+  std::vector<JaiBank> banks;
+  std::vector<JaiWaveInfo> waves;
+  std::vector<std::string> report;
+};
+
+// Parse JaiInit.aaf (or any JAI v1 `.aaf`). Every count/offset is bounded and a malformed file is a named error.
+[[nodiscard]] Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes);
+
+// Decode one wave's samples to mono int16 PCM from its `.aw` file bytes (format 0/2/3). `awBytes` is the whole
+// `.aw` file's contents; the wave's offset/size select the payload.
+[[nodiscard]] Result<std::vector<std::int16_t>> decodeJaiWave(const JaiWaveInfo& wave,
+                                                             std::span<const std::uint8_t> awBytes);
+
+}  // namespace akseq::codec::gc

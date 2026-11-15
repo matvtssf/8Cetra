@@ -345,6 +345,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # input projection. CMake/tests registration was deferred while a shared-file claim held these files.
   src/codec/gc/gc_container.cpp
   src/codec/gc/gc_stream.cpp
+  src/codec/gc/gc_jai.cpp
   src/codec/gc/gc_bms.cpp
   src/codec/gc/gc_audio_archive.cpp
   src/codec/gc/gc_hub_material.cpp

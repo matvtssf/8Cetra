@@ -9,6 +9,7 @@
 #include "akseq/codec/gc/gc_audio_archive.h"
 #include "akseq/codec/gc/gc_container.h"
 #include "akseq/codec/gc/gc_import.h"
+#include "akseq/codec/gc/gc_jai.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/codec/gc/gc_stream.h"
 #include "akseq/play/gc_engine.h"
@@ -95,6 +96,12 @@ int main(int argc, char** argv) {
   std::string readDiscPath;
   std::string readDiscOut;
   std::string listRarcPath;
+  std::string jaiInfoPath;
+  std::string jaiWaveAaf;
+  std::string jaiWaveAw;
+  std::string jaiWaveOut;
+  int jaiWaveAwId = -1;
+  int jaiWaveId = -1;
   std::string dumpBms;
   std::string dumpBmsDir;
   double seconds = 30.0;
@@ -126,6 +133,14 @@ int main(int argc, char** argv) {
       readDiscOut = value();
     } else if (arg == "--list-rarc") {
       listRarcPath = value();
+    } else if (arg == "--jai-info") {
+      jaiInfoPath = value();
+    } else if (arg == "--jai-wave") {
+      jaiWaveAaf = value();
+      jaiWaveAw = value();
+      jaiWaveAwId = std::atoi(value().c_str());
+      jaiWaveId = std::atoi(value().c_str());
+      jaiWaveOut = value();
     } else if (arg == "--seconds") {
       seconds = std::atof(value().c_str());
     } else if (arg == "--out") {
@@ -150,6 +165,98 @@ int main(int argc, char** argv) {
     }
   }
   const bool dumpingAll = !dumpBmsDir.empty();
+  if (!jaiWaveAaf.empty()) {
+    std::ifstream aafIn(jaiWaveAaf, std::ios::binary);
+    std::ifstream awIn(jaiWaveAw, std::ios::binary);
+    if (!aafIn || !awIn) {
+      std::fprintf(stderr, "jai wave: cannot open the aaf or the .aw file\n");
+      return 3;
+    }
+    std::vector<std::uint8_t> aafBytes((std::istreambuf_iterator<char>(aafIn)), std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> awBytes((std::istreambuf_iterator<char>(awIn)), std::istreambuf_iterator<char>());
+    auto parsed = akseq::codec::gc::parseJaiAaf(aafBytes);
+    if (!parsed.ok()) {
+      std::fprintf(stderr, "jai wave: %s\n", parsed.error.detail.c_str());
+      return 3;
+    }
+    const akseq::codec::gc::JaiWaveInfo* found = nullptr;
+    for (const auto& wave : parsed.value.waves) {
+      if (static_cast<int>(wave.awId) == jaiWaveAwId && static_cast<int>(wave.waveId) == jaiWaveId) {
+        found = &wave;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      std::fprintf(stderr, "jai wave: no wave aw=%d id=%d\n", jaiWaveAwId, jaiWaveId);
+      return 3;
+    }
+    auto pcm = akseq::codec::gc::decodeJaiWave(*found, awBytes);
+    if (!pcm.ok()) {
+      std::fprintf(stderr, "jai wave: %s\n", pcm.error.detail.c_str());
+      return 3;
+    }
+    std::vector<float> left(pcm.value.size());
+    for (std::size_t i = 0; i < pcm.value.size(); ++i) left[i] = static_cast<float>(pcm.value[i]) / 32768.0F;
+    const unsigned rate = static_cast<unsigned>(found->sampleRate > 0 ? found->sampleRate : 32000.0F);
+    if (!writeWav(jaiWaveOut, left, left, rate)) {
+      std::fprintf(stderr, "jai wave: cannot write %s\n", jaiWaveOut.c_str());
+      return 3;
+    }
+    std::printf("jai wave %s aw=%u wave=%u: fmt=%u key=%u %.0f Hz loop=%d %u..%u, %zu samples (%.2f s) -> %s\n",
+                found->awFile.c_str(), found->awId, found->waveId, found->format, found->baseKey, found->sampleRate,
+                found->looped ? 1 : 0, found->loopStart, found->loopEnd, pcm.value.size(),
+                static_cast<double>(pcm.value.size()) / rate, jaiWaveOut.c_str());
+    return 0;
+  }
+  if (!jaiInfoPath.empty()) {
+    std::ifstream in(jaiInfoPath, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "jai: cannot open %s\n", jaiInfoPath.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = akseq::codec::gc::parseJaiAaf(bytes);
+    if (!parsed.ok()) {
+      std::fprintf(stderr, "jai: %s\n", parsed.error.detail.c_str());
+      return 3;
+    }
+    std::printf("jai: %zu bank(s), %zu wave(s)\n", parsed.value.banks.size(), parsed.value.waves.size());
+    for (std::size_t i = 0; i < std::min<std::size_t>(parsed.value.banks.size(), 4); ++i) {
+      const auto& bank = parsed.value.banks[i];
+      std::size_t present = 0;
+      std::size_t regions = 0;
+      for (const auto& inst : bank.instruments) {
+        if (inst.present) ++present;
+        regions += inst.regions.size();
+      }
+      std::printf("  bank %zu: wsys %u, %zu instrument(s), %zu key region(s)\n", i, bank.wsysId, present,
+                  regions);
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(parsed.value.waves.size(), 12); ++i) {
+      const auto& wave = parsed.value.waves[i];
+      std::printf("  wave %zu: %s aw=%u wave=%u fmt=%u key=%u rate=%.0f loop=%d %u..%u samples=%u data=%u+%u\n",
+                  i, wave.awFile.c_str(), wave.awId, wave.waveId, wave.format, wave.baseKey, wave.sampleRate,
+                  wave.looped ? 1 : 0, wave.loopStart, wave.loopEnd, wave.sampleCount, wave.dataOffset,
+                  wave.dataSize);
+    }
+    if (!parsed.value.banks.empty()) {
+      const auto& bank = parsed.value.banks.front();
+      for (std::size_t i = 0; i < akseq::codec::gc::kJaiInstrumentCount; ++i) {
+        const auto& inst = bank.instruments[i];
+        if (!inst.present) continue;
+        std::printf("  instrument %zu: %s regions=%zu vol=%.3f pitch=%.3f", i,
+                    inst.percussion ? "PER2" : "INST", inst.regions.size(), inst.volume, inst.pitch);
+        if (!inst.regions.empty() && !inst.regions.front().keys.empty()) {
+          const auto& key = inst.regions.front().keys.front();
+          std::printf(" first key maxKey=%u vel<=%u aw=%u wave=%u vol=%.3f pitch=%.3f",
+                      inst.regions.front().maxKey, key.maxVel, key.awId, key.waveId, key.volume, key.pitch);
+        }
+        std::printf("\n");
+        if (i > 12) break;
+      }
+    }
+    return 0;
+  }
   if (!listRarcPath.empty()) {
     std::ifstream in(listRarcPath, std::ios::binary);
     if (!in) {
