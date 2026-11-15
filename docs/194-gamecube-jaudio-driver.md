@@ -595,3 +595,14 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
 3. **Community references as `[C]` only**: vgmstream's `afc_decoder.c`/`blocked_ast.c` (AFC/ADPCM4 table
    and frame layout), the JaiSeq/hcs64 notes (JAS archive layouts), VGMTrans's JAS opcode tables. None is
    promoted to `[V]` until the corpus agrees.
+
+
+### Package 96f74e28 (chord fixes, 2026-11-14)
+
+- `dist/8Cetra-96f74e28-win64.zip`, SHA256
+  `B04D82E4FFAFB85C5BD71EF4CE41C2C14B813A9B4F3EDCC031260D9A9AAEC188`.
+- Packaged TP `gc-engine`: `plan 1434 note(s), 11 track(s)`, 780 native samples, **1434/1434** resolve, GC DSP
+  active. Packaged retail WAD still prints the extracted/decrypted-only sentence.
+- `gc_codec` now asserts: max same-track chord >=2, GC engine >=2 voices for the chord, d_lv07's post-last-off
+  tail chord at tick 16598 has duration >1. gc_driver/gc_engine/gc_codec pass; docs/194 records the remaining
+  source one-tick (staccato/tail) cases rather than silently stretching them.
