@@ -8,6 +8,7 @@
 
 #include "akseq/hub/psx_projection.h"
 #include "akseq/hub/adsr_time_law.h"
+#include "akseq/hub/articulation_envelope.h"
 
 #include <map>
 #include "akseq/hub/snes_projection.h"
@@ -102,12 +103,17 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     double lastNotePitch = 60.0;
     std::map<std::int32_t, std::uint8_t> attackRates;
     std::map<std::int32_t, std::uint8_t> decayShifts;
+    // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
+    // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
+    // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
+    // commands project "decay to silence" and rendered the family 20-30 dB under the hardware.
     const auto envelopeAt = [&track](std::int32_t tick) -> HubAdsrLane& {
       for (HubAdsrLane& lane : track.envelopes) {
         if (lane.tick == tick) return lane;
       }
-      track.envelopes.push_back(HubAdsrLane{});
-      track.envelopes.back().tick = tick;
+      HubAdsrLane carried = hub::envelopeLaneInForce(track.envelopes, tick);
+      carried.tick = tick;
+      track.envelopes.push_back(carried);
       return track.envelopes.back();
     };
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
@@ -168,6 +174,27 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             }
             track.programs.push_back(std::move(change));
             ++programChanges;
+            // THE ROW'S OWN ENVELOPE, seeded where the program takes effect (articulation_envelope.h): the
+            // bank's articulation carries the S-DSP pair the cartridge's table holds, and without it the
+            // engine sounds every note with whatever partial commands the stream happened to write.
+            if (bank != nullptr && !bank->empty()) {
+              const std::size_t row = bank->articulationForProgram(event.raw[0]);
+              if (row < bank->articulations.size()) {
+                HubAdsrLane seeded = hub::envelopeLaneFromArticulation(bank->articulations[row]);
+                seeded.tick = event.tick;
+                // A lane point already at this tick (a command that arrived first) keeps its own statement.
+                bool replaced = false;
+                for (HubAdsrLane& lane : track.envelopes) {
+                  if (lane.tick == event.tick) {
+                    lane = seeded;
+                    replaced = true;
+                    break;
+                  }
+                }
+                if (!replaced) track.envelopes.push_back(seeded);
+                ++projectedEnvelopes;
+              }
+            }
           } else if (event.opcode == 0xF2) {
             ++noAttackProgramChanges;
           }
@@ -324,6 +351,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           break;
       }
     }
+    // THE LANE POINTS MUST BE IN TICK ORDER: the engine reads "the last point at or before this note", and a
+    // seeding pass and a command can arrive in either order across a stream.
+    std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
+                     [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
     score.tracks.push_back(std::move(track));
   }
   if (profile.snes) {
