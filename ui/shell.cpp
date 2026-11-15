@@ -15513,6 +15513,11 @@ bool MainWindow::startPreviewPlanRenderer(
 }
 
 bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& imported, unsigned sampleRate) {
+  // THE PREVIEW OBEYS THE SAME GATE AS PLAYBACK (2026-11-15). This function built an N64Renderer whenever the import had
+  // native material, whatever `kN64Playback.rendererBuilt` said - so after the main path was put back on the PS1 SPU the
+  // SONG LIST PREVIEW still ran the unverified engine, and the user heard both of its open defects: "the pitches are all
+  // wrong and the echo is far too deep now". One gate, both paths.
+  if (!akseq::config::kN64Playback.rendererBuilt) return false;
   if (imported.n64NativeBank == nullptr || imported.n64NativeBank->samples.empty()) return false;
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   if (!imported.bank.empty()) bank = std::make_shared<const akseq::play::AkaoBank>(imported.bank);
