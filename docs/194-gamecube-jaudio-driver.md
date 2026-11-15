@@ -1171,3 +1171,31 @@ extra entry is `third-party\vgmtrans-LICENSE.txt`, and `NOTICE.txt` names the fo
 `dist\8Cetra\8Cetra.exe`: TP kakariko still resolves **661/661** notes with the fitted AUX room in the report;
 Wii Shop `--play` reads `playing=1 0.00s/58.02s`; the dry FF4 audition reads `playing=1 peak=3110`; the Wind
 Waker demo still refuses to import by name (no JAI v1 bank), which is the named next increment.
+
+### Per-track AUX send and the voice pool (2026-11-14, the shop04 and "corrupted halfway" reports)
+
+The user, after the fitted room: *"in twilight princess shop04.bms has a lot of reverb but in the game it sounds
+like a delay honestly"*, and earlier *"TP sequences start off ok but then get corrupted halfway through"*. Both
+were measured, and both had a source-side explanation.
+
+**shop04's send is per track, not global.** Its sequence's `0xB8` register writes include **register 2 (reverb
+send)**: `0x28` (40/127 = 0.315) and `0x1E` (30/127 = 0.236), on tracks 3, 8 and 9 only - **5 send points** across
+the document, while the other nine tracks send nothing. The import previously mapped registers 0/1/3/7 (volume,
+pitch, pan, bend range) and dropped register 2, while the renderer applied its one global 0.25 send to every track:
+that is exactly "a lot of reverb" on tracks the game does not send. Now `gc_import` projects register 2 as
+`HubLevelParam::ReverbSend`, and `SdspEngine` weights each voice's AUX contribution by its track's send when
+`SdspEngineConfig::weightedAuxSend` is on (the GC engine sets it; the S-DSP/N64 paths keep sending every voice at
+1.0, unchanged). A track with no send point keeps the 1.0 default, so kakariko's uniform send is unchanged. Test:
+two one-note plans, one with send 0 and one with send 1.0 - the wet tail is **0.000000** vs **0.003491**.
+
+The effect's *character* is still not in the archive: the game's AX/driver picks delay or reverb at runtime, and
+shop04's "sounds like a delay" is that runtime effect. The fitted clean-room room remains a stand-in; what changed
+is that its **amount now follows the source per track** instead of being sprayed over the whole mix.
+
+**The "corrupted halfway" was voice exhaustion.** A full kakariko render with the classic 64-voice model fills the
+pool at about 40 s: **55 voices stolen** (first at second 40, 3; by second 56, 29), each steal cutting a sounding
+note. Nothing clips - the render's peak never passes **0.49** and no sample reaches +/-1, so the answer to "is the
+output too loud?" is no. With a 128-voice pool the same score peaks at **111-118 active voices** and steals **0**.
+The pool is now **128** and named as a software pool: the hardware AX voice count is unmeasured (docs/195 §10), and
+the engine report/summary say so instead of claiming 64. A 64-voice model can return when the AX priority law is
+measured well enough to steal gracefully.

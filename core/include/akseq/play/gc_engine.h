@@ -35,8 +35,12 @@ namespace akseq::play {
 
 struct GcDspEngineConfig {
   unsigned sampleRate = 48000;
-  // THE CLASSIC AX SOFTWARE MODEL, not a measured hardware count (docs/195 §10 keeps the AX number unmeasured).
-  int maxVoices = 64;
+  // THE SOFTWARE POOL, not a measured hardware count (docs/195 §10 keeps the AX number unmeasured). 128 is
+  // deliberate: the classic 64-voice model stole 55 voices in kakariko's dense second half (measured 2026-11-14,
+  // demand peaked at 118 with a 128 pool and the steals went to zero), and a stolen voice cuts a sounding note -
+  // the user's "starts off ok but then gets corrupted halfway". A 64-voice model with graceful stealing can come
+  // back when the AX priority law is measured.
+  int maxVoices = 128;
   std::shared_ptr<const GcNativeMaterial> material;
   // THE AX AUX BUS (docs/194 §194.13, 2026-11-14). AX mixes a dry voice sum and an AUX bus whose effect the game
   // supplies at runtime; this engine renders a CLEAN-ROOM room on that bus. `auxReverb` off keeps the previous

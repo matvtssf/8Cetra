@@ -521,3 +521,8 @@ audition stays dry (`peak=3110`).
 `62B6DF97D2A462F2A3A5A7F7ECC02F17A79B1995CDEBCECF277174F570648102`, 72 entries) supersedes `0f5716af`; packaged
 Shop `--play` `playing=1 0.00s/58.02s`, dry audition `peak=3110`, and the package now carries the VGMTrans zlib
 notice under `third-party`.
+
+**Shared-engine follow-ups (2026-11-14):** the GC/Wii pool is now a 128-voice software pool (the hardware count is
+unmeasured; 64 stole 55 voices in TP kakariko's dense half, 128 steals none at a demand of 111-118), and the AUX
+send is per-track when the source states a reverb register (TP shop04: 5 send points on tracks 3/8/9; the Wii Shop's
+sequences state none and keep the uniform send). docs/194 §194.13 records the measurements and tests.

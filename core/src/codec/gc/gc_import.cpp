@@ -328,6 +328,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     int value = 0;
   };
   std::vector<MappedEffect> mappedEffects;
+  std::size_t reverbSendPoints = 0;
   for (auto& [id, track] : tracks) {
     double bendRange = 12.0;  // JaiSeqX's TrackRegisters[7] default (semitones per full bend)
     for (const GcBmsCommand& command : sequence.commands) {
@@ -363,6 +364,13 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
         effect.value = std::clamp(value, 0, 127);
         mappedEffects.push_back(effect);
       };
+      // THE REVERB SEND (register 2; the JAS PERF type-2 register). shop04 states 0x28/0x1E on three tracks; the
+      // engine weights the AUX bus by this value where the source states one (docs/194 §194.13).
+      const auto setReverbSend = [&](int value) {
+        track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::ReverbSend,
+                                  std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+        ++reverbSendPoints;
+      };
       const auto setPan = [&](int value) {
         track.controls.push_back({static_cast<std::int32_t>(command.tick), hub::HubLevelParam::Pan,
                                   std::clamp((static_cast<double>(value) - 64.0) / 64.0, -1.0, 1.0), 0});
@@ -389,6 +397,7 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
         if (reg == 7) bendRange = std::max(0.0, static_cast<double>(value));
         if (reg == 0) setVolume(value);
         if (reg == 3) setPan(value);
+        if (reg == 2) setReverbSend(value);
         continue;
       }
       if (command.opcode < 0x94 || command.opcode > 0x9F || operands < 2) continue;
@@ -569,6 +578,12 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       track.events.push_back(event);
     }
     result.sequence.tracks.push_back(std::move(track));
+  }
+
+  if (reverbSendPoints != 0) {
+    result.report.push_back(std::to_string(reverbSendPoints) +
+                            " source reverb-send point(s) (register 2) are projected; the AUX room's send is "
+                            "per-track where the source states one (docs/194 §194.13)");
   }
 
   // A 4/4 TIME SIGNATURE (2026-11-14, user: "your GC music has no time signature meter"). JAudio's BMS has no

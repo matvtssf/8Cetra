@@ -15455,7 +15455,7 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
   }
   akseq::play::GcDspEngineConfig config;
   config.sampleRate = sampleRate;
-  config.maxVoices = 64;
+  config.maxVoices = 128;  // the software pool; the hardware AX count is unmeasured (docs/195)
   config.material = std::move(material);
   auto renderer = std::make_unique<akseq::play::GcDspRenderer>(config);
   if (!renderer->configureFromPlan(plan, &error)) {

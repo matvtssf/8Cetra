@@ -97,6 +97,10 @@ struct SdspEngineConfig {
   // because the lane states the source's seconds and the deviation is the TARGET's law: an exported bank or a
   // PSX playback of the same song must keep the lane's own value, or the export stops matching the source.
   double releaseScale = 1.0;
+  // WEIGHT THE AUX SEND BY EACH TRACK'S OWN SEND LEVEL (the JAS reverb register). Off for the S-DSP/N64 paths,
+  // whose AUX bus sends every voice; on for the GameCube/Wii engine, where the source states per-track sends
+  // (shop04 sends on three of its twelve tracks; kakariko states none and keeps the uniform send).
+  bool weightedAuxSend = false;
   // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's
   // documented law (factor = (OUTX SAR 4) + 0x400; step = (step * factor) SAR 10). 0/bit0 are unused by the chip.
   std::uint8_t pitchModulationMask = 0;
@@ -199,6 +203,9 @@ class SdspEngine {
     double expression = 1.0;  // the track's Expression lane level, LIVE (the Lufia $F1 lane - was dropped)
     double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)
     double panRight = 1.0;
+    // THE TRACK'S AUX SEND (the JAS reverb register, 0..1). Only read when config_.weightedAuxSend is on
+    // (the GameCube/Wii engine), so the S-DSP/N64 paths keep sending every voice at full weight.
+    double reverbSend = 1.0;
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
     double attackSeconds = 0.001;
     double decaySeconds = 0.05;
@@ -240,6 +247,7 @@ class SdspEngine {
     double releaseSeconds = 0.1;
     double panLeft = 1.0;
     double panRight = 1.0;
+    double reverbSend = 1.0;  // the track's AUX send at the note's start
     bool defaultInstrument = false;  // no program stated: the engine's own default sample was used (counted)
   };
   struct NoteOff {

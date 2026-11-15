@@ -3136,7 +3136,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     akseq::play::GcDspEngineConfig gcConfig;
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
-    gcConfig.maxVoices = 64;
+    gcConfig.maxVoices = 128;  // the software pool; the hardware AX count is unmeasured (docs/195)
     gcConfig.material = gcNativeMaterial_;
     auto engine = std::make_unique<akseq::play::GcDspRenderer>(gcConfig);
     std::string engineError;
@@ -3152,7 +3152,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(engine->nativeSamples()) + " native sample(s), " +
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; 64-voice "
-                              "software simulation, envelopes approximated, AX AUX room stand-in (named)";
+                              "software pool, envelopes approximated, AX AUX room stand-in (named), per-track AUX send";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};

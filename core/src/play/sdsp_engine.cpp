@@ -341,6 +341,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
           on.expression = std::clamp(control.value, 0.0, 1.0);
         } else if (control.param == hub::HubLevelParam::Pan) {
           pan = std::clamp(control.value, -1.0, 1.0);
+        } else if (control.param == hub::HubLevelParam::ReverbSend) {
+          on.reverbSend = std::clamp(control.value, 0.0, 1.0);
         }
       }
       // The S-DSP's two per-voice volumes as a linear balance in the chip's own scale: the centre is 0.5/0.5 (a
@@ -504,6 +506,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->expression = note.expression;
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
+  target->reverbSend = note.reverbSend;
   target->attackSeconds = note.attackSeconds;
   target->decaySeconds = note.decaySeconds;
   target->sustainLevel = note.sustainLevel;
@@ -575,6 +578,8 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
         const double pan = std::clamp(event.value, -1.0, 1.0);
         voice.panLeft = 0.5 * (1.0 - pan);
         voice.panRight = 0.5 * (1.0 + pan);
+      } else if (event.param == hub::HubLevelParam::ReverbSend) {
+        voice.reverbSend = std::clamp(event.value, 0.0, 1.0);
       }
     }
     ++nextControl_;
@@ -797,8 +802,10 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       dryRight += rightValue;
       if (tapSend || (echoConfigured_ && ((routing >> slot) & 1u) != 0u)) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
-        sendLeft += leftValue;
-        sendRight += rightValue;
+        // The GameCube/Wii AUX bus weights each voice by its track's source send; every other target sends 1.0.
+        const double sendWeight = config_.weightedAuxSend ? std::clamp(voice.reverbSend, 0.0, 1.0) : 1.0;
+        sendLeft += leftValue * static_cast<float>(sendWeight);
+        sendRight += rightValue * static_cast<float>(sendWeight);
       }
       voice.position += step;
     }

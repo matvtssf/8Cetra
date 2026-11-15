@@ -377,6 +377,68 @@ int main() {
           "a 2.0 Pmap pitch ratio plays the same drum an octave higher (the ratio reaches the step)");
   }
 
+  // THE PER-TRACK AUX SEND (docs/194 §194.13; the user's "shop04 has a lot of reverb but in the game it sounds
+  // like a delay"). The source's register 2 is projected as a ReverbSend control; the GC engine weights the AUX
+  // bus by it, so a track that states send 0 produces no wet tail while a track that states 1.0 does. The check
+  // fails on the old engine, which sent every voice at full weight.
+  {
+    auto sendMaterial = std::make_shared<akseq::play::GcNativeMaterial>();
+    akseq::play::GcNativeSample toneSample;
+    toneSample.id = "gc:1:sine-send";
+    toneSample.pcm = tone(440.0, 44100, 44100);
+    toneSample.sampleRate = 44100;
+    toneSample.rootKey = 60;
+    sendMaterial->samples.push_back(std::move(toneSample));
+    const auto tailFor = [&](double sendLevel) {
+      akseq::play::GcDspEngineConfig sendConfig;
+      sendConfig.sampleRate = 44100;
+      sendConfig.maxVoices = 8;
+      sendConfig.material = sendMaterial;
+      sendConfig.auxReverb = true;
+      akseq::play::HubSchedule sendPlan;
+      sendPlan.ticksPerQuarter = 48;
+      sendPlan.lengthTicks = 96;
+      sendPlan.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+      akseq::play::ScheduleTrack sendTrack;
+      sendTrack.id = 1;
+      sendTrack.controls.push_back({.tick = 0, .param = akseq::hub::HubLevelParam::ReverbSend, .value = sendLevel});
+      akseq::play::ScheduleNote sendNote;
+      sendNote.track = 1;
+      sendNote.startTick = 0;
+      sendNote.durationTicks = 48;
+      sendNote.pitch = 60.0;
+      sendNote.velocity = 1.0;
+      sendNote.program = 0;
+      sendNote.instrumentId = "gc:1:send-program";
+      sendTrack.notes.push_back(sendNote);
+      sendPlan.tracks.push_back(sendTrack);
+      akseq::hub::HubInstrument sendInstrument;
+      sendInstrument.id = "gc:1:send-program";
+      sendInstrument.regions.push_back({.lowKey = 0, .highKey = 127, .sample = "gc:1:sine-send", .volume = 1.0});
+      sendPlan.instruments.push_back(sendInstrument);
+      akseq::hub::HubSample sendSampleInfo;
+      sendSampleInfo.id = "gc:1:sine-send";
+      sendSampleInfo.encoding = "gc_adpcm4";
+      sendSampleInfo.sampleRate = 44100;
+      sendSampleInfo.rootKey = 60;
+      sendPlan.samples.push_back(sendSampleInfo);
+      akseq::play::GcDspRenderer sendRenderer(sendConfig);
+      std::string sendError;
+      check(sendRenderer.configureFromPlan(sendPlan, &sendError), "the AUX send plan configures");
+      std::vector<float> out(88200, 0.0f);
+      std::vector<float> right(88200, 0.0f);
+      sendRenderer.render(out.data(), right.data(), out.size());
+      double sum = 0.0;
+      for (std::size_t i = 44100; i < 48510; ++i) sum += static_cast<double>(out[i]) * out[i];
+      return std::sqrt(sum / 4410.0);
+    };
+    const double mutedSend = tailFor(0.0);
+    const double fullSend = tailFor(1.0);
+    std::printf("      AUX send tails: send 0 = %.6f, send 1 = %.6f\n", mutedSend, fullSend);
+    check(fullSend > 1e-5, "a track with a full source send produces a wet tail");
+    check(mutedSend < fullSend * 0.1, "a track whose source send is 0 produces (almost) no wet tail");
+  }
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

@@ -154,7 +154,9 @@ class GcAuxRoom {
 };
 
 GcDspRenderer::GcDspRenderer(const GcDspEngineConfig& config) : config_(config) {
-  report_.push_back("GC DSP engine: 64-voice software model (the AX voice count is unmeasured, docs/195)");
+  report_.push_back("GC DSP engine: " + std::to_string(config_.maxVoices) +
+                    "-voice software pool (the AX voice count is unmeasured, docs/195; 64 stole voices in the "
+                    "dense sections, docs/194 §194.13)");
   report_.push_back("GC envelopes: the hub ADSR lane fitted from the JAS volume oscillator (or its documented "
                     "default when the bank states none) shapes each voice; the piecewise vector curve is "
                     "approximated (docs/194 §194.11). The corpus's non-volume oscillators are 6 Pitch records in "
@@ -186,6 +188,7 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = std::max(1, config_.maxVoices);
   engineConfig.masterVolume = 0.5;  // the shared output stage's stand-in for MVOL; it saturates at +/-1
+  engineConfig.weightedAuxSend = true;  // the GC/Wii AUX bus follows each track's source send (register 2)
   engineConfig.samples.reserve(config_.material->samples.size());
   engineConfig.sampleIds.reserve(config_.material->samples.size());
   for (const GcNativeSample& sample : config_.material->samples) {
