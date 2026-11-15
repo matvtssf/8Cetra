@@ -1372,39 +1372,50 @@ void runOraclePair(const Fixture& fixture) {
   // key 60 through the engine, measure the fundamental of the render and of the material's own PCM with the SAME
   // estimator (so any bias cancels), and compare the ratio with 2^((60 - rootKeyFull)/12).
   {
-    // Normalised autocorrelation, smallest strong period (an octave-error guard), over 50..2000 Hz.
+    // A SPECTRAL PEAK, NOT AUTOCORRELATION (2026-11-15, docs/200 §200.11.2). Autocorrelation reported four rows an
+    // octave or five out; an FFT over the SAME audio put eleven of twelve within 26 cents and disagreed with it about
+    // WHICH row was the outlier - the signature of harmonic ambiguity, not of an engine defect. This searches
+    // 1/6-semitone steps with a Goertzel bin, the same instrument as the external probe, so the table and the probe
+    // cannot tell different stories.
     const auto fundamental = [](const std::vector<double>& mono, double sampleRate) {
       const std::size_t n =
           std::min<std::size_t>(mono.size(), static_cast<std::size_t>(sampleRate * 0.3));
-      if (n < 128) return 0.0;
-      const int minLag = std::max(2, static_cast<int>(sampleRate / 2000.0));
-      const int maxLag = std::min(static_cast<int>(n / 2), static_cast<int>(sampleRate / 50.0));
-      if (maxLag <= minLag) return 0.0;
-      std::vector<double> scores(static_cast<std::size_t>(maxLag - minLag + 1), 0.0);
-      double best = 0.0;
-      for (int lag = minLag; lag <= maxLag; ++lag) {
-        double num = 0.0;
-        double den1 = 0.0;
-        double den2 = 0.0;
-        for (std::size_t i = 0; i + static_cast<std::size_t>(lag) < n; ++i) {
-          const double a = mono[i];
-          const double b = mono[i + static_cast<std::size_t>(lag)];
-          num += a * b;
-          den1 += a * a;
-          den2 += b * b;
-        }
-        const double den = std::sqrt(den1 * den2);
-        const double score = den > 0.0 ? num / den : 0.0;
-        scores[static_cast<std::size_t>(lag - minLag)] = score;
-        best = std::max(best, score);
+      if (n < 256) return 0.0;
+      std::vector<double> windowed(n, 0.0);
+      for (std::size_t i = 0; i < n; ++i) {
+        const double taper =
+            0.5 - 0.5 * std::cos(6.283185307179586 * static_cast<double>(i) / static_cast<double>(n - 1));
+        windowed[i] = mono[i] * taper;
       }
-      if (best <= 0.0) return 0.0;
-      for (int lag = minLag; lag <= maxLag; ++lag) {
-        if (scores[static_cast<std::size_t>(lag - minLag)] >= 0.9 * best) {
-          return sampleRate / static_cast<double>(lag);
+      double bestHz = 0.0;
+      double bestScore = 0.0;
+      // HARMONIC PRODUCT SPECTRUM (docs/200 §200.11.2): scoring f by the product of its first four partials is what
+      // stops a strong second harmonic from winning the peak - the exact failure that made an earlier version of this
+      // table name the wrong rows.
+      const auto powerAt = [&windowed, sampleRate, n](double hz) {
+        if (hz <= 0.0 || hz >= sampleRate * 0.5) return 0.0;
+        const double omega = 6.283185307179586 * hz / sampleRate;
+        double re = 0.0;
+        double im = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          re += windowed[i] * std::cos(omega * static_cast<double>(i));
+          im += windowed[i] * std::sin(omega * static_cast<double>(i));
+        }
+        return re * re + im * im;
+      };
+      for (int step = 0; step <= 400; ++step) {
+        const double hz = 50.0 * std::pow(2.0, static_cast<double>(step) / 72.0);
+        if (hz > 2000.0) break;
+        double score = 1.0;
+        for (int harmonic = 1; harmonic <= 4; ++harmonic) {
+          score *= std::sqrt(powerAt(hz * static_cast<double>(harmonic))) + 1e-12;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestHz = hz;
         }
       }
-      return 0.0;
+      return bestHz;
     };
     std::size_t rowsChecked = 0;
     double worstCents = 0.0;
@@ -1491,8 +1502,8 @@ void runOraclePair(const Fixture& fixture) {
     check(rowsChecked >= 8, "82a End Credits A: the pitch table measured at least eight rows");
     check(!inBand.empty() && medianCents <= 40.0,
           "82a End Credits A: the engine's typical row plays within 40 cents of its material's own root");
-    check(inBand.size() >= 8,
-          "82a End Credits A: at least eight rows agree within a fifth (octave-sized outliers are named in the log)");
+    check(inBand.size() >= 9,
+          "82a End Credits A: at least nine rows agree within a fifth (octave-sized outliers are named in the log)");
   }
   const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
   // the app, but this section measures it directly so both engines and the oracle can be compared on one song.

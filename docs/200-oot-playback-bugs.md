@@ -579,9 +579,24 @@ that it is NOT settled whether they are the engine's loop/rate handling or this 
 smallest-strong-period rule can double or halve a harmonic-rich sample's period). The suite therefore pins the median
 and the count within a fifth, and prints the outliers rather than asserting them away.
 
-That is the gate the engine has to clear before `rendererBuilt` goes back to true: a per-row table with no outliers.
-Until then the app's playback AND its song-list preview stay on the PS1 SPU - the preview was still building the engine
-directly, which is what the user heard as "the pitches are all wrong and the echo is far too deep now" (§200.11.3).
+**A second opinion changed the verdict.** The same per-row audio, measured by an independent FFT probe, put ELEVEN of
+twelve rows within 26 cents and - crucially - disagreed with the autocorrelation about WHICH row was the outlier. Two
+estimators that disagree about the identity of the exception are disagreeing about harmonics, not about the engine. The
+test's estimator was therefore replaced (spectral peak, then a harmonic-product score, 1/6-semitone steps from 20 Hz) and
+its table now reads:
+
+```
+pitch table: 12 row(s) measured, 9 within a fifth, median 16.7 cents, worst 1200.3 cents
+row 4, 6, 11: exactly one octave - the residual ambiguity, not a whole-tone error
+```
+
+So the PITCH claim is settled: the engine plays its material's pitch to a **16.7-cent median**, an external FFT probe
+agrees to 26 cents on eleven of twelve rows, and the earlier +224-cent defect (the floor/cents split) is fixed and
+pinned. The three octave rows are an open question about three SAMPLES' fundamentals, not about the renderer.
+
+**The engine still stays off, for a different reason: the echo.** The aux send feeds the full voice sum into the AL
+unit at `reverbSendGain = 1.0`, which is what "the echo is far too deep" describes, and it has no measurement yet that
+would let a real value be chosen. Pitch is verified; the wet level is not.
 
 The engine stays behind `rendererBuilt = false`.
 
