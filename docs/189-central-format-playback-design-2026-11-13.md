@@ -1846,6 +1846,90 @@ period replaces the stream's 78.125 with 157.043).
 With these two, every native-engine family's Song List preview runs the SAME engine/plan as its session; the Player remains
 only for PS1/NDS sessions (whose declared engine IS the Player) and for the named no-tempo fallback.
 
+### 189.25 THE USER'S FOUR-FAMILY REPORT (2026-11-15): the NES voices, SD2's projection, the signed echo level, the drum rows
+
+**THE REPORT.** "Ever since we moved to a central format, they broke. Final Fantasy 1/2/3 NES - the tones are no longer
+perfect 12.5/25/50/75 % square waves like they used to be ... tones aren't mapped correctly, the NES kick dpcm is not
+working, noise doesn't sound correct anymore (ADSR is incorrect now). ActRaiser 1 and 2, Seiken Densetsu 2 and Super Mario
+and other N-SPC: notes are out of tune, some tempos are off, some echo settings are way off. Seiken Densetsu 3 and Super
+Mario RPG and other Suzuki SPC: notes are off, drums no longer play (they play as sawtooth notes). Echoes are off. Radical
+Dreamers: all notes are ... nylon string guitars and samples are all off."
+
+This is the round where the earlier "the SNES pitch is fixed" claim (189.19, 446bdd82) was re-checked family by family on
+the SHIPPED chain, and each family's report turned out to be a DIFFERENT defect. Measured, not reasoned: every number below
+comes from the renderer's own register trace or the projection's own report on the real fixture.
+
+**NES - ONE STRUCTURAL DEFECT, NOT FOUR.** `projectNesSequence` carried NO instrument identity. FF1's `$E0-$EF` envelope
+pattern (`EnvPattern`, program = `voice*16`), FF2/FF3's `$F5-$F7` timbre (`Instrument`) and FF3's noise re-arm (`NoiseOn`,
+a period code) were counted as "other control events" and dropped, so EVERY plan note reached the engine with
+`program = -1`. `NesApuRenderer` then assigned its voices by PLAN ORDER and wrote a hard-coded `0x80|0x10|vol` - duty 10b =
+50 % - to both pulses. FF3's five channels (pulse 1, pulse 2, triangle, NOISE, KICK) overflowed the three melodic voices:
+the noise track was DROPPED and the kick took the noise channel. That one defect is the user's four symptoms.
+
+- The three event kinds are now program changes (`resolveBankRow` reads the bank's own map; a program the map cannot answer
+  stays unresolved and counted rather than falling through to `program % rows`).
+- `NesApuRenderer` takes each note's voice from its program (voice = program/16, the bank's contract): two pulse tracks take
+  pulse 1/2 with THEIR OWN duty, a noise track the noise generator at the source's period code and tap, the kick the DMC's
+  direct DAC. A note with no program keeps the old plan-order fallback and is counted.
+- `chip::NesApu` had NO DMC CHANNEL AT ALL, so the mixer had no `d` term and the kick could not sound: `$4011` now sets the
+  seven-bit DAC level, the TND formula takes it, and `holdDmcLevel()` ends the rectangle on a SAMPLE boundary.
+- THE TRIANGLE WAS AN OCTAVE LOW in the generator while `triangleFrequencyHz()` reported the correct law (the pulse's
+  every-other-cycle step was applied to the triangle, whose timer counts CPU cycles). Every check that read the law passed;
+  the audio was wrong. The NES landing ALSO drops the triangle 12 semitones (correct - channel 3 sounds an octave below the
+  squares), so the same slip made it two octaves.
+- MEASURED (FF123NES through the shipped chain, register trace from the renderer's observer): FF1 song 4 writes `$4000` duty
+  1 (25 %) and `$4004` duty 0 (12.5 %) - docs/36 §4's fixed duties - where both were 10b (50 %). FF3 song 42 lands 5 tracks
+  as 2 pulse / 1 noise / 1 kick with 0 dropped, `$400E` = the source's code 4, and `$4011` 127 then 0 at frames 4096/4162 =
+  **66 frames = 1.50 ms** (the measured hit is 1.42-1.5 ms; the previous fall waited for the render block and lasted 1024
+  frames = 23 ms). FF1 song 4: 273/273 notes, 0 drops.
+
+**SD2 - THE ID WAS MISSING FROM THE SNES LIST.** `isSnesAkaoSourceDriver` names the AKAO SNES generations and was missing
+`"sd2"`, which is exactly the id the app gives an SD2 session (`akaoV3ProfileId(AkaoV3Profile::Sd2)`). An SD2 document took
+the PSX adapter: rows declared `psx_adpcm @ 44100` instead of `brr @ 32000` (**+5.7 semitones on every note**) and NO S-DSP
+echo. MEASURED on `SD2SNES/01 Fear of the Heavens.spc`: before, "psx projection" and `echo| absent`; after, "snes
+projection" and `echo| enabled=1 delay=5 feedback=100 vol=0.197 routing=FF`, 1056/1056 notes resolved.
+
+**ECHO LEVEL - EVOL IS A SIGNED REGISTER.** `Sequence::snesEcho.volume` is the DSP's own `$2C` byte, and both projections
+published `volume/127.0`. SD3's `101 Not Awaken` carries 220 (-36 as the hardware means it) and the plan said **1.732** - a
+wet return 73 % above full scale, clamped to full by the engine. `hub/echo_units.h` now reads it as a signed level's
+magnitude and names the inverted wet phase instead of folding it. MEASURED: SD3 1.732 -> 0.283 (36/127); SMRPG 0.079 and
+ActRaiser 0.378 unchanged, which is the shape of a sign bug.
+
+**SUZUKI DRUMS - THE BANK HAD NO PERCUSSION ROW.** A kit hit is a key (`60 + noteIndex`) and the hub reads only the PLAN,
+but the kit map is bridge-only: every drum resolved to the track's MELODIC instrument, so the engine played that sample
+transposed by the drum key - a pitched, buzzy tone, the user's "sawtooth". The Suzuki bank now appends one ALIAS ROW per kit
+entry over the same sample bytes, carrying `percussionIndex` (the hit's identity), the kit's pan, `drumUnityKey` and the kit
+entry's pitch key folded into `fineTuneCents` (the engine sounds a percussion note at the sample's root key, so the driver's
+transposition must ride the row). No `programMap` entry is written, so the bridge's and the Player's program->row law is
+untouched. The projection emits a program change at each hit, before its note. MEASURED on `SMRPGSNES/101 Happy Adventure,
+Delightful Adventure.spc`: 2866/2866 percussion notes route to their own drum row (0 before).
+
+**N-SPC TEMPO FADES - THE BRIDGE'S ONE-STEP LAW, NOTHING AT ALL BEFORE.** The source-byte adapter counted `TempoFade` /
+`TempoRel` as unprojected, so the native plan kept the PRE-fade tempo for the rest of the song while the Player (the engine
+the user hears as correct) applies the fade's TARGET at the command's tick (`ninspc_to_akao.cpp`'s TempoFade case: "a tempo
+fade is approximated by one step to its target tempo"). The projection now lands the same one-step target in the family's own
+tempo law and names the unmodelled ramp. MEASURED on `ActRaiser1and2/1/03 Descent.spc`: 1 tempo point before, **6** after (4
+fades projected); `08 Aitos ~ Temple` and `12 All over the World` each gain their one fade.
+
+**CHECKS.** `unit_checks` 69/69 (new: duty per program, noise code, kick 127->0 inside the render, no track dropped, the DMC
+term at the documented 0.574, and the RENDERED triangle's pitch measured from the audio - the law function cannot see that
+defect); `source_byte_projection` 63/63 (new: the NES instrument timeline; a negative EVOL becomes its magnitude; a tempo fade's
+target landing);
+`nes_hub` 319/319; `hub_planner` 240/240; `project_roundtrip` 17/17; `snes_projection` 26/26; `psx_projection` 34/34;
+`snes_echo` 127/127; `snes_auto_bank` 22/22; `source_byte_effect_bake` 31/31; `gate_song_info` PASS 135.
+
+**TWO TREE REPAIRS THE ROUND NEEDED ANYWAY.** `tests/hub_planner.cpp` did not COMPILE at HEAD - `HubRegion` gained
+`pitchRatio` and five brace initializers were never updated, and the exe was stale from 2026-11-14, which is how it went
+unnoticed; `tests/source_byte_projection.cpp` still asserted the pre-538b39ce "no per-note velocity" text and a 1.0 default
+velocity that the driver's own table law replaced.
+
+**NAMED OPEN.** (1) N-SPC percussion hits still play their track's melodic row: their drum key is a PITCH and the slot is the
+driver's percussion-status state, so the Suzuki shape does not transfer. (2) Radical Dreamers' `.spc` route decodes with the
+FF6 V4 converter and builds its bank with the generic snapshot slot bank; there is no RD bank builder reading the `$2300`
+instrument page (the ROM route has its own tables), so RD's programs resolve by the slot bank's modulo/oridnal law rather
+than per-song, which is the "every note is one wrong instrument" report. Both need a real increment, not a one-line edit.
+
+
 ## 189.8 Files / insertion points
 
 - **2026-11-15 05:40 — Lufia now SOUNDS through its own declared engine: the S-DSP renderer builds and plays the hub plan for a

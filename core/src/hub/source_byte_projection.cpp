@@ -82,6 +82,24 @@ double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) no
   }
 }
 
+// A TEMPO FADE'S TARGET, from the SECOND operand byte, in the same family laws. THE BRIDGE'S LAW IS ONE STEP, NOT A RAMP
+// (ninspc_to_akao.cpp's TempoFade case: "approximated by one step to its target tempo" at the command's tick), so the
+// plan reproduces exactly what the Player - the engine the user hears as correct - does. Projecting NOTHING kept the
+// PRE-fade tempo for the rest of the song, which is the "some tempos are off" half of the report.
+double tempoFadeTargetBpmFor(const Sequence& sequence, const codec::akao::Event& event) noexcept {
+  if (event.operandBytes < 2) return 0.0;
+  switch (sequence.driver) {
+    case SourceDriver::NinSnes:
+      return kNinSpcBpmNumerator * static_cast<double>(event.raw[1]) / kNinSpcBpmDenominator;
+    case SourceDriver::SuzukiSnes:
+      return event.raw[1] == 0 ? 0.0 : kSuzukiBpmNumerator / static_cast<double>(event.raw[1]);
+    case SourceDriver::LufiaSnes:
+      return event.raw[1] == 0 ? 0.0 : 10000.0 / static_cast<double>(event.raw[1]);
+    default:
+      return 0.0;
+  }
+}
+
 // The transcoded bank, projected with the PS1 identities it actually carries (see the header's THE BANK).
 void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* score,
                  std::vector<std::string>* report, std::size_t* projected) {
@@ -251,6 +269,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int percussionNotes = 0;
   int tempoPoints = 0;
   int tempoUnprojected = 0;
+  int tempoFades = 0;
   int controlPoints = 0;
   int envelopePoints = 0;
   int programChanges = 0;
@@ -392,7 +411,16 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               ++tempoPoints;
             }
           } else if (mnemonic == "TempoFade" || mnemonic == "TempoRel") {
-            ++tempoUnprojected;
+            // THE BRIDGE'S ONE-STEP LAW (see `tempoFadeTargetBpmFor`): the fade lands its target tempo at the command's
+            // own tick, which is what the Player does. The RAMP itself is not modelled and is named in the report.
+            const double targetBpm = tempoFadeTargetBpmFor(sequence, event);
+            if (targetBpm > 0.0) {
+              score.timing.tempoMap.push_back(HubTempoPoint{event.tick, targetBpm});
+              ++tempoPoints;
+              ++tempoFades;
+            } else {
+              ++tempoUnprojected;
+            }
           }
           break;
         }
@@ -613,10 +641,16 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
         " tremolo depth point(s), " + std::to_string(pitchPoints) + " pitch-lane point(s)" +
         (otherLanePoints > 0 ? ", " + std::to_string(otherLanePoints) + " other effect point(s)" : ""));
   }
+  if (tempoFades > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(tempoFades) +
+                            " tempo fade(s) land their TARGET tempo at the command's tick - the bridge's own one-step "
+                            "law (ninspc_to_akao.cpp); the RAMP between the two tempos is not modelled and is named "
+                            "rather than dropped");
+  }
   if (tempoUnprojected > 0) {
     result.report.push_back(label + " projection: NOT projected in this increment: " +
                             std::to_string(tempoUnprojected) +
-                            " tempo fade/relative-tempo command(s) (the hub has no tempo-ramp lane yet)");
+                            " tempo fade/relative-tempo command(s) with no readable target operand");
   }
   return result;
 }

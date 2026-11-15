@@ -289,6 +289,27 @@ int main() {
               std::abs(sfxProjection.score.timing.tempoMap[0].bpm - 157.043) < 0.01,
           "timing: the model's fixed SFX period replaces the stream's SFX-gated tempo");
   }
+  // A TEMPO FADE LANDS ITS TARGET AT THE COMMAND'S TICK - the bridge's own one-step law, so the plan matches the
+  // Player. Dropping the command kept the PRE-fade tempo for the rest of the song ("some tempos are off").
+  {
+    Sequence faded = makeNinSpcSequence();
+    Event fade = makeEvent(Category::Tempo, 48, "TempoFade");
+    fade.opcode = 0xE6;
+    fade.operandBytes = 2;
+    fade.raw[0] = 32;  // the pre-fade operand (unused by the target law)
+    fade.raw[1] = 64;  // the target: BPM = 625*64/256 = 156.25
+    faded.tracks[0].events.push_back(fade);
+    const SourceByteProjectionResult fadedProjection =
+        projectSourceByteSequence(faded, &bank, options);
+    bool landed = false;
+    for (const HubTempoPoint& point : fadedProjection.score.timing.tempoMap) {
+      if (point.tick == 48 && std::abs(point.bpm - 156.25) < 1e-9) landed = true;
+    }
+    check(landed, "timing: a tempo fade's target tempo lands at the command's tick");
+    check(reportText(fadedProjection.report).find("tempo fade(s) land their TARGET tempo") !=
+              std::string::npos,
+          "timing: the report states the one-step fade law and names the unmodelled ramp");
+  }
   check(score.tracks.size() == 2, "tracks: both model tracks are projected");
   check(score.tracks[0].notes.size() == 3, "notes: lead has two melodic notes plus the percussion hit");
   check(score.tracks[1].notes.size() == 1, "notes: the backing track's note is projected");
