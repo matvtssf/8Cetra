@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -877,6 +878,408 @@ void testFf7BattleThemeMidiAndSf2() {
 #endif
 }
 
+void testMidiPitchBendAndPitchAudit() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  using namespace akseq::midi;
+  using namespace akseq::play;
+
+  // Helper to read LE 16/32 from a byte buffer.
+  auto le16 = [](const std::vector<std::uint8_t>& b, std::size_t p) -> std::uint16_t {
+    return static_cast<std::uint16_t>(b[p] | (b[p + 1] << 8));
+  };
+  auto le32 = [](const std::vector<std::uint8_t>& b, std::size_t p) -> std::uint32_t {
+    return static_cast<std::uint32_t>(b[p]) |
+           (static_cast<std::uint32_t>(b[p + 1]) << 8) |
+           (static_cast<std::uint32_t>(b[p + 2]) << 16) |
+           (static_cast<std::uint32_t>(b[p + 3]) << 24);
+  };
+  auto be32 = [](const std::vector<std::uint8_t>& b, std::size_t p) -> std::uint32_t {
+    return (static_cast<std::uint32_t>(b[p]) << 24) |
+           (static_cast<std::uint32_t>(b[p + 1]) << 16) |
+           (static_cast<std::uint32_t>(b[p + 2]) << 8) |
+           static_cast<std::uint32_t>(b[p + 3]);
+  };
+
+  // Parse SF2 bank128 drum preset root-tuning shift (in cents at gmNote) per (kitPreset, gmNote).
+  auto readDrumZoneCents = [&](const std::vector<std::uint8_t>& sf2) {
+    struct ZoneCents {
+      int overridingRoot = -1;
+      int coarseTune = 0;
+      int fineTune = 0;
+    };
+    std::map<std::pair<int, int>, int> result;  // (kitPreset, gmNote) -> effective cents at gmNote
+    std::size_t pdtaStart = 0, pdtaEnd = 0;
+    for (std::size_t p = 12; p + 8 <= sf2.size();) {
+      const std::uint32_t sz = le32(sf2, p + 4);
+      if (std::memcmp(&sf2[p], "LIST", 4) == 0 && p + 12 <= sf2.size() &&
+          std::memcmp(&sf2[p + 8], "pdta", 4) == 0) {
+        pdtaStart = p + 12;
+        pdtaEnd = std::min(sf2.size(), p + 8 + sz);
+        break;
+      }
+      p += 8 + sz + (sz & 1);
+    }
+    auto findSub = [&](const char tag[4]) -> std::pair<std::size_t, std::size_t> {
+      for (std::size_t p = pdtaStart; p + 8 <= pdtaEnd;) {
+        const std::uint32_t sz = le32(sf2, p + 4);
+        if (std::memcmp(&sf2[p], tag, 4) == 0) return {p + 8, p + 8 + sz};
+        p += 8 + sz + (sz & 1);
+      }
+      return {0, 0};
+    };
+    const auto [phS, phE] = findSub("phdr");
+    const auto [pbS, pbE] = findSub("pbag");
+    const auto [pgS, pgE] = findSub("pgen");
+    const auto [inS, inE] = findSub("inst");
+    const auto [ibS, ibE] = findSub("ibag");
+    const auto [igS, igE] = findSub("igen");
+    if (phS == 0 || pbS == 0 || pgS == 0 || inS == 0 || ibS == 0 || igS == 0) return result;
+
+    const std::size_t nPhdr = (phE - phS) / 38;
+    const std::size_t nPbag = (pbE - pbS) / 4;
+    const std::size_t nInst = (inE - inS) / 22;
+    const std::size_t nIbag = (ibE - ibS) / 4;
+    for (std::size_t pi = 0; pi + 1 < nPhdr; ++pi) {
+      const std::uint16_t preset = le16(sf2, phS + pi * 38 + 20);
+      const std::uint16_t bankNum = le16(sf2, phS + pi * 38 + 22);
+      if (bankNum != 128) continue;
+      const std::uint16_t bagLo = le16(sf2, phS + pi * 38 + 24);
+      const std::uint16_t bagHi = le16(sf2, phS + (pi + 1) * 38 + 24);
+      for (std::size_t bi = bagLo; bi < bagHi && bi + 1 < nPbag; ++bi) {
+        const std::uint16_t gLo = le16(sf2, pbS + bi * 4);
+        const std::uint16_t gHi = le16(sf2, pbS + (bi + 1) * 4);
+        int keyLo = 0, keyHi = 127, instId = -1;
+        for (std::size_t gi = gLo; gi < gHi; ++gi) {
+          const std::uint16_t op = le16(sf2, pgS + gi * 4);
+          const std::uint16_t amt = le16(sf2, pgS + gi * 4 + 2);
+          if (op == 43) { keyLo = amt & 0xFF; keyHi = (amt >> 8) & 0xFF; }
+          if (op == 41) { instId = amt; }
+        }
+        if (instId < 0 || static_cast<std::size_t>(instId + 1) >= nInst || keyLo != keyHi) continue;
+        const std::uint16_t ibLo = le16(sf2, inS + static_cast<std::size_t>(instId) * 22 + 20);
+        const std::uint16_t ibHi = le16(sf2, inS + static_cast<std::size_t>(instId + 1) * 22 + 20);
+        for (std::size_t ibi = ibLo; ibi < ibHi && ibi + 1 < nIbag; ++ibi) {
+          const std::uint16_t igLo = le16(sf2, ibS + ibi * 4);
+          const std::uint16_t igHi = le16(sf2, ibS + (ibi + 1) * 4);
+          ZoneCents zc;
+          for (std::size_t igi = igLo; igi < igHi; ++igi) {
+            const std::uint16_t op = le16(sf2, igS + igi * 4);
+            const std::int16_t amt = static_cast<std::int16_t>(le16(sf2, igS + igi * 4 + 2));
+            if (op == 58) zc.overridingRoot = amt;
+            else if (op == 51) zc.coarseTune = amt;
+            else if (op == 52) zc.fineTune = amt;
+          }
+          if (zc.overridingRoot >= 0) {
+            const int effCents = (keyLo - zc.overridingRoot) * 100 + zc.coarseTune * 100 + zc.fineTune;
+            result[{static_cast<int>(preset), keyLo}] = effCents;
+          }
+        }
+      }
+    }
+    return result;
+  };
+
+  // 1. Synthetic unit checks for 0xA4 reset across notes/drums/end + drum key inference & clamping.
+  {
+    InstrumentNames names;
+    InstrumentModel model = modelFromBank(3, names);
+    if (auto* mel = const_cast<Instrument*>(model.instrumentForProgram(0))) {
+      mel->name = "Lead";
+      mel->kind = InstrumentKind::Melodic;
+    }
+    if (auto* drm = const_cast<Instrument*>(model.instrumentForProgram(1))) {
+      drm->name = "Ocym2";
+      drm->kind = InstrumentKind::Drum;
+      drm->drumNote = 46;
+      drm->generalMidiPatch = 128;
+    }
+    if (auto* drmHi = const_cast<Instrument*>(model.instrumentForProgram(2))) {
+      drmHi->name = "HighClamp";
+      drmHi->kind = InstrumentKind::Drum;
+      drmHi->drumNote = 80;
+      drmHi->generalMidiPatch = 128;
+    }
+
+    AkaoBank bank;
+    bank.spuDest = 0x1000;
+    bank.samples.resize(48, 0);
+    bank.samples[1] = 0x01;
+    bank.samples[17] = 0x01;
+    bank.samples[33] = 0x01;
+    bank.articulations.resize(3);
+    for (int i = 0; i < 3; ++i) {
+      auto& art = bank.articulations[i];
+      art.spuStart = static_cast<std::uint32_t>(0x1000 + i * 16);
+      art.spuLoop = art.spuStart;
+      art.unityKey = i == 0 ? 60 : (i == 1 ? 51 : 90);
+      art.fineTuneCents = i == 1 ? 99 : 0;
+      art.drumUnityKey = -1;
+    }
+
+    Sequence seq;
+    seq.ppqn = kPpqn;
+    seq.tracks.resize(1);
+    auto pushEv = [&](std::int32_t tick, Category cat, std::uint8_t op, int operand,
+                      std::uint8_t r0, std::uint8_t r1, int key = -1, std::int32_t dur = 0) {
+      Event e;
+      e.tick = tick;
+      e.category = cat;
+      e.opcode = op;
+      e.operand = operand;
+      e.raw[0] = r0;
+      e.raw[1] = r1;
+      e.key = key;
+      e.duration = dur;
+      seq.tracks[0].events.push_back(e);
+    };
+    pushEv(0, Category::Control, 0xA1, 0, 0, 0);
+    pushEv(0, Category::Note, 0, 0, 0, 0, 60, 24);
+    pushEv(12, Category::Control, 0xA4, 0, 12, 4);      // +4 semitones slide during note 1
+    pushEv(48, Category::Note, 0, 0, 0, 0, 62, 24);     // MUST reset PB back to 0 before note 2
+    pushEv(72, Category::Control, 0xA1, 1, 1, 0);       // switch to drum
+    pushEv(72, Category::Note, 0, 0, 0, 0, 35, 12);     // drum at AKAO key 35 -> GM 46
+    pushEv(76, Category::Control, 0xA4, 0, 8, 7);       // ignored on drum
+    pushEv(96, Category::Note, 0, 0, 0, 0, 35, 12);     // drum note 2
+    pushEv(120, Category::Control, 0xA1, 0, 0, 0);      // back to melodic
+    pushEv(120, Category::Note, 0, 0, 0, 0, 64, 24);    // MUST have PB=0
+    pushEv(126, Category::Control, 0xA4, 0, 12, 5);     // ends bent -> must reset at end of track
+    pushEv(144, Category::Control, 0xA1, 2, 2, 0);      // HighClamp drum (unity=90, seqKey=30, gm=80 -> root=140 clamped 127, coarse=-13)
+    pushEv(144, Category::Note, 0, 0, 0, 0, 30, 12);
+    seq.tracks[0].reachedEnd = true;
+
+    const fs::path tmpMid = "test_pb_reset_synth.mid";
+    const fs::path tmpSf2 = "test_drum_key_synth.sf2";
+    std::string err;
+    check(exportMidi(tmpMid.string(), seq, model, nullptr, &err), "synthetic PB reset MIDI export");
+    check(akseq::sf2::exportSf2(tmpSf2.string(), bank, model, &seq, &err),
+          "synthetic drum key inference SF2 export");
+
+    {
+      std::ifstream in(tmpMid, std::ios::binary);
+      const std::vector<std::uint8_t> b((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+      std::size_t pos = 14;
+      int curPb = 0;
+      int noteOnNonZeroPb = 0;
+      int drumTrackPbEvents = 0;
+      while (pos + 8 <= b.size()) {
+        const std::uint32_t tlen = be32(b, pos + 4);
+        const std::size_t end = std::min(b.size(), pos + 8 + tlen);
+        std::size_t p = pos + 8;
+        std::uint8_t rs = 0;
+        std::uint32_t tick = 0;
+        while (p < end) {
+          std::uint32_t d = 0;
+          while (p < end) { std::uint8_t x = b[p++]; d = (d << 7) | (x & 0x7F); if (!(x & 0x80)) break; }
+          tick += d;
+          if (p >= end) break;
+          std::uint8_t st = b[p];
+          if (st < 0x80) st = rs;
+          else { ++p; if (st < 0xF0) rs = st; }
+          if (st == 0xFF) { ++p; std::uint32_t ln=0; while(p<end){std::uint8_t x=b[p++];ln=(ln<<7)|(x&0x7F);if(!(x&0x80))break;} p+=ln; }
+          else if (st == 0xF0 || st == 0xF7) { std::uint32_t ln=0; while(p<end){std::uint8_t x=b[p++];ln=(ln<<7)|(x&0x7F);if(!(x&0x80))break;} p+=ln; }
+          else if ((st & 0xF0) == 0xC0 || (st & 0xF0) == 0xD0) { ++p; }
+          else {
+            const std::uint8_t d1 = p < end ? b[p++] : 0;
+            const std::uint8_t d2 = p < end ? b[p++] : 0;
+            if ((st & 0xF0) == 0xE0) {
+              curPb = (static_cast<int>(d1) | (static_cast<int>(d2) << 7)) - 8192;
+              if (tick >= 72 && tick < 120) ++drumTrackPbEvents;
+            } else if ((st & 0xF0) == 0x90 && d2 > 0 && (st & 0x0F) != 9) {
+              if (curPb != 0) ++noteOnNonZeroPb;
+            }
+          }
+        }
+        pos = end;
+      }
+      check(noteOnNonZeroPb == 0, "0xA4 pitch slide resets to 0 on every melodic NoteOn");
+      check(drumTrackPbEvents == 0, "0xA4 does not emit pitch bends while drum program is active");
+      check(curPb == 0, "channel returns to pitch bend 0 at end of track after trailing 0xA4");
+    }
+
+    {
+      std::ifstream in(tmpSf2, std::ios::binary);
+      const std::vector<std::uint8_t> sf2((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+      const auto drumCents = readDrumZoneCents(sf2);
+      const auto it = drumCents.find({0, 46});
+      check(it != drumCents.end(), "synthetic SF2 drum zone {kit=0, note=46} exists");
+      if (it != drumCents.end()) {
+        // Expected: 100 * (seqKey=35 - unityKey=51) + fineTune=99 = -1501 cents.
+        check(it->second == -1501,
+              "synthetic SF2 infers seqKey=35 for Ocym2 so note 46 sounds at -1501 cents (not +99)");
+      }
+      const auto itClamp = drumCents.find({0, 80});
+      check(itClamp != drumCents.end(), "synthetic SF2 drum zone {kit=0, note=80} exists");
+      if (itClamp != drumCents.end()) {
+        // Expected: 100 * (seqKey=30 - unityKey=90) = -6000 cents (overridingRootKey 140 clamped 127 + coarseTune -13).
+        check(itClamp->second == -6000,
+              "synthetic SF2 folds clamped overridingRootKey delta into coarseTune (-6000 cents)");
+      }
+    }
+    fs::remove(tmpMid);
+    fs::remove(tmpSf2);
+  }
+
+  // 2. Real FF7 PSF regressions: Bombing Mission 102a/102b + Fighting 110.
+#if defined(AKSEQ_FF7PSF_DIR) && defined(AKSEQ_SOURCE_DIR)
+  const fs::path jsonPath = fs::path(AKSEQ_SOURCE_DIR) / "library" / "banks" / "ff7.instruments.json";
+  for (const char* name : {"110 Fighting.minipsf", "102a Opening ~ Bombing Mission.minipsf", "102b Bombing Mission.minipsf"}) {
+    const fs::path minipsfPath = fs::path(AKSEQ_FF7PSF_DIR) / name;
+    if (!fs::exists(minipsfPath)) continue;
+    auto chain = akseq::psf::loadChain(minipsfPath);
+    if (!chain.ok()) continue;
+    auto flat = akseq::psf::flatten(chain.value);
+    if (!flat.ok()) continue;
+    auto decoded = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+    auto bankOpt = akseq::play::AkaoBank::find(flat.value.image);
+    if (!decoded.ok() || !bankOpt.has_value()) continue;
+    const auto& seq = decoded.value;
+    const auto& bank = *bankOpt;
+    InstrumentNames emptyNames;
+    auto model = modelFromBank(bank.articulations.size(), emptyNames);
+    {
+      std::ifstream in(jsonPath, std::ios::binary);
+      const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      std::string jsonErr;
+      loadInstrumentJson(jsonText, model, &jsonErr);
+    }
+
+    const fs::path diagMid = std::string("akseq_audit_") + name + ".mid";
+    const fs::path diagSf2 = std::string("akseq_audit_") + name + ".sf2";
+    check(exportMidi(diagMid.string(), seq, model, nullptr, nullptr),
+          std::string("exportMidi audit ") + name);
+    check(akseq::sf2::exportSf2(diagSf2.string(), bank, model, &seq, nullptr),
+          std::string("exportSf2 audit ") + name);
+
+    // Check per-track AND merged channel MIDI pitch bend hygiene.
+    {
+      std::ifstream in(diagMid, std::ios::binary);
+      const std::vector<std::uint8_t> b((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+      struct MergedEv {
+        std::uint32_t tick;
+        int rank;
+        std::size_t order;
+        std::uint8_t status, d1, d2;
+      };
+      std::vector<MergedEv> merged;
+      int stuckEndTracks = 0;
+      std::size_t pos = 14;
+      std::size_t seqOrder = 0;
+      while (pos + 8 <= b.size()) {
+        const std::uint32_t tlen = be32(b, pos + 4);
+        const std::size_t end = std::min(b.size(), pos + 8 + tlen);
+        std::size_t p = pos + 8;
+        std::uint8_t rs = 0;
+        std::uint32_t tick = 0;
+        int trkLastPb = 0;
+        while (p < end) {
+          std::uint32_t d = 0;
+          while (p < end) { std::uint8_t x = b[p++]; d = (d << 7) | (x & 0x7F); if (!(x & 0x80)) break; }
+          tick += d;
+          if (p >= end) break;
+          std::uint8_t st = b[p];
+          if (st < 0x80) st = rs;
+          else { ++p; if (st < 0xF0) rs = st; }
+          if (st == 0xFF) { ++p; std::uint32_t ln=0; while(p<end){std::uint8_t x=b[p++];ln=(ln<<7)|(x&0x7F);if(!(x&0x80))break;} p+=ln; }
+          else if (st == 0xF0 || st == 0xF7) { std::uint32_t ln=0; while(p<end){std::uint8_t x=b[p++];ln=(ln<<7)|(x&0x7F);if(!(x&0x80))break;} p+=ln; }
+          else if ((st & 0xF0) == 0xC0 || (st & 0xF0) == 0xD0) { ++p; }
+          else {
+            const std::uint8_t d1 = p < end ? b[p++] : 0;
+            const std::uint8_t d2 = p < end ? b[p++] : 0;
+            const std::uint8_t hi = st & 0xF0;
+            if (hi == 0xE0) {
+              trkLastPb = (static_cast<int>(d1) | (static_cast<int>(d2) << 7)) - 8192;
+              merged.push_back({tick, 2, seqOrder++, st, d1, d2});
+            } else if (hi == 0x90 && d2 > 0) {
+              merged.push_back({tick, 3, seqOrder++, st, d1, d2});
+            }
+          }
+        }
+        if (std::abs(trkLastPb) > 4096) ++stuckEndTracks;
+        pos = end;
+      }
+      std::sort(merged.begin(), merged.end(), [](const MergedEv& x, const MergedEv& y) {
+        if (x.tick != y.tick) return x.tick < y.tick;
+        if (x.rank != y.rank) return x.rank < y.rank;
+        return x.order < y.order;
+      });
+      int chPb[16] = {};
+      int extremePbAtNote = 0;
+      for (const auto& ev : merged) {
+        const std::uint8_t ch = ev.status & 0x0F;
+        if ((ev.status & 0xF0) == 0xE0) {
+          chPb[ch] = (static_cast<int>(ev.d1) | (static_cast<int>(ev.d2) << 7)) - 8192;
+        } else if ((ev.status & 0xF0) == 0x90 && ch != 9) {
+          // Static AKAO 0xD8 fine tuning is <= +/- 1 semitone (<= ~342 PB units at +/-24 semi range);
+          // anything larger than +/-3 semitones (~1024 PB units) at NoteOn indicates an un-reset 0xA4 slide!
+          if (std::abs(chPb[ch]) > 1024) ++extremePbAtNote;
+        }
+      }
+      std::printf("  MIDI AUDIT %s: stuckEndTracks=%d extremePbAtNote=%d\n",
+                  name, stuckEndTracks, extremePbAtNote);
+      check(stuckEndTracks == 0, std::string("No stuck pitch bend at end of track in ") + name);
+      check(extremePbAtNote == 0, std::string("No leaked 0xA4 pitch bend on NoteOn in ") + name);
+    }
+
+    // Check SF2 drum pitches match the sequence's played drum keys (not unityKey-naive 0 cents).
+    {
+      std::ifstream in(diagSf2, std::ios::binary);
+      const std::vector<std::uint8_t> sf2((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+      const auto drumCents = readDrumZoneCents(sf2);
+      const ExpandedTimeline expanded = buildExpandedTimeline(seq);
+      std::map<int, std::map<int, int>> countsByProg;
+      for (const auto& track : expanded.tracks) {
+        int activeProg = -1;
+        bool activeDrum = false;
+        int transposeSemis = 0;
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xA1 || e.opcode == 0xF2 || e.opcode == 0xF4) {
+            activeProg = e.opcode == 0xF4 ? static_cast<int>(e.raw[0]) : e.operand;
+            const auto* inst = model.instrumentForProgram(activeProg);
+            activeDrum = (inst != nullptr && inst->kind == InstrumentKind::Drum);
+          } else if (e.opcode == 0xED) {
+            activeDrum = false;
+          } else if (e.opcode == 0xC0) {
+            transposeSemis = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+          } else if (e.category == Category::Note && e.key >= 0 && activeDrum && activeProg >= 0) {
+            ++countsByProg[activeProg][e.key + transposeSemis];
+          }
+        }
+      }
+      std::map<int, int> noteCounts;
+      for (const auto& inst : model.instruments) {
+        if (inst.kind != InstrumentKind::Drum) continue;
+        const int note = model.drumNoteForProgram(inst.program);
+        if (note < 35 || note > 81) continue;
+        const int kitPreset = noteCounts[note]++;
+        const auto usedIt = countsByProg.find(inst.program);
+        if (usedIt == countsByProg.end()) continue;
+        int bestKey = 0, bestCount = -1;
+        for (const auto& [k, c] : usedIt->second) {
+          if (c > bestCount) { bestCount = c; bestKey = k; }
+        }
+        const std::size_t artIdx = !inst.samples.empty()
+            ? (static_cast<std::size_t>(inst.samples.front()) % bank.articulations.size())
+            : (bank.articulationForProgram(inst.program) % bank.articulations.size());
+        const auto& art = bank.articulations[artIdx];
+        const int drumUnity = art.drumUnityKey >= 0 ? art.drumUnityKey : bestKey;
+        const int expectedCents = (drumUnity - art.unityKey) * 100 + art.fineTuneCents;
+        const auto zIt = drumCents.find({kitPreset, note});
+        check(zIt != drumCents.end() && zIt->second == expectedCents,
+              std::string("SF2 drum pitch match for ") + name + " " + inst.name);
+      }
+    }
+
+    fs::remove(diagMid);
+    fs::remove(diagSf2);
+  }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -897,6 +1300,7 @@ int main() {
     testClampedKeyIsReported();
     testDrumInstrumentExportsToChannelTen();
     testFf7BattleThemeMidiAndSf2();
+    testMidiPitchBendAndPitchAudit();
   } catch (const std::exception& e) {
     std::printf("THREW std::exception: %s\n", e.what());
     return 2;

@@ -2055,10 +2055,103 @@ void testFf7BattleThemeItExport() {
 #endif
 }
 
+void testBombingMissionItAudit() {
+#if AKSEQ_IT_PARSER_READY && defined(AKSEQ_FF7PSF_DIR) && defined(AKSEQ_SOURCE_DIR)
+  namespace fs = std::filesystem;
+  const fs::path jsonPath = fs::path(AKSEQ_SOURCE_DIR) / "library" / "banks" / "ff7.instruments.json";
+  for (const char* fname : {"102a Opening ~ Bombing Mission.minipsf", "102b Bombing Mission.minipsf"}) {
+    const fs::path minipsfPath = fs::path(AKSEQ_FF7PSF_DIR) / fname;
+    if (!fs::exists(minipsfPath)) continue;
+    auto chain = akseq::psf::loadChain(minipsfPath);
+    auto flat = akseq::psf::flatten(chain.value);
+    auto decoded = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+    auto bankOpt = akseq::play::AkaoBank::find(flat.value.image);
+    if (!decoded.ok() || !bankOpt.has_value()) continue;
+    const auto& seq = decoded.value;
+    const auto& bank = *bankOpt;
+    akseq::config::InstrumentNames emptyNames;
+    auto model = akseq::config::modelFromBank(bank.articulations.size(), emptyNames);
+    {
+      std::ifstream in(jsonPath, std::ios::binary);
+      const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      std::string jsonErr;
+      akseq::config::loadInstrumentJson(jsonText, model, &jsonErr);
+    }
+    akseq::codec::it::ExportReport report;
+    auto bytes = akseq::codec::it::exportItFile(seq, bank, &model, nullptr, akseq::codec::it::WriteOptions{}, &report);
+    check(bytes.ok(), std::string("IT Bombing export ok: ") + fname);
+    if (!bytes.ok()) continue;
+    auto parsed = akseq::codec::it::readItFile(bytes.value);
+    check(parsed.ok(), std::string("IT Bombing parse ok: ") + fname);
+    if (!parsed.ok()) continue;
+    const auto& mod = parsed.value;
+    int speed = mod.header.initialSpeed;
+    int invalidScx = 0;
+    int invalidSdx = 0;
+    int danglingLooped = 0;
+    std::vector<int> chStartRow(64, -1);
+    std::vector<int> chIns(64, 0);
+    std::vector<int> chNote(64, -1);
+    int absRow = 0;
+    for (int oi = 0; oi < static_cast<int>(mod.orders.size()); ++oi) {
+      const int pi = mod.orders[oi];
+      if (pi >= static_cast<int>(mod.patterns.size())) continue;
+      const auto& pat = mod.patterns[static_cast<std::size_t>(pi)];
+      for (int r = 0; r < pat.rows; ++r) {
+        for (int ch = 0; ch < pat.channels; ++ch) {
+          const auto& c = pat.cell(r, ch);
+          if (c.effect == 1) speed = c.param > 0 ? c.param : speed;
+          if (c.effect == 19) {
+            const int sub = c.param >> 4;
+            const int val = c.param & 0x0F;
+            if (sub == 12 && val >= speed) ++invalidScx;
+            if (sub == 13 && val >= speed) ++invalidSdx;
+          }
+          const bool isGlide = (c.effect == 7) || (c.volume >= 193 && c.volume <= 202);
+          const bool isScx = (c.effect == 19 && (c.param >> 4) == 12 && (c.param & 0x0F) < speed);
+          const bool isOffOrCut = (c.note == 254 || c.note == 255 || isScx);
+          if ((c.note < 120 && !isGlide) || isOffOrCut) {
+            if (chStartRow[ch] >= 0) {
+              const int gap = absRow - chStartRow[ch];
+              const int insIdx = chIns[ch] - 1;
+              if (insIdx >= 0 && insIdx < static_cast<int>(mod.instruments.size())) {
+                const auto& inst = mod.instruments[static_cast<std::size_t>(insIdx)];
+                const int smpNum = inst.keyboardSample[static_cast<std::size_t>(chNote[ch])] - 1;
+                const bool smpLooped = smpNum >= 0 && smpNum < static_cast<int>(mod.samples.size()) &&
+                                       mod.samples[static_cast<std::size_t>(smpNum)].looped;
+                const bool envSelfEnds = inst.volumeEnvelope.enabled && !inst.volumeEnvelope.sustainEnabled &&
+                                         inst.volumeEnvelope.pointCount > 0 &&
+                                         inst.volumeEnvelope.points[static_cast<std::size_t>(inst.volumeEnvelope.pointCount - 1)].value == 0;
+                if (smpLooped && !envSelfEnds && !isOffOrCut && gap > 24) ++danglingLooped;
+              }
+            }
+            if (c.note < 120 && !isGlide) {
+              chStartRow[ch] = absRow;
+              if (c.instrument > 0) chIns[ch] = c.instrument;
+              chNote[ch] = c.note;
+            } else {
+              chStartRow[ch] = -1;
+            }
+          }
+        }
+        ++absRow;
+      }
+    }
+    check(invalidScx == 0, std::string("IT no SCx >= speed in ") + fname);
+    check(invalidSdx == 0, std::string("IT no SDx >= speed in ") + fname);
+    check(danglingLooped == 0, std::string("IT no unclosed looped notes in ") + fname);
+    std::printf("  IT AUDIT %s: pats=%d speed=%d tickScale=%d notes=%zu invalidSCx=%d invalidSDx=%d danglingLooped=%d\n",
+                fname, report.patternCount, mod.header.initialSpeed, report.tickScale,
+                report.noteCells, invalidScx, invalidSdx, danglingLooped);
+  }
+#endif
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
   testFf7BattleThemeItExport();
+  testBombingMissionItAudit();
   testQRetriggerImportMinimal();
   testDrumKitNotesUseTheKitRecords();
   testTiedNoteUnderVolumeSlideKeepsItsLength();

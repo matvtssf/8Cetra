@@ -178,12 +178,14 @@ struct Theme;
                               const akseq::edit::NoteVelocities* velocities,
                               QString* error);
 
-// Export a SoundFont 2 file built from `bank` and `model`.
+// Export a SoundFont 2 file built from `bank` and `model` (with optional `sequence` to infer
+// drum root keys when the bank omits explicit drum unity keys).
 [[nodiscard]] bool exportSf2(QWidget* parent,
                              const akseq::play::AkaoBank& bank,
                              const akseq::config::InstrumentModel& model,
                              const QString& suggestedName,
-                             QString* error);
+                             QString* error,
+                             const akseq::codec::akao::Sequence* sequence = nullptr);
 
 // The live render state a WAV export has to match.
 //

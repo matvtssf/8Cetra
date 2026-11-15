@@ -8,6 +8,7 @@
 #ifndef AKSEQ_SF2_SF2_EXPORT_H
 #define AKSEQ_SF2_SF2_EXPORT_H
 
+#include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/play/akao_bank.h"
 
@@ -20,6 +21,14 @@ namespace akseq::sf2 {
 bool exportSf2(const std::string& path,
                const play::AkaoBank& bank,
                const config::InstrumentModel& model,
+               std::string* error = nullptr);
+
+// Overload that also reads sequence note occurrences to infer drum root keys when the bank
+// itself stores no explicit drum unity key (e.g. PS1 FF7 AKAO drum programs).
+bool exportSf2(const std::string& path,
+               const play::AkaoBank& bank,
+               const config::InstrumentModel& model,
+               const codec::akao::Sequence* sequence,
                std::string* error = nullptr);
 
 }  // namespace akseq::sf2

@@ -5,6 +5,7 @@
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/play/psx_envelope_law.h"
+#include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
 #include <cmath>
@@ -181,9 +182,12 @@ void appendEnvelopeGenerators(std::vector<std::pair<std::uint16_t, std::uint16_t
 void appendTuningGenerators(std::vector<std::pair<std::uint16_t, std::uint16_t>>& gens,
                             int rootKey, int totalFineTuneCents) {
   const int clampedRoot = std::clamp(rootKey, 0, 127);
+  // If rootKey had to be clamped into 0..127, fold the missing semitones into coarseTune so the
+  // sounding pitch at any played key stays exact.
+  const int adjustedCents = totalFineTuneCents + (clampedRoot - rootKey) * 100;
   gens.emplace_back(std::uint16_t{58}, static_cast<std::uint16_t>(clampedRoot));  // overridingRootKey
-  int coarse = totalFineTuneCents / 100;
-  int fine = totalFineTuneCents % 100;
+  int coarse = adjustedCents / 100;
+  int fine = adjustedCents % 100;
   if (fine > 50) {
     fine -= 100;
     ++coarse;
@@ -197,11 +201,66 @@ void appendTuningGenerators(std::vector<std::pair<std::uint16_t, std::uint16_t>>
   gens.emplace_back(std::uint16_t{52}, static_cast<std::uint16_t>(static_cast<std::int16_t>(fine)));  // fineTune
 }
 
+// PS1 AKAO banks often store only `unityKey` per articulation with `drumUnityKey == -1`, while
+// each sequence plays drum programs at specific AKAO keys (sometimes octaves below `unityKey`).
+// Recover the weighted mode played key per drum program so SF2 kit pieces match sequence pitch.
+std::map<int, int> inferDrumKeysFromSequence(const codec::akao::Sequence* sequence,
+                                             const config::InstrumentModel& model) {
+  std::map<int, int> modeByProgram;
+  if (sequence == nullptr) return modeByProgram;
+
+  const play::ExpandedTimeline expanded = play::buildExpandedTimeline(*sequence);
+  std::map<int, std::map<int, int>> countsByProgram;
+  for (const auto& track : expanded.tracks) {
+    int activeProg = -1;
+    bool activeDrum = false;
+    int transposeSemis = 0;
+    for (const auto& e : track.events) {
+      if (e.opcode == 0xA1 || e.opcode == 0xF2 || e.opcode == 0xF4) {
+        activeProg = e.opcode == 0xF4 ? static_cast<int>(e.raw[0]) : e.operand;
+        const auto* inst = model.instrumentForProgram(activeProg);
+        activeDrum = (inst != nullptr && inst->kind == config::InstrumentKind::Drum);
+      } else if (e.opcode == 0xED) {
+        activeDrum = false;
+      } else if (e.opcode == 0xC0) {
+        transposeSemis = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      } else if (e.category == codec::akao::Category::Note && e.key >= 0 &&
+                 activeDrum && activeProg >= 0) {
+        const int effectiveKey = e.key + transposeSemis;
+        ++countsByProgram[activeProg][effectiveKey];
+      }
+    }
+  }
+
+  for (const auto& [prog, counts] : countsByProgram) {
+    int bestKey = 0;
+    int bestCount = -1;
+    for (const auto& [key, count] : counts) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestKey = key;
+      }
+    }
+    if (bestCount > 0) {
+      modeByProgram[prog] = bestKey;
+    }
+  }
+  return modeByProgram;
+}
+
 }  // namespace
 
 bool exportSf2(const std::string& path,
                const play::AkaoBank& bank,
                const config::InstrumentModel& model,
+               std::string* error) {
+  return exportSf2(path, bank, model, nullptr, error);
+}
+
+bool exportSf2(const std::string& path,
+               const play::AkaoBank& bank,
+               const config::InstrumentModel& model,
+               const codec::akao::Sequence* sequence,
                std::string* error) {
   if (bank.empty()) {
     if (error) *error = "Cannot export SF2: bank is empty";
@@ -353,6 +412,7 @@ bool exportSf2(const std::string& path,
     };
     std::vector<DrumZoneEntry> drumZones;
     std::map<int, int> drumNoteOccurrences;
+    const std::map<int, int> inferredDrumKeys = inferDrumKeysFromSequence(sequence, model);
     for (const config::Instrument& instrument : model.instruments) {
       if (instrument.kind != config::InstrumentKind::Drum) continue;
       const std::size_t sampleIndex =
@@ -365,7 +425,13 @@ bool exportSf2(const std::string& path,
       const std::uint16_t index = static_cast<std::uint16_t>(ibagCount);
       const auto& s = samples[sampleIndex];
       const auto& art = bank.articulations[sampleIndex];
-      const int rootKey = art.drumUnityKey >= 0 ? note + (s.unityKey - art.drumUnityKey) : note;
+      int drumUnity = art.drumUnityKey;
+      if (drumUnity < 0) {
+        if (const auto it = inferredDrumKeys.find(instrument.program); it != inferredDrumKeys.end()) {
+          drumUnity = it->second;
+        }
+      }
+      const int rootKey = drumUnity >= 0 ? note + (s.unityKey - drumUnity) : note;
       emitInstrumentZone(instrument.name, sampleIndex, rootKey, s.fineTuneCents, s.loopRepeat);
       drumZones.push_back(DrumZoneEntry{note, kitPreset, index});
     }

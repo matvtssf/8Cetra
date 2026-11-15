@@ -8630,7 +8630,7 @@ void MainWindow::onExportMidiSf2() {
   QString sf2Error;
   reportIoResult(this, statusBar(),
                  akseq::ui::exportSf2(this, *playback_.bank(), instrumentModel_,
-                                      stem + QStringLiteral(".sf2"), &sf2Error),
+                                      stem + QStringLiteral(".sf2"), &sf2Error, &seq_),
                  sf2Error, uiText("io.sf2.export"));
 }
 
@@ -15461,6 +15461,11 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
   akseq::play::GcDspEngineConfig config;
   config.sampleRate = sampleRate;
   config.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
+  // The pane may describe the PREVIEW while it sounds: its samples are this material's PCM, not the loaded song's.
+  previewAramBytes_ = 0;
+  for (const auto& sample : material->samples) {
+    previewAramBytes_ += static_cast<long long>(sample.pcm.size()) * 2;
+  }
   config.material = std::move(material);
   // STREAMED AUDIO IS PRE-MIXED: its own reverb is already in the samples, so the preview's AUX bus is off for
   // streams (the user heard our echo on them). Sequence previews keep the engine's room/delay.
@@ -32494,7 +32499,13 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   //    force and refuses a `Future` row, so the resolved target and the fallback are one answer here; the id
   //    travels with the number so the chip label cannot be read from a second, differently-resolved driver.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
-  figures.outputDriverId = driver.id;
+  // A PREVIEW'S HARDWARE, NOT THE DORMANT SESSION'S: while a preview sounds, the VU strip is dressed for the
+  // preview target, so the ARAM pane must name the same machine (the user: "why is the VU Meter saying
+  // Gamecube/ Wii games are using the PS1 SPU ARAM"). Without this the pane kept the loaded session's PS1
+  // target while the GC DSP preview played.
+  const bool previewing = previewPlaying_ && !previewTargetDriverId_.empty();
+  const std::string targetId = previewing ? previewTargetDriverId_ : std::string(driver.id);
+  figures.outputDriverId = targetId;
   // THE LIMIT IS THE PLAYBACK UNIT'S SAMPLE MEMORY (docs/189 D189-5/D189-6, 2026-11-13). The selected output
   // driver DECLARES an engine; while that engine's renderer is not built the session runs the PS1 SPU fallback,
   // and the ceiling that actually constrains the resident samples is the RUNNING engine's. Reading the target
@@ -32503,30 +32514,37 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   // exported to ff9 plays, and budgets, on the ff9 engine. 0 means "no fixed ceiling"; the ARAM meters already
   // render that as an empty trough (AramMeter's documented zero-limit state) rather than as "0 KiB free".
   {
-    const akseq::config::RunningPlayback playback = runningPlaybackForSession(
-        akseq::config::playbackProfileForDriver(std::string(driver.id)));
+    const akseq::config::RunningPlayback playback =
+        runningPlaybackForSession(akseq::config::playbackProfileForDriver(targetId));
     figures.limit = static_cast<long long>(playback.running.sampleBytes);
     figures.playbackEngine = std::string(playback.running.engineLabel);
     figures.playbackDeclaredEngine = std::string(playback.declared.engineLabel);
     figures.playbackFallback = playback.fallback;
   }
-  // 2. THE SAMPLES THE LOADED SONG USES, resolved live through the driver's own table.
-  aramFillSamples(figures);
-  // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.
-  figures.opcodes = static_cast<long long>(seq_.size);
-  figures.echo = static_cast<long long>(
-      akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
-  // THE ENGINE'S OWN ARAM WHEN IT IS THE RUNNING UNIT (docs/189 P3c-3 part 3): the parts are the BRR bytes of the
-  // snapshot's resolved DIR rows and the S-DSP echo delay line the plan asked for - the numbers the engine actually
-  // occupies, not a PS1 SPU reverb buffer's. The driver-runtime row stays 0 (nothing has measured it).
-  if (playback_.sdspRendererActive()) {
-    const Playback::SdspAramUsage usage = playback_.sdspAramUsage();
-    if (usage.dirSamples > 0) {
-      figures.samples = static_cast<long long>(usage.brrBytes);
-      figures.libraryBytes = static_cast<long long>(usage.brrBytes);
-      figures.echo = static_cast<long long>(usage.echoBytes);
-      figures.songArticulations = static_cast<int>(usage.dirSamples);
-      figures.bankArticulations = static_cast<int>(usage.dirSamples);
+  if (previewing) {
+    // THE PREVIEW'S OWN MATERIAL, not the loaded song's: the samples row is the preview's PCM, and the dormant
+    // song's sequence/echo are not part of what is sounding.
+    figures.samples = previewAramBytes_;
+    figures.libraryBytes = previewAramBytes_;
+  } else {
+    // 2. THE SAMPLES THE LOADED SONG USES, resolved live through the driver's own table.
+    aramFillSamples(figures);
+    // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.
+    figures.opcodes = static_cast<long long>(seq_.size);
+    figures.echo = static_cast<long long>(
+        akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
+    // THE ENGINE'S OWN ARAM WHEN IT IS THE RUNNING UNIT (docs/189 P3c-3 part 3): the parts are the BRR bytes of the
+    // snapshot's resolved DIR rows and the S-DSP echo delay line the plan asked for - the numbers the engine actually
+    // occupies, not a PS1 SPU reverb buffer's. The driver-runtime row stays 0 (nothing has measured it).
+    if (playback_.sdspRendererActive()) {
+      const Playback::SdspAramUsage usage = playback_.sdspAramUsage();
+      if (usage.dirSamples > 0) {
+        figures.samples = static_cast<long long>(usage.brrBytes);
+        figures.libraryBytes = static_cast<long long>(usage.brrBytes);
+        figures.echo = static_cast<long long>(usage.echoBytes);
+        figures.songArticulations = static_cast<int>(usage.dirSamples);
+        figures.bankArticulations = static_cast<int>(usage.dirSamples);
+      }
     }
   }
   // `driverRuntime` is zero until something measures it — an estimated member of the sum, not a number invented

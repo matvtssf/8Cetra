@@ -12,6 +12,7 @@
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/nes_apu_renderer.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/bank_pcm_material.h"
 #include "akseq/play/software_mixer_renderer.h"
 #include "akseq/play/spu2_renderer.h"
 #include "akseq/hub/source_byte_projection.h"
@@ -735,6 +736,38 @@ int main() {
               ? "decayed"
               : ("flat(" + std::to_string(early) + "/" + std::to_string(late) + ")"),
           "decayed");
+  }
+
+  // ---- buildBankPcmMaterial: stop at each sample's own ADPCM loopEnd / next articulation boundary
+  {
+    akseq::play::AkaoBank bank;
+    bank.spuDest = 0x1000;
+    // Two concatenated samples in one SPU buffer:
+    //   Sample 0 (2 blocks = 32 bytes): one-shot (`flags & 0x01` on block 1, no loopRepeat)
+    //   Sample 1 (2 blocks = 32 bytes): looped (`flags & 0x04` on block 0, `0x03` loopEnd+loopRepeat on block 1)
+    bank.samples.assign(64, 0);
+    bank.samples[16 + 1] = 0x01;  // Sample 0 block 1: loopEnd, no repeat
+    bank.samples[32 + 1] = 0x04;  // Sample 1 block 0: loopStart
+    bank.samples[48 + 1] = 0x03;  // Sample 1 block 1: loopEnd | loopRepeat
+
+    akseq::play::AkaoArticulation a0;
+    a0.spuStart = 0x1000;
+    a0.spuLoop = 0x1000;
+    akseq::play::AkaoArticulation a1;
+    a1.spuStart = 0x1020;
+    a1.spuLoop = 0x1020;
+    bank.articulations.push_back(a0);
+    bank.articulations.push_back(a1);
+
+    const akseq::play::BankPcmMaterial material = akseq::play::buildBankPcmMaterial(bank);
+    check("bank_pcm_material: decodes both samples", std::to_string(material.decodedSamples), "2");
+    check("bank_pcm_material: sample 0 stops at its end block (56 samples, not entire bank)",
+          std::to_string(material.pcm[0].size()), "56");
+    check("bank_pcm_material: sample 0 does not inherit sample 1's loop flag",
+          material.sources[0].looped ? "looped" : "one-shot", "one-shot");
+    check("bank_pcm_material: sample 1 decodes 56 samples and preserves loop",
+          std::to_string(material.pcm[1].size()) + "/" + (material.sources[1].looped ? "looped" : "one-shot"),
+          "56/looped");
   }
 
   std::printf("\n----------------------------------------\n");

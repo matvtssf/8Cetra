@@ -7,6 +7,7 @@
 #include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -101,8 +102,10 @@ struct RawMidiEvent {
 // the user's "we really do need to support bank numbers and drum note numbers if they are to play
 // in an assigned drum kit".
 struct ChannelPlan {
-  std::vector<std::uint8_t> melodicChannel;  // per sequence track, 0..8, 10..15
+  std::vector<std::uint8_t> melodicChannel;  // per sequence track, 0..8, 10..15 (or kMidiDrumChannel if no melodic notes)
   std::vector<bool> hasAnyDrum;
+  std::vector<bool> hasAnyMelodic;
+  std::vector<bool> channelShared;
   std::size_t drumTrackCount = 0;
 };
 
@@ -131,7 +134,7 @@ ChannelPlan planChannels(const play::ExpandedTimeline& expanded,
   plan.melodicChannel.assign(n, 0);
   plan.hasAnyDrum.assign(n, false);
 
-  std::vector<bool> hasAnyMelodic(n, false);
+  plan.hasAnyMelodic.assign(n, false);
   for (std::size_t t = 0; t < n; ++t) {
     bool currentlyDrum = false;
     for (const auto& e : expanded.tracks[t].events) {
@@ -143,22 +146,29 @@ ChannelPlan planChannels(const play::ExpandedTimeline& expanded,
         if (currentlyDrum) {
           plan.hasAnyDrum[t] = true;
         } else {
-          hasAnyMelodic[t] = true;
+          plan.hasAnyMelodic[t] = true;
         }
       }
     }
     if (plan.hasAnyDrum[t]) ++plan.drumTrackCount;
   }
 
+  std::array<int, 16> channelUsers{};
   std::uint8_t next = 0;
   for (std::size_t t = 0; t < n; ++t) {
-    if (!hasAnyMelodic[t] && plan.hasAnyDrum[t]) {
+    if (!plan.hasAnyMelodic[t]) {
       plan.melodicChannel[t] = kMidiDrumChannel;
       continue;
     }
     if (next == kMidiDrumChannel) ++next;
     plan.melodicChannel[t] = next;
+    ++channelUsers[next];
     if (next < 15) ++next;
+  }
+  plan.channelShared.assign(n, false);
+  for (std::size_t t = 0; t < n; ++t) {
+    const std::uint8_t ch = plan.melodicChannel[t];
+    plan.channelShared[t] = (ch != kMidiDrumChannel && channelUsers[ch] > 1);
   }
   return plan;
 }
@@ -282,6 +292,7 @@ bool exportMidi(const std::string& path,
     std::vector<std::uint8_t> trackBytes;
     const std::uint8_t melodicCh =
         t < channels.melodicChannel.size() ? channels.melodicChannel[t] : static_cast<std::uint8_t>(t % 16);
+    const bool channelShared = t < channels.channelShared.size() ? channels.channelShared[t] : false;
     const bool singleDrumTrack = (channels.drumTrackCount == 1);
 
     std::vector<RawMidiEvent> rawEvents;
@@ -321,6 +332,7 @@ bool exportMidi(const std::string& path,
     double pitchSlideSixteenths = 0.0;
     bool rpnBendRangeEmitted = false;
     bool pitchBendDirty = false;
+    std::int32_t lastTrackPbTick = -1;
 
     auto ensurePitchBendRange = [&]() {
       if (rpnBendRangeEmitted || melodicCh == kMidiDrumChannel) return;
@@ -329,6 +341,13 @@ bool exportMidi(const std::string& path,
       pushCC(rawEvents, 0, melodicCh, 100, 0);
       pushCC(rawEvents, 0, melodicCh, 6, static_cast<int>(kPitchBendRangeSemitones));
       pushCC(rawEvents, 0, melodicCh, 38, 0);
+    };
+
+    auto emitTrackPitchBend = [&](std::int32_t tick, std::uint8_t ch, double sixteenths) {
+      if (ch == kMidiDrumChannel) return;
+      ensurePitchBendRange();
+      pushPitchBend(rawEvents, tick, ch, sixteenths);
+      lastTrackPbTick = tick;
     };
 
     auto activeCcChannel = [&]() -> int {
@@ -351,13 +370,13 @@ bool exportMidi(const std::string& path,
           vel = std::clamp((vel * level) / 127, 1, 127);
         }
 
-        if (!drum && pitchBendDirty) {
-          // Reset transient 0xA4 pitch slide on the next note while preserving track transpose/tuning.
-          pitchSlideSixteenths = 0.0;
-          ensurePitchBendRange();
-          pushPitchBend(rawEvents, e.tick, noteCh, transposeFracSixteenths + tuningSixteenths);
-          pitchBendDirty = false;
+        // Reset transient 0xA4 pitch slide on every note-on (matching player.cpp).
+        pitchSlideSixteenths = 0.0;
+        if (!drum && noteCh != kMidiDrumChannel &&
+            (pitchBendDirty || (channelShared && lastTrackPbTick != e.tick))) {
+          emitTrackPitchBend(e.tick, noteCh, transposeFracSixteenths + tuningSixteenths);
         }
+        pitchBendDirty = false;
 
         const int rawKey = drum ? model.drumNoteForProgram(activeDrumProgram)
                                 : (e.key + transposeSemis);
@@ -397,6 +416,18 @@ bool exportMidi(const std::string& path,
           const bool rowIsDrum = row != nullptr && row->kind == config::InstrumentKind::Drum;
 
           if (rowIsDrum) {
+            if (activeDrumProgram < 0 && melodicCh != kMidiDrumChannel) {
+              pitchSlideSixteenths = 0.0;
+              if (pitchBendDirty || channelShared) {
+                emitTrackPitchBend(e.tick, melodicCh,
+                                   channelShared ? 0.0 : (transposeFracSixteenths + tuningSixteenths));
+                pitchBendDirty = false;
+              }
+              if (channelShared && currentMelodicBank != 0) {
+                pushCC(rawEvents, e.tick, melodicCh, 0, 0);
+                currentMelodicBank = 0;
+              }
+            }
             activeDrumProgram = prog;
             const int kitPreset = computeDrumKitPreset(model, prog);
             if (kitPreset != lastDrumKitPreset) {
@@ -424,7 +455,7 @@ bool exportMidi(const std::string& path,
               gmBank = std::clamp(s->generalMidiBank, 0, 127);
             }
             if (melodicCh != kMidiDrumChannel) {
-              if (gmBank != currentMelodicBank) {
+              if (gmBank != currentMelodicBank || channelShared) {
                 pushCC(rawEvents, e.tick, melodicCh, 0, gmBank);
                 currentMelodicBank = gmBank;
               }
@@ -438,6 +469,8 @@ bool exportMidi(const std::string& path,
           }
         } else if (e.opcode == 0xED) {
           activeDrumProgram = -1;
+          pitchSlideSixteenths = 0.0;
+          pitchBendDirty = false;
         } else if (e.opcode == 0xA3) {
           trackVol = std::clamp<int>(e.operand, 0, 127);
           if (const int ch = activeCcChannel(); ch >= 0) {
@@ -522,21 +555,21 @@ bool exportMidi(const std::string& path,
           transposeSemis = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
           transposeFracSixteenths =
               e.operandBytes >= 2 ? static_cast<double>(e.raw[1] & 0x0F) : 0.0;
-          if (melodicCh != kMidiDrumChannel && (transposeFracSixteenths != 0.0 || rpnBendRangeEmitted)) {
-            ensurePitchBendRange();
-            pushPitchBend(rawEvents, e.tick, melodicCh,
-                          pitchSlideSixteenths + transposeFracSixteenths + tuningSixteenths);
+          pitchSlideSixteenths = 0.0;
+          pitchBendDirty = false;
+          if (activeDrumProgram < 0 && melodicCh != kMidiDrumChannel &&
+              (transposeFracSixteenths != 0.0 || rpnBendRangeEmitted || channelShared)) {
+            emitTrackPitchBend(e.tick, melodicCh, transposeFracSixteenths + tuningSixteenths);
           }
         } else if (e.opcode == 0xD8) {
           const int raw = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
           tuningSixteenths = (static_cast<double>(raw) / 128.0) * 12.0 * 16.0;
-          if (melodicCh != kMidiDrumChannel) {
-            ensurePitchBendRange();
-            pushPitchBend(rawEvents, e.tick, melodicCh,
-                          pitchSlideSixteenths + transposeFracSixteenths + tuningSixteenths);
+          if (activeDrumProgram < 0 && melodicCh != kMidiDrumChannel) {
+            emitTrackPitchBend(e.tick, melodicCh,
+                               pitchSlideSixteenths + transposeFracSixteenths + tuningSixteenths);
           }
         } else if (e.opcode == 0xA4) {
-          if (melodicCh != kMidiDrumChannel) {
+          if (activeDrumProgram < 0 && melodicCh != kMidiDrumChannel) {
             const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
             const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
             const double start = pitchSlideSixteenths;
@@ -547,12 +580,24 @@ bool exportMidi(const std::string& path,
               const double val = start + (target - start) * static_cast<double>(s) / static_cast<double>(steps);
               const std::int32_t tick = e.tick + (length * s) / steps;
               pushPitchBend(rawEvents, tick, melodicCh, val + transposeFracSixteenths + tuningSixteenths);
+              lastTrackPbTick = tick;
             }
             pitchSlideSixteenths = target;
             pitchBendDirty = true;
           }
         }
       }
+    }
+
+    if (pitchBendDirty && melodicCh != kMidiDrumChannel) {
+      std::int32_t endResetTick = 0;
+      for (const auto& ev : rawEvents) {
+        if (ev.tick > endResetTick) endResetTick = ev.tick;
+      }
+      emitTrackPitchBend(endResetTick, melodicCh,
+                         channelShared ? 0.0 : (transposeFracSixteenths + tuningSixteenths));
+      pitchBendDirty = false;
+      pitchSlideSixteenths = 0.0;
     }
 
     std::stable_sort(rawEvents.begin(), rawEvents.end(), [](const RawMidiEvent& a, const RawMidiEvent& b) {

@@ -389,8 +389,11 @@ struct Timing {
     return tick <= 0 ? 0 : static_cast<int>(static_cast<std::int64_t>(tick) % rowTicks);
   }
   // The sub-row distance in IT ticks (the SDx/SCx operand), 0 when the tick is on the row.
+  // One IT tick lasts `tickScale` model ticks, so a model-tick remainder converts to IT ticks by dividing
+  // (`0 <= delay < speed`).
   [[nodiscard]] int subRowDelayFor(std::int32_t tick) const noexcept {
-    return remFor(tick) * tickScale;
+    const int scale = tickScale > 0 ? tickScale : 1;
+    return remFor(tick) / scale;
   }
   [[nodiscard]] int errorFor(std::int32_t tick) const noexcept {
     if (tick < 0) return 0;
@@ -761,7 +764,8 @@ class SongBuilder {
         std::size_t j = i + 1;
         if (j < hits.size() && hits[j].key == hits[i].key && !hits[i].slurred && !hits[j].slurred) {
           const std::int32_t interval = hits[j].tick - hits[i].tick;
-          if (interval >= 1 && interval * tickScale <= 15) {
+          const int scale = tickScale > 0 ? tickScale : 1;
+          if (interval >= scale && (interval % scale) == 0 && (interval / scale) <= 15) {
             while (j < hits.size() && hits[j].key == hits[i].key && !hits[j].slurred &&
                    hits[j].tick - hits[j - 1].tick == interval &&
                    hits[j - 1].endTick >= hits[j].tick) {
@@ -796,7 +800,7 @@ class SongBuilder {
         // EXACTLY one row span: the per-row re-arm locks the re-keys to the row grid, so an
         // interval that only fits inside the span still re-keys every rowTicks, not every interval
         // (measured: Q03 at A6 re-keyed every 6 ticks). Only an exact match reproduces the roll.
-        if (static_cast<std::int64_t>(run.interval) * tickScale != rowTicks) continue;
+        if (static_cast<std::int64_t>(run.interval) != rowTicks) continue;
         const std::int64_t headRow = run.firstTick / rowTicks;
         std::vector<std::int32_t>& ticks = gridTicksByTrack[run.track];
         for (int k = 1; k < run.members; ++k) {
@@ -809,8 +813,10 @@ class SongBuilder {
     };
     const auto placesExactly = [&](int choice) {
       const std::int64_t rowTicks = static_cast<std::int64_t>(choice) * tickScale;
+      const int scale = tickScale > 0 ? tickScale : 1;
       for (const std::int32_t tick : placementTicks) {
-        if ((static_cast<std::int64_t>(tick) % rowTicks) * tickScale > 15) return false;
+        const int delay = static_cast<int>(static_cast<std::int64_t>(tick) % rowTicks) / scale;
+        if (delay > 15 || delay >= choice) return false;
       }
       applyRunExemptions(rowTicks);
       for (const auto& ticks : gridTicksByTrack) {
@@ -1720,11 +1726,13 @@ class SongBuilder {
       }
       if (members.size() < static_cast<std::size_t>(run.members)) continue;
       if (members.front()->tick % timing_.rowTicks != 0) continue;  // off-grid head: keep the hits
-      const int y = run.interval * timing_.tickScale;
+      const int scale = timing_.tickScale > 0 ? timing_.tickScale : 1;
       // THE INTERVAL MUST BE EXACTLY ONE ROW SPAN: the per-row Q re-arm locks the re-keys to the row
       // grid (measured: Q03 at A2 re-keyed nothing, Q03 at A6 re-keyed every 6 ticks, not 3), so only an
       // exact match reproduces the roll's ticks. Anything else stays as written notes.
-      if (y != timing_.rowTicks) continue;
+      if (run.interval != timing_.rowTicks || (run.interval % scale) != 0) continue;
+      const int y = run.interval / scale;
+      if (y < 1 || y > 15) continue;
       // THE HEAD'S COLUMN, BY FORCE. The density law exempted the members on the promise that Q encodes
       // them; a head whose effect column carries something else (a pan cell, usually) must take the
       // column anyway — bailing here left the exempted members as written notes and the row collisions
@@ -1825,11 +1833,14 @@ class SongBuilder {
         const int endRow = rowForPlacement(note.endTick);
         const int floorRow = timing_.rowFloorFor(note.endTick);
         const int endDelay = timing_.subRowDelayFor(note.endTick);
-        if (endRow >= timing_.totalRows) continue;
+        const bool validSubDelay = (endDelay > 0 && endDelay < timing_.speed && endDelay <= 15);
         if (releases) {
           // `===` on the end's rounded row: the envelope leaves its sustain loop and releases.
-          if (endRow <= note.row) continue;
-          Cell& cell = grid_[cellIndex(note.track, endRow)];
+          // If the rounded end landed on the onset row itself, place `===` on the next free row rather than
+          // dropping the release and sustaining forever.
+          const int relRow = endRow > note.row ? endRow : (note.row + 1);
+          if (relRow >= timing_.totalRows) continue;
+          Cell& cell = grid_[cellIndex(note.track, relRow)];
           if (cell.note != kNone) continue;  // the next note's attack ends it
           cell.note = static_cast<std::int16_t>(kNoteOff);
           ++tally_.noteOffs;
@@ -1837,16 +1848,18 @@ class SongBuilder {
         }
         // THE CUT. A lost cut is a note that plays forever (the user: "the note cut commands should
         // override other effects").
-        if (endDelay == 0 || (endDelay > 15 && endRow > note.row)) {
-          // On the grid (or beyond SCx's reach): `^^^` in the note column needs no effect column at all.
-          if (endRow <= note.row) continue;
-          Cell& cell = grid_[cellIndex(note.track, endRow)];
-          if (cell.note != kNone) continue;
-          cell.note = static_cast<std::int16_t>(kNoteCut);
-          ++tally_.noteOffs;
-          ++tally_.cuts;
-          continue;
+        if (endDelay == 0 || !validSubDelay) {
+          if (endRow > note.row && endRow < timing_.totalRows) {
+            Cell& cell = grid_[cellIndex(note.track, endRow)];
+            if (cell.note != kNone) continue;
+            cell.note = static_cast<std::int16_t>(kNoteCut);
+            ++tally_.noteOffs;
+            ++tally_.cuts;
+            continue;
+          }
+          // Sub-tick or sub-row cut falling on note.row: fall through to short variant / next row.
         }
+        if (endRow >= timing_.totalRows && floorRow >= timing_.totalRows) continue;
         // A SUB-ROW END. SCx where the end row's effect column is free. Where it is not — or where the
         // note ends inside its OWN row and that row's column carries something else — the user's own
         // tracking technique (2026-11-07, their ff7ds_mako.it's `synthbass2`: (64,0),(64,1),(1,2)): a
@@ -1854,8 +1867,9 @@ class SongBuilder {
         // stops by itself and the row keeps its command (a pan sweep, an LFO re-set). Measured on Mako
         // Reactor's KBass: 2-tick plucks every row under a per-row pan fade — the old code mistook the
         // note's own cell for "the next note" and placed no cut at all, so every pluck rang to the next.
-        Cell& endCell = grid_[cellIndex(note.track, floorRow)];
-        const bool ownRow = floorRow == note.row;
+        const int clampedFloorRow = std::min(floorRow, timing_.totalRows - 1);
+        Cell& endCell = grid_[cellIndex(note.track, clampedFloorRow)];
+        const bool ownRow = clampedFloorRow == note.row;
         const bool ownOnsetDelay = ownRow &&
                                    endCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
                                    (endCell.param >> 4) == kSpecialNoteDelay;
@@ -1869,7 +1883,7 @@ class SongBuilder {
           if (nextDelay <= endDelay) continue;
         }
         const bool columnFree = endCell.effect == kNone || ownOnsetDelay;
-        if (!nextNoteHere && columnFree && endDelay <= 15) {
+        if (!nextNoteHere && columnFree && validSubDelay) {
           endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
           endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
           ++tally_.noteOffs;
@@ -1891,13 +1905,20 @@ class SongBuilder {
         }
         // No variant available (the instrument ceiling, or a glide target with no instrument column):
         // the cut takes the column by force rather than let the note ring.
-        if (!nextNoteHere && endDelay <= 15) {
+        if (!nextNoteHere && validSubDelay) {
           if (!ownOnsetDelay && endCell.effect != kNone) ++tally_.cutsOverriddenEffects;
           endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
           endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
           ++tally_.noteOffs;
           ++tally_.delayedCuts;
           if (cut) ++tally_.cuts;
+        } else if (note.row + 1 < timing_.totalRows) {
+          Cell& nextCell = grid_[cellIndex(note.track, note.row + 1)];
+          if (nextCell.note == kNone) {
+            nextCell.note = static_cast<std::int16_t>(kNoteCut);
+            ++tally_.noteOffs;
+            ++tally_.cuts;
+          }
         }
       }
     }
@@ -2311,7 +2332,7 @@ class SongBuilder {
     // row, the pre-SD behaviour, and the approximation is counted.
     int row = timing_.rowFloorFor(event.tick);
     int delay = timing_.subRowDelayFor(event.tick);
-    if (delay > 15) {
+    if (delay > 15 || delay >= timing_.speed) {
       delay = 0;
       row = rowForPlacement(event.tick);
       ++tally_.noteDelayConflicts;
@@ -2468,7 +2489,9 @@ class SongBuilder {
     note.track = track;
     note.row = row;
     note.key = clampedKey;
-    note.instrument = instrumentForStreamNote(state.program, clampedKey);
+    note.instrument = cell.instrument > 0
+                          ? static_cast<int>(cell.instrument)
+                          : instrumentForStreamNote(state.program, clampedKey);
     note.tick = event.tick;
     note.slurred = state.slur;
     const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);

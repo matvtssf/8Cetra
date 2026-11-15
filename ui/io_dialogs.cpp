@@ -888,7 +888,7 @@ bool exportMidi(QWidget* parent, const akseq::codec::akao::Sequence& seq,
 
 bool exportSf2(QWidget* parent, const akseq::play::AkaoBank& bank,
                const akseq::config::InstrumentModel& model, const QString& suggestedName,
-               QString* error) {
+               QString* error, const akseq::codec::akao::Sequence* sequence) {
   if (error != nullptr) error->clear();
 
   QString name = suggestedName.trimmed();
@@ -903,7 +903,7 @@ bool exportSf2(QWidget* parent, const akseq::play::AkaoBank& bank,
   path = withExtension(path, QStringLiteral("sf2"));
 
   std::string failure;
-  if (!akseq::sf2::exportSf2(songPathString(path), bank, model, &failure)) {
+  if (!akseq::sf2::exportSf2(songPathString(path), bank, model, sequence, &failure)) {
     setError(error, failure.empty() ? std::string("SF2 export failed") : failure);
     return false;
   }

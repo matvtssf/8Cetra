@@ -2188,6 +2188,10 @@ class MainWindow : public QMainWindow {
   bool arrangedOnHostBank_ = false;
   bool isNewSong_ = false;
   bool previewPlaying_ = false;
+  // The preview material's PCM bytes, so the ARAM pane can report the PREVIEW's engine and footprint while a
+  // GC/Wii/other native preview sounds over a session whose output target is a different machine (the user's
+  // "why is the VU Meter saying Gamecube/Wii games are using the PS1 SPU ARAM").
+  long long previewAramBytes_ = 0;
   // THE METER FEED'S OWN ACCOUNTING, for `--preview-song`. `channelMeterFeeds_` counts every call to
   // `updateChannelMeters` (the play timer increments it, so a count well above one proves the SHIPPED poll is
   // feeding during the preview); `previewFedMask_` keeps the mask that was fed while a preview was playing, so

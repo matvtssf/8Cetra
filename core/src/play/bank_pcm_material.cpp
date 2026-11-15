@@ -2,14 +2,16 @@
 
 #include "akseq/play/bank_pcm_material.h"
 
+#include "akseq/chip/spu_adpcm.h"
+
 #include <algorithm>
 #include <span>
 
 namespace akseq::play {
 namespace {
 
-constexpr std::size_t kPsxAdpcmBlockBytes = 16;
-constexpr std::size_t kPsxAdpcmBlockSamples = 28;
+constexpr std::size_t kPsxAdpcmBlockBytes = chip::spu::kBlockBytes;
+constexpr std::size_t kPsxAdpcmBlockSamples = chip::spu::kSamplesPerBlock;
 
 }  // namespace
 
@@ -35,35 +37,62 @@ BankPcmMaterial buildBankPcmMaterial(const AkaoBank& bank) {
     if (sectionSamples == nullptr || articulation.spuStart < sectionDest) continue;
     const std::size_t offset = articulation.spuStart - sectionDest;
     if (offset + kPsxAdpcmBlockBytes > sectionSamples->size()) continue;
-    const std::span<const std::uint8_t> blocks(sectionSamples->data() + offset,
-                                               sectionSamples->size() - offset);
-    material.pcm[index] = decodeSpuAdpcm(blocks);
-    if (material.pcm[index].empty()) continue;
-    // THE LOOP IS THE BLOCKS' OWN FLAGS: the final block carries End|Repeat for a looped stream and the block carrying
-    // the Loop-Start bit is the loop point. Comparing sample addresses cannot tell a one-shot whose loop address equals
-    // its start from a loop-at-start row, which is why the flags decide.
+
+    // BOUND EACH ARTICULATION BY ITS ADPCM END FLAG AND NEXT SIBLING SPU START.
+    // `decodeSpuAdpcm` decodes an entire buffer without stopping at `loopEnd` (flags & 0x01); passing
+    // the remainder of `sectionSamples` decoded every later sample in the bank into each voice and
+    // stamped the final library block's loop flag on every sample.
+    std::size_t end = sectionSamples->size();
+    const auto& siblings = collection != nullptr ? collection->articulations : bank.articulations;
+    for (const AkaoArticulation& other : siblings) {
+      if (other.spuStart <= articulation.spuStart || other.spuStart < sectionDest) continue;
+      const std::size_t candidate = other.spuStart - sectionDest;
+      if (candidate < end) end = candidate;
+    }
+
+    std::vector<std::int16_t> pcm;
+    chip::spu::History history{};
     std::size_t loopStartBlock = 0;
     bool loopStartSeen = false;
-    bool looped = false;
-    const std::size_t blockCount = blocks.size() / kPsxAdpcmBlockBytes;
-    for (std::size_t block = 0; block < blockCount; ++block) {
-      const std::uint8_t flags = blocks[block * kPsxAdpcmBlockBytes + 1u];  // byte 0 is filter/shift; byte 1 is flags
-      if ((flags & 0x04u) != 0 && !loopStartSeen) {                        // Loop-Start bit
-        loopStartBlock = block;
+    std::size_t waveLoopEnd = 0;
+    bool waveLoopEndSeen = false;
+    bool waveLoopRepeat = false;
+
+    for (std::size_t pos = offset; pos + kPsxAdpcmBlockBytes <= end; pos += kPsxAdpcmBlockBytes) {
+      chip::spu::Block block;
+      chip::spu::decodeBlock(sectionSamples->data() + pos, block, history);
+      pcm.insert(pcm.end(), block.samples.begin(), block.samples.end());
+      if (block.loopStart && !loopStartSeen) {
+        loopStartBlock = (pos - offset) / kPsxAdpcmBlockBytes;
         loopStartSeen = true;
       }
+      if (block.loopEnd) {
+        waveLoopEnd = pcm.size();
+        waveLoopEndSeen = true;
+        waveLoopRepeat = block.loopRepeat;
+        break;
+      }
     }
-    if (blockCount > 0) {
-      const std::uint8_t lastFlags = blocks[(blockCount - 1) * kPsxAdpcmBlockBytes + 1u];
-      looped = (lastFlags & 0x02u) != 0 && loopStartSeen;  // End|Repeat
-    }
+
+    if (pcm.empty()) continue;
+    material.pcm[index] = std::move(pcm);
+
     SdspSampleSource& source = material.sources[index];
     source.pcm = material.pcm[index];
-    if (looped) {
-      source.looped = true;
-      source.loopStartSamples = loopStartBlock * kPsxAdpcmBlockSamples;
-      source.loopEndSamples = material.pcm[index].size();
-      if (source.loopEndSamples <= source.loopStartSamples + 1) source.looped = false;
+    if (waveLoopEndSeen && waveLoopRepeat) {
+      const std::size_t loopStartSample =
+          loopStartSeen
+              ? loopStartBlock * kPsxAdpcmBlockSamples
+              : (articulation.spuLoop > articulation.spuStart &&
+                         (articulation.spuLoop - articulation.spuStart) < (end - offset)
+                     ? ((articulation.spuLoop - articulation.spuStart) / kPsxAdpcmBlockBytes) *
+                           kPsxAdpcmBlockSamples
+                     : 0);
+      if (waveLoopEnd > loopStartSample + 1) {
+        source.looped = true;
+        source.loopStartSamples = loopStartSample;
+        source.loopEndSamples = waveLoopEnd;
+      }
     }
     ++material.decodedSamples;
   }
