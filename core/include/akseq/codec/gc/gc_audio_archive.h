@@ -143,14 +143,18 @@ struct GcKeyRegion {
 };
 
 // ONE DRUM-KEY ENTRY of a v2 percussion instrument (the `Perc` table points at a `Pmap` record per key).
-// Layout measured 2026-11-14 on TP Z2Sound.baa: the Pmap record's +0x1C word packs the wave system id in its
-// high byte and the wave id (C-DF) in its low byte; +0x4 is the entry's volume scalar. The key is the Perc
-// table slot index. The entry's pitch/velocity fields are not projected yet (named in the material report).
+// Layout measured 2026-11-14 on TP Z2Sound.baa, then re-measured over all 3,859 Pmap records the same day: the
+// record is "Pmap" +0x00, the entry's volume scalar f32 at +0x04, a PITCH MULTIPLIER f32 at +0x08 (a frequency
+// ratio, e.g. 0.7937 = four semitones down, 1.4983 = seven up; 125 of 3,859 records are not 1.0), and the wave id
+// in the LOW u16 of the +0x1C word (the high half is not the wave system; see the parser's decompiled note). The
+// key is the Perc table slot index. Both scalars are projected (volume into the region, pitch into the engine's
+// playback step); the table's velocity fields are not.
 struct GcPercussionKey {
   int key = 0;
   int waveSystemId = 0;
   int waveId = 0;
   double volume = 1.0;
+  double pitch = 1.0;
 };
 
 struct GcInstrument {

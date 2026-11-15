@@ -555,6 +555,12 @@ template <class VelocityReader>
               entry.waveId = static_cast<int>(packed & 0xFFFFu);
               const float volume = readF32(bytes, pmap + 4);
               entry.volume = std::isfinite(volume) ? std::clamp(static_cast<double>(volume), 0.0, 4.0) : 1.0;
+              // THE PITCH MULTIPLIER (measured 2026-11-14 over all 3,859 TP Pmap records): a frequency ratio at
+              // +0x08, typically 1.0 but 0.3536/0.7937/1.4983/1.6021 on 125 entries - an octave-and-a-fifth down,
+              // four semitones down, seven up, and a minor sixth up. JAS plays the drum sample at that ratio; the
+              // engine applies it to the step (HubRegion::pitchRatio) after the drum key has selected the wave.
+              const float pitch = readF32(bytes, pmap + 8);
+              entry.pitch = std::isfinite(pitch) ? std::clamp(static_cast<double>(pitch), 0.1, 8.0) : 1.0;
               if (entry.waveId != 0) instrument.drumKeys.push_back(entry);
             }
           }

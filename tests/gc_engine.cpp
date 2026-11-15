@@ -302,6 +302,78 @@ int main() {
     check(rmsOf(dryLeft, 70560, 8820) < 1e-6, "with the AUX room disabled the tail is silent (dry path intact)");
   }
 
+  // THE DRUM PITCH MULTIPLIER REACHES THE ENGINE (docs/194 §194.7, the objective's "Pmap pitch"). The same drum
+  // note (a 440 Hz sine rooted at key 60, played on drum key 36) must sound an octave higher when the selected
+  // region's pitchRatio is 2.0 than when it is 1.0. The old engine always played a drum at the sample's root key,
+  // so the ratio was ignored; counting zero crossings makes the failure audible rather than structural.
+  {
+    auto drumMaterial = std::make_shared<akseq::play::GcNativeMaterial>();
+    akseq::play::GcNativeSample drum;
+    drum.id = "gc:1:sine-drum";
+    drum.pcm = tone(440.0, 32000, 32000);
+    drum.sampleRate = 32000;
+    drum.rootKey = 60;
+    drumMaterial->samples.push_back(std::move(drum));
+    const auto renderDrum = [&](double pitchRatio) {
+      akseq::play::GcDspEngineConfig drumConfig;
+      drumConfig.sampleRate = 44100;
+      drumConfig.maxVoices = 8;
+      drumConfig.material = drumMaterial;
+      drumConfig.auxReverb = false;  // the dry path, so the room's tail cannot colour the crossing count
+      akseq::play::HubSchedule drumSchedule;
+      drumSchedule.ticksPerQuarter = 48;
+      drumSchedule.lengthTicks = 192;
+      drumSchedule.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+      akseq::play::ScheduleTrack track;
+      track.id = 1;
+      akseq::play::ScheduleNote note;
+      note.track = 1;
+      note.startTick = 0;
+      note.durationTicks = 96;
+      note.pitch = 36.0;
+      note.velocity = 1.0;
+      note.program = 0;
+      note.instrumentId = "gc:1:drum";
+      note.percussion = true;
+      track.notes.push_back(note);
+      drumSchedule.tracks.push_back(track);
+      akseq::hub::HubInstrument drums;
+      drums.id = "gc:1:drum";
+      drums.kind = akseq::hub::HubInstrument::Kind::Drum;
+      drums.regions.push_back({.lowKey = 36, .highKey = 36, .sample = "gc:1:sine-drum", .volume = 1.0,
+                               .pitchRatio = pitchRatio});
+      drumSchedule.instruments.push_back(drums);
+      akseq::hub::HubSample sample;
+      sample.id = "gc:1:sine-drum";
+      sample.encoding = "gc_adpcm4";
+      sample.sampleRate = 32000;
+      sample.rootKey = 60;
+      drumSchedule.samples.push_back(sample);
+      akseq::play::GcDspRenderer renderer(drumConfig);
+      std::string drumError;
+      check(renderer.configureFromPlan(drumSchedule, &drumError), "the drum pitch-ratio plan configures");
+      std::vector<float> out(44100, 0.0f);
+      std::vector<float> right(44100, 0.0f);
+      renderer.render(out.data(), right.data(), out.size());
+      return out;
+    };
+    const auto frequencyOf = [](const std::vector<float>& data) {
+      std::size_t crossings = 0;
+      for (std::size_t i = 4411; i < 13230; ++i) {  // 0.1 .. 0.3 s, after the attack
+        if ((data[i - 1] < 0.0f) != (data[i] < 0.0f)) ++crossings;
+      }
+      return static_cast<double>(crossings) / (2.0 * 0.2);
+    };
+    const double unity = frequencyOf(renderDrum(1.0));
+    const double doubled = frequencyOf(renderDrum(2.0));
+    std::printf("      drum-pitch frequencies: unity %.1f Hz, ratio 2.0 %.1f Hz\n", unity, doubled);
+    check(unity > 400.0 && unity < 480.0,
+          "a unity drum region plays the 440 Hz sine at 440 Hz (no transposition; the 32 kHz->44.1 kHz step "
+          "compensates the rate)");
+    check(doubled > 1.9 * unity && doubled < 2.1 * unity,
+          "a 2.0 Pmap pitch ratio plays the same drum an octave higher (the ratio reaches the step)");
+  }
+
   bool reportNamesEnvelope = false;
   bool reportNamesReverb = false;
   for (const std::string& line : renderer.report()) {

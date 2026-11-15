@@ -530,9 +530,18 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   * The PS1 fallback bake now gives every requested slot a named articulation: the drum kit (one articulation
     per key in the GC engine) gets a 16-byte silent placeholder named "GC bank 11 program 0 (silent
     fallback)", so the track row no longer reads slot 0. The GC engine still sounds the real drum keys.
-  REMAINING (named): Pmap/instrument pitch+volume multipliers and multi-velocity layers are not carried;
+  REMAINING (named): instrument (non-drum) pitch multipliers and multi-velocity layers are not carried;
   register-indirect track control flow (tobikusa) yields a zero-note document rather than fabricated tracks;
   the 3 three-note/source gaps from the earlier round stand.
+  * **Pmap pitch/volume multipliers (2026-11-14, the objective's remaining item).** The v2 `Pmap` record was
+    re-measured over **all 3,859 records of TP `Z2Sound.baa`**: `"Pmap"` +0x00, the volume scalar f32 at +0x04
+    (already projected), and a **pitch multiplier f32 at +0x08** - a frequency ratio, **125 of 3,859** records
+    non-unity, range **0.3536..2.2449** (0.3536 = 2^(-18/12), 2.2449 = 2^(14/12)). Projected end to end:
+    `GcPercussionKey::pitch` -> `GcHubRegion::pitchRatio` -> `hub::HubRegion::pitchRatio` -> the engine's step,
+    applied **after** the drum key has selected the region (a ratio never changes which drum sounds). A unity
+    ratio is exactly the old behaviour. Pinned by two tests: `gc_codec`'s synthetic `Perc`/`Pmap` bank (key 0
+    volume 0.8, pitch 1.4983; key 1 unity) and `gc_engine`'s zero-crossing render (440 Hz at ratio 1.0, 880 Hz
+    at ratio 2.0), so the old parser/engine both fail them.
 - **Second-round build (2026-11-14, HEAD ad26c098)**: `dist/8Cetra-ad26c098-win64.zip`, SHA256
   `64BA5DE1C08B36E5E8F4007D92E8AD9C44109819AFEAE81CDEA50F0624801462`, 64 files; package isolation
   checks green. Packaged-binary evidence: TP RVZ song 0 -> `bank: GC DSP engine (780 native sample(s))`,

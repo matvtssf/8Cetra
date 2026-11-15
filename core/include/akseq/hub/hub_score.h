@@ -143,6 +143,11 @@ struct HubRegion {
   int highKey = 127;
   std::string sample;  // namespaced sample id
   double volume = 1.0;
+  // THE SOURCE'S OWN PITCH MULTIPLIER for this region (a frequency ratio; 1.0 = the sample at its root key). The
+  // GameCube JAS drum table's `Pmap` +0x08 is the measured source (docs/194 §194.7); other adapters leave it 1.0.
+  // The engine applies it to the playback step AFTER the key has selected the region, so it never changes which
+  // drum/sample a key picks.
+  double pitchRatio = 1.0;
   std::optional<double> pan;     // -1..1; null = inherit the track
   std::optional<int> reverb;     // 0/1; null = inherit
 };

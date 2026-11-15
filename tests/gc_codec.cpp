@@ -894,12 +894,79 @@ int checkCorpus() {
 
 }  // namespace
 
+// THE JAS DRUM TABLE'S PITCH MULTIPLIER (docs/194 §194.7, the objective's "Pmap pitch/volume multipliers"). A
+// hand-built IBNK v2 whose "Perc" record points at two "Pmap" records: key 0 has volume 0.8 and pitch 1.4983 (a
+// frequency ratio, seven semitones up), key 1 is the plain 1.0/1.0 case. The check fails if the parser stops at the
+// volume scalar (the old behaviour) or reads the pitch from the wrong field; the engine test proves the ratio then
+// reaches the playback step.
+void checkBankPercussionPitchSynthetic() {
+  const auto putU32 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+    out[at] = static_cast<std::uint8_t>(value >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(value >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(value >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(value);
+  };
+  const auto putF32 = [](std::vector<std::uint8_t>& out, std::size_t at, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    out[at] = static_cast<std::uint8_t>(bits >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(bits >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(bits >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(bits);
+  };
+  const auto putPmap = [&](std::vector<std::uint8_t>& bank, std::size_t at, float volume, float pitch,
+                           std::uint32_t wave) {
+    std::memcpy(bank.data() + at, "Pmap", 4);
+    putF32(bank, at + 4, volume);
+    putF32(bank, at + 8, pitch);
+    putU32(bank, at + 0x1C, wave);
+  };
+  std::vector<std::uint8_t> bank(0x100, 0);
+  std::memcpy(bank.data(), "IBNK", 4);
+  putU32(bank, 4, static_cast<std::uint32_t>(bank.size() - 8));
+  putU32(bank, 8, 11);
+  std::memcpy(bank.data() + 0x10, "LIST", 4);
+  putU32(bank, 0x14, 12 + 4);
+  putU32(bank, 0x18, 1);
+  putU32(bank, 0x1C, 0x20);  // one Perc instrument at 0x20 (relative to the IBNK base)
+  std::memcpy(bank.data() + 0x20, "Perc", 4);
+  putU32(bank, 0x24, 2);     // key count
+  putU32(bank, 0x28, 0x60);  // key 0 -> Pmap at 0x60
+  putU32(bank, 0x2C, 0x90);  // key 1 -> Pmap at 0x90
+  putPmap(bank, 0x60, 0.8F, 1.4983F, 7);
+  putPmap(bank, 0x90, 1.0F, 1.0F, 9);
+  std::vector<std::uint8_t> baa(20 + bank.size(), 0);
+  std::memcpy(baa.data(), "AA_<", 4);
+  std::memcpy(baa.data() + 4, "bnk ", 4);
+  putU32(baa, 8, 1);
+  putU32(baa, 12, 20);
+  std::memcpy(baa.data() + 16, ">_AA", 4);
+  std::memcpy(baa.data() + 20, bank.data(), bank.size());
+  const auto archive = akseq::codec::gc::parseAudioArchive(baa);
+  check(archive.ok(), "the synthetic IBNK v2 with a Perc/Pmap table parses");
+  if (!archive.ok()) return;
+  check(archive.value.banks.size() == 1 && archive.value.banks[0].instruments.size() == 1,
+        "the synthetic Perc bank has one instrument");
+  if (archive.value.banks.empty() || archive.value.banks[0].instruments.empty()) return;
+  const akseq::codec::gc::GcInstrument& instrument = archive.value.banks[0].instruments[0];
+  check(instrument.percussion, "the Perc record marks the instrument as percussion");
+  check(instrument.drumKeys.size() == 2, "both Pmap records are read as drum keys");
+  if (instrument.drumKeys.size() != 2) return;
+  check(instrument.drumKeys[0].waveId == 7 && instrument.drumKeys[1].waveId == 9,
+        "the drum keys carry the Pmap's wave ids");
+  check(std::abs(instrument.drumKeys[0].volume - 0.8) < 1e-4, "the drum key's volume scalar is read");
+  check(std::abs(instrument.drumKeys[0].pitch - 1.4983) < 1e-4,
+        "the drum key's PITCH MULTIPLIER is read from Pmap +0x08 (the old parser stopped at volume)");
+  check(std::abs(instrument.drumKeys[1].pitch - 1.0) < 1e-6, "a unity Pmap pitch stays 1.0");
+}
+
 int main() {
   checkSetImageSynthetic();
   checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();
   checkAudioArchiveSynthetic();
   checkBankOscillatorSynthetic();
+  checkBankPercussionPitchSynthetic();
   checkContainers();
   checkBms();
   const int corpus = checkCorpus();

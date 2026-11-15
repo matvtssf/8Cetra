@@ -361,6 +361,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         on.releaseSeconds = std::max(0.0, lane.releaseSeconds * config_.releaseScale);
       }
       on.sampleIndex = -1;
+      const hub::HubRegion* matchedRegion = nullptr;
       const int key = static_cast<int>(std::lround(note.pitch));
       const hub::HubInstrument* matchedInstrument = nullptr;
       for (const hub::HubInstrument& instrument : schedule_.instruments) {
@@ -368,6 +369,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         matchedInstrument = &instrument;
         for (const hub::HubRegion& region : instrument.regions) {
           if (key < region.lowKey || key > region.highKey) continue;
+          matchedRegion = &region;
           if (const std::optional<int> ordinal = resolveSampleIndex(region.sample);
               ordinal.has_value() && *ordinal >= 0 &&
               static_cast<std::size_t>(*ordinal) < samples_.size()) {
@@ -382,6 +384,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       if (on.sampleIndex < 0 && matchedInstrument != nullptr && !matchedInstrument->regions.empty()) {
         const auto& regions = matchedInstrument->regions;
         const hub::HubRegion& nearest = key < regions.front().lowKey ? regions.front() : regions.back();
+        matchedRegion = &nearest;
         if (const std::optional<int> ordinal = resolveSampleIndex(nearest.sample);
             ordinal.has_value() && *ordinal >= 0 && static_cast<std::size_t>(*ordinal) < samples_.size()) {
           on.sampleIndex = *ordinal;
@@ -389,10 +392,16 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         }
       }
       // A PERCUSSION NOTE SOUNDS ITS SAMPLE AT THE SAMPLE'S OWN ROOT KEY: a drum key selects a drum, it does not
-      // transpose the sample (a kit's key 12 would otherwise play the wave four octaves down). The Pmap's own
-      // pitch/velocity fields are still unmeasured and named in the GC engine's report.
+      // transpose the sample (a kit's key 12 would otherwise play the wave four octaves down). The SELECTED
+      // REGION may still state the source's own pitch multiplier - the JAS drum table's `Pmap` +0x08, measured
+      // over TP's 3,859 records (docs/194 §194.7) - which is a frequency ratio applied AFTER the key chose the
+      // drum: 0.7937 plays the sample four semitones down, 1.4983 seven up. 1.0 (the overwhelming majority) is
+      // exactly the old behaviour, so a kit whose entries are all unity renders as before.
       if (on.sampleIndex >= 0 && note.percussion) {
         on.pitch = static_cast<double>(samples_[static_cast<std::size_t>(on.sampleIndex)].rootKey);
+        if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
+          on.pitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 0.1, 8.0));
+        }
       }
       // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states NO PROGRAM has no
       // instrument id, and the target engine sounds its DEFAULT — the caller's sample 0 — instead of dropping the
