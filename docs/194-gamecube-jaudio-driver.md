@@ -1425,3 +1425,20 @@ indoor.bms projects **292 notes over 10 tracks**, reports `loop projected: ticks
 `10 pan register point(s) are carried for display but not sounded: the game's music output is mono`; the Wii Shop
 `--play` reads `playing=1 0.00s/58.02s`. This package carries the loop back-edge fix, the key-region (baseKey as
 root/upper bound) fix, mono music, and the Sample/Instrument preview index fix.
+
+### Round 2 of the decode goal: the density gap (2026-11-15)
+
+After the loop, key-region and mono fixes, the game capture and our render have equal peaks (0.357 vs 0.355) but the
+game's RMS is **9.4 dB higher**. Band-limited levels (Parseval-exact): game low -27.5 / mid -38.7 / high -46.8 dB,
+ours -36.9 / -43.6 / -61.6 dB - every band is quieter, most of all high (-14.8 dB). A uniform gain cannot fix this
+(the peaks already match); the game has a **sustained layer** our mix lacks: pads/reverb tails or a streamed room
+tone (`AudioRes/Stream/room_vol2.ast` exists in the RAM file tables, 3.1 MB, 44.1 kHz STRM; whether it plays in the
+house is not yet proven).
+
+The GC AUX path is wired (`renderWithSend` taps the voice sum, the room processes it, the return is added), but its
+return is faint: even with `--aux-send 1.0` the aligned RMS moves from -36.1 to -36.0 dB (peak 0.355 -> 0.341), so
+the stand-in room cannot account for the missing energy. `tools/gc_render` now takes `--aux-send <value>` so the
+return can be calibrated against a capture.
+
+Next for the goal: decide between (a) a streamed room-tone layer (decode the STRM/AST and mix it), and (b) an
+envelope-sustain calibration for the sequence's pads, then re-measure the levels and chroma and package.

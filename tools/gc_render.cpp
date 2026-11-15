@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <string>
@@ -80,10 +81,12 @@ int main(int argc, char** argv) {
   std::string song;
   std::string outPath;
   std::string dumpBms;
+  std::string dumpBmsDir;
   double seconds = 30.0;
   unsigned rate = 44100;
   bool dry = false;
   bool room = false;
+  double auxSend = -1.0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -97,18 +100,24 @@ int main(int argc, char** argv) {
       outPath = value();
     } else if (arg == "--dump-bms") {
       dumpBms = value();
+    } else if (arg == "--dump-bms-dir") {
+      dumpBmsDir = value();
     } else if (arg == "--rate") {
       rate = static_cast<unsigned>(std::atoi(value().c_str()));
     } else if (arg == "--dry") {
       dry = true;
     } else if (arg == "--room") {
       room = true;
+    } else if (arg == "--aux-send") {
+      auxSend = std::atof(value().c_str());
     } else {
       usage();
       return 2;
     }
   }
-  if (setPath.empty() || song.empty() || outPath.empty() || seconds <= 0.0 || rate < 8000 || rate > 192000) {
+  const bool dumpingAll = !dumpBmsDir.empty();
+  if (setPath.empty() || (!dumpingAll && (song.empty() || outPath.empty())) || seconds <= 0.0 || rate < 8000 ||
+      rate > 192000) {
     usage();
     return 2;
   }
@@ -116,6 +125,20 @@ int main(int argc, char** argv) {
   if (!set.ok()) {
     std::fprintf(stderr, "set: %s\n", set.error.detail.c_str());
     return 3;
+  }
+  if (!dumpBmsDir.empty()) {
+    std::filesystem::create_directories(dumpBmsDir);
+    std::size_t written = 0;
+    for (const auto& document : set.value.sequences) {
+      std::filesystem::path name = std::filesystem::path(document.name).filename();
+      if (name.empty()) name = "document_" + std::to_string(written) + ".bms";
+      std::ofstream dump(std::filesystem::path(dumpBmsDir) / name, std::ios::binary);
+      dump.write(reinterpret_cast<const char*>(document.bytes.data()),
+                 static_cast<std::streamsize>(document.bytes.size()));
+      ++written;
+    }
+    std::printf("dumped %zu document(s) to %s\n", written, dumpBmsDir.c_str());
+    return 0;
   }
   std::size_t index = set.value.sequences.size();
   const std::string wanted = lower(song);
@@ -206,6 +229,7 @@ int main(int argc, char** argv) {
   config.maxVoices = 320;
   config.material = native;
   config.auxReverb = !dry;
+  if (auxSend >= 0.0) config.auxSend = auxSend;
   config.auxEffect = room ? akseq::play::GcDspEngineConfig::AuxEffect::Room
                           : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
   akseq::play::GcDspRenderer renderer(config);
