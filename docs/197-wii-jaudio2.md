@@ -544,3 +544,7 @@ engine report as intended (`gc/auxEffect/shop04.bms = room` -> `reverb (key 'sho
 **Repackaged (2026-11-15, HEAD `9de3bfd7`):** `dist/8Cetra-9de3bfd7-win64.zip` (SHA256
 `21AC59BDF62BE2CD885D3A661DFBB677F5A558F88326E7055611B3F64043D395`); packaged indoor.bms reports 292 notes /
 19,561 ticks with loop ticks 430..19,630, and the Wii Shop still plays.
+
+**Repackaged (2026-11-15, HEAD `e470c7f7`):** `dist/8Cetra-e470c7f7-win64.zip` (SHA256
+`54B80D7EB502BF8171A3367AF9E513CCFF29434584568444CF3467FD148026A3`); packaged indoor.bms reports 292 notes /
+loop 430..19630 / 10 pan points carried but not sounded (music is mono), and the Wii Shop plays.

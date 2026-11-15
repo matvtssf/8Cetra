@@ -1418,3 +1418,10 @@ dumps) exposed two mapping laws, not a note parse:
 Still open after both fixes: the best chroma is 0.499, our mid band is several dB hotter than the game's and the
 overall level is lower (the aligned window is ~9 dB quieter), so sample/volume-law work or a missing streamed layer
 remains. The next round continues with the live JAS state and the capture.
+
+**Packaged (2026-11-15, HEAD `e470c7f7`):** `dist/8Cetra-e470c7f7-win64.zip` (SHA256
+`54B80D7EB502BF8171A3367AF9E513CCFF29434584568444CF3467FD148026A3`). Verified in `dist\8Cetra\8Cetra.exe`:
+indoor.bms projects **292 notes over 10 tracks**, reports `loop projected: ticks 430..19630`, and prints
+`10 pan register point(s) are carried for display but not sounded: the game's music output is mono`; the Wii Shop
+`--play` reads `playing=1 0.00s/58.02s`. This package carries the loop back-edge fix, the key-region (baseKey as
+root/upper bound) fix, mono music, and the Sample/Instrument preview index fix.
