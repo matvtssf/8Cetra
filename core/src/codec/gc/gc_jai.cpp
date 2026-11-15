@@ -162,12 +162,16 @@ Result<JaiBank> parseIbnk(std::span<const std::uint8_t> bytes, std::uint32_t off
       parsed.volume = beFloat(bytes, instAt + 8);
       parsed.pitch = beFloat(bytes, instAt + 12);
       const std::uint32_t osciOffset = be32(bytes, instAt + 16);
-      if (has(bytes, instAt + 20, 0x18)) {
-        const std::uint32_t regionCount = be32(bytes, instAt + 20 + 0x14);
+      // THE KEY-REGION TABLE IS AT +0x28, NOT +0x34: the header is magic, pad, volume, pitch, osci offset
+      // (+0x10), 0x14 zero bytes, then a u32 count at +0x28 and the region offsets at +0x2C (measured on bank 0
+      // program 0: count 5, offsets 0x1070,0x1080,0x1090,0x10A0,0x10B0). Reading +0x34/+0x38 treats region
+      // offsets as a count and shifts every region, which is how unrelated samples (laughter/drums) played.
+      if (has(bytes, instAt, 0x30)) {
+        const std::uint32_t regionCount = be32(bytes, instAt + 0x28);
         if (regionCount > 128) return {.error = fail(Code::CorruptHeader, "IBNK key-region count is implausible")};
-        if (has(bytes, instAt + 20 + 0x18, static_cast<std::size_t>(regionCount) * 4)) {
+        if (has(bytes, instAt + 0x2C, static_cast<std::size_t>(regionCount) * 4)) {
           for (std::uint32_t r = 0; r < regionCount; ++r) {
-            const std::uint32_t regionOffset = be32(bytes, instAt + 20 + 0x18 + r * 4);
+            const std::uint32_t regionOffset = be32(bytes, instAt + 0x2C + r * 4);
             const std::size_t rgnAt = at(regionOffset);
             if (!has(bytes, rgnAt, 8)) return {.error = fail(Code::CorruptHeader, "IBNK key region is out of bounds")};
             JaiKeyRegion region;

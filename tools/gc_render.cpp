@@ -378,8 +378,8 @@ int main(int argc, char** argv) {
         if (inst.present) ++present;
         regions += inst.regions.size();
       }
-      std::printf("  bank %zu: aaf id %u, wsys %u, %zu instrument(s), %zu key region(s)\n", i, bank.aafId,
-                  bank.wsysId, present, regions);
+      std::printf("  bank %zu: id %u (aaf record %u), %zu instrument(s), %zu key region(s)\n", i, bank.wsysId,
+                  bank.aafId, present, regions);
     }
     for (std::size_t i = 0; i < parsed.value.waves.size(); ++i) {
       const auto& wave = parsed.value.waves[i];
@@ -397,11 +397,15 @@ int main(int argc, char** argv) {
       }
     }
     if (!parsed.value.banks.empty()) {
-      if (static_cast<std::size_t>(jaiBankId) >= parsed.value.banks.size()) {
-        std::fprintf(stderr, "jai: bank %d is out of range\n", jaiBankId);
+      const akseq::codec::gc::JaiBank* selected = nullptr;
+      for (const auto& candidate : parsed.value.banks) {
+        if (candidate.wsysId == static_cast<std::uint32_t>(jaiBankId)) selected = &candidate;
+      }
+      if (selected == nullptr) {
+        std::fprintf(stderr, "jai: no bank with id %d\n", jaiBankId);
         return 3;
       }
-      const auto& bank = parsed.value.banks[static_cast<std::size_t>(jaiBankId)];
+      const auto& bank = *selected;
       for (std::size_t i = 0; i < akseq::codec::gc::kJaiInstrumentCount; ++i) {
         const auto& inst = bank.instruments[i];
         if (!inst.present) continue;

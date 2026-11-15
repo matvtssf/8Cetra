@@ -1867,3 +1867,20 @@ environment**: the Gecko fork's MCP loads savestates (the TP house state exists)
 savestate or disc-boot path here, so no WW capture can be recorded. The remaining check is an ear/game test of a few
 Wind Waker songs (especially whether the ignored extreme region pitch values (8.0) and the sparse-bank programs sound
 right in-game).
+
+### CORRECTION: a sequence's bank id is the IBNK HEADER id (wave-system id), not the AAF record id (2026-11-15)
+
+The user heard some instruments right and some wrong (laughter/drums where melodic parts should be). Cause: the
+sequence's `0xA4/0xAC` type-0x20 bank value names the **IBNK header id** - the wave-system id the reference keys its
+bank map from - but the first builder keyed banks by the **AAF chunk record id** (0..64). For most ids those differ:
+
+- `d_wind.bms` bank 61 is the IBNK at 0x16E50 (record id 42, header/wsys id 61), which has slots 0-10, 12, 13 and
+  resolves **11 instruments, 0 missing**;
+- record-id 61 is a different bank (wsys 232) with slots 0-3, 10, 11, 13 - the wrong instruments (the earlier
+  "bank 61 is sparse" note described that wrong bank).
+
+Keying `buildJaiSong` by `bank.wsysId` fixes the assignment: `d_wind` now resolves 11 instruments / 0 missing (was
+5 / 1188) and starts 72 notes in 10 s. Also corrected the INST key-region offsets to **+0x28 (count) / +0x2C
+(offsets)** (the first parser read +0x34/+0x38, treating region offsets as a count); bank 0 and bank 2 regions now
+dump with the true key spans and wave ids. Songs whose bank header id happened to equal the record id (e.g. 0, 1)
+sounded right, which is exactly the "some right, some wrong" pattern.

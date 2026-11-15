@@ -32,7 +32,10 @@ float clampLevel(float value) { return std::clamp(value, 0.0F, 1.0F); }
 Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, const JaiAwProvider& awProvider) {
   JaiSong song;
   std::unordered_map<std::uint32_t, const JaiBank*> banks;
-  for (const auto& bank : aaf.banks) banks[bank.aafId] = &bank;
+  // A SEQUENCE NAMES A BANK BY THE IBNK HEADER ID (its wave-system id), not the AAF record id: the reference
+  // keys its bank map from the IBNK header field. Keying by the record id read the wrong bank for most ids
+  // (e.g. d_wind bank 61 -> wsys 232 instead of wsys 61), which is the wrong-sample report.
+  for (const auto& bank : aaf.banks) banks[bank.wsysId] = &bank;
   // A bank's velocity region names the WAVE-SYSTEM id (the bank's own wsys id) and a wave index within that
   // system; the WSYS C-DF ids are LOCAL to each `.aw` group, so the bank index is built from the wave order
   // across the system's groups.
