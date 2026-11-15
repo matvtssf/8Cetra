@@ -1540,3 +1540,22 @@ loud section. The remaining timbre difference is the **high band** (our -56.6 dB
 window) and the cue's continuity; no streamed payload from the 127 ASTs is resident in the house RAM or ARAM (the
 only hit is leftover demo01_02 cutscene data), so the residual is most likely game-triggered sound effects/ambience
 rather than a missed sequence layer.
+
+### The cue aligns to the song start; the residual high band is noise-like (2026-11-15)
+
+An onset-flux alignment (spectral flux, robust to timbre) puts the house cue at a lag of **0.05-0.08 s** into our
+render (correlation 0.60) - the earlier 49.8 s chroma alignment was an artifact of the song's quiet/periodic
+sections. At the true start with the calibrated master 0.18: ours **RMS -27.2 dB / peak 0.441 / crest 20.1 dB**
+against the cue's **-26.7 / 0.357 / 17.7**; low **-28.1** vs **-27.5**; mid **-36.1** vs **-38.7**; high **-56.6**
+vs **-46.8**. The overall pitch-class histogram correlates **0.69** with no transposition; the per-frame chroma is
+0.24, which the cue's non-sequence layers explain.
+
+The high band is the remaining spectral gap, and it is **noise-like in the cue**: 2-8 kHz spectral flatness
+**0.173** and spectral crest **90** against our **0.050 / 403** (our HF is tonal). The decoded room tone is flatter
+still (0.248). No AST payload is resident in the house RAM/ARAM (only leftover `demo01_02` cutscene data), so this
+broadband component is game-triggered ambience/SE (wind/fire) that the BMS cannot supply; the sequence-only render
+cannot reproduce it.
+
+So the sequence itself now matches the emulator's level, crest, low band, rhythm and broad tonal content as closely
+as the source allows; the residual is non-sequence game content. The gain calibration is committed (`eff74d16`);
+the package is still waiting for the running `akseq-qt.exe` (PID 55420) to release the link.
