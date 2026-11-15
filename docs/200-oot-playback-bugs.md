@@ -180,20 +180,26 @@ OoT/MM songs currently play on the **PlayStation SPU fallback**: the app's own h
 aux bus is what spreads a hard-panned dry voice into both speakers) and behind the same-channel release cut-offs:
 the fallback's model is not the game's 24-note pool.
 
-**Held back after measurement (2026-11-14).** The native bank, the renderer hand-over and an audio pitch
-comparison were all built this round and then withdrawn from the tree, because the pitch could not be verified:
-the plan declares each row at the PSX copy's rate while the native material is the source-rate decode, so the
-native path needs its own pitch declaration. The first derivation
-(`root = unityKey - 12*log2(encodedRate/sourceRate)`, the renderer re-declaring each row at the material's rate on
-a copy of the plan) rendered every flagged song on the native engine - audible, 1-8 voices, RMS -22..-27 dBFS -
-but against the PlayStation path's own render of the same song the dominant frequency came out **257, -438, -438,
--1391, -1702, -464 and -1083 cents** away (Deku Tree, Goron City, Jabu-Jabu, Spirit Temple, Kakariko, Dodongo,
-Great Fairy). A transposition of that size cannot ship, and the numbers say the derivation is wrong somewhere -
-what is missing is the Player's *exact* step law as the reference for the equality (its `pitchFor` works in
-"source samples per output sample" units scaled by `kSpuNativeRate/outputRate` and the row's stored rate enters
-through the step limit, so the native root is not a plain rate-fold), not more plumbing.
+**Held back after measurement (2026-11-14).** The native bank, the renderer hand-over and two different pitch
+derivations were built this round and then withdrawn, because the pitch could not be verified. The plan declares
+each row at the PSX copy's rate while the native material is the source-rate decode, so the native path needs its
+own declaration; the second derivation used the Player's own documented fold
+(`U = 39 + 12*log2(44100/storedRate)`, `unityKeyFullForRate`) and computed
+`root = (unityKey - fine/100) + 12*log2(encodedRate/44100)`, which lands on `39 - 12*log2(tuning)` - the source
+engine's unity with the row's tuning fold - and that is what the built-and-measured attempt declared (first rows:
+roots 34.00, 51.00, 39.00, 43.98, 47.00, 39.00, 43.98 for rows whose tunings are 1.335, ~0.5, 1.0, 1.335, 1.335,
+1.0, 1.335).
 
-What is therefore needed to land §200.7: (1) write down the Player's step law from the code as an equation, (2)
-derive the native root key from it, (3) re-run the same audio comparison with a ≤1 semitone gate. The comparison
-machinery is in this round's report and is ~40 lines (Goertzel dominant-frequency scan over both engines'
-renders); it caught the error before it shipped.
+The check that rejected it: the **oracle's own render**, compared by chroma over 10 s with a transposition search
+(the same Python that produced the §200.2 numbers). The PlayStation path matches the reference at **0 semitones**
+(Dodongo's Cavern 0.834 correlation, Great Fairy 0.724), while the native render's best match is at **+2
+semitones** (0.831 and 0.958) - a whole tone high, consistently, on two independent songs. A whole-tone
+transposition cannot ship, so the code is out of the tree and the reasoning is in `n64_bank.cpp`'s comment. The
+remaining question is precise: the Player's speed from `Voice::advanceTick` (`p/0x1000` source samples per output
+sample, `pitchFor` scaled by `kSpuNativeRate/outputRate`) must be written down as an equation together with the
+row's stored rate, because the two derivations agree with each other by algebra and disagree with the render.
+
+What is therefore needed to land §200.7: (1) write the Player's step law as one equation including the stored
+rate, (2) derive the native root from that equation rather than from the key fold, (3) re-run the chroma
+comparison with a ≤1 semitone gate. The comparison machinery exists (this round's opt-in `AKSEQ_N64_AB_WAV`
+dump renders the native path to `<song>-native.wav` beside the PlayStation one).
