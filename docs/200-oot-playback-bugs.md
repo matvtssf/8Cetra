@@ -370,6 +370,39 @@ Two real differences were exposed by the same comparison and remain open:
   a shift; that has to be checked note-for-note, not by chroma.
 
 The app still runs the PS1 fallback (`runningPlaybackFor` decides it architecturally, not from the material).
+## 200.9 "Our output driver is N64" - and why every session actually ran the PS1 SPU (2026-11-15)
+
+The user asked the question that names the root cause of the remaining items: *why are you referring to a "PSX step
+ceiling" when our output driver is N64?* Because the N64 row's playback profile declared `rendererBuilt = false`:
+
+```cpp
+inline constexpr RunningPlayback runningPlaybackFor(const PlaybackProfile& declared) noexcept {
+  if (declared.rendererBuilt) return {declared, declared, false};
+  return {declared, kPsxSpuPlayback, true};      // <- every N64 session took this branch
+}
+```
+
+So the target genuinely was N64 - every surface said so - while the audio was rendered by the **PS1 SPU model**: 24
+PSX voices, the PS1 preset network, the PSX pitch register and its step ceiling, PSX ADSR. Every symptom that
+survived the last rounds is a property of that fallback:
+
+* item 6 (notes cut off instead of releasing into virtual voices) - the game's note pool is the N64's; the fallback
+  has 24 PSX voices and no virtual-channel release;
+* item 3's residual imbalance - the fallback's reverb is the PS1 preset network, not the game's AL aux bus;
+* item 4's remaining deficit and item 2's instrumentation difference - the fallback sounds the PSX re-encode, not the
+  source's VADPCM samples at the native pitch law;
+* and every measurement in this document that names a "PSX step ceiling" or "the PS1 unit" is measuring *that
+  renderer*, not the N64 target.
+
+The flag was stale: `play::N64Renderer` is built and tested, `ui/playback.cpp:3046` constructs it for
+`N64Audio` (with named refusals when the native material is missing), the Zelda bank now fills that material, and the
+pitch law is verified to 0.8 cents against the Player's own. It is now `true`, and `driver_registry` asserts
+declared == running == `N64Audio` (it asserted the opposite until today, which is exactly how the fallback stayed
+invisible).
+
+Consequence: OoT and MM sessions now render on the engine their target names. That is the switch items 2-6 needed;
+what it sounds like has to be judged with the app rebuilt, which is why this is recorded as the architectural fix and
+not as "everything above is fixed".
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides

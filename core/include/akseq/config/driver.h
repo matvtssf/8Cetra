@@ -572,9 +572,16 @@ inline constexpr PlaybackProfile kSdspPlayback{PlaybackEngine::Sdsp, PlaybackSam
 // target, or source-family routing for NES documents) and the surfaces can say declared == running.
 inline constexpr PlaybackProfile kNesApuPlayback{PlaybackEngine::NesApu, PlaybackSampleFormat::Synthetic,
                                                  PlaybackReverb::None, 5, 0, "NES 2A03 APU", "dry", false};
-inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, PlaybackSampleFormat::Vadpcm,
-                                              PlaybackReverb::N64AlAuxBus, 0, 0, "N64 RSP audio engine",
-                                              "N64 AL aux bus", false};
+// THE N64 RENDERER IS BUILT (2026-11-15, docs/200 §200.9): `play::N64Renderer` sounds the hub plan from the bank's
+// native VADPCM material (the Zelda builder fills it now), the app's Playback constructs it at
+// ui/playback.cpp:3046 with named refusals, and the pitch law is verified against the Player's own `pitchFor` to
+// 0.8 cents. The `false` here was the STALE half of the user's "our output driver is N64" report: it made every N64
+// session (OoT/MM included) render on the PS1 SPU fallback - 24 PSX voices, the PS1 preset network, the PSX step
+// ceiling - while every surface correctly said "declared N64". Declaring it built makes declared and running the
+// same machine, which is what this row's own assertion has claimed since the engine landed.
+  inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, PlaybackSampleFormat::Vadpcm,
+                                                PlaybackReverb::N64AlAuxBus, 0, 0, "N64 RSP audio engine",
+                                                "N64 AL aux bus", true};
 // GAMECUBE / WII DSP (docs/189 D189-6, docs/194/195). THE ENGINE IS BUILT (2026-11-14, the user: "if the
 // gamecube output driver does not exist, create it"): `play::GcDspRenderer` sounds the hub plan with the
 // source's own ADPCM4-decoded samples. It is a SIMULATOR (the user's word: "not creating an emulator ... just

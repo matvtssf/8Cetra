@@ -722,10 +722,14 @@ int main() {
             gcRun.running.engine == PlaybackEngine::GcDsp,
         "the GC DSP engine runs as declared (the PS1 SPU is no longer the fallback for a GC session)");
   const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
-  Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
-            n64Run.running.engine == PlaybackEngine::PsxSpu &&
-            n64Run.running.sampleBytes == 512u * 1024u,
-        "an unbuilt engine reports BOTH its declared engine and the PS1 SPU fallback that is running");
+  // THE N64 ENGINE NOW RUNS AS DECLARED (docs/200 §200.9): the renderer is part of this build, the bank fills the
+  // native material it sounds, and its pitch law is verified against the Player's to 0.8 cents - so declared and
+  // running are the same machine, exactly as for the GC DSP above. This asserted the OPPOSITE (a PS1 SPU fallback)
+  // until 2026-11-15, which is why every OoT/MM session rendered on the PlayStation model.
+  Check(!n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
+            n64Run.running.engine == PlaybackEngine::N64Audio && n64Run.running.rendererBuilt &&
+            n64Run.running.sampleBytes == 0,
+        "the N64 engine runs as declared (the PS1 SPU is no longer the fallback for an N64 session)");
   const RunningPlayback ff7Run = runningPlaybackFor(playbackProfileForDriver("ff7"));
   Check(!ff7Run.fallback && ff7Run.running.engine == PlaybackEngine::PsxSpu,
         "a built engine (PS1 SPU) runs as declared with no fallback");
