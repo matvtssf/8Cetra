@@ -314,6 +314,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // re-states it.
     int trackProgram = -1;
     bool drumProgramInForce = false;
+    bool slurActive = false;
 
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
@@ -326,9 +327,19 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
+          const std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
+          // SUZUKI SLUR LAW: a note inside a SlurOn..SlurOff span at the previous note's key extends that
+          // note instead of re-attacking (the bridge's tie rule).
+          if (slurActive && !track.notes.empty() &&
+              static_cast<int>(std::lround(track.notes.back().pitch)) == event.key) {
+            track.notes.back().durationTicks =
+                std::max(track.notes.back().durationTicks, (event.tick + dur) - track.notes.back().startTick);
+            ++ties;
+            break;
+          }
           HubNote note;
           note.startTick = event.tick;
-          note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
+          note.durationTicks = dur;
           note.pitch = static_cast<double>(event.key);
           note.velocity = ninSpcVelocityGain(velocityIndex);
           if (velocityIndex != 15) ++velocityNotes;
@@ -386,6 +397,15 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           ++ties;
           break;
         case Category::Control: {
+          const std::string_view mn = mnemonicOf(event);
+          if (mn == "SlurOn") {
+            slurActive = true;
+            break;
+          }
+          if (mn == "SlurOff") {
+            slurActive = false;
+            break;
+          }
           // PROGRAM TIMELINE (schema v1, docs/189 P2): these families DO carry an instrument-select command
           // (N-SPC's vcmd 0x00 is decoded as "ProgramChange"; the other families name their equivalent the
           // same way when the decoder models it), and its operand byte is the source's own program number.

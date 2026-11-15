@@ -463,6 +463,34 @@ int main() {
     check(reportText(signedProjection.report).find("NEGATIVE EVOL") != std::string::npos,
           "suzuki: the report names the wet-phase inversion the hub cannot carry");
   }
+  // SUZUKI SLUR LAW: SlurOn..SlurOff with a same-key note extends the preceding note instead of re-attacking.
+  {
+    Sequence slurSeq = makeSuzukiSequence();
+    auto& evs = slurSeq.tracks[0].events;
+    std::size_t noteIdx = 0;
+    while (noteIdx < evs.size() && evs[noteIdx].category != Category::Note) ++noteIdx;
+    const std::int32_t t1 = evs[noteIdx].tick + evs[noteIdx].duration;
+    Event slurOn;
+    slurOn.tick = t1;
+    slurOn.category = Category::Control;
+    slurOn.mnemonic = "SlurOn";
+    Event slurNote;
+    slurNote.tick = t1;
+    slurNote.duration = 24;
+    slurNote.category = Category::Note;
+    slurNote.key = evs[noteIdx].key;
+    slurNote.mnemonic = "Note";
+    Event slurOff;
+    slurOff.tick = t1 + 24;
+    slurOff.category = Category::Control;
+    slurOff.mnemonic = "SlurOff";
+    evs.insert(evs.begin() + static_cast<std::ptrdiff_t>(noteIdx + 1), {slurOn, slurNote, slurOff});
+    slurSeq.tracks[0].endTick = t1 + 24;
+    const SourceByteProjectionResult slurProj = projectSourceByteSequence(slurSeq, &bank, suzukiOptions);
+    check(slurProj.score.tracks[0].notes.size() == 1 &&
+              slurProj.score.tracks[0].notes[0].durationTicks >= evs[noteIdx].duration + 24,
+          "suzuki: a same-key note inside SlurOn..SlurOff extends the preceding note instead of re-attacking");
+  }
   const std::string suzukiReport = reportText(suzukiProjection.report);
   check(suzukiReport.find("suzuki projection") != std::string::npos &&
             suzukiReport.find("10000/operand") != std::string::npos,
