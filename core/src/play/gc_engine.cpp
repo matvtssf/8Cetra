@@ -263,6 +263,10 @@ SdspVoiceView GcDspRenderer::voiceView(std::size_t slot) const noexcept { return
 
 RendererStatus GcDspRenderer::status() const noexcept { return makeStatus(engine_.status()); }
 
+std::size_t GcDspRenderer::voiceCapacity() const noexcept {
+  return static_cast<std::size_t>(std::max(1, config_.maxVoices));
+}
+
 std::size_t GcDspRenderer::nativeSamples() const noexcept {
   return config_.material == nullptr ? 0 : config_.material->samples.size();
 }

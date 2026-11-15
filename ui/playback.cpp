@@ -3151,8 +3151,10 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                               std::to_string(plan.lengthTicks) + "; engine GC DSP; " +
                               std::to_string(engine->nativeSamples()) + " native sample(s), " +
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
-                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve; 64-voice "
-                              "software pool, envelopes approximated, AX AUX room stand-in (named), per-track AUX send";
+                              std::to_string(engine->plannedNotes()) + " planned note(s) resolve; " +
+                              std::to_string(engine->voiceCapacity()) +
+                              "-voice software pool, envelopes approximated, AX AUX room stand-in (named), "
+                              "per-track AUX send";
     for (const std::string& line : engine->report()) sdspEngineBuildSummary_ += "; " + line;
     sdspEngine_ = std::move(engine);
     sdspAramUsage_ = SdspAramUsage{};

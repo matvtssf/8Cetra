@@ -80,6 +80,8 @@ class GcDspRenderer final : public Renderer {
   [[nodiscard]] RendererStatus status() const noexcept override;
 
   [[nodiscard]] std::size_t nativeSamples() const noexcept;
+  // The pool size this renderer was configured with (the UI summary prints it instead of a hard-coded 64).
+  [[nodiscard]] std::size_t voiceCapacity() const noexcept;
   [[nodiscard]] std::size_t plannedNotes() const noexcept;
   [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept;
   [[nodiscard]] const std::vector<std::string>& report() const noexcept { return report_; }
