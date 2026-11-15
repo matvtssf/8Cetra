@@ -1781,7 +1781,16 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // tests/ct_snes.cpp), and the reserved program range comes from AkaoBank::kPercussionProgramBase.
   CtPercussionAppend drums;
   CtDrumKit kit;
-  if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+  // RADICAL DREAMERS RUNS THE SAME KIT TABLE (user report 2026-11-15: "all notes are ... nylon string guitars
+  // and samples are all off"). RD's BSGAME driver selects a drum with `$DC 64+k` and its percussion handler
+  // reads the three-byte entry at ARAM $F120 + 3k - the SAME [SRCN, key, pan] table CT's `$FB`/`$FC` mode uses,
+  // at the same address (measured by disassembling RD's own driver: $07A0 `MOV A,$F122+Y` / `$F121+Y` /
+  // `$F120+Y` then `CALL $1D30`, the shared instrument loader). With this gate on CT only, RD's programs 64..75
+  // had NO row in the map, so `articulationForProgram` fell back to `program % rowCount` and every drum hit
+  // played a random melodic sample: the corpus measured 5 of 23 songs with a wrong program->row join
+  // (05 Gale, 06 Viper Mansion, 12 Facing, 13 Final Confrontation, 15 Ending), which is exactly what
+  // "all notes are one wrong instrument" sounds like.
+  if (probe.variant == snes::Ff6Variant::ChronoTrigger || probe.variant == snes::Ff6Variant::BsGame) {
     readCtDrumKitFromAram(aram, &kit);
     if (kit.count() > 0) drums = appendCtPercussionRows(bank, programMap, cursor, kit);
   }

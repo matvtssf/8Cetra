@@ -39,6 +39,11 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/hub/document.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/sdsp_engine.h"
+#include "akseq/play/spc_material.h"
 namespace {
 
 int g_checks = 0;
@@ -70,6 +75,8 @@ struct SyntheticSong {
 
 SyntheticSong makeSyntheticSong(const std::vector<std::uint8_t>& stream) {
   using namespace akseq::codec::snes;
+
+
   constexpr std::uint32_t kHeader = 0x40;
   constexpr std::uint16_t kD = 0x20;       // window-relative track-region address
   constexpr std::uint32_t kRegion = 0x64;  // header + 0x24
@@ -114,6 +121,192 @@ const char* endName(akseq::codec::snes::Ff6TrackEnd end) {
 }
 
 }  // namespace
+
+void runHubRouteCensus(const std::vector<std::filesystem::path>& files) {
+  // --- THE HUB PLAYBACK ROUTE: does each note reach its OWN sample? (user report 2026-11-15) -----------
+  //
+  // "Radical Dreamers: all notes are ... nylon string guitars and samples are all off. This is supposed to be
+  // a custom Chrono Trigger Akao." The sequencer plays the hub PLAN through the S-DSP engine, so this runs the
+  // app's own chain (ui/shell.cpp openV4Spc: slot bank -> decodeFf6SpcToFf7 -> projectDocument("rd") ->
+  // scheduleFromHub) for EVERY fixture and checks the two joins that decide whether a note plays its sample:
+  //
+  //   1. program -> bank row: RD's `$DC` operand IS the S-DSP SRCN slot (docs/137 section 3.7), and the slot
+  //      bank maps PROGRAM == SLOT, so the row a program selects must carry that same `sourceDirSlot`;
+  //   2. row -> bytes: the row's recorded source offset must be the DIR slot's own start address. RD's DIR
+  //      entries are NOT in ascending address order (a song can point slot 34 at $80D0 and slot 35 at $7A46),
+  //      so a builder that walks the packed BRR chain in slot order pairs the wrong bytes with a slot while
+  //      the slot label still reads right - "samples are all off" with nothing to see in the program map.
+  //
+  // A song whose slot bank refuses falls back to the address-ordered auto bank, which has NO program map: every
+  // program then resolves by row ordinal, i.e. ONE wrong instrument for the whole song. That count is printed.
+  //
+  // IT IS A FUNCTION, NOT AN INLINE BLOCK, because a SpcSnapshot is 64 KiB on the stack and main() already
+  // holds one per corpus loop; adding another to its frame overflowed the 1 MiB stack (0xC00000FD).
+  std::size_t songs = 0;
+  std::size_t songsWithNotes = 0;
+  std::size_t songsSlotKeyed = 0;
+  std::size_t songsAllProgramsOnTheirSlot = 0;
+  std::size_t songsWrongRow = 0;
+  std::size_t songsWrongMaterial = 0;
+  std::size_t notes = 0;
+  std::size_t notesWithoutInstrument = 0;
+  std::size_t engineNotes = 0;
+  std::size_t engineNotesWithSample = 0;
+  std::size_t songsEngineMissing = 0;
+  for (const std::filesystem::path& file : files) {
+    const std::vector<std::uint8_t> bytes = readFile(file.string());
+    if (bytes.empty()) continue;
+    const auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+    if (!snapshot.ok()) continue;
+    ++songs;
+    std::string bankDetail;
+    const std::shared_ptr<const akseq::play::AkaoBank> slotBank =
+        akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+    const bool slotKeyed = slotBank != nullptr && !slotBank->empty();
+    std::shared_ptr<const akseq::play::AkaoBank> bank = slotBank;
+    if (!slotKeyed) {
+      std::string autoDetail;
+      bank = akseq::play::buildSnesAutoBankForImport({}, bytes, &autoDetail);
+    }
+    if (bank == nullptr || bank->empty()) continue;
+    if (slotKeyed) ++songsSlotKeyed;
+    akseq::codec::snes::Ff6ConvertOptions convertOptions{};
+    convertOptions.replaceSoundbank = true;
+    auto converted = akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value, convertOptions);
+    if (!converted.ok()) continue;
+    akseq::hub::DocumentProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = "rd";
+    projectionOptions.nativeAnchor = true;
+    const akseq::hub::DocumentProjectionResult projected =
+        akseq::hub::projectDocument(converted.value, bank.get(), projectionOptions);
+    if (!projected.projected) continue;
+    const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projected.score);
+    std::size_t songNotes = 0;
+    std::size_t songMissing = 0;
+    std::map<int, std::size_t> programs;
+    for (const akseq::play::ScheduleTrack& track : plan.tracks) {
+      for (const akseq::play::ScheduleNote& note : track.notes) {
+        ++songNotes;
+        if (note.instrumentId.empty()) {
+          ++songMissing;
+          continue;
+        }
+        ++programs[note.program];
+      }
+    }
+    notes += songNotes;
+    notesWithoutInstrument += songMissing;
+    if (songNotes == 0) continue;
+    ++songsWithNotes;
+    // 1. PROGRAM -> ROW, and 2. ROW -> ITS SLOT'S BYTES.
+    bool rowOk = true;
+    for (const auto& [program, count] : programs) {
+      (void)count;
+      if (program < 0) {
+        rowOk = false;
+        continue;
+      }
+      const std::size_t row = bank->articulationForProgram(program);
+      if (row >= bank->articulations.size()) {
+        rowOk = false;
+        continue;
+      }
+      const akseq::play::AkaoArticulation& art = bank->articulations[row];
+      // A MELODIC PROGRAM (below the drum range) IS its DIR slot, so the row the map selects must carry that
+      // slot. A DRUM PROGRAM (`AkaoBank::kPercussionProgramBase + k`, RD's `$DC 64+k`) selects kit entry k from
+      // the driver's own table at ARAM $F120, so its row's DIR slot is the KIT ENTRY's sample: what has to hold
+      // there is that the map answers it at all and that the row really is a percussion row.
+      if (slotKeyed) {
+        if (program >= static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase)) {
+          if (static_cast<std::size_t>(program) >= bank->programMap.size() ||
+              bank->programMap[static_cast<std::size_t>(program)] < 0) {
+            rowOk = false;
+          } else if (art.percussionIndex < 0) {
+            rowOk = false;
+          }
+        } else if (art.sourceDirSlot != static_cast<std::uint16_t>(program)) {
+          rowOk = false;
+        }
+      }
+    }
+    if (rowOk) ++songsAllProgramsOnTheirSlot; else ++songsWrongRow;
+    // The material join: only rows that RECORD a source offset are checkable (0 = the builder states none).
+    const auto dspRegisters = snapshot.value.dsp();
+    const std::span<const std::uint8_t> aram = snapshot.value.aram();
+    const std::uint32_t dirPage = static_cast<std::uint32_t>(dspRegisters[0x5D]) << 8;
+    bool materialOk = true;
+    for (const auto& [program, count] : programs) {
+      (void)count;
+      if (program < 0) continue;
+      const std::size_t row = bank->articulationForProgram(program);
+      if (row >= bank->articulations.size()) continue;
+      const akseq::play::AkaoArticulation& art = bank->articulations[row];
+      if (art.sourceBrrOffset == 0) continue;
+      const std::size_t slot = art.sourceDirSlot;
+      if (slot >= 64 || dirPage + 4 * slot + 4 > aram.size()) continue;
+      const std::uint32_t start =
+          static_cast<std::uint32_t>(aram[dirPage + 4 * slot] | (aram[dirPage + 4 * slot + 1] << 8));
+      if (start == 0xFFFFu) continue;
+      if (art.sourceBrrOffset != 0x100u + start) materialOk = false;
+    }
+    if (!materialOk) ++songsWrongMaterial;
+    // AND THE ENGINE'S OWN VIEW, which is what the user hears: build the S-DSP material from the snapshot's
+    // ARAM/DIR exactly as the app does and configure the renderer with the plan. A note whose row has no
+    // decodable sample stays MISSING in the engine (silence), so equality here is the end-to-end statement
+    // that every RD note reaches audio.
+    {
+      const akseq::play::SpcSdspMaterial material = akseq::play::buildSpcSdspMaterial(
+          aram, static_cast<int>(dspRegisters[0x5D]), bank.get(), dspRegisters);
+      akseq::play::SdspEngineConfig engineConfig;
+      engineConfig.sampleRate = 32000;
+      engineConfig.masterVolume = 0.5;
+      engineConfig.pitchModulationMask = material.pitchModulationMask;
+      engineConfig.noiseMask = material.noiseMask;
+      engineConfig.noiseRate = material.noiseRate;
+      engineConfig.samples = material.samples;
+      akseq::play::SdspEngine engine;
+      std::string engineError;
+      if (engine.configure(engineConfig, plan, &engineError)) {
+        engineNotes += engine.plannedNotes();
+        engineNotesWithSample += engine.plannedNotesWithSample();
+        if (engine.plannedNotesWithSample() != engine.plannedNotes()) {
+          ++songsEngineMissing;
+          std::printf("  ENGINE MISSING %s: %zu/%zu note(s) resolve to a sample\n",
+                      file.filename().string().c_str(), engine.plannedNotesWithSample(),
+                      engine.plannedNotes());
+        }
+      }
+    }
+    if (!rowOk || !materialOk) {
+      std::printf("  hub route %s: %zu note(s), slot-keyed=%d programs=%zu row-join=%s material-join=%s\n",
+                  file.filename().string().c_str(), songNotes, slotKeyed ? 1 : 0, programs.size(),
+                  rowOk ? "ok" : "WRONG", materialOk ? "ok" : "WRONG");
+      for (const auto& [program, count] : programs) {
+        const std::size_t row = bank->articulationForProgram(program);
+        const int mapEntry = static_cast<std::size_t>(program) < bank->programMap.size()
+                                 ? bank->programMap[static_cast<std::size_t>(program)]
+                                 : -2;
+        std::printf("    prog %d x%zu: map=%d row=%zu slot=%d\n", program, count, mapEntry, row,
+                    row < bank->articulations.size()
+                        ? static_cast<int>(bank->articulations[row].sourceDirSlot)
+                        : -1);
+      }
+    }
+  }
+  std::printf(
+      "hub route corpus: %zu song(s), %zu with notes; %zu slot-keyed, %zu with every used program on its own "
+      "slot row, %zu with a wrong row, %zu with wrong sample bytes; %zu note(s), %zu without an instrument\n",
+      songs, songsWithNotes, songsSlotKeyed, songsAllProgramsOnTheirSlot, songsWrongRow, songsWrongMaterial,
+      notes, notesWithoutInstrument);
+  std::printf("hub route engine: %zu mapped note(s) start on %zu sample(s); %zu song(s) with missing samples\n",
+              engineNotes, engineNotesWithSample, songsEngineMissing);
+  Check(songsEngineMissing == 0, "hub route: the S-DSP engine resolves every RD note to a sample");
+  Check(songsWithNotes > 0, "hub route: the corpus projects to plans with notes");
+  Check(notesWithoutInstrument == 0, "hub route: every RD note reaches an instrument");
+  Check(songsWrongRow == 0, "hub route: every program selects the bank row that carries its own DIR slot");
+  Check(songsWrongMaterial == 0, "hub route: every used row's bytes are its DIR slot's bytes");
+}
+
 
 int main() {
   using namespace akseq;
@@ -734,6 +927,8 @@ int main() {
       }
     }
   }
+
+  runHubRouteCensus(files);
 
   std::printf("\nrd_snes stage 1: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

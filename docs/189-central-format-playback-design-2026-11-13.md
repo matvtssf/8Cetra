@@ -1931,12 +1931,33 @@ same identity: `60 + noteIndex`), falling back to `percussionIndex`. MEASURED: `
 hits routed, `04 Fillmoa.spc` 1012/1012, `SMW/05 Vanilla Dome.spc` 197/197; `03 Descent` 1 and `09 Powerful Enemy` 6 stay
 on the melodic row (their bank has no row for those keys) and the report counts them.
 
-**NAMED OPEN.** (1) Radical Dreamers' `.spc` route decodes with the FF6 V4 converter and builds its bank with the generic
-snapshot slot bank; there is no RD bank builder reading the `$2300` instrument page (the ROM route has its own tables), so
-RD's programs resolve by the slot bank's law rather than per-song. MEASURED on `RDSNES/01 Summer Day.spc` through the
-shipped gate: 934 notes but only **10 program changes** for 7 tracks, so most notes reach the engine with no instrument id
-and take its default sample 0 - "all notes are ... nylon string guitars". That needs a real bank/instrument-page
-increment, not a one-line edit.
+**RADICAL DREAMERS - THE DRUM KIT GATE.** The report ("all notes are ... nylon string guitars and samples are all off. This
+is supposed to be a custom Chrono Trigger Akao") is not a sample-decode failure: measured through the shipped chain, RD's
+`$DC` operand IS the S-DSP SRCN slot and the slot-keyed bank already maps PROGRAM == SLOT (song 01: programs 32/33/34 ->
+rows 7/8/9 -> DIR slots 32/33/34, and each row's recorded source offset equals its DIR entry's own start address). What was
+missing is the **drum half**: RD's driver selects a drum with `$DC 64+k`, and its percussion handler reads the same
+three-byte `[SRCN, key, pan]` entry at ARAM `$F120` that Chrono Trigger's `$FB`/`$FC` mode uses (measured by disassembling
+`RDSNES/01 Summer Day.spc` at `$07A0`: `MOV A,$F122+Y` / `$F121+Y` / `$F120+Y`, then `CALL $1D30`, the shared instrument
+loader). The slot bank's kit gate was `variant == ChronoTrigger`, so an RD song's programs 64..75 had NO row and
+`articulationForProgram`'s `program % rows` fallback pointed every drum hit at a random melodic row.
+
+- The kit gate now covers `BsGame` too (`snes_auto_bank.cpp`), using the existing CT reader/appender, so RD gets its twelve
+  kit rows with the CT pitch formula and panel pan.
+- The AKAO projection now COUNTS and NAMES a program the bank's map does not answer (`programsUncovered`) instead of letting
+  the modulo fallback silently choose a different sample.
+
+**MEASURED** on the whole RD corpus (24 snapshots) through the app's own chain, engine included: **23 songs with notes, 24
+slot-keyed, 23 with every used program on its own slot row (18 before), 0 wrong rows, 0 wrong sample bytes, 11,496 notes
+with 0 without an instrument, and the S-DSP engine resolves 11,496 of 11,496 notes to a sample, 0 songs with a missing
+sample**. The five songs the modulo fallback broke - 05 Gale, 06 Viper Mansion, 12 Facing, 13 Final Confrontation, 15
+Ending - are the ones with drum programs (Gale: programs 64/66/68-74 previously resolved to rows 0..6 and 13/15 by modulo).
+`tests/rd_snes.cpp` pins all of it (450 -> 451 checks); `ct_snes` 655/655 confirms CT is unchanged.
+
+**NAMED OPEN (RD, smaller).** The per-program ADSR page `$2380` and the per-slot tuning page `$2300` are read by the
+DECODER/writer but the app's RD open route does not fill them (`Ff6ConvertOptions::haveBsGameSlotEnvelopes` is left
+unset), so RD rows keep the family's neutral cartridge envelope and unity tuning rather than the song's own - docs/137
+section 6 already records this as the pending integration. It is an envelope/tuning refinement, not the instrument
+identity the report was about.
 
 
 ## 189.8 Files / insertion points

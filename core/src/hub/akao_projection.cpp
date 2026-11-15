@@ -26,6 +26,20 @@
 namespace akseq::hub {
 namespace {
 
+// DOES THE BANK'S OWN MAP ANSWER THIS PROGRAM? `AkaoBank::articulationForProgram` falls back to
+// `program % articulationCount`, so "it returned a row" says nothing about whether the map knows the program.
+bool programCoveredByBank(const play::AkaoBank& bank, int program) noexcept {
+  if (program < 0) return false;
+  const std::size_t index = static_cast<std::size_t>(program);
+  if (index < bank.programMap.size()) {
+    const std::int32_t mapped = bank.programMap[index];
+    return mapped >= 0 && static_cast<std::size_t>(mapped) < bank.articulations.size();
+  }
+  // A bank with NO map is the ordinal convention (a hand-built or auto bank): row i is program i.
+  return bank.programMap.empty() && index < bank.articulations.size();
+}
+
+
 constexpr double kFreqV1 = 0x43D1;
 constexpr double kClockPer8 = 33868800.0 / 8.0;
 
@@ -86,6 +100,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int pitchSlides = 0;
   int expressionDecays = 0;
   int programChanges = 0;
+  int programsUncovered = 0;
   int noAttackProgramChanges = 0;
   int projectedLevelPoints = 0;
   int projectedVibratos = 0;
@@ -170,6 +185,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             if (bank != nullptr && !bank->empty()) {
               change.instrumentId =
                   "psx:art:" + std::to_string(bank->articulationForProgram(change.program));
+              // A PROGRAM THE BANK'S MAP DOES NOT ANSWER (2026-11-15). `articulationForProgram`'s last resort is
+              // `program % articulationCount`, which the Player uses for a bank with no map at all - but when the
+              // map EXISTS and says -1 for this program (a slot the builder could not tie to a sample) the modulo
+              // answers a DIFFERENT sample and nothing says so. That was Radical Dreamers' "all notes are one
+              // wrong instrument": its drum programs 64+k had no row until the bank built the kit, and the modulo
+              // pointed every hit at a random melodic row. The resolution is kept (the Player's law, so the plan
+              // and the audio still agree) and the gap is COUNTED and named below.
+              if (!programCoveredByBank(*bank, change.program)) ++programsUncovered;
             } else {
               change.instrumentId = "psx:art:" + std::to_string(change.program);
             }
@@ -502,6 +525,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                    std::to_string(score.timing.tempoMap.size()) + " tempo point(s), " +
                    std::to_string(score.timing.meterMap.size()) + " meter point(s), " +
                    std::to_string(programChanges) + " program change(s)");
+  if (programsUncovered > 0) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(programsUncovered) +
+                     " program change(s) name a program the bank's map does NOT answer, so the row follows the "
+                     "Player's `program % rows` fallback and may not be the sample the source means - named, not "
+                     "hidden (a bank that builds the program's row removes this line)");
+  }
   if (ties > 0) {
     report.push_back(std::string(profile.label) + " projection: " + std::to_string(ties) +
                      " tie(s) are folded into the preceding note's audible length");
