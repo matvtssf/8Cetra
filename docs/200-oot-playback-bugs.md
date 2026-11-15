@@ -561,6 +561,28 @@ did `floor` + a POSITIVE residual, so it handed the engine `root 38, cents +100`
 and it cannot be used to judge the engine. The gate has to be per-note pitch against the material (the probe above,
 repeated per articulation) plus the oracle comparison for level and balance.
 
+### 200.11.2 The per-articulation pitch table: typical 22.9 cents, four octave-scale outliers named
+
+Section [12] now renders one note per articulation of 82a's bank at key 60 and measures the fundamental of the render
+and of that row's own PCM with the same autocorrelation estimator, so any estimator bias cancels:
+
+```
+row 0 -89.2c   row 1 -89.2c   row 2 -29.0c   row 3 -22.9c
+row 4 -1229.4c row 5 -17.0c   row 6 -1245.1c row 7  +5.1c
+row 8  +7.8c   row 9 +12.7c   row 10 -5873.8c row 11 -1244.7c
+pitch table: 12 row(s) measured, 8 within a fifth, median 22.9 cents, worst 5873.8 cents
+```
+
+So the engine's TYPICAL row is within **22.9 cents** of its material's own root - that part is real and pinned. Four
+rows (4, 6, 11 at about -1 octave and 10 at about -5 octaves) are octave-scale outliers, and the honest statement is
+that it is NOT settled whether they are the engine's loop/rate handling or this estimator's octave ambiguity (the
+smallest-strong-period rule can double or halve a harmonic-rich sample's period). The suite therefore pins the median
+and the count within a fifth, and prints the outliers rather than asserting them away.
+
+That is the gate the engine has to clear before `rendererBuilt` goes back to true: a per-row table with no outliers.
+Until then the app's playback AND its song-list preview stay on the PS1 SPU - the preview was still building the engine
+directly, which is what the user heard as "the pitches are all wrong and the echo is far too deep now" (§200.11.3).
+
 The engine stays behind `rendererBuilt = false`.
 
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
