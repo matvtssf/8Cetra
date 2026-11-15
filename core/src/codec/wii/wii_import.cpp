@@ -152,6 +152,38 @@ struct BrsarBody {
   return std::atoi(id.c_str() + hash + 1);
 }
 
+// THE RBNK ENVELOPE BYTES -> SECONDS (docs/197 §197.13, measured 2026-11-14). The Wii sound archive states
+// attack/decay/sustain/release/hold as bytes whose JAS2 time law is NOT in the archive. The user's own SF2
+// conversion of the same Wii Shop Channel bank (gc/wiishop/WIPL_BGM_SHOP.sf2) preserves them, and its SF2
+// generators give the numbers this function uses:
+//   attack 127  -> attackVolEnv -11959 timecents = 1.0 ms
+//   decay 127   -> decayVolEnv -32768 (no decay)
+//   sustain 127 -> sustainVolEnv 0 cB (full level)
+//   release 120..127 -> 45.3 / 36.9 / 30.1 / 22.6 / 15.1 / 7.48 / 3.77 / 1.31 ms
+//                     (measured 120,122,123,124,125,126,127; 121 is the geometric interpolation of its neighbours)
+// The rule is applied ONLY to that exact measured family (attack/decay/sustain all 127, hold 0); anything else
+// keeps the engine's documented default and is counted, because a table for the other byte values would be
+// invented. Every projected lane says so in the import report.
+struct WiiEnvelope {
+  bool valid = false;
+  double attackSeconds = 0.001;
+  double decaySeconds = 0.0;
+  double sustainLevel = 1.0;
+  double releaseSeconds = 0.1;
+};
+
+[[nodiscard]] WiiEnvelope rbnkMeasuredEnvelope(const RbnkInstParam& param) {
+  WiiEnvelope envelope;
+  if (param.attack != 127 || param.decay != 127 || param.sustain != 127 || param.hold != 0) return envelope;
+  static constexpr double kReleaseSeconds[8] = {0.0453, 0.0369, 0.0301, 0.0226,
+                                                0.0151, 0.00748, 0.00377, 0.00131};
+  envelope.valid = true;
+  if (param.release >= 120 && param.release <= 127) {
+    envelope.releaseSeconds = kReleaseSeconds[param.release - 120];
+  }
+  return envelope;
+}
+
 }  // namespace
 
 bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept {
@@ -444,6 +476,8 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   }
   std::map<int, hub::HubTrack> tracks;
   std::map<int, bool> percussionTrack;
+  std::size_t measuredEnvelopeLanes = 0;
+  std::size_t unmeasuredEnvelopes = 0;
   std::size_t noteIndex = 0;
   for (const auto& note : rseq.notes) {
     if (noteIndex < 5 || noteIndex % 50 == 0) {
@@ -492,10 +526,50 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     if (track.programs.empty()) {
       track.programs.push_back({0, 0, "wii:0:program0"});
     }
+    // THE INSTRUMENT ENVELOPE (docs/197 §197.13): each program change names a bank program whose InstParam carries
+    // the A/D/S/R bytes. The measured family (127/127/127/release) becomes a hub ADSR lane at the change's tick;
+    // anything else keeps the default and is counted. Without this lane the Shop music's notes decayed 20% in
+    // 50 ms and released over 100 ms, where the bank's own bytes state a full-level hold and a 1-45 ms release.
+    for (const hub::HubProgramChange& change : track.programs) {
+      const RbnkInstParam* param = nullptr;
+      for (const RbnkProgram& program : bank.programs) {
+        if (program.program != change.program) continue;
+        if (program.kind == RbnkNodeKind::InstParam) {
+          param = &program.param;
+        } else {
+          param = instrumentForProgramKey(bank, change.program, 60);
+        }
+        break;
+      }
+      if (param == nullptr) continue;
+      const WiiEnvelope envelope = rbnkMeasuredEnvelope(*param);
+      if (!envelope.valid) {
+        ++unmeasuredEnvelopes;
+        continue;
+      }
+      hub::HubAdsrLane lane;
+      lane.tick = change.tick;
+      lane.attackSeconds = envelope.attackSeconds;
+      lane.decaySeconds = envelope.decaySeconds;
+      lane.sustainLevel = envelope.sustainLevel;
+      lane.releaseSeconds = envelope.releaseSeconds;
+      track.envelopes.push_back(lane);
+      ++measuredEnvelopeLanes;
+    }
     if (percussionTrack[id]) track.voiceKind = "percussion";
     result.score.tracks.push_back(std::move(track));
   }
   if (result.score.tracks.empty()) return {.error = refuse(base::Code::NoSequence, "the RSEQ document produced no tracks")};
+  if (measuredEnvelopeLanes != 0) {
+    result.report.push_back("RBNK envelope(s): " + std::to_string(measuredEnvelopeLanes) +
+                            " hub ADSR lane point(s) from the measured byte family (127/127/127/release; "
+                            "release 120..127 = 45.3..1.31 ms, docs/197 §197.13)");
+  }
+  if (unmeasuredEnvelopes != 0) {
+    result.report.push_back("RBNK envelope(s): " + std::to_string(unmeasuredEnvelopes) +
+                            " program(s) state a byte family whose JAS2 time law is not measured; they keep the "
+                            "engine's documented default ADSR");
+  }
 
   // THE PARAMETER COMMANDS, PROJECTED AS THE EDITOR'S LANES (2026-11-14, user: "velocity is obviously being used
   // but you're not representing it. there's no pitch bend tabs or vibrato being used"). Roles from the measured

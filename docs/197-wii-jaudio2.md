@@ -240,10 +240,10 @@ Measured through the shipping Wii import (`scratch/gc/obj/wii_render_probe.exe "
 | bank | RBNK, 459 waves, 76 programs |
 
 So every looped FF4 instrument lost its attack before the fix; the fix is engine-side and therefore applies to
-MM9 and the Shop Channel too. The RBNK InstParam `attack/decay/sustain/release/hold` bytes are still **carried
-but not interpreted**: the RSAR/RBNK format states them as bytes whose envelope-rate law is not measured here, so
-the hub keeps the engine's documented default ADSR rather than inventing seconds from them. That is named in the
-import report (`RBNK ...` lines) and is the next Wii envelope measurement.
+MM9 and the Shop Channel too. The RBNK InstParam `attack/decay/sustain/release/hold` bytes were still **carried
+but not interpreted** at that point: the RSAR/RBNK format states them as bytes whose envelope-rate law is not in
+the archive. §197.13 measures the one family the user's own SF2 conversion preserves (127/127/127/release) and
+projects it; every other byte family still keeps the engine's documented default ADSR and is counted.
 
 Package `dist/8Cetra-890f0ba4-win64.zip` (SHA256
 `281ED9CE4CED7CEBADC9A02A7AC90DBF44A9EB7E06C81CF824A38549C8984D47`) carries the fix. Packaged verification:
@@ -265,12 +265,13 @@ The user found the Shop Channel music in an extracted WiiWare channel and an old
   48 PPQN, 150 BPM, 1737 notes, 168 beats), `TWL_SHOP_BGM.sf2` (13 presets incl. a drum kit, 24 samples),
   25 FastTracker `.xi`, 22 `.wav` (32 kHz, `_PMX` chunks) and 12 MP3s.
 
-**The reference is the DSi (TWL) shop-theme recreation, not a conversion of this BRSAR**: no file in the folder
-starts with `RSEQ`/`BMS`/`JAS`, the SF2's sample lengths/rates match none of this BRSAR's 69 waves, and its
-envelopes are converter constants (attack 5.2 ms, decay 1 ms, sustain 0 dB, release 1 ms looped / 8 s one-shot,
-no reverb send). Exact (tick,pitch,velocity) overlap against `SEQ_4` is **0/1326** at as-is, half and double tick
-scaling; the best pitch-sequence prefix over all 12x16 track pairings is **1 note**. It stays out of the
-verification loop; the 12 MP3s are the audible reference for a future listen test.
+**The `i:\music work\wiishop` folder is the DSi (TWL) shop-theme recreation, not a conversion of this BRSAR**:
+no file in the folder starts with `RSEQ`/`BMS`/`JAS`, the SF2's sample lengths/rates match none of this BRSAR's
+69 waves, and its envelopes are converter constants (attack 5.2 ms, decay 1 ms, sustain 0 dB, release 1 ms
+looped / 8 s one-shot, no reverb send). Exact (tick,pitch,velocity) overlap against `SEQ_4` is **0/1326** at
+as-is, half and double tick scaling; the best pitch-sequence prefix over all 12x16 track pairings is **1 note**.
+It stays out of the verification loop. **The real conversion the user later supplied (`gc/wiishop/WIPL_BGM_SHOP.mid`
+and `.sf2`, §197.13) is the oracle this document uses.**
 
 Measured `SEQ_4` (96 tpq, **148 BPM**, 12 tracks, **1326 notes**, loop 768..6912, programs 0..11, one per track;
 six tracks are one-pitch (60) one-shot lines, six are pitched). The document names are product indices: SYMB has
@@ -338,6 +339,92 @@ the dry renderer stays named rather than guessed.
   pair), the MM9 fixture import (72 waves, 117/117 notes), `gc_engine`/`gc_codec`/`gc_driver` with their
   fixtures, and `pwsh -File tools/verify_area.ps1` 21/21 passed (12.1 s).
 - Named gaps kept: stereo RWAR waves are refused by name (20/69 in this BRSAR; the Shop music bank's 10 are
-  mono, so the music resolves), the RBNK InstParam ADSR bytes stay unprojected, and the document names remain
-  `SEQ_<n>` (the BRSAR's own `WIPL_BGM_SHOP` name is not tied to a sequence by the parsed tables yet).
+  mono, so the music resolves), the RBNK InstParam ADSR bytes are projected only for the family measured in
+  §197.13 (127/127/127/release), and the document names remain `SEQ_<n>` (the BRSAR's own `WIPL_BGM_SHOP` name is
+  not tied to a sequence by the parsed tables yet).
+
+
+---
+
+## 197.13 The real Shop conversion: a note-level oracle, the SF2 proves the bank, and the RBNK envelopes
+
+The user then supplied the actual conversion of this archive as `gc/wiishop/WIPL_BGM_SHOP.mid` and
+`gc/wiishop/WIPL_BGM_SHOP.sf2` (both dated 2017-10-01, named after the BRSAR's own BGM sound). They are user data,
+read-only, and not committed. They settle three questions at once.
+
+### The MIDI is a 1:1 structural oracle for our RSEQ decode
+
+| | MIDI | our `SEQ_4` |
+|---|---|---|
+| format / division | 1 / **48** | — / **96 ticks per quarter** |
+| tracks / notes | 12 / **1326** | 12 / **1326** |
+| tempo | 148 BPM | 148 BPM |
+| track names | `Track: 0xFFE4F`, `0xFFF7A`, … | the RSEQ stream offsets of those tracks |
+
+- Per-track note counts and **pitch sequences are identical for all 12 tracks** (265/140/83/12/211/106/4/4/148/155/159/39).
+- Exact `(tick, pitch, gate)` overlap: **1326/1326**. The conversion copied the RSEQ tick numbers and gates
+  unchanged into a 48-division SMF; our document states 96 ticks per quarter, so at 48 PPQN/148 BPM the MIDI
+  would play at half our duration. That playback-speed disagreement is the converter's, not a note-data
+  difference; the tick grid itself is the same, which is what the comparison uses (MM9's own SMF oracle, with
+  division 96, is the one that pins the timebase).
+- The MIDI velocities are all 64: the conversion dropped them, so it is **not** a velocity oracle. Our per-note
+  velocities (the RSEQ byte) still come from the archive.
+
+### The SF2 proves the §197.12 bank/archive fix independently
+
+`WIPL_BGM_SHOP.sf2`: **12 presets** named `Instr bnk0 num0` … `num11` and **10 samples**. Every sample's length
+and rate matches a wave of `RWAR_006` exactly, and the root keys and loops match too:
+
+| SF2 sample | length | rate | loop | root |
+|---|---|---|---|---|
+| 0 | 1,423 | 44,100 | — | 60 |
+| 1 | 25,964 | 32,000 | — | 60 |
+| 2 | 1,161 | 44,100 | — | 60 |
+| 3 | 17,407 | 44,100 | — | 60 |
+| 4 | 1,557 | 44,100 | 754..1,557 | 69 |
+| 5 | 6,471 | 44,100 | 4,666..6,471 | 43 |
+| 6 | 4,212 | 44,100 | — | 60 |
+| 7 | 9,763 | 44,100 | 3,241..9,763 | 73 |
+| 8 | 11,615 | 44,100 | 10,780..11,615 | 78 |
+| 9 | 2,958 | 44,100 | 2,851..2,958 | 80 |
+
+`10/10` lengths and rates equal `RWAR_006`'s waves (which the corrected import selects); the 5 looped samples
+match the 5 looped waves, with the SF2's loop points exactly 2 samples lower than the BRSAR's own values
+(756/4,668/3,243/10,782/2,853) — the converter's own interpolation offset, not ours. The 11-program/23-wave bank
+the old importer chose would have matched none of these.
+
+### The RBNK envelope bytes, measured through the SF2
+
+The conversion preserves the bank's InstParam envelopes as SF2 generators. For the music bank (all programs
+`attack/decay/sustain = 127`, `hold = 0`, release varying):
+
+| RBNK release byte | SF2 `releaseVolEnv` | time |
+|---|---|---|
+| 120 | -5361 tc | 45.3 ms |
+| 121 | (not present) | 36.9 ms (geometric interpolation) |
+| 122 | -6063 tc | 30.1 ms |
+| 123 | -6561 tc | 22.6 ms |
+| 124 | -7263 tc | 15.1 ms |
+| 125 | -8463 tc | 7.48 ms |
+| 126 | -9663 tc | 3.77 ms |
+| 127 | -23361 tc | 1.31 ms |
+
+`attack 127` is `attackVolEnv -11959` = **1.0 ms**, `decay 127` is `decayVolEnv -32768` = **no decay**, and
+`sustain 127` is `sustainVolEnv 0 cB` = **full level**. The import now projects exactly that measured family into
+a `HubAdsrLane` at each program change (core/src/codec/wii/wii_import.cpp, `rbnkMeasuredEnvelope`); any other byte
+family keeps the engine's documented default and is counted in the report. Measured: the Shop music gets **12 ADSR
+lane points** (one per program), sustain 1.0, program 1's release 45 ms, program 3's 1.3 ms; `tests/mm9_import`
+pins it. The JAS2 time law for the *other* byte values is still not measured — no table is invented for them.
+
+The SF2's preset zone also carries generator 16 = 700. Under the standard SF2 numbering that is
+`reverbEffectsSend` = 70%; this file's numbering is non-standard (sampleID at 53 instead of 52, root key at 58), so
+it could be the chorus send. It is the same constant on all 12 presets, so it reads as a converter default rather
+than a value read from the game; it is **not** used as a reverb source parameter, and the renderer stays dry with
+the reason named.
+
+### What is still different / not verified
+
+- The loop-point 2-sample offset above is not changed; the BRSAR's own value stays authoritative.
+- The MIDI's 48-division playback speed is not adopted (see above).
+- The 12 MP3s in the DSi set are a different arrangement and are not used.
 

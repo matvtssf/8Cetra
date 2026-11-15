@@ -145,6 +145,27 @@ int main() {
             namedChoice = namedChoice || line.find("is an exact fit") != std::string::npos;
           }
           check(namedChoice, "the import report names the exact bank/archive fit");
+          // THE RBNK ENVELOPE LANES (docs/197 §197.13): the Shop music bank's programs are 127/127/127/<release>,
+          // the family measured from the user's SF2 conversion. Every track must carry a lane, program 1's release
+          // byte 120 is 45.3 ms and program 3's byte 127 is 1.31 ms, and the sustain is the bank's full level.
+          std::size_t envelopeLanes = 0;
+          bool sustainFull = true;
+          double releaseTrack1 = -1.0;
+          double releaseTrack3 = -1.0;
+          for (const auto& track : shopSong.value.score.tracks) {
+            for (const auto& lane : track.envelopes) {
+              ++envelopeLanes;
+              sustainFull = sustainFull && lane.sustainLevel > 0.999;
+              if (track.id == 1) releaseTrack1 = lane.releaseSeconds;
+              if (track.id == 3) releaseTrack3 = lane.releaseSeconds;
+            }
+          }
+          check(envelopeLanes >= 12, "the Shop music projects the bank's envelope for every track");
+          check(sustainFull, "the projected Shop envelopes hold the bank's full level (sustain 127)");
+          check(releaseTrack1 > 0.044 && releaseTrack1 < 0.047,
+                "Shop program 1's release byte 120 becomes 45 ms");
+          check(releaseTrack3 > 0.0012 && releaseTrack3 < 0.0015,
+                "Shop program 3's release byte 127 becomes 1.3 ms");
           const akseq::play::HubSchedule shopPlan = akseq::play::scheduleFromHub(shopSong.value.score);
           akseq::play::GcDspEngineConfig shopConfig;
           shopConfig.sampleRate = 44100;
