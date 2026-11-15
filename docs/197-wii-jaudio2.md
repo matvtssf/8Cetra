@@ -139,3 +139,26 @@ Vibrato, Velocity, Pitch Wheel) and the second track **7** (no per-note velocity
 page uses the 302 C4 pitch-bend commands and the Vibrato page the 94 CA depth commands. The stage-select
 screenshot `scratch/mm9/mm9-effects.png` shows the tabs plus the `4/4` transport readout. `tests/mm9_import.cpp` now also asserts the 4/4 meter; `tests/gc_codec.cpp` asserts the GC model's
 4/4 meter.
+
+
+---
+
+## 197.10 Final package: effect lanes, 4/4 meter, extracted-only WAD (2026-11-14)
+
+- Package: `dist/8Cetra-55ca1392-win64.zip`, SHA256
+  `39D0EDFA232491C6F98F84059C84183BA92ABDB40311E73C546401F4446DBC5C` (40.7 MB, 71 entries).
+- Packaged WAD behaviour: selecting the retail Mega Man 9 WAD (or `--gc-set <file>.wad`) prints exactly
+  **“WAD files must be extracted and decrypted before their contents can be loaded. Extract the WAD (for example
+  with ShowMiiWads) and open the extracted .app folder.”** No key is requested, read or stored.
+- Packaged `.app` route: `bank: Wii JAudio2 BGM bank (RBNK, 72 waves, 19 programs)`; `SEQ_STAGESELECT_S1` =
+  117/117 notes, 72 native samples, `declared="GC DSP" running="GC DSP" fallback=0 built=1 active=1`.
+- Packaged effect rack: stage select **7 tabs** (Main/Tempo/Markers/Volume/Pan/Vibrato/Velocity); `SEQ_BOSS_S1`
+  track 1 **8** (adds Pitch Wheel), track 2 **7**; both tracks select without a crash. The transport reads **4/4**
+  in the packaged build (`scratch/mm9/final-effects.png`).
+- Key audit: no Wii key material is embedded, read from a file, requested or stored. `WadKeys` is only the codec's
+  caller-supplied type and the product never constructs it. The WAD codec test's AES key is now generated at
+  runtime (bytes 00..0F); no key string is stored in the test either.
+- Tests at this commit: `mm9_import` (16 PASS, including boss Pitch+Vibrato and the 4/4 meter), `mm9_rseq`
+  (161 synthetic + 189 oracle), `mm9_bank`, `wad_codec` (synthetic; fixture-gated sections SKIP without
+  `AKSEQ_WAD_MM9`), `gc_codec`/`gc_driver`/`gc_engine`, `gate_ui`, `gate_song_info`, `loc_catalog` (14,770
+  checks), `driver_registry`, `ui-strings` en+ja 344/344.
