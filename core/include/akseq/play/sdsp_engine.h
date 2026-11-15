@@ -208,6 +208,10 @@ class SdspEngine {
     double reverbSend = 1.0;
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
     double attackSeconds = 0.001;
+    // THE ATTACK SHAPE THE SOURCE STATES (docs/200 §200.12): the AKAO/PSX register's attack mode is either a linear
+    // ramp or an exponential increase, and the plan carries that flag. Ignoring it made every exponential-attack voice
+    // quieter than the hardware for its whole note, which is the measured "quiet on sparse songs" gap.
+    bool exponentialAttack = false;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
     double releaseSeconds = 0.1;
@@ -242,6 +246,10 @@ class SdspEngine {
     double volume = 1.0;     // the track's Volume lane level at the note's start
     double expression = 1.0;  // the track's Expression lane level at the note's start
     double attackSeconds = 0.001;
+    // THE ATTACK SHAPE THE SOURCE STATES (docs/200 §200.12): the AKAO/PSX register's attack mode is either a linear
+    // ramp or an exponential increase, and the plan carries that flag. Ignoring it made every exponential-attack voice
+    // quieter than the hardware for its whole note, which is the measured "quiet on sparse songs" gap.
+    bool exponentialAttack = false;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
     double releaseSeconds = 0.1;

@@ -354,6 +354,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       for (const hub::HubAdsrLane& lane : track.envelopes) {
         if (lane.tick > note.startTick) break;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
+  on.exponentialAttack = lane.exponentialAttack;
         on.decaySeconds = std::max(0.0, lane.decaySeconds);
         on.sustainLevel = std::clamp(lane.sustainLevel, 0.0, 1.0);
         // THE RELEASE-TIME SCALE (docs/199): the lane states the SOURCE's release seconds, and the target may play
@@ -508,6 +509,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->panRight = note.panRight;
   target->reverbSend = note.reverbSend;
   target->attackSeconds = note.attackSeconds;
+  target->exponentialAttack = note.exponentialAttack;
   target->decaySeconds = note.decaySeconds;
   target->sustainLevel = note.sustainLevel;
   target->releaseSeconds = note.releaseSeconds;
@@ -625,8 +627,21 @@ void SdspEngine::updateEnvelope(Voice& voice) noexcept {
   const double dt = 1.0 / static_cast<double>(config_.sampleRate);
   switch (voice.stage) {
     case Voice::Stage::Attack:
-      voice.envelope =
-          voice.attackSeconds <= 0.0 ? 1.0 : std::min(1.0, voice.envelope + dt / voice.attackSeconds);
+      if (voice.attackSeconds <= 0.0) {
+        voice.envelope = 1.0;
+      } else if (voice.exponentialAttack) {
+        // THE SOURCE'S EXPONENTIAL-INCREASE ATTACK (docs/200 §200.12). The plan states which attack SHAPE the register
+        // uses, and a linear ramp of the same total length is far quieter early on: on 12 Inside the Deku Tree the
+        // projected attack is 0.297 s while the mean note lasts 0.156 s, so a linear note never gets past half its peak
+        // - the measured 10 dB "quiet on sparse songs" gap. `1 - (1-p)^2` is the exponential-increase shape: fast at
+        // first, quartering as it approaches full scale, which is what the AKAO register's attack mode encodes.
+        const double progress =
+            std::min(1.0, voice.stageSeconds / voice.attackSeconds);
+        voice.envelope = 1.0 - (1.0 - progress) * (1.0 - progress);
+        voice.stageSeconds += dt;
+      } else {
+        voice.envelope = std::min(1.0, voice.envelope + dt / voice.attackSeconds);
+      }
       if (voice.envelope >= 1.0) {
         voice.stage = Voice::Stage::Decay;
         voice.stageSeconds = 0.0;
