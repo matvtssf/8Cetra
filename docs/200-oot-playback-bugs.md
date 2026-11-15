@@ -682,6 +682,31 @@ That is the engine's remaining structural gap, and it is the honest reason it is
 (the N64 ADSR tables) has to be projected and played, not approximated by a halved seconds lane.** Zora and Gerudo
 saturating at 24 voices is the other side of the same coin - 24 simultaneous sources is item 6's "prematurely cut off"
 territory as soon as the pool runs dry.
+## 200.14 Item 2, "the entire beginning is missing": the chain of measurements (2026-11-15)
+
+The user, asked what "missing intro" sounds like: *"it starts on a later measure and doesn't play the intro at all."*
+Four measurements later, the cause is not the start position and not a silent instrument:
+
+1. **The sequences start at tick 0.** Every flagged song opens with `0xFD delay`, `0xFE delay1`, `0xE8 params`, and
+   the earliest note ANYWHERE in each sequence is tick 0. Nothing in import, plan, Player or the UI begins them late
+   (`startAudio` starts the device; the Player's `loop` switch only wraps at the end).
+2. **No track is silent in the opening.** Soloing each track through the SHIPPING player for two seconds gives -34 to
+   -50 dB on every track that carries notes there (Kakariko: 2/4/2/2/2/2 notes on tracks 0/2/3/4/5/6, all sounding).
+3. **The tempo map is invented.** 30 Kakariko carries **204 tempo points**, "BPM" 100/104/105/94/85 one per bar -
+   values that are PAN operands (0x64/0x68/0x69/0x5E/0x55), not tempi. Zora has 4, Gerudo 5, Deku Tree 1.
+4. **The reason is a SEQUENCE-SCRIPT OVERRUN.** Instrumenting the walker's `Tempo` case showed
+   `script.section=1 command.section=1 opcode=0xDD offset=582` - and `kMmlSectionSequence` is 1, so those commands are
+   decoded by the SEQUENCE script, from offsets that lie in what must be channel data. The sequence walk does not stop
+   at its own boundary; it runs on into the channel region and decodes it with the sequence table.
+
+Point 4 is the defect to fix, and it is bigger than the tempo map: in that region every channel command (instrument,
+volume, pan) is being read as a sequence command. `walkChannelSpawn` correctly sets `kMmlSectionChannel`, and the `End`
+handler does terminate at depth 0, so the overrun is in how the sequence script's own range/branch targets are
+resolved - the next measurement is the channel-start commands' targets against the sequence span (Kakariko's last
+sequence-context command is at offset 791, while the invented tempo points begin at 582: the two regions overlap).
+
+That overlap is why this is the strongest candidate yet for "starts on a later measure, doesn't play the intro": with
+part of the channel region decoded as sequence data, the arrangement is not the game's.
 ## 200.6 The remaining reports (open)
 
 The same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
