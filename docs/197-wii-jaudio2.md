@@ -500,3 +500,9 @@ corrected values). The engine keeps reading from DATA+8, whose leading zero is i
 - Tests: `mm9_rseq` pins the 48 default on a hand-built timebase-less preamble; `mm9_import` (with
   `AKSEQ_WIISHOP_APP_DIR`) pins the five corrected loop starts. MM9/FF4 fixtures still pass.
 
+
+**Packaged (2026-11-14, HEAD `ddf06cef`):** `dist/8Cetra-ddf06cef-win64.zip` (SHA256
+`A04CA8E680EC73380FC87294EAEE9FCE3545F907559435438EE6CE419E16842F`) is the first package carrying the 48
+timebase Shop length (58.02 s), the PCM16 loop `-2` bias, the bare `.bms` open route and the clean-room AX AUX
+room (docs/194 §194.13/§194.14); the packaged Shop import and the 1326/1326 draw were re-verified there.
+`8Cetra-2f39552b-win64.zip` was pruned by the packager.

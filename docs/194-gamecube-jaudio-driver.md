@@ -977,3 +977,33 @@ explicitly.
 **The honest limit is unchanged in kind:** the room's parameters are a named stand-in, not the game's AXFX preset,
 and both the engine report and the Song Info card say so. Fitting the room to a reference recording (or measuring
 a game's runtime parameters) is the next fidelity step, not a claim of this one.
+
+---
+
+## 194.14 Package ddf06cef (2026-11-14): the AUX room, the bare `.bms` route and the speed fixes verified in the shipped binary
+
+`tools/package_dist.ps1 -BuildDir build-ui` at commit `ddf06cef` produced
+`dist/8Cetra-ddf06cef-win64.zip` (40.7 MB, 71 entries, SHA256
+`A04CA8E680EC73380FC87294EAEE9FCE3545F907559435438EE6CE419E16842F`); it supersedes `8Cetra-2f39552b-win64.zip`,
+which the packager pruned.
+
+Verified against `dist\8Cetra\8Cetra.exe` (the binary the user runs), not the development build:
+
+- Wii Shop `SEQ_4`: transport `0.00s/58.02s bpm=148.00`, 1326/1326 notes drawn, `bank: RBNK at BRSAR+1045920
+  (12 programs, 5 candidate(s))`, `archive: RWAR_006 is an exact fit for the bank's waves 0..9`, and 12 RBNK
+  envelope lane points from the measured byte family — the 48 timebase, the PCM16 loop bias and the envelope
+  lanes are all in the package.
+- Bare `.bms`: `--gc-set scratch\gc\ext\zeldamain.bms` prints `driver gc, song 0 of 1` and imports 2713 notes
+  over 4 tracks from the tree's 6-sample bank, i.e. §194.12's route finds a bank in a different folder.
+- Audition: `--gc-set gc\ff4_wii\ff4 --gc-song 0 --gc-audition-sample 0` prints
+  `index=0 id=0 key=29 frames=76748 rate=44100 playing=1 peak=3458`.
+- Song Info (screenshot `scratch/gc/shots/kakariko-songinfo-reverb2.png`): Reverb Preset `GC AX AUX room
+  (clean-room stand-in)`, Processing Mode `clean-room AX AUX room stand-in; the game's AXFX parameters are not in
+  the archive`.
+- `loc_catalog` 14805/14805 (after regenerating the table with locgen: 2112 keys, en and ja complete);
+  `gate_song_info` 135/135; `mm9_import` with both Wii fixtures green; `gc_engine` including its AUX-room test
+  green.
+
+Environment note for the next packager: the VS 18 toolset was briefly unavailable during this round (an
+update/repair removed `cl.exe`/`link.exe`); builds failed with `CreateProcess failed` until it returned. The
+toolchain, not the IDE, is the build dependency — the project never opens Visual Studio.
