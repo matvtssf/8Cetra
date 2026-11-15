@@ -655,3 +655,15 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
   pitch/volume multipliers are not projected (docs/194 REMAINING), and the sample waveform in the Samples tab
   has no decoded AkaoBank to draw (`reason: no bank parsed`) even though the list and names are now present.
   These are the next measurement, not hidden defaults.
+
+
+### Package 3c62d031 (native models + audible pitch lane, 2026-11-14)
+
+- `dist/8Cetra-3c62d031-win64.zip`, SHA256
+  `795948A10666BBF20EA35328945F03A18D3B6089DB63D962A1B849451ED9EBF9`.
+- Packaged FF4: `instruments=76 samples=459`, heading `GameCube / Wii source bank` (no FF7 names).
+- Packaged kakariko (`--track 10`): `effectRack tabs=6`, 3 lanes - Volume, Pan and Pitch Wheel - with the B9
+  pitch bends now in the hub and applied by `SdspEngine`.
+- Still named, not fixed in this package: JAS bank oscillator/envelope and Pmap pitch/volume multipliers; the
+  Samples tab waveform needs an AkaoBank (the list and source names are present). Those are the remaining
+  causes to measure for the attack/clobber report.
