@@ -361,6 +361,20 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
   pitch.kind = EffectKind::PitchWheel;
 
   // ---- per-track state ------------------------------------------------------------------------
+  // THE PAN UNIT IS PER-DRIVER, and the two differ (docs/134 §318, docs/132 §2.3):
+  //   * N-SPC's `$E1`/`$DB` operand is a 0..31 TABLE INDEX (plus the flags in bits 6/7) read through
+  //     the driver's 21-entry balance table.
+  //   * Suzuki's `$E7`/`$15` operand is the full 0..255 BALANCE BYTE the driver writes to VOL, with
+  //     `$80` the centre and the attenuated side linear over 128; the model's centre-64 scale is
+  //     `byte >> 1` (the same fold the kit path uses for its 5-byte entry's pan).
+  // Reading a Suzuki byte as an N-SPC index mapped centre `$60` to hard RIGHT and `$A0` to hard LEFT,
+  // which is the measured SD3 9-15 dB L/R imbalance (docs/198 §6, re-measured 2026-11-14).
+  const auto lanePanValue = [&](std::uint8_t operand) -> int {
+    if (sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
+      return static_cast<int>(operand) >> 1;
+    }
+    return ninSpcPanValue(operand);
+  };
   int masterVolume = kNinSpcFullVolume;
   int trackVolume = kNinSpcFullVolume;
   int volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
@@ -453,12 +467,12 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
     // ---- PAN ------------------------------------------------------------------------------------
     else if (mnemonic == "Pan") {
       ninSpcCutFade(panFade, pan.points, e.tick);
-      panValue = ninSpcPanValue(e.raw[0]);
+      panValue = lanePanValue(e.raw[0]);
       ninSpcAddPoint(pan.points, e, e.tick, panValue, static_cast<int>(e.raw[0]));
       out.panUsed = true;
     } else if (mnemonic == "PanFade") {
       ninSpcCutFade(panFade, pan.points, e.tick);
-      const int target = ninSpcPanValue(e.raw[1]);
+      const int target = lanePanValue(e.raw[1]);
       ninSpcFadePoints(pan.points, e, e.tick, static_cast<std::int32_t>(e.raw[0]), panValue, target,
                        static_cast<int>(e.raw[0]), &panFade);
       panValue = target;

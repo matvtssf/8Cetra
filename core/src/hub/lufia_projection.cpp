@@ -59,7 +59,9 @@ void projectLevelLanes(const Sequence& sequence, std::size_t trackIndex, HubTrac
           HubControlPoint control;
           control.tick = point.tick;
           control.param = HubLevelParam::Pan;
-          control.value = std::clamp((static_cast<double>(point.rawValue) - 64.0) / 64.0, -1.0, 1.0);
+          // THE LANE'S OWN UNIT (0..127, 64 centre), not the source byte: a Lufia `$F2` operand keeps flag
+          // bits above 0x7F in `rawValue` (the Player masks them), so the raw read clamped toward the right.
+          control.value = std::clamp((static_cast<double>(point.value) - 64.0) / 64.0, -1.0, 1.0);
           track.controls.push_back(control);
           ++*levelPoints;
         }

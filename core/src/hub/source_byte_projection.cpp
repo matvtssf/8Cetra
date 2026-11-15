@@ -12,6 +12,7 @@
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -153,6 +154,21 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
 // True when the lane's points are an echo/reverb send (a switch), which the hub carries as ReverbSend.
 bool isEchoLane(edit::EffectKind kind) noexcept { return kind == edit::EffectKind::ReverbDepth; }
 
+// THE N-SPC VELOCITY TABLE (docs/132 §2.3: the driver's own 16-entry table, byte-identical on every
+// fixture, read out of the snapshot when the dispatch patterns resolve). A note param's LOW NIBBLE is its
+// index and the table value is the note's gain: the bridge writes it into the model's expression cell as
+// `table[index] / 2` (docs/132 §2.3, VGMTrans's volume/2 law), so the engine's 0..1 velocity is that cell
+// over the cell's own full scale. WITHOUT THIS every N-SPC note played at the hub default 1.0 and the mix
+// came out up to ~20 dB hot (the SMW "much louder than the hardware" measurement, docs/198 §6b).
+constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTable = {
+    0x19, 0x33, 0x4C, 0x66, 0x72, 0x7F, 0x8C, 0x99, 0xA5, 0xB2, 0xBF, 0xCC, 0xD8, 0xE5, 0xF2, 0xFC};
+
+// The bridge's expression cell for a velocity index, normalized to the 0..1 the engine multiplies.
+double ninSpcVelocityGain(int velocityIndex) {
+  const int index = std::clamp(velocityIndex, 0, 15);
+  return static_cast<double>((kNinSpcVelocityTable[static_cast<std::size_t>(index)] / 2) & 0x7f) / 127.0;
+}
+
 }  // namespace
 
 SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence& sequence,
@@ -183,6 +199,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
 
   int notes = 0;
   int ties = 0;
+  int velocityNotes = 0;
   int percussionNotes = 0;
   int tempoPoints = 0;
   int tempoUnprojected = 0;
@@ -204,9 +221,19 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
 
+    // THE NOTE PARAM'S VELOCITY NIBBLE, stateful like the driver's own variable (docs/132 §2.3). The
+    // driver starts a track at the table's top (the note param is what lowers a voice), so a stream that
+    // never writes one keeps the hub's full-velocity default.
+    int velocityIndex = 15;
+
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
       lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
+      if (event.category == Category::Control && mnemonicOf(event) == "NoteParam" &&
+          event.raw.size() >= 1) {
+        velocityIndex = static_cast<int>(event.raw[0] & 0x0F);
+        continue;
+      }
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
@@ -214,7 +241,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           note.startTick = event.tick;
           note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
           note.pitch = static_cast<double>(event.key);
-          note.velocity = 1.0;  // the family's stream has no per-note velocity; the hub default is stated
+          note.velocity = ninSpcVelocityGain(velocityIndex);
+          if (velocityIndex != 15) ++velocityNotes;
           track.notes.push_back(note);
           ++notes;
           if (mnemonicOf(event) == "Percussion") ++percussionNotes;
@@ -296,7 +324,15 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             HubControlPoint control;
             control.tick = point.tick;
             control.param = HubLevelParam::Pan;
-            control.value = std::clamp((static_cast<double>(point.rawValue) - 64.0) / 64.0, -1.0, 1.0);
+            // THE LANE'S OWN UNIT, not the source operand (2026-11-14). `EffectPoint::value` is documented
+            // as the pan position in 0..127 with 64 the centre (effect_lanes.h, EffectKind::Pan), and every
+            // lane builder fills it with that value: the N-SPC read is `ninSpcPanValue`'s balance-table
+            // output (0..127), the AKAO read is `operand & 0x7F`, the Lufia read is `operand & 0x7F`.
+            // `rawValue` instead keeps the byte the stream wrote, which is NOT that unit: an N-SPC pan
+            // operand is a 0..31 TABLE INDEX (plus flag bits 6/7), so centre `$0A` became
+            // (10-64)/64 = -0.84 and every track played hard left (SMW/SMAS "all the music is out of the
+            // left speaker"); Lufia's `$F2` raw byte can carry flag bits above 0x7F, which clamped right.
+            control.value = std::clamp((static_cast<double>(point.value) - 64.0) / 64.0, -1.0, 1.0);
             if (point.fadeStart && p + 1 < lane.points.size()) {
               control.fadeTicks = std::max(0, lane.points[p + 1].tick - point.tick);
             }
@@ -398,9 +434,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     result.report.push_back(label + " projection: " + std::to_string(ties) +
                             " tie(s) are folded into the preceding note's audible length");
   }
-  result.report.push_back(label +
-                          " projection: the family's stream has no per-note velocity; every note carries the "
-                          "hub default 1.0");
+  result.report.push_back(label + " projection: " + std::to_string(velocityNotes) +
+                          " note(s) carry the note param's velocity nibble through the driver's 16-entry table "
+                          "(gain = table[index]/2 over the cell scale); the rest keep the hub default 1.0");
   result.report.push_back(label +
                           (driver == SourceDriver::NinSnes
                                ? " projection: tempo uses the family law BPM = 625*operand/256 (docs/132 §2.3)"
