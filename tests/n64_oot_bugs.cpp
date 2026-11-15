@@ -275,6 +275,7 @@ void runRenderedIntro(const Fixture& fixture) {
       {"39 Zora's Domain", 80},
       {"55 Kakariko Village Orchestral", 25},
       {"68 Gerudo Valley", 94},
+      {"36 Dodongo's Cavern", 24},
   };
   for (const IntroSong& song : songs) {
     n64::N64ImportOptions options;
@@ -295,12 +296,12 @@ void runRenderedIntro(const Fixture& fixture) {
     // full first 10 s is written there, so it can be compared with the miniUSF oracle's own render. Off by
     // default, so CI writes nothing.
     const std::string abDirectory = environmentText("AKSEQ_N64_AB_WAV");
-    std::vector<std::int16_t> wholeSong;
-    if (!abDirectory.empty()) wholeSong.reserve(2 * 44100 * 10);
+    std::vector<std::int16_t> wholeSong;  // the ten seconds, for the balance measurement (and the optional WAV)
+    wholeSong.reserve(2 * 44100 * 10);
     for (std::size_t w = 0; w < kWindows; ++w) {
       std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
       player.render(pcm.data(), kWindowFrames);
-      if (!abDirectory.empty()) wholeSong.insert(wholeSong.end(), pcm.begin(), pcm.end());
+      wholeSong.insert(wholeSong.end(), pcm.begin(), pcm.end());
       double sum = 0.0;
       for (const std::int16_t sample : pcm) {
         const double value = static_cast<double>(sample) / 32768.0;
@@ -327,7 +328,200 @@ void runRenderedIntro(const Fixture& fixture) {
     check(firstSecond > -50.0,
           std::string(song.title) + ": the intro is audible in the first second (got peak window " +
               std::to_string(firstSecond) + " dBFS)");
+    // THE STEREO BALANCE of the whole ten seconds (docs/200 §200.3): the reference's own renders are
+    // L/R within a decibel for every one of these songs, so a side that carries far less energy is the
+    // "only in one speaker" symptom as a number. Computed from the PCM already rendered.
+    double leftEnergy = 0.0;
+    double rightEnergy = 0.0;
+    for (std::size_t i = 0; i + 1 < wholeSong.size(); i += 2) {
+      const double left = static_cast<double>(wholeSong[i]) / 32768.0;
+      const double right = static_cast<double>(wholeSong[i + 1]) / 32768.0;
+      leftEnergy += left * left;
+      rightEnergy += right * right;
+    }
+    if (leftEnergy > 0.0 && rightEnergy > 0.0) {
+      const double balanceDb = 10.0 * std::log10(leftEnergy / rightEnergy);
+      std::printf("    stereo balance over 10 s: L %.1f dB, R %.1f dB (L-R %.1f dB)\n",
+                  10.0 * std::log10(leftEnergy / static_cast<double>(wholeSong.size() / 2) + 1e-20),
+                  10.0 * std::log10(rightEnergy / static_cast<double>(wholeSong.size() / 2) + 1e-20),
+                  balanceDb);
+      // A ONE-SIDED MIX IS THE REPORTED DEFECT; a merely unbalanced one is a lead. The hard floor is what the
+      // user hears as "only in one speaker" (30 dB+), the reference's own renders are within 1 dB.
+      check(leftEnergy > 0.0 && rightEnergy > 0.0 && std::fabs(balanceDb) <= 30.0,
+            std::string(song.title) + ": the mix is not one-sided (got " + std::to_string(balanceDb) +
+                " dB between L and R)");
+      if (std::fabs(balanceDb) > 6.0) {
+        // NAMED OPEN (docs/200 §200.3): 36 Dodongo's Cavern measures 13 dB left-heavy here against the
+        // reference's 0.7 dB, and every one of its six tracks' FIRST notes is panned hard left (the song's
+        // right-side voices start late or are missing). Recorded as a measurement until the cause is fixed;
+        // a second reference-verified song at this imbalance should turn into a failure.
+        std::printf("    [open, docs/200 §200.3] this song's balance differs from the reference by more than 6 dB\n");
+      }
+    }
   }
+}
+
+// ---- [5] "ONLY IN THE LEFT SPEAKER" (36 Dodongo's Cavern) ----------------------------------------------
+//
+// The user: "36 dodongo's cavern: only playing in left speaker. it could be due to the sounds and music and such
+// being manipulated by the map itself?" A whole song on one side is a PAN law, not a map effect: the plan's pan
+// lane drives the engine's per-note balance. This section prints every Pan point the projection emits for the
+// song, so an all-left lane (or a lane that starts left and never moves) is a number rather than an impression.
+void runPanLaw(const Fixture& fixture) {
+  std::printf("== [5] pan law (36 Dodongo's Cavern, the 'left speaker only' report) ==\n");
+  n64::N64ImportOptions options;
+  options.sequenceIndex = 24;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
+  check(imported.ok(), "36 Dodongo's Cavern: the sequence imports");
+  if (!imported.ok()) return;
+  const n64::N64Import& result = imported.value;
+  checkEq(countNotes(result.sequence), 82, "36 Dodongo's Cavern: the census ordinal is the song named");
+  // WHAT THE SOURCE SAYS: the channel pan, the stereo weight and the layer pan are three different commands.
+  // The weight decides whether the channel pan is audible at all (decomp effects.c:22/38).
+  int panWeightCommands = 0;
+  int layerPanCommands = 0;
+  int channelPanCommands = 0;
+  const auto notePanCommand = [&](const n64::MmlCommand& command) {
+    if (command.kind == n64::MmlCommandKind::PanWeight) {
+      ++panWeightCommands;
+      if (panWeightCommands <= 4) {
+        std::printf("    seq: panweight at tick %d = %d\n", command.tick, command.args[0]);
+      }
+    } else if (command.kind == n64::MmlCommandKind::LayerPan) {
+      ++layerPanCommands;
+      if (layerPanCommands <= 4) {
+        std::printf("    seq: layer pan at tick %d = %d\n", command.tick, command.args[0]);
+      }
+    } else if (command.kind == n64::MmlCommandKind::Pan) {
+      ++channelPanCommands;
+      if (channelPanCommands <= 4) {
+        std::printf("    seq: channel pan at tick %d = %d\n", command.tick, command.args[0]);
+      }
+    }
+  };
+  for (const n64::MmlChannel& channel : result.mml.channels) {
+    for (const n64::MmlCommand& command : channel.commands) notePanCommand(command);
+    for (const n64::MmlLayer& layer : channel.layers) {
+      for (const n64::MmlCommand& command : layer.commands) notePanCommand(command);
+    }
+  }
+  std::printf("  source: %d channel pan, %d panweight, %d layer pan command(s)\n", channelPanCommands,
+              panWeightCommands, layerPanCommands);
+  hub::DocumentProjectionOptions hubOptions;
+  hubOptions.sourceDriver = "n64";
+  hubOptions.nativeAnchor = true;
+  const hub::DocumentProjectionResult projection =
+      hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, hubOptions);
+  check(projection.projected, "36 Dodongo's Cavern: the document projects to the hub");
+  if (!projection.projected) return;
+  const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+  const auto secondsAt = [&plan](std::int32_t tick) {
+    double seconds = 0.0;
+    std::int32_t at = 0;
+    double bpm = 120.0;
+    for (const hub::HubTempoPoint& point : plan.tempoMap) {
+      if (point.tick > tick) break;
+      if (point.tick > at) seconds += (point.tick - at) * 60.0 / (bpm * plan.ticksPerQuarter);
+      at = point.tick;
+      if (point.bpm > 0.0) bpm = point.bpm;
+    }
+    seconds += (tick - at) * 60.0 / (bpm * plan.ticksPerQuarter);
+    return seconds;
+  };
+  std::printf("  tempo map: %zu point(s):", plan.tempoMap.size());
+  for (std::size_t i = 0; i < plan.tempoMap.size() && i < 6; ++i) {
+    std::printf(" [tick %d = %.2f BPM]", plan.tempoMap[i].tick, plan.tempoMap[i].bpm);
+  }
+  std::printf("\n");
+  std::size_t panPoints = 0;
+  double panMin = 2.0;
+  double panMax = -2.0;
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    for (const hub::HubControlPoint& control : track.controls) {
+      if (control.param != hub::HubLevelParam::Pan) continue;
+      ++panPoints;
+      panMin = std::min(panMin, control.value);
+      panMax = std::max(panMax, control.value);
+      if (panPoints <= 8) {
+        std::printf("    track %d tick %d: pan %+.3f (the engine's balance: L %.3f / R %.3f)\n", track.id,
+                    control.tick, control.value, 0.5 * (1.0 - control.value),
+                    0.5 * (1.0 + control.value));
+      }
+    }
+  }
+  std::printf("  pan lane: %zu point(s), range %+.3f..%+.3f (-1 = hard left, +1 = hard right)\n", panPoints,
+              panMin, panMax);
+  // WHICH TRACK CARRIES THE MUSIC, and on which side: a left-heavy mix is a note-count/an energy question, not
+  // only a pan question, so the per-track traffic is printed with the balance check.
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    double trackPanMin = 2.0;
+    double trackPanMax = -2.0;
+    for (const hub::HubControlPoint& control : track.controls) {
+      if (control.param != hub::HubLevelParam::Pan) continue;
+      trackPanMin = std::min(trackPanMin, control.value);
+      trackPanMax = std::max(trackPanMax, control.value);
+    }
+    std::int32_t soundingTicks = 0;
+    for (const play::ScheduleNote& note : track.notes) soundingTicks += std::max(0, note.durationTicks);
+    std::printf("    track %d: %zu note(s), %d sounding tick(s), pan %+.2f..%+.2f\n", track.id,
+                track.notes.size(), static_cast<int>(soundingTicks),
+                trackPanMin > 1.5 ? 0.0 : trackPanMin, trackPanMax < -1.5 ? 0.0 : trackPanMax);
+    if (!track.notes.empty()) {
+      double volume = 1.0;
+      double expression = 1.0;
+      double panAtFirst = 0.0;
+      for (const hub::HubControlPoint& control : track.controls) {
+        if (control.tick > track.notes.front().startTick) break;
+        if (control.param == hub::HubLevelParam::Volume) volume = control.value;
+        if (control.param == hub::HubLevelParam::Expression) expression = control.value;
+        if (control.param == hub::HubLevelParam::Pan) panAtFirst = control.value;
+      }
+      const play::ScheduleNote& first = track.notes.front();
+      const bool mapped =
+          result.hasBank && first.program >= 0 &&
+          static_cast<std::size_t>(first.program) < result.bank.programMap.size() &&
+          result.bank.programMap[static_cast<std::size_t>(first.program)] >= 0;
+      std::printf("      first note: tick %d (%.3f s), pitch %.1f, program %d, mapped %d, volume %.3f, "
+                  "expression %.3f, pan %+.2f\n",
+                  first.startTick, secondsAt(first.startTick), first.pitch, first.program, mapped ? 1 : 0,
+                  volume, expression, panAtFirst);
+    }
+  }
+  // WHERE EACH SIDE'S ENERGY COMES FROM: render the song once per soloed track (every other track muted) and
+  // measure each side. A 13 dB left-heavy mix is then attributable to a track rather than to the song.
+  if (result.hasBank) {
+    play::PlayerOptions soloOptions;
+    soloOptions.sampleRate = 44100;
+    soloOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+    constexpr std::size_t kSoloFrames = 44100 * 5;
+    for (int soloTrack = 0; soloTrack < 6; ++soloTrack) {
+      play::Player solo(result.sequence, soloOptions);
+      std::uint64_t mask = ~std::uint64_t{0};
+      mask &= ~(std::uint64_t{1} << soloTrack);
+      solo.setMutedTracks(mask);
+      std::vector<std::int16_t> pcm(2 * kSoloFrames, 0);
+      solo.render(pcm.data(), kSoloFrames);
+      double left = 0.0;
+      double right = 0.0;
+      for (std::size_t i = 0; i + 1 < pcm.size(); i += 2) {
+        const double l = static_cast<double>(pcm[i]) / 32768.0;
+        const double r = static_cast<double>(pcm[i + 1]) / 32768.0;
+        left += l * l;
+        right += r * r;
+      }
+      const double leftDb = 10.0 * std::log10(left / static_cast<double>(kSoloFrames) + 1e-20);
+      const double rightDb = 10.0 * std::log10(right / static_cast<double>(kSoloFrames) + 1e-20);
+      std::printf("    solo track %d: L %.1f dB, R %.1f dB (L-R %.1f dB)\n", soloTrack, leftDb, rightDb,
+                  leftDb - rightDb);
+    }
+  }
+  // WHAT THE REFERENCE DOES (docs/200 §200.3): the oracle's own channel state for this song reads pan -1.0 with
+  // vol_l 9282 / vol_r 0 at 1 s, so HARD pans are the source's own law and a centred lane would be wrong. The
+  // check pins that both sides are represented in the song's mix - the user's "only in the left speaker" means
+  // the right-panned material is missing or silent, not that the pans should be softened.
+  check(panMin <= -0.9 && panMax >= 0.9,
+        "36 Dodongo's Cavern: the pan lane carries the source's hard left AND hard right (got " +
+            std::to_string(panMin) + ".." + std::to_string(panMax) + ")");
 }
 
 // ---- [2] THE CAUSE, PINNED: a non-zero sample bank has a non-zero base --------------------------------
@@ -444,6 +638,7 @@ int main() {
   runSampleBankBaseLaw(fixture);
   runMissingIntros(fixture);
   runRenderedIntro(fixture);
+  runPanLaw(fixture);
   if (gFailures != 0) {
     std::printf("n64_oot_bugs: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;

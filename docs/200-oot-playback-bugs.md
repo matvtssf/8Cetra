@@ -101,27 +101,63 @@ the OoT program→instrument→sample resolution for key-split and drum rows (`r
 Honest state: the user hears something real here, and this round has only proved it is not the plan's start time
 or the intro's absence from the model.
 
-## 200.3 The remaining reports (open)
+## 200.3 "Only in the left speaker" (36 Dodongo's Cavern) — the pan law modelled, the imbalance measured [M, partly fixed]
 
-`36 Dodongo's Cavern` (left speaker only), `40 Great Fairy's Fountain` (harp notes go quiet), the loop clicks,
-and the same-channel release cut-offs (Majora's Mask) are not yet diagnosed. The native-material gap that decides
-the last one is named in §200.6.
+**The pan law is now the engine's own.** The importer wrote the channel's pan and the layer's pan into the same
+`0xAA` lane, so the channel's pan won by construction and the layer's pan (and the stereo weight) were dropped:
 
-## 200.4 Verification for §200.1
+```
+channel.pan   = newPan * panChannelWeight;                                  // decomp effects.c:22
+layer.notePan = (channel.pan + layer.pan * (0x80 - panChannelWeight)) >> 7; // decomp effects.c:38
+```
 
-- `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 77 checks**, sections [1]
-  [2] [3] [4].
-- The N64 family re-run green: `n64_soundfont`, `n64_bank` (403 checks), `n64_import`, `n64_set`, `n64_playback`
-  (138 checks, real SM64 ROM + OoT census).
-- A/B rig (opt-in, `AKSEQ_N64_AB_WAV=<dir>`): each rendered song is written as a 10 s WAV so it can be compared
-  with the miniUSF oracle's own render; the Kakariko numbers in §200.2 come from it.
+`mapChannelControls` now records the channel pan/weight timeline, `mapLayerTrack` the layer's own, and
+`applyPanLaw` writes their blend per track. `0xDC panweight` is modelled instead of counted as dropped. The
+default weight is the sequence's `0x80` (seqplayer.c:286), which is also what the game keeps except for
+Ganondorf's Lair (general.c:2950-2961 sets `0x7F`) — measured against the oracle: its own channel state for
+Dodongo's Cavern at 1 s is `pan -1.0, vol_l 9282, vol_r 0`, so the source's hard pans really are hard and
+"softening" them would be wrong.
 
-## 200.5 The report and its honest limits
+**What the report is actually about, measured.** With the law in place the song still plays almost entirely on
+the left, and the numbers say why it is not the pans:
 
-What this round changed is the sample-bank base and a regression test that fails on the old code. It does not
-claim the four songs now match the reference: it claims they no longer play another bank's bytes. The
-instrumentation difference in §200.2 is measured but unexplained, and the remaining reports are listed above
-rather than quietly closed.
+| 10 s render, our Player | L | R | L-R |
+|---|---|---|---|
+| 30 Kakariko Village | -30.9 dB | -33.2 dB | 2.4 dB |
+| 39 Zora's Domain | -31.2 dB | -30.1 dB | -1.1 dB |
+| 55 Kakariko Village Orchestral | -31.7 dB | -35.7 dB | 3.9 dB |
+| 68 Gerudo Valley | -28.3 dB | -29.0 dB | 0.7 dB |
+| **36 Dodongo's Cavern** | **-29.9 dB** | **-43.2 dB** | **13.2 dB** |
+| the miniUSF oracle's Dodongo's Cavern | -22.5 dB | -23.2 dB | 0.7 dB |
+
+Every one of Dodongo's six tracks has its **first note panned hard left** (`pan -1.00` at tick 0 for all six;
+the first pan change is track 1's at tick 720), and only one voice sounds at tick 0: track 0, 48 of the song's
+82 notes, pinned left for its whole span. The reference is balanced from the start. So the right-side material
+is **late or missing in our plan**, not muted by a pan law — the same class as "missing intro" in §200.2, and
+the next thing to chase (note starts vs the reference's own note-on timeline).
+
+## 200.4 The remaining reports (open)
+
+`40 Great Fairy's Fountain` (harp notes go quiet), the loop clicks, and the same-channel release cut-offs
+(Majora's Mask) are not yet diagnosed. The native-material gap that decides the last one is named in §200.6.
+
+## 200.5 Verification for §200.1 and §200.3
+
+- `build-ui\tests\n64_oot_bugs.exe` with `AKSEQ_N64_DIR` = the repository root: **PASS, 88 checks**, sections
+  [1] bad samples, [2] the sample-bank base law, [3] the intro plan, [4] the rendered intro + stereo balance,
+  [5] the pan law (with the §200.3 imbalance printed as the named-open measurement).
+- The N64 family re-run green after both changes: `n64_soundfont`, `n64_bank` (403 checks), `n64_import` (580
+  checks), `n64_set`, `n64_abi` (73), `n64_seq` (150), `n64_playback` (138, real SM64 ROM + OoT census).
+- A/B rig (opt-in, `AKSEQ_N64_AB_WAV=<dir>`): each rendered song is written as a 10 s WAV for comparison with the
+  miniUSF oracle's own render; every number in §200.2/§200.3 comes from it.
+
+## 200.6 The report and its honest limits
+
+What this round changed is the sample-bank base (a real fix for four songs) and the stereo blend (the
+documented law, previously dropped). It does not claim Dodongo's Cavern now matches the reference: it claims the
+pan law is no longer the reason it is one-sided, and the measured imbalance is recorded. The instrumentation
+difference in §200.2 and the late/missing right-side voices are measured but unexplained, and the remaining
+reports are listed above rather than quietly closed.
 
 ## 200.6 The named gap that blocks Majora's Mask's release tails
 

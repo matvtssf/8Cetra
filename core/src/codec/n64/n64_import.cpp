@@ -629,11 +629,36 @@ struct LevelState {
   int volumeScaleRaw = 128;  // the engine's third multiplicand, value/128; 128 == unity (seqplayer.c:1385)
   int gainRaw = 0;  // UQ4.4, 0 == unity (docs/166 §4.7 `gain`)
   int pan = 64;     // the model's and the AHB's centre
+  // THE STEREO WEIGHT (`panweight`, decomp effects.c:22/38). The engine's final per-note pan is
+  //   channel.pan = newPan * panChannelWeight;
+  //   layer.notePan = (channel.pan + layer.pan * (0x80 - panChannelWeight)) >> 7;
+  // The SEQUENCE initialises the weight to 0x80 (seqplayer.c:286, "pan comes entirely from the
+  // SequenceChannel") and the game keeps it there except for Ganondorf's Lair (general.c:2950-2961 sets 0x7F
+  // for the tower rooms) - so 0x80 is both the sequence's and the game's ordinary value. Measured against the
+  // USF oracle on 36 Dodongo's Cavern: the reference's own channel state at 1 s is pan -1.0, vol_l 9282, vol_r 0,
+  // i.e. the hard channel pans really are hard, and the song's mix is balanced only because other voices sit on
+  // the other side. The importer therefore starts at 0x80 and honours a PANWEIGHT the sequence states itself;
+  // the difference from before is that the LAYER's pan register and the weight now take part in the blend.
+  int panWeight = 0x80;
   int reverbSend = 0;
   bool reverbOn = false;
   int lastVolumeOut = -1;
   int lastPanOut = -1;
   int lastReverbDepth = -1;
+};
+
+// A pan point as the SOURCE states it: the channel's own pan/weight timeline and a layer's pan timeline are
+// separate registers in the engine, and only their blend is audible (effects.c:22/38). The model has one pan
+// lane per track, so the blend is computed at track finalisation (`applyPanLaw`) rather than by writing both
+// registers into the same 0xAA lane and letting the later one win.
+struct PanLawPoint {
+  std::int32_t tick = 0;
+  int pan = 64;     // 0..127
+  int weight = 0;   // 0..128: 0 = the layer's pan only, 128 = the channel's pan only
+};
+struct LayerPanPoint {
+  std::int32_t tick = 0;
+  int pan = 64;
 };
 
 int foldedVolume(const LevelState& state) {
@@ -646,11 +671,16 @@ int foldedVolume(const LevelState& state) {
   return clampInt(static_cast<int>(std::lround(static_cast<double>(base) * gain)), 0, 127);
 }
 
+// ---- the stereo blend, applied once per track -------------------------------------------------------
+//
+// (the function itself follows `PendingTrack`, which it writes into)
+
 // ---- one track's build ---------------------------------------------------------------------------
 struct PendingTrack {
   std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
   std::vector<BendPoint> layerBends;  // this layer's own bendfine/bend/freqscale timeline (the carry)
   std::vector<GlideSpan> glides;  // this layer's portamento glide-ins (the layer walk records them)
+  std::vector<LayerPanPoint> layerPan;  // this layer's own pan register timeline (blended at finalisation)
   std::vector<int> noteVelocities;  // parallel to notes in track.events (in creation / tick order)
   int endTick = 0;
   int notes = 0;
@@ -662,6 +692,46 @@ int countNotes(const MmlLayer& layer) {
     if (isNoteKind(command.kind)) ++notes;
   }
   return notes;
+}
+
+// THE ENGINE'S LAW (decomp effects.c:22/38, docs/166 §5 row `pan`):
+//   channel.pan    = newPan * panChannelWeight;                                   // 7-bit * 8-bit
+//   layer.notePan  = (channel.pan + layer.pan * (0x80 - panChannelWeight)) >> 7;   // 7-bit result
+// The two registers are SEPARATE timelines; the model has one pan lane per track, so this writes the BLEND
+// wherever either register or the weight changes. Writing both registers into the 0xAA lane instead (what the
+// importer did until 2026-11-14) made the channel's pan win by construction - the user's "36 dodongo's cavern:
+// only playing in left speaker" - because the game runs these songs at weight 0, where the channel pan is
+// inaudible and the layer pan (default centre) is what sounds.
+void applyPanLaw(PendingTrack& track, const std::vector<PanLawPoint>& channelPan, N64ImportStats& stats) {
+  std::vector<std::int32_t> ticks;
+  ticks.reserve(channelPan.size() + track.layerPan.size() + 1);
+  for (const PanLawPoint& point : channelPan) ticks.push_back(point.tick);
+  for (const LayerPanPoint& point : track.layerPan) ticks.push_back(point.tick);
+  ticks.push_back(0);
+  std::sort(ticks.begin(), ticks.end());
+  ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+  int lastOut = -1;
+  std::size_t channelIndex = 0;
+  std::size_t layerIndex = 0;
+  int channelValue = 64;
+  int weight = 0x80;
+  int layerValue = 64;
+  for (const std::int32_t tick : ticks) {
+    while (channelIndex < channelPan.size() && channelPan[channelIndex].tick <= tick) {
+      channelValue = channelPan[channelIndex].pan;
+      weight = channelPan[channelIndex].weight;
+      ++channelIndex;
+    }
+    while (layerIndex < track.layerPan.size() && track.layerPan[layerIndex].tick <= tick) {
+      layerValue = track.layerPan[layerIndex].pan;
+      ++layerIndex;
+    }
+    const int notePan = (channelValue * weight + layerValue * (0x80 - weight)) >> 7;
+    if (notePan == lastOut) continue;
+    track.events.push_back(makeControl(tick, 0xAA, Category::Control, "Pan", {notePan}));
+    lastOut = notePan;
+    ++stats.panEvents;
+  }
 }
 
 // ---- the channel-scope mapper --------------------------------------------------------------------
@@ -676,6 +746,7 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
                                       const std::vector<MasterVolumePoint>& masterVolume,
                                       std::vector<BendPoint>* channelBends,
                                       std::vector<BendPoint>* channelTransposes,
+                                      std::vector<PanLawPoint>* channelPan,
                                       N64ImportStats& stats,
                                       std::map<std::string, int>& unmapped) {
   int channelTranspose = 0;
@@ -691,10 +762,14 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
     ++stats.volumeEvents;
   };
   const auto emitPan = [&](int tick) {
-    if (state.pan == state.lastPanOut) return;
-    events.push_back(makeControl(tick, 0xAA, Category::Control, "Pan", {state.pan}));
-    state.lastPanOut = state.pan;
-    ++stats.panEvents;
+    // The channel's pan register is NOT the note's pan: the note's pan is the blend with the layer's register
+    // (effects.c:22/38), computed per track in `applyPanLaw`. Record the register's timeline here.
+    if (channelPan == nullptr) return;
+    if (!channelPan->empty() && channelPan->back().pan == state.pan &&
+        channelPan->back().weight == state.panWeight) {
+      return;
+    }
+    channelPan->push_back(PanLawPoint{tick, state.pan, state.panWeight});
   };
   const auto emitReverb = [&](int tick) {
     if (state.reverbSend > 0) {
@@ -756,6 +831,12 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
         state.pan = clampInt(argAt(command, 0), 0, 127);
         emitPan(command.tick);
         break;
+      case MmlCommandKind::PanWeight:
+        // THE STEREO WEIGHT (0xDC `panweight`): 0 = the layer's pan wins, 128 = the channel's pan wins
+        // (effects.c:22/38). The game sets it per scene; when the sequence states it, it is the truth.
+        state.panWeight = clampInt(argAt(command, 0), 0, 128);
+        emitPan(command.tick);
+        break;
       case MmlCommandKind::Reverb:
         state.reverbSend = clampInt(argAt(command, 0), 0, 127);
         emitReverb(command.tick);
@@ -797,9 +878,6 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
           channelBends->push_back(BendPoint{command.tick, bendTargetSemitones(command.kind, command)});
         }
         break;
-      case MmlCommandKind::PanWeight:
-        ++stats.perNotePanEvents;
-        break;
       default:
         if (countNonCarried(command.kind, stats, unmapped)) break;
         if (countFlow(command.kind, stats)) break;
@@ -809,7 +887,6 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
         break;
     }
   }
-  // Master-volume points after the channel's last command still change the emitted volume.
   while (masterIndex < masterVolume.size()) {
     state.masterVolume = masterVolume[masterIndex].volume;
     emitVolume(masterVolume[masterIndex].tick);
@@ -1044,9 +1121,10 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       case MmlCommandKind::LayerPan: {
         const int pan = clampInt(argAt(command, 0), 0, 127);
         if (pan != layerPan) {
-          track.events.push_back(makeControl(command.tick, 0xAA, Category::Control, "Pan", {pan}));
+          // The LAYER's pan register, not the note's pan: the blend with the channel's register (and the
+          // stereo weight) is applied at finalisation - see `applyPanLaw`.
+          track.layerPan.push_back(LayerPanPoint{command.tick, pan});
           layerPan = pan;
-          ++stats.panEvents;
         }
         break;
       }
@@ -2303,8 +2381,10 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     if (channelTracks.empty()) continue;
 
     std::vector<BendPoint> channelBends;
+    std::vector<PanLawPoint> channelPan;
     const std::vector<Event> channelControls =
-        mapChannelControls(channel, channelCommands, masterVolume, &channelBends, nullptr, stats, unmapped);
+        mapChannelControls(channel, channelCommands, masterVolume, &channelBends, nullptr, &channelPan, stats,
+                           unmapped);
     if (!channelControls.empty()) {
       for (PendingTrack& track : channelTracks) {
         track.events.insert(track.events.begin(), channelControls.begin(), channelControls.end());
@@ -2315,6 +2395,11 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     // plus one 0xA4 ramp per glide.
     for (PendingTrack& track : channelTracks) {
       applyBendCarry(track.events, channelBends, track.layerBends, track.glides, stats);
+    }
+    // THE STEREO BLEND, per surviving track (see applyPanLaw): the channel pan register's timeline and the
+    // layer's own, blended at the stereo weight the game/sequence states.
+    for (PendingTrack& track : channelTracks) {
+      applyPanLaw(track, channelPan, stats);
     }
     for (PendingTrack& track : channelTracks) pending.push_back(std::move(track));
   }
