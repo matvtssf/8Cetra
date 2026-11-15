@@ -415,6 +415,57 @@ come from the capture: `mesen_dsp.py` samples the register file over a 6 s windo
 the window starts at tick 0) raises coverage, and with it the per-note level median becomes trustworthy enough to
 choose between the two laws above instead of reporting both.
 
+## 6g. SMRPG's volume-apply routine, and why no law was changed (2026-11-14, round 5)
+
+The driver's own volume chain was the last unnamed piece of the SMRPG/SD2 level question, so it was disassembled
+out of the snapshot. `scratch/lufia/spc_disasm.py` on `SMRPGSNES/105 Fight Against Bowser.spc`, ARAM `$153A` (the
+address docs/134 §318 cites for the VOL apply):
+
+```
+153A  FD          MOV Y,A            ; Y = the incoming level
+153B  E4 20       MOV A,$20          ; the instruction/index cell
+153D  24 22       AND $22            ; gated by the voice mask
+153F  F0 48       BEQ $1589
+1541  F8 1F       MOV X,#$1F
+1543  F5 35 1A    MOV A,$1A35+X      ; a table byte
+1546  1C          ASL A
+1547  CF          MUL                ; YA = 2*table * Y
+1548  E4 2F       MOV A,$2F          ; a zero-page cell
+154A  1C          ASL A
+154B  CF          MUL                ; YA = 2*$2F * (previous high byte)
+154C  63 37 2F    BBS $37.3,$157E
+...
+1539  6F          RET
+```
+
+Three multiplications, which is docs/134 §319's instrument x track x master shape in code. The two factors are
+readable from the snapshot: **`$2F` = `$7F`** and the table byte at `$1A35+$1F` = **`$FF`**, so BOTH factors are
+about 1.0 and the incoming level passes through nearly unchanged. The observed DSP volumes (VOL 26-84/127) are
+then the operand times pan.
+
+That said, two things stop this from becoming a code change:
+
+1. **The disassembly is not aligned with certainty.** `MOV X,#$1F` gives X = 31, an impossible voice index, and
+   the block before it ends in `BRA $153A`, which is a plausible loop tail - so the bytes at `$1502`-`$1537` may
+   be data read as code. A law built on a misaligned read is exactly the class of defect this round has been
+   fixing, so the routine is recorded as a LEAD, not a law.
+2. **The raw-operand reading it suggests does not fit the family.** Taking the Suzuki track operand raw (a 0..127
+   cell instead of half of a master x track pair) is +6 dB: SMRPG 105 moves from -6.6 dB toward the oracle, but
+   SMRPG 101 needs about **+12 dB** (it sits at -12.2) and SD3 101 would go from +5.2 to +11 dB over. One change
+   cannot satisfy those three numbers, which means the per-song factor is not in the stream and not in the two
+   near-unity multipliers above - it is the driver's per-song *master* cell, which this snapshot does not obviously
+   expose.
+
+### One factual correction this round established
+
+**SD2 is not a Suzuki driver.** `decodeSuzukiSpc` refuses it (no song-load pattern) and the working path is the
+AKAO V3 slot bank (`probeSd2Spc`), the same shape FF5 uses - which is why SD2's two measured songs behave like
+FF5's rather than like SD3's. The handoff's line "SD2 is Suzuki" is wrong and docs/198 §6b already treats it as
+V3; this note is the explicit record.
+
+So the level work stands where §6f left it: three songs short by 6-12 dB, each with a measured per-note delta and
+a named candidate, and no single law change that improves all three.
+
 ## 7. Harness facts for the next round
 
 * The A/B harness: `scratch/lufia/engine_ab.exe` (multi-family dispatch: Lufia/N-SPC/Suzuki; FF4/5/6 NOT in
