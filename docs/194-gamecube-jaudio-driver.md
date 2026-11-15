@@ -1847,3 +1847,13 @@ Verified through the app: `--gc-set "<Wind Waker (USA).rvz>" --gc-song 0 --repor
 tracks / 319 notes**, the roll drawn (noteOrder drawn=319, ALIGNMENT/CONSISTENCY pass), timeline
 **0.00 s / 172.77 s at 50 BPM**, and the hardware row shows output target 'gc', 6 tracks, 16384 KiB ARAM,
 playback 'GC DSP' with the hub adopted. Wind Waker songs now preview AND import into the sequencer.
+
+### Bank 61 is genuinely sparse (2026-11-15)
+
+Dumped `JaiInit.aaf` bank 61 directly: the IBNK chunk is 3,296 bytes at 0x45130, wave system 232, and its BANK
+table (245 u32 offsets at +0x24) has non-zero entries only for **slots 0,1,2,3,10,11,13**
+(0xAC0, 0xB20, 0xB80, 0xBC0, 0xC00, 0xC60, 0xCA0); slots 4-9 are zero, every offset is inside the chunk, and the
+slot-0 INST header is valid (volume/pitch 1.0, osci 0x4C0, 10 key regions). There is no program map in the header
+that would redirect a program number to another slot. `d_wind.bms` assigns bank 61 programs 0-10, so programs
+4-9 legitimately resolve nothing; the reference decoder (wwsynth) treats a missing program as silence too. Whether
+the game mutes those tracks by a condition is still unverified (a game capture would answer it).
