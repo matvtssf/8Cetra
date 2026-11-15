@@ -1596,3 +1596,17 @@ The live JAS track objects do not expose a current pitch/ratio field at 10-frame
 volume-like byte at +0x28a and a pointer-like counter), so the sounding pitch is probably in the AX voice structures,
 which we have not located yet. To target the remaining octave errors efficiently we need either the song/instrument
 names where they are heard (the user's ear is the only oracle we have for that) or the AX voice table address.
+
+### Octave audit: the bank's pitch-ratio outliers (2026-11-15)
+
+A bank-wide count of the projected pitch ratios: **1,218 velocity regions** and **4 instruments** carry a pitch
+outside 0.9..1.1 (example: bank 50 program 3 velocity pitch 0.500000). Those are applied as frequency ratios, so a
+0.5 region really does play an octave down. The regions **indoor.bms actually plays** are all 1.0 or 0.9925, which
+is consistent with the measurement that indoor's log-frequency spectrum matches the game cue best **unshifted**
+(correlation 0.759 at 0 st, against 0.197 at -12 st and 0.138 at +12 st). The global laws are therefore not the
+octave cause: the wave sample rates are propagated, and the region-root alternative is rejected.
+
+The remaining octave complaints are song/instrument-specific (a played region whose velocity pitch is 0.5/2.0, or a
+bank whose convention differs), and the fastest way to isolate them is the user naming the affected songs. The AX
+voice table, which would give a general pitch oracle, has not been located: the wave data is resident in ARAM, but
+neither RAM nor ARAM contains a reference to those sample addresses in a form that identifies the voice structs.
