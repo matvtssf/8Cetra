@@ -1080,8 +1080,8 @@ void runShippingPath(const Fixture& fixture) {
       {"69 Spirit Temple", 63},        {"30 Kakariko Village", 39}, {"36 Dodongo's Cavern", 24},
       {"40 Great Fairy's Fountain", 40}, {"39 Zora's Domain", 80}, {"68 Gerudo Valley", 94},
   };
-  const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
   for (const Song& song : songs) {
+  const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
     n64::N64ImportOptions options;
     options.sequenceIndex = song.sequenceIndex;
     const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(fixture.set, options);
@@ -1195,6 +1195,49 @@ void runOraclePair(const Fixture& fixture) {
             10.0 * std::log10(leftEnergy / rightEnergy) <= 12.0,
         "82a End Credits A: the shipping path is not one-sided");
   const std::string abDir = environmentText("AKSEQ_N64_AB_WAV");
+  // THE SAME SONG THROUGH THE N64 ENGINE (the gate's other side): the engine is behind `rendererBuilt = false` in
+  // the app, but this section measures it directly so both engines and the oracle can be compared on one song.
+  play::N64RendererConfig engineConfig;
+  engineConfig.sampleRate = 44100;
+  engineConfig.maxVoices = result.notePoolSize;
+  engineConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
+  play::N64Renderer engineRenderer(engineConfig);
+  hub::DocumentProjectionOptions engineHubOptions;
+  engineHubOptions.sourceDriver = "n64";
+  engineHubOptions.nativeAnchor = true;
+  const hub::DocumentProjectionResult engineProjection =
+      hub::projectDocument(result.sequence, result.hasBank ? &result.bank : nullptr, engineHubOptions);
+  std::vector<std::int16_t> enginePcm(2 * kFrames, 0);
+  bool engineSounds = false;
+  if (engineProjection.projected) {
+    const play::HubSchedule enginePlan = play::scheduleFromHub(engineProjection.score);
+    std::string engineError;
+    if (engineRenderer.configureFromPlan(enginePlan, &engineError)) {
+      std::vector<float> eLeft(kFrames, 0.0f);
+      std::vector<float> eRight(kFrames, 0.0f);
+      constexpr std::size_t kChunk = 1024;
+      for (std::size_t done = 0; done < kFrames; done += kChunk) {
+        engineRenderer.render(eLeft.data() + done, eRight.data() + done, std::min(kChunk, kFrames - done));
+      }
+      double eL = 0.0;
+      double eR = 0.0;
+      for (std::size_t i = 0; i < kFrames; ++i) {
+        enginePcm[2 * i] = static_cast<std::int16_t>(std::clamp(eLeft[i], -1.0f, 1.0f) * 32767.0f);
+        enginePcm[2 * i + 1] = static_cast<std::int16_t>(std::clamp(eRight[i], -1.0f, 1.0f) * 32767.0f);
+        eL += static_cast<double>(eLeft[i]) * eLeft[i];
+        eR += static_cast<double>(eRight[i]) * eRight[i];
+      }
+      engineSounds = eL + eR > 0.0;
+      std::printf("  82a End Credits A (N64 engine): L %.1f dB, R %.1f dB (L-R %.1f dB)\n",
+                  10.0 * std::log10(eL / frames + 1e-20), 10.0 * std::log10(eR / frames + 1e-20),
+                  10.0 * std::log10(eL / (eR + 1e-20)));
+    } else {
+      std::printf("  82a End Credits A (N64 engine): refused (%s)\n", engineError.c_str());
+    }
+  }
+  if (!abDir.empty() && engineSounds) {
+    play::writeWav(abDir + "/102-n64engine.wav", enginePcm, 44100);
+  }
   if (!abDir.empty()) {
     const std::string path = abDir + "/102-player.wav";
     check(play::writeWav(path, pcm, 44100), "82a End Credits A: the A/B WAV was written");

@@ -485,6 +485,26 @@ baseline, and it is the gate the N64 engine has to pass before its flag goes bac
 * per-channel RMS within 3 dB of the oracle,
 * L-R within 2 dB of the oracle's.
 
+**Measured against that bar the same day, and the engine FAILS it on pitch:**
+
+| path | RMS L / R | L-R | chroma at 0 semitones |
+|---|---|---|---|
+| the oracle | -33.7 / -35.6 dB | +1.9 dB | - |
+| the Player (shipping fallback) | -37.1 / -36.0 dB | -1.2 dB | **0.940** |
+| **the N64 engine** | **-32.9 / -32.6 dB** | **-0.3 dB** | **-0.176** (best 0.562 at +5) |
+
+So the engine's LEVEL is actually the closer one (within ~1-2 dB of the oracle, against the fallback's 3.4 dB on the
+left), and its STEREO BALANCE is the closer one too - but its PITCH is wrong by a musical fourth-to-fifth band, which
+is precisely the user's "some notes and pitches are all wrong". The arithmetic law check in §200.8.1 could not see it
+because it compared the plan's DECLARED rate against the engine's formula; the render disagrees with both.
+
+The +5 semitones is the size of a ROW TUNING on this score, so the defect is in how the native root key accounts for
+it: `rootKeyFull = (unityKey - fine/100) + 12*log2(storedRateHz/44100)` assumes `storedRateHz` carries the tuning
+(`storedRate = encodedRate * tuning`). The next measurement is one row's three numbers - `unityKey`,
+`storedRateHz`, and the slot's encoded rate with its `tuningPpm` - which tells us whether that assumption holds on
+this bank or whether the fold has to come from the encoded rate instead. The engine stays behind
+`rendererBuilt = false` until the chroma lands at 0.
+
 The two defects named in §200.9.2 (the aux send feeding the whole mix into the reverb, and `sourceRateHz` being the
 32000 base while the ARAM ladder resamples rows) are what the engine has to fix to reach that bar. Nothing about the
 engine is re-enabled on the strength of arithmetic alone again.
