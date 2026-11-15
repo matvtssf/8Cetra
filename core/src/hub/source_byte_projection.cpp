@@ -7,8 +7,10 @@
 #include "akseq/hub/source_byte_projection.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/nes/nes_bank.h"  // NesVoiceIndex/nesProgramNumber: the NES program contract
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/articulation_envelope.h"
+#include "akseq/hub/echo_units.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
@@ -155,6 +157,51 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
 // True when the lane's points are an echo/reverb send (a switch), which the hub carries as ReverbSend.
 bool isEchoLane(edit::EffectKind kind) noexcept { return kind == edit::EffectKind::ReverbDepth; }
 
+// WHICH BANK ROW A SOURCE PROGRAM NAMES, without ever guessing.
+//
+// THE DEFECT THIS ANSWERS (2026-11-15). Both source-byte adapters used `AkaoBank::articulationForProgram`,
+// whose LAST RESORT is `program % articulationCount()`. That is the FF7 player's own rule for a bank with no
+// program map, but for these families it silently mis-points: a Suzuki program past the built rows, or the
+// auto-bank fallback (which has an EMPTY map - the audit's "every RD program resolves by modulo"), selected a
+// different sample than the source asked for. The report meanwhile claimed the past-the-rows programs "stay
+// unresolved", so the two disagreed.
+//
+// The rule here: the bank's OWN map answers first (the builders fill it with the family's real program->row
+// law); a bank with NO map at all is the ordinal convention, so a program inside the row count is its own row;
+// anything else is unresolved, and the caller counts it.
+bool resolveBankRow(const play::AkaoBank* bank, int program, std::size_t* row) noexcept {
+  if (bank == nullptr || bank->articulations.empty() || row == nullptr || program < 0) return false;
+  const std::size_t index = static_cast<std::size_t>(program);
+  if (index < bank->programMap.size()) {
+    const std::int32_t mapped = bank->programMap[index];
+    if (mapped >= 0 && static_cast<std::size_t>(mapped) < bank->articulations.size()) {
+      *row = static_cast<std::size_t>(mapped);
+      return true;
+    }
+    return false;  // the map knows this program and says it has no row: never fall through to modulo
+  }
+  if (bank->programMap.empty() && index < bank->articulations.size()) {
+    *row = index;  // an ordinal bank: row i is program i
+    return true;
+  }
+  return false;
+}
+
+// THE ROW A DRUM HIT ANSWERS: the articulation whose `percussionIndex` is the kit note index the hit names
+// (`60 + index`). The Suzuki bank builder appends exactly one alias row per kit entry, so this is a read of the
+// bank's own identity rather than a guess; a bank with no percussion rows leaves the hit on the track's melodic
+// program, which the caller counts. The FIRST match wins (a kit index is unique in a kit).
+bool findPercussionRow(const play::AkaoBank* bank, int drumIndex, std::size_t* row) noexcept {
+  if (bank == nullptr || row == nullptr || drumIndex < 0) return false;
+  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+    if (bank->articulations[i].percussionIndex == drumIndex) {
+      *row = i;
+      return true;
+    }
+  }
+  return false;
+}
+
 // THE N-SPC VELOCITY TABLE (docs/132 §2.3: the driver's own 16-entry table, byte-identical on every
 // fixture, read out of the snapshot when the dispatch patterns resolve). A note param's LOW NIBBLE is its
 // index and the table value is the note's gain: the bridge writes it into the model's expression cell as
@@ -213,6 +260,9 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int tremoloPoints = 0;
   int pitchPoints = 0;
   int otherLanePoints = 0;
+  int invertedEchoVolumes = 0;
+  int drumHitsRouted = 0;
+  int drumHitsUnrouted = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -245,6 +295,28 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           note.pitch = static_cast<double>(event.key);
           note.velocity = ninSpcVelocityGain(velocityIndex);
           if (velocityIndex != 15) ++velocityNotes;
+          // THE DRUM'S OWN ROW, SELECTED PER HIT (user report 2026-11-15: "drums no longer play (they play as
+          // sawtooth notes)"). A Suzuki percussion note's key is `60 + the kit note index` (the decoder's
+          // KEY_BIAS law), and the Suzuki bank builder appends one alias row per kit entry carrying that index
+          // (`percussionIndex`) plus the entry's pan and the kit's pitch key. Without this the hit resolved to
+          // the TRACK's melodic instrument, so every drum was a pitched sample (the user's "sawtooth").
+          //
+          // The bank row is the identity: the projection emits a program change AT THE HIT'S TICK, before the
+          // note, so `scheduleFromHub` gives this note the drum row while the rest of the track keeps its own.
+          if (mnemonicOf(event) == "Percussion" && bank != nullptr) {
+            const int drumIndex = event.key - 60;
+            std::size_t drumRow = 0;
+            if (drumIndex >= 0 && findPercussionRow(bank, drumIndex, &drumRow)) {
+              HubProgramChange hit;
+              hit.tick = event.tick;
+              hit.program = static_cast<int>(drumRow & 0x7F);
+              hit.instrumentId = instrumentNamespace + ":art:" + std::to_string(drumRow);
+              track.programs.push_back(std::move(hit));
+              ++drumHitsRouted;
+            } else {
+              ++drumHitsUnrouted;
+            }
+          }
           track.notes.push_back(note);
           ++notes;
           if (mnemonicOf(event) == "Percussion") ++percussionNotes;
@@ -274,12 +346,15 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             HubProgramChange change;
             change.tick = event.tick;
             change.program = event.raw[0];
-            // THE ROW THE BANK ACTUALLY BUILT for this program, through the bank's own map (the builders
-            // record it; `articulationForProgram` falls back to the ordinal only when no map exists). The
-            // raw operand is the SOURCE's program number, which for Suzuki is a game instrument/SRCN value
-            // far above the row count - reading it as a row ordinal resolved nothing.
-            const std::size_t row = bank != nullptr ? bank->articulationForProgram(event.raw[0]) : 0;
-            if (bank != nullptr && !bank->articulations.empty()) {
+            // THE ROW THE BANK ACTUALLY BUILT for this program, through the bank's OWN map (the builders record
+            // it). A program the map does not answer stays UNRESOLVED and is counted, which is what the report
+            // has always claimed; this used to call `articulationForProgram`, whose last resort is
+            // `program % rowCount` - so a Suzuki program past the rows (or an auto-bank row with no map at all)
+            // was silently pointed at a DIFFERENT sample, the "wrong samples" class of defect (see
+            // `resolveBankRow` in this file).
+            std::size_t row = 0;
+            const bool rowResolved = resolveBankRow(bank, event.raw[0], &row);
+            if (rowResolved) {
               change.instrumentId = instrumentNamespace + ":art:" + std::to_string(row);
               ++resolvedPrograms;
             } else {
@@ -291,7 +366,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             // N-SPC/Suzuki instrument tables carry (ADSR1, ADSR2) per row and the builders convert them into
             // `adsrFields`; without this the engine sounded every note with its own default envelope, so the
             // family's per-instrument attack/decay/sustain never reached the audio at all (docs/198 §6b).
-            if (bank != nullptr && row < bank->articulations.size()) {
+            if (rowResolved && row < bank->articulations.size()) {
               HubAdsrLane seeded = hub::envelopeLaneFromArticulation(bank->articulations[row]);
               seeded.tick = event.tick;
               bool replaced = false;
@@ -451,7 +526,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     echo.enabled = sequence.snesEcho.enabled;
     echo.delayUnits16Ms = sequence.snesEcho.delay;
     echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
-    echo.volume = static_cast<double>(sequence.snesEcho.volume) / 127.0;
+    // THE EVOL LEVEL IS A SIGNED REGISTER (echo_units.h): a raw `/127` published SD3's -36 as 1.732 and the engine
+    // clamped it to full-scale wet. The magnitude is the hub's carrier; a negative register's wet-phase inversion
+    // is counted and named below rather than lost silently.
+    echo.volume = hubEchoVolumeFromEvol(sequence.snesEcho.volume);
+    if (hubEchoVolumeInverted(sequence.snesEcho.volume)) ++invertedEchoVolumes;
     for (std::size_t i = 0; i < echo.fir.size(); ++i) {
       echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
     }
@@ -495,8 +574,14 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   }
   result.report.push_back(score.echo.has_value()
                               ? label + " projection: the captured S-DSP echo state is projected in hardware "
-                                        "units (EDL 16 ms, signed EFB, EVOL/127, signed FIR, EON routing)"
+                                        "units (EDL 16 ms, signed EFB, EVOL as a signed level's 0..1 "
+                                        "magnitude, signed FIR, EON routing)"
                               : label + " projection: the model carries no S-DSP echo state; echo is null");
+  if (invertedEchoVolumes > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(invertedEchoVolumes) +
+                            " echo level(s) are NEGATIVE EVOL registers (the hardware inverts the wet phase); "
+                            "the hub carries the magnitude and the inversion is named here, not applied");
+  }
   if (projected > 0) {
     result.report.push_back(label + " projection: " + std::to_string(projected) +
                             " bank articulation(s) projected as instruments/samples; the source BRR bytes are "
@@ -513,9 +598,12 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   }
   if (percussionNotes > 0) {
     result.report.push_back(label + " projection: " + std::to_string(percussionNotes) +
-                            " percussion note(s) are projected as notes at the driver's drum keys; schema v0 "
-                            "has no per-note drum identity yet, so a mixed melodic track cannot be split by the "
-                            "hub (docs/158 §158.5)");
+                            " percussion note(s) are projected at the driver's drum keys; " +
+                            std::to_string(drumHitsRouted) +
+                            " route to their own bank DRUM row (a program change at the hit's tick, so the "
+                            "engine sounds the kit's sample, pan and pitch key), " +
+                            std::to_string(drumHitsUnrouted) +
+                            " keep the track's melodic program because this bank carries no row for them");
   }
   if (vibratoPoints > 0 || tremoloPoints > 0 || pitchPoints > 0 || otherLanePoints > 0) {
     result.report.push_back(
@@ -578,6 +666,10 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
   int levelEvents = 0;
   int otherControlEvents = 0;
   int pitchSlides = 0;
+  int instrumentEvents = 0;
+  int programChanges = 0;
+  int resolvedPrograms = 0;
+  int unresolvedPrograms = 0;
   std::int32_t lengthTicks = 0;
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
@@ -643,6 +735,51 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
             point.value = std::clamp(static_cast<double>(event.operand & 0x0F) / 15.0, 0.0, 1.0);
             track.controls.push_back(point);
             ++levelEvents;
+          } else if (mnemonic == "Instrument" || mnemonic == "EnvPattern" || mnemonic == "NoiseOn") {
+            // THE NES INSTRUMENT TIMELINE (2026-11-15): WHICH 2A03 VOICE, AND WHICH DUTY/NOISE CODE.
+            //
+            // The landed NES model names its voice with a program number on three event kinds - FF1's
+            // `$E0-$EF` envelope pattern and FF2/FF3's `$F5-$F7` timbre both land as `Instrument` /
+            // `EnvPattern` carrying `nesProgramNumber(voice, index)` on `Event::operand`, and FF3's noise
+            // period re-arm lands as `NoiseOn` carrying the note's period code. NONE of them was projected:
+            // the walk counted them as "other control events" and every plan note reached the engine with
+            // `program = -1`.
+            //
+            // The consequence was the whole NES report of 2026-11-15: `NesApuRenderer` assigns its four
+            // voices by PLAN ORDER, so two pulse tracks always got pulse 1 and pulse 2 at a hard-coded 50 %
+            // duty each ("the tones are no longer perfect 12.5/25/50/75 % square waves"), and FF3's five
+            // channels - pulse 1, pulse 2, triangle, noise, kick - overflowed the three melodic voices, so
+            // the NOISE track was dropped and the KICK took the noise channel ("noise doesn't sound correct
+            // anymore", "the NES kick dpcm is not working"). With the program on every note the engine can
+            // send each track to its own 2A03 voice and set the duty/period the source asked for.
+            //
+            // The number is the model's own (the bank's `programMap` contract, nes_bank.h), so the row it
+            // names is resolved with `articulationForProgram` exactly as the source-byte adapter resolves
+            // its own program changes.
+            int program = event.operand & 0x7F;
+            if (mnemonic == "NoiseOn") {
+              // The noise channel's key IS its 2A03 period code (the decoder says so; docs/38 §2.1), and
+              // bit 7 selects the periodic (93-step) tap. Both are their own voice block in the bank, so
+              // the arming becomes a program change onto that code's row.
+              const int code = event.operand & 0x0F;
+              const codec::nes::NesVoiceIndex voice = (event.operand & 0x80) != 0
+                                                          ? codec::nes::NesVoiceIndex::NoisePeriodic
+                                                          : codec::nes::NesVoiceIndex::Noise;
+              program = static_cast<int>(codec::nes::nesProgramNumber(voice, code));
+            }
+            HubProgramChange change;
+            change.tick = event.tick;
+            change.program = program;
+            std::size_t row = 0;
+            if (resolveBankRow(bank, program, &row)) {
+              change.instrumentId = "nes:art:" + std::to_string(row);
+              ++resolvedPrograms;
+            } else {
+              ++unresolvedPrograms;
+            }
+            track.programs.push_back(std::move(change));
+            ++programChanges;
+            ++instrumentEvents;
           } else if (mnemonic == "PitchSlide") {
             ++pitchSlides;
           } else {
@@ -697,6 +834,13 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
   result.report.push_back("nes projection: " + std::to_string(score.tracks.size()) + " track(s), " +
                           std::to_string(notes) + " note(s), " + std::to_string(tempoPoints) +
                           " tempo point(s)");
+  if (instrumentEvents > 0) {
+    result.report.push_back("nes projection: " + std::to_string(instrumentEvents) +
+                            " instrument event(s) projected as program change(s) (" +
+                            std::to_string(resolvedPrograms) + " resolve to the bank's own 2A03 voice row, " +
+                            std::to_string(unresolvedPrograms) + " unresolved without a bank); the 2A03 engine "
+                            "selects each note's own voice, duty and noise code from them");
+  }
   if (ties > 0) {
     result.report.push_back("nes projection: " + std::to_string(ties) +
                             " tie(s) are folded into the preceding note's audible length");
@@ -741,8 +885,8 @@ NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, co
         " APU level event(s) projected as the hub's Volume lane (the driver's own 0..15 envelope nibble, "
         "value/15); NOT projected in this increment (named rather than silently dropped): " +
         std::to_string(otherControlEvents) + " other control event(s), " + std::to_string(pitchSlides) +
-        " pitch-slide event(s); the hub has no 2A03 duty lane and the landed slide is relative to its "
-        "note");
+        " pitch-slide event(s); the 2A03 duty/noise-tap identity rides the note's program (the bank voice "
+        "row), and the landed slide is relative to its note");
   }
   return result;
 }

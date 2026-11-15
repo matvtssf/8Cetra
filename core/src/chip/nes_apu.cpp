@@ -26,6 +26,8 @@ void NesApu::reset() noexcept {
   pulses_ = {};
   triangle_ = {};
   noise_ = {};
+  dmcLevel_ = 0;
+  dmcHoldSamples_ = 0.0;
   cpuCarry_ = 0.0;
   frameCarry_ = 0.0;
   frameStep_ = 0;
@@ -102,6 +104,19 @@ void NesApu::writeRegister(std::uint16_t address, std::uint8_t value) noexcept {
       noise_.lengthCounter = kLengthTable[static_cast<std::size_t>((value >> 3) & 0x1F)];
       if (noise_.enabled) noise_.phase = 0.0;
       break;
+    case 0x4010:
+      // DMC rate/IRQ/loop: parsed but not applied (no memory reader - see the header).
+      break;
+    case 0x4011:
+      // THE DIRECT DAC. The 2A03 keeps only the top seven bits of this register, and the level is the DMC channel's
+      // whole contribution to the mixer while no sample is being fetched. This is the NES Final Fantasy kick's
+      // entire sound (docs/39 §5.1: two writes, 127 then 0).
+      dmcLevel_ = static_cast<std::uint8_t>(value & 0x7F);
+      break;
+    case 0x4012:
+    case 0x4013:
+      // DMC sample address/length: parsed but not applied (named limit).
+      break;
     case 0x4015: {
       pulses_[0].enabled = (value & 0x01) != 0;
       pulses_[1].enabled = (value & 0x02) != 0;
@@ -111,6 +126,8 @@ void NesApu::writeRegister(std::uint16_t address, std::uint8_t value) noexcept {
       if ((value & 0x02) == 0) pulses_[1].lengthCounter = 0;
       if ((value & 0x04) == 0) triangle_.lengthCounter = 0;
       if ((value & 0x08) == 0) noise_.lengthCounter = 0;
+      // BIT 4 IS THE DMC'S ENABLE. Disabling the channel does NOT reset the DAC level on hardware (the level holds
+      // until something writes $4011), so neither does it here - the renderer owns the level.
       break;
     }
     case 0x4017:
@@ -194,7 +211,13 @@ void NesApu::clockTriangle(int cpuCycles) noexcept {
     return;
   }
   triangle_.sounding = true;
-  const double period = 2.0 * (static_cast<double>(triangle_.timer) + 1.0);
+  // THE TRIANGLE'S TIMER IS IN CPU CYCLES, NOT APU CYCLES - one step every (timer + 1) CPU cycles, 32 steps a
+  // revolution, so f = CPU / (32 * (timer + 1)). The pulse channels step every OTHER CPU cycle (their 16 in the
+  // pulse law is 8 steps x 2), and this function used to apply that same 2x here: the generated triangle ran an
+  // OCTAVE LOW while `triangleFrequencyHz()` reported the correct law, so every check that read the law passed
+  // and the audio was wrong (the NES landing also drops the triangle by 12 semitones because "channel 3 sounds
+  // an octave lower than the squares", which turned the same slip into two octaves).
+  const double period = static_cast<double>(triangle_.timer) + 1.0;  // CPU cycles per sequencer step
   triangle_.phase += static_cast<double>(cpuCycles) / (period * 32.0);
   while (triangle_.phase >= 1.0) triangle_.phase -= 1.0;
   const int index = static_cast<int>(triangle_.phase * 32.0) & 31;
@@ -225,12 +248,20 @@ void NesApu::mix() noexcept {
   // is a real -1 output, not silence (the previous draft mapped silence to the mid-point, leaving a DC term).
   const float t = triangle_.sounding ? (triangle_.output * 7.5F + 7.5F) : 0.0F;
   const float n = noise_.output;
+  // THE DMC TERM. The TND formula's three inputs are the triangle's DAC level, the noise volume and the DMC's direct
+  // DAC level; without `d` the 2A03's whole DMC output - the NES Final Fantasy kick - was absent from the mix no
+  // matter what the renderer wrote to $4011.
+  const float d = static_cast<float>(dmcLevel_);
   const float pulseOut = 95.88F / (8128.0F / (p1 + p2) + 100.0F);
-  const float tndOut = 159.79F / (1.0F / (t / 8227.0F + n / 12241.0F) + 100.0F);
+  const float tndOut = 159.79F / (1.0F / (t / 8227.0F + n / 12241.0F + d / 22638.0F) + 100.0F);
   const float mixed = pulseOut + tndOut;
   // The mixer's own scale is 0..~1 with 0 = silence (the DAC is unipolar; a transport that needs a centred bus applies
   // its own DC block). Clamp only to the float bus's [-1,1] range.
   lastMix_ = std::clamp(mixed, 0.0F, 1.0F);
+}
+
+void NesApu::holdDmcLevel(double seconds) noexcept {
+  dmcHoldSamples_ = std::max(1.0, seconds * static_cast<double>(sampleRate_));
 }
 
 void NesApu::render(float* left, float* right, std::size_t frames) noexcept {
@@ -245,6 +276,15 @@ void NesApu::render(float* left, float* right, std::size_t frames) noexcept {
     while (frameCarry_ >= 1.0) {
       frameCarry_ -= 1.0;
       stepFrameSequencer();
+    }
+    // THE SCHEDULED DAC HOLD EXPIRES ON A SAMPLE BOUNDARY, not at a render block's edge: the kick is 1.42-1.5 ms
+    // (about 66 samples at 44.1 kHz) and a block-sized quantisation would stretch it by up to a whole block.
+    if (dmcHoldSamples_ > 0.0) {
+      dmcHoldSamples_ -= 1.0;
+      if (dmcHoldSamples_ <= 0.0) {
+        dmcHoldSamples_ = 0.0;
+        dmcLevel_ = 0;
+      }
     }
     clockPulse(pulses_[0], cycles);
     clockPulse(pulses_[1], cycles);

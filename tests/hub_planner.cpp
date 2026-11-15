@@ -66,8 +66,8 @@ HubScore makeSource() {
   HubInstrument piano;
   piano.id = "ff7:art:0";
   piano.name = "piano";
-  piano.regions = {HubRegion{0, 63, "ff7:smp:0", 1.0, std::nullopt, std::nullopt},
-                   HubRegion{64, 127, "ff7:smp:1", 1.0, std::nullopt, std::nullopt}};
+  piano.regions = {HubRegion{0, 63, "ff7:smp:0", 1.0, 1.0, std::nullopt, std::nullopt},
+                   HubRegion{64, 127, "ff7:smp:1", 1.0, 1.0, std::nullopt, std::nullopt}};
   score.instruments.push_back(piano);
   HubInstrument kit;
   kit.id = "ff7:kit:0";
@@ -415,7 +415,7 @@ int main() {
     hub.tracks.push_back(track);
     HubInstrument instrument;
     instrument.id = "psx:art:0";
-    instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+    instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, 1.0, std::nullopt, std::nullopt}};
     hub.instruments.push_back(instrument);
     hub.samples.push_back(
         HubSample{"psx:smp:0", "ramp", "brr", 32000, 60, 0, 512, HubSampleLoop{0, 0, false}, ""});
@@ -542,7 +542,7 @@ int main() {
     panHub.tracks.push_back(panTrack);
     HubInstrument instr;
     instr.id = "psx:art:0";
-    instr.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+    instr.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, 1.0, std::nullopt, std::nullopt}};
     panHub.instruments.push_back(instr);
     panHub.samples.push_back(
         HubSample{"psx:smp:0", "", "brr", 32000, 60, 0, 2048, HubSampleLoop{0, 0, false}, ""});
@@ -839,7 +839,7 @@ int main() {
       hub.tracks.push_back(track);
       HubInstrument instrument;
       instrument.id = "psx:art:0";
-      instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, std::nullopt, std::nullopt}};
+      instrument.regions = {HubRegion{0, 127, "psx:smp:0", 1.0, 1.0, std::nullopt, std::nullopt}};
       hub.instruments.push_back(instrument);
       hub.samples.push_back(
           HubSample{"psx:smp:0", "", "brr", 32000, 60, 0, 1024, HubSampleLoop{0, 0, false}, ""});

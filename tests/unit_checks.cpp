@@ -281,6 +281,133 @@ int main() {
           settled < 1e-3F ? "settled" : "still ringing", "settled");
   }
 
+  // ---- THE NES INSTRUMENT TIMELINE REACHES THE 2A03 (user report 2026-11-15) ------------------------------
+  //
+  // The report: "the tones are no longer perfect 12.5/25/50/75 % square waves ... tones aren't mapped correctly,
+  // the NES kick dpcm is not working, noise doesn't sound correct anymore". The cause was structural: the NES
+  // projection carried NO instrument identity, so the renderer assigned its four voices by PLAN ORDER and wrote a
+  // hard-coded 50 % duty on both pulses; FF3's noise track overflowed the three melodic voices and was dropped, and
+  // the kick took the noise channel.
+  //
+  // These checks read the RENDERER'S OWN REGISTER WRITES (the observer the Mesen 2 MCP A/B uses), so they fail on
+  // any build that loses the voice/duty/period/DAC identity again - the laws are the 2A03's, not this code's.
+  {
+    using namespace akseq;
+    hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 192;
+    score.timing.tempoMap.push_back({0, 120.0});
+    // One track per 2A03 voice, each naming its voice through the program contract (program = voice * 16 + index).
+    const auto addTrack = [&score](int id, const char* kind, int program, double pitch,
+                                   int durationTicks) {
+      hub::HubTrack track;
+      track.id = id;
+      track.voiceKind = kind;
+      track.programs.push_back({0, program, "nes:art:0"});
+      track.notes.push_back({0, durationTicks, pitch, 1.0});
+      score.tracks.push_back(track);
+    };
+    addTrack(0, "melodic", 1 * 16, 60.0, 96);      // 25 % pulse
+    addTrack(1, "melodic", 0 * 16, 67.0, 96);      // 12.5 % pulse
+    addTrack(2, "melodic", 4 * 16, 48.0, 96);      // triangle
+    addTrack(3, "melodic", 5 * 16 + 3, 30.0, 96);  // white noise, period code 3
+    addTrack(4, "percussion", 6 * 16, 36.0, 24);   // the kick: the DMC's direct DAC
+    const play::HubSchedule plan = play::scheduleFromHub(score);
+    play::NesApuRenderer renderer;
+    std::vector<std::pair<std::uint16_t, std::uint8_t>> writes;
+    renderer.setRegisterObserver([&writes](std::uint64_t, std::uint16_t address, std::uint8_t value) {
+      writes.push_back({address, value});
+    });
+    std::string error;
+    check("NES voices: a five-voice plan configures",
+          renderer.configureFromPlan(plan, &error) ? "ok" : error, "ok");
+    std::vector<float> left(8192, 0.0F), right(8192, 0.0F);
+    renderer.render(left.data(), right.data(), left.size());
+    const auto lastWrite = [&writes](std::uint16_t address) {
+      for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+        if (it->first == address) return static_cast<int>(it->second);
+      }
+      return -1;
+    };
+    const int pulse1 = lastWrite(0x4000);
+    const int pulse2 = lastWrite(0x4004);
+    check("NES voices: pulse 1 is written at the 25 % duty its program names (not 50 %)",
+          pulse1 >= 0 ? std::to_string((pulse1 >> 6) & 0x03) : std::string("no write"), "1");
+    check("NES voices: pulse 2 is written at the 12.5 % duty its program names",
+          pulse2 >= 0 ? std::to_string((pulse2 >> 6) & 0x03) : std::string("no write"), "0");
+    const int noisePeriod = lastWrite(0x400E);
+    check("NES voices: the noise channel gets the source's own period code",
+          noisePeriod >= 0 ? std::to_string(noisePeriod & 0x0F) : std::string("no write"), "3");
+    const int noisePeriodRegister = lastWrite(0x400C);
+    check("NES voices: the noise channel is sounded (constant volume) even though a kick track exists",
+          noisePeriodRegister >= 0 && (noisePeriodRegister & 0x10) != 0 ? "sounding" : "silent", "sounding");
+    bool dmcHigh = false;
+    bool dmcFell = false;
+    for (const auto& write : writes) {
+      if (write.first != 0x4011) continue;
+      if (write.second == akseq::chip::NesApu::kDmcMaxLevel) dmcHigh = true;
+      else if (dmcHigh && write.second == 0) dmcFell = true;
+    }
+    check("NES voices: the kick writes the full-scale $4011 hit (127 then 0)", dmcHigh ? "high" : "none", "high");
+    check("NES voices: the kick's DAC level falls inside the render (it is a rectangle, not a held level)",
+          dmcFell ? "fell" : "stuck", "fell");
+    bool named = false;
+    for (const std::string& line : renderer.report()) {
+      if (line.find("take their voice, pulse duty and noise code") != std::string::npos) named = true;
+    }
+    check("NES voices: the report says the notes are instrument-driven", named ? "named" : "missing", "named");
+    const play::RendererStatus status = renderer.status();
+    check("NES voices: no track is dropped when the plan names five voices",
+          status.notesStolen == 0 ? "none" : std::to_string(status.notesStolen), "none");
+  }
+
+  // ---- THE 2A03'S DMC TERM AND THE TRIANGLE'S CLOCK LAW (audit of the same report) -------------------------
+  {
+    // THE DMC'S DIRECT DAC IS PART OF THE MIXER. $4011 = 127 with every other channel silent must land on the
+    // documented TND level (159.79/(22638/127+100) = 0.574), and $4011 = 0 must be exact silence.
+    akseq::chip::NesApu apu;
+    apu.writeRegister(0x4015, 0x0F);
+    apu.writeRegister(0x4011, 0x7F);
+    std::vector<float> left(64, 0.0F), right(64, 0.0F);
+    apu.render(left.data(), right.data(), left.size());
+    const float level = left.back();
+    check("NES APU: the DMC's direct DAC reaches the mixer at the documented level (0.574)",
+          std::to_string(level), std::to_string(159.79F / (22638.0F / 127.0F + 100.0F)));
+    apu.writeRegister(0x4011, 0x00);
+    apu.render(left.data(), right.data(), left.size());
+    check("NES APU: $4011 = 0 returns the DMC's DAC to silence", std::to_string(left.back()), "0.000000");
+    // THE TRIANGLE'S ACTUAL PITCH, measured from the rendered audio rather than from the law function: the timer is
+    // in CPU cycles (one step each), so f = CPU/(32*(t+1)). The generator used to step every other cycle, an octave
+    // low, while `triangleFrequencyHz()` reported the right law - a check on the law could never see it.
+    akseq::chip::NesApu triangle;
+    triangle.writeRegister(0x4015, 0x04);
+    triangle.writeRegister(0x400A, 0xFD);
+    triangle.writeRegister(0x400B, 0x08);
+    const std::uint32_t rate = 44100;
+    std::vector<float> buffer(rate, 0.0F);
+    std::vector<float> other(rate, 0.0F);
+    triangle.render(buffer.data(), other.data(), buffer.size());
+    int crossings = 0;
+    // The bus is UNIPOLAR (0 = silence, ~0.5 at a full triangle), so the comparator's level is the buffer's own
+    // midpoint rather than a fixed 0.5 (which sits above a triangle's whole swing).
+    float low = buffer[0];
+    float high = buffer[0];
+    for (float sample : buffer) {
+      low = std::min(low, sample);
+      high = std::max(high, sample);
+    }
+    const float mid = 0.5F * (low + high);
+    for (std::size_t i = 1; i < buffer.size(); ++i) {
+      if ((buffer[i - 1] < mid) != (buffer[i] < mid)) ++crossings;
+    }
+    const double measuredHz = static_cast<double>(crossings) / 2.0;  // one second of audio, two crossings a cycle
+    const double expectedHz = akseq::chip::NesApu::kCpuHz / (32.0 * 254.0);
+    const double errorCents = 1200.0 * std::log2(measuredHz / expectedHz);
+    check("NES APU: the rendered triangle is at the law's pitch, not an octave low (" +
+              std::to_string(static_cast<int>(std::lround(errorCents))) + " cents)",
+          std::abs(errorCents) < 50.0 ? "in tune" : "wrong octave", "in tune");
+  }
+
   // ---- THE SOFTWARE-MIXER RENDERER BEHIND play::Renderer (docs/189 P5, the IT target's own engine): a synthetic bank
   // (one PSX-ADPCM sample encoded by the tree's own encoder) plus a synthetic hub plan must configure, sound, saturate
   // and be deterministic twice. Fixture-free.

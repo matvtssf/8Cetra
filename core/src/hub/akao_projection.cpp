@@ -9,6 +9,7 @@
 #include "akseq/hub/psx_projection.h"
 #include "akseq/hub/adsr_time_law.h"
 #include "akseq/hub/articulation_envelope.h"
+#include "akseq/hub/echo_units.h"
 
 #include <map>
 #include "akseq/hub/snes_projection.h"
@@ -483,7 +484,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     echo.enabled = sequence.snesEcho.enabled;
     echo.delayUnits16Ms = sequence.snesEcho.delay;
     echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
-    echo.volume = static_cast<double>(sequence.snesEcho.volume) / 127.0;
+    // THE EVOL LEVEL IS A SIGNED REGISTER (echo_units.h). The V4/BSGAME path stores the driver's own byte here
+    // (`bsGameLastEchoVolume`, akako_snes_v4_convert.cpp), so a raw `/127` could publish a level above 1.0 and the
+    // engine would clamp it to full-scale wet. The hub carries the magnitude; the inversion is named.
+    echo.volume = hubEchoVolumeFromEvol(sequence.snesEcho.volume);
     for (std::size_t i = 0; i < echo.fir.size(); ++i) {
       echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
     }

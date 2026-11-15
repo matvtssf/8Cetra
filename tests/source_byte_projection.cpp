@@ -245,6 +245,19 @@ std::string reportText(const std::vector<std::string>& report) {
   return text;
 }
 
+// A NES-SHAPED BANK: two rows plus the 128-entry program map every NES builder fills (`nes_bank.h`'s
+// `program = voice * 16 + index` contract). Without the map a program past the rows is unresolvable, which is the
+// right answer for a bank that states no map - so the instrument-timeline fixture needs the map to exercise the
+// production law.
+akseq::play::AkaoBank makeNesBank() {
+  akseq::play::AkaoBank bank = makeBank();
+  bank.programMap.assign(128, -1);
+  bank.programMap[0] = 0;    // pulse 12.5 % block
+  bank.programMap[16] = 1;   // pulse 25 % block
+  bank.programMap[117] = 0;  // noise-periodic block, code 5
+  return bank;
+}
+
 }  // namespace
 
 int main() {
@@ -289,8 +302,8 @@ int main() {
             std::to_string(score.tracks[0].notes[0].durationTicks) + ")");
   check(expectedAudible > static_cast<std::int32_t>(ninSpc.tracks[0].events[5].duration),
         "notes: the following tie extends the first note's audible length");
-  check(score.tracks[0].notes[0].velocity == 1.0,
-        "notes: velocity is the stated hub default, not a fabricated value");
+  check(std::abs(score.tracks[0].notes[0].velocity - 126.0 / 127.0) < 1e-9,
+        "notes: velocity is the driver's own note-param table value (index 15 = $FC/2 over 127), not 1.0");
   // PROGRAM TIMELINE (schema v1, docs/189 P2): the source's own program number reaches the hub, and a program
   // that is inside the bank's rows resolves to the row's OWN id (the bank's build order is the family's
   // instrument/SRCN order); a program past the rows stays unresolved and is counted, never pointed at a
@@ -360,8 +373,11 @@ int main() {
   check(report.find("NOT projected") != std::string::npos &&
             report.find("vibrato depth point") != std::string::npos,
         "report: the unmeasured vibrato lane is named, not fabricated");
-  check(report.find("no per-note velocity") != std::string::npos,
-        "report: the missing per-note velocity is stated");
+  // THE VELOCITY LAW REPLACED THE OLD "no per-note velocity" GAP (docs/132 §2.3, commit 538b39ce): the note
+  // param's nibble now reaches the hub through the driver's own sixteen-entry table, so the report states THAT
+  // rather than a missing field.
+  check(report.find("velocity nibble") != std::string::npos,
+        "report: the velocity nibble's table law is stated");
   check(report.find("row-order articulation id") != std::string::npos,
         "report: the program→instrument resolution gap is named, not fabricated");
   check(report.find("percussion note") != std::string::npos,
@@ -412,6 +428,20 @@ int main() {
   check(!suzukiScore.tracks[0].controls.empty(),
         "suzuki: the driver-aware lanes produce control breakpoints too");
   check(suzukiScore.echo.has_value(), "suzuki: the captured S-DSP echo state is projected");
+  // THE EVOL REGISTER IS SIGNED (user report 2026-11-15: "some echo settings are way off"). SD3's 101 Not Awaken
+  // carries EVOL = $DC = 220, which as the hardware means it is -36: the old raw `/127` published 1.732 and the
+  // engine clamped the wet return to full scale. The hub carries the magnitude.
+  {
+    Sequence signedEcho = makeSuzukiSequence();
+    signedEcho.snesEcho.volume = 0xDC;  // -36 as a signed register
+    const SourceByteProjectionResult signedProjection =
+        projectSourceByteSequence(signedEcho, &bank, suzukiOptions);
+    check(signedProjection.score.echo.has_value() &&
+              std::abs(signedProjection.score.echo->volume - 36.0 / 127.0) < 1e-9,
+          "suzuki: a negative EVOL register becomes its 0..1 magnitude, not an unsigned byte above 1.0");
+    check(reportText(signedProjection.report).find("NEGATIVE EVOL") != std::string::npos,
+          "suzuki: the report names the wet-phase inversion the hub cannot carry");
+  }
   const std::string suzukiReport = reportText(suzukiProjection.report);
   check(suzukiReport.find("suzuki projection") != std::string::npos &&
             suzukiReport.find("10000/operand") != std::string::npos,
@@ -461,6 +491,59 @@ int main() {
   const NesProjectionResult wrong = projectNesSequence(ninSpc, &bank, nesOptions);
   check(wrong.score.tracks.empty() && reportText(wrong.report).find("REFUSED") != std::string::npos,
         "nes: a non-NES sequence is refused by name");
+
+  // ---- THE NES INSTRUMENT TIMELINE (user report 2026-11-15) ------------------------------------------
+  //
+  // "the tones are no longer perfect 12.5/25/50/75 % square waves ... tones aren't mapped correctly, the NES
+  // kick dpcm is not working, noise doesn't sound correct anymore". The projection carried NO program at all:
+  // FF1's `$E0-$EF` envelope pattern (`EnvPattern`, program 28 = pulse-25 % block), FF2/FF3's `$F5-$F7`
+  // (`Instrument`, program 16 = the 25 % pulse) and FF3's noise re-arm (`NoiseOn`, a period code) were counted
+  // as "other control events" and dropped, so every plan note reached the engine with `program = -1` and the
+  // renderer picked voices by track order at a hard-coded 50 % duty.
+  std::printf("== nes projection: the instrument timeline ==\n");
+  {
+    const akseq::play::AkaoBank nesInstrBank = makeNesBank();
+    Sequence withInstruments = makeNesSequence(false);
+    Track& lead = withInstruments.tracks[0];
+    // FF1 pulse 2: EnvPattern `$E0 | pattern`, program nesProgramNumber(Pulse12, 0) = 0.
+    Event envPattern = makeControl(0, "EnvPattern", 0xE0, 0);
+    envPattern.operand = 0;
+    lead.events.insert(lead.events.begin(), envPattern);
+    // FF3 noise: a per-hit period code re-arm, as `landFf3Track` lands it (bit 0x80 = the periodic tap).
+    Event noiseOn = makeControl(0, "NoiseOn", 0xC8, 0);
+    noiseOn.operand = 0x80 | 5;  // periodic tap, code 5
+    lead.events.insert(lead.events.begin() + 1, noiseOn);
+    // FF2/FF3 melodic timbre: program nesProgramNumber(Pulse25, 0) = 16.
+    Event instrument = makeControl(0, "Instrument", 0xF6, 0);
+    instrument.operand = 16;
+    lead.events.insert(lead.events.begin() + 2, instrument);
+
+    const NesProjectionResult instrumented =
+        projectNesSequence(withInstruments, &nesInstrBank, nesOptions);
+    const HubTrack& first = instrumented.score.tracks[0];
+    bool sawEnvPattern = false;
+    bool sawNoiseCode = false;
+    bool sawInstrument = false;
+    for (const HubProgramChange& change : first.programs) {
+      if (change.program == 0) sawEnvPattern = true;
+      if (change.program == (7 * 16 + 5)) sawNoiseCode = true;  // NoisePeriodic block, code 5
+      if (change.program == 16) sawInstrument = true;
+    }
+    check(sawEnvPattern, "nes: an FF1 EnvPattern event becomes a program change (pulse 12.5 % block)");
+    check(sawInstrument, "nes: an FF2/FF3 Instrument event becomes a program change (pulse 25 % block)");
+    check(sawNoiseCode,
+          "nes: an FF3 NoiseOn re-arm becomes a program change onto the voice's period-code row "
+          "(periodic tap, code 5)");
+    bool anyUnresolved = false;
+    for (const HubProgramChange& change : first.programs) {
+      if (change.instrumentId.empty()) anyUnresolved = true;
+    }
+    check(!anyUnresolved, "nes: every projected instrument event resolves to a bank row's id");
+    const std::string instrumentReport = reportText(instrumented.report);
+    check(instrumentReport.find("instrument event(s) projected as program change(s)") !=
+              std::string::npos,
+          "nes: the report says the instrument events reached the plan");
+  }
 
   std::printf("source-byte projection: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

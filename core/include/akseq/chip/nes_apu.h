@@ -16,6 +16,13 @@
 // NAMED limits of this increment: sweep units are parsed but not applied; the triangle's linear counter is not applied;
 // sample output is the mono mix at the requested rate (fractional CPU-cycle stepping, so a sample can land mid-cycle -
 // the error is below one CPU cycle and is stated, not hidden).
+//
+// THE DMC CHANNEL IS ITS OUTPUT LEVEL (`$4011`), NOT A MEMORY READER. The 2A03's delta-modulation channel can play a
+// sample out of CPU memory, and none of the drivers this core serves uses that: the NES Final Fantasy kick is the
+// `$4011` DIRECT DAC - the measured stream is exactly two writes per hit (127 then 0, median 1.42 ms apart, no decay,
+// no sweep; docs/39 §5.1 and `nes_bank.h`'s `kNesKickWidthMs`). So `$4011` sets the DAC level and the level enters the
+// mixer's TND formula as the `d` term, which is what makes the kick a full-scale rectangle instead of silence. `$4010`
+// (rate/IRQ/loop), `$4012`/`$4013` (address/length) and the memory fetch are parsed-but-not-modelled and named here.
 #pragma once
 
 #include <array>
@@ -28,12 +35,19 @@ class NesApu {
  public:
   static constexpr double kCpuHz = 1789773.0;
   static constexpr std::uint32_t kNativeSampleRate = 44100;
+  // The DMC DAC is seven bits wide (the register keeps 0..127).
+  static constexpr std::uint8_t kDmcMaxLevel = 127;
 
   explicit NesApu(std::uint32_t sampleRate = kNativeSampleRate);
 
   void reset() noexcept;
   // 0x4000..0x4017, the APU register window.
   void writeRegister(std::uint16_t address, std::uint8_t value) noexcept;
+  // HOLD THE DMC'S DAC AT ITS CURRENT LEVEL FOR `seconds`, then drop it to zero. THE KICK'S SHAPE, at the core's
+  // own sample resolution: the 2A03 driver's kick is two `$4011` writes (127 then 0) a measured 1.42-1.5 ms apart
+  // (docs/39 §5.1), and an import cannot emit the second write as a sequence command - so the width is scheduled
+  // here instead of being approximated to a render block. A `$4011` write inside the window re-arms it.
+  void holdDmcLevel(double seconds) noexcept;
   // Render `frames` of the mono mix; both outputs get the same signal (the APU has no pan).
   void render(float* left, float* right, std::size_t frames) noexcept;
 
@@ -43,6 +57,7 @@ class NesApu {
   [[nodiscard]] double noiseFrequencyHz() const noexcept;
   [[nodiscard]] std::uint8_t pulseVolume(int channel) const noexcept;
   [[nodiscard]] bool channelActive(int channel) const noexcept;  // 0/1 pulse, 2 triangle, 3 noise
+  [[nodiscard]] std::uint8_t dmcLevel() const noexcept { return dmcLevel_; }  // $4011, 0..127
   [[nodiscard]] bool frameCounterMode5() const noexcept { return mode5_; }
 
  private:
@@ -112,6 +127,11 @@ class NesApu {
   std::array<Pulse, 2> pulses_{};
   Triangle triangle_{};
   Noise noise_{};
+  // $4011's direct DAC level, 0..127: the DMC channel's contribution to the mixer. See the header's note on why the
+  // memory reader is not modelled.
+  std::uint8_t dmcLevel_ = 0;
+  // Sample-accurate countdown of the scheduled DAC hold (0 = none armed).
+  double dmcHoldSamples_ = 0.0;
 };
 
 }  // namespace akseq::chip

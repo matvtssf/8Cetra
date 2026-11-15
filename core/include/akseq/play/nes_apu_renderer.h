@@ -4,17 +4,34 @@
 // target-neutral `HubSchedule` and drives `chip::NesApu` (the verified 2A03 core, docs/189 §189.13). It carries no AKAO
 // opcode and no bank vocabulary; the plan is the input.
 //
-// THE VOICE MAP, stated rather than hidden:
-//   * melodic tracks are assigned pulse 1, pulse 2, triangle in plan order (the 2A03's three melodic voices);
-//   * the first percussion track is assigned the NOISE channel;
-//   * further tracks have no NES voice: they are DROPPED and COUNTED (`status().notesStolen`, named in `report()`).
+// THE VOICE MAP IS THE NOTE'S OWN INSTRUMENT, NOT THE PLAN'S TRACK ORDER.
+//
+// The 2A03 has two pulse channels (each with its own duty), a triangle, a noise generator and the DMC's direct DAC.
+// A plan note states the NES program number the import emitted (`nes_bank.h`'s contract: program = voice * 16 +
+// instrument index, where voices 0..3 are the four pulse duties, 4 is the triangle, 5 the white-tap noise codes, 6 the
+// kick, 7 the periodic-tap noise codes and 8+ nothing). That number is what decides:
+//
+//   * WHICH CHANNEL the track's notes go to (two pulse tracks take pulse 1 and pulse 2 in plan order; a triangle
+//     track the triangle; a noise track the noise generator; the kick the DMC DAC);
+//   * the PULSE DUTY each note is played at (12.5 / 25 / 50 / 75 % - the four duties are four program blocks, so a
+//     song never depended on a default);
+//   * the NOISE PERIOD CODE and tap (bit 7 of the code selects the 93-step periodic tap);
+//   * the KICK's `$4011` DAC hit.
+//
+// The previous version assigned voices by PLAN ORDER and hard-coded a 50 % duty on both pulses. The report of
+// 2026-11-15 ("the tones are no longer perfect 12.5/25/50/75 % square waves ... tones aren't mapped correctly, the NES
+// kick dpcm is not working, noise doesn't sound correct anymore") is that defect: FF3's five channels overflowed the
+// three melodic voices, so the NOISE track was dropped and the KICK took the noise channel, and both pulses rang at
+// 50 %. A track whose notes state no program (a projection that could not resolve one, or a hand-made plan) falls back
+// to plan order and is COUNTED, so the fallback is visible rather than silent.
+//
 // Pitch comes from the plan in MIDI-note+cents; the timer laws are the 2A03's own (pulse: CPU/(16*(t+1)); triangle:
-// CPU/(32*(t+1))); velocity becomes a constant-volume level. The APU mixer is unipolar, so the output is DC-blocked
-// with a one-pole filter to sit on the transport's centred bus.
+// CPU/(32*(t+1))). Velocity becomes a constant-volume level, and the driver's own level lane steps it as the song plays.
+// The APU mixer is unipolar, so the output is DC-blocked with a one-pole filter to sit on the transport's centred bus.
 //
 // NAMED LIMITS of this increment: the sweep unit and the triangle linear counter are not applied (they are parsed by
 // the core only); pitch is quantised to the APU's 11-bit timers; note gate is exact to the block boundary rather than to
-// a sample; per-note drum identity is the plan's own schema-v1 gap (the whole track is percussion).
+// a sample; the DMC plays its DIRECT DAC only (no CPU-memory sample fetch - no driver this engine serves uses one).
 #pragma once
 
 #include "akseq/chip/nes_apu.h"
@@ -37,7 +54,7 @@ class NesApuRenderer final : public Renderer {
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
   void releaseAll() noexcept override;
-  void render(float* left, float* right, std::size_t frames) noexcept override;
+  void render(float* left, float* right, std::size_t frames) noexcept;
 
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
@@ -49,6 +66,11 @@ class NesApuRenderer final : public Renderer {
   // What the plan could not carry: deterministic lines the caller prints next to the engine's own counts.
   [[nodiscard]] const std::vector<std::string>& report() const noexcept { return report_; }
 
+  // THE KICK'S DAC HIT WIDTH, in seconds. The measured FF3 stream is two `$4011` writes per hit - level 127 then 0 -
+  // with a median gap of 1.42 ms (docs/39 §5.1; `codec::nes::kNesKickWidthMs` ships 1.5 ms). Exposed so a check can
+  // measure the pulse it renders instead of trusting this constant.
+  static constexpr double kKickWidthSeconds = 0.0015;
+
   // THE REGISTER OBSERVER: every APU write this renderer makes, in order, as (frame, address, value).
   //
   // WHY IT EXISTS. The Mesen 2 MCP fork records the HARDWARE's APU writes (start_apu_trace/dump_apu_trace), and
@@ -59,11 +81,26 @@ class NesApuRenderer final : public Renderer {
   void setRegisterObserver(RegisterObserver observer) { observer_ = std::move(observer); }
 
  private:
+  // THE NES PROGRAM CONTRACT, as the engine reads it (nes_bank.h owns the numbers; this is the engine's view of the
+  // same contract, and the two are pinned together by `unit_checks`' NES renderer section).
+  enum class Voice : std::uint8_t {
+    Pulse12 = 0,
+    Pulse25 = 1,
+    Pulse50 = 2,
+    Pulse75 = 3,
+    Triangle = 4,
+    Noise = 5,
+    Kick = 6,
+    NoisePeriodic = 7,
+    Unknown = 0xFF,
+  };
+  static Voice voiceOfProgram(int program) noexcept;
+
   // THE ONE PLACE A REGISTER IS WRITTEN, so the observer cannot miss a path (startNote, applyVolume,
-  // stopChannel, configureFromPlan).
+  // stopChannel, configureFromPlan, the DMC's fall back to zero).
   void writeRegister(std::uint16_t address, std::uint8_t value) noexcept;
   RegisterObserver observer_;
-  enum class VoiceKind : std::uint8_t { Pulse1 = 0, Pulse2 = 1, Triangle = 2, Noise = 3 };
+  enum class VoiceKind : std::uint8_t { Pulse1 = 0, Pulse2 = 1, Triangle = 2, Noise = 3, Dmc = 4 };
   struct Channel {
     VoiceKind kind = VoiceKind::Pulse1;
     std::vector<ScheduleNote> notes;
@@ -72,6 +109,12 @@ class NesApuRenderer final : public Renderer {
     std::int32_t endTick = 0;
     int track = -1;
     double velocity = 1.0;
+    // THE TRACK'S OWN VOICE (from its first programmed note). It selects the duty for a pulse channel and the period
+    // code for the noise channel when a note's own program is missing.
+    Voice voice = Voice::Unknown;
+    // The duty last written to this channel (0..3, -1 = none): the pulse register holds it, so a note at the same duty
+    // does not rewrite the same byte.
+    int duty = -1;
     // THE DRIVER'S LEVEL LANE (projectNesSequence's `Volume` points, 0..1). The 2A03 pulse/noise channels have a
     // 4-bit constant-volume field, so the level is applied as the song plays; `levelNow` is the level in force
     // when a note keys on.
@@ -86,17 +129,25 @@ class NesApuRenderer final : public Renderer {
   void startNote(Channel& channel, const ScheduleNote& note) noexcept;
   void stopChannel(Channel& channel) noexcept;
   void applyVolume(Channel& channel) noexcept;
+  void renderSegment(float* left, float* right, std::size_t frames) noexcept;
 
   unsigned sampleRate_ = chip::NesApu::kNativeSampleRate;
   chip::NesApu apu_;
   HubSchedule schedule_{};
-  std::array<Channel, 4> channels_{};
+  std::array<Channel, 5> channels_{};
   std::uint64_t renderedFrames_ = 0;
   double dcX1_ = 0.0;
   double dcY1_ = 0.0;
   std::size_t notesStarted_ = 0;
   std::size_t notesDropped_ = 0;
   std::size_t notesEnded_ = 0;
+  // Notes whose voice came from the program contract, and notes that had to fall back to plan order.
+  std::size_t notesInstrumentDriven_ = 0;
+  std::size_t notesPlanOrder_ = 0;
+  // THE KICK'S DAC HIT: the frame the level falls on, while a hit is armed. The core owns the audio boundary (so the
+  // rectangle is exact to the sample); this is only what the register trace reports.
+  std::uint64_t dmcFallFrame_ = 0;
+  bool dmcArmed_ = false;
   std::vector<std::string> report_;
 };
 

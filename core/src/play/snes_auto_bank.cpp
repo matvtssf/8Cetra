@@ -4373,6 +4373,45 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     ++kitRows;
   }
 
+  // ---- THE DRUM ROWS THE HUB ENGINE NEEDS (user report 2026-11-15) ---------------------------------
+  //
+  // "drums no longer play (they play as sawtooth notes)". The kit map above is enough for the BRIDGE, which
+  // emits a `0xA1` naming the program's melodic ROW before every hit - but the hub playback path reads only the
+  // PLAN, and the plan can only name what the BANK carries. With no percussion row the plan's percussion notes
+  // resolved to the track's melodic instrument, so every drum was played as that sample transposed by the drum
+  // key: a pitched, buzzy tone instead of a drum.
+  //
+  // So each kit entry APPENDS AN ALIAS ROW over the same sample bytes (`spuStart`/`spuLoop`/`sourceBrr*` are
+  // copied, nothing is duplicated in ARAM or in the sample list) carrying the identity the engine's drum path
+  // reads:
+  //   * `percussionIndex` = the kit note index (a hub Drum instrument and its drum record, and the key
+  //     the projection matches a hit on: the decoder's `key = 60 + noteIndex` law);
+  //   * `percussionPan` = the entry's pan, which the driver applies per hit over the track's;
+  //   * `drumUnityKey` = the key the sequence sends for this drum;
+  //   * `fineTuneCents` absorbs THE KIT ENTRY'S PITCH KEY, because the S-DSP engine sounds a percussion note at
+  //     the sample's own root key (a drum key selects a drum, it does not transpose it): the transposition the
+  //     driver applies (`entry.unityKey - the program row's own unity key`) therefore has to ride the row.
+  // No `programMap` entry is written, so the bridge's and the Player's program->row law is untouched.
+  std::size_t drumRows = 0;
+  for (const snes::SuzukiKitEntry& entry : song.drumKit) {
+    const int noteIndex = entry.noteIndex;
+    if (noteIndex < 0 || noteIndex >= 128) continue;
+    const std::size_t kit = static_cast<std::size_t>(noteIndex);
+    if (kit >= maps->kitRow.size()) continue;
+    const std::int32_t source = maps->kitRow[kit];
+    if (source < 0 || static_cast<std::size_t>(source) >= bank.articulations.size()) continue;
+    AkaoArticulation art = bank.articulations[static_cast<std::size_t>(source)];
+    art.percussionIndex = static_cast<std::int16_t>(noteIndex);
+    art.percussionPan = entry.pan < 0x80 ? static_cast<std::int16_t>(entry.pan & 0x7F) : -1;
+    art.drumUnityKey = 60 + noteIndex;
+    art.fineTuneCents += (entry.unityKey - art.unityKey) * 100;
+    const std::string sourceName = bank.nameForArticulation(static_cast<std::size_t>(source));
+    bank.articulationNames.push_back("Drum " + std::to_string(noteIndex) +
+                                     (sourceName.empty() ? "" : ": " + sourceName));
+    bank.articulations.push_back(art);
+    ++drumRows;
+  }
+
   // ---- THE RESIDENT SFX SHAPE (docs/133/134 Effects tab): no song tables, only the boot DIR --------
   //
   // A synthesised sound-effect image (buildSnescartSfxSpcFromRom) carries the boot DIR + samples that
@@ -4422,7 +4461,9 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
               std::to_string(melodicRows) + " melodic row(s) of " +
               std::to_string(validPrograms) + " valid program(s); " + std::to_string(kitRows) +
               " kit entr(ies) mapped onto their programs' rows (the zero-page [program, key, "
-              "volume, pan] table; every field applied by the bridge); " +
+              "volume, pan] table; every field applied by the bridge); " + std::to_string(drumRows) +
+              " drum alias row(s) for the hub engine (the same sample bytes; the kit's key, pan and pitch "
+              "key carried on the row); " +
               std::to_string(tunedRows) +
               " tuned from the table's fine/coarse bytes; " + std::to_string(gainModeRows) +
               " GAIN-mode row(s) keep the measured GAIN mapping; " + std::to_string(skipped) +

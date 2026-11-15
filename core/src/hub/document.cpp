@@ -17,8 +17,16 @@ namespace {
 // The AKAO SNES generations keep their own S-DSP material lane (the echo state), so they use the SNES adapter;
 // every other AKAO-tagged document uses the generic walk. This is the same fact `project_hub.cpp` used to spell
 // as a local id list (docs/156 H4); it is here now so a caller cannot drift from it.
+//
+// "sd2" IS AN AKAO SNES GENERATION AND WAS MISSING (2026-11-15). The app names an SD2 session `sd2`
+// (`akaoV3ProfileId(AkaoV3Profile::Sd2)`, ui/shell.cpp), and this list decided the projection for every
+// AKAO-converted document. With it absent, a Seiken Densetsu 2 session fell through to the PSX adapter, which
+// declares its bank rows `psx_adpcm @ 44100 Hz` instead of `brr @ 32000` and carries NO S-DSP echo state: the
+// native engine then sounded every note sourceRate/hostRate too high and lost the song's echo - the user's
+// "Seiken Densetsu 2: notes are out of tune, some tempos are off, some echo settings are way off". The other
+// SNES ids were already here, which is why only SD2 failed this way.
 bool isSnesAkaoSourceDriver(std::string_view id) noexcept {
-  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd" || id == "sd2";
 }
 
 SourceByteProjectionOptions sourceByteOptions(const DocumentProjectionOptions& options) {
