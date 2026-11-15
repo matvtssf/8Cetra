@@ -1960,7 +1960,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // so the flag stays false there and PS1 output is unchanged. Derived from
   // the SOURCE driver: the polyphony is a property of the material, not of
   // whichever output driver is playing it.
-  options.polyphonicTracks = (playbackSourceDriverId_ == "ffx");
+  // GC/WII SOURCES TOO (2026-11-14, user: "gamecube music import ... chorded
+  // note playing in tracks is not working, only one note is playing"): a JAS
+  // track can carry overlapping notes (the TP corpus has 12 at one tick on
+  // track 8), and the AKAO fallback Player is monophonic per track. The GC DSP
+  // engine is polyphonic and unaffected; this keeps the FALLBACK (target PSX
+  // or a missing native material) from collapsing a chord to one note.
+  options.polyphonicTracks = (playbackSourceDriverId_ == "ffx" || playbackSourceDriverId_ == "gc" ||
+                              playbackSourceDriverId_ == "wii");
   // THE REVERB/ECHO UNIT IS AN OUTPUT STAGE, NOT A SOURCE PROPERTY (docs/189 D189-7; docs/188 M3 measured the
   // source-selected switches this replaces). The selected output driver DECLARES the playback engine and its
   // reverb stage; the stage's data must also exist in the material — the N64 AL aux bus needs the game's preset

@@ -553,6 +553,23 @@ say "declared: GameCube DSP; running: PS1 SPU fallback". This is the same shape 
   now state the source's default **4/4** explicitly (a canonical `0xFD` TimeSignature event +
   `HubTiming::meterMap`). The transport/Tempo tab no longer report "no time signature"; `gc_codec`
   asserts it.
+
+### Chord polyphony (2026-11-14, user: "gamecube music import ... only one note is playing")
+
+- The TP corpus's `1vs1.bms` really carries a **12-note same-track chord** at tick 3600 (and 9 of its 11 tracks
+  have same-tick notes). The hub plan keeps all 1,434 notes and the GC DSP engine starts **62 voices** at that
+  frame / peaks at 64; `gc_codec` now asserts a chord has >=2 plan notes and >=2 engine voices.
+- **Trailing notes after the last note-off** used to keep the 1-tick placeholder: the pairing walk opened notes
+  only while visiting note-offs, so a chord at the tail of a track (e.g. `d_lv07.bms` tick 16598, after the last
+  id-1 note-off at 16594) was a blip. The remaining note-ons are now queued after the last note-off and sustain
+  to the track's end like every other unmatched MIDI-style note.
+- The **AKAO fallback Player** (target PSX, or a session with no usable native material) is monophonic per track;
+  GC/WII sources now set `PlayerOptions::polyphonicTracks`, so their chords do not collapse to one note on the
+  fallback. The GC DSP engine was already polyphonic.
+- Remaining named case: 21/168 TP documents contain a same-track same-tick group whose every note is a
+  **source one-tick note** (a staccato/id-1 pair). Those remain one-tick by the source's own gate; they are not
+  the trailing-note case and are not stretched.
+
 - **How to try it**: launch 8Cetra, Open > Folder on an extracted GameCube tree, or File > a raw GC disc
   image / a `.gcset`; the chosen set document loads and plays through the declared GC DSP with the running
   PS1 SPU fallback (the transport/bank line says both).

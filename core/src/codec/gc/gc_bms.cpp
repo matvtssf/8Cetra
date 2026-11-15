@@ -565,6 +565,16 @@ Result<GcBmsSequence> decodeBms(std::span<const std::uint8_t> bytes, const GcBms
       }
       offIndex = trackOff;
       // Anything still open has no note-off: sustain to the track's end (named below).
+      // ALSO QUEUE THE NOTES AFTER THE LAST NOTE-OFF. They were never opened because opening happens
+      // while walking note-offs; without this they kept the 1-tick placeholder and a chord at the tail of a
+      // track was inaudible (the user's "only one note is playing" on GameCube chords; d_lv07 has four
+      // note-on id 1 events at tick 16598 after the last id-1 note-off at 16594).
+      while (noteCursor < noteIndices.size()) {
+        const std::size_t index = noteIndices[noteCursor++];
+        GcBmsNote& note = sequence.notes[index];
+        if (note.noteId == 0 || note.noteId > 7) continue;
+        open[note.noteId].push_back(index);
+      }
       for (std::uint8_t id = 1; id <= 7; ++id) {
         for (const std::size_t index : open[id]) {
           GcBmsNote& note = sequence.notes[index];

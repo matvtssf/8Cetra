@@ -36,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <span>
 #include <string>
@@ -561,6 +562,46 @@ int checkCorpus() {
           }
           check(planned > 0 && blips == 0,
                 "no planned TP note is a one-tick blip (note lengths come from note-offs/gates)");
+          // CHORDS (2026-11-14, user: "gamecube music import ... only one note is playing"). The 1vs1
+          // document really carries a 12-note same-track chord; the hub plan must keep every note and the GC
+          // engine must start more than one voice there. This fails if a future note-collection/sort/allocator
+          // change collapses a track to one note.
+          std::map<std::pair<int, int>, int> chordCounts;
+          int maxChord = 0;
+          for (const auto& track : plan.tracks) {
+            for (const auto& note : track.notes) {
+              const int count = ++chordCounts[{track.id, note.startTick}];
+              maxChord = std::max(maxChord, count);
+            }
+          }
+          check(maxChord >= 2, "the GC plan keeps same-track chord notes (max chord >= 2)");
+          std::vector<float> chordLeft(2048, 0.0f), chordRight(2048, 0.0f);
+          int peakChordVoices = 0;
+          for (int block = 0; block < 16; ++block) {
+            engine.render(chordLeft.data(), chordRight.data(), chordLeft.size());
+            peakChordVoices = std::max(peakChordVoices, static_cast<int>(engine.soundingVoiceCount()));
+          }
+          check(peakChordVoices >= 2, "the GC engine starts more than one voice for the chord");
+          // TRAILING CHORD NOTES (2026-11-14): d_lv07 has four note-on id 1 events at tick 16598 after the
+          // last id-1 note-off at 16594. Before the queue-after-the-last-off fix they kept the 1-tick
+          // placeholder; the tail of a track must still get a real sounding length.
+          std::size_t dLv07Slot = set.value.sequences.size();
+          for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+            if (set.value.sequences[i].name == "d_lv07.bms") dLv07Slot = i;
+          }
+          if (dLv07Slot < set.value.sequences.size()) {
+            const auto dLv07 = akseq::codec::gc::importGcSong(set.value, dLv07Slot);
+            bool tailChordAudible = false;
+            if (dLv07.ok()) {
+              for (const auto& track : dLv07.value.score.tracks) {
+                if (track.id != 2) continue;
+                for (const auto& note : track.notes) {
+                  if (note.startTick == 16598 && note.durationTicks > 1) tailChordAudible = true;
+                }
+              }
+            }
+            check(tailChordAudible, "notes after the last note-off get a sounding length (d_lv07 tail chord)");
+          }
         }
       }
       std::size_t songSlot = set.value.sequences.size();
