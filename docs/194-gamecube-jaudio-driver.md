@@ -624,3 +624,14 @@ emulator is forbidden by AGENTS.md §7 (Mark-of-the-Web/window prompts). The rep
   same with its 72 PCM samples.
 - `--gc-set <parent of an extraction>` now finds the nested `.app` folder too; before it only accepted the
   exact contents folder.
+
+
+### Package fa5e705a (folder open + preview, 2026-11-14)
+
+- `dist/8Cetra-fa5e705a-win64.zip`, SHA256
+  `1E339D2DA067DF6E8DCDFA9727CEF0CCF9BF153ECCC70D9A68964A7658A3E1B6`.
+- Packaged parent-folder open: `--gc-set gc\mm9` reports 132 RSEQ documents (the nested
+  `Mega Man 9 ... (WiiWare)` `.app` folder is found).
+- Packaged previews: MM9 `previewSong 0: playing` with `previewMask=0x000001`; TP `previewSong 0: playing`
+  with `previewMask=0x7FFFAF` (21 voices) and the `PASS: the play timer feeds the VU strip` line.
+- Tests: loc_catalog 14,777 checks; ui-strings en+ja 344/344; gate_ui/gate_song_info/driver_registry pass.
