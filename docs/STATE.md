@@ -32,7 +32,15 @@ the FF7 128-name catalogue for every bank-with-names session because `setBank` t
 `std::move`ing it into the owning handle — Lufia II now lists its 34 rows and SMRPG 101 its 38 (drum kit rows
 included) with a populated key map, screenshot-verified**. The same commit fills `Sequence::noteCount` for the Lufia
 decoder and the Song Info card's BPM from the session hub's tick-0 tempo (L2 101: "0 notes / 0.00 BPM" -> "450 notes /
-120.48 BPM").
+120.48 BPM"). **FURTHER FOLLOW-UPS AFTER THE USER'S RETEST (57cf5f53, 09e7c5e3):** the user's "all missing drum kits"
+on SMRPG's 101/102/107 was the **ROM route**: a synthesised cartridge image's zero page is a captured blob of the GAME's
+state, so SMRPG song 0's runtime kit words read programs 133/9/231/16/... where the header says 68/61/62/53/... and the
+bank built ONE drum row from twelve (the ROM's Instruments pane said 27 rows, the `.spc` rip 38). `buildSnescartSpcFromRom`
+now replays the driver's loader copy from the header it already holds - the ROM route's pane reads INSTRUMENTS (38) with
+Drum 0..11, screenshot-verified. Lufia II drum hits now carry the stream's `vel` operand (L1 keeps 1.0, proven), which is
+the user's "missing the volume commands on drums" (L2 108: 425 hits; full mix within -1.3/-1.7 dB of the oracle). And the
+Song Info DSP ECHO card reads the plan's echo (it said "OFF / EVOL 0" over a plan with echo ON: EDL 8, EFB 88, EVOL 43,
+routing 0xFF), screenshot-verified.
 
 **2026-11-13 23:40 (FF4 GAIN IS PER INSTRUMENT — readout shipped, per-note tab rejected):** the answer to the
 user's "can we get a gain tab and controls for it" is that FF4's GAIN rate is FIXED PER-INSTRUMENT calibration

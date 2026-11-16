@@ -204,6 +204,34 @@ each proven to fail on the pre-fix code; `snes_auto_bank` 22/22, `hub_planner` 2
 warnings. Probes rebuilt only through `scratch/ab_rebuild.ps1`.
 
 
+## 5a. Follow-up: the ROM route's kits, the echo card, and Lufia II's drum accents
+
+The user's next two reports after the round above, each measured and fixed (`57cf5f53`, `09e7c5e3`):
+
+**"Happy Adventure, Delightful Adventure, Let's Try, Super Pipe House, all missing drum kits" (SMRPG through the ROM).**
+This was the SHIPPED ROM route, not the `.spc` files: the synthesised cartridge image's zero page is a captured blob of
+the GAME's state, not this song's post-load state, and the Suzuki loader copies the five-byte header kit
+[note, program, key, volume, pan] into a four-byte zero-page table (SMRPG `$6A`, SD3 `$75`) that the percussion handler
+reads per hit. For SMRPG song 0 the runtime words read programs **133 / 9 / 231 / 16 / …** where the header says
+**68 / 61 / 62 / 53 / …**, so the bank built ONE drum row from a twelve-entry kit: the ROM route's Instruments pane read
+"INSTRUMENTS (27)" with only "026 Drum 1: Instrument 9", while the same song's `.spc` rip read "INSTRUMENTS (38)" with
+Drum 0..11. FIX: `buildSnescartSpcFromRom` replays the loader's copy from the header it already holds
+(`scratch/smrpg/kit_source_probe` now decodes twelve matching entries from both). VERIFIED by screenshot on the shipped
+route: SMRPG song 0 via `--rom` now reads "INSTRUMENTS (38)" with "026 Drum 0: Instrument 68 … 030 Drum 4: Instrument 67"
+and Drum 11 below.
+
+**"Lufia 2 … missing the volume commands on drums (is it velocity?)".** L1's drum path provably skips the velocity cell
+(`$1956 BMI $1995`), which is why drum hits were hard-coded 1.0; the L2 percussion path takes the instrument load with
+the velocity applied — on the oracle the first eight hits of L2 108's drum roll are ~30 dB below the flat-1.0 engine
+hits. FIX: a Lufia II drum hit now carries the stream's `vel` operand (vel/127); L1 keeps 1.0. L2 108: **425 drum hits**
+now carry it (of 1054 notes below unity), and the full mix stays −1.3/−1.7 dB under the oracle. Named as oracle + ear
+evidence for L2, not a byte-level disassembly of its percussion tail.
+
+**The Song Info DSP ECHO card read the decoder's copy, not the plan.** For Lufia II 101 the card read "Delay Line Enabled
+OFF / EVOL 0 / EON 0x00" over a plan carrying echo ON with EDL 8, EFB 88, EVOL 0.339, routing 0xFF (`engine_ab`'s
+`echo|` line). The card now overlays `sessionHubScore_.echo` on the document's state, so it describes what sounds —
+screenshot-verified: "Delay Line Enabled ON / EDL 8 x 16 ms = 128 ms / Feedback 88 / Echo Volume 43 / Routing 0xFF".
+
 ## 6. Named open items
 
 * **PS1/NDS sessions** still run the Player on both routes, but the preview builds its `PlayerOptions` in
