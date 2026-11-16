@@ -341,6 +341,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int drumHitsRouted = 0;
   int drumProgramRestores = 0;
   int drumHitsUnrouted = 0;
+  int drumHitsSilent = 0;
   std::int32_t lengthTicks = 0;
 
   const bool isEarlierNinSpc = detectEarlierNinSpc(sequence, options);
@@ -505,6 +506,28 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               ++drumHitsRouted;
             } else {
               ++drumHitsUnrouted;
+              // A SUZUKI KIT HIT WITH NO BANK ROW IS SILENT - IT NEVER SOUNDS THE TRACK'S INSTRUMENT (user report
+              // 2026-11-15: "drums play as sawtooth notes"; measured 2026-11-15 on SMRPG's 103 snapshots).
+              //
+              // The driver's own percussion handler ($0FE9 on SMRPG, disassembled in scratch/smrpg/): it indexes
+              // the zero-page kit table by the note byte (`MOV A,$09 / ASL A / ASL A / MOV X,A`), reads the entry's
+              // PROGRAM (`MOV A,$6A+X`), loads THAT program (`CALL $1260`, which reads SRCN/volume/ADSR/tuning at
+              // $4680/$4701/$4740/$4780), then writes the entry's pan, volume and pitch key. There is no path back to
+              // the track's own instrument: the hit sounds the kit's sample or nothing at all. A kit slot whose
+              // program this song never loaded has SRCN $FF in the driver's own table (measured: 717 such slots
+              // across the corpus - they are STALE zero-page entries left by the previously loaded song, because the
+              // loader copies the header block into slot[note] and does not clear the rest), so the driver has no
+              // sample to sound. Projecting the track's melodic row there instead played that sample transposed by
+              // the drum key - a pitched, buzzy tone, which is exactly the symptom this branch used to cause.
+              //
+              // The N-SPC path keeps its old behaviour deliberately: docs/189.25 measured its misses on ActRaiser
+              // and SMW and this file has no byte-level law for that driver's miss yet, so the count (and the note)
+              // stay as they were rather than silencing a family whose driver was not disassembled here.
+              if (driver == SourceDriver::SuzukiSnes) {
+                ++drumHitsSilent;
+                ++percussionNotes;  // still a percussion note of the stream; it simply has no sample to sound
+                break;              // a rest: the hit is counted and sounds nothing
+              }
             }
           } else if (drumProgramInForce && trackProgram >= 0) {
             std::size_t melodicRow = 0;
@@ -963,13 +986,22 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                             "instrument/SRCN order, not an invented mapping)");
   }
   if (percussionNotes > 0) {
+    const int keepMelodic = drumHitsUnrouted - drumHitsSilent;
     result.report.push_back(label + " projection: " + std::to_string(percussionNotes) +
                             " percussion note(s) are projected at the driver's drum keys; " +
                             std::to_string(drumHitsRouted) +
                             " route to their own bank DRUM row (a program change at the hit's tick, so the "
                             "engine sounds the kit's sample, pan and pitch key), " +
-                            std::to_string(drumHitsUnrouted) +
-                            " keep the track's melodic program because this bank carries no row for them; " +
+                            std::to_string(keepMelodic) +
+                            " keep the track's melodic program because this bank carries no row for them" +
+                            (drumHitsSilent > 0
+                                 ? "; " + std::to_string(drumHitsSilent) +
+                                       " are SILENT because the snapshot's kit entry for that key names a "
+                                       "program this song never loaded (its SRCN is $FF in the driver's own "
+                                       "table, so the driver has no sample to sound - the hit is counted, not "
+                                       "given the track's instrument)"
+                                 : "") +
+                            "; " +
                             std::to_string(drumProgramRestores) +
                             " later note(s) re-state the track's own instrument after a hit (a program change "
                             "is stateful, so a mixed track would otherwise inherit the drum row)");

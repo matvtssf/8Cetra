@@ -505,6 +505,59 @@ int main() {
               slurProj.score.tracks[0].notes[0].durationTicks >= evs[noteIdx].duration + 24,
           "suzuki: a same-key note inside SlurOn..SlurOff extends the preceding note instead of re-attacking");
   }
+  // A SUZUKI KIT HIT WITH NO BANK ROW IS SILENT, NOT THE TRACK'S INSTRUMENT (user report 2026-11-15: "drums play
+  // as sawtooth notes"; the byte-level law measured 2026-11-15 on the 103 SMRPG snapshots).
+  //
+  // The driver's percussion handler ($0FE9 on SMRPG) reads the zero-page kit entry's PROGRAM and loads THAT
+  // (`CALL $1260`), then the entry's pan/volume/pitch key. There is no path back to the track's own instrument, so
+  // a kit slot whose program this song never loaded (its SRCN is $FF in the driver's own table) sounds NOTHING -
+  // measured: 717 such stale slots across the corpus, and the only hits that reach them are 10 in "999 Enter
+  // Battle", where the projection used to play the track's melodic row transposed by the drum key (an audible
+  // pitched tone where the hardware is silent). This fixture is the smallest shape of that: one drum row (key 60)
+  // in the bank, two hits (key 60 and key 61): the routed one keeps its program change, the other must not be
+  // projected as a sounding note at all and must be counted in the report.
+  {
+    akseq::play::AkaoBank kitBank = makeBank();
+    akseq::play::AkaoArticulation drum;
+    drum.unityKey = 60;
+    drum.percussionIndex = 0;
+    drum.percussionPan = 64;
+    drum.drumUnityKey = 60;
+    drum.spuLoop = 0x2010;
+    kitBank.articulations.push_back(drum);
+    kitBank.articulationNames.push_back("kick");
+
+    Sequence kitSeq = makeSuzukiSequence();
+    auto& kitEvents = kitSeq.tracks[0].events;
+    Event hit = makeEvent(Category::Note, 0, "Percussion");
+    hit.opcode = 0xB0;
+    hit.key = 60;  // noteIndex 0: the kit bank HAS this row
+    hit.duration = 8;
+    hit.deltaTime = 8;
+    kitEvents.push_back(hit);
+    Event staleHit = makeEvent(Category::Note, 8, "Percussion");
+    staleHit.opcode = 0xB0;
+    staleHit.key = 61;  // noteIndex 1: no row - a stale zero-page slot in the snapshot
+    staleHit.duration = 8;
+    staleHit.deltaTime = 8;
+    kitEvents.push_back(staleHit);
+    kitSeq.tracks[0].endTick = 16;
+
+    const SourceByteProjectionResult kitProjection = projectSourceByteSequence(kitSeq, &kitBank, suzukiOptions);
+    const HubScore& kitScore = kitProjection.score;
+    std::size_t percussionNotesProjected = 0;
+    for (const HubNote& note : kitScore.tracks[0].notes) {
+      if (std::abs(note.pitch - 61.0) < 1e-9) ++percussionNotesProjected;
+    }
+    check(percussionNotesProjected == 0,
+          "suzuki: a kit hit whose key has no drum row is SILENT, not sounded at the track's instrument");
+    check(kitScore.tracks[0].notes.size() == 2,
+          "suzuki: the routed hit (key 60) and the track's own melodic note still project");
+    const std::string kitReport = reportText(kitProjection.report);
+    check(kitReport.find("SILENT") != std::string::npos &&
+              kitReport.find("SRCN is $FF") != std::string::npos,
+          "suzuki: the report names the silent hit and why the snapshot cannot sound it");
+  }
   const std::string suzukiReport = reportText(suzukiProjection.report);
   check(suzukiReport.find("suzuki projection") != std::string::npos &&
             suzukiReport.find("10000/operand") != std::string::npos,

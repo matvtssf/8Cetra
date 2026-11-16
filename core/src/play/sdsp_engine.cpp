@@ -1219,14 +1219,27 @@ SpcSdspMaterial buildSpcSdspMaterial(std::span<const std::uint8_t> aram, int dir
   material.samples.resize(material.rows);
   for (std::size_t row = 0; row < material.rows; ++row) {
     std::optional<SdspSampleSource> source;
+    bool namedSlot = false;
     if (bank != nullptr && !bank->articulations.empty()) {
       const AkaoArticulation& articulation = bank->articulations[row];
       if (articulation.sourceDirSlot != 0xFFFF) {
+        namedSlot = true;
         source = sdspSampleFromAram(aram, directoryPage, static_cast<int>(articulation.sourceDirSlot));
       }
     }
-    if (!source && row < 256) {
-      // THE LEGACY ORDINAL, when the row's own number is a valid DIR entry (the Suzuki/N-SPC builds).
+    if (!source && !namedSlot && row < 256) {
+      // THE LEGACY ORDINAL applies ONLY to a row that NAMES NO SLOT (the Suzuki/N-SPC builds, whose rows are
+      // program order and whose own number IS the DIR entry it means).
+      //
+      // A ROW THAT NAMES A SLOT AND FAILED TO DECODE MUST STAY EMPTY (measured 2026-11-15, the SMRPG drum
+      // report). The fallback used to fire there too, so a row whose named DIR entry is undecodable silently
+      // sounded whatever sample occupied the row's ORDINAL: for a drum row that is an arbitrary melodic or wave
+      // sample at the drum's key - a pitched, buzzy hit with NO counter saying a sample was missing, which is
+      // the exact shape of the user's "a ton of sawtooth waves instead of drums". The corpus measurement says
+      // the path is latent, not active, on SMRPG (2506 named rows across 103 snapshots, named-failed 0,
+      // ordinal-rescued 0 - scratch/smrpg/kit_probe.exe), so this change is a guard against the wrong sample,
+      // not the cause of the reported symptom; it keeps the rule this file states (a row that cannot be
+      // resolved is COUNTED missing, never guessed) and makes it true.
       source = sdspSampleFromAram(aram, directoryPage, static_cast<int>(row));
     }
     if (source.has_value()) {

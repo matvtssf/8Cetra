@@ -35,6 +35,11 @@
 //   [12] WET RECONSTRUCTION: at 44.1 and 48 kHz a 12 kHz tail must NOT carry a 20 kHz image. The old
 //       zero-order hold put one there at about -4 dB relative to the tone; the sinc reconstruction must put
 //       it below -40 dB, and the 12 kHz component itself must stay at the unit's own level.
+//   [16] THE S-DSP MATERIAL JOIN: a bank row that NAMES a DIR slot which does not decode must stay EMPTY
+//       (counted missing) instead of falling back to the row's own ordinal DIR entry - the fallback belongs
+//       to a row that names NO slot. A drum row that lands on its ordinal sounds an arbitrary sample at the
+//       drum's key (the user's "sawtooth waves instead of drums"). This is the negative control for that
+//       fallback: the unnamed-row case right beside it must still resolve.
 //
 // The arithmetic and its sources are documented in `core/include/akseq/chip/snes_echo.h`. Fixture-free:
 // the sequence in [9] is hand-built, and every other check is a synthetic impulse or sine.
@@ -44,7 +49,9 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/spc_material.h"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +60,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -881,6 +889,62 @@ int main() {
         }
       }
     }
+  }
+
+  // ---- [16] THE S-DSP MATERIAL JOIN: A ROW THAT NAMES A DIR SLOT MUST NOT FALL BACK TO ITS ORDINAL --------
+  //
+  // Defect (measured 2026-11-15, the SMRPG drum report; `buildSpcSdspMaterial` in play/sdsp_engine.cpp): the
+  // legacy-ordinal fallback fired for ANY row whose sample had not resolved - including a row that NAMES a DIR
+  // slot whose entry did not decode. Such a row then sounded whatever sample occupied the row's own ORDINAL
+  // instead of being counted missing: for a drum row that is an arbitrary melodic or wave sample at the drum's
+  // key, a pitched buzzy hit with no counter saying anything was missing ("a ton of sawtooth waves instead of
+  // drums"). The fallback belongs to a row that names NO slot (an articulation with sourceDirSlot 0xFFFF, the
+  // Suzuki/N-SPC program-order builds), which is the second half of this check.
+  //
+  // The fixture is a 64 KiB ARAM whose DIR page 0x20 holds ONE valid entry (slot 0: a single END+LOOP block at
+  // $1000) and one refused entry (slot 5: start $FFFF, past the image). Two one-row banks drive it.
+  {
+    std::printf("== [16] the S-DSP material join: named-but-undecodable rows stay empty ==\n");
+    std::vector<std::uint8_t> aram(0x10000, 0);
+    // A one-block BRR stream at $1000: header $03 = END + LOOP, all sample nibbles zero.
+    aram[0x1000] = 0x03;
+    const std::size_t dirAddress = 0x20 * 256;
+    aram[dirAddress + 0] = 0x00;  // start $1000
+    aram[dirAddress + 1] = 0x10;
+    aram[dirAddress + 2] = 0x00;  // loop $1000
+    aram[dirAddress + 3] = 0x10;
+    aram[dirAddress + 5 * 4 + 0] = 0xFF;  // slot 5: start $FFFF, past the image -> refused
+    aram[dirAddress + 5 * 4 + 1] = 0xFF;
+    const std::span<const std::uint8_t> aramSpan(aram.data(), aram.size());
+    check(akseq::play::sdspSampleFromAram(aramSpan, 0x20, 0).has_value(),
+          "[16] the fixture's DIR slot 0 decodes");
+    check(!akseq::play::sdspSampleFromAram(aramSpan, 0x20, 5).has_value(),
+          "[16] the fixture's DIR slot 5 is refused (start past the image)");
+
+    const std::vector<std::uint8_t> dsp(0x80, 0);
+    akseq::play::AkaoBank namedBank;
+    akseq::play::AkaoArticulation named;
+    named.sourceDirSlot = 5;  // NAMES slot 5, which does not decode
+    named.percussionIndex = 3;
+    named.drumUnityKey = 63;
+    namedBank.articulations.push_back(named);
+    namedBank.articulationNames.push_back("drum with an undecodable slot");
+    const akseq::play::SpcSdspMaterial namedMaterial =
+        akseq::play::buildSpcSdspMaterial(aramSpan, 0x20, &namedBank, dsp);
+    check(namedMaterial.rows == 1 && namedMaterial.resolved == 0 &&
+              namedMaterial.samples[0].brr.empty(),
+          "[16] a row that NAMES an undecodable DIR slot stays EMPTY (counted missing), it does not sound its "
+          "ordinal's sample");
+
+    akseq::play::AkaoBank unnamedBank;
+    akseq::play::AkaoArticulation unnamed;
+    unnamed.sourceDirSlot = 0xFFFF;  // names NO slot: the Suzuki/N-SPC program-order build
+    unnamedBank.articulations.push_back(unnamed);
+    unnamedBank.articulationNames.push_back("program-order row");
+    const akseq::play::SpcSdspMaterial unnamedMaterial =
+        akseq::play::buildSpcSdspMaterial(aramSpan, 0x20, &unnamedBank, dsp);
+    check(unnamedMaterial.resolved == 1 && !unnamedMaterial.samples[0].brr.empty(),
+          "[16] a row that names NO slot still uses the legacy ordinal (row 0 -> DIR slot 0)");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
