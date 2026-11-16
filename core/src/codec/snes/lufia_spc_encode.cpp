@@ -195,8 +195,8 @@ base::Result<SpcExportResult> exportLufiaSpc(std::string_view driverId,
         for (std::uint32_t i = 0; i < 64; ++i) {
             const std::uint32_t entry = dir + i * 4;
             if (entry + 4 > kAramSize) break;
-            const std::uint16_t start = readWord(aram, entry + 2);
-            if (start == 0) continue;
+            const std::uint16_t start = readWord(aram, entry);
+            if (start == 0 || start == 0xFFFF) continue;
             if (start >= dataStart && start < ceiling) ceiling = start;
         }
     }

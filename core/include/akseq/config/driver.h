@@ -762,7 +762,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // order and the games shipped two years on either side of SMAS. `Current` for both: Lufia 1
     // plays its 35-snapshot corpus and Lufia II its 63 (docs/179 §9 verifies the playlist law).
     {"lufia1", "driver.title.lufia1", AkaoVersion::LufiaSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-06-25
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1993-06-25
 
     // SUPER MARIO ALL-STARS (2026-10-25 audit round): the OTHER Nintendo N-SPC cartridge of the same
     // family — the SnesLab prototype variant's SMAS copy, an Earlier-dialect driver with its own
@@ -801,7 +801,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1994-04-02
 
     {"lufia2", "driver.title.lufia2", AkaoVersion::LufiaSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-02-24
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false, false, false, true, true},  // released 1995-02-24
 
     // CHRONO TRIGGER RUNS A REARRANGED COPY OF THE SAME AKAO SNES V4 DRIVER ("V4-CT", docs/94), and its own
     // output writer is now a first-class target rather than a second face of FF6's. The user's decision

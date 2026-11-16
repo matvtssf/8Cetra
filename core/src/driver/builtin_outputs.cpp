@@ -1180,7 +1180,7 @@ class FfxOutputDriver final : public OutputDriver {
         *request.bank, play::StreamedSampleExportTarget::PlayStation2);
     const play::AkaoBank usedBank =
         play::compactBankForExport(streamedPlan.bank, programSpan);
-    auto encoded = codec::ps2::encodePsf2Container(*request.sequence, streamedPlan.bank, options);
+    auto encoded = codec::ps2::encodePsf2Container(*request.sequence, usedBank, options);
     if (!encoded.ok()) {
       result.report.diagnostics.push_back("FFX output: " + encoded.error.detail);
       return {.value = std::move(result), .error = encoded.error};

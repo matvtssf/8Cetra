@@ -179,7 +179,7 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
             if (item.sectionAram != 0) {
                 lo = std::min<std::uint32_t>(lo, item.sectionAram);
                 for (int t = 0; t < 8; ++t) {
-                    const std::uint16_t p = rd16(out, item.sectionAram + 2u * t);
+                    const std::uint16_t p = rd16(out, kHeaderSize + item.sectionAram + 2u * t);
                     if ((p & 0xff00) != 0) hi = std::max<std::uint32_t>(hi, p);
                 }
             }
@@ -211,7 +211,7 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
             if (item.sectionAram != 0) {
                 regionLo = std::min<std::uint32_t>(regionLo, item.sectionAram);
                 for (int t = 0; t < 8; ++t) {
-                    const std::uint16_t p = rd16(out, item.sectionAram + 2u * t);
+                    const std::uint16_t p = rd16(out, kHeaderSize + item.sectionAram + 2u * t);
                     if ((p & 0xff00) != 0) regionHi = std::max<std::uint32_t>(regionHi, p);
                 }
             }
@@ -223,11 +223,11 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
         }
     }
     // The DIR page bounds the region from above when it sits higher (ActRaiser 1); when the song
-    // region sits above the samples (ActRaiser 2), the echo buffer bounds it.
+    // region sits above the samples (ActRaiser 2), the echo buffer bounds it (EDL units * 2 KiB).
     std::uint32_t upperBound = regionHi + 1;
     if (probe.dirPage > regionLo && probe.dirPage < upperBound) upperBound = probe.dirPage;
     if (sequence.snesEcho.present && sequence.snesEcho.delay > 0) {
-        const std::uint32_t echoTop = 0x10000u - 16u * sequence.snesEcho.delay;
+        const std::uint32_t echoTop = 0x10000u - 2048u * sequence.snesEcho.delay;
         if (echoTop > regionLo && echoTop < upperBound) upperBound = echoTop;
     }
     const std::size_t budget = upperBound > regionLo ? upperBound - regionLo : 0;

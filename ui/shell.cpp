@@ -8455,12 +8455,18 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
     const akseq::config::PlaybackEngine targetEngine =
         akseq::config::playbackProfileForDriver(targetId).engine;
     akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
-    if (targetEngine == akseq::config::PlaybackEngine::Sdsp) {
-      // THE S-DSP ENGINE PLANS THE HUB CARRIER (docs/189 E+D): the engine is built inside the load below, so the
-      // override is handed to Playback for exactly that load and its build summary says which source it used.
+    if (targetEngine == akseq::config::PlaybackEngine::Sdsp ||
+        targetEngine == akseq::config::PlaybackEngine::NesApu ||
+        targetEngine == akseq::config::PlaybackEngine::SoftwareMixer ||
+        targetEngine == akseq::config::PlaybackEngine::Spu2 ||
+        targetEngine == akseq::config::PlaybackEngine::GcDsp ||
+        targetEngine == akseq::config::PlaybackEngine::N64Audio) {
+      // EVERY NATIVE RENDERER ENGINE PLANS THE HUB CARRIER DIRECTLY (docs/189 E+D).
       playback_.setHubOverrideForNextLoad(sessionHubScore_);
       hubPlaybackReport_ =
-          QStringLiteral("hub-authoritative playback: the S-DSP engine plans the stored HUB0 (%1 note(s))")
+          QStringLiteral("hub-authoritative playback: the %1 engine plans the stored HUB0 (%2 note(s))")
+              .arg(QString::fromStdString(
+                       std::string(akseq::config::playbackProfileForDriver(targetId).engineLabel)))
               .arg(static_cast<qulonglong>(realized.notes));
     } else if (targetEngine == akseq::config::PlaybackEngine::PsxSpu && realized.ok) {
       realizedHubModel = std::move(realized.sequence);

@@ -55,6 +55,37 @@ bool articulationOf(const std::string& instrumentId, std::uint8_t* out) {
   return true;
 }
 
+int eventSortPriority(const Event& event) noexcept {
+  switch (event.category) {
+    case Category::Tempo:
+      return 0;
+    case Category::Meter:
+      return 1;
+    case Category::Control:
+      if (event.opcode == 0xA1 || event.opcode == 0xF2) return 2;
+      if (event.opcode == 0xEA || event.opcode == 0xC2 || event.opcode == 0xC3 ||
+          (event.opcode >= 0xAD && event.opcode <= 0xB2)) {
+        return 3;
+      }
+      return 4;
+    case Category::Loop:
+      return event.opcode == 0xC8 ? 5 : 8;
+    case Category::Note:
+      return 6;
+    case Category::Tie:
+      return 7;
+    case Category::End:
+      return 9;
+    default:
+      return 8;
+  }
+}
+
+bool eventLess(const Event& a, const Event& b) noexcept {
+  if (a.tick != b.tick) return a.tick < b.tick;
+  return eventSortPriority(a) < eventSortPriority(b);
+}
+
 }  // namespace
 
 PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptions& options) {
@@ -103,8 +134,12 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     for (const HubProgramChange& change : hubTrack.programs) {
       std::uint8_t articulation = 0;
       if (!articulationOf(change.instrumentId, &articulation)) {
-        ++articulationDropped;
-        continue;
+        if (change.program >= 0 && change.program <= 255) {
+          articulation = static_cast<std::uint8_t>(change.program);
+        } else {
+          ++articulationDropped;
+          continue;
+        }
       }
       track.events.push_back(makeControl(change.tick, 0xA1, "ProgramChange", articulation));
       ++result.programChanges;
@@ -245,14 +280,17 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
     // PITCH-RELATIVE, so the excursion is not exactly the hub's - the report says "approximated". A pitch slide becomes
     // `0xA4` (length, signed semitones) relative to the nearest preceding note's pitch; the byte carries no cents, so the
     // report says "approximated". The ADSR envelope lane stays NOT realized (no measured hub -> ADSR-byte inverse).
-    std::int32_t referencePitchTick = -1;
-    double referencePitch = 60.0;
-    for (const HubNote& hubNote : hubTrack.notes) {
-      if (referencePitchTick < 0 || hubNote.startTick <= referencePitchTick) {
-        referencePitchTick = hubNote.startTick;
-        referencePitch = hubNote.pitch;
+    const auto referencePitchAtTick = [&hubTrack](std::int32_t slideTick) {
+      double pitch = hubTrack.notes.empty() ? 60.0 : hubTrack.notes.front().pitch;
+      std::int32_t bestTick = -1;
+      for (const HubNote& hubNote : hubTrack.notes) {
+        if (hubNote.startTick <= slideTick && hubNote.startTick >= bestTick) {
+          bestTick = hubNote.startTick;
+          pitch = hubNote.pitch;
+        }
       }
-    }
+      return pitch;
+    };
     for (const HubVibrato& vibrato : hubTrack.vibratos) {
       Event arm;
       arm.category = Category::Control;
@@ -288,8 +326,9 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       event.operandBytes = 2;
       const long long length = slide.durationTicks == 256 ? 0 : std::clamp<long long>(slide.durationTicks, 1, 255);
       event.raw[0] = static_cast<std::uint8_t>(length);
+      const double slideRefPitch = referencePitchAtTick(slide.tick);
       const long long semitones =
-          std::clamp<long long>(static_cast<long long>(std::llround(slide.endPitch - referencePitch)), -128, 127);
+          std::clamp<long long>(static_cast<long long>(std::llround(slide.endPitch - slideRefPitch)), -128, 127);
       event.raw[1] = static_cast<std::uint8_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones)));
       event.operand = event.raw[0];
       track.events.push_back(event);
@@ -343,13 +382,12 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       track.events.push_back(event);
       ++result.notes;
     }
-    std::sort(track.events.begin(), track.events.end(),
-              [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    std::stable_sort(track.events.begin(), track.events.end(), eventLess);
     track.endTick = static_cast<std::int32_t>(hubTrack.endTick);
     track.reachedEnd = true;
     Event end;
     end.category = Category::End;
-    end.opcode = 0xFF;
+    end.opcode = 0xA0;
     end.mnemonic = "End";
     end.tick = hubTrack.endTick;
     end.offset = 0;
@@ -361,8 +399,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   {
     Track& first = sequence.tracks.front();
     first.events.insert(first.events.end(), tempoEvents.begin(), tempoEvents.end());
-    std::sort(first.events.begin(), first.events.end(),
-              [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    std::stable_sort(first.events.begin(), first.events.end(), eventLess);
   }
   sequence.noteCount = result.notes;
   // ---- the S-DSP echo state, APPROXIMATED onto the PS1 reverb (docs/189 C/D) --------------------------------------
@@ -370,7 +407,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   // (`psxReverbFromEchoDelay` / `reverbTypeForDelay`) chooses the preset and the 0xEA depth the player treats as the
   // echo's return level; the feedback and FIR filter have no PS1 equivalent and are NAMED. The preset lives on the
   // sequence header, the depth is a 16-bit `0xEA ReverbDepth` on the first track.
-  if (score.echo.has_value()) {
+  if (score.echo.has_value() && score.echo->enabled) {
     const akseq::hub::HubEchoState& echo = *score.echo;
     const double delayMs = static_cast<double>(echo.delayUnits16Ms) * 16.0;
     const int echoVolume = static_cast<int>(std::lround(std::clamp(echo.volume, 0.0, 1.0) * 127.0));
@@ -388,8 +425,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       depthEvent.operand = depthEvent.raw[0];
       Track& firstTrack = sequence.tracks.front();
       firstTrack.events.push_back(depthEvent);
-      std::sort(firstTrack.events.begin(), firstTrack.events.end(),
-                [](const Event& a, const Event& b) { return a.tick < b.tick; });
+      std::stable_sort(firstTrack.events.begin(), firstTrack.events.end(), eventLess);
     }
     result.echoApproximated = true;
     result.report.push_back(

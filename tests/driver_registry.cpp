@@ -600,11 +600,9 @@ int main() {
   Check(lawRowsChecked == drivers().size() && lawRowsChecked > 0,
         "every catalogue row agrees with both accessors (checked above, one failure each)");
 
-  // A PENDING writer stub is registered so the same-id target rule resolves (lufia1/lufia2 today), but it
-  // does not emit a `.spc` yet, so it must NOT claim the writer flag — the field's own rule is that it
-  // describes the output, not the ambition.
-  Check(!isSnesWriterDriverId("lufia1") && !isSnesWriterDriverId("lufia2"),
-        "a pending .spc writer stub does not claim writesSpcSnapshot");
+  // Both Lufia drivers ship real `.spc` snapshot writers (`LufiaOutputDriver`), so both claim writesSpcSnapshot.
+  Check(isSnesWriterDriverId("lufia1") && isSnesWriterDriverId("lufia2"),
+        "lufia1/lufia2 claim writesSpcSnapshot");
 
   // The reverb law is the hardware fact (the user's "remove reverb playback for output drivers that
   // doesn't support it"): dry hardware answers false, the echo/reverb hardware answers true, and an id
