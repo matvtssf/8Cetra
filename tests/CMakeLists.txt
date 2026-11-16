@@ -56,6 +56,16 @@ target_link_libraries(psf_library_optional PRIVATE akseq_core)
 target_compile_options(psf_library_optional PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME psf_library_optional COMMAND psf_library_optional)
 
+# THE ONE SESSION BUILD (2026-11-15, the user's "preview and sequencer should be exactly the same"): the plan and the
+# native S-DSP engine the loaded session, the Song List preview and the diagnostic probe all call. Fixture-free: a
+# synthetic ARAM/DIR snapshot, a bank and a hub carrier. It pins the plan-source law (a carrier wins and says so), the
+# DIR join, the preview's no-tempo refusal, the named refusals, and that two callers asking the same question render
+# byte-identical PCM. The real-fixture route parity lives in gate_song_info section [P].
+add_executable(session_build session_build.cpp)
+target_link_libraries(session_build PRIVATE akseq_core)
+target_compile_options(session_build PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME session_build COMMAND session_build)
+
 # THE PSF-FAMILY 2SF CONTAINER (version 0x24, Nintendo DS): the program prefix, the `_lib` chain
 # placement, the 2SF memory-layout flatten, the carried song overlay, the measured SDAT address, and
 # the refusals (a PSF2 version byte, a 2SF writer, a chain that mixes layouts). Fixture-gated on DS/
