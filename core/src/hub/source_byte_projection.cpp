@@ -36,6 +36,11 @@ constexpr double kNinSpcBpmNumerator = 625.0;
 constexpr double kNinSpcBpmDenominator = 256.0;
 // docs/134 §5: BPM = 10000 / tempo operand.
 constexpr double kSuzukiBpmNumerator = 10000.0;
+// docs/132 §9.8.6, measured on three headless Mesen captures: the N-SPC vibrato's PEAK-TO-PEAK swing is 0.778 x
+// the depth operand, in cents (the driver's offset is ±(depth*index)>>8 pitch-word units and 256 units = 1
+// semitone, which makes the swing constant in cents across octaves). Cents here are the hub's `depthCents`, which
+// `HubVibrato` documents as peak-to-peak and the S-DSP engine swings at ±depthCents/2.
+constexpr double kNinSpcVibratoPeakToPeakPerDepth = 0.778;
 
 const char* familyLabel(SourceDriver driver) noexcept {
   switch (driver) {
@@ -334,6 +339,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int resolvedPrograms = 0;    // a program inside the bank's rows, named by the row's own id
   int unresolvedPrograms = 0;  // a program past the bank's rows (named, never pointed at a wrong row)
   int vibratoPoints = 0;
+  int projectedVibratoPoints = 0;  // the Control-event path's own vibrato, projected at the measured LFO law
   int tremoloPoints = 0;
   int pitchPoints = 0;
   int otherLanePoints = 0;
@@ -585,12 +591,35 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               HubVibrato vib;
               vib.tick = event.tick;
               vib.delayTicks = delay;
-              vib.rateHz = std::clamp(static_cast<double>(rate) * 0.15, 0.5, 20.0);
+              // THE MEASURED N-SPC LFO LAW (docs/132 §9.8.6, three headless Mesen captures):
+              //   * the 8-bit phase accumulator adds `rate` per DRIVER TICK, so f = rate * ticks/s / 256. The driver
+              //     tick rate is the song's own tempo (ticks/s = bpm/60 * PPQN), not a constant: the previous
+              //     `rate * 0.15` assumed 38.4 ticks/s and played ActRaiser "04 Fillmoa"'s `$E3 20 30 100` at
+              //     4.50 Hz where the hardware measures 5.464 (the song runs 58.59 BPM at 48 PPQN = 46.9 ticks/s).
+              //   * the offset is ±(depth*index)>>8 driver pitch-word units, 256 units = 1 semitone, so the
+              //     PEAK-TO-PEAK is 0.778 x depth cents (constant across octaves). This line used to publish
+              //     depth/64 semitones x 200 = 3.125 x depth p-p - four times the hardware: ActRaiser's depth 100
+              //     came out 312.5 cents p-p against the measured 75.6, which is the user's "ActRaiser 1 and some
+              //     other N-SPC songs' vibrato are far too deep". `HubVibrato::depthCents` is peak-to-peak and the
+              //     engine swings ±depthCents/2, so the measured law goes in as stated.
+              const double ppqn = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48.0;
+              double bpmAtEvent = 0.0;
+              for (const hub::HubTempoPoint& point : score.timing.tempoMap) {
+                if (point.tick <= event.tick && point.bpm > 0.0) bpmAtEvent = point.bpm;
+              }
+              const double ticksPerSecond = bpmAtEvent > 0.0 ? bpmAtEvent / 60.0 * ppqn : 0.0;
+              vib.rateHz = std::clamp(ticksPerSecond > 0.0 ? static_cast<double>(rate) * ticksPerSecond / 256.0
+                                                           : static_cast<double>(rate) * 0.15,
+                                      0.5, 20.0);
               const double depthSemitones = (depth >= 0xF0)
                                                 ? static_cast<double>(depth & 0x0F)
                                                 : static_cast<double>(depth) / 64.0;
-              vib.depthCents = depthSemitones * 200.0;
+              // THE NIBBLE FORM (`depth >= 0xF0`) IS A DIFFERENT DIALECT UNIT this round did not measure; it keeps
+              // its old semitone reading so an unmeasured family is not silently rescaled by a law fitted to the
+              // byte form. Every ActRaiser/SMW/SMAS command measured in docs/132 uses the byte form.
+              vib.depthCents = (depth >= 0xF0) ? depthSemitones * 200.0 : kNinSpcVibratoPeakToPeakPerDepth * depth;
               track.vibratos.push_back(vib);
+              ++projectedVibratoPoints;
             } else {
               HubVibrato off;
               off.tick = event.tick;
@@ -1006,11 +1035,23 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
                             " later note(s) re-state the track's own instrument after a hit (a program change "
                             "is stateful, so a mixed track would otherwise inherit the drum row)");
   }
-  if (vibratoPoints > 0 || tremoloPoints > 0 || pitchPoints > 0 || otherLanePoints > 0) {
+  // THE VIBRATO IS NO LONGER A NAMED GAP FOR N-SPC (2026-11-15, the user's "ActRaiser 1 ... vibrato far too deep"). The
+  // Control-event path above projects `VibratoOn` at the measured law; the effect-lane reader also sees those same
+  // commands as VibratoDepth points, so counting the lane as dropped while the plan carries the vibrato made the
+  // report claim a gap the audio did not have. What is named below is only what is genuinely still dropped.
+  if (projectedVibratoPoints > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(projectedVibratoPoints) +
+                            " vibrato command(s) projected at the measured N-SPC LFO law - peak-to-peak = 0.778 x "
+                            "depth cents and rate = operand x ticks/s / 256, ticks/s from the song's own tempo "
+                            "(docs/132 §9.8.6, three Mesen captures); the driver's TRIANGLE is rendered as the "
+                            "engine's sine at the same rate and swing (named approximation)");
+  }
+  const int vibratoNamedOnly = std::max(0, vibratoPoints - projectedVibratoPoints);
+  if (vibratoNamedOnly > 0 || tremoloPoints > 0 || pitchPoints > 0 || otherLanePoints > 0) {
     result.report.push_back(
         label + " projection: NOT projected in this increment (no measured hub law yet, named rather than "
                 "silently dropped): " +
-        std::to_string(vibratoPoints) + " vibrato depth point(s), " + std::to_string(tremoloPoints) +
+        std::to_string(vibratoNamedOnly) + " vibrato depth point(s), " + std::to_string(tremoloPoints) +
         " tremolo depth point(s), " + std::to_string(pitchPoints) + " pitch-lane point(s)" +
         (otherLanePoints > 0 ? ", " + std::to_string(otherLanePoints) + " other effect point(s)" : ""));
   }
