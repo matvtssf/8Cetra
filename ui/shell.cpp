@@ -65,6 +65,7 @@
 #include "akseq/play/renderer.h"            // the preview's own play::Renderer sandbox (docs/189 P5)
 #include "akseq/play/hub_schedule.h"        // the one plan builder the sequencer and the preview share
 #include "akseq/play/spc_material.h"        // the shared snapshot -> S-DSP material join
+#include "akseq/play/session_build.h"       // the ONE plan + native S-DSP session build (sequencer, preview, probe)
 #include "akseq/play/n64_renderer.h"        // the preview's N64 RSP engine (docs/189 189.18)
 #include "akseq/play/nes_apu_renderer.h"    // the preview's NES APU engine (docs/189 189.5)
 #include "akseq/play/software_mixer_renderer.h"  // the preview's software mixer (docs/189 189.17)
@@ -6851,70 +6852,50 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   if (!playback_.hasSdspMaterial()) {
     return noEngine("no SPC material captured for this session");
   }
-  akseq::hub::DocumentProjectionOptions options;
-  options.sourceDriver = driverId_;
-  options.sourceContainer = songPathString(songPath_);
-  options.decodedAt.clear();
-  options.nativeAnchor = true;
-  const akseq::hub::DocumentProjectionResult document =
-      akseq::hub::projectDocument(seq_, playback_.bank(), options);
-  if (!document.projected) {
-    return noEngine("the document is not projected");
-  }
-  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(document.score);
+  // THE SAME BUILD THE LOAD AND THE PREVIEW RUN (2026-11-15): this probe used to be a THIRD hand-written copy of the
+  // plan + DIR join + engine config, so it could pass while the two routes a user hears disagreed. It now asks
+  // `play::buildSdspSession` the same question they ask, with the session's own captured material.
+  akseq::play::SdspSessionRequest request;
+  request.plan.document = &seq_;
+  // THE SAME SOURCE THE RUNNING ENGINE PLANNED (docs/158 D158-4): when the session's hub carrier is authoritative, the
+  // probe must plan the carrier too, or it reports a "plan source" the engine never used.
+  request.plan.hubCarrier = playback_.sdspEnginePlanFromCarrierForCheck() ? &sessionHubScore_ : nullptr;
+  request.plan.bank = playback_.bank();
+  request.plan.sourceDriverId = driverId_;
+  request.plan.sourceContainer = songPathString(songPath_);
+  request.material.aram = playback_.sdspAram();
+  request.material.directoryPage = playback_.sdspDirectoryPage();
+  request.material.dspRegisters = playback_.sdspDspRegisters();
+  request.sampleRate = 44100.0;
+  akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(request);
+  if (!built.renderer) return QStringLiteral("sdsp engine: %1").arg(QString::fromStdString(built.refusal));
+  const akseq::play::HubSchedule& plan = built.plan;
   QString programLine;
   for (const std::string& line : plan.report) {
     if (line.find("program resolution") != std::string::npos) programLine = QString::fromStdString(line);
-  }
-  // THE SNAPSHOT'S SAMPLE SET, by the same ordinal -> DIR-slot join Playback uses (docs/189 P4): the probe must not
-  // measure a different mapping than the live path.
-  const std::vector<akseq::play::SdspSampleSource> samples = playback_.sdspSampleSources();
-  std::size_t resolved = 0;
-  for (const akseq::play::SdspSampleSource& sample : samples) {
-    if (!sample.brr.empty()) ++resolved;
-  }
-  if (resolved == 0) return noEngine("no DIR sample could be read from the snapshot");
-  akseq::play::SdspEngineConfig config;
-  config.sampleRate = 44100;
-  config.masterVolume = 0.5;
-  config.useStereoMasterVolume = playback_.sdspHasMasterVolume();
-  config.masterVolumeLeft = playback_.sdspMasterVolumeLeft();
-  config.masterVolumeRight = playback_.sdspMasterVolumeRight();
-  config.songMasterGain = playback_.sdspSongMasterGain();
-  config.pitchModulationMask = playback_.sdspPitchModulationMask();
-  config.noiseMask = playback_.sdspNoiseMask();
-  config.noiseRate = playback_.sdspNoiseRate();
-  config.samples = std::move(samples);
-  akseq::play::SdspEngine engine;
-  std::string engineError;
-  if (!engine.configure(config, plan, &engineError)) {
-    return QStringLiteral("sdsp engine: ").arg(QString::fromStdString(engineError));
   }
   const std::size_t frames =
       static_cast<std::size_t>(std::max(1, milliseconds)) * 44100u / 1000u;
   std::vector<float> left(frames, 0.0f);
   std::vector<float> right(frames, 0.0f);
-  engine.render(left.data(), right.data(), frames);
+  built.renderer->render(left.data(), right.data(), frames);
   double peak = 0.0;
   for (const float value : left) peak = std::max(peak, std::abs(static_cast<double>(value)));
   for (const float value : right) peak = std::max(peak, std::abs(static_cast<double>(value)));
+  const akseq::play::RendererStatus status = built.renderer->status();
   return QStringLiteral(
              "sdsp engine: %1 DIR sample(s), plan %2 track(s)/%3 note(s); %4 note(s) started, %5 missing, "
              "%6 steal(s), peak %7, pmon 0x%8 [%9] build(%10)")
-      .arg(resolved)
+      .arg(built.dirSamples)
       .arg(plan.tracks.size())
-      .arg([&plan] {
-        std::size_t notes = 0;
-        for (const akseq::play::ScheduleTrack& track : plan.tracks) notes += track.notes.size();
-        return notes;
-      }())
-      .arg(engine.status().notesStarted)
-      .arg(engine.status().missingSamples)
-      .arg(engine.status().notesStolen)
+      .arg(built.planNotes)
+      .arg(status.notesStarted)
+      .arg(status.missingSamples)
+      .arg(status.notesStolen)
       .arg(peak)
       .arg(QStringLiteral("%1").arg(static_cast<int>(playback_.sdspPitchModulationMask()), 2, 16, QLatin1Char('0')))
       .arg(programLine)
-      .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()));
+      .arg(QString::fromStdString(built.summary));
 }
 
 // THE NATIVE S-DSP ENGINE'S PCM, FROM THE ENGINE THE LOAD BUILT (docs/189 P3c-3). The check renders 0.1 s of the
@@ -15401,57 +15382,41 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   namespace snes = akseq::codec::snes;
   const auto snapshot = snes::SpcSnapshot::fromBytes(spcSnapshotBytes);
   if (!snapshot.ok()) return false;
-  const akseq::play::SpcSdspMaterial material = akseq::play::buildSpcSdspMaterial(
-      snapshot.value.aram(), static_cast<int>(snapshot.value.dspReg(0x5D)), bank.get(),
-      snapshot.value.dsp());
-  if (material.resolved == 0) return false;
-  // THE SAME PLAN THE SEQUENCER BUILDS: the one hub dispatch (which picks the projection from the model's own driver),
-  // then the target-neutral schedule and its validator. A preview that built a different plan would be the defect this
-  // exists to remove.
-  akseq::hub::DocumentProjectionOptions hubOptions;
-  hubOptions.sourceDriver = sourceDriverId;
-  hubOptions.nativeAnchor = true;
-  const akseq::hub::DocumentProjectionResult projection =
-      akseq::hub::projectDocument(sequence, bank.get(), hubOptions);
-  if (!projection.projected) return false;
-  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
-  std::string planError;
-  if (!akseq::play::validateHubSchedule(plan, &planError)) return false;
-  // A PLAN WITH NO TEMPO CANNOT BE PREVIEWED HONESTLY THROUGH THE ENGINE: keep the documented Player fallback rather than
-  // auditioning the engine's default rate. Named, not silent. (The N-SPC sound-effect row now carries its fixed driver
-  // period on the model, so it has a tempo and uses the engine; docs/189 189.24.)
-  if (plan.tempoMap.empty() || plan.tempoMap.front().bpm <= 0.0) return false;
-  akseq::play::SdspEngineConfig config;
-  config.sampleRate = sampleRate;
-  config.masterVolume = 0.5;
-  config.useStereoMasterVolume = material.hasMasterVolume;
-  config.masterVolumeLeft = material.masterVolumeLeft;
-  config.masterVolumeRight = material.masterVolumeRight;
-  config.songMasterGain = material.songMasterGain;
-  config.pitchModulationMask = material.pitchModulationMask;
-  config.noiseMask = material.noiseMask;
-  config.noiseRate = material.noiseRate;
-  config.samples = material.samples;
-  auto renderer = std::make_unique<akseq::play::SdspRenderer>(config);
-  std::string engineError;
-  if (!renderer->configureFromPlan(plan, &engineError)) return false;
-  if (renderer->plannedNotes() > 0 && renderer->plannedNotesWithSample() == 0) return false;
-  const std::string echoLabel =
-      projection.score.echo.has_value()
-          ? (projection.score.echo->enabled ? " snesEcho[present,enabled]" : " snesEcho[present,disabled]")
-          : " snesEcho[absent]";
-  const std::string label = "S-DSP engine (preview, " + std::to_string(material.resolved) + " DIR sample(s), " +
-                            std::to_string(renderer->plannedNotesWithSample()) + "/" +
-                            std::to_string(renderer->plannedNotes()) + " note(s) resolve)" + echoLabel;
+  // THE SAME BUILD THE SEQUENCER RUNS (docs/189 P5; user 2026-11-15/16: "they should be exactly the same"). This
+  // function used to assemble its own plan, its own DIR join and its own engine config beside
+  // `Playback::buildSdspEngine`, and that duplication is how a preview and the same song opened can disagree. The
+  // request below is the loaded session's request with the snapshot material read from the same file bytes, and
+  // `buildSdspSession` is the one function that turns it into a renderer. `requireTempo` is the ONE caller rule the
+  // preview adds: a plan with no tempo keeps the documented Player fallback instead of auditioning the engine's
+  // default rate (docs/189 189.24).
+  akseq::play::SdspSessionRequest request;
+  request.plan.document = &sequence;
+  request.plan.bank = bank.get();
+  request.plan.sourceDriverId = sourceDriverId;
+  request.plan.requireTempo = true;
+  request.material.aram.assign(snapshot.value.aram().begin(), snapshot.value.aram().end());
+  request.material.directoryPage = static_cast<int>(snapshot.value.dspReg(0x5D));
+  request.material.dspRegisters.assign(snapshot.value.dsp().begin(), snapshot.value.dsp().end());
+  request.sampleRate = sampleRate;
+  akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(request);
+  if (!built.renderer) {
+    // A NAMED FALLBACK, never a silent substitution: the caller drops to the documented Player path and the surfaces
+    // can say which engine the audition actually used.
+    previewRendererRefusal_ = built.refusal;
+    return false;
+  }
+  const std::string label = "S-DSP engine (preview, " + std::to_string(built.dirSamples) + " DIR sample(s), " +
+                            std::to_string(built.planNotesWithSample) + "/" + std::to_string(built.planNotes) +
+                            " note(s) resolve)" + akseq::play::sdspEchoLabel(built.echoPresent, built.echoEnabled);
   // THE SOURCE'S OWN PITCH LAWS ARE THE ENGINE'S (docs/189 P5): the native engine carries the hub's additive slide lane
   // and the snapshot's PMON routing, so the preview's law report is these facts, not a Player option.
   previewPitchLawReport_ = "engine=1 additive=1 pmon=1 wrap=1";
   // THE PLAN'S OWN LOOP MARKS (2026-11-15 parity): the sandbox wraps at exactly the brackets the session
   // engine wraps at, under the same loop toggle — a preview loops like the loaded song instead of playing
   // once through and falling silent.
-  playback_.playSandboxRenderer(std::move(renderer), label, sampleRate,
-                                plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm,
-                                plan.loop.startTick, plan.loop.endTick);
+  playback_.playSandboxRenderer(std::move(built.renderer), label, sampleRate,
+                                built.plan.tempoMap.empty() ? 0.0 : built.plan.tempoMap.front().bpm,
+                                built.plan.loop.startTick, built.plan.loop.endTick);
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
@@ -15651,6 +15616,31 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
   std::vector<std::uint8_t> bytes;
   if (!akseq::play::readFileBytes(path, bytes) || bytes.empty()) return false;
   return previewSpcBytesCore(std::move(bytes), sampleRate, targetDriver);
+}
+
+// THE AKAO SNES V4 MODEL, BUILT ONCE (2026-11-15, the preview-parity round).
+//
+// `openV4Spc` and the Song List preview each decoded a V4 snapshot, and they did it with DIFFERENT calls: the open
+// route uses `decodeFf6SpcToFf7` (plus the BSGAME envelope fill), while the preview preferred a registry driver's
+// `decodeSpc`. On `CTSNES/101 Presentiment.spc` the registry call fails where the open route's succeeds, so the row
+// auditioned NOTHING - no sound, no refusal, just the generic preview error - while the same song opened and played.
+// That is the user's "preview and sequencer should be the same" defect in its sharpest form, so the V4 model is one
+// function now and both callers take it.
+static akseq::base::Result<akseq::codec::akao::Sequence> decodeV4SnapshotModel(
+    const akseq::codec::snes::SpcSnapshot& snapshot, const akseq::codec::snes::Ff6AramProbe& probe,
+    bool replaceSoundbank) {
+  namespace snes = akseq::codec::snes;
+  snes::Ff6ConvertOptions options{};
+  // KEEP THE SOURCE'S SRCN NUMBERS when the slot-keyed bank exists: the bank is keyed by them, so this is the same
+  // decision as "Replace Soundbank" and the CT/FF6 variant's per-slot tuning is already in the bank.
+  options.replaceSoundbank = replaceSoundbank;
+  if (probe.variant == snes::Ff6Variant::BsGame && probe.adsrTableAram != 0) {
+    // The fill reports how many slots it applied; the route uses all of them, and the [[nodiscard]] needs a name
+    // here (MSVC /WX otherwise fails C4834).
+    [[maybe_unused]] const auto appliedEnvelopes =
+        snes::ff6FillBsGameSlotEnvelopesFromAram(snapshot.aram(), probe.adsrTableAram, options);
+  }
+  return snes::decodeFf6SpcToFf7(snapshot, options);
 }
 
 // THE BYTES-LEVEL PREVIEW, so a synthesised cartridge image (docs/133/134) can audition through
@@ -15891,24 +15881,13 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
                        ? "rd"
                        : (v4.variant == snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6");
     bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
-    if (const snes::SnesImportDriver* v4Drv = snes::akaoSnesDriverForSpc(bytes);
-        v4Drv != nullptr && v4Drv->decodeSpc != nullptr) {
-      snes::SnesImportOptions importOpts;
-      importOpts.replaceSoundbank = true;
-      auto converted = v4Drv->decodeSpc(bytes, importOpts);
-      if (!converted.ok()) return false;
-      sequence = std::move(converted.value);
-    } else {
-      snes::Ff6ConvertOptions importOpts;
-      importOpts.replaceSoundbank = true;
-      if (v4.variant == snes::Ff6Variant::BsGame && v4.adsrTableAram != 0) {
-        [[maybe_unused]] const auto appliedEnvelopes =
-            snes::ff6FillBsGameSlotEnvelopesFromAram(spc.value.aram, v4.adsrTableAram, importOpts);
-      }
-      auto converted = snes::decodeFf6SpcToFf7(snapshot.value, importOpts);
-      if (!converted.ok()) return false;
-      sequence = std::move(converted.value);
-    }
+    // THE SAME V4 MODEL THE OPEN ROUTE BUILDS (`decodeV4SnapshotModel`, the one function above): the preview used to
+    // prefer a registry driver's `decodeSpc` here, and that call fails on this fixture where the open route's succeeds
+    // - the row auditioned nothing. The bank is non-empty when the slot-keyed map exists, exactly the open path's
+    // `replaceSnesBank_` fact.
+    const auto convertedV4 = decodeV4SnapshotModel(snapshot.value, v4, bank != nullptr && !bank->empty());
+    if (!convertedV4.ok()) return false;
+    sequence = convertedV4.value;
   } else {
     // SD2 TAKES THE V3 PATH WITH ITS PROFILE. The FF5 probe refuses SD2 by design (the driver
     // image differs in 5796 of 5888 bytes), so probing SD2 first is what lets the row audition
@@ -17908,6 +17887,167 @@ std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesyste
                 "' as " + driverId + "_sfx_NNN.spc (manifest.tsv beside them); " +
                 std::to_string(failed) + " failed, " + std::to_string(droppedTotal) +
                 " event(s) dropped by the writers");
+  return out;
+}
+
+// PREVIEW == SEQUENCER, MEASURED ON REAL FIXTURES (2026-11-15).
+//
+// THE REPORT. The user, after a round that had already "unified" the plan: "I don't know why but preview also doesn't
+// play the same as sequenced, they're supposed to be exactly the same except one is in its own sandbox" and "we
+// shouldn't be making a preview driver and an in-app-sequence driver, they should be exactly the same."
+//
+// WHAT THIS DOES. For each fixture it opens the song as a SESSION (`openSong`, the shipped open route), reads the
+// session engine's own build summary (`play::buildSdspSession`'s one-line report), then drives the SHIPPED Songs-tab
+// preview for that row (`previewSongByIndexForCheck` -> `songListPane_->clickPreviewForCheck` -> the real
+// `previewPlayRequested` connection) and reads the sandbox RENDERER's own label. The two must agree on the plan note
+// count, the resolved-sample count, the DIR row count, the tempo and the echo state, and the preview must render audio.
+//
+// WHY IT IS A CHECK AND NOT A COMMENT. `startSdspPreviewEngine` and `Playback::buildSdspEngine` are separate call sites
+// with separate inputs (a file decoded by the preview vs the session document). Sharing `buildSdspSession` makes the
+// ENGINE half identical; only this measurement can show that the MODEL half (the decoded document and its bank) is the
+// same too. A preview that quietly fell back to the Player names itself in `sandboxRendererLabelForCheck`, so it fails
+// here rather than passing as merely "audible" - which is the trap the user's earlier reports kept falling into.
+std::vector<std::string> MainWindow::snesPreviewParityForCheck(const std::vector<std::string>& fixtures) {
+  std::vector<std::string> out;
+  // The numbers live in two human-readable summaries (the session's build line and the preview's label), so parse them
+  // the way a reader would: a number after a marker, or a number immediately before one.
+  const auto numberAfter = [](const QString& text, const QString& marker) -> double {
+    const int at = text.indexOf(marker);
+    if (at < 0) return -1.0;
+    int cursor = at + marker.size();
+    const int start = cursor;
+    while (cursor < text.size() && (text[cursor].isDigit() || text[cursor] == QLatin1Char('.'))) ++cursor;
+    bool ok = false;
+    const double value = text.mid(start, cursor - start).toDouble(&ok);
+    return ok ? value : -1.0;
+  };
+  const auto numberBefore = [](const QString& text, const QString& marker) -> double {
+    const int at = text.indexOf(marker);
+    if (at < 0) return -1.0;
+    int end = at;
+    while (end > 0 && text[end - 1].isSpace()) --end;
+    int start = end;
+    while (start > 0 && (text[start - 1].isDigit() || text[start - 1] == QLatin1Char('.'))) --start;
+    bool ok = false;
+    const double value = text.mid(start, end - start).toDouble(&ok);
+    return ok ? value : -1.0;
+  };
+  const auto echoState = [](const QString& text) -> std::string {
+    if (text.contains(QStringLiteral("snesEcho[present,enabled"))) return "present,enabled";
+    if (text.contains(QStringLiteral("snesEcho[present,disabled"))) return "present,disabled";
+    if (text.contains(QStringLiteral("snesEcho[absent"))) return "absent";
+    return "unnamed";
+  };
+  const auto same = [](double a, double b) { return a >= 0.0 && b >= 0.0 && std::abs(a - b) < 0.01; };
+
+  for (const std::string& fixture : fixtures) {
+    const QString path = QString::fromStdString(fixture);
+    std::string name = fixture;
+    if (const std::size_t slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
+    QString openError;
+    if (!openSong(path, &openError)) {
+      out.push_back(name + ": FAIL the fixture would not open (" + openError.toStdString() + ")");
+      continue;
+    }
+    const QString session = QString::fromStdString(playback_.sdspEngineBuildSummary());
+    if (session.isEmpty()) {
+      out.push_back(name + ": FAIL the session built no S-DSP engine (refusal: " +
+                    sdspEngineRefusalForCheck().toStdString() + ")");
+      continue;
+    }
+    // THE ROW A USER WOULD CLICK, found the way the preview's own selftest finds it (the remembered source path, not
+    // the display title).
+    const std::filesystem::path loaded = songFolderFilePath_.isEmpty()
+                                             ? akseq::ui::songPath(songPath_)
+                                             : akseq::ui::songPath(songFolderFilePath_);
+    const auto paths = folderSongPaths();
+    int row = -1;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      if (paths[i].filename() == loaded.filename()) {
+        row = static_cast<int>(i);
+        break;
+      }
+    }
+    if (row < 0) {
+      out.push_back(name + ": FAIL the loaded song is not in the folder list the preview indexes");
+      continue;
+    }
+    if (!previewSongByIndexForCheck(row)) {
+      out.push_back(name + ": FAIL the Songs-tab preview refused (row " + std::to_string(row) + " of " +
+                    std::to_string(paths.size()) + ", sandboxPlaying=" +
+                    (playback_.isSandboxPlaying() ? "1" : "0") + ", refusal \"" + previewRendererRefusal_ +
+                    "\", target=\"" + previewTargetDriverId_ + "\", driver=\"" + driverId_ + "\")");
+      continue;
+    }
+    const QString label = QString::fromStdString(playback_.sandboxRendererLabelForCheck());
+    // THE ENGINE IDENTITY FIRST: a Player fallback is audibly something, so "it plays" cannot be the verdict.
+    if (!label.startsWith(QStringLiteral("S-DSP engine (preview"))) {
+      out.push_back(name + ": FAIL the preview did not run the session's engine (label \"" + label.toStdString() +
+                    "\", refusal \"" + previewRendererRefusal_ + "\")");
+      continue;
+    }
+    // "S-DSP engine (preview, 34 DIR sample(s), 4867/4867 note(s) resolve) snesEcho[present,enabled]"
+    double previewResolved = -1.0;
+    double previewNotes = -1.0;
+    if (const int resolveAt = label.indexOf(QStringLiteral(" note(s) resolve")); resolveAt > 0) {
+      const QString head = label.left(resolveAt);
+      const int slash = head.lastIndexOf(QLatin1Char('/'));
+      const int space = head.lastIndexOf(QLatin1Char(' '));
+      if (slash > space) {
+        bool okResolved = false;
+        bool okNotes = false;
+        previewResolved = head.mid(space + 1, slash - space - 1).toDouble(&okResolved);
+        previewNotes = head.mid(slash + 1).toDouble(&okNotes);
+        if (!okResolved || !okNotes) previewResolved = previewNotes = -1.0;
+      }
+    }
+    const double previewDir = numberAfter(label, QStringLiteral("preview, "));
+    const double sessionNotes = numberAfter(session, QStringLiteral("; plan "));
+    const double sessionResolved = numberBefore(session, QStringLiteral(" with a resolved sample"));
+    const double sessionDir = numberBefore(session, QStringLiteral(" resolved; bank"));
+    const double sessionBpm = numberAfter(session, QStringLiteral(", bpm "));
+    const double previewBpm = playback_.debugSandboxBpm();
+    const std::string sessionEcho = echoState(session);
+    const std::string previewEcho = echoState(label);
+    const int peak = playback_.debugRenderSandboxPeak(static_cast<int>(playback_.sandboxSampleRate()));
+    playback_.stopSandbox();
+
+    bool ok = true;
+    std::string detail = "session(notes=" + std::to_string(static_cast<long long>(sessionNotes)) +
+                         ",resolved=" + std::to_string(static_cast<long long>(sessionResolved)) +
+                         ",dir=" + std::to_string(static_cast<long long>(sessionDir)) +
+                         ",bpm=" + std::to_string(sessionBpm) + ",echo=" + sessionEcho + ") preview(notes=" +
+                         std::to_string(static_cast<long long>(previewNotes)) +
+                         ",resolved=" + std::to_string(static_cast<long long>(previewResolved)) +
+                         ",dir=" + std::to_string(static_cast<long long>(previewDir)) +
+                         ",bpm=" + std::to_string(previewBpm) + ",echo=" + previewEcho + ") peak=" +
+                         std::to_string(peak);
+    if (!same(sessionNotes, previewNotes)) {
+      ok = false;
+      detail += " [the preview's plan carries a different note count]";
+    }
+    if (!same(sessionResolved, previewResolved)) {
+      ok = false;
+      detail += " [the preview resolved a different number of notes to a sample]";
+    }
+    if (!same(sessionDir, previewDir)) {
+      ok = false;
+      detail += " [the preview read a different number of DIR samples]";
+    }
+    if (!same(sessionBpm, previewBpm)) {
+      ok = false;
+      detail += " [the preview plays at a different tempo]";
+    }
+    if (sessionEcho != previewEcho) {
+      ok = false;
+      detail += " [the preview's plan carries a different echo state]";
+    }
+    if (peak <= 0) {
+      ok = false;
+      detail += " [the preview rendered silence]";
+    }
+    out.push_back(name + (ok ? ": PASS " : ": FAIL ") + detail);
+  }
   return out;
 }
 
@@ -24287,19 +24427,9 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
     }
     return false;
   }
-  snes::Ff6ConvertOptions options{};
-  // KEEP THE SOURCE'S SRCN NUMBERS. The slot-keyed bank is keyed by them, so this is the same decision as
-  // "Replace Soundbank" and it is made here because this route has no mapping modal: there is nothing to
-  // translate, the song's own samples ARE the answer. The CT/FF6 variant's per-slot tuning is already in
-  // the bank.
-  options.replaceSoundbank = replaceSnesBank_;
-  if (radicalDreamers && probe.adsrTableAram != 0) {
-    // The fill reports how many slots it applied; the route uses all of them, and the range-for-style [[nodiscard]]
-    // needs a name here (MSVC /WX otherwise fails C4834).
-    [[maybe_unused]] const auto appliedEnvelopes =
-        snes::ff6FillBsGameSlotEnvelopesFromAram(spc.aram, probe.adsrTableAram, options);
-  }
-  auto converted = snes::decodeFf6SpcToFf7(snapshot.value, options);
+  // THE ONE V4 MODEL (2026-11-15): the preview calls the same function, so a row cannot audition a different decode
+  // from the one opening it plays (measured: CTSNES/101 Presentiment previewed nothing while it opened fine).
+  auto converted = decodeV4SnapshotModel(snapshot.value, probe, replaceSnesBank_);
   if (!converted.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("%1 decode: %2")

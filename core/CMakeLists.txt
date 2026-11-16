@@ -390,7 +390,11 @@ if(NOT AKSEQ_NO_CHIP)
     src/play/spu2_renderer.cpp
     src/play/n64_renderer.cpp
     src/play/nes_apu_renderer.cpp
-  src/play/renderer.cpp)
+  src/play/renderer.cpp
+  # THE ONE SESSION BUILD (2026-11-15, the user's "preview and sequencer should be exactly the same"): the plan every
+  # engine consumes and the native S-DSP engine built from the snapshot material, shared by the loaded session, the
+  # Song List preview and the diagnostic probe so the three cannot drift apart.
+  src/play/session_build.cpp)
   # THE TARGET-DRIVER BAKE (2026-10-18): the loaded model is always the FF7-shaped editing model; choosing
   # FF4/FF5/FF6 as the output driver bakes the model + bank into that driver's own expectations
   # (play/target_bake.h). `target_bake.cpp` is the dispatcher and the rules shared by the three SNES

@@ -605,6 +605,14 @@ void triggerMetronomeClick(int sound);
   }
   [[nodiscard]] const std::vector<std::uint8_t>& sdspAram() const noexcept { return sdspAram_; }
   [[nodiscard]] int sdspDirectoryPage() const noexcept { return sdspDirectoryPage_; }
+  // THE SESSION'S 128 CAPTURED S-DSP REGISTERS, as one value: `play::buildSdspSession` takes the material (ARAM + DIR
+  // page + these) as a unit, so a caller building the session's engine cannot pair one snapshot's samples with
+  // another's registers. The individual register readers below stay for the surfaces that print one field.
+  [[nodiscard]] const std::vector<std::uint8_t>& sdspDspRegisters() const noexcept { return sdspDspRegisters_; }
+  // WHETHER THE RUNNING ENGINE PLANNED THE AUTHORITATIVE HUB CARRIER rather than the document (docs/158 D158-4). The
+  // probe and the surfaces use this to plan the SAME source the engine did; reading the string out of a summary instead
+  // made a check depend on prose.
+  [[nodiscard]] bool sdspEnginePlanFromCarrierForCheck() const noexcept { return sdspPlanFromCarrier_; }
   // PMON (S-DSP $2D, bits 1..7): the snapshot's own pitch-modulation routing, handed to the engine's config.
   // NON/FLG (S-DSP $3D / $6C low 5 bits): the snapshot's noise routing and its one shared noise rate.
   [[nodiscard]] std::uint8_t sdspNoiseMask() const noexcept {
@@ -1061,6 +1069,9 @@ void triggerMetronomeClick(int sound);
   std::string gcDocumentKey_;
   std::string sdspEngineRefusal_;  // named reason the engine path is inactive (docs/189 P4)
   std::string sdspEngineBuildSummary_;  // what the LOAD-BUILT engine resolved, for the probe's diagnostics
+  // True when the running engine's plan came from the authoritative hub carrier (docs/158 D158-4), so the probe plans
+  // the same source instead of re-projecting a document the engine deliberately ignored.
+  bool sdspPlanFromCarrier_ = false;
   // THE HUB AUTHORITY FOR ONE LOAD (docs/189 E+D): `pendingHubOverride_` is set by the shell before a load;
   // `hubOverride_` holds it while `buildSdspEngine` runs, then both are cleared so it cannot leak into a later session.
   std::optional<akseq::hub::HubScore> pendingHubOverride_;
@@ -1175,6 +1186,11 @@ void triggerMetronomeClick(int sound);
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
   std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequence_;
+  // WHETHER `playbackSequence_` CAME FROM A SOURCE-BYTE BRIDGE (N-SPC / Suzuki / Lufia; 2026-11-15). Those bridges
+  // produce the AKAO-shaped approximation the PS1 Player can walk, NOT the document: the native S-DSP engine must
+  // keep projecting the session's own source-byte model (the one the Song List preview projects), or a loaded song
+  // and its own preview disagree. A bake/velocity copy leaves this false and keeps the prepared-copy route.
+  bool bridgedPlaybackCopy_ = false;
   // The prepared copy BEFORE the velocity transform (see the getter above): kept so an export whose writer
   // differs from the session's output target can re-prepare the velocity law for the writer it will use.
   std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequenceBeforeVelocity_;

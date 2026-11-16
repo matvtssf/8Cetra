@@ -31,6 +31,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -861,6 +863,48 @@ int main(int argc, char** argv) {
   }
   }
 
+
+  // ---- [P] PREVIEW == SEQUENCER (2026-11-15) -----------------------------------------------------
+  // The user: "I don't know why but preview also doesn't play the same as sequenced, they're supposed to be exactly the
+  // same except one is in its own sandbox" and "we shouldn't be making a preview driver and an in-app-sequence driver,
+  // they should be exactly the same." The preview and the load now share `play::buildSdspSession` for the ENGINE half;
+  // this section measures the MODEL half on real fixtures - the file the preview decodes for itself vs the document the
+  // open route installs - by comparing the session engine's own build summary with the sandbox renderer's own label,
+  // per family. A preview that fell back to the Player fails the ENGINE IDENTITY assertion instead of passing merely
+  // because it made a sound.
+  {
+    akseq::ui::MainWindow parityWindow;
+    parityWindow.setSuppressModals(true);
+    const std::pair<const char*, const char*> parityCases[] = {
+        {"ff4", "FF4SNES/01 The Prelude.spc"},
+        {"ff5", "FF5SNES/101 Ahead on our Way.spc"},
+        {"ff6", "FF6SNES/101a Opening Theme (part 1).spc"},
+        {"ct", "CTSNES/101 Presentiment.spc"},
+        {"rd", "RDSNES/01 Summer Day.spc"},
+        {"sd2", "SD2SNES/01 Fear of the Heavens.spc"},
+        {"sd3", "SD3SNES/101 Not Awaken.spc"},
+        {"smrpg", "SMRPGSNES/116 Invincible Star.spc"},
+        {"lufia1", "Lufia1SNES/01 Departure.spc"},
+        {"lufia2", "Lufia2SNES/101 Time of Judgement.spc"},
+    };
+    std::vector<std::string> parityFixtures;
+    for (const auto& [family, path] : parityCases) {
+      if (std::filesystem::exists(path, ec)) {
+        parityFixtures.push_back(path);
+      } else {
+        std::printf("  P %s SKIP: no fixture at %s\n", family, path);
+      }
+    }
+    if (parityFixtures.empty()) {
+      std::printf("  P SKIP: no SNES fixtures for the preview-parity section\n");
+    } else {
+      const std::vector<std::string> parityLines = parityWindow.snesPreviewParityForCheck(parityFixtures);
+      for (const std::string& line : parityLines) {
+        std::printf("  P %s\n", line.c_str());
+        check(line.find(": PASS ") != std::string::npos, "P: preview == sequencer (" + line + ")");
+      }
+    }
+  }
 
   std::printf("\n");
   if (g_failures == 0) {

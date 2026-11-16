@@ -17,6 +17,7 @@
 #include "akseq/play/software_mixer_renderer.h"  // the IT/tracker target's own mixer engine (docs/189 P5)
 #include "akseq/play/n64_renderer.h"  // the N64 target's own engine (docs/189 189.18)
 #include "akseq/play/spc_material.h"  // the shared snapshot -> S-DSP material join (sequencer and preview)
+#include "akseq/play/session_build.h"  // the ONE plan + native S-DSP session build (sequencer, preview and probe)
 #include "akseq/play/spu2_renderer.h"  // the PS2 SPU2 target's own engine (docs/189 P5, docs/122)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
@@ -1931,6 +1932,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   loopEndTick_ = 0;
   playbackSequence_.reset();
   playbackSequenceBeforeVelocity_.reset();
+  // WHICH DOCUMENT THE NATIVE ENGINE PLANS (2026-11-15, the preview-parity round). The Player and the native
+  // engine need DIFFERENT documents by design: the Player speaks the AKAO-shaped model, so the N-SPC / Suzuki /
+  // Lufia bridges hand it an approximating COPY, while the native S-DSP engine must project the session's OWN
+  // document (the source-byte model the Song List preview also projects). Passing the bridge copy to the engine
+  // made a loaded song sound unlike its own preview - the user's "Lufia notes retrigger / drums wrong / no pitch
+  // bends / L2 instruments wrong in the sequencer, preview is kind of OK" and "SMRPG drums play as sawtooth".
+  // Set in each bridge block below; a bake/velocity copy is NOT a bridge and keeps its current route.
+  bridgedPlaybackCopy_ = false;
   bakedBank_.reset();
   bakeReport_ = akseq::play::TargetBakeReport{};
   // KEEP THE OUTGOING ENGINE'S POSITION BEFORE IT IS REPLACED: a reload while playing continues the engine where it
@@ -1944,6 +1953,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   const std::uint64_t previousSdspFrames = previousSdspActive ? sdspEngineFrames_ : 0;
   sdspEngine_.reset();
   sdspEngineFrames_ = 0;
+  // THE REPORT BELONGS TO THE SONG THAT JUST LOADED, NOT THE PREVIOUS ONE. `buildSdspEngine` fills these on a
+  // successful build; a refusal that left the old summary in place made a session with no engine describe the last
+  // song's plan (measured by the preview-parity gate: SMRPG reported SD3's 49 notes and 120.48 BPM).
+  sdspEngineBuildSummary_.clear();
+  sdspEngineRefusal_.clear();
+  sdspPlanFromCarrier_ = false;
   sdspRendererActive_.store(false, std::memory_order_relaxed);
   sdspSeekTick_.store(-1, std::memory_order_relaxed);
   sdspTailActive_.store(false, std::memory_order_relaxed);
@@ -2205,6 +2220,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       akseq::codec::snes::NinSpcTargetSong bridged = akseq::codec::snes::ninspcToAkao(source, *ninSpcBridge_);
       if (!bridged.sequence.tracks.empty()) {
         ninspcBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
         playbackSequence_ =
             std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
       }
@@ -2225,6 +2241,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
           akseq::codec::snes::suzukiToAkao(source, *suzukiBridge_);
       if (!bridged.sequence.tracks.empty()) {
         suzukiBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
         playbackSequence_ =
             std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
       }
@@ -2240,6 +2257,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
           akseq::codec::snes::lufiaToAkao(source, *lufiaBridge_);
       if (!bridged.sequence.tracks.empty()) {
         lufiaBridgeTally_ = std::move(bridged.tally);
+        bridgedPlaybackCopy_ = true;
         playbackSequence_ =
             std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
       }
@@ -2311,8 +2329,18 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // lane / merge law applied at 2235), and the Song List's IT preview applies the same law before its engine —
   // so an engine built from the raw `seq` was the one path in the app that ignored the velocity edits, and a
   // preview of the same module did not sound like the session that had loaded it.
-  buildSdspEngine(playbackSequence_ != nullptr ? *playbackSequence_ : seq,
-                  previousSdspActive ? previousSdspFrames : 0);
+  //
+  // BUT A BRIDGED COPY IS NOT A VELOCITY COPY (2026-11-15, the preview-parity measurement). The N-SPC, Suzuki and
+  // Lufia bridges exist because the PLAYER cannot speak those drivers; their output is an AKAO-shaped
+  // approximation, not the document. The native S-DSP engine is the one consumer that CAN read the source-byte
+  // model, and the Song List preview hands it exactly that - so handing it the bridge copy made a loaded Lufia or
+  // SMRPG song project different notes, different instruments, a different echo and no pitch bends compared with
+  // its own preview (measured: Lufia 2 101 session 342 notes / echo absent vs preview 404 / echo present; SMRPG 116
+  // session engine refused entirely and fell back to the Player, whose bridged drum rows are the user's "sawtooth").
+  // A bake or a velocity expansion is NOT a bridge and keeps the prepared copy.
+  const akseq::codec::akao::Sequence& engineDocument =
+      (playbackSequence_ != nullptr && !bridgedPlaybackCopy_) ? *playbackSequence_ : seq;
+  buildSdspEngine(engineDocument, previousSdspActive ? previousSdspFrames : 0);
   hubOverride_.reset();
   if (engineRenderRequested && sdspEngine_ != nullptr) {
     sdspRendererActive_.store(true, std::memory_order_relaxed);
@@ -3007,24 +3035,21 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   }
   // THE PLAN'S SOURCE (docs/189 E+D): normally the document's own projection. When the shell has declared the session's
   // HUB0 authoritative because it DIVERGES from the document, the engine plans THE HUB CARRIER instead - the central
-  // format is what sounds, not the stale native document. The report names which source was used.
-  akseq::play::HubSchedule plan;
-  std::string planSource = "document projection";
-  if (hubOverride_.has_value()) {
-    plan = akseq::play::scheduleFromHub(*hubOverride_);
-    planSource = "session hub carrier (HUB0 authoritative)";
-  } else {
-    akseq::hub::DocumentProjectionOptions options;
-    options.sourceDriver = playbackSourceDriverId_;
-    options.nativeAnchor = true;
-    const akseq::hub::DocumentProjectionResult document =
-        akseq::hub::projectDocument(seq, bank_.get(), options);
-    if (!document.projected) {
-      sdspEngineRefusal_ = "the document has no hub projection: " + document.reason;
-      return;
-    }
-    plan = akseq::play::scheduleFromHub(document.score);
+  // format is what sounds, not the stale native document. ONE build (`play::buildSessionPlan`) serves every engine
+  // branch below AND the Song List preview, so the plan's options cannot drift between a preview and a load.
+  akseq::play::SessionPlanRequest planRequest;
+  planRequest.document = &seq;
+  planRequest.hubCarrier = hubOverride_.has_value() ? &*hubOverride_ : nullptr;
+  planRequest.bank = bank_.get();
+  planRequest.sourceDriverId = playbackSourceDriverId_;
+  akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
+  if (!planned.refusal.empty()) {
+    sdspEngineRefusal_ = planned.refusal;
+    return;
   }
+  sdspPlanFromCarrier_ = hubOverride_.has_value();
+  akseq::play::HubSchedule plan = std::move(planned.plan);
+  const std::string planSource = planned.source;
   // THE NES APU RENDERER (docs/189 P5): its material is the PLAN itself (synthesized 2A03 voices), so it needs no SPC
   // snapshot and no DIR samples. It installs into the same `sdspEngine_` slot, so the callback, seek, tail and VU paths
   // are the ones already written against play::Renderer.
@@ -3273,79 +3298,31 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineRefusal_ = "the session carries no SPC material (no ARAM/DIR snapshot to sound)";
     return;
   }
-  // THE SAMPLE SET: the hub's ordinal (the bank's row order) joined to the snapshot's DIR entries - see
-  // sdspSampleSources() for the rule and the named fallback.
-  std::vector<akseq::play::SdspSampleSource> samples = sdspSampleSources();
-  std::size_t resolved = 0;
-  for (const akseq::play::SdspSampleSource& sample : samples) {
-    if (!sample.brr.empty()) ++resolved;
-  }
-  if (resolved == 0) {
-    sdspEngineRefusal_ = "no DIR sample could be read from the snapshot";
+  // THE ONE SESSION BUILD (docs/189 P3c-3; 2026-11-15 "the preview and sequencer must be exactly the same"): the plan
+  // (already built above by `buildSessionPlan`), the snapshot material read through the shared DIR join, and the engine
+  // configured from the material's own PMON/NON/FLG/MVOL are ONE function - `play::buildSdspSession`. The Song List
+  // preview calls the same function with the same request shape, so a preview cannot assemble a different engine.
+  akseq::play::SdspSessionRequest sessionRequest;
+  sessionRequest.plan = planRequest;
+  sessionRequest.material.aram = sdspAram_;
+  sessionRequest.material.directoryPage = sdspDirectoryPage_;
+  sessionRequest.material.dspRegisters = sdspDspRegisters_;
+  sessionRequest.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
+  akseq::play::SdspSessionBuild built = akseq::play::buildSdspSession(sessionRequest);
+  if (!built.renderer) {
+    sdspEngineRefusal_ = built.refusal;
     return;
   }
-  akseq::play::SdspEngineConfig config;
-  config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
-  config.masterVolume = 0.5;  // fallback MVOL stand-in when the snapshot carries no $0C/$1C register pair
-  config.useStereoMasterVolume = sdspHasMasterVolume();
-  config.masterVolumeLeft = sdspMasterVolumeLeft();
-  config.masterVolumeRight = sdspMasterVolumeRight();
-  config.songMasterGain = sdspSongMasterGain();
-  config.pitchModulationMask = sdspPitchModulationMask();  // the snapshot's own PMON routing (docs/189 P3c-6)
-  config.noiseMask = sdspNoiseMask();                        // NON: which voices output the shared noise generator
-  config.noiseRate = sdspNoiseRate();                        // FLG bits 0..4: the one noise clock (docs/189 P3c-7)
-  config.samples = std::move(samples);
-  const std::size_t sampleRows = config.samples.size();
-  // THE RENDERER BOUNDARY (docs/189 P1): Playback holds a play::Renderer, not the concrete S-DSP engine, so the
-  // audio path does not name this machine and a second engine becomes an adapter rather than an edit here.
-  auto engine = std::make_unique<akseq::play::SdspRenderer>(config);
-  std::string engineError;
-  if (!engine->configureFromPlan(plan, &engineError)) {
-    sdspEngineRefusal_ = engineError;
-    return;
-  }
-  sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(engine->plannedNotes()) + " note(s), " +
-                            std::to_string(engine->plannedNotesWithSample()) + " with a resolved sample, first note tick " +
-                            std::to_string([&plan] { for (const auto& track : plan.tracks) if (!track.notes.empty()) return track.notes.front().startTick; return std::int32_t{-1}; }()) +
-                            ", length " + std::to_string(plan.lengthTicks) + ", bpm " + std::to_string(plan.tempoMap.empty() ? 0.0 : plan.tempoMap.front().bpm) + "; " +
-                            std::to_string(sampleRows) + " sample row(s), " + std::to_string(resolved) +
-                            " resolved; bank " + std::to_string(bank_ != nullptr ? bank_->articulations.size() : 0) +
-                            " row(s); audioRate " + std::to_string(audioRate_);
-  // A FAMILY WHOSE HUB SAMPLE ORDINALS ARE NOT DIR SLOTS MUST BE REFUSED BY NAME (docs/189 P4). The AKAO SNES
-  // adapters identify samples by the bank's row order; only a snapshot whose rows ARE the DIR slots (the Suzuki/N-SPC
-  // families) can be handed to this engine unchanged. Starting zero notes and counting them "missing" is a silent
-  // failure, so the engine path is not activated and the reason is reported instead.
-  if (engine->plannedNotes() > 0 && engine->plannedNotesWithSample() == 0) {
-    std::size_t knownSlots = 0;
-    const akseq::play::AkaoBank* mappedBank = bank_.get();
-    if (mappedBank != nullptr) {
-      for (const akseq::play::AkaoArticulation& articulation : mappedBank->articulations) {
-        if (articulation.sourceDirSlot != 0xFFFF) ++knownSlots;
-      }
-    }
-    sdspEngineRefusal_ = "the plan's sample identities do not resolve to the snapshot's DIR entries for this family (measured: " +
-                         std::to_string(engine->plannedNotes()) + " planned note(s), none resolve; sample rows " +
-                         std::to_string(sampleRows) + ", resolved " + std::to_string(resolved) +
-                         ", bank rows " + std::to_string(mappedBank != nullptr ? mappedBank->articulations.size() : 0) +
-                         ", known DIR slots " + std::to_string(knownSlots) + ")";
-    return;
-  }
-  sdspEngine_ = std::move(engine);
+  sdspEngineBuildSummary_ = built.summary;
+  sdspEngine_ = std::move(built.renderer);
   pushTransientStateToEngine();
   // WHAT THE ENGINE TOOK FROM THE SNAPSHOT (docs/189 P3c-3 part 3): the resolved DIR rows' BRR bytes plus the echo
   // delay line the plan's own echo state needs (EDL x 16 ms units x 2048 bytes). The ARAM pane prints these when
   // this engine is the running unit, instead of the PS1 SPU's 512 KiB.
   sdspAramUsage_ = SdspAramUsage{};
-  for (const akseq::play::SdspSampleSource& sample : config.samples) {
-    if (!sample.brr.empty()) {
-      sdspAramUsage_.brrBytes += sample.brr.size();
-      ++sdspAramUsage_.dirSamples;
-    }
-  }
-  if (plan.echo.has_value() && plan.echo->enabled) {
-    const std::size_t units = std::min<std::size_t>(plan.echo->delayUnits16Ms, 15);
-    sdspAramUsage_.echoBytes = units * 2048u;
-  }
+  sdspAramUsage_.brrBytes = built.brrBytes;
+  sdspAramUsage_.dirSamples = built.dirSamples;
+  sdspAramUsage_.echoBytes = built.echoBytes;
   sdspSoundingMask_.store(0, std::memory_order_relaxed);
   for (std::size_t slot = 0; slot < sdspVoiceLevels_.size(); ++slot) {
     sdspVoiceLevels_[slot].store(0, std::memory_order_relaxed);

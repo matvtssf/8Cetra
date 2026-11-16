@@ -1336,6 +1336,14 @@ class MainWindow : public QMainWindow {
   // path. The LIVE audio path still uses the Player until the engine is wired into the callback; this readback
   // proves the whole route (snapshot ARAM -> DIR -> plan -> engine -> PCM) on a real document.
   [[nodiscard]] QString sdspEngineReportForCheck(int milliseconds = 250) const;
+  // PREVIEW == SEQUENCER, MEASURED on real fixtures (2026-11-15, the user: "preview also doesn't play the same as
+  // sequenced, they're supposed to be exactly the same except one is in its own sandbox" and "we shouldn't be making a
+  // preview driver and an in-app-sequence driver"). For each fixture: open it as a SESSION, read the session engine's
+  // own build summary, then drive the SHIPPED Songs-tab preview for that row and read the sandbox renderer's own label.
+  // The two must name the same plan note count, the same resolved-sample count, the same DIR row count, the same tempo
+  // and the same echo state, and the preview must render audio. A preview that fell back to the Player names itself in
+  // its label and therefore FAILS here instead of passing as merely "audible".
+  [[nodiscard]] std::vector<std::string> snesPreviewParityForCheck(const std::vector<std::string>& fixtures);
   // RENDER THE BUILT NATIVE S-DSP ENGINE'S PCM for the gate (docs/189 P3c-3). This is the same engine object the
   // live callback will read, built at load through the one hub dispatch; the check proves the route on the real
   // document and that the output stays inside full scale (the headroom/saturation stage).
