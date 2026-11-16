@@ -8,6 +8,32 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-15 22:00 (SNES: preview == sequencer, and why the sequencer was wrong):** the user's "preview also doesn't
+play the same as sequenced ... we shouldn't be making a preview driver and an in-app-sequence driver" was the CAUSE
+of the Lufia/SMRPG regression list, not a separate complaint. MEASURED: `Playback::load` handed the native S-DSP
+engine the PS1 Player's BRIDGED AKAO copy for the N-SPC/Suzuki/Lufia families (the Player cannot walk those drivers),
+while the Song List preview projects the native model — so the loaded song planned a different document than its own
+preview. Before: Lufia II 101 session 342 notes/echo absent vs preview 404/echo enabled; Lufia I 01 1299/absent vs
+1379/enabled; SMRPG 116 the session engine REFUSED and fell back to the PS1 Player (the bridged drum approximation is
+the user's "sawtooth waves instead of drums"); SD3 101 echo absent vs enabled. LANDED (docs/204): ONE
+`play::buildSessionPlan` + `buildSdspSession` (`core/src/play/session_build.cpp`) shared by the session, the preview
+and the diagnostic probe (and `buildSessionPlan` by the N64/NES/mixer/SPU2 previews); `bridgedPlaybackCopy_` keeps a
+bridge copy away from the native engine while a bake/velocity copy keeps its route; the preview's V4 decode and
+`openV4Spc` are one function (`CTSNES/101 Presentiment` previewed NOTHING before — 223 notes now); the engine
+summary/refusal are cleared per load (SMRPG used to describe SD3's plan after a refusal). VERIFIED: `gate_song_info`
+PASS 145 with a new [P] section measuring session==preview on 10/10 SNES families (identical notes/DIR/BPM/echo, every
+preview rendering audio), `session_build` 15/15, `--selftest-songlist-preview` PASS (ActRaiser/SMW engine previews
+included), and 7/7 shell+unit gates green. Lufia's tie state machine and SMRPG's kit/echo findings are in docs/204
+§4/§5 (two subagents worked the families in parallel). **FOLLOW-UP IN THE SAME ROUND (c27aea11, 83e7fc5c):** Lufia's
+tie fold now uses the driver's own previous-segment law (154 spurious re-attacks on Journey's End alone; plan note
+counts now equal the driver model), each kit row's ADSR and trigger key reach the engine, mid-note `$F6` retunes
+project as slides (0 before), L2 percussion misses are silent like L1's, and **the Instruments pane is fixed: it read
+the FF7 128-name catalogue for every bank-with-names session because `setBank` tested the PARAMETER after
+`std::move`ing it into the owning handle — Lufia II now lists its 34 rows and SMRPG 101 its 38 (drum kit rows
+included) with a populated key map, screenshot-verified**. The same commit fills `Sequence::noteCount` for the Lufia
+decoder and the Song Info card's BPM from the session hub's tick-0 tempo (L2 101: "0 notes / 0.00 BPM" -> "450 notes /
+120.48 BPM").
+
 **2026-11-13 23:40 (FF4 GAIN IS PER INSTRUMENT — readout shipped, per-note tab rejected):** the answer to the
 user's "can we get a gain tab and controls for it" is that FF4's GAIN rate is FIXED PER-INSTRUMENT calibration
 data, not a song setting: the driver writes the instrument's canonical rate at note-on (`$02E1`; docs/45 §3
