@@ -9,6 +9,8 @@
 #include "akseq/base/sha256.h"
 #include "akseq/chip/nes_apu.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/hub/psx_projection.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/play/nes_apu_renderer.h"
 #include "akseq/play/akao_bank.h"
@@ -889,6 +891,141 @@ int main() {
     for (std::size_t i = 0; i < pass1.size(); ++i) maxDiff = std::max(maxDiff, std::abs(pass1[i] - pass2[i]));
     check("SdspEngine reset pitchSlide: post-slide reset matches initial note cleanly",
           maxDiff < 1e-6F ? "exact" : std::to_string(maxDiff), "exact");
+  }
+
+  // ---- Increment 3/4: hub JSON 255-program & sustainDecaySeconds, psx_realize, akao/source_byte projection ---
+  {
+    using namespace akseq;
+    // 1. HubScore JSON round-trip preserves program=240 and sustainDecaySeconds=0.75
+    hub::HubScore src;
+    src.timing.ticksPerQuarter = 48;
+    src.timing.lengthTicks = 96;
+    src.timing.tempoMap.push_back({0, 120.0});
+    hub::HubTrack ht;
+    ht.id = 0;
+    ht.endTick = 96;
+    ht.programs.push_back({0, 240, "gc:art:240"});
+    hub::HubAdsrLane env;
+    env.tick = 0;
+    env.attackSeconds = 0.01;
+    env.decaySeconds = 0.2;
+    env.sustainLevel = 0.5;
+    env.sustainDecaySeconds = 0.75;
+    env.releaseSeconds = 0.1;
+    ht.envelopes.push_back(env);
+    ht.notes.push_back({0, 48, 60.0, 0.5});
+    src.tracks.push_back(ht);
+    std::string jsonErr;
+    const auto json = hub::hubScoreToJson(src, &jsonErr);
+    check("hubScore JSON: serializes 240-prog score", json.has_value() ? "ok" : jsonErr, "ok");
+    const auto parsed = json.has_value() ? hub::hubScoreFromJson(*json, &jsonErr) : std::nullopt;
+    check("hubScore JSON: parses program=240 (>128)", parsed.has_value() ? "ok" : jsonErr, "ok");
+    if (parsed.has_value()) {
+      check("hubScore JSON: preserves program=240", std::to_string(parsed->tracks[0].programs[0].program), "240");
+      check("hubScore JSON: preserves sustainDecaySeconds=0.75",
+            std::to_string(static_cast<int>(std::llround(parsed->tracks[0].envelopes[0].sustainDecaySeconds * 100.0))),
+            "75");
+    }
+
+    // 2. psx_realize: non-:art: program preserved, per-slide pitch ref, 0xA0 End, disabled echo omitted
+    hub::HubScore psxSrc = src;
+    psxSrc.tracks[0].programs[0] = {0, 42, "midi:prog:42"};
+    psxSrc.tracks[0].notes.push_back({48, 48, 72.0, 1.0});
+    psxSrc.tracks[0].slides.push_back({48, 12, 74.0});  // +2 above note at tick 48 (pitch 72), NOT +14 above pitch 60
+    hub::HubEchoState offEcho;
+    offEcho.enabled = false;
+    offEcho.delayUnits16Ms = 4;
+    offEcho.volume = 0.5;
+    psxSrc.echo = offEcho;
+    const hub::PsxRealizeResult rel = hub::realizePsxSequence(psxSrc);
+    check("psx_realize: succeeds", rel.ok ? "ok" : "fail", "ok");
+    int progVal = -1;
+    int slideDelta = 0;
+    bool hasEndA0 = false;
+    bool hasReverbEA = false;
+    for (const codec::akao::Event& ev : rel.sequence.tracks[0].events) {
+      if (ev.opcode == 0xA1) progVal = ev.operand;
+      if (ev.opcode == 0xA4) slideDelta = static_cast<int>(static_cast<std::int8_t>(ev.raw[1]));
+      if (ev.category == codec::akao::Category::End && ev.opcode == 0xA0) hasEndA0 = true;
+      if (ev.opcode == 0xEA) hasReverbEA = true;
+    }
+    check("psx_realize: keeps non-:art: change.program=42", std::to_string(progVal), "42");
+    check("psx_realize: slide uses preceding note at tick 48 (+2 not +14)", std::to_string(slideDelta), "2");
+    check("psx_realize: emits 0xA0 End opcode", hasEndA0 ? "0xA0" : "other", "0xA0");
+    check("psx_realize: omits PS1 reverb when echo.enabled is false", !hasReverbEA ? "omitted" : "emitted", "omitted");
+
+    // 3. akao_projection: preserves note.velocity from operandBytes==1, keeps same-tick ADSR, merges B5+B4
+    codec::akao::Sequence akaoSeq;
+    akaoSeq.driver = codec::akao::SourceDriver::Akao;
+    akaoSeq.ppqn = 48;
+    codec::akao::Track tr;
+    tr.endTick = 96;
+    {
+      codec::akao::Event e;
+      e.tick = 0;
+      e.category = codec::akao::Category::Control;
+      e.opcode = 0xAF;
+      e.mnemonic = "AdsrSustainLevel";
+      e.operandBytes = 1;
+      e.raw[0] = 5;
+      tr.events.push_back(e);
+    }
+    {
+      codec::akao::Event e;
+      e.tick = 0;
+      e.category = codec::akao::Category::Control;
+      e.opcode = 0xA1;
+      e.mnemonic = "ProgramChange";
+      e.operandBytes = 1;
+      e.raw[0] = 0;
+      tr.events.push_back(e);
+    }
+    {
+      codec::akao::Event e;
+      e.tick = 0;
+      e.category = codec::akao::Category::Control;
+      e.opcode = 0xB5;
+      e.mnemonic = "VibratoDepth";
+      e.operandBytes = 1;
+      e.raw[0] = 80;
+      tr.events.push_back(e);
+    }
+    {
+      codec::akao::Event e;
+      e.tick = 0;
+      e.category = codec::akao::Category::Control;
+      e.opcode = 0xB4;
+      e.mnemonic = "Vibrato";
+      e.operandBytes = 3;
+      e.raw = {4, 20, 9};
+      tr.events.push_back(e);
+    }
+    {
+      codec::akao::Event n;
+      n.tick = 0;
+      n.duration = 48;
+      n.deltaTime = 48;
+      n.key = 60;
+      n.category = codec::akao::Category::Note;
+      n.opcode = 0x02;
+      n.operandBytes = 1;
+      n.operand = 64;
+      tr.events.push_back(n);
+    }
+    akaoSeq.tracks.push_back(tr);
+    play::AkaoBank akaoBank;
+    play::AkaoArticulation art0;
+    art0.adsrFields[2] = 0x0F;
+    akaoBank.articulations.push_back(art0);
+    const hub::PsxProjectionResult aproj = hub::projectPsxSequence(akaoSeq, &akaoBank, {});
+    check("akao_projection: preserves note operand velocity ~= 64/127",
+          std::to_string(static_cast<int>(std::llround(aproj.score.tracks[0].notes[0].velocity * 127.0))), "64");
+    check("akao_projection: B5+B4 at same tick merges into 1 vibrato keeping depth=80",
+          aproj.score.tracks[0].vibratos.size() == 1 &&
+                  static_cast<int>(std::llround(aproj.score.tracks[0].vibratos[0].depthCents)) == 80
+              ? "merged"
+              : "clobbered",
+          "merged");
   }
 
   std::printf("\n----------------------------------------\n");

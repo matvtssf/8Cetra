@@ -293,7 +293,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.startTick = event.tick;
           note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
           note.pitch = static_cast<double>(event.key);
-          note.velocity = 1.0;  // the AKAO model has no per-note velocity; the default is stated
+          note.velocity = (event.operandBytes >= 1 && event.operand > 0)
+                              ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
+                              : 1.0;
           lastNotePitch = note.pitch;
           pitchSlideOffset = 0.0;
           track.notes.push_back(note);
@@ -328,7 +330,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           if (event.opcode == 0xA1) {
             HubProgramChange change;
             change.tick = event.tick;
-            change.program = event.raw[0];
+            change.program = (event.operandBytes == 0 && event.operand > 0) ? event.operand : static_cast<int>(event.raw[0]);
             // THE PLAYER'S OWN DERIVATION, not the raw operand (docs/189 P4): a `ProgramChange` selects an
             // articulation through the bank (`programMap`, else `program % articulationCount`). Naming the raw
             // operand as "psx:art:<operand>" was wrong for every SNES family whose program numbers exceed the
@@ -354,7 +356,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             // bank's articulation carries the S-DSP pair the cartridge's table holds, and without it the
             // engine sounds every note with whatever partial commands the stream happened to write.
             if (bank != nullptr && !bank->empty()) {
-              const std::size_t row = bank->articulationForProgram(event.raw[0]);
+              const std::size_t row = bank->articulationForProgram(change.program);
               if (row < bank->articulations.size()) {
                 const play::AkaoArticulation& art = bank->articulations[row];
                 sustainLevelNibble = static_cast<std::uint8_t>(art.adsrFields[2] & 0x0Fu);
@@ -364,15 +366,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 HubAdsrLane seeded = hub::envelopeLaneFromArticulation(art);
                 seeded.tick = event.tick;
                 // A lane point already at this tick (a command that arrived first) keeps its own statement.
-                bool replaced = false;
-                for (HubAdsrLane& lane : track.envelopes) {
+                bool alreadyPresent = false;
+                for (const HubAdsrLane& lane : track.envelopes) {
                   if (lane.tick == event.tick) {
-                    lane = seeded;
-                    replaced = true;
+                    alreadyPresent = true;
                     break;
                   }
                 }
-                if (!replaced) track.envelopes.push_back(seeded);
+                if (!alreadyPresent) track.envelopes.push_back(seeded);
                 ++projectedEnvelopes;
               }
             }
@@ -428,15 +429,23 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           // schema v1 and the mode commands are not carried - both stay NAMED in the report.
           switch (event.opcode) {
             case 0xB4: {
-              HubVibrato vibrato;
-              vibrato.tick = event.tick;
-              vibrato.delayTicks = event.raw[0];
-              const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
-              vibrato.shape = event.raw[2];
-              vibrato.rateHz = akaoLfoRateHzForProjection(code, vibrato.shape);
-              track.vibratos.push_back(vibrato);
+              if (!track.vibratos.empty() && track.vibratos.back().tick == event.tick) {
+                HubVibrato& existing = track.vibratos.back();
+                existing.delayTicks = event.raw[0];
+                const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
+                existing.shape = event.raw[2];
+                existing.rateHz = akaoLfoRateHzForProjection(code, existing.shape);
+              } else {
+                HubVibrato vibrato;
+                vibrato.tick = event.tick;
+                vibrato.delayTicks = event.raw[0];
+                const int code = event.raw[1] <= 0 ? 1 : event.raw[1];
+                vibrato.shape = event.raw[2];
+                vibrato.rateHz = akaoLfoRateHzForProjection(code, vibrato.shape);
+                track.vibratos.push_back(vibrato);
+                ++projectedTypedPoints;
+              }
               ++projectedVibratos;
-              ++projectedTypedPoints;
               break;
             }
             case 0xB5: {

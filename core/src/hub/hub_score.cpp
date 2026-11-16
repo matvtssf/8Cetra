@@ -191,6 +191,7 @@ Json writeTrack(const HubTrack& track) {
                                            {"attack_seconds", number(envelope.attackSeconds)},
                                            {"decay_seconds", number(envelope.decaySeconds)},
                                            {"sustain_level", number(envelope.sustainLevel)},
+                                           {"sustain_decay_seconds", number(envelope.sustainDecaySeconds)},
                                            {"release_seconds", number(envelope.releaseSeconds)},
                                            {"exponential_attack",
                                             Json::booleanValue(envelope.exponentialAttack)}}));
@@ -491,7 +492,7 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
       }
       change.tick = static_cast<std::int32_t>(integerValue);
       if (!readInt(member(programs->array[i], "program", itemPath, error), itemPath + ".program",
-                   &integerValue, error, -1, 128)) {
+                   &integerValue, error, -1, 255)) {
         return false;
       }
       change.program = static_cast<int>(integerValue);
@@ -598,6 +599,11 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
         !readBool(member(envelopes->array[i], "exponential_attack", itemPath, error),
                   itemPath + ".exponential_attack", &envelope.exponentialAttack, error)) {
       return false;
+    }
+    if (const Json* sustainDecay = envelopes->array[i].find("sustain_decay_seconds"); sustainDecay != nullptr) {
+      if (!readDouble(sustainDecay, itemPath + ".sustain_decay_seconds", &envelope.sustainDecaySeconds, error)) {
+        return false;
+      }
     }
     out->envelopes.push_back(envelope);
   }

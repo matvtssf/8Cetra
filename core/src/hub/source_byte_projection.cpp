@@ -454,6 +454,18 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     // N-SPC init (`MOV $57/#$C0` in SMW, `MOV $59/#$C0` in ActRaiser): default master volume is 0xC0.
     resolveNinSpcRamp(cmds, 192.0 / 255.0, &globalMasterVolume);
   }
+  std::vector<HubTempoPoint> preTempoMap;
+  for (const Track& source : sequence.tracks) {
+    for (const codec::akao::Event& event : source.events) {
+      if (event.category != Category::Tempo) continue;
+      if (mnemonicOf(event) == "Tempo") {
+        const double bpm = tempoBpmFor(sequence, event);
+        if (bpm > 0.0) preTempoMap.push_back(HubTempoPoint{event.tick, bpm});
+      }
+    }
+  }
+  std::stable_sort(preTempoMap.begin(), preTempoMap.end(),
+                   [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
 
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
     const Track& source = sequence.tracks[trackIndex];
@@ -610,7 +622,7 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               //     engine swings ±depthCents/2, so the measured law goes in as stated.
               const double ppqn = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48.0;
               double bpmAtEvent = 0.0;
-              for (const hub::HubTempoPoint& point : score.timing.tempoMap) {
+              for (const hub::HubTempoPoint& point : preTempoMap) {
                 if (point.tick <= event.tick && point.bpm > 0.0) bpmAtEvent = point.bpm;
               }
               const double ticksPerSecond = bpmAtEvent > 0.0 ? bpmAtEvent / 60.0 * ppqn : 0.0;
