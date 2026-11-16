@@ -364,8 +364,9 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     }
     sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
     sdspTailActive_.store(false, std::memory_order_relaxed);
-    if (sdspTailRewind_.exchange(false, std::memory_order_relaxed)) {
-      sdspSeekToFrame(0);
+    const std::int32_t rewindTick = sdspTailRewindTick_.exchange(-1, std::memory_order_relaxed);
+    if (sdspTailRewind_.exchange(false, std::memory_order_relaxed) || rewindTick >= 0) {
+      sdspSeekToFrame(sdspFrameAtTick(std::max<std::int32_t>(0, rewindTick)));
     }
     // The window is closed: fall through to the silence branch, which writes the buffer and mixes auditions.
   }
@@ -408,6 +409,12 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   std::fill(interleaved, interleaved + frames * 2, std::int16_t{0});
   mixMetronome(interleaved, frames);
 
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    const std::int32_t idleSeekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
+    if (idleSeekTick >= 0) {
+      sdspSeekToFrame(sdspFrameAtTick(idleSeekTick));
+    }
+  }
   if (renderTarget_.player != nullptr) {
     // A pending stop rewind is asked for HERE, immediately before the drain that applies it, and never
     // earlier. Asking for it and draining in the same pass is what makes the reset land: a rewind requested
@@ -1558,11 +1565,18 @@ int Playback::metronomeFrameOffset(double tickStart, double tickEnd, std::int32_
 
 void Playback::scheduleMetronome(const std::uint64_t framesBefore, std::size_t frames) noexcept {
   if (!metronomeEnabled_.load(std::memory_order_relaxed)) return;
-  if (frames == 0 || renderTarget_.player == nullptr) return;
+  if (frames == 0) return;
+  const akseq::play::Renderer* const activeRenderer =
+      sdspRendererActive_.load(std::memory_order_relaxed) ? sdspEngine_.get() : nullptr;
+  if (activeRenderer == nullptr && renderTarget_.player == nullptr) return;
   const int tpb = std::max(1, metronomeTicksPerBeat_.load(std::memory_order_relaxed));
   const int beats = std::max(1, metronomeBeatsPerMeasure_.load(std::memory_order_relaxed));
-  const double tickStart = renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore));
-  const double tickEnd = renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore + frames));
+  const double tickStart = activeRenderer != nullptr
+                               ? activeRenderer->tickAtFrameF(static_cast<double>(framesBefore))
+                               : renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore));
+  const double tickEnd = activeRenderer != nullptr
+                             ? activeRenderer->tickAtFrameF(static_cast<double>(framesBefore + frames))
+                             : renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore + frames));
   if (tickEnd <= tickStart) return;
   // THE FIRST BEAT STRICTLY INSIDE (tickStart, tickEnd] — `+ 1` after the floor, because a beat exactly at the buffer's
   // first frame belongs to the PREVIOUS buffer and has already sounded.
@@ -1905,16 +1919,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // env kill-switch still disables both.
   const akseq::config::PlaybackEngine declaredEngine =
       akseq::config::sessionPlaybackProfileFor(playbackTargetDriverId_, playbackSourceDriverId_).engine;
-  const bool engineRenderRequested =
-      !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
-      ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
-       declaredEngine == akseq::config::PlaybackEngine::NesApu ||
-       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
-       (declaredEngine == akseq::config::PlaybackEngine::N64Audio && n64NativeBank_ != nullptr &&
-        !n64NativeBank_->samples.empty()) ||
-       (declaredEngine == akseq::config::PlaybackEngine::GcDsp && gcNativeMaterial_ != nullptr &&
-        !gcNativeMaterial_->samples.empty()) ||
-       (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
+  sdspLoopStartTick_ = 0;
+  sdspLoopEndTick_ = 0;
+  sdspFinished_.store(false, std::memory_order_relaxed);
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -1964,6 +1971,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   sdspTailActive_.store(false, std::memory_order_relaxed);
   sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
   sdspTailRewind_.store(false, std::memory_order_relaxed);
+  sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
 
   bank_.reset();
   image_ = image;
@@ -2004,6 +2012,18 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // Both halves of the lifetime guarantee are kept: the outgoing Player lives until this scope ends, and in the
   // seamless branch until the render thread has actually swapped away from it (`swapDone_`). The device is
   // stopped ONLY when there is nothing to preserve: no Player, or a transport that is not playing.
+  // Evaluated AFTER bank_ resolution so SoftwareMixer and Spu2 inspect the loaded bank, not null.
+  const bool engineRenderRequested =
+      !akseq::base::debugEnvSet("AKSEQ_SDSP_RENDER_OFF") &&
+      ((declaredEngine == akseq::config::PlaybackEngine::Sdsp && hasSdspMaterial()) ||
+       declaredEngine == akseq::config::PlaybackEngine::NesApu ||
+       (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
+        (akseq::config::kN64Playback.rendererBuilt || n64EngineForcedByEnvironment()) &&
+        n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::GcDsp && gcNativeMaterial_ != nullptr &&
+        !gcNativeMaterial_->samples.empty()) ||
+       (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
   const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning() &&
                         !engineRenderRequested;
@@ -2099,6 +2119,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // ticked/unticked "follow the imported song's own loop jumps", a reload keeps that request instead of
   // silently going back to the import default.
   if (followSongLoopsRequested_.has_value()) options.followSongLoops = *followSongLoopsRequested_;
+  sdspFollowSongLoops_.store(options.followSongLoops, std::memory_order_relaxed);
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
   //
@@ -2299,7 +2320,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
         playbackSequence_ != nullptr ? *playbackSequence_ : seq;
     playbackSequenceBeforeVelocity_ = playbackSequence_;
     const bool velocityLane =
-        playbackTargetDriverId_ == "it" || playbackTargetDriverId_ == "ffx";
+        playbackTargetDriverId_ == "it" || playbackTargetDriverId_ == "ffx" ||
+        playbackTargetDriverId_ == "n64";
     playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
         prepareVelocityForPlayback(base, *noteVelocities_, velocityLane));
   }
@@ -2405,8 +2427,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // transport needs them every frame to draw the loop band. Copied once at load, they cannot race and cannot
   // describe a region the audio is not using — they ARE the region the audio is using, taken from the same
   // object.
-  loopStartTick_ = player_->loopStartTick();
-  loopEndTick_ = player_->loopEndTick();
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspLoopEndTick_ > sdspLoopStartTick_) {
+    loopStartTick_ = sdspLoopStartTick_;
+    loopEndTick_ = sdspLoopEndTick_;
+  } else {
+    loopStartTick_ = player_->loopStartTick();
+    loopEndTick_ = player_->loopEndTick();
+  }
   // THE MUSIC TIMELINE, copied at the same moment and for the same reason: it is the Player's own
   // unrolled events, it never changes until the next load, and the views need it on every paint. Taking
   // it here rather than reaching through the Player per frame keeps the UI thread off an object the
@@ -2480,11 +2507,22 @@ void Playback::play() {
     sdspTailActive_.store(false, std::memory_order_relaxed);
     sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
     sdspTailRewind_.store(false, std::memory_order_relaxed);
+    sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
+    const bool wasFinished = sdspFinished_.exchange(false, std::memory_order_relaxed);
+    std::int32_t targetTick = heldTick_;
     if (sdspEngine_ != nullptr) {
       const std::int32_t length = sdspEngine_->lengthTicks();
-      const std::int64_t published = sdspFrames_.load(std::memory_order_relaxed);
-      const std::uint64_t frames = static_cast<std::uint64_t>(published < 0 ? 0 : published);
-      if (length > 0 && sdspEngine_->tickAtFrame(frames) >= length) sdspSeekToFrame(0);
+      if (wasFinished || (length > 0 && targetTick >= length)) {
+        targetTick = 0;
+        heldTick_ = 0;
+      }
+      sdspEngine_->setMutedTracks(mutedMask_);
+    }
+    const std::int32_t seekTarget = std::max<std::int32_t>(0, targetTick);
+    if (deviceRunning()) {
+      sdspSeekTick_.store(seekTarget, std::memory_order_relaxed);
+    } else {
+      sdspSeekToFrame(sdspFrameAtTick(seekTarget));
     }
     playing_.store(true, std::memory_order_relaxed);
     return;
@@ -2549,6 +2587,7 @@ void Playback::stop() {
     stopped_ = true;
     heldTick_ = 0;
     landedTick_ = 0;
+    sdspFinished_.store(false, std::memory_order_relaxed);
     playing_.store(false, std::memory_order_relaxed);
     if (wasPlayingEngine) {
       beginSdspTail(/*rewind=*/true);
@@ -2557,7 +2596,12 @@ void Playback::stop() {
       sdspTailActive_.store(false, std::memory_order_relaxed);
       sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
       sdspTailRewind_.store(false, std::memory_order_relaxed);
-      sdspSeekToFrame(0);
+      sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
+      if (deviceRunning()) {
+        sdspSeekTick_.store(0, std::memory_order_relaxed);
+      } else {
+        sdspSeekToFrame(0);
+      }
     }
     return;
   }
@@ -2587,11 +2631,12 @@ void Playback::stop() {
 }
 
 void Playback::seekToTick(std::int32_t tick) {
-  if (player_ == nullptr) return;
+  if (player_ == nullptr && sdspEngine_ == nullptr) return;
   heldTick_ = tick;
   // ENGINE PATH: the seek is a REQUEST the render thread pre-rolls (the engine has no cue cursor), applied when a
   // device callback runs; a headless run applies it here, in the Player path's own idiom.
   if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    sdspFinished_.store(false, std::memory_order_relaxed);
     if (deviceRunning()) {
       sdspSeekTick_.store(tick, std::memory_order_relaxed);
     } else {
@@ -2625,7 +2670,19 @@ void Playback::stopAt(std::int32_t tick) {
   stop();
   heldTick_ = tick;
   landedTick_ = tick;
-  if (tailActive_.load(std::memory_order_relaxed)) tailHeldTick_ = tick;
+  if (tailActive_.load(std::memory_order_relaxed) || sdspTailActive_.load(std::memory_order_relaxed)) {
+    tailHeldTick_ = tick;
+  }
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    sdspFinished_.store(false, std::memory_order_relaxed);
+    if (sdspTailActive_.load(std::memory_order_relaxed)) {
+      sdspTailRewindTick_.store(tick, std::memory_order_relaxed);
+    } else if (deviceRunning()) {
+      sdspSeekTick_.store(tick, std::memory_order_relaxed);
+    } else {
+      sdspSeekToFrame(sdspFrameAtTick(tick));
+    }
+  }
   if (player_ != nullptr) {
     player_->seekToTick(tick);
     // UI-03: the device callback applies the request; only a headless/no-device run drains it here.
@@ -2650,7 +2707,19 @@ void Playback::holdAtTick(std::int32_t tick) {
   // stop that is no longer the most recent position.
   heldTick_ = tick;
   landedTick_ = 0;
-  if (tailActive_.load(std::memory_order_relaxed)) tailHeldTick_ = tick;
+  if (tailActive_.load(std::memory_order_relaxed) || sdspTailActive_.load(std::memory_order_relaxed)) {
+    tailHeldTick_ = tick;
+  }
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    sdspFinished_.store(false, std::memory_order_relaxed);
+    if (sdspTailActive_.load(std::memory_order_relaxed) && sdspTailRewind_.load(std::memory_order_relaxed)) {
+      sdspTailRewindTick_.store(tick, std::memory_order_relaxed);
+    } else if (deviceRunning()) {
+      sdspSeekTick_.store(tick, std::memory_order_relaxed);
+    } else {
+      sdspSeekToFrame(sdspFrameAtTick(tick));
+    }
+  }
   if (player_ != nullptr) {
     player_->seekToTick(tick);
     // One zero-frame render applies the request, in the stop path's own idiom: no audio, no time moved.
@@ -2660,14 +2729,15 @@ void Playback::holdAtTick(std::int32_t tick) {
 }
 
 std::int32_t Playback::stoppedTick() const {
-  // WHERE A STOP LANDED. `stop()` always lands at zero, and `displayTick`'s first branch says so — but
+  // WHERE A STOP LANDED. `stop()` always lands at zero, and `displayTick`s first branch says so — but
   // `stopAt()` lands wherever it was told, so the transport needs a way to ask.
   //
   // While a ring-out runs the playhead holds `tailHeldTick_`; after it, the recorded landing position. The
   // Player's own frame cursor is not consulted here: a seek is a request the render thread applies, and in a
   // headless run nothing applies it, so reading the frame count would report 0 for a stop that landed at
   // tick 400. That is a measurement of the wrong thing, which is what the check caught.
-  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+  if (!playing_.load(std::memory_order_relaxed) &&
+      (tailActive_.load(std::memory_order_relaxed) || sdspTailActive_.load(std::memory_order_relaxed))) {
     return tailHeldTick_;
   }
   return landedTick_;
@@ -2691,7 +2761,8 @@ std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the
   //      so it is what the playhead shows.
   //   4. otherwise (actually playing): the real cursor.
   if (stopped_) return heldTick_;
-  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+  if (!playing_.load(std::memory_order_relaxed) &&
+      (tailActive_.load(std::memory_order_relaxed) || sdspTailActive_.load(std::memory_order_relaxed))) {
     return tailHeldTick_;
   }
   if (!playing_.load(std::memory_order_relaxed)) return heldTick_;
@@ -2709,7 +2780,8 @@ double Playback::displayTickSmoothF() {
   // where resume starts. The anchor is invalidated here so the first poll after a resume extrapolates
   // from the freshly seeked cursor rather than from a pre-pause frame count.
   if (stopped_) return heldTick_;
-  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+  if (!playing_.load(std::memory_order_relaxed) &&
+      (tailActive_.load(std::memory_order_relaxed) || sdspTailActive_.load(std::memory_order_relaxed))) {
     return tailHeldTick_;
   }
   if (!playing_.load(std::memory_order_relaxed)) {
@@ -2736,7 +2808,7 @@ double Playback::displayTickSmoothF() {
     interpAnchored_ = true;
     interpAnchorFrames_ = static_cast<double>(frames);
     interpAnchorNs_ = now;
-    return static_cast<double>(sdspEngine_->tickAtFrame(static_cast<std::uint64_t>(estimate)));
+    return sdspEngine_->tickAtFrameF(estimate);
   }
   if (player_ == nullptr) return 0.0;
 
@@ -2835,6 +2907,9 @@ std::uint32_t Playback::dynamicDrops() const {
 }
 
 double Playback::displaySeconds() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspEngine_->secondsAtTick(displayTick());
+  }
   // THE SECONDS THAT MATCH `displayTick`. Converted through the player's own tempo map rather than scaled by
   // `tick / lastTick`, which is a linear approximation and wrong on any song with a tempo change — the
   // transport's Stop was doing exactly that until this existed.
@@ -2843,18 +2918,34 @@ double Playback::displaySeconds() const {
 }
 
 double Playback::secondsAt(std::int32_t tick) const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspEngine_->secondsAtTick(tick);
+  }
   if (player_ == nullptr) return 0.0;
   return player_->secondsAtTick(tick);
 }
 
 double Playback::currentSeconds() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    const std::int64_t frames = sdspFrames_.load(std::memory_order_relaxed);
+    const double rate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
+    return static_cast<double>(std::max<std::int64_t>(0, frames)) / rate;
+  }
   if (player_ == nullptr) return 0.0;
   return player_->positionSeconds(audioRate_);
 }
 
-double Playback::totalSeconds() const { return player_ == nullptr ? 0.0 : player_->totalSeconds(); }
+double Playback::totalSeconds() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspEngine_->totalSeconds();
+  }
+  return player_ == nullptr ? 0.0 : player_->totalSeconds();
+}
 
 double Playback::bpmAtPlayhead() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspEngine_->bpmAtTick(displayTick());
+  }
   // THE PLAYHEAD's tempo, through `displayTick` — not the raw cursor. While the transport is playing the
   // two are the same read; paused, the raw cursor sits a tail-length past the music and the readout would
   // name the tempo of a bar the user never heard.
@@ -2862,7 +2953,12 @@ double Playback::bpmAtPlayhead() const {
   return player_->bpmAtTick(displayTick());
 }
 
-bool Playback::finished() const { return player_ != nullptr && player_->finished(); }
+bool Playback::finished() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    return sdspFinished_.load(std::memory_order_relaxed);
+  }
+  return player_ != nullptr && player_->finished();
+}
 
 void Playback::setSdspMaterial(std::vector<std::uint8_t> aram, int directoryPage,
                               std::vector<std::uint8_t> dspRegisters) {
@@ -2885,6 +2981,7 @@ void Playback::clearSdspMaterial() {
   sdspTailActive_.store(false, std::memory_order_relaxed);
   sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
   sdspTailRewind_.store(false, std::memory_order_relaxed);
+  sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
   sdspScratchLeft_.clear();
   sdspScratchRight_.clear();
   sdspScratchInterleaved_.clear();
@@ -3050,6 +3147,13 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   sdspPlanFromCarrier_ = hubOverride_.has_value();
   akseq::play::HubSchedule plan = std::move(planned.plan);
   const std::string planSource = planned.source;
+  if (plan.loop.kind != akseq::hub::HubLoopKind::None && plan.loop.endTick > plan.loop.startTick) {
+    sdspLoopStartTick_ = plan.loop.startTick;
+    sdspLoopEndTick_ = plan.loop.endTick;
+  } else {
+    sdspLoopStartTick_ = 0;
+    sdspLoopEndTick_ = 0;
+  }
   // THE NES APU RENDERER (docs/189 P5): its material is the PLAN itself (synthesized 2A03 voices), so it needs no SPC
   // snapshot and no DIR samples. It installs into the same `sdspEngine_` slot, so the callback, seek, tail and VU paths
   // are the ones already written against play::Renderer.
@@ -3363,12 +3467,14 @@ void Playback::beginSdspTail(bool rewind) {
   // release for the whole window (1207 ms before this cap). A stop therefore rings out for at most a short window and
   // rewinds promptly; the user's "lagging on its stop" report is what this bound is for (the gate measures it).
   if (sdspEngine_ == nullptr) return;
+  tailHeldTick_ = heldTick_;
   sdspEngine_->releaseAll();
   const double rate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
   constexpr double kStopTailSeconds = 0.25;
   const double tailSeconds = rewind ? kStopTailSeconds : kTailSeconds;
   sdspTailFramesLeft_.store(static_cast<std::int64_t>(tailSeconds * rate), std::memory_order_relaxed);
   sdspTailRewind_.store(rewind, std::memory_order_relaxed);
+  sdspTailRewindTick_.store(rewind ? 0 : -1, std::memory_order_relaxed);
   sdspTailActive_.store(true, std::memory_order_relaxed);
 }
 
@@ -3384,18 +3490,31 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bo
   if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
   if (frames > sdspScratchLeft_.size()) return false;  // NAMED fall-through: bigger than the callback scratch
   const std::int32_t seekTick = sdspSeekTick_.exchange(-1, std::memory_order_relaxed);
-  if (seekTick >= 0) sdspSeekToFrame(sdspFrameAtTick(seekTick));
-  // THE LOOP BRACKETS, APPLIED BY THE ENGINE PATH (docs/189 P3c-3 part 3): when looping is requested the engine
-  // wraps at the marked loop end back to the marked start (the whole song's length when there is no marked range).
-  // A wrap re-pre-rolls the plan, so a loop start far from zero costs what a seek costs - named, not hidden.
-  if (allowLoop && sdspLoopRequested_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
-    const bool marked = loopEndTick_ > loopStartTick_;
-    const std::int32_t startTick = marked ? loopStartTick_ : 0;
-    const std::int32_t endTick = marked ? loopEndTick_ : sdspEngine_->lengthTicks();
-    if (endTick > startTick) {
+  if (seekTick >= 0) {
+    sdspFinished_.store(false, std::memory_order_relaxed);
+    sdspSeekToFrame(sdspFrameAtTick(seekTick));
+  }
+  // THE LOOP BRACKETS, APPLIED BY THE ENGINE PATH (docs/189 P3c-3 part 3): when looping is requested and
+  // followSongLoops permits, the engine wraps at the marked loop end back to the marked start (or the whole
+  // song's length when there is no marked range).
+  if (sdspEngine_ != nullptr) {
+    const bool followLoop = sdspFollowSongLoops_.load(std::memory_order_relaxed);
+    const bool loopReq = sdspLoopRequested_.load(std::memory_order_relaxed);
+    const bool marked = sdspLoopEndTick_ > sdspLoopStartTick_;
+    const std::int32_t startTick = marked ? sdspLoopStartTick_ : 0;
+    const std::int32_t endTick = marked ? sdspLoopEndTick_ : sdspEngine_->lengthTicks();
+    const bool shouldWrap = allowLoop && loopReq && (!marked || followLoop) && endTick > startTick;
+    if (shouldWrap) {
       const std::uint64_t endFrame = sdspFrameAtTick(endTick);
       if (endFrame > 0 && sdspEngineFrames_ >= endFrame) {
         sdspSeekToFrame(sdspFrameAtTick(startTick));
+      }
+    } else if (allowLoop && !shouldWrap) {
+      const std::int32_t songEndTick = sdspEngine_->lengthTicks();
+      const std::uint64_t endFrame = sdspFrameAtTick(songEndTick);
+      if (songEndTick > 0 && endFrame > 0 && sdspEngineFrames_ >= endFrame &&
+          sdspEngine_->soundingVoiceCount() == 0) {
+        sdspFinished_.store(true, std::memory_order_relaxed);
       }
     }
   }
@@ -3477,10 +3596,14 @@ void Playback::setFollowSongLoops(bool on) {
   // range is recomputed inside the Player (`loopEnabled_ = loopRequested_ && followSongLoops_ && hasLoop()`),
   // so turning it on/off changes whether the song wraps WITHOUT rebuilding or restarting the song.
   followSongLoopsRequested_ = on;
+  sdspFollowSongLoops_.store(on, std::memory_order_relaxed);
   if (player_ != nullptr) player_->setFollowSongLoops(on);
 }
 
 bool Playback::followSongLoops() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    return sdspFollowSongLoops_.load(std::memory_order_relaxed);
+  }
   if (player_ != nullptr) return player_->followSongLoops();
   return followSongLoopsRequested_.value_or(true);
 }
@@ -3510,9 +3633,22 @@ std::optional<akseq::play::AkaoBank::PwmPulse> Playback::pwmPulse() const {
   return std::nullopt;
 }
 
-bool Playback::hasLoop() const { return player_ != nullptr && player_->hasLoop(); }
+bool Playback::hasLoop() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspLoopEndTick_ > sdspLoopStartTick_) {
+    return true;
+  }
+  return player_ != nullptr && player_->hasLoop();
+}
 
-bool Playback::looping() const { return player_ != nullptr && player_->looping(); }
+bool Playback::looping() const {
+  if (sdspRendererActive_.load(std::memory_order_relaxed)) {
+    const bool marked = sdspLoopEndTick_ > sdspLoopStartTick_;
+    const bool hasRange = marked || (sdspEngine_ != nullptr && sdspEngine_->lengthTicks() > 0);
+    return sdspLoopRequested_.load(std::memory_order_relaxed) && (!marked || sdspFollowSongLoops_.load(std::memory_order_relaxed)) &&
+           hasRange;
+  }
+  return player_ != nullptr && player_->looping();
+}
 
 void Playback::setMutedMask(std::uint64_t mask) {
   mutedMask_ = mask;

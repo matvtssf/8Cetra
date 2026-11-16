@@ -63,6 +63,20 @@ class Renderer {
 
   [[nodiscard]] virtual std::uint64_t frameAtTick(std::int32_t tick) const noexcept = 0;
   [[nodiscard]] virtual std::int32_t tickAtFrame(std::uint64_t frame) const noexcept = 0;
+  [[nodiscard]] virtual double tickAtFrameF(double frame) const noexcept {
+    return static_cast<double>(tickAtFrame(static_cast<std::uint64_t>(frame < 0.0 ? 0.0 : frame)));
+  }
+  [[nodiscard]] virtual double secondsAtTick(std::int32_t tick) const noexcept {
+    (void)tick;
+    return 0.0;
+  }
+  [[nodiscard]] virtual double bpmAtTick(std::int32_t tick) const noexcept {
+    (void)tick;
+    return 120.0;
+  }
+  [[nodiscard]] virtual double totalSeconds() const noexcept {
+    return secondsAtTick(lengthTicks());
+  }
   [[nodiscard]] virtual std::int32_t lengthTicks() const noexcept = 0;
   [[nodiscard]] virtual std::size_t soundingVoiceCount() const noexcept = 0;
   [[nodiscard]] virtual SdspVoiceView voiceView(std::size_t slot) const noexcept = 0;
@@ -84,6 +98,9 @@ class SdspRenderer final : public Renderer {
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
+  [[nodiscard]] double tickAtFrameF(double frame) const noexcept override;
+  [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept override;
+  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t lengthTicks() const noexcept override;
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept override;
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept override;

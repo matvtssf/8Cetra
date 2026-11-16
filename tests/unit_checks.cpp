@@ -770,6 +770,127 @@ int main() {
           "56/looped");
   }
 
+  // ---- Increment 1: renderer timing/mute/reset parity & schedule validation -------------------------------
+  {
+    using namespace akseq;
+    // 1. validateHubSchedule validates tempoMap[0].bpm
+    play::HubSchedule badSchedule;
+    badSchedule.ticksPerQuarter = 48;
+    badSchedule.lengthTicks = 96;
+    badSchedule.tempoMap.push_back({0, 0.0});
+    std::string scheduleErr;
+    check("validateHubSchedule: rejects zero BPM at tempoMap[0]",
+          play::validateHubSchedule(badSchedule, &scheduleErr) ? "accepted" : "rejected", "rejected");
+    badSchedule.tempoMap[0].bpm = 120.0;
+    check("validateHubSchedule: accepts positive finite BPM at tempoMap[0]",
+          play::validateHubSchedule(badSchedule, &scheduleErr) ? "ok" : scheduleErr, "ok");
+
+    // 2. NesApuRenderer timing, setMutedTracks, and pause/resume after releaseAll()
+    hub::HubScore score;
+    score.timing.ticksPerQuarter = 48;
+    score.timing.lengthTicks = 192;
+    score.timing.tempoMap.push_back({0, 120.0});
+    hub::HubTrack t0;
+    t0.id = 0;
+    t0.voiceKind = "melodic";
+    t0.programs.push_back({0, 2 * 16, "nes:art:0"});
+    t0.notes.push_back({0, 48, 60.0, 1.0});
+    t0.notes.push_back({96, 48, 64.0, 1.0});
+    score.tracks.push_back(t0);
+    play::NesApuRenderer nes;
+    std::string err;
+    check("NES renderer timing: configures", nes.configureFromPlan(play::scheduleFromHub(score), &err) ? "ok" : err,
+          "ok");
+    check("NES renderer timing: secondsAtTick(192) at 120 BPM == 2.0 s",
+          std::to_string(static_cast<int>(std::llround(nes.secondsAtTick(192) * 1000.0))), "2000");
+    check("NES renderer timing: bpmAtTick(0) == 120",
+          std::to_string(static_cast<int>(std::llround(nes.bpmAtTick(0)))), "120");
+    check("NES renderer timing: tickAtFrameF(frameAtTick(96)) ~= 96",
+          std::abs(nes.tickAtFrameF(static_cast<double>(nes.frameAtTick(96))) - 96.0) < 0.05 ? "aligned" : "off",
+          "aligned");
+
+    // Mute track 0: no note starts on muted track
+    nes.setMutedTracks(1ULL);
+    std::vector<float> bufL(4096, 0.0F), bufR(4096, 0.0F);
+    nes.render(bufL.data(), bufR.data(), bufL.size());
+    check("NES mute: muted track starts 0 notes", std::to_string(nes.status().notesStarted), "0");
+
+    // Unmute, reset, render past note 0, call releaseAll() (pause), resume past note 1 (tick 96)
+    nes.setMutedTracks(0ULL);
+    nes.reset();
+    nes.render(bufL.data(), bufR.data(), bufL.size());
+    const std::size_t notesBeforePause = nes.status().notesStarted;
+    nes.releaseAll();
+    // Advance frames past tick 96 cleanly: $4015 must re-arm when note 1 starts after releaseAll()
+    const std::uint64_t f96 = nes.frameAtTick(96);
+    std::vector<float> resumeL(static_cast<std::size_t>(f96), 0.0F);
+    std::vector<float> resumeR(static_cast<std::size_t>(f96), 0.0F);
+    nes.render(resumeL.data(), resumeR.data(), resumeL.size());
+    double peak = 0.0;
+    for (float s : resumeL) peak = std::max(peak, std::abs(static_cast<double>(s)));
+    check("NES releaseAll resume: second note starts after pause/releaseAll",
+          nes.status().notesStarted > notesBeforePause && peak > 0.01 ? "sounded" : "silent", "sounded");
+
+    // 3. SdspEngine::reset() resets trackPitchDelta_ and nextPitchSlide_ across seek/loop
+    std::vector<std::int16_t> pcmData(4096);
+    for (std::size_t i = 0; i < pcmData.size(); ++i) {
+      pcmData[i] = static_cast<std::int16_t>(10000.0 * std::sin(2.0 * 3.14159265 * 440.0 * i / 44100.0));
+    }
+    const play::BrrEncodeResult brr = play::encodeBrr(pcmData, 0, true);
+    const std::vector<std::uint8_t> brrBlocks = brr.blocks;
+    play::SdspSampleSource sample;
+    sample.brr = std::span<const std::uint8_t>(brrBlocks);
+    sample.looped = brr.looped;
+    sample.loopBlock = brr.loopBlock;
+
+    play::HubSchedule slidePlan;
+    slidePlan.ticksPerQuarter = 48;
+    slidePlan.lengthTicks = 96;
+    slidePlan.tempoMap.push_back({0, 120.0});
+    hub::HubInstrument inst;
+    inst.id = "psx:art:0";
+    hub::HubRegion reg;
+    reg.sample = "psx:smp:0";
+    inst.regions.push_back(reg);
+    slidePlan.instruments.push_back(inst);
+    hub::HubSample hs;
+    hs.id = "psx:smp:0";
+    hs.encoding = "brr";
+    hs.sampleRate = 32000;
+    hs.rootKey = 60;
+    slidePlan.samples.push_back(hs);
+
+    play::ScheduleTrack st;
+    st.id = 0;
+    st.notes.push_back({0, 0, 24, 60.0, 1.0, 0, "psx:art:0", false});
+    st.slides.push_back({48, 24, 72.0});  // +12 semitones starting at tick 48
+    slidePlan.tracks.push_back(st);
+    play::SdspEngineConfig engCfg;
+    engCfg.sampleRate = 44100;
+    engCfg.samples.push_back(sample);
+    play::SdspEngine eng;
+    check("SdspEngine reset pitchSlide: configures",
+          eng.configure(engCfg, slidePlan, &err) ? "ok" : err, "ok");
+    const std::uint64_t quarterFrames = eng.frameAtTick(24);
+    const std::uint64_t endFrames = eng.frameAtTick(96);
+    std::vector<float> pass1(static_cast<std::size_t>(quarterFrames), 0.0F);
+    std::vector<float> pass1R(static_cast<std::size_t>(quarterFrames), 0.0F);
+    eng.render(pass1.data(), pass1R.data(), pass1.size());
+    // Render through slide at tick 48..96
+    std::vector<float> rest(static_cast<std::size_t>(endFrames - quarterFrames), 0.0F);
+    std::vector<float> restR(rest.size(), 0.0F);
+    eng.render(rest.data(), restR.data(), rest.size());
+    // Now reset() and re-render first quarter: must match pass1 sample-for-sample (no leftover +12 semitone delta!)
+    eng.reset();
+    std::vector<float> pass2(pass1.size(), 0.0F);
+    std::vector<float> pass2R(pass1.size(), 0.0F);
+    eng.render(pass2.data(), pass2R.data(), pass2.size());
+    float maxDiff = 0.0F;
+    for (std::size_t i = 0; i < pass1.size(); ++i) maxDiff = std::max(maxDiff, std::abs(pass1[i] - pass2[i]));
+    check("SdspEngine reset pitchSlide: post-slide reset matches initial note cleanly",
+          maxDiff < 1e-6F ? "exact" : std::to_string(maxDiff), "exact");
+  }
+
   std::printf("\n----------------------------------------\n");
   std::printf("utility tests: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

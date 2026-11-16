@@ -24,6 +24,12 @@ std::int32_t SdspRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
   return engine_.tickAtFrame(frame);
 }
 
+double SdspRenderer::tickAtFrameF(double frame) const noexcept { return engine_.tickAtFrameF(frame); }
+
+double SdspRenderer::secondsAtTick(std::int32_t tick) const noexcept { return engine_.secondsAtTick(tick); }
+
+double SdspRenderer::bpmAtTick(std::int32_t tick) const noexcept { return engine_.bpmAtTick(tick); }
+
 std::int32_t SdspRenderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
 
 std::size_t SdspRenderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }

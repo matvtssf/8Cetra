@@ -330,6 +330,12 @@ std::int32_t GcDspRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
   return engine_.tickAtFrame(frame);
 }
 
+double GcDspRenderer::tickAtFrameF(double frame) const noexcept { return engine_.tickAtFrameF(frame); }
+
+double GcDspRenderer::secondsAtTick(std::int32_t tick) const noexcept { return engine_.secondsAtTick(tick); }
+
+double GcDspRenderer::bpmAtTick(std::int32_t tick) const noexcept { return engine_.bpmAtTick(tick); }
+
 std::int32_t GcDspRenderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
 
 std::size_t GcDspRenderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }

@@ -45,6 +45,14 @@ std::int32_t SoftwareMixerRenderer::tickAtFrame(std::uint64_t frame) const noexc
   return engine_.tickAtFrame(frame);
 }
 
+double SoftwareMixerRenderer::tickAtFrameF(double frame) const noexcept { return engine_.tickAtFrameF(frame); }
+
+double SoftwareMixerRenderer::secondsAtTick(std::int32_t tick) const noexcept {
+  return engine_.secondsAtTick(tick);
+}
+
+double SoftwareMixerRenderer::bpmAtTick(std::int32_t tick) const noexcept { return engine_.bpmAtTick(tick); }
+
 std::int32_t SoftwareMixerRenderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
 
 std::size_t SoftwareMixerRenderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }

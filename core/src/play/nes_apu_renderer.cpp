@@ -257,6 +257,8 @@ bool NesApuRenderer::configureFromPlan(const HubSchedule& schedule, std::string*
   apu_.reset();
   writeRegister(0x4015, 0x0F);  // enable all four music channels
   writeRegister(0x4011, 0x00);  // the DMC's direct DAC starts at zero
+  apuEnabled_ = true;
+  mutedTracksApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   renderedFrames_ = 0;
   nextModulationFrame_ = 0;
   dcX1_ = 0.0;
@@ -273,6 +275,8 @@ void NesApuRenderer::reset() noexcept {
   apu_.reset();
   writeRegister(0x4015, 0x0F);
   writeRegister(0x4011, 0x00);
+  apuEnabled_ = true;
+  mutedTracksApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   renderedFrames_ = 0;
   nextModulationFrame_ = 0;
   dcX1_ = 0.0;
@@ -319,12 +323,17 @@ void NesApuRenderer::releaseAll() noexcept {
   writeRegister(0x4015, 0x00);  // length counters to zero: every voice stops
   writeRegister(0x4011, 0x00);  // and the DMC's DAC level drops, so the kick cannot be left high
   dmcArmed_ = false;
+  apuEnabled_ = false;
   for (Channel& channel : channels_) {
     channel.active = false;
   }
 }
 
 void NesApuRenderer::startNote(Channel& channel, const ScheduleNote& note) noexcept {
+  if (!apuEnabled_) {
+    writeRegister(0x4015, 0x0F);
+    apuEnabled_ = true;
+  }
   const double volLevel = std::clamp(channel.volumeLane.current, 0.0, 1.0);
   const double exprLevel =
       std::clamp(channel.expressionLane.current * channel.noiseExpressionScale, 0.0, 1.0);
@@ -560,9 +569,9 @@ std::uint64_t NesApuRenderer::frameAtTick(std::int32_t tick) const noexcept {
   return static_cast<std::uint64_t>(std::llround(frames));
 }
 
-double NesApuRenderer::exactTickAtFrame(std::uint64_t frame) const noexcept {
+double NesApuRenderer::tickAtFrameF(double frame) const noexcept {
+  if (frame <= 0.0) return 0.0;
   const double ppqn = std::max(1, schedule_.ticksPerQuarter);
-  const double target = static_cast<double>(frame);
   double frames = 0.0;
   std::int32_t tick = 0;
   double bpm = kDefaultBpm;
@@ -574,13 +583,35 @@ double NesApuRenderer::exactTickAtFrame(std::uint64_t frame) const noexcept {
         (point.bpm > 0.0 && point.tick > tick)
             ? static_cast<double>(point.tick - tick) * framesPerTick(bpm)
             : 0.0;
-    if (frames + segment > target) break;
+    if (frames + segment > frame) break;
     frames += segment;
     tick = std::max(tick, point.tick);
     if (point.bpm > 0.0) bpm = point.bpm;
   }
-  const double left = std::max(0.0, target - frames);
+  const double left = std::max(0.0, frame - frames);
   return static_cast<double>(tick) + left / framesPerTick(bpm);
+}
+
+double NesApuRenderer::secondsAtTick(std::int32_t tick) const noexcept {
+  if (tick <= 0) return 0.0;
+  const double ppqn = std::max(1, schedule_.ticksPerQuarter);
+  double seconds = 0.0;
+  std::int32_t cursor = 0;
+  double bpm = kDefaultBpm;
+  for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
+    if (point.tick > tick) break;
+    if (point.tick > cursor) {
+      seconds += static_cast<double>(point.tick - cursor) * 60.0 / (bpm * ppqn);
+      cursor = point.tick;
+    }
+    if (point.bpm > 0.0) bpm = point.bpm;
+  }
+  seconds += static_cast<double>(tick - cursor) * 60.0 / (bpm * ppqn);
+  return seconds;
+}
+
+double NesApuRenderer::exactTickAtFrame(std::uint64_t frame) const noexcept {
+  return tickAtFrameF(static_cast<double>(frame));
 }
 
 std::int32_t NesApuRenderer::tickAtFrame(std::uint64_t frame) const noexcept {
@@ -593,6 +624,16 @@ void NesApuRenderer::stepEventsAtCurrentFrame() noexcept {
   const std::uint64_t fNow = renderedFrames_;
   const double exactTick = exactTickAtFrame(fNow);
   const bool modDue = (fNow >= nextModulationFrame_);
+  const std::uint64_t muteMask = mutedTracks_.load(std::memory_order_relaxed);
+  if (muteMask != mutedTracksApplied_) {
+    for (Channel& channel : channels_) {
+      if (channel.active && channel.track >= 0 && channel.track < 64 &&
+          (muteMask & (std::uint64_t{1} << channel.track)) != 0) {
+        stopChannel(channel);
+      }
+    }
+    mutedTracksApplied_ = muteMask;
+  }
   if (dmcArmed_ && fNow >= dmcFallFrame_) {
     dmcArmed_ = false;
     // The core already dropped the level on the sample boundary; this is the driver's second `$4011` write in the trace.
@@ -683,8 +724,10 @@ void NesApuRenderer::stepEventsAtCurrentFrame() noexcept {
              frameAtTick(channel.slides[channel.nextSlide].tick) < noteFrame) {
         ++channel.nextSlide;
       }
+      const bool trackMuted = channel.track >= 0 && channel.track < 64 &&
+                              (mutedTracksApplied_ & (std::uint64_t{1} << channel.track)) != 0;
       if (channel.active) stopChannel(channel);  // one voice per channel: a new note preempts (counted as started)
-      startNote(channel, note);
+      if (!trackMuted) startNote(channel, note);
       ++channel.next;
       noteStarted = true;
     }

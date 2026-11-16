@@ -39,6 +39,7 @@
 #include "akseq/play/renderer.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -54,10 +55,16 @@ class NesApuRenderer final : public Renderer {
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
   void releaseAll() noexcept override;
-  void render(float* left, float* right, std::size_t frames) noexcept;
+  void setMutedTracks(std::uint64_t mask) noexcept override {
+    mutedTracks_.store(mask, std::memory_order_relaxed);
+  }
+  void render(float* left, float* right, std::size_t frames) noexcept override;
 
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
+  [[nodiscard]] double tickAtFrameF(double frame) const noexcept override;
+  [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept override;
+  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t lengthTicks() const noexcept override;
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept override;
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept override;
@@ -148,7 +155,6 @@ class NesApuRenderer final : public Renderer {
     int writtenPitchHi = -1;
   };
 
-  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;
   [[nodiscard]] double exactTickAtFrame(std::uint64_t frame) const noexcept;
   [[nodiscard]] bool assign(const HubSchedule& schedule, std::string* error);
   void startNote(Channel& channel, const ScheduleNote& note) noexcept;
@@ -178,6 +184,9 @@ class NesApuRenderer final : public Renderer {
   // rectangle is exact to the sample); this is only what the register trace reports.
   std::uint64_t dmcFallFrame_ = 0;
   bool dmcArmed_ = false;
+  bool apuEnabled_ = true;
+  std::atomic<std::uint64_t> mutedTracks_{0};
+  std::uint64_t mutedTracksApplied_ = 0;
   std::vector<std::string> report_;
 };
 

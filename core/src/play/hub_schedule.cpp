@@ -121,8 +121,8 @@ bool validateHubSchedule(const HubSchedule& schedule, std::string* error) {
   if (schedule.loop.kind != hub::HubLoopKind::None && schedule.loop.endTick < schedule.loop.startTick) {
     return fail("loop end precedes its start");
   }
-  for (std::size_t i = 1; i < schedule.tempoMap.size(); ++i) {
-    if (schedule.tempoMap[i].tick < schedule.tempoMap[i - 1].tick) {
+  for (std::size_t i = 0; i < schedule.tempoMap.size(); ++i) {
+    if (i > 0 && schedule.tempoMap[i].tick < schedule.tempoMap[i - 1].tick) {
       return fail("tempo points are out of tick order");
     }
     if (!finite(schedule.tempoMap[i].bpm) || schedule.tempoMap[i].bpm <= 0.0) {

@@ -56,9 +56,13 @@ class SoftwareMixerRenderer final : public Renderer {
   bool configureFromPlan(const HubSchedule& schedule, std::string* error) override;
   void reset() noexcept override;
   void releaseAll() noexcept override;
+  void setMutedTracks(std::uint64_t mask) noexcept override { engine_.setMutedTracks(mask); }
   void render(float* left, float* right, std::size_t frames) noexcept override;
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept override;
+  [[nodiscard]] double tickAtFrameF(double frame) const noexcept override;
+  [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept override;
+  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept override;
   [[nodiscard]] std::int32_t lengthTicks() const noexcept override;
   [[nodiscard]] std::size_t soundingVoiceCount() const noexcept override;
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept override;

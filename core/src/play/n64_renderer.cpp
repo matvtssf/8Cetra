@@ -203,6 +203,12 @@ std::uint64_t N64Renderer::frameAtTick(std::int32_t tick) const noexcept { retur
 
 std::int32_t N64Renderer::tickAtFrame(std::uint64_t frame) const noexcept { return engine_.tickAtFrame(frame); }
 
+double N64Renderer::tickAtFrameF(double frame) const noexcept { return engine_.tickAtFrameF(frame); }
+
+double N64Renderer::secondsAtTick(std::int32_t tick) const noexcept { return engine_.secondsAtTick(tick); }
+
+double N64Renderer::bpmAtTick(std::int32_t tick) const noexcept { return engine_.bpmAtTick(tick); }
+
 std::int32_t N64Renderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
 
 std::size_t N64Renderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }

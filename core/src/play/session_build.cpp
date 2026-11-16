@@ -44,6 +44,8 @@ SessionPlan buildSessionPlan(const SessionPlanRequest& request) {
   // stale native document. The report line names which source was used so a surface can say so.
   if (request.hubCarrier != nullptr) {
     out.source = "session hub carrier (HUB0 authoritative)";
+    out.echoPresent = request.hubCarrier->echo.has_value();
+    out.echoEnabled = request.hubCarrier->echo.has_value() && request.hubCarrier->echo->enabled;
     out.plan = scheduleFromHub(*request.hubCarrier);
   } else if (request.document != nullptr) {
     akseq::hub::DocumentProjectionOptions options;

@@ -1088,9 +1088,13 @@ void triggerMetronomeClick(int sound);
   // THE VU STRIP'S ENGINE-PATH STATE (docs/189 P3c-3 part 3): published from the render thread after each block,
   // so `voiceStatus`/`voiceLevel`/`soundingVoices` answer with the engine's own voices while it is the renderer.
   std::atomic<std::uint64_t> sdspSoundingMask_{0};
-  std::array<std::atomic<std::uint16_t>, 8> sdspVoiceLevels_{};
-  std::array<std::atomic<std::uint8_t>, 8> sdspVoiceTracks_{};
+  std::array<std::atomic<std::uint16_t>, 64> sdspVoiceLevels_{};
+  std::array<std::atomic<std::uint8_t>, 64> sdspVoiceTracks_{};
   std::atomic<bool> sdspLoopRequested_{true};
+  std::atomic<bool> sdspFollowSongLoops_{true};
+  std::int32_t sdspLoopStartTick_{0};
+  std::int32_t sdspLoopEndTick_{0};
+  std::atomic<bool> sdspFinished_{false};
   std::atomic<std::uint32_t> sdspDropped_{0};
   // THE RING-OUT TAIL (docs/189 P3c-3 part 4): pause/stop key off every engine voice and keep rendering the release
   // for kTailSeconds, exactly the window the Player path rings its reverb out for. A stop's rewind is deferred until
@@ -1098,6 +1102,7 @@ void triggerMetronomeClick(int sound);
   std::atomic<bool> sdspTailActive_{false};
   std::atomic<std::int64_t> sdspTailFramesLeft_{0};
   std::atomic<bool> sdspTailRewind_{false};
+  std::atomic<std::int32_t> sdspTailRewindTick_{-1};
   // ---- the audition slot -------------------------------------------------------------------------
   //
   // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,

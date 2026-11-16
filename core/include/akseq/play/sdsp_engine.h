@@ -186,6 +186,9 @@ class SdspEngine {
   // song restarts, exactly as the Player's own `finished()` does for the PlayStation path.
   [[nodiscard]] std::int32_t lengthTicks() const noexcept { return schedule_.lengthTicks; }
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
+  [[nodiscard]] double tickAtFrameF(double frame) const noexcept;
+  [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept;
+  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;
   // One voice slot's live state (render thread only; Playback publishes the atomic copy for the UI).
   [[nodiscard]] SdspVoiceView voiceView(std::size_t slot) const noexcept;
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return renderedFrames_; }

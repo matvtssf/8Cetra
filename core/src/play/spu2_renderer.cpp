@@ -100,6 +100,12 @@ std::uint64_t Spu2Renderer::frameAtTick(std::int32_t tick) const noexcept { retu
 
 std::int32_t Spu2Renderer::tickAtFrame(std::uint64_t frame) const noexcept { return engine_.tickAtFrame(frame); }
 
+double Spu2Renderer::tickAtFrameF(double frame) const noexcept { return engine_.tickAtFrameF(frame); }
+
+double Spu2Renderer::secondsAtTick(std::int32_t tick) const noexcept { return engine_.secondsAtTick(tick); }
+
+double Spu2Renderer::bpmAtTick(std::int32_t tick) const noexcept { return engine_.bpmAtTick(tick); }
+
 std::int32_t Spu2Renderer::lengthTicks() const noexcept { return engine_.lengthTicks(); }
 
 std::size_t Spu2Renderer::soundingVoiceCount() const noexcept { return engine_.soundingVoiceCount(); }

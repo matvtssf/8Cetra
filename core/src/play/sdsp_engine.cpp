@@ -169,27 +169,58 @@ std::optional<SdspSampleSource> sdspSampleFromAram(std::span<const std::uint8_t>
 
 std::uint64_t SdspEngine::frameAtTick(std::int32_t tick) const noexcept {
   if (tick <= 0) return 0;
-  const double ppqn = static_cast<double>(schedule_.ticksPerQuarter > 0 ? schedule_.ticksPerQuarter : 48);
   const double rate = static_cast<double>(config_.sampleRate);
-  const auto bpmAt = [&](std::int32_t t) {
-    double bpm = 120.0;
-    for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
-      if (point.tick > t) break;
-      if (point.bpm > 0.0) bpm = point.bpm;
-    }
-    return bpm;
-  };
-  double frames = 0.0;
+  return static_cast<std::uint64_t>(std::max(0.0, std::round(secondsAtTick(tick) * rate)));
+}
+
+double SdspEngine::secondsAtTick(std::int32_t tick) const noexcept {
+  if (tick <= 0) return 0.0;
+  const double ppqn = static_cast<double>(schedule_.ticksPerQuarter > 0 ? schedule_.ticksPerQuarter : 48);
+  double seconds = 0.0;
   std::int32_t at = 0;
-  double bpm = bpmAt(0);
+  double bpm = bpmAtTick(0);
   for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
     if (point.tick <= 0 || point.tick > tick) continue;
-    frames += (static_cast<double>(point.tick - at) * 60.0 / (bpm * ppqn)) * rate;
+    seconds += static_cast<double>(point.tick - at) * 60.0 / (bpm * ppqn);
     at = point.tick;
     if (point.bpm > 0.0) bpm = point.bpm;
   }
-  frames += (static_cast<double>(tick - at) * 60.0 / (bpm * ppqn)) * rate;
-  return static_cast<std::uint64_t>(std::max(0.0, std::round(frames)));
+  seconds += static_cast<double>(tick - at) * 60.0 / (bpm * ppqn);
+  return std::max(0.0, seconds);
+}
+
+double SdspEngine::bpmAtTick(std::int32_t tick) const noexcept {
+  double bpm = 120.0;
+  for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
+    if (point.tick > tick) break;
+    if (point.bpm > 0.0) bpm = point.bpm;
+  }
+  return bpm;
+}
+
+double SdspEngine::tickAtFrameF(double frame) const noexcept {
+  if (frame <= 0.0) return 0.0;
+  const double ppqn = static_cast<double>(schedule_.ticksPerQuarter > 0 ? schedule_.ticksPerQuarter : 48);
+  const double rate = static_cast<double>(config_.sampleRate > 0 ? config_.sampleRate : 44100u);
+  const auto framesPerTick = [&](double currentBpm) noexcept {
+    return rate * 60.0 / (currentBpm * ppqn);
+  };
+  double frames = 0.0;
+  std::int32_t tick = 0;
+  double bpm = bpmAtTick(0);
+  for (const hub::HubTempoPoint& point : schedule_.tempoMap) {
+    if (point.tick <= 0) continue;
+    const double segment =
+        point.tick > tick ? static_cast<double>(point.tick - tick) * framesPerTick(bpm) : 0.0;
+    if (frames + segment > frame) break;
+    frames += segment;
+    tick = point.tick;
+    if (point.bpm > 0.0) bpm = point.bpm;
+  }
+  const double left = std::max(0.0, frame - frames);
+  const double result = static_cast<double>(tick) + left / framesPerTick(bpm);
+  if (schedule_.lengthTicks > 0) return std::min(result, static_cast<double>(schedule_.lengthTicks));
+  return result;
 }
 
 std::int32_t SdspEngine::tickAtFrame(std::uint64_t frame) const noexcept {
@@ -629,6 +660,8 @@ void SdspEngine::reset() noexcept {
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
+  nextPitchSlide_ = 0;
+  std::fill(trackPitchDelta_.begin(), trackPitchDelta_.end(), 0.0);
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
