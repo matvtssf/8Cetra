@@ -232,6 +232,44 @@ OFF / EVOL 0 / EON 0x00" over a plan carrying echo ON with EDL 8, EFB 88, EVOL 0
 `echo|` line). The card now overlays `sessionHubScore_.echo` on the document's state, so it describes what sounds —
 screenshot-verified: "Delay Line Enabled ON / EDL 8 x 16 ms = 128 ms / Feedback 88 / Echo Volume 43 / Routing 0xFF".
 
+## 5b. Follow-up: the N-SPC vibrato, measured against the law already on record
+
+User report: *"one last n-spc thing - can you please remeasure the vibrato? ActRaiser 1 and some other N-SPC songs'
+vibrato are far too deep"* (`60a27d0e`).
+
+docs/132 §9.8.6 already records the measured law from three headless Mesen captures: peak-to-peak = **0.778 × depth**
+cents (constant across octaves), and the phase accumulator adds `rate` per **driver tick**, so f = rate × ticks/s / 256
+with ticks/s = the song's own tempo (bpm/60 × PPQN). The hub projection published `depth/64 semitones × 200` =
+**3.125 × depth** p-p — 4.02× the hardware — and a fixed `rate × 0.15` that assumes 38.4 ticks/s.
+
+| fixture | hardware (Mesen) | hub plan before | hub plan now |
+|---|---|---|---|
+| ActRaiser 1 "04 Fillmoa" `$E3 20 30 100` | 5.464 Hz, 75.6 c p-p | 4.50 Hz, 312.5 c | **5.49 Hz, 77.8 c** |
+| ActRaiser 1 "13 Satan" `$E3 36 13 120` | 5.464 Hz, 93.1 c | 5.07 Hz, 375.0 c | **5.65 Hz, 93.4 c** |
+| SMW "02 Title" `$DE 35 17-19 64` | 8.586 / 7.51 Hz, 46.4 c | 2.55–2.85 Hz, 200 c | **7.78–8.70 Hz, 49.8 c** |
+
+`HubVibrato::depthCents` is documented peak-to-peak and the engine swings ±depth/2, so the measured law goes in as
+stated. The nibble form (`depth ≥ 0xF0`) is a different dialect unit this round did not measure: it keeps its old
+reading and is named, so an unmeasured family is not silently rescaled. The report also used to claim "N vibrato depth
+point(s) NOT projected" while the plan carried vibrato — the effect-lane reader sees the same `$E3` commands as lane
+points, so the count described a gap the audio did not have; the Control-path vibrato is now reported as PROJECTED
+with the law named, and only genuinely dropped points are named as gaps.
+
+## 5c. Still open after this round
+
+* **SMRPG's echo on the ROM route.** The `.spc` route carries the snapshot's captured DSP echo block and the engine's
+  wet return matches spcplay (measured −11.24 dB vs −11.64 on 116, etc.). A synthesised cartridge image has no such
+  block: `buildSnescartSpcFromRom` writes only the DIR page and MVOL, so the Song Info card reads EDL 0 / EFB 0 /
+  EVOL 0 / EON 0x00 and the engine plays dry. The per-song echo parameters are the driver's SONG-START state, not
+  stream commands — no SMRPG stream in the corpus carries `$FC EchoConfig` (twelve checked; the decode handles it for
+  the songs that do use it). Closing this needs the per-song echo values embedded in the generated cart table (the
+  repo already generates committed tables from fixtures, so the mechanism exists) or a driver-init model.
+* **SMRPG drum rows on the ROM route.** The kit table is now correct (12 entries, same programs as the rip), but one
+  drum row's sample slice differs between the synthesised image and the rip: bank row 32 decodes **2808 bytes** in the
+  ROM image against the rip's **1125** (kit entry 6, program 53, DIR slot 20, start B3D3). That is a sample-slice
+  table defect in `tools/make_snescart_tables.py`'s data, not a projection law — the reported "couple of glitches in
+  its drum kit" is the class it belongs to, and it needs a table regeneration to fix.
+
 ## 6. Named open items
 
 * **PS1/NDS sessions** still run the Player on both routes, but the preview builds its `PlayerOptions` in
