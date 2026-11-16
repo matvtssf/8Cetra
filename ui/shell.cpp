@@ -5956,6 +5956,26 @@ void MainWindow::refreshSongPanel() {
   // N-SPC family the decoder applies the song's own $F5/$F6/$F7/$F8 to that state, so the card and
   // the playback describe the same echo.
   facts.snesEcho = seq_.snesEcho;
+  // AND WHEN THE CENTRAL FORMAT HAS A DIFFERENT ANSWER, THE PLAN IS THE ONE THAT SOUNDS (2026-11-15). The document's
+  // `Sequence::snesEcho` is the DECODE's copy and the plan's echo comes from the projection's own law; on Lufia II 101
+  // the two disagreed outright - the card read "Delay Line Enabled OFF / EVOL 0 / EON 0x00" over an engine whose plan
+  // carries enabled echo (EDL 4, EFB 104, EVOL 0.165, routing 0x5C, measured in `engine_ab`'s `echo|` line). The user
+  // reads this card to answer "is the echo on?", so it must describe the echo that plays, not the one the decoder
+  // happened to copy. Every other S-DSP family already agrees (their projection reads the same registers), so this is
+  // a no-op there; it is the Lufia family's ARAM-shadow law that diverges from the decode's copy.
+  if (sessionHubScore_.echo.has_value()) {
+    const akseq::hub::HubEchoState& planEcho = *sessionHubScore_.echo;
+    facts.snesEcho.present = true;
+    facts.snesEcho.enabled = planEcho.enabled;
+    facts.snesEcho.delay = static_cast<std::uint8_t>(planEcho.delayUnits16Ms & 0x0F);
+    facts.snesEcho.feedback = static_cast<std::uint8_t>(planEcho.feedbackSigned & 0xFF);
+    facts.snesEcho.volume =
+        static_cast<std::uint8_t>(std::lround(std::clamp(planEcho.volume, 0.0, 1.0) * 127.0));
+    for (std::size_t tap = 0; tap < planEcho.fir.size() && tap < facts.snesEcho.fir.size(); ++tap) {
+      facts.snesEcho.fir[tap] = static_cast<std::uint8_t>(planEcho.fir[tap] & 0xFF);
+    }
+    facts.snesEcho.routingMask = planEcho.routingMask;
+  }
   // THE N64 REVERB, IN THE ENGINE'S OWN NUMBERS (user, 2026-11-12: the card said "reverb delay line -" and
   // "delay line buffer size -", "not very informative"). WHERE THE DATA LIVES, measured (docs/187):
   //   * the SONG STREAM carries the per-channel wet send (SM64 `chan_setreverb`, 0xD4; Zelda64 `reverb`,
