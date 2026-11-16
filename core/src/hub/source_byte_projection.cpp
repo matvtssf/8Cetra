@@ -223,12 +223,18 @@ bool resolveBankRow(const play::AkaoBank* bank, int program, std::size_t* row) n
 // index a hit names), kept because a bank may carry it without the key. The FIRST match wins.
 bool findPercussionRow(const play::AkaoBank* bank, int drumKey, int drumIndex, std::size_t* row) noexcept {
   if (bank == nullptr || row == nullptr) return false;
-  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
-    const play::AkaoArticulation& articulation = bank->articulations[i];
-    if (articulation.percussionIndex < 0) continue;
-    if (articulation.drumUnityKey == drumKey) {
-      *row = i;
-      return true;
+  // THE KEY MATCH IS THE PRIMARY ONE AND IT MUST NOT REQUIRE `percussionIndex` (2026-11-16, the user's "the snare
+  // is too short"). N-SPC's kit rows carry `drumUnityKey` (48/36 + slot) and NO percussionIndex - that field is the
+  // SUZUKI kit alias's index - so the old `percussionIndex < 0 -> continue` guard skipped every N-SPC drum row.
+  // SMW's percussion then fell back to the track's melodic row and every hit took ITS envelope: the plan carried 24
+  // identical lanes of 24 ms decay / 13% sustain / 12 ms release, and the rendered hits died in 25..45 ms where the
+  // hardware's ring 245..330 ms (spcplay, SMW 08 percussion track solo).
+  if (drumKey >= 0) {
+    for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+      if (bank->articulations[i].drumUnityKey == drumKey) {
+        *row = i;
+        return true;
+      }
     }
   }
   if (drumIndex < 0) return false;
@@ -650,11 +656,18 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           if (driver == SourceDriver::NinSnes && mn == "PitchSlide" && event.operandBytes >= 3) {
             const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
             const std::int32_t len = std::max<std::int32_t>(1, static_cast<std::int32_t>(event.raw[1]));
-            const int targetNote = 24 + (static_cast<int>(event.raw[2] - 0x80) & 0x7F);
-            const double endPitch = static_cast<double>(targetNote) + tuningSemitones;
+            // OPERAND 2 IS AN ABSOLUTE TARGET NOTE ON BOTH DIALECTS (docs/132 §9.8.3 and the bridge's measured
+            // law, core/src/codec/snes/ninspc_to_akao.cpp: `bend.targetKey = raw[2] - 0x80`; VGMTrans's
+            // `applyEarlierSeqDialect` maps the Earlier `$DD` slot onto the same Standard `$F9` handler, and this
+            // decoder does the same - both push `PitchSlide` with the same three operands). The old line read it
+            // as `24 + ((raw[2] - 0x80) & 0x7F)`, i.e. an absolute note PLUS two octaves: every bend in every
+            // Standard N-SPC song (ActRaiser, SMW) planned a target 24 semitones too high, and the sign mask hid
+            // negative targets. `resolveBasePitchAt(event.tick)` is the note the bend starts FROM (the driver
+            // glides the voice that is already sounding; the `delay` only moves when the glide begins).
             const double basePitch = resolveBasePitchAt(event.tick + delay);
-            if (std::abs(endPitch - basePitch) > 1e-6) {
-              track.slides.push_back(HubPitchSlide{event.tick + delay, len, endPitch});
+            const double targetPitch = static_cast<double>(static_cast<int>(event.raw[2]) - 0x80) + tuningSemitones;
+            if (std::abs(targetPitch - basePitch) > 1e-6) {
+              track.slides.push_back(HubPitchSlide{event.tick + delay, len, targetPitch});
             }
             break;
           }
