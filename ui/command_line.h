@@ -43,6 +43,11 @@ struct CommandLineOptions {
   QCommandLineOption dividersOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesImportOption{QStringLiteral("uninitialised")};
   QCommandLineOption songListPreviewOption{QStringLiteral("uninitialised")};
+  // THE SNES PREVIEW == SEQUENCER CHECK (2026-11-15, the user's "they should be exactly the same"): opens each SNES
+  // fixture as a session, drives the SHIPPED Songs-tab preview for its row, and requires the two engines to agree on
+  // the plan, the sample join, the tempo and the echo state. Shipped as a flag as well as a ctest gate so the
+  // PACKAGED binary can prove the property the user hears (AGENTS.md §5: verify the binary the user runs).
+  QCommandLineOption snesParityOption{QStringLiteral("uninitialised")};
   // THE NINTENDO 64 ROUTE (docs/165-170, 2026-11-09): the loader-built set image is the product's open path,
   // so it gets the same headless entry point every other family has — the source path (a ROM, an extracted
   // set directory, or an N64S set image), the member index, and the open-route self-test that drives the

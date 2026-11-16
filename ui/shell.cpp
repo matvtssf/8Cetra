@@ -15502,15 +15502,18 @@ bool MainWindow::startPreviewPlanRenderer(
     previewRendererRefusal_ = std::move(reason);
     return false;
   };
-  akseq::hub::DocumentProjectionOptions hubOptions;
-  hubOptions.sourceDriver = sourceDriverId;
-  hubOptions.nativeAnchor = true;
-  const akseq::hub::DocumentProjectionResult projection =
-      akseq::hub::projectDocument(sequence, bank.get(), hubOptions);
-  if (!projection.projected) return refuse("plan not projected: " + projection.reason);
-  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
+  // THE ONE PLAN BUILD (2026-11-15, `play::buildSessionPlan`): the preview's non-S-DSP engines (N64 RSP, NES APU,
+  // software mixer, PS2 SPU2) took the same document -> hub -> schedule -> validate steps as `Playback::buildSdspEngine`
+  // and `startSdspPreviewEngine`, hand-written a fourth time. They now ask the same function, so the plan a preview
+  // renders is the plan the session renders for every engine, not only the S-DSP one.
+  akseq::play::SessionPlanRequest planRequest;
+  planRequest.document = &sequence;
+  planRequest.bank = bank.get();
+  planRequest.sourceDriverId = sourceDriverId;
+  akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planRequest);
+  if (!planned.refusal.empty()) return refuse(planned.refusal);
+  const akseq::play::HubSchedule& plan = planned.plan;
   std::string error;
-  if (!akseq::play::validateHubSchedule(plan, &error)) return refuse("plan invalid: " + error);
   std::unique_ptr<akseq::play::Renderer> renderer = makeRenderer(&error);
   if (renderer == nullptr) return refuse("renderer not built: " + error);
   if (!renderer->configureFromPlan(plan, &error)) return refuse("engine refused the plan: " + error);

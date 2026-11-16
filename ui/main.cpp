@@ -1005,6 +1005,49 @@ int main(int argc, char** argv) {
     });
   }
 
+  // PREVIEW == SEQUENCER, IN THE SHIPPED BINARY (2026-11-15, the user's "they should be exactly the same except one is
+  // in its own sandbox"). The same measurement `gate_song_info` section [P] makes, exposed here so the PACKAGED exe
+  // can prove the property on the binary the user actually runs (AGENTS.md §5). Fixture-gated: no fixture at all is a
+  // clean SKIP (exit 3), like every other fixture-dependent check.
+  if (parser.isSet(opts.snesParityOption)) {
+    QTimer::singleShot(900, &window, [&window, &app, &quitCleanly]() {
+      const std::pair<const char*, const char*> cases[] = {
+          {"ff4", "FF4SNES/01 The Prelude.spc"},
+          {"ff5", "FF5SNES/101 Ahead on our Way.spc"},
+          {"ff6", "FF6SNES/101a Opening Theme (part 1).spc"},
+          {"ct", "CTSNES/101 Presentiment.spc"},
+          {"rd", "RDSNES/01 Summer Day.spc"},
+          {"sd2", "SD2SNES/01 Fear of the Heavens.spc"},
+          {"sd3", "SD3SNES/101 Not Awaken.spc"},
+          {"smrpg", "SMRPGSNES/116 Invincible Star.spc"},
+          {"lufia1", "Lufia1SNES/01 Departure.spc"},
+          {"lufia2", "Lufia2SNES/101 Time of Judgement.spc"},
+      };
+      std::vector<std::string> fixtures;
+      for (const auto& [family, path] : cases) {
+        std::error_code existsError;
+        if (std::filesystem::exists(path, existsError)) {
+          fixtures.push_back(path);
+        } else {
+          std::printf("snes-preview-parity %s: SKIP (no fixture at %s)\n", family, path);
+        }
+      }
+      if (fixtures.empty()) {
+        std::printf("snes-preview-parity: SKIP (no SNES fixture on this machine)\n");
+        std::fflush(stdout);
+        quitCleanly(3);
+        return;
+      }
+      bool ok = true;
+      for (const std::string& line : window.snesPreviewParityForCheck(fixtures)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("snes-preview-parity %s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
   // THE SONG LIST'S PREVIEW FOR EVERY DRIVER FAMILY. One function serves the sidebar and the Open
   // modal, so this drives it directly; each line names its driver and the measured audio peak, and any
   // FAIL makes the exit code non-zero. Delayed like the other checks so the window, the bank parse and

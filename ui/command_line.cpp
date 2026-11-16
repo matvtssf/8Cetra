@@ -237,6 +237,16 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Preview a song from the FF7, FF8 and FF9 fixture folders through the song list's "
                      "own preview, print the measured audio peak and render rate, then exit."));
   parser.addOption(opts.songListPreviewOption);
+  // PREVIEW == SEQUENCER, IN THE SHIPPED BINARY (2026-11-15, the user's "they should be exactly the same except one is
+  // in its own sandbox"). The same measurement as `gate_song_info` section [P]: open each SNES fixture as a session,
+  // read the session engine's build summary, drive the Songs-tab preview for that row, and require the plan note
+  // count, the resolved-sample count, the DIR row count, the tempo and the echo state to agree while the preview
+  // renders audio. Exit 3 (ctest SKIP) when no fixture is present, like every fixture-dependent check.
+  opts.snesParityOption = QCommandLineOption(
+      QStringLiteral("selftest-snes-preview-parity"),
+      QStringLiteral("Open each SNES fixture as a session, preview the same row through the Song List's own path, "
+                     "and require the two to agree on plan, samples, tempo and echo; then exit."));
+  parser.addOption(opts.snesParityOption);
   // THE PLAYSTATION NON-AKAO IMPORT, opened the way a Song List click opens it (2026-10-20, docs/100-105).
   // It checks the session state the import has to establish, not just that the decoder returns a sequence:
   // the source driver id, a non-empty model, the song's own sample bank, and the default output target
