@@ -270,6 +270,35 @@ with the law named, and only genuinely dropped points are named as gaps.
   table defect in `tools/make_snescart_tables.py`'s data, not a projection law — the reported "couple of glitches in
   its drum kit" is the class it belongs to, and it needs a table regeneration to fix.
 
+## 5d. The ROM route's echo, measured from the running game (and the kit slice behind "a couple of glitches")
+
+The user's correction was right: **the cartridge has the echo state, and it was our synthesised image that dropped it.**
+Measured with the Mesen 2 MCP on the *running* game (headless, the trusted fork), while the SMRPG title theme played:
+
+```
+EDL = 4   EFB = 106   EVOL = 9   FLG = 0x00 (echo write ENABLED)   MVOL = 64/64   EON = 0x70/0x74/0x71/... per voice
+```
+
+Identical to the same song's `.spc` capture, and the driver keeps those values in **zero page `$64..$66` = `04 6A 09`**.
+`buildSnescartSpcFromRom` wrote only the DIR page and MVOL 0x7F, so the ROM route planned an all-zero echo block and
+played dry. The fix moves those values into the generated tables: `tools/make_snescart_tables.py` now captures each
+song's EDL/EFB/EVOL/EON/FLG/FIR **and MVOL** from its own snapshot, `SnescartRomSongRow` carries them, and the synthesis
+writes them into the DSP block. Verified on the shipped route by screenshot: SMRPG song 0's DSP ECHO card reads
+"4 × 16 ms = 64 ms, Delay Line Enabled ON, EDL 4, EFB 106, EVOL 9, EON 0x31, FIR Flat" (all zeros before).
+
+**The drum-kit glitch had a second cause, in the same table.** The generator's BRR walk cannot terminate SMRPG 101's
+slot 20 (start `$B3D3`; a block header > 12 mid-stream), so the slot was recorded EMPTY, the synthesis wrote nothing,
+and the DIR entry still pointed there — the engine decoded zeros past the sample (2808 bytes against the rip's 1125),
+which is what played as a broken kit piece. Samples are contiguous in ARAM, so the next slot's start bounds the slice;
+the generator now falls back to that gap when the walk refuses. Verified: bank row 32 reads `bytes=1125 loop=0` from the
+ROM image, identical to the rip.
+
+**Sound effects no longer loop.** The user: "gemini stupidly thought sound effects should be looping when they should
+not be." Both switches go off after any effect loads (`applySoundEffectPlaybackPolicy`, called by the NES/N64/SNES
+effect openers): the transport's loop toggle (the engine path wraps only while `sdspLoopRequested_` is on) and the
+Markers tab's "follow the song's own loop jumps" policy (the Player path's `loopEnabled_`). The marks stay visible;
+playback never wraps at them. Songs are untouched.
+
 ## 6. Named open items
 
 * **PS1/NDS sessions** still run the Player on both routes, but the preview builds its `PlayerOptions` in

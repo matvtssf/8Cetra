@@ -46,7 +46,13 @@ now plans 0.778 x depth at rate x ticks/s / 256 - ActRaiser 04 Fillmoa 312.5 -> 
 the hardware's 75.6 c / 5.464 Hz, Satan 93.4 c vs 93.1, SMW Title 49.8 c vs 46.4. Named and still open: the SMRPG ROM
 route has no echo block (the per-song echo is the driver's song-start state; no corpus stream carries `$FC
 EchoConfig`), and one drum row's sample slice differs between the synthesised image and the rip (cart-table data,
-row 32: 2808 vs 1125 bytes) - the class behind "a couple of glitches in its drum kit".
+row 32: 2808 vs 1125 bytes) - the class behind "a couple of glitches in its drum kit". **FIXED (`0fbaac83`):**
+measured from the RUNNING game with the Mesen 2 MCP (title theme: EDL 4 / EFB 106 / EVOL 9 / FLG 0 enabled /
+MVOL 64-64, and the driver holds it at zero page $64..$66), the generated cart tables now carry each song's echo and
+MVOL and the synthesis writes them into its DSP block - the ROM route's card reads "4 x 16 ms, ON, EDL 4, EFB 106,
+EVOL 9, EON 0x31, FIR Flat" and the plan reports echo present (was all zeros). The kit slice is gap-bounded when the
+BRR walk refuses (row 32: 1125 bytes, was 2808). Sound effects now play once (both loop switches off after any
+effect load).
 
 **2026-11-13 23:40 (FF4 GAIN IS PER INSTRUMENT — readout shipped, per-note tab rejected):** the answer to the
 user's "can we get a gain tab and controls for it" is that FF4's GAIN rate is FIXED PER-INSTRUMENT calibration
