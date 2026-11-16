@@ -161,7 +161,13 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
     sample.encoding = "brr";
     sample.sampleRate = 32000;
     sample.rootKey = articulation.unityKey + rateShift.semitones;
-    sample.tuneCents = articulation.fineTuneCents - rateShift.cents;
+    // THE LOOP-GRID CORRECTION COMES OUT TOO (measured 2026-11-15, the SMRPG oracle A/B). `fineTuneCents`
+    // folds the PSX transcode's loop-stretch compensation on top of the stored-rate shift; the engine
+    // sounds the ORIGINAL BRR, whose loop is the hardware's own and never stretched, so a correction that
+    // made the resampled row loop cleanly detuned the native row by exactly its own value (Flower Garden
+    // 103's lead row carried +417.7c for its 44100 Hz store and played +417c sharp).
+    sample.tuneCents =
+        articulation.fineTuneCents - rateShift.cents - articulation.loopPitchCorrectionCents;
     sample.encodedBytes = articulation.sourceBrrBytes;  // the recorded source size, or 0 = unknown
     const std::uint32_t loopOffset =
         articulation.spuLoop >= bank->spuDest ? articulation.spuLoop - bank->spuDest : 0;

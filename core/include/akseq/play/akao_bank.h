@@ -168,6 +168,17 @@ struct AkaoArticulation {
   // player: the register already carries the correction.
   std::uint32_t storedRateHz = 44100;
   std::uint8_t sourceVolume = 127;  // per-program/drum table volume (Suzuki $DE/$FE; 127 = unity)
+  // THE LOOP-GRID PITCH CORRECTION THAT IS FOLDED INTO `fineTuneCents`, CARRIED SEPARATELY (measured
+  // 2026-11-15, the SMRPG oracle A/B). The PSX-ADPCM transcode stretches a looped BRR row so its loop
+  // lands on the ADPCM block grid; the stretch detunes the stored sample and the builders fold the
+  // compensating cents into `fineTuneCents` -- correct for any consumer that sounds the TRANSCODED
+  // sample (the Player's 44100-unity register, the IT/PSX exports). The native S-DSP engine instead
+  // sounds the ORIGINAL BRR from the snapshot's ARAM, whose loop is the hardware's own and needs no
+  // compensation, so the hub projections strip this field's cents along with the stored-rate shift.
+  // Flower Garden 103's lead row: fine 185 -> +72c of table law plus a +417.7c correction folded for
+  // its 44100 Hz store; the engine played +417c sharp until this field let the projection tell the
+  // two facts apart. 0 on rows whose transcode needed no stretch.
+  int loopPitchCorrectionCents = 0;
 };
 
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, as the reference

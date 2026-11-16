@@ -743,7 +743,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       if (articulation.sourceBrrBytes > 0) {
         sample.sampleRate = 32000;
         sample.rootKey = articulation.unityKey + rateShift.semitones;
-        sample.tuneCents = articulation.fineTuneCents - rateShift.cents;
+        // The loop-grid correction rides `fineTuneCents` for the Player's transcode law; the engine's
+        // native-BRR law strips it along with the rate shift (the SMRPG measurement, 2026-11-15).
+        sample.tuneCents =
+            articulation.fineTuneCents - rateShift.cents - articulation.loopPitchCorrectionCents;
       } else {
         sample.sampleRate = articulationSampleRate(articulation, profile);
         sample.rootKey = articulation.unityKey;

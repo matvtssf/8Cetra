@@ -231,7 +231,14 @@ akseq::play::AkaoBank makeBank() {
   strings.sourceBrrBytes = 288;  // a BRR row from the snapshot: 16-byte blocks + header
   akseq::play::AkaoArticulation horn;
   horn.unityKey = 57;
-  horn.fineTuneCents = -2;
+  // THE LOOP-GRID CORRECTION PIN (measured 2026-11-15, the SMRPG oracle A/B). The builders fold the PSX
+  // transcode's loop-stretch compensation into `fineTuneCents` for the Player's transcode law; the native
+  // S-DSP engine sounds the ORIGINAL BRR and must NOT consume it - Flower Garden 103's lead row carried a
+  // +417.7c correction for its 44100 Hz store and played +417c sharp until the projection stripped it. This
+  // row mirrors that fold shape: fine -2 plus a folded +418 correction at a 44100 store (zero rate shift, so
+  // the assertion isolates the correction term alone). The projection must read -2, not 416.
+  horn.fineTuneCents = -2 + 418;
+  horn.loopPitchCorrectionCents = 418;
   horn.spuLoop = 0x2010;
   horn.sourceBrrBytes = 144;
   bank.articulations = {strings, horn};
@@ -394,6 +401,9 @@ int main() {
   check(score.samples[0].rootKey == 60 && score.samples[0].tuneCents == 3 &&
             score.samples[0].encodedBytes == 288,
         "bank: unity key, fine tune and the recorded source BRR size are carried");
+  check(score.samples[1].tuneCents == -2,
+        "bank: the transcode's folded loop-grid correction is stripped from the engine's cents "
+        "(a correction that keeps the RESAMPLED row's loop on grid must not detune the native row)");
   const std::string report = reportText(projection.report);
   check(report.find("NOT projected") != std::string::npos &&
             report.find("vibrato depth point") != std::string::npos,

@@ -207,6 +207,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [145](145-flat-knobs-svg-icons-and-maestro-background.md) / [147](147-lfo-scope-performance-and-thinned-measure-numbers.md) / [151](151-sidebar-view-icons-and-white-active-tab.md) | Flat knobs + SVG icons; LFO scope paint perf; sidebar view icons |
 | [179](179-lufia-snes-audio-drivers.md) | Lufia 1 (`SFC`) & Lufia II (`S2C`) SNES audio drivers — triangulated command-set research |
 | [201](201-psx-disc-stream-detection.md) | PlayStation disc stream detection: any disc's AKAO V1_0/V3.x, Sony SEQ+VAB and SNTp streams, the FF7 LZSS carrier fix, `--disc-streams` (2026-11-15) |
+| [202](202-smrpg-loop-correction-pitch.md) | The 2026-11-15 SMRPG post-hub round: the PSX transcode's loop-grid pitch correction rode `fineTuneCents` into the native-BRR engine (Flower Garden lead +417c sharp; now a separate `AkaoArticulation::loopPitchCorrectionCents` the BRR projections strip, Player law untouched), plateau-verified 22/22..51/51 ≤ 30c per channel, and the drum-kit answer: 100% hit routing corpus-wide, hit-spectra r≈1.000 vs spcplay, the absent kit samples are the snapshot data limit the oracle shares |
 
 ## Unnumbered
 | Doc | What it is |

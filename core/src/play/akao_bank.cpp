@@ -2354,6 +2354,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     const RateTuningShift articulationShift = rateTuningShift(storedRate);
     articulation.unityKey = row.unityKey - articulationShift.semitones;
     articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents + articulationShift.cents;
+    articulation.loopPitchCorrectionCents = row.loopPitchCorrectionCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     articulation.sourceBrrBytes = static_cast<std::uint32_t>(row.brrBytes);
     // THE CARTRIDGE LOCATION OF THOSE BYTES, for the cross-SNES SPC export (see the field's comment in

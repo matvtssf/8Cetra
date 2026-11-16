@@ -1269,6 +1269,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     const RateTuningShift shift = rateTuningShift(storedRate);
     art.unityKey = 72 - shift.semitones;
     art.fineTuneCents = shift.cents + loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = loopPitchCorrectionCents;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     if (isLooped) {
       ++loopedRows;
@@ -2570,6 +2571,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
       ++untuned;
     }
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     if (isLooped) {
       ++loopedRows;
@@ -2768,6 +2770,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
       art.unityKey = 72 - shift.semitones;
       art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+      art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
       art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
       bank.articulations.push_back(art);
       // THE NAME BY CONTENT HASH, and a "library" placeholder carrying the ROM offset when the manifest has
@@ -3049,6 +3052,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     fineTuneCents += shift.cents + transcoded.loopPitchCorrectionCents;
     articulation.unityKey = unityKey;
     articulation.fineTuneCents = fineTuneCents;
+    articulation.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     if (tuningByte != 0x00) ++tunedRows;
     bank.articulations.push_back(articulation);
@@ -3494,6 +3498,7 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       art.unityKey = 72 - shift.semitones;
       art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
     }
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     bank.articulationNames.push_back(sampleName(bank.articulations.size()));
     bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size());
@@ -3556,6 +3561,7 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
         copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
         copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
       }
+      copyArt.loopPitchCorrectionCents = copyTranscoded.loopPitchCorrectionCents;
       copyArt.storedRateHz = static_cast<std::uint32_t>(std::lround(copyTranscoded.storedRateHz));
       copyArt.octaveCopyOf = static_cast<std::int16_t>(baseArtIndex);
       copyArt.octaveShift = static_cast<std::uint8_t>(octave);
@@ -3990,6 +3996,7 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       art.unityKey = (naturalKey >= 0 ? naturalKey : rootKey) - shift.semitones;
       art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
     }
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     ++tunedRows;
     // THE INSTRUMENT THIS ROW IS (docs/150): without it the Instruments tab has no grouping to read and
     // no `programMap` to walk, so it listed nothing. `naturalKey >= 0` is exactly "this is a percussion
@@ -4325,6 +4332,7 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
     art.unityKey = row.rootKey - shift.semitones;
     art.fineTuneCents = row.fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     art.percussionIndex = static_cast<std::int16_t>(row.percussionIndex);
     art.percussionPan = row.percussionPan;
     art.sourceVolume = static_cast<std::uint8_t>(std::clamp(row.volume, 0, 127));
@@ -4633,6 +4641,7 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
         static_cast<int>(std::lround((totalSt - static_cast<double>(totalInt)) * 100.0));
     art.unityKey = std::clamp(referenceKey - totalInt, 0, 127);
     art.fineTuneCents = totalCents + transcoded.loopPitchCorrectionCents;
+    art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     art.percussionIndex = static_cast<std::int16_t>(percIndex);
     art.percussionPan = static_cast<std::int16_t>(percPan);
 
