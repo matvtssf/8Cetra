@@ -344,6 +344,10 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
     }
   }
 
+  // Per-track $FB..$FC 00 regions, indexed by track id, recorded by the walk below (-1 = never loops).
+  std::array<std::pair<std::int32_t, std::int32_t>, 8> trackLoops{};
+  trackLoops.fill({-1, -1});
+
   for (int tr = 0; tr < 8; ++tr) {
     if (song.trackEntryBytes[tr] == 0xFF) continue;
     seq.trackBits |= (1ull << tr);
@@ -388,6 +392,10 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
     std::uint8_t prevGate = 24;
     std::uint8_t prevVel = 0x7F;
     bool trackHalted = false;
+    // THE TRACK'S OWN $FB..$FC 00 REGION, recorded when the infinite loop halts the walk (below). The driver
+    // repeats this section forever; the decode expands it to the song's length after all tracks have walked.
+    std::int32_t trackLoopStart = -1;
+    std::int32_t trackLoopEnd = -1;
 
     struct LoopFrame {
       std::size_t secIdx = 0;
@@ -443,6 +451,12 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
           ev.opcode = static_cast<std::uint8_t>(0x80 | note);
           ev.key = note;
           ev.duration = prevDur;
+          // THE SHORT NOTE REUSES `prevDur, prevGate, prevVel` ($1A32: the handler reads $0268/$0270 and leaves
+          // $0248 = the velocity cell untouched). The projection needs all three on the event (the gate is the
+          // KOFF length and the velocity is the per-note level), so the reused state is materialised in `raw`
+          // exactly as a long note stores it.
+          ev.operandBytes = 3;
+          ev.raw = {prevDur, prevGate, prevVel};
           if (prevGate == 0) {
             ev.category = akao::Category::Rest;
             ev.mnemonic = "short_rest";
@@ -619,6 +633,10 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
                     song.loopStartTick = loopStack[loopSp - 1].tick;
                   }
                   song.loopEndTick = std::max(song.loopEndTick, tick);
+                  if (trackLoopStart < 0) {
+                    trackLoopStart = loopStack[loopSp - 1].tick;
+                    trackLoopEnd = tick;
+                  }
                 }
                 trackHalted = true;
                 track.reachedEnd = true;
@@ -677,6 +695,52 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
       }
     }
     track.endTick = tick;
+    if (trackLoopStart >= 0 && trackLoopEnd > trackLoopStart) {
+      trackLoops[static_cast<std::size_t>(tr)] = {trackLoopStart, trackLoopEnd};
+    }
+  }
+
+  // THE INFINITE LOOP EXPANDS TO THE SONG'S LENGTH (measured 2026-11-15, the 101 Time of Judgement solo A/B):
+  // the driver repeats a track's $FB..$FC 00 section forever, but the walk halted at the FC, so every track
+  // whose sections ended early went SILENT for the rest of the pass — in the mix the missing tracks read as
+  // level defects, and soloed they cut off mid-song (track 3 died at 8 s of a 54 s plan). The song's length is
+  // the longest track's halt tick; each looping track repeats its region until it reaches that length, capped
+  // by the pass guard and the per-track event limit the same way the N-SPC unroll is (loop markers excluded:
+  // the copies carry the region's controls, so the state the section sets re-applies every pass).
+  std::int32_t songLength = 0;
+  for (const auto& t : seq.tracks) songLength = std::max(songLength, t.endTick);
+  for (std::size_t trackIndex = 0; trackIndex < seq.tracks.size(); ++trackIndex) {
+    const auto [loopStart, loopEnd] = trackLoops[trackIndex];
+    if (loopStart < 0 || loopEnd <= loopStart) continue;
+    auto& track = seq.tracks[trackIndex];
+    const std::int32_t loopLen = loopEnd - loopStart;
+    // The region is a contiguous span (the walk emits events in tick order); snapshot its index range so the
+    // copies can append without invalidating the source iteration.
+    std::size_t regionFirst = track.events.size();
+    std::size_t regionLast = track.events.size();
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      if (track.events[i].tick < loopStart) continue;
+      if (track.events[i].tick >= loopEnd) break;
+      if (regionFirst == track.events.size()) regionFirst = i;
+      regionLast = i + 1;
+    }
+    int passes = 0;
+    while (track.endTick < songLength && passes < 256 &&
+           track.events.size() < static_cast<std::size_t>(akao::kMaxEventsPerTrack)) {
+      const std::int32_t shift = loopLen * (passes + 1);
+      const std::size_t before = track.events.size();
+      for (std::size_t i = regionFirst; i < regionLast; ++i) {
+        if (track.events.size() >= static_cast<std::size_t>(akao::kMaxEventsPerTrack)) break;
+        const akao::Event& ev = track.events[i];
+        if (ev.category == akao::Category::Loop) continue;  // the $FB/$FC markers do not repeat
+        akao::Event copy = ev;
+        copy.tick = ev.tick + shift;
+        track.events.push_back(std::move(copy));
+      }
+      if (track.events.size() == before) break;  // an empty region cannot advance
+      track.endTick += loopLen;
+      ++passes;
+    }
   }
 
   return result;

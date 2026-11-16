@@ -99,6 +99,25 @@ void sdspPanGains(double rawPan, std::string_view sourceDriver, double* leftOut,
     *rightOut = std::clamp(1.0 + pan, 0.0, 1.0);
     return;
   }
+  if (sourceDriver == "lufia" || sourceDriver == "lufia1" || sourceDriver == "lufia2") {
+    // THE NEVERLAND PAN LAW (L2 measured on l2_pan: pan byte 0x00 = hard LEFT (71/-180 dB), 0x40 = BOTH SIDES
+    // FULL (74/74), 0x7F = hard RIGHT with about -30 dB of leakage on the opposite side). The driver computes
+    // the opposite-side attenuation in $1E6A as (side*256)/63 with the low byte of a DIV stored - which is
+    // $FF (full) only while 0x3F <= byte <= 0x41 and near-zero (0..62) everywhere else, so the audible law is
+    // three positions with a three-step centre band, not a linear ramp. Hub pan 0 = byte 0x40, and one hub
+    // unit = 0x40 bytes, so the centre band is |pan| <= 1/64 (0.0156); model the leakage as silent.
+    if (std::abs(pan) <= 0.02) {
+      *leftOut = 1.0;
+      *rightOut = 1.0;
+    } else if (pan < 0.0) {
+      *leftOut = 1.0;
+      *rightOut = 0.0;
+    } else {
+      *leftOut = 0.0;
+      *rightOut = 1.0;
+    }
+    return;
+  }
   if (sourceDriver == "ff4" || sourceDriver == "ff5") {
     // FF4/FF5 S-DSP divide (vol * pan) an extra time, halving VxL+VxR relative to Expr.
     *leftOut = 0.25 * (1.0 - pan);
