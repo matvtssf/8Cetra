@@ -1234,14 +1234,11 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   const RowParts parts = rowPartsFor(trackRow);
 
   // A PRESS TO THE RIGHT OF THE CONTROLS IS A SEEK. The lane's empty area is the most natural place to click, and
-  // it was previously inert: it fell through to nothing because it holds no control and no region.
-  if (pos.x() >= labelWidth_ && !parts.row.contains(pos)) {
+  // it was previously inert because `parts.row` spans the whole row width including the label column.
+  if (pos.x() >= labelWidth_) {
     draggingSeek_ = true;
     seekFromX(pos.x());
     return;
-  }
-  if (pos.x() >= labelWidth_ && parts.row.contains(pos)) {
-    // Inside the label column: not a seek. The controls there are handled below.
   }
 
   // The controls are tested with the SAME rectangles the painter used, so a click cannot land on a

@@ -376,6 +376,9 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
     // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
     fade_->setEnabled(format() == ExportFormat::Wav);
+    if (okButton_ != nullptr) {
+      okButton_->setEnabled(format() != ExportFormat::Psf || isDriverUnlocked());
+    }
   };
   connect(tabs_, &QTabWidget::currentChanged, this, [syncSf2](int) { syncSf2(); });
   syncSf2();

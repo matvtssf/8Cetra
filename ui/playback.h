@@ -477,6 +477,15 @@ class Playback {
   [[nodiscard]] const std::shared_ptr<const akseq::play::AkaoBank>& sharedBank() const {
     return bank_;
   }
+  [[nodiscard]] const std::shared_ptr<const akseq::codec::n64::N64NativeBank>& n64NativeBank() const noexcept {
+    return n64NativeBank_;
+  }
+  [[nodiscard]] const std::shared_ptr<const akseq::play::GcNativeMaterial>& gcNativeMaterial() const noexcept {
+    return gcNativeMaterial_;
+  }
+  [[nodiscard]] int n64ReverbSystem() const noexcept { return n64ReverbSystem_; }
+  [[nodiscard]] int n64ReverbPreset() const noexcept { return n64ReverbPreset_; }
+  [[nodiscard]] int n64NotePoolSize() const noexcept { return n64NotePoolSize_; }
   // WHETHER `sharedBank()` CAME FROM AN OVERRIDE OR WAS FOUND IN THE IMAGE. A caller that re-loads the same
   // song (an edit rebuilds the Player) must hand the override back or `AkaoBank::find` takes over and the
   // imported bank is lost — but handing back a bank that was FOUND would take the override path and misname it

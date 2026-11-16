@@ -622,7 +622,7 @@ class TrackerGrid : public QAbstractScrollArea {
 
     // 3. Populate rows from tracks
     const bool driverSupportsVelocity = (driver_ != nullptr &&
-        (driver_->id == "it" || driver_->id == "ffx"));
+        (driver_->id == "it" || driver_->id == "ffx" || driver_->id == "n64"));
 
     for (std::size_t colIdx = 0; colIdx < columns_.size(); ++colIdx) {
       const int t = columns_[colIdx].trackIndex;

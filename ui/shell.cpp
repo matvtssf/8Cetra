@@ -2299,8 +2299,7 @@ void TransportBar::setPosition(double seconds, double totalSeconds, long long ti
   }
 
   if (progress_ != nullptr && totalSeconds > 0.0) {
-    progress_->setProgress(seconds / totalSeconds, hasLoop_, loopStartSeconds_ / totalSeconds,
-                           loopEndSeconds_ / totalSeconds);
+    progress_->setProgress(seconds / totalSeconds, hasLoop_, loopStartSeconds_, loopEndSeconds_);
   }
 }
 
@@ -3586,7 +3585,9 @@ void MainWindow::buildUi() {
     // the rebuild path above does it -- an edit that silently jumped playback to zero would be a second defect.
     const std::int32_t resumeTick = playback_.currentTick();
     std::string playError;
-    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, edited)) {
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, edited, std::string(), false, false,
+                        playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                        playback_.gcNativeMaterial(), playback_.n64NotePoolSize())) {
       statusBar()->showMessage(QString::fromStdString("loop edit: " + playError), 5000);
       return;
     }
@@ -5679,8 +5680,12 @@ void MainWindow::applyPreferences(const PreferencesState& state) {
     // jump the playhead back to the start.
     const std::int32_t keepTick = playheadTick_;
     const bool wasPlaying = playback_.isPlaying();
+    const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                        : std::shared_ptr<const akseq::play::AkaoBank>();
     std::string error;
-    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &error, nullptr, std::string())) {
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &error, keepBank, std::string(), false, false,
+                        playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                        playback_.gcNativeMaterial(), playback_.n64NotePoolSize())) {
       statusBar()->showMessage(
           uiText("preferences.audio.failed", {{"detail", error.empty() ? playback_.status() : error}}),
           8000);
@@ -6085,6 +6090,7 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   if (velocities_ != nullptr) velocities_->applyShifts(shifts);
   undo_.commit(seq_, std::move(shifts), label, undoVelocities());
   ++modelRevision_;  // the session hub carrier must re-project after this edit (docs/189 item A)
+  refreshSessionHubProjection();
 
   // `Sequence::noteCount` is filled in at DECODE time and no edit routine maintains it, so after a
   // delete it still reports the pre-edit figure. The core does not recompute anything from it, but the
@@ -6109,10 +6115,16 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   // handing back a bank that was FOUND would take the override branch and misname it "FF4 sample bank".
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (playback_.bankWasOverridden()) bankOverride = playback_.sharedBank();
+  if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
+      !sessionHubScore_.tracks.empty()) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
   // `carrySoundingState = true`: this is an EDIT of the performance that is playing, so the incoming Player
   // takes over the outgoing one's sounding voices/reverb/modulation (a held pad keeps playing instead of
   // falling silent until the next note-on). Every other load path leaves it false.
-  playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, std::string(), true);
+  playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, std::string(), true, false,
+                 playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                 playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
   // A SEAMLESS RELOAD HAS ALREADY KEPT THE SONG PLAYING AT ITS POSITION. Seeking and re-starting here would
   // undo exactly the continuity the reload just preserved. The reload tells the shell which kind it was: the
   // seamless one only when the song was playing and the device was running (see `Playback::lastLoadSeamless`).
@@ -6171,6 +6183,8 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   }
   refreshTimelineScale();
   refreshEditActions();
+  refreshSongPanel();
+  refreshAramPane();
   // EVERY EDIT REACHES HERE, so the two model views are refreshed here: the MML text and the MML tab's hex
   // document are renderings of `seq_`, and a transpose or an undo/redo that did not touch them left them
   // showing the pre-edit model (the hex pane's "real time changes" would be a claim, not a behaviour).
@@ -6786,10 +6800,10 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
       }
     }
   }
+  playback_.setNoteVelocities(velocities_);
   std::string playError;
   const bool loaded =
       playback_.load(seq_, flattened_, 0.0, 0.0, &playError, keepBank, keepBankLabel);
-  playback_.setNoteVelocities(velocities_);
   applyMixer();
   applyMuteSolo();
   // UI-07: Playback::load resets the reverb bypass/solo flags; re-push the shell's state beside the mixer so
@@ -7034,7 +7048,23 @@ bool MainWindow::sessionHubDisagreesWithDocument() const {
         return true;
       }
     }
+    for (std::size_t c = 0; c < a.controls.size(); ++c) {
+      const akseq::hub::HubControlPoint& x = a.controls[c];
+      const akseq::hub::HubControlPoint& y = b.controls[c];
+      if (x.tick != y.tick || x.param != y.param || x.value != y.value || x.fadeTicks != y.fadeTicks) {
+        return true;
+      }
+    }
+    for (std::size_t p = 0; p < a.programs.size(); ++p) {
+      const akseq::hub::HubProgramChange& x = a.programs[p];
+      const akseq::hub::HubProgramChange& y = b.programs[p];
+      if (x.tick != y.tick || x.program != y.program || x.instrumentId != y.instrumentId) {
+        return true;
+      }
+    }
   }
+  if (stored.echo.has_value() != doc.echo.has_value()) return true;
+  if (stored.echo.has_value() && stored.echo->enabled != doc.echo->enabled) return true;
   return false;
 }
 
@@ -8449,9 +8479,9 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
                                    akseq::config::playbackProfileForDriver(targetId).engineLabel)));
     }
   }
+  playback_.setNoteVelocities(velocities_);
   std::string ignored;
   playback_.load(*playbackModel, flattened_, 0.0, 0.0, &ignored, bankOverride);
-  playback_.setNoteVelocities(velocities_);
   applyMixer();
   applyMuteSolo();
   playback_.setReverbBypassed(reverbBypassed_);
@@ -9930,6 +9960,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     }
   }
 
+  psfExportDetail_.clear();
   akseq::driver::OutputRequest request;
   std::shared_ptr<const akseq::codec::akao::Sequence> exportModel;
   // HUB-FIRST EXPORT (docs/189 C/D): when the session's hub carrier DISAGREES with the document and the target declares
@@ -9987,8 +10018,6 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   if (psfTagFadeSeconds_ > 0.0) write.tags["fade"] = secondsTag(psfTagFadeSeconds_);
   if (!psfTagArtist_.isEmpty()) write.tags["artist"] = psfTagArtist_.toStdString();
   if (!psfTagComment_.isEmpty()) write.tags["comment"] = psfTagComment_.toStdString();
-
-  psfExportDetail_.clear();
   // THE FF8 TARGET'S OWN INSTRUMENTS, SAID WHERE THE USER IS LOOKING (the user's 2026-11-12 Zelda
   // report: their FF8 self-contained export of an OoT song carried FF8's own bank — measured on the
   // reopened file: 37 FF8 sample(s), 393232 byte(s), "FF8 sample bank (15 channels, 8 programs)" —
@@ -11803,9 +11832,15 @@ void MainWindow::undoEdit() {
   // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
+  if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
+      !sessionHubScore_.tracks.empty()) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
   // `carrySoundingState = true`: undo is an edit of the performance that is playing, so a held note keeps
   // sounding across it (same rule as `applyModelChange`).
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true);
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true, false,
+                 playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                 playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
   // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
   // raw bank pointer is stale until this call (see the ASan finding recorded there).
   syncInstrumentPanelBank();
@@ -11825,6 +11860,8 @@ void MainWindow::undoEdit() {
   //
   // The label is read AFTER the move, so it is the entry just stepped off — the action being undone.
   refreshModelViewsForEdit();
+  refreshSongPanel();
+  refreshAramPane();
   statusBar()->showMessage(uiText("status.undid", {{"label", undo_.label()}}));
 }
 
@@ -11855,8 +11892,14 @@ void MainWindow::redoEdit() {
   // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
+  if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
+      !sessionHubScore_.tracks.empty()) {
+    playback_.setHubOverrideForNextLoad(sessionHubScore_);
+  }
   // `carrySoundingState = true`: redo is an edit of the performance that is playing (same rule as undo).
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true);
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true, false,
+                 playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                 playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
   // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
   // raw bank pointer is stale until this call (see the ASan finding recorded there).
   syncInstrumentPanelBank();
@@ -11872,6 +11915,8 @@ void MainWindow::redoEdit() {
   // Same as `undoEdit`: the label the stack carries for the entry being reapplied, so the status bar names
   // the change rather than repeating the menu item.
   refreshModelViewsForEdit();
+  refreshSongPanel();
+  refreshAramPane();
   statusBar()->showMessage(uiText("status.redid", {{"label", undo_.label()}}));
 }
 
@@ -12715,8 +12760,14 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
       const auto keepBank = playback_.bankWasOverridden()
                                 ? playback_.sharedBank()
                                 : std::shared_ptr<const akseq::play::AkaoBank>();
+      if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
+          !sessionHubScore_.tracks.empty()) {
+        playback_.setHubOverrideForNextLoad(sessionHubScore_);
+      }
       std::string ignored;
-      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                     playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                     playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
       if (instruments_ != nullptr) applyInstrumentPaneModel();
       applyMixer();
       applyMuteSolo();
@@ -12792,11 +12843,17 @@ void MainWindow::onDriverChange(const QString& driverId) {
       const auto keepBank = playback_.bankWasOverridden()
                                 ? playback_.sharedBank()
                                 : std::shared_ptr<const akseq::play::AkaoBank>();
+      if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
+          !sessionHubScore_.tracks.empty()) {
+        playback_.setHubOverrideForNextLoad(sessionHubScore_);
+      }
       std::string ignored;
       // NOT a model edit: a driver change re-plays the song under a different music system, and the outgoing
       // performance's voices belong to the previous system's bank/voice layout. `carrySoundingState` stays false
       // and `Playback` crossfades the new performance in instead of inheriting the old one.
-      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                     playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                     playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
       // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE. `InstrumentPanel` holds a
       // raw `AkaoBank*`; the load above replaces the Player, and when nothing else owns the previous bank it
       // is freed with it. `rebuildInstrumentModelFromTargetManifest` below reads that pointer, which ASan
@@ -22208,20 +22265,21 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   const bool builtBank = !imported.bank.empty();
   if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
   const std::string bankLabel = imported.bankLabel;
+  velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  if (!imported.velocities.empty()) *velocities_ = std::move(imported.velocities);
+  playback_.setNoteVelocities(velocities_);
   std::vector<std::uint8_t> noImage;
   std::string loadError;
   const bool hasGcNativeMaterial = imported.gcNativeMaterial != nullptr;
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
-                      /*n64ReverbSystem=*/0, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
+                      /*n64ReverbSystem=*/-1, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
                       /*gcNativeMaterial=*/imported.gcNativeMaterial)) {
     if (error != nullptr) {
       *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
     }
     return false;
   }
-  velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
-  if (!imported.velocities.empty()) *velocities_ = std::move(imported.velocities);
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
       std::move(imported.instrumentModel));
   // THE TRACK ROWS AND THE INSTRUMENTS TAB NAME THE SONG'S OWN INSTRUMENTS, not the FF7 fallback catalogue:
@@ -22250,8 +22308,8 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
     }
   }
   if (instruments_ != nullptr) instruments_->setNativeSamples(nativeSamples_);
-  playback_.setNoteVelocities(velocities_);
   undo_.reset(seq_, *velocities_);
+  sessionHubSignature_ = sessionHubDocumentSignature();
   isNewSong_ = false;
   selectedEditTrack_ = -1;
   selectedEditIndex_ = 0;
@@ -22406,6 +22464,14 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   const std::string bankLabel = imported.bankLabel;
   std::vector<std::uint8_t> noImage;
   std::string loadError;
+  if (!imported.velocities.empty()) {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.velocities));
+  } else {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  }
+  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
+      std::move(imported.instrumentModel));
+  playback_.setNoteVelocities(velocities_);
   // A DEGRADED, NAMED BANK STILL OPENS (playback.h's `allowPreviewBankWhenNoBank`): a Zelda64 set whose
   // soundfont transcode refuses still imports a complete canonical model, so the session must accept it as a
   // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
@@ -22422,14 +22488,6 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     }
     return false;
   }
-  if (!imported.velocities.empty()) {
-    velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.velocities));
-  } else {
-    velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
-  }
-  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
-      std::move(imported.instrumentModel));
-  playback_.setNoteVelocities(velocities_);
   undo_.reset(seq_, *velocities_);
 
   isNewSong_ = false;
@@ -29515,6 +29573,10 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
     bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
   }
   const std::string bankLabel = imported.value.bankLabel;
+  velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.value.velocities));
+  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
+      std::move(imported.value.instrumentModel));
+  playback_.setNoteVelocities(velocities_);
   std::vector<std::uint8_t> noImage;
   std::string loadError;
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel)) {
@@ -29526,10 +29588,6 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   // THE TWO MODEL EXTENSIONS THE USER ASKED FOR (docs/138 requirements 6 and 7): the per-note velocity table
   // the Velocity tab edits, and the instrument list the Instruments/Samples tabs read. Both travel with the
   // import; the sequence itself is untouched (AKAO has no velocity byte — the table is the extension).
-  velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.value.velocities));
-  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
-      std::move(imported.value.instrumentModel));
-  playback_.setNoteVelocities(velocities_);
   undo_.reset(seq_, *velocities_);
 
   isNewSong_ = false;
@@ -30616,6 +30674,10 @@ void MainWindow::transportStop() {
   playback_.stopAt(target);
   playheadTick_ = target;
   roll_->setPlayheadTick(target);
+  if (score_ != nullptr) score_->setPlayheadTick(target);
+  if (arrangement_ != nullptr) arrangement_->setPlayheadTick(target);
+  if (playhead_ != nullptr) playhead_->setPlayheadTick(target);
+  if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(target);
   transport_->setPlaying(false);
   // The readout is fed the LANDING position, read back from the transport rather than from the local
   // `target` — so a stop that did not land where it was asked to shows up as a wrong number instead of being
@@ -30634,6 +30696,10 @@ void MainWindow::transportRewind() {
   playback_.seekToTick(0);
   playheadTick_ = 0;
   roll_->setPlayheadTick(0);
+  if (score_ != nullptr) score_->setPlayheadTick(0);
+  if (arrangement_ != nullptr) arrangement_->setPlayheadTick(0);
+  if (playhead_ != nullptr) playhead_->setPlayheadTick(0);
+  if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(0);
   transport_->setPosition(0.0, playback_.totalSeconds(), 0, lastTick_);
 }
 
@@ -34012,6 +34078,25 @@ void MainWindow::onReverbPresetChange() {
                          : current == QStringLiteral("off") ? QStringLiteral("delay")
                                                             : QStringLiteral("room");
     QSettings().setValue(key, next);
+    if (hasSong()) {
+      const bool wasPlaying = playback_.isPlaying();
+      const std::int32_t resumeTick = playback_.displayTick();
+      const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                          : std::shared_ptr<const akseq::play::AkaoBank>();
+      if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+        playback_.setHubOverrideForNextLoad(sessionHubScore_);
+      }
+      std::string ignored;
+      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                     playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
+                     playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
+      applyMixer();
+      applyMuteSolo();
+      playback_.setReverbBypassed(reverbBypassed_);
+      playback_.setReverbSoloed(reverbSoloed_);
+      if (resumeTick > 0) playback_.holdAtTick(resumeTick);
+      if (wasPlaying) playback_.play();
+    }
     songPanel_->refreshGcAuxEffect();
     statusBar()->showMessage(uiText("status.gc.auxEffect", {{"effect", next.toStdString()}}), 8000);
     return;
