@@ -263,6 +263,23 @@ def generate(game: str) -> str:
         raw = spc_of(os.path.join(folder, fn))
         aram = raw[0x100:0x10100]
         dir_page = dsp_dir_page(raw)
+        # --- the song's S-DSP echo state (2026-11-15) -------------------------------------------------
+        # The driver applies the song's echo config at LOAD, so a synthesised image (which never runs that load)
+        # planned an all-zero echo block and the ROM route played dry. The values are per song and live in the
+        # driver's zero page ($64..$66 = EDL/EFB/EVOL) plus the DSP's EON/FLG/FIR at capture time; measured from
+        # the RUNNING game with the Mesen 2 MCP (title theme: EDL 4 / EFB 106 / EVOL 9 / FLG 0x00) and identical
+        # to the same song's snapshot. Captured here so the synthesis can write them into its DSP block.
+        dsp = raw[0x10100:0x10100 + 0x80]
+        echo = dict(
+            edl=dsp[0x7D] & 0x0F,
+            efb=dsp[0x0D],
+            evol=dsp[0x2C],
+            eon=dsp[0x4D],
+            flg=dsp[0x6C],
+            mvol_l=dsp[0x0C],
+            mvol_r=dsp[0x1C],
+            fir=[dsp[0x0F + 0x10 * i] for i in range(8)],
+        )
 
         # --- song region ---
         if game == 'sd2':
@@ -293,11 +310,26 @@ def generate(game: str) -> str:
         zp = aram[0:256] if cfg.get('embed_zp') else b''
 
         # --- samples: ROM when it verifies, else embedded ---
+        # The 42 directory starts bound a slice whose BRR walk cannot find an END: SMRPG 101's slot 20 (start
+        # $B3D3) walks into a block whose header byte is >12 and `brr_end` refuses it, so the slot was marked
+        # EMPTY and the synthesis wrote nothing there - the image's DIR entry still pointed at $B3D3, so the
+        # engine decoded ZEROS past the sample (2808 bytes against the rip's 1125) and the kit piece played as
+        # a glitch. The samples are laid out contiguously in ARAM, so the next slot's start IS the slice end;
+        # that is the same length the rip's material reports.
+        dir_starts = []
+        for s in range(42):
+            at = dir_page + 4 * s
+            dir_starts.append(aram[at] | (aram[at + 1] << 8))
         samples = []
         for s in range(42):
             at = dir_page + 4 * s
             st = aram[at] | (aram[at + 1] << 8)
             ln = brr_end(aram, st) if 0x100 <= st < 0x10000 else 0
+            if ln < 18 and 0x100 <= st < 0x10000:
+                nxt = min((x for x in dir_starts if x > st), default=0)
+                if 18 <= nxt - st <= 0x3000:
+                    ln = nxt - st
+                    stats['sample_gap_len'] += 1
             if ln < 18:
                 samples.append((st, 0, 0, 0))  # empty slot
                 continue
@@ -328,7 +360,7 @@ def generate(game: str) -> str:
         rows.append(dict(
             title=title_of(fn), song_aram=song_lo, song_off=song_off, song_len=len(song),
             dir_page=dir_page, dir_off=dir_off,
-            instr_off=instr_off, zp_off=zp_off, samples=samples,
+            instr_off=instr_off, zp_off=zp_off, samples=samples, echo=echo,
         ))
         stats['songs'] += 1
 
@@ -377,9 +409,14 @@ def generate(game: str) -> str:
     for r in rows:
         elems = ', '.join(f'0x{s[0]:X},{s[1]},{s[2]},{s[3]}' for s in r['samples'])
         title_esc = r['title'].replace('\\', '\\\\').replace('"', '\\"')
+        echo = r['echo']
+        fir = ', '.join(f'0x{v:X}' for v in echo['fir'])
         out.append(
             '    {' + f'"{title_esc}", 0x{r["song_aram"]:X}u, 0x{r["song_off"]:X}u, 0x{r["song_len"]:X}u, '
             f'0x{r["dir_page"]:X}u, 0x{r["dir_off"]:X}u, 0x{r["instr_off"]:X}u, {r["zp_off"]}, '
+            f'0x{echo["edl"]:X}, 0x{echo["efb"]:X}, 0x{echo["evol"]:X}, 0x{echo["eon"]:X}, 0x{echo["flg"]:X}, '
+            '{' + fir + '}, '
+            f'0x{echo["mvol_l"]:X}, 0x{echo["mvol_r"]:X}, '
             '{' + elems + '}},')
     out.append('}};')
     out.append('')

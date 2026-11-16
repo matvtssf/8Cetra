@@ -22565,7 +22565,24 @@ std::vector<std::string> MainWindow::n64SongSubtitles() const {
   return subtitles;
 }
 
+void MainWindow::applySoundEffectPlaybackPolicy() {
+  // AN EFFECT PLAYS ONCE, NOT IN A LOOP (the user: "gemini stupidly thought sound effects should be looping
+  // when they should not be"). Both loop switches are turned off AFTER the load, because the load rebuilds the
+  // Player from `PlayerOptions` (whose `loop`/`followSongLoops` default true) and re-reads the document's loop
+  // marks: `setLooping` clears the transport's toggle (the engine path wraps only while `sdspLoopRequested_` is
+  // on) and `setFollowSongLoops` clears the Markers-tab policy (the Player path's `loopEnabled_`). The markers
+  // stay visible in the Markers tab - playback simply never wraps at them.
+  playback_.setLooping(false);
+  playback_.setFollowSongLoops(false);
+}
+
 bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
+  const bool opened = openN64SoundEffectImpl(sfxIndex, error);
+  if (opened) applySoundEffectPlaybackPolicy();
+  return opened;
+}
+
+bool MainWindow::openN64SoundEffectImpl(int sfxIndex, QString* error) {
   if (error != nullptr) error->clear();
   if (n64Set_.bytes.empty() || sfxIndex < 0 ||
       sfxIndex >= static_cast<int>(n64SfxCatalogue_.rows.size())) {
@@ -24969,6 +24986,12 @@ std::shared_ptr<const akseq::play::AkaoBank> MainWindow::nesBankForDecodedSong(
 // also the right answer for it (the effect IS the chip's own sound). Opening a SONG still asks when the
 // running driver offers a mapping table.
 bool MainWindow::openNesSoundEffect(int sfxIndex, QString* error) {
+  const bool opened = openNesSoundEffectImpl(sfxIndex, error);
+  if (opened) applySoundEffectPlaybackPolicy();
+  return opened;
+}
+
+bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
     return false;
@@ -26190,6 +26213,12 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 // unusable. The source game's own bank is the faithful answer for a music song too - the modal only exists
 // for a CROSS-system conversion, which opening a one-shot is not.
 bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
+  const bool opened = openSnesSoundEffectImpl(sfxIndex, error);
+  if (opened) applySoundEffectPlaybackPolicy();
+  return opened;
+}
+
+bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   // THE N-SPC CARTRIDGES (docs/132 §9.2): an effect is assembled from the cartridge as a synthetic
   // `.spc` and opened through the SAME snapshot path a music row uses, so the ordinary N-SPC decode,
   // bank, bridge and playback do the work — there is no second effect decoder to drift. The row's

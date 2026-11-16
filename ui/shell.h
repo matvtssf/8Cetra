@@ -2386,6 +2386,14 @@ class MainWindow : public QMainWindow {
   // and player the music path uses, so the sequencer, editors and transport cannot tell them apart.
   bool openNesSoundEffect(int sfxIndex, QString* error = nullptr);
   bool openSnesSoundEffect(int sfxIndex, QString* error = nullptr);
+  // AN EFFECT IS NOT A SONG: it plays ONCE (the user: "gemini stupidly thought sound effects should be
+  // looping when they should not be"). The public openers below call their `<family>Impl` and then apply this
+  // policy AFTER the load, because the load rebuilds the Player with the loop options' defaults and re-reads
+  // the document's loop marks. The marks themselves stay visible in the Markers tab; playback never wraps.
+  void applySoundEffectPlaybackPolicy();
+  bool openNesSoundEffectImpl(int sfxIndex, QString* error = nullptr);
+  bool openSnesSoundEffectImpl(int sfxIndex, QString* error = nullptr);
+  bool openN64SoundEffectImpl(int sfxIndex, QString* error = nullptr);
   bool openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error = nullptr);
   // ONE ROW OF THE SNTp DISC'S PAIRED CATALOGUE. The PSX family decodes a disc overlay into the ordinary
   // PSF document path; the SNES family opens the embedded cartridge's own song through the existing ROM

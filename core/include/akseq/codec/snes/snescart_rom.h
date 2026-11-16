@@ -44,6 +44,24 @@ struct SnescartRomSongRow {
   std::uint32_t dirOff = 0;     // 168 bytes (42 directory entries) into the blob
   std::uint32_t instrOff = 0;   // the instrument window into the blob
   std::int32_t zpOff = -1;      // 256-byte zero page (SD2), or -1
+  // THE SONG'S OWN S-DSP ECHO STATE (2026-11-15, measured from the running game with the Mesen 2 MCP: the
+  // title theme's S-DSP reads EDL 4 / EFB 106 / EVOL 9 / FLG 0x00 = echo write enabled / MVOL 64 while it
+  // plays, and the same song's `.spc` rip captures exactly those values). The driver keeps them in zero page
+  // ($64..$66 hold `04 6A 09` live) and applies them to the DSP at song load; a synthesised cartridge image
+  // never runs that load, so without these fields it plans an all-zero echo block and plays dry - the user's
+  // "the ROM has no echo state at all?!" round. Captured from the snapshot's DSP block by the generator.
+  std::uint8_t echoEdl = 0;
+  std::uint8_t echoEfb = 0;
+  std::uint8_t echoEvol = 0;
+  std::uint8_t echoEon = 0;
+  std::uint8_t echoFlg = 0;
+  std::array<std::uint8_t, 8> echoFir{};
+  // THE SONG'S MAIN VOLUME (S-DSP MVOL, $0C/$1C). The hardware applies MVOL to the DRY path only and adds the
+  // echo return after it (docs/175 WP-G), so it sets the dry/echo balance: SMRPG's driver runs 64/64 on every
+  // snapshot, and a synthesised image that wrote the old 127/127 unity played both 6 dB loud and with the echo
+  // relatively quieter than the game. Captured from the snapshot with the echo fields.
+  std::uint8_t masterVolumeL = 0x7F;
+  std::uint8_t masterVolumeR = 0x7F;
   std::array<SnescartRomSample, 42> samples{};
 };
 

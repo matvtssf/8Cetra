@@ -290,8 +290,23 @@ base::Result<std::vector<std::uint8_t>> buildSnescartSpcFromRom(
   // --- the DSP block: the directory page is the one register the readers ask for --------------------
   constexpr std::size_t kDsp = kSpcHeaderBytes + kAramBytes;
   spc[kDsp + 0x5D] = static_cast<std::uint8_t>(row.dirPage >> 8);
-  spc[kDsp + 0x0C] = 0x7F;
-  spc[kDsp + 0x1C] = 0x7F;
+  spc[kDsp + 0x0C] = row.masterVolumeL;
+  spc[kDsp + 0x1C] = row.masterVolumeR;
+  // THE SONG'S OWN ECHO STATE (2026-11-15, the user's "the ROM has no echo state at all?!" round). The driver
+  // applies the song's echo config at load - measured from the RUNNING game with the Mesen 2 MCP while the title
+  // theme played: EDL 4, EFB 106, EVOL 9, FLG 0x00 (echo write enabled), MVOL 64/64, and the same song's `.spc`
+  // rip captures exactly those values (the driver holds them in zero page $64..$66 = `04 6A 09`). A synthesised
+  // image never runs that load, so these fields come from the per-song snapshot at generation time; without them
+  // the image plans an all-zero echo block and the ROM route plays dry. EON is written live per voice, so the
+  // row carries the moment the snapshot captured (named: a static routing seed, like the .spc route's).
+  spc[kDsp + 0x7D] = static_cast<std::uint8_t>(row.echoEdl & 0x0F);
+  spc[kDsp + 0x0D] = row.echoEfb;
+  spc[kDsp + 0x2C] = row.echoEvol;
+  spc[kDsp + 0x4D] = row.echoEon;
+  spc[kDsp + 0x6C] = row.echoFlg;
+  for (std::size_t tap = 0; tap < row.echoFir.size(); ++tap) {
+    spc[kDsp + 0x0F + 0x10 * tap] = row.echoFir[tap];
+  }
 
   return {std::move(spc), {}};
 }
