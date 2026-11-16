@@ -40,7 +40,13 @@ now replays the driver's loader copy from the header it already holds - the ROM 
 Drum 0..11, screenshot-verified. Lufia II drum hits now carry the stream's `vel` operand (L1 keeps 1.0, proven), which is
 the user's "missing the volume commands on drums" (L2 108: 425 hits; full mix within -1.3/-1.7 dB of the oracle). And the
 Song Info DSP ECHO card reads the plan's echo (it said "OFF / EVOL 0" over a plan with echo ON: EDL 8, EFB 88, EVOL 43,
-routing 0xFF), screenshot-verified.
+routing 0xFF), screenshot-verified. **N-SPC VIBRATO REMEASURED (`60a27d0e`):** the hub projection had depth 4.02x the
+hardware (3.125 x depth cents p-p) and a fixed tick guess for the rate; at the law docs/132 §9.8.6 already records it
+now plans 0.778 x depth at rate x ticks/s / 256 - ActRaiser 04 Fillmoa 312.5 -> 77.8 c p-p and 4.50 -> 5.49 Hz against
+the hardware's 75.6 c / 5.464 Hz, Satan 93.4 c vs 93.1, SMW Title 49.8 c vs 46.4. Named and still open: the SMRPG ROM
+route has no echo block (the per-song echo is the driver's song-start state; no corpus stream carries `$FC
+EchoConfig`), and one drum row's sample slice differs between the synthesised image and the rip (cart-table data,
+row 32: 2808 vs 1125 bytes) - the class behind "a couple of glitches in its drum kit".
 
 **2026-11-13 23:40 (FF4 GAIN IS PER INSTRUMENT — readout shipped, per-note tab rejected):** the answer to the
 user's "can we get a gain tab and controls for it" is that FF4's GAIN rate is FIXED PER-INSTRUMENT calibration
