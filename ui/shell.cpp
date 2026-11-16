@@ -5928,6 +5928,14 @@ void MainWindow::refreshSongPanel() {
     facts.bpm = snesSfxFixedBpm_;
   } else if (akseq::edit::findTempo(seq_, &period, &bpmNow)) {
     facts.bpm = bpmNow;
+  } else if (!sessionHubScore_.timing.tempoMap.empty() &&
+             sessionHubScore_.timing.tempoMap.front().bpm > 0.0) {
+    // A SONG WHOSE TEMPO IS IN ITS HEADER, NOT ITS STREAM (docs/189 189.22). A Lufia snapshot carries the initial
+    // tone period in the Neverland header and has no Tempo command at all; the projection publishes it as the plan's
+    // tick-0 tempo (that is what the transport plays), but this card only scanned the document for Tempo events and
+    // read "0.00 BPM" over a transport reading 120.48. The hub's own first tempo point is the honest source - it is
+    // the value the engine plays and it cannot disagree with the transport the way a second law could.
+    facts.bpm = sessionHubScore_.timing.tempoMap.front().bpm;
   }
   facts.hasLoop = playback_.hasLoop();
   if (facts.hasLoop) {

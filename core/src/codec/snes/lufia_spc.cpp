@@ -743,6 +743,17 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
     }
   }
 
+  // THE DOCUMENT'S NOTE TALLY (2026-11-15). Every other SNES decoder fills `Sequence::noteCount` (`decodeNinSpcSpc`,
+  // `decodeSuzukiSpc`, the V3/V4 converters) and this one never did, so a Lufia session's Song Info card and status
+  // bar read "0 notes" over a song whose piano roll was full — the user's "Lufia 2's instruments don't load
+  // correctly in the sequencer view" round found it beside the instrument-list defect. Counted the same way (every
+  // Note event of the final, loop-expanded document), so the number is the events the views draw.
+  seq.noteCount = 0;
+  for (const auto& track : seq.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akao::Category::Note) ++seq.noteCount;
+    }
+  }
   return result;
 }
 

@@ -980,6 +980,205 @@ int main() {
                 pitch88 - 60.0);
   }
 
+  // ---- THE TIE / KOFF STATE MACHINE (2026-11-15, the "notes play multiple times" round) ------------------
+  //
+  // The driver decides a tie from the PREVIOUS segment: L1 $1958-$1966 compares the last long note's `dur`
+  // with its `gate` (BCS re-KON) and only ticks the pitch when the gate was still unexpired; L2 $3704-$370E
+  // tests the previous note's gate countdown ($2D) and then the pitch. docs/203 folded with the NEXT
+  // segment's `gate > dur`, which re-attacks a held chain the moment one segment is staccato - 154 spurious
+  // attacks on L1 35 Journey's End. These two cases are the law's two directions:
+  //   (a) a held segment (gate > dur) followed by a staccato one at the same pitch is ONE note;
+  //   (b) a staccato segment (gate <= dur) followed by any segment is TWO notes.
+  // Before the fix (a) produced two notes, so (a) fails on the unfixed build.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    const auto projectTwo = [](std::int32_t firstGate, std::int32_t secondGate, std::size_t* noteCount,
+                               std::int32_t* span) {
+      Sequence sequence;
+      sequence.driver = SourceDriver::LufiaSnes;
+      sequence.ppqn = 48;
+      Track track;
+      const auto addNote = [&track](std::int32_t tick, std::int32_t dur, std::int32_t gate) {
+        Event note;
+        note.category = Category::Note;
+        note.mnemonic = "note";
+        note.opcode = 60;
+        note.key = 60;
+        note.duration = dur;
+        note.tick = tick;
+        note.raw = {static_cast<std::uint8_t>(dur), static_cast<std::uint8_t>(gate), 0x7F};
+        track.events.push_back(std::move(note));
+      };
+      addNote(0, 10, firstGate);
+      addNote(10, 10, secondGate);
+      track.endTick = 20;
+      sequence.tracks.push_back(track);
+      akseq::hub::LufiaProjectionOptions options;
+      options.driverId = "lufia1";
+      const akseq::hub::LufiaProjectionResult result =
+          akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+      *noteCount = result.score.tracks.empty() ? 0 : result.score.tracks[0].notes.size();
+      *span = result.score.tracks.empty() || result.score.tracks[0].notes.empty()
+                  ? 0
+                  : result.score.tracks[0].notes[0].durationTicks;
+    };
+    std::size_t heldNotes = 0;
+    std::size_t staccatoNotes = 0;
+    std::int32_t heldSpan = 0;
+    std::int32_t staccatoSpan = 0;
+    projectTwo(/*firstGate=*/20, /*secondGate=*/10, &heldNotes, &heldSpan);
+    projectTwo(/*firstGate=*/10, /*secondGate=*/20, &staccatoNotes, &staccatoSpan);
+    if (heldNotes != 1 || heldSpan != 20 || staccatoNotes != 2) {
+      std::fprintf(stderr,
+                   "FAIL: the driver's tie law is not the projection's (held chain -> %zu note(s) spanning %d "
+                   "tick(s), want 1 x 20; staccato chain -> %zu notes spanning %d, want 2)\n",
+                   heldNotes, static_cast<int>(heldSpan), staccatoNotes,
+                   static_cast<int>(staccatoSpan));
+      return 1;
+    }
+    std::printf("PASS: tie law is the driver's own segment (held chain = 1 note of %d ticks, staccato = 2)\n",
+                static_cast<int>(heldSpan));
+  }
+
+  // ---- A RETUNE THAT LANDS MID-NOTE IS A BEND (2026-11-15, "pitch bends are missing") --------------------
+  //
+  // MEASURED on the spcplay oracle with a probe built from L1 01 Departure (scratch/lufia/research/
+  // probe_detune_midnote.spc): a tied C4 with `$F6 90` at tick 24 steps 252 -> 287 Hz (+204 cents =
+  // 12*log2(0x90/0x80)) and back when `$F6 80` returns - the driver rewrites a sounding voice's PITCH. The
+  // projection used to fold the offset into later notes only, so no slide was ever emitted (`bent=0` in the
+  // shipped report); this case pins the slide and its target.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    Sequence sequence;
+    sequence.driver = SourceDriver::LufiaSnes;
+    sequence.ppqn = 48;
+    Track track;
+    Event detune;
+    detune.category = Category::Control;
+    detune.mnemonic = "detune";
+    detune.opcode = 0xF6;
+    detune.tick = 0;
+    detune.raw = {0, 0x80, 0};
+    track.events.push_back(detune);
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "note";
+    note.opcode = 60;
+    note.key = 60;
+    note.duration = 24;
+    note.tick = 0;
+    note.raw = {24, 192, 0x7F};  // a 192-tick gate keeps the voice sounding past tick 24
+    track.events.push_back(note);
+    Event retune = detune;
+    retune.tick = 24;
+    retune.raw = {0, 0x90, 0};
+    track.events.push_back(retune);
+    track.endTick = 192;
+    sequence.tracks.push_back(track);
+    akseq::hub::LufiaProjectionOptions options;
+    options.driverId = "lufia1";
+    const akseq::hub::LufiaProjectionResult result =
+        akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+    bool named = false;
+    for (const std::string& line : result.report) {
+      if (line.find("PITCH SLIDES") != std::string::npos) named = true;
+    }
+    const double expected = 60.0 + 12.0 * std::log2(144.0 / 128.0);
+    const bool ok = !result.score.tracks.empty() &&
+                    result.score.tracks[0].slides.size() == 1 &&
+                    result.score.tracks[0].slides[0].tick == 24 &&
+                    std::abs(result.score.tracks[0].slides[0].endPitch - expected) < 1e-6 && named;
+    if (!ok) {
+      std::fprintf(stderr,
+                   "FAIL: a mid-note $F6 retune is not projected as a bend (slides=%zu tick=%d end=%.6f want "
+                   "%.6f named=%d)\n",
+                   result.score.tracks.empty() ? 0 : result.score.tracks[0].slides.size(),
+                   result.score.tracks.empty() || result.score.tracks[0].slides.empty()
+                       ? -1
+                       : static_cast<int>(result.score.tracks[0].slides[0].tick),
+                   result.score.tracks.empty() || result.score.tracks[0].slides.empty()
+                       ? 0.0
+                       : result.score.tracks[0].slides[0].endPitch,
+                   expected, named ? 1 : 0);
+      return 1;
+    }
+    std::printf("PASS: a mid-note $F6 retune becomes a pitch slide (+%.1f cents at tick 24)\n",
+                100.0 * (result.score.tracks[0].slides[0].endPitch - 60.0));
+  }
+
+  // ---- EACH DRUM SOUNDS WITH ITS OWN KIT ENVELOPE (2026-11-15, the drums round) ---------------------------
+  //
+  // The driver's percussion path loads the kit entry's instrument (L1 `CALL $1EC9`, L2 `CALL $420F`) on every
+  // hit, so a kit piece uses ITS row's ADSR1/ADSR2, not the track's `$FF adsr_*` state. The projection used to
+  // leave a percussion track with only the program-0 melodic lane, so every drum decayed with the wrong
+  // instrument. Journey's End's kit has 11 rows with distinct ADSR2 bytes, so its percussion tracks must now
+  // carry envelope lane points AFTER tick 0 and the report must name them.
+  {
+    const fs::path je = l1Dir / "35 Journey's End.spc";
+    if (fs::exists(je)) {
+      const auto bytes = readFileBytes(je);
+      auto dec = akseq::codec::snes::decodeLufiaSpc(bytes);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: decodeLufiaSpc failed for the kit-envelope check\n");
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      auto bank = akseq::play::buildLufiaSpcBankForImport(bytes, dec.value, &maps);
+      akseq::codec::akao::Sequence model = dec.value.sequence;
+      model.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
+      for (std::size_t k = 0; k < dec.value.percussion.size(); ++k) {
+        const std::int16_t row =
+            k < maps.percRow.size() ? static_cast<std::int16_t>(maps.percRow[k]) : std::int16_t{-1};
+        model.percussionMapping.push_back({dec.value.percussion[k].note, row, dec.value.percussion[k].pan});
+      }
+      akseq::hub::LufiaProjectionOptions options;
+      options.driverId = "lufia1";
+      const akseq::hub::LufiaProjectionResult result =
+          akseq::hub::projectLufiaSequence(model, bank.get(), options);
+      bool named = false;
+      for (const std::string& line : result.report) {
+        if (line.find("kit envelope lane point(s)") != std::string::npos) named = true;
+      }
+      std::size_t percussionTracks = 0;
+      std::size_t kitLanes = 0;
+      for (const auto& track : result.score.tracks) {
+        if (track.voiceKind != "percussion") continue;
+        ++percussionTracks;
+        for (const auto& lane : track.envelopes) {
+          if (lane.tick > 0) ++kitLanes;
+        }
+      }
+      if (!named || percussionTracks == 0 || kitLanes == 0) {
+        std::fprintf(stderr,
+                     "FAIL: the kit rows' ADSR never reaches the percussion tracks (percussion tracks=%zu, "
+                     "kit lane points=%zu, report named=%d)\n",
+                     percussionTracks, kitLanes, named ? 1 : 0);
+        return 1;
+      }
+      // The kit row's own trigger key must ride the bank row (the hub drum record's key).
+      bool sawKitKey = false;
+      for (std::size_t r = 0; r < bank->articulations.size(); ++r) {
+        const auto& art = bank->articulations[r];
+        if (art.percussionIndex < 0) continue;
+        if (art.drumUnityKey >= 0) sawKitKey = true;
+      }
+      if (!sawKitKey) {
+        std::fprintf(stderr, "FAIL: kit rows carry no drumUnityKey (the hub drum records fall back to key 60)\n");
+        return 1;
+      }
+      std::printf("PASS: kit envelopes projected (%zu percussion track(s), %zu kit lane point(s), keys named)\n",
+                  percussionTracks, kitLanes);
+    }
+  }
+
   std::printf("PASS: lufia_spc (synthetic + %d L1 + %d L2 SPCs + %d ROMs + bank + bridge + audio)\n",
               l1Count, l2Count, romsChecked);
   return 0;

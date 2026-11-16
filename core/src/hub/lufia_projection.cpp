@@ -244,6 +244,8 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
 
   std::size_t notes = 0;
   std::size_t ties = 0;
+  std::size_t tieChains = 0;
+  std::size_t l1RestsOverSoundingTotal = 0;
   std::size_t tempoPoints = 0;
   std::size_t programChanges = 0;
   std::size_t levelPoints = 0;
@@ -253,6 +255,7 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t gainSkips = 0;
   std::size_t buggySkips = 0;
   std::size_t detunedNotes = 0;
+  std::size_t midNoteBends = 0;
   std::size_t vibratoPoints = 0;
   std::size_t tremoloPoints = 0;
   // THE HEADER FACTS (docs/189 189.22): the initial tempo from the header's Timer-0 reload and the song percussion table's
@@ -261,7 +264,7 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t headerTempoPoints = 0;
   std::size_t percussionMatched = 0;
   std::size_t percussionSilent = 0;
-  std::size_t percussionUnmatchedKept = 0;
+  std::size_t percussionEnvelopeTotal = 0;
   std::size_t percussionDetuneNotes = 0;
   std::size_t defaultVolumeSeeds = 0;
   std::size_t chainVelChangeTotal = 0;
@@ -301,29 +304,50 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
       track.vibratos.push_back(point);
       ++trackVibratoPoints;
     };
-    // THE GATE/TIE LAW (docs/179 §3.2, measured on l1_timing: KOFF fires `gate` ticks after KON, and a note
-    // whose `gate > dur` ties into a following same-pitch note without re-KON — L1 $1958-$1966 re-KONs only
-    // when `dur >= gate` or the pitch changes). The decode used to sound every note for `dur`, so staccato
-    // notes (gate < dur) ran long and tied pads (gate > dur) were re-articulated/cut at every grid step —
-    // the user's note-cut defect. The hub gets ONE note per tie chain: it starts at the chain's first note
-    // and ends at the last segment's KOFF (lastTick + gate), capped at the first real KOFF — a rest or a
-    // re-articulating KON, both of which stop the voice earlier than the gate would.
-    bool chainOpen = false;
-    std::int32_t chainKey = -1;
-    std::int32_t chainLastDur = 0;
-    std::int32_t chainLastTick = 0;
-    std::int32_t chainGate = 0;
-    std::uint8_t chainVel = 0x7F;
-    std::size_t chainVelChanges = 0;
-    HubNote chainNote{};
-    const auto closeChain = [&](std::int32_t capTick) {
-      if (!chainOpen) return;
-      std::int32_t end = chainLastTick + std::max<std::int32_t>(1, chainGate);
+    // THE GATE/TIE LAW AS THE DRIVER'S OWN STATE MACHINE (re-read from both driver images 2026-11-15; docs/203
+    // item 3 had the law right in its comment and wrong in its code).
+    //
+    // The law, per driver:
+    //   L1 $1958-$1966 (note-begin path $18EE-$1945, tick counter $18A3-$18C4): the tie test compares
+    //   `$0268` - a copy of the PREVIOUS LONG note's `dur`, written at $19C7 from `$0250` - against `$0270`,
+    //   the same note's `gate` ($19D0 from `$0258`), and re-KONs when `dur >= gate`. Only when the previous
+    //   note's gate was still unexpired does it compare the sounding pitch (`$0260`) with the new note
+    //   (`$0240`) and skip the KON on a match ($1966 BEQ). The tick handler ($18AF/$18BB) counts `$38` = gate
+    //   down to 0 and KOFFs, so "gate > dur" is exactly "the KOFF has not fired when the next note arrives".
+    //   L2 $3704-$370E: `MOV A,$2D+X / BEQ attack` - `$2D` is the PREVIOUS note's gate countdown, loaded at
+    //   $371E from `$0763` - then pitch equality. Same law, stated as elapsed time.
+    //
+    // THE DEFECT THIS REPLACES (measured 2026-11-15): the previous fold continued a chain only while the
+    // NEXT segment was `gate > dur`, so a staccato segment inside a held chain was re-attacked even though the
+    // segment before it still held the voice. On L1 35 "Journey's End" that re-attacked 47 segments on track 0,
+    // 30 on track 1, 15 on tracks 2/3 and 47 on track 4 - 154 attacks the driver does not make - which is the
+    // user's "notes are playing multiple times when they should either be fading out or ending". Its onset A/B
+    // (scratch/lufia/research/onset_ab.py, oracle = spcplay channel 1, engine = this chain) counted 45 engine
+    // onsets against 39 oracle onsets over 20 s, with extras at 2308/4964/5672/8852/12036/14868/17704 ms.
+    //
+    // WHAT THE STATE IS: a voice sounds from a KON until its KOFF, `gate` ticks later. A note that arrives
+    // before that KOFF with the same pitch does not re-KON (it re-arms the KOFF from its own tick); a note that
+    // arrives at/after the KOFF, or with a different pitch, is a new KON and ends the previous note there.
+    bool noteOpen = false;      // the hub note being built (it can span a tie chain)
+    bool voiceOn = false;       // the driver's voice has KON'd and not yet KOFF'd
+    std::int32_t koffTick = 0;  // the tick the sounding voice's KOFF fires
+    int soundingKey = -1;
+    HubNote openNote{};
+    std::size_t openSegments = 0;
+    std::uint8_t openVel = 0x7F;
+    std::size_t l1RestsOverSounding = 0;
+    std::vector<HubAdsrLane> percussionEnvelopes;
+    int lastDrumRow = -1;
+    std::size_t percussionEnvelopesProjected = 0;
+    const auto closeNote = [&](std::int32_t capTick) {
+      if (!noteOpen) return;
+      if (openSegments > 1) ++tieChains;
+      std::int32_t end = koffTick;
       if (capTick >= 0) end = std::min(end, capTick);
-      chainNote.durationTicks = std::max<std::int32_t>(1, end - chainNote.startTick);
-      track.notes.push_back(chainNote);
+      openNote.durationTicks = std::max<std::int32_t>(1, end - openNote.startTick);
+      track.notes.push_back(openNote);
       ++notes;
-      chainOpen = false;
+      noteOpen = false;
     };
     for (const Event& event : source.events) {
       lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
@@ -345,11 +369,16 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
                                return candidate.note == static_cast<std::uint8_t>(event.key);
                              });
             if (entry == sequence.percussionMapping.end() || entry->articulation < 0) {
-              if (options.driverId != "lufia2") {  // L1: the driver's silent miss
-                ++percussionSilent;
-                break;
-              }
-              ++percussionUnmatchedKept;  // L2: KON precedes its scan, so the note keeps its last program
+              // A PERCUSSION MISS IS SILENT ON BOTH VERSIONS (re-measured from the driver image 2026-11-15).
+              // L1 $199A-$19A2 searches $1F62 downward and RETURNS before the KON at $1E21. L2 $3726-$3753
+              // searches $3C10 the same way (the $00 byte terminates) after the KOFF at $3721, and the KON
+              // happens inside the instrument load at $420F - so a miss releases the voice and returns without
+              // a note. docs/189 #189.22 kept an L2 miss because a bridge comment claimed "KON precedes the
+              // scan"; the scan precedes every KON on both percussion paths, so the L2 branch is corrected to
+              // silence and counted here. (The L2 corpus has no unmatched hit today, so nothing audible
+              // changes; the law does.)
+              ++percussionSilent;
+              break;
             } else {
               HubProgramChange change;
               change.tick = event.tick;
@@ -362,6 +391,26 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
               pan.value = (static_cast<double>(entry->pan) - 64.0) / 64.0;
               track.controls.push_back(pan);
               ++percussionMatched;
+              // EACH DRUM SOUNDS WITH ITS OWN KIT ENVELOPE. The driver's percussion path loads the kit
+              // entry's instrument with `CALL $420F` (L2) / `CALL $1EC9` (L1) on EVERY hit, which writes that
+              // row's ADSR1/ADSR2 to the voice; the track's own `$FF adsr_*` commands are not the drum's
+              // envelope. Before this, a percussion track's single envelope lane was the MELODIC default
+              // (program 0's row), so every kit piece decayed with the wrong instrument's rates - audible on
+              // the long kit hits (101's 96-tick hits are ~1 s). Lane per ROW, not per hit: the kit pieces
+              // repeat, and the engine applies the last lane at or before a note.
+              if (bankAvailable(bank) &&
+                  static_cast<std::size_t>(entry->articulation) < bank->articulations.size() &&
+                  entry->articulation != lastDrumRow) {
+                const play::AkaoArticulation& kitRow =
+                    bank->articulations[static_cast<std::size_t>(entry->articulation)];
+                HubAdsrLane kitLane;
+                if (sdspRegistersToLane(kitRow.driverAdsr1, kitRow.driverAdsr2, kitLane)) {
+                  kitLane.tick = event.tick;
+                  percussionEnvelopes.push_back(kitLane);
+                  lastDrumRow = entry->articulation;
+                  ++percussionEnvelopesProjected;
+                }
+              }
             }
             if (detuneSemitones != 0.0) ++percussionDetuneNotes;
           }
@@ -385,47 +434,46 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           }
           const double noteVel = static_cast<double>(std::min<std::uint8_t>(vel, 0x7F)) / 127.0;
           if (noteVel < 1.0) ++velocityNotes;
-          const bool chainable = gate > dur;  // the driver's tie condition ($1958 CMP dur,gate / BCS re-KON)
-          if (chainOpen && event.tick == chainLastTick + chainLastDur && event.key == chainKey) {
-            if (chainable) {
-              // TIED: the voice keeps sounding (no re-KON); the chain just runs to this segment's KOFF.
-              if (vel != chainVel) ++chainVelChanges;  // the hub note keeps the chain's first velocity (named)
-              chainLastDur = dur;
-              chainLastTick = event.tick;
-              chainGate = gate;
-              ++ties;
-              break;
-            }
-            closeChain(event.tick);  // same pitch but gate <= dur: the driver re-KONs here ($1968)
+          // THE TIE TEST IS ABOUT THE PREVIOUS SEGMENT (see the state-machine comment above): the voice ties
+          // only while its KOFF has not fired and the pitch repeats. `gate > dur` is not consulted here - it
+          // was the wrong segment's condition and it re-attacked held chains (154 measured on Journey's End).
+          const bool tied = voiceOn && event.key == soundingKey && event.tick < koffTick;
+          if (tied) {
+            if (vel != openVel) ++chainVelChangeTotal;  // the hub keeps the chain's first velocity (named)
+            ++ties;
+            ++openSegments;
           } else {
-            closeChain(event.tick);  // a new KON replaces the voice ($1E21 re-KON) before its gate expires
+            closeNote(event.tick);  // a new KON replaces the voice ($1E21) before its gate expires
+            HubNote note;
+            note.startTick = event.tick;
+            note.pitch = static_cast<double>(event.key) + detuneSemitones;
+            note.velocity = noteVel;
+            if (detuneSemitones != 0.0) ++trackDetunedNotes;
+            openNote = note;
+            openSegments = 1;
+            noteOpen = true;
           }
-          HubNote note;
-          note.startTick = event.tick;
-          note.pitch = static_cast<double>(event.key) + detuneSemitones;
-          note.velocity = noteVel;
-          if (detuneSemitones != 0.0) ++trackDetunedNotes;
-          if (chainable) {
-            chainOpen = true;
-            chainKey = event.key;
-            chainLastDur = dur;
-            chainLastTick = event.tick;
-            chainGate = gate;
-            chainVel = vel;
-            chainNote = note;
-          } else {
-            note.durationTicks = std::max<std::int32_t>(1, gate);
-            track.notes.push_back(note);
-            ++notes;
-          }
+          openVel = vel;
+          koffTick = event.tick + std::max<std::int32_t>(1, gate);
+          soundingKey = event.key;
+          voiceOn = true;
           break;
         }
         case Category::Rest:
-          // A REST IS A KOFF ($1A3B tail: gate == 0 -> KOFF + wait `dur`; L2's $F3 the same), so it cuts an open
-          // tie chain early. L1's $F0 `delay` decodes as Rest too but explicitly does NOT touch the note/gate
-          // state (docs/179 §3.2), so it must not cap the chain.
-          if (chainOpen && event.mnemonic != nullptr && std::string_view(event.mnemonic) != "delay") {
-            closeChain(event.tick);
+          // L2's `$F3` rest is a real KOFF ($3791: the handler releases and waits), so it ends a sounding
+          // note. L1's `$F0` `delay` decodes as Rest but explicitly does NOT touch the note/gate state
+          // (docs/179 §3.2), so it must not cut anything. L1's gate==0 note reaches `$194F MOV A,$38+X / BEQ`
+          // and returns through the volume application WITHOUT a KOFF call - the disassembly has no release on
+          // that path - so it does not stop the sounding voice either; it only re-applies the velocity cell.
+          // Both L1 forms are therefore NOT cuts; a rest that lands inside a still-sounding gate is counted
+          // (the driver zeroes its `$38` counter there, which delays that note's own KOFF; the note is kept to
+          // its own gate rather than extended, and that approximation is named in the report).
+          if (event.mnemonic != nullptr && std::string_view(event.mnemonic) == "delay") break;
+          if (options.driverId == "lufia2") {
+            closeNote(event.tick);
+            voiceOn = false;
+          } else if (voiceOn && event.tick < koffTick) {
+            ++l1RestsOverSounding;
           }
           break;
         case Category::Tie:
@@ -457,7 +505,26 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
             ++tremoloPoints;
           } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "detune") {
             const std::uint8_t detune = event.raw[1];
-            detuneSemitones = (detune == 0) ? 12.0 : 12.0 * std::log2(static_cast<double>(detune) / 128.0);
+            const double newDetune =
+                (detune == 0) ? 12.0 : 12.0 * std::log2(static_cast<double>(detune) / 128.0);
+            // A RETUNE THAT LANDS WHILE THE VOICE IS STILL SOUNDING IS A BEND, NOT A NEXT-NOTE OFFSET.
+            // MEASURED 2026-11-15 with a probe built from L1 01 Departure (scratch/lufia/research/
+            // probe_detune_midnote.spc): `$F6 80` then a C4 with gate 192, then `$F6 90` at tick 24 while the
+            // voice is tied. The spcplay oracle's f0 goes 252 Hz (ticks 0-24) -> 287 Hz (ticks 24-48) -> 258 Hz,
+            // i.e. +204 cents exactly the detune's 12*log2(0x90/0x80) ratio and back - the driver rewrites the
+            // sounding voice's PITCH at the command. Folding the offset into the NEXT note (the only expression
+            // before this) left every in-note retune unheard: the user's "pitch bends are missing". The hub
+            // expresses it as a pitch slide (the engine applies a per-note pitch delta and resets it at the next
+            // note-on, which is exactly the driver's own scope for the bend).
+            if (noteOpen && event.tick < koffTick) {
+              HubPitchSlide slide;
+              slide.tick = event.tick;
+              slide.durationTicks = 1;  // the driver's next-tick PITCH update, not an interpolated glide
+              slide.endPitch = openNote.pitch - detuneSemitones + newDetune;
+              track.slides.push_back(slide);
+              ++midNoteBends;
+            }
+            detuneSemitones = newDetune;
           } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "prog") {
             HubProgramChange change;
             change.tick = event.tick;
@@ -479,10 +546,15 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     }
     detunedNotes += trackDetunedNotes;
     vibratoPoints += trackVibratoPoints;
-    chainVelChangeTotal += chainVelChanges;
-    closeChain(-1);  // a chain still open at the track's end runs to its own gate ($FE KOFFs at once)
+    l1RestsOverSoundingTotal += l1RestsOverSounding;
+    // A note still sounding at the track's last event runs to its own KOFF. `$FE` would release it at the
+    // halt tick; the decoder's loop expansion appends the repeated region's notes after this track's end, so a
+    // looping track's seam is handled by the copies above (they arrive in tick order) rather than here.
+    closeNote(-1);
     std::stable_sort(track.vibratos.begin(), track.vibratos.end(),
                      [](const HubVibrato& a, const HubVibrato& b) { return a.tick < b.tick; });
+    std::stable_sort(track.slides.begin(), track.slides.end(),
+                     [](const HubPitchSlide& a, const HubPitchSlide& b) { return a.tick < b.tick; });
     projectLevelLanes(sequence, trackIndex, track, &levelPoints, &echoPoints, &namedLfoPoints);
     // THE $F1 DEFAULT (l1_vol_pan, measured: the register pair is (95,95) at song start BEFORE any $F1 - the
     // driver's volume cell initialises to operand 0x60). A melodic track whose first $F1 sits after tick 0
@@ -504,6 +576,20 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     }
     projectEnvelopeLane(sequence, trackIndex, track, bank, options.driverId == "lufia2", &envelopePoints,
                         &gainSkips, &buggySkips);
+    // THE KIT ENVELOPES FROM THE PERCUSSION PATH GO IN AFTER THE TRACK'S OWN LANE, so a hit's own row wins
+    // at a shared tick instead of being overwritten by a melodic `$FF adsr_*` point that happens to land there.
+    percussionEnvelopeTotal += percussionEnvelopesProjected;
+    for (const HubAdsrLane& kitLane : percussionEnvelopes) {
+      const auto same = std::find_if(track.envelopes.begin(), track.envelopes.end(),
+                                     [&kitLane](const HubAdsrLane& lane) { return lane.tick == kitLane.tick; });
+      if (same != track.envelopes.end()) {
+        *same = kitLane;
+      } else {
+        track.envelopes.push_back(kitLane);
+      }
+    }
+    std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
+                     [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
     score.tracks.push_back(std::move(track));
@@ -685,13 +771,16 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
         "lufia projection: the song header's initial tempo (Timer-0 reload) is projected at tick 0 - the stream carries "
         "no tempo command for this song, so without it the native plan ran at the engine default");
   }
-  if (percussionMatched > 0 || percussionSilent > 0 || percussionUnmatchedKept > 0) {
+  if (percussionMatched > 0 || percussionSilent > 0) {
     result.report.push_back(
         "lufia projection: percussion table: " + std::to_string(percussionMatched) +
-        " note(s) matched to a bank row with the entry's pan; " + std::to_string(percussionSilent) +
-        " L1 unmatched note(s) projected as SILENCE (the driver returns before KON); " +
-        std::to_string(percussionUnmatchedKept) + " L2 unmatched note(s) kept (KON precedes its scan); " +
-        std::to_string(percussionDetuneNotes) + " percussion note(s) ignore the $F6 detune fold");
+        " note(s) matched to a bank row with the entry's pan and that row's own ADSR (" +
+        std::to_string(percussionEnvelopeTotal) +
+        " kit envelope lane point(s); the driver loads each hit's instrument from the kit table, not the track's "
+        "$FF ADSR state); " + std::to_string(percussionSilent) +
+        " unmatched note(s) projected as SILENCE on BOTH versions (the driver's scan precedes the KON: L1 $199A, "
+        "L2 $3726) and " + std::to_string(percussionDetuneNotes) +
+        " percussion note(s) ignore the $F6 detune fold");
   }
   result.report.push_back("lufia projection: " + std::to_string(levelPoints) +
                           " level lane point(s) (Expression from $F1, Pan from $F2) and " +
@@ -716,16 +805,29 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
                           "per halving; drum hits keep 1.0, the drum path never reads the vel cell): " +
                           std::to_string(velocityNotes) + " note(s) below unity");
   result.report.push_back(
-      "lufia projection: note lengths are the GATE operand (KOFF fires gate ticks after KON) with `gate > dur` tie "
-      "chains folded into one note to the last segment's KOFF - " + std::to_string(ties) + " tie segment(s) folded, " +
-      std::to_string(defaultVolumeSeeds) + " track(s) seeded with the driver's default $F1 volume (operand 0x60, the "
-      "measured (95,95) boot register pair), and " + std::to_string(chainVelChangeTotal) +
-      " tied segment(s) whose velocity change is not representable in a single note (the chain keeps its first)");
+      "lufia projection: note lengths are the GATE operand (KOFF fires gate ticks after KON) and the tie test is the "
+      "driver's own - a note ties only while the PREVIOUS segment's KOFF has not fired and its pitch repeats, never "
+      "on the next segment's `gate > dur` (docs/203 folded with the wrong segment; measured 2026-11-15: 154 spurious "
+      "re-attacks on L1 35 Journey's End alone) - " + std::to_string(ties) + " tie segment(s) folded into " +
+      std::to_string(tieChains) + " chain(s), " + std::to_string(defaultVolumeSeeds) +
+      " track(s) seeded with the driver's default $F1 volume (operand 0x60, the measured (95,95) boot register pair), " +
+      std::to_string(chainVelChangeTotal) +
+      " tied segment(s) whose velocity change is not representable in a single note (the chain keeps its first), and " +
+      std::to_string(l1RestsOverSoundingTotal) +
+      " L1 rest(s) that land under a still-sounding gate (the L1 release path has no KOFF for them, so they do not cut " +
+      "the note; the driver's own zeroing of its gate counter there is not modelled and is named)");
   if (detunedNotes > 0) {
     result.report.push_back("lufia projection: " + std::to_string(detunedNotes) +
                             " note(s) carry the $F6 detune offset folded into their pitch (ratio = detune/0x80, "
-                            "1200*log2(det/128) cents; detune 0x00 = +12 semitones); a mid-note retune of a still-"
-                            "sustained voice is not represented by a note pitch and is named");
+                            "1200*log2(det/128) cents; detune 0x00 = +12 semitones)");
+  }
+  if (midNoteBends > 0) {
+    result.report.push_back(
+        "lufia projection: " + std::to_string(midNoteBends) +
+        " $F6 retune(s) landed while the voice was still sounding and are projected as PITCH SLIDES (bends) - "
+        "measured 2026-11-15 on probe_detune_midnote.spc through spcplay: a tied C4 stepped 252 -> 287 Hz "
+        "(+204 cents = 12*log2(0x90/0x80)) at the command and back, so the driver rewrites a sounding voice's "
+        "PITCH; the slide is one tick long (the driver's next-tick update), not an interpolated glide");
   }
   result.report.push_back(
       "lufia projection: NOT projected in this increment (named): " +

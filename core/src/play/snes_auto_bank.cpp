@@ -4644,6 +4644,14 @@ std::shared_ptr<const AkaoBank> buildLufiaSpcBankForImport(
     art.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     art.percussionIndex = static_cast<std::int16_t>(percIndex);
     art.percussionPan = static_cast<std::int16_t>(percPan);
+    // THE KIT PIECE'S TRIGGER KEY. A Lufia percussion row is reached from ONE note byte (the kit table's
+    // entry, $1F62/$3C10), and the hub's drum record needs that key to say WHICH piece the row is - the
+    // projection's `HubDrumRecord::key` falls back to 60 for a row that names none, so every Lufia drum
+    // claimed to be key 60 (measured 2026-11-15: all 11 of Journey's End's kit rows reported key 60 while
+    // their real keys are 49/55/38/40/52/48/45/41/42/46/36). `drumUnityKey` is that key for a melodic
+    // builder; for a kit row it is the row's language, and `appendSingleSampleInstrument` above already
+    // wrote the same key into the row's single-key region.
+    art.drumUnityKey = drum ? static_cast<std::int16_t>(referenceKey) : std::int16_t{-1};
 
     const std::int32_t rowIdx = static_cast<std::int32_t>(bank.articulations.size());
     appendSingleSampleInstrument(bank, name, drum, percPan >= 0 ? percPan : 64,
