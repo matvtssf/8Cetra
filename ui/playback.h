@@ -613,6 +613,34 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] int sdspNoiseRate() const noexcept {
     return sdspDspRegisters_.size() > 0x6C ? (sdspDspRegisters_[0x6C] & 0x1F) : 0;
   }
+  [[nodiscard]] bool sdspHasMasterVolume() const noexcept {
+    return sdspDspRegisters_.size() > 0x1C && (sdspDspRegisters_[0x0C] != 0 || sdspDspRegisters_[0x1C] != 0);
+  }
+  [[nodiscard]] double sdspMasterVolumeLeft() const noexcept {
+    if (!sdspHasMasterVolume()) return 0.5;
+    const int mvolL = static_cast<int>(static_cast<std::int8_t>(sdspDspRegisters_[0x0C]));
+    const int mvolR = static_cast<int>(static_cast<std::int8_t>(sdspDspRegisters_[0x1C]));
+    if (((mvolL < 0 && mvolR > 0) || (mvolL > 0 && mvolR < 0)) && std::abs(mvolL) != std::abs(mvolR)) {
+      const double avgMag = 0.5 * (static_cast<double>(std::abs(mvolL)) + static_cast<double>(std::abs(mvolR)));
+      return (mvolL < 0 ? -avgMag : avgMag) / 127.0;
+    }
+    return static_cast<double>(mvolL) / 127.0;
+  }
+  [[nodiscard]] double sdspMasterVolumeRight() const noexcept {
+    if (!sdspHasMasterVolume()) return 0.5;
+    const int mvolL = static_cast<int>(static_cast<std::int8_t>(sdspDspRegisters_[0x0C]));
+    const int mvolR = static_cast<int>(static_cast<std::int8_t>(sdspDspRegisters_[0x1C]));
+    if (((mvolL < 0 && mvolR > 0) || (mvolL > 0 && mvolR < 0)) && std::abs(mvolL) != std::abs(mvolR)) {
+      const double avgMag = 0.5 * (static_cast<double>(std::abs(mvolL)) + static_cast<double>(std::abs(mvolR)));
+      return (mvolR < 0 ? -avgMag : avgMag) / 127.0;
+    }
+    return static_cast<double>(mvolR) / 127.0;
+  }
+  [[nodiscard]] double sdspSongMasterGain() const noexcept {
+    return (sdspAram_.size() > 0x4D && sdspAram_[0x4D] != 0)
+               ? (static_cast<double>(sdspAram_[0x4D]) / 255.0)
+               : 1.0;
+  }
   // WHY THE ENGINE PATH IS NOT ACTIVE, when it is not (docs/189 P4): a NAMED refusal for the probe/surfaces, never a
   // silent "the engine exists but starts no notes" session.
   [[nodiscard]] const std::string& sdspEngineRefusalReason() const noexcept { return sdspEngineRefusal_; }

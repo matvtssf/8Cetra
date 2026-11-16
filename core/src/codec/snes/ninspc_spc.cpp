@@ -1548,6 +1548,25 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     // see a different last-writer, but the corpus's echo setup is a single $F5/$F7 prologue per
     // song (measured: 23 $F5, 22 $F7, 0 $F6, 0 $F8 in the 34 ActRaiser music snapshots), so the
     // order is unobservable there. Kept track-then-event to be exactly the bridge's sequence.
+    bool ar2EvolTimerScale = false;
+    if (probe.profile == NinSpcProfile::QuintetActR2) {
+        static constexpr Pattern kPtnAr2MvolSub{
+            "\xDD\x80\xA8\x1E\xFD\xE8\x00\xDA\x58", "xxxxxxxxx", 9, "ar2_mvol_sub"};
+        if (findPattern(aram, kPtnAr2MvolSub) >= 0) {
+            seq.ninspcMasterVolSubtract = 0x1E;
+        }
+        static constexpr Pattern kPtnAr2EvolScale{
+            "\xEB\x61\xE4\x31\xCF\xE8\xC0\xCF\xCB\x6B", "xxxxxxxxxx", 10, "ar2_evol_scale"};
+        ar2EvolTimerScale = findPattern(aram, kPtnAr2EvolScale) >= 0 && aram[0x31] != 0;
+    }
+    auto scaleAr2Evol = [&](std::uint8_t rawEvol) noexcept -> std::uint8_t {
+        if (!ar2EvolTimerScale) return rawEvol;
+        const int signedEvol = static_cast<int>(static_cast<std::int8_t>(rawEvol));
+        const int step1 = (signedEvol * static_cast<int>(aram[0x31])) >> 8;
+        const int step2 = (step1 * 0xC0) >> 8;
+        return static_cast<std::uint8_t>(step2 & 0xFF);
+    };
+
     bool echoCommandsSeen = false;
     int echoFirSubstitutions = 0;
     for (const auto& track : seq.tracks) {
@@ -1560,7 +1579,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
                 seq.snesEcho.present = true;
                 seq.snesEcho.enabled = true;
                 seq.snesEcho.routingMask = e.raw[0];
-                seq.snesEcho.volume = e.raw[1];
+                seq.snesEcho.volume = scaleAr2Evol(e.raw[1]);
                 echoCommandsSeen = true;
             } else if (mnemonic == "EchoOff") {
                 seq.snesEcho.present = true;
@@ -1577,7 +1596,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
             } else if (mnemonic == "EchoVolumeFade") {
                 // $F8 targets EVOL; it does NOT touch the echo-write enable bit.
                 seq.snesEcho.present = true;
-                seq.snesEcho.volume = e.raw[1];
+                seq.snesEcho.volume = scaleAr2Evol(e.raw[1]);
                 echoCommandsSeen = true;
             }
         }

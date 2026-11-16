@@ -58,6 +58,7 @@ struct ScheduleTrack {
   std::vector<ScheduleNote> notes;
   std::vector<hub::HubControlPoint> controls;
   std::vector<hub::HubVibrato> vibratos;
+  std::vector<hub::HubPanLfo> panLfos;
   std::vector<hub::HubPitchSlide> slides;
   std::vector<hub::HubAdsrLane> envelopes;
 };

@@ -396,11 +396,10 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         }
         case 0xF7: {
           if (ev.operandBytes >= 2) {
-            // THE $F7 PROGRAM IS THE FIRST OPERAND, and the command does not advance the note grid
-            // (measured 2026-11-14; the decoder's case 0xF7 comment carries the probe evidence) - so no
-            // rest is inserted and the bridge reads the byte the hub projection reads. L2 streams carry
-            // flag bits above the 6-bit program (`F7 C0 1E`); the program is the low six bits.
-            const std::uint8_t prog = static_cast<std::uint8_t>(ev.raw[0] & 0x3F);
+            // Stream operands are `[dur, prog]` in BOTH L1 ($1A3E) and L2 ($37BA): raw[0] is the wait counter
+            // ($30+X / $1D+X), raw[1] & 0x3F is the 64-entry instrument/SRCN index.
+            const std::uint8_t dur = ev.raw[0];
+            const std::uint8_t prog = static_cast<std::uint8_t>(ev.raw[1] & 0x3F);
             std::int32_t mapped = prog;
             if (options.programMap != nullptr && prog < options.programMap->size() &&
                 (*options.programMap)[prog] >= 0) {
@@ -417,6 +416,7 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
             pc.category = Category::Control;
             pc.mnemonic = "program";
             dst.events.push_back(std::move(pc));
+            advanceControlDur(dur);
           }
           break;
         }

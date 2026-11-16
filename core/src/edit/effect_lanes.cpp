@@ -375,9 +375,16 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
     }
     return ninSpcPanValue(operand);
   };
+  const bool isSuzuki = sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes;
   int masterVolume = kNinSpcFullVolume;
-  int trackVolume = kNinSpcFullVolume;
-  int volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+  int trackVolume = isSuzuki ? 127 : kNinSpcFullVolume;
+  const auto computeVolumeProduct = [&](int master, int trk) -> int {
+    if (isSuzuki) {
+      return std::clamp((master * std::clamp(trk, 0, 127)) / 255, 0, 127);
+    }
+    return ninSpcVolumeProduct(master, trk);
+  };
+  int volumeProduct = computeVolumeProduct(masterVolume, trackVolume);
   NinSpcFade volumeFade;
 
   int panValue = 64;  // the driver's centre
@@ -436,14 +443,22 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
     // ---- VOLUME: the bridge's master x track product -------------------------------------------
     if (mnemonic == "Volume") {
       ninSpcCutFade(volumeFade, volume.points, e.tick);
-      trackVolume = e.raw[0];
-      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      trackVolume = isSuzuki ? static_cast<int>(e.raw[0] & 0x7F) : static_cast<int>(e.raw[0]);
+      volumeProduct = computeVolumeProduct(masterVolume, trackVolume);
       ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[0]);
+      out.volumeUsed = true;
+    } else if (mnemonic == "VolumeRel" && isSuzuki) {
+      ninSpcCutFade(volumeFade, volume.points, e.tick);
+      trackVolume = std::clamp<int>(
+          (trackVolume + static_cast<int>(static_cast<std::int8_t>(e.raw[0]))) & 0x7F, 0, 127);
+      volumeProduct = computeVolumeProduct(masterVolume, trackVolume);
+      ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, trackVolume);
       out.volumeUsed = true;
     } else if (mnemonic == "VolumeFade") {
       ninSpcCutFade(volumeFade, volume.points, e.tick);
-      const int targetVolume = static_cast<int>(e.raw[1]) & 0xFF;
-      const int target = ninSpcVolumeProduct(masterVolume, targetVolume);
+      const int targetVolume = isSuzuki ? static_cast<int>(e.raw[1] & 0x7F)
+                                        : (static_cast<int>(e.raw[1]) & 0xFF);
+      const int target = computeVolumeProduct(masterVolume, targetVolume);
       ninSpcFadePoints(volume.points, e, e.tick, static_cast<std::int32_t>(e.raw[0]), volumeProduct,
                        target, static_cast<int>(e.raw[0]), &volumeFade);
       trackVolume = targetVolume;
@@ -452,7 +467,7 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
     } else if (mnemonic == "MasterVolume") {
       ninSpcCutFade(volumeFade, volume.points, e.tick);
       masterVolume = e.raw[0];
-      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      volumeProduct = computeVolumeProduct(masterVolume, trackVolume);
       ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[0]);
       out.volumeUsed = true;
     } else if (mnemonic == "MasterVolumeFade") {
@@ -460,7 +475,7 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
       // in the volume cell"), so the lane is a step, not a ramp: the audio makes no intermediate levels.
       ninSpcCutFade(volumeFade, volume.points, e.tick);
       masterVolume = e.raw[1];
-      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      volumeProduct = computeVolumeProduct(masterVolume, trackVolume);
       ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[1]);
       out.volumeUsed = true;
     }

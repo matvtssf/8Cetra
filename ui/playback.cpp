@@ -3286,7 +3286,11 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   }
   akseq::play::SdspEngineConfig config;
   config.sampleRate = audioRate_ > 0.0 ? audioRate_ : 44100.0;
-  config.masterVolume = 0.5;  // the engine's MVOL stand-in; the output stage saturates at ±1
+  config.masterVolume = 0.5;  // fallback MVOL stand-in when the snapshot carries no $0C/$1C register pair
+  config.useStereoMasterVolume = sdspHasMasterVolume();
+  config.masterVolumeLeft = sdspMasterVolumeLeft();
+  config.masterVolumeRight = sdspMasterVolumeRight();
+  config.songMasterGain = sdspSongMasterGain();
   config.pitchModulationMask = sdspPitchModulationMask();  // the snapshot's own PMON routing (docs/189 P3c-6)
   config.noiseMask = sdspNoiseMask();                        // NON: which voices output the shared noise generator
   config.noiseRate = sdspNoiseRate();                        // FLG bits 0..4: the one noise clock (docs/189 P3c-7)

@@ -5,6 +5,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace akseq::play {
@@ -116,6 +117,34 @@ PsxEnvelopeTimes measureRegister(const chip::spu::EnvelopeRegister& reg, double 
   }
 
   const std::int32_t releaseStart = std::max(0, std::min(kMaxLevel, sustainLevel));
+  if (reg.sustainDecreasing && releaseStart > 0) {
+    const RampLaw sustainLaw =
+        rampLaw(packRate(reg.sustainShift, reg.sustainStep), true, 0x7F);
+    if (!sustainLaw.frozen && sustainLaw.step < 0) {
+      if (reg.sustainExponential) {
+        // SdspEngine::releaseFactorFor takes a -60 dB exponential decay duration; measuring to
+        // level==0 under the SPU's linear -1 clamp below ~-15 dB shortens the effective tau by ~3x.
+        const double tauSeconds =
+            (32768.0 * static_cast<double>(sustainLaw.cycles)) /
+            (static_cast<double>(-sustainLaw.step) * times.sampleRateHz);
+        times.sustainDecaySeconds = tauSeconds * std::log(1000.0);
+      } else {
+        chip::spu::Envelope envelope;
+        envelope.configure(reg);
+        envelope.level = releaseStart;
+        envelope.phase = chip::spu::Phase::Sustain;
+        envelope.updateRamp();
+        std::uint64_t samples = 0;
+        while (envelope.level > 0 && samples < cap) {
+          envelope.tick();
+          ++samples;
+        }
+        if (samples < cap) {
+          times.sustainDecaySeconds = static_cast<double>(samples) / times.sampleRateHz;
+        }
+      }
+    }
+  }
   if (releaseStart == 0) {
     times.releaseSeconds = 0.0;
     times.releaseHolds = false;

@@ -167,6 +167,7 @@ struct AkaoArticulation {
   // which rate the fold was for, so a report can state it and a check can undo it. It is NOT read by the
   // player: the register already carries the correction.
   std::uint32_t storedRateHz = 44100;
+  std::uint8_t sourceVolume = 127;  // per-program/drum table volume (Suzuki $DE/$FE; 127 = unity)
 };
 
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, as the reference

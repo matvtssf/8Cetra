@@ -29,6 +29,12 @@ struct SpcSdspMaterial {
   std::uint8_t pitchModulationMask = 0;
   std::uint8_t noiseMask = 0;
   int noiseRate = 0;
+  // Hardware S-DSP MVOL ($0C MVOLL, $1C MVOLR), signed 8-bit normalized by / 127.0.
+  bool hasMasterVolume = false;
+  double masterVolumeLeft = 0.5;
+  double masterVolumeRight = 0.5;
+  // BSGAME/CT global song gain at ARAM DP[$4D] (0..255 -> / 255.0), 1.0 when zero or absent.
+  double songMasterGain = 1.0;
 };
 
 // `bank` may be null: then the caller is the Suzuki/N-SPC legacy-ordinal case and 256 rows are attempted.

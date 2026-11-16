@@ -5,12 +5,14 @@
 #include "akseq/chip/snes_gain.h"
 #include "akseq/chip/snes_gaussian.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/lfo_forms.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace akseq::play {
@@ -69,6 +71,42 @@ codec::akao::SnesEchoState echoStateOf(const hub::HubEchoState& hub) noexcept {
   state.mainVolume = 127;  // unity; the hub has no MVOL field (named gap in docs/189 P3b)
   state.source = hub.source;
   return state;
+}
+
+void sdspPanGains(double rawPan, std::string_view sourceDriver, double* leftOut, double* rightOut) noexcept {
+  const double pan = std::clamp(rawPan, -1.0, 1.0);
+  if (sourceDriver == "ninspc" || sourceDriver == "n-spc" || sourceDriver == "actraiser" ||
+      sourceDriver == "actraiser2" || sourceDriver == "smw" || sourceDriver == "smas") {
+    constexpr std::array<double, 21> kNinSpcPanTable = {
+        0.0 / 127.0,   1.0 / 127.0,   3.0 / 127.0,   7.0 / 127.0,   13.0 / 127.0,  21.0 / 127.0,  30.0 / 127.0,
+        41.0 / 127.0,  52.0 / 127.0,  66.0 / 127.0,  81.0 / 127.0,  94.0 / 127.0,  103.0 / 127.0, 110.0 / 127.0,
+        115.0 / 127.0, 119.0 / 127.0, 122.0 / 127.0, 124.0 / 127.0, 125.0 / 127.0, 126.0 / 127.0, 127.0 / 127.0};
+    auto evalPanTable = [&](double pos) noexcept -> double {
+      const double clamped = std::clamp(pos, 0.0, 20.0);
+      const std::size_t idx = static_cast<std::size_t>(clamped);
+      if (idx >= 20) return kNinSpcPanTable[20];
+      const double frac = clamped - static_cast<double>(idx);
+      return kNinSpcPanTable[idx] + frac * (kNinSpcPanTable[idx + 1] - kNinSpcPanTable[idx]);
+    };
+    const double rightPos = (1.0 + pan) * 10.0;
+    *leftOut = evalPanTable(20.0 - rightPos);
+    *rightOut = evalPanTable(rightPos);
+    return;
+  }
+  if (sourceDriver == "suzuki" || sourceDriver == "sd3" || sourceDriver == "smrpg") {
+    // Suzuki S-DSP balance law: clamp(1.0 +- pan, 0, 1) (SMRPG DSP VOLL/R measured).
+    *leftOut = std::clamp(1.0 - pan, 0.0, 1.0);
+    *rightOut = std::clamp(1.0 + pan, 0.0, 1.0);
+    return;
+  }
+  if (sourceDriver == "ff4" || sourceDriver == "ff5") {
+    // FF4/FF5 S-DSP divide (vol * pan) an extra time, halving VxL+VxR relative to Expr.
+    *leftOut = 0.25 * (1.0 - pan);
+    *rightOut = 0.25 * (1.0 + pan);
+    return;
+  }
+  *leftOut = 0.5 * (1.0 - pan);
+  *rightOut = 0.5 * (1.0 + pan);
 }
 
 }  // namespace
@@ -189,6 +227,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   vibratoStates_.clear();
   vibratoFrames_.clear();
   nextVibrato_.clear();
+  panLfoStates_.clear();
+  panLfoFrames_.clear();
+  nextPanLfo_.clear();
   nextNoteOn_ = 0;
   nextNoteOff_ = 0;
   nextControl_ = 0;
@@ -279,41 +320,153 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   vibratoStates_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, VibratoState{});
   vibratoFrames_.assign(vibratoStates_.size(), {});
   nextVibrato_.assign(vibratoStates_.size(), 0);
+  panLfoStates_.assign(vibratoStates_.size(), PanLfoState{});
+  panLfoFrames_.assign(vibratoStates_.size(), {});
+  nextPanLfo_.assign(vibratoStates_.size(), 0);
   for (const ScheduleTrack& track : schedule_.tracks) {
     if (track.id < 0 || static_cast<std::size_t>(track.id) >= vibratoStates_.size()) continue;
     for (const hub::HubVibrato& point : track.vibratos) {
       vibratoFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
     }
+    for (const hub::HubPanLfo& point : track.panLfos) {
+      panLfoFrames_[static_cast<std::size_t>(track.id)].push_back(frameAtTick(point.tick));
+    }
+  }
+  const bool usesFadeStartEndPairs =
+      schedule_.sourceDriver == "ninspc" || schedule_.sourceDriver == "n-spc" ||
+      schedule_.sourceDriver == "actraiser" ||
+      schedule_.sourceDriver == "actraiser2" || schedule_.sourceDriver == "smw" ||
+      schedule_.sourceDriver == "smas" || schedule_.sourceDriver == "suzuki" ||
+      schedule_.sourceDriver == "sd2" || schedule_.sourceDriver == "sd3" ||
+      schedule_.sourceDriver == "smrpg" || schedule_.sourceDriver == "nes" ||
+      schedule_.sourceDriver == "ff1" || schedule_.sourceDriver == "ff2" ||
+      schedule_.sourceDriver == "ff3";
+  std::vector<hub::HubControlPoint> ffGlobalVolumes;
+  if (schedule_.sourceDriver == "ff5" || schedule_.sourceDriver == "ff6" ||
+      schedule_.sourceDriver == "sd2") {
+    for (const ScheduleTrack& track : schedule_.tracks) {
+      if (track.id != 0) continue;
+      for (const hub::HubControlPoint& c : track.controls) {
+        if (c.param == hub::HubLevelParam::Volume) ffGlobalVolumes.push_back(c);
+      }
+    }
   }
   for (const ScheduleTrack& track : schedule_.tracks) {
-    for (const hub::HubControlPoint& control : track.controls) {
-      ControlEvent event;
-      event.frame = frameAtTick(control.tick);
-      event.track = track.id;
-      event.param = control.param;
-      event.value = control.value;
-      controlEvents_.push_back(event);
+    std::array<double, 4> currentLevel = {1.0, 1.0, 0.0, 1.0};
+    bool hasOwnVolume = false;
+    for (const hub::HubControlPoint& c : track.controls) {
+      if (c.param == hub::HubLevelParam::Volume) { hasOwnVolume = true; break; }
+    }
+    if (!hasOwnVolume && track.id != 0 && !ffGlobalVolumes.empty()) {
+      for (const hub::HubControlPoint& c : ffGlobalVolumes) {
+        ControlEvent ev;
+        ev.frame = frameAtTick(c.tick);
+        ev.track = track.id;
+        ev.param = c.param;
+        ev.value = c.value;
+        controlEvents_.push_back(ev);
+      }
+    }
+    for (std::size_t idx = 0; idx < track.controls.size(); ++idx) {
+      const hub::HubControlPoint& control = track.controls[idx];
+      const std::size_t pIdx = static_cast<std::size_t>(control.param) & 3u;
+      const std::uint64_t startFrame = frameAtTick(control.tick);
+      if (control.fadeTicks > 0) {
+        const std::int32_t endTick = control.tick + control.fadeTicks;
+        const std::uint64_t endFrame = frameAtTick(endTick);
+        // Two conventions exist across projections:
+        // 1) effect_lanes / source_byte_projection emits (fadeStart at tick with value=from, fadeTicks=len)
+        //    followed by (fadeEnd at tick+len with value=target, fadeTicks=0).
+        // 2) akao_projection / lufia_projection emits one point at tick with value=target, fadeTicks=len.
+        double fromVal = currentLevel[pIdx];
+        double toVal = control.value;
+        if (usesFadeStartEndPairs) {
+          for (std::size_t nextIdx = idx + 1; nextIdx < track.controls.size(); ++nextIdx) {
+            if (track.controls[nextIdx].tick > endTick) break;
+            if (track.controls[nextIdx].param == control.param &&
+                track.controls[nextIdx].tick == endTick &&
+                track.controls[nextIdx].fadeTicks == 0) {
+              fromVal = control.value;
+              toVal = track.controls[nextIdx].value;
+              break;
+            }
+          }
+        }
+        const int steps = std::clamp(control.fadeTicks, 1, 64);
+        for (int s = 0; s <= steps; ++s) {
+          const double frac = static_cast<double>(s) / static_cast<double>(steps);
+          ControlEvent stepEv;
+          stepEv.frame = startFrame + static_cast<std::uint64_t>(
+                                          std::llround(static_cast<double>(endFrame > startFrame ? endFrame - startFrame : 0) * frac));
+          stepEv.track = track.id;
+          stepEv.param = control.param;
+          stepEv.value = fromVal + (toVal - fromVal) * frac;
+          controlEvents_.push_back(stepEv);
+        }
+        currentLevel[pIdx] = toVal;
+      } else {
+        ControlEvent event;
+        event.frame = startFrame;
+        event.track = track.id;
+        event.param = control.param;
+        event.value = control.value;
+        controlEvents_.push_back(event);
+        currentLevel[pIdx] = control.value;
+      }
     }
   }
   std::stable_sort(controlEvents_.begin(), controlEvents_.end(),
                    [](const ControlEvent& a, const ControlEvent& b) { return a.frame < b.frame; });
 
-  // THE PITCH-SLIDE LANE (the hub pitch lane; JAS/gc pitch bends). The hub stores an absolute endPitch, so
-  // convert it here to a semitone delta against the last note on the track at that tick. `render` applies the
-  // current delta to every sounding voice of the track, the same way the vibrato lane does. Before this the
-  // engine ignored `ScheduleTrack::slides` entirely, so the imported GC pitch bends were never heard.
+  // THE PITCH-SLIDE LANE (the hub pitch lane; JAS/gc/SNES pitch bends). The hub stores an absolute endPitch, so
+  // convert it here to a semitone delta against the active note on the track at that tick, ramping over
+  // `slide.durationTicks`, and reset the track's pitch delta to 0 at each new note-on.
   trackPitchDelta_.assign(static_cast<std::size_t>(std::max(maxTrackId, 0)) + 1, 0.0);
   for (const ScheduleTrack& track : schedule_.tracks) {
+    for (const ScheduleNote& note : track.notes) {
+      PitchSlideEvent resetEv;
+      resetEv.frame = frameAtTick(note.startTick);
+      resetEv.track = track.id;
+      resetEv.semitones = 0.0;
+      pitchSlideEvents_.push_back(resetEv);
+    }
+    double currentDelta = 0.0;
+    std::int32_t lastNoteTick = -1;
     for (const hub::HubPitchSlide& slide : track.slides) {
       double fromPitch = 60.0;
+      std::int32_t noteTick = -1;
       for (const ScheduleNote& note : track.notes) {
-        if (note.startTick <= slide.tick) fromPitch = note.pitch;
+        if (note.startTick <= slide.tick) {
+          fromPitch = note.pitch;
+          noteTick = note.startTick;
+        }
       }
-      PitchSlideEvent event;
-      event.frame = frameAtTick(slide.tick);
-      event.track = track.id;
-      event.semitones = slide.endPitch - fromPitch;
-      pitchSlideEvents_.push_back(event);
+      if (noteTick != lastNoteTick) {
+        currentDelta = 0.0;
+        lastNoteTick = noteTick;
+      }
+      const double targetDelta = slide.endPitch - fromPitch;
+      const std::uint64_t startFrame = frameAtTick(slide.tick);
+      if (slide.durationTicks > 0) {
+        const std::uint64_t endFrame = frameAtTick(slide.tick + slide.durationTicks);
+        const int steps = std::clamp<int>(slide.durationTicks, 1, 64);
+        for (int s = 1; s <= steps; ++s) {
+          const double frac = static_cast<double>(s) / static_cast<double>(steps);
+          PitchSlideEvent stepEv;
+          stepEv.frame = startFrame + static_cast<std::uint64_t>(
+                                          std::llround(static_cast<double>(endFrame > startFrame ? endFrame - startFrame : 0) * frac));
+          stepEv.track = track.id;
+          stepEv.semitones = currentDelta + (targetDelta - currentDelta) * frac;
+          pitchSlideEvents_.push_back(stepEv);
+        }
+      } else {
+        PitchSlideEvent event;
+        event.frame = startFrame;
+        event.track = track.id;
+        event.semitones = targetDelta;
+        pitchSlideEvents_.push_back(event);
+      }
+      currentDelta = targetDelta;
     }
   }
   std::stable_sort(pitchSlideEvents_.begin(), pitchSlideEvents_.end(),
@@ -336,8 +489,9 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       // toward silence as the song went on (measured 2026-11-14: SMRPG 105 had 1127 of 1825 notes at volume 0,
       // and its full-mix RMS fell from -5.6 dB under the oracle at 0 s to -22 dB by 8 s). The live ControlEvent
       // path below always assigned, so the two halves of the same lane disagreed.
-      for (const hub::HubControlPoint& control : track.controls) {
-        if (control.tick > note.startTick) break;
+      for (const ControlEvent& control : controlEvents_) {
+        if (control.frame > on.frame) break;
+        if (control.track != track.id) continue;
         if (control.param == hub::HubLevelParam::Volume) {
           on.volume = std::clamp(control.value, 0.0, 1.0);
         } else if (control.param == hub::HubLevelParam::Expression) {
@@ -348,18 +502,15 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
           on.reverbSend = std::clamp(control.value, 0.0, 1.0);
         }
       }
-      // The S-DSP's two per-voice volumes as a linear balance in the chip's own scale: the centre is 0.5/0.5 (a
-      // voice at centre uses HALF of each side, as the hardware's typical 64/127 VOL pair does), hard left is
-      // 1.0/0, hard right 0/1.0. This is the headroom the additive eight-voice mix needs (docs/189 P3c-3); the
-      // mapping is stated, not claimed as measured.
-      on.panLeft = 0.5 * (1.0 - pan);
-      on.panRight = 0.5 * (1.0 + pan);
+      on.pan = pan;
+      sdspPanGains(pan, schedule_.sourceDriver, &on.panLeft, &on.panRight);
       for (const hub::HubAdsrLane& lane : track.envelopes) {
         if (lane.tick > note.startTick) break;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
-  on.exponentialAttack = lane.exponentialAttack;
+        on.exponentialAttack = lane.exponentialAttack;
         on.decaySeconds = std::max(0.0, lane.decaySeconds);
         on.sustainLevel = std::clamp(lane.sustainLevel, 0.0, 1.0);
+        on.sustainDecaySeconds = std::max(0.0, lane.sustainDecaySeconds);
         // THE RELEASE-TIME SCALE (docs/199): the lane states the SOURCE's release seconds, and the target may play
         // it at a multiple of that - the N64 target halves it (config_.releaseScale), every other caller keeps 1.0
         // and therefore the lane's own value. Applied HERE, at scheduling, so the voice's `releaseFactor` (the
@@ -397,13 +548,28 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
           ++status_.notesKeyClamped;
         }
       }
-      // A PERCUSSION NOTE SOUNDS ITS SAMPLE AT THE SAMPLE'S OWN ROOT KEY: a drum key selects a drum, it does not
-      // transpose the sample (a kit's key 12 would otherwise play the wave four octaves down). The SELECTED
-      // REGION may still state the source's own pitch multiplier - the JAS drum table's `Pmap` +0x08, measured
-      // over TP's 3,859 records (docs/194 §194.7) - which is a frequency ratio applied AFTER the key chose the
-      // drum: 0.7937 plays the sample four semitones down, 1.4983 seven up. 1.0 (the overwhelming majority) is
-      // exactly the old behaviour, so a kit whose entries are all unity renders as before.
-      if (on.sampleIndex >= 0 && note.percussion) {
+      // A KEY-MAPPED PERCUSSION KIT (JAS/GC or GM bank 128 SF2, where `note.pitch` selects WHICH drum piece in
+      // a multi-region/key-split kit or carries an explicit `pitchRatio`): sound the selected wave at
+      // `sample.rootKey` times any region `pitchRatio` rather than transposing by `note.pitch - sample.rootKey`.
+      // Single-region SNES / PS1 AKAO drum rows (`gmBank < 0`, one `0..127` region, `pitchRatio == 1.0`) express
+      // their hardware key/pitch directly through `(note.pitch - sample.rootKey) + tuneCents` (Lufia `$1F6D`,
+      // N-SPC drum pitch word, CT/RD `[SRCN, key]` and `$C0` percussion transpose, Suzuki `entry.unityKey`, and
+      // PS1 `relUnityKey`).
+      const bool keySelectedDrum =
+          note.percussion &&
+          ((matchedInstrument != nullptr &&
+            (matchedInstrument->gmBank >= 0 || matchedInstrument->regions.size() > 1)) ||
+           (matchedRegion != nullptr &&
+            (matchedRegion->lowKey > 0 || matchedRegion->highKey < 127 ||
+             matchedRegion->pitchRatio != 1.0)));
+      if (matchedRegion != nullptr) {
+        on.gain *= std::clamp(matchedRegion->volume, 0.0, 2.0);
+        if (matchedRegion->pan.has_value()) {
+          on.pan = std::clamp(*matchedRegion->pan, -1.0, 1.0);
+          sdspPanGains(on.pan, schedule_.sourceDriver, &on.panLeft, &on.panRight);
+        }
+      }
+      if (on.sampleIndex >= 0 && keySelectedDrum) {
         on.pitch = static_cast<double>(samples_[static_cast<std::size_t>(on.sampleIndex)].rootKey);
         if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
           on.pitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 0.1, 8.0));
@@ -447,6 +613,8 @@ void SdspEngine::reset() noexcept {
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;
+  for (PanLfoState& state : panLfoStates_) state = PanLfoState{};
+  for (std::size_t& cursor : nextPanLfo_) cursor = 0;
   renderedFrames_ = 0;
   status_ = SdspEngineStatus{};
   echoWetEnergy_ = 0.0;
@@ -478,9 +646,11 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   // PMON NEEDS VOICE NUMBERS, SO A NOTE PREFERS THE SLOT OF ITS OWN PLAN TRACK (an S-DSP source's eight tracks ARE
   // its eight voices, docs/189 P3c-6); a dynamic target still falls back to any free slot, and then to the steal rule.
   Voice* target = nullptr;
-  if (note.track >= 0 && static_cast<std::size_t>(note.track) < voices_.size() &&
-      !voices_[static_cast<std::size_t>(note.track)].active) {
-    target = &voices_[static_cast<std::size_t>(note.track)];
+  if (note.track >= 0 && static_cast<std::size_t>(note.track) < voices_.size()) {
+    Voice& preferred = voices_[static_cast<std::size_t>(note.track)];
+    if (!preferred.active || (preferred.track == note.track && preferred.stage == Voice::Stage::Release)) {
+      target = &preferred;
+    }
   }
   if (target == nullptr) {
     for (Voice& voice : voices_) {
@@ -491,11 +661,19 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
     }
   }
   if (target == nullptr) {
-    // THE S-DSP'S STEAL RULE: take the voice with the lowest live envelope (the hardware steals the lowest
-    // priority, which IS ENVX; docs/78/82 measured it for the PS1 allocator, and the S-DSP's 8-slot pool is the
-    // same idea). A steal is COUNTED, never silent.
-    for (Voice& voice : voices_) {
-      if (target == nullptr || voice.envelope < target->envelope) target = &voice;
+    if (!config_.weightedAuxSend && config_.maxVoices <= 8 && note.track >= 0 &&
+        static_cast<std::size_t>(note.track) < voices_.size() &&
+        voices_[static_cast<std::size_t>(note.track)].track == note.track) {
+      // On 8-voice S-DSP hardware, each sequence track owns its DSP voice slot; replace its own active note
+      // rather than spilling into or stealing another track's sounding voice.
+      target = &voices_[static_cast<std::size_t>(note.track)];
+    } else {
+      // THE S-DSP'S STEAL RULE: take the voice with the lowest live envelope (the hardware steals the lowest
+      // priority, which IS ENVX; docs/78/82 measured it for the PS1 allocator, and the S-DSP's 8-slot pool is the
+      // same idea). A steal is COUNTED, never silent.
+      for (Voice& voice : voices_) {
+        if (target == nullptr || voice.envelope < target->envelope) target = &voice;
+      }
     }
     ++status_.notesStolen;
   }
@@ -508,6 +686,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->gain = note.gain;
   target->volume = note.volume;
   target->expression = note.expression;
+  target->pan = note.pan;
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
   target->reverbSend = note.reverbSend;
@@ -515,10 +694,16 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->exponentialAttack = note.exponentialAttack;
   target->decaySeconds = note.decaySeconds;
   target->sustainLevel = note.sustainLevel;
+  target->sustainDecaySeconds = note.sustainDecaySeconds;
+  target->sustainFactor =
+      note.sustainDecaySeconds > 0.0
+          ? releaseFactorFor(note.sustainDecaySeconds, static_cast<double>(config_.sampleRate))
+          : 1.0;
   target->releaseSeconds = note.releaseSeconds;
   target->releaseFactor = releaseFactorFor(note.releaseSeconds, static_cast<double>(config_.sampleRate));
   target->stage = Voice::Stage::Attack;
   target->stageSeconds = 0.0;
+  target->startFrame = renderedFrames_;
   target->envelope = 0.0;
   target->position = 0.0;
   // PITCH = the source-rate ratio x the key ratio x the row's own fine tuning (the Player's pitchFor parity: the tuning
@@ -580,9 +765,8 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
       } else if (event.param == hub::HubLevelParam::Expression) {
         voice.expression = std::clamp(event.value, 0.0, 1.0);
       } else if (event.param == hub::HubLevelParam::Pan) {
-        const double pan = std::clamp(event.value, -1.0, 1.0);
-        voice.panLeft = 0.5 * (1.0 - pan);
-        voice.panRight = 0.5 * (1.0 + pan);
+        voice.pan = std::clamp(event.value, -1.0, 1.0);
+        sdspPanGains(voice.pan, schedule_.sourceDriver, &voice.panLeft, &voice.panRight);
       } else if (event.param == hub::HubLevelParam::ReverbSend) {
         voice.reverbSend = std::clamp(event.value, 0.0, 1.0);
       }
@@ -619,6 +803,36 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
         state.active = point.depthCents > 0.0 && point.rateHz > 0.0;
         state.rateHz = point.rateHz;
         state.depthCents = point.depthCents;
+        const std::uint64_t delayEndFrame =
+            frameAtTick(point.tick + std::max(0, point.delayTicks));
+        state.delaySeconds =
+            delayEndFrame > frames[pointIdx]
+                ? static_cast<double>(delayEndFrame - frames[pointIdx]) /
+                      static_cast<double>(config_.sampleRate)
+                : 0.0;
+        state.sinceFrame = frames[pointIdx];
+      }
+      cursor = applied;
+    }
+  }
+  for (std::size_t t = 0; t < panLfoStates_.size() && t < panLfoFrames_.size(); ++t) {
+    auto& state = panLfoStates_[t];
+    auto& frames = panLfoFrames_[t];
+    auto& cursor = nextPanLfo_[t];
+    std::size_t applied = cursor;
+    while (applied < frames.size() && frames[applied] <= frameLimit) ++applied;
+    if (applied > cursor) {
+      const ScheduleTrack* track = nullptr;
+      for (const ScheduleTrack& candidate : schedule_.tracks) {
+        if (candidate.id >= 0 && static_cast<std::size_t>(candidate.id) == t) track = &candidate;
+      }
+      const std::size_t pointIdx = applied - 1;
+      if (track != nullptr && pointIdx < track->panLfos.size()) {
+        const hub::HubPanLfo& point = track->panLfos[pointIdx];
+        state.active = point.depth > 0.0 && point.rateHz > 0.0;
+        state.rateHz = point.rateHz;
+        state.depth = point.depth;
+        state.shape = point.shape;
         state.sinceFrame = frames[pointIdx];
       }
       cursor = applied;
@@ -659,7 +873,15 @@ void SdspEngine::updateEnvelope(Voice& voice) noexcept {
       break;
     }
     case Voice::Stage::Sustain:
-      voice.envelope = voice.sustainLevel;
+      if (voice.sustainDecaySeconds > 0.0) {
+        voice.envelope *= voice.sustainFactor;
+        if (voice.envelope <= 0.001) {
+          voice.active = false;
+          ++status_.notesEnded;
+        }
+      } else {
+        voice.envelope = voice.sustainLevel;
+      }
       break;
     case Voice::Stage::Release:
       // THE MEASURED GAIN EXPONENTIAL-DECREASE LAW: one multiplier per host sample, chosen from docs/45's
@@ -738,9 +960,12 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     return static_cast<double>(sample.pcm[static_cast<std::size_t>(indexAt)]);
   };
   const std::ptrdiff_t at = static_cast<std::ptrdiff_t>(index);
+  // Decoded BRR samples in `sample.pcm` are shifted << 1 into int16_t (`[-32768, 32767]`),
+  // while `SdspGaussian::interpolate` models the 15-bit S-DSP ring buffer (`[-16384, 16383]`).
   const double interpolated = akseq::chip::snes::SdspGaussian::interpolate(
-      sampleAt(at - 2), sampleAt(at - 1), sampleAt(at), sampleAt(at + 1), fraction);
-  *value = static_cast<float>(interpolated / 32768.0);
+      0.5 * sampleAt(at - 2), 0.5 * sampleAt(at - 1), 0.5 * sampleAt(at), 0.5 * sampleAt(at + 1),
+      fraction);
+  *value = static_cast<float>(interpolated / 16384.0);
   return true;
 }
 
@@ -760,6 +985,15 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
   const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
   const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
   echo_.setEnabled(echoConfigured_ && (reverbSolo || (!reverbBypass && planEchoEnabled_)));
+  const bool isNinSpc =
+      schedule_.sourceDriver == "ninspc" || schedule_.sourceDriver == "n-spc" ||
+      schedule_.sourceDriver == "actraiser" ||
+      schedule_.sourceDriver == "actraiser2" || schedule_.sourceDriver == "smw" ||
+      schedule_.sourceDriver == "smas";
+  const bool isBsGameGlobal =
+      schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
+  const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
+
   for (std::size_t frame = 0; frame < frames; ++frame) {
     applyEvents(renderedFrames_);
     float dryLeft = 0.0f;
@@ -803,9 +1037,12 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // lane point's frame. (The driver's own LFO waveform is a half-sine; shape 0 names that approximation.)
       if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < vibratoStates_.size()) {
         const VibratoState& vibrato = vibratoStates_[static_cast<std::size_t>(voice.track)];
-        if (vibrato.active) {
+        const std::uint64_t vibBase = std::max(vibrato.sinceFrame, voice.startFrame);
+        const std::uint64_t vibStart =
+            vibBase + static_cast<std::uint64_t>(std::llround(vibrato.delaySeconds * config_.sampleRate));
+        if (vibrato.active && renderedFrames_ >= vibStart) {
           const double seconds =
-              static_cast<double>(renderedFrames_ - vibrato.sinceFrame) / static_cast<double>(config_.sampleRate);
+              static_cast<double>(renderedFrames_ - vibStart) / static_cast<double>(config_.sampleRate);
           const double swing =
               std::sin(2.0 * 3.14159265358979323846 * vibrato.rateHz * seconds) *
               (vibrato.depthCents * 0.5);
@@ -821,16 +1058,38 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // NON: the voice still keeps its BRR cursor running (so an End+Mute block still ends it, as the hardware note
       // says), but the sample going into the envelope is the shared noise generator's 15-bit level instead.
       if (slot < 32 && (config_.noiseMask & (1u << slot)) != 0u) {
-        value = static_cast<float>(noise_.level() / 32768.0);
+        value = static_cast<float>(noise_.level() / 16384.0);
       }
-      const float level =
-          static_cast<float>(voice.envelope * voice.gain * voice.volume * voice.expression);
+      const double chanGain = voice.gain * voice.volume * voice.expression;
+      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
+      const float level = static_cast<float>(voice.envelope * shapedGain * bsGameSongGain);
       if (slot < outx.size()) outx[slot] = level;
-      const float leftValue = value * level * static_cast<float>(voice.panLeft);
-      const float rightValue = value * level * static_cast<float>(voice.panRight);
+      double panLeft = voice.panLeft;
+      double panRight = voice.panRight;
+      if (voice.track >= 0 && static_cast<std::size_t>(voice.track) < panLfoStates_.size()) {
+        const PanLfoState& panLfo = panLfoStates_[static_cast<std::size_t>(voice.track)];
+        if (panLfo.active && renderedFrames_ >= panLfo.sinceFrame) {
+          const double seconds =
+              static_cast<double>(renderedFrames_ - panLfo.sinceFrame) / static_cast<double>(config_.sampleRate);
+          double panWave = 0.0;
+          const LfoForm* panForm = lfoForm(static_cast<unsigned>(panLfo.shape));
+          if (panForm != nullptr && panForm->count > 3 && panForm->count - 3 > panForm->loopStart) {
+            const double loopLength = static_cast<double>(panForm->count - 3 - panForm->loopStart);
+            const double phase = std::min(seconds * panLfo.rateHz * loopLength, 4.0e9);
+            panWave = static_cast<double>(panForm->value(static_cast<std::uint32_t>(phase))) / 32768.0;
+          } else {
+            panWave = std::sin(2.0 * 3.14159265358979323846 * panLfo.rateHz * seconds);
+          }
+          sdspPanGains(voice.pan + panLfo.depth * panWave, schedule_.sourceDriver, &panLeft, &panRight);
+        }
+      }
+      const float leftValue = value * level * static_cast<float>(panLeft);
+      const float rightValue = value * level * static_cast<float>(panRight);
       dryLeft += leftValue;
       dryRight += rightValue;
-      if (tapSend || (echoConfigured_ && slot < 8 && ((routing >> slot) & 1u) != 0u)) {
+      const int echoChannel = voice.track >= 0 ? voice.track : static_cast<int>(slot);
+      if (tapSend || (echoConfigured_ && echoChannel >= 0 && echoChannel < 8 &&
+                      ((routing >> static_cast<unsigned>(echoChannel)) & 1u) != 0u)) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
         // The GameCube/Wii AUX bus weights each voice by its track's source send; every other target sends 1.0.
         const double sendWeight = config_.weightedAuxSend ? std::clamp(voice.reverbSend, 0.0, 1.0) : 1.0;
@@ -846,9 +1105,10 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
     // THE OUTPUT STAGE (docs/189 P3c-3): the voice sum passes the main-volume gain (the engine's MVOL stand-in)
     // and the S-DSP's output SATURATES at full scale; the echo return is added after the main volume, as the
     // hardware does, and the summed output clips. Without this the real eight-voice SMRPG plan peaked at 3.79.
-    const float mainVolume = static_cast<float>(config_.masterVolume);
-    float outLeft = dryLeft * static_cast<float>(dryGain_) * mainVolume;
-    float outRight = dryRight * static_cast<float>(dryGain_) * mainVolume;
+    const float mainVolLeft = static_cast<float>(config_.useStereoMasterVolume ? config_.masterVolumeLeft : config_.masterVolume);
+    const float mainVolRight = static_cast<float>(config_.useStereoMasterVolume ? config_.masterVolumeRight : config_.masterVolume);
+    float outLeft = dryLeft * static_cast<float>(dryGain_) * mainVolLeft;
+    float outRight = dryRight * static_cast<float>(dryGain_) * mainVolRight;
     if (echoConfigured_) {
       float wetLeft = 0.0f;
       float wetRight = 0.0f;
@@ -886,6 +1146,22 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
 
 namespace akseq::play {
 
+namespace {
+
+bool isBsGameAram(std::span<const std::uint8_t> aram) noexcept {
+  // BSGAME's 60-byte command-length table at ARAM $1864 (verified 24/24 in RDSNES, 0 across CT/FF4/FF5/FF6/SD2/SD3).
+  static constexpr std::array<std::uint8_t, 60> kBsGameCmdLengths = {
+      1, 2, 1, 2, 2, 3, 0, 3, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+      1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 2, 1, 2, 1, 3, 2, 1, 1, 1, 3, 0, 0, 1, 0, 0};
+  if (aram.size() < 0x1864 + kBsGameCmdLengths.size()) return false;
+  for (std::size_t i = 0; i < kBsGameCmdLengths.size(); ++i) {
+    if (aram[0x1864 + i] != kBsGameCmdLengths[i]) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 SpcSdspMaterial buildSpcSdspMaterial(std::span<const std::uint8_t> aram, int directoryPage,
                                      const AkaoBank* bank,
                                      std::span<const std::uint8_t> dspRegisters) {
@@ -895,6 +1171,31 @@ SpcSdspMaterial buildSpcSdspMaterial(std::span<const std::uint8_t> aram, int dir
   }
   if (dspRegisters.size() > 0x3D) material.noiseMask = dspRegisters[0x3D];
   if (dspRegisters.size() > 0x6C) material.noiseRate = static_cast<int>(dspRegisters[0x6C] & 0x1F);
+  if (dspRegisters.size() > 0x1C && (dspRegisters[0x0C] != 0 || dspRegisters[0x1C] != 0)) {
+    material.hasMasterVolume = true;
+    int mvolL = static_cast<int>(static_cast<std::int8_t>(dspRegisters[0x0C]));
+    int mvolR = static_cast<int>(static_cast<std::int8_t>(dspRegisters[0x1C]));
+    if (((mvolL < 0 && mvolR > 0) || (mvolL > 0 && mvolR < 0)) && std::abs(mvolL) != std::abs(mvolR)) {
+      const double avgMag = 0.5 * (static_cast<double>(std::abs(mvolL)) + static_cast<double>(std::abs(mvolR)));
+      material.masterVolumeLeft = (mvolL < 0 ? -avgMag : avgMag) / 127.0;
+      material.masterVolumeRight = (mvolR < 0 ? -avgMag : avgMag) / 127.0;
+    } else {
+      material.masterVolumeLeft = static_cast<double>(mvolL) / 127.0;
+      material.masterVolumeRight = static_cast<double>(mvolR) / 127.0;
+    }
+  }
+  if (isBsGameAram(aram)) {
+    // BSGAME ($0CAC: MOV A,$90 -> $4D; $0A8C: MUL $A9, with fade target at $F167 when captured at 0).
+    const std::uint8_t masterByte = aram[0x90] != 0 ? aram[0x90] : aram[0x4D];
+    const std::uint8_t fadeTarget = (aram.size() > 0xF167 && aram[0xF167] != 0) ? aram[0xF167] : 255u;
+    const std::uint8_t fadeByte = aram[0xA9] != 0 ? aram[0xA9] : fadeTarget;
+    if (masterByte != 0) {
+      material.songMasterGain =
+          (static_cast<double>(masterByte) / 255.0) * (static_cast<double>(fadeByte) / 255.0);
+    }
+  } else if (aram.size() > 0x4D && aram[0x4D] != 0) {
+    material.songMasterGain = static_cast<double>(aram[0x4D]) / 255.0;
+  }
   material.rows = (bank != nullptr && !bank->articulations.empty()) ? bank->articulations.size() : 256u;
   material.samples.resize(material.rows);
   for (std::size_t row = 0; row < material.rows; ++row) {

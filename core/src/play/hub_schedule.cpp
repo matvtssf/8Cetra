@@ -51,6 +51,7 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
     track.endTick = source.endTick;
     track.controls = source.controls;
     track.vibratos = source.vibratos;
+    track.panLfos = source.panLfos;
     track.slides = source.slides;
     track.envelopes = source.envelopes;
 

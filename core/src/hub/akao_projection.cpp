@@ -78,6 +78,21 @@ std::uint32_t articulationSampleRate(const play::AkaoArticulation& articulation,
   return 44100;
 }
 
+double measureSustainDecaySeconds(std::uint8_t sustainLevelNibble,
+                                  std::uint8_t sustainRate,
+                                  std::uint8_t sustainMode) {
+  const std::array<std::uint8_t, 8> probeFields{
+      0x00u,
+      0x0Fu,
+      static_cast<std::uint8_t>(sustainLevelNibble & 0x0Fu),
+      sustainRate,
+      0x06u,
+      0x00u,
+      sustainMode,
+      0x04u};
+  return play::measurePsxEnvelope(probeFields).sustainDecaySeconds;
+}
+
 bool needsPerTrackExpansion(const codec::akao::Sequence& sequence) noexcept {
   bool hasAnyInfinite = false;
   bool hasLoopSig = false;
@@ -251,6 +266,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     double pitchSlideOffset = 0.0;
     std::map<std::int32_t, std::uint8_t> attackRates;
     std::map<std::int32_t, std::uint8_t> decayShifts;
+    std::uint8_t sustainLevelNibble = 0x0Fu;
+    std::uint8_t sustainRateInForce = 0x7Fu;
+    std::uint8_t sustainModeInForce = 0x01u;
+    bool sustainModeExplicit = false;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -337,7 +356,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             if (bank != nullptr && !bank->empty()) {
               const std::size_t row = bank->articulationForProgram(event.raw[0]);
               if (row < bank->articulations.size()) {
-                HubAdsrLane seeded = hub::envelopeLaneFromArticulation(bank->articulations[row]);
+                const play::AkaoArticulation& art = bank->articulations[row];
+                sustainLevelNibble = static_cast<std::uint8_t>(art.adsrFields[2] & 0x0Fu);
+                sustainRateInForce = art.adsrFields[3];
+                sustainModeInForce = art.adsrFields[6];
+                sustainModeExplicit = false;
+                HubAdsrLane seeded = hub::envelopeLaneFromArticulation(art);
                 seeded.tick = event.tick;
                 // A lane point already at this tick (a command that arrived first) keeps its own statement.
                 bool replaced = false;
@@ -444,6 +468,52 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               ++projectedTypedPoints;
               break;
             }
+            case 0xBC: {
+              HubPanLfo panLfo;
+              if (!track.panLfos.empty() && track.panLfos.back().tick <= event.tick) {
+                panLfo.depth = track.panLfos.back().depth;
+              }
+              panLfo.tick = event.tick;
+              const int code = event.raw[0] <= 0 ? 1 : event.raw[0];
+              panLfo.shape = event.raw[1];
+              panLfo.rateHz = akaoLfoRateHzForProjection(code, panLfo.shape);
+              if (!track.panLfos.empty() && track.panLfos.back().tick == event.tick) {
+                track.panLfos.back() = panLfo;
+              } else {
+                track.panLfos.push_back(panLfo);
+              }
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xBD: {
+              const double depth = static_cast<double>(event.raw[0]) / 128.0;
+              if (!track.panLfos.empty() && track.panLfos.back().tick == event.tick) {
+                track.panLfos.back().depth = depth;
+              } else if (!track.panLfos.empty() && track.panLfos.back().tick < event.tick) {
+                HubPanLfo next = track.panLfos.back();
+                next.tick = event.tick;
+                next.depth = depth;
+                track.panLfos.push_back(next);
+                ++projectedTypedPoints;
+              } else {
+                HubPanLfo panLfo;
+                panLfo.tick = event.tick;
+                panLfo.depth = depth;
+                track.panLfos.push_back(panLfo);
+                ++projectedTypedPoints;
+              }
+              break;
+            }
+            case 0xBE: {
+              HubPanLfo off;
+              off.tick = event.tick;
+              off.rateHz = 0.0;
+              off.depth = 0.0;
+              off.shape = 0;
+              track.panLfos.push_back(off);
+              ++projectedTypedPoints;
+              break;
+            }
             case 0xA4: {
               HubPitchSlide slide;
               slide.tick = event.tick;
@@ -475,19 +545,55 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             case 0xAE: {
               decayShifts[event.tick] = event.raw[0];
               HubAdsrLane& lane = envelopeAt(event.tick);
-              const auto nibble = static_cast<std::uint8_t>(std::clamp<int>(
-                  static_cast<int>(std::lround(lane.sustainLevel * 16.0)) - 1, 0, 15));
-              lane.decaySeconds = spuDecaySeconds(event.raw[0], nibble);
+              lane.decaySeconds = spuDecaySeconds(event.raw[0], sustainLevelNibble);
               ++projectedEnvelopes;
               ++projectedTypedPoints;
               break;
             }
             case 0xAF: {
               HubAdsrLane& lane = envelopeAt(event.tick);
-              const auto nibble = static_cast<std::uint8_t>(event.raw[0] & 0x0F);
+              const auto nibble = static_cast<std::uint8_t>(event.raw[0] & 0x0Fu);
+              sustainLevelNibble = nibble;
               lane.sustainLevel = (static_cast<double>(nibble) + 1.0) / 16.0;
               const auto shift = decayShifts.find(event.tick);
               if (shift != decayShifts.end()) lane.decaySeconds = spuDecaySeconds(shift->second, nibble);
+              lane.sustainDecaySeconds =
+                  measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xB0: {
+              decayShifts[event.tick] = event.raw[0];
+              const auto nibble = static_cast<std::uint8_t>(event.raw[1] & 0x0Fu);
+              sustainLevelNibble = nibble;
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.sustainLevel = (static_cast<double>(nibble) + 1.0) / 16.0;
+              lane.decaySeconds = spuDecaySeconds(event.raw[0], nibble);
+              lane.sustainDecaySeconds =
+                  measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xB1: {
+              sustainRateInForce = event.raw[0];
+              if (profile.snes && !sustainModeExplicit) {
+                sustainModeInForce = sustainRateInForce < 0x7Fu ? 0x06u : 0x01u;
+              }
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.sustainDecaySeconds =
+                  measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
+              ++projectedEnvelopes;
+              ++projectedTypedPoints;
+              break;
+            }
+            case 0xBB: {
+              sustainModeInForce = event.raw[0];
+              sustainModeExplicit = true;
+              HubAdsrLane& lane = envelopeAt(event.tick);
+              lane.sustainDecaySeconds =
+                  measureSustainDecaySeconds(sustainLevelNibble, sustainRateInForce, sustainModeInForce);
               ++projectedEnvelopes;
               ++projectedTypedPoints;
               break;

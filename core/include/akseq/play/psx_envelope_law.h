@@ -34,6 +34,7 @@ struct PsxEnvelopeTimes {
   double decaySeconds = 0.0;   // full level to the sustain level (0 when the sustain level is above maximum)
   bool decayBeyondCap = false; // 120 s cap reached (a pathological rate; the value is the cap)
   double sustainLevel = 0.0;   // 0..1, from `sustainLevelOf(fields[2])` clamped to the maximum
+  double sustainDecaySeconds = 0.0; // >0 when the sustain phase itself decreases to silence (S-DSP SR > 0 / PSX sustain decrease)
   double releaseSeconds = 0.0; // release from the sustain level to silence; meaningless when `releaseHolds`
   bool releaseHolds = false;   // the release rate never ticks
   bool releaseBeyondCap = false;

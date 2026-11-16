@@ -90,6 +90,11 @@ struct SdspEngineConfig {
   // after it, as the hardware does). The final output SATURATES at ±1: a real eight-voice plan peaked at 3.79
   // before the output stage existed (docs/189 P3c-3).
   double masterVolume = 0.5;
+  bool useStereoMasterVolume = false;
+  double masterVolumeLeft = 0.5;
+  double masterVolumeRight = 0.5;
+  // BSGAME/CT global song gain (DP[$4D] / 255.0), applied only when the plan source driver is "rd" or "ct".
+  double songMasterGain = 1.0;
   // THE RELEASE-TIME SCALE, per note: the hub lane's `releaseSeconds` is applied as `releaseSeconds * this`
   // (docs/199). 1.0 is "play the lane's own statement", which is what every existing caller gets; the N64 target
   // sets 0.5 because its release read 2x too long by ear (the user, 2026-11-14: "the release speed might be a bit
@@ -209,6 +214,7 @@ class SdspEngine {
     double gain = 1.0;      // velocity x the track's volume/expression controls at note start
     double volume = 1.0;    // the track's Volume lane level, LIVE (control events update it mid-note)
     double expression = 1.0;  // the track's Expression lane level, LIVE (the Lufia $F1 lane - was dropped)
+    double pan = 0.0;       // normalized -1..1 track pan (for live PanLfo modulation)
     double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)
     double panRight = 1.0;
     // THE TRACK'S AUX SEND (the JAS reverb register, 0..1). Only read when config_.weightedAuxSend is on
@@ -222,9 +228,12 @@ class SdspEngine {
     bool exponentialAttack = false;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
+    double sustainDecaySeconds = 0.0;
+    double sustainFactor = 1.0;
     double releaseSeconds = 0.1;
     double releaseFactor = 0.995;  // the measured GAIN exponential-decay law, per host sample
     double stageSeconds = 0.0;
+    std::uint64_t startFrame = 0;
   };
   // A TIME-VARYING CONTROL MOVE (the level lanes' points, as events). The engine used to sample a track's
   // volume/pan once at each note's start, so a mid-note fade or pan move never sounded; these events apply to
@@ -242,6 +251,14 @@ class SdspEngine {
     bool active = false;
     double rateHz = 0.0;
     double depthCents = 0.0;
+    double delaySeconds = 0.0;
+    std::uint64_t sinceFrame = 0;
+  };
+  struct PanLfoState {
+    bool active = false;
+    double rateHz = 0.0;
+    double depth = 0.0;
+    int shape = 0;
     std::uint64_t sinceFrame = 0;
   };
   struct NoteOn {
@@ -260,7 +277,9 @@ class SdspEngine {
     bool exponentialAttack = false;
     double decaySeconds = 0.05;
     double sustainLevel = 0.8;
+    double sustainDecaySeconds = 0.0;
     double releaseSeconds = 0.1;
+    double pan = 0.0;
     double panLeft = 1.0;
     double panRight = 1.0;
     double reverbSend = 1.0;  // the track's AUX send at the note's start
@@ -297,6 +316,9 @@ class SdspEngine {
   // The plan's vibrato lane points, pre-converted to frames per track id (render-thread cursors advance them).
   std::vector<std::vector<std::uint64_t>> vibratoFrames_;
   std::vector<std::size_t> nextVibrato_;
+  std::vector<PanLfoState> panLfoStates_;
+  std::vector<std::vector<std::uint64_t>> panLfoFrames_;
+  std::vector<std::size_t> nextPanLfo_;
   std::vector<Voice> voices_;
   std::atomic<std::uint64_t> mutedTracks_{0};
   std::atomic<bool> reverbBypassed_{false};

@@ -105,6 +105,13 @@ struct HubVibrato {
   int shape = 0;           // source form index (0 = sine)
 };
 
+struct HubPanLfo {
+  std::int32_t tick = 0;
+  double rateHz = 0.0;  // 0 = no oscillation (off / depth only)
+  double depth = 0.0;   // normalized +- pan swing (0..1 around track pan)
+  int shape = 0;        // FF7/AKAO LFO form index (9 = triangle)
+};
+
 struct HubPitchSlide {
   std::int32_t tick = 0;
   std::int32_t durationTicks = 0;
@@ -118,6 +125,7 @@ struct HubAdsrLane {
   double sustainLevel = 0.0;  // 0..1
   double releaseSeconds = 0.0;
   bool exponentialAttack = false;
+  double sustainDecaySeconds = 0.0;  // >0: S-DSP SR/PSX sustain-decrease exponential decay from sustainLevel to silence
 };
 
 struct HubTrack {
@@ -133,6 +141,7 @@ struct HubTrack {
   std::vector<HubProgramChange> programs;
   std::vector<HubControlPoint> controls;
   std::vector<HubVibrato> vibratos;
+  std::vector<HubPanLfo> panLfos;
   std::vector<HubPitchSlide> slides;
   std::vector<HubAdsrLane> envelopes;
   std::int32_t endTick = 0;

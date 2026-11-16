@@ -2,10 +2,12 @@
 
 #include "akseq/hub/lufia_projection.h"
 
+#include "akseq/chip/snes_gain.h"
+#include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/lufia_to_akao.h"
-#include "akseq/chip/snes_sdsp_envelope.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/hub/echo_units.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
@@ -127,6 +129,10 @@ bool sdspRegistersToLane(std::uint8_t adsr1, std::uint8_t adsr2, HubAdsrLane& la
   lane.attackSeconds = static_cast<double>(attack) / 32000.0;
   lane.decaySeconds = static_cast<double>(decay) / 32000.0;
   lane.sustainLevel = std::clamp((static_cast<double>(registers.sustainLevel) + 1.0) / 8.0, 0.0, 1.0);
+  lane.sustainDecaySeconds =
+      registers.sustainRate > 0
+          ? chip::snes::gainDecayToSilenceMs(registers.sustainRate) / 1000.0
+          : 0.0;
   lane.releaseSeconds = 256.0 / 32000.0;
   lane.exponentialAttack = false;
   return true;
@@ -192,7 +198,7 @@ void projectEnvelopeLane(const Sequence& sequence, std::size_t trackIndex, HubTr
     } else if (mnemonic == "adsr_sl_buggy" || mnemonic == "adsr_sr_buggy") {
       ++*buggySkips;
     } else if (mnemonic == "prog") {
-      program = static_cast<int>(event.raw[0]);
+      program = static_cast<int>(event.raw[1] & 0x3Fu);
       baseFor(program, adsr1, adsr2);
       changed = true;
     }
@@ -366,12 +372,9 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
           } else if (event.mnemonic != nullptr && std::string(event.mnemonic) == "prog") {
             HubProgramChange change;
             change.tick = event.tick;
-            // THE $F7 PROGRAM IS THE FIRST OPERAND (measured 2026-11-14; the decoder's case 0xF7 comment
-            // carries the evidence), and the command does not advance the note grid. L2 streams carry flag
-            // bits above the 6-bit program (113 Battle #2 plays `F7 60 1E` and `F7 C0 1E` - programs 0x60 and
-            // 0xC0 do not exist in the 64-entry $08D2 table); the program is the low six bits and the flags
-            // stay in raw for the export. WHAT THE FLAGS DO is unresolved - named, not guessed.
-            change.program = static_cast<int>(event.raw[0] & 0x3F);
+            // $F7 operand order on BOTH L1 ($1A3E) and L2 ($37BA): raw[0] is the tick wait counter, and
+            // raw[1] & 0x3F is the 64-entry instrument/SRCN index (matching lufia_spc.cpp and lufia_to_akao.cpp).
+            change.program = static_cast<int>(event.raw[1] & 0x3F);
             change.instrumentId =
                 bankAvailable(bank)
                     ? "psx:art:" + std::to_string(bank->articulationForProgram(change.program))
@@ -419,17 +422,88 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     score.timing.loop.executions = std::max(1, options.loopExecutions);
   }
 
-  if (sequence.snesEcho.present) {
-    HubEchoState echo;
-    echo.enabled = sequence.snesEcho.enabled;
-    echo.delayUnits16Ms = sequence.snesEcho.delay;
-    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
-    echo.volume = static_cast<double>(sequence.snesEcho.volume) / 127.0;
-    for (std::size_t i = 0; i < echo.fir.size(); ++i) {
-      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
+  // Resolve the effective S-DSP echo state using the same stream `$FF` updates as `lufiaToAkao` (so songs whose
+  // pre-stream ARAM shadows hold initial zeroes — e.g. L2 103/113 opening with `FF 01 / 03 / 0D` — get the active
+  // feedback, routing mask and EVOL in the hub score too).
+  codec::akao::SnesEchoState resolvedEcho = sequence.snesEcho;
+  std::uint8_t echoVolL = resolvedEcho.volume;
+  std::uint8_t echoVolR = resolvedEcho.volume;
+  const int echoMainVolume = resolvedEcho.mainVolume;
+  const bool isL2Echo = (options.driverId == "lufia2");
+  bool sawStreamEchoVol = false;
+  for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+    for (const Event& event : sequence.tracks[t].events) {
+      if (event.opcode != 0xFF || event.operandBytes < 2) continue;
+      const std::uint8_t sub = event.raw[0];
+      const std::uint8_t arg = event.raw[1];
+      if (sub == 0x00) {
+        resolvedEcho.present = true;
+        resolvedEcho.delay = static_cast<std::uint8_t>(arg & 0x0Fu);
+      } else if (sub == 0x01) {
+        resolvedEcho.present = true;
+        resolvedEcho.feedback = arg;
+      } else if (sub == 0x02) {
+        resolvedEcho.present = true;
+        static constexpr std::array<std::array<std::uint8_t, 8>, 4> kL2FirPresets = {{
+            {0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+            {0x0C, 0x21, 0x2B, 0x2B, 0x13, 0xFE, 0xF3, 0xF9},
+            {0x58, 0xBF, 0xDB, 0xF0, 0xFE, 0x07, 0x0C, 0x0C},
+            {0x34, 0x33, 0x00, 0xD9, 0xE5, 0x01, 0xFC, 0xEB},
+        }};
+        if (isL2Echo) resolvedEcho.fir = kL2FirPresets[arg & 0x03u];
+      } else if (sub == 0x03 || sub == 0x04) {
+        resolvedEcho.present = true;
+        if (sub == 0x03) {
+          resolvedEcho.enabled = true;
+          if (t < 8) resolvedEcho.routingMask |= static_cast<std::uint8_t>(1u << t);
+        } else if (t < 8) {
+          resolvedEcho.routingMask &= static_cast<std::uint8_t>(~(1u << t));
+        }
+      } else if (isL2Echo ? (sub == 0x0D || sub == 0x0E || sub == 0x0F)
+                          : (sub == 0x0F || sub == 0x10 || sub == 0x16)) {
+        resolvedEcho.present = true;
+        sawStreamEchoVol = true;
+        if (isL2Echo) {
+          const int signedArg = static_cast<int>(static_cast<std::int8_t>(arg));
+          const int scaledSigned = (signedArg * echoMainVolume) >> 7;
+          const std::uint8_t scaled =
+              static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(scaledSigned, -128, 127)));
+          if (sub == 0x0D) {
+            echoVolL = scaled;
+            echoVolR = scaled;
+          } else if (sub == 0x0E) {
+            echoVolL = scaled;
+          } else {
+            echoVolR = scaled;
+          }
+        } else if (sub == 0x16) {
+          echoVolL = arg;
+          echoVolR = arg;
+        } else if (sub == 0x0F) {
+          echoVolL = arg;
+        } else {
+          echoVolR = arg;
+        }
+      }
     }
-    echo.routingMask = sequence.snesEcho.routingMask;
-    echo.source = sequence.snesEcho.source;
+  }
+  if (resolvedEcho.present && sawStreamEchoVol) {
+    const int absL = std::abs(static_cast<int>(static_cast<std::int8_t>(echoVolL)));
+    const int absR = std::abs(static_cast<int>(static_cast<std::int8_t>(echoVolR)));
+    resolvedEcho.volume = (absR > absL) ? echoVolR : echoVolL;
+  }
+
+  if (resolvedEcho.present) {
+    HubEchoState echo;
+    echo.enabled = resolvedEcho.enabled;
+    echo.delayUnits16Ms = resolvedEcho.delay;
+    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(resolvedEcho.feedback));
+    echo.volume = hubEchoVolumeFromEvol(resolvedEcho.volume);
+    for (std::size_t i = 0; i < echo.fir.size(); ++i) {
+      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(resolvedEcho.fir[i]));
+    }
+    echo.routingMask = resolvedEcho.routingMask;
+    echo.source = resolvedEcho.source;
     score.echo = echo;
   }
 

@@ -62,8 +62,8 @@ HubScore makeScore() {
   instrument.gmBank = 0;
   instrument.gmPatch = 12;
   instrument.regions = {
-      HubRegion{0, 63, "ff7:smp:12", 1.0, std::nullopt, std::nullopt},
-      HubRegion{64, 127, "ff7:smp:13", 0.75, -0.5, 1},
+      HubRegion{0, 63, "ff7:smp:12", 1.0, 1.0, std::nullopt, std::nullopt},
+      HubRegion{64, 127, "ff7:smp:13", 0.75, 1.0, -0.5, 1},
   };
   score.instruments.push_back(instrument);
   HubInstrument kit;

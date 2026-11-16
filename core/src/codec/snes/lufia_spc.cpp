@@ -575,26 +575,21 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
             }
             case 0xF7: {
               if (pc + 2 >= 0x10000) { pc = 0x10000; break; }
-              const std::uint8_t prog = aram[pc + 1];
-              const std::uint8_t second = aram[pc + 2];
+              // $F7 operand order on BOTH Lufia 1 ($1A3E -> CALL $1D65 -> [$08]+Y into $30+X, then [$08]+Y+1 into
+              // $0238+X / CALL $1EC9) and Lufia 2 ($37BA -> CALL $3B12 -> [$18]+Y into $1D+X, then [$18]+Y+1 into
+              // $0713+X / CALL $420F): byte 1 (`raw[0]`) is the tick wait counter (`dur`), byte 2 (`raw[1]`) is the
+              // instrument/SRCN index (`prog`). Verified against live Mesen S-DSP registers on L2 103 (`F7 C0 20` ->
+              // SRCN $20, `F7 00 12` -> SRCN $12) and L1 01 (`F7 0C 14` -> SRCN $14, `F7 0C 11` -> SRCN $11).
+              const std::uint8_t dur = aram[pc + 1];
+              const std::uint8_t prog = aram[pc + 2];
               ev.operandBytes = 2;
-              ev.raw = {prog, second, 0};
-              ev.duration = 0;
+              ev.raw = {dur, prog, 0};
+              ev.duration = dur;
               ev.operand = prog;
               ev.category = akao::Category::Control;
               ev.mnemonic = "prog";
               track.events.push_back(std::move(ev));
-              // MEASURED 2026-11-14 (the Departure corpus A/B plus a swapped-operand probe pair): the FIRST
-              // operand is the program - the oracle's sounding pitch follows the $6100 entry the first byte
-              // names (+-8 cents across Departure's five melodic tracks, while the second byte's entry 17 is
-              // +23.6 semitones off). The command is NOT a note-grid delay (both probe twins sound their
-              // first note at tick 0), so the tick does not advance here - the decoded grid used to sit
-              // `raw[1]` ticks late, the user's "starts late / lags" class. THE SECOND OPERAND IS UNRESOLVED:
-              // it is not the program, not a delay, and not a DIR slot (Departure carries `F7 0C 11`, but
-              // DIR 17 decodes to a near-silent 16-sample micro-sample the hardware audibly plays through -
-              // and the probe pair's apparent pitch swap was the +-31-cent tune difference of instruments 0
-              // and 2, which are a compensated pair and sound nearly identical either way). The byte stays in
-              // raw[1] verbatim for the export.
+              tick += dur;
               pc += 3;
               break;
             }

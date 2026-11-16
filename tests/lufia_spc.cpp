@@ -449,14 +449,11 @@ int main() {
         return 1;
       }
       for (std::size_t t = 0; t < dec.value.sequence.tracks.size(); ++t) {
-        // THE $F7 DUR IS NOT A NOTE-GRID DELAY (measured 2026-11-14; the decoder's case 0xF7 comment carries
-        // the evidence), so the decoded grid no longer advances a tick per unit of the first operand. Each
-        // track's end sits earlier by its OWN `$F7` count across the unrolled loop passes (track 1's F7s cost
-        // it 192 ticks; a track whose F7s carry a zero first operand keeps the old end). The LOOP RANGE
-        // (384/9600 above) is unaffected: its markers are section boundaries, not F7 positions.
+        // $F7 operand 0 is `dur` (the track wait counter $30+X / $1D+X); all eight tracks align to endTick == 9600
+        // (including tracks 1/3/4/5 which carry `F7 C0 xx` = 192 ticks before branching into $FB/$FC).
         std::printf("  18 Battle #2.spc track %zu endTick %d\n", t, dec.value.sequence.tracks[t].endTick);
-        if (dec.value.sequence.tracks[t].endTick < 9408 || dec.value.sequence.tracks[t].endTick > 9600) {
-          std::fprintf(stderr, "FAIL: 18 Battle #2.spc track %zu endTick %d outside [9408, 9600]\n",
+        if (dec.value.sequence.tracks[t].endTick != 9600) {
+          std::fprintf(stderr, "FAIL: 18 Battle #2.spc track %zu endTick %d != 9600\n",
                        t, dec.value.sequence.tracks[t].endTick);
           return 1;
         }
@@ -613,6 +610,18 @@ int main() {
                      "FAIL: bridged L2 echo from stream commands wrong (efb=0x%02X vol=%u routing=0x%02X)\n",
                      bridged.sequence.snesEcho.feedback, bridged.sequence.snesEcho.volume,
                      bridged.sequence.snesEcho.routingMask);
+        return 1;
+      }
+      // Verify hub projection carries the same stream echo state and $F7 prog = raw[1] (`F7 C0 20` -> 0x20).
+      akseq::hub::LufiaProjectionOptions hubOpt;
+      hubOpt.driverId = "lufia2";
+      const auto proj = akseq::hub::projectLufiaSequence(dec.value.sequence, bank.get(), hubOpt);
+      if (!proj.projected || !proj.score.echo.has_value() ||
+          proj.score.echo->feedbackSigned != 0x68 || proj.score.echo->routingMask != 0x3F ||
+          proj.score.echo->volume <= 0.1 || proj.score.tracks.empty() ||
+          proj.score.tracks[0].programs.empty() || proj.score.tracks[0].programs[0].program != 0x20 ||
+          proj.score.tracks[0].programs[0].tick != 0) {
+        std::fprintf(stderr, "FAIL: hub projection for L2 103 missed stream echo or $F7 raw[1]=0x20\n");
         return 1;
       }
     }

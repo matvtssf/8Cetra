@@ -122,7 +122,7 @@ void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* scor
     region.lowKey = 0;
     region.highKey = 127;
     region.sample = sampleId;
-    region.volume = 1.0;
+    region.volume = static_cast<double>(articulation.sourceVolume) / 127.0;
     if (articulation.percussionPan >= 0) {
       region.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
     }
@@ -238,11 +238,53 @@ bool findPercussionRow(const play::AkaoBank* bank, int drumKey, int drumIndex, s
 // came out up to ~20 dB hot (the SMW "much louder than the hardware" measurement, docs/198 §6b).
 constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTable = {
     0x19, 0x33, 0x4C, 0x66, 0x72, 0x7F, 0x8C, 0x99, 0xA5, 0xB2, 0xBF, 0xCC, 0xD8, 0xE5, 0xF2, 0xFC};
+constexpr std::array<std::uint8_t, 16> kNinSpcVelocityTableEarlier = {
+    0x08, 0x12, 0x1B, 0x24, 0x2C, 0x35, 0x3E, 0x47, 0x51, 0x5A, 0x62, 0x6B, 0x7D, 0x8F, 0xA1, 0xB3};
 
 // The bridge's expression cell for a velocity index, normalized to the 0..1 the engine multiplies.
-double ninSpcVelocityGain(int velocityIndex) {
+double ninSpcVelocityGain(int velocityIndex, bool earlierTable = false) {
   const int index = std::clamp(velocityIndex, 0, 15);
-  return static_cast<double>((kNinSpcVelocityTable[static_cast<std::size_t>(index)] / 2) & 0x7f) / 127.0;
+  const auto& table = earlierTable ? kNinSpcVelocityTableEarlier : kNinSpcVelocityTable;
+  return static_cast<double>((table[static_cast<std::size_t>(index)] / 2) & 0x7f) / 127.0;
+}
+
+bool detectEarlierNinSpc(const codec::akao::Sequence& sequence,
+                         const SourceByteProjectionOptions& options) noexcept {
+  if (sequence.driver != SourceDriver::NinSnes) return false;
+  if (options.sourceDriver == "smw") return true;
+  for (const Track& track : sequence.tracks) {
+    for (const codec::akao::Event& event : track.events) {
+      const std::string_view mn = mnemonicOf(event);
+      if ((mn == "ProgramChange" && event.opcode == 0xDA) ||
+          (mn == "Pan" && event.opcode == 0xDB) ||
+          (mn == "PanFade" && event.opcode == 0xDC) ||
+          (mn == "PitchSlide" && event.opcode == 0xDD) ||
+          (mn == "VibratoOn" && event.opcode == 0xDE) ||
+          (mn == "VibratoOff" && event.opcode == 0xDF) ||
+          (mn == "MasterVolume" && event.opcode == 0xE0) ||
+          (mn == "MasterVolumeFade" && event.opcode == 0xE1) ||
+          (mn == "Tempo" && event.opcode == 0xE2) ||
+          (mn == "Volume" && event.opcode == 0xE7) ||
+          (mn == "Rest" && event.opcode == 0xC7) ||
+          (mn == "Percussion" && event.opcode >= 0xD0 && event.opcode <= 0xD9)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void upsertEnvelopeLane(std::vector<HubAdsrLane>& envelopes, std::int32_t tick,
+                        const play::AkaoArticulation& articulation) {
+  HubAdsrLane seeded = hub::envelopeLaneFromArticulation(articulation);
+  seeded.tick = tick;
+  for (HubAdsrLane& lane : envelopes) {
+    if (lane.tick == tick) {
+      lane = seeded;
+      return;
+    }
+  }
+  envelopes.push_back(seeded);
 }
 
 }  // namespace
@@ -295,6 +337,105 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   int drumHitsUnrouted = 0;
   std::int32_t lengthTicks = 0;
 
+  const bool isEarlierNinSpc = detectEarlierNinSpc(sequence, options);
+
+  struct GlobalMasterVolPoint {
+    std::int32_t tick = 0;
+    double value = 1.0;
+    std::int32_t fadeTicks = 0;
+  };
+  // N-SPC MasterVolume / MasterVolumeFade writes the song-global DP register ($57 SMW, $59 AR1/AR2)
+  // rather than a per-voice cell. Collect every MasterVolume / MasterVolumeFade across tracks, sort
+  // in tick order, apply any AR2 $E5 offset (`ninspcMasterVolSubtract`), and resolve active fades so
+  // every N-SPC track receives the identical global Expression timeline.
+  struct NinSpcRawRampCmd {
+    std::int32_t tick = 0;
+    std::size_t order = 0;
+    bool isFade = false;
+    std::int32_t duration = 0;
+    double value = 1.0;
+  };
+  auto resolveNinSpcRamp = [](const std::vector<NinSpcRawRampCmd>& cmds, double initialValue,
+                              std::vector<GlobalMasterVolPoint>* out) {
+    out->clear();
+    double current = initialValue;
+    bool fadeActive = false;
+    std::int32_t fadeStartTick = 0;
+    std::int32_t fadeEndTick = 0;
+    double fadeFrom = initialValue;
+    double fadeTo = initialValue;
+    auto evalActive = [&](std::int32_t atTick) noexcept {
+      if (!fadeActive) return current;
+      if (atTick >= fadeEndTick || fadeEndTick <= fadeStartTick) return fadeTo;
+      if (atTick <= fadeStartTick) return fadeFrom;
+      const double t = static_cast<double>(atTick - fadeStartTick) /
+                       static_cast<double>(fadeEndTick - fadeStartTick);
+      return fadeFrom + (fadeTo - fadeFrom) * t;
+    };
+    auto finishFadeAt = [&](std::int32_t cutTick) {
+      if (!fadeActive) return;
+      if (cutTick >= fadeEndTick) {
+        out->push_back(GlobalMasterVolPoint{fadeEndTick, fadeTo, 0});
+        current = fadeTo;
+      } else {
+        const double v = evalActive(cutTick);
+        out->push_back(GlobalMasterVolPoint{cutTick, v, 0});
+        current = v;
+      }
+      fadeActive = false;
+    };
+    const bool hasTickZeroSet =
+        !cmds.empty() && cmds.front().tick == 0 && !cmds.front().isFade;
+    if (!hasTickZeroSet) {
+      out->push_back(GlobalMasterVolPoint{0, initialValue, 0});
+    }
+    for (const NinSpcRawRampCmd& c : cmds) {
+      finishFadeAt(c.tick);
+      if (!c.isFade || c.duration <= 0) {
+        current = std::clamp(c.value, 0.0, 1.0);
+        out->push_back(GlobalMasterVolPoint{c.tick, current, 0});
+      } else {
+        out->push_back(GlobalMasterVolPoint{c.tick, current, c.duration});
+        fadeActive = true;
+        fadeStartTick = c.tick;
+        fadeEndTick = c.tick + c.duration;
+        fadeFrom = current;
+        fadeTo = std::clamp(c.value, 0.0, 1.0);
+      }
+    }
+    if (fadeActive) {
+      out->push_back(GlobalMasterVolPoint{fadeEndTick, fadeTo, 0});
+    }
+  };
+  std::vector<GlobalMasterVolPoint> globalMasterVolume;
+  if (driver == SourceDriver::NinSnes) {
+    std::vector<NinSpcRawRampCmd> cmds;
+    std::size_t order = 0;
+    for (const Track& source : sequence.tracks) {
+      for (const codec::akao::Event& event : source.events) {
+        if (event.category != Category::Control) continue;
+        const std::string_view mn = mnemonicOf(event);
+        if (mn == "MasterVolume" && event.operandBytes >= 1) {
+          const int adjusted =
+              std::max(0, static_cast<int>(event.raw[0]) -
+                              static_cast<int>(sequence.ninspcMasterVolSubtract));
+          cmds.push_back(NinSpcRawRampCmd{event.tick, order++, false, 0,
+                                          static_cast<double>(adjusted) / 255.0});
+        } else if (mn == "MasterVolumeFade" && event.operandBytes >= 2) {
+          cmds.push_back(NinSpcRawRampCmd{event.tick, order++, true,
+                                          static_cast<std::int32_t>(event.raw[0]),
+                                          static_cast<double>(event.raw[1]) / 255.0});
+        }
+      }
+    }
+    std::stable_sort(cmds.begin(), cmds.end(), [](const NinSpcRawRampCmd& a, const NinSpcRawRampCmd& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return a.order < b.order;
+    });
+    // N-SPC init (`MOV $57/#$C0` in SMW, `MOV $59/#$C0` in ActRaiser): default master volume is 0xC0.
+    resolveNinSpcRamp(cmds, 192.0 / 255.0, &globalMasterVolume);
+  }
+
   for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
     const Track& source = sequence.tracks[trackIndex];
     HubTrack track;
@@ -303,64 +444,46 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
 
-    // THE NOTE PARAM'S VELOCITY NIBBLE, stateful like the driver's own variable (docs/132 §2.3). The
-    // driver starts a track at the table's top (the note param is what lowers a voice), so a stream that
-    // never writes one keeps the hub's full-velocity default.
     int velocityIndex = 15;
-    // THE TRACK'S OWN INSTRUMENT, and whether a DRUM row is currently in force. A program change is STATEFUL:
-    // `scheduleFromHub` applies the latest one at or before each note, so a drum-hit change would otherwise
-    // reach every later melodic note of a mixed track (a different sample, with the kit's pitch cents and pan
-    // folded in). The track's own select commands set `trackProgram`; the next MELODIC note after a hit
-    // re-states it.
     int trackProgram = -1;
     bool drumProgramInForce = false;
     bool slurActive = false;
+    int suzukiDurationRate = 0;
+    double tuningSemitones = 0.0;
 
     for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
       const codec::akao::Event& event = source.events[eventIndex];
       lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
       if (event.category == Category::Control && mnemonicOf(event) == "NoteParam" &&
-          event.raw.size() >= 1) {
+          event.operandBytes >= 1) {
         velocityIndex = static_cast<int>(event.raw[0] & 0x0F);
         continue;
       }
       switch (event.category) {
         case Category::Note: {
           if (event.key < 0) break;
-          const std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
+          std::int32_t dur = codec::akao::audibleTicksOfNote(source, eventIndex);
+          if (driver == SourceDriver::SuzukiSnes && suzukiDurationRate > 0) {
+            dur = suzukiDurationRate >= 15 ? std::max(1, dur - 1)
+                                           : std::max(1, dur * suzukiDurationRate / 16 + 1);
+          }
           // SUZUKI SLUR LAW: a note inside a SlurOn..SlurOff span at the previous note's key extends that
           // note instead of re-attacking (the bridge's tie rule).
           if (slurActive && !track.notes.empty() &&
-              static_cast<int>(std::lround(track.notes.back().pitch)) == event.key) {
+              static_cast<int>(std::lround(track.notes.back().pitch - tuningSemitones)) == event.key) {
             track.notes.back().durationTicks =
                 std::max(track.notes.back().durationTicks, (event.tick + dur) - track.notes.back().startTick);
             ++ties;
             break;
           }
+          const bool isPercussionHit = mnemonicOf(event) == "Percussion";
           HubNote note;
           note.startTick = event.tick;
           note.durationTicks = dur;
-          note.pitch = static_cast<double>(event.key);
-          note.velocity = ninSpcVelocityGain(velocityIndex);
+          note.pitch = static_cast<double>(event.key) + (isPercussionHit ? 0.0 : tuningSemitones);
+          note.velocity = ninSpcVelocityGain(velocityIndex, isEarlierNinSpc);
           if (velocityIndex != 15) ++velocityNotes;
-          // THE DRUM'S OWN ROW, SELECTED PER HIT (user report 2026-11-15: "drums no longer play (they play as
-          // sawtooth notes)"). A Suzuki percussion note's key is `60 + the kit note index` (the decoder's
-          // KEY_BIAS law), and the Suzuki bank builder appends one alias row per kit entry carrying that index
-          // (`percussionIndex`) plus the entry's pan and the kit's pitch key. Without this the hit resolved to
-          // the TRACK's melodic instrument, so every drum was a pitched sample (the user's "sawtooth").
-          //
-          // The bank row is the identity: the projection emits a program change AT THE HIT'S TICK, before the
-          // note, so `scheduleFromHub` gives this note the drum row.
-          //
-          // ONLY ON A PERCUSSION-KIND TRACK (2026-11-15, the audit that followed the drum change). A program change
-          // is STATEFUL: `scheduleFromHub` applies the latest one at or before each note, so on a MIXED track (a
-          // song that toggles `$FB`/`$FC` percussion mode) every melodic note after a hit would inherit the drum row -
-          // a different sample with the kit's pitch cents and pan folded in. The decoder already draws this line:
-          // `voiceKind` is Percussion only when the track had drums and NO melodic notes (`suzuki_spc.cpp`), so a
-          // mixed track stays on its melodic program exactly as before and the drum hits it carries keep the old
-          // timbre. That is the conservative read; a mixed-track kit needs a per-note instrument identity the hub
-          // schema does not have yet.
-          if (mnemonicOf(event) == "Percussion" && bank != nullptr) {
+          if (isPercussionHit && bank != nullptr) {
             const int drumIndex = event.key - 60;
             std::size_t drumRow = 0;
             if (findPercussionRow(bank, event.key, drumIndex, &drumRow)) {
@@ -369,28 +492,35 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               hit.program = static_cast<int>(drumRow & 0x7F);
               hit.instrumentId = instrumentNamespace + ":art:" + std::to_string(drumRow);
               track.programs.push_back(std::move(hit));
+              if (drumRow < bank->articulations.size()) {
+                upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[drumRow]);
+              }
               drumProgramInForce = true;
               ++drumHitsRouted;
             } else {
               ++drumHitsUnrouted;
             }
           } else if (drumProgramInForce && trackProgram >= 0) {
-            // BACK TO THE TRACK'S OWN INSTRUMENT. Exactly the row the track's own select names; if the bank
-            // cannot answer it the note keeps the drum row rather than inventing one (counted).
             std::size_t melodicRow = 0;
             HubProgramChange restore;
             restore.tick = event.tick;
             restore.program = trackProgram;
             if (resolveBankRow(bank, trackProgram, &melodicRow)) {
               restore.instrumentId = instrumentNamespace + ":art:" + std::to_string(melodicRow);
+              if (bank != nullptr && melodicRow < bank->articulations.size()) {
+                upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[melodicRow]);
+              }
               ++drumProgramRestores;
             }
             track.programs.push_back(std::move(restore));
             drumProgramInForce = false;
+          } else if (!isPercussionHit && trackProgram < 0 && track.envelopes.empty() &&
+                     bank != nullptr && !bank->articulations.empty()) {
+            upsertEnvelopeLane(track.envelopes, 0, bank->articulations[0]);
           }
           track.notes.push_back(note);
           ++notes;
-          if (mnemonicOf(event) == "Percussion") ++percussionNotes;
+          if (isPercussionHit) ++percussionNotes;
           break;
         }
         case Category::Tie:
@@ -406,32 +536,94 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             slurActive = false;
             break;
           }
-          // PROGRAM TIMELINE (schema v1, docs/189 P2): these families DO carry an instrument-select command
-          // (N-SPC's vcmd 0x00 is decoded as "ProgramChange"; the other families name their equivalent the
-          // same way when the decoder models it), and its operand byte is the source's own program number.
-          // THE BANK'S OWN ROW ORDER IS THE IDENTITY (2026-11-13, docs/189 P2b follow-up): the bank this
-          // projection was handed is the one the family's bridge built, and its articulations are that bank's
-          // rows in their build order (the N-SPC instrument table / the Suzuki SRCN order). A program number
-          // inside the bank therefore names the row's OWN id — the row's id, not an invented mapping. A program
-          // past the bank's rows stays unresolved and the report counts it, so a gap is visible rather than
-          // silently pointing at the wrong articulation.
-          // THE MNEMONIC IS PER FAMILY, not one word: the N-SPC decoder names 0x00 `ProgramChange`, the
-          // Suzuki decoder names its own select `ProgChange` (suzuki_spc.cpp). Matching only the first word
-          // dropped EVERY Suzuki program change, so no track resolved an instrument and the engine fell back
-          // to sample 0 for every note - the user's "sawtooth waves / all the samples are wrong" on SMRPG and
-          // SD3. Both spellings name the same event.
-          const bool isProgramChange = mnemonicOf(event) == "ProgramChange" ||
-                                       mnemonicOf(event) == "ProgChange";
+          if (driver == SourceDriver::SuzukiSnes && event.opcode == 0xDD && event.operandBytes >= 1) {
+            suzukiDurationRate = static_cast<int>(event.raw[0]);
+            break;
+          }
+          if (driver == SourceDriver::NinSnes && mn == "Tuning" && event.operandBytes >= 1) {
+            tuningSemitones = static_cast<double>(event.raw[0]) / 256.0;
+            break;
+          }
+          if (driver == SourceDriver::SuzukiSnes && event.opcode == 0xCF && event.operandBytes >= 1) {
+            tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 16.0;
+            break;
+          }
+          if (mn == "VibratoOn" && event.operandBytes >= 3) {
+            const int delay = static_cast<int>(event.raw[0]);
+            const int rate = static_cast<int>(event.raw[1]);
+            const int depth = static_cast<int>(event.raw[2]);
+            if (rate > 0 && depth > 0) {
+              HubVibrato vib;
+              vib.tick = event.tick;
+              vib.delayTicks = delay;
+              vib.rateHz = std::clamp(static_cast<double>(rate) * 0.15, 0.5, 20.0);
+              const double depthSemitones = (depth >= 0xF0)
+                                                ? static_cast<double>(depth & 0x0F)
+                                                : static_cast<double>(depth) / 64.0;
+              vib.depthCents = depthSemitones * 200.0;
+              track.vibratos.push_back(vib);
+            } else {
+              HubVibrato off;
+              off.tick = event.tick;
+              track.vibratos.push_back(off);
+            }
+            break;
+          }
+          if (mn == "VibratoOff") {
+            HubVibrato off;
+            off.tick = event.tick;
+            track.vibratos.push_back(off);
+            break;
+          }
+          const auto resolveBasePitchAt = [&](std::int32_t atTick) -> double {
+            if (!track.notes.empty() &&
+                track.notes.back().startTick + track.notes.back().durationTicks > event.tick) {
+              return track.notes.back().pitch;
+            }
+            for (std::size_t nextIdx = eventIndex + 1; nextIdx < source.events.size(); ++nextIdx) {
+              if (source.events[nextIdx].tick > atTick) break;
+              if (source.events[nextIdx].category == Category::Note && source.events[nextIdx].key >= 0) {
+                return static_cast<double>(source.events[nextIdx].key) + tuningSemitones;
+              }
+            }
+            if (!track.notes.empty()) return track.notes.back().pitch;
+            return 60.0;
+          };
+          if (driver == SourceDriver::NinSnes && mn == "PitchSlide" && event.operandBytes >= 3) {
+            const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
+            const std::int32_t len = std::max<std::int32_t>(1, static_cast<std::int32_t>(event.raw[1]));
+            const int targetNote = 24 + (static_cast<int>(event.raw[2] - 0x80) & 0x7F);
+            const double endPitch = static_cast<double>(targetNote) + tuningSemitones;
+            const double basePitch = resolveBasePitchAt(event.tick + delay);
+            if (std::abs(endPitch - basePitch) > 1e-6) {
+              track.slides.push_back(HubPitchSlide{event.tick + delay, len, endPitch});
+            }
+            break;
+          }
+          if (driver == SourceDriver::NinSnes && mn == "PitchEnvelopeTo" && event.operandBytes >= 3) {
+            const std::int32_t delay = static_cast<std::int32_t>(event.raw[0]);
+            const std::int32_t len = std::max<std::int32_t>(1, static_cast<std::int32_t>(event.raw[1]));
+            const double delta = static_cast<double>(static_cast<std::int8_t>(event.raw[2]));
+            if (std::abs(delta) > 1e-6) {
+              const double basePitch = resolveBasePitchAt(event.tick + delay);
+              track.slides.push_back(HubPitchSlide{event.tick + delay, len, basePitch + delta});
+            }
+            break;
+          }
+          if (driver == SourceDriver::SuzukiSnes && mn == "PitchSlide" && event.operandBytes >= 2) {
+            const std::int32_t len = std::max<std::int32_t>(1, static_cast<std::int32_t>(event.raw[0]));
+            const double delta = static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
+            if (std::abs(delta) > 1e-6) {
+              const double basePitch = resolveBasePitchAt(event.tick);
+              track.slides.push_back(HubPitchSlide{event.tick, len, basePitch + delta});
+            }
+            break;
+          }
+          const bool isProgramChange = mn == "ProgramChange" || mn == "ProgChange";
           if (isProgramChange && event.operandBytes >= 1) {
             HubProgramChange change;
             change.tick = event.tick;
             change.program = event.raw[0];
-            // THE ROW THE BANK ACTUALLY BUILT for this program, through the bank's OWN map (the builders record
-            // it). A program the map does not answer stays UNRESOLVED and is counted, which is what the report
-            // has always claimed; this used to call `articulationForProgram`, whose last resort is
-            // `program % rowCount` - so a Suzuki program past the rows (or an auto-bank row with no map at all)
-            // was silently pointed at a DIFFERENT sample, the "wrong samples" class of defect (see
-            // `resolveBankRow` in this file).
             std::size_t row = 0;
             const bool rowResolved = resolveBankRow(bank, event.raw[0], &row);
             if (rowResolved) {
@@ -444,22 +636,8 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
             ++programChanges;
             trackProgram = event.raw[0];
             drumProgramInForce = false;
-            // THE ROW'S OWN ENVELOPE, seeded where the program takes effect (articulation_envelope.h). The
-            // N-SPC/Suzuki instrument tables carry (ADSR1, ADSR2) per row and the builders convert them into
-            // `adsrFields`; without this the engine sounded every note with its own default envelope, so the
-            // family's per-instrument attack/decay/sustain never reached the audio at all (docs/198 §6b).
             if (rowResolved && row < bank->articulations.size()) {
-              HubAdsrLane seeded = hub::envelopeLaneFromArticulation(bank->articulations[row]);
-              seeded.tick = event.tick;
-              bool replaced = false;
-              for (HubAdsrLane& lane : track.envelopes) {
-                if (lane.tick == event.tick) {
-                  lane = seeded;
-                  replaced = true;
-                  break;
-                }
-              }
-              if (!replaced) track.envelopes.push_back(seeded);
+              upsertEnvelopeLane(track.envelopes, event.tick, bank->articulations[row]);
               ++envelopePoints;
             }
           }
@@ -474,12 +652,31 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
               ++tempoPoints;
             }
           } else if (mnemonic == "TempoFade" || mnemonic == "TempoRel") {
-            // THE BRIDGE'S ONE-STEP LAW (see `tempoFadeTargetBpmFor`): the fade lands its target tempo at the command's
-            // own tick, which is what the Player does. The RAMP itself is not modelled and is named in the report.
             const double targetBpm = tempoFadeTargetBpmFor(sequence, event);
             if (targetBpm > 0.0) {
-              score.timing.tempoMap.push_back(HubTempoPoint{event.tick, targetBpm});
-              ++tempoPoints;
+              const int fadeTicks =
+                  (mnemonic == "TempoFade" && event.operandBytes >= 2) ? static_cast<int>(event.raw[0]) : 0;
+              double startBpm = 0.0;
+              for (auto it = score.timing.tempoMap.rbegin(); it != score.timing.tempoMap.rend(); ++it) {
+                if (it->tick <= event.tick && it->bpm > 0.0) {
+                  startBpm = it->bpm;
+                  break;
+                }
+              }
+              if (fadeTicks > 0 && startBpm > 0.0 && sequence.driver == SourceDriver::NinSnes) {
+                const int steps = std::min(fadeTicks, 8);
+                for (int step = 1; step <= steps; ++step) {
+                  const std::int32_t stepTick =
+                      event.tick + (fadeTicks * step) / steps;
+                  const double frac = static_cast<double>(step) / static_cast<double>(steps);
+                  const double stepBpm = startBpm + (targetBpm - startBpm) * frac;
+                  score.timing.tempoMap.push_back(HubTempoPoint{stepTick, stepBpm});
+                  ++tempoPoints;
+                }
+              } else {
+                score.timing.tempoMap.push_back(HubTempoPoint{event.tick, targetBpm});
+                ++tempoPoints;
+              }
               ++tempoFades;
             } else {
               ++tempoUnprojected;
@@ -503,6 +700,11 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     for (const edit::EffectLane& lane : lanes) {
       switch (lane.kind) {
         case edit::EffectKind::Volume:
+          if (driver == SourceDriver::NinSnes) {
+            // Handled below using track-only Volume/VolumeFade separated from the song-global
+            // MasterVolume Expression timeline so cross-track MasterVolume never gets missed or doubled.
+            break;
+          }
           for (std::size_t p = 0; p < lane.points.size(); ++p) {
             const edit::EffectPoint& point = lane.points[p];
             HubControlPoint control;
@@ -569,6 +771,44 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
           break;
       }
     }
+    if (driver == SourceDriver::NinSnes) {
+      std::vector<NinSpcRawRampCmd> trackVolCmds;
+      std::size_t volOrder = 0;
+      for (const codec::akao::Event& event : source.events) {
+        if (event.category != Category::Control) continue;
+        const std::string_view mn = mnemonicOf(event);
+        if (mn == "Volume" && event.operandBytes >= 1) {
+          trackVolCmds.push_back(NinSpcRawRampCmd{event.tick, volOrder++, false, 0,
+                                                  static_cast<double>(event.raw[0]) / 255.0});
+        } else if (mn == "VolumeFade" && event.operandBytes >= 2) {
+          trackVolCmds.push_back(NinSpcRawRampCmd{event.tick, volOrder++, true,
+                                                  static_cast<std::int32_t>(event.raw[0]),
+                                                  static_cast<double>(event.raw[1]) / 255.0});
+        }
+      }
+      if (!trackVolCmds.empty()) {
+        std::vector<GlobalMasterVolPoint> trackVolPoints;
+        resolveNinSpcRamp(trackVolCmds, 1.0, &trackVolPoints);
+        for (const GlobalMasterVolPoint& vp : trackVolPoints) {
+          HubControlPoint control;
+          control.tick = vp.tick;
+          control.param = HubLevelParam::Volume;
+          control.value = std::clamp(vp.value, 0.0, 1.0);
+          control.fadeTicks = vp.fadeTicks;
+          track.controls.push_back(control);
+          ++controlPoints;
+        }
+      }
+      for (const GlobalMasterVolPoint& mv : globalMasterVolume) {
+        HubControlPoint control;
+        control.tick = mv.tick;
+        control.param = HubLevelParam::Expression;
+        control.value = std::clamp(mv.value, 0.0, 1.0);
+        control.fadeTicks = mv.fadeTicks;
+        track.controls.push_back(control);
+        ++controlPoints;
+      }
+    }
     std::stable_sort(track.controls.begin(), track.controls.end(),
                      [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
     std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
@@ -627,6 +867,35 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
     }
     echo.routingMask = sequence.snesEcho.routingMask;
     echo.source = sequence.snesEcho.source;
+    if (!echo.enabled || echo.volume <= 0.0) {
+      for (const Track& source : sequence.tracks) {
+        for (const codec::akao::Event& event : source.events) {
+          if (event.category != Category::Control) continue;
+          const std::string_view mn = mnemonicOf(event);
+          if (mn == "EchoOn") {
+            echo.enabled = true;
+            if (driver == SourceDriver::NinSnes && event.operandBytes >= 3) {
+              if (event.raw[0] != 0) echo.routingMask = event.raw[0];
+              const int maxEvol = std::max(std::abs(static_cast<int>(static_cast<std::int8_t>(event.raw[1]))),
+                                           std::abs(static_cast<int>(static_cast<std::int8_t>(event.raw[2]))));
+              if (echo.volume <= 0.0 && maxEvol > 0) {
+                echo.volume = std::clamp(static_cast<double>(maxEvol) / 127.0, 0.0, 1.0);
+              }
+            }
+          } else if (mn == "EchoVolumeFade" && driver == SourceDriver::NinSnes && event.operandBytes >= 3) {
+            echo.enabled = true;
+            const int maxEvol = std::max(std::abs(static_cast<int>(static_cast<std::int8_t>(event.raw[1]))),
+                                         std::abs(static_cast<int>(static_cast<std::int8_t>(event.raw[2]))));
+            if (echo.volume <= 0.0 && maxEvol > 0) {
+              echo.volume = std::clamp(static_cast<double>(maxEvol) / 127.0, 0.0, 1.0);
+            }
+          } else if (mn == "EchoParam" && driver == SourceDriver::NinSnes && event.operandBytes >= 2) {
+            echo.delayUnits16Ms = static_cast<int>(event.raw[0] & 0x0F);
+            echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
+          }
+        }
+      }
+    }
     score.echo = echo;
   }
 

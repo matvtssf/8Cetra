@@ -6877,6 +6877,10 @@ QString MainWindow::sdspEngineReportForCheck(int milliseconds) const {
   akseq::play::SdspEngineConfig config;
   config.sampleRate = 44100;
   config.masterVolume = 0.5;
+  config.useStereoMasterVolume = playback_.sdspHasMasterVolume();
+  config.masterVolumeLeft = playback_.sdspMasterVolumeLeft();
+  config.masterVolumeRight = playback_.sdspMasterVolumeRight();
+  config.songMasterGain = playback_.sdspSongMasterGain();
   config.pitchModulationMask = playback_.sdspPitchModulationMask();
   config.noiseMask = playback_.sdspNoiseMask();
   config.noiseRate = playback_.sdspNoiseRate();
@@ -15420,6 +15424,10 @@ bool MainWindow::startSdspPreviewEngine(const akseq::codec::akao::Sequence& sequ
   akseq::play::SdspEngineConfig config;
   config.sampleRate = sampleRate;
   config.masterVolume = 0.5;
+  config.useStereoMasterVolume = material.hasMasterVolume;
+  config.masterVolumeLeft = material.masterVolumeLeft;
+  config.masterVolumeRight = material.masterVolumeRight;
+  config.songMasterGain = material.songMasterGain;
   config.pitchModulationMask = material.pitchModulationMask;
   config.noiseMask = material.noiseMask;
   config.noiseRate = material.noiseRate;
@@ -15879,11 +15887,28 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
   std::string snesSourceId = "ff4";  // which SNES family this snapshot previews as (the sequencer projection profile)
   const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
-    snesSourceId = "ff6";
+    snesSourceId = v4.variant == snes::Ff6Variant::BsGame
+                       ? "rd"
+                       : (v4.variant == snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6");
     bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
-    auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
-    if (!converted.ok()) return false;
-    sequence = std::move(converted.value);
+    if (const snes::SnesImportDriver* v4Drv = snes::akaoSnesDriverForSpc(bytes);
+        v4Drv != nullptr && v4Drv->decodeSpc != nullptr) {
+      snes::SnesImportOptions importOpts;
+      importOpts.replaceSoundbank = true;
+      auto converted = v4Drv->decodeSpc(bytes, importOpts);
+      if (!converted.ok()) return false;
+      sequence = std::move(converted.value);
+    } else {
+      snes::Ff6ConvertOptions importOpts;
+      importOpts.replaceSoundbank = true;
+      if (v4.variant == snes::Ff6Variant::BsGame && v4.adsrTableAram != 0) {
+        [[maybe_unused]] const auto appliedEnvelopes =
+            snes::ff6FillBsGameSlotEnvelopesFromAram(spc.value.aram, v4.adsrTableAram, importOpts);
+      }
+      auto converted = snes::decodeFf6SpcToFf7(snapshot.value, importOpts);
+      if (!converted.ok()) return false;
+      sequence = std::move(converted.value);
+    }
   } else {
     // SD2 TAKES THE V3 PATH WITH ITS PROFILE. The FF5 probe refuses SD2 by design (the driver
     // image differs in 5796 of 5888 bytes), so probing SD2 first is what lets the row audition

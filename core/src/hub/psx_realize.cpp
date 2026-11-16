@@ -12,6 +12,7 @@
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/hub/adsr_time_law.h"
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/play/lfo_forms.h"
 
 #include <array>
 #include <limits>
@@ -261,7 +262,7 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
       arm.operandBytes = 3;
       arm.raw[0] = static_cast<std::uint8_t>(std::clamp(vibrato.delayTicks, 0, 255));
       const long long rateCode =
-          vibrato.rateHz > 0.0 ? std::llround(6.25 / vibrato.rateHz) : 1;  // Player::kAkaoVibratoRate1Hz = 6.25
+          vibrato.rateHz > 0.0 ? std::llround((6.25 * 39.0) / (vibrato.rateHz * ([&]() { const play::LfoForm* f = play::lfoForm(static_cast<unsigned>(std::clamp(vibrato.shape, 0, 255))); return (f != nullptr && f->count > 3 && f->count - 3 > f->loopStart) ? static_cast<double>(f->count - 3 - f->loopStart) : 39.0; })())) : 1;
       arm.raw[1] = static_cast<std::uint8_t>(std::clamp<long long>(rateCode, 1, 255));
       arm.raw[2] = static_cast<std::uint8_t>(std::clamp(vibrato.shape, 0, 255));
       arm.operand = arm.raw[0];

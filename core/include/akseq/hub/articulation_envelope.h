@@ -57,6 +57,7 @@ inline HubAdsrLane envelopeLaneFromArticulation(const play::AkaoArticulation& ar
   lane.attackSeconds = measured.attackSeconds;
   lane.decaySeconds = measured.decaySeconds;
   lane.sustainLevel = measured.sustainLevel;
+  lane.sustainDecaySeconds = measured.sustainDecaySeconds;
   lane.releaseSeconds = measured.releaseSeconds;
   lane.exponentialAttack = envelopeFieldExponential(articulation.adsrFields[5]);
   // A "never ticks" field measures as infinite. A lane cannot carry infinity, and the honest finite reading is

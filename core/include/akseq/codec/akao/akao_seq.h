@@ -408,6 +408,10 @@ struct Sequence {
   // pitch reset value and the remaining steps slide one tick earlier (see `snesSfxFirstSlideAtKeyOn` use in
   // player.cpp). Music keeps the measured `$C8`-then-note behaviour where the note starts at its own base.
   bool snesSfxFirstSlideAtKeyOn = false;
+  // ActRaiser 2 (Quintet N-SPC) $E5 MasterVolume subtracts $1E from its operand (`SETC; SBC A,#$1E`
+  // at driver $094B) while keeping raw source bytes intact for roundtrip. Zero for every other
+  // N-SPC variant and every non-N-SPC source.
+  std::uint8_t ninspcMasterVolSubtract = 0;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;
