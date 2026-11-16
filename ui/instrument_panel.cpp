@@ -713,12 +713,19 @@ void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
   // A PSF bank's `articulationNames` is EMPTY by construction (see that field's comment in `akao_bank.h`): the
   // FF7 bank's names live in the user's `instruments.json`, keyed by PROGRAM, which is exactly `names` here.
   // So the fallback is not a special case -- it is the FF7 path, unchanged.
+  //
+  // READ `bank_`, NOT THE `bank` PARAMETER. The owning handle above is filled with `std::move(bank)`, so the
+  // parameter is NULL from that line on. This block and the layout below used to test the parameter, so every
+  // bank-with-names session fell through to the FF7 catalogue AND its grouping was dropped: measured 2026-11-15
+  // on `SMRPGSNES/101` (38 rows, 38 names, 38 layout rows in the bank) and on Lufia II 101 - the Instruments
+  // pane read "INSTRUMENTS (128)" of "Sine Wave Mid / Bsine / prophet" with "no key map", which is the user's
+  // "Lufia 2's instruments don't load correctly in the sequencer view" and "SMRPG is missing its drum kits".
   akseq::config::InstrumentNames effective = names;
-  if (bank != nullptr && !bank->articulationNames.empty()) {
+  if (bank_ != nullptr && !bank_->articulationNames.empty()) {
     effective = akseq::config::InstrumentNames{};
-    for (std::size_t i = 0; i < bank->articulationNames.size(); ++i) {
-      if (!bank->articulationNames[i].empty()) {
-        effective.set(static_cast<int>(i), bank->articulationNames[i]);
+    for (std::size_t i = 0; i < bank_->articulationNames.size(); ++i) {
+      if (!bank_->articulationNames[i].empty()) {
+        effective.set(static_cast<int>(i), bank_->articulationNames[i]);
       }
     }
   }
@@ -734,14 +741,13 @@ void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
   // gets exactly the 1:1 model it always had.
   model_ = akseq::config::modelFromBank(
       count, effective, 128,
-      bank == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{}
-                      : bank->instrumentLayout);
+      bank_ == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{} : bank_->instrumentLayout);
 
   // The bank's own hardware numbers are copied into the sample records so a view can report them
   // without holding the bank — the same thing the Win32 shell did, for the same reason.
-  if (bank != nullptr) {
+  if (bank_ != nullptr) {
     for (std::size_t i = 0; i < model_.samples.size() && i < count; ++i) {
-      const auto& art = bank->articulations[i];
+      const auto& art = bank_->articulations[i];
       auto& sample = model_.samples[i];
       sample.spuStart = art.spuStart;
       sample.spuLoop = art.spuLoop;
