@@ -233,6 +233,34 @@ base::Result<std::vector<std::uint8_t>> buildSnescartSpcFromRom(
     std::memcpy(aram, blob.data() + row.zpOff, 256);
   }
 
+  // ---- THE DRIVER'S LOADER COPIES THE HEADER'S DRUM KIT INTO ZERO PAGE, SO REPLAY THAT COPY ----------------
+  //
+  // MEASURED 2026-11-15 (the user's "Happy Adventure, Delightful Adventure, Let's Try, Super Pipe House, all missing
+  // drum kits"). The Suzuki song loader copies the five-byte header kit entries [noteIndex, program, key, volume, pan]
+  // into a four-byte zero-page table [program, key, volume, pan] at base $6A (SMRPG) / $75 (SD3), indexed by the
+  // entry's noteIndex; the percussion handler reads THAT table on every hit (SMRPG $0FE9, SD3 $0FA9). The
+  // synthesised image's zero page is a captured blob of the game's own state, NOT this song's post-load state: for
+  // SMRPG song 0 its kit words are programs 133 / 9 / 231 / 16 / ... where the header says 68 / 61 / 62 / 53 / ...,
+  // so the decode built ONE drum row from a twelve-entry kit and the ROM route's Instruments pane listed
+  // "INSTRUMENTS (27)" with a single drum row while the same song's `.spc` rip listed 38 with all twelve. Replaying
+  // the loader's copy makes the synthesised image agree with the rip, for the bank, the bridge and every probe.
+  if (game == SnescartGame::Smrpg || game == SnescartGame::Sd3) {
+    const std::uint32_t kitBase = game == SnescartGame::Smrpg ? 0x6Au : 0x75u;
+    // SMRPG puts the kit block FIRST at the sequence header; SD3's header has the 8 track pointers first (the same
+    // split `decodeSuzukiSpc` reads: kitAt = seqHeader for SMR/SD2, seqHeader + 16 for SD3).
+    const std::uint32_t kitStart = static_cast<std::uint32_t>(row.songAram) + (game == SnescartGame::Sd3 ? 16u : 0u);
+    std::uint32_t cursor = kitStart;
+    for (int entry = 0; entry < 14 && cursor + 5u <= kAramBytes && aram[cursor] < 0x80; ++entry, cursor += 5u) {
+      const std::uint8_t noteIndex = aram[cursor];
+      const std::uint32_t slot = kitBase + static_cast<std::uint32_t>(noteIndex) * 4u;
+      if (slot + 4u > kAramBytes) continue;
+      aram[slot + 0] = aram[cursor + 1];  // program
+      aram[slot + 1] = aram[cursor + 2];  // pitch key the drum sounds at
+      aram[slot + 2] = aram[cursor + 3];  // volume byte
+      aram[slot + 3] = aram[cursor + 4];  // pan byte
+    }
+  }
+
   // --- the samples: the ROM's own bytes when they verified, else the embedded copy -----------------
   for (const SnescartRomSample& s : row.samples) {
     if (s.length == 0 || s.dirStart + s.length > kAramBytes) continue;

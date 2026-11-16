@@ -266,6 +266,7 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   std::size_t percussionSilent = 0;
   std::size_t percussionEnvelopeTotal = 0;
   std::size_t percussionDetuneNotes = 0;
+  std::size_t percussionVelocityNotes = 0;
   std::size_t defaultVolumeSeeds = 0;
   std::size_t chainVelChangeTotal = 0;
   std::size_t velocityNotes = 0;
@@ -427,7 +428,18 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
             note.startTick = event.tick;
             note.durationTicks = std::max<std::int32_t>(1, gate);
             note.pitch = static_cast<double>(event.key);
-            note.velocity = 1.0;
+            // LUFIA II APPLIES THE NOTE'S `vel` OPERAND TO A DRUM HIT; LUFIA I DOES NOT. L1's drum path jumps
+            // around the velocity law ($1956 `BMI $1995` skips the $1E37 volume call), which docs/203 measured on
+            // hardware and is why this field was hard-coded 1.0. The L2 percussion handler takes the instrument
+            // load with the velocity cell already applied: measured on the oracle (2026-11-15), the first eight
+            // hits of L2 108's drum roll are ~30 dB below the engine's flat-1.0 hits, and the user hears the
+            // accents missing ("we're missing the volume commands on drums (is it velocity?)"). This is the
+            // oracle + ear evidence for L2, not a byte-level disassembly of its percussion tail, so L2 is named as
+            // the version that carries it and L1 keeps the proven 1.0.
+            note.velocity = options.driverId == "lufia2"
+                                ? static_cast<double>(std::min<std::uint8_t>(vel, 0x7F)) / 127.0
+                                : 1.0;
+            if (note.velocity < 1.0) ++percussionVelocityNotes;
             track.notes.push_back(note);
             ++notes;
             break;
@@ -802,8 +814,13 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   }
   result.report.push_back("lufia projection: per-note velocity carries the stream's vel operand (vel/127, applied by the "
                           "driver's $1E37 volume law on every melodic note - measured: RMS follows vel linearly, -5.1 dB "
-                          "per halving; drum hits keep 1.0, the drum path never reads the vel cell): " +
-                          std::to_string(velocityNotes) + " note(s) below unity");
+                          "per halving; L1 drum hits keep 1.0 because the L1 drum path never reads the vel cell, while "
+                          "L2 drum hits carry it - the oracle's own drum accents): " +
+                          std::to_string(velocityNotes) + " note(s) below unity" +
+                          (percussionVelocityNotes > 0
+                               ? ", " + std::to_string(percussionVelocityNotes) +
+                                     " of them a Lufia II drum hit"
+                               : std::string()));
   result.report.push_back(
       "lufia projection: note lengths are the GATE operand (KOFF fires gate ticks after KON) and the tie test is the "
       "driver's own - a note ties only while the PREVIOUS segment's KOFF has not fired and its pitch repeats, never "
