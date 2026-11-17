@@ -151,7 +151,7 @@ adapter fills the hub). Measured round on 2026-11-16, each exporting a `.mid` + 
 |---|---|---|---|---|
 | TP shop04 (GC) | 4 | 114 | 237 | 876 |
 | FF7 101 The Prelude | 6 | 6 | 6 | 2821 (7 slurs baked) |
-| FF5 101 SP C | 12 | 10 | 12 | 1644 |
+| FF5 101 | 12 | 10 | 12 | 1644 |
 | N64 01 Title Theme | 12 | 7 | 12 | 424 |
 | FF8 102 Balamb Garden | 44 | 26 | 44 | — |
 | FF9 103 Bonds of Sea and Fire | 27 | 13 | 27 | — |

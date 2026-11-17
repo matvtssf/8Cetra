@@ -8,6 +8,32 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 00:30 (THE MIDI/SF2 EXPORT IS HUB-NATIVE; Twilight Princess CORRECTED):** the user: "the output
+midi/sf2 should not be baked from individual output drivers, but from the main central hub format ... Mid/sf2 output
+should be its own target." Both files are now written from `hub::HubScore` through one `exporter::HubExportPlan`
+(`core/src/export/hub_export.cpp` + the SF2 half in `sf2_export.cpp`), so the MIDI and the SF2 share one patch
+number, one set of zones and one envelope. TWILIGHT PRINCESS, measured on shop04 (GC song 139) against the session's
+own hub: the old MIDI sent channel-10 program 1 while the SF2 carried kits at 0 and 3 (the "wrong voice samples"),
+and every kit zone used the sample's root so each piece was transposed by its key (the "octaves are off"); now 4
+presets / 876 notes / 12 PCs, every PC resolves, 232 kit zones have `root == key`, the key and velocity multisets
+equal the hub's, and each used hub instrument matches a preset zone-for-zone. Also fixed upstream: AKAO `0xEC` drum
+kits were never projected (FF7 drum tracks exported as a piano; now a Drum instrument per kit, one zone per used
+record at the record's own `relUnityKey`, and the PSF route calls `decodeDrumKits`), and `0xC0` transpose is folded
+into the notes' sounding pitch (FF7 103 Mako Reactor: 5 events; before, those notes exported in the wrong key).
+OPTIONS in a separate popup (no scrolling modal, per the user): vibrato as CC1 depth ramps with the delay fading in
+and `freqModLFO` baked in Hz, or the LFO sampled into the pitch wheel; slurs bent on the sounding note; pitch slides;
+a 1..96-semitone wheel range sent as RPN 0; ADSR baked as SF2 volume envelopes; hub velocity -> MIDI velocity; level
+fades as CC11; the other lanes to GM controllers (CC7/10/11/91/1; pan-LFO as CC10), loop markers; persisted as
+`midiSf2*` settings keys. The hub gained the facts it was losing: `pitch_ratio`, `slur`, `pan_lfo`. VERIFIED:
+`tests/hub_export` 70/70, `verify_area` 10/10 (24/24 on the wider area run), the hub/sf2/midi/gate subset 25/25,
+selftests_all 20/20, ui-strings en+ja, screenshots of both modals (no clipping, no scroll), and the SHIPPED binary
+(`dist\8Cetra-01fdfa48-win64.zip`, SHA256 `AD774996…C7FE4A`) re-ran the TP comparison and FF7/FF8 exports. 14 source
+families export a pair that parses and re-imports. FULL ctest 257/263 green with SIX pre-existing reds attributed by
+commit, not by guess: `driver_fit` (docs/175 item 5, documented), `target_effects`/`target_library` (the GC output
+driver registered in `5964bd81` without a capability/catalogue row), `gate_signal_audit` (`autoSlurChanged` from
+`a99d83bb`), `gc_engine` AUX tail (the GC engine round) and `ct_snes`'s embedded driver-fit check. `docs/205` records
+the laws and the before/after numbers.
+
 **2026-11-15 22:00 (SNES: preview == sequencer, and why the sequencer was wrong):** the user's "preview also doesn't
 play the same as sequenced ... we shouldn't be making a preview driver and an in-app-sequence driver" was the CAUSE
 of the Lufia/SMRPG regression list, not a separate complaint. MEASURED: `Playback::load` handed the native S-DSP
