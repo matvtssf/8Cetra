@@ -8938,16 +8938,22 @@ void MainWindow::onExportMidiSf2() {
   }
 
   // Then the SoundFont, which needs samples: the native PCM for hub-first families, the bank for
-  // everything else (writeSf2Half). A song with neither has none, and that is stated rather than failed.
+  // everything else (writeSf2Half). The SAVE DIALOG STAYS — this export wrote silently to the process
+  // working directory for one round and the file "didn't export" (it landed beside the exe). A song with
+  // neither samples nor bank says so rather than opening a dialog that could write nothing.
   if (playback_.bank() == nullptr && (nativeSamples_.empty() || driverId_ != "gc")) {
     // `status.sf2.nobank` existed, in both locales, with the identical sentence this literal spelled out
     // (docs/21).
     statusBar()->showMessage(uiText("status.sf2.nobank"), 8000);
     return;
   }
+  QString sf2Path;
+  if (!akseq::ui::chooseSf2SavePath(this, stem + QStringLiteral(".sf2"), sf2Path)) {
+    return;  // cancelled: reportIoResult's quiet-cancel shape, like the MIDI half above
+  }
   std::string sf2Error;
   reportIoResult(this, statusBar(),
-                 writeSf2Half(stem + QStringLiteral(".sf2"), exportModel, &sf2Error),
+                 writeSf2Half(sf2Path, exportModel, &sf2Error),
                  QString::fromStdString(sf2Error), uiText("io.sf2.export"));
 }
 

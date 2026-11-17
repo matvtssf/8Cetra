@@ -187,6 +187,12 @@ struct Theme;
                              QString* error,
                              const akseq::codec::akao::Sequence* sequence = nullptr);
 
+// THE SAVE DIALOG WITHOUT THE WRITER (2026-11-16): the SF2 half's routing lives in the shell now
+// (writeSf2Half — native PCM for hub-first families, the bank decode for the rest), so the dialog and
+// the writer are separate steps. Asks where to save with the same title/filter exportSf2 uses and
+// guarantees the .sf2 extension. False = the user cancelled (quiet, like every other cancel).
+[[nodiscard]] bool chooseSf2SavePath(QWidget* parent, const QString& suggestedName, QString& path);
+
 // The live render state a WAV export has to match.
 //
 // DEFAULT-CONSTRUCTED == THE FULL MIX WITH NOTHING OVERRIDDEN, which is exactly what the Win32 shell's
