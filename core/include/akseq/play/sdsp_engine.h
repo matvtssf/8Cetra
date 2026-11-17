@@ -106,6 +106,8 @@ struct SdspEngineConfig {
   // whose AUX bus sends every voice; on for the GameCube/Wii engine, where the source states per-track sends
   // (shop04 sends on three of its twelve tracks; kakariko states none and keeps the uniform send).
   bool weightedAuxSend = false;
+  // Used only with weightedAuxSend: voices whose source send is zero use this stand-in (0 = dry).
+  double auxStandInSend = 0.0;
   // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's
   // documented law (factor = (OUTX SAR 4) + 0x400; step = (step * factor) SAR 10). 0/bit0 are unused by the chip.
   std::uint8_t pitchModulationMask = 0;

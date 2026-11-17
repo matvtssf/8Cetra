@@ -3344,16 +3344,18 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     akseq::play::GcDspEngineConfig gcConfig;
     // PER-DOCUMENT AUX EFFECT (2026-11-15): the source states the send amount but not delay-vs-reverb, so the
     // Song Info row stores the choice; "off" disables the AUX bus entirely.
-    const QString auxEffect = QSettings()
-                                  .value(QStringLiteral("gc/auxEffect2/") + QString::fromStdString(gcDocumentKey_),
-                                         QStringLiteral("room"))
-                                  .toString();
+    const QString auxKey = QStringLiteral("gc/auxEffect2/") + QString::fromStdString(gcDocumentKey_);
+    const QString auxEffect = QSettings().value(auxKey, QStringLiteral("room")).toString();
     if (auxEffect == QStringLiteral("off")) {
       gcConfig.auxReverb = false;
     } else {
       gcConfig.auxEffect = auxEffect == QStringLiteral("room")
                                ? akseq::play::GcDspEngineConfig::AuxEffect::Room
                                : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
+      // AN EXPLICIT CHOICE ON A SONG WITH NO SOURCE SEND (the Wii Shop carries none anywhere in its archive):
+      // apply the clean-room stand-in send. Un-chosen songs (no key) stay dry when their source sends nothing,
+      // so Mega Man 9 still has no reverb. The value is the stand-in level, not a source measurement.
+      if (QSettings().contains(auxKey)) gcConfig.auxStandInSend = 0.35;
     }
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     gcConfig.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195

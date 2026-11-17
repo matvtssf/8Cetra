@@ -50,6 +50,10 @@ struct GcDspEngineConfig {
   // stand-in in the engine report, never presented as the game's own value.
   bool auxReverb = true;
   double auxSend = 1.0;
+  // WHEN THE USER EXPLICITLY PICKS room/delay for a song whose source states NO send (the Wii Shop carries
+  // none anywhere in the archive): the clean-room stand-in send applied to voices with a zero source send.
+  // 0 keeps an un-chosen song dry (Mega Man 9).
+  double auxStandInSend = 0.0;
   // THE OUTPUT HEADROOM (2026-11-15): the GC mix can exceed full scale now that every voice sounds, while the
   // game's AI output peaks well below 1.0. This is the master gain applied to the voice sum (the shared engine's
   // MVOL stand-in); gc_render exposes it as --master for calibration against an in-game capture.

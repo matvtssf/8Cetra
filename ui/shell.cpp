@@ -15545,17 +15545,18 @@ bool MainWindow::startGcPreviewEngine(const akseq::play::HubSchedule& plan,
   // The key is the one the preview path installed through `setGcDocumentKey` (display title / jai:<name> /
   // stream:<name>), the same convention the open path uses.
   if (auxReverb) {
-    const QString auxEffect =
-        QSettings()
-            .value(QStringLiteral("gc/auxEffect2/") + QString::fromStdString(playback_.gcDocumentKeyForCheck()),
-                   QStringLiteral("room"))
-            .toString();
+    const QString auxKey = QStringLiteral("gc/auxEffect2/") +
+                           QString::fromStdString(playback_.gcDocumentKeyForCheck());
+    const QString auxEffect = QSettings().value(auxKey, QStringLiteral("room")).toString();
     if (auxEffect == QStringLiteral("off")) {
       config.auxReverb = false;
     } else {
       config.auxEffect = auxEffect == QStringLiteral("room")
                              ? akseq::play::GcDspEngineConfig::AuxEffect::Room
                              : akseq::play::GcDspEngineConfig::AuxEffect::Delay;
+      // AN EXPLICIT room/delay CHOICE applies the clean-room stand-in send when the source states none (Wii
+      // Shop); an un-chosen song stays dry where it has no send (Mega Man 9).
+      if (QSettings().contains(auxKey)) config.auxStandInSend = 0.35;
     }
   } else {
     // STREAMED AUDIO IS PRE-MIXED: its own reverb is already in the samples, so the preview's AUX bus is off

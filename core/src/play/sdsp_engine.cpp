@@ -1144,7 +1144,11 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
                       ((routing >> static_cast<unsigned>(echoChannel)) & 1u) != 0u)) {
         // The echo send is tapped from the voice sum BEFORE the main volume (the hardware's order, docs/175 WP-G).
         // The GameCube/Wii AUX bus weights each voice by its track's source send; every other target sends 1.0.
-        const double sendWeight = config_.weightedAuxSend ? std::clamp(voice.reverbSend, 0.0, 1.0) : 1.0;
+        const double sendWeight =
+            config_.weightedAuxSend
+                ? (voice.reverbSend > 0.0 ? std::clamp(voice.reverbSend, 0.0, 1.0)
+                                          : std::clamp(config_.auxStandInSend, 0.0, 1.0))
+                : 1.0;
         sendLeft += leftValue * static_cast<float>(sendWeight);
         sendRight += rightValue * static_cast<float>(sendWeight);
       }

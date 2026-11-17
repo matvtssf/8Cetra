@@ -1927,3 +1927,13 @@ So the Shop's reverb is NOT carried in the RSSD per-sound `fxSendA` (at least no
 it must come from another field - the RSEQ's FX parameters/player settings, the RSSD sound-info layout at another
 offset, or the BRSAR's global FX configuration. The engine remains source-driven (no send = dry), and the per-song
 Song Info room choice can only colour a song that has a send. Finding the Wii reverb source is the next step.
+
+### No source send, but the user can ask for the room (2026-11-16)
+
+The Wii Shop's `SEQ_4` carries no FX send anywhere in the archive (RSSD fxSendA/b/c are 0; the RSEQ params are
+C0/C1/C4/C7 only), so source-driven reverb cannot restore it. The per-song Song Info choice was therefore inert on
+such songs. Added `auxStandInSend` to the GC/Wii engine: when a voice's source send is 0, the engine can use the
+clean-room stand-in; playback and the preview set it to **0.35** only when the user has **explicitly chosen**
+room/delay for that document (the `gc/auxEffect2/<document>` key exists). Un-chosen songs stay dry where their
+source states no send, so Mega Man 9 remains dry. To give the Shop its reverb, open its song and cycle the Song
+Info effect (the cycle writes the key; the room/delay selection then engages the stand-in).
