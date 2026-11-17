@@ -165,3 +165,4 @@ if __name__ == "__main__":
     with open(os.path.join(OUT_DIR, "opcodes_lufia2.json"), "w") as f:
         json.dump(build_lufia2(), f, indent=2)
     print("Wrote opcodes_lufia1.json and opcodes_lufia2.json")
+
