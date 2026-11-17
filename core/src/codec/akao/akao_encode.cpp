@@ -758,7 +758,8 @@ std::int32_t pushFiller(std::vector<Event>& laid, std::int32_t at, std::int32_t 
 // not repair - an event behind the tick the note spans have reached, or a note/tie/rest that writes
 // no span at all - and it says so rather than emitting a stream that plays at the wrong time.
 bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
-                        const char** why) {
+                        const char** why, std::size_t* repairedNearStart, std::size_t* gatesCut,
+                        std::size_t* attacksDropped) {
   std::vector<Event> laid;
   laid.reserve(track.events.size());
   newIndex.assign(track.events.size(), 0);
@@ -793,48 +794,123 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
     const std::int32_t target = event.tick;
 
     if (target < cursor) {
+      const bool haveOwner = lastOwnTime != static_cast<std::size_t>(-1);
+      const std::int32_t sinceOwner = haveOwner ? target - laid[lastOwnTime].tick : -1;
       const bool insideSoundingNote =
-          lastOwnTime != static_cast<std::size_t>(-1) && soundingUntil > target &&
-          laid[lastOwnTime].tick < target &&
+          haveOwner && soundingUntil > target && laid[lastOwnTime].tick < target &&
           laid[lastOwnTime].category != Category::Rest;
-      if (!insideSoundingNote) {
-        *why = "an event's model tick is behind the tick its track has already reached";
-        return false;
-      }
-      // 1. THE NOTE'S OWN BYTE ENDS WHERE THIS EVENT IS. Its opcode is `family + lengthIndex`, so the
-      //    index is what changes; `deltaTime`/`duration` follow it so the cursor and the decoder agree.
-      Event& owner = laid[lastOwnTime];
-      const std::int32_t want = target - owner.tick;
-      const auto table = deltaTimeTable();
-      int index = -1;
-      std::int32_t chosen = 0;
-      for (std::size_t k = 0; k < table.size(); ++k) {
-        if (static_cast<std::int32_t>(table[k]) <= want &&
-            static_cast<std::int32_t>(table[k]) > chosen) {
-          chosen = static_cast<std::int32_t>(table[k]);
-          index = static_cast<int>(k);
+
+      if (haveOwner && eventOwnsTime(event)) {
+        // (1) AN ATTACK THAT OVERLAPS THE NOTE BEFORE IT.
+        //
+        // A track is monophonic: the previous note's byte IS the wait to the next event, so a note
+        // cannot begin before the previous one has ended. The gate is CUT at the new attack - the
+        // attacks are what the ear hears, and the audible tail is the part the format forces us to
+        // give up. Measured on Mario 64 "02 Title Theme" (2026-11-17 N64 audit, FF7 driver): 256 of
+        // track 17's 1452 notes and 30 of track 21's 874 overlap the note before them by up to 3 ticks,
+        // because the N64 import rounds a gate with no usable duration UP to the model's shortest note.
+        //
+        // A STEP OF 1 OR 2 TICKS HAS NO WAIT AT ALL (the delta table starts at 3), so two attacks that
+        // close cannot BOTH be played by any arrangement of bytes. The second is dropped rather than
+        // moving either attack: the track's clock stays exact, one 7-15 ms flam is lost, and the count
+        // is reported. What must never happen again is the old answer - returning false, which made the
+        // caller write the WHOLE track with no time bytes and rush it 2.4x-4.2x.
+        if (sinceOwner >= 3) {
+          const auto table = deltaTimeTable();
+          int index = -1;
+          std::int32_t chosen = 0;
+          for (std::size_t k = 0; k < table.size(); ++k) {
+            if (static_cast<std::int32_t>(table[k]) <= sinceOwner &&
+                static_cast<std::int32_t>(table[k]) > chosen) {
+              chosen = static_cast<std::int32_t>(table[k]);
+              index = static_cast<int>(k);
+            }
+          }
+          if (index >= 0) {
+            Event& owner = laid[lastOwnTime];
+            owner.opcode = static_cast<std::uint8_t>(owner.opcode - (owner.opcode % 11) + index);
+            owner.deltaTime = chosen;
+            owner.duration = chosen;
+            cursor = owner.tick + chosen;
+            soundingUntil = std::min(soundingUntil, cursor);
+            if (gatesCut != nullptr) ++(*gatesCut);
+          }
+        } else {
+          if (attacksDropped != nullptr) ++(*attacksDropped);
+          newIndex[i] = laid.empty() ? 0u : static_cast<std::uint32_t>(laid.size() - 1);
+          continue;
         }
-      }
-      if (index < 0) {
-        // An event closer than 3 ticks to the note's start cannot be placed: a note byte must hold a
-        // table entry, and 3 is the smallest. The re-grid's resample moves such a step onto a writable
-        // tick, so reaching here means the model asked for the impossible.
-        *why = "a control lands less than three ticks after the note it belongs to, closer than any "
-               "note byte can end";
-        return false;
-      }
-      owner.opcode = static_cast<std::uint8_t>(owner.opcode - (owner.opcode % 11) + index);
-      owner.deltaTime = chosen;
-      owner.duration = chosen;
-      cursor = owner.tick + chosen;
-      // 2. THE TICKS THE NOTE GAVE UP ARE TIES, up to the event's own tick.
-      if (cursor < target) {
-        const std::int32_t covered = pushFiller(laid, cursor, target - cursor, 0x84, /*isRest=*/false);
-        if (covered != target - cursor) {
-          *why = "the ticks inside a note are not expressible with the duration table";
+      } else {
+        // (2) A CONTROL AT, OR ONE OR TWO TICKS AFTER, ITS NOTE'S OWN START - AND WHY THIS IS NOT A
+        // FAILURE.
+        //
+        // The hub puts a note's own level/envelope control AFTER the note, on the note's tick (the N64
+        // landing is the measured case: 1450 of track 17's 1451 controls and 669 of track 21's 671 sit
+        // exactly on a note's start). A step at the note's own tick is a same-tick cluster, which the
+        // format writes perfectly well; a step 1 or 2 ticks into the note is the case the re-grid's
+        // pass 2 is supposed to move to the note's third tick.
+        //
+        // Neither can be written ONCE THE NOTE IS ALREADY IN THE STREAM, because the note's byte IS
+        // its span: the cursor sits at the note's end, and the smallest wait the delta table can write
+        // is 3. That used to return false, and the caller's answer to false was to write the whole
+        // track with NO time bytes - so the track's clock advanced only where a note's own span carried
+        // it, and the track rushed. Measured on the same Mario 64 export: tracks 17 and 21 of 23 came
+        // back with 1452 and 874 notes packed into 6054 and 3496 ticks instead of 14594 and 14548 - a
+        // 2.4x and 4.2x rush, the user's "track 1 was all over the place".
+        //
+        // So the step is MOVED to the first tick the format can reach, exactly as pass 2 already moves
+        // the in-note steps it catches, and the move (at most 3 ticks, 22 ms at the FF7 tempo law) is
+        // counted and reported instead of being invisible. A rushed track is never the better answer.
+        const bool repairableNearStart =
+            event.category == Category::Control && haveOwner &&
+            laid[lastOwnTime].category != Category::Rest && laid[lastOwnTime].tick <= target &&
+            sinceOwner < 3;
+        if (!insideSoundingNote && !repairableNearStart) {
+          *why = "an event's model tick is behind the tick its track has already reached";
           return false;
         }
-        cursor = target;
+        // 1. THE NOTE'S OWN BYTE ENDS WHERE THIS EVENT IS. Its opcode is `family + lengthIndex`, so
+        //    the index is what changes; `deltaTime`/`duration` follow it so the cursor agrees.
+        Event& owner = laid[lastOwnTime];
+        std::int32_t want = sinceOwner;
+        if (want < 3) {
+          // The note's own byte must end no sooner than the table's smallest entry, so a 1- or 2-tick
+          // step (or a step on the note's own tick) is carried by ending the note at 3 and putting the
+          // control there. A note that was going to sound longer is continued by the ties the gap fill
+          // below emits, exactly as the in-note repair already does.
+          want = 3;
+          if (repairedNearStart != nullptr) ++(*repairedNearStart);
+        }
+        const auto table = deltaTimeTable();
+        int index = -1;
+        std::int32_t chosen = 0;
+        for (std::size_t k = 0; k < table.size(); ++k) {
+          if (static_cast<std::int32_t>(table[k]) <= want &&
+              static_cast<std::int32_t>(table[k]) > chosen) {
+            chosen = static_cast<std::int32_t>(table[k]);
+            index = static_cast<int>(k);
+          }
+        }
+        if (index < 0) {
+          // Unreachable while `want >= 3`: 3 is the table's smallest entry and it always fits. Kept so
+          // a future table change fails loudly instead of writing a time the decoder will not read back.
+          *why = "the duration table cannot write the gap this event needs";
+          return false;
+        }
+        owner.opcode = static_cast<std::uint8_t>(owner.opcode - (owner.opcode % 11) + index);
+        owner.deltaTime = chosen;
+        owner.duration = chosen;
+        cursor = owner.tick + chosen;
+        // 2. THE TICKS THE NOTE GAVE UP ARE TIES, up to the event's own tick.
+        if (cursor < target) {
+          const std::int32_t covered =
+              pushFiller(laid, cursor, target - cursor, 0x84, /*isRest=*/false);
+          if (covered != target - cursor) {
+            *why = "the ticks inside a note are not expressible with the duration table";
+            return false;
+          }
+          cursor = target;
+        }
       }
     }
     const std::int32_t gap = target - cursor;
@@ -1392,10 +1468,14 @@ void layoutPipeline(Sequence& seq, bool withOctaveState) {
 
   std::vector<std::vector<std::uint32_t>> indexOfEvent;
   indexOfEvent.reserve(seq.tracks.size());
-  for (Track& track : seq.tracks) {
+  for (std::size_t trackIndex = 0; trackIndex < seq.tracks.size(); ++trackIndex) {
+    Track& track = seq.tracks[trackIndex];
     std::vector<std::uint32_t> indexMap;
     const char* why = nullptr;
-    if (!insertTimingFiller(track, indexMap, &why)) {
+    std::size_t nearStartRepaired = 0;
+    std::size_t gatesCut = 0;
+    std::size_t attacksDropped = 0;
+    if (!insertTimingFiller(track, indexMap, &why, &nearStartRepaired, &gatesCut, &attacksDropped)) {
       // MARKED SO IT CANNOT BE MISTAKEN FOR AN INFORMATIONAL NOTE. The model's own ticks could not be
       // reached from the byte stream, so this track is being written WITHOUT timing bytes and will play
       // at the wrong time. The caller turns a leading "WARNING: " into a visible warning rather than
@@ -1410,6 +1490,20 @@ void layoutPipeline(Sequence& seq, bool withOctaveState) {
       for (std::size_t i = 0; i < indexMap.size(); ++i) {
         indexMap[i] = static_cast<std::uint32_t>(i);
       }
+    } else if (nearStartRepaired != 0 || gatesCut != 0 || attacksDropped != 0) {
+      // COUNTED, NOT SILENT. These are the note-start controls the hub puts on the note's own tick
+      // (`nearStartRepaired`: each ends its note at tick 3 and lands there), the overlapping gates a
+      // monophonic track cannot hold (`gatesCut`: each cut at the next attack) and the attacks whose
+      // step is 1 or 2 ticks, which no byte arrangement can place (`attacksDropped`). The audio cost is
+      // one 22 ms step at the FF7 tempo law; the alternative measured on Mario 64 was a track rushing
+      // 2.4x-4.2x because the whole track lost its timing bytes.
+      char repaired[256];
+      std::snprintf(repaired, sizeof(repaired),
+                    "track %zu: %zu note-start control(s) moved to the note's third tick, %zu overlapping "
+                    "gate(s) cut at the next attack, %zu attack(s) dropped (a 1- or 2-tick step has no "
+                    "wait in the delta table)",
+                    trackIndex + 1, nearStartRepaired, gatesCut, attacksDropped);
+      seq.diagnostics.push_back(repaired);
     }
     indexOfEvent.push_back(std::move(indexMap));
   }

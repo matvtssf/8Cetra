@@ -1036,6 +1036,97 @@ void testDecoderRejectsItsOwnGarbage() {
 }
 
 // ---------------------------------------------------------------------------
+// A NOTE'S OWN CONTROL, AND TWO ATTACKS THE DELTA TABLE CANNOT REACH
+//
+// The hub gives a note its level/envelope control ON THE NOTE'S OWN TICK, and a drum or shaker track can
+// carry two attacks 1 or 2 ticks apart. Neither is encodable once the note is already in the stream (a
+// note byte IS its span, and the delta table's smallest wait is 3), and `insertTimingFiller` answered
+// that by returning false - which made the caller write the WHOLE TRACK with no time bytes, so its clock
+// advanced only by the notes' own spans.
+//
+// MEASURED before the fix, on Mario 64 "02 Title Theme" through the FF7 driver (2026-11-17 N64 audit):
+// track 17 of 23 read back with 1452 notes packed into 6054 ticks instead of 14594, track 21 with 874
+// into 3496 instead of 14548 - a 2.4x and 4.2x rush. The user's words: "track 1 was all over the place".
+//
+// The fix moves the note-start control to the note's third tick, cuts an overlapping gate at the next
+// attack, and drops an attack whose step is 1 or 2 ticks (no arrangement of bytes can place it). What
+// this checks is the property the ear hears first: THE TRACK'S CLOCK STILL REACHES THE MODEL'S END.
+// Without the fix the track reports "WARNING: an image-less track's timing could not be encoded" and
+// decodes to a fraction of its length, so both checks below fail.
+// ---------------------------------------------------------------------------
+void testOverlappingAttacksKeepTheTrackClock() {
+  say("\n[layout] a note's own control and 1-2 tick attacks keep the track's clock\n");
+
+  akao::Sequence model;
+  model.tracks.resize(1);
+  akao::Track& track = model.tracks[0];
+
+  const auto addNote = [&track](std::int32_t tick, int key) {
+    akao::Event e;
+    e.category = akao::Category::Note;
+    e.mnemonic = "Note";
+    e.tick = tick;
+    e.key = key;
+    // The byte's own length code: `opcode % 11` indexes the delta table, so index 10 is 4 ticks.
+    e.opcode = static_cast<std::uint8_t>((key % 12) * 11 + 10);
+    e.deltaTime = 4;
+    e.duration = 4;
+    track.events.push_back(e);
+    // THE HUB'S SHAPE: the note's level control lands on the note's own tick, AFTER the note.
+    akao::Event ctl;
+    ctl.category = akao::Category::Control;
+    ctl.mnemonic = "Volume";
+    ctl.opcode = 0xA3;
+    ctl.operandBytes = 1;
+    ctl.raw[0] = 100;
+    ctl.operand = 100;
+    ctl.tick = tick;
+    track.events.push_back(ctl);
+  };
+
+  for (std::int32_t tick : {0, 6, 12, 18, 24}) addNote(tick, 60);
+  // 1- and 2-tick steps with a 4-tick gate: every one of these overlaps the note before it.
+  for (std::int32_t tick : {26, 27, 29, 30, 32, 33}) addNote(tick, 62);
+  for (std::int32_t tick : {100, 106, 112}) addNote(tick, 64);
+  addNote(200, 67);
+
+  akao::layoutImageLessSequence(model);
+
+  bool warned = false;
+  for (const std::string& line : model.diagnostics) {
+    if (line.rfind("WARNING:", 0) == 0) warned = true;
+  }
+  if (warned) {
+    fail("the track's own timing is encodable", "the layout still reports a track it cannot time");
+  } else {
+    pass("the track's own timing is encodable (no untimed track)");
+  }
+
+  auto encoded = akao::encode(model, nullptr);
+  if (!encoded.ok()) {
+    fail("the model with 1- and 2-tick attacks encodes",
+         std::string(akseq::base::codeName(encoded.error.code)) + ": " + encoded.error.detail);
+    return;
+  }
+  auto again = akao::decode(encoded.value, 0x800110C0);
+  if (!again.ok()) {
+    fail("the encoded bytes decode back",
+         std::string(akseq::base::codeName(again.error.code)) + ": " + again.error.detail);
+    return;
+  }
+  std::int32_t lastTick = 0;
+  for (const akao::Event& e : again.value.tracks.at(0).events) {
+    if (e.category != akao::Category::End) lastTick = std::max(lastTick, e.tick);
+  }
+  if (lastTick < 199) {
+    fail("the decoded clock reaches the model's last attack (tick 200)",
+         "the last event decoded at tick " + std::to_string(lastTick));
+  } else {
+    pass("the decoded clock reaches the model's last attack (tick " + std::to_string(lastTick) + ")");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The gate itself: every .minipsf fixture, byte-for-byte.
 // ---------------------------------------------------------------------------
 
@@ -1363,6 +1454,7 @@ int main(int argc, char** argv) {
   testEncoderRejectsBadModels();
   testDecoderRejectsItsOwnGarbage();
   testConsecutiveControlsKeepTheirTicks();
+  testOverlappingAttacksKeepTheTrackClock();
   // Before testFixtures(), which exits 3 when the fixtures are absent. A check placed after it would
   // never run on a machine without them, and a skipped gate is not a passing gate.
   testNoteLength();
