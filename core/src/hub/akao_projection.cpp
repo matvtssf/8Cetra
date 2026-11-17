@@ -195,6 +195,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   // instruments; the tracks' program timelines name them, which is what makes a drum track exportable at all.
   int drumNotesProjected = 0;
   int drumKeysUnused = 0;
+  int transposeEvents = 0;
   std::vector<std::pair<std::uint32_t, std::string>> drumKitInstruments;
   std::int32_t lengthTicks = 0;
 
@@ -286,6 +287,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     std::string lastMelodicInstrumentId;
     int lastMelodicProgram = -1;
     bool sawDrumNote = false;
+    // THE TRANSPOSE IN FORCE (0xC0). The Player keeps it as a per-track offset and every later note sounds at
+    // key + transpose (player.cpp: `transposeOfTrack`, applied through the render pitch). The hub's pitch IS the
+    // SOUNDING pitch, so it has to be folded into the notes here - otherwise every hub target - the engines and
+    // both export files - plays the untransposed key, which is the "octaves are off" class of report. The
+    // fraction is Lufia's sixteenth-of-a-semitone second operand; every AKAO source states whole semitones.
+    int transposeSemitones = 0;
+    int transposeSixteenths = 0;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -309,6 +317,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.startTick = event.tick;
           note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
           note.pitch = static_cast<double>(event.key);
+          if (activeKit < 0 || static_cast<std::size_t>(activeKit) >= sequence.drumKits.size() ||
+              !bankAvailable(bank)) {
+            note.pitch += static_cast<double>(transposeSemitones) +
+                          static_cast<double>(transposeSixteenths) / 16.0;
+          }
           note.velocity = (event.operandBytes >= 1 && event.operand > 0)
                               ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
                               : 1.0;
@@ -399,6 +412,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               track.programs.push_back(std::move(change));
               ++programChanges;
             }
+          }
+          if (event.opcode == 0xC0) {
+            // TRANSPOSE: the Player keeps it as a per-track offset and every later note sounds at key +
+            // transpose. The hub's pitch is the SOUNDING pitch, so the offset is folded into the notes below.
+            transposeSemitones = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+            transposeSixteenths = event.operandBytes >= 2 ? static_cast<int>(event.raw[1] & 0x0F) : 0;
+            ++transposeEvents;
           }
           // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
           // articulation/program number, and the id matches the instrument namespace this projection builds
@@ -996,6 +1016,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   if (!bankAvailable(bank)) {
     report.push_back(std::string(profile.label) +
                      " projection: no bank supplied; no instruments or samples projected");
+  }
+  if (transposeEvents > 0) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(transposeEvents) +
+                     " transpose event(s) (0xC0) folded into the notes' sounding pitch, as the Player reads "
+                     "them");
   }
   *projectedArticulations = projected;
   *driverLanesNamed = pitchSlides + std::max(0, expressionDecays - projectedExpressionDecays);

@@ -12,6 +12,7 @@
 //     reader and a byte-level SMF walk.
 
 #include "akseq/export/hub_export.h"
+#include "akseq/hub/document.h"
 #include "akseq/midi/midi_import.h"
 #include "akseq/sf2/sf2_import.h"
 
@@ -661,6 +662,74 @@ void testVelocity() {
   fs::remove(flat, ec);
 }
 
+// THE HUB'S OWN PITCH IS THE SOUNDING PITCH (docs/205): the Player applies a track's 0xC0 transpose to every
+// later note, so the projection must fold it in. Measured on FF7 103 Mako Reactor: 5 transpose events; before the
+// fold its notes projected at the untransposed key and both exports played in the wrong key.
+void testProjectionFoldsTranspose() {
+  using namespace akseq::codec::akao;
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::Akao;
+  Track track;
+  Event program;
+  program.tick = 0;
+  program.opcode = 0xA1;
+  program.category = Category::Control;
+  program.operand = 0;
+  program.operandBytes = 1;
+  program.raw[0] = 0;
+  track.events.push_back(program);
+  Event transpose;
+  transpose.tick = 0;
+  transpose.opcode = 0xC0;
+  transpose.category = Category::Control;
+  transpose.operandBytes = 1;
+  transpose.raw[0] = 12;  // an octave up
+  track.events.push_back(transpose);
+  Event note;
+  note.tick = 48;
+  note.opcode = 0x50;
+  note.category = Category::Note;
+  note.key = 60;
+  note.duration = 48;
+  note.operand = 100;
+  note.operandBytes = 1;
+  track.events.push_back(note);
+  Event back;
+  back.tick = 96;
+  back.opcode = 0xC0;
+  back.category = Category::Control;
+  back.operandBytes = 1;
+  back.raw[0] = 0;
+  track.events.push_back(back);
+  Event afterNote;
+  afterNote.tick = 144;
+  afterNote.opcode = 0x50;
+  afterNote.category = Category::Note;
+  afterNote.key = 60;
+  afterNote.duration = 24;
+  afterNote.operand = 100;
+  afterNote.operandBytes = 1;
+  track.events.push_back(afterNote);
+  track.endTick = 200;
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::hub::DocumentProjectionOptions options;
+  options.sourceDriver = "ff7";
+  const akseq::hub::DocumentProjectionResult projected =
+      akseq::hub::projectDocument(sequence, nullptr, options);
+  check(projected.projected, "the synthetic sequence projects: " + projected.reason);
+  if (!projected.projected || projected.score.tracks.empty()) return;
+  const auto& notes = projected.score.tracks.front().notes;
+  check(notes.size() == 2, "both notes projected: " + std::to_string(notes.size()));
+  if (notes.size() == 2) {
+    check(std::fabs(notes[0].pitch - 72.0) < 1e-9,
+          "a note under +12 transpose projects at 72: " + std::to_string(notes[0].pitch));
+    check(std::fabs(notes[1].pitch - 60.0) < 1e-9,
+          "the transpose reset puts the next note back at 60: " + std::to_string(notes[1].pitch));
+  }
+}
+
 void testStoredHubRoundTripKeepsPitchRatio() {
   // THE CENTRAL FORMAT'S OWN ROUND TRIP: a region's JAS pitch ratio is part of the document, so a `.8ct` project
   // (which stores the hub as JSON) must not lose it - the export bakes whatever the stored hub says.
@@ -690,6 +759,7 @@ int main() {
   testPlanAndPair();
   testOptionsChangeThePair();
   testVelocity();
+  testProjectionFoldsTranspose();
   testStoredHubRoundTripKeepsPitchRatio();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -1379,6 +1379,12 @@ int main(int argc, char** argv) {
     QTimer::singleShot(hubDelayMs, &window, [&window, &app, path, &quitCleanly, pendingExports]() {
       std::string error;
       const bool wrote = window.exportHubForCheck(path, &error);
+      // THE PROJECTION'S OWN REPORT prints with the dump: the hub is what both exported files describe, and its
+      // report names every lane and every count the projection decided (including the named losses).
+      const QStringList hubReport = window.sessionHubReportForCheck().split(QLatin1Char('\n'));
+      for (const QString& line : hubReport) {
+        if (!line.isEmpty()) std::printf("%s\n", line.toUtf8().constData());
+      }
       std::printf("export-hub: %s%s\n", wrote ? "wrote the session hub" : "FAILED",
                   error.empty() ? "" : (" - " + error).c_str());
       std::fflush(stdout);

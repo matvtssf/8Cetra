@@ -31,11 +31,19 @@ import, against `scratch/tpfix/tp_shop.hub.json` (the session's own central docu
   `overridingRootKey = key`, which is what "some of the octaves are off" was hearing.
 
 After the fix, the exported pair and the hub agree exactly (measured):
-`4 presets, 876 notes, 12 program changes`; every channel-10 program change resolves to a bank-128 preset and
-every melodic one to a bank-0 preset; the key and velocity multisets of the MIDI equal the hub's 876 notes;
-the two kits' 232 zones all have `root == key`; the voice mapping (hub region key → sample id) matches each of
-the four used hub instruments zone-for-zone; and the two melodic presets carry the hub ADSR as
-`attack/decay/sustain/release` generators.
+
+| | old export | this round |
+|---|---|---|
+| SF2 kit presets (bank 128) | programs 0 and 3 | programs 0 and 1 |
+| MIDI channel-10 program changes | 0 and 1 | 0 and 1 |
+| channel-10 PC with a preset | PC 1 had none — the wrong kit | every PC resolves |
+| kit zones whose root is not their key | every kit zone (keys 12.., root 60) | none: 232 zones, root == key |
+| melodic preset envelope generators | none | attack/decay/sustain/release on both |
+| MIDI key/velocity multisets vs the hub | drifted | equal (876 notes) |
+
+`4 presets, 876 notes, 12 program changes`; the two kits' 232 zones all have `root == key`; the voice mapping
+(hub region key → sample id) matches each of the four used hub instruments zone-for-zone, and this was
+re-measured on the SHIPPED binary (`dist\8Cetra\8Cetra.exe`), not only on the development build.
 
 ## 205.2 The plan: one patch space, both writers read it
 
@@ -184,7 +192,17 @@ The PSF open route decoded the sequence directly and never called `Sequence::dec
 driver's own `read` did), so a song opened from a `.minipsf` had an empty kit table. `shell.cpp` now makes the
 same call on the image the events index, which is what let the battle export find its kit.
 
-## 205.6b Slurs on a live part
+## 205.6b Transpose: the hub's pitch is the SOUNDING pitch
+
+The Player keeps a track's `0xC0` transpose as a per-track offset and applies it to every later note at render
+time (`player.cpp`: `transposeOfTrack` through the pitch cue). The hub's `HubNote::pitch` is defined as the
+sounding pitch — so a projection that stored the written key left the transpose out of the document, and every
+hub target (the engines and both export files) played the untransposed key. Measured on FF7 103 Mako Reactor: 5
+transpose events. `akao_projection.cpp` now tracks the offset (whole semitones plus Lufia's sixteenth-of-a-
+semitone second operand) and folds it into the notes, and the projection report counts the events. A synthetic
+test pins both directions: +12 transpose puts a key-60 note at 72, and a `0xC0 0` puts the next one back at 60.
+
+## 205.6c Slurs on a live part
 
 The same battle export baked 666 slurs into wheel moves (60 retriggered because the move leaves the wheel's
 range). A slur extends the still-sounding note-off to the new note's end and bends from its key to the new
