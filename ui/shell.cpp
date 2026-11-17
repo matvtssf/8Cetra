@@ -8758,44 +8758,56 @@ std::vector<std::string> MainWindow::projectSelfTest() {
   return out;
 }
 
+// THE MODEL THE GENERIC EXPORT DESCRIBES: THE SONG, NOT THE CONVERSION TARGET.
+//
+// The user, 2026-11-16: "The midi export should be its own model / output driver ... FF7's model would
+// not be good because FF7 doesn't support a lot of the features that some other output drivers support."
+// `instrumentModel_` carries the TARGET catalogue (rebuildInstrumentModelFromTargetManifest applies FF7's
+// on every load path, because the mapping modal's OUTPUT column must name the set the sequence converts
+// INTO — the user's other rule: "it should only show FF4's manifest if you REPLACE the instruments. If
+// you MAP the instruments THEN it should show FF7's manifest"). A generic MIDI/SF2 export is not a
+// conversion, so its model is built from the song side: the loaded bank, the SOURCE driver's own names
+// (FF4's "kick"/"rsnare" are what drumNoteFromName reads to export a real kit) and GM assignments, then
+// the user's beside-song instruments.json on top. FF7 sessions need none of this — the source catalogue
+// IS the target catalogue — and a hub-first import or the N64 route already carries its own model, which
+// instrumentModel_ holds after its load path assigns it.
+akseq::config::InstrumentModel MainWindow::midiSf2ExportModel() const {
+  const std::string_view sessionDriver = runningDriver().id;
+  const bool hasOwnModel =
+      (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) ||
+      (sessionDriver == "n64" && n64InstrumentModel_ != nullptr);
+  if (hasOwnModel || sessionDriver == "ff7" || playback_.bank() == nullptr) {
+    return instrumentModel_;
+  }
+
+  akseq::config::InstrumentNames exportNames;
+  const std::filesystem::path sourceNames =
+      akseq::config::instrumentCatalogPath(sessionDriver, "names");
+  if (!sourceNames.empty()) exportNames.loadFile(sourceNames);
+  if (exportNames.empty()) exportNames = instrumentNames_;
+
+  akseq::config::InstrumentModel model = akseq::config::modelFromBank(
+      playback_.bank()->articulationCount(), exportNames, 128, playback_.bank()->instrumentLayout);
+  auto applyJson = [&](const QString& path) {
+    if (path.isEmpty()) return;
+    QFile jsonFile(path);
+    if (!jsonFile.exists() || !jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    const std::string jsonText = jsonFile.readAll().toStdString();
+    std::string jsonError;
+    akseq::config::loadInstrumentJson(jsonText, model, &jsonError);
+  };
+  applyJson(akseq::ui::pathText(
+      akseq::config::instrumentCatalogPath(sessionDriver, "instruments")));
+  applyJson(instrumentManifestPath());  // the user's own beside-song edits always win
+  return model;
+}
+
 void MainWindow::onExportMidiSf2() {
   if (!hasSong()) return;
   const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
                                            : QFileInfo(songPath_).completeBaseName();
   QString error;
-
-  // THE EXPORT DESCRIBES THE SONG, NOT THE CONVERSION TARGET. `instrumentModel_` carries the TARGET
-  // catalogue: rebuildInstrumentModelFromTargetManifest applies the FF7 catalogue on every load path,
-  // because the mapping modal's OUTPUT column must name the set the sequence converts INTO — the user's
-  // own rule, verbatim: "it should only show FF4's manifest if you REPLACE the instruments. If you MAP
-  // the instruments THEN it should show FF7's manifest." A generic MIDI/SF2 export is not a conversion,
-  // and patches resolved through the target catalogue name another game's instruments against this
-  // song's programs — an FF4 Fight 1 export came out with FF7 patch numbers ("does not have the correct
-  // patches assigned"). So the export gets its own model, by the same law the track rows already follow
-  // (pushTrackInstrumentNames): a hub-first import keeps its own imported model; an OVERRIDDEN bank
-  // (replace mode — the auto bank every FF4/FF5/NES snapshot import hands the Player) is described by
-  // that bank, with GM assignments from the source driver's catalogue and then the user's beside-song
-  // instruments.json on top; and an FF7 session — where the source catalogue IS the target catalogue —
-  // exports exactly what it exported before.
-  akseq::config::InstrumentModel exportModel = instrumentModel_;
-  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
-    exportModel = *importedInstrumentModel_;
-  } else if (playback_.bankWasOverridden() && playback_.bank() != nullptr) {
-    const akseq::play::AkaoBank* exportBank = playback_.bank();
-    exportModel = akseq::config::modelFromBank(
-        exportBank->articulationCount(), instrumentNames_, 128, exportBank->instrumentLayout);
-    auto applyJson = [&](const QString& path) {
-      if (path.isEmpty()) return;
-      QFile jsonFile(path);
-      if (!jsonFile.exists() || !jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) return;
-      const std::string jsonText = jsonFile.readAll().toStdString();
-      std::string jsonError;
-      akseq::config::loadInstrumentJson(jsonText, exportModel, &jsonError);
-    };
-    applyJson(akseq::ui::pathText(
-        akseq::config::instrumentCatalogPath(runningDriver().id, "instruments")));
-    applyJson(instrumentManifestPath());
-  }
+  const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
 
   // MIDI first. The velocity table rides along when the session has one: an IT-target song keeps velocity
   // in that side table rather than in the sequence (docs/138 §4.6), so passing nullptr would export flat
@@ -12991,9 +13003,10 @@ void MainWindow::pushOutputTargetToDisplays() {
         v == akseq::config::AkaoVersion::V3_1 || v == akseq::config::AkaoVersion::V3_2 ||
         v == akseq::config::AkaoVersion::SquarePs2 || v == akseq::config::AkaoVersion::ToseSntp ||
         v == akseq::config::AkaoVersion::N64Mml || v == akseq::config::AkaoVersion::JAudio ||
-        v == akseq::config::AkaoVersion::NdsSdat || v == akseq::config::AkaoVersion::ImpulseTracker;
+        v == akseq::config::AkaoVersion::NdsSdat;
     const bool supportsSlur =
-        !supportsChords && seq_.driver != akseq::codec::akao::SourceDriver::LufiaSnes;
+        !supportsChords && v != akseq::config::AkaoVersion::ImpulseTracker &&
+        seq_.driver != akseq::codec::akao::SourceDriver::LufiaSnes;
     roll_->setDriverCapabilities(supportsChords, supportsSlur, driver.legatoMode);
   }
   if (transport_ == nullptr) return;
@@ -29103,6 +29116,55 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   // THE SESSION'S TARGET IS RESTORED TO THE LAST SOURCE'S OWN SYSTEM so a check run does not leave a
   // converted session behind; the counts are what the caller asserts.
   if (hasSong()) applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE GENERIC EXPORT'S MODEL IS THE SONG'S, NOT THE TARGET CATALOGUE'S ----------------------
+  //
+  // The user, 2026-11-16: "The midi export should be its own model / output driver should it not? ...
+  // FF7's model would not be good because FF7 doesn't support a lot of the features that some other
+  // output drivers support." The law (midiSf2ExportModel): a non-FF7 session's MIDI/SF2 export resolves
+  // patches through the SOURCE family's own GM assignments, and the FF7 catalogue stays where the user
+  // asked for it — the mapping modal. Pinned on an ff4 snapshot because the two catalogues disagree on
+  // row 1: ff4's says gm_patch 48, FF7's target catalogue says 38 ('Bsine').
+  {
+    const std::vector<std::filesystem::path> ff4Candidates = filesIn({"FF4SNES"}, {".spc"}, 6);
+    QString loadError;
+    bool loaded = false;
+    for (const std::filesystem::path& candidate : ff4Candidates) {
+      std::error_code ec;
+      if (!std::filesystem::exists(candidate, ec)) continue;
+      loadError.clear();
+      if (openSong(akseq::ui::pathText(candidate), &loadError)) {
+        loaded = true;
+        break;
+      }
+    }
+    if (!loaded) {
+      out.push_back("export model check: SKIP - no FF4 snapshot beside the app would load" +
+                    (loadError.isEmpty() ? std::string("")
+                                         : std::string(" (") + loadError.toStdString() + ")"));
+    } else {
+      const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
+      const akseq::config::Instrument* exportRow1 = exportModel.instrumentForProgram(1);
+      const int exportGm1 = exportRow1 != nullptr ? exportRow1->generalMidiPatch : -2;
+      const akseq::config::Instrument* targetRow1 = instrumentModel_.instrumentForProgram(1);
+      const int targetGm1 = targetRow1 != nullptr ? targetRow1->generalMidiPatch : -2;
+      out.push_back("export model check: ff4 session export row 1 gm=" + std::to_string(exportGm1) +
+                    " (ff4's catalogue says 48); the mapping modal's model row 1 gm=" +
+                    std::to_string(targetGm1) + " '" + instrumentModel_.labelForProgram(1) +
+                    "' (FF7's target catalogue says 38 'Bsine')");
+      if (exportGm1 != 48) {
+        ++failed;
+        out.push_back("export model check: FAIL - the export resolved an FF4 program through the FF7 "
+                      "target catalogue instead of ff4's own assignments");
+      }
+      if (targetGm1 != 38) {
+        ++failed;
+        out.push_back("export model check: FAIL - the mapping modal's model no longer carries the FF7 "
+                      "target catalogue (row 1 must stay FF7's while mapping)");
+      }
+    }
+  }
+
   suppressModals_ = previousSuppress;
   char summary[512];
   std::snprintf(summary, sizeof(summary),

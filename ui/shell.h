@@ -1206,6 +1206,10 @@ class MainWindow : public QMainWindow {
                                         std::uint64_t* bytes = nullptr);
   [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error);
   void onExportMidiSf2();
+  // The model the generic MIDI/SF2 export describes: the song's own bank + the SOURCE driver's names and
+  // GM assignments, never the FF7 target catalogue (that stays with the mapping modal). See the
+  // definition, next to `onExportMidiSf2`.
+  [[nodiscard]] akseq::config::InstrumentModel midiSf2ExportModel() const;
   // The modal supplies the render length and the fade; the File menu's own WAV entry passes the song's length
   // and no fade, which is what it did before the dialog existed.
   void onExportWav(double lengthSeconds = 0.0, double fadeSeconds = 0.0);
