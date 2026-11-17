@@ -8,6 +8,24 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 01:20 (THE PERCUSSION SELECTION AND THE STUCK PITCH BEND FIXED - user: "some of the percussive
+instruments in tp_shop.mid/sf2 are incorrect" and "the pitch bends aren't resetting either"):** (1) PERCUSSION:
+every percussion track is on MIDI channel 10, so per-kit program changes (TP's two kits at programs 0 and 1) are
+CHANNEL state - whichever kit changed program last decided the next note, and 308 of TP shop04's 612 drum hits
+sounded through the wrong kit. The plan now merges every drum piece the song's notes use into ONE bank-128 preset
+at program 0: a piece's identity is its zone (sample, ratio, level, pan, sounding pitch) so equal pieces share a
+key, distinct pieces are renumbered from key 36 deterministically, each note states its piece's key, only hit
+pieces are written, and a piece keeps the ADSR lane of its first hit as its zone envelope. Measured after: TP
+612/612 hits at the hub's sample (13 pieces, keys 36..48, one channel-10 PC program 0), FF7 120 Still More
+Fighting 509/509 (5 pieces), FF8 unaffected (no drums). (2) PITCH BEND: slides and wheel-mode vibrato were written
+AFTER the notes and sorted into place later, so the notes' "only emit the bend if it changed" decision could not
+see them - a note after a slide sounded the slide's last pitch. Every melodic note now restates its own bend at
+its own tick, and a final bend to neutral one tick past the track's last event leaves the channel unbent; measured
+0 of 264 (TP), 0 of 2469 (FF7), 0 of 958 (FF8) notes starting on a stale bend. VERIFIED: tests/hub_export 92/92
+(new: two source kits → one preset and one channel-10 PC; no note starts on a stale bend), verify_area 24/24, the
+hub/sf2/midi/gate subset 7/7, docs/205 §§205.1a/205.3/205.4/205.6a updated. The remaining named case is the Wii
+input codec's refusal of stereo RWAR waves (docs/197), unchanged.
+
 **2026-11-17 00:30 (THE MIDI/SF2 EXPORT IS HUB-NATIVE; Twilight Princess CORRECTED):** the user: "the output
 midi/sf2 should not be baked from individual output drivers, but from the main central hub format ... Mid/sf2 output
 should be its own target." Both files are now written from `hub::HubScore` through one `exporter::HubExportPlan`

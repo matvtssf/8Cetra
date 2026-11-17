@@ -28,6 +28,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+using akseq::exporter::HubExportNote;
 using akseq::exporter::HubExportPlan;
 using akseq::exporter::MidiSf2ExportOptions;
 using akseq::exporter::VibratoBake;
@@ -388,10 +389,14 @@ void testPlanAndPair() {
           "the melodic preset carries the LFO rate in Hz");
     check(plan.variants[0].zones.size() == 1 && std::fabs(plan.variants[0].zones[0].ratioCents - 1200.0) < 1.0,
           "a 2.0 JAS pitch ratio reaches the zone as +12 semitones");
-    check(plan.variants[1].zones.size() == 2, "the kit has one zone per key");
+    check(plan.variants[1].zones.size() == 2, "the kit has one zone per piece (the two used keys)");
+    // THE MERGED KIT RENUMBERS ITS PIECES from MIDI key 36 upward, in first-hit order: keys 36 and 38 in the hub
+    // become 36 and 37 in the pair, and each zone is at unity with its assigned key as the root.
+    check(plan.variants[1].zones[0].lowKey == 36 && plan.variants[1].zones[1].lowKey == 37,
+          "the merged kit assigns keys 36 and 37");
     for (const auto& zone : plan.variants[1].zones) {
       check(zone.rootIsKey && zone.rootKey == zone.lowKey && zone.highKey == zone.lowKey,
-            "a key-selected kit piece is at unity for its own key");
+            "a kit piece is at unity for its assigned key");
     }
   }
 
@@ -466,6 +471,50 @@ void testPlanAndPair() {
   check(firstBend == 7851 || firstBend == 8533,
         "the +50 cent note starts with a bend of +-50 cents: " + std::to_string(firstBend));
 
+  // NO NOTE STARTS ON A STALE BEND. A slide or a baked vibrato leaves the wheel where it stopped; every melodic
+  // note must restate its own pitch at its own tick, or a note after a slide sounds the slide's last pitch.
+  {
+    struct Bend {
+      std::uint32_t tick = 0;
+      int channel = 0;
+      int units = 8192;
+    };
+    struct Start {
+      std::uint32_t tick = 0;
+      int channel = 0;
+      int key = 0;
+    };
+    std::vector<Bend> bends;
+    std::vector<Start> starts;
+    for (const auto& track : tracks) {
+      for (const SmfEvent& event : track) {
+        if (event.type == 0xE0) bends.push_back(Bend{static_cast<std::uint32_t>(event.tick), event.channel,
+                                                    event.data1 | (event.data2 << 7)});
+        if (event.type == 0x90 && event.data2 > 0) {
+          starts.push_back(Start{static_cast<std::uint32_t>(event.tick), event.channel, event.data1});
+        }
+      }
+    }
+    std::stable_sort(bends.begin(), bends.end(), [](const Bend& a, const Bend& b) { return a.tick < b.tick; });
+    int checked = 0;
+    int stale = 0;
+    for (const Start& start : starts) {
+      if (start.channel == 9) continue;
+      int inForce = 8192;
+      for (const Bend& bend : bends) {
+        if (bend.channel != start.channel || bend.tick > start.tick) continue;
+        inForce = bend.units;
+      }
+      // The synthetic notes: 60.5 (rounds to 61, -50 cents), 62.0 and 64.0 (exact).
+      const int expected = start.key == 61 ? 7851 : 8192;
+      ++checked;
+      if (std::abs(inForce - expected) > 1) ++stale;
+    }
+    check(checked == 2, "both melodic attacks were found (the slur is a bend, not an attack): " +
+                            std::to_string(checked));
+    check(stale == 0, "no note starts on a stale bend: " + std::to_string(stale));
+  }
+
   // THE FILE IS ALSO VALID TO THE PROJECT'S OWN MIDI IMPORTER, which is a stricter reader than the byte walk
   // above (it decodes running status, meta events and controller state through the shipping path).
   {
@@ -505,7 +554,7 @@ void testPlanAndPair() {
       if (instrument.zones.size() != 2) continue;
       for (const auto& zone : instrument.zones) kitRoots.insert(zone.rootKey);
     }
-    check(kitRoots == std::set<int>{36, 38}, "the kit's zones state their own keys as roots");
+    check(kitRoots == std::set<int>{36, 37}, "the kit's zones state their assigned keys as roots");
     check(file.samples.size() == 3, "all three samples are in the file");
     bool saw32k = false;
     bool saw44k = false;
@@ -538,6 +587,98 @@ void testPlanAndPair() {
   std::error_code ec;
   fs::remove(mid, ec);
   fs::remove(sf2Path, ec);
+}
+
+// TWO SOURCE KITS, ONE MIDI CHANNEL. Every percussion track is on channel 10, so a program per kit lets one
+// kit's change sound the next notes with the other kit's samples (measured on TP shop04: 308 of 612 drum notes).
+// The plan must therefore merge every kit the song uses into ONE bank-128 preset at program 0, with a distinct key
+// per piece and every drum note naming that preset.
+void testTwoSourceKitsBecomeOnePreset() {
+  HubScore hub = makeHub();
+  // A second kit, selected at tick 480 by the drums track, with its own piece at key 40.
+  hub.samples.push_back(makeSample("test:kit40", "clap", 60, 32000));
+  HubInstrument second;
+  second.id = "test:kit2";
+  second.name = "Second kit";
+  second.kind = HubInstrument::Kind::Drum;
+  HubRegion piece;
+  piece.lowKey = 40;
+  piece.highKey = 40;
+  piece.sample = "test:kit40";
+  piece.volume = 1.0;
+  second.regions.push_back(piece);
+  hub.instruments.push_back(second);
+  HubTrack& drums = hub.tracks[1];
+  HubProgramChange secondProgram;
+  secondProgram.tick = 480;
+  secondProgram.program = 1;
+  secondProgram.instrumentId = "test:kit2";
+  drums.programs.push_back(secondProgram);
+  drums.notes[1].startTick = 240;  // the second kit-1 hit moves before the kit change
+  HubNote third;
+  third.startTick = 480;
+  third.durationTicks = 60;
+  third.pitch = 40;
+  third.velocity = 0.9;
+  drums.notes.push_back(third);
+  std::stable_sort(drums.notes.begin(), drums.notes.end(),
+                   [](const HubNote& a, const HubNote& b) { return a.startTick < b.startTick; });
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the two-kit hub builds a plan: " + error);
+  int drumVariants = 0;
+  int drumVariant = -1;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    if (!plan.variants[v].drum) continue;
+    ++drumVariants;
+    drumVariant = static_cast<int>(v);
+  }
+  check(drumVariants == 1, "two source kits become ONE preset: " + std::to_string(drumVariants));
+  if (drumVariant < 0) return;
+  check(plan.variants[static_cast<std::size_t>(drumVariant)].patch == 0, "the merged kit is program 0");
+  check(plan.variants[static_cast<std::size_t>(drumVariant)].zones.size() == 3,
+        "the kit has one zone per distinct piece: " +
+            std::to_string(plan.variants[static_cast<std::size_t>(drumVariant)].zones.size()));
+  std::set<int> assignedKeys;
+  for (const auto& zone : plan.variants[static_cast<std::size_t>(drumVariant)].zones) {
+    assignedKeys.insert(zone.lowKey);
+    check(zone.rootIsKey && zone.rootKey == zone.lowKey && zone.lowKey == zone.highKey,
+          "a merged piece is at unity for its assigned key");
+  }
+  check(assignedKeys == std::set<int>{36, 37, 38}, "pieces are renumbered from key 36");
+  int drumNotes = 0;
+  for (const HubExportNote& note : plan.notes[1]) {
+    ++drumNotes;
+    check(note.variant == drumVariant, "every drum note selects the one merged kit");
+    check(assignedKeys.count(note.key) == 1, "every drum note states an assigned key");
+  }
+  check(drumNotes == 3, "all three hits are planned: " + std::to_string(drumNotes));
+
+  const fs::path mid = scratchDir() / "twokits.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the two-kit MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the two-kit MIDI is a well-formed SMF");
+  int kitProgramChanges = 0;
+  std::set<int> kitPrograms;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xC0 && event.channel == 9) {
+        ++kitProgramChanges;
+        kitPrograms.insert(event.data1);
+      }
+    }
+  }
+  check(kitProgramChanges == 1, "channel 10 is switched to the one kit exactly once: " +
+                                    std::to_string(kitProgramChanges));
+  check(kitPrograms == std::set<int>{0}, "that one program is 0");
+  std::error_code ec;
+  fs::remove(mid, ec);
 }
 
 void testOptionsChangeThePair() {
@@ -757,6 +898,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the progress log
   std::printf("hub export tests\n");
   testPlanAndPair();
+  testTwoSourceKitsBecomeOnePreset();
   testOptionsChangeThePair();
   testVelocity();
   testProjectionFoldsTranspose();

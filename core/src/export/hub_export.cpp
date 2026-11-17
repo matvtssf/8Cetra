@@ -90,17 +90,6 @@ double pitchRatioCents(double ratio) {
   return 1200.0 * std::log2(clampValue(ratio, 0.1, 8.0));
 }
 
-// THE ENGINE'S OWN KEY-SELECTED-KIT LAW (docs/194 §194.7, sdsp_engine.cpp): a percussion note whose instrument
-// is a multi-key kit - or whose region is narrowed, or whose region carries a pitch ratio - selects WHICH piece
-// sounds and the piece plays at unity times its ratio. It does NOT transpose by (key - sample root), which is
-// what an SF2 zone does unless its overridingRootKey is re-stated per key. Getting this wrong is the reported
-// "octaves are off" on Twilight Princess's kit.
-bool regionIsKeySelected(bool drum, std::size_t regionCount, const hub::HubRegion& region) {
-  if (!drum) return false;
-  if (regionCount > 1) return true;
-  return region.lowKey > 0 || region.highKey < 127 || region.pitchRatio != 1.0;
-}
-
 }  // namespace
 
 const char* vibratoBakeName(VibratoBake bake) noexcept {
@@ -136,27 +125,134 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
   int nextMelodicPatch = 0;
   int nextDrumPatch = 0;
   std::size_t zonesDroppedNoSample = 0;
-  std::size_t drumKeyZones = 0;
   std::size_t envelopesBaked = 0;
   std::size_t lfosBaked = 0;
   std::size_t regionsOverUnity = 0;
 
-  // MAKE OR REUSE ONE PRESET VARIANT. The key is the instrument identity plus every property the SF2 bakes:
-  // the envelope (when baking), and the LFO rate (when modulation mode bakes it). Two notes that select the
+  // THE SONG'S KIT IS ONE PRESET. Every percussion track is on MIDI's channel 10, so a program per kit would let
+  // one kit's change select the next track's notes with another kit's samples (measured on TP shop04: 308 of 612
+  // drum notes sounded through the wrong kit - the "some percussive instruments are incorrect" report). Every
+  // piece the notes use is merged into one bank-128 preset at program 0, and each note states the key its piece
+  // was assigned, because two hubs can name the same key for different pieces.
+  constexpr int kFirstDrumKey = 36;  // General MIDI's first percussion key
+  int mergedDrumVariant = -1;
+  int nextDrumKey = kFirstDrumKey;
+  std::size_t drumNotesMerged = 0;
+  std::size_t drumPieces = 0;
+  std::size_t drumEnvelopesBaked = 0;
+  std::size_t drumNotesWithoutPiece = 0;
+  std::size_t drumKeysExhausted = 0;
+  std::set<std::string> drumInstrumentIds;
+  std::map<std::string, int> drumPieceKey;
+
+  const auto ensureMergedDrumKit = [&]() -> int {
+    if (mergedDrumVariant >= 0) return mergedDrumVariant;
+    HubExportVariant variant;
+    variant.drum = true;
+    variant.name = "Drum kit";
+    variant.patch = nextDrumPatch++;
+    if (variant.patch > 127) {
+      ++plan->variantsOverPatchLimit;
+      variant.patch = 127;  // the report names the collision rather than inventing a bank
+    }
+    mergedDrumVariant = static_cast<int>(plan->variants.size());
+    plan->variants.push_back(std::move(variant));
+    return mergedDrumVariant;
+  };
+
+  // ONE PIECE, ONE KEY. A piece's identity is what the SF2 zone would carry (sample, ratio, level, pan, sounding
+  // pitch), so two source kits that really play the same piece share a key and a zone; distinct pieces get
+  // distinct keys from 36 upward. The piece keeps the ADSR lane in force at its first hit.
+  const auto assignDrumPiece = [&](const hub::HubInstrument* instrument, int sourceKey, std::int32_t tick,
+                                   const hub::HubTrack& track) -> int {
+    if (instrument == nullptr || instrument->regions.empty()) {
+      ++drumNotesWithoutPiece;
+      return -1;
+    }
+    const hub::HubRegion* chosen = nullptr;
+    for (const hub::HubRegion& region : instrument->regions) {
+      if (sourceKey >= region.lowKey && sourceKey <= region.highKey) {
+        chosen = &region;
+        break;
+      }
+    }
+    // ONLY THE OUTER BOUNDS CLAMP (the engine's nearest-region law). An INTERIOR key with no record is silence in
+    // the source, so it stays silent here rather than borrowing another piece.
+    if (chosen == nullptr) {
+      if (sourceKey < instrument->regions.front().lowKey) {
+        chosen = &instrument->regions.front();
+      } else if (sourceKey > instrument->regions.back().highKey) {
+        chosen = &instrument->regions.back();
+      }
+    }
+    if (chosen == nullptr) {
+      ++drumNotesWithoutPiece;
+      return -1;
+    }
+    const auto sampleIt = sampleById.find(chosen->sample);
+    if (sampleIt == sampleById.end()) {
+      ++zonesDroppedNoSample;
+      ++drumNotesWithoutPiece;
+      return -1;
+    }
+    const hub::HubSample& sample = *sampleIt->second;
+    int soundingKey = sample.rootKey;
+    for (const hub::HubDrumRecord& record : instrument->drumRecords) {
+      if (record.key == sourceKey) {
+        soundingKey = record.relUnityKey;
+        break;
+      }
+    }
+    const double cents = pitchRatioCents(chosen->pitchRatio);
+    const std::string signature = chosen->sample + "|" + quantize(cents) + "|" + quantize(chosen->volume) + "|" +
+                                  quantize(chosen->pan.value_or(999.0)) + "|" + std::to_string(soundingKey);
+    if (const auto existing = drumPieceKey.find(signature); existing != drumPieceKey.end()) {
+      return existing->second;
+    }
+    if (nextDrumKey > 127) {
+      ++drumKeysExhausted;
+      return -1;
+    }
+    const int assignedKey = nextDrumKey++;
+    HubExportZone zone;
+    zone.lowKey = assignedKey;
+    zone.highKey = assignedKey;
+    zone.sampleId = chosen->sample;
+    zone.volume = chosen->volume;
+    zone.ratioCents = cents;
+    zone.pan = chosen->pan;
+    zone.rootKey = assignedKey;
+    zone.rootIsKey = true;
+    zone.soundingKey = soundingKey;
+    if (chosen->volume > 1.0 + 1e-9) ++regionsOverUnity;
+    if (options.envelopesIntoSf2 && !track.envelopes.empty()) {
+      zone.envelope = envelopeFromLane(hub::envelopeLaneInForce(track.envelopes, tick));
+      zone.envelopeBaked = true;
+      ++drumEnvelopesBaked;
+    }
+    plan->variants[static_cast<std::size_t>(mergedDrumVariant)].zones.push_back(std::move(zone));
+    drumPieceKey.emplace(signature, assignedKey);
+    ++drumPieces;
+    return assignedKey;
+  };
+
+  // MAKE OR REUSE ONE MELODIC PRESET VARIANT. The key is the instrument identity plus every property the SF2
+  // bakes: the envelope (when baking) and the LFO rate (when modulation mode bakes it). Two notes that select the
   // same key share a preset; a note whose lane changed selects another, and the MIDI timeline switches patches.
-  const auto makeVariant = [&](const std::string& instrumentId, bool drum, const std::string& variantKey,
+  // Drums never come through here - they share the one merged kit.
+  const auto makeVariant = [&](const std::string& instrumentId, const std::string& variantKey,
                                const HubExportEnvelope& env, bool envBaked, double lfoRateHz, bool lfoBaked)
       -> int {
     const auto existing = variantByKey.find(variantKey);
     if (existing != variantByKey.end()) return existing->second;
     HubExportVariant variant;
-    variant.drum = drum;
+    variant.drum = false;
     variant.instrumentId = instrumentId;
     variant.envelope = env;
     variant.envelopeBaked = envBaked;
     variant.lfoRateHz = lfoRateHz;
     variant.lfoBaked = lfoBaked;
-    int patch = drum ? nextDrumPatch++ : nextMelodicPatch++;
+    int patch = nextMelodicPatch++;
     if (patch > 127) {
       ++plan->variantsOverPatchLimit;
       patch = 127;  // reuse the last slot; the report names the collision rather than inventing a bank
@@ -176,14 +272,6 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
       variant.name += " env+LFO";
     }
     if (instrument != nullptr) {
-      const bool drumInstrument = instrument->kind == hub::HubInstrument::Kind::Drum;
-      const std::size_t regionCount = instrument->regions.size();
-      // A KEY-SELECTED KIT PIECE SOUNDS AT ITS RECORD'S OWN PITCH: an AKAO kit (FF7 0xEC) states `relUnityKey`
-      // per record, while a JAS kit has none and each piece is simply at its sample's root.
-      std::map<int, int> drumSoundingByKey;
-      for (const hub::HubDrumRecord& record : instrument->drumRecords) {
-        drumSoundingByKey.emplace(record.key, record.relUnityKey);
-      }
       std::vector<HubExportZone> zones;
       for (const hub::HubRegion& region : instrument->regions) {
         const auto sampleIt = sampleById.find(region.sample);
@@ -194,40 +282,18 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
         const hub::HubSample& sample = *sampleIt->second;
         const double cents = pitchRatioCents(region.pitchRatio);
         if (region.volume > 1.0 + 1e-9) ++regionsOverUnity;
-        const bool keySelected = regionIsKeySelected(drumInstrument, regionCount, region);
         const int lo = clampInt(std::min(region.lowKey, region.highKey), 0, 127);
         const int hi = clampInt(std::max(region.lowKey, region.highKey), lo, 127);
-        if (keySelected) {
-          // ONE ZONE PER KEY, each stating its own root: the key picks the piece and the piece is at unity.
-          for (int key = lo; key <= hi; ++key) {
-            HubExportZone zone;
-            zone.lowKey = key;
-            zone.highKey = key;
-            zone.sampleId = sample.id;
-            zone.volume = region.volume;
-            zone.ratioCents = cents;
-            zone.pan = region.pan;
-            zone.rootKey = key;
-            zone.rootIsKey = true;
-            zone.soundingKey = sample.rootKey;
-            if (const auto sounding = drumSoundingByKey.find(key); sounding != drumSoundingByKey.end()) {
-              zone.soundingKey = sounding->second;
-            }
-            zones.push_back(std::move(zone));
-            ++drumKeyZones;
-          }
-        } else {
-          HubExportZone zone;
-          zone.lowKey = lo;
-          zone.highKey = hi;
-          zone.sampleId = sample.id;
-          zone.volume = region.volume;
-          zone.ratioCents = cents;
-          zone.pan = region.pan;
-          zone.rootKey = clampInt(sample.rootKey, 0, 127);
-          zone.rootIsKey = false;
-          zones.push_back(std::move(zone));
-        }
+        HubExportZone zone;
+        zone.lowKey = lo;
+        zone.highKey = hi;
+        zone.sampleId = sample.id;
+        zone.volume = region.volume;
+        zone.ratioCents = cents;
+        zone.pan = region.pan;
+        zone.rootKey = clampInt(sample.rootKey, 0, 127);
+        zone.rootIsKey = false;
+        zones.push_back(std::move(zone));
       }
       std::stable_sort(zones.begin(), zones.end(),
                        [](const HubExportZone& a, const HubExportZone& b) { return a.lowKey < b.lowKey; });
@@ -275,18 +341,23 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     // engine sounds the program in force, and before any change that is the first one the track states.
     const hub::HubProgramChange* firstChange = changes.empty() ? nullptr : changes.front();
 
-    const auto resolveVariant = [&](std::int32_t tick, bool* drumOut) -> int {
+    const auto resolveChange = [&](std::int32_t tick) -> const hub::HubProgramChange* {
       const hub::HubProgramChange* change = programAt(tick);
-      if (change == nullptr) change = firstChange;
-      if (change == nullptr) {
-        *drumOut = track.voiceKind == "percussion";
-        return -1;
-      }
-      const hub::HubInstrument* instrument = instrumentById(instrumentByIdMap, change->instrumentId);
-      const bool drum = instrument != nullptr
-                            ? instrument->kind == hub::HubInstrument::Kind::Drum
-                            : track.voiceKind == "percussion";
-      *drumOut = drum;
+      return change != nullptr ? change : firstChange;
+    };
+    const auto instrumentOf = [&](const hub::HubProgramChange* change) -> const hub::HubInstrument* {
+      return change == nullptr ? nullptr : instrumentById(instrumentByIdMap, change->instrumentId);
+    };
+    const auto isDrumChange = [&](const hub::HubProgramChange* change) {
+      const hub::HubInstrument* instrument = instrumentOf(change);
+      return instrument != nullptr ? instrument->kind == hub::HubInstrument::Kind::Drum
+                                   : track.voiceKind == "percussion";
+    };
+    // MELODIC VARIANTS: instrument + the envelope/LFO lanes that the SF2 bakes. Drums do NOT come through here -
+    // they all select the song's ONE merged kit (see ensureMergedDrumKit).
+    const auto resolveVariant = [&](std::int32_t tick) -> int {
+      const hub::HubProgramChange* change = resolveChange(tick);
+      if (change == nullptr) return -1;
       HubExportEnvelope env;
       bool envBaked = false;
       if (options.envelopesIntoSf2 && !track.envelopes.empty()) {
@@ -302,28 +373,21 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
           lfoBaked = true;
         }
       }
-      std::string key = change->instrumentId + (drum ? "|d" : "|m");
+      std::string key = change->instrumentId + "|m";
       if (envBaked) key += "|e" + envelopeKey(env);
       if (lfoBaked) key += "|l" + quantize(lfoRateHz);
-      return makeVariant(change->instrumentId, drum, key, env, envBaked, lfoRateHz, lfoBaked);
+      return makeVariant(change->instrumentId, key, env, envBaked, lfoRateHz, lfoBaked);
     };
 
     // THE PROGRAM AT TICK 0, so a channel is assigned before its first note rather than at whatever tick the
     // first note happens to be. The hub's own projection usually states it at 0; when it does not, the first
     // change stands in (the engine's own "in force" reading) and that is stated in the report.
     if (!changes.empty() || !track.notes.empty()) {
-      bool drum = false;
-      const int initial = resolveVariant(0, &drum);
+      const hub::HubProgramChange* initialChange = resolveChange(0);
+      const int initial = isDrumChange(initialChange) ? ensureMergedDrumKit() : resolveVariant(0);
       if (initial >= 0) {
         plan->programs[t].push_back(HubExportProgramPoint{0, initial});
         ++programPoints;
-      } else if (!track.notes.empty()) {
-        bool firstDrum = false;
-        const int firstVariant = resolveVariant(track.notes.front().startTick, &firstDrum);
-        if (firstVariant >= 0) {
-          plan->programs[t].push_back(HubExportProgramPoint{0, firstVariant});
-          ++programPoints;
-        }
       }
     }
 
@@ -334,8 +398,21 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
       out.pitch = note.pitch;
       out.velocity = clampValue(note.velocity, 0.0, 1.0);
       out.slurred = note.slurred;
-      bool drum = false;
-      out.variant = resolveVariant(out.startTick, &drum);
+      const hub::HubProgramChange* change = resolveChange(out.startTick);
+      if (change != nullptr && isDrumChange(change)) {
+        // ONE KIT FOR THE WHOLE SONG. Every percussion track is on MIDI's channel 10, so a per-instrument
+        // program would let one kit's program change select the next track's notes with the wrong samples - the
+        // "some percussive instruments are incorrect" report. The pieces are merged into one preset instead and
+        // each note states the key its piece was assigned.
+        out.variant = ensureMergedDrumKit();
+        ++drumNotesMerged;
+        if (!change->instrumentId.empty()) drumInstrumentIds.insert(change->instrumentId);
+        const int sourceKey = clampInt(static_cast<int>(std::lround(out.pitch)), 0, 127);
+        const int assigned = assignDrumPiece(instrumentOf(change), sourceKey, out.startTick, track);
+        if (assigned >= 0) out.key = assigned;
+      } else {
+        out.variant = resolveVariant(out.startTick);
+      }
       if (out.variant < 0) ++plan->notesWithNoInstrument;
 
       // The program timeline follows the notes: a change is emitted only where the effective variant changes,
@@ -371,9 +448,26 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     plan->report.push_back("hub export plan: " + std::to_string(lfosBaked) +
                            " preset LFO rate(s) baked in Hz (freqModLFO); the depth is CC1");
   }
-  if (drumKeyZones > 0) {
-    plan->report.push_back("hub export plan: " + std::to_string(drumKeyZones) +
-                           " kit key(s) baked at unity pitch (the key selects the piece; the SF2 root is the key)");
+  if (drumNotesMerged > 0) {
+    plan->report.push_back(
+        "hub export plan: " + std::to_string(drumNotesMerged) + " drum hit(s) from " +
+        std::to_string(drumInstrumentIds.size()) + " source kit(s) merged into ONE bank-128 preset at program " +
+        std::to_string(plan->variants.empty() ? 0 : plan->variants[static_cast<std::size_t>(mergedDrumVariant)].patch) +
+        " with " + std::to_string(drumPieces) + " keyed piece(s) (keys 36.." + std::to_string(nextDrumKey - 1) +
+        "); every percussion track shares MIDI channel 10, so per-kit program changes could sound one kit's notes "
+        "with another kit's samples");
+  }
+  if (drumEnvelopesBaked > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(drumEnvelopesBaked) +
+                           " kit piece(s) carry their own ADSR lane as the zone envelope");
+  }
+  if (drumNotesWithoutPiece > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(drumNotesWithoutPiece) +
+                           " drum hit(s) name a key with no record; they stay silent, as the Player plays them");
+  }
+  if (drumKeysExhausted > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(drumKeysExhausted) +
+                           " drum piece(s) past MIDI key 127 have no key and are not written");
   }
   if (plan->notesWithNoInstrument > 0) {
     plan->report.push_back("hub export plan: " + std::to_string(plan->notesWithNoInstrument) +
@@ -679,7 +773,9 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
         const bool drum = variant != nullptr && variant->drum;
         const std::uint8_t channel = drum ? static_cast<std::uint8_t>(kMidiDrumChannel) : melodicCh;
         const std::int32_t hold = std::max<std::int32_t>(note.durationTicks, 1);
-        const int key = clampInt(static_cast<int>(std::lround(note.pitch)), 0, 127);
+        // A merged-kit piece states the key it was assigned; every other note sounds at its own rounded pitch.
+        const int key = note.key >= 0 ? clampInt(note.key, 0, 127)
+                                      : clampInt(static_cast<int>(std::lround(note.pitch)), 0, 127);
         int velocity = options.translateVelocity
                            ? clampInt(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127)
                            : 100;
@@ -721,17 +817,17 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
         addNote(events, note.startTick, channel, key, velocity, true);
         addNote(events, note.startTick + hold, channel, key, 0, false);
         const std::size_t noteOffIndex = events.size() - 1;
-        // The bend at a note's start restates the note's own cents; on a shared channel the previous track's
-        // bend is still in force, so it must always be restated there.
+        // THE BEND IS RESTATED AT EVERY NOTE START. A slide or a baked vibrato leaves the wheel where it stopped,
+        // and those events are written AFTER the notes (they sort into place later), so a "only when it changed"
+        // decision made here cannot see them - measured on the TP pair, a note after a slide sounded the slide's
+        // last pitch. One bend per note is cheap and makes every note's pitch self-contained.
         if (!drum) {
           const double cents = (note.pitch - static_cast<double>(key)) * 100.0;
           anchors.push_back(Anchor{note.startTick, cents});
           const double units = bendUnits(cents, rangeSemitones);
-          if (shared || std::fabs(units - channelBend[channel]) > 0.5) {
-            addBend(events, note.startTick, channel, units);
-            channelBend[channel] = units;
-            ++bendEmitted;
-          }
+          addBend(events, note.startTick, channel, units);
+          channelBend[channel] = units;
+          ++bendEmitted;
         }
         sounding.active = true;
         sounding.key = key;
@@ -963,6 +1059,18 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
           ++controlEvents;
         }
         current[slot] = point.value;
+      }
+    }
+
+    // LEAVE THE CHANNEL UNBENT. A slide or a vibrato can end on a non-neutral wheel value, and a file that ends
+    // bent is a trap for anything that continues or loops playback (a DAW, a tempo-locked viewer). The reset is one
+    // tick after the last event, so it can never cut a sounding note or a slide's tail.
+    if (hasMelodic[t] && melodicCh != kMidiDrumChannel) {
+      std::int32_t lastEventTick = 0;
+      for (const MidiEvent& event : events) lastEventTick = std::max(lastEventTick, event.tick);
+      if (lastEventTick > 0 && std::fabs(channelBend[melodicCh] - 8192.0) > 0.5) {
+        addBend(events, lastEventTick + 1, melodicCh, 8192.0);
+        ++bendEmitted;
       }
     }
 

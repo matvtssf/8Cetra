@@ -110,10 +110,18 @@ struct HubExportZone {
   int rootKey = 60;
   bool rootIsKey = false;
   int soundingKey = 60;
+  // A MERGED KIT PIECE CARRIES ITS OWN ENVELOPE. Every percussion track shares MIDI channel 10, so the export puts
+  // the whole song's kit in ONE preset; each piece is then its own zone and can keep the ADSR lane in force where
+  // its hits are. Empty/false means "use the preset variant's envelope" (the melodic path).
+  HubExportEnvelope envelope;
+  bool envelopeBaked = false;
 };
 
 // ONE PRESET. Its `patch` is what both writers use: the MIDI sends Program Change `patch` (channel 10 for drum)
-// and the SF2 carries a preset at (bank 0 melodic / 128 drum, patch).
+// and the SF2 carries a preset at (bank 0 melodic / 128 drum, patch). A melodic variant is one instrument plus the
+// envelope/LFO lanes it bakes; **drums are ONE merged variant for the whole song** (see `HubExportPlan`'s report):
+// every percussion track shares MIDI channel 10, so per-kit programs would let one kit's change sound another
+// kit's samples.
 struct HubExportVariant {
   int patch = 0;
   bool drum = false;
@@ -134,6 +142,9 @@ struct HubExportNote {
   double velocity = 1.0;  // 0..1
   int variant = -1;       // index into HubExportPlan::variants, -1 = the source states no instrument
   bool slurred = false;
+  // -1 = round(pitch). A drum note states the key its merged-kit piece was ASSIGNED, because the song's kits are
+  // merged into one preset and two hubs can name the same key for different pieces.
+  int key = -1;
 };
 
 struct HubExportProgramPoint {

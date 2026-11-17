@@ -1135,8 +1135,10 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
           writeU16LE(igenChunk, signedGenerator(hubLfoCents(variant.lfoRateHz)));
           igenCount += 2;
         }
-        if (variant.envelopeBaked) {
-          const HubExportEnvelope& env = variant.envelope;
+        // A MERGED KIT PIECE CARRIES ITS OWN LANE (zone.envelopeBaked); a melodic preset carries one lane for all
+        // its zones (variant.envelopeBaked). The zone's statement wins when both exist.
+        if (zone.envelopeBaked || variant.envelopeBaked) {
+          const HubExportEnvelope& env = zone.envelopeBaked ? zone.envelope : variant.envelope;
           // An exponential-attack lane cannot be stated by the SF2 volume envelope (it is linear-in-dB); the
           // attack time is kept and the curvature is named in the report, not silently pretended.
           writeU16LE(igenChunk, 34);

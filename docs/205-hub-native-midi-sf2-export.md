@@ -34,28 +34,49 @@ After the fix, the exported pair and the hub agree exactly (measured):
 
 | | old export | this round |
 |---|---|---|
-| SF2 kit presets (bank 128) | programs 0 and 3 | programs 0 and 1 |
-| MIDI channel-10 program changes | 0 and 1 | 0 and 1 |
+| SF2 kit presets (bank 128) | programs 0 and 3 | ONE program 0 (see below) |
+| MIDI channel-10 program changes | 0 and 1 | one change, program 0 |
 | channel-10 PC with a preset | PC 1 had none — the wrong kit | every PC resolves |
-| kit zones whose root is not their key | every kit zone (keys 12.., root 60) | none: 232 zones, root == key |
+| kit zones whose root is not their key | every kit zone (keys 12.., root 60) | none: 13 zones, root == key |
+| drum hits playing the hub's sample for their key | 308 of 612 played the wrong kit | 612 of 612 |
+| melodic notes starting on a stale pitch bend | some (a slide left the wheel bent) | 0 of 264 |
 | melodic preset envelope generators | none | attack/decay/sustain/release on both |
 | MIDI key/velocity multisets vs the hub | drifted | equal (876 notes) |
 
-`4 presets, 876 notes, 12 program changes`; the two kits' 232 zones all have `root == key`; the voice mapping
-(hub region key → sample id) matches each of the four used hub instruments zone-for-zone, and this was
-re-measured on the SHIPPED binary (`dist\8Cetra\8Cetra.exe`), not only on the development build.
+`3 presets, 876 notes, 12 program changes`; the song's two source kits become one bank-128 preset with 13 keyed
+pieces; every drum note plays the sample the hub states for its key, and no melodic note starts on a bend left over
+from a slide or vibrato. Re-measured on the SHIPPED binary (`dist\8Cetra\8Cetra.exe`), not only on the development
+build.
+
+## 205.1a Why every kit is ONE preset
+
+MIDI has one percussion channel (10), and a program change on it is channel state: with two source kits exported as
+bank-128 programs 0 and 1, whichever kit changed program last is what the NEXT note on the channel plays — including
+another track's note. Measured on TP shop04's first hub-native pair: **308 of 612 drum hits sounded through the
+wrong kit** ("some of the percussive instruments are incorrect"). So the plan merges every drum piece the song's
+notes use into ONE bank-128 preset at program 0:
+* a piece's identity is what its SF2 zone would carry (sample, pitch ratio, level, pan, sounding pitch), so two
+  source kits that really play the same piece share a key and a zone;
+* distinct pieces are assigned keys from 36 upward (MIDI's first percussion key), deterministically in first-hit
+  order; a note states the key its piece was assigned (`HubExportNote::key`), because two hub kits can name the same
+  key for different pieces;
+* only pieces the notes actually hit are written (unused records do not bloat the file), and each piece keeps the
+  ADSR lane in force at its first hit as its zone envelope;
+* a hit whose key has no record stays silent (as the Player plays it) and is counted.
+
+Measured after the merge: TP 612/612 hits correct (13 pieces, keys 36..48); FF7 120 Still More Fighting 509/509 hits
+correct (5 pieces, keys 36..40); both files carry exactly one channel-10 program change.
 
 ## 205.2 The plan: one patch space, both writers read it
 
 `core/include/akseq/export/hub_export.h` declares the contract; `core/src/export/hub_export.cpp` builds it and
 writes the MIDI; `core/src/sf2/sf2_export.cpp` writes the SF2 half.
 
-1. The instruments a track's program timeline names are collected in first-use order. Melodic instruments are
-   numbered from 0 in **bank 0**; drum instruments from 0 in **bank 128** (the two spaces are independent, as in
-   MIDI). `HubExportVariant::patch` is the number both files use.
-2. A note selects the program change in force at its start tick (the hub's own "last change at or before" law),
-   and the envelope lane and vibrato lane in force at that tick. When either lane changes inside the song, the
-   note selects a **separate preset variant** carrying that envelope/LFO — so automation becomes another preset
+1. Melodic instruments are numbered from 0 in **bank 0**. Every drum instrument the song uses is merged into ONE
+   bank-128 variant at program 0 (205.1a), because MIDI's percussion channel is shared by every drum track.
+2. A melodic note selects the program change in force at its start tick (the hub's own "last change at or before"
+   law), and the envelope lane and vibrato lane in force at that tick. When either lane changes inside the song,
+   the note selects a **separate preset variant** carrying that envelope/LFO — so automation becomes another preset
    instead of being lost. Variants past MIDI's 128 programs reuse slot 127 and are counted.
 3. Zones come from the hub instrument's regions. Regions are sorted and clipped to non-overlapping key spans
    (an SF2 player takes the last matching zone). A region whose sample id is not in the document is dropped and
@@ -89,9 +110,16 @@ is the piece.
 
 When a song has more than fifteen melodic parts, the extra tracks share a channel (FF8's 26 tracks do). A shared
 channel's program, bend and controllers are interleaved by the player, so the writer restates the patch before
-every note on a shared channel and the bend at every note start; measured on FF8 102 Balamb Garden: 958 notes,
-891 program changes, and the note/key/velocity multisets still equal the hub's, with every program resolving to
-a preset.
+every note on a shared channel. Measured on FF8 102 Balamb Garden: 958 notes, 958 bend events, 891 program
+changes, and the note/key/velocity multisets still equal the hub's, with every program resolving to a preset.
+
+**The wheel is restated at every melodic note start, and reset at the track's end.** A slide or a wheel-mode
+vibrato leaves the wheel where it stopped, and those bend events are written after the note list (they sort into
+place later), so a "only if it changed" decision made while the notes were written could not see them — measured on
+the TP pair, a note after a slide sounded the slide's last pitch (the user's "the pitch bends aren't resetting").
+One bend per note makes every note's pitch self-contained; a final bend to neutral one tick after the track's last
+event leaves the channel unbent for anything that continues or loops playback. Measured after: TP 0 of 264 melodic
+notes start on a stale bend, FF7 0 of 2469, FF8 0 of 958.
 
 **Vibrato, both options.** *Modulation* (default): at the lane's tick CC1 is 0, then ramps to the lane's depth
 across `delayTicks` — the sequence's delay fades the depth in — and the SF2 carries the lane's rate in Hz
@@ -102,17 +130,20 @@ which is exact and needs no synth support.
 
 ## 205.4 The SF2 file
 
-* One **preset** per variant at `(bank 0 melodic | bank 128 drum, patch)`.
-* One **instrument** per variant whose zones are the hub regions:
+* One **preset** per melodic variant at `(bank 0, patch)`, and ONE bank-128 preset at program 0 holding every drum
+  piece the song hits (205.1a).
+* One **instrument** per preset whose zones are the hub regions (for the kit: one zone per merged piece at its
+  assigned key):
   * key range, sample, `initialAttenuation` from the region volume, pan when the region states one;
-  * `overridingRootKey` = the sample's own root for a melodic region, or **the key** for a key-selected kit
-    piece (unity);
+  * `overridingRootKey` = the sample's own root for a melodic region, or the key that makes a kit piece sound at its
+    own pitch (unity);
   * `coarseTune`/`fineTune` = the PCM row's own cents + the region's JAS `pitchRatio` (1200·log2 ratio) — the
     multiplier that was in the hub but had never reached a file;
   * the region's loop mode from the decoded PCM row.
 * **Envelopes** (`envelopesIntoSf2`): attack/hold/decay/sustain/release generators from the hub ADSR lane in
-  force at the note, in SF2 timecents and centibels. A PSX/S-DSP `sustainDecaySeconds` at full sustain is baked
-  as a decay of that length to silence. An exponential *attack* cannot be stated by the SF2 volume envelope
+  force at the note, in SF2 timecents and centibels. A melodic preset carries one lane; a merged kit carries the
+  lane in force at each PIECE's first hit, on that piece's zone. A PSX/S-DSP `sustainDecaySeconds` at full sustain
+  is baked as a decay of that length to silence. An exponential *attack* cannot be stated by the SF2 volume envelope
   (linear-in-dB) and is named in the report.
 * **LFO** (modulation mode only): `freqModLFO` from the lane's `rateHz`, `delayModLFO` 0 because the fade is the
   MIDI's CC1 ramp.
@@ -149,10 +180,10 @@ adapter fills the hub). Measured round on 2026-11-16, each exporting a `.mid` + 
 
 | Source | Presets | Samples | Zones | Notes |
 |---|---|---|---|---|
-| TP shop04 (GC) | 4 | 114 | 237 | 876 |
+| TP shop04 (GC) | 3 | 17 | 18 | 876 (612 drum hits, 13 pieces, all correct) |
 | Wind Waker (GC, JAI v1) | 6 | 16 | 21 | 319 |
 | FF7 101 The Prelude | 6 | 6 | 6 | 2821 (7 slurs baked) |
-| FF7 120 Still More Fighting | 12 | 13 | 16 | 3644 (5 kit keys, 666 slurs baked) |
+| FF7 120 Still More Fighting | 12 | 13 | 16 | 3644 (5 kit pieces, 509 hits all correct, 666 slurs baked) |
 | FF5 101 | 12 | 10 | 12 | 1644 |
 | N64 01 Title Theme | 12 | 7 | 12 | 424 |
 | FF8 102 Balamb Garden | 44 | 26 | 44 | 958 (26 tracks, shared channels) |
@@ -201,11 +232,11 @@ Fixed in `hub/akao_projection.cpp`:
 * A note on an unused record stays a note with no matching region — silence, exactly as the Player treats it —
   and is counted in the projection report.
 
-The SF2 writer follows: a kit zone's `overridingRootKey` is `key + sampleRoot - relUnityKey`, so an AKAO kit
-piece (FF7 record 24 with `relUnityKey` 71 on a sample rooted 72) sounds at 71 while a JAS kit piece with no
-record simply plays at its sample's root. Measured on the FF7 battle export: one kit instrument, five keyed
-zones, roots 25/39/31/38/45 for keys 24/29/30/33/34 — the records' own pitches — and the channel-10 program 0
-selecting that bank-128 preset.
+The SF2 writer follows: a kit piece's `overridingRootKey` is `key + sampleRoot - relUnityKey`, so an AKAO kit
+piece (a record with `relUnityKey` 71 on a sample rooted 72) sounds at 71 while a JAS kit piece with no record
+simply plays at its sample's root. Measured on the FF7 battle export after the merge: one bank-128 preset at
+program 0, five pieces renumbered to keys 36..40, roots 47/38/39/44/50 (each record's own pitch from
+`key + sampleRoot - relUnityKey`), and 509 of 509 hits playing the sample the hub names for their key.
 
 The PSF open route decoded the sequence directly and never called `Sequence::decodeDrumKits` (only the FF7
 driver's own `read` did), so a song opened from a `.minipsf` had an empty kit table. `shell.cpp` now makes the
@@ -245,16 +276,18 @@ hub (`.8ct` HUB0):
 
 ## 205.8 Verification
 
-* `tests/hub_export.cpp` (65 checks): the plan's patch spaces, the kit-at-unity law, the ratio → cents law, the
+* `tests/hub_export.cpp` (92 checks): the plan's patch spaces, the kit-at-unity law, the ratio → cents law, the
   MIDI's program/note/velocity/CC/bend content (read back with a byte-level SMF walk *and* the project's own MIDI
   importer), the SF2 (read back with `sf2::importSf2File`), the exact timecents/centibels of the baked envelope,
   the LFO rate in absolute cents, the pitch-wheel RPN for a chosen range, the pitch-wheel vibrato option (no CC1,
-  many bends), the no-slur option (one attack per note), velocity translation on and off, and the HUB0 JSON round
-  trip of `pitch_ratio` and `slur`.
-* The three Twilight Princess symptoms were measured against the session hub, not against the writer's own
-  intent: `scratch/tpfix/compare.py` on `tp_shop2.hub.json` + the exported pair reports no program change without
-  a preset, equal note/velocity multisets, every kit zone at unity, and each used hub instrument matched to a
-  preset zone-for-zone.
+  many bends), the no-slur option (one attack per note), velocity translation on and off, the HUB0 JSON round trip
+  of `pitch_ratio`/`slur`/`pan_lfo`, that **two source kits become one bank-128 preset with one channel-10 program
+  change and distinct keys**, and that **no note starts on a stale bend** (a slide precedes the last note).
+* The Twilight Princess symptoms were measured against the session hub, not against the writer's own intent:
+  `scratch/tpfix/drumcheck2.py` on the hub + the exported pair reports one bank-128 program 0, 612/612 drum hits at
+  the hub's sample for their key, and 0 of 264 melodic notes on a stale bend (FF7: 509/509 hits, 0 of 2469 notes;
+  FF8: 0 of 958). `scratch/tpfix/compare.py` still reports no program change without a preset and equal
+  note/velocity multisets for the non-drum notes.
 * `--export-mid-sf2 <stem>` and `--export-hub <path>` are the headless seams; `--shot-dialog
   export-midi-options` photographs the new popup (wanted 697×430, got 697×445 — nothing clipped, no scroll area).
 
