@@ -4,6 +4,7 @@
 #include "svg_icons.h"
 
 #include "akseq/loc/loc.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/view/piano_roll.h"
 
@@ -22,6 +23,7 @@
 #include <QRect>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QToolTip>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -1849,6 +1851,22 @@ void PianoRollView::ensureStaticCache() {
       p.drawRect(r);
     }
 
+    // Visual 2-tick release cut when Legato and Slur are both off on a delta-cut monophonic driver.
+    if (!polyphonicTrackMode_ && driverSupportsLegato_ && !note.inSlur && note.ticks > 2 &&
+        !isLegatoActiveAt(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick))) {
+      const int gapPx = static_cast<int>(std::lround(2.0 * ppt));
+      if (r.width() >= 6 && gapPx >= 2 && gapPx < r.width() - 2) {
+        QColor cut = theme_.windowBg;
+        cut.setAlpha(175);
+        p.save();
+        if (bent) p.setClipPath(shape, Qt::IntersectClip);
+        p.setPen(Qt::NoPen);
+        p.setBrush(cut);
+        p.drawRect(QRect(r.right() - gapPx + 1, r.top() + 1, gapPx, std::max(1, r.height() - 2)));
+        p.restore();
+      }
+    }
+
     // ---- THE TIE CONTINUATION, drawn over the note's own span ------------------------------------
     //
     // FF5 has NO slur opcode: its slur form is the tie, which holds the voice with no new onset, and the
@@ -1959,6 +1977,63 @@ void PianoRollView::ensureStaticCache() {
   }
 
   p.restore();
+
+  // Slur (0xCC..0xCD) and Legato (0xD0..0xD1) timeline span strips along the top of the grid.
+  if (seq_ != nullptr && !seq_->tracks.empty()) {
+    const int activeTrack =
+        (selectedTrack_ >= 0 && selectedTrack_ < static_cast<int>(seq_->tracks.size())) ? selectedTrack_ : 0;
+    const auto& trk = seq_->tracks[static_cast<std::size_t>(activeTrack)];
+    const int endTick = std::max<int>(trk.endTick, static_cast<int>(sequenceLastTick()));
+    p.save();
+    p.setClipRect(gridLeft, 0, bodyW, h);
+    if (driverSupportsSlur_ && seq_->driver != akseq::codec::akao::SourceDriver::LufiaSnes) {
+      bool slurOn = false;
+      std::int32_t spanStart = 0;
+      QColor slurCol = theme_.effectColour(akseq::edit::EffectKind::Slur, Theme::EffectSegmentType::Set);
+      slurCol.setAlpha(200);
+      for (const auto& ev : trk.events) {
+        if (ev.category != akseq::codec::akao::Category::Control) continue;
+        if (ev.opcode == 0xCC && !slurOn) {
+          slurOn = true;
+          spanStart = ev.tick;
+        } else if (ev.opcode == 0xCD && slurOn) {
+          const int sx0 = std::max(gridLeft, xForTick(spanStart));
+          const int sx1 = std::min(w, xForTick(ev.tick));
+          if (sx1 > sx0) p.fillRect(QRect(sx0, 0, sx1 - sx0, 2), slurCol);
+          slurOn = false;
+        }
+      }
+      if (slurOn) {
+        const int sx0 = std::max(gridLeft, xForTick(spanStart));
+        const int sx1 = std::min(w, xForTick(endTick));
+        if (sx1 > sx0) p.fillRect(QRect(sx0, 0, sx1 - sx0, 2), slurCol);
+      }
+    }
+    if (driverSupportsLegato_) {
+      bool legOn = false;
+      std::int32_t spanStart = 0;
+      QColor legCol = theme_.effectColour(akseq::edit::EffectKind::Legato, Theme::EffectSegmentType::Set);
+      legCol.setAlpha(200);
+      for (const auto& ev : trk.events) {
+        if (ev.category != akseq::codec::akao::Category::Control) continue;
+        if (ev.opcode == 0xD0 && !legOn) {
+          legOn = true;
+          spanStart = ev.tick;
+        } else if (ev.opcode == 0xD1 && legOn) {
+          const int lx0 = std::max(gridLeft, xForTick(spanStart));
+          const int lx1 = std::min(w, xForTick(ev.tick));
+          if (lx1 > lx0) p.fillRect(QRect(lx0, 3, lx1 - lx0, 2), legCol);
+          legOn = false;
+        }
+      }
+      if (legOn) {
+        const int lx0 = std::max(gridLeft, xForTick(spanStart));
+        const int lx1 = std::min(w, xForTick(endTick));
+        if (lx1 > lx0) p.fillRect(QRect(lx0, 3, lx1 - lx0, 2), legCol);
+      }
+    }
+    p.restore();
+  }
 
   // ---- the sequencing header is removed: the arrangement ruler above serves both panes ----
   if (kRulerHeight > 0) {
@@ -2162,6 +2237,29 @@ void PianoRollView::setProgramLabels(const QStringList& labels) {
   programLabels_ = labels;
 }
 
+void PianoRollView::setDriverCapabilities(bool supportsChords, bool supportsSlur,
+                                          bool supportsLegato) {
+  if (polyphonicTrackMode_ == supportsChords && driverSupportsSlur_ == supportsSlur &&
+      driverSupportsLegato_ == supportsLegato) {
+    return;
+  }
+  polyphonicTrackMode_ = supportsChords;
+  driverSupportsSlur_ = supportsSlur;
+  driverSupportsLegato_ = supportsLegato;
+  if (polyphonicTrackMode_ || !driverSupportsSlur_) {
+    autoSlurEnabled_ = false;
+  }
+  invalidateStaticCache();
+  viewport()->update();
+}
+
+void PianoRollView::setAutoSlurEnabled(bool enabled) {
+  const bool next = enabled && !polyphonicTrackMode_ && driverSupportsSlur_;
+  if (autoSlurEnabled_ == next) return;
+  autoSlurEnabled_ = next;
+  viewport()->update();
+}
+
 bool PianoRollView::isSlurActiveAt(int track, std::int32_t tick) const {
   if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return false;
   if (seq_->driver == akseq::codec::akao::SourceDriver::LufiaSnes) return false;
@@ -2194,6 +2292,57 @@ bool PianoRollView::isSlurActiveInSpan(int track, std::int32_t startTick, std::i
     }
   }
   return slurOn;
+}
+
+bool PianoRollView::isLegatoActiveAt(int track, std::int32_t tick) const {
+  if (!driverSupportsLegato_ || seq_ == nullptr || track < 0 ||
+      track >= static_cast<int>(seq_->tracks.size())) {
+    return false;
+  }
+  if (seq_->driver == akseq::codec::akao::SourceDriver::LufiaSnes) return false;
+  bool legOn = false;
+  for (const auto& ev : seq_->tracks[static_cast<std::size_t>(track)].events) {
+    if (ev.tick > tick) continue;
+    if (ev.category == akseq::codec::akao::Category::Control) {
+      if (ev.opcode == 0xD0) legOn = true;
+      else if (ev.opcode == 0xD1) legOn = false;
+    }
+  }
+  return legOn;
+}
+
+bool PianoRollView::allowSlurOverlapInSpan(int track, std::int32_t startTick,
+                                           std::int32_t endTick) const {
+  if (polyphonicTrackMode_) return true;
+  if (driverSupportsSlur_ && autoSlurEnabled_) return true;
+  return isSlurActiveInSpan(track, startTick, endTick);
+}
+
+int PianoRollView::maxTinySlurOverlapFor(const akseq::view::NoteRect& other) const {
+  constexpr int kMaxTinyOverlapTicks = 4;
+  return std::min(kMaxTinyOverlapTicks, std::max(1, static_cast<int>(other.ticks) / 2));
+}
+
+int PianoRollView::clampMonoLength(int track, std::int32_t startTick, int requestedTicks,
+                                   std::size_t excludeEvent, bool ignoreSelected,
+                                   bool slurAllowed) const {
+  if (polyphonicTrackMode_) return std::max(1, requestedTicks);
+  int bestGap = -1;
+  akseq::view::NoteRect nextNote{};
+  for (const auto& other : layout_.notes) {
+    if (static_cast<int>(other.track) != track) continue;
+    if (excludeEvent != SIZE_MAX && other.eventIndex == excludeEvent) continue;
+    if (ignoreSelected && isNoteSelected(static_cast<int>(other.track), other.eventIndex)) continue;
+    if (static_cast<std::int32_t>(other.tick) <= startTick) continue;
+    const int gap = static_cast<int>(other.tick) - startTick;
+    if (bestGap < 0 || gap < bestGap) {
+      bestGap = gap;
+      nextNote = other;
+    }
+  }
+  if (bestGap < 0) return std::max(1, requestedTicks);
+  const int maxTicks = slurAllowed ? (bestGap + maxTinySlurOverlapFor(nextNote)) : bestGap;
+  return std::max(1, std::min(requestedTicks, maxTicks));
 }
 
 void PianoRollView::showInstrumentPopup(const QPoint& globalPos, int currentProgram) {
@@ -2474,6 +2623,35 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
     return;
   }
 
+  if (seq_ != nullptr) {
+    const QPoint gp = viewport()->mapToGlobal(pos);
+    if (!polyphonicTrackMode_ && driverSupportsSlur_ && autoSlurBadgeRect_.isValid() &&
+        autoSlurBadgeRect_.contains(pos)) {
+      viewport()->setCursor(Qt::PointingHandCursor);
+      QToolTip::showText(gp, QString::fromStdString(akseq::loc::tr("roll.mode.autoSlur.hint")),
+                         viewport(), autoSlurBadgeRect_);
+      return;
+    }
+    if (freeBadgeRect_.isValid() && freeBadgeRect_.contains(pos)) {
+      viewport()->setCursor(Qt::ArrowCursor);
+      QToolTip::showText(gp, QString::fromStdString(akseq::loc::tr("roll.mode.free.hint")),
+                         viewport(), freeBadgeRect_);
+      return;
+    }
+    if (slurBadgeRect_.isValid() && slurBadgeRect_.contains(pos)) {
+      viewport()->setCursor(Qt::ArrowCursor);
+      QToolTip::showText(gp, QString::fromStdString(akseq::loc::tr("roll.mode.slur.hint")),
+                         viewport(), slurBadgeRect_);
+      return;
+    }
+    if (legatoBadgeRect_.isValid() && legatoBadgeRect_.contains(pos)) {
+      viewport()->setCursor(Qt::ArrowCursor);
+      QToolTip::showText(gp, QString::fromStdString(akseq::loc::tr("roll.mode.legato.hint")),
+                         viewport(), legatoBadgeRect_);
+      return;
+    }
+  }
+
   // Dead area by the piano roll before the song starts:
   if (pos.x() < xForTick(0)) {
     viewport()->setCursor(stopSignCursor(theme_));
@@ -2632,6 +2810,18 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
 
   if (event->button() != Qt::LeftButton) {
     QAbstractScrollArea::mousePressEvent(event);
+    return;
+  }
+
+  if (!polyphonicTrackMode_ && driverSupportsSlur_ && autoSlurBadgeRect_.isValid() &&
+      autoSlurBadgeRect_.contains(pos)) {
+    setAutoSlurEnabled(!autoSlurEnabled_);
+    emit autoSlurChanged(autoSlurEnabled_);
+    return;
+  }
+  if ((freeBadgeRect_.isValid() && freeBadgeRect_.contains(pos)) ||
+      (slurBadgeRect_.isValid() && slurBadgeRect_.contains(pos)) ||
+      (legatoBadgeRect_.isValid() && legatoBadgeRect_.contains(pos))) {
     return;
   }
 
@@ -2827,7 +3017,12 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
       dragPendingKey_ = key;
       dragPendingStartTick_ = startTick;
       const int gridStep = snapGrid_.stepTicks(snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_);
-      const int defaultDur = gridStep > 0 ? gridStep : (seqPpqn_ > 0 ? seqPpqn_ : 48);
+      int defaultDur = gridStep > 0 ? gridStep : (seqPpqn_ > 0 ? seqPpqn_ : 48);
+      if (!polyphonicTrackMode_) {
+        defaultDur = clampMonoLength(
+            track, startTick, defaultDur, SIZE_MAX, false,
+            allowSlurOverlapInSpan(track, startTick, startTick + defaultDur));
+      }
       dragOriginalDuration_ = defaultDur;
       dragPendingTicks_ = defaultDur;
       dragMoved_ = false;
@@ -2907,13 +3102,10 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
     const std::int32_t endTick = applySnapToDrag(tickForX(pos.x()), dragOriginalStartTick_);
     int newTicks = std::max(dragOriginalDuration_,
                             static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_));
-    if (!isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks)) {
-      for (const auto& other : layout_.notes) {
-        if (static_cast<int>(other.track) == dragTrack_ &&
-            static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
-          newTicks = std::min(newTicks, std::max(1, static_cast<int>(other.tick) - dragOriginalStartTick_));
-        }
-      }
+    if (!polyphonicTrackMode_) {
+      newTicks = clampMonoLength(
+          dragTrack_, dragOriginalStartTick_, newTicks, SIZE_MAX, false,
+          allowSlurOverlapInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks));
     }
     dragPendingTicks_ = std::max(1, newTicks);
     viewport()->update();
@@ -2941,30 +3133,30 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
       std::int32_t clampedTarget = std::max<std::int32_t>(target, 0);
       std::int32_t wantDelta = clampedTarget - dragOriginalStartTick_;
 
-      if (wantDelta != 0) {
+      if (wantDelta != 0 && !polyphonicTrackMode_) {
         if (dragIsGroup_) {
           for (const auto& note : layout_.notes) {
             if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
             const std::int32_t noteStart = static_cast<std::int32_t>(note.tick);
             const std::int32_t noteSpan = std::max<std::int32_t>(1, static_cast<std::int32_t>(note.ticks));
             const std::int32_t candStart = std::max<std::int32_t>(0, noteStart + wantDelta);
-            if (isSlurActiveInSpan(static_cast<int>(note.track), std::min(noteStart, candStart),
-                                   std::max(noteStart + noteSpan, candStart + noteSpan))) {
-              continue;
-            }
+            const bool slurHere = allowSlurOverlapInSpan(
+                static_cast<int>(note.track), std::min(noteStart, candStart),
+                std::max(noteStart + noteSpan, candStart + noteSpan));
             for (const auto& other : layout_.notes) {
               if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) {
                 continue;
               }
               const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
               const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+              const int maxOv = slurHere ? maxTinySlurOverlapFor(other) : 0;
               if (wantDelta < 0 && otherStart < noteStart) {
-                const std::int32_t minStart = std::min(noteStart, otherEnd);
+                const std::int32_t minStart = std::min(noteStart, std::max<std::int32_t>(0, otherEnd - maxOv));
                 if (noteStart + wantDelta < minStart) {
                   wantDelta = minStart - noteStart;
                 }
               } else if (wantDelta > 0 && otherStart > noteStart) {
-                const std::int32_t maxStart = std::max(noteStart, otherStart - noteSpan);
+                const std::int32_t maxStart = std::max(noteStart, otherStart + maxOv - noteSpan);
                 if (noteStart + wantDelta > maxStart) {
                   wantDelta = maxStart - noteStart;
                 }
@@ -2974,19 +3166,21 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
           clampedTarget = std::max<std::int32_t>(0, dragOriginalStartTick_ + wantDelta);
         } else {
           const std::int32_t noteSpan = std::max<std::int32_t>(1, dragOriginalDuration_);
-          if (!isSlurActiveInSpan(dragTrack_, std::min(dragOriginalStartTick_, clampedTarget),
-                                  std::max(dragOriginalStartTick_ + noteSpan, clampedTarget + noteSpan))) {
-            for (const auto& other : layout_.notes) {
-              if (static_cast<int>(other.track) != dragTrack_ || other.eventIndex == dragEvent_) continue;
-              const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
-              const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
-              if (clampedTarget < dragOriginalStartTick_ && otherStart < dragOriginalStartTick_) {
-                const std::int32_t minStart = std::min(dragOriginalStartTick_, otherEnd);
-                clampedTarget = std::max(clampedTarget, minStart);
-              } else if (clampedTarget > dragOriginalStartTick_ && otherStart > dragOriginalStartTick_) {
-                const std::int32_t maxStart = std::max(dragOriginalStartTick_, otherStart - noteSpan);
-                clampedTarget = std::min(clampedTarget, maxStart);
-              }
+          const bool slurHere = allowSlurOverlapInSpan(
+              dragTrack_, std::min(dragOriginalStartTick_, clampedTarget),
+              std::max(dragOriginalStartTick_ + noteSpan, clampedTarget + noteSpan));
+          for (const auto& other : layout_.notes) {
+            if (static_cast<int>(other.track) != dragTrack_ || other.eventIndex == dragEvent_) continue;
+            const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
+            const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+            const int maxOv = slurHere ? maxTinySlurOverlapFor(other) : 0;
+            if (clampedTarget < dragOriginalStartTick_ && otherStart < dragOriginalStartTick_) {
+              const std::int32_t minStart =
+                  std::min(dragOriginalStartTick_, std::max<std::int32_t>(0, otherEnd - maxOv));
+              clampedTarget = std::max(clampedTarget, minStart);
+            } else if (clampedTarget > dragOriginalStartTick_ && otherStart > dragOriginalStartTick_) {
+              const std::int32_t maxStart = std::max(dragOriginalStartTick_, otherStart + maxOv - noteSpan);
+              clampedTarget = std::min(clampedTarget, maxStart);
             }
           }
         }
@@ -3010,27 +3204,33 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
         const std::int32_t noteSpan = std::max<std::int32_t>(1, static_cast<std::int32_t>(note.ticks));
         if (wantDelta > noteSpan - 1) wantDelta = noteSpan - 1;
         if (noteStart + wantDelta < 0) wantDelta = -noteStart;
-        if (wantDelta < 0 && !isSlurActiveInSpan(static_cast<int>(note.track), noteStart + wantDelta, noteStart)) {
+        if (wantDelta < 0 && !polyphonicTrackMode_) {
+          const bool slurHere =
+              allowSlurOverlapInSpan(static_cast<int>(note.track), noteStart + wantDelta, noteStart);
           for (const auto& other : layout_.notes) {
             if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) continue;
             const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
             const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+            const int maxOv = slurHere ? maxTinySlurOverlapFor(other) : 0;
             if (otherStart < noteStart) {
-              const std::int32_t minStart = std::min(noteStart, otherEnd);
+              const std::int32_t minStart = std::min(noteStart, std::max<std::int32_t>(0, otherEnd - maxOv));
               if (noteStart + wantDelta < minStart) wantDelta = minStart - noteStart;
             }
           }
         }
       }
       clampedStart = dragOriginalStartTick_ + wantDelta;
-    } else if (clampedStart < dragOriginalStartTick_ &&
-               !isSlurActiveInSpan(dragTrack_, clampedStart, dragOriginalStartTick_)) {
+    } else if (clampedStart < dragOriginalStartTick_ && !polyphonicTrackMode_) {
+      const bool slurHere = allowSlurOverlapInSpan(dragTrack_, clampedStart, dragOriginalStartTick_);
       for (const auto& other : layout_.notes) {
         if (static_cast<int>(other.track) != dragTrack_ || other.eventIndex == dragEvent_) continue;
         const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
         const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+        const int maxOv = slurHere ? maxTinySlurOverlapFor(other) : 0;
         if (otherStart < dragOriginalStartTick_) {
-          clampedStart = std::max(clampedStart, std::min(dragOriginalStartTick_, otherEnd));
+          const std::int32_t minStart =
+              std::min(dragOriginalStartTick_, std::max<std::int32_t>(0, otherEnd - maxOv));
+          clampedStart = std::max(clampedStart, minStart);
         }
       }
     }
@@ -3052,30 +3252,20 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
           if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
           const int noteDur = std::max(1, static_cast<int>(note.ticks));
           if (noteDur + deltaDur < 1) deltaDur = 1 - noteDur;
-          if (deltaDur > 0 &&
-              !isSlurActiveInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
-                                  static_cast<std::int32_t>(note.tick) + noteDur + deltaDur)) {
-            for (const auto& other : layout_.notes) {
-              if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) {
-                continue;
-              }
-              if (other.tick > note.tick) {
-                const int maxDur = std::max(noteDur, static_cast<int>(other.tick - note.tick));
-                if (noteDur + deltaDur > maxDur) deltaDur = maxDur - noteDur;
-              }
-            }
+          if (deltaDur > 0 && !polyphonicTrackMode_) {
+            const int capped = clampMonoLength(
+                static_cast<int>(note.track), static_cast<std::int32_t>(note.tick), noteDur + deltaDur,
+                SIZE_MAX, true,
+                allowSlurOverlapInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
+                                       static_cast<std::int32_t>(note.tick) + noteDur + deltaDur));
+            if (noteDur + deltaDur > capped) deltaDur = capped - noteDur;
           }
         }
         newTicks = std::max(1, dragOriginalDuration_ + deltaDur);
-      } else if (!isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks)) {
-        for (const auto& other : layout_.notes) {
-          if (static_cast<int>(other.track) == dragTrack_ &&
-              static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
-            const int maxDur = std::max(dragOriginalDuration_,
-                                        static_cast<int>(other.tick) - dragOriginalStartTick_);
-            newTicks = std::min(newTicks, maxDur);
-          }
-        }
+      } else if (!polyphonicTrackMode_) {
+        newTicks = clampMonoLength(
+            dragTrack_, dragOriginalStartTick_, newTicks, dragEvent_, false,
+            allowSlurOverlapInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks));
       }
       dragPendingTicks_ = std::max(1, newTicks);
       viewport()->update();
@@ -3129,8 +3319,9 @@ void PianoRollView::commitNoteDrag() {
     } else if (dragPendingTicks_ != dragOriginalDuration_) {
       bool extendedOverNext = false;
       std::size_t nextIdx = 0;
-      const bool slurOn =
-          isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + dragPendingTicks_);
+      const bool slurOn = !polyphonicTrackMode_ &&
+                          allowSlurOverlapInSpan(dragTrack_, dragOriginalStartTick_,
+                                                 dragOriginalStartTick_ + dragPendingTicks_);
       if (slurOn) {
         std::uint32_t bestNextTick = UINT32_MAX;
         for (const auto& other : layout_.notes) {
@@ -3727,9 +3918,9 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
 
       const QRect r = box.rect;
 
-      if (!dragIsGroup_ && noteDrag_ == DragKind::Length && previewTicks > 0 &&
-          isSlurActiveInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
-                             static_cast<std::int32_t>(note.tick) + previewTicks)) {
+      if (!dragIsGroup_ && noteDrag_ == DragKind::Length && previewTicks > 0 && !polyphonicTrackMode_ &&
+          allowSlurOverlapInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
+                                 static_cast<std::int32_t>(note.tick) + previewTicks)) {
         bool hasNextNote = false;
         akseq::view::NoteRect nextNoteRect;
         for (const auto& other : layout_.notes) {
@@ -3867,6 +4058,84 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       p.setPen(theme_.windowBg);
       p.setFont(theme_.uiFont(-1));
       p.drawText(tag, Qt::AlignCenter, label);
+    }
+  }
+
+  freeBadgeRect_ = QRect();
+  slurBadgeRect_ = QRect();
+  autoSlurBadgeRect_ = QRect();
+  legatoBadgeRect_ = QRect();
+  if (seq_ != nullptr && !seq_->tracks.empty() && viewport()->width() - dividerX() >= 180) {
+    const int probeTrack =
+        (selectedEventTrack_ >= 0 && selectedEventTrack_ < static_cast<int>(seq_->tracks.size()))
+            ? selectedEventTrack_
+            : ((selectedTrack_ >= 0 && selectedTrack_ < static_cast<int>(seq_->tracks.size()))
+                   ? selectedTrack_
+                   : 0);
+    std::int32_t probeTick = playheadTick_;
+    if (selectedEventTrack_ == probeTrack &&
+        selectedEventIndex_ < seq_->tracks[static_cast<std::size_t>(probeTrack)].events.size()) {
+      probeTick = seq_->tracks[static_cast<std::size_t>(probeTrack)].events[selectedEventIndex_].tick;
+    }
+
+    QFont badgeFont = theme_.uiFont(-4, true);
+    p.setFont(badgeFont);
+    const QFontMetrics bfm(badgeFont);
+    constexpr int padX = 7;
+    constexpr int badgeH = 18;
+    constexpr int gap = 6;
+    int rightEdge = viewport()->width() - 8;
+    const int topY = 6;
+
+    const auto drawPill = [&](const QString& text, const QColor& borderCol, const QColor& fillCol,
+                              const QColor& textCol, QRect* outRect) {
+      const int bw = bfm.horizontalAdvance(text) + padX * 2;
+      const int bx = rightEdge - bw;
+      if (bx < dividerX() + 6) return;
+      const QRect rect(bx, topY, bw, badgeH);
+      p.save();
+      p.setPen(QPen(borderCol, 1.0));
+      p.setBrush(fillCol);
+      p.drawRoundedRect(rect, 4.0, 4.0);
+      p.setPen(textCol);
+      p.drawText(rect, Qt::AlignCenter, text);
+      p.restore();
+      if (outRect != nullptr) *outRect = rect;
+      rightEdge = bx - gap;
+    };
+
+    if (driverSupportsLegato_) {
+      const bool legOn = isLegatoActiveAt(probeTrack, probeTick);
+      const QColor legCol =
+          theme_.effectColour(akseq::edit::EffectKind::Legato, Theme::EffectSegmentType::Set);
+      QColor fill = legOn ? legCol : theme_.panelBg;
+      fill.setAlpha(legOn ? 200 : 210);
+      drawPill(QString::fromStdString(akseq::loc::tr(legOn ? "roll.mode.legatoOn" : "roll.mode.legatoOff")),
+               legOn ? legCol : theme_.border, fill,
+               legOn ? theme_.textOnAccent : theme_.textDim, &legatoBadgeRect_);
+    }
+
+    if (polyphonicTrackMode_) {
+      QColor fill = theme_.accent;
+      fill.setAlpha(185);
+      drawPill(QString::fromStdString(akseq::loc::tr("roll.mode.free")),
+               theme_.accent, fill, theme_.textOnAccent, &freeBadgeRect_);
+    } else {
+      if (driverSupportsSlur_) {
+        QColor fill = autoSlurEnabled_ ? theme_.accent : theme_.panelBg;
+        fill.setAlpha(autoSlurEnabled_ ? 195 : 210);
+        drawPill(QString::fromStdString(akseq::loc::tr("roll.mode.autoSlur")),
+                 autoSlurEnabled_ ? theme_.accentHover : theme_.borderStrong, fill,
+                 autoSlurEnabled_ ? theme_.textOnAccent : theme_.textPrimary, &autoSlurBadgeRect_);
+      }
+      const bool slurOn = isSlurActiveAt(probeTrack, probeTick);
+      const QColor slurCol =
+          theme_.effectColour(akseq::edit::EffectKind::Slur, Theme::EffectSegmentType::Set);
+      QColor fill = slurOn ? slurCol : theme_.panelBg;
+      fill.setAlpha(slurOn ? 200 : 210);
+      drawPill(QString::fromStdString(akseq::loc::tr(slurOn ? "roll.mode.slurOn" : "roll.mode.slurOff")),
+               slurOn ? slurCol : theme_.border, fill,
+               slurOn ? theme_.textOnAccent : theme_.textDim, &slurBadgeRect_);
     }
   }
 

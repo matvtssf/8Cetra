@@ -3225,19 +3225,35 @@ void MainWindow::buildUi() {
             trk.events[eventIndex].duration = std::max(1, newDuration);
             trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
 
-            // Turn on slurring before nextEventIndex if not already on
+            // Turn on slurring before nextEventIndex if not already on, and end it after nextEventIndex
+            // so later notes on the track don't accidentally stay tied together.
             bool slurOn = false;
             for (std::size_t i = 0; i <= nextEventIndex && i < trk.events.size(); ++i) {
               if (trk.events[i].opcode == 0xCC) slurOn = true;
               else if (trk.events[i].opcode == 0xCD) slurOn = false;
             }
             if (!slurOn && nextEventIndex < trk.events.size()) {
+              const std::int32_t nextTick = trk.events[nextEventIndex].tick;
+              const std::int32_t nextEndTick =
+                  nextTick + std::max<std::int32_t>(1, trk.events[nextEventIndex].duration);
               akseq::codec::akao::Event onEv;
               onEv.opcode = 0xCC;
               onEv.mnemonic = "SlurOn";
               onEv.category = akseq::codec::akao::Category::Control;
-              onEv.tick = trk.events[nextEventIndex].tick;
-              trk.events.insert(trk.events.begin() + nextEventIndex, onEv);
+              onEv.tick = nextTick;
+              trk.events.insert(trk.events.begin() + static_cast<std::ptrdiff_t>(nextEventIndex), onEv);
+
+              const std::size_t afterNextIdx = nextEventIndex + 2;
+              const bool alreadyOffAfter =
+                  afterNextIdx < trk.events.size() && trk.events[afterNextIdx].opcode == 0xCD;
+              if (!alreadyOffAfter && afterNextIdx <= trk.events.size()) {
+                akseq::codec::akao::Event offEv;
+                offEv.opcode = 0xCD;
+                offEv.mnemonic = "SlurOff";
+                offEv.category = akseq::codec::akao::Category::Control;
+                offEv.tick = nextEndTick;
+                trk.events.insert(trk.events.begin() + static_cast<std::ptrdiff_t>(afterNextIdx), offEv);
+              }
             }
 
             applyModelChange("Extend note (slur)");
@@ -8748,11 +8764,44 @@ void MainWindow::onExportMidiSf2() {
                                            : QFileInfo(songPath_).completeBaseName();
   QString error;
 
+  // THE EXPORT DESCRIBES THE SONG, NOT THE CONVERSION TARGET. `instrumentModel_` carries the TARGET
+  // catalogue: rebuildInstrumentModelFromTargetManifest applies the FF7 catalogue on every load path,
+  // because the mapping modal's OUTPUT column must name the set the sequence converts INTO — the user's
+  // own rule, verbatim: "it should only show FF4's manifest if you REPLACE the instruments. If you MAP
+  // the instruments THEN it should show FF7's manifest." A generic MIDI/SF2 export is not a conversion,
+  // and patches resolved through the target catalogue name another game's instruments against this
+  // song's programs — an FF4 Fight 1 export came out with FF7 patch numbers ("does not have the correct
+  // patches assigned"). So the export gets its own model, by the same law the track rows already follow
+  // (pushTrackInstrumentNames): a hub-first import keeps its own imported model; an OVERRIDDEN bank
+  // (replace mode — the auto bank every FF4/FF5/NES snapshot import hands the Player) is described by
+  // that bank, with GM assignments from the source driver's catalogue and then the user's beside-song
+  // instruments.json on top; and an FF7 session — where the source catalogue IS the target catalogue —
+  // exports exactly what it exported before.
+  akseq::config::InstrumentModel exportModel = instrumentModel_;
+  if (importedInstrumentModel_ != nullptr && !importedInstrumentModel_->empty()) {
+    exportModel = *importedInstrumentModel_;
+  } else if (playback_.bankWasOverridden() && playback_.bank() != nullptr) {
+    const akseq::play::AkaoBank* exportBank = playback_.bank();
+    exportModel = akseq::config::modelFromBank(
+        exportBank->articulationCount(), instrumentNames_, 128, exportBank->instrumentLayout);
+    auto applyJson = [&](const QString& path) {
+      if (path.isEmpty()) return;
+      QFile jsonFile(path);
+      if (!jsonFile.exists() || !jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+      const std::string jsonText = jsonFile.readAll().toStdString();
+      std::string jsonError;
+      akseq::config::loadInstrumentJson(jsonText, exportModel, &jsonError);
+    };
+    applyJson(akseq::ui::pathText(
+        akseq::config::instrumentCatalogPath(runningDriver().id, "instruments")));
+    applyJson(instrumentManifestPath());
+  }
+
   // MIDI first. The velocity table rides along when the session has one: an IT-target song keeps velocity
   // in that side table rather than in the sequence (docs/138 §4.6), so passing nullptr would export flat
   // accents (audit finding).
   if (!reportIoResult(this, statusBar(),
-                      akseq::ui::exportMidi(this, seq_, instrumentModel_,
+                      akseq::ui::exportMidi(this, seq_, exportModel,
                                             stem + QStringLiteral(".mid"), velocities_.get(), &error),
                       error, uiText("io.midi.export"))) {
     return;
@@ -8767,7 +8816,7 @@ void MainWindow::onExportMidiSf2() {
   }
   QString sf2Error;
   reportIoResult(this, statusBar(),
-                 akseq::ui::exportSf2(this, *playback_.bank(), instrumentModel_,
+                 akseq::ui::exportSf2(this, *playback_.bank(), exportModel,
                                       stem + QStringLiteral(".sf2"), &sf2Error, &seq_),
                  sf2Error, uiText("io.sf2.export"));
 }
@@ -12935,8 +12984,19 @@ void MainWindow::pushOutputTargetToDisplays() {
   // sound (Reverb on PS1, Echo on SNES), so it is refreshed on every target change and NOT only when the
   // ribbon happens to exist.
   applyEffectNamesToUi();
-  if (transport_ == nullptr) return;
   const akseq::config::MusicSystemDriver& driver = runningDriver();
+  if (roll_ != nullptr) {
+    const auto v = driver.akaoVersion;
+    const bool supportsChords =
+        v == akseq::config::AkaoVersion::V3_1 || v == akseq::config::AkaoVersion::V3_2 ||
+        v == akseq::config::AkaoVersion::SquarePs2 || v == akseq::config::AkaoVersion::ToseSntp ||
+        v == akseq::config::AkaoVersion::N64Mml || v == akseq::config::AkaoVersion::JAudio ||
+        v == akseq::config::AkaoVersion::NdsSdat || v == akseq::config::AkaoVersion::ImpulseTracker;
+    const bool supportsSlur =
+        !supportsChords && seq_.driver != akseq::codec::akao::SourceDriver::LufiaSnes;
+    roll_->setDriverCapabilities(supportsChords, supportsSlur, driver.legatoMode);
+  }
+  if (transport_ == nullptr) return;
   transport_->setChannelBudget(
       sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : driver.budget.channels);
   // THE SYSTEM-MODE BUTTONS FOLLOW THE SESSION'S HARDWARE (the user, 2026-10-22: the highlight

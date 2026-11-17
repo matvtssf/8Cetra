@@ -65,6 +65,10 @@ class PianoRollView : public QAbstractScrollArea {
   [[nodiscard]] PianoRollTool currentTool() const { return currentTool_; }
   void showToolPopup(const QPoint& globalPos);
   void setProgramLabels(const QStringList& labels);
+  void setDriverCapabilities(bool supportsChords, bool supportsSlur, bool supportsLegato);
+  void setAutoSlurEnabled(bool enabled);
+  [[nodiscard]] bool autoSlurEnabled() const { return autoSlurEnabled_; }
+  [[nodiscard]] bool driverSupportsChords() const { return polyphonicTrackMode_; }
 
   void setSequence(const akseq::codec::akao::Sequence* seq, const QString& title);
   void setTheme(const Theme& theme);
@@ -317,6 +321,7 @@ class PianoRollView : public QAbstractScrollArea {
   // Note extended over next note (slurring and tie)
   void noteLengthExtendedOverNext(int track, std::size_t eventIndex, int newDuration,
                                   std::size_t nextEventIndex);
+  void autoSlurChanged(bool enabled);
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
@@ -516,8 +521,22 @@ class PianoRollView : public QAbstractScrollArea {
   void updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers);
   [[nodiscard]] bool isSlurActiveAt(int track, std::int32_t tick) const;
   [[nodiscard]] bool isSlurActiveInSpan(int track, std::int32_t startTick, std::int32_t endTick) const;
+  [[nodiscard]] bool isLegatoActiveAt(int track, std::int32_t tick) const;
+  [[nodiscard]] bool allowSlurOverlapInSpan(int track, std::int32_t startTick, std::int32_t endTick) const;
+  [[nodiscard]] int maxTinySlurOverlapFor(const akseq::view::NoteRect& other) const;
+  [[nodiscard]] int clampMonoLength(int track, std::int32_t startTick, int requestedTicks,
+                                    std::size_t excludeEvent, bool ignoreSelected,
+                                    bool slurAllowed) const;
   void showInstrumentPopup(const QPoint& globalPos, int currentProgram);
   QStringList programLabels_;
+  bool polyphonicTrackMode_ = false;
+  bool driverSupportsSlur_ = true;
+  bool driverSupportsLegato_ = false;
+  bool autoSlurEnabled_ = false;
+  mutable QRect freeBadgeRect_;
+  mutable QRect slurBadgeRect_;
+  mutable QRect autoSlurBadgeRect_;
+  mutable QRect legatoBadgeRect_;
   // The sequence's own meter and ppqn, so a snap step falls back to something real when the sequence
   // declares no meter at all.
   int meterTicksPerBeat_ = 0;
