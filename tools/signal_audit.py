@@ -51,6 +51,11 @@ INTERNAL = {
     # is nothing to write; the pane renders the envelope the audio plays and its knobs are DISABLED so the
     # affordance matches the behaviour. Whoever builds envelope editing connects this.
     'fieldsChanged': 'envelope editing not implemented - knobs disabled, see envelope_pane.h',
+    # The piano roll's own Auto-Slur badge (2026-11-16, a99d83bb): the toggle is applied INSIDE the view -
+    # `setAutoSlurEnabled` feeds `allowSlurOverlapInSpan`, which is what lets the next note overlap by a slur - so
+    # the shipped behaviour does not depend on a consumer. Nothing in the shell reads it today; whoever persists
+    # the setting (it is per session, not saved) connects it rather than re-deriving the state by polling.
+    'autoSlurChanged': 'the piano roll applies the toggle itself (allowSlurOverlapInSpan); no shell consumer yet',
 }
 
 declared = {}

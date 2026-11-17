@@ -783,9 +783,17 @@ int main(int argc, char** argv) {
       std::printf("  P5 software-mixer SKIP: no fixture at %s\n", itFixture.string().c_str());
     }
   }
-  // ---- [P5] THE N64 ENGINE BEHIND play::Renderer (docs/189 189.18): a real SM64 import must run its OWN N64 renderer
-  // (native VADPCM-decoded material + the AL aux bus), with the declared-vs-running surface agreeing. Fixture-gated on
-  // AKSEQ_N64_DIR/Mario64N64, like --selftest-n64.
+  // ---- [P5] THE N64 ENGINE BEHIND play::Renderer (docs/189 189.18): a real SM64 import. TWO states, both asserted,
+  // because the shipped default and the engine are different product decisions:
+  //   * DEFAULT (commit b1d85cf1, docs/200 §200.16): the flag is false and a real import must show the NAMED PS1 SPU
+  //     fallback. The owner heard the engine's output regress on the 2026-11-15 package ("output is horribly
+  //     regressed, lots of echo ... this is scary") and it went back off; a surface that claimed the engine ran
+  //     would be the lie this gate exists to catch.
+  //   * FORCED (`AKSEQ_N64_ENGINE=1`, the A/B switch): the engine must actually run on a real import - native
+  //     material, the AL aux bus, no PS1 fallback - or the switch is dead and nobody would notice.
+  // The second state runs in a FRESH window: the load funnel caches per session, so re-opening in the same window
+  // would report the first load's engine. This gate used to assert ONLY the forced state, so it silently required
+  // the caller to export AKSEQ_N64_ENGINE=1 - it failed in a clean environment from b1d85cf1 until this fix.
   {
     std::string n64Root;
     char* n64Value = nullptr;
@@ -814,16 +822,36 @@ int main(int argc, char** argv) {
       const bool n64Opened = window.openN64FileForCheck(n64Rom, -1, &n64Error);
       check(n64Opened, "P5: a real N64 ROM opens through the shipped import path", n64Error.toStdString());
       if (n64Opened) {
-        const QString n64Report = window.n64EngineReportForCheck();
-        std::printf("  P5 n64 engine: %s\n", qPrintable(n64Report));
-        check(contains(n64Report, "declared=\"N64 RSP audio engine\"") &&
-                  contains(n64Report, "running=\"N64 RSP audio engine\"") &&
-                  contains(n64Report, "fallback=0") && contains(n64Report, "built=1") &&
-                  contains(n64Report, "active=1") && contains(n64Report, "engine N64 RSP audio engine") &&
-                  contains(n64Report, "AL aux bus") && !contains(n64Report, " 0 native sample(s)"),
-              "P5: a real N64 import plays on its OWN engine (native material, AL aux bus, no PS1 fallback)",
-              n64Report.toStdString());
+        const QString n64Default = window.n64EngineReportForCheck();
+        std::printf("  P5 n64 engine (shipped default): %s\n", qPrintable(n64Default));
+        check(contains(n64Default, "declared=\"N64 RSP audio engine\"") &&
+                  contains(n64Default, "running=\"PS1 SPU\"") && contains(n64Default, "fallback=1") &&
+                  contains(n64Default, "built=1") && contains(n64Default, "active=0"),
+              "P5: the shipped default for a real N64 import is the NAMED PS1 SPU fallback (docs/200 §200.16)",
+              n64Default.toStdString());
       }
+      // THE FORCED ENGINE, in its own window so the open is a real load.
+      qputenv("AKSEQ_N64_ENGINE", "1");
+      {
+        akseq::ui::MainWindow engineWindow;
+        engineWindow.setSuppressModals(true);
+        QString engineError;
+        const bool engineOpened = engineWindow.openN64FileForCheck(n64Rom, -1, &engineError);
+        check(engineOpened, "P5: the N64 ROM opens with the engine forced (AKSEQ_N64_ENGINE=1)",
+              engineError.toStdString());
+        if (engineOpened) {
+          const QString n64Report = engineWindow.n64EngineReportForCheck();
+          std::printf("  P5 n64 engine (forced): %s\n", qPrintable(n64Report));
+          check(contains(n64Report, "declared=\"N64 RSP audio engine\"") &&
+                    contains(n64Report, "running=\"N64 RSP audio engine\"") &&
+                    contains(n64Report, "fallback=0") && contains(n64Report, "built=1") &&
+                    contains(n64Report, "active=1") && contains(n64Report, "engine N64 RSP audio engine") &&
+                    contains(n64Report, "AL aux bus") && !contains(n64Report, " 0 native sample(s)"),
+                "P5: a real N64 import plays on its OWN engine when forced (native material, AL aux bus)",
+                n64Report.toStdString());
+        }
+      }
+      qunsetenv("AKSEQ_N64_ENGINE");
     } else {
       std::printf("  P5 N64 SKIP: no SM64 ROM under AKSEQ_N64_DIR/Mario64N64\n");
     }
