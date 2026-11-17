@@ -59,6 +59,13 @@ struct CommandLineOptions {
   // an extracted GameCube tree, plus the member index. Same shipping body the Open picker calls.
   QCommandLineOption gcSetOption{QStringLiteral("uninitialised")};
   QCommandLineOption gcSongOption{QStringLiteral("uninitialised")};
+  // THE CATALOGUE LISTING (2026-11-16): with --gc-set, print every song title with its 0-based index
+  // and exit, so a script can pick the `--gc-song` value (see command_line.cpp).
+  QCommandLineOption gcSongsOption{QStringLiteral("uninitialised")};
+  // THE MIDI/SF2 EXPORT WITHOUT A DIALOG (2026-11-16, the --export-psf seam's pattern): writes
+  // `<stem>.mid` + `<stem>.sf2` for whatever song is loaded, so what the export actually CONTAINS is
+  // checkable by a script.
+  QCommandLineOption exportMidSf2Option{QStringLiteral("uninitialised")};
   QCommandLineOption gcEngineReportOption{QStringLiteral("uninitialised")};
   // THE SAMPLE-AUDITION CHECK (2026-11-14, docs/194 §194.11 item 5): with --gc-set, audition one row of the
   // Samples tab through the shipping audition path (the same one the keyboard strip triggers) and report

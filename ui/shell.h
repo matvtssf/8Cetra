@@ -1208,6 +1208,16 @@ class MainWindow : public QMainWindow {
                                         std::uint64_t* bytes = nullptr);
   [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error);
   void onExportMidiSf2();
+  // THE SAME TWO WRITES WITHOUT A FILE DIALOG (the `--export-psf` seam's pattern): `--export-mid-sf2
+  // <stem>` calls this so a script — and the user's own verification — can read what the export actually
+  // CONTAINS rather than trusting the dialog path. Writes `<stem>.mid` + `<stem>.sf2` through the same
+  // model law `onExportMidiSf2` uses.
+  [[nodiscard]] bool exportMidiSf2ForCheck(const QString& stem, std::string* error);
+  // THE SF2 HALF of both export paths: the native PCM for hub-first (GC/Wii) sessions — no PSX
+  // intermediate — and the bank decode for everything else. See the definition beside
+  // `exportMidiSf2ForCheck`.
+  [[nodiscard]] bool writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
+                                  std::string* error);
   // The model the generic MIDI/SF2 export describes: the song's own bank + the SOURCE driver's names and
   // GM assignments, never the FF7 target catalogue (that stays with the mapping modal). See the
   // definition, next to `onExportMidiSf2`.
@@ -2123,6 +2133,22 @@ class MainWindow : public QMainWindow {
   QAction* selectAllAction_ = nullptr;
   QAction* selectNoneAction_ = nullptr;
   QAction* reverbAction_ = nullptr;
+  QMenu* recentMenu_ = nullptr;
+  QMenu* recentFileMenu_ = nullptr;
+  QMenu* recentFolderMenu_ = nullptr;
+  QMenu* recentSongMenu_ = nullptr;
+  std::vector<std::string> recentFiles_;
+  std::vector<std::string> recentFolders_;
+  std::vector<akseq::config::Settings::RecentSongEntry> recentSongs_;
+  bool suppressRecentRecording_ = false;
+  void recordRecentFile(const std::filesystem::path& path);
+  void recordRecentFolder(const std::filesystem::path& folder);
+  void recordRecentSong(const akseq::config::Settings::RecentSongEntry& entry);
+  void clearRecentHistory();
+  void rebuildRecentMenus();
+  void openFileByPath(const QString& chosen);
+  void openFolderByPath(const QString& chosen);
+  void openRecentSongEntry(const akseq::config::Settings::RecentSongEntry& entry);
   // The File menu's import/export items, held so `refreshEditActions` can re-evaluate them whenever the
   // song changes — an item that is enabled when it cannot work is worse than one that is disabled. QActions
   // rather than buttons because they live in a menu.

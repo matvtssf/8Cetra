@@ -31,6 +31,32 @@ bool exportSf2(const std::string& path,
                const codec::akao::Sequence* sequence,
                std::string* error = nullptr);
 
+// ONE ALREADY-DECODED PCM SAMPLE for exportSf2FromSamples. This is the central format's sample
+// description — name, PCM, loop, root key — with no console encoding in it: for a PS1 family the PCM
+// comes from decoding the game's own SPU blocks (their source format), for a GameCube/Wii family from
+// the hub's native ADPCM4 decode. The SF2 file itself is plain PCM either way.
+struct Sf2PcmSample {
+  std::string name;
+  std::vector<std::int16_t> pcm;
+  std::uint32_t loopStart = 0;   // in samples; end is exclusive
+  std::uint32_t loopEnd = 0;
+  bool loopRepeat = false;
+  int unityKey = 60;
+  int fineTuneCents = 0;
+  int sampleRate = 44100;        // written per sample: the SF2 honours it for pitch
+};
+
+// THE GENERIC EXPORT'S WRITER: PCM + the instrument model in, a complete SF2 out. Model rows carry
+// `program` (the document's own program space — for hub-first families that is the slot table) and
+// per-key regions whose `sample` indexes `samples`. Melodic rows become presets with one zone per
+// region; Drum rows become bank-128 kit presets with one zone per key region. No envelopes are emitted
+// yet: the SF2 defaults (instant attack, full sustain) match the transparent shape the hub-first
+// bake uses, and the hub's fitted ADSR lanes are a named follow-up.
+bool exportSf2FromSamples(const std::string& path,
+                          const std::vector<Sf2PcmSample>& samples,
+                          const config::InstrumentModel& model,
+                          std::string* error = nullptr);
+
 }  // namespace akseq::sf2
 
 #endif  // AKSEQ_SF2_SF2_EXPORT_H

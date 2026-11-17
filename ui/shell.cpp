@@ -25,6 +25,8 @@
 #include "io_dialogs.h"
 #include "midi_import_dialog.h"  // the MIDI import optimization modal, photographed by --shot-dialog midiimport
 #include "akseq/midi/midi_import.h"
+#include "akseq/midi/midi_io.h"  // exportMidi: the --export-mid-sf2 check seam writes the same file the dialog does
+#include "akseq/sf2/sf2_export.h"  // exportSf2FromSamples/exportSf2: the check seam's SF2 half
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "n64_preview.h"
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
@@ -8813,6 +8815,57 @@ akseq::config::InstrumentModel MainWindow::midiSf2ExportModel() const {
   return model;
 }
 
+bool MainWindow::exportMidiSf2ForCheck(const QString& stem, std::string* error) {
+  if (!hasSong()) {
+    if (error != nullptr) *error = "no song is loaded";
+    return false;
+  }
+  const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
+  // THE SAME TWO WRITES THE MENU ITEM MAKES, minus the file dialogs: the core's own serializers, the
+  // same model law (midiSf2ExportModel above), the same sequence and velocity table.
+  if (!akseq::midi::exportMidi(akseq::ui::songPathString(stem + QStringLiteral(".mid")), seq_,
+                               exportModel, velocities_.get(), error)) {
+    return false;
+  }
+  return writeSf2Half(stem + QStringLiteral(".sf2"), exportModel, error);
+}
+
+bool MainWindow::writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
+                              std::string* error) {
+  // HUB-FIRST FAMILIES EXPORT THE NATIVE PCM. The user's law, 2026-11-16: "the midi export should be its
+  // own format that is based on what the central format is doing" — an SF2 is plain PCM, and for a GC/Wii
+  // session the native decoded PCM is already in hand (nativeSamples_, aligned 0..N-1 with the model's
+  // sample rows). Re-encoding it into the PSX-shaped bank just to decode it again was a lossy round-trip
+  // and the source of the "why is PlayStation in this" confusion. PS1-family sessions keep the bank path:
+  // there the SPU-ADPCM decode IS reading the game's own source format.
+  if (!nativeSamples_.empty() && driverId_ == "gc") {
+    std::vector<akseq::sf2::Sf2PcmSample> pcmSamples;
+    pcmSamples.reserve(nativeSamples_.size());
+    for (const SampleViewPane::NativeSample& native : nativeSamples_) {
+      akseq::sf2::Sf2PcmSample out;
+      for (const config::Sample& row : model.samples) {
+        if (row.id == native.id) {
+          out.name = row.name;
+          break;
+        }
+      }
+      out.pcm = native.samples;
+      out.loopStart = static_cast<std::uint32_t>(native.loopStart);
+      out.loopEnd = static_cast<std::uint32_t>(native.loopEnd);
+      out.loopRepeat = native.loopRepeats;
+      out.unityKey = native.rootKey;
+      out.sampleRate = native.sampleRate;
+      pcmSamples.push_back(std::move(out));
+    }
+    return akseq::sf2::exportSf2FromSamples(akseq::ui::songPathString(path), pcmSamples, model, error);
+  }
+  if (playback_.bank() == nullptr) {
+    if (error != nullptr) *error = "this song carries no sample bank, so there is no SF2 half";
+    return false;
+  }
+  return akseq::sf2::exportSf2(akseq::ui::songPathString(path), *playback_.bank(), model, &seq_, error);
+}
+
 void MainWindow::onExportMidiSf2() {
   if (!hasSong()) return;
   const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
@@ -8830,18 +8883,18 @@ void MainWindow::onExportMidiSf2() {
     return;
   }
 
-  // Then the SoundFont, which needs the bank. A new song has none, and that is stated rather than failed.
-  if (playback_.bank() == nullptr) {
+  // Then the SoundFont, which needs samples: the native PCM for hub-first families, the bank for
+  // everything else (writeSf2Half). A song with neither has none, and that is stated rather than failed.
+  if (playback_.bank() == nullptr && (nativeSamples_.empty() || driverId_ != "gc")) {
     // `status.sf2.nobank` existed, in both locales, with the identical sentence this literal spelled out
     // (docs/21).
     statusBar()->showMessage(uiText("status.sf2.nobank"), 8000);
     return;
   }
-  QString sf2Error;
+  std::string sf2Error;
   reportIoResult(this, statusBar(),
-                 akseq::ui::exportSf2(this, *playback_.bank(), exportModel,
-                                      stem + QStringLiteral(".sf2"), &sf2Error, &seq_),
-                 sf2Error, uiText("io.sf2.export"));
+                 writeSf2Half(stem + QStringLiteral(".sf2"), exportModel, &sf2Error),
+                 QString::fromStdString(sf2Error), uiText("io.sf2.export"));
 }
 
 void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {

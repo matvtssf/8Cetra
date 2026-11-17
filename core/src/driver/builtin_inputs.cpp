@@ -111,6 +111,66 @@ config::InstrumentModel sourceInstrumentModelFromHub(const hub::HubScore& score,
   return model;
 }
 
+// THE GC DOCUMENT'S OWN PROGRAM SPACE IS ITS SLOT TABLE (2026-11-16). The user's law: "the midi export
+// should be its own format that is based on what the central format is doing." A BMS document addresses
+// instruments by the (bank, program) pairs its tracks select — published, in first-use order, as
+// `instrumentSlots`, and the display sequence's `0xA1` operands ARE those slot numbers (gc_import). The
+// model rows therefore carry `program = slot`, one row per slot, with the hub instrument's own key
+// regions and the hub's sample ids (which index the native PCM 0..N-1). The earlier hub-indexed rows
+// numbered programs by the SOURCE bank's own numbering, which no consumer of the document - the MIDI
+// writer, the SF2 writer, the track rows - could line up with the operands.
+config::InstrumentModel gcSlotInstrumentModelFromHub(
+    const hub::HubScore& score, const std::vector<codec::gc::GcInstrumentSlot>& slots) {
+  config::InstrumentModel model;
+  std::map<std::string, int> sampleIds;
+  for (const hub::HubSample& sample : score.samples) {
+    config::Sample row;
+    row.id = static_cast<int>(model.samples.size());
+    row.name = sample.name.empty() ? sample.id : sample.name;
+    row.source = "GC source sample";
+    row.unityKey = sample.rootKey;
+    sampleIds.emplace(sample.id, row.id);
+    model.samples.push_back(std::move(row));
+  }
+  const auto instrumentFor = [&score](int bankId, int program) -> const hub::HubInstrument* {
+    const std::string wanted =
+        "gc:" + std::to_string(bankId) + ":program" + std::to_string(program);
+    for (const hub::HubInstrument& instrument : score.instruments) {
+      if (instrument.id == wanted) return &instrument;
+    }
+    return nullptr;
+  };
+  model.instruments.reserve(slots.size());
+  for (std::size_t slot = 0; slot < slots.size(); ++slot) {
+    config::Instrument row;
+    row.program = static_cast<int>(slot);
+    row.name = "GC bank " + std::to_string(slots[slot].bankId) + " program " +
+               std::to_string(slots[slot].program);
+    row.source = "GC source instrument";
+    const hub::HubInstrument* source = instrumentFor(slots[slot].bankId, slots[slot].program);
+    row.kind = source != nullptr && source->kind == hub::HubInstrument::Kind::Drum
+                   ? config::InstrumentKind::Drum
+                   : config::InstrumentKind::Melodic;
+    if (source != nullptr) {
+      for (const hub::HubRegion& region : source->regions) {
+        const auto found = sampleIds.find(region.sample);
+        if (found == sampleIds.end()) continue;
+        config::InstrumentRegion mapped;
+        mapped.lowKey = region.lowKey;
+        mapped.highKey = region.highKey;
+        mapped.sample = found->second;
+        mapped.volume = static_cast<int>(std::lround(std::clamp(region.volume, 0.0, 1.0) * 127.0));
+        if (std::find(row.samples.begin(), row.samples.end(), mapped.sample) == row.samples.end()) {
+          row.samples.push_back(mapped.sample);
+        }
+        row.regions.push_back(mapped);
+      }
+    }
+    model.instruments.push_back(std::move(row));
+  }
+  return model;
+}
+
 // ---- FF7 (VERSION_1_0) -------------------------------------------------------------------------
 //
 // FF7 has no imported sample bank: its samples travel in the host image the PSF was flattened from,
@@ -771,33 +831,12 @@ class GcInputDriver final : public InputDriver {
         if (baked.ok()) {
           song.bank = std::move(baked.value.bank);
           for (const std::string& line : baked.value.report) song.report.push_back(line);
-          // SLOT -> BAKED PROGRAM: the display model already carries the slot number in each 0xA1 event.
-          std::size_t rewritten = 0;
-          std::size_t silentSlots = 0;
-          for (auto& track : song.sequence.tracks) {
-            for (auto& event : track.events) {
-              if (event.opcode != 0xA1) continue;
-              const int slot = event.operand;
-              if (slot >= 0 && static_cast<std::size_t>(slot) < song.bank.programMap.size() &&
-                  song.bank.programMap[static_cast<std::size_t>(slot)] >= 0) {
-                event.operand = song.bank.programMap[static_cast<std::size_t>(slot)];
-                event.raw[0] = static_cast<std::uint8_t>(std::clamp(event.operand, 0, 255));
-                ++rewritten;
-              } else {
-                event.operand = 0;
-                event.raw[0] = 0;
-                ++silentSlots;
-              }
-            }
-          }
-          if (silentSlots != 0) {
-            song.report.push_back(std::to_string(silentSlots) +
-                                  " instrument slot(s) had no baked row and play the default articulation");
-          }
-          if (rewritten != 0) {
-            song.report.push_back(std::to_string(rewritten) +
-                                  " ProgramChange event(s) rewritten from instrument slots to baked programs");
-          }
+          // THE DOCUMENT KEEPS ITS SLOT NUMBERS (2026-11-16). The rewrite that turned each 0xA1 operand
+          // into a baked articulation index contaminated the central format — the MIDI/SF2 writers and
+          // the track rows read the document, and they must not describe a PSX bake's internal numbering
+          // (the user: "the midi export should be its own format that is based on what the central format
+          // is doing"). The PS1 fallback player resolves slot operands itself:
+          // `articulationForProgram(slot)` reads this same programMap, which is what the mapping is FOR.
         } else {
           song.report.push_back("PS1 fallback bake refused: " + baked.error.detail);
         }
@@ -811,7 +850,7 @@ class GcInputDriver final : public InputDriver {
     song.hubScore = std::move(imported.value.score);
     song.hubReport = imported.value.report;
     song.hubProjectionProvided = true;
-    song.instrumentModel = sourceInstrumentModelFromHub(song.hubScore, "GC");
+    song.instrumentModel = gcSlotInstrumentModelFromHub(song.hubScore, imported.value.instrumentSlots);
     return {.value = std::move(song), .error = {}};
   }
 };

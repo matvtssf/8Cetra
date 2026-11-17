@@ -175,6 +175,7 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   std::size_t mappedSlots = 0;
   std::size_t multiRegion = 0;
   std::size_t percussionSkipped = 0;
+  std::size_t drumKeysMapped = 0;
   std::size_t wavesMissing = 0;
   std::size_t resampled = 0;
   std::size_t looped = 0;
@@ -207,7 +208,99 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
       continue;
     }
     if (instrument->percussion) {
-      ++percussionSkipped;
+      // THE DRUM KEYS ARE THE INSTRUMENT (gc_audio_archive.h): a v2 percussion slot answers one wave per
+      // key, and the old skip turned every kit into silent placeholder rows — the user's TP shop04 export
+      // had a silent drum track and two 28-sample placeholder rows where its kit pieces should be. Bake
+      // each key's wave as its own articulation, published the way the N64 and CT banks publish kits:
+      // programMap[kPercussionProgramBase + key], with the row carrying percussionIndex/pan. The slot
+      // itself resolves to the first key's articulation so the display row and the SF2's kit zone name a
+      // real wave instead of the placeholder.
+      bool firstKeyMapped = false;
+      for (const GcPercussionKey& drumKey : instrument->drumKeys) {
+        if (drumKey.key < 0) continue;
+        const GcWave* wave = resolveWave(archive, source->waveBankId, drumKey.waveId);
+        if (wave == nullptr) {
+          ++wavesMissing;
+          continue;
+        }
+        std::span<const std::uint8_t> archiveBytes;
+        const auto cached = archiveCache.find(wave->archive);
+        if (cached != archiveCache.end()) {
+          archiveBytes = cached->second;
+        } else {
+          archiveBytes = loadArchive(wave->archive);
+          archiveCache.emplace(wave->archive, archiveBytes);
+        }
+        if (archiveBytes.empty()) {
+          ++wavesMissing;
+          continue;
+        }
+        auto pcmResult = decodeWave(*wave, archiveBytes);
+        if (!pcmResult.ok()) {
+          out.report.push_back("drum sample for key " + std::to_string(drumKey.key) + " of slot " +
+                               std::to_string(slot) + " was not mapped: " + pcmResult.error.detail);
+          continue;
+        }
+        std::vector<std::int16_t> pcm = std::move(pcmResult.value);
+        std::int64_t loopStart =
+            wave->loops ? static_cast<std::int64_t>(std::min(wave->loopStart, wave->sampleCount)) : -1;
+        if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
+        const bool loopedSample = loopStart >= 0;
+        if (loopedSample) ++looped;
+        if (options.targetRate > 0.0 && wave->sampleRate > 0.0F &&
+            std::abs(static_cast<double>(wave->sampleRate) - options.targetRate) > 0.5) {
+          const double ratio = options.targetRate / static_cast<double>(wave->sampleRate);
+          const std::int64_t resampledLoop =
+              loopedSample ? static_cast<std::int64_t>(static_cast<double>(loopStart) * ratio) : -1;
+          pcm = play::resamplePcm(pcm, static_cast<double>(wave->sampleRate), options.targetRate, resampledLoop,
+                                  loopedSample);
+          loopStart = resampledLoop;
+          ++resampled;
+        }
+        const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
+        if (stream.blocks.empty()) continue;
+        play::AkaoArticulation articulation;
+        articulation.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+        articulation.spuLoop = stream.looped
+                                   ? articulation.spuStart + static_cast<std::uint32_t>(stream.loopBlock * 16)
+                                   : articulation.spuStart;
+        articulation.adsrFields = kTransparentAdsr;
+        articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
+        articulation.unityKey = static_cast<int>(wave->baseKey);
+        articulation.drumUnityKey = articulation.unityKey;
+        articulation.fineTuneCents = 0;
+        articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+        articulation.percussionIndex = static_cast<std::int16_t>(drumKey.key);
+        // The Pmap pan is normalised to -1..1 with 64 at centre in the hub (gc_audio_archive.h); the row
+        // carries the driver-shadow spelling the Player reads (0..127, as the N64 bank writes it).
+        articulation.percussionPan = static_cast<std::int16_t>(
+            std::clamp(static_cast<int>(std::lround((drumKey.pan + 1.0) * 0.5 * 127.0)), 0, 127));
+        out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
+        const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
+        out.bank.articulations.push_back(articulation);
+        // THE HUB'S OWN SAMPLE SPELLING (`archive#waveId`): the SF2 kit zones resolve a drum record's
+        // sample to its articulation by this name, because the hub names its samples the same way.
+        out.bank.articulationNames.push_back(wave->archive + "#" + std::to_string(wave->waveId));
+        if (drumKey.key < 64) {
+          // The percussion program region is 64..127 (kPercussionProgramBase + key, 64 keys); a JAudio
+          // Perc table can key beyond that, and those keys are still baked for the SF2 - they just have
+          // no Player program.
+          const std::size_t percussionProgram =
+              static_cast<std::size_t>(play::AkaoBank::kPercussionProgramBase) +
+              static_cast<std::size_t>(drumKey.key);
+          if (programMap.size() <= percussionProgram) programMap.resize(percussionProgram + 1, -1);
+          programMap[percussionProgram] = articulationIndex;
+        }
+        ++drumKeysMapped;
+        if (!firstKeyMapped) {
+          if (programMap.size() <= slot) programMap.resize(slot + 1, -1);
+          programMap[slot] = articulationIndex;
+          banksUsed.insert(request.bankId);
+          ++mappedSlots;
+          firstKeyMapped = true;
+        }
+      }
+      if (!firstKeyMapped) ++percussionSkipped;
       continue;
     }
     if (instrument->keyRegions.empty()) {
@@ -337,10 +430,16 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                          " instrument(s) have more than one key/velocity region; only the first region is "
                          "projected in this increment");
   }
+  if (drumKeysMapped != 0) {
+    out.report.push_back(std::to_string(drumKeysMapped) +
+                         " percussion key(s) baked as their own articulation(s) at program " +
+                         std::to_string(play::AkaoBank::kPercussionProgramBase) +
+                         "+key — the kit rows the SF2 drum bank and the MIDI channel-10 export name");
+  }
   if (percussionSkipped != 0) {
     out.report.push_back(std::to_string(percussionSkipped) +
-                         " percussion slot(s) have no PS1 fallback articulation (the GC DSP engine plays "
-                         "their Perc/Pmap drum keys; this line is about the fallback bank only)");
+                         " percussion slot(s) kept the silent fallback (an empty key map or no resolvable "
+                         "wave; the GC DSP engine plays their Perc/Pmap drum keys regardless)");
   }
   if (wavesMissing != 0) {
     out.report.push_back(std::to_string(wavesMissing) +

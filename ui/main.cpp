@@ -407,6 +407,16 @@ int main(int argc, char** argv) {
     std::printf("gc-set: %s -> driver gc, song %d of %zu\n",
                 parser.value(opts.gcSetOption).toUtf8().constData(), window.gcActiveSongIndex(),
                 window.gcSongTitles().size());
+    // THE CATALOGUE LISTING (see command_line.cpp): `N title` per line, then stop - a script picks the
+    // `--gc-song` value from this list and reruns without it.
+    if (parser.isSet(opts.gcSongsOption)) {
+      int listed = 0;
+      for (const std::string& title : window.gcSongTitles()) {
+        std::printf("%d %s\n", listed++, title.c_str());
+      }
+      std::fflush(stdout);
+      return 0;
+    }
     for (const std::string& line : window.gcImportReport()) std::printf("%s\n", line.c_str());
     if (parser.isSet(opts.gcEngineReportOption)) {
       std::printf("%s\n", window.gcEngineReportForCheck().toUtf8().constData());
@@ -1324,6 +1334,22 @@ int main(int argc, char** argv) {
       }
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE MIDI/SF2 EXPORT WITHOUT A DIALOG (2026-11-16, the --export-psf seam's pattern): after ANY load
+  // path has run, `--export-mid-sf2 <stem>` writes the pair and reports, so a script can parse the files
+  // the same way the user's DAW will read them. The timer gives the load flags (gc-set/psf/spc/rom) the
+  // same synchronous-before-loop ordering the psf export above relies on.
+  if (parser.isSet(opts.exportMidSf2Option)) {
+    const QString stem = parser.value(opts.exportMidSf2Option);
+    QTimer::singleShot(900, &window, [&window, &app, stem, &quitCleanly]() {
+      std::string exportError;
+      const bool wrote = window.exportMidiSf2ForCheck(stem, &exportError);
+      std::printf("export-mid-sf2: %s%s\n", wrote ? "wrote the pair" : "FAILED",
+                  exportError.empty() ? "" : (" - " + exportError).c_str());
+      std::fflush(stdout);
+      quitCleanly(wrote ? 0 : 1);
     });
   }
 

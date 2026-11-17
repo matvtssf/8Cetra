@@ -378,8 +378,18 @@ bool exportMidi(const std::string& path,
         }
         pitchBendDirty = false;
 
-        const int rawKey = drum ? model.drumNoteForProgram(activeDrumProgram)
-                                : (e.key + transposeSemis);
+        // A KIT ROW WITH ITS OWN KEY MAP KEEPS THE NOTE'S KEY. Hub-first families (GC/Wii JAudio) project
+        // each drum key as a one-key region on the kit row, and the sequence's notes carry those keys;
+        // collapsing them through `drumNoteForProgram` sent every hit to the fallback note (39) and the
+        // SF2's kit zones never answered. Rows without regions (one articulation per piece) keep the
+        // row's own note.
+        const config::Instrument* drumRow = drum && activeDrumProgram >= 0
+                                                ? model.instrumentForProgram(activeDrumProgram)
+                                                : nullptr;
+        const int rawKey = drumRow != nullptr && !drumRow->regions.empty()
+                               ? std::clamp(e.key + transposeSemis, 0, 127)
+                               : (drum ? model.drumNoteForProgram(activeDrumProgram)
+                                       : (e.key + transposeSemis));
         const std::uint8_t midiKey = static_cast<std::uint8_t>(std::clamp(rawKey, 0, 127));
 
         const bool slurred = slurActive && prevNoteEndTick >= e.tick;

@@ -87,6 +87,22 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "than one, else the first)."),
       QStringLiteral("N"));
   parser.addOption(opts.gcSongOption);
+  // THE CATALOGUE LISTING (2026-11-16): `--gc-song` needs an index, and nothing printed the catalogue a
+  // script is choosing from - the user's "can you try shop4" question starts with finding shop4's index.
+  // With --gc-set and --gc-songs, the set is loaded and every title prints with its 0-based index, then
+  // the run ends before the window spins up.
+  opts.gcSongsOption = QCommandLineOption(
+      QStringLiteral("gc-songs"),
+      QStringLiteral("With --gc-set, print the set's song catalogue (one title per line, `N title`) and exit."));
+  parser.addOption(opts.gcSongsOption);
+  // THE MIDI/SF2 EXPORT WITHOUT A DIALOG (the --export-psf seam's pattern, command_line.h): with whatever
+  // song is loaded, write `<stem>.mid` + `<stem>.sf2` through the same body the menu item drives.
+  opts.exportMidSf2Option = QCommandLineOption(
+      QStringLiteral("export-mid-sf2"),
+      QStringLiteral("With a loaded song, write the MIDI + SoundFont export pair to the given stem (no "
+                     "extension) and exit."),
+      QStringLiteral("stem"));
+  parser.addOption(opts.exportMidSf2Option);
 
   // THE GC DSP ENGINE REPORT (2026-11-14): the same declared-vs-running facts the other engine seams print, so a
   // headless check can read which engine actually runs a `--gc-set` session.
