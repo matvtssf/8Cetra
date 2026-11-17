@@ -87,6 +87,12 @@ bend is scaled by it. The default is 12 semitones; the modal offers 1..96. A sli
 range is clamped and counted, or retriggered (slurs), never silently dropped. A drum note is not bent: the key
 is the piece.
 
+When a song has more than fifteen melodic parts, the extra tracks share a channel (FF8's 26 tracks do). A shared
+channel's program, bend and controllers are interleaved by the player, so the writer restates the patch before
+every note on a shared channel and the bend at every note start; measured on FF8 102 Balamb Garden: 958 notes,
+891 program changes, and the note/key/velocity multisets still equal the hub's, with every program resolving to
+a preset.
+
 **Vibrato, both options.** *Modulation* (default): at the lane's tick CC1 is 0, then ramps to the lane's depth
 across `delayTicks` — the sequence's delay fades the depth in — and the SF2 carries the lane's rate in Hz
 (`freqModLFO`). A General MIDI synth's modulation ceiling is about 50 cents, so CC1 is scaled by

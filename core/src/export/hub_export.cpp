@@ -579,6 +579,11 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
   std::size_t controlEvents = 0;
   std::size_t bendEmitted = 0;
   std::set<int> bendRangeChannels;
+  // THE PATCH EACH CHANNEL IS CURRENTLY ON, ACROSS TRACKS. A channel can be shared (more than fifteen melodic
+  // parts), and then a program change from one track is in force for the next note of another - so the state is
+  // the CHANNEL's, not the track's.
+  std::array<int, 16> channelPatch{};
+  channelPatch.fill(-1);
 
   for (std::size_t t = 0; t < numTracks; ++t) {
     std::vector<MidiEvent> events;
@@ -635,8 +640,6 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
     };
 
     // ---- programs ---------------------------------------------------------------------------
-    std::array<int, 16> channelPatch{};
-    channelPatch.fill(-1);
     if (t < plan.programs.size()) {
       for (const HubExportProgramPoint& point : plan.programs[t]) {
         if (point.variant < 0 || static_cast<std::size_t>(point.variant) >= plan.variants.size()) continue;
@@ -681,6 +684,13 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
                            ? clampInt(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127)
                            : 100;
         if (!drum) ensureBendRange(channel);
+        // A SHARED CHANNEL'S PATCH IS CHANNEL STATE, and the tracks sharing it interleave in the player, so the
+        // only safe reading is to state the patch at EVERY note of a shared channel. It is redundant on a real
+        // channel, and it is what makes a shared part play its own instrument.
+        if (!drum && variant != nullptr && shared) {
+          addProgram(events, note.startTick, channel, variant->patch);
+          channelPatch[channel] = variant->patch;
+        }
 
         // A SLUR IS A PITCH MOVE ON THE NOTE THAT IS STILL SOUNDING, not a new attack: extend the open note and
         // bend to the new pitch. Falling outside the wheel's range is the one case that has to retrigger, and it
