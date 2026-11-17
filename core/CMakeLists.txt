@@ -133,6 +133,9 @@ set(AKSEQ_CORE_SOURCES
   # importer can write one length-carrying 0xA4 instead of a chain of instant steps. Shared by analysis and
   # conversion, like the modulation detector.
   src/midi/midi_pitch.cpp
+  # THE HUB-NATIVE MIDI/SF2 EXPORT (export/hub_export.h, docs/205): the one plan both writers read, built from
+  # the central hub document rather than from a per-driver bake, and the MIDI writer itself.
+  src/export/hub_export.cpp
   src/sf2/sf2_export.cpp
   # SOUNDFONT IMPORT AS A SOUND LIBRARY (docs/153 §153.7): the RIFF/sfbk reader and the editable
   # InstrumentModel build. PCM is kept as 16-bit mono; the report names every approximation.

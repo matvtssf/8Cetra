@@ -268,6 +268,13 @@ target_compile_definitions(test_midi_sf2 PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOU
 target_compile_options(test_midi_sf2 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME test_midi_sf2 COMMAND test_midi_sf2)
 
+# THE HUB-NATIVE MIDI/SF2 EXPORT (docs/205): the plan both writers read, the kit-at-unity law, the program/preset
+# agreement, and the options (modulation vs pitch wheel, slurs, slides, velocity, expression, baked ADSR).
+add_executable(hub_export hub_export.cpp)
+target_link_libraries(hub_export PRIVATE akseq_core)
+target_compile_options(hub_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_export COMMAND hub_export)
+
 # The target-aware MIDI import pipeline (docs/143).
 # COORD: appended by glm-5.3-flash:midi-import alongside the Impulse Tracker round's edits to
 # this file; this block only adds its own target.

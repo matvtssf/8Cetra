@@ -66,6 +66,10 @@ struct CommandLineOptions {
   // `<stem>.mid` + `<stem>.sf2` for whatever song is loaded, so what the export actually CONTAINS is
   // checkable by a script.
   QCommandLineOption exportMidSf2Option{QStringLiteral("uninitialised")};
+  // THE CENTRAL FORMAT, DUMPED (2026-11-16). The MIDI/SF2 export reads the session's hub document, so a check
+  // that says the files are right has to be able to read the same hub: this writes it as HUB0 JSON, the exact
+  // payload a `.8ct` project stores. A file the export cannot be compared against is a file nobody verified.
+  QCommandLineOption exportHubOption{QStringLiteral("uninitialised")};
   QCommandLineOption gcEngineReportOption{QStringLiteral("uninitialised")};
   // THE SAMPLE-AUDITION CHECK (2026-11-14, docs/194 §194.11 item 5): with --gc-set, audition one row of the
   // Samples tab through the shipping audition path (the same one the keyboard strip triggers) and report

@@ -898,6 +898,17 @@ bool chooseSf2SavePath(QWidget* parent, const QString& suggestedName, QString& p
   return true;
 }
 
+bool chooseMidiSavePath(QWidget* parent, const QString& suggestedName, QString& path) {
+  QString name = suggestedName.trimmed();
+  if (name.isEmpty()) name = QStringLiteral("song.mid");
+  const QString filter = fileFilter(locText("io.filter.midi"), QStringLiteral("*.mid"));
+  if (!chooseSaveFile(parent, locText("io.title.exportMidi"), filter, QStringLiteral("mid"), name, path)) {
+    return false;
+  }
+  path = withExtension(path, QStringLiteral("mid"));
+  return true;
+}
+
 bool exportSf2(QWidget* parent, const akseq::play::AkaoBank& bank,
                const akseq::config::InstrumentModel& model, const QString& suggestedName,
                QString* error, const akseq::codec::akao::Sequence* sequence) {

@@ -61,6 +61,7 @@
 #include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
 #include "akseq/config/settings.h"
 #include "akseq/sf2/sf2_import.h"  // the SF2 sound library the MIDI import can patch-match against
+#include "akseq/export/hub_export.h"  // the hub-native MIDI/SF2 pair (docs/205)
 #include "akseq/edit/undo.h"
 #include "akseq/edit/song_edit.h"  // `ImageRewrite`: how a replaced bank reaches the exported file
 #include "akseq/loc/loc.h"  // akseq::loc::Locale — the run-time language switch's parameter type
@@ -617,6 +618,9 @@ class MainWindow : public QMainWindow {
   // The MCP fields are the SESSION's: `mcpActive_` is whether the seam was asked to run, and
   // `mcpStatus_` is the server's own answer, which is what the pane displays.
   akseq::audio::AudioOutputDesc audioSettings_;
+  // THE MIDI/SF2 EXPORT'S PERSISTED OPTIONS (docs/205): loaded with the rest of the preferences and written back
+  // with them, so the modal opens on the user's own last choice rather than a built-in default.
+  akseq::exporter::MidiSf2ExportOptions midiSf2Options_;
   std::string midiInputName_;
   std::string midiOutputName_;
   bool mcpActive_ = false;
@@ -1208,11 +1212,28 @@ class MainWindow : public QMainWindow {
                                         std::uint64_t* bytes = nullptr);
   [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error);
   void onExportMidiSf2();
+  // THE HUB-NATIVE PAIR (docs/205). `exportMidiSf2Pair` writes `<stem>.mid` and, when asked, `<stem>.sf2` from
+  // the session's central hub document (falling back to the legacy sequence/model path only when the source
+  // family has no hub projection at all, and saying so in the report). `onExportMidiSf2WithOptions` is the same
+  // body the Export modal's MID/SF2 tab runs, save pickers included.
+  [[nodiscard]] bool exportMidiSf2Pair(const QString& midiPath, const QString& sf2Path, bool includeSf2,
+                                       const akseq::exporter::MidiSf2ExportOptions& options,
+                                       std::vector<std::string>* report, std::string* error);
+  void onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2ExportOptions& options, bool includeSf2);
+  // The session's stored preference as the exporter's option struct (settings.h's `midiSf2*` keys).
+  [[nodiscard]] akseq::exporter::MidiSf2ExportOptions midiSf2ExportOptions() const;
+  // THE PCM the hub's own samples decode to: the native GC/Wii material by index, or the bank row each hub
+  // sample names. Rows are identified by `HubSample::id`, so the SF2 writer can never serve a zone a neighbour's
+  // audio. `report` names whatever could not be decoded.
+  [[nodiscard]] std::vector<akseq::sf2::Sf2PcmSample> hubPcmSamples(std::vector<std::string>* report);
   // THE SAME TWO WRITES WITHOUT A FILE DIALOG (the `--export-psf` seam's pattern): `--export-mid-sf2
   // <stem>` calls this so a script — and the user's own verification — can read what the export actually
-  // CONTAINS rather than trusting the dialog path. Writes `<stem>.mid` + `<stem>.sf2` through the same
-  // model law `onExportMidiSf2` uses.
-  [[nodiscard]] bool exportMidiSf2ForCheck(const QString& stem, std::string* error);
+  // CONTAINS rather than trusting the dialog path. Writes `<stem>.mid` + `<stem>.sf2` from the hub.
+  [[nodiscard]] bool exportMidiSf2ForCheck(const QString& stem, std::vector<std::string>* report,
+                                           std::string* error);
+  // THE HUB HALF OF THE SAME SEAM: write the session's adopted central document as HUB0 JSON. The MIDI/SF2
+  // export is supposed to describe this document, so a verification script has to be able to read it.
+  [[nodiscard]] bool exportHubForCheck(const QString& path, std::string* error);
   // THE SF2 HALF of both export paths: the native PCM for hub-first (GC/Wii) sessions — no PSX
   // intermediate — and the bank decode for everything else. See the definition beside
   // `exportMidiSf2ForCheck`.

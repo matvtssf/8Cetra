@@ -257,6 +257,13 @@ void clampSettings(Settings& settings) noexcept {
   // The reverb wet level. 0 is legitimate - it silences the effect entirely, which is how someone
   // checks that what they are hearing really is the reverb - so the low bound is 0 rather than 1.
   settings.reverbWet = std::clamp(settings.reverbWet, 0, 400);
+  // THE MIDI/SF2 PITCH-WHEEL RANGE (docs/205): written as RPN 0 and used to scale every bend, so a value of 0
+  // would make every bend a division by zero and a value above 96 is outside what RPN 0's two data bytes state
+  // usefully. The range is the one control on the modal a user could type anything into.
+  if (!(settings.midiSf2BendRange >= 1.0) || !(settings.midiSf2BendRange <= 96.0)) {
+    settings.midiSf2BendRange = std::clamp(settings.midiSf2BendRange, 1.0, 96.0);
+    if (!(settings.midiSf2BendRange >= 1.0)) settings.midiSf2BendRange = 12.0;
+  }
 
   // ---- the audio output ------------------------------------------------------------------------
   //
@@ -471,6 +478,24 @@ Settings parseSettings(std::string_view text) {
           settings.midiInput = value;
         } else if (key == "midiOutput") {
           settings.midiOutput = value;
+        } else if (key == "midiSf2Vibrato") {
+          settings.midiSf2Vibrato = value == "pitch_wheel" ? "pitch_wheel" : "modulation";
+        } else if (key == "midiSf2BendRange") {
+          ok = parseDouble(value, settings.midiSf2BendRange);
+        } else if (key == "midiSf2SlursToWheel") {
+          ok = parseBool(value, settings.midiSf2SlursToWheel);
+        } else if (key == "midiSf2SlidesToWheel") {
+          ok = parseBool(value, settings.midiSf2SlidesToWheel);
+        } else if (key == "midiSf2Envelopes") {
+          ok = parseBool(value, settings.midiSf2Envelopes);
+        } else if (key == "midiSf2Velocity") {
+          ok = parseBool(value, settings.midiSf2Velocity);
+        } else if (key == "midiSf2VolumeSlides") {
+          ok = parseBool(value, settings.midiSf2VolumeSlides);
+        } else if (key == "midiSf2GmEffects") {
+          ok = parseBool(value, settings.midiSf2GmEffects);
+        } else if (key == "midiSf2LoopMarkers") {
+          ok = parseBool(value, settings.midiSf2LoopMarkers);
         } else if (key == "mcpActive") {
           ok = parseBool(value, settings.mcpActive);
         } else if (key == "mcpPort") {
@@ -583,6 +608,19 @@ std::string formatSettings(const Settings& settings) {
   appendStr(out, "audioQuality", value.audioQuality);
   appendStr(out, "midiInput", value.midiInput);
   appendStr(out, "midiOutput", value.midiOutput);
+
+  out += "#\n# The MIDI/SF2 export (docs/205). `midiSf2Vibrato` is `modulation` (CC1 depth ramp, the LFO\n";
+  out += "# rate baked into the SF2 in Hz) or `pitch_wheel` (the LFO sampled into bend events).\n";
+  out += "# `midiSf2BendRange` is the pitch-wheel range in semitones (1..96), sent as RPN 0.\n";
+  appendStr(out, "midiSf2Vibrato", value.midiSf2Vibrato);
+  appendDouble(out, "midiSf2BendRange", value.midiSf2BendRange);
+  appendBool(out, "midiSf2SlursToWheel", value.midiSf2SlursToWheel);
+  appendBool(out, "midiSf2SlidesToWheel", value.midiSf2SlidesToWheel);
+  appendBool(out, "midiSf2Envelopes", value.midiSf2Envelopes);
+  appendBool(out, "midiSf2Velocity", value.midiSf2Velocity);
+  appendBool(out, "midiSf2VolumeSlides", value.midiSf2VolumeSlides);
+  appendBool(out, "midiSf2GmEffects", value.midiSf2GmEffects);
+  appendBool(out, "midiSf2LoopMarkers", value.midiSf2LoopMarkers);
 
   out += "#\n# The MCP debug seam. `mcpActive` starts the server at launch; it binds 127.0.0.1 only.\n";
   appendBool(out, "mcpActive", value.mcpActive);

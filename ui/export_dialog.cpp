@@ -11,9 +11,11 @@
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -245,9 +247,124 @@ double ExportDialog::defaultFadeFor(double lengthSeconds) {
   return std::floor(std::min(4.0, std::max(0.0, eighth)) * 10.0 + 0.5) / 10.0;
 }
 
+// =================================================================================================
+// THE MID/SF2 ADVANCED OPTIONS POPUP (docs/205). Eight controls, no scroll area, one summary line.
+// =================================================================================================
+MidiSf2OptionsDialog::MidiSf2OptionsDialog(const Theme& theme,
+                                           const akseq::exporter::MidiSf2ExportOptions& current,
+                                           QWidget* parent)
+    : QDialog(parent), theme_(theme) {
+  setWindowTitle(text(kTitleKey));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setModal(true);
+  setMinimumWidth(560);
+  setStyleSheet(theme.dialogStyleSheet());
+
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 18, 18, 18);
+  column->setSpacing(12);
+
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogHeaderStrip"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
+  auto* titleLabel = new QLabel(text(kTitleKey), headerFrame);
+  titleLabel->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(titleLabel);
+  titleRow->addStretch(1);
+  titleRow->addWidget(makeModalCloseButton(this));
+  headerLayout->addLayout(titleRow);
+  auto* hint = new QLabel(text(kHintKey), headerFrame);
+  hint->setWordWrap(true);
+  hint->setObjectName(QStringLiteral("openCardDesc"));
+  headerLayout->addWidget(hint);
+  column->addWidget(headerFrame);
+
+  auto* card = new QFrame(this);
+  card->setObjectName(QStringLiteral("dialogCard"));
+  auto* grid = new QGridLayout(card);
+  grid->setContentsMargins(16, 14, 16, 14);
+  grid->setHorizontalSpacing(12);
+  grid->setVerticalSpacing(8);
+  grid->setColumnStretch(1, 1);
+
+  vibrato_ = new QComboBox(card);
+  vibrato_->setObjectName(QStringLiteral("exportMidiVibrato"));
+  vibrato_->addItem(text(kModulationKey), static_cast<int>(akseq::exporter::VibratoBake::Modulation));
+  vibrato_->addItem(text(kWheelKey), static_cast<int>(akseq::exporter::VibratoBake::PitchWheel));
+  vibrato_->setCurrentIndex(current.vibrato == akseq::exporter::VibratoBake::PitchWheel ? 1 : 0);
+  grid->addWidget(new QLabel(text(kVibratoKey), card), 0, 0);
+  grid->addWidget(vibrato_, 0, 1);
+
+  bendRange_ = new QDoubleSpinBox(card);
+  bendRange_->setObjectName(QStringLiteral("exportMidiBendRange"));
+  bendRange_->setRange(1.0, 96.0);
+  bendRange_->setDecimals(0);
+  bendRange_->setValue(std::clamp(current.pitchBendRangeSemitones, 1.0, 96.0));
+  bendRange_->setSuffix(QStringLiteral(" ") + text(kBendRangeSuffixKey));
+  grid->addWidget(new QLabel(text(kBendRangeKey), card), 1, 0);
+  grid->addWidget(bendRange_, 1, 1);
+
+  const auto addCheck = [&](int row, const char* key, bool checked) {
+    auto* box = new QCheckBox(text(key), card);
+    box->setChecked(checked);
+    grid->addWidget(box, row, 0, 1, 2);
+    return box;
+  };
+  slurs_ = addCheck(2, kSlursKey, current.slursToPitchWheel);
+  slides_ = addCheck(3, kSlidesKey, current.bakePitchSlides);
+  envelopes_ = addCheck(4, kEnvelopesKey, current.envelopesIntoSf2);
+  velocity_ = addCheck(5, kVelocityKey, current.translateVelocity);
+  volumeSlides_ = addCheck(6, kVolumeSlidesKey, current.volumeSlidesToExpression);
+  gmEffects_ = addCheck(7, kGmEffectsKey, current.effectsToGmCc);
+  loopMarkers_ = addCheck(8, kLoopMarkersKey, current.loopMarkers);
+  column->addWidget(card);
+
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  buttons->button(QDialogButtonBox::Ok)->setText(text("dialog.ok"));
+  buttons->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("primaryButton"));
+  buttons->button(QDialogButtonBox::Ok)->setDefault(true);
+  buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
+  connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  column->addWidget(buttons);
+}
+
+akseq::exporter::MidiSf2ExportOptions MidiSf2OptionsDialog::options() const {
+  akseq::exporter::MidiSf2ExportOptions out;
+  out.vibrato = vibrato_ != nullptr && vibrato_->currentIndex() == 1
+                    ? akseq::exporter::VibratoBake::PitchWheel
+                    : akseq::exporter::VibratoBake::Modulation;
+  if (bendRange_ != nullptr) out.pitchBendRangeSemitones = bendRange_->value();
+  out.slursToPitchWheel = slurs_ != nullptr && slurs_->isChecked();
+  out.bakePitchSlides = slides_ != nullptr && slides_->isChecked();
+  out.envelopesIntoSf2 = envelopes_ != nullptr && envelopes_->isChecked();
+  out.translateVelocity = velocity_ != nullptr && velocity_->isChecked();
+  out.volumeSlidesToExpression = volumeSlides_ != nullptr && volumeSlides_->isChecked();
+  out.effectsToGmCc = gmEffects_ != nullptr && gmEffects_->isChecked();
+  out.loopMarkers = loopMarkers_ != nullptr && loopMarkers_->isChecked();
+  return out;
+}
+
+QString MidiSf2OptionsDialog::summary() const { return summaryFor(options()); }
+
+QString MidiSf2OptionsDialog::summaryFor(const akseq::exporter::MidiSf2ExportOptions& options) {
+  const std::string vibrato = options.vibrato == akseq::exporter::VibratoBake::PitchWheel
+                                  ? std::string(akseq::loc::tr("export.midi.vibrato.short.wheel"))
+                                  : std::string(akseq::loc::tr("export.midi.vibrato.short.modulation"));
+  return text(kSummaryKey,
+              {{"vibrato", vibrato},
+               {"range", std::to_string(static_cast<int>(std::lround(
+                             std::clamp(options.pitchBendRangeSemitones, 1.0, 96.0))))}});
+}
+
 ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
-                           double lengthSeconds, const QString& outputDriverId, QWidget* parent)
-    : QDialog(parent), theme_(theme), outputDriverId_(outputDriverId) {
+                           double lengthSeconds, const QString& outputDriverId,
+                           const akseq::exporter::MidiSf2ExportOptions& midiOptions, QWidget* parent)
+    : QDialog(parent), theme_(theme), outputDriverId_(outputDriverId), midiSf2Options_(midiOptions) {
   setWindowTitle(text("export.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
@@ -352,6 +469,28 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   includeSf2_->setChecked(true);
   form->addRow(QString(), includeSf2_);
 
+  // THE ADVANCED OPTIONS LIVE IN THEIR OWN POPUP (docs/205). The user: "I don't want a scrolling modal so if it
+  // makes more sense to add these extra options to another popup modal, feel free." One button and one summary
+  // line here; eight real choices behind the button.
+  midiOptionsButton_ = new QPushButton(text(MidiSf2OptionsDialog::kTitleKey), formCard);
+  midiOptionsButton_->setObjectName(QStringLiteral("exportMidiOptions"));
+  midiOptionsSummary_ = new QLabel(MidiSf2OptionsDialog::summaryFor(midiSf2Options_), formCard);
+  midiOptionsSummary_->setObjectName(QStringLiteral("openCardDesc"));
+  auto* midiOptionsRow = new QHBoxLayout();
+  midiOptionsRow->setContentsMargins(0, 0, 0, 0);
+  midiOptionsRow->setSpacing(10);
+  midiOptionsRow->addWidget(midiOptionsButton_);
+  midiOptionsRow->addWidget(midiOptionsSummary_, 1);
+  form->addRow(QString(), midiOptionsRow);
+  connect(midiOptionsButton_, &QPushButton::clicked, this, [this]() {
+    MidiSf2OptionsDialog optionsDialog(theme_, midiSf2Options_, this);
+    if (optionsDialog.exec() != QDialog::Accepted) return;
+    midiSf2Options_ = optionsDialog.options();
+    if (midiOptionsSummary_ != nullptr) {
+      midiOptionsSummary_->setText(MidiSf2OptionsDialog::summaryFor(midiSf2Options_));
+    }
+  });
+
   // THE FORM ITSELF MUST REACH THE CARD. This line sat after the removed driver-base label; without it the
   // layout has no rows at all, which the screenshot check caught as a modal with only the fade row visible.
   formCardLayout->addLayout(form);
@@ -373,6 +512,8 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   const auto syncSf2 = [this]() {
     const bool midi = format() == ExportFormat::MidiSf2;
     includeSf2_->setVisible(midi);
+    if (midiOptionsButton_ != nullptr) midiOptionsButton_->setVisible(midi);
+    if (midiOptionsSummary_ != nullptr) midiOptionsSummary_->setVisible(midi);
     // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
     // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
     fade_->setEnabled(format() == ExportFormat::Wav);
@@ -380,7 +521,10 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
       okButton_->setEnabled(format() != ExportFormat::Psf || isDriverUnlocked());
     }
   };
-  connect(tabs_, &QTabWidget::currentChanged, this, [syncSf2](int) { syncSf2(); });
+  connect(tabs_, &QTabWidget::currentChanged, this, [this, syncSf2](int) {
+    syncFormatLabels();
+    syncSf2();
+  });
   syncSf2();
 }
 
@@ -401,7 +545,16 @@ void ExportDialog::syncFormatLabels() {
     tabs_->setTabText(0, text(module ? "export.tab.it" : spc ? "export.tab.spc" : "export.tab.psf"));
   }
   if (note_ != nullptr) {
-    note_->setText(text(module ? "export.note.it" : spc ? "export.note.spc" : "export.note"));
+    // THE HEADER DESCRIBES THE TAB THAT IS OPEN, not always the first one. The sentence was set once at
+    // construction, so the MID/SF2 tab explained what PSF does (and the WAV tab what SPC does) - a modal
+    // contradicting its own selected tab.
+    if (format() == ExportFormat::MidiSf2) {
+      note_->setText(text("export.note.mid"));
+    } else if (format() == ExportFormat::Wav) {
+      note_->setText(text("export.note.wav"));
+    } else {
+      note_->setText(text(module ? "export.note.it" : spc ? "export.note.spc" : "export.note"));
+    }
   }
   // THE MUSIC-SYSTEM ROW NAMES THE DRIVER THAT WILL WRITE, not the loaded document's source. The user's
   // 2026-10-19 report: with an FF7 song converted under the FF4 driver the modal said "Music system: FF7"

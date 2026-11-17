@@ -1343,11 +1343,32 @@ int main(int argc, char** argv) {
   // same synchronous-before-loop ordering the psf export above relies on.
   if (parser.isSet(opts.exportMidSf2Option)) {
     const QString stem = parser.value(opts.exportMidSf2Option);
-    QTimer::singleShot(900, &window, [&window, &app, stem, &quitCleanly]() {
+    // THE MIDI IMPORT RUNS AFTER THIS TIMER BY ITS OWN DESIGN (1600 ms), so exporting a MIDI-imported
+    // session headlessly has to wait for it; otherwise the flag reports "no song is loaded" for a session
+    // the same command line just built.
+    const int exportDelayMs = parser.isSet(opts.importMidiOption) ? 2400 : 900;
+    QTimer::singleShot(exportDelayMs, &window, [&window, &app, stem, &quitCleanly]() {
       std::string exportError;
-      const bool wrote = window.exportMidiSf2ForCheck(stem, &exportError);
+      std::vector<std::string> exportReport;
+      const bool wrote = window.exportMidiSf2ForCheck(stem, &exportReport, &exportError);
+      for (const std::string& line : exportReport) std::printf("%s\n", line.c_str());
       std::printf("export-mid-sf2: %s%s\n", wrote ? "wrote the pair" : "FAILED",
                   exportError.empty() ? "" : (" - " + exportError).c_str());
+      std::fflush(stdout);
+      quitCleanly(wrote ? 0 : 1);
+    });
+  }
+
+  // THE CENTRAL FORMAT ITSELF (2026-11-16): the pair above is only as right as the hub it describes, so the
+  // check reads the very document the export consumed (the same HUB0 JSON a project file stores).
+  if (parser.isSet(opts.exportHubOption)) {
+    const QString path = parser.value(opts.exportHubOption);
+    const int hubDelayMs = parser.isSet(opts.importMidiOption) ? 2400 : 900;
+    QTimer::singleShot(hubDelayMs, &window, [&window, &app, path, &quitCleanly]() {
+      std::string error;
+      const bool wrote = window.exportHubForCheck(path, &error);
+      std::printf("export-hub: %s%s\n", wrote ? "wrote the session hub" : "FAILED",
+                  error.empty() ? "" : (" - " + error).c_str());
       std::fflush(stdout);
       quitCleanly(wrote ? 0 : 1);
     });

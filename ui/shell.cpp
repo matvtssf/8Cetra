@@ -5665,6 +5665,24 @@ void MainWindow::applyPersistedPreferences() {
     const auto loaded = akseq::config::loadSettings(activeSettingsPath());
     if (loaded.ok()) settings = loaded.value;
   }
+  // THE MIDI/SF2 EXPORT'S PERSISTED OPTIONS (docs/205), restored with the other preferences so the modal opens
+  // on the user's own last choice.
+  {
+    akseq::exporter::MidiSf2ExportOptions options;
+    if (const auto vibrato = akseq::exporter::vibratoBakeFromName(settings.midiSf2Vibrato);
+        vibrato.has_value()) {
+      options.vibrato = *vibrato;
+    }
+    options.pitchBendRangeSemitones = settings.midiSf2BendRange;
+    options.slursToPitchWheel = settings.midiSf2SlursToWheel;
+    options.bakePitchSlides = settings.midiSf2SlidesToWheel;
+    options.envelopesIntoSf2 = settings.midiSf2Envelopes;
+    options.translateVelocity = settings.midiSf2Velocity;
+    options.volumeSlidesToExpression = settings.midiSf2VolumeSlides;
+    options.effectsToGmCc = settings.midiSf2GmEffects;
+    options.loopMarkers = settings.midiSf2LoopMarkers;
+    midiSf2Options_ = options;
+  }
 
   // THE METRONOME'S PERSISTED PREFERENCES. The sounds are loaded lazily by `setMetronomeEnabled`, so the sound set is
   // restored first and the switch second — the other order would load the default set and then swap it.
@@ -8869,19 +8887,149 @@ akseq::config::InstrumentModel MainWindow::midiSf2ExportModel() const {
   return model;
 }
 
-bool MainWindow::exportMidiSf2ForCheck(const QString& stem, std::string* error) {
+akseq::exporter::MidiSf2ExportOptions MainWindow::midiSf2ExportOptions() const { return midiSf2Options_; }
+
+// THE PCM THE HUB'S OWN SAMPLES DECODE TO (docs/205). Two sources, both keyed by the hub's sample id:
+//   * the native GC/Wii decode the session already holds (`nativeSamples_`, built in the same import order);
+//   * the bank row a PlayStation-family sample names (`psx:smp:N` -> articulation N).
+// A row that cannot be decoded is COUNTED and named, never replaced by a neighbour: an SF2 zone that silently
+// plays another instrument's audio is the "wrong voice samples" failure this export exists to end.
+std::vector<akseq::sf2::Sf2PcmSample> MainWindow::hubPcmSamples(std::vector<std::string>* report) {
+  std::vector<akseq::sf2::Sf2PcmSample> out;
+  if (!sessionHubAttempted_ || sessionHubScore_.samples.empty()) return out;
+  const std::vector<akseq::hub::HubSample>& hubSamples = sessionHubScore_.samples;
+  if (!nativeSamples_.empty() && nativeSamples_.size() == hubSamples.size()) {
+    out.reserve(hubSamples.size());
+    for (std::size_t i = 0; i < hubSamples.size(); ++i) {
+      const SampleViewPane::NativeSample& native = nativeSamples_[i];
+      akseq::sf2::Sf2PcmSample row;
+      row.id = hubSamples[i].id;
+      row.name = hubSamples[i].name.empty() ? ("sample " + std::to_string(i)) : hubSamples[i].name;
+      row.pcm = native.samples;
+      const int pcmSize = static_cast<int>(row.pcm.size());
+      row.loopStart = static_cast<std::uint32_t>(std::clamp(native.loopStart, 0, pcmSize));
+      row.loopEnd = static_cast<std::uint32_t>(std::clamp(native.loopEnd, 0, pcmSize));
+      row.loopRepeat = native.loopRepeats && row.loopEnd > row.loopStart + 1;
+      row.unityKey = native.rootKey;
+      row.fineTuneCents = hubSamples[i].tuneCents;
+      row.sampleRate = native.sampleRate > 0 ? native.sampleRate : static_cast<int>(hubSamples[i].sampleRate);
+      out.push_back(std::move(row));
+    }
+    if (report != nullptr) {
+      report->push_back("hub SF2: native PCM for " + std::to_string(out.size()) + " sample(s)");
+    }
+    return out;
+  }
+  const akseq::play::AkaoBank* bank = playback_.bank();
+  if (bank == nullptr) return out;
+  std::size_t missing = 0;
+  for (std::size_t i = 0; i < hubSamples.size(); ++i) {
+    const std::string& id = hubSamples[i].id;
+    const std::size_t colon = id.rfind(':');
+    bool numeric = colon != std::string::npos && colon + 1 < id.size();
+    std::size_t index = 0;
+    for (std::size_t c = colon + 1; numeric && c < id.size(); ++c) {
+      if (id[c] < '0' || id[c] > '9') {
+        numeric = false;
+        break;
+      }
+      index = index * 10 + static_cast<std::size_t>(id[c] - '0');
+      if (index > 100000) numeric = false;
+    }
+    if (!numeric) {
+      ++missing;
+      continue;
+    }
+    akseq::sf2::Sf2PcmSample row;
+    if (!akseq::sf2::decodeBankArticulationPcm(*bank, index, &row)) {
+      ++missing;
+      continue;
+    }
+    row.id = id;
+    if (!hubSamples[i].name.empty()) row.name = hubSamples[i].name;
+    else if (row.name.empty()) row.name = "sample " + std::to_string(i);
+    out.push_back(std::move(row));
+  }
+  if (report != nullptr) {
+    report->push_back("hub SF2: decoded " + std::to_string(out.size()) + " bank sample(s)" +
+                      (missing == 0 ? std::string()
+                                    : ", " + std::to_string(missing) + " name no decodable PCM (named, not aliased)"));
+  }
+  return out;
+}
+
+bool MainWindow::exportMidiSf2Pair(const QString& midiPath, const QString& sf2Path, bool includeSf2,
+                                   const akseq::exporter::MidiSf2ExportOptions& options,
+                                   std::vector<std::string>* report, std::string* error) {
   if (!hasSong()) {
     if (error != nullptr) *error = "no song is loaded";
     return false;
   }
-  const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
-  // THE SAME TWO WRITES THE MENU ITEM MAKES, minus the file dialogs: the core's own serializers, the
-  // same model law (midiSf2ExportModel above), the same sequence and velocity table.
-  if (!akseq::midi::exportMidi(akseq::ui::songPathString(stem + QStringLiteral(".mid")), seq_,
-                               exportModel, velocities_.get(), error)) {
+  // THE HUB IS THE TARGET (the user: "we shouldn't be targetting output drivers, basically it's whatever the
+  // internal central hub is"). A family with no hub projection at all keeps the legacy writers so nothing that
+  // exported before stops exporting; the report says which path ran.
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+    const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
+    if (report != nullptr) {
+      report->push_back(
+          "midi/sf2: this source family has no hub projection, so the legacy sequence/model export is written");
+    }
+    if (!akseq::midi::exportMidi(akseq::ui::songPathString(midiPath), seq_, exportModel, velocities_.get(),
+                                 error)) {
+      return false;
+    }
+    if (!includeSf2) return true;
+    return writeSf2Half(sf2Path, exportModel, error);
+  }
+  akseq::exporter::HubExportPlan plan;
+  if (!akseq::exporter::buildHubExportPlan(sessionHubScore_, options, &plan, error)) return false;
+  if (report != nullptr) {
+    for (const std::string& line : plan.report) report->push_back(line);
+  }
+  if (!akseq::exporter::exportMidiFromHub(akseq::ui::songPathString(midiPath), sessionHubScore_, plan, options,
+                                          report, error)) {
     return false;
   }
-  return writeSf2Half(stem + QStringLiteral(".sf2"), exportModel, error);
+  if (!includeSf2) return true;
+  const std::vector<akseq::sf2::Sf2PcmSample> pcm = hubPcmSamples(report);
+  if (pcm.empty()) {
+    if (error != nullptr) {
+      *error = "the song's samples could not be decoded, so there is no SF2 half (the MIDI was written)";
+    }
+    return false;
+  }
+  return akseq::exporter::exportSf2FromHub(akseq::ui::songPathString(sf2Path), sessionHubScore_, plan, pcm,
+                                           options, report, error);
+}
+
+bool MainWindow::exportMidiSf2ForCheck(const QString& stem, std::vector<std::string>* report,
+                                       std::string* error) {
+  return exportMidiSf2Pair(stem + QStringLiteral(".mid"), stem + QStringLiteral(".sf2"), /*includeSf2=*/true,
+                           midiSf2ExportOptions(), report, error);
+}
+
+bool MainWindow::exportHubForCheck(const QString& path, std::string* error) {
+  if (!hasSong()) {
+    if (error != nullptr) *error = "no song is loaded";
+    return false;
+  }
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+    if (error != nullptr) *error = "the session has no hub document (the source family has no adapter)";
+    return false;
+  }
+  std::string jsonError;
+  std::optional<std::string> json = akseq::hub::hubScoreToJson(sessionHubScore_, &jsonError);
+  if (!json.has_value()) {
+    if (error != nullptr) *error = "the session hub could not be serialised: " + jsonError;
+    return false;
+  }
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (error != nullptr) *error = "cannot write " + path.toStdString();
+    return false;
+  }
+  file.write(json->data(), static_cast<qint64>(json->size()));
+  return file.error() == QFileDevice::NoError;
 }
 
 bool MainWindow::writeSf2Half(const QString& path, const akseq::config::InstrumentModel& model,
@@ -8920,42 +9068,37 @@ bool MainWindow::writeSf2Half(const QString& path, const akseq::config::Instrume
   return akseq::sf2::exportSf2(akseq::ui::songPathString(path), *playback_.bank(), model, &seq_, error);
 }
 
-void MainWindow::onExportMidiSf2() {
+void MainWindow::onExportMidiSf2WithOptions(const akseq::exporter::MidiSf2ExportOptions& options,
+                                            bool includeSf2) {
   if (!hasSong()) return;
-  const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
-                                           : QFileInfo(songPath_).completeBaseName();
-  QString error;
-  const akseq::config::InstrumentModel exportModel = midiSf2ExportModel();
-
-  // MIDI first. The velocity table rides along when the session has one: an IT-target song keeps velocity
-  // in that side table rather than in the sequence (docs/138 §4.6), so passing nullptr would export flat
-  // accents (audit finding).
-  if (!reportIoResult(this, statusBar(),
-                      akseq::ui::exportMidi(this, seq_, exportModel,
-                                            stem + QStringLiteral(".mid"), velocities_.get(), &error),
-                      error, uiText("io.midi.export"))) {
-    return;
-  }
-
-  // Then the SoundFont, which needs samples: the native PCM for hub-first families, the bank for
-  // everything else (writeSf2Half). The SAVE DIALOG STAYS — this export wrote silently to the process
-  // working directory for one round and the file "didn't export" (it landed beside the exe). A song with
-  // neither samples nor bank says so rather than opening a dialog that could write nothing.
-  if (playback_.bank() == nullptr && (nativeSamples_.empty() || driverId_ != "gc")) {
-    // `status.sf2.nobank` existed, in both locales, with the identical sentence this literal spelled out
-    // (docs/21).
-    statusBar()->showMessage(uiText("status.sf2.nobank"), 8000);
-    return;
-  }
+  const QString stem =
+      songPath_.isEmpty() ? QStringLiteral("song") : QFileInfo(songPath_).completeBaseName();
+  const bool hasHub = sessionHubAttempted_ && !sessionHubScore_.tracks.empty();
+  // Whether the SF2 half can be written at all: the hub's samples need PCM, and a session with neither native
+  // material nor a bank has none. Saying so BEFORE the second save picker is the difference between "no SF2 was
+  // offered" and "the picker accepted a path the writer then refused".
+  const bool canWriteSf2 = hasHub
+                               ? !hubPcmSamples(nullptr).empty()
+                               : (playback_.bank() != nullptr || (!nativeSamples_.empty() && driverId_ == "gc"));
+  QString midiPath;
+  if (!akseq::ui::chooseMidiSavePath(this, stem + QStringLiteral(".mid"), midiPath)) return;
   QString sf2Path;
-  if (!akseq::ui::chooseSf2SavePath(this, stem + QStringLiteral(".sf2"), sf2Path)) {
-    return;  // cancelled: reportIoResult's quiet-cancel shape, like the MIDI half above
+  if (includeSf2 && canWriteSf2) {
+    if (!akseq::ui::chooseSf2SavePath(this, stem + QStringLiteral(".sf2"), sf2Path)) return;
+  } else if (includeSf2) {
+    statusBar()->showMessage(uiText("status.sf2.nobank"), 8000);
   }
-  std::string sf2Error;
+  std::vector<std::string> report;
+  std::string failure;
+  const bool singleHalf = !(includeSf2 && canWriteSf2);
   reportIoResult(this, statusBar(),
-                 writeSf2Half(sf2Path, exportModel, &sf2Error),
-                 QString::fromStdString(sf2Error), uiText("io.sf2.export"));
+                 exportMidiSf2Pair(midiPath, sf2Path, !singleHalf, options, &report,
+                                   &failure),
+                 QString::fromStdString(failure),
+                 uiText(singleHalf ? "io.midi.export" : "io.sf2.export"));
 }
+
+void MainWindow::onExportMidiSf2() { onExportMidiSf2WithOptions(midiSf2ExportOptions(), /*includeSf2=*/true); }
 
 void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
   if (!hasSong()) return;
@@ -9509,7 +9652,7 @@ void MainWindow::onExportDialog() {
   const QString stem =
       songPath_.isEmpty() ? QString() : QFileInfo(songPath_).completeBaseName();
   ExportDialog dialog(theme_, stem, QString::fromStdString(driverId_), playback_.totalSeconds(),
-                      QString::fromStdString(currentDriverId_), this);
+                      QString::fromStdString(currentDriverId_), midiSf2ExportOptions(), this);
   // THE SPC DRIVER BASE IS CHOSEN INSIDE THE MODAL, BEFORE OK (the user: "your exports for SPCs are open
   // dialogue boxes, not save as dialogue boxes"). Seeding it here means a loaded `.spc` or a remembered base
   // is already in the row, and after OK the export goes straight to the Save As picker.
@@ -9611,10 +9754,11 @@ void MainWindow::onExportDialog() {
       onExportPsf();
       break;
     case ExportFormat::MidiSf2:
-      // ONE HANDLER, because that is how this export already exists: `onExportMidiSf2` writes the MIDI and then
-      // the SF2, stating rather than failing when there is no bank. Splitting it would mean two file pickers in a
-      // row for what the tab presents as one operation.
-      onExportMidiSf2();
+      // ONE HANDLER, because that is how this export already exists: the MIDI and then the SF2, stating rather
+      // than failing when there is no bank. The tab's own advanced options (docs/205) travel with the call, and
+      // they are remembered as the session's preference so the next time the modal opens on them.
+      midiSf2Options_ = dialog.midiSf2Options();
+      onExportMidiSf2WithOptions(midiSf2Options_, dialog.includeSf2());
       break;
     case ExportFormat::Wav:
       // THE LENGTH AND FADEOUT ACTUALLY REACH THE RENDER HERE, which is the point of asking for them: WAV is the
@@ -11064,7 +11208,7 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
       target != nullptr && akseq::config::isSnesWriterDriverId(target->id());
   {
     ExportDialog probe(theme_, QStringLiteral("label probe"), QString(), 0.0,
-                       QString::fromStdString(targetId), nullptr);
+                       QString::fromStdString(targetId), {}, nullptr);
     const QString expected = targetIsSnes ? QStringLiteral("SPC") : QStringLiteral("PSF");
     const QString tab = probe.formatTabText();
     out.push_back("export modal format: tab \"" + tab.toStdString() + "\", expected \"" +
@@ -11134,7 +11278,7 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
   // no Browse button and no OK gate. Asserted on the REAL dialog rather than trusted from the diff.
   {
     ExportDialog probe(theme_, QStringLiteral("gate probe"), QString(), 0.0,
-                       QString::fromStdString(targetId), nullptr);
+                       QString::fromStdString(targetId), {}, nullptr);
     const bool noRow = probe.findChild<QLineEdit*>(QStringLiteral("exportDriverBase")) == nullptr &&
                        probe.findChild<QPushButton*>(QStringLiteral("exportDriverBaseBrowse")) == nullptr &&
                        probe.findChild<QLabel*>(QStringLiteral("exportDriverBaseRequired")) == nullptr;
@@ -20669,6 +20813,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   //     registry, not hardcoded, so it names whichever FF4/FF5/FF6 writer this build has first.
   //   * `export:<id>` seeds the named writer -> `export:ff7` is the PlayStation capture whose tab must read
   //     PSF. The `:<id>` form is the same convention `instdest:<driver>` uses below.
+  // THE MID/SF2 ADVANCED OPTIONS POPUP (docs/205), photographed as its own modal so a check can LOOK at it:
+  // the user's one hard layout rule for this round was "I don't want a scrolling modal", and only a picture
+  // proves there is nothing to scroll to.
+  if (which == QLatin1String("export-midi-options")) {
+    return new MidiSf2OptionsDialog(theme_, midiSf2ExportOptions(), this);
+  }
   if (which == QLatin1String("export") || which.startsWith(QLatin1String("export:"))) {
     QString wanted = which.section(QLatin1Char(':'), 1, 1);  // empty for a plain `export`
     if (wanted.isEmpty()) {
@@ -20688,7 +20838,8 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                                     : QStringLiteral("PlayStation (SPU)");
     const QString title =
         songPath_.isEmpty() ? QStringLiteral("101 The Prelude") : QFileInfo(songPath_).completeBaseName();
-    auto* dialog = new ExportDialog(theme_, title, systemLabel, playback_.totalSeconds(), wanted, this);
+    auto* dialog = new ExportDialog(theme_, title, systemLabel, playback_.totalSeconds(), wanted,
+                                    midiSf2ExportOptions(), this);
     // THE DRIVER-BASE ROW IS SEEDED FROM THE SESSION exactly as `onExportDialog` seeds it, so a
     // `--shot-dialog export` capture with `--driver-base` answered photographs the row the user gets
     // (filled, OK enabled) rather than an empty one.
@@ -33176,6 +33327,17 @@ void MainWindow::saveViewSettings() {
     const auto loaded = akseq::config::loadSettings(activeSettingsPath());
     if (loaded.ok()) settings = loaded.value;
   }
+  // THE MIDI/SF2 EXPORT'S OPTIONS (docs/205) are a preference, not a per-song fact: written with the rest of
+  // the settings so the modal opens on the same choices next launch.
+  settings.midiSf2Vibrato = akseq::exporter::vibratoBakeName(midiSf2Options_.vibrato);
+  settings.midiSf2BendRange = midiSf2Options_.pitchBendRangeSemitones;
+  settings.midiSf2SlursToWheel = midiSf2Options_.slursToPitchWheel;
+  settings.midiSf2SlidesToWheel = midiSf2Options_.bakePitchSlides;
+  settings.midiSf2Envelopes = midiSf2Options_.envelopesIntoSf2;
+  settings.midiSf2Velocity = midiSf2Options_.translateVelocity;
+  settings.midiSf2VolumeSlides = midiSf2Options_.volumeSlidesToExpression;
+  settings.midiSf2GmEffects = midiSf2Options_.effectsToGmCc;
+  settings.midiSf2LoopMarkers = midiSf2Options_.loopMarkers;
 
   const bool wroteFit = !userChoseScale_;
   settings.metronomeOn = metronomeOn_;

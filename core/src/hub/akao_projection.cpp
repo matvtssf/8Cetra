@@ -270,6 +270,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     std::uint8_t sustainRateInForce = 0x7Fu;
     std::uint8_t sustainModeInForce = 0x01u;
     bool sustainModeExplicit = false;
+    // SLUR STATE (HubNote::slurred): 0xCC opens a slur/legato span and 0xCD closes it. The decoder already used
+    // this flag to keep the note's full written length (no two-tick cut), so the only thing the hub was missing
+    // was the connection itself - and without it an export has to guess whether two notes are one voice.
+    bool slurActive = false;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -296,6 +300,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.velocity = (event.operandBytes >= 1 && event.operand > 0)
                               ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
                               : 1.0;
+          note.slurred = slurActive;
           lastNotePitch = note.pitch;
           pitchSlideOffset = 0.0;
           track.notes.push_back(note);
@@ -323,6 +328,9 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
         }
         case codec::akao::Category::Control: {
           ++controls;
+          // THE SLUR SPAN (HubNote::slurred): these two bytes are the driver's own legato switch, not a level.
+          if (event.opcode == 0xCC) slurActive = true;
+          else if (event.opcode == 0xCD) slurActive = false;
           // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
           // articulation/program number, and the id matches the instrument namespace this projection builds
           // below. 0xF2 (ProgramChangeNoAttack) selects an instrument too but its no-attack semantic is not

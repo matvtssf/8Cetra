@@ -1,0 +1,170 @@
+// Akao Sequencer — the MIDI/SF2 export's own target (docs/205).
+//
+// THE USER'S LAW, 2026-11-16: "The output midi/sf2 should not be baked from individual output drivers, but from
+// the main central hub format that the internal import from uses." So this module reads `hub::HubScore` and
+// nothing else: the notes and their velocities, the program timeline, the key/velocity regions and samples, the
+// typed effect lanes and the ADSR lanes all come from the one document every input driver already projects
+// into. A source family is never asked for a second, export-shaped model, and a driver cannot be "supported by
+// the exporter" in isolation - if its hub projection is right, its export is right.
+//
+// WHAT LANDS IN THE MIDI FILE
+//   * notes at the hub's own ticks, with the hub's velocity as MIDI velocity (1..127);
+//   * program changes from the hub's program timeline; percussion on channel 10 and in SF2 bank 128, with the
+//     SAME patch numbers on both sides (a kit whose preset number disagrees with the program change is the
+//     TP "wrong voice samples" failure);
+//   * pitch: fractional hub pitches (cents) and pitch slides through the pitch wheel at a configurable range;
+//     a slide that leaves the range is clamped and counted, never silently dropped;
+//   * vibrato: either CC1 modulation (a depth ramp that spends the lane's delay fading in, with the LFO rate
+//     baked into the SF2 as Hz) or the LFO sampled into pitch-wheel events;
+//   * slurs (HubNote::slurred) as a pitch-wheel move on the still-sounding note instead of a retrigger;
+//   * level lanes as General MIDI controllers: volume CC7, expression CC11 (also the destination for volume
+//     fades when the option is on), pan CC10, reverb send CC91, vibrato depth CC1.
+//
+// WHAT LANDS IN THE SF2 FILE
+//   * one preset per hub instrument, in the document's own patch space, melodic in bank 0 and drum kits in
+//     bank 128;
+//   * one instrument zone per hub key region, with the region's sample, attenuation, pan, tuning and root key;
+//     a key-selected kit piece sounds at unity (the JAS/GM law: the KEY picks the piece, it does not transpose
+//     it), which is the other half of the TP octave failure;
+//   * the ADSR lane in force for that preset's notes, baked as the SF2 volume envelope (attack/decay/sustain/
+//     release), sampled per note so automation inside the song becomes separate presets instead of being lost;
+//   * the vibrato LFO's rate in Hz (freqModLFO) when modulation mode is chosen, so CC1's depth ramp runs at the
+//     song's own speed.
+//
+// The plan (`HubExportPlan`) is built once and used by BOTH writers, which is what makes the pair agree.
+
+#ifndef AKSEQ_EXPORT_HUB_EXPORT_H
+#define AKSEQ_EXPORT_HUB_EXPORT_H
+
+#include "akseq/hub/hub_score.h"
+#include "akseq/sf2/sf2_export.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace akseq::exporter {
+
+// HOW THE SONG'S VIBRATO REACHES THE TARGET. The user named both: "the user can choose to have modulation be
+// used for vibrato LFO commands (where the delay would be utilized, the modulation depth would fade in the same
+// way as it would in the sequence.. LFO speed would be baked as Hz into the SF2), or they can have the pitch LFOs
+// baked into the pitch wheel."
+enum class VibratoBake : std::uint8_t {
+  Modulation = 0,  // CC1 depth ramp + freqModLFO baked into the SF2
+  PitchWheel = 1,  // the LFO itself sampled into pitch-wheel events (exact depth and shape)
+};
+[[nodiscard]] const char* vibratoBakeName(VibratoBake bake) noexcept;
+[[nodiscard]] std::optional<VibratoBake> vibratoBakeFromName(const std::string& name);
+
+struct MidiSf2ExportOptions {
+  VibratoBake vibrato = VibratoBake::Modulation;
+  // THE PITCH-WHEEL RANGE, in semitones. Written as the RPN 0 value at each melodic channel's start and used
+  // to scale every bend this module emits, so a player that honours RPN reproduces the exported pitch exactly.
+  double pitchBendRangeSemitones = 12.0;
+  // Slurs become a bend on the still-sounding note instead of a new note-on. Off: a slurred hub note retriggers.
+  bool slursToPitchWheel = true;
+  bool bakePitchSlides = true;
+  // Bake the hub ADSR lane in force at each note into the SF2 preset that note selects.
+  bool envelopesIntoSf2 = true;
+  // The hub's velocity is the source's own accent; off writes a flat 100 like a channel that carries none.
+  bool translateVelocity = true;
+  // A hub level point with a fade length is a slide. On: it is written as CC11 (expression) over CC7 (volume),
+  // so the track's static level survives. Off: CC7, the plain volume controller.
+  bool volumeSlidesToExpression = true;
+  // The other level lanes to their General MIDI controllers (pan CC10, reverb send CC91, vibrato CC1).
+  bool effectsToGmCc = true;
+  // Loop markers in the MIDI file (meta Marker events), so a DAW can loop the song where the source does.
+  bool loopMarkers = true;
+  // Pitch-wheel sampling density for a baked LFO: samples per LFO cycle. 8 is the smallest that does not audibly
+  // step at the AKAO rates; higher is smoother and larger.
+  int bendSamplesPerCycle = 8;
+};
+
+// THE BAKED ENVELOPE of one preset variant, in the hub's physical units.
+struct HubExportEnvelope {
+  double attackSeconds = 0.0;
+  double decaySeconds = 0.0;
+  double sustainLevel = 1.0;   // 0..1
+  double releaseSeconds = 0.0;
+  double sustainDecaySeconds = 0.0;  // >0: an exponential fall from sustain to silence (PSX/S-DSP law)
+  bool exponentialAttack = false;
+};
+
+// ONE SF2 INSTRUMENT ZONE: a key range sounding one hub sample with the source's own level and ratio.
+//
+// THE SAMPLE'S OWN PITCH IS THE PCM ROW'S, not the zone's: the row knows the rate and root its PCM was decoded
+// at (a bank row decoded from PSX-ADPCM is 44100 with the bank's key; a native GC decode is the wave's own rate
+// and base key). The zone adds only what the REGION states - the JAS pitch ratio, in cents.
+struct HubExportZone {
+  int lowKey = 0;
+  int highKey = 127;
+  std::string sampleId;
+  double volume = 1.0;      // hub region volume (linear); written as initialAttenuation
+  double ratioCents = 0.0;  // 1200*log2(region pitchRatio); 0 for most regions
+  std::optional<double> pan;  // -1..1
+  // THE SF2 overridingRootKey. A key-selected kit piece is at unity for ITS key, so `rootKey` is that key and
+  // `rootIsKey` says so; otherwise the row's own root is used and this field is ignored.
+  int rootKey = 60;
+  bool rootIsKey = false;
+};
+
+// ONE PRESET. Its `patch` is what both writers use: the MIDI sends Program Change `patch` (channel 10 for drum)
+// and the SF2 carries a preset at (bank 0 melodic / 128 drum, patch).
+struct HubExportVariant {
+  int patch = 0;
+  bool drum = false;
+  std::string name;
+  std::string instrumentId;
+  HubExportEnvelope envelope;
+  bool envelopeBaked = false;
+  double lfoRateHz = 0.0;
+  double lfoDepthCents = 0.0;
+  bool lfoBaked = false;
+  std::vector<HubExportZone> zones;
+};
+
+struct HubExportNote {
+  std::int32_t startTick = 0;
+  std::int32_t durationTicks = 0;
+  double pitch = 60.0;    // MIDI note + cents
+  double velocity = 1.0;  // 0..1
+  int variant = -1;       // index into HubExportPlan::variants, -1 = the source states no instrument
+  bool slurred = false;
+};
+
+struct HubExportProgramPoint {
+  std::int32_t tick = 0;
+  int variant = 0;
+};
+
+struct HubExportPlan {
+  std::vector<HubExportVariant> variants;
+  std::vector<std::vector<HubExportNote>> notes;             // per hub track, tick-sorted
+  std::vector<std::vector<HubExportProgramPoint>> programs;  // per hub track, tick-sorted
+  std::vector<std::string> report;
+  std::size_t notesWithNoInstrument = 0;
+  std::size_t variantsOverPatchLimit = 0;
+};
+
+// Build the one plan both writers read. Deterministic: the same hub and options produce the same patch numbers,
+// zone order and variant order, which is what lets a check compare two exports byte-for-byte.
+[[nodiscard]] bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& options,
+                                      HubExportPlan* plan, std::string* error);
+
+// Write `<path>.mid` from the hub + plan. Returns false and fills `error` on I/O failure only.
+[[nodiscard]] bool exportMidiFromHub(const std::string& path, const hub::HubScore& score,
+                                     const HubExportPlan& plan, const MidiSf2ExportOptions& options,
+                                     std::vector<std::string>* report, std::string* error);
+
+// THE SF2 HALF, in the SF2 module (`core/src/sf2/sf2_export.cpp`) because it owns the chunk format. `samples`
+// are the already-decoded PCM rows the session holds, matched to the plan's zones by `Sf2PcmSample::id` (the
+// hub sample id). A zone whose sample is absent is dropped and counted, never aliased onto a neighbour.
+[[nodiscard]] bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const HubExportPlan& plan,
+                                    const std::vector<sf2::Sf2PcmSample>& samples,
+                                    const MidiSf2ExportOptions& options, std::vector<std::string>* report,
+                                    std::string* error);
+
+}  // namespace akseq::exporter
+
+#endif  // AKSEQ_EXPORT_HUB_EXPORT_H

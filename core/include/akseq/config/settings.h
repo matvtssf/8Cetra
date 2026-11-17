@@ -156,6 +156,28 @@ struct Settings {
   // than pretending a port is live.
   std::string midiInput;
   std::string midiOutput;
+  // ---- THE MIDI/SF2 EXPORT OPTIONS (docs/205) --------------------------------------------------------------
+  // The pair is written from the central hub, and these choices decide how the hub's typed lanes become MIDI.
+  // They live in the settings file because they are a preference (the same song exported twice should not
+  // silently change shape), and each one names a real choice the user made on the export modal.
+  //   midiSf2Vibrato     "modulation" (CC1 depth ramp, LFO rate baked in Hz) or "pitch_wheel" (the LFO sampled)
+  //   midiSf2BendRange   the pitch-wheel range in semitones, sent as RPN 0 and used to scale every bend
+  //   midiSf2SlursToWheel  a slur moves the sounding note's pitch instead of retriggering
+  //   midiSf2SlidesToWheel pitch slides as pitch-wheel ramps
+  //   midiSf2Envelopes   bake the hub ADSR lanes into the SF2 presets
+  //   midiSf2Velocity    the hub's own velocity -> MIDI velocity (off writes a flat 100)
+  //   midiSf2VolumeSlides  a level fade is written as CC11 expression rather than CC7 volume
+  //   midiSf2GmEffects   the remaining lanes to their General MIDI controllers (reverb CC91, ...)
+  //   midiSf2LoopMarkers LOOP_START/LOOP_END marker events in the MIDI file
+  std::string midiSf2Vibrato = "modulation";
+  double midiSf2BendRange = 12.0;
+  bool midiSf2SlursToWheel = true;
+  bool midiSf2SlidesToWheel = true;
+  bool midiSf2Envelopes = true;
+  bool midiSf2Velocity = true;
+  bool midiSf2VolumeSlides = true;
+  bool midiSf2GmEffects = true;
+  bool midiSf2LoopMarkers = true;
 
   // -------------------------------------------------------------------------------------------
   // THE MCP SERVER (docs/47). The port is the only thing that varies: the transport binds loopback

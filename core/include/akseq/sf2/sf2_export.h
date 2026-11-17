@@ -36,6 +36,10 @@ bool exportSf2(const std::string& path,
 // comes from decoding the game's own SPU blocks (their source format), for a GameCube/Wii family from
 // the hub's native ADPCM4 decode. The SF2 file itself is plain PCM either way.
 struct Sf2PcmSample {
+  // THE HUB SAMPLE ID this row was decoded from (`HubSample::id`). The hub-native writer resolves every zone's
+  // sample by this id, so a zone can never be served a neighbour's PCM; an empty id means "positional", which
+  // only the legacy model-based writer uses.
+  std::string id;
   std::string name;
   std::vector<std::int16_t> pcm;
   std::uint32_t loopStart = 0;   // in samples; end is exclusive
@@ -56,6 +60,12 @@ bool exportSf2FromSamples(const std::string& path,
                           const std::vector<Sf2PcmSample>& samples,
                           const config::InstrumentModel& model,
                           std::string* error = nullptr);
+
+// DECODE ONE BANK ROW to PCM, for the hub-native writer (docs/205). The central document names its samples by
+// id; a PlayStation-family sample is one bank articulation, and the PCM decoded from it carries the bank's own
+// 44100 rate/unity key/fine tune - the law the bank's SPU-ADPCM was built under, which is what an SF2 player
+// must be told. Returns false when the row holds no decodable samples (the caller names the miss).
+[[nodiscard]] bool decodeBankArticulationPcm(const play::AkaoBank& bank, std::size_t index, Sf2PcmSample* out);
 
 }  // namespace akseq::sf2
 

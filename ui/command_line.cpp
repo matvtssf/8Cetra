@@ -103,6 +103,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "extension) and exit."),
       QStringLiteral("stem"));
   parser.addOption(opts.exportMidSf2Option);
+  // The hub half of the same seam: with a loaded song, dump the adopted central document and exit. This is how
+  // a verification script reads the notes/regions/samples the MIDI and SF2 halves are supposed to describe.
+  opts.exportHubOption = QCommandLineOption(
+      QStringLiteral("export-hub"),
+      QStringLiteral("With a loaded song, write the session's central hub document (HUB0 JSON) to this path and "
+                     "exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.exportHubOption);
 
   // THE GC DSP ENGINE REPORT (2026-11-14): the same declared-vs-running facts the other engine seams print, so a
   // headless check can read which engine actually runs a `--gc-set` session.

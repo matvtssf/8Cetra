@@ -71,6 +71,11 @@ struct HubNote {
   std::int32_t durationTicks = 0;
   double pitch = 60.0;  // MIDI note + cents (60.5 = +50 cents)
   double velocity = 1.0;  // 0..1; 1 = the source's default
+  // THE SOURCE CONNECTS THIS NOTE TO THE PREVIOUS ONE WITHOUT A NEW ATTACK (a slur/legato span). A target that
+  // renders notes literally would retrigger, which is audibly wrong for every driver whose slur is a real
+  // pitch-continuous voice; an export can instead extend the previous note and move the pitch. Schema v1 gained
+  // it as an optional field: a document written before it reads as `false` (no claim), never as a parse error.
+  bool slurred = false;
 };
 
 // A PROGRAM CHANGE (schema v1, docs/189 P2): the track switches to `program`'s instrument at `tick`. The AKAO

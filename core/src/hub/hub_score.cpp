@@ -156,7 +156,8 @@ Json writeTrack(const HubTrack& track) {
     notes.push_back(Json::objectValue({{"start_tick", integer(note.startTick)},
                                        {"duration_ticks", integer(note.durationTicks)},
                                        {"pitch", number(note.pitch)},
-                                       {"velocity", number(note.velocity)}}));
+                                       {"velocity", number(note.velocity)},
+                                       {"slur", Json::booleanValue(note.slurred)}}));
   }
   std::vector<Json> programs;
   for (const HubProgramChange& change : track.programs) {
@@ -221,6 +222,10 @@ Json writeInstrument(const HubInstrument& instrument) {
         {"high_key", integer(region.highKey)},
         {"sample", text(region.sample)},
         {"volume", number(region.volume)},
+        // THE SOURCE'S PITCH MULTIPLIER (HubRegion::pitchRatio, docs/194 §194.7): a JAS region's frequency ratio.
+        // It was in the struct but in no serialised hub, so a `.8ct` project - and every consumer of a stored hub -
+        // read the field's default 1.0 and the pitch the export baked was not the one the document stated.
+        {"pitch_ratio", number(region.pitchRatio)},
         {"pan", region.pan.has_value() ? number(*region.pan) : Json::null()},
         {"reverb", region.reverb.has_value() ? integer(*region.reverb) : Json::null()},
     }));
@@ -477,6 +482,10 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
       return false;
     }
     note.durationTicks = static_cast<std::int32_t>(integerValue);
+    // `slur` IS OPTIONAL ON READ (see HubNote::slurred): an older document makes no claim.
+    if (const Json* slur = notes->array[i].find("slur"); slur != nullptr) {
+      if (!readBool(slur, itemPath + ".slur", &note.slurred, error)) return false;
+    }
     out->notes.push_back(note);
   }
   // `programs` IS OPTIONAL ON READ (schema v1 added it; docs/189 P2): a v0 document has no such key and must
@@ -657,6 +666,12 @@ bool readInstrument(const Json& object, const std::string& path, HubInstrument* 
       return false;
     }
     region.highKey = static_cast<int>(integerValue);
+    // `pitch_ratio` IS OPTIONAL ON READ (docs/194 §194.7): a hub written before it was serialised states no
+    // ratio, and the honest reading is the field's own neutral 1.0.
+    if (const Json* ratio = regions->array[i].find("pitch_ratio"); ratio != nullptr) {
+      if (!readDouble(ratio, itemPath + ".pitch_ratio", &region.pitchRatio, error)) return false;
+      if (!(region.pitchRatio > 0.0)) region.pitchRatio = 1.0;
+    }
     if (!readOptionalDouble(member(regions->array[i], "pan", itemPath, error), itemPath + ".pan",
                             &region.pan, error) ||
         !readOptionalInt(member(regions->array[i], "reverb", itemPath, error),

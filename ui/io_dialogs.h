@@ -193,6 +193,11 @@ struct Theme;
 // guarantees the .sf2 extension. False = the user cancelled (quiet, like every other cancel).
 [[nodiscard]] bool chooseSf2SavePath(QWidget* parent, const QString& suggestedName, QString& path);
 
+// THE MIDI HALF'S SAVE DIALOG, without the writer (docs/205). The hub-native export owns the file body (it is
+// built from the central document, not from the sequence this function used to receive), so it needs the same
+// picker and nothing else. False = the user cancelled.
+[[nodiscard]] bool chooseMidiSavePath(QWidget* parent, const QString& suggestedName, QString& path);
+
 // The live render state a WAV export has to match.
 //
 // DEFAULT-CONSTRUCTED == THE FULL MIX WITH NOTHING OVERRIDDEN, which is exactly what the Win32 shell's

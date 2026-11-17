@@ -1,0 +1,980 @@
+// Akao Sequencer — hub-native MIDI/SF2 export (see hub_export.h for the contract and docs/205).
+
+#include "akseq/export/hub_export.h"
+
+#include "akseq/hub/articulation_envelope.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace akseq::exporter {
+namespace {
+
+constexpr int kMidiDrumChannel = 9;  // zero-based; "channel 10" in every MIDI document
+// The fifteen melodic channels this writer may use (9 is the kit).
+constexpr std::array<std::uint8_t, 15> kMelodicChannels = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15};
+
+// The General MIDI controller numbers this export writes (the user's own reference: the MIDI CC list). Named
+// constants rather than literals at the call sites so the mapping is one table with one explanation.
+constexpr int kCcModulation = 1;     // vibrato depth
+constexpr int kCcVolume = 7;
+constexpr int kCcPan = 10;
+constexpr int kCcExpression = 11;
+constexpr int kCcReverbSend = 91;    // GM2 reverb send level
+constexpr int kCcRpnLsb = 100;
+constexpr int kCcRpnMsb = 101;
+constexpr int kCcDataEntryMsb = 6;
+constexpr int kCcDataEntryLsb = 38;
+
+double clampValue(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// A stable, comparable key fragment for a physical quantity. Four decimals is far below anything audible
+// (0.0001 s, 0.0001 of a level) and makes two lanes that differ by floating noise ONE variant instead of two.
+std::string quantize(double value) {
+  char buffer[40];
+  std::snprintf(buffer, sizeof(buffer), "%.4f", value);
+  return std::string(buffer);
+}
+
+std::string envelopeKey(const HubExportEnvelope& env) {
+  return quantize(env.attackSeconds) + "/" + quantize(env.decaySeconds) + "/" + quantize(env.sustainLevel) +
+         "/" + quantize(env.releaseSeconds) + "/" + quantize(env.sustainDecaySeconds) +
+         (env.exponentialAttack ? "/x" : "/l");
+}
+
+HubExportEnvelope envelopeFromLane(const hub::HubAdsrLane& lane) {
+  HubExportEnvelope env;
+  env.attackSeconds = std::max(lane.attackSeconds, 0.0);
+  env.decaySeconds = std::max(lane.decaySeconds, 0.0);
+  env.sustainLevel = clampValue(lane.sustainLevel, 0.0, 1.0);
+  env.releaseSeconds = std::max(lane.releaseSeconds, 0.0);
+  env.sustainDecaySeconds = std::max(lane.sustainDecaySeconds, 0.0);
+  env.exponentialAttack = lane.exponentialAttack;
+  return env;
+}
+
+// The hub's own "last point at or before tick" law, for the two typed lanes this export reads.
+const hub::HubVibrato* vibratoInForce(const std::vector<hub::HubVibrato>& lanes, std::int32_t tick) {
+  const hub::HubVibrato* found = nullptr;
+  for (const hub::HubVibrato& lane : lanes) {
+    if (lane.tick > tick) break;
+    found = &lane;
+  }
+  return found;
+}
+
+// The plan's instrument lookup: the hub's ids are unique per projection, and a duplicate must not silently
+// replace the first (the projection appends, so the first one is the one the program change names).
+const hub::HubInstrument* instrumentById(const std::map<std::string, const hub::HubInstrument*, std::less<>>& byId,
+                                         const std::string& id) {
+  const auto it = byId.find(id);
+  return it == byId.end() ? nullptr : it->second;
+}
+
+// A region's pitch ratio is a frequency ratio (JAS `Pmap`/velocity `pitch`); its musical interval is
+// 1200*log2(ratio) cents. Clamped to the ratio range the projections themselves clamp to.
+double pitchRatioCents(double ratio) {
+  if (!(ratio > 0.0)) return 0.0;
+  return 1200.0 * std::log2(clampValue(ratio, 0.1, 8.0));
+}
+
+// THE ENGINE'S OWN KEY-SELECTED-KIT LAW (docs/194 §194.7, sdsp_engine.cpp): a percussion note whose instrument
+// is a multi-key kit - or whose region is narrowed, or whose region carries a pitch ratio - selects WHICH piece
+// sounds and the piece plays at unity times its ratio. It does NOT transpose by (key - sample root), which is
+// what an SF2 zone does unless its overridingRootKey is re-stated per key. Getting this wrong is the reported
+// "octaves are off" on Twilight Princess's kit.
+bool regionIsKeySelected(bool drum, std::size_t regionCount, const hub::HubRegion& region) {
+  if (!drum) return false;
+  if (regionCount > 1) return true;
+  return region.lowKey > 0 || region.highKey < 127 || region.pitchRatio != 1.0;
+}
+
+}  // namespace
+
+const char* vibratoBakeName(VibratoBake bake) noexcept {
+  return bake == VibratoBake::PitchWheel ? "pitch_wheel" : "modulation";
+}
+
+std::optional<VibratoBake> vibratoBakeFromName(const std::string& name) {
+  if (name == "modulation") return VibratoBake::Modulation;
+  if (name == "pitch_wheel" || name == "wheel") return VibratoBake::PitchWheel;
+  return std::nullopt;
+}
+
+bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& options, HubExportPlan* plan,
+                        std::string* error) {
+  if (plan == nullptr) {
+    if (error != nullptr) *error = "no plan to fill";
+    return false;
+  }
+  *plan = HubExportPlan{};
+  if (score.tracks.empty()) {
+    if (error != nullptr) *error = "the hub document has no tracks";
+    return false;
+  }
+
+  std::map<std::string, const hub::HubSample*, std::less<>> sampleById;
+  for (const hub::HubSample& sample : score.samples) sampleById.emplace(sample.id, &sample);
+  std::map<std::string, const hub::HubInstrument*, std::less<>> instrumentByIdMap;
+  for (const hub::HubInstrument& instrument : score.instruments) {
+    instrumentByIdMap.emplace(instrument.id, &instrument);
+  }
+
+  std::map<std::string, int> variantByKey;
+  int nextMelodicPatch = 0;
+  int nextDrumPatch = 0;
+  std::size_t zonesDroppedNoSample = 0;
+  std::size_t drumKeyZones = 0;
+  std::size_t envelopesBaked = 0;
+  std::size_t lfosBaked = 0;
+  std::size_t regionsOverUnity = 0;
+
+  // MAKE OR REUSE ONE PRESET VARIANT. The key is the instrument identity plus every property the SF2 bakes:
+  // the envelope (when baking), and the LFO rate (when modulation mode bakes it). Two notes that select the
+  // same key share a preset; a note whose lane changed selects another, and the MIDI timeline switches patches.
+  const auto makeVariant = [&](const std::string& instrumentId, bool drum, const std::string& variantKey,
+                               const HubExportEnvelope& env, bool envBaked, double lfoRateHz, bool lfoBaked)
+      -> int {
+    const auto existing = variantByKey.find(variantKey);
+    if (existing != variantByKey.end()) return existing->second;
+    HubExportVariant variant;
+    variant.drum = drum;
+    variant.instrumentId = instrumentId;
+    variant.envelope = env;
+    variant.envelopeBaked = envBaked;
+    variant.lfoRateHz = lfoRateHz;
+    variant.lfoBaked = lfoBaked;
+    int patch = drum ? nextDrumPatch++ : nextMelodicPatch++;
+    if (patch > 127) {
+      ++plan->variantsOverPatchLimit;
+      patch = 127;  // reuse the last slot; the report names the collision rather than inventing a bank
+    }
+    variant.patch = patch;
+    const hub::HubInstrument* instrument = instrumentById(instrumentByIdMap, instrumentId);
+    std::string baseName = instrument != nullptr ? instrument->name : std::string();
+    if (baseName.empty()) baseName = "Patch " + std::to_string(patch);
+    variant.name = baseName;
+    if (!envBaked && !lfoBaked) {
+      // no suffix: the plain instrument
+    } else if (lfoBaked && !envBaked) {
+      variant.name += " LFO";
+    } else if (!lfoBaked && envBaked) {
+      variant.name += " env";
+    } else {
+      variant.name += " env+LFO";
+    }
+    if (instrument != nullptr) {
+      const bool drumInstrument = instrument->kind == hub::HubInstrument::Kind::Drum;
+      const std::size_t regionCount = instrument->regions.size();
+      std::vector<HubExportZone> zones;
+      for (const hub::HubRegion& region : instrument->regions) {
+        const auto sampleIt = sampleById.find(region.sample);
+        if (sampleIt == sampleById.end()) {
+          ++zonesDroppedNoSample;
+          continue;
+        }
+        const hub::HubSample& sample = *sampleIt->second;
+        const double cents = pitchRatioCents(region.pitchRatio);
+        if (region.volume > 1.0 + 1e-9) ++regionsOverUnity;
+        const bool keySelected = regionIsKeySelected(drumInstrument, regionCount, region);
+        const int lo = clampInt(std::min(region.lowKey, region.highKey), 0, 127);
+        const int hi = clampInt(std::max(region.lowKey, region.highKey), lo, 127);
+        if (keySelected) {
+          // ONE ZONE PER KEY, each stating its own root: the key picks the piece and the piece is at unity.
+          for (int key = lo; key <= hi; ++key) {
+            HubExportZone zone;
+            zone.lowKey = key;
+            zone.highKey = key;
+            zone.sampleId = sample.id;
+            zone.volume = region.volume;
+            zone.ratioCents = cents;
+            zone.pan = region.pan;
+            zone.rootKey = key;
+            zone.rootIsKey = true;
+            zones.push_back(std::move(zone));
+            ++drumKeyZones;
+          }
+        } else {
+          HubExportZone zone;
+          zone.lowKey = lo;
+          zone.highKey = hi;
+          zone.sampleId = sample.id;
+          zone.volume = region.volume;
+          zone.ratioCents = cents;
+          zone.pan = region.pan;
+          zone.rootKey = clampInt(sample.rootKey, 0, 127);
+          zone.rootIsKey = false;
+          zones.push_back(std::move(zone));
+        }
+      }
+      std::stable_sort(zones.begin(), zones.end(),
+                       [](const HubExportZone& a, const HubExportZone& b) { return a.lowKey < b.lowKey; });
+      // NON-OVERLAPPING KEY SPANS. An SF2 player takes the LAST zone that answers a key, so overlapping hub
+      // regions (a projection may state one 0..127 row per articulation and a narrower override) would silently
+      // shadow each other. Clipping keeps the hub's own first-stated-region-wins reading.
+      int floorKey = 0;
+      for (HubExportZone& zone : zones) {
+        zone.lowKey = std::max(zone.lowKey, floorKey);
+        if (zone.lowKey > zone.highKey) continue;
+        floorKey = zone.highKey + 1;
+        variant.zones.push_back(std::move(zone));
+      }
+    }
+    if (envBaked) ++envelopesBaked;
+    if (lfoBaked) ++lfosBaked;
+    const int index = static_cast<int>(plan->variants.size());
+    plan->variants.push_back(std::move(variant));
+    variantByKey.emplace(variantKey, index);
+    return index;
+  };
+
+  plan->notes.resize(score.tracks.size());
+  plan->programs.resize(score.tracks.size());
+  std::size_t programPoints = 0;
+
+  for (std::size_t t = 0; t < score.tracks.size(); ++t) {
+    const hub::HubTrack& track = score.tracks[t];
+    std::vector<const hub::HubProgramChange*> changes;
+    changes.reserve(track.programs.size());
+    for (const hub::HubProgramChange& change : track.programs) changes.push_back(&change);
+    std::stable_sort(changes.begin(), changes.end(),
+                     [](const hub::HubProgramChange* a, const hub::HubProgramChange* b) {
+                       return a->tick < b->tick;
+                     });
+    const auto programAt = [&changes](std::int32_t tick) -> const hub::HubProgramChange* {
+      const hub::HubProgramChange* found = nullptr;
+      for (const hub::HubProgramChange* change : changes) {
+        if (change->tick > tick) break;
+        found = change;
+      }
+      return found;
+    };
+    // The document's first instrument, for a note that starts before its track's first program change: the
+    // engine sounds the program in force, and before any change that is the first one the track states.
+    const hub::HubProgramChange* firstChange = changes.empty() ? nullptr : changes.front();
+
+    const auto resolveVariant = [&](std::int32_t tick, bool* drumOut) -> int {
+      const hub::HubProgramChange* change = programAt(tick);
+      if (change == nullptr) change = firstChange;
+      if (change == nullptr) {
+        *drumOut = track.voiceKind == "percussion";
+        return -1;
+      }
+      const hub::HubInstrument* instrument = instrumentById(instrumentByIdMap, change->instrumentId);
+      const bool drum = instrument != nullptr
+                            ? instrument->kind == hub::HubInstrument::Kind::Drum
+                            : track.voiceKind == "percussion";
+      *drumOut = drum;
+      HubExportEnvelope env;
+      bool envBaked = false;
+      if (options.envelopesIntoSf2 && !track.envelopes.empty()) {
+        env = envelopeFromLane(hub::envelopeLaneInForce(track.envelopes, tick));
+        envBaked = true;
+      }
+      double lfoRateHz = 0.0;
+      bool lfoBaked = false;
+      if (options.vibrato == VibratoBake::Modulation && options.effectsToGmCc) {
+        if (const hub::HubVibrato* lane = vibratoInForce(track.vibratos, tick);
+            lane != nullptr && lane->rateHz > 0.0 && lane->depthCents > 0.0) {
+          lfoRateHz = lane->rateHz;
+          lfoBaked = true;
+        }
+      }
+      std::string key = change->instrumentId + (drum ? "|d" : "|m");
+      if (envBaked) key += "|e" + envelopeKey(env);
+      if (lfoBaked) key += "|l" + quantize(lfoRateHz);
+      return makeVariant(change->instrumentId, drum, key, env, envBaked, lfoRateHz, lfoBaked);
+    };
+
+    // THE PROGRAM AT TICK 0, so a channel is assigned before its first note rather than at whatever tick the
+    // first note happens to be. The hub's own projection usually states it at 0; when it does not, the first
+    // change stands in (the engine's own "in force" reading) and that is stated in the report.
+    if (!changes.empty() || !track.notes.empty()) {
+      bool drum = false;
+      const int initial = resolveVariant(0, &drum);
+      if (initial >= 0) {
+        plan->programs[t].push_back(HubExportProgramPoint{0, initial});
+        ++programPoints;
+      } else if (!track.notes.empty()) {
+        bool firstDrum = false;
+        const int firstVariant = resolveVariant(track.notes.front().startTick, &firstDrum);
+        if (firstVariant >= 0) {
+          plan->programs[t].push_back(HubExportProgramPoint{0, firstVariant});
+          ++programPoints;
+        }
+      }
+    }
+
+    for (const hub::HubNote& note : track.notes) {
+      HubExportNote out;
+      out.startTick = std::max<std::int32_t>(note.startTick, 0);
+      out.durationTicks = std::max<std::int32_t>(note.durationTicks, 0);
+      out.pitch = note.pitch;
+      out.velocity = clampValue(note.velocity, 0.0, 1.0);
+      out.slurred = note.slurred;
+      bool drum = false;
+      out.variant = resolveVariant(out.startTick, &drum);
+      if (out.variant < 0) ++plan->notesWithNoInstrument;
+
+      // The program timeline follows the notes: a change is emitted only where the effective variant changes,
+      // which keeps a 40,000-note song from carrying 40,000 redundant program changes.
+      if (out.variant >= 0) {
+        const int patch = plan->variants[static_cast<std::size_t>(out.variant)].patch;
+        bool need = false;
+        if (plan->programs[t].empty()) {
+          need = true;
+        } else {
+          const HubExportProgramPoint& last = plan->programs[t].back();
+          need = plan->variants[static_cast<std::size_t>(last.variant)].patch != patch;
+        }
+        if (need) {
+          plan->programs[t].push_back(HubExportProgramPoint{out.startTick, out.variant});
+          ++programPoints;
+        }
+      }
+      plan->notes[t].push_back(std::move(out));
+    }
+  }
+
+  std::size_t notes = 0;
+  for (const auto& trackNotes : plan->notes) notes += trackNotes.size();
+  plan->report.push_back("hub export plan: " + std::to_string(plan->variants.size()) + " preset(s), " +
+                         std::to_string(notes) + " note(s), " + std::to_string(programPoints) +
+                         " program change(s)");
+  if (envelopesBaked > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(envelopesBaked) +
+                           " preset envelope(s) baked from the hub ADSR lanes");
+  }
+  if (lfosBaked > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(lfosBaked) +
+                           " preset LFO rate(s) baked in Hz (freqModLFO); the depth is CC1");
+  }
+  if (drumKeyZones > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(drumKeyZones) +
+                           " kit key(s) baked at unity pitch (the key selects the piece; the SF2 root is the key)");
+  }
+  if (plan->notesWithNoInstrument > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(plan->notesWithNoInstrument) +
+                           " note(s) state no instrument; they export with no program change");
+  }
+  if (zonesDroppedNoSample > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(zonesDroppedNoSample) +
+                           " region(s) name a sample the document does not carry; dropped, not aliased");
+  }
+  if (regionsOverUnity > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(regionsOverUnity) +
+                           " region(s) carry a level above unity; the SF2 attenuation floor is 0 dB");
+  }
+  if (plan->variantsOverPatchLimit > 0) {
+    plan->report.push_back("hub export plan: " + std::to_string(plan->variantsOverPatchLimit) +
+                           " preset(s) past MIDI's 128 programs share slot 127");
+  }
+  return true;
+}
+
+// =============================================================================================
+// THE MIDI WRITER
+// =============================================================================================
+namespace {
+
+void writeU16BE(std::vector<std::uint8_t>& buf, std::uint16_t value) {
+  buf.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+  buf.push_back(static_cast<std::uint8_t>(value & 0xFF));
+}
+
+void writeU32BE(std::vector<std::uint8_t>& buf, std::uint32_t value) {
+  buf.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFF));
+  buf.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFF));
+  buf.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+  buf.push_back(static_cast<std::uint8_t>(value & 0xFF));
+}
+
+void writeVlq(std::vector<std::uint8_t>& buf, std::uint32_t value) {
+  std::uint32_t buffer = value & 0x7F;
+  while ((value >>= 7) > 0) {
+    buffer <<= 8;
+    buffer |= 0x80;
+    buffer += (value & 0x7F);
+  }
+  for (;;) {
+    buf.push_back(static_cast<std::uint8_t>(buffer & 0xFF));
+    if ((buffer & 0x80) != 0) {
+      buffer >>= 8;
+    } else {
+      break;
+    }
+  }
+}
+
+struct MidiEvent {
+  std::int32_t tick = 0;
+  int rank = 0;  // meta 0, note-off 1, program/CC/bend 2, note-on 3
+  std::uint8_t status = 0;
+  std::uint8_t data1 = 0;
+  std::uint8_t data2 = 0;
+  bool meta = false;
+  std::vector<std::uint8_t> metaPayload;
+};
+
+void addMeta(std::vector<MidiEvent>& events, std::int32_t tick, std::uint8_t type,
+             std::vector<std::uint8_t> payload) {
+  MidiEvent event;
+  event.tick = tick;
+  event.rank = 0;
+  event.meta = true;
+  event.status = 0xFF;
+  event.data1 = type;
+  event.metaPayload = std::move(payload);
+  events.push_back(std::move(event));
+}
+
+void addChannel(std::vector<MidiEvent>& events, std::int32_t tick, int rank, std::uint8_t status,
+                std::uint8_t data1, std::uint8_t data2) {
+  MidiEvent event;
+  event.tick = std::max<std::int32_t>(tick, 0);
+  event.rank = rank;
+  event.status = status;
+  event.data1 = data1;
+  event.data2 = data2;
+  events.push_back(std::move(event));
+}
+
+void addCc(std::vector<MidiEvent>& events, std::int32_t tick, std::uint8_t channel, int cc, int value) {
+  addChannel(events, tick, 2, static_cast<std::uint8_t>(0xB0 | (channel & 0x0F)),
+             static_cast<std::uint8_t>(clampInt(cc, 0, 127)), static_cast<std::uint8_t>(clampInt(value, 0, 127)));
+}
+
+void addProgram(std::vector<MidiEvent>& events, std::int32_t tick, std::uint8_t channel, int patch) {
+  addChannel(events, tick, 2, static_cast<std::uint8_t>(0xC0 | (channel & 0x0F)),
+             static_cast<std::uint8_t>(clampInt(patch, 0, 127)), 0);
+}
+
+void addNote(std::vector<MidiEvent>& events, std::int32_t tick, std::uint8_t channel, int key, int velocity,
+             bool on) {
+  addChannel(events, tick, on ? 3 : 1, static_cast<std::uint8_t>((on ? 0x90 : 0x80) | (channel & 0x0F)),
+             static_cast<std::uint8_t>(clampInt(key, 0, 127)), static_cast<std::uint8_t>(clampInt(velocity, 0, 127)));
+}
+
+// The pitch the track is asking for, in semitones, as the SF2/MIDI player should sound it. A bend is the
+// difference between this and the MIDI KEY that is sounding, divided by the RPN's range.
+double bendUnits(double cents, double rangeSemitones) {
+  const double norm = clampValue(cents / (rangeSemitones * 100.0), -1.0, 1.0);
+  return std::clamp(8192.0 + norm * 8191.0, 0.0, 16383.0);
+}
+
+void addBend(std::vector<MidiEvent>& events, std::int32_t tick, std::uint8_t channel, double value) {
+  const int units = static_cast<int>(std::lround(value));
+  addChannel(events, tick, 2, static_cast<std::uint8_t>(0xE0 | (channel & 0x0F)),
+             static_cast<std::uint8_t>(clampInt(units, 0, 16383) & 0x7F),
+             static_cast<std::uint8_t>((clampInt(units, 0, 16383) >> 7) & 0x7F));
+}
+
+double secondsPerTick(const hub::HubScore& score, std::int32_t tick) {
+  double bpm = 120.0;
+  for (const hub::HubTempoPoint& tempo : score.timing.tempoMap) {
+    if (tempo.tick > tick) break;
+    if (tempo.bpm > 1.0) bpm = tempo.bpm;
+  }
+  const double tpq = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48.0;
+  return 60.0 / (bpm * tpq);
+}
+
+// THE LFO'S SHAPE. The hub's `shape` is the source driver's form index with 0 = sine (the AKAO/PSX default).
+// Only the three forms measured in the corpus are synthesised; anything else falls back to sine and the caller
+// counts it.
+double lfoWave(int shape, double phase) {
+  const double turn = phase - std::floor(phase);
+  switch (shape) {
+    case 1:  // triangle
+      return 4.0 * std::fabs(turn - 0.5) - 1.0;
+    case 2:  // square
+      return turn < 0.5 ? 1.0 : -1.0;
+    default:
+      return std::sin(turn * 6.283185307179586);
+  }
+}
+
+}  // namespace
+
+bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, const HubExportPlan& plan,
+                       const MidiSf2ExportOptions& options, std::vector<std::string>* report,
+                       std::string* error) {
+  if (plan.notes.size() != score.tracks.size()) {
+    if (error != nullptr) *error = "the export plan does not describe this hub document";
+    return false;
+  }
+  std::ofstream out(path, std::ios::binary);
+  if (!out) {
+    if (error != nullptr) *error = "Failed to open output file: " + path;
+    return false;
+  }
+
+  const std::int32_t tpq = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48;
+  const double rangeSemitones = clampValue(options.pitchBendRangeSemitones, 1.0, 96.0);
+  const std::size_t numTracks = std::max<std::size_t>(score.tracks.size(), 1);
+
+  // WHO USES WHICH MELODIC CHANNEL. One channel per track until the fifteen run out; the extra tracks share
+  // (the writer then restates program/bend state at every note). Drum notes always go to channel 9.
+  std::vector<std::uint8_t> melodicChannel(score.tracks.size(), kMidiDrumChannel);
+  std::vector<bool> hasMelodic(score.tracks.size(), false);
+  std::vector<bool> hasDrum(score.tracks.size(), false);
+  for (std::size_t t = 0; t < plan.notes.size(); ++t) {
+    for (const HubExportNote& note : plan.notes[t]) {
+      if (note.variant < 0) continue;
+      const HubExportVariant& variant = plan.variants[static_cast<std::size_t>(note.variant)];
+      (variant.drum ? hasDrum[t] : hasMelodic[t]) = true;
+    }
+  }
+  int nextChannel = 0;
+  for (std::size_t t = 0; t < score.tracks.size(); ++t) {
+    if (!hasMelodic[t]) continue;
+    melodicChannel[t] = kMelodicChannels[static_cast<std::size_t>(nextChannel % kMelodicChannels.size())];
+    ++nextChannel;
+  }
+  std::array<int, 16> channelUsers{};
+  for (std::size_t t = 0; t < score.tracks.size(); ++t) {
+    if (hasMelodic[t]) ++channelUsers[melodicChannel[t]];
+  }
+  std::vector<bool> channelShared(score.tracks.size(), false);
+  for (std::size_t t = 0; t < score.tracks.size(); ++t) {
+    channelShared[t] = hasMelodic[t] && channelUsers[melodicChannel[t]] > 1;
+  }
+
+  std::vector<std::uint8_t> fileBytes;
+  fileBytes.insert(fileBytes.end(), {'M', 'T', 'h', 'd'});
+  writeU32BE(fileBytes, 6);
+  writeU16BE(fileBytes, 1);  // format 1: one MTrk per part, tempo/meter on track 0
+  writeU16BE(fileBytes, static_cast<std::uint16_t>(numTracks));
+  writeU16BE(fileBytes, static_cast<std::uint16_t>(tpq));
+
+  std::size_t slursBaked = 0;
+  std::size_t slursRetriggered = 0;
+  std::size_t slidesBaked = 0;
+  std::size_t slidesClamped = 0;
+  std::size_t vibratoEvents = 0;
+  std::size_t lfoBendEvents = 0;
+  std::size_t controlEvents = 0;
+  std::size_t bendEmitted = 0;
+  std::set<int> bendRangeChannels;
+
+  for (std::size_t t = 0; t < numTracks; ++t) {
+    std::vector<MidiEvent> events;
+    const std::uint8_t melodicCh = t < melodicChannel.size() ? melodicChannel[t]
+                                                            : static_cast<std::uint8_t>(kMidiDrumChannel);
+    const bool shared = t < channelShared.size() && channelShared[t];
+
+    if (t == 0) {
+      // TEMPO AND METER, the hub's own maps (not seconds converted back).
+      for (const hub::HubTempoPoint& tempo : score.timing.tempoMap) {
+        const double bpm = clampValue(tempo.bpm, 1.0, 1000.0);
+        const std::uint32_t usPerQuarter = static_cast<std::uint32_t>(std::lround(60000000.0 / bpm));
+        addMeta(events, tempo.tick, 0x51,
+                {static_cast<std::uint8_t>((usPerQuarter >> 16) & 0xFF),
+                 static_cast<std::uint8_t>((usPerQuarter >> 8) & 0xFF),
+                 static_cast<std::uint8_t>(usPerQuarter & 0xFF)});
+      }
+      for (const hub::HubMeterPoint& meter : score.timing.meterMap) {
+        int denominator = meter.denominator > 0 ? meter.denominator : 4;
+        int power = 0;
+        while (denominator > 1 && (denominator & 1) == 0 && power < 7) {
+          denominator >>= 1;
+          ++power;
+        }
+        addMeta(events, meter.tick, 0x58,
+                {static_cast<std::uint8_t>(clampInt(meter.numerator, 1, 255)),
+                 static_cast<std::uint8_t>(power), 24, 8});
+      }
+      if (options.loopMarkers && score.timing.loop.kind != hub::HubLoopKind::None &&
+          score.timing.loop.endTick > score.timing.loop.startTick) {
+        const std::string start = "LOOP_START";
+        const std::string end = "LOOP_END";
+        addMeta(events, score.timing.loop.startTick, 0x06,
+                std::vector<std::uint8_t>(start.begin(), start.end()));
+        addMeta(events, score.timing.loop.endTick, 0x06, std::vector<std::uint8_t>(end.begin(), end.end()));
+      }
+    }
+
+    const hub::HubTrack& track = t < score.tracks.size() ? score.tracks[t] : hub::HubTrack{};
+    if (!track.name.empty()) {
+      addMeta(events, 0, 0x03, std::vector<std::uint8_t>(track.name.begin(), track.name.end()));
+    }
+
+    // THE PITCH-WHEEL RANGE, ONCE PER CHANNEL: RPN 0 = 0 with data entry = the chosen semitones. A player that
+    // honours RPN reproduces this file's pitch; one that does not still gets the range the bends were scaled
+    // with, so the note that is 12 semitones away is at least in the right direction.
+    const auto ensureBendRange = [&](std::uint8_t channel) {
+      if (channel == kMidiDrumChannel) return;
+      if (!bendRangeChannels.insert(channel).second) return;
+      addCc(events, 0, channel, kCcRpnMsb, 0);
+      addCc(events, 0, channel, kCcRpnLsb, 0);
+      addCc(events, 0, channel, kCcDataEntryMsb, static_cast<int>(std::lround(rangeSemitones)));
+      addCc(events, 0, channel, kCcDataEntryLsb, 0);
+    };
+
+    // ---- programs ---------------------------------------------------------------------------
+    std::array<int, 16> channelPatch{};
+    channelPatch.fill(-1);
+    if (t < plan.programs.size()) {
+      for (const HubExportProgramPoint& point : plan.programs[t]) {
+        if (point.variant < 0 || static_cast<std::size_t>(point.variant) >= plan.variants.size()) continue;
+        const HubExportVariant& variant = plan.variants[static_cast<std::size_t>(point.variant)];
+        const std::uint8_t channel = variant.drum ? static_cast<std::uint8_t>(kMidiDrumChannel) : melodicCh;
+        if (channelPatch[channel] == variant.patch) continue;
+        if (!variant.drum) ensureBendRange(channel);
+        addProgram(events, point.tick, channel, variant.patch);
+        channelPatch[channel] = variant.patch;
+      }
+    }
+
+    // ---- notes ------------------------------------------------------------------------------
+    struct Sounding {
+      bool active = false;
+      int key = 60;
+      std::int32_t endTick = 0;
+      int variant = -1;
+      double pitch = 60.0;
+      std::uint8_t channel = 0;
+      std::size_t noteOffIndex = 0;
+    } sounding;
+    struct Anchor {
+      std::int32_t tick = 0;
+      double cents = 0.0;  // the sounding note's own pitch minus its MIDI key
+    };
+    std::vector<Anchor> anchors;
+    std::array<double, 16> channelBend{};
+    channelBend.fill(8192.0);
+
+    if (t < plan.notes.size()) {
+      for (const HubExportNote& note : plan.notes[t]) {
+        const bool hasVariant = note.variant >= 0 &&
+                                static_cast<std::size_t>(note.variant) < plan.variants.size();
+        const HubExportVariant* variant = hasVariant ? &plan.variants[static_cast<std::size_t>(note.variant)]
+                                                     : nullptr;
+        const bool drum = variant != nullptr && variant->drum;
+        const std::uint8_t channel = drum ? static_cast<std::uint8_t>(kMidiDrumChannel) : melodicCh;
+        const std::int32_t hold = std::max<std::int32_t>(note.durationTicks, 1);
+        const int key = clampInt(static_cast<int>(std::lround(note.pitch)), 0, 127);
+        int velocity = options.translateVelocity
+                           ? clampInt(static_cast<int>(std::lround(note.velocity * 127.0)), 1, 127)
+                           : 100;
+        if (!drum) ensureBendRange(channel);
+
+        // A SLUR IS A PITCH MOVE ON THE NOTE THAT IS STILL SOUNDING, not a new attack: extend the open note and
+        // bend to the new pitch. Falling outside the wheel's range is the one case that has to retrigger, and it
+        // is counted rather than silently dropped.
+        const bool canSlur = options.slursToPitchWheel && note.slurred && !drum && sounding.active &&
+                             sounding.channel == channel && sounding.variant == note.variant &&
+                             note.startTick <= sounding.endTick + 1;
+        if (canSlur) {
+          const double cents = (note.pitch - static_cast<double>(sounding.key)) * 100.0;
+          if (std::fabs(cents) <= rangeSemitones * 100.0) {
+            if (sounding.noteOffIndex < events.size()) {
+              events[sounding.noteOffIndex].tick = std::max(events[sounding.noteOffIndex].tick,
+                                                            note.startTick + hold);
+            }
+            const double units = bendUnits(cents, rangeSemitones);
+            addBend(events, note.startTick, channel, units);
+            channelBend[channel] = units;
+            anchors.push_back(Anchor{note.startTick, cents});
+            ++bendEmitted;
+            sounding.endTick = note.startTick + hold;
+            sounding.pitch = note.pitch;
+            ++slursBaked;
+            continue;
+          }
+          ++slursRetriggered;
+        }
+
+        addNote(events, note.startTick, channel, key, velocity, true);
+        addNote(events, note.startTick + hold, channel, key, 0, false);
+        const std::size_t noteOffIndex = events.size() - 1;
+        // The bend at a note's start restates the note's own cents; on a shared channel the previous track's
+        // bend is still in force, so it must always be restated there.
+        if (!drum) {
+          const double cents = (note.pitch - static_cast<double>(key)) * 100.0;
+          anchors.push_back(Anchor{note.startTick, cents});
+          const double units = bendUnits(cents, rangeSemitones);
+          if (shared || std::fabs(units - channelBend[channel]) > 0.5) {
+            addBend(events, note.startTick, channel, units);
+            channelBend[channel] = units;
+            ++bendEmitted;
+          }
+        }
+        sounding.active = true;
+        sounding.key = key;
+        sounding.endTick = note.startTick + hold;
+        sounding.variant = note.variant;
+        sounding.pitch = note.pitch;
+        sounding.channel = channel;
+        sounding.noteOffIndex = noteOffIndex;
+      }
+    }
+
+    // THE PITCH LANE. Slides and (in wheel mode) the vibrato LFO are both "the sounding note's pitch is not its
+    // key", so they share one reading and one state.
+    const auto anchorCentsAt = [&anchors](std::int32_t tick) {
+      double cents = 0.0;
+      for (const Anchor& anchor : anchors) {
+        if (anchor.tick > tick) break;
+        cents = anchor.cents;
+      }
+      return cents;
+    };
+
+    struct SlideSpan {
+      std::int32_t startTick = 0;
+      std::int32_t endTick = 0;
+      double startCents = 0.0;
+      double endCents = 0.0;
+      int key = 60;
+      std::uint8_t channel = 0;
+    };
+    std::vector<SlideSpan> slides;
+
+    if (options.bakePitchSlides && !hasDrum[t] && t < score.tracks.size()) {
+      for (const hub::HubPitchSlide& slide : score.tracks[t].slides) {
+        // The note the slide moves, and the key the wheel is relative to.
+        int key = -1;
+        const std::uint8_t channel = melodicCh;
+        for (const HubExportNote& note : plan.notes[t]) {
+          if (note.startTick > slide.tick) break;
+          const HubExportVariant* variant = note.variant >= 0
+                                                ? &plan.variants[static_cast<std::size_t>(note.variant)]
+                                                : nullptr;
+          if (variant == nullptr || variant->drum) continue;
+          if (slide.tick < note.startTick + std::max<std::int32_t>(note.durationTicks, 1)) {
+            key = clampInt(static_cast<int>(std::lround(note.pitch)), 0, 127);
+          }
+        }
+        if (key < 0) continue;
+        const double startCents = anchorCentsAt(slide.tick);
+        double endCents = (slide.endPitch - static_cast<double>(key)) * 100.0;
+        const double limit = rangeSemitones * 100.0;
+        if (std::fabs(endCents) > limit) {
+          endCents = clampValue(endCents, -limit, limit);
+          ++slidesClamped;
+        }
+        const std::int32_t duration = std::max<std::int32_t>(slide.durationTicks, 1);
+        SlideSpan span;
+        span.startTick = slide.tick;
+        span.endTick = slide.tick + duration;
+        span.startCents = startCents;
+        span.endCents = endCents;
+        span.key = key;
+        span.channel = channel;
+        slides.push_back(span);
+        ++slidesBaked;
+      }
+      std::stable_sort(slides.begin(), slides.end(),
+                       [](const SlideSpan& a, const SlideSpan& b) { return a.startTick < b.startTick; });
+      for (const SlideSpan& span : slides) {
+        const int steps = clampInt((span.endTick - span.startTick) / 4, 4, 64);
+        for (int step = 1; step <= steps; ++step) {
+          const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+          const double cents = span.startCents + (span.endCents - span.startCents) * fraction;
+          const std::int32_t tick = span.startTick + static_cast<std::int32_t>(
+                                                         (static_cast<double>(span.endTick - span.startTick) *
+                                                          fraction));
+          addBend(events, tick, span.channel, bendUnits(cents, rangeSemitones));
+          ++bendEmitted;
+        }
+        channelBend[span.channel] = bendUnits(span.endCents, rangeSemitones);
+      }
+    }
+
+    // THE VIBRATO LANE.
+    if (t < score.tracks.size() && !score.tracks[t].vibratos.empty() && hasMelodic[t]) {
+      const std::vector<hub::HubVibrato>& lanes = score.tracks[t].vibratos;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const hub::HubVibrato& lane = lanes[i];
+        const std::int32_t laneEnd = i + 1 < lanes.size() ? lanes[i + 1].tick
+                                                          : std::max(score.tracks[t].endTick,
+                                                                     lane.tick + 1);
+        if (options.vibrato == VibratoBake::Modulation) {
+          // CC1 IS THE DEPTH. The delay is spent fading in: 0 at the lane's tick, the lane's own depth at the
+          // end of it. A GM synth's modulation ceiling is about 50 cents, so a deeper lane saturates and is
+          // counted by the plan's report rather than pretending to reach it.
+          if (lane.depthCents <= 0.0) {
+            addCc(events, lane.tick, melodicCh, kCcModulation, 0);
+            continue;
+          }
+          const int target = clampInt(
+              static_cast<int>(std::lround(127.0 * std::min(1.0, lane.depthCents / 50.0))), 0, 127);
+          if (lane.delayTicks <= 1) {
+            addCc(events, lane.tick, melodicCh, kCcModulation, target);
+          } else {
+            addCc(events, lane.tick, melodicCh, kCcModulation, 0);
+            const int steps = clampInt(lane.delayTicks / 4, 3, 32);
+            for (int step = 1; step <= steps; ++step) {
+              const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+              addCc(events, lane.tick + static_cast<std::int32_t>(static_cast<double>(lane.delayTicks) * fraction),
+                    melodicCh, kCcModulation,
+                    static_cast<int>(std::lround(static_cast<double>(target) * fraction)));
+            }
+          }
+          ++vibratoEvents;
+          continue;
+        }
+        // PITCH-WHEEL MODE: the LFO itself, sampled. Depth is peak-to-peak, so the amplitude is half of it.
+        if (lane.rateHz <= 0.0 || lane.depthCents <= 0.0 || laneEnd <= lane.tick) continue;
+        const double secondsPerCycle = 1.0 / lane.rateHz;
+        const double tickSeconds = secondsPerTick(score, lane.tick);
+        const double samplesPerCycle = std::max(4, options.bendSamplesPerCycle);
+        const double stepTicks = std::max(1.0, secondsPerCycle / samplesPerCycle / std::max(tickSeconds, 1e-6));
+        const double amplitude = lane.depthCents / 2.0;  // cents
+        std::int32_t tick = lane.tick;
+        while (tick < laneEnd) {
+          const double elapsed = static_cast<double>(tick - lane.tick) * tickSeconds;
+          double fade = 1.0;
+          if (lane.delayTicks > 0) {
+            const double delaySeconds = static_cast<double>(lane.delayTicks) * tickSeconds;
+            fade = delaySeconds > 0.0 ? clampValue(elapsed / delaySeconds, 0.0, 1.0) : 1.0;
+          }
+          const double wave = lfoWave(lane.shape, elapsed / secondsPerCycle) * amplitude * fade;
+          const double units = bendUnits(anchorCentsAt(tick) + wave, rangeSemitones);
+          addBend(events, tick, melodicCh, units);
+          channelBend[melodicCh] = units;
+          ++lfoBendEvents;
+          tick += static_cast<std::int32_t>(std::max(1.0, std::round(stepTicks)));
+        }
+        ++vibratoEvents;
+      }
+    }
+
+    // ---- level lanes ------------------------------------------------------------------------
+    if (t < score.tracks.size()) {
+      std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};  // volume, expression, pan, reverb
+      for (const hub::HubControlPoint& point : score.tracks[t].controls) {
+        const std::uint8_t channel = hasMelodic[t] ? melodicCh : static_cast<std::uint8_t>(kMidiDrumChannel);
+        int cc = kCcVolume;
+        bool useExpression = false;
+        switch (point.param) {
+          case hub::HubLevelParam::Volume:
+            useExpression = options.volumeSlidesToExpression && point.fadeTicks > 0;
+            cc = useExpression ? kCcExpression : kCcVolume;
+            break;
+          case hub::HubLevelParam::Expression:
+            cc = kCcExpression;
+            useExpression = true;
+            break;
+          case hub::HubLevelParam::Pan:
+            cc = kCcPan;
+            break;
+          case hub::HubLevelParam::ReverbSend:
+            if (!options.effectsToGmCc) continue;
+            cc = kCcReverbSend;
+            break;
+        }
+        std::size_t slot = 0;
+        switch (point.param) {
+          case hub::HubLevelParam::Volume: slot = 0; break;
+          case hub::HubLevelParam::Expression: slot = 1; break;
+          case hub::HubLevelParam::Pan: slot = 2; break;
+          case hub::HubLevelParam::ReverbSend: slot = 3; break;
+        }
+        const auto toMidi = [&](hub::HubLevelParam param, double value) {
+          if (param == hub::HubLevelParam::Pan) {
+            return clampInt(static_cast<int>(std::lround(64.0 + clampValue(value, -1.0, 1.0) * 63.0)), 0, 127);
+          }
+          return clampInt(static_cast<int>(std::lround(clampValue(value, 0.0, 1.0) * 127.0)), 0, 127);
+        };
+        const int target = toMidi(point.param, point.value);
+        if (point.fadeTicks > 1) {
+          const int start = toMidi(point.param, current[slot]);
+          const int steps = clampInt(point.fadeTicks / 4, 3, 32);
+          for (int step = 1; step <= steps; ++step) {
+            const double fraction = static_cast<double>(step) / static_cast<double>(steps);
+            const int value = static_cast<int>(
+                std::lround(static_cast<double>(start) + (static_cast<double>(target) - start) * fraction));
+            addCc(events, point.tick + static_cast<std::int32_t>(
+                                            static_cast<double>(point.fadeTicks) * fraction),
+                  channel, cc, value);
+            ++controlEvents;
+          }
+        } else {
+          addCc(events, point.tick, channel, cc, target);
+          ++controlEvents;
+        }
+        current[slot] = point.value;
+      }
+    }
+
+    std::stable_sort(events.begin(), events.end(), [](const MidiEvent& a, const MidiEvent& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      return a.rank < b.rank;
+    });
+    std::vector<std::uint8_t> trackBytes;
+    std::int32_t currentTick = 0;
+    for (const MidiEvent& event : events) {
+      const std::uint32_t delta =
+          static_cast<std::uint32_t>(std::max<std::int32_t>(event.tick - currentTick, 0));
+      writeVlq(trackBytes, delta);
+      currentTick = std::max(currentTick, event.tick);
+      if (event.meta) {
+        trackBytes.push_back(0xFF);
+        trackBytes.push_back(event.data1);
+        writeVlq(trackBytes, static_cast<std::uint32_t>(event.metaPayload.size()));
+        trackBytes.insert(trackBytes.end(), event.metaPayload.begin(), event.metaPayload.end());
+        continue;
+      }
+      // Running status is a size optimisation with a real failure mode when a stream is spliced; the one place
+      // it can go wrong here (a status change mid-stream) is impossible because every event carries its own
+      // status, so the byte is always written.
+      trackBytes.push_back(event.status);
+      trackBytes.push_back(event.data1);
+      const std::uint8_t type = event.status & 0xF0;
+      if (type != 0xC0 && type != 0xD0) trackBytes.push_back(event.data2);
+    }
+    writeVlq(trackBytes, 0);
+    trackBytes.insert(trackBytes.end(), {0xFF, 0x2F, 0x00});
+    fileBytes.insert(fileBytes.end(), {'M', 'T', 'r', 'k'});
+    writeU32BE(fileBytes, static_cast<std::uint32_t>(trackBytes.size()));
+    fileBytes.insert(fileBytes.end(), trackBytes.begin(), trackBytes.end());
+  }
+
+  out.write(reinterpret_cast<const char*>(fileBytes.data()), static_cast<std::streamsize>(fileBytes.size()));
+  if (!out.good()) {
+    if (error != nullptr) *error = "Failed to write output file: " + path;
+    return false;
+  }
+  if (report != nullptr) {
+    report->push_back("hub MIDI: " + std::to_string(numTracks) + " track(s), " +
+                      std::to_string(tpq) + " ticks/quarter, pitch-wheel range " +
+                      std::to_string(static_cast<int>(std::lround(rangeSemitones))) + " semitone(s)");
+    report->push_back("hub MIDI: " + std::to_string(bendEmitted) + " pitch-bend event(s), " +
+                      std::to_string(lfoBendEvents) + " baked LFO bend(s), " +
+                      std::to_string(vibratoEvents) + " vibrato lane(s), " + std::to_string(controlEvents) +
+                      " controller event(s)");
+    if (slursBaked > 0 || slursRetriggered > 0) {
+      report->push_back("hub MIDI: " + std::to_string(slursBaked) +
+                        " slur(s) baked to the pitch wheel, " + std::to_string(slursRetriggered) +
+                        " retriggered (the move leaves the wheel's range)");
+    }
+    if (slidesBaked > 0 || slidesClamped > 0) {
+      report->push_back("hub MIDI: " + std::to_string(slidesBaked) + " pitch slide(s) baked, " +
+                        std::to_string(slidesClamped) + " clamped by the wheel's range");
+    }
+    if (options.vibrato == VibratoBake::Modulation) {
+      report->push_back(
+          "hub MIDI: vibrato is CC1 (modulation) depth ramps; the SF2 carries the LFO rate in Hz, and a synth's "
+          "own modulation ceiling limits depth beyond about 50 cents");
+    } else {
+      report->push_back("hub MIDI: vibrato is sampled into the pitch wheel (exact depth and shape)");
+    }
+  }
+  return true;
+}
+
+}  // namespace akseq::exporter

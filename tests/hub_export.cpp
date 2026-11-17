@@ -1,0 +1,686 @@
+// THE HUB-NATIVE MIDI/SF2 EXPORT (docs/205): the plan both writers read, and the pair itself.
+//
+// What this pins, in the user's own terms:
+//   * "the mid/sf2 should not be baked from individual output drivers, but from the main central hub format":
+//     the input here is a `hub::HubScore` and nothing else;
+//   * Twilight Princess's two reported failures: a key-selected kit's zones must state the KEY as their root
+//     (the key picks the piece, it does not transpose it), and the MIDI's channel-10 program number must be a
+//     preset the SF2 actually carries (a mismatch plays a different kit, the "wrong voice samples");
+//   * the options: modulation (CC1 ramps, LFO rate baked) versus pitch wheel, slurs as bends, slides, velocity,
+//     volume fades as expression, and the ADSR baked into the SF2;
+//   * the file is a real SMF and a real SF2: the exported pair is read back through the project's own SF2
+//     reader and a byte-level SMF walk.
+
+#include "akseq/export/hub_export.h"
+#include "akseq/midi/midi_import.h"
+#include "akseq/sf2/sf2_import.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using akseq::exporter::HubExportPlan;
+using akseq::exporter::MidiSf2ExportOptions;
+using akseq::exporter::VibratoBake;
+using akseq::hub::HubAdsrLane;
+using akseq::hub::HubControlPoint;
+using akseq::hub::HubInstrument;
+using akseq::hub::HubLevelParam;
+using akseq::hub::HubNote;
+using akseq::hub::HubPitchSlide;
+using akseq::hub::HubProgramChange;
+using akseq::hub::HubRegion;
+using akseq::hub::HubSample;
+using akseq::hub::HubScore;
+using akseq::hub::HubTrack;
+using akseq::hub::HubVibrato;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+fs::path scratchDir() {
+  // THE REPO'S OWN CONVENTION: every test in this tree writes beside the CWD (the build tree), never into the
+  // user's temp directory - a confined run may not be allowed to create a directory there, and that turned a
+  // missing folder into "the export failed".
+  const fs::path dir = "hub_export_scratch";
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  return dir;
+}
+
+HubSample makeSample(const std::string& id, const std::string& name, int rootKey, int rate) {
+  HubSample sample;
+  sample.id = id;
+  sample.name = name;
+  sample.encoding = "pcm_s16";
+  sample.sampleRate = static_cast<std::uint32_t>(rate);
+  sample.rootKey = rootKey;
+  sample.tuneCents = 0;
+  return sample;
+}
+
+akseq::sf2::Sf2PcmSample makePcm(const std::string& id, const std::string& name, int rootKey, int rate,
+                                 int frames) {
+  akseq::sf2::Sf2PcmSample sample;
+  sample.id = id;
+  sample.name = name;
+  sample.sampleRate = rate;
+  sample.unityKey = rootKey;
+  sample.fineTuneCents = 0;
+  sample.loopStart = 0;
+  sample.loopEnd = static_cast<std::uint32_t>(frames);
+  sample.loopRepeat = true;
+  sample.pcm.assign(static_cast<std::size_t>(frames), 0);
+  for (int i = 0; i < frames; ++i) {
+    sample.pcm[static_cast<std::size_t>(i)] =
+        static_cast<std::int16_t>(8000 * std::sin(static_cast<double>(i) * 0.2));
+  }
+  return sample;
+}
+
+// A hub with the two shapes the report named: a melodic part carrying every typed lane, and a key-selected
+// JAS-style kit whose two pieces must play at unity.
+HubScore makeHub() {
+  HubScore score;
+  score.provenance.sourceDriver = "test";
+  score.provenance.sourceName = "hub export test";
+  score.timing.ticksPerQuarter = 480;
+  score.timing.lengthTicks = 1920;
+  score.timing.tempoMap.push_back({0, 120.0});
+  score.timing.meterMap.push_back({0, 4, 4});
+  score.timing.loop.kind = akseq::hub::HubLoopKind::Infinite;
+  score.timing.loop.startTick = 0;
+  score.timing.loop.endTick = 1920;
+
+  score.samples.push_back(makeSample("test:mel", "melodic sample", 60, 32000));
+  score.samples.push_back(makeSample("test:kit36", "kick", 60, 32000));
+  score.samples.push_back(makeSample("test:kit38", "snare", 60, 44100));
+
+  HubInstrument melody;
+  melody.id = "test:mel";
+  melody.name = "Lead";
+  melody.kind = HubInstrument::Kind::Melodic;
+  HubRegion melodyRegion;
+  melodyRegion.lowKey = 0;
+  melodyRegion.highKey = 127;
+  melodyRegion.sample = "test:mel";
+  melodyRegion.volume = 1.0;
+  melodyRegion.pitchRatio = 2.0;  // the JAS pitch multiplier: +12 semitones, which must reach the SF2
+  melody.regions.push_back(melodyRegion);
+  score.instruments.push_back(melody);
+
+  HubInstrument kit;
+  kit.id = "test:kit";
+  kit.name = "Kit";
+  kit.kind = HubInstrument::Kind::Drum;
+  for (const int key : {36, 38}) {
+    HubRegion region;
+    region.lowKey = key;
+    region.highKey = key;
+    region.sample = key == 36 ? "test:kit36" : "test:kit38";
+    region.volume = 1.0;
+    kit.regions.push_back(region);
+  }
+  score.instruments.push_back(kit);
+
+  HubTrack melodic;
+  melodic.id = 0;
+  melodic.voiceKind = "melodic";
+  melodic.endTick = 1920;
+  HubProgramChange melodicProgram;
+  melodicProgram.tick = 0;
+  melodicProgram.program = 3;
+  melodicProgram.instrumentId = "test:mel";
+  melodic.programs.push_back(melodicProgram);
+  HubNote first;
+  first.startTick = 0;
+  first.durationTicks = 240;
+  first.pitch = 60.5;  // the fractional pitch a bend must carry
+  first.velocity = 1.0;
+  melodic.notes.push_back(first);
+  HubNote slurred;
+  slurred.startTick = 240;
+  slurred.durationTicks = 240;
+  slurred.pitch = 62.0;
+  slurred.velocity = 0.5;
+  slurred.slurred = true;  // bent from the sounding note, not retriggered
+  melodic.notes.push_back(slurred);
+  HubNote tail;
+  tail.startTick = 960;
+  tail.durationTicks = 240;
+  tail.pitch = 64.0;
+  tail.velocity = 0.5;
+  melodic.notes.push_back(tail);
+  HubVibrato vibrato;
+  vibrato.tick = 0;
+  vibrato.delayTicks = 120;
+  vibrato.rateHz = 6.0;
+  vibrato.depthCents = 40.0;
+  vibrato.shape = 0;
+  melodic.vibratos.push_back(vibrato);
+  HubPitchSlide slide;
+  slide.tick = 480;
+  slide.durationTicks = 240;
+  slide.endPitch = 67.0;
+  melodic.slides.push_back(slide);
+  HubAdsrLane envelope;
+  envelope.tick = 0;
+  envelope.attackSeconds = 0.01;
+  envelope.decaySeconds = 0.2;
+  envelope.sustainLevel = 0.5;
+  envelope.releaseSeconds = 0.3;
+  melodic.envelopes.push_back(envelope);
+  HubControlPoint volume;
+  volume.tick = 0;
+  volume.param = HubLevelParam::Volume;
+  volume.value = 0.8;
+  melodic.controls.push_back(volume);
+  HubControlPoint fade;
+  fade.tick = 960;
+  fade.param = HubLevelParam::Volume;
+  fade.value = 0.2;
+  fade.fadeTicks = 240;  // a volume slide: expression, when that option is on
+  melodic.controls.push_back(fade);
+  score.tracks.push_back(melodic);
+
+  HubTrack drums;
+  drums.id = 1;
+  drums.voiceKind = "percussion";
+  drums.endTick = 960;
+  HubProgramChange kitProgram;
+  kitProgram.tick = 0;
+  kitProgram.program = 0;
+  kitProgram.instrumentId = "test:kit";
+  drums.programs.push_back(kitProgram);
+  for (const int key : {36, 38}) {
+    HubNote hit;
+    hit.startTick = key == 36 ? 0 : 480;
+    hit.durationTicks = 60;
+    hit.pitch = static_cast<double>(key);
+    hit.velocity = 0.9;
+    drums.notes.push_back(hit);
+  }
+  score.tracks.push_back(drums);
+  return score;
+}
+
+// ---- a tiny SMF walk: enough to assert what the writer put in the file --------------------------------
+struct SmfEvent {
+  std::uint32_t tick = 0;
+  int type = 0;   // 0x90/0x80/0xC0/0xB0/0xE0, or 0xFF for meta
+  int channel = 0;
+  int data1 = 0;
+  int data2 = 0;
+  int metaType = 0;
+  std::string metaText;
+};
+
+int readVlq(const std::vector<std::uint8_t>& bytes, std::size_t& pos) {
+  int value = 0;
+  for (int i = 0; i < 4 && pos < bytes.size(); ++i) {
+    const std::uint8_t byte = bytes[pos++];
+    value = (value << 7) | (byte & 0x7F);
+    if ((byte & 0x80) == 0) break;
+  }
+  return value;
+}
+
+bool readSmf(const fs::path& path, std::vector<std::vector<SmfEvent>>* tracks, int* division) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (bytes.size() < 14 || bytes[0] != 'M' || bytes[1] != 'T' || bytes[2] != 'h' || bytes[3] != 'd') {
+    return false;
+  }
+  *division = (bytes[12] << 8) | bytes[13];
+  const int count = (bytes[10] << 8) | bytes[11];
+  std::size_t pos = 14;
+  for (int t = 0; t < count; ++t) {
+    if (pos + 8 > bytes.size()) return false;
+    if (bytes[pos] != 'M' || bytes[pos + 1] != 'T' || bytes[pos + 2] != 'r' || bytes[pos + 3] != 'k') {
+      return false;
+    }
+    const std::size_t size = (static_cast<std::size_t>(bytes[pos + 4]) << 24) |
+                             (static_cast<std::size_t>(bytes[pos + 5]) << 16) |
+                             (static_cast<std::size_t>(bytes[pos + 6]) << 8) | bytes[pos + 7];
+    pos += 8;
+    const std::size_t end = pos + size;
+    if (end > bytes.size()) return false;
+    std::vector<SmfEvent> events;
+    std::uint32_t tick = 0;
+    std::uint8_t status = 0;
+    while (pos < end) {
+      tick += static_cast<std::uint32_t>(readVlq(bytes, pos));
+      if (pos >= end) break;
+      if (bytes[pos] == 0xFF) {
+        ++pos;
+        if (pos >= end) break;
+        const int type = bytes[pos++];
+        const int length = readVlq(bytes, pos);
+        SmfEvent event;
+        event.tick = tick;
+        event.type = 0xFF;
+        event.metaType = type;
+        if (type == 0x03 || type == 0x01 || type == 0x06) {
+          event.metaText.assign(reinterpret_cast<const char*>(&bytes[pos]), static_cast<std::size_t>(length));
+        }
+        pos += static_cast<std::size_t>(length);
+        events.push_back(event);
+        continue;
+      }
+      if (bytes[pos] == 0xF0 || bytes[pos] == 0xF7) {
+        ++pos;
+        const int length = readVlq(bytes, pos);
+        pos += static_cast<std::size_t>(length);
+        continue;
+      }
+      if ((bytes[pos] & 0x80) != 0) {
+        status = bytes[pos++];
+      } else if (status == 0) {
+        return false;
+      }
+      SmfEvent event;
+      event.tick = tick;
+      event.type = status & 0xF0;
+      event.channel = status & 0x0F;
+      event.data1 = bytes[pos++];
+      if (event.type != 0xC0 && event.type != 0xD0) {
+        if (pos >= end) return false;
+        event.data2 = bytes[pos++];
+      }
+      events.push_back(event);
+    }
+    pos = end;
+    tracks->push_back(std::move(events));
+  }
+  return true;
+}
+
+std::vector<std::uint8_t> readAll(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// The igen generator list of an SF2, per instrument, flattened: enough to prove an envelope reached the file
+// without re-implementing the reader's sample model.
+std::vector<std::pair<int, int>> instrumentGenerators(const std::vector<std::uint8_t>& bytes) {
+  std::vector<std::pair<int, int>> out;
+  if (bytes.size() < 12) return out;
+  std::size_t pos = 12;
+  const std::size_t end = 8 + (static_cast<std::size_t>(bytes[4]) | (static_cast<std::size_t>(bytes[5]) << 8) |
+                               (static_cast<std::size_t>(bytes[6]) << 16) |
+                               (static_cast<std::size_t>(bytes[7]) << 24));
+  while (pos + 8 <= end && pos + 8 <= bytes.size()) {
+    const std::string tag(reinterpret_cast<const char*>(&bytes[pos]), 4);
+    const std::size_t size = static_cast<std::size_t>(bytes[pos + 4]) |
+                             (static_cast<std::size_t>(bytes[pos + 5]) << 8) |
+                             (static_cast<std::size_t>(bytes[pos + 6]) << 16) |
+                             (static_cast<std::size_t>(bytes[pos + 7]) << 24);
+    if (tag == "LIST" && size >= 4) {
+      const std::string listType(reinterpret_cast<const char*>(&bytes[pos + 8]), 4);
+      if (listType == "pdta") {
+        std::size_t p = pos + 12;
+        const std::size_t listEnd = pos + 8 + size;
+        while (p + 8 <= listEnd && p + 8 <= bytes.size()) {
+          const std::string inner(reinterpret_cast<const char*>(&bytes[p]), 4);
+          const std::size_t innerSize = static_cast<std::size_t>(bytes[p + 4]) |
+                                        (static_cast<std::size_t>(bytes[p + 5]) << 8) |
+                                        (static_cast<std::size_t>(bytes[p + 6]) << 16) |
+                                        (static_cast<std::size_t>(bytes[p + 7]) << 24);
+          if (inner == "igen") {
+            for (std::size_t q = p + 8; q + 4 <= p + 8 + innerSize && q + 4 <= bytes.size(); q += 4) {
+              const int op = bytes[q] | (bytes[q + 1] << 8);
+              const std::uint16_t raw = static_cast<std::uint16_t>(bytes[q + 2] | (bytes[q + 3] << 8));
+              out.emplace_back(op, static_cast<std::int16_t>(raw));
+            }
+          }
+          p += 8 + innerSize + (innerSize & 1);
+        }
+      }
+    }
+    pos += 8 + size + (size & 1);
+  }
+  return out;
+}
+
+void testPlanAndPair() {
+  const HubScore hub = makeHub();
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the hub builds an export plan: " + error);
+  check(plan.variants.size() == 2, "one preset per instrument (melodic + kit): " +
+                                       std::to_string(plan.variants.size()));
+  if (plan.variants.size() == 2) {
+    // The melodic variant is patch 0 in bank 0 and the kit is patch 0 in bank 128: the two program spaces are
+    // independent, and the MIDI writer sends exactly these numbers.
+    check(plan.variants[0].patch == 0 && !plan.variants[0].drum, "the melodic preset is bank 0 patch 0");
+    check(plan.variants[1].patch == 0 && plan.variants[1].drum, "the kit preset is bank 128 patch 0");
+    check(plan.variants[0].envelopeBaked, "the melodic preset carries the hub ADSR");
+    check(plan.variants[0].lfoBaked && std::fabs(plan.variants[0].lfoRateHz - 6.0) < 1e-9,
+          "the melodic preset carries the LFO rate in Hz");
+    check(plan.variants[0].zones.size() == 1 && std::fabs(plan.variants[0].zones[0].ratioCents - 1200.0) < 1.0,
+          "a 2.0 JAS pitch ratio reaches the zone as +12 semitones");
+    check(plan.variants[1].zones.size() == 2, "the kit has one zone per key");
+    for (const auto& zone : plan.variants[1].zones) {
+      check(zone.rootIsKey && zone.rootKey == zone.lowKey && zone.highKey == zone.lowKey,
+            "a key-selected kit piece is at unity for its own key");
+    }
+  }
+
+  const fs::path mid = scratchDir() / "pair.mid";
+  const fs::path sf2Path = scratchDir() / "pair.sf2";
+  std::vector<akseq::sf2::Sf2PcmSample> pcm;
+  pcm.push_back(makePcm("test:mel", "melodic sample", 60, 32000, 400));
+  pcm.push_back(makePcm("test:kit36", "kick", 60, 32000, 200));
+  pcm.push_back(makePcm("test:kit38", "snare", 60, 44100, 200));
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "the MIDI half writes: " + error);
+  check(akseq::exporter::exportSf2FromHub(sf2Path.string(), hub, plan, pcm, options, &report, &error),
+        "the SF2 half writes: " + error);
+
+  // ---- the MIDI file, read back ---------------------------------------------------------------
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the MIDI half is a well-formed SMF");
+  check(division == 480, "the SMF keeps the hub's ticks/quarter");
+  std::set<int> drumPrograms;
+  std::set<int> melodicPrograms;
+  int cc1 = 0;
+  int cc11 = 0;
+  int cc7 = 0;
+  int bendCount = 0;
+  int noteOns = 0;
+  int channel9Notes = 0;
+  bool loopStart = false;
+  bool loopEnd = false;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xFF) {
+        if (event.metaType == 0x06 && event.metaText == "LOOP_START") loopStart = true;
+        if (event.metaType == 0x06 && event.metaText == "LOOP_END") loopEnd = true;
+        continue;
+      }
+      if (event.type == 0xC0) {
+        (event.channel == 9 ? drumPrograms : melodicPrograms).insert(event.data1);
+      } else if (event.type == 0x90 && event.data2 > 0) {
+        ++noteOns;
+        if (event.channel == 9) ++channel9Notes;
+      } else if (event.type == 0xE0) {
+        ++bendCount;
+      } else if (event.type == 0xB0) {
+        if (event.data1 == 1) ++cc1;
+        if (event.data1 == 11) ++cc11;
+        if (event.data1 == 7) ++cc7;
+      }
+    }
+  }
+  check(drumPrograms == std::set<int>{0}, "the kit is selected on channel 10 at the preset's own number");
+  check(melodicPrograms == std::set<int>{0}, "the melodic part is selected at the preset's own number");
+  check(loopStart && loopEnd, "the loop point is marked with LOOP_START / LOOP_END");
+  check(noteOns == 4, "three melodic notes plus one kit hit, minus the slur that bends the first: " +
+                          std::to_string(noteOns));
+  check(channel9Notes == 2, "both kit hits are on channel 10");
+  check(bendCount > 0, "the fractional pitch and the slur reach the pitch wheel");
+  check(cc1 > 0, "vibrato in modulation mode is a CC1 ramp");
+  check(cc11 > 0, "a volume slide is written as expression (CC11)");
+  // The first note's pitch is 60.5: its bend must be a positive offset from 8192 before the slide moves it.
+  int firstBend = -1;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xE0) {
+        firstBend = event.data1 | (event.data2 << 7);
+        break;
+      }
+    }
+    if (firstBend >= 0) break;
+  }
+  check(firstBend == 7851 || firstBend == 8533,
+        "the +50 cent note starts with a bend of +-50 cents: " + std::to_string(firstBend));
+
+  // THE FILE IS ALSO VALID TO THE PROJECT'S OWN MIDI IMPORTER, which is a stricter reader than the byte walk
+  // above (it decodes running status, meta events and controller state through the shipping path).
+  {
+    akseq::midi::MidiImportResult importedMidi;
+    std::string importError;
+    const bool parsed = akseq::midi::importMidiFile(mid.string(), akseq::config::InstrumentModel{},
+                                                    akseq::midi::MidiImportOptions{}, importedMidi,
+                                                    &importError);
+    check(parsed, "the MIDI half re-imports through the project's own MIDI reader: " + importError);
+    std::size_t importedNotes = 0;
+    for (const auto& track : importedMidi.sequence.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++importedNotes;
+      }
+    }
+    check(importedNotes >= 4, "the re-imported MIDI keeps the notes: " + std::to_string(importedNotes));
+  }
+
+  // ---- the SF2 file, read back through the project's own reader ---------------------------------
+  const auto imported = akseq::sf2::importSf2File(sf2Path.string(), &error);
+  check(imported.has_value(), "the SF2 half parses with the project's SF2 reader: " + error);
+  if (imported.has_value()) {
+    const akseq::sf2::Sf2File& file = imported->file;
+    check(file.presets.size() == 2, "two presets survive a reader round trip");
+    bool bank0 = false;
+    bool bank128 = false;
+    for (const auto& preset : file.presets) {
+      if (preset.bank == 0 && preset.program == 0) bank0 = true;
+      if (preset.bank == 128 && preset.program == 0) bank128 = true;
+    }
+    check(bank0, "the melodic preset is at bank 0 program 0");
+    check(bank128, "the kit preset is at bank 128 program 0");
+    // The kit's zone roots are the keys: the reader reports -1 when a zone states no override, and 36/38 are
+    // exactly the overrides the writer must have written.
+    std::set<int> kitRoots;
+    for (const auto& instrument : file.instruments) {
+      if (instrument.zones.size() != 2) continue;
+      for (const auto& zone : instrument.zones) kitRoots.insert(zone.rootKey);
+    }
+    check(kitRoots == std::set<int>{36, 38}, "the kit's zones state their own keys as roots");
+    check(file.samples.size() == 3, "all three samples are in the file");
+    bool saw32k = false;
+    bool saw44k = false;
+    for (const auto& sample : file.samples) {
+      if (sample.sampleRate == 32000) saw32k = true;
+      if (sample.sampleRate == 44100) saw44k = true;
+    }
+    check(saw32k && saw44k, "each sample keeps its own rate");
+  }
+  const auto generators = instrumentGenerators(readAll(sf2Path));
+  std::map<int, int> gens;
+  for (const auto& [op, value] : generators) gens.emplace(op, value);
+  check(gens.count(34) && gens.count(36) && gens.count(37) && gens.count(38),
+        "the SF2 carries the ADSR as its volume envelope (attack/decay/sustain/release)");
+  // THE BAKED VALUES ARE THE LANE'S OWN, in the SF2's units: timecents for times, centibels for sustain.
+  const auto near = [](int got, double want, int tolerance) {
+    return std::abs(static_cast<double>(got) - want) <= static_cast<double>(tolerance);
+  };
+  check(near(gens[34], 1200.0 * std::log2(0.01), 3), "attack 0.01 s becomes its timecents: " +
+                                                          std::to_string(gens[34]));
+  check(near(gens[36], 1200.0 * std::log2(0.2), 3), "decay 0.2 s becomes its timecents: " +
+                                                         std::to_string(gens[36]));
+  check(near(gens[37], 200.0 * std::log10(2.0), 2), "sustain 0.5 becomes 60 centibels: " +
+                                                        std::to_string(gens[37]));
+  check(near(gens[38], 1200.0 * std::log2(0.3), 3), "release 0.3 s becomes its timecents: " +
+                                                         std::to_string(gens[38]));
+  check(near(gens[22], 1200.0 * std::log2(6.0 / 8.176), 3), "a 6 Hz LFO becomes absolute cents: " +
+                                                                std::to_string(gens[22]));
+
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(sf2Path, ec);
+}
+
+void testOptionsChangeThePair() {
+  const HubScore hub = makeHub();
+  // PITCH-WHEEL VIBRATO: no CC1, and the LFO itself appears as bend events between the note starts.
+  MidiSf2ExportOptions wheel;
+  wheel.vibrato = VibratoBake::PitchWheel;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, wheel, &plan, &error),
+        "the pitch-wheel option builds a plan: " + error);
+  bool anyLfoBaked = false;
+  for (const auto& variant : plan.variants) anyLfoBaked = anyLfoBaked || variant.lfoBaked;
+  check(!anyLfoBaked, "pitch-wheel mode does not bake an LFO rate into the SF2");
+  const fs::path mid = scratchDir() / "wheel.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, wheel, &report, &error),
+        "the pitch-wheel MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "the pitch-wheel MIDI is a well-formed SMF");
+  int cc1 = 0;
+  int bendCount = 0;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xB0 && event.data1 == 1) ++cc1;
+      if (event.type == 0xE0) ++bendCount;
+    }
+  }
+  check(cc1 == 0, "pitch-wheel vibrato writes no CC1 depth at all");
+  check(bendCount > 20, "the LFO is sampled into many bend events: " + std::to_string(bendCount));
+
+  // NO SLURS: the slurred note becomes its own attack.
+  MidiSf2ExportOptions attacks;
+  attacks.slursToPitchWheel = false;
+  HubExportPlan attackPlan;
+  check(akseq::exporter::buildHubExportPlan(hub, attacks, &attackPlan, &error),
+        "the no-slur option builds a plan: " + error);
+  const fs::path attackMidi = scratchDir() / "attacks.mid";
+  check(akseq::exporter::exportMidiFromHub(attackMidi.string(), hub, attackPlan, attacks, &report, &error),
+        "the no-slur MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> attackTracks;
+  check(readSmf(attackMidi, &attackTracks, &division), "the no-slur MIDI is a well-formed SMF");
+  int noteOns = 0;
+  for (const auto& track : attackTracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0x90 && event.data2 > 0) ++noteOns;
+    }
+  }
+  check(noteOns == 5, "without slur baking every hub note gets an attack: " + std::to_string(noteOns));
+
+  // THE PITCH SENSITIVITY IS A REAL SETTING: RPN 0's data entry must carry the chosen semitones, and the bends
+  // must be scaled by it.
+  MidiSf2ExportOptions wide;
+  wide.pitchBendRangeSemitones = 24.0;
+  HubExportPlan widePlan;
+  check(akseq::exporter::buildHubExportPlan(hub, wide, &widePlan, &error), "the 24-semitone plan builds");
+  const fs::path wideMidi = scratchDir() / "wide.mid";
+  check(akseq::exporter::exportMidiFromHub(wideMidi.string(), hub, widePlan, wide, &report, &error),
+        "the 24-semitone MIDI writes: " + error);
+  std::vector<std::vector<SmfEvent>> wideTracks;
+  check(readSmf(wideMidi, &wideTracks, &division), "the 24-semitone MIDI is a well-formed SMF");
+  bool rpnRange24 = false;
+  for (const auto& track : wideTracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0xB0 && event.data1 == 6 && event.data2 == 24) rpnRange24 = true;
+    }
+  }
+  check(rpnRange24, "the chosen 24-semitone range is sent as RPN 0 data entry");
+
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(attackMidi, ec);
+  fs::remove(wideMidi, ec);
+}
+
+// A velocity of 0.5 must land on MIDI 64, and turning the option off must write the flat 100.
+void testVelocity() {
+  const HubScore hub = makeHub();
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "velocity plan builds");
+  const fs::path mid = scratchDir() / "velocity.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(mid.string(), hub, plan, options, &report, &error),
+        "velocity MIDI writes");
+  std::vector<std::vector<SmfEvent>> tracks;
+  int division = 0;
+  check(readSmf(mid, &tracks, &division), "velocity MIDI parses");
+  std::multiset<int> velocities;
+  for (const auto& track : tracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0x90 && event.data2 > 0) velocities.insert(event.data2);
+    }
+  }
+  check(velocities.count(64) == 1, "a 0.5 hub velocity becomes MIDI 64: " + std::to_string(velocities.count(64)));
+  check(velocities.count(114) == 2, "0.9 becomes 114 on both kit hits");
+
+  options.translateVelocity = false;
+  HubExportPlan flatPlan;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &flatPlan, &error), "flat-velocity plan builds");
+  const fs::path flat = scratchDir() / "flat.mid";
+  check(akseq::exporter::exportMidiFromHub(flat.string(), hub, flatPlan, options, &report, &error),
+        "flat-velocity MIDI writes");
+  std::vector<std::vector<SmfEvent>> flatTracks;
+  check(readSmf(flat, &flatTracks, &division), "flat-velocity MIDI parses");
+  bool allFlat = true;
+  int count = 0;
+  for (const auto& track : flatTracks) {
+    for (const SmfEvent& event : track) {
+      if (event.type == 0x90 && event.data2 > 0) {
+        ++count;
+        if (event.data2 != 100) allFlat = false;
+      }
+    }
+  }
+  check(count > 0 && allFlat, "with velocity off every note-on is the flat 100");
+
+  std::error_code ec;
+  fs::remove(mid, ec);
+  fs::remove(flat, ec);
+}
+
+void testStoredHubRoundTripKeepsPitchRatio() {
+  // THE CENTRAL FORMAT'S OWN ROUND TRIP: a region's JAS pitch ratio is part of the document, so a `.8ct` project
+  // (which stores the hub as JSON) must not lose it - the export bakes whatever the stored hub says.
+  const HubScore hub = makeHub();
+  std::string error;
+  const std::optional<std::string> json = akseq::hub::hubScoreToJson(hub, &error);
+  check(json.has_value(), "the hub serialises: " + error);
+  if (!json.has_value()) return;
+  const std::optional<HubScore> parsed = akseq::hub::hubScoreFromJson(*json, &error);
+  check(parsed.has_value(), "the hub parses back: " + error);
+  if (!parsed.has_value()) return;
+  check(!parsed->instruments.empty() && !parsed->instruments[0].regions.empty() &&
+            std::fabs(parsed->instruments[0].regions[0].pitchRatio - 2.0) < 1e-9,
+        "the region pitch ratio survives JSON");
+  check(parsed->tracks.size() == 2 && !parsed->tracks[0].notes.empty() && parsed->tracks[0].notes[1].slurred,
+        "the note's slur flag survives JSON");
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the progress log
+  std::printf("hub export tests\n");
+  testPlanAndPair();
+  testOptionsChangeThePair();
+  testVelocity();
+  testStoredHubRoundTripKeepsPitchRatio();
+  std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

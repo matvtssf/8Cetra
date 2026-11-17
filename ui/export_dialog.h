@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "akseq/export/hub_export.h"
 #include "theme.h"
 
 #include <QDialog>
@@ -29,6 +30,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -36,6 +38,59 @@ class QSpinBox;
 class QTabWidget;
 
 namespace akseq::ui {
+
+// THE MID/SF2 ADVANCED OPTIONS, IN THEIR OWN POPUP (docs/205).
+//
+// The one export modal is already tall, and the user's rule was explicit: "I don't want a scrolling modal so if
+// it makes more sense to add these extra options to another popup modal, feel free." So the MID/SF2 tab carries
+// one button and one summary line, and the eight choices live here in a compact grid that fits without a scroll
+// area at any of the project's DPI targets.
+//
+// EVERY CONTROL IS A REAL CHOICE THE CENTRAL DOCUMENT CAN STATE. There is no "quality" slider and no hidden
+// fallback: vibrato is CC1-with-baked-rate or sampled bends, the wheel range is the number RPN 0 carries, and
+// the checkboxes decide which hub lanes are written as which MIDI construct.
+class MidiSf2OptionsDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  MidiSf2OptionsDialog(const Theme& theme, const akseq::exporter::MidiSf2ExportOptions& current,
+                       QWidget* parent = nullptr);
+
+  [[nodiscard]] akseq::exporter::MidiSf2ExportOptions options() const;
+  // One line for the tab, the `--report` seam and the headless check: what this dialog would export.
+  [[nodiscard]] QString summary() const;
+  // The summary the tab shows for a given option set (also used before the dialog is ever opened).
+  [[nodiscard]] static QString summaryFor(const akseq::exporter::MidiSf2ExportOptions& options);
+
+  // The catalogue keys, named here so the tab, the dialog and the headless check cannot disagree.
+  static constexpr const char* kTitleKey = "export.midi.options";
+  static constexpr const char* kVibratoKey = "export.midi.vibrato";
+  static constexpr const char* kModulationKey = "export.midi.vibrato.modulation";
+  static constexpr const char* kWheelKey = "export.midi.vibrato.wheel";
+  static constexpr const char* kBendRangeKey = "export.midi.bendRange";
+  static constexpr const char* kBendRangeSuffixKey = "export.midi.bendRangeSuffix";
+  static constexpr const char* kSlursKey = "export.midi.slurs";
+  static constexpr const char* kSlidesKey = "export.midi.slides";
+  static constexpr const char* kEnvelopesKey = "export.midi.envelopes";
+  static constexpr const char* kVelocityKey = "export.midi.velocity";
+  static constexpr const char* kVolumeSlidesKey = "export.midi.volumeSlides";
+  static constexpr const char* kGmEffectsKey = "export.midi.gmEffects";
+  static constexpr const char* kLoopMarkersKey = "export.midi.loopMarkers";
+  static constexpr const char* kHintKey = "export.midi.optionsHint";
+  static constexpr const char* kSummaryKey = "export.midi.summary";
+
+ private:
+  Theme theme_;
+  QComboBox* vibrato_ = nullptr;
+  QDoubleSpinBox* bendRange_ = nullptr;
+  QCheckBox* slurs_ = nullptr;
+  QCheckBox* slides_ = nullptr;
+  QCheckBox* envelopes_ = nullptr;
+  QCheckBox* velocity_ = nullptr;
+  QCheckBox* volumeSlides_ = nullptr;
+  QCheckBox* gmEffects_ = nullptr;
+  QCheckBox* loopMarkers_ = nullptr;
+};
 
 // Which exporter the modal chose.
 enum class ExportFormat {
@@ -111,9 +166,12 @@ class ExportDialog : public QDialog {
   // `songTitle` seeds the title field — the file's stem when a song is loaded, since that is what the file is
   // called and the best guess at what it IS. `lengthSeconds` seeds both the length and, halved and capped, the
   // fadeout: a song that loops wants a fade and one that ends does not, and starting at zero would mean every
-  // user typing the same number.
+  // user typing the same number. `midiOptions` seeds the MID/SF2 tab's advanced options (the session's stored
+  // preference), so the modal opens on what the user chose last rather than on a built-in default.
   ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
-               double lengthSeconds, const QString& outputDriverId, QWidget* parent = nullptr);
+               double lengthSeconds, const QString& outputDriverId,
+               const akseq::exporter::MidiSf2ExportOptions& midiOptions = {},
+               QWidget* parent = nullptr);
 
   [[nodiscard]] ExportFormat format() const;
   [[nodiscard]] QString outputDriverId() const;
@@ -122,6 +180,9 @@ class ExportDialog : public QDialog {
   [[nodiscard]] QString comment() const;
   // Whether to write the sidecar/manifest halves where the format has them.
   [[nodiscard]] bool includeSf2() const;
+  // THE MID/SF2 TAB'S ADVANCED CHOICES (docs/205). Read back by the export path so the pair is written with
+  // exactly the options the user saw; the sub-dialog edits this copy, never the settings file directly.
+  [[nodiscard]] const akseq::exporter::MidiSf2ExportOptions& midiSf2Options() const { return midiSf2Options_; }
   [[nodiscard]] double lengthSeconds() const;
   [[nodiscard]] double fadeSeconds() const;
   // WHICH OUTPUT DRIVER WRITES THE PSF (docs/83 §6). The list is `driver::outputDrivers()` - the plugin
@@ -189,6 +250,9 @@ class ExportDialog : public QDialog {
   QLabel* lockWarning_ = nullptr;
   QCheckBox* selfContainedCheck_ = nullptr;
   QCheckBox* includeSf2_ = nullptr;
+  QPushButton* midiOptionsButton_ = nullptr;
+  QLabel* midiOptionsSummary_ = nullptr;
+  akseq::exporter::MidiSf2ExportOptions midiSf2Options_;
   QSpinBox* length_ = nullptr;
   QSpinBox* fade_ = nullptr;
 };

@@ -2,6 +2,7 @@
 // Open-source permissive implementation conforming to SoundFont 2.04 specification.
 
 #include "akseq/sf2/sf2_export.h"
+#include "akseq/export/hub_export.h"
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/play/psx_envelope_law.h"
@@ -907,4 +908,410 @@ bool exportSf2FromSamples(const std::string& path,
   return out.good();
 }
 
+bool decodeBankArticulationPcm(const play::AkaoBank& bank, std::size_t index, Sf2PcmSample* out) {
+  if (out == nullptr) return false;
+  *out = Sf2PcmSample{};
+  if (index >= bank.articulationCount()) return false;
+  const DecodedSample decoded = decodeArticulation(bank, index, bank.nameForArticulation(index));
+  if (decoded.pcm.empty()) return false;
+  out->pcm = decoded.pcm;
+  out->loopStart = decoded.loopStart;
+  out->loopEnd = decoded.loopEnd;
+  out->loopRepeat = decoded.loopRepeat;
+  out->name = decoded.name;
+  // THE BANK'S OWN LAW: SPU-ADPCM rows are stored at 44100 and their key/tuning fields fold the source rate
+  // into the key (akao_projection's rateTuningShift comment). The hub's sample row states the native-hardware
+  // law instead (32 kHz BRR rows), which is not the law this PCM was decoded under - so the decoded row wins.
+  out->sampleRate = 44100;
+  out->unityKey = decoded.unityKey;
+  out->fineTuneCents = decoded.fineTuneCents;
+  return true;
+}
+
 }  // namespace akseq::sf2
+
+// =================================================================================================
+// THE HUB-NATIVE SF2 WRITER (see export/hub_export.h). Everything musical in this file comes from the
+// `exporter::HubExportPlan`, which is built from `hub::HubScore`: no InstrumentModel, no per-driver bake, no
+// console-shaped model. A zone's PCM is resolved by the hub sample id it names.
+// =================================================================================================
+namespace akseq::exporter {
+namespace {
+
+// A time in SF2 timecents: 1200*log2(seconds), -32768 meaning zero. An instant segment is clamped to the
+// smallest time the unit can state rather than being written as a negative time.
+std::int16_t hubTimecents(double seconds) {
+  if (!(seconds > 0.0)) return -12000;
+  const double clamped = std::clamp(seconds, 0.0001, 100.0);
+  const long tc = std::lround(1200.0 * std::log2(clamped));
+  return static_cast<std::int16_t>(std::clamp(tc, -12000L, 8000L));
+}
+
+// A level as centibels of attenuation (200*log10(1/level)); the SF2 volume envelope's sustain unit.
+std::uint16_t hubCentibels(double level) {
+  const double clamped = std::clamp(level, 1e-5, 1.0);
+  const long cb = std::lround(-200.0 * std::log10(clamped));
+  return static_cast<std::uint16_t>(std::clamp(cb, 0L, 1440L));
+}
+
+// An LFO rate as SF2 absolute cents: 1200*log2(hz / 8.176), the unit freqModLFO states.
+std::int16_t hubLfoCents(double hz) {
+  if (!(hz > 0.0)) return 0;
+  const double clamped = std::clamp(hz, 0.05, 200.0);
+  const long cents = std::lround(1200.0 * std::log2(clamped / 8.176));
+  return static_cast<std::int16_t>(std::clamp(cents, -16000L, 4500L));
+}
+
+std::uint16_t signedGenerator(int value) { return static_cast<std::uint16_t>(static_cast<std::int16_t>(value)); }
+
+}  // namespace
+
+bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const HubExportPlan& plan,
+                      const std::vector<sf2::Sf2PcmSample>& samples, const MidiSf2ExportOptions& options,
+                      std::vector<std::string>* report, std::string* error) {
+  using namespace akseq::sf2;  // the chunk writers this module owns
+  (void)score;
+  (void)options;
+  if (plan.variants.empty()) {
+    if (error != nullptr) *error = "Cannot export SF2: the hub document states no instrument";
+    return false;
+  }
+  if (samples.empty()) {
+    if (error != nullptr) *error = "Cannot export SF2: no PCM samples were decoded";
+    return false;
+  }
+
+  std::map<std::string, std::size_t, std::less<>> sampleIndexById;
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    if (!samples[i].id.empty()) sampleIndexById.emplace(samples[i].id, i);
+  }
+
+  // ONLY THE SAMPLES THE SONG'S OWN PRESETS NAME are written, in first-use order. A full bank dump is tens of
+  // megabytes of audio the sequence never plays; the export is of THIS song.
+  std::vector<std::size_t> usedSamples;
+  std::map<std::string, std::size_t, std::less<>> usedIndexById;
+  std::vector<std::vector<std::size_t>> variantZoneSample(plan.variants.size());
+  std::size_t zonesDropped = 0;
+  std::size_t zonesKept = 0;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    for (const HubExportZone& zone : plan.variants[v].zones) {
+      const auto found = sampleIndexById.find(zone.sampleId);
+      if (found == sampleIndexById.end()) {
+        ++zonesDropped;
+        variantZoneSample[v].push_back(static_cast<std::size_t>(-1));
+        continue;
+      }
+      const std::string& id = samples[found->second].id;
+      auto used = usedIndexById.find(id);
+      if (used == usedIndexById.end()) {
+        const std::size_t index = usedSamples.size();
+        usedSamples.push_back(found->second);
+        used = usedIndexById.emplace(id, index).first;
+      }
+      variantZoneSample[v].push_back(used->second);
+      ++zonesKept;
+    }
+  }
+  if (usedSamples.empty()) {
+    if (error != nullptr) *error = "Cannot export SF2: no preset zone resolves to a decoded sample";
+    return false;
+  }
+
+  std::ofstream out(path, std::ios::binary);
+  if (!out) {
+    if (error != nullptr) *error = "Failed to open output file: " + path;
+    return false;
+  }
+
+  // ---- INFO ------------------------------------------------------------------------------------
+  std::vector<std::uint8_t> infoBody;
+  {
+    std::vector<std::uint8_t> ifil{2, 0, 4, 0};
+    writeChunk(infoBody, "ifil", ifil);
+    std::vector<std::uint8_t> isng{'E', 'M', 'U', '8', '0', '0', '0', 0};
+    writeChunk(infoBody, "isng", isng);
+    std::vector<std::uint8_t> inam;
+    writeFixedString(inam, score.provenance.sourceName.empty() ? std::string("Akao Sequencer Song")
+                                                              : score.provenance.sourceName,
+                     20);
+    writeChunk(infoBody, "INAM", inam);
+  }
+
+  // ---- sdta: the PCM, 46 zero samples after each, plus the sm24 half readers expect -----------------
+  std::vector<std::uint8_t> sdtaBody;
+  std::vector<std::uint8_t> smplChunk;
+  struct SampleBounds {
+    std::uint32_t startWord = 0;
+    std::uint32_t endWord = 0;
+    std::uint32_t startLoopWord = 0;
+    std::uint32_t endLoopWord = 0;
+  };
+  std::vector<SampleBounds> bounds(usedSamples.size());
+  std::uint32_t cursorWord = 0;
+  for (std::size_t i = 0; i < usedSamples.size(); ++i) {
+    const Sf2PcmSample& sample = samples[usedSamples[i]];
+    SampleBounds& bound = bounds[i];
+    bound.startWord = cursorWord;
+    bound.endWord = cursorWord + static_cast<std::uint32_t>(sample.pcm.size());
+    bound.startLoopWord =
+        bound.startWord + std::min<std::uint32_t>(sample.loopStart, static_cast<std::uint32_t>(sample.pcm.size()));
+    bound.endLoopWord =
+        bound.startWord + std::min<std::uint32_t>(sample.loopEnd, static_cast<std::uint32_t>(sample.pcm.size()));
+    for (const std::int16_t value : sample.pcm) writeU16LE(smplChunk, static_cast<std::uint16_t>(value));
+    for (int pad = 0; pad < 46; ++pad) writeU16LE(smplChunk, 0);
+    cursorWord = bound.endWord + 46;
+  }
+  writeChunk(sdtaBody, "smpl", smplChunk);
+  std::vector<std::uint8_t> sm24Chunk(smplChunk.size() / 2, 0);
+  writeChunk(sdtaBody, "sm24", sm24Chunk);
+
+  // ---- pdta ------------------------------------------------------------------------------------
+  std::vector<std::uint8_t> pdtaBody;
+  {
+    // shdr: rate and original pitch are per sample; the region's own root/tuning is restated per zone (igen),
+    // because one sample can be used by more than one instrument with a different pitch policy.
+    std::vector<std::uint8_t> shdrChunk;
+    for (std::size_t i = 0; i < usedSamples.size(); ++i) {
+      const Sf2PcmSample& sample = samples[usedSamples[i]];
+      const SampleBounds& bound = bounds[i];
+      writeFixedString(shdrChunk, sample.name, 20);
+      writeU32LE(shdrChunk, bound.startWord);
+      writeU32LE(shdrChunk, bound.endWord);
+      writeU32LE(shdrChunk, bound.startLoopWord);
+      writeU32LE(shdrChunk, bound.endLoopWord);
+      writeU32LE(shdrChunk, sample.sampleRate > 0 ? static_cast<std::uint32_t>(sample.sampleRate) : 44100u);
+      shdrChunk.push_back(static_cast<std::uint8_t>(std::clamp(sample.unityKey, 0, 127)));
+      shdrChunk.push_back(0);  // chPitchCorrection: tuning lives in igen, cent-exact
+      writeU16LE(shdrChunk, 0);  // wSampleLink
+      writeU16LE(shdrChunk, 1);  // monoSample
+    }
+    writeFixedString(shdrChunk, "EOS", 20);
+    for (int k = 0; k < 26; ++k) shdrChunk.push_back(0);
+
+    std::vector<std::uint8_t> instChunk;
+    std::vector<std::uint8_t> ibagChunk;
+    std::vector<std::uint8_t> igenChunk;
+    std::size_t ibagCount = 0;
+    std::size_t igenCount = 0;
+    std::vector<int> instrumentOfVariant(plan.variants.size(), -1);
+    std::size_t presetsWithNoZones = 0;
+
+    for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+      const HubExportVariant& variant = plan.variants[v];
+      // Build the zone list first: a variant with no resolvable zone cannot be a preset.
+      std::vector<const HubExportZone*> zones;
+      for (std::size_t z = 0; z < variant.zones.size(); ++z) {
+        if (variantZoneSample[v][z] == static_cast<std::size_t>(-1)) continue;
+        zones.push_back(&variant.zones[z]);
+      }
+      if (zones.empty()) {
+        ++presetsWithNoZones;
+        continue;
+      }
+      instrumentOfVariant[v] = static_cast<int>(instChunk.size() / 22);
+      writeFixedString(instChunk, variant.name, 20);
+      writeU16LE(instChunk, static_cast<std::uint16_t>(ibagCount));
+      for (std::size_t z = 0; z < variant.zones.size(); ++z) {
+        if (variantZoneSample[v][z] == static_cast<std::size_t>(-1)) continue;
+        const HubExportZone& zone = variant.zones[z];
+        writeU16LE(ibagChunk, static_cast<std::uint16_t>(igenCount));
+        writeU16LE(ibagChunk, 0);
+        // keyRange FIRST (the spec's zone selector), then the rest in generator order, sampleID LAST.
+        writeU16LE(igenChunk, 43);
+        writeU16LE(igenChunk, static_cast<std::uint16_t>(static_cast<std::uint8_t>(zone.lowKey) |
+                                                         (static_cast<std::uint8_t>(zone.highKey) << 8)));
+        ++igenCount;
+        if (zone.pan.has_value()) {
+          const int pan = static_cast<int>(std::lround(std::clamp(*zone.pan, -1.0, 1.0) * 500.0));
+          writeU16LE(igenChunk, 17);
+          writeU16LE(igenChunk, signedGenerator(pan));
+          ++igenCount;
+        }
+        if (variant.lfoBaked) {
+          // delayModLFO 0: the depth ramp lives in the MIDI's CC1, which is the fade the sequence writes.
+          writeU16LE(igenChunk, 21);
+          writeU16LE(igenChunk, signedGenerator(-12000));
+          writeU16LE(igenChunk, 22);
+          writeU16LE(igenChunk, signedGenerator(hubLfoCents(variant.lfoRateHz)));
+          igenCount += 2;
+        }
+        if (variant.envelopeBaked) {
+          const HubExportEnvelope& env = variant.envelope;
+          // An exponential-attack lane cannot be stated by the SF2 volume envelope (it is linear-in-dB); the
+          // attack time is kept and the curvature is named in the report, not silently pretended.
+          writeU16LE(igenChunk, 34);
+          writeU16LE(igenChunk, signedGenerator(hubTimecents(env.attackSeconds)));
+          writeU16LE(igenChunk, 35);
+          writeU16LE(igenChunk, signedGenerator(0));  // hold
+          double decaySeconds = env.decaySeconds;
+          double sustainLevel = env.sustainLevel;
+          // A PSX/S-DSP sustain-decrease is an exponential fall from sustain to silence while the key is held.
+          // The SF2 envelope expresses it exactly when the lane holds at full level first: a decay of that
+          // length ending at silence. Otherwise the two-stage shape is approximated by the first stage.
+          if (env.sustainDecaySeconds > 0.005 && env.sustainLevel > 0.99) {
+            decaySeconds = env.sustainDecaySeconds;
+            sustainLevel = 0.0;
+          }
+          writeU16LE(igenChunk, 36);
+          writeU16LE(igenChunk, signedGenerator(hubTimecents(decaySeconds)));
+          writeU16LE(igenChunk, 37);
+          writeU16LE(igenChunk, hubCentibels(sustainLevel));
+          writeU16LE(igenChunk, 38);
+          writeU16LE(igenChunk, signedGenerator(hubTimecents(std::max(env.releaseSeconds, 0.002))));
+          // attack(34), hold(35), decay(36), sustain(37), release(38): five records. The delay generator is not
+          // written - the lane's delay is the depth ramp, which is a MIDI CC1 shape, not an SF2 envelope segment.
+          igenCount += 5;
+        }
+        // initialAttenuation: the hub region's level, in centibels. A region above unity cannot be expressed
+        // (the generator has no gain) and is clamped to 0 dB; the plan's report counts those.
+        const double level = zone.volume > 1.0 ? 1.0 : (zone.volume > 0.0 ? zone.volume : 1e-5);
+        writeU16LE(igenChunk, 48);
+        writeU16LE(igenChunk, hubCentibels(level));
+        ++igenCount;
+        // Tuning: the PCM row's own cents plus the region's ratio. The row owns the rate/root it was decoded
+        // at; the zone owns only what the region states.
+        const Sf2PcmSample& zoneSample = samples[usedSamples[variantZoneSample[v][z]]];
+        const double zonePitchCents = static_cast<double>(zoneSample.fineTuneCents) + zone.ratioCents;
+        int coarse = static_cast<int>(std::lround(zonePitchCents / 100.0));
+        int fine = static_cast<int>(std::lround(zonePitchCents - static_cast<double>(coarse) * 100.0));
+        if (fine > 50) {
+          fine -= 100;
+          ++coarse;
+        } else if (fine < -50) {
+          fine += 100;
+          --coarse;
+        }
+        if (coarse != 0) {
+          writeU16LE(igenChunk, 51);
+          writeU16LE(igenChunk, signedGenerator(std::clamp(coarse, -120, 120)));
+          ++igenCount;
+        }
+        writeU16LE(igenChunk, 52);
+        writeU16LE(igenChunk, signedGenerator(fine));
+        ++igenCount;
+        writeU16LE(igenChunk, 54);
+        writeU16LE(igenChunk, static_cast<std::uint16_t>(zoneSample.loopRepeat ? 1 : 0));
+        ++igenCount;
+        writeU16LE(igenChunk, 58);
+        writeU16LE(igenChunk, static_cast<std::uint16_t>(
+                                  std::clamp(zone.rootIsKey ? zone.rootKey : zoneSample.unityKey, 0, 127)));
+        ++igenCount;
+        writeU16LE(igenChunk, 53);  // sampleID must be the zone's last generator
+        writeU16LE(igenChunk, static_cast<std::uint16_t>(variantZoneSample[v][z]));
+        ++igenCount;
+        ++ibagCount;
+      }
+    }
+    writeFixedString(instChunk, "EOI", 20);
+    writeU16LE(instChunk, static_cast<std::uint16_t>(ibagCount));
+    writeU16LE(ibagChunk, static_cast<std::uint16_t>(igenCount));
+    writeU16LE(ibagChunk, 0);
+    std::vector<std::uint8_t> imodChunk(10, 0);
+    writeU16LE(igenChunk, 0);
+    writeU16LE(igenChunk, 0);
+
+    // phdr/pbag/pmod/pgen: one preset per variant that has an instrument, at its own patch and bank.
+    std::vector<std::uint8_t> phdrChunk;
+    std::vector<std::uint8_t> pbagChunk;
+    std::vector<std::uint8_t> pgenChunk;
+    std::size_t pbagCount = 0;
+    std::size_t pgenCount = 0;
+    std::size_t presetsWritten = 0;
+    for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+      if (instrumentOfVariant[v] < 0) continue;
+      const HubExportVariant& variant = plan.variants[v];
+      writeFixedString(phdrChunk, variant.name, 20);
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(std::clamp(variant.patch, 0, 127)));
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(variant.drum ? 128 : 0));
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
+      for (int k = 0; k < 3; ++k) writeU32LE(phdrChunk, 0);
+      writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));
+      writeU16LE(pbagChunk, 0);
+      writeU16LE(pgenChunk, 41);
+      writeU16LE(pgenChunk, static_cast<std::uint16_t>(instrumentOfVariant[v]));
+      ++pbagCount;
+      ++pgenCount;
+      ++presetsWritten;
+    }
+    writeFixedString(phdrChunk, "EOP", 20);
+    writeU16LE(phdrChunk, 255);
+    writeU16LE(phdrChunk, 255);
+    writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
+    for (int k = 0; k < 3; ++k) writeU32LE(phdrChunk, 0);
+    writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));
+    writeU16LE(pbagChunk, 0);
+    std::vector<std::uint8_t> pmodChunk(10, 0);
+    writeU16LE(pgenChunk, 0);
+    writeU16LE(pgenChunk, 0);
+
+    writeChunk(pdtaBody, "phdr", phdrChunk);
+    writeChunk(pdtaBody, "pbag", pbagChunk);
+    writeChunk(pdtaBody, "pmod", pmodChunk);
+    writeChunk(pdtaBody, "pgen", pgenChunk);
+    writeChunk(pdtaBody, "inst", instChunk);
+    writeChunk(pdtaBody, "ibag", ibagChunk);
+    writeChunk(pdtaBody, "imod", imodChunk);
+    writeChunk(pdtaBody, "igen", igenChunk);
+    writeChunk(pdtaBody, "shdr", shdrChunk);
+
+    if (report != nullptr) {
+      report->push_back("hub SF2: " + std::to_string(presetsWritten) + " preset(s), " +
+                        std::to_string(usedSamples.size()) + " sample(s), " + std::to_string(ibagCount) +
+                        " instrument zone(s)");
+      if (presetsWithNoZones > 0) {
+        report->push_back("hub SF2: " + std::to_string(presetsWithNoZones) +
+                          " preset(s) had no resolvable zone and are not written");
+      }
+      if (zonesDropped > 0) {
+        report->push_back("hub SF2: " + std::to_string(zonesDropped) +
+                          " zone(s) named a sample outside the decoded set; dropped, not aliased");
+      }
+      std::size_t envelopes = 0;
+      std::size_t lfos = 0;
+      std::size_t drumZones = 0;
+      for (const HubExportVariant& variant : plan.variants) {
+        if (variant.envelopeBaked && !variant.zones.empty()) ++envelopes;
+        if (variant.lfoBaked && !variant.zones.empty()) ++lfos;
+        if (variant.drum) drumZones += variant.zones.size();
+      }
+      if (envelopes > 0) {
+        report->push_back("hub SF2: " + std::to_string(envelopes) +
+                          " preset(s) carry the hub ADSR as their volume envelope (attack/decay/sustain/release)");
+      }
+      if (lfos > 0) {
+        report->push_back("hub SF2: " + std::to_string(lfos) +
+                          " preset(s) carry the vibrato rate in Hz (freqModLFO); the MIDI's CC1 drives the depth");
+      }
+      if (drumZones > 0) {
+        report->push_back("hub SF2: " + std::to_string(drumZones) +
+                          " kit zone(s) in bank 128, each key at its own root (the key selects the piece)");
+      }
+      if (zonesKept == 0) report->push_back("hub SF2: WARNING no zone survived");
+    }
+  }
+
+  std::vector<std::uint8_t> riffBody;
+  writeList(riffBody, "INFO", infoBody);
+  writeList(riffBody, "sdta", sdtaBody);
+  writeList(riffBody, "pdta", pdtaBody);
+  std::vector<std::uint8_t> file;
+  file.push_back('R');
+  file.push_back('I');
+  file.push_back('F');
+  file.push_back('F');
+  writeU32LE(file, static_cast<std::uint32_t>(4 + riffBody.size()));
+  file.push_back('s');
+  file.push_back('f');
+  file.push_back('b');
+  file.push_back('k');
+  file.insert(file.end(), riffBody.begin(), riffBody.end());
+  out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+  if (!out.good()) {
+    if (error != nullptr) *error = "Failed to write output file: " + path;
+    return false;
+  }
+  return true;
+}
+
+}  // namespace akseq::exporter
+
