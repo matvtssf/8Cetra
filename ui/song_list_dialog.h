@@ -97,6 +97,10 @@ class SongListDialog : public QDialog {
   // only (song_catalog.h keeps music and sound effects in two vectors). The shell owns the load itself:
   // the dialog never touches the filesystem beyond the read-only parse a selection performs.
   [[nodiscard]] int selectedRow() const;
+  // WHAT THE GAME ROW SAYS, as the user reads it. The source's own name (a cartridge's internal title, a
+  // disc's volume label) beats the driver registry's fallback; a check opens several sources in one session
+  // and asserts each names ITSELF, which is how a stale "FINAL FANTASY 4" was found (2026-11-16).
+  [[nodiscard]] QString gameLabelForCheck() const;
   // WHICH TAB IS ACTIVE, and the accepted row as the catalogue row it is - `kind` plus `sourceIndex`,
   // the family's own handle. Nullptr when no catalogue is set or the selection is out of range.
   [[nodiscard]] akseq::collection::SongKind activeKind() const noexcept { return activeKind_; }

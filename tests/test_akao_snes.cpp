@@ -34,6 +34,7 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/snes_cart_header.h"  // the cartridge's own internal title (2026-11-16)
 
 #include <cstdint>
 #include <cstdio>
@@ -415,6 +416,63 @@ void checkConversion(const std::string& label, const Ff4Song& song, const Sequen
 
 int main() {
   std::printf("test_akao_snes: SNES AKAO V1 decoder and FF4 -> FF7 converter\n");
+
+  // ---- THE CARTRIDGE'S OWN NAME (snes_cart_header.h, 2026-11-16) --------------------------------
+  //
+  // The Song List's GAME row is the SOURCE's own name, and a cartridge's is its internal header title.
+  // The user's report: every SNES ROM opened after an FF4 image still showed "Final Fantasy 4", because
+  // nothing ever read the other cartridges' names. Synthetic images, so this part needs no fixtures: each
+  // carries exactly one valid header window (map-mode byte + a complement/checksum pair summing to 0xFFFF)
+  // and the reader must find THAT one - plus the three states that must NOT become a name.
+  {
+    const auto makeImage = [](std::size_t size, std::size_t headerAt, const char* title,
+                              std::uint8_t mapMode) {
+      std::vector<std::uint8_t> image(size, 0);
+      std::memcpy(image.data() + headerAt, title, std::strlen(title));
+      image[headerAt + 0x15] = mapMode;
+      // Any pair that sums to 0xFFFF satisfies a real header's checksum/complement rule.
+      const std::uint16_t complement = 0x1234;
+      const std::uint16_t checksum = static_cast<std::uint16_t>(0xFFFF - complement);
+      image[headerAt + 0x1C] = static_cast<std::uint8_t>(complement & 0xFF);
+      image[headerAt + 0x1D] = static_cast<std::uint8_t>(complement >> 8);
+      image[headerAt + 0x1E] = static_cast<std::uint8_t>(checksum & 0xFF);
+      image[headerAt + 0x1F] = static_cast<std::uint8_t>(checksum >> 8);
+      return image;
+    };
+    const auto title = [](const std::vector<std::uint8_t>& image) {
+      return akseq::codec::snes::snesCartridgeTitle(image);
+    };
+
+    const auto loRom = makeImage(0x80000, 0x7FC0, "TEST LOROM GAME", 0x20);
+    check(title(loRom) == "TEST LOROM GAME",
+          "a valid LoROM header names the cartridge, got '" + title(loRom) + "'");
+
+    const auto hiRom = makeImage(0x100000, 0xFFC0, "TEST HIROM GAME", 0x21);
+    check(title(hiRom) == "TEST HIROM GAME",
+          "a valid HiROM header names the cartridge, got '" + title(hiRom) + "'");
+
+    // A 512-byte copier header moves the whole window: this is the image shape `cleanRom` also strips.
+    std::vector<std::uint8_t> headered(0x80000 + 512, 0);
+    const std::vector<std::uint8_t> inner = makeImage(0x80000, 0x7FC0, "PAD", 0x20);
+    std::memcpy(headered.data() + 512, inner.data(), inner.size());
+    check(headered.size() % 1024 == 512, "the synthetic copier-headered image has the headered size shape");
+    check(title(headered) == "PAD",
+          "a 512-byte copier header is skipped before the header is read, got '" + title(headered) + "'");
+
+    check(title(std::vector<std::uint8_t>(0x80000, 0)).empty(),
+          "an image whose checksum window does not validate has no name to report");
+
+    const auto padded = makeImage(0x80000, 0x7FC0, "TRIM   ", 0x20);
+    check(title(padded) == "TRIM",
+          "the name field's space padding is trimmed, got '" + title(padded) + "'");
+
+    // A checksum-valid header can still carry bytes that are not text (a patched image's Shift-JIS or code);
+    // printing those as a game's name would be the defect, so the reader answers empty.
+    std::vector<std::uint8_t> nonText = makeImage(0x80000, 0x7FC0, "x", 0x20);
+    nonText[0x7FC0] = 0x81;
+    nonText[0x7FC1] = 0x40;
+    check(title(nonText).empty(), "a non-ASCII name field is refused rather than printed as a title");
+  }
 
   const std::filesystem::path spcDir = "I:/music work/spc/ff4";
   const std::filesystem::path romCandidates[] = {

@@ -509,6 +509,11 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
 
 int SongListDialog::selectedRow() const { return list_ == nullptr ? -1 : list_->currentRow(); }
 
+QString SongListDialog::gameLabelForCheck() const {
+  const InfoRow& row = rows_[static_cast<std::size_t>(Field::Game)];
+  return row.value == nullptr ? QString() : row.value->text();
+}
+
 void SongListDialog::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
     windowHandle()->startSystemMove();

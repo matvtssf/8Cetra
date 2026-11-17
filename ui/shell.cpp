@@ -105,6 +105,7 @@
 // command, not in AKAO 0xE8 — see snesImportReport).
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
+#include "akseq/codec/snes/snes_cart_header.h"  // the cartridge's own internal title, for the GAME row
 #include "akseq/codec/snes/lufia_spc.h"      // Neverland SNES (Lufia 1/2) SPC probe & decoder (docs/179)
 #include "akseq/codec/snes/lufia_rom.h"      // Neverland SNES (Lufia 1/2 / Estpolis Denki 1/2) ROM loader (docs/179)
 #include "akseq/codec/snes/lufia_to_akao.h"  // Neverland SNES -> AKAO playback bridge (docs/179)
@@ -17336,6 +17337,50 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
         "catalogue)");
   }
 
+  // ---- 0b. THE GAME ROW NAMES THE SOURCE THAT IS OPEN, NOT THE ONE BEFORE IT (2026-11-16) ----------
+  //
+  // The user: "why does the song list / preview modal show 'Final Fantasy 4' for all snes roms loaded?"
+  // Because `romInfo_` was assigned on the FF4 path alone and never cleared on a source switch, so the first
+  // FF4 image named every cartridge opened after it. THE ORDER OF THESE CASES IS PART OF THE CHECK: FF4 is
+  // first, so a stale title has something to be stale FROM. The label is read off the shipped modal's own
+  // widget (`dialogForCheck("songlist")` builds the same SongListDialog the open paths exec, with the same
+  // catalogue call), and the expected strings are the fixtures' own internal headers - the cartridge's own
+  // words, not the driver catalogue's localized title.
+  struct SourceLabelCase {
+    const char* rom;
+    const char* title;
+  };
+  const SourceLabelCase labelCases[] = {
+      {"FF4SNES/Final Fantasy IV (Japan).sfc", "FINAL FANTASY 4"},
+      {"FF5SNES/Final Fantasy V (Japan).sfc", "FINAL FANTASY 5"},
+      {"FF6SNES/Final Fantasy VI (Japan).sfc", "FINAL FANTASY 6"},
+      {"CTSNES/Chrono Trigger (USA).sfc", "CHRONO TRIGGER"},
+      {"SD2SNES/Seiken Densetsu 2 (Japan).sfc", "SeikenDensetsu 2"},
+  };
+  for (const SourceLabelCase& labelCase : labelCases) {
+    if (!std::filesystem::exists(labelCase.rom)) {
+      out.push_back(std::string("song tabs source ") + labelCase.rom + ": SKIP: missing fixture");
+      continue;
+    }
+    ++fixtureCases;
+    QString error;
+    if (!openSnesRomForCheck(labelCase.rom, &error)) {
+      out.push_back(std::string("song tabs source ") + labelCase.rom + ": FAIL: could not open (" +
+                    error.toStdString() + ")");
+      continue;
+    }
+    const akseq::collection::SongCatalog catalog = snesCollectionCatalog();
+    QWidget* built = dialogForCheck(QStringLiteral("songlist"));
+    auto* modal = qobject_cast<SongListDialog*>(built);
+    const QString label = modal != nullptr ? modal->gameLabelForCheck() : QString();
+    delete built;
+    const bool ok = label.toStdString() == labelCase.title && catalog.sourceName == labelCase.title;
+    out.push_back(std::string("song tabs source ") + labelCase.rom + ": " + (ok ? "PASS" : "FAIL") +
+                  ": GAME \"" + label.toStdString() + "\" (catalogue source \"" +
+                  catalog.sourceName + "\"), want GAME \"" + labelCase.title +
+                  "\" - this cartridge's own internal header title");
+  }
+
   for (const SongTabsCase& testCase : cases) {
     if (!std::filesystem::exists(testCase.rom)) {
       out.push_back(std::string("song tabs ") + testCase.driver + ": SKIP: missing fixture " +
@@ -21110,6 +21155,16 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   clearIsoSourceState();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
+  // THE CARTRIDGE'S OWN NAME, AND ONLY THIS CARTRIDGE'S (2026-11-16). The user: "why does the song list /
+  // preview modal show 'Final Fantasy 4' for all snes roms loaded?" Because `romInfo_` was assigned on the
+  // FF4 path alone and never cleared here: every branch below (FF5, FF6/CT, SD2/SD3/SMRPG, Lufia, the N-SPC
+  // cartridges, SMAS) left the previous cartridge's record standing, and `snesCollectionCatalog` reads
+  // `romInfo_.title` as the catalogue's source name - so the first FF4 image opened named every later ROM
+  // "FINAL FANTASY 4" (the FF4 fixture's own internal title). Cleared FIRST, then filled from THIS image's
+  // validated internal header; the RD branch below deliberately clears the title again, because its only
+  // header text is the translation patch's.
+  romInfo_ = {};
+  romInfo_.title = akseq::codec::snes::snesCartridgeTitle(romBytes_);
   // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
   setLoadedDocument(romBytes_, akseq::ui::pathText(romPath.filename()), "snes-rom");
   hexSequenceMatchesImage_ = false;
@@ -21514,7 +21569,15 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
 
   snesSongs_ = akseq::codec::snes::listSnesSongs(romBytes_);
-  romInfo_ = info;
+  // THE PROBE'S FACTS, BUT THE VALIDATED HEADER TITLE, NOT THE PROBE'S RAW 21 BYTES. `probeSnesRom` still
+  // reports the bytes at 0x7FC0 verbatim (its own documented answer, and what `test_akao_snes` pins); the
+  // NAME the user reads is the one read through the header locator, so a FF4 image whose 0x7FC0 window is
+  // not a valid header keeps the driver registry's title instead of showing those bytes.
+  {
+    const std::string cartridgeTitle = romInfo_.title;
+    romInfo_ = info;
+    if (!cartridgeTitle.empty()) romInfo_.title = cartridgeTitle;
+  }
   // WHICH GAME'S DRIVER THIS IS, asked of the REGISTRY rather than inferred.
   //
   // This used to be `probeFf5Rom(...).isFf5Rom ? "ff5" : "ff4"` -- the right answer derived by a hand-written
