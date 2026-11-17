@@ -1192,9 +1192,15 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
         writeU16LE(igenChunk, 54);
         writeU16LE(igenChunk, static_cast<std::uint16_t>(zoneSample.loopRepeat ? 1 : 0));
         ++igenCount;
+        // THE ROOT: a key-selected kit piece sounds at the pitch its record states (or at the sample's own root
+        // when it states none), so the SF2 root follows from that - an AKAO kit's `relUnityKey` can differ from
+        // the articulation's. A melodic region keeps the row's own root.
+        const int desiredKey = zone.rootIsKey ? zone.soundingKey : zoneSample.unityKey;
+        const int rootKey = zone.rootIsKey
+                                ? std::clamp(zone.rootKey + zoneSample.unityKey - desiredKey, 0, 127)
+                                : std::clamp(zoneSample.unityKey, 0, 127);
         writeU16LE(igenChunk, 58);
-        writeU16LE(igenChunk, static_cast<std::uint16_t>(
-                                  std::clamp(zone.rootIsKey ? zone.rootKey : zoneSample.unityKey, 0, 127)));
+        writeU16LE(igenChunk, static_cast<std::uint16_t>(rootKey));
         ++igenCount;
         writeU16LE(igenChunk, 53);  // sampleID must be the zone's last generator
         writeU16LE(igenChunk, static_cast<std::uint16_t>(variantZoneSample[v][z]));

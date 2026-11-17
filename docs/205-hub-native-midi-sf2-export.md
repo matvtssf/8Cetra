@@ -154,6 +154,43 @@ FF7's The Prelude has four tracks whose hub states no program at all (the projec
 they export with no program change and the report counts them. That is the document's own statement, not a
 guessed instrument.
 
+## 205.6a Drum kits: the hub had none, so FF7 drums exported as a piano
+
+The first hub-native FF7 exports measured 509 notes with no instrument on three tracks of `120 Still More
+Fighting` — the drum part. The cause was upstream of the exporter: **the hub had no representation of AKAO's
+`0xEC` drum kit at all.** The Player resolves a kit from the overlay's five-byte records
+(`Sequence::drumKits`, decoded at import), and the IT writer already used them, but the projection ignored
+`0xEC`, so its notes projected with no program and every target played a melodic default there.
+
+Fixed in `hub/akao_projection.cpp`:
+
+* `0xEC` resolves its overlay target to a decoded kit and projects a **hub program change to a Drum instrument**
+  (`psx:kit:<target>`); `0xED` restores the melodic program that was in force. A track that is ever on a kit has
+  `voiceKind = "percussion"`.
+* The kit instrument carries one region per USED record at the selector key `24 + record` (the key the Player
+  reads: the octave is ignored), the record's articulation sample, its attenuation as the region volume, its pan,
+  and its own `relUnityKey` as a region **pitch ratio** so the engine's unity drum path sounds the record's pitch
+  whatever key was played. `drumRecords` states the same facts.
+* A note on an unused record stays a note with no matching region — silence, exactly as the Player treats it —
+  and is counted in the projection report.
+
+The SF2 writer follows: a kit zone's `overridingRootKey` is `key + sampleRoot - relUnityKey`, so an AKAO kit
+piece (FF7 record 24 with `relUnityKey` 71 on a sample rooted 72) sounds at 71 while a JAS kit piece with no
+record simply plays at its sample's root. Measured on the FF7 battle export: one kit instrument, five keyed
+zones, roots 25/39/31/38/45 for keys 24/29/30/33/34 — the records' own pitches — and the channel-10 program 0
+selecting that bank-128 preset.
+
+The PSF open route decoded the sequence directly and never called `Sequence::decodeDrumKits` (only the FF7
+driver's own `read` did), so a song opened from a `.minipsf` had an empty kit table. `shell.cpp` now makes the
+same call on the image the events index, which is what let the battle export find its kit.
+
+## 205.6b Slurs on a live part
+
+The same battle export baked 666 slurs into wheel moves (60 retriggered because the move leaves the wheel's
+range). A slur extends the still-sounding note-off to the new note's end and bends from its key to the new
+pitch, which is what "one voice, retuned" means; the hub's 3644 notes become 2978 attacks, and the difference is
+exactly the slur count. The option turns it off for a literal, one-attack-per-note file.
+
 ## 205.7 The hub fields this round added
 
 Two facts the central format had in memory but not in a document, both needed by an export that reads a stored

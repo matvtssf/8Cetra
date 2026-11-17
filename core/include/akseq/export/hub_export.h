@@ -103,10 +103,13 @@ struct HubExportZone {
   double volume = 1.0;      // hub region volume (linear); written as initialAttenuation
   double ratioCents = 0.0;  // 1200*log2(region pitchRatio); 0 for most regions
   std::optional<double> pan;  // -1..1
-  // THE SF2 overridingRootKey. A key-selected kit piece is at unity for ITS key, so `rootKey` is that key and
-  // `rootIsKey` says so; otherwise the row's own root is used and this field is ignored.
+  // THE SF2 overridingRootKey. A key-selected kit piece sounds at a stated pitch, not at the key's: `soundingKey`
+  // is that pitch (the record's own unity key for an AKAO kit, the sample's root for a JAS kit where the piece is
+  // simply at unity), and the writer derives `root = key + sampleRoot - soundingKey` from it. Otherwise the row's
+  // own root is used and both fields are ignored.
   int rootKey = 60;
   bool rootIsKey = false;
+  int soundingKey = 60;
 };
 
 // ONE PRESET. Its `patch` is what both writers use: the MIDI sends Program Change `patch` (channel 10 for drum)

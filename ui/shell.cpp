@@ -31714,6 +31714,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     seq_ = std::move(decoded.value);
     flattened_ = program.value.image;
+    // THE OVERLAY'S DRUM KITS (0xEC, akako_seq.h's drumKits): the FF7 driver's own `read` decodes them into the
+    // model, but this route decoded the sequence directly - so a song opened from a PSF had NO kits, and its drum
+    // tracks projected into the hub as notes with no instrument (every hub-driven engine and the MIDI/SF2 export
+    // played a piano on the drum part). Same call, same image the events index.
+    seq_.decodeDrumKits(flattened_);
     driverId_ = "ff7";
     // THE SOURCE BANK, KEPT FOR THE CONVERT PATH. `Playback::load` also finds it, but for a SNES target that
     // same load substitutes the TARGET game's bank for playback, so the shell has to hold the document's own

@@ -178,6 +178,12 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     if (instrument != nullptr) {
       const bool drumInstrument = instrument->kind == hub::HubInstrument::Kind::Drum;
       const std::size_t regionCount = instrument->regions.size();
+      // A KEY-SELECTED KIT PIECE SOUNDS AT ITS RECORD'S OWN PITCH: an AKAO kit (FF7 0xEC) states `relUnityKey`
+      // per record, while a JAS kit has none and each piece is simply at its sample's root.
+      std::map<int, int> drumSoundingByKey;
+      for (const hub::HubDrumRecord& record : instrument->drumRecords) {
+        drumSoundingByKey.emplace(record.key, record.relUnityKey);
+      }
       std::vector<HubExportZone> zones;
       for (const hub::HubRegion& region : instrument->regions) {
         const auto sampleIt = sampleById.find(region.sample);
@@ -203,6 +209,10 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
             zone.pan = region.pan;
             zone.rootKey = key;
             zone.rootIsKey = true;
+            zone.soundingKey = sample.rootKey;
+            if (const auto sounding = drumSoundingByKey.find(key); sounding != drumSoundingByKey.end()) {
+              zone.soundingKey = sounding->second;
+            }
             zones.push_back(std::move(zone));
             ++drumKeyZones;
           }

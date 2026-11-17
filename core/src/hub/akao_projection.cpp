@@ -191,6 +191,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int projectedSlides = 0;
   int projectedEnvelopes = 0;
   int projectedTypedPoints = 0;
+  // THE DRUM KITS the walk resolves (0xEC). One hub instrument per kit table, appended after the bank's own
+  // instruments; the tracks' program timelines name them, which is what makes a drum track exportable at all.
+  int drumNotesProjected = 0;
+  int drumKeysUnused = 0;
+  std::vector<std::pair<std::uint32_t, std::string>> drumKitInstruments;
   std::int32_t lengthTicks = 0;
 
   const bool expandPerTrack = needsPerTrackExpansion(sequence);
@@ -274,6 +279,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // this flag to keep the note's full written length (no two-tick cut), so the only thing the hub was missing
     // was the connection itself - and without it an export has to guess whether two notes are one voice.
     bool slurActive = false;
+    // THE DRUM KIT IN FORCE (0xEC/0xED) and the melodic program to restore at 0xED. The model carries the kits
+    // (Sequence::drumKits, decoded at import); the hub had no representation, so a drum track projected as
+    // notes with NO instrument - and every hub-driven engine and every MIDI/SF2 export played a piano there.
+    int activeKit = -1;
+    std::string lastMelodicInstrumentId;
+    int lastMelodicProgram = -1;
+    bool sawDrumNote = false;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -301,6 +313,21 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                               ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
                               : 1.0;
           note.slurred = slurActive;
+          if (activeKit >= 0 && static_cast<std::size_t>(activeKit) < sequence.drumKits.size() &&
+              bankAvailable(bank)) {
+            // A DRUM NOTE IS NOT A PITCH (player.cpp): the octave is ignored and the note's position within its
+            // octave selects one of the kit's twelve records. The hub states the SELECTOR KEY (24 + record), which
+            // is the key the engine's key-selected-drum path reads; an unused record is silence, never a melodic
+            // fallback, and it stays a note with no matching region rather than inventing a sound.
+            const int drumKey = ((event.key % 12) + 12) % 12;
+            note.pitch = static_cast<double>(24 + drumKey);
+            const codec::akao::Sequence::DrumRecord& record =
+                sequence.drumKits[static_cast<std::size_t>(activeKit)]
+                    .records[static_cast<std::size_t>(drumKey)];
+            if (!record.used) ++drumKeysUnused;
+            sawDrumNote = true;
+            ++drumNotesProjected;
+          }
           lastNotePitch = note.pitch;
           pitchSlideOffset = 0.0;
           track.notes.push_back(note);
@@ -331,6 +358,48 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           // THE SLUR SPAN (HubNote::slurred): these two bytes are the driver's own legato switch, not a level.
           if (event.opcode == 0xCC) slurActive = true;
           else if (event.opcode == 0xCD) slurActive = false;
+          // DRUM KIT ON (0xEC) / OFF (0xED): the operand is a sequence-relative offset to a kit table in the
+          // overlay, decoded into `sequence.drumKits` at import. The hub states the kit as a PROGRAM CHANGE whose
+          // instrument id names the kit, so the program timeline answers "which instrument is sounding" for every
+          // drum note; 0xED restores the melodic program that was in force.
+          if (event.opcode == 0xEC) {
+            const auto relative = static_cast<std::int16_t>(event.raw[0] | (event.raw[1] << 8));
+            const std::int64_t target = static_cast<std::int64_t>(event.offset) + 3 + relative;
+            int kitIndex = -1;
+            for (std::size_t k = 0; k < sequence.drumKits.size(); ++k) {
+              if (target >= 0 && sequence.drumKits[k].target == static_cast<std::uint32_t>(target)) {
+                kitIndex = static_cast<int>(k);
+                break;
+              }
+            }
+            if (kitIndex >= 0) {
+              activeKit = kitIndex;
+              const auto kitTarget = static_cast<std::uint32_t>(target);
+              const std::string kitId = "psx:kit:" + std::to_string(kitTarget);
+              bool known = false;
+              for (const auto& [existingTarget, existingId] : drumKitInstruments) {
+                (void)existingId;
+                if (existingTarget == kitTarget) known = true;
+              }
+              if (!known) drumKitInstruments.emplace_back(kitTarget, kitId);
+              HubProgramChange change;
+              change.tick = event.tick;
+              change.program = -1;
+              change.instrumentId = kitId;
+              track.programs.push_back(std::move(change));
+              ++programChanges;
+            }
+          } else if (event.opcode == 0xED) {
+            activeKit = -1;
+            if (!lastMelodicInstrumentId.empty()) {
+              HubProgramChange change;
+              change.tick = event.tick;
+              change.program = lastMelodicProgram;
+              change.instrumentId = lastMelodicInstrumentId;
+              track.programs.push_back(std::move(change));
+              ++programChanges;
+            }
+          }
           // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
           // articulation/program number, and the id matches the instrument namespace this projection builds
           // below. 0xF2 (ProgramChangeNoAttack) selects an instrument too but its no-attack semantic is not
@@ -358,8 +427,13 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             } else {
               change.instrumentId = "psx:art:" + std::to_string(change.program);
             }
+            const std::string melodicInstrumentId = change.instrumentId;
+            const int melodicProgram = change.program;
             track.programs.push_back(std::move(change));
             ++programChanges;
+            // What 0xED restores: the melodic program in force before the track went onto a kit.
+            lastMelodicInstrumentId = melodicInstrumentId;
+            lastMelodicProgram = melodicProgram;
             // THE ROW'S OWN ENVELOPE, seeded where the program takes effect (articulation_envelope.h): the
             // bank's articulation carries the S-DSP pair the cartridge's table holds, and without it the
             // engine sounds every note with whatever partial commands the stream happened to write.
@@ -655,6 +729,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // seeding pass and a command can arrive in either order across a stream.
     std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
                      [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
+    if (sawDrumNote) track.voiceKind = "percussion";
     score.tracks.push_back(std::move(track));
   }
   if (profile.snes) {
@@ -778,6 +853,52 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       score.samples.push_back(std::move(sample));
       ++projected;
     }
+    // THE KIT INSTRUMENTS, after the bank's own rows (the samples above are what their regions name). One
+    // instrument per kit table a track switched onto, one zone per USED record: the selector key (24 + record
+    // index), the articulation's sample, the record's attenuation and pan, and the record's own sounding pitch
+    // expressed as a region ratio so the engine's unity drum path sounds `relUnityKey` whatever key was played.
+    for (const auto& [kitTarget, kitId] : drumKitInstruments) {
+      const codec::akao::Sequence::DrumKit* sourceKit = nullptr;
+      for (const codec::akao::Sequence::DrumKit& candidate : sequence.drumKits) {
+        if (candidate.target == kitTarget) {
+          sourceKit = &candidate;
+          break;
+        }
+      }
+      if (sourceKit == nullptr) continue;
+      HubInstrument instrument;
+      instrument.id = kitId;
+      instrument.name = "drum kit " + std::to_string(kitTarget);
+      instrument.kind = HubInstrument::Kind::Drum;
+      for (int drumKey = 0; drumKey < 12; ++drumKey) {
+        const codec::akao::Sequence::DrumRecord& record =
+            sourceKit->records[static_cast<std::size_t>(drumKey)];
+        if (!record.used || record.articulation >= bank->articulationCount()) continue;
+        const play::AkaoArticulation& articulation = bank->articulations[record.articulation];
+        const int soundingKey = record.relUnityKey != 0 ? record.relUnityKey : 60;
+        HubRegion region;
+        region.lowKey = 24 + drumKey;
+        region.highKey = 24 + drumKey;
+        region.sample = sampleIdOf(record.articulation);
+        // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence (player.cpp).
+        region.volume = record.attenuation == 0
+                            ? 1.0
+                            : std::clamp(static_cast<double>(record.attenuation) / (127.0 * 128.0), 0.0, 1.0);
+        region.pan = std::clamp((static_cast<double>(record.pan) - 64.0) / 63.5, -1.0, 1.0);
+        region.pitchRatio = std::pow(2.0, static_cast<double>(soundingKey - articulation.unityKey) / 12.0);
+        instrument.regions.push_back(std::move(region));
+        HubDrumRecord drum;
+        drum.key = 24 + drumKey;
+        drum.sample = sampleIdOf(record.articulation);
+        drum.relUnityKey = soundingKey;
+        drum.volume = static_cast<int>(std::lround(std::clamp(
+            record.attenuation == 0 ? 1.0 : static_cast<double>(record.attenuation) / (127.0 * 128.0), 0.0, 1.0) *
+            127.0));
+        drum.pan = std::clamp((static_cast<double>(record.pan) - 64.0) / 63.5, -1.0, 1.0);
+        instrument.drumRecords.push_back(std::move(drum));
+      }
+      if (!instrument.regions.empty()) score.instruments.push_back(std::move(instrument));
+    }
   }
 
   // ---- the S-DSP echo, SNES only ---------------------------------------------------------------
@@ -862,6 +983,15 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                      std::to_string(projectedEnvelopes) + " envelope point(s)); NOT projected in this increment "
                      "(named): tremolo (no hub lane in schema v1), the typed mode commands and a slide's "
                      "sub-semitone part");
+  }
+  if (drumNotesProjected > 0 || !drumKitInstruments.empty()) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(drumNotesProjected) +
+                     " drum hit(s) projected through " + std::to_string(drumKitInstruments.size()) +
+                     " kit(s) (0xEC), one zone per used record at the record's own unity key" +
+                     (drumKeysUnused == 0 ? std::string()
+                                          : "; " + std::to_string(drumKeysUnused) +
+                                                " hit(s) landed on an unused record and stay silent, as the Player "
+                                                "plays them"));
   }
   if (!bankAvailable(bank)) {
     report.push_back(std::string(profile.label) +
