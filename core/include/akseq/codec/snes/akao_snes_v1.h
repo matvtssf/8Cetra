@@ -255,9 +255,11 @@ struct Ff7LengthSplit {
 [[nodiscard]] Ff7LengthSplit splitFf4NoteLength(int length) noexcept;
 
 // --- .spc input -------------------------------------------------------------
+// `aram` is heap-backed (`std::vector` of 64 KiB) rather than a 64 KiB inline `std::array` so callers
+// returning or chaining `Result<SpcFile>` on deep UI/bank stacks cannot exhaust Windows' default stack.
 struct SpcFile {
   bool valid = false;
-  std::array<std::uint8_t, kSpcAramSize> aram{};
+  std::vector<std::uint8_t> aram = std::vector<std::uint8_t>(kSpcAramSize, 0);
   std::array<std::uint8_t, kSpcDspSize> dsp{};
   std::string title;   // the 32 bytes at 0x2E, up to the first NUL, latin-1
   std::uint16_t pc = 0;

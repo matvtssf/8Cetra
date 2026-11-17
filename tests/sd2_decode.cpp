@@ -359,6 +359,12 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- stack footprint regression: SpcFile / SpcSnapshot must stay heap-backed ----
+  // Deep UI preview + auto-bank + slot-bank chains hold several Result<SpcFile>/SpcSnapshot values
+  // concurrently; inline 64 KiB arrays overflow Windows' 1 MiB stack on SD2 snapshots (2026-11-16).
+  static_assert(sizeof(snes::SpcFile) < 4096, "SpcFile must remain heap-backed");
+  static_assert(sizeof(snes::SpcSnapshot) < 4096, "SpcSnapshot must remain heap-backed");
+
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

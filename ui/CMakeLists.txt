@@ -121,6 +121,9 @@ if(MSVC)
   # AUDIT 04 B-06: /WX makes AGENTS.md section 7's "zero warnings in ui/" a build rule instead of a promise.
   # The clean build is warning-free today; a new warning now fails the build at the point it is introduced.
   target_compile_options(akseq-qt PRIVATE /W4 /permissive- /utf-8 /WX)
+  # Match Linux/macOS 8 MiB default main-thread stack reserve on Windows (default is 1 MiB) so deep Qt
+  # dialog/preview/codec call chains cannot overflow the guard page.
+  target_link_options(akseq-qt PRIVATE /STACK:8388608)
 else()
   target_compile_options(akseq-qt PRIVATE -Wall -Wextra -Wpedantic)
 endif()

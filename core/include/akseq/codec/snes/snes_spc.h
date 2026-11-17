@@ -64,7 +64,7 @@ inline constexpr std::size_t kSpcSnapshotSize = 0x100 + 0x10000 + 0x80;  // 0x10
 // and no file or UI is involved (docs/83 Section 2 rule 1).
 class SpcSnapshot {
  public:
-  SpcSnapshot() = default;
+  SpcSnapshot() : bytes_(kSpcSnapshotSize, 0) {}
 
   // Parse a user's snapshot. Same rules as `loadSpc`: size and signature, no guessing.
   [[nodiscard]] static base::Result<SpcSnapshot> fromBytes(std::span<const std::uint8_t> bytes);
@@ -101,7 +101,9 @@ class SpcSnapshot {
   [[nodiscard]] std::vector<std::uint8_t> toBytes() const;
 
  private:
-  std::array<std::uint8_t, kSpcSnapshotSize> bytes_{};
+  // Heap-backed rather than inline `std::array<uint8_t, 65920>` so chaining `Result<SpcSnapshot>`
+  // across UI preview / auto-bank / slot-bank / decode does not stack-overflow on Windows.
+  std::vector<std::uint8_t> bytes_;
 };
 
 // --- the export contract -------------------------------------------------------------------------------

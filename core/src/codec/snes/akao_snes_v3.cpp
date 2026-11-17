@@ -159,10 +159,10 @@ struct BrrWalk {
   bool loopFlagSeen = false;
 };
 
-[[nodiscard]] BrrWalk walkBrr(const std::array<std::uint8_t, kSpcAramSize>& aram,
+[[nodiscard]] BrrWalk walkBrr(std::span<const std::uint8_t> aram,
                               std::uint16_t start) noexcept {
   BrrWalk out;
-  if (start == 0 || start >= kSpcAramSize) return out;
+  if (aram.size() < kSpcAramSize || start == 0 || start >= kSpcAramSize) return out;
   std::uint32_t addr = start;
   for (int i = 0; i < kBrrMaxBlocks; ++i) {
     if (addr + kBrrBlockBytes > kSpcAramSize) break;
@@ -183,8 +183,9 @@ struct BrrWalk {
 
 // --- little helpers ----------------------------------------------------------
 
-[[nodiscard]] std::uint16_t rd16(const std::array<std::uint8_t, kSpcAramSize>& aram,
+[[nodiscard]] std::uint16_t rd16(std::span<const std::uint8_t> aram,
                                  std::uint32_t addr) noexcept {
+  if (aram.size() < kSpcAramSize) return 0;
   return static_cast<std::uint16_t>(aram[addr & 0xFFFF] |
                                     (aram[(addr + 1) & 0xFFFF] << 8));
 }

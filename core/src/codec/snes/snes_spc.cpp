@@ -63,27 +63,34 @@ base::Result<SpcSnapshot> SpcSnapshot::fromBytes(std::span<const std::uint8_t> b
 }
 
 std::span<std::uint8_t> SpcSnapshot::aram() noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return {};
   return {bytes_.data() + kSpcAramOffset, kSpcAramSize};
 }
 std::span<const std::uint8_t> SpcSnapshot::aram() const noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return {};
   return {bytes_.data() + kSpcAramOffset, kSpcAramSize};
 }
 std::span<std::uint8_t> SpcSnapshot::dsp() noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return {};
   return {bytes_.data() + kSpcDspOffset, kSpcDspSize};
 }
 std::span<const std::uint8_t> SpcSnapshot::dsp() const noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return {};
   return {bytes_.data() + kSpcDspOffset, kSpcDspSize};
 }
 
 std::uint16_t SpcSnapshot::pc() const noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return 0;
   return static_cast<std::uint16_t>(bytes_[kPcOffset] | (bytes_[kPcOffset + 1] << 8));
 }
 void SpcSnapshot::setPc(std::uint16_t pc) noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   bytes_[kPcOffset] = static_cast<std::uint8_t>(pc & 0xFF);
   bytes_[kPcOffset + 1] = static_cast<std::uint8_t>(pc >> 8);
 }
 void SpcSnapshot::setRegisters(std::uint8_t a, std::uint8_t x, std::uint8_t y, std::uint8_t p,
                                std::uint8_t sp) noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   bytes_[kRegAOffset] = a;
   bytes_[kRegXOffset] = x;
   bytes_[kRegYOffset] = y;
@@ -92,6 +99,7 @@ void SpcSnapshot::setRegisters(std::uint8_t a, std::uint8_t x, std::uint8_t y, s
 }
 
 std::string SpcSnapshot::title() const {
+  if (bytes_.size() < kSpcSnapshotSize) return {};
   const char* text = reinterpret_cast<const char*>(bytes_.data() + kSpcTitleOffset);
   std::size_t length = 0;
   while (length < kSpcTitleSize && text[length] != '\0') ++length;
@@ -99,6 +107,7 @@ std::string SpcSnapshot::title() const {
 }
 
 void SpcSnapshot::setTitle(std::string_view title) {
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   std::uint8_t* field = bytes_.data() + kSpcTitleOffset;
   std::memset(field, 0, kSpcTitleSize);
   const std::size_t count = std::min(title.size(), kSpcTitleSize - 1);  // keep room for a NUL
@@ -106,9 +115,11 @@ void SpcSnapshot::setTitle(std::string_view title) {
 }
 
 std::uint8_t SpcSnapshot::readAram(std::uint16_t address) const noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return 0;
   return bytes_[kSpcAramOffset + address];
 }
 void SpcSnapshot::writeAram(std::uint16_t address, std::uint8_t value) noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   bytes_[kSpcAramOffset + address] = value;
 }
 void SpcSnapshot::writeAramWord(std::uint16_t address, std::uint16_t value) noexcept {
@@ -119,22 +130,27 @@ void SpcSnapshot::writeAramWord(std::uint16_t address, std::uint16_t value) noex
 bool SpcSnapshot::writeAramBlock(std::uint16_t address, std::span<const std::uint8_t> block) noexcept {
   const std::size_t start = address;
   if (start + block.size() > kSpcAramSize) return false;
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   std::memcpy(bytes_.data() + kSpcAramOffset + start, block.data(), block.size());
   return true;
 }
 
 void SpcSnapshot::setDsp(std::uint8_t reg, std::uint8_t value) noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) bytes_.assign(kSpcSnapshotSize, 0);
   bytes_[kSpcDspOffset + (reg & 0x7F)] = value;
 }
 std::uint8_t SpcSnapshot::dspReg(std::uint8_t reg) const noexcept {
+  if (bytes_.size() < kSpcSnapshotSize) return 0;
   return bytes_[kSpcDspOffset + (reg & 0x7F)];
 }
 
 std::vector<std::uint8_t> SpcSnapshot::toBytes() const {
   // The ID666 game title field is copied by the base and left alone; the only field this writer owns is
   // the song title. A file with no game title is normal and loads fine.
-  std::vector<std::uint8_t> out(kSpcSnapshotSize);
-  std::memcpy(out.data(), bytes_.data(), kSpcSnapshotSize);
+  std::vector<std::uint8_t> out(kSpcSnapshotSize, 0);
+  if (bytes_.size() >= kSpcSnapshotSize) {
+    std::memcpy(out.data(), bytes_.data(), kSpcSnapshotSize);
+  }
   return out;
 }
 
