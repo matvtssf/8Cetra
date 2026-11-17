@@ -88,8 +88,156 @@ bool eventLess(const Event& a, const Event& b) noexcept {
 
 }  // namespace
 
-PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptions& options) {
+// =============================================================================
+// THE TARGET'S TWO MONOPHONIC ASSUMPTIONS, APPLIED BEFORE ANY EVENT IS MADE
+// =============================================================================
+//
+// This function used to take the hub's ticks and tracks as they came, and both are wrong for an AKAO/PSX
+// target in a way the encoder cannot repair afterwards:
+//
+//   * THE TICK BASE. The AKAO driver's beat is 48 ticks - `akao_encode.cpp` writes `FD 30 04` (timebase 48)
+//     whatever the model says - while `HubTiming::ticksPerQuarter` is THE SOURCE'S base (docs/154 D-hub-1).
+//     A GameCube/Wii JAudio sequence is commonly 120 or 96. Carried through unscaled the file is 2.5x (or 2x)
+//     the length it should be: measured 2026-11-17 on Twilight Princess `shop04.bms` (120 ppq, 12478 ticks,
+//     128 BPM = 48.7 s) the realized sequence was 260 beats = 121.9 s.
+//
+//   * ONE VOICE PER TRACK. An AKAO track is monophonic: a note byte's own span IS the wait to the next event,
+//     so two notes starting on the same tick cannot both sound. The Wii Shop Channel's main theme puts 486 of
+//     its 1326 notes on the same tick as the note before them on the same track (one track carries 211 notes,
+//     145 of them at gap 0, and there is not a single 1- or 2-tick gap in the whole song). Realized as-is the
+//     exporter drops every one of them - 37 % of the song. Splitting the overlaps onto their own tracks is
+//     what "bake it into the target's capability" means here.
+//
+// Both run on a COPY: the session's hub keeps the source's own timing (the GC/Wii engine plays it directly and
+// must never be rescaled), and only the PSX projection sees the target-shaped score.
+struct PreparationReport {
+  int fromPpq = 0;
+  std::size_t rescaledTracks = 0;
+  std::size_t splitTracks = 0;
+  std::size_t addedTracks = 0;
+  std::size_t droppedForTrackLimit = 0;
+};
+
+std::int32_t scaleTick(std::int32_t tick, double factor) {
+  return static_cast<std::int32_t>(std::llround(static_cast<double>(tick) * factor));
+}
+std::int32_t scaleSpan(std::int32_t ticks, double factor) {
+  return std::max<std::int32_t>(1, static_cast<std::int32_t>(
+                                       std::llround(static_cast<double>(ticks) * factor)));
+}
+
+HubScore rescaleToPpq(const HubScore& score, int targetPpq, PreparationReport* report) {
+  HubScore out = score;
+  const int from = score.timing.ticksPerQuarter;
+  if (from <= 0 || from == targetPpq) return out;
+  const double factor = static_cast<double>(targetPpq) / static_cast<double>(from);
+  report->fromPpq = from;
+  out.timing.ticksPerQuarter = targetPpq;
+  out.timing.lengthTicks = scaleTick(score.timing.lengthTicks, factor);
+  for (HubTempoPoint& point : out.timing.tempoMap) point.tick = scaleTick(point.tick, factor);
+  for (HubMeterPoint& point : out.timing.meterMap) point.tick = scaleTick(point.tick, factor);
+  out.timing.loop.startTick = scaleTick(score.timing.loop.startTick, factor);
+  out.timing.loop.endTick = scaleTick(score.timing.loop.endTick, factor);
+  for (std::size_t t = 0; t < out.tracks.size(); ++t) {
+    const HubTrack& src = score.tracks[t];
+    HubTrack& dst = out.tracks[t];
+    for (std::size_t k = 0; k < dst.notes.size(); ++k) {
+      dst.notes[k].startTick = scaleTick(src.notes[k].startTick, factor);
+      dst.notes[k].durationTicks = scaleSpan(src.notes[k].durationTicks, factor);
+    }
+    for (std::size_t k = 0; k < dst.programs.size(); ++k) {
+      dst.programs[k].tick = scaleTick(src.programs[k].tick, factor);
+    }
+    for (std::size_t k = 0; k < dst.controls.size(); ++k) {
+      dst.controls[k].tick = scaleTick(src.controls[k].tick, factor);
+      if (dst.controls[k].fadeTicks > 0) {
+        dst.controls[k].fadeTicks = scaleSpan(src.controls[k].fadeTicks, factor);
+      }
+    }
+    for (std::size_t k = 0; k < dst.vibratos.size(); ++k) {
+      dst.vibratos[k].tick = scaleTick(src.vibratos[k].tick, factor);
+      if (dst.vibratos[k].delayTicks > 0) {
+        dst.vibratos[k].delayTicks = scaleSpan(src.vibratos[k].delayTicks, factor);
+      }
+    }
+    for (std::size_t k = 0; k < dst.panLfos.size(); ++k) {
+      dst.panLfos[k].tick = scaleTick(src.panLfos[k].tick, factor);
+    }
+    for (std::size_t k = 0; k < dst.slides.size(); ++k) {
+      dst.slides[k].tick = scaleTick(src.slides[k].tick, factor);
+      dst.slides[k].durationTicks = scaleSpan(src.slides[k].durationTicks, factor);
+    }
+    for (std::size_t k = 0; k < dst.envelopes.size(); ++k) {
+      dst.envelopes[k].tick = scaleTick(src.envelopes[k].tick, factor);
+    }
+    dst.endTick = scaleTick(src.endTick, factor);
+    ++report->rescaledTracks;
+  }
+  return out;
+}
+
+// One model track per voice. Greedy first-free allocation: the same rule the N64 importer's "Flatten maps each
+// (channel, layer) with notes to its own model track" arrives at, and it keeps every note.
+constexpr std::size_t kMaxAkaoTracks = 63;  // the sequence header's track mask is 64 bits
+
+HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report) {
+  HubScore out = score;
+  out.tracks.clear();
+  out.tracks.reserve(score.tracks.size());
+  for (const HubTrack& track : score.tracks) {
+    std::vector<HubNote> sorted = track.notes;
+    std::stable_sort(sorted.begin(), sorted.end(), [](const HubNote& a, const HubNote& b) {
+      if (a.startTick != b.startTick) return a.startTick < b.startTick;
+      return a.pitch < b.pitch;
+    });
+    std::vector<std::int32_t> laneFreeAt;
+    std::vector<std::vector<std::size_t>> laneNotes;
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+      const std::int32_t start = std::max<std::int32_t>(0, sorted[i].startTick);
+      std::size_t lane = laneFreeAt.size();
+      for (std::size_t candidate = 0; candidate < laneFreeAt.size(); ++candidate) {
+        if (laneFreeAt[candidate] <= start) {
+          lane = candidate;
+          break;
+        }
+      }
+      if (lane == laneFreeAt.size()) {
+        laneFreeAt.push_back(0);
+        laneNotes.emplace_back();
+      }
+      laneFreeAt[lane] = start + std::max<std::int32_t>(1, sorted[i].durationTicks);
+      laneNotes[lane].push_back(i);
+    }
+    if (laneNotes.size() <= 1) {
+      out.tracks.push_back(track);
+      continue;
+    }
+    ++report->splitTracks;
+    for (std::size_t lane = 0; lane < laneNotes.size(); ++lane) {
+      if (out.tracks.size() >= kMaxAkaoTracks) {
+        // Past the ceiling the notes are COUNTED, never folded back onto a track that cannot hold them.
+        for (std::size_t rest = lane; rest < laneNotes.size(); ++rest) {
+          report->droppedForTrackLimit += laneNotes[rest].size();
+        }
+        break;
+      }
+      HubTrack split = track;  // programs/controls/envelopes are per-track state: every lane keeps them
+      split.notes.clear();
+      split.notes.reserve(laneNotes[lane].size());
+      for (std::size_t index : laneNotes[lane]) split.notes.push_back(sorted[index]);
+      out.tracks.push_back(std::move(split));
+      ++report->addedTracks;
+    }
+  }
+  return out;
+}
+
+PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOptions& options) {
   PsxRealizeResult result;
+  PreparationReport preparation;
+  HubScore prepared = rescaleToPpq(scoreIn, codec::akao::kPpqn, &preparation);
+  prepared = splitPolyphonicTracks(prepared, &preparation);
+  const HubScore& score = prepared;
   Sequence& sequence = result.sequence;
   sequence.driver = codec::akao::SourceDriver::Akao;
   sequence.ppqn = std::max(1, score.timing.ticksPerQuarter);
@@ -116,6 +264,24 @@ PsxRealizeResult realizePsxSequence(const HubScore& score, const PsxRealizeOptio
   }
   if (score.timing.ticksPerQuarter != sequence.ppqn) {
     result.report.push_back("psx realize: the hub's ticks-per-quarter was clamped to " + std::to_string(sequence.ppqn));
+  }
+  // THE TWO TARGET-SHAPING STEPS SAY WHAT THEY CHANGED. A silent rescale or split would look exactly like a
+  // source that was already 48 ppq and monophonic, which is how a 2.5x timing error stays invisible.
+  if (preparation.fromPpq != 0) {
+    result.report.push_back("psx realize: the hub's " + std::to_string(preparation.fromPpq) +
+                            " ticks per quarter were rescaled to " + std::to_string(sequence.ppqn) +
+                            " (the AKAO driver's own beat) over " + std::to_string(preparation.rescaledTracks) +
+                            " track(s)");
+  }
+  if (preparation.splitTracks != 0) {
+    result.report.push_back("psx realize: " + std::to_string(preparation.splitTracks) +
+                            " polyphonic track(s) were split into " + std::to_string(preparation.addedTracks) +
+                            " monophonic one(s) (an AKAO track holds one voice, so a chord on one track would "
+                            "be dropped)");
+  }
+  if (preparation.droppedForTrackLimit != 0) {
+    result.report.push_back("psx realize: " + std::to_string(preparation.droppedForTrackLimit) +
+                            " note(s) dropped at the 63-track ceiling");
   }
 
   std::size_t fractionalPitches = 0;

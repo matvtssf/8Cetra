@@ -949,6 +949,51 @@ int main() {
     check(realized.envelopePointsApproximated > 0 && realized.vibratoPointsApproximated > 0,
           "realize: the approximations are COUNTED");
     check(realized.sequence.tracks.size() == source.tracks.size(), "realize: one realized track per hub track");
+    // ---- THE TARGET'S TWO MONOPHONIC ASSUMPTIONS (2026-11-17, the user's TP shop04 / Wii Shop report) ------
+    // A source that is not 48 ppq and not monophonic used to be realized verbatim, and the export then either
+    // ran 2.5x long (TP shop04: 120 ppq) or dropped every chord note (Wii Shop: 486 of 1326 notes at gap 0).
+    {
+      HubScore dense;
+      dense.timing.ticksPerQuarter = 120;
+      dense.timing.lengthTicks = 480;
+      HubTempoPoint tempo;
+      tempo.tick = 0;
+      tempo.bpm = 120.0;
+      dense.timing.tempoMap.push_back(tempo);
+      HubTrack poly;
+      poly.id = 0;
+      poly.endTick = 480;
+      HubNote low;
+      low.startTick = 0;
+      low.durationTicks = 30;
+      low.pitch = 60.0;
+      HubNote high = low;
+      high.pitch = 64.0;  // a chord: the same tick as `low`, which one AKAO track cannot hold
+      HubNote later;
+      later.startTick = 60;  // half a beat at 120 ppq = 24 ticks at the driver's 48
+      later.durationTicks = 30;
+      later.pitch = 67.0;
+      poly.notes = {low, high, later};
+      dense.tracks.push_back(poly);
+
+      const akseq::hub::PsxRealizeResult baked = akseq::hub::realizePsxSequence(dense);
+      check(baked.sequence.ppqn == 48, "bake: the model is realized at the AKAO driver's 48 ticks per beat");
+      check(baked.notes == 3, "bake: a chord on one track keeps every note");
+      check(baked.sequence.tracks.size() == 2, "bake: a chord is split onto its own monophonic track");
+      std::int32_t laterTick = -1;
+      std::size_t sameTickNotes = 0;
+      for (const akseq::codec::akao::Track& track : baked.sequence.tracks) {
+        std::int32_t previous = -1;
+        for (const akseq::codec::akao::Event& event : track.events) {
+          if (event.category != akseq::codec::akao::Category::Note) continue;
+          if (event.key == 67) laterTick = event.tick;
+          if (event.tick == previous) ++sameTickNotes;  // two attacks on one track's tick: unplayable
+          previous = event.tick;
+        }
+      }
+      check(laterTick == 24, "bake: 120 ppq is rescaled to the driver's 48 (60 ticks -> 24), not carried raw");
+      check(sameTickNotes == 0, "bake: no realized track holds two attacks on one tick");
+    }
     std::vector<akseq::codec::akao::Event> realizedNotes;
     for (const akseq::codec::akao::Event& event : realized.sequence.tracks.front().events) {
       if (event.category == akseq::codec::akao::Category::Note) realizedNotes.push_back(event);
