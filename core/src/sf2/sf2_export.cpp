@@ -415,10 +415,17 @@ bool exportSf2(const std::string& path,
     const std::map<int, int> inferredDrumKeys = inferDrumKeysFromSequence(sequence, model);
     for (const config::Instrument& instrument : model.instruments) {
       if (instrument.kind != config::InstrumentKind::Drum) continue;
-      const std::size_t sampleIndex =
-          !instrument.samples.empty()
-              ? (static_cast<std::size_t>(instrument.samples.front()) % samples.size())
-              : (bank.articulationForProgram(instrument.program) % samples.size());
+      // THE SAMPLE IS THE PLAYER'S RESOLUTION, NOT A WRAP. A model row can carry a sample id this bank
+      // does not hold (a catalogue overlay describing another game's bank, or a model whose row set
+      // outlived its bank): wrapping the id modulo the sample count silently aliases the kit piece onto
+      // an arbitrary row -- the user's "everything's playing the same sounds". Resolve the way the
+      // Player does (`articulationForProgram`, in range by construction) and take the model row's own id
+      // only when the bank actually holds it.
+      std::size_t sampleIndex = bank.articulationForProgram(instrument.program);
+      if (!instrument.samples.empty() && instrument.samples.front() >= 0 &&
+          static_cast<std::size_t>(instrument.samples.front()) < samples.size()) {
+        sampleIndex = static_cast<std::size_t>(instrument.samples.front());
+      }
       const int note = model.drumNoteForProgram(instrument.program);
       if (note < kSf2DrumNoteFirst || note > kSf2DrumNoteLast) continue;
       const int kitPreset = drumNoteOccurrences[note]++;
@@ -471,9 +478,20 @@ bool exportSf2(const std::string& path,
       const bool explicitGm = inst && inst->generalMidiPatch >= 0 && inst->generalMidiPatch <= 127;
       const int patch = explicitGm ? inst->generalMidiPatch : static_cast<int>(p);
       const int bankNum = inst ? std::clamp(inst->generalMidiBank, 0, 127) : 0;
-      std::size_t instIndex = bank.articulationForProgram(static_cast<std::int32_t>(p)) % samples.size();
-      if (inst && !inst->samples.empty()) {
-        instIndex = static_cast<std::size_t>(inst->samples.front()) % samples.size();
+      // THE SAME LAW AS THE DRUM ROWS: the bank's own resolution (`articulationForProgram`, in range by
+      // construction — it is what the Player sounds for this program) wins, and the model row's sample id
+      // is taken only when the bank holds it. The old `% samples.size()` turned a model describing more
+      // instruments than the bank holds into presets that alias the same handful of rows, cycling —
+      // "everything's playing the same sounds".
+      // THE SAME LAW AS THE DRUM ROWS: the bank's own resolution (`articulationForProgram`, in range by
+      // construction — it is what the Player sounds for this program) wins, and the model row's sample id
+      // is taken only when the bank holds it. The old `% samples.size()` turned a model describing more
+      // instruments than the bank holds into presets that alias the same handful of rows, cycling —
+      // "everything's playing the same sounds".
+      std::size_t instIndex = bank.articulationForProgram(static_cast<std::int32_t>(p));
+      if (inst && !inst->samples.empty() && inst->samples.front() >= 0 &&
+          static_cast<std::size_t>(inst->samples.front()) < samples.size()) {
+        instIndex = static_cast<std::size_t>(inst->samples.front());
       }
       candidates.push_back(MelodicPresetEntry{
           bankNum, patch, instIndex, model.labelForProgram(static_cast<int>(p)), explicitGm});

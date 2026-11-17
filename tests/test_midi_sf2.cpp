@@ -613,6 +613,119 @@ void testDrumInstrumentExportsToChannelTen() {
   fs::remove(tmpMidi);
 }
 
+void testSf2OutOfRangeModelSampleResolvesToPlayerTruth() {
+  // THE WRAP THAT ALIASED EVERY PRESET. A model whose instrument rows reference sample ids the bank does
+  // not hold (in the app this happens when a catalogue overlay describes another game's bank, or a
+  // document's model outlives its bank) used to be "handled" by `% samples.size()` — every such preset
+  // silently landed on row (id mod count), which is how one export came to cycle the same handful of
+  // waveforms ("everything's playing the same sounds"). The law now: the BANK's own resolution
+  // (`articulationForProgram` — what the Player sounds for that program) wins, and the model row's id is
+  // taken only in range. This pins it with a bank where the two answers DIFFER: program 40 resolves
+  // through the bank's programMap to articulation 2, while the old wrap would hand back 40 % 7 = 5.
+  using namespace akseq::play;
+  using namespace akseq::config;
+  using namespace akseq::sf2;
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.samples.resize(7 * 16, 0);
+  for (std::size_t i = 0; i < 7; ++i) {
+    bank.samples[i * 16 + 1] = 0x01;  // each one-block row ends with the END flag
+    AkaoArticulation art;
+    art.spuStart = 0x1000 + static_cast<std::uint32_t>(i * 16);
+    art.spuLoop = art.spuStart;
+    art.unityKey = 60;
+    art.fineTuneCents = 0;
+    bank.articulations.push_back(art);
+  }
+  bank.programMap.assign(64, -1);
+  bank.programMap[40] = 2;
+
+  InstrumentNames names;
+  for (int i = 0; i < 7; ++i) names.set(i, "s" + std::to_string(i));
+  InstrumentModel model = modelFromBank(7, names, 128);
+  if (Instrument* rogue = const_cast<Instrument*>(model.instrumentForProgram(40))) {
+    rogue->name = "Rogue";
+    rogue->generalMidiPatch = 40;  // the preset lands at (bank 0, program 40)
+    rogue->samples = {40};         // OUT OF RANGE: the bank holds 0..6
+  }
+
+  const std::string tmpSf2 = "test_rogue.sf2";
+  std::string err;
+  check(exportSf2(tmpSf2, bank, model, &err), "SF2 with an out-of-range model id exports");
+
+  std::ifstream in(tmpSf2, std::ios::binary);
+  std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  check(raw.size() > 12, "the SF2 has content");
+
+  auto u16 = [&raw](std::size_t at) -> int {
+    return static_cast<std::uint8_t>(raw[at]) | (static_cast<std::uint8_t>(raw[at + 1]) << 8);
+  };
+  auto u32 = [&raw](std::size_t at) -> std::uint32_t {
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(raw[at])) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(raw[at + 1])) << 8) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(raw[at + 2])) << 16) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(raw[at + 3])) << 24);
+  };
+
+  // RIFF walk to pdta, then each sub-chunk by (offset, size). Reading the file rather than trusting the
+  // writer's intentions is what lets this check fail when the wiring is wrong.
+  std::map<std::string, std::size_t> off;
+  std::map<std::string, std::uint32_t> siz;
+  {
+    const std::size_t end = std::min(raw.size(), 8u + static_cast<std::size_t>(u32(4)));
+    std::size_t pos = 12;
+    while (pos + 8 <= end) {
+      const std::string tag(&raw[pos], 4);
+      const std::uint32_t size = u32(pos + 4);
+      if (tag == "LIST") {
+        const std::string ltype(&raw[pos + 8], 4);
+        if (ltype == "pdta") {
+          std::size_t p = pos + 12;
+          const std::size_t lend = std::min(raw.size(), pos + 8 + static_cast<std::size_t>(size));
+          while (p + 8 <= lend) {
+            const std::string ctag(&raw[p], 4);
+            const std::uint32_t csize = u32(p + 4);
+            off[ctag] = p + 8;
+            siz[ctag] = csize;
+            p += 8 + csize + (csize & 1);
+          }
+        }
+      }
+      pos += 8 + size + (size & 1);
+    }
+  }
+  check(off.count("phdr") && off.count("pbag") && off.count("pgen") && off.count("inst") &&
+              off.count("ibag") && off.count("igen"),
+        "the SF2 carries the pdta chunks");
+
+  int sampleOfPreset40 = -1;
+  const std::size_t phdr = off["phdr"], pbag = off["pbag"], pgen = off["pgen"];
+  const std::size_t inst = off["inst"], ibag = off["ibag"], igen = off["igen"];
+  const std::size_t presetCount = siz["phdr"] / 38;
+  for (std::size_t i = 0; i + 1 < presetCount; ++i) {
+    const std::size_t base = phdr + i * 38;
+    if (u16(base + 20) != 40 || u16(base + 22) != 0) continue;  // program 40, bank 0
+    const int bagNdx = u16(base + 24);
+    const int genNdx = u16(pbag + static_cast<std::size_t>(bagNdx) * 4);
+    const int instNdx = u16(pgen + static_cast<std::size_t>(genNdx) * 4 + 2);
+    const int instBag = u16(inst + static_cast<std::size_t>(instNdx) * 22 + 20);
+    const int zoneFirstGen = u16(ibag + static_cast<std::size_t>(instBag) * 4);
+    const int zoneEndGen = u16(ibag + (static_cast<std::size_t>(instBag) + 1) * 4);
+    for (int g = zoneFirstGen; g < zoneEndGen; ++g) {
+      if (u16(igen + static_cast<std::size_t>(g) * 4) == 53) {  // sampleID, the zone's last generator
+        sampleOfPreset40 = u16(igen + static_cast<std::size_t>(g) * 4 + 2);
+      }
+    }
+    break;
+  }
+  check(sampleOfPreset40 == 2, "preset (0,40) resolves to the bank's articulation 2 (the Player's "
+                               "truth), got " + std::to_string(sampleOfPreset40) + " — the old wrap "
+                               "returned 5");
+  fs::remove(tmpSf2);
+}
+
 void testFf7BattleThemeMidiAndSf2() {
 #if defined(AKSEQ_FF7PSF_DIR) && defined(AKSEQ_SOURCE_DIR)
   const fs::path minipsfPath = fs::path(AKSEQ_FF7PSF_DIR) / "110 Fighting.minipsf";
@@ -1297,6 +1410,7 @@ int main() {
     testPolyphonySplitting();
     testSf2Export();
     testTheSf2CarriesARealDrumBank();
+    testSf2OutOfRangeModelSampleResolvesToPlayerTruth();
     testClampedKeyIsReported();
     testDrumInstrumentExportsToChannelTen();
     testFf7BattleThemeMidiAndSf2();
