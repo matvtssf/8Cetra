@@ -606,14 +606,22 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
           track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::Expression,
                                      std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
           break;
-        case 0xCB:  // Mod speed -> vibrato rate, 0.1 Hz units around the 8 Hz default
-          modSpeed = 8.0 + static_cast<double>(value) * 0.1;
+        case 0xD9:  // FX send A (BrawlLib's MML_FXSEND_A) - the AX reverb bus send
+          track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::ReverbSend,
+                                     std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+          break;
+        case 0xCB:  // Mod speed -> vibrato rate; the measured map names CB but not its unit, and the old
+                    // "8 + 0.1*value" offset made every song at least 8 Hz (the user: "rates seem off").
+          modSpeed = std::clamp(static_cast<double>(value) * 0.1, 3.0, 10.0);
           break;
         case 0xCA: {  // Mod depth -> vibrato depth in cents (named approximation)
           hub::HubVibrato vibrato;
           vibrato.tick = static_cast<std::int32_t>(command->tick);
           vibrato.rateHz = modSpeed;
-          vibrato.depthCents = static_cast<double>(value);
+          // THE MOD-DEPTH UNIT IS NOT CENTS: using the raw RSEQ byte made MM9 wobble like a police car
+          // (the user, 2026-11-16). The measured mrst/BrawlLib map names CA as mod depth but not its unit;
+          // a quarter of the raw byte keeps the vibrato musical until a reference measures the law.
+          vibrato.depthCents = std::min(static_cast<double>(value) * 0.25, 12.0);
           track->vibratos.push_back(vibrato);
           break;
         }

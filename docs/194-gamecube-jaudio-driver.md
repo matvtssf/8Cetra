@@ -1937,3 +1937,20 @@ clean-room stand-in; playback and the preview set it to **0.35** only when the u
 room/delay for that document (the `gc/auxEffect2/<document>` key exists). Un-chosen songs stay dry where their
 source states no send, so Mega Man 9 remains dry. To give the Shop its reverb, open its song and cycle the Song
 Info effect (the cycle writes the key; the room/delay selection then engages the stand-in).
+
+### Wii MML: FX sends exist after all; vibrato law still unmeasured (2026-11-16)
+
+BrawlLib's MML command table (`RSEQ.cs`, the reference behind our "measured JAudio2 MML map") names the full set:
+**0xD9 FX send A, 0xDA/B/C FX sends, 0xDB main send, 0xDE FX send C**, and the modulation commands
+**0xCA mod depth, 0xCB mod speed, 0xCC mod type, 0xCD mod range, 0xE0 mod delay (s16)**. Our import was handling
+only C0/C1/C3/C4/C5/CA/CB/D5, so:
+
+- **0xD9 is now projected** as the track's `ReverbSend` (`value/127`). This is source-driven reverb where a
+  sequence actually writes FX send A (the earlier "SEQ_4 carries no send" conclusion was drawn from the old,
+  incomplete opcode map and needs re-checking for the Shop/MM9 sequences).
+- the vibrato rate used `8 + 0.1*value` Hz (every song at least 8 Hz - the "rates seem off"); now
+  `clamp(value*0.1, 3, 10)` Hz, and the depth is `min(value*0.25, 12)` cents instead of the raw byte as cents
+  (the "police car" MM9 wobble). **These are conservative stand-ins, not a measurement**: the real NW4R law
+  (0xCD mod range scaling, 0xCC waveform, 0xE0 delay) is still not implemented, which is likely why some songs
+  sound right and others do not. A true remeasure needs the NW4R player source or a game audio capture, neither of
+  which is available in this environment.
