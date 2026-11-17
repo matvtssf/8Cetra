@@ -1233,50 +1233,45 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   const int track = static_cast<int>(trackRow.track);
   const RowParts parts = rowPartsFor(trackRow);
 
-  // A PRESS TO THE RIGHT OF THE CONTROLS IS A SEEK. The lane's empty area is the most natural place to click, and
-  // it was previously inert because `parts.row` spans the whole row width including the label column.
-  if (pos.x() >= labelWidth_) {
-    draggingSeek_ = true;
-    seekFromX(pos.x());
-    return;
-  }
+  // Controls live in the left label column (`x < labelWidth_`).
+  if (pos.x() < labelWidth_) {
+    // The controls are tested with the SAME rectangles the painter used, so a click cannot land on a
+    // control that is not where it was drawn.
+    if (parts.mute.contains(pos)) {
+      emit muteToggled(track);
+      return;
+    }
+    if (parts.solo.contains(pos)) {
+      emit soloToggled(track);
+      return;
+    }
+    // The W badge toggles write mode for this track: with it on, a mixer drag on this row ALSO writes the
+    // value into the sequence at the playhead (the shell does the model write, on release, as one undo
+    // step). With it off — the default — a drag only rides the live mix and the song's file is untouched.
+    if (parts.write.contains(pos)) {
+      writeMask_ ^= (1ULL << trackRow.track);
+      emit mixerHint(QString::fromStdString(akseq::loc::tr(
+          ((writeMask_ >> trackRow.track) & 1ULL) != 0 ? "arrangement.write.on"
+                                                       : "arrangement.write.off",
+          {{"track", std::to_string(track + 1)}})));
+      viewport()->update();
+      return;
+    }
 
-  // The controls are tested with the SAME rectangles the painter used, so a click cannot land on a
-  // control that is not where it was drawn.
-  if (parts.mute.contains(pos)) {
-    emit muteToggled(track);
-    return;
-  }
-  if (parts.solo.contains(pos)) {
-    emit soloToggled(track);
-    return;
-  }
-  // The W badge toggles write mode for this track: with it on, a mixer drag on this row ALSO writes the
-  // value into the sequence at the playhead (the shell does the model write, on release, as one undo
-  // step). With it off — the default — a drag only rides the live mix and the song's file is untouched.
-  if (parts.write.contains(pos)) {
-    writeMask_ ^= (1ULL << trackRow.track);
-    emit mixerHint(QString::fromStdString(akseq::loc::tr(
-        ((writeMask_ >> trackRow.track) & 1ULL) != 0 ? "arrangement.write.on"
-                                                     : "arrangement.write.off",
-        {{"track", std::to_string(track + 1)}})));
-    viewport()->update();
-    return;
-  }
-
-  // The level bar is tested first: the two pots are adjacent, so their grab rectangles overlap
-  // vertically, and a press between them must go to the one whose x it is in.
-  if (parts.levelTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
-    drag_ = Drag::Level;
-    dragTrack_ = track;
-    applyMixerDrag(pos);
-    return;
-  }
-  if (parts.panTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
-    drag_ = Drag::Pan;
-    dragTrack_ = track;
-    applyMixerDrag(pos);
-    return;
+    // The level bar is tested first: the two pots are adjacent, so their grab rectangles overlap
+    // vertically, and a press between them must go to the one whose x it is in.
+    if (parts.levelTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
+      drag_ = Drag::Level;
+      dragTrack_ = track;
+      applyMixerDrag(pos);
+      return;
+    }
+    if (parts.panTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
+      drag_ = Drag::Pan;
+      dragTrack_ = track;
+      applyMixerDrag(pos);
+      return;
+    }
   }
 
   // THE REGION BLOCK IS THE CLICK TARGET, and a press on it both selects the track and asks for its
@@ -1318,9 +1313,9 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
                                  nextRepeatCount(region.count, backwards));
       return;
     }
-    // THE BLOCK ITSELF MOVES THE REGION. The badge and the body are two gestures on one block: the badge
-    // changes how many times it repeats, the body changes where it starts. Testing them apart is what keeps
-    // a drag from also bumping the count, which would make the move feel like it broke the repeat.
+    // Clicking a region block both selects the track for the Piano Roll and moves the playhead there, while
+    // keeping horizontal drag reserved for repositioning the region.
+    seekFromX(pos.x());
     drag_ = Drag::Region;
     dragTrack_ = track;
     dragRegionStart_ = region.modelStartTick;
@@ -1329,10 +1324,13 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
     dragRegionGrabX_ = pos.x();
     return;
   }
-  // A press on the note texture also selects: it is the music, and the music belongs to this track.
+  // A press on the note texture or lane to the right of the controls BOTH selects the track for the Piano Roll
+  // and jumps/scrubs the playhead to the clicked tick.
   if (pos.x() >= labelWidth_) {
     setSelectedTrack(track);
     emit trackSelected(track);
+    draggingSeek_ = true;
+    seekFromX(pos.x());
   }
 }
 
