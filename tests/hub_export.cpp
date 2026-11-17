@@ -36,6 +36,7 @@ using akseq::hub::HubInstrument;
 using akseq::hub::HubLevelParam;
 using akseq::hub::HubNote;
 using akseq::hub::HubPitchSlide;
+using akseq::hub::HubPanLfo;
 using akseq::hub::HubProgramChange;
 using akseq::hub::HubRegion;
 using akseq::hub::HubSample;
@@ -181,6 +182,12 @@ HubScore makeHub() {
   slide.durationTicks = 240;
   slide.endPitch = 67.0;
   melodic.slides.push_back(slide);
+  HubPanLfo panLfo;
+  panLfo.tick = 0;
+  panLfo.rateHz = 3.0;
+  panLfo.depth = 0.5;
+  panLfo.shape = 1;
+  melodic.panLfos.push_back(panLfo);
   HubAdsrLane envelope;
   envelope.tick = 0;
   envelope.attackSeconds = 0.01;
@@ -670,6 +677,9 @@ void testStoredHubRoundTripKeepsPitchRatio() {
         "the region pitch ratio survives JSON");
   check(parsed->tracks.size() == 2 && !parsed->tracks[0].notes.empty() && parsed->tracks[0].notes[1].slurred,
         "the note's slur flag survives JSON");
+  check(!parsed->tracks.empty() && !parsed->tracks[0].panLfos.empty() &&
+            std::fabs(parsed->tracks[0].panLfos[0].rateHz - 3.0) < 1e-9,
+        "the pan LFO survives JSON");
 }
 
 }  // namespace

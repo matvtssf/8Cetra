@@ -201,6 +201,10 @@ hub (`.8ct` HUB0):
 * `HubNote::slurred` (optional `slur`, default false) records a note that continues the previous voice. The PSX
   projection fills it from the driver's `0xCC`/`0xCD` state — the same flag the decoder already used to keep the
   slurred note's full length.
+* `HubTrack::panLfos` is now serialised as `effects.pan_lfo` (optional on read). The engine sounded these lanes
+  and no stored hub carried them. The MIDI export also writes an active pan LFO as CC10 oscillation around the
+  track's own pan (8 samples per cycle, the same density as the pitch LFO): measured on FF7 104 Anxious Heart,
+  7 lanes at 10.16 Hz / 0.04 depth become CC10 values 62..67 around centre, 5,953 events per lane.
 
 ## 205.8 Verification
 
@@ -224,5 +228,7 @@ hub (`.8ct` HUB0):
 * A vibrato depth above the GM modulation ceiling (about 50 cents) saturates in modulation mode; pitch-wheel mode
   is exact.
 * An exponential attack is baked as its time, not its curvature.
+* A fast pan LFO becomes thousands of CC10 events (an LFO has to be sampled to exist in MIDI); a slow one is
+  cheap. That is the automation's own rate, not an export inefficiency.
 * A source family with no hub projection still falls back to the legacy sequence/model writers, and the report
   says so.

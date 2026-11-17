@@ -575,6 +575,7 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
   std::size_t slidesClamped = 0;
   std::size_t vibratoEvents = 0;
   std::size_t lfoBendEvents = 0;
+  std::size_t panLfoEvents = 0;
   std::size_t controlEvents = 0;
   std::size_t bendEmitted = 0;
   std::set<int> bendRangeChannels;
@@ -863,6 +864,40 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
       }
     }
 
+    // THE PAN LFO (HubPanLfo): the engine sounds this lane as a stereo swing; a MIDI target hears it as CC10
+    // oscillation around the track's own pan. A General MIDI controller is the only portable destination, so the
+    // lane's exact rate is sampled (`bendSamplesPerCycle` points per cycle, the same density as the pitch LFO).
+    if (options.effectsToGmCc && t < score.tracks.size() && !score.tracks[t].panLfos.empty() && hasMelodic[t]) {
+      const hub::HubTrack& lfoTrack = score.tracks[t];
+      const auto panValueAt = [&lfoTrack](std::int32_t tick) {
+        double pan = 0.0;
+        for (const hub::HubControlPoint& point : lfoTrack.controls) {
+          if (point.tick > tick) break;
+          if (point.param == hub::HubLevelParam::Pan) pan = clampValue(point.value, -1.0, 1.0);
+        }
+        return 64.0 + pan * 63.0;
+      };
+      for (std::size_t i = 0; i < lfoTrack.panLfos.size(); ++i) {
+        const hub::HubPanLfo& lane = lfoTrack.panLfos[i];
+        const std::int32_t laneEnd =
+            i + 1 < lfoTrack.panLfos.size() ? lfoTrack.panLfos[i + 1].tick
+                                            : std::max(lfoTrack.endTick, lane.tick + 1);
+        if (lane.rateHz <= 0.0 || lane.depth <= 0.0 || laneEnd <= lane.tick) continue;
+        const double tickSeconds = secondsPerTick(score, lane.tick);
+        const double stepTicks =
+            std::max(1.0, (1.0 / lane.rateHz) / std::max(4, options.bendSamplesPerCycle) /
+                              std::max(tickSeconds, 1e-6));
+        const std::int32_t spanTicks = laneEnd - lane.tick;
+        for (double offset = 0.0; offset < static_cast<double>(spanTicks); offset += stepTicks) {
+          const std::int32_t tick = lane.tick + static_cast<std::int32_t>(offset);
+          const double phase = offset * tickSeconds * lane.rateHz;
+          const double value = panValueAt(tick) + lfoWave(lane.shape, phase) * lane.depth * 63.0;
+          addCc(events, tick, melodicCh, kCcPan, static_cast<int>(std::lround(clampValue(value, 0.0, 127.0))));
+          ++panLfoEvents;
+        }
+      }
+    }
+
     // ---- level lanes ------------------------------------------------------------------------
     if (t < score.tracks.size()) {
       std::array<double, 4> current = {1.0, 1.0, 0.0, 0.0};  // volume, expression, pan, reverb
@@ -965,7 +1000,8 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
                       std::to_string(static_cast<int>(std::lround(rangeSemitones))) + " semitone(s)");
     report->push_back("hub MIDI: " + std::to_string(bendEmitted) + " pitch-bend event(s), " +
                       std::to_string(lfoBendEvents) + " baked LFO bend(s), " +
-                      std::to_string(vibratoEvents) + " vibrato lane(s), " + std::to_string(controlEvents) +
+                      std::to_string(vibratoEvents) + " vibrato lane(s), " + std::to_string(panLfoEvents) +
+                      " pan-LFO controller event(s), " + std::to_string(controlEvents) +
                       " controller event(s)");
     if (slursBaked > 0 || slursRetriggered > 0) {
       report->push_back("hub MIDI: " + std::to_string(slursBaked) +

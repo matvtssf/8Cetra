@@ -36,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1337,6 +1338,14 @@ int main(int argc, char** argv) {
     });
   }
 
+  // WHEN BOTH EXPORT FLAGS ARE GIVEN, they run in ONE app instance and BOTH must finish before it exits. Two
+  // independent timers that each call `quitCleanly` raced: the first one to fire ended the event loop while the
+  // other export was still running (measured: `--export-hub` + `--export-mid-sf2` wrote only the hub, and a
+  // second run left a process holding the exe). One shared counter decides which one is last.
+  auto pendingExports = std::make_shared<int>(0);
+  if (parser.isSet(opts.exportMidSf2Option)) ++*pendingExports;
+  if (parser.isSet(opts.exportHubOption)) ++*pendingExports;
+
   // THE MIDI/SF2 EXPORT WITHOUT A DIALOG (2026-11-16, the --export-psf seam's pattern): after ANY load
   // path has run, `--export-mid-sf2 <stem>` writes the pair and reports, so a script can parse the files
   // the same way the user's DAW will read them. The timer gives the load flags (gc-set/psf/spc/rom) the
@@ -1347,7 +1356,8 @@ int main(int argc, char** argv) {
     // session headlessly has to wait for it; otherwise the flag reports "no song is loaded" for a session
     // the same command line just built.
     const int exportDelayMs = parser.isSet(opts.importMidiOption) ? 2400 : 900;
-    QTimer::singleShot(exportDelayMs, &window, [&window, &app, stem, &quitCleanly]() {
+    QTimer::singleShot(exportDelayMs, &window,
+                       [&window, &app, stem, &quitCleanly, pendingExports]() {
       std::string exportError;
       std::vector<std::string> exportReport;
       const bool wrote = window.exportMidiSf2ForCheck(stem, &exportReport, &exportError);
@@ -1355,7 +1365,7 @@ int main(int argc, char** argv) {
       std::printf("export-mid-sf2: %s%s\n", wrote ? "wrote the pair" : "FAILED",
                   exportError.empty() ? "" : (" - " + exportError).c_str());
       std::fflush(stdout);
-      quitCleanly(wrote ? 0 : 1);
+      if (--*pendingExports == 0) quitCleanly(wrote ? 0 : 1);
     });
   }
 
@@ -1363,14 +1373,16 @@ int main(int argc, char** argv) {
   // check reads the very document the export consumed (the same HUB0 JSON a project file stores).
   if (parser.isSet(opts.exportHubOption)) {
     const QString path = parser.value(opts.exportHubOption);
-    const int hubDelayMs = parser.isSet(opts.importMidiOption) ? 2400 : 900;
-    QTimer::singleShot(hubDelayMs, &window, [&window, &app, path, &quitCleanly]() {
+    // AFTER the pair's own timer: the hub must describe the session the pair was written from, and a dump that
+    // fires first would be a document the export never read.
+    const int hubDelayMs = parser.isSet(opts.importMidiOption) ? 3000 : 1400;
+    QTimer::singleShot(hubDelayMs, &window, [&window, &app, path, &quitCleanly, pendingExports]() {
       std::string error;
       const bool wrote = window.exportHubForCheck(path, &error);
       std::printf("export-hub: %s%s\n", wrote ? "wrote the session hub" : "FAILED",
                   error.empty() ? "" : (" - " + error).c_str());
       std::fflush(stdout);
-      quitCleanly(wrote ? 0 : 1);
+      if (--*pendingExports == 0) quitCleanly(wrote ? 0 : 1);
     });
   }
 

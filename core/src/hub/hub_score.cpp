@@ -197,10 +197,20 @@ Json writeTrack(const HubTrack& track) {
                                            {"exponential_attack",
                                             Json::booleanValue(envelope.exponentialAttack)}}));
   }
+  // THE PAN LFO (HubPanLfo): a lane the engine already sounded but no stored hub carried, so a `.8ct` project
+  // - and an export reading one - lost it.
+  std::vector<Json> panLfos;
+  for (const HubPanLfo& lfo : track.panLfos) {
+    panLfos.push_back(Json::objectValue({{"tick", integer(lfo.tick)},
+                                         {"rate_hz", number(lfo.rateHz)},
+                                         {"depth", number(lfo.depth)},
+                                         {"shape", integer(lfo.shape)}}));
+  }
   Json effects = Json::objectValue({
       {"vibrato", Json::arrayValue(std::move(vibratos))},
       {"pitch_slide", Json::arrayValue(std::move(slides))},
       {"adsr", Json::arrayValue(std::move(envelopes))},
+      {"pan_lfo", Json::arrayValue(std::move(panLfos))},
   });
   return Json::objectValue({
       {"id", integer(track.id)},
@@ -615,6 +625,31 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
       }
     }
     out->envelopes.push_back(envelope);
+  }
+  // `pan_lfo` IS OPTIONAL ON READ (it reached the schema after the first written hubs): absence means the source
+  // stated no pan LFO, never a parse failure.
+  if (const Json* panLfos = effects->find("pan_lfo"); panLfos != nullptr) {
+    if (!readArray(panLfos, effectsPath + ".pan_lfo", error)) return false;
+    for (std::size_t i = 0; i < panLfos->array.size(); ++i) {
+      const std::string itemPath = effectsPath + ".pan_lfo[" + std::to_string(i) + "]";
+      HubPanLfo lfo;
+      if (!readInt(member(panLfos->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                   error, 0, (1ll << 40))) {
+        return false;
+      }
+      lfo.tick = static_cast<std::int32_t>(integerValue);
+      if (!readDouble(member(panLfos->array[i], "rate_hz", itemPath, error), itemPath + ".rate_hz",
+                      &lfo.rateHz, error) ||
+          !readDouble(member(panLfos->array[i], "depth", itemPath, error), itemPath + ".depth", &lfo.depth,
+                      error)) {
+        return false;
+      }
+      if (const Json* shape = panLfos->array[i].find("shape"); shape != nullptr) {
+        if (!readInt(shape, itemPath + ".shape", &integerValue, error, 0, 255)) return false;
+        lfo.shape = static_cast<int>(integerValue);
+      }
+      out->panLfos.push_back(lfo);
+    }
   }
   return true;
 }
