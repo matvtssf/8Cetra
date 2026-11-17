@@ -114,6 +114,8 @@ struct Instrument {
   // SELECTS it and supplies its defaults.
   std::vector<InstrumentRegion> regions;
   std::vector<InstrumentDrumRecord> drumRecords;
+  int coarseTune = 0;                  // -60..+60 semitones (instrument-level offset)
+  int fineTune = 0;                    // -99..+99 cents (instrument-level offset)
 
   // The region the driver would select for `key`, or nullptr when the instrument has no region map. One
   // implementation (`firstRegionForKey`) shared with the bake, so the pane and the stream cannot pick

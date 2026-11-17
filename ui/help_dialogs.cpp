@@ -444,6 +444,22 @@ void PreferencesDialog::buildInterfaceTab(QWidget* page) {
   leadIn->setToolTip(locText("preferences.metronome.leadIn.hint"));
   form->addRow(locText("preferences.metronome.leadIn"), leadIn);
 
+  auto* clearRecentRow = new QHBoxLayout();
+  clearRecentRow->setContentsMargins(0, 0, 0, 0);
+  clearRecentRow->setSpacing(8);
+  auto* clearRecent = new QPushButton(locText("preferences.recent.clear"), page);
+  clearRecent->setObjectName(QStringLiteral("preferencesClearRecent"));
+  auto* clearRecentNote = new QLabel(page);
+  clearRecentNote->setObjectName(QStringLiteral("dialogNote"));
+  clearRecentRow->addWidget(clearRecent);
+  clearRecentRow->addWidget(clearRecentNote, 1);
+  connect(clearRecent, &QPushButton::clicked, this, [this, clearRecent, clearRecentNote]() {
+    state_.clearRecentRequested = true;
+    clearRecent->setEnabled(false);
+    clearRecentNote->setText(locText("preferences.recent.cleared"));
+  });
+  form->addRow(locText("preferences.recent"), clearRecentRow);
+
   layout->addLayout(form);
 
   auto* note = new QLabel(locText("preferences.interface.hint", {{"effect", effectName_.toStdString()}}),

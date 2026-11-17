@@ -2,6 +2,7 @@
 #include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -294,6 +295,20 @@ void clampSettings(Settings& settings) noexcept {
       settings.mcpPort = 0;
     }
   }
+  const auto trimPaths = [](std::vector<std::string>& list) {
+    std::erase_if(list, [](const std::string& item) { return item.empty(); });
+    if (list.size() > Settings::kMaxRecentEntries) {
+      list.resize(Settings::kMaxRecentEntries);
+    }
+  };
+  trimPaths(settings.recentFiles);
+  trimPaths(settings.recentFolders);
+  std::erase_if(settings.recentSongs, [](const Settings::RecentSongEntry& item) {
+    return item.sourcePath.empty() && item.label.empty();
+  });
+  if (settings.recentSongs.size() > Settings::kMaxRecentEntries) {
+    settings.recentSongs.resize(Settings::kMaxRecentEntries);
+  }
 }
 
 // Is a `key=value` line's value an UNTERMINATED quoted string? If so the value continues on the next line, and
@@ -320,6 +335,9 @@ bool valueIsUnterminatedQuote(std::string_view line) {
 
 Settings parseSettings(std::string_view text) {
   Settings settings;
+  std::array<std::string, Settings::kMaxRecentEntries> recentFilesSlots;
+  std::array<std::string, Settings::kMaxRecentEntries> recentFoldersSlots;
+  std::array<Settings::RecentSongEntry, Settings::kMaxRecentEntries> recentSongsSlots;
   // WAS THE MODE KEY ACTUALLY IN THE FILE? A default cannot answer that, and the answer decides whether a
   // remembered scale belongs to a user who chose it or is a leftover from before the mode existed.
   //
@@ -461,6 +479,20 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.vstBridgeEnabled);
         } else if (key == "vstBridgeInstallPath") {
           settings.vstBridgeInstallPath = value;
+        } else if (key.rfind("recentFile", 0) == 0 && key.size() == 11 &&
+                   key[10] >= '0' && key[10] <= '9') {
+          recentFilesSlots[static_cast<std::size_t>(key[10] - '0')] = value;
+        } else if (key.rfind("recentFolder", 0) == 0 && key.size() == 13 &&
+                   key[12] >= '0' && key[12] <= '9') {
+          recentFoldersSlots[static_cast<std::size_t>(key[12] - '0')] = value;
+        } else if (key.rfind("recentSong", 0) == 0 && key.size() >= 12 &&
+                   key[10] >= '0' && key[10] <= '9' && key[11] == '.') {
+          auto& slot = recentSongsSlots[static_cast<std::size_t>(key[10] - '0')];
+          const std::string_view field(key.data() + 12, key.size() - 12);
+          if (field == "kind") slot.kind = value;
+          else if (field == "index") ok = parseInt(value, slot.songIndex);
+          else if (field == "source") slot.sourcePath = value;
+          else if (field == "label") slot.label = value;
         } else {
           // An unknown key is ignored rather than diagnosed: it is what a NEWER version's file looks
           // like to this one, and calling that an error would train the user to ignore the diagnostics.
@@ -471,6 +503,15 @@ Settings parseSettings(std::string_view text) {
     }
     if (end == std::string_view::npos) break;
     start = end + 1;
+  }
+  for (const auto& path : recentFilesSlots) {
+    if (!path.empty()) settings.recentFiles.push_back(path);
+  }
+  for (const auto& path : recentFoldersSlots) {
+    if (!path.empty()) settings.recentFolders.push_back(path);
+  }
+  for (const auto& entry : recentSongsSlots) {
+    if (!entry.sourcePath.empty() || !entry.label.empty()) settings.recentSongs.push_back(entry);
   }
   // THE INFERENCE, where both facts are known: the key was absent, and a scale was recorded.
   if (!hasModeKey && settings.timelinePixelsPerTick > 0.0) settings.timelineFit = false;
@@ -550,6 +591,24 @@ std::string formatSettings(const Settings& settings) {
   out += "#\n# The VST bridge is not implemented yet; these record the switch and its install path.\n";
   appendBool(out, "vstBridgeEnabled", value.vstBridgeEnabled);
   appendStr(out, "vstBridgeInstallPath", value.vstBridgeInstallPath);
+
+  out += "#\n# Recent history (up to 10 entries each: files, folders, individual songs).\n";
+  for (std::size_t i = 0; i < value.recentFiles.size(); ++i) {
+    const std::string key = "recentFile" + std::to_string(i);
+    appendStr(out, key.c_str(), value.recentFiles[i]);
+  }
+  for (std::size_t i = 0; i < value.recentFolders.size(); ++i) {
+    const std::string key = "recentFolder" + std::to_string(i);
+    appendStr(out, key.c_str(), value.recentFolders[i]);
+  }
+  for (std::size_t i = 0; i < value.recentSongs.size(); ++i) {
+    const auto& entry = value.recentSongs[i];
+    const std::string prefix = "recentSong" + std::to_string(i) + ".";
+    appendStr(out, (prefix + "kind").c_str(), entry.kind);
+    appendInt(out, (prefix + "index").c_str(), entry.songIndex);
+    appendStr(out, (prefix + "source").c_str(), entry.sourcePath);
+    appendStr(out, (prefix + "label").c_str(), entry.label);
+  }
   return out;
 }
 

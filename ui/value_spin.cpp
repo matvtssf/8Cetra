@@ -8,6 +8,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <limits>
 
 namespace akseq::ui {
 
@@ -42,9 +43,10 @@ void ValueSpin::setTheme(const Theme& theme) {
 void ValueSpin::setChanged(Changed changed) { changed_ = std::move(changed); }
 
 void ValueSpin::setValue(int value) {
-  const int clamped = std::clamp(value, std::min(minimum_, emptyValue_),
-                                 std::max(maximum_, emptyValue_));
-  value_ = clamped;
+  const bool hasEmpty = emptyValue_ != std::numeric_limits<int>::min();
+  const int low = hasEmpty ? std::min(minimum_, emptyValue_) : minimum_;
+  const int high = hasEmpty ? std::max(maximum_, emptyValue_) : maximum_;
+  value_ = std::clamp(value, low, high);
   refreshText();
 }
 
@@ -57,7 +59,8 @@ QSize ValueSpin::sizeHint() const {
 void ValueSpin::refreshText() {
   if (refreshing_) return;
   refreshing_ = true;
-  setText(value_ == emptyValue_ ? emptyText() : QString::number(value_));
+  const bool hasEmpty = emptyValue_ != std::numeric_limits<int>::min();
+  setText(hasEmpty && value_ == emptyValue_ ? emptyText() : QString::number(value_));
   refreshing_ = false;
 }
 
@@ -170,15 +173,20 @@ void ValueSpin::focusOutEvent(QFocusEvent* event) {
 }
 
 void ValueSpin::step(int delta) {
+  const bool hasEmpty = emptyValue_ != std::numeric_limits<int>::min();
   int base = value_;
   // FROM THE EMPTY STATE, STEP TOWARDS THE REAL VALUES. A GM program's empty value is -1 and the first real
   // value is 0; a kit note's empty is 0 and 1 is the next representable integer (the note picker's own
   // range handles which of those are meaningful).
-  if (value_ == emptyValue_) base = emptyValue_ + delta > emptyValue_ ? emptyValue_ : emptyValue_;
-  const int next = base == emptyValue_ ? (delta > 0 ? std::max(emptyValue_ + delta, minimum_) : emptyValue_)
-                                       : std::clamp(base + delta, minimum_, maximum_);
-  const int committed =
-      std::clamp(next, std::min(minimum_, emptyValue_), std::max(maximum_, emptyValue_));
+  if (hasEmpty && value_ == emptyValue_) {
+    base = emptyValue_;
+  }
+  const int next = (hasEmpty && base == emptyValue_)
+                       ? (delta > 0 ? std::max(emptyValue_ + delta, minimum_) : emptyValue_)
+                       : std::clamp(base + delta, minimum_, maximum_);
+  const int low = hasEmpty ? std::min(minimum_, emptyValue_) : minimum_;
+  const int high = hasEmpty ? std::max(maximum_, emptyValue_) : maximum_;
+  const int committed = std::clamp(next, low, high);
   if (committed == value_) return;
   value_ = committed;
   refreshText();
@@ -186,10 +194,11 @@ void ValueSpin::step(int delta) {
 }
 
 void ValueSpin::commitText() {
+  const bool hasEmpty = emptyValue_ != std::numeric_limits<int>::min();
   const QString textValue = text().trimmed();
   int parsed = value_;
   if (textValue.isEmpty() || textValue == emptyText()) {
-    parsed = emptyValue_;
+    parsed = hasEmpty ? emptyValue_ : std::clamp(0, minimum_, maximum_);
   } else {
     bool ok = false;
     const int typed = textValue.toInt(&ok);
@@ -199,7 +208,9 @@ void ValueSpin::commitText() {
     }
     parsed = typed;
   }
-  parsed = std::clamp(parsed, std::min(minimum_, emptyValue_), std::max(maximum_, emptyValue_));
+  const int low = hasEmpty ? std::min(minimum_, emptyValue_) : minimum_;
+  const int high = hasEmpty ? std::max(maximum_, emptyValue_) : maximum_;
+  parsed = std::clamp(parsed, low, high);
   const bool changed = parsed != value_;
   value_ = parsed;
   if (changed && changed_) changed_(value_);

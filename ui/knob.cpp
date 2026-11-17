@@ -39,14 +39,24 @@ Knob::Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent, in
   // Small by default on purpose: eight of them plus their labels share the envelope pane with a graph, and
   // a knob's job is to be turned, not to be admired. The instrument tab's strips ask for a larger one.
   setFixedSize(diameter, diameter);
+  setObjectName(QStringLiteral("knob"));
+  setAttribute(Qt::WA_StyledBackground, false);
   // A vertical drag is the gesture, so the pointer says so: a knob that looks clickable is a knob nobody
   // tries to drag.
   setCursor(Qt::SizeVerCursor);
   setFocusPolicy(Qt::StrongFocus);
 }
 
+void Knob::setRange(int minimum, int maximum) {
+  min_ = minimum;
+  max_ = std::max(minimum + 1, maximum);
+  const int clamped = std::clamp(value_, min_, max_);
+  if (clamped != value_) value_ = clamped;
+  update();
+}
+
 void Knob::setValue(int value) {
-  const int clamped = std::clamp(value, 0, max_);
+  const int clamped = std::clamp(value, min_, max_);
   if (clamped == value_) return;
   value_ = clamped;
   update();
@@ -68,7 +78,8 @@ void Knob::paintEvent(QPaintEvent* event) {
   p.setRenderHint(QPainter::Antialiasing, true);
 
   const QRectF outer = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
-  const double fraction = static_cast<double>(value_) / static_cast<double>(max_);
+  const double span = static_cast<double>(std::max(1, max_ - min_));
+  const double fraction = static_cast<double>(value_ - min_) / span;
   paintKnobFace(p, outer, theme_, fraction, theme_.accentHover, 3);
 
   // THE VALUE, INSIDE THE KNOB. Eight numbers that a reader has to compare; a knob without its value on
@@ -110,7 +121,7 @@ void Knob::mouseMoveEvent(QMouseEvent* event) {
   // DRAG UP TO TURN UP, at a rate that makes the WHOLE RANGE reachable in about a hundred pixels whatever
   // the field's width is: a 7-bit rate and a 1-bit mode cannot share one pixels-per-unit constant, and a
   // mode that toggled on a 1px twitch would be unusable.
-  const int pixelsPerUnit = std::max(1, 100 / max_);
+  const int pixelsPerUnit = std::max(1, 100 / std::max(1, max_ - min_));
   const int dy = dragFromY_ - event->position().toPoint().y();
   applyUserValue(dragFromValue_ + dy / pixelsPerUnit);
   event->accept();
@@ -149,7 +160,7 @@ void Knob::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 void Knob::applyUserValue(int value) {
-  const int clamped = std::clamp(value, 0, max_);
+  const int clamped = std::clamp(value, min_, max_);
   if (clamped == value_) return;
   value_ = clamped;
   update();

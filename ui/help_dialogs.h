@@ -49,6 +49,7 @@ struct PreferencesState {
   bool metronomeOn = false;
   std::string metronomeSounds = "nostalgic";  // "nostalgic" (the FF5 WAVs) | "beep"
   int metronomeLeadIn = 0;                    // measures of count-in before the song starts, 0 = none
+  bool clearRecentRequested = false;          // set by Preferences > Interface > Clear button
 };
 
 // The Preferences dialog, opened from the side rail's gear and from Options -> Preferences.

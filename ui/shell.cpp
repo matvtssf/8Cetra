@@ -11,6 +11,8 @@
 #include "svg_icons.h"
 #include "insert_dialogs.h"
 #include "instrument_destinations_dialog.h"
+#include "knob.h"
+#include "akseq/config/instrument_standard.h"
 #include "library_cache_prompt.h"  // the save-local-cache question every load's store asks
 #include "lfo_picker.h"  // kLfoFormCount: the form picker's entry count, asserted by --selftest-ui
 #include "new_song_dialog.h"
@@ -3658,6 +3660,41 @@ void MainWindow::buildUi() {
     statusBar()->showMessage(
         tr("Loop start: block %1 (SPU 0x%2)").arg(block).arg(address, 0, 16), 5000);
   });
+  connect(instruments_, &InstrumentPanel::instrumentTuningEdited, this,
+          [this](int program, int sampleId, int coarseSemitones, int fineCents) {
+            const std::shared_ptr<const akseq::play::AkaoBank> current = playback_.sharedBank();
+            if (current == nullptr) return;
+            const std::size_t resolved =
+                sampleId >= 0 ? static_cast<std::size_t>(sampleId)
+                              : current->articulationForProgram(program);
+            if (resolved >= current->articulations.size()) return;
+            const std::size_t idx = resolved;
+            int baseUnity = current->articulations[idx].unityKey;
+            int baseFine = current->articulations[idx].fineTuneCents;
+            const auto& modelSamples = instruments_->model().samples;
+            if (idx < modelSamples.size()) {
+              baseUnity = modelSamples[idx].unityKey;
+              baseFine = modelSamples[idx].fineTuneCents;
+            }
+            auto edited = std::make_shared<akseq::play::AkaoBank>(*current);
+            edited->articulations[idx].unityKey = std::clamp(baseUnity - coarseSemitones, 0, 127);
+            edited->articulations[idx].fineTuneCents = baseFine + fineCents;
+            loopEditedBank_ = edited;
+            const std::int32_t resumeTick = playback_.currentTick();
+            const bool wasPlaying = playback_.isPlaying();
+            std::string playError;
+            if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, edited, std::string(), false,
+                                false, playback_.n64ReverbSystem(), playback_.n64ReverbPreset(),
+                                playback_.n64NativeBank(), playback_.gcNativeMaterial(),
+                                playback_.n64NotePoolSize())) {
+              statusBar()->showMessage(QString::fromStdString("tuning edit: " + playError), 5000);
+              return;
+            }
+            if (resumeTick > 0) playback_.seekToTick(resumeTick);
+            applyMixer();
+            applyMuteSolo();
+            if (wasPlaying) playback_.play();
+          });
   connect(instruments_, &InstrumentPanel::pwmPulseSettingsEdited, this,
           [this](double minDuty, double maxDuty, double lfoHz, double updateHz) {
             playback_.setPwmPulseSettings(minDuty, maxDuty, lfoHz, updateHz);
@@ -4105,6 +4142,12 @@ void MainWindow::buildUi() {
   // `.8ct` or a `.mid` is openable on a bare launch, and the no-song self-test below reads exactly this
   // predicate when it asserts that no SONG operation is offered without a song.
   addFileAction("menu.file.open", [this]() { onFileOpenRequested(); }, [this]() { return true; });
+  recentMenu_ = submenuText(fileMenu, "menu.file.recent");
+  recentFileMenu_ = submenuText(recentMenu_, "menu.file.recent.file");
+  recentFolderMenu_ = submenuText(recentMenu_, "menu.file.recent.folder");
+  recentSongMenu_ = submenuText(recentMenu_, "menu.file.recent.song");
+  rebuildRecentMenus();
+  connect(recentMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildRecentMenus);
   fileMenu->addSeparator();
   // SOUND LIBRARY (docs/153 §153.7): the SF2 import feeds the MIDI modal's patch matching; it is not a
   // song import and does not replace the sequence, so it stays its own menu entry.
@@ -4553,6 +4596,7 @@ void MainWindow::applyTheme() {
   // goes wrong quietly. Named tokens cannot shift under each other.
   QString sheet = QStringLiteral(R"(
     QMainWindow, QWidget { background: @window; color: @text; }
+    QWidget#knob, QWidget#stripKnobCell, QWidget#stripHeader { background: transparent; border: none; }
     QLabel { background: transparent; color: @dim; }
     /* THE EMPTY-STATE PAGE, shown when every tab is hidden. The label is the statement, the hint the way in. */
     #emptyStateLabel { color: @dim; }
@@ -5656,6 +5700,10 @@ void MainWindow::applyPersistedPreferences() {
   mcpPort_ = settings.mcpPort;
   vstBridgeEnabled_ = settings.vstBridgeEnabled;
   vstBridgeInstallPath_ = settings.vstBridgeInstallPath;
+  recentFiles_ = settings.recentFiles;
+  recentFolders_ = settings.recentFolders;
+  recentSongs_ = settings.recentSongs;
+  rebuildRecentMenus();
 
   // The engine adopts the rate before any load, so the first Player is built at the right one.
   playback_.setAudioOutput(audioSettings_);
@@ -5778,6 +5826,10 @@ void MainWindow::applyPreferences(const PreferencesState& state) {
 
   if (mcpChanged || (mcpActive_ && !akseq::mcp::running())) {
     syncMcpServer();
+  }
+
+  if (state.clearRecentRequested) {
+    clearRecentHistory();
   }
 
   // Persisted immediately: a user who changes the device and closes the app with the window's X has
@@ -8672,6 +8724,8 @@ void MainWindow::openProjectAt(const QString& path) {
   }
   statusBar()->showMessage(
       uiText("io.project.opened", {{"name", QFileInfo(path).completeBaseName().toStdString()}}), 8000);
+  recordRecentSong({"file", -1, akseq::ui::songPathString(path),
+                    QFileInfo(path).completeBaseName().toStdString()});
 }
 
 std::vector<std::string> MainWindow::projectSelfTest() {
@@ -8951,87 +9005,7 @@ void MainWindow::onFileOpenRequested() {
     const QString start = songFolder_.empty() ? QString() : akseq::ui::pathText(songFolder_);
     const QString chosen = QFileDialog::getExistingDirectory(this, uiText("open.folder"), start);
     if (chosen.isEmpty()) return;
-    // AN N64 SOURCE FOLDER IS AN N64 SOURCE, NOT A PSF COLLECTION (user report 2026-11-10: "when I load
-    // miniUSF folders I still don't get a song list"). The Folder choice used to hand every directory to
-    // `folderSongPaths()`, which knows only the PSF/SPC/IT families — so a USF folder (or a folder holding
-    // the game's ROM) produced an EMPTY list. Those folders now open through the N64 loader, exactly as
-    // the File picker does when one of their files is chosen: the set is built/located and the Songs tab
-    // lists its songs. `isN64SourceFolder` is the exact predicate, and it is deliberately narrower than
-    // "the directory contains something": the first version used `extractedN64SetRoot`, which returns any
-    // directory, so EVERY folder (FF7PSF included) went to the N64 loader and stopped opening (regression
-    // 2026-11-10, user: "did you break folder loading for other songs now?").
-    const std::filesystem::path chosenDirectory = akseq::ui::songPath(chosen);
-    // A GAMECUBE TREE OPENS THROUGH THE GC ROUTE (docs/194/195): the family's input is a loader-built set
-    // image, so the tree is assembled into a GCJ1 set, its `gc` catalogue listed, and the chosen document is
-    // imported hub-first. The predicate is deliberately narrow (`.baa` / `.bms` / seq-named `.arc`), so PSF
-    // and SPC folders are untouched (the 2026-11-10 lesson: a too-wide folder predicate swallowed every
-    // folder).
-    bool looksLikeGcAudio = false;
-    // A SHOWMIIWADS EXTRACTION IS A FOLDER OF `.app` FILES, not a `.baa`/`.bms` tree (2026-11-14, user:
-    // "when you open a folder with .app files, it detects no music to play"). Pass the folder that actually
-    // holds the `.app` contents, whether the user selected it or its parent.
-    std::filesystem::path wiiContentsFolder;
-    {
-      std::error_code gcEc;
-      if (std::filesystem::is_directory(chosenDirectory, gcEc)) {
-        for (std::filesystem::recursive_directory_iterator it(chosenDirectory, gcEc), end;
-             it != end && !gcEc; it.increment(gcEc)) {
-          if (it.depth() > 3) {
-            it.disable_recursion_pending();
-            continue;
-          }
-          if (!it->is_regular_file(gcEc)) continue;
-          std::string fileName = it->path().filename().string();
-          std::transform(fileName.begin(), fileName.end(), fileName.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-          if (fileName.size() > 4 && fileName.compare(fileName.size() - 4, 4, ".app") == 0) {
-            wiiContentsFolder = it->path().parent_path();
-            break;
-          }
-          if (fileName.size() > 4 &&
-              (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
-               fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
-               (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
-                fileName.find("seq") != std::string::npos))) {
-            looksLikeGcAudio = true;
-          }
-        }
-      }
-    }
-    if (!wiiContentsFolder.empty()) {
-      openGcSource(wiiContentsFolder, -1, nullptr);
-      return;
-    }
-    if (looksLikeGcAudio) {
-      openGcSource(chosenDirectory, -1, nullptr);
-      return;
-    }
-    if (akseq::ui::isN64SourceFolder(chosenDirectory)) {
-      openN64Rom(chosenDirectory);
-      return;
-    }
-    romPath_.clear();
-    romBytes_.clear();
-    snesSongs_.clear();
-    romInfo_ = {};
-    setSongFolder(akseq::ui::songPath(chosen));
-    refreshSongPanel();
-    // THE LIST IS THE MODAL. Choosing a folder is choosing where the songs are; the picker that used to
-    // sit in the Songs tab opens over it, and the load happens when the user accepts a row there. The
-    // tab itself no longer has a list to fall back to.
-    //
-    // THE COLLECTION IS THE FOLDER'S SELECTED FILES, NOT ITS NAME. `folderSongPaths()` is the definition
-    // of "which files count" (the PSF family plus `.spc` and the DS pair today), so a folder holding no
-    // supported file yields an empty list — which the modal shows rather than a folder that looks loaded
-    // and silently opens nothing. The status bar says the count so the state is legible without the
-    // modal: an empty folder is a wrong turn, not a load that failed.
-    const std::vector<std::filesystem::path> collection = folderSongPaths();
-    statusBar()->showMessage(
-        uiText("status.songlist",
-               {{"count", std::to_string(collection.size())},
-                {"folder", chosen.toStdString()}}),
-        8000);
-    showSongListDialog(SongListDialog::Mode::Folder);
+    openFolderByPath(chosen);
   } else if (choiceDlg.choice() == OpenChoice::File) {
     // ---- FILE, THE ONLY FILE-SIDE CARD NOW (the user, 2026-10-21: "First option will be called 'File'
     // where the user can open multiple file types, single songs or image files like roms or ISOs (not
@@ -9170,110 +9144,339 @@ void MainWindow::onFileOpenRequested() {
     const QString filter = filterParts.join(QStringLiteral(";;"));
     const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
     if (chosen.isEmpty()) return;
-    const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
-    std::string extension = akseq::ui::pathUtf8(chosenPath.extension());
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (extension == ".nes") {
-      // THE NES ROUTE RETURNS VOID AND REPORTS THROUGH THE STATUS BAR (`status.rom.unsupported` for an
-      // image that is not FF1/FF2/FF3), which is where a user who picked the wrong file is already
-      // looking.
-      openNesRom(chosenPath);
-    } else if (extension == ".sfc" || extension == ".smc") {
-      openRom(chosenPath);
-    } else if (extension == ".spc") {
-      // THE REFUSAL IS REPORTED. This call discarded its return value and its error, so a snapshot the
-      // build cannot place (an FF4 file before this round, an unknown driver on any) produced NO sentence
-      // at all: the user clicked a file and the window appeared to ignore it. The same
-      // `status.load.failed` sentence the PSF routes show puts the reason where the user is looking.
-      QString spcError;
-      if (!openSpc(chosenPath, &spcError) && !spcError.isEmpty()) {
-        statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
+    openFileByPath(chosen);
+  }
+}
+
+void MainWindow::recordRecentFile(const std::filesystem::path& path) {
+  if (suppressModals_ || suppressRecentRecording_) return;
+  const std::string utf8 = akseq::ui::pathUtf8(path);
+  if (utf8.empty()) return;
+  std::erase_if(recentFiles_, [&](const std::string& existing) { return existing == utf8; });
+  recentFiles_.insert(recentFiles_.begin(), utf8);
+  if (recentFiles_.size() > akseq::config::Settings::kMaxRecentEntries) {
+    recentFiles_.resize(akseq::config::Settings::kMaxRecentEntries);
+  }
+  rebuildRecentMenus();
+  saveViewSettings();
+}
+
+void MainWindow::recordRecentFolder(const std::filesystem::path& folder) {
+  if (suppressModals_ || suppressRecentRecording_) return;
+  const std::string utf8 = akseq::ui::pathUtf8(folder);
+  if (utf8.empty()) return;
+  std::erase_if(recentFolders_, [&](const std::string& existing) { return existing == utf8; });
+  recentFolders_.insert(recentFolders_.begin(), utf8);
+  if (recentFolders_.size() > akseq::config::Settings::kMaxRecentEntries) {
+    recentFolders_.resize(akseq::config::Settings::kMaxRecentEntries);
+  }
+  rebuildRecentMenus();
+  saveViewSettings();
+}
+
+void MainWindow::recordRecentSong(const akseq::config::Settings::RecentSongEntry& entry) {
+  if (suppressModals_ || suppressRecentRecording_) return;
+  if (entry.sourcePath.empty() && entry.label.empty()) return;
+  std::erase_if(recentSongs_, [&](const auto& existing) {
+    return existing.kind == entry.kind && existing.songIndex == entry.songIndex &&
+           existing.sourcePath == entry.sourcePath;
+  });
+  recentSongs_.insert(recentSongs_.begin(), entry);
+  if (recentSongs_.size() > akseq::config::Settings::kMaxRecentEntries) {
+    recentSongs_.resize(akseq::config::Settings::kMaxRecentEntries);
+  }
+  rebuildRecentMenus();
+  saveViewSettings();
+}
+
+void MainWindow::clearRecentHistory() {
+  recentFiles_.clear();
+  recentFolders_.clear();
+  recentSongs_.clear();
+  rebuildRecentMenus();
+}
+
+void MainWindow::rebuildRecentMenus() {
+  const auto populatePathMenu = [this](QMenu* menu, const std::vector<std::string>& items,
+                                       const auto& handler) {
+    if (menu == nullptr) return;
+    menu->clear();
+    if (items.empty()) {
+      auto* empty = menu->addAction(uiText("menu.file.recent.empty"));
+      empty->setEnabled(false);
+      return;
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const std::string& utf8 = items[i];
+      const std::filesystem::path fsPath = akseq::ui::songPath(QString::fromStdString(utf8));
+      const QString leaf = akseq::ui::pathText(fsPath.filename().empty() ? fsPath : fsPath.filename());
+      const QString full = QString::fromStdString(utf8);
+      auto* action = menu->addAction(
+          QStringLiteral("%1. %2").arg(static_cast<int>(i + 1)).arg(leaf.isEmpty() ? full : leaf));
+      action->setToolTip(full);
+      connect(action, &QAction::triggered, this, [handler, full]() { handler(full); });
+    }
+  };
+
+  populatePathMenu(recentFileMenu_, recentFiles_,
+                   [this](const QString& path) { openFileByPath(path); });
+  populatePathMenu(recentFolderMenu_, recentFolders_,
+                   [this](const QString& folder) { openFolderByPath(folder); });
+
+  if (recentSongMenu_ != nullptr) {
+    recentSongMenu_->clear();
+    if (recentSongs_.empty()) {
+      auto* empty = recentSongMenu_->addAction(uiText("menu.file.recent.empty"));
+      empty->setEnabled(false);
+    } else {
+      for (std::size_t i = 0; i < recentSongs_.size(); ++i) {
+        const auto entry = recentSongs_[i];
+        QString label = QString::fromStdString(entry.label);
+        if (label.isEmpty()) {
+          const std::filesystem::path fsPath =
+              akseq::ui::songPath(QString::fromStdString(entry.sourcePath));
+          label = akseq::ui::pathText(fsPath.filename());
+        }
+        auto* action = recentSongMenu_->addAction(
+            QStringLiteral("%1. %2").arg(static_cast<int>(i + 1)).arg(label));
+        action->setToolTip(QString::fromStdString(entry.sourcePath));
+        connect(action, &QAction::triggered, this, [this, entry]() { openRecentSongEntry(entry); });
       }
-    } else if (extension == ".8ct") {
-      // THE PROJECT IS THE SESSION'S OWN DOCUMENT (docs/155), and it answers the same dispatch every
-      // other extension does. No song is needed to open one — a bare launch is exactly when a saved
-      // project is the thing to reach for — which is why this route works where the song routes would
-      // refuse.
-      openProjectAt(chosen);
-    } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
-      // THE MIDI IMPORT, FROM THE SAME PICKER (2026-11-04). The modal decides the policies AND the
-      // target — its picker is seeded with the session's output driver, or the default on a bare launch,
-      // and the adoption body shared with `--import-midi` lands the model. Cancel and decode failures
-      // report through the same sentences the modal always used.
-      importMidiFromOpen(chosen);
-    } else if (extension == ".wad") {
-      // WADs must be extracted and decrypted first. This is the whole behaviour of the single-file route now:
-      // a plain sentence, no key prompt and no attempt to parse the container's contents.
-      QMessageBox::information(
-          this, uiText("wad.info.title"),
-          QString::fromStdString(akseq::loc::tr("wad.extract.body")));
-    } else if (extension == ".app") {
-      // WIIWARE EXTRACTED CONTENTS (2026-11-14, docs/197): ShowMiiWads writes plaintext `.app` files plus
-      // metadata. Selecting any of them opens the FOLDER as a Wii JAudio2 source: build the WJ2S envelope from
-      // content 2's U8/BRSAR and show the 132 RSEQ documents in the usual picker. No key is involved.
-      QString wiiError;
-      if (!openGcSource(chosenPath.parent_path(), -1, &wiiError) && !wiiError.isEmpty()) {
-        statusBar()->showMessage(uiText("status.load.failed", {{"detail", wiiError.toStdString()}}));
+    }
+  }
+}
+
+void MainWindow::openFolderByPath(const QString& chosen) {
+  if (chosen.isEmpty()) return;
+  transportStop();
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  const std::filesystem::path chosenDirectory = akseq::ui::songPath(chosen);
+  std::error_code dirEc;
+  if (!std::filesystem::is_directory(chosenDirectory, dirEc)) {
+    statusBar()->showMessage(
+        uiText("status.load.failed", {{"detail", "folder not found: " + chosen.toStdString()}}));
+    return;
+  }
+  recordRecentFolder(chosenDirectory);
+
+  bool looksLikeGcAudio = false;
+  std::filesystem::path wiiContentsFolder;
+  {
+    std::error_code gcEc;
+    for (std::filesystem::recursive_directory_iterator it(chosenDirectory, gcEc), end;
+         it != end && !gcEc; it.increment(gcEc)) {
+      if (it.depth() > 3) {
+        it.disable_recursion_pending();
+        continue;
       }
-    } else if (extension == ".gcset") {
-      // A GAMECUBE JAUDIO SET (2026-11-14, docs/194/195): the loader-built GCJ1 bundle the `gc` driver
-      // reads. An extracted tree opens through the Folder card; both reach the SAME `openGcSource` body.
+      if (!it->is_regular_file(gcEc)) continue;
+      std::string fileName = it->path().filename().string();
+      std::transform(fileName.begin(), fileName.end(), fileName.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (fileName.size() > 4 && fileName.compare(fileName.size() - 4, 4, ".app") == 0) {
+        wiiContentsFolder = it->path().parent_path();
+        break;
+      }
+      if (fileName.size() > 4 &&
+          (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
+           fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
+           (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
+            fileName.find("seq") != std::string::npos))) {
+        looksLikeGcAudio = true;
+      }
+    }
+  }
+  if (!wiiContentsFolder.empty()) {
+    openGcSource(wiiContentsFolder, -1, nullptr);
+    return;
+  }
+  if (looksLikeGcAudio) {
+    openGcSource(chosenDirectory, -1, nullptr);
+    return;
+  }
+  if (akseq::ui::isN64SourceFolder(chosenDirectory)) {
+    openN64Rom(chosenDirectory);
+    return;
+  }
+  romPath_.clear();
+  romBytes_.clear();
+  snesSongs_.clear();
+  romInfo_ = {};
+  setSongFolder(chosenDirectory);
+  refreshSongPanel();
+  const std::vector<std::filesystem::path> collection = folderSongPaths();
+  statusBar()->showMessage(
+      uiText("status.songlist",
+             {{"count", std::to_string(collection.size())}, {"folder", chosen.toStdString()}}),
+      8000);
+  showSongListDialog(SongListDialog::Mode::Folder);
+}
+
+void MainWindow::openFileByPath(const QString& chosen) {
+  if (chosen.isEmpty()) return;
+  transportStop();
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
+  std::error_code fileEc;
+  if (!std::filesystem::exists(chosenPath, fileEc)) {
+    statusBar()->showMessage(
+        uiText("status.load.failed", {{"detail", "file not found: " + chosen.toStdString()}}));
+    return;
+  }
+  recordRecentFile(chosenPath);
+
+  std::string extension = akseq::ui::pathUtf8(chosenPath.extension());
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (extension == ".nes") {
+    openNesRom(chosenPath);
+  } else if (extension == ".sfc" || extension == ".smc") {
+    openRom(chosenPath);
+  } else if (extension == ".spc") {
+    QString spcError;
+    if (!openSpc(chosenPath, &spcError) && !spcError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
+    }
+  } else if (extension == ".8ct") {
+    openProjectAt(chosen);
+  } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
+    importMidiFromOpen(chosen);
+  } else if (extension == ".wad") {
+    QMessageBox::information(
+        this, uiText("wad.info.title"),
+        QString::fromStdString(akseq::loc::tr("wad.extract.body")));
+  } else if (extension == ".app") {
+    QString wiiError;
+    if (!openGcSource(chosenPath.parent_path(), -1, &wiiError) && !wiiError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", wiiError.toStdString()}}));
+    }
+  } else if (extension == ".gcset") {
+    openGcSource(chosenPath, -1, nullptr);
+  } else if (extension == ".bms") {
+    QString gcBmsError;
+    if (!openGcBmsFile(chosenPath, &gcBmsError) && !gcBmsError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", gcBmsError.toStdString()}}));
+    }
+  } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
+             extension == ".img" || extension == ".gcm" || extension == ".rvz") {
+    bool gameCubeDisc = false;
+    {
+      std::ifstream probe(chosenPath, std::ios::binary);
+      std::array<std::uint8_t, 0x440> header{};
+      probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+      const auto probed = static_cast<std::size_t>(probe.gcount());
+      gameCubeDisc = (probed >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
+                      header[0x1E] == 0x9F && header[0x1F] == 0x3D) ||
+                     (probed >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
+                      header[3] == 0x01);
+    }
+    if (gameCubeDisc) {
       openGcSource(chosenPath, -1, nullptr);
-    } else if (extension == ".bms") {
-      // A BARE GAMECUBE JAUDIO SEQUENCE (docs/194 §194.12): a .bms carries no bank, so the tree's `.baa` is
-      // located from the file's ancestors and the file's own name selects the document. A tree with only JAI v1
-      // `.ibnk`/`.wsys` banks is refused by name instead of opening an empty song list.
-      QString gcBmsError;
-      if (!openGcBmsFile(chosenPath, &gcBmsError) && !gcBmsError.isEmpty()) {
-        statusBar()->showMessage(uiText("status.load.failed", {{"detail", gcBmsError.toStdString()}}));
+      return;
+    }
+    openIsoDisc(chosenPath);
+  } else if (akseq::ui::hasN64RomExtension(chosenPath)) {
+    openN64Rom(chosenPath);
+  } else if (!akseq::ui::extractedN64SetRoot(chosenPath).empty()) {
+    openN64Rom(akseq::ui::extractedN64SetRoot(chosenPath));
+  } else if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
+    openN64Rom(chosenPath);
+  } else {
+    QString loadError;
+    if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", loadError.toStdString()}}));
+    }
+  }
+}
+
+void MainWindow::openRecentSongEntry(const akseq::config::Settings::RecentSongEntry& entry) {
+  transportStop();
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  const std::filesystem::path sourcePath =
+      akseq::ui::songPath(QString::fromStdString(entry.sourcePath));
+  QString err;
+  if (entry.kind == "file") {
+    const QString path = akseq::ui::pathText(sourcePath);
+    std::string ext = akseq::ui::pathUtf8(sourcePath.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".spc") {
+      if (!openSpc(sourcePath, &err) && !err.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
       }
-    } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
-               extension == ".img" || extension == ".gcm" || extension == ".rvz") {
-      // A GAMECUBE DISC IMAGE goes to the `gc` route; every other image keeps the PlayStation route below
-      // it. The discriminator is the boot magic (docs/124 W4's own extension-sharing rule: the loader
-      // decides by content, the extension only routes).
-      bool gameCubeDisc = false;
-      {
-        std::ifstream probe(chosenPath, std::ios::binary);
-        std::array<std::uint8_t, 0x440> header{};
-        probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-        const auto probed = static_cast<std::size_t>(probe.gcount());
-        gameCubeDisc = (probed >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
-                        header[0x1E] == 0x9F && header[0x1F] == 0x3D) ||
-                       (probed >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
-                        header[3] == 0x01);
+    } else if (ext == ".8ct") {
+      openProjectAt(path);
+    } else if (ext == ".bms") {
+      if (!openGcBmsFile(sourcePath, &err) && !err.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
       }
-      if (gameCubeDisc) {
-        openGcSource(chosenPath, -1, nullptr);
+    } else {
+      if (!openSong(path, &err) && !err.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+      }
+    }
+    return;
+  }
+
+  const bool prevSuppress = suppressModals_;
+  if (entry.kind == "snes") {
+    if (romPath_ != sourcePath || snesSongs_.empty()) {
+      setSuppressModals(true);
+      const bool ok = openSnesRomForCheck(sourcePath, &err);
+      setSuppressModals(prevSuppress);
+      if (!ok) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
         return;
       }
-      // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
-      // non-FF7 or malformed disc is refused by name in the status bar, never silently ignored.
-      openIsoDisc(chosenPath);
-    } else if (akseq::ui::hasN64RomExtension(chosenPath)) {
-      // AN N64 ROM (2026-11-08/09, docs/165-170). The shell builds the loader's SET IMAGE first (the SM64
-      // structural locator in ui/n64_preview.h; a Zelda64 ROM is refused BY NAME until its locator lands),
-      // then the registered `n64` driver imports the chosen song of it. Never the PSF loader: a `.z64` is
-      // not a PS-X EXE and its refusal would be a sentence about the wrong thing.
-      openN64Rom(chosenPath);
-    } else if (!akseq::ui::extractedN64SetRoot(chosenPath).empty()) {
-      // A FILE INSIDE AN EXTRACTED N64 SET. The native dialog returns FILES, not folders, so the set is
-      // recognised by the roles in its parent/grandparent directory (n64_set.h's extracted layout:
-      // Zelda64 `segments/Audioseq`, SM64 `sound_data.ctl`+`.tbl`) and opened as the set it belongs to.
-      openN64Rom(akseq::ui::extractedN64SetRoot(chosenPath));
-    } else if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
-      // A USF SET (N64, 2026-11-10): a folder of miniUSFs is ONE source. The loader scans the picked
-      // file's folder through the USF catalogue, builds one set image with a sequence per own-titled
-      // song (and merges the folder's companion ROM bank when present), then the ordinary N64 open path
-      // lists and plays them. A set the sparse USF cannot serve is refused by name through the same
-      // status sentence every other open route uses.
-      openN64Rom(chosenPath);
-    } else {
-      QString loadError;
-      if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {
-        statusBar()->showMessage(uiText("status.load.failed", {{"detail", loadError.toStdString()}}));
+    }
+    if (!openSnesSong(entry.songIndex, &err) && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
+  } else if (entry.kind == "nes") {
+    setSuppressModals(true);
+    const bool ok = openNesRomForCheck(sourcePath, entry.songIndex, &err);
+    setSuppressModals(prevSuppress);
+    if (!ok && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
+  } else if (entry.kind == "iso") {
+    if (isoDiscPath_ != sourcePath || !isIsoDiscOpen()) {
+      if (!openIsoDiscForCheck(sourcePath, &err)) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+        return;
       }
+    }
+    if (!openIsoSong(akseq::collection::SongKind::Music, entry.songIndex, &err) && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
+  } else if (entry.kind == "n64") {
+    if (n64SourcePath_ != sourcePath || !isN64SetOpen()) {
+      setSuppressModals(true);
+      const bool ok = openN64FileForCheck(sourcePath, entry.songIndex, &err);
+      setSuppressModals(prevSuppress);
+      if (!ok && !err.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+      }
+      return;
+    }
+    if (!openN64Song(entry.songIndex, &err) && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
+    }
+  } else if (entry.kind == "gc") {
+    setSuppressModals(true);
+    const bool ok = openGcSource(sourcePath, entry.songIndex, &err);
+    setSuppressModals(prevSuppress);
+    if (!ok && !err.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", err.toStdString()}}));
     }
   }
 }
@@ -14428,6 +14631,46 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     pushOutputTargetToDisplays();
   }
 
+  {
+    const bool menusExist = recentMenu_ != nullptr && recentFileMenu_ != nullptr &&
+                            recentFolderMenu_ != nullptr && recentSongMenu_ != nullptr;
+    PreferencesDialog prefsDlg(theme_, preferencesState(), QString(), QString(), effectName(), this);
+    auto* clearBtn = prefsDlg.findChild<QPushButton*>(QStringLiteral("preferencesClearRecent"));
+    const bool clearBtnExists = clearBtn != nullptr;
+    if (clearBtn != nullptr) clearBtn->click();
+    const bool clearSetsFlag = prefsDlg.state().clearRecentRequested;
+    const QList<QWidget*> knobWidgets = findChildren<QWidget*>(QStringLiteral("knob"));
+    bool knobsTransparent = !knobWidgets.isEmpty();
+    if (knobsTransparent) {
+      QWidget probe(this);
+      probe.setObjectName(QStringLiteral("knobTransparencyProbe"));
+      probe.setAttribute(Qt::WA_StyledBackground, true);
+      probe.setFixedSize(40, 40);
+      probe.setStyleSheet(QStringLiteral("QWidget#knobTransparencyProbe { background: #12ab34; }"));
+      auto* testKnob = new akseq::ui::Knob(theme_, 127, {}, &probe, 24);
+      testKnob->move(8, 8);
+      testKnob->show();
+      QImage img(probe.size(), QImage::Format_ARGB32);
+      img.fill(Qt::transparent);
+      probe.render(&img);
+      // Corner pixel inside testKnob's bounding box (8, 8) must still show #12ab34 from parent, not @window.
+      knobsTransparent = img.pixelColor(9, 9) == QColor(0x12, 0xab, 0x34);
+    }
+    const bool tuneCapOk =
+        !akseq::config::supportsPerInstrumentSampleTuning("ff8") &&
+        !akseq::config::supportsPerInstrumentSampleTuning("ff9") &&
+        !akseq::config::supportsPerInstrumentSampleTuning("ff1") &&
+        akseq::config::supportsPerInstrumentSampleTuning("ff7") &&
+        akseq::config::supportsPerInstrumentSampleTuning("ffx") &&
+        akseq::config::supportsPerInstrumentSampleTuning("n64") &&
+        akseq::config::supportsPerInstrumentSampleTuning("gc");
+    say("recent menu + prefs clear + transparent knobs + tuning cap: menus=%d clearBtn=%d flag=%d knobs=%d cap=%d (%s)",
+        menusExist ? 1 : 0, clearBtnExists ? 1 : 0, clearSetsFlag ? 1 : 0,
+        knobsTransparent ? 1 : 0, tuneCapOk ? 1 : 0,
+        (menusExist && clearBtnExists && clearSetsFlag && knobsTransparent && tuneCapOk) ? "PASS"
+                                                                                         : "FAIL");
+  }
+
   // THE EDITING CHECKS RUN LAST: each one changes the model (a group drag, then a tab delete/re-add), so they must
   // not run before the read-only checks that describe the loaded song.
   for (const std::string& line : realGroupDragSelfTest()) out.push_back(line);
@@ -14473,6 +14716,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // shadowed-bridge defect was eventually proven.
   const char* keys[] = {
       "menu.file",           "menu.edit",          "menu.edit.undo",     "menu.edit.modulation",
+      "menu.file.recent",    "menu.file.recent.file", "menu.file.recent.folder", "menu.file.recent.song",
+      "menu.file.recent.empty", "preferences.recent", "preferences.recent.clear", "preferences.recent.cleared",
+      "instrument.map.column.coarse", "instrument.map.column.fine",
+      "instrument.map.tip.coarse", "instrument.map.tip.fine",
       "menu.edit.selectAll", "menu.edit.selectNone", "status.selectAll.track", "status.selectAll.song",
       "status.selectAll.none", "status.selectNone.done", "status.selectNone.empty",
       "menu.options",        "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
@@ -23037,6 +23284,9 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
                                   {"engine", hasGcNativeMaterial ? "GC DSP"
                                                                 : "PS1 SPU fallback (GC DSP declared)"}}),
       8000);
+  if (songIndex >= 0 && !gcSourcePath_.empty()) {
+    recordRecentSong({"gc", songIndex, akseq::ui::pathUtf8(gcSourcePath_), currentSongLabel()});
+  }
   return true;
 }
 
@@ -23222,6 +23472,9 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // the 2026-11-09 fix for "loading an N64 rom does not load the song list", made when N64 had no picker;
   // the picker modal now raises the same catalogue, so switching the rail as well showed it twice. The
   // pane is refreshed above so the tab is complete when the user visits it, like every other source's open.
+  if (songIndex >= 0 && !n64SourcePath_.empty()) {
+    recordRecentSong({"n64", songIndex, akseq::ui::pathUtf8(n64SourcePath_), currentSongLabel()});
+  }
   return true;
 }
 
@@ -23604,6 +23857,9 @@ bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, 
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("iso load", /*legacyImportAlreadyMapped=*/false);
   }
+  if (kind == akseq::collection::SongKind::Music && !isoDiscPath_.empty()) {
+    recordRecentSong({"iso", sourceIndex, akseq::ui::pathUtf8(isoDiscPath_), currentSongLabel()});
+  }
   return true;
 }
 
@@ -23650,7 +23906,11 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
     ninspcCart_ = {};
     ninspcSmasRom_ = {};
     QString snesError;
-    if (!openSnesSong(ref.index, &snesError)) {
+    const bool prevSuppressRec = suppressRecentRecording_;
+    suppressRecentRecording_ = true;
+    const bool openedSnes = openSnesSong(ref.index, &snesError);
+    suppressRecentRecording_ = prevSuppressRec;
+    if (!openedSnes) {
       if (error != nullptr) {
         *error = snesError.isEmpty() ? QStringLiteral("the embedded cartridge's song did not open")
                                      : snesError;
@@ -23659,6 +23919,9 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
     }
     activeIsoMusicRow_ = sourceIndex;
     activeIsoSfxRow_ = -1;
+    if (!isoDiscPath_.empty()) {
+      recordRecentSong({"iso", sourceIndex, akseq::ui::pathUtf8(isoDiscPath_), currentSongLabel()});
+    }
     return true;
   }
 
@@ -23742,7 +24005,10 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
     return false;
   }
   QString openError;
+  const bool prevSuppressRec = suppressRecentRecording_;
+  suppressRecentRecording_ = true;
   const bool opened = openSong(QString::fromStdString(temp.string()), &openError);
+  suppressRecentRecording_ = prevSuppressRec;
   std::error_code removeError;
   std::filesystem::remove(temp, removeError);  // the document is in memory; the file was only a hand-off
   if (!opened) {
@@ -23759,6 +24025,9 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
   songDisplayTitle_ = title;
   activeIsoMusicRow_ = sourceIndex;
   activeIsoSfxRow_ = -1;
+  if (!isoDiscPath_.empty()) {
+    recordRecentSong({"iso", sourceIndex, akseq::ui::pathUtf8(isoDiscPath_), currentSongLabel()});
+  }
   return true;
 }
 
@@ -23799,7 +24068,9 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
   }
   if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
 
-  return openSpcBytes(bytes, error, label, replaceBank);
+  if (!openSpcBytes(bytes, error, label, replaceBank)) return false;
+  recordRecentSong({"file", -1, akseq::ui::pathUtf8(spcPath), currentSongLabel()});
+  return true;
 }
 
 // THE BYTE-LEVEL ENTRY, so a song that has no `.spc` file of its own can still go through the ONE FF5
@@ -25688,6 +25959,9 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("nes load", /*legacyImportAlreadyMapped=*/true);
   }
+  if (!romPath_.empty()) {
+    recordRecentSong({"nes", songIndex, akseq::ui::pathUtf8(romPath_), currentSongLabel()});
+  }
   return true;
 }
 
@@ -26951,6 +27225,9 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   refreshFromModel();
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("snes rom load", /*legacyImportAlreadyMapped=*/true);
+  }
+  if (!romPath_.empty()) {
+    recordRecentSong({"snes", songIndex, akseq::ui::pathUtf8(romPath_), currentSongLabel()});
   }
   return true;
 }
@@ -31360,6 +31637,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     maybeOfferTargetLibraryMapping("load", /*legacyImportAlreadyMapped=*/true);
   }
   refreshFromModel();
+  recordRecentSong({"file", -1, akseq::ui::songPathString(path), currentSongLabel()});
   return true;
 }
 
@@ -32962,6 +33240,9 @@ void MainWindow::saveViewSettings() {
     settings.mcpPort = mcpPort_;
     settings.vstBridgeEnabled = vstBridgeEnabled_;
     settings.vstBridgeInstallPath = vstBridgeInstallPath_;
+    settings.recentFiles = recentFiles_;
+    settings.recentFolders = recentFolders_;
+    settings.recentSongs = recentSongs_;
   }
 
   saveWindowGeometry(settings);

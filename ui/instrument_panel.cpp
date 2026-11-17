@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -172,6 +173,8 @@ int nextDrumKey(const std::vector<akseq::config::InstrumentDrumRecord>& records)
 // fixed 34px round control, so the wrapper's job is the SLOT, not the drawing.
 QWidget* knobCell(Knob* knob) {
   auto* cell = new QWidget(knob->parentWidget());
+  cell->setObjectName(QStringLiteral("stripKnobCell"));
+  cell->setAttribute(Qt::WA_StyledBackground, false);
   cell->setFixedWidth(kStripKnobWidth);
   auto* row = new QVBoxLayout(cell);
   row->setContentsMargins(0, 0, 0, 0);
@@ -189,6 +192,18 @@ ValueSpin* keyField(const Theme& theme, QWidget* parent, int value) {
   box->configure(0, 127, clampTo(value, 0, 127), /*emptyValue*/ -1);
   box->setFixedWidth(kStripKeyWidth);
   return box;
+}
+
+ValueSpin* tuningField(const Theme& theme, QWidget* parent, int minimum, int maximum, int value) {
+  auto* box = new ValueSpin(theme, parent);
+  box->configure(minimum, maximum, clampTo(value, minimum, maximum),
+                 /*emptyValue*/ std::numeric_limits<int>::min());
+  box->setFixedWidth(kStripKeyWidth);
+  return box;
+}
+
+QString formatSignedNumber(int value) {
+  return value > 0 ? QStringLiteral("+%1").arg(value) : QString::number(value);
 }
 
 }  // namespace
@@ -356,6 +371,49 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // switch on the right, which is what "put Kind and its switch on the right side" asks for.
   fieldRowLayout->addStretch(1);
 
+  // INSTRUMENT-LEVEL TUNING KNOBS: shown when an instrument has no per-region key map (e.g. FF4-FF7)
+  // and the driver supports per-instrument sample tuning.
+  tuningBlock_ = new QWidget(fieldRow);
+  tuningBlock_->setObjectName(QStringLiteral("stripHeader"));
+  tuningBlock_->setAttribute(Qt::WA_StyledBackground, false);
+  auto* tuningRow = new QHBoxLayout(tuningBlock_);
+  tuningRow->setContentsMargins(0, 0, metrics::kPadSmall, 0);
+  tuningRow->setSpacing(metrics::kPadSmall);
+  const auto addHeaderKnob = [&](QLabel*& label, Knob*& knob, const char* labelKey,
+                                 const char* tipKey, int minVal, int maxVal, bool isCoarse) {
+    auto* col = new QVBoxLayout();
+    col->setContentsMargins(0, 0, 0, 0);
+    col->setSpacing(2);
+    label = new QLabel(QString::fromStdString(akseq::loc::tr(labelKey)), tuningBlock_);
+    label->setObjectName(QStringLiteral("formLabel"));
+    label->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    knob = new Knob(theme_, maxVal, [this, isCoarse](int changed) {
+      if (loading_ || !loaded_ || tab_ != 0) return;
+      if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
+      auto& inst = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+      if (isCoarse) inst.coarseTune = clampTo(changed, -60, 60);
+      else inst.fineTune = clampTo(changed, -99, 99);
+      dirty_ = true;
+      const int sampleId = inst.samples.empty() ? -1 : inst.samples.front();
+      emit instrumentTuningEdited(inst.program, sampleId, inst.coarseTune, inst.fineTune);
+      updateSummary();
+      emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.mapchanged")));
+    }, tuningBlock_, 38);
+    knob->setRange(minVal, maxVal);
+    knob->setValue(0);
+    knob->setValueFormatter([](int v) { return formatSignedNumber(v); });
+    knob->setToolTip(QString::fromStdString(akseq::loc::tr(tipKey)));
+    col->addWidget(label, 0, Qt::AlignHCenter);
+    col->addWidget(knob, 0, Qt::AlignHCenter);
+    tuningRow->addLayout(col);
+  };
+  addHeaderKnob(coarseKnobLabel_, coarseKnob_, "instrument.map.column.coarse",
+                "instrument.map.tip.coarse", -60, 60, true);
+  addHeaderKnob(fineKnobLabel_, fineKnob_, "instrument.map.column.fine",
+                "instrument.map.tip.fine", -99, 99, false);
+  tuningBlock_->setVisible(false);
+  fieldRowLayout->addWidget(tuningBlock_, 0, Qt::AlignTop);
+
   typeBlock_ = new QWidget(fieldRow);
   auto* typeColumn = new QVBoxLayout(typeBlock_);
   typeColumn->setContentsMargins(0, 0, 0, 0);
@@ -493,15 +551,15 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
 
   // THE STRIPS COLUMN. `stripsHost_` is rebuilt wholesale on a selection/kind/model change (its first child
   // is the column-caption row); the controls inside a strip write the model without rebuilding it.
-  auto* stripsHost = new QWidget(keyMapBody_);
-  stripsHost->setFixedWidth(kStripsColumnWidth);
-  stripsLayout_ = new QVBoxLayout(stripsHost);
+  stripsHost_ = new QWidget(keyMapBody_);
+  stripsHost_->setFixedWidth(kStripsColumnWidth);
+  stripsLayout_ = new QVBoxLayout(stripsHost_);
   stripsLayout_->setContentsMargins(0, 0, 0, 0);
   stripsLayout_->setSpacing(4);
   stripHeader_ = nullptr;
   // NO STRETCH: the column is exactly as wide as the controls it holds (see kStripsColumnWidth), so the
   // strips end after the REVERB switch instead of running on to the preview.
-  mapBodyRow->addWidget(stripsHost, 0, Qt::AlignTop);
+  mapBodyRow->addWidget(stripsHost_, 0, Qt::AlignTop);
 
   // THE ENVELOPE PREVIEW, at the right of the strips: the highlighted row's real ADSR curve, stepped by the
   // same level generator the audio uses (EnvelopePreview owns that drawing). It takes the row's remaining
@@ -618,6 +676,8 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   // so they are re-themed here — the strips' own ValueSpins are recreated with the new theme below.
   if (gmPatch_ != nullptr) gmPatch_->setTheme(theme);
   if (gmDrumNote_ != nullptr) gmDrumNote_->setTheme(theme);
+  if (coarseKnob_ != nullptr) coarseKnob_->setTheme(theme);
+  if (fineKnob_ != nullptr) fineKnob_->setTheme(theme);
   // THE TENTH-ARGUMENT LIMIT, measured 2026-10-25: this toolchain's Qt-6.12 variadic QString::arg does
   // not compile an 11-argument call (C2143 at the closing paren, even though the same expression is
   // error-free in an isolated TU). Ten arguments are fine, so the sheet is built with the ten the rules
@@ -638,6 +698,7 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     // own stacked up/down buttons (ui/value_spin.h); this rule only trims the horizontal
                     // padding so its `textMargins` reserve is the space the arrows actually use.
                     "QLineEdit#valueSpin { padding: 1px 2px; }"
+                    "QWidget#stripKnobCell, QWidget#stripHeader, QWidget#knob { background: transparent; border: none; }"
                     "QWidget#fieldDivider { background: %10; }"
                     "QToolButton { background: %8; color: %2; border: 1px solid %10; border-radius: 4px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
                     "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
@@ -1806,6 +1867,8 @@ void InstrumentPanel::updateEnvelopePreview() {
 
 void InstrumentPanel::buildStripHeader(QVBoxLayout* column, akseq::config::InstrumentKind kind) {
   auto* header = new QWidget();
+  header->setObjectName(QStringLiteral("stripHeader"));
+  header->setAttribute(Qt::WA_StyledBackground, false);
   header->setFixedHeight(kStripHeaderHeight);
   auto* row = new QHBoxLayout(header);
   row->setContentsMargins(6, 0, 6, 0);
@@ -1833,6 +1896,10 @@ void InstrumentPanel::buildStripHeader(QVBoxLayout* column, akseq::config::Instr
   } else {
     caption("instrument.map.column.low", kStripKeyWidth);
     caption("instrument.map.column.high", kStripKeyWidth);
+  }
+  if (tuningColumnsVisible()) {
+    caption("instrument.map.column.coarse", kStripKeyWidth);
+    caption("instrument.map.column.fine", kStripKeyWidth);
   }
   caption("instrument.map.column.volume", kStripKnobWidth);
   caption("instrument.map.column.pan", kStripKnobWidth);
@@ -1927,6 +1994,25 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
                 "instrument.map.tip.low");
     addKeyField(instrument->regions[static_cast<std::size_t>(row)].highKey, MapField::HighKey,
                 "instrument.map.tip.high");
+  }
+  if (tuningColumnsVisible()) {
+    const auto addTuneField = [this, strip, layout, row](int minimum, int maximum, int value,
+                                                         MapField field, const char* tipKey) {
+      auto* box = tuningField(theme_, strip, minimum, maximum, value);
+      box->setToolTip(QString::fromStdString(akseq::loc::tr(tipKey)));
+      box->setChanged([this, row, field](int changed) {
+        if (mapLoading_) return;
+        selectMapRow(row);
+        onMapValueEdited(row, field, changed);
+      });
+      layout->addWidget(box, 0, Qt::AlignVCenter);
+    };
+    const int coarseVal = drum ? instrument->drumRecords[static_cast<std::size_t>(row)].coarseTune
+                               : instrument->regions[static_cast<std::size_t>(row)].coarseTune;
+    const int fineVal = drum ? instrument->drumRecords[static_cast<std::size_t>(row)].fineTune
+                             : instrument->regions[static_cast<std::size_t>(row)].fineTune;
+    addTuneField(-60, 60, coarseVal, MapField::CoarseTune, "instrument.map.tip.coarse");
+    addTuneField(-99, 99, fineVal, MapField::FineTune, "instrument.map.tip.fine");
   }
 
   // ---- 3. THE KNOBS: volume, pan, then the four ADSR fields --------------------------------------
@@ -2089,6 +2175,11 @@ void InstrumentPanel::rebuildKeyMapStrips() {
   }
 
   const bool hasMap = instrument != nullptr && rows > 0;
+  const bool showTuningCols = tuningColumnsVisible();
+  if (stripsHost_ != nullptr) {
+    stripsHost_->setFixedWidth(kStripsColumnWidth +
+                               (showTuningCols ? 2 * (kStripKeyWidth + kStripSpacing) : 0));
+  }
   if (keyMapBody_ != nullptr) keyMapBody_->setVisible(hasMap);
   if (keyMapHint_ != nullptr) keyMapHint_->setVisible(!hasMap);
   if (hasMap) {
@@ -2101,7 +2192,33 @@ void InstrumentPanel::rebuildKeyMapStrips() {
   mapLoading_ = false;
   applyStripSelection();
   updateMapButtons();
+  updateInstrumentTuningWidgets();
   updateEnvelopePreview();
+}
+
+bool InstrumentPanel::tuningColumnsVisible() const {
+  return akseq::config::supportsPerInstrumentSampleTuning(runningDriverId_);
+}
+
+void InstrumentPanel::updateInstrumentTuningWidgets() {
+  if (tuningBlock_ == nullptr) return;
+  const akseq::config::Instrument* instrument = selectedInstrument();
+  const akseq::config::InstrumentKind kind = currentKind();
+  const int rows = instrument == nullptr
+                       ? 0
+                       : (kind == akseq::config::InstrumentKind::Drum
+                              ? static_cast<int>(instrument->drumRecords.size())
+                              : static_cast<int>(instrument->regions.size()));
+  const bool hasMap = instrument != nullptr && rows > 0;
+  const bool visible = loaded_ && tab_ == 0 && instrument != nullptr && tuningColumnsVisible() && !hasMap;
+  tuningBlock_->setVisible(visible);
+  if (instrument != nullptr) {
+    const bool prevLoading = loading_;
+    loading_ = true;
+    if (coarseKnob_ != nullptr) coarseKnob_->setValue(clampTo(instrument->coarseTune, -60, 60));
+    if (fineKnob_ != nullptr) fineKnob_->setValue(clampTo(instrument->fineTune, -99, 99));
+    loading_ = prevLoading;
+  }
 }
 
 void InstrumentPanel::applyStripSelection() {
@@ -2153,6 +2270,8 @@ void InstrumentPanel::onMapValueEdited(int row, MapField field, int value) {
       case MapField::Key: record.key = clampTo(value, 0, 127); break;
       case MapField::Sample: record.sample = clampTo(value, -1, lastSample); break;
       case MapField::RelUnity: record.relUnityKey = clampTo(value, 0, 127); break;
+      case MapField::CoarseTune: record.coarseTune = clampTo(value, -60, 60); break;
+      case MapField::FineTune: record.fineTune = clampTo(value, -99, 99); break;
       case MapField::Volume: record.volume = clampTo(value, 0, 127); break;
       case MapField::Pan: record.pan = clampTo(value, 0, 127); break;
       case MapField::Reverb: record.reverb = clampTo(value, 0, 1); break;
@@ -2164,6 +2283,10 @@ void InstrumentPanel::onMapValueEdited(int row, MapField field, int value) {
       case MapField::HighKey:
         break;
     }
+    if (field == MapField::CoarseTune || field == MapField::FineTune) {
+      emit instrumentTuningEdited(instrument->program, record.sample, record.coarseTune,
+                                  record.fineTune);
+    }
   } else {
     if (row < 0 || row >= static_cast<int>(instrument->regions.size())) return;
     auto& region = instrument->regions[static_cast<std::size_t>(row)];
@@ -2171,6 +2294,8 @@ void InstrumentPanel::onMapValueEdited(int row, MapField field, int value) {
       case MapField::LowKey: region.lowKey = clampTo(value, 0, 127); break;
       case MapField::HighKey: region.highKey = clampTo(value, 0, 127); break;
       case MapField::Sample: region.sample = clampTo(value, -1, lastSample); break;
+      case MapField::CoarseTune: region.coarseTune = clampTo(value, -60, 60); break;
+      case MapField::FineTune: region.fineTune = clampTo(value, -99, 99); break;
       case MapField::Volume: region.volume = clampTo(value, 0, 127); break;
       case MapField::Pan: region.pan = clampTo(value, -1, 127); break;
       case MapField::Reverb: region.reverb = clampTo(value, -1, 1); break;
@@ -2181,6 +2306,10 @@ void InstrumentPanel::onMapValueEdited(int row, MapField field, int value) {
       case MapField::Key:
       case MapField::RelUnity:
         break;
+    }
+    if (field == MapField::CoarseTune || field == MapField::FineTune) {
+      emit instrumentTuningEdited(instrument->program, region.sample, region.coarseTune,
+                                  region.fineTune);
     }
   }
   mapSelectedRow_ = row;
@@ -2305,6 +2434,11 @@ void InstrumentPanel::setOutputDriverId(const std::string& driverId) {
     destinationsButton_->setToolTip(QString::fromStdString(
         akseq::loc::tr("instrument.dest.open.tip", {{"driver", driverTitle}})));
   }
+  if (keyMapBody_ != nullptr) {
+    rebuildKeyMapStrips();
+  } else {
+    updateInstrumentTuningWidgets();
+  }
   updateSummary();
 }
 
@@ -2425,6 +2559,18 @@ void InstrumentPanel::retranslate() {
     gainReadoutLabel_->setToolTip(
         QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));
     updateGainReadout();
+  }
+  if (coarseKnobLabel_ != nullptr) {
+    coarseKnobLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.map.column.coarse")));
+  }
+  if (fineKnobLabel_ != nullptr) {
+    fineKnobLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.map.column.fine")));
+  }
+  if (coarseKnob_ != nullptr) {
+    coarseKnob_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.map.tip.coarse")));
+  }
+  if (fineKnob_ != nullptr) {
+    fineKnob_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.map.tip.fine")));
   }
   if (kindMelodic_ != nullptr) {
     kindMelodic_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.melodic")));

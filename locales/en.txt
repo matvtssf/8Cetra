@@ -340,6 +340,8 @@ instrument.map.column.high = HIGH KEY
 instrument.map.column.key = KEY
 instrument.map.column.sample = SAMPLE
 instrument.map.column.relunity = REL UNITY
+instrument.map.column.coarse = COARSE
+instrument.map.column.fine = FINE
 instrument.map.column.volume = VOLUME
 instrument.map.column.pan = PAN
 instrument.map.column.reverb = {effect}
@@ -355,6 +357,8 @@ instrument.map.tip.low = the lowest key this region covers
 instrument.map.tip.high = the highest key this region covers
 instrument.map.tip.key = the written key this kit record answers
 instrument.map.tip.relunity = the pitch this record plays the sample at, relative to its natural key
+instrument.map.tip.coarse = coarse sample tuning offset in semitones (-60..+60)
+instrument.map.tip.fine = fine sample tuning offset in cents (-99..+99)
 instrument.map.tip.volume = region volume / drum attenuation: 0 means no scaling, otherwise raw/128
 instrument.map.tip.pan = pan in the driver's own units; the last position means inherit the track's pan
 instrument.map.tip.attack = attack rate; bit 7 is the exponential-attack flag
@@ -630,6 +634,11 @@ mml.state.legend = M muted   S solo   - active
 menu.file = File
 #. Creates an empty song.
 menu.file.new = New Song...
+menu.file.recent = Recent
+menu.file.recent.file = File
+menu.file.recent.folder = Folder
+menu.file.recent.song = Song
+menu.file.recent.empty = (Empty)
 #. Edit menu.
 menu.edit = Edit
 menu.edit.undo = Undo
@@ -1022,6 +1031,9 @@ preferences.metronome.leadIn = Lead-in
 preferences.metronome.leadIn.unit = bar(s)
 #. Shown on the lead-in spinner: the clicks play before the song starts.
 preferences.metronome.leadIn.hint = Clicks this many measures before the song starts
+preferences.recent = Recent history
+preferences.recent.clear = Clear
+preferences.recent.cleared = Recent lists will be cleared on OK
 
 # About dialog.
 about.title = About 8Cetra

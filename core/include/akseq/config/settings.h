@@ -171,6 +171,20 @@ struct Settings {
   bool vstBridgeEnabled = false;
   std::string vstBridgeInstallPath;  // where the bridge was installed, when there is one
 
+  // -------------------------------------------------------------------------------------------
+  // RECENT HISTORY (up to kMaxRecentEntries = 10 entries each).
+  // -------------------------------------------------------------------------------------------
+  static constexpr std::size_t kMaxRecentEntries = 10;
+  struct RecentSongEntry {
+    std::string kind;        // "file" | "snes" | "nes" | "iso" | "n64" | "gc"
+    int songIndex = -1;      // catalogue/table row inside container formats; -1 for standalone files
+    std::string sourcePath;  // standalone file path or ROM / ISO / USF / GC container path
+    std::string label;       // human-readable menu label
+  };
+  std::vector<std::string> recentFiles;
+  std::vector<std::string> recentFolders;
+  std::vector<RecentSongEntry> recentSongs;
+
   // Lines that could not be understood, for a status line. Empty in the normal case.
   std::vector<std::string> diagnostics;
 };

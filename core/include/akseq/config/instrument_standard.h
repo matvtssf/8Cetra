@@ -138,6 +138,8 @@ struct InstrumentRegion {
   InstrumentEnvelope envelope{};
   int pan = -1;          // 0..127, 64 = centre, -1 = inherit the track's pan
   int reverb = -1;       // 0 = off, 1 = on, -1 = inherit the track's send
+  int coarseTune = 0;    // -60..+60 semitones offset
+  int fineTune = 0;      // -99..+99 cents offset
 };
 
 // ONE PER-KEY DRUM RECORD. FF8/FF9: the record table is keyed by the WRITTEN key (the kit index); FF7:
@@ -151,6 +153,8 @@ struct InstrumentDrumRecord {
   int pan = 64;          // 0..127, 64 = centre (FF7: `0xEC` record +4)
   int reverb = 1;        // 0/1: this voice's EON send (FF8/FF9 only; FF7's kit has no bit for it)
   InstrumentEnvelope envelope{};
+  int coarseTune = 0;    // -60..+60 semitones offset
+  int fineTune = 0;      // -99..+99 cents offset
 };
 
 // ONE NOTE'S RESOLVED DEFAULTS, after the model (region or drum record) is consulted. `pan`/`reverb` of
@@ -334,6 +338,10 @@ struct DriverInstrumentProfile {
 // writes that stream today; when an FF8 output driver lands, the bake is replaced by native storage for
 // its rows and this function keeps its meaning ("the stream this build writes").
 [[nodiscard]] const DriverInstrumentProfile& defaultInstrumentProfile() noexcept;
+
+// True when `driverId` supports per-instrument / per-region sample tuning (coarse semitones + fine cents)
+// rather than keeping tuning strictly on the raw sample articulation (FF8/FF9) or having no samples (2A03).
+[[nodiscard]] bool supportsPerInstrumentSampleTuning(std::string_view driverId) noexcept;
 
 // ONE ROW OF THE DESTINATION TABLE the instrument tab shows: which storage will be used, in the driver's
 // own words, and which the format could use instead. Built from the profile, so the table cannot disagree

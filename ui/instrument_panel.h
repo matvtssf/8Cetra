@@ -59,6 +59,7 @@ class QVBoxLayout;
 
 namespace akseq::ui {
 
+class Knob;
 // The instrument tab's integer field (ui/value_spin.h): a line edit whose stacked up/down buttons are
 // painted in the Theme, replacing QSpinBox for the strips and the header block.
 class ValueSpin;
@@ -197,6 +198,8 @@ class InstrumentPanel : public QWidget {
   // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
   void sampleLoopStartEdited(int sampleId, int block);
   void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
+  // Per-instrument or per-region tuning edited in the panel (coarse semitones, fine cents).
+  void instrumentTuningEdited(int program, int sampleId, int coarseSemitones, int fineCents);
 
  private:
   void rebuildList();
@@ -253,6 +256,8 @@ class InstrumentPanel : public QWidget {
     HighKey,
     Key,
     RelUnity,
+    CoarseTune,
+    FineTune,
     Volume,
     Pan,
     Reverb,
@@ -261,6 +266,8 @@ class InstrumentPanel : public QWidget {
     SustainMode,
     Release,
   };
+  [[nodiscard]] bool tuningColumnsVisible() const;
+  void updateInstrumentTuningWidgets();
   void rebuildKeyMapStrips();
   // The column captions above the strips, built with the same fixed widths the strips use so the two cannot
   // drift apart when a font or a column changes.
@@ -325,6 +332,11 @@ class InstrumentPanel : public QWidget {
   QWidget* listColumn_ = nullptr;
   // The field block: Name/Source/GM on the LEFT, the Type switch + destinations button on the RIGHT.
   QWidget* form_ = nullptr;
+  QWidget* tuningBlock_ = nullptr;
+  QLabel* coarseKnobLabel_ = nullptr;
+  QLabel* fineKnobLabel_ = nullptr;
+  Knob* coarseKnob_ = nullptr;
+  Knob* fineKnob_ = nullptr;
   QWidget* typeBlock_ = nullptr;
   QLabel* nameLabel_ = nullptr;
   QLabel* sourceLabel_ = nullptr;
@@ -352,6 +364,7 @@ class InstrumentPanel : public QWidget {
   // THE STRIP AREA: the column of strips on the left, the envelope preview on the right. Both are built
   // into `keyMapBody_`; `stripsLayout_` is the VBox the strips and the header row live in.
   QWidget* keyMapBody_ = nullptr;
+  QWidget* stripsHost_ = nullptr;
   QWidget* stripHeader_ = nullptr;
   QVBoxLayout* stripsLayout_ = nullptr;
   std::vector<QWidget*> stripWidgets_;

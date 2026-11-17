@@ -808,4 +808,17 @@ std::array<std::uint8_t, 8> composeInstrumentEnvelope(
   return fields;
 }
 
+bool supportsPerInstrumentSampleTuning(std::string_view driverId) noexcept {
+  const MusicSystemDriver* driver = driverById(driverId);
+  if (driver == nullptr) return false;
+  switch (driver->akaoVersion) {
+    case AkaoVersion::V3_1:
+    case AkaoVersion::V3_2:
+    case AkaoVersion::Nes2A03:
+      return false;
+    default:
+      return true;
+  }
+}
+
 }  // namespace akseq::config

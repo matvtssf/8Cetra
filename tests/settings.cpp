@@ -467,6 +467,25 @@ int main() {
     check(commented.windowX == 10, "a commented mention of the key does not break parsing");
   }
 
+  {
+    Settings rec;
+    for (int i = 0; i < 12; ++i) {
+      rec.recentFiles.push_back("C:\\Music\\song_" + std::to_string(i) + ".minipsf");
+      rec.recentFolders.push_back("C:\\Music\\folder_" + std::to_string(i));
+      rec.recentSongs.push_back({"snes", i, "C:\\Music\\ff4.sfc", "Song #" + std::to_string(i)});
+    }
+    const Settings back = parseSettings(formatSettings(rec));
+    check(back.recentFiles.size() == Settings::kMaxRecentEntries &&
+              back.recentFolders.size() == Settings::kMaxRecentEntries &&
+              back.recentSongs.size() == Settings::kMaxRecentEntries,
+          "recent history caps at 10 entries each across serialize/parse");
+    check(back.recentFiles.front() == "C:\\Music\\song_0.minipsf" &&
+              back.recentFolders.front() == "C:\\Music\\folder_0" &&
+              back.recentSongs.front().kind == "snes" && back.recentSongs.front().songIndex == 0 &&
+              back.recentSongs.front().label == "Song #0",
+          "recent file, folder, and song entries round-trip intact");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

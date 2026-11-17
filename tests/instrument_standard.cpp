@@ -559,6 +559,21 @@ void testManifestKeepsOldFilesWorking() {
         "the rest of the file still applies", "lost", "snare");
 }
 
+void testPerInstrumentSampleTuningCapability() {
+  using akseq::config::supportsPerInstrumentSampleTuning;
+  CHECK(!supportsPerInstrumentSampleTuning("ff8"), "ff8 keeps tuning on sample articulation only",
+        "false", "false");
+  CHECK(!supportsPerInstrumentSampleTuning("ff9"), "ff9 keeps tuning on sample articulation only",
+        "false", "false");
+  CHECK(!supportsPerInstrumentSampleTuning("ff1"), "2A03 has no per-instrument sample tuning",
+        "false", "false");
+  CHECK(supportsPerInstrumentSampleTuning("ff7"), "ff7 supports per-instrument tuning", "true", "true");
+  CHECK(supportsPerInstrumentSampleTuning("ffx"), "ffx supports per-region sample tuning", "true", "true");
+  CHECK(supportsPerInstrumentSampleTuning("n64"), "n64 supports per-instrument sample tuning", "true", "true");
+  CHECK(supportsPerInstrumentSampleTuning("gc"), "gc supports per-instrument sample tuning", "true", "true");
+  CHECK(supportsPerInstrumentSampleTuning("it"), "it supports per-instrument sample tuning", "true", "true");
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +592,7 @@ int main() {
   testComposeEnvelope();
   testManifestCarriesTheStandard();
   testManifestKeepsOldFilesWorking();
+  testPerInstrumentSampleTuningCapability();
 
   std::printf("instrument_standard: %d check(s), %d failure(s)\n", checks, failures);
   return failures == 0 ? 0 : 1;

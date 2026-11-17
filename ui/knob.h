@@ -53,7 +53,9 @@ class Knob : public QWidget {
   Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent, int diameter = 34);
 
   [[nodiscard]] int value() const { return value_; }
+  [[nodiscard]] int minimum() const { return min_; }
   [[nodiscard]] int maximum() const { return max_; }
+  void setRange(int minimum, int maximum);
 
   // SILENT: used when the pane is POPULATING the controls from the model. The pane guards its own writes
   // with `loading_` as well — a knob that reported a change it was merely displaying would mark the bank
@@ -89,6 +91,7 @@ class Knob : public QWidget {
   void commitTyping();
 
   Theme theme_ = Theme::dark();
+  int min_ = 0;
   int max_ = 1;
   int value_ = 0;
   Changed changed_;
