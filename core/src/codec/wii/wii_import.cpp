@@ -238,10 +238,12 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   std::vector<const BrsarBody*> sequences;
   std::vector<const BrsarBody*> bankBodies;
   std::vector<const BrsarBody*> archives;
+  std::vector<const BrsarBody*> rwsdBodies;
   for (const BrsarBody& body : bodies.value) {
     if (std::strcmp(body.magic, "RSEQ") == 0) sequences.push_back(&body);
     else if (std::strcmp(body.magic, "RBNK") == 0) bankBodies.push_back(&body);
     else if (std::strcmp(body.magic, "RWAR") == 0) archives.push_back(&body);
+    else if (std::strcmp(body.magic, "RWSD") == 0) rwsdBodies.push_back(&body);
   }
   if (sequenceIndex < 0 || static_cast<std::size_t>(sequenceIndex) >= sequences.size()) {
     return {.error = refuse(base::Code::UnsupportedValue,
@@ -639,6 +641,48 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     }
   }
 
+  // THE RSSD SOUND SEND (2026-11-16, the user's "Wii Shop is far too wet / Mega Man 9 should have no reverb"):
+  // NW4R carries the AUX send on each wave sound (`fxSendA`), not in the RSEQ, and our engine's no-source default
+  // is dry. Project the MEAN non-zero FX-A send of the archive's sounds as each track's starting ReverbSend: a
+  // game whose sounds define reverb gets that amount; a game whose sounds send nothing (fxSendA 0) stays dry.
+  {
+    double sendTotal = 0.0;
+    std::size_t sendCount = 0;
+    std::size_t soundCount = 0;
+    std::size_t rwsdParsed = 0;
+    std::string sendExamples;
+    for (const BrsarBody* body : rwsdBodies) {
+      auto soundFile = parseWaveSound(brsar.subspan(body->offset, body->size));
+      if (!soundFile.ok()) continue;
+      ++rwsdParsed;
+      for (const RwsdSound& sound : soundFile.value.sounds) {
+        ++soundCount;
+        if (sound.fxSendA == 0) continue;
+        sendTotal += static_cast<double>(sound.fxSendA) / 127.0;
+        ++sendCount;
+        if (sendExamples.size() < 60) sendExamples += " " + std::to_string(sound.fxSendA);
+      }
+    }
+    if (sendCount > 0) {
+      const double meanSend = sendTotal / static_cast<double>(sendCount);
+      for (auto& track : result.score.tracks) {
+        bool hasSend = false;
+        for (const auto& control : track.controls) {
+          if (control.param == hub::HubLevelParam::ReverbSend) hasSend = true;
+        }
+        if (!hasSend) {
+          track.controls.push_back({0, hub::HubLevelParam::ReverbSend, meanSend, 0});
+        }
+      }
+      result.report.push_back("Wii AUX send: mean " + std::to_string(meanSend) + " from " +
+                              std::to_string(sendCount) + " of " + std::to_string(soundCount) + " RSSD sound(s) (" +
+                              std::to_string(rwsdParsed) + " RWSD file(s); FX-A" + sendExamples + ")");
+    } else {
+      result.report.push_back("Wii AUX send: " + std::to_string(soundCount) + " RSSD sound(s) parsed from " +
+                              std::to_string(rwsdParsed) + " RWSD file(s), none with a non-zero FX-A send, so the "
+                              "song stays dry");
+    }
+  }
   result.score.timing.ticksPerQuarter = rseq.timebase == 0 ? 96 : rseq.timebase;
   result.score.timing.lengthTicks = static_cast<std::int32_t>(rseq.hasLoop ? rseq.loopEndTick : 0);
   for (const auto& track : result.score.tracks) {

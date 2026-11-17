@@ -1913,3 +1913,17 @@ Package `dist/8Cetra-090fb0f5-win64.zip`, SHA256
 `3E346FB9E0138A480271DB3A3F873DD459DDE38BF729187D8A3F8A14704A2B08` (includes the JAI sample fix f399623d and the
 AUX room defaults). Follow-up: project the Wii RSEQ/RSSD sends so Wii games that DO use reverb get their source
 amount instead of staying dry.
+
+### Wii sends: the RSSD FX-A field is zero on the Shop and MM9 (2026-11-16)
+
+Projected the per-sound AUX send the way NW4R states it: the import now parses the BRSAR's RWSD bodies
+(`parseWaveSound`), takes the mean non-zero `fxSendA` and writes it as each track's starting `ReverbSend`
+(a game whose sounds send nothing stays dry). Measured:
+
+- Wii Shop Channel: **10 RSSD sounds parsed from 2 RWSD files, all fxSendA = 0** -> the song stays dry;
+- Mega Man 9: also no non-zero FX-A send -> dry (the desired behaviour for MM9).
+
+So the Shop's reverb is NOT carried in the RSSD per-sound `fxSendA` (at least not where the parser reads it, info+6);
+it must come from another field - the RSEQ's FX parameters/player settings, the RSSD sound-info layout at another
+offset, or the BRSAR's global FX configuration. The engine remains source-driven (no send = dry), and the per-song
+Song Info room choice can only colour a song that has a send. Finding the Wii reverb source is the next step.
