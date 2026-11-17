@@ -4149,6 +4149,14 @@ void MainWindow::buildUi() {
   connect(deleteAction, &QAction::triggered, this, &MainWindow::deleteSelectedNotes);
   editMenu->addSeparator();
 
+  selectAllAction_ = menuText(editMenu, "menu.edit.selectAll");
+  selectAllAction_->setShortcut(QKeySequence::SelectAll);
+  connect(selectAllAction_, &QAction::triggered, this, &MainWindow::selectAllNotes);
+  selectNoneAction_ = menuText(editMenu, "menu.edit.selectNone");
+  selectNoneAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
+  connect(selectNoneAction_, &QAction::triggered, this, &MainWindow::selectNoNotes);
+  editMenu->addSeparator();
+
   auto* upAction = menuText(editMenu, "menu.edit.up");
   upAction->setShortcut(QKeySequence(Qt::Key_Plus));
   connect(upAction, &QAction::triggered, this, [this]() { transposeSelection(1, false); });
@@ -6669,8 +6677,11 @@ void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) 
 }
 
 void MainWindow::refreshEditActions() {
+  const bool loaded = hasSong();
   if (undoAction_ != nullptr) undoAction_->setEnabled(undo_.canUndo());
   if (redoAction_ != nullptr) redoAction_->setEnabled(undo_.canRedo());
+  if (selectAllAction_ != nullptr) selectAllAction_->setEnabled(loaded);
+  if (selectNoneAction_ != nullptr) selectNoneAction_->setEnabled(loaded);
   // No button list any more: the status-bar Undo/Redo buttons were removed at the user's request, and the
   // two menu actions above are now the only widgets whose enablement follows the undo stack.
   // The File menu's items follow the same rule as the buttons: offered only when the operation can run.
@@ -11438,6 +11449,10 @@ void MainWindow::sourceInsertNoteAtSelection() {
 }
 
 void MainWindow::sourceTransposeSelection(int semitones, bool wholeSong) {
+  if (!wholeSong && roll_ != nullptr && roll_->selectedNotes().size() > 1) {
+    moveSelectedNotes(semitones, 0);
+    return;
+  }
   std::size_t skipped = 0;
   std::size_t moved = 0;
   std::string report;
@@ -11593,6 +11608,7 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   };
   std::vector<Target> targets;
   targets.reserve(selection.size());
+  std::set<std::pair<int, std::size_t>> seen;
   std::size_t resolveFailed = 0;
   std::string firstUnresolved;
   for (const auto& item : selection) {
@@ -11606,6 +11622,7 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
       }
       continue;
     }
+    if (!seen.insert({track, index}).second) continue;
     const auto& event = seq_.tracks[track].events[index];
     targets.push_back(Target{track, index, event.tick, event.key});
   }
@@ -12053,6 +12070,36 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
 
   applyModelChange(uiText("undo.label.noteInstrument").toStdString().c_str(), std::move(shifts));
 }
+void MainWindow::selectAllNotes() {
+  if (!hasSong() || roll_ == nullptr) return;
+  const auto result = roll_->selectAllNotes();
+  if (result.count == 0) {
+    statusBar()->showMessage(uiText("status.selectAll.none"));
+    return;
+  }
+  if (result.selectedAllTracks) {
+    statusBar()->showMessage(
+        uiText(result.count == 1 ? "status.selectAll.song.one" : "status.selectAll.song",
+               {{"count", std::to_string(result.count)}}));
+  } else {
+    statusBar()->showMessage(
+        uiText(result.count == 1 ? "status.selectAll.track.one" : "status.selectAll.track",
+               {{"count", std::to_string(result.count)},
+                {"track", std::to_string(result.track + 1)}}));
+  }
+}
+
+void MainWindow::selectNoNotes() {
+  if (!hasSong() || roll_ == nullptr) return;
+  const std::size_t previousCount = roll_->selectedNotes().size();
+  const bool hadSingle = selectedEditTrack_ >= 0;
+  roll_->clearSelection();
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  statusBar()->showMessage(uiText((previousCount > 0 || hadSingle) ? "status.selectNone.done"
+                                                                  : "status.selectNone.empty"));
+}
+
 void MainWindow::deleteSelectedNotes() {
   if (rack_ != nullptr && rack_->hasSelectedNodes() &&
       (rack_->hasFocusOrChildFocus() || (roll_ != nullptr && roll_->selectedNotes().empty()))) {
@@ -12206,6 +12253,10 @@ void MainWindow::insertNoteAtSelection() {
 }
 
 void MainWindow::transposeSelection(int semitones, bool wholeSong) {
+  if (!wholeSong && roll_ != nullptr && roll_->selectedNotes().size() > 1) {
+    moveSelectedNotes(semitones, 0);
+    return;
+  }
   if (isSourceByteDocument()) {
     sourceTransposeSelection(semitones, wholeSong);
     return;
@@ -14228,6 +14279,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   say("undo/redo reachable from the Edit menu: %s",
       undoAction_ != nullptr && redoAction_ != nullptr ? "PASS: menu actions exist"
                                                        : "FAIL: no menu action to reach them by");
+  say("select all/none reachable from the Edit menu: %s",
+      selectAllAction_ != nullptr && selectNoneAction_ != nullptr &&
+              selectAllAction_->shortcut() == QKeySequence(QKeySequence::SelectAll)
+          ? "PASS: menu actions and Ctrl+A shortcut exist"
+          : "FAIL: select all/none menu actions or shortcut missing");
   if (!fileActions_.empty()) {
     int fileEnabled = 0;
     for (const auto& [action, condition] : fileActions_) {
@@ -14364,6 +14420,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // shadowed-bridge defect was eventually proven.
   const char* keys[] = {
       "menu.file",           "menu.edit",          "menu.edit.undo",     "menu.edit.modulation",
+      "menu.edit.selectAll", "menu.edit.selectNone", "status.selectAll.track", "status.selectAll.song",
+      "status.selectAll.none", "status.selectNone.done", "status.selectNone.empty",
       "menu.options",        "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
       "preferences.title",   "about.title",
       "transport.reverb",    "transport.snap.off", "transport.loop.on",  "transport.bpm",
@@ -21087,6 +21145,41 @@ std::vector<std::string> MainWindow::editSelfTest() {
     say("meter undone: %d/%d (found=%d) (%s)", n, d, backFound ? 1 : 0,
         (backFound == had && n == numBefore && d == denBefore) ? "PASS: restored"
                                                               : "FAIL: not restored");
+  }
+
+  // --- select all (track -> all tracks) and select none ---------------------------------------------
+  if (roll_ != nullptr && selectAllAction_ != nullptr && selectNoneAction_ != nullptr) {
+    const akseq::codec::akao::Sequence& viewSeq = hasExpandedSeq_ ? expandedSeq_ : seq_;
+    auto countRollNotes = [&viewSeq](int onlyTrack) -> std::size_t {
+      std::size_t n = 0;
+      for (std::size_t t = 0; t < viewSeq.tracks.size(); ++t) {
+        if (onlyTrack >= 0 && static_cast<int>(t) != onlyTrack) continue;
+        for (const auto& ev : viewSeq.tracks[t].events) {
+          if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) ++n;
+        }
+      }
+      return n;
+    };
+    const int testTrack = track >= 0 ? track : 0;
+    onTrackSelected(testTrack);
+    selectNoneAction_->trigger();
+    const std::size_t afterClear0 = roll_->selectedNotes().size();
+    selectAllAction_->trigger();
+    const std::size_t afterOnce = roll_->selectedNotes().size();
+    const std::size_t trackExpected = countRollNotes(testTrack);
+    selectAllAction_->trigger();
+    const std::size_t afterTwice = roll_->selectedNotes().size();
+    const std::size_t songExpected = countRollNotes(-1);
+    selectAllAction_->trigger();
+    const std::size_t afterThrice = roll_->selectedNotes().size();
+    selectNoneAction_->trigger();
+    const std::size_t afterClear1 = roll_->selectedNotes().size();
+    const bool ok = afterClear0 == 0 && afterOnce == trackExpected && afterTwice == songExpected &&
+                    afterThrice == songExpected && afterClear1 == 0 && songExpected > trackExpected;
+    say("select all/none: clear=%zu track=%zu/%zu all=%zu/%zu thrice=%zu clear=%zu (%s)",
+        afterClear0, afterOnce, trackExpected, afterTwice, songExpected, afterThrice, afterClear1,
+        ok ? "PASS: track first, all tracks second, select none clears"
+           : "FAIL: unexpected selection counts");
   }
 
   say("final: notes=%zu (expected %zu) %s", liveNotes(), notesBefore,

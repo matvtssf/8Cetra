@@ -106,6 +106,13 @@ status.export.nothing = nothing to export: no edits yet
 status.selected.none = no note near there
 status.selected = selected track {track}, note {note} (key {key}, tick {tick})
 status.selected.snapped = selected track {track}, note {note} (key {key}, tick {tick}) [snapped]
+status.selectAll.track = selected {count} notes in track {track} (Ctrl+A again for all tracks)
+status.selectAll.track.one = selected {count} note in track {track} (Ctrl+A again for all tracks)
+status.selectAll.song = selected {count} notes across all tracks
+status.selectAll.song.one = selected {count} note across all tracks
+status.selectAll.none = no notes to select
+status.selectNone.done = selection cleared
+status.selectNone.empty = nothing selected
 status.channel.selected = channel {channel} selected - {count} channels shown
 #. The singular still carries {count} rather than spelling out "1": both languages must take the same
 #. substitution set, or a caller that satisfies English would leave a literal {count} in Japanese.
@@ -630,6 +637,8 @@ menu.edit.redo = Redo
 #. Splits the selected note in two.
 menu.edit.insert = Insert Note
 menu.edit.delete = Delete Note
+menu.edit.selectAll = Select All
+menu.edit.selectNone = Select None
 #. Semitone steps.
 menu.edit.up = Transpose Up a Semitone
 menu.edit.down = Transpose Down a Semitone

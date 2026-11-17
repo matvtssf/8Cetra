@@ -1120,6 +1120,8 @@ class MainWindow : public QMainWindow {
   // stops one edit path from losing the undo record or the playback position while another keeps it.
   void deleteSelectedNote();
   void deleteSelectedNotes();
+  void selectAllNotes();
+  void selectNoNotes();
   // True when this document's model carries its SOURCE driver's own bytes (imported NES / N-SPC / Suzuki song).
   // Those documents are editable through the `edit/source_notes` model-field primitives - the owner's ruling,
   // 2026-11-07: imported music is always editable as the output music; the source image is only the anchor.
@@ -2118,6 +2120,8 @@ class MainWindow : public QMainWindow {
   // The undo/redo actions, so their enabled state can follow the stack rather than being asserted.
   QAction* undoAction_ = nullptr;
   QAction* redoAction_ = nullptr;
+  QAction* selectAllAction_ = nullptr;
+  QAction* selectNoneAction_ = nullptr;
   QAction* reverbAction_ = nullptr;
   // The File menu's import/export items, held so `refreshEditActions` can re-evaluate them whenever the
   // song changes — an item that is enabled when it cannot work is worse than one that is disabled. QActions

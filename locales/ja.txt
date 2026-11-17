@@ -83,6 +83,13 @@ status.export.nothing = 書き出す編集がありません
 status.selected.none = 近くに音符がありません
 status.selected = トラック {track}、音符 {note}（キー {key}、ティック {tick}）
 status.selected.snapped = トラック {track}、音符 {note}（キー {key}、ティック {tick}）［スナップ］
+status.selectAll.track = トラック {track} の {count} 個の音符を選択しました（もう一度 Ctrl+A で全トラック）
+status.selectAll.track.one = トラック {track} の {count} 個の音符を選択しました（もう一度 Ctrl+A で全トラック）
+status.selectAll.song = 全トラックの {count} 個の音符を選択しました
+status.selectAll.song.one = 全トラックの {count} 個の音符を選択しました
+status.selectAll.none = 選択できる音符がありません
+status.selectNone.done = 選択を解除しました
+status.selectNone.empty = 選択されている音符がありません
 status.channel.selected = チャンネル {channel} を選択 - {count} チャンネル表示
 #. Japanese has no plural distinction, so the `.one` form is identical on purpose: the key exists so
 #. the English catalog can express the distinction without the code branching on count itself.
@@ -521,6 +528,8 @@ menu.edit.undo = 元に戻す
 menu.edit.redo = やり直す
 menu.edit.insert = ノートを挿入
 menu.edit.delete = ノートを削除
+menu.edit.selectAll = すべて選択
+menu.edit.selectNone = 選択解除
 menu.edit.up = 半音上げる
 menu.edit.down = 半音下げる
 menu.edit.up.octave = 1オクターブ上げる

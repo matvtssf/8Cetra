@@ -196,6 +196,14 @@ class PianoRollView : public QAbstractScrollArea {
   [[nodiscard]] std::size_t selectedEventIndex() const { return selectedEventIndex_; }
   [[nodiscard]] bool isNoteSelected(int track, std::size_t eventIndex) const;
   [[nodiscard]] const std::set<std::pair<int, std::size_t>>& selectedNotes() const { return selectedNotes_; }
+  struct SelectAllResult {
+    bool selectedAllTracks = false;
+    int track = -1;
+    std::size_t count = 0;
+  };
+  // Selects all notes in the active track on first invocation, and all notes across every track
+  // when invoked again with the track already fully selected (or when no single track is chosen).
+  SelectAllResult selectAllNotes();
   void clearSelection();
 
   [[nodiscard]] std::int32_t playheadTick() const { return playheadTick_; }

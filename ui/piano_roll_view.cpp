@@ -574,6 +574,75 @@ void PianoRollView::clearSelection() {
   viewport()->update();
 }
 
+PianoRollView::SelectAllResult PianoRollView::selectAllNotes() {
+  SelectAllResult result;
+  if (seq_ == nullptr || seq_->tracks.empty()) return result;
+
+  auto collectTrack = [&](int t, std::vector<std::pair<int, std::size_t>>& out) {
+    if (t < 0 || t >= static_cast<int>(seq_->tracks.size())) return;
+    const auto& events = seq_->tracks[static_cast<std::size_t>(t)].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const auto& ev = events[i];
+      if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
+        out.emplace_back(t, i);
+      }
+    }
+  };
+
+  const int targetTrack =
+      (selectedTrack_ >= 0 && selectedTrack_ < static_cast<int>(seq_->tracks.size()))
+          ? selectedTrack_
+          : -1;
+
+  std::vector<std::pair<int, std::size_t>> trackNotes;
+  if (targetTrack >= 0) {
+    collectTrack(targetTrack, trackNotes);
+  }
+
+  bool allInTrackSelected = !trackNotes.empty();
+  for (const auto& item : trackNotes) {
+    if (selectedNotes_.count(item) == 0) {
+      allInTrackSelected = false;
+      break;
+    }
+  }
+
+  if (targetTrack >= 0 && !trackNotes.empty() && !allInTrackSelected) {
+    selectedNotes_.clear();
+    for (const auto& item : trackNotes) selectedNotes_.insert(item);
+    selectedEventTrack_ = trackNotes.front().first;
+    selectedEventIndex_ = trackNotes.front().second;
+    result.selectedAllTracks = false;
+    result.track = targetTrack;
+    result.count = selectedNotes_.size();
+  } else {
+    selectedNotes_.clear();
+    for (int t = 0; t < static_cast<int>(seq_->tracks.size()); ++t) {
+      std::vector<std::pair<int, std::size_t>> notes;
+      collectTrack(t, notes);
+      for (const auto& item : notes) selectedNotes_.insert(item);
+    }
+    if (!trackNotes.empty()) {
+      selectedEventTrack_ = trackNotes.front().first;
+      selectedEventIndex_ = trackNotes.front().second;
+    } else if (!selectedNotes_.empty()) {
+      selectedEventTrack_ = selectedNotes_.begin()->first;
+      selectedEventIndex_ = selectedNotes_.begin()->second;
+    } else {
+      selectedEventTrack_ = -1;
+      selectedEventIndex_ = 0;
+    }
+    result.selectedAllTracks = true;
+    result.track = -1;
+    result.count = selectedNotes_.size();
+  }
+
+  invalidateStaticCache();
+  viewport()->update();
+  emit noteSelected(selectedEventTrack_, selectedEventIndex_);
+  return result;
+}
+
 bool PianoRollView::isNoteSelected(int track, std::size_t eventIndex) const {
   if (!selectedNotes_.empty()) {
     return selectedNotes_.count({track, eventIndex}) > 0;
