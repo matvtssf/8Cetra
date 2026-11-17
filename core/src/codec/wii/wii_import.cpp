@@ -580,6 +580,7 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   // uses the measured speed byte as a 0.1 Hz unit and its depth is carried in cents (a named approximation - the
   // Wii AX modulation law is unmeasured). A4 is the canonical pitch-wheel event; B5 the vibrato depth; AA/A3/A8
   // the pan/volume/expression lanes.
+  std::size_t fxSendPoints = 0;
   std::map<int, std::vector<const RseqCommand*>> commandsByTrack;
   for (const auto& command : rseq.commands) commandsByTrack[command.track].push_back(&command);
   for (auto& [trackId, commands] : commandsByTrack) {
@@ -609,6 +610,7 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
         case 0xD9:  // FX send A (BrawlLib's MML_FXSEND_A) - the AX reverb bus send
           track->controls.push_back({static_cast<std::int32_t>(command->tick), hub::HubLevelParam::ReverbSend,
                                      std::clamp(static_cast<double>(value) / 127.0, 0.0, 1.0), 0});
+          ++fxSendPoints;
           break;
         case 0xCB:  // Mod speed -> vibrato rate; the measured map names CB but not its unit, and the old
                     // "8 + 0.1*value" offset made every song at least 8 Hz (the user: "rates seem off").
@@ -649,6 +651,10 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     }
   }
 
+  if (fxSendPoints != 0) {
+    result.report.push_back(std::to_string(fxSendPoints) +
+                            " FX-send point(s) (0xD9) projected as per-track reverb sends");
+  }
   // THE RSSD SOUND SEND (2026-11-16, the user's "Wii Shop is far too wet / Mega Man 9 should have no reverb"):
   // NW4R carries the AUX send on each wave sound (`fxSendA`), not in the RSEQ, and our engine's no-source default
   // is dry. Project the MEAN non-zero FX-A send of the archive's sounds as each track's starting ReverbSend: a
