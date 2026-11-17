@@ -222,7 +222,7 @@ class SdspEngine {
     double panRight = 1.0;
     // THE TRACK'S AUX SEND (the JAS reverb register, 0..1). Only read when config_.weightedAuxSend is on
     // (the GameCube/Wii engine), so the S-DSP/N64 paths keep sending every voice at full weight.
-    double reverbSend = 1.0;
+    double reverbSend = 0.0;  // no source send = DRY (the AUX used to default to full, giving every Wii song reverb it never asked for)
     enum class Stage : std::uint8_t { Attack, Decay, Sustain, Release, Done } stage = Stage::Done;
     double attackSeconds = 0.001;
     // THE ATTACK SHAPE THE SOURCE STATES (docs/200 §200.12): the AKAO/PSX register's attack mode is either a linear
@@ -285,7 +285,7 @@ class SdspEngine {
     double pan = 0.0;
     double panLeft = 1.0;
     double panRight = 1.0;
-    double reverbSend = 1.0;  // the track's AUX send at the note's start
+    double reverbSend = 0.0;  // no source send = DRY (the AUX used to default to full, giving every Wii song reverb it never asked for)  // the track's AUX send at the note's start
     bool defaultInstrument = false;  // no program stated: the engine's own default sample was used (counted)
   };
   struct NoteOff {

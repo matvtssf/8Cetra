@@ -1897,3 +1897,19 @@ ONLY (uncommitted); any build now compiles it. Three changes:
 
 If another agent rewrites those two files, re-apply these three edits; the rest of the JAI work is committed
 (`f399623d` for the bank key/region offsets, `f39...` test green).
+
+### Reverb is source-driven now; no source send means DRY (2026-11-16)
+
+The user's "Mega Man 9's music shouldn't have any reverb - is it applying reverb by default?" was exactly right: the
+engine's track/note AUX send defaulted to **1.0**, so any song whose sequence states no reverb send fed the full
+clean-room room. The Wii import projects pan/volume/expression but **not** the reverb send, so every Wii song got it.
+
+Changed:
+- `sdsp_engine.h`: a track/note with no source send is **0.0 (dry)** instead of 1.0. Songs that state sends keep
+  them (GC JAS2 register 2, JAI set-perf type 2).
+- `gc_engine.h`: the clean-room room's wet return `auxRoomWetGain` 0.70 -> **0.30** (the "far too wet" report).
+
+Package `dist/8Cetra-090fb0f5-win64.zip`, SHA256
+`3E346FB9E0138A480271DB3A3F873DD459DDE38BF729187D8A3F8A14704A2B08` (includes the JAI sample fix f399623d and the
+AUX room defaults). Follow-up: project the Wii RSEQ/RSSD sends so Wii games that DO use reverb get their source
+amount instead of staying dry.

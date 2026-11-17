@@ -63,7 +63,7 @@ struct GcDspEngineConfig {
   double auxRoomPreDelayMs = 20.0;
   double auxRoomFeedback = 0.90;
   double auxRoomDamping = 0.25;
-  double auxRoomWetGain = 0.70;
+  double auxRoomWetGain = 0.30;  // the clean-room room's return; 0.70 was far too wet on Wii music (2026-11-16)
   // THE AUX EFFECT'S CHARACTER. The source states the SEND AMOUNT (register 2) but not the effect: the game picks
   // delay or reverb at runtime. The user's ear ("shop04 ... in the game it sounds like a delay honestly") is the
   // best evidence available, so the default stand-in is a two-tap DELAY; the room remains selectable.

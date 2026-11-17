@@ -573,3 +573,7 @@ preview and import into the sequencer (baachan: JAI v1 bank label, 6 canonical t
 50 BPM, GC DSP engine); the Zelda Collection stream row still loads; Twilight Princess' JAS2 catalogue (295 songs,
 1,357 notes) is unchanged. The build tree also carried other agents' uncommitted edits (their check-in rows were
 active), so a rebuild from a clean HEAD is advisable for a release.
+
+**Repackaged (2026-11-16, source-driven reverb):** `dist/8Cetra-090fb0f5-win64.zip` (SHA256
+`3E346FB9E0138A480271DB3A3F873DD459DDE38BF729187D8A3F8A14704A2B08`) - JAI sample fix (bank ids by header id),
+Wii/GC AUX room defaults, no-source-send = dry, room wet 0.30.
