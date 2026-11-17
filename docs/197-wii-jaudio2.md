@@ -577,3 +577,7 @@ active), so a rebuild from a clean HEAD is advisable for a release.
 **Repackaged (2026-11-16, source-driven reverb):** `dist/8Cetra-090fb0f5-win64.zip` (SHA256
 `3E346FB9E0138A480271DB3A3F873DD459DDE38BF729187D8A3F8A14704A2B08`) - JAI sample fix (bank ids by header id),
 Wii/GC AUX room defaults, no-source-send = dry, room wet 0.30.
+
+**Repackaged (2026-11-16, per-song reverb stand-in):** `dist/8Cetra-d1d0263c-win64.zip` (SHA256
+`58BB6B00197C2D6EBC16F18CEEF7F20F67E4C901608FEEDCC2230255B3D9FFED`) - the Wii Shop's SEQ_4 carries no source
+send, so an explicitly chosen room/delay now applies the 0.35 stand-in send; un-chosen songs stay dry (Mega Man 9).
