@@ -33,14 +33,15 @@ namespace akseq::ui {
 
 class CakewalkZoomWidget;
 
-enum class PianoRollTool { Pencil, Select, Move, Delete };
+enum class PianoRollTool { Pencil, Select, Move, Delete, Line };
 
 class ToolPopupWidget : public QWidget {
  public:
   using ToolCallback = std::function<void(PianoRollTool)>;
 
   ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
-                  PianoRollTool currentTool = PianoRollTool::Pencil, QWidget* parent = nullptr);
+                  PianoRollTool currentTool = PianoRollTool::Pencil, QWidget* parent = nullptr,
+                  bool includeLineTool = false);
   ToolPopupWidget(class PianoRollView* roll, const Theme& theme, QWidget* parent = nullptr);
 
  protected:
@@ -63,6 +64,7 @@ class PianoRollView : public QAbstractScrollArea {
   void setTool(PianoRollTool tool);
   [[nodiscard]] PianoRollTool currentTool() const { return currentTool_; }
   void showToolPopup(const QPoint& globalPos);
+  void setProgramLabels(const QStringList& labels);
 
   void setSequence(const akseq::codec::akao::Sequence* seq, const QString& title);
   void setTheme(const Theme& theme);
@@ -295,6 +297,12 @@ class PianoRollView : public QAbstractScrollArea {
   // The user's report, 2026-11-05: selecting several notes with the Select tool and dragging one moved
   // only the grabbed note (the press cleared the selection), so the gesture they expected did nothing.
   void noteSelectionMoveRequested(int deltaKey, std::int32_t deltaTicks);
+  // A committed length resize of a MULTI-SELECTION: every note in `selectedNotes()` changes duration by `deltaTicks`.
+  void noteSelectionLengthChanged(int deltaTicks);
+  // A committed start resize of a MULTI-SELECTION: every note in `selectedNotes()` shifts start by `deltaStartTicks`.
+  void noteSelectionStartResized(std::int32_t deltaStartTicks);
+  // A committed instrument change on middle-click over selected/highlighted note(s).
+  void noteInstrumentChangeRequested(int program);
   // A committed resize of the START of the note
   void noteStartResized(int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration);
   // Note duplication (Ctrl-drag)
@@ -506,6 +514,10 @@ class PianoRollView : public QAbstractScrollArea {
   PianoRollTool currentTool_ = PianoRollTool::Pencil;
 
   void updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers);
+  [[nodiscard]] bool isSlurActiveAt(int track, std::int32_t tick) const;
+  [[nodiscard]] bool isSlurActiveInSpan(int track, std::int32_t startTick, std::int32_t endTick) const;
+  void showInstrumentPopup(const QPoint& globalPos, int currentProgram);
+  QStringList programLabels_;
   // The sequence's own meter and ppqn, so a snap step falls back to something real when the sequence
   // declares no meter at all.
   int meterTicksPerBeat_ = 0;

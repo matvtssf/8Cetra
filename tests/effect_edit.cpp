@@ -17,6 +17,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/slur_spans.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -368,6 +369,70 @@ int main() {
     check(rackInUse(adsr, 0, EffectKind::Adsr), "an ADSR command makes the ADSR tab in use");
     check(akseq::edit::effectEventOffsets(adsr, 0, EffectKind::Adsr).size() == 1,
           "and the delete table knows that command - it used to look for 0xDD-0xE0 and miss every one");
+  }
+
+  // --- REPLACE & TEMPO 0xE8 & SLUR SPANS (2026-11-16 note-fx-ui additions) -----------------------------
+  {
+    Sequence seq = song();
+    seq.tracks[0].events.push_back(noteEvent(0, 24, 0x10));
+    seq.tracks[0].events.push_back(control(0xA3, 0, 0x11, 1, 90, 0, "Volume"));
+    seq.tracks[0].events.push_back(noteEvent(24, 24, 0x13));
+    seq.tracks[0].endTick = 48;
+
+    std::vector<Shift> shifts;
+    const std::vector<std::uint8_t> exprBytes = {88};
+    auto toExpr = akseq::edit::replaceControlEventBytes(seq, 0, 0x11, 0xA8, exprBytes, "Expression",
+                                                        &shifts);
+    check(toExpr.ok(), "replaceControlEventBytes converts Volume 0xA3 -> Expression 0xA8");
+    check(shifts.empty(), "same-width replacement produces no byte shifts");
+    check(seq.tracks[0].events[1].opcode == 0xA8 && seq.tracks[0].events[1].raw[0] == 88,
+          "replaced event carries new opcode and operand");
+
+    const std::vector<std::uint8_t> rampBytes = {24, 64};
+    auto toRamp = akseq::edit::replaceControlEventBytes(seq, 0, 0x11, 0xA9, rampBytes, "ExpressionFade",
+                                                        &shifts);
+    check(toRamp.ok(), "replaceControlEventBytes converts Expression 0xA8 -> ExpressionFade 0xA9");
+    check(shifts.size() == 1 && shifts[0].delta == 1, "widening replacement reports +1 shift");
+    check(seq.tracks[0].events[2].offset == 0x14, "later event offset shifted by +1");
+    check(seq.tracks[0].events[1].raw[0] == 24 && seq.tracks[0].events[1].raw[1] == 64,
+          "2-byte ramp stores length and target");
+  }
+  {
+    Sequence seq = withControl();
+    std::vector<Shift> shifts;
+    const std::uint16_t period = akseq::edit::periodForBpm(140.0, 48);
+    const std::vector<std::uint8_t> tempoBytes = {static_cast<std::uint8_t>(period & 0xFFu),
+                                                  static_cast<std::uint8_t>(period >> 8)};
+    auto ins = akseq::edit::insertControlEventBytes(seq, 0, 1, 0xE8, tempoBytes, "Tempo", &shifts);
+    check(ins.ok(), "insertControlEventBytes inserts 0xE8 Tempo");
+    check(seq.tracks[0].events[1].category == Category::Tempo, "0xE8 event carries Category::Tempo");
+    const std::uint32_t tempoOff = seq.tracks[0].events[1].offset;
+
+    const std::uint16_t period2 = akseq::edit::periodForBpm(160.0, 48);
+    auto op0 = akseq::edit::setControlEventOperand(seq, 0, tempoOff, 0, period2 & 0xFFu);
+    auto op1 = akseq::edit::setControlEventOperand(seq, 0, tempoOff, 1, (period2 >> 8) & 0xFFu);
+    check(op0.ok() && op1.ok(), "setControlEventOperand updates both 0xE8 period bytes");
+
+    auto moved = akseq::edit::moveControlEventToTick(seq, 0, tempoOff, 24);
+    check(moved.ok() && moved.value.tickAfter == 24, "moveControlEventToTick moves Tempo 0xE8 to tick 24");
+
+    auto del = akseq::edit::deleteControlEvent(seq, 0, moved.value.offsetAfter, &shifts);
+    check(del.ok() && del.value.deleted, "deleteControlEvent deletes Tempo 0xE8");
+  }
+  {
+    Sequence seq = song();
+    seq.tracks[0].events.push_back(control(0xCC, 0, 0x10, 0, 0, 0, "SlurOn"));
+    seq.tracks[0].events.push_back(noteEvent(0, 24, 0x11));
+    seq.tracks[0].events.push_back(noteEvent(24, 24, 0x12));
+    seq.tracks[0].events.push_back(control(0xCD, 48, 0x13, 0, 0, 0, "SlurOff"));
+    seq.tracks[0].endTick = 48;
+    const auto spans = akseq::edit::slurSpans(seq);
+    check(spans.size() == 1 && spans[0].fromTick == 0 && spans[0].toTick == 24,
+          "slurSpans extracts [0 -> 24] inside 0xCC..0xCD");
+
+    Sequence lufia = seq;
+    lufia.driver = akseq::codec::akao::SourceDriver::LufiaSnes;
+    check(akseq::edit::slurSpans(lufia).empty(), "LufiaSnes excludes 0xCC..0xCD slur spans");
   }
 
   std::printf("checks: %d passed, %d failed\n", g_checks, g_failures);

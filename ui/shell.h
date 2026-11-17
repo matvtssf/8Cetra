@@ -1138,6 +1138,9 @@ class MainWindow : public QMainWindow {
   // the UNROLLED timeline while the model's ticks are not. A dry run on a copy runs first, so a refusal
   // leaves the song untouched - a half-applied group move would be worse than no move at all.
   void moveSelectedNotes(int deltaKey, std::int32_t deltaTicks);
+  void resizeSelectedNotesLength(int deltaTicks);
+  void resizeSelectedNotesStart(std::int32_t deltaStartTicks);
+  void changeSelectedNotesInstrument(int program);
   [[nodiscard]] std::size_t resolveModelEventIndex(int track, std::size_t rollEventIndex) const;
   struct TrackAuditionState {
     int program = 0;

@@ -1521,9 +1521,16 @@ Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::
   inserted.opcode = opcode;
   inserted.operandBytes = static_cast<std::uint8_t>(operands.size());
   for (std::size_t i = 0; i < operands.size(); ++i) inserted.raw[i] = operands[i];
-  inserted.category = Category::Control;
+  inserted.category = (opcode == 0xE8) ? Category::Tempo : Category::Control;
   inserted.mnemonic = mnemonic != nullptr ? mnemonic : "Control";
-  inserted.operand = operands.empty() ? 0 : operands[0];
+  if (operands.size() == 2) {
+    const std::uint16_t v = static_cast<std::uint16_t>(operands[0] | (operands[1] << 8));
+    inserted.operand = v;
+    inserted.signedOperand = static_cast<std::int16_t>(v);
+  } else {
+    inserted.operand = operands.empty() ? 0 : operands[0];
+    inserted.signedOperand = operands.empty() ? 0 : static_cast<std::int8_t>(operands[0]);
+  }
   // A control event carries no timing, so it takes the tick of whatever it precedes.
   inserted.tick = eventIndex < events.size() ? events[eventIndex].tick
                                              : (events.empty() ? 0 : events.back().tick);
@@ -1675,7 +1682,7 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   if (index == static_cast<std::size_t>(-1)) {
     return controlEditError(Code::UnsupportedValue, "moveControlEvent: no event at that offset");
   }
-  if (t.events[index].category != Category::Control) {
+  if (t.events[index].category != Category::Control && t.events[index].category != Category::Tempo) {
     return controlEditError(Code::UnsupportedValue,
                             "moveControlEvent: only a control event can be moved this way");
   }
@@ -1784,7 +1791,7 @@ Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, st
     return controlEditError(Code::UnsupportedValue, "deleteControlEvent: no event at that offset");
   }
   const Event& victim = t.events[index];
-  if (victim.category != Category::Control) {
+  if (victim.category != Category::Control && victim.category != Category::Tempo) {
     return controlEditError(Code::UnsupportedValue,
                             "deleteControlEvent: only a control event can be removed this way");
   }
@@ -1834,7 +1841,7 @@ Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track
     return controlEditError(Code::UnsupportedValue, "setControlEventOperand: no event at that offset");
   }
   Event& e = t.events[index];
-  if (e.category != Category::Control) {
+  if (e.category != Category::Control && e.category != Category::Tempo) {
     return controlEditError(Code::UnsupportedValue,
                             "setControlEventOperand: only a control event has an operand to set");
   }
@@ -1856,6 +1863,73 @@ Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track
   edit.tickAfter = e.tick;
   edit.requestedTick = e.tick;
   edit.bytes = 1 + e.operandBytes;
+  return Result<ControlEventEdit>{edit, Error{}};
+}
+
+Result<ControlEventEdit> replaceControlEventBytes(Sequence& seq, std::size_t track, std::uint32_t offset,
+                                                  std::uint8_t newOpcode,
+                                                  std::span<const std::uint8_t> newOperands,
+                                                  const char* mnemonic, std::vector<Shift>* shifts) {
+  if (const auto refused = akaoByteEditRefusal(seq, "replaceControlEventBytes")) {
+    return controlEditError(refused->code, refused->detail);
+  }
+  if (track >= seq.tracks.size()) {
+    return controlEditError(Code::TrackOutOfRange, "replaceControlEventBytes: no such track");
+  }
+  if (newOperands.size() > 3) {
+    return controlEditError(Code::UnsupportedValue,
+                            "replaceControlEventBytes: an AKAO event carries at most three operand bytes");
+  }
+  Track& t = seq.tracks[track];
+  const std::size_t index = indexOfOffset(t, offset);
+  if (index == static_cast<std::size_t>(-1)) {
+    return controlEditError(Code::UnsupportedValue, "replaceControlEventBytes: no event at that offset");
+  }
+  Event& e = t.events[index];
+  if (e.category != Category::Control && e.category != Category::Tempo) {
+    return controlEditError(Code::UnsupportedValue,
+                            "replaceControlEventBytes: only a control or tempo event can be replaced this way");
+  }
+  const int oldWidth = 1 + e.operandBytes;
+  const int newWidth = 1 + static_cast<int>(newOperands.size());
+  const int delta = newWidth - oldWidth;
+  if (delta < 0) {
+    const std::uint32_t removedStart = offset + static_cast<std::uint32_t>(newWidth);
+    const std::uint32_t removedEnd = offset + static_cast<std::uint32_t>(oldWidth);
+    for (const Track& other : seq.tracks) {
+      for (const Event& ev : other.events) {
+        if (ev.category != Category::Loop && ev.category != Category::Jump) continue;
+        if (ev.target >= removedStart && ev.target < removedEnd) {
+          return controlEditError(Code::UnsupportedValue,
+                                  "replaceControlEventBytes: an event branches into the bytes being removed");
+        }
+      }
+    }
+  }
+  if (delta != 0) {
+    const std::uint32_t shiftAt = offset + static_cast<std::uint32_t>(oldWidth);
+    if (!shiftFrom(seq, shiftAt, delta)) {
+      return controlEditError(Code::CorruptHeader, "replaceControlEventBytes: size out of range");
+    }
+    if (shifts != nullptr) shifts->push_back(Shift{shiftAt, delta});
+  }
+  Event& targetEv = t.events[index];
+  targetEv.opcode = newOpcode;
+  targetEv.operandBytes = static_cast<std::uint8_t>(newOperands.size());
+  targetEv.raw.fill(0);
+  for (std::size_t i = 0; i < newOperands.size(); ++i) targetEv.raw[i] = newOperands[i];
+  targetEv.category = (newOpcode == 0xE8) ? Category::Tempo : Category::Control;
+  if (mnemonic != nullptr) targetEv.mnemonic = mnemonic;
+  refreshOperandConvenience(targetEv);
+
+  ControlEventEdit edit;
+  edit.track = track;
+  edit.offset = offset;
+  edit.offsetAfter = offset;
+  edit.tickBefore = targetEv.tick;
+  edit.tickAfter = targetEv.tick;
+  edit.requestedTick = targetEv.tick;
+  edit.bytes = newWidth;
   return Result<ControlEventEdit>{edit, Error{}};
 }
 

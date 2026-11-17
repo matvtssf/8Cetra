@@ -76,7 +76,16 @@ struct RackNodeEdit {
     Move,        // move the event to `targetTick` (the shell snaps to a legal note boundary)
     Delete,      // delete the event(s)
     SetOperand,  // write `value` into operand `operand` of the event at offsets[0]
-    Insert       // insert a new event at `targetTick`
+    SetOperands, // write `operands` into the event at offsets[0]
+    Insert,      // insert a new event at `targetTick`
+    BatchInsert, // insert multiple events in one undo step (free-draw / line tool)
+    Replace      // replace the event at `offsets[0]` with `opcode`/`operands`/`mnemonic`
+  };
+  struct BatchPoint {
+    std::int32_t targetTick = 0;
+    std::uint8_t opcode = 0;
+    std::vector<std::uint8_t> operands;
+    std::string mnemonic;
   };
   Action action = Action::Move;
   int track = -1;
@@ -87,6 +96,19 @@ struct RackNodeEdit {
   std::uint8_t opcode = 0;
   std::vector<std::uint8_t> operands;
   std::string mnemonic;
+  std::vector<BatchPoint> batch;
+};
+
+struct RackLoopRegion {
+  std::size_t track = 0;
+  std::int32_t modelStartTick = 0;
+  std::int32_t modelEndTick = 0;
+  std::int32_t displayStartTick = 0;
+  std::int32_t displayEndTick = 0;
+  int count = 0;
+  bool uncounted = false;
+  int depth = 0;
+  std::vector<std::pair<std::int32_t, std::int32_t>> passes;
 };
 
 using RackNodeEditHandler = std::function<bool(const RackNodeEdit&)>;
@@ -302,6 +324,20 @@ class EffectRackView : public QWidget {
   [[nodiscard]] bool requestDeleteEffectTabForCheck(int tabIndex);
   void openEffectDirect(akseq::edit::EffectKind kind);
   void setReverbTypeRequested(int type);
+  void setN64ReverbPreset(int preset);
+  void setN64ReverbPresetRequested(int preset);
+  void setSnesEchoRequested(const akseq::codec::akao::SnesEchoState& echo);
+  void setLoopRegions(std::vector<RackLoopRegion> regions);
+  void requestRegionRepeat(std::size_t track, std::int32_t modelStartTick,
+                           std::int32_t modelEndTick, int nextCount);
+  void requestRegionMove(std::size_t track, std::int32_t modelStartTick,
+                         std::int32_t modelEndTick, std::int32_t newStartTick);
+  [[nodiscard]] int n64ReverbPreset() const noexcept { return n64ReverbPreset_; }
+  [[nodiscard]] const akseq::ui::SnapGrid& snapGrid() const noexcept { return snapGrid_; }
+  [[nodiscard]] int snapTicksPerBeat() const noexcept { return snapTicksPerBeat_; }
+  [[nodiscard]] int snapBeatsPerMeasure() const noexcept { return snapBeatsPerMeasure_; }
+  [[nodiscard]] double snapBpm() const noexcept { return snapBpm_; }
+  [[nodiscard]] double pixelsPerTick() const noexcept { return pixelsPerTick_; }
 
  protected:
   void resizeEvent(QResizeEvent* event) override;
@@ -312,6 +348,12 @@ class EffectRackView : public QWidget {
   void effectAddRequested(akseq::edit::EffectKind kind);
   void effectDeleteRequested(akseq::edit::EffectKind kind);
   void reverbTypeChanged(int type);
+  void n64ReverbPresetChanged(int preset);
+  void snesEchoChanged(const akseq::codec::akao::SnesEchoState& echo);
+  void regionRepeatRequested(std::size_t track, std::int32_t modelStartTick,
+                             std::int32_t modelEndTick, int nextCount);
+  void regionMoveRequested(std::size_t track, std::int32_t modelStartTick,
+                           std::int32_t modelEndTick, std::int32_t newStartTick);
 
  private:
   void updateScrollBars();
@@ -395,6 +437,8 @@ class EffectRackView : public QWidget {
   QToolButton* addTabBtn_ = nullptr;
   bool snapToNote_ = false;
   int gridSnapTicks_ = 0;
+  int n64ReverbPreset_ = -1;
+  std::vector<RackLoopRegion> loopRegions_;
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
   double lastPaintMs_ = 0.0;

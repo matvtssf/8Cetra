@@ -2712,6 +2712,38 @@ void MainWindow::buildUi() {
     seq_.reverbType = type;
     applyModelChange("Change Reverb Preset");
   });
+  connect(rack_, &EffectRackView::n64ReverbPresetChanged, this, [this](int preset) {
+    if (!hasSong()) return;
+    const bool wasPlaying = playback_.isPlaying();
+    const std::int32_t resumeTick = playback_.displayTick();
+    const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                        : std::shared_ptr<const akseq::play::AkaoBank>();
+    if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+      playback_.setHubOverrideForNextLoad(sessionHubScore_);
+    }
+    std::string ignored;
+    playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                   playback_.n64ReverbSystem(), preset, playback_.n64NativeBank(),
+                   playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
+    applyMixer();
+    applyMuteSolo();
+    playback_.setReverbBypassed(reverbBypassed_);
+    playback_.setReverbSoloed(reverbSoloed_);
+    if (resumeTick > 0) playback_.holdAtTick(resumeTick);
+    if (wasPlaying) playback_.play();
+    rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
+  });
+  connect(rack_, &EffectRackView::snesEchoChanged, this,
+          [this](const akseq::codec::akao::SnesEchoState& echo) {
+            if (!hasSong()) return;
+            seq_.snesEcho = echo;
+            seq_.snesEcho.present = true;
+            applyModelChange("Change Echo Settings");
+          });
+  connect(rack_, &EffectRackView::regionRepeatRequested, this,
+          &MainWindow::onRegionRepeatRequested);
+  connect(rack_, &EffectRackView::regionMoveRequested, this,
+          &MainWindow::onRegionMoveRequested);
   // THE MARKERS-TAB LOOP POLICY (docs/175 WP-H): the box writes the Player's "follow the imported song's own
   // loop jumps" switch LIVE (the Player recomputes `loopEnabled_`, so the song keeps playing and simply starts
   // or stops wrapping at the game's loop end -- no restart, like the transport's own loop toggle).
@@ -2947,6 +2979,12 @@ void MainWindow::buildUi() {
               moveSelectedNotes(deltaKey, deltaTicks);
             }
           });
+  connect(roll_, &PianoRollView::noteSelectionLengthChanged, this,
+          [this](int deltaTicks) { resizeSelectedNotesLength(deltaTicks); });
+  connect(roll_, &PianoRollView::noteSelectionStartResized, this,
+          [this](std::int32_t deltaStartTicks) { resizeSelectedNotesStart(deltaStartTicks); });
+  connect(roll_, &PianoRollView::noteInstrumentChangeRequested, this,
+          [this](int program) { changeSelectedNotesInstrument(program); });
   connect(roll_, &PianoRollView::noteStartResized, this,
           [this](int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
@@ -6238,7 +6276,8 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
     statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", detail.toStdString()}}));
     return false;
   };
-  if (edit.offsets.empty() && edit.action != RackNodeEdit::Action::Insert) {
+  if (edit.offsets.empty() && edit.action != RackNodeEdit::Action::Insert &&
+      edit.action != RackNodeEdit::Action::BatchInsert) {
     return refuse(QStringLiteral("no node"));
   }
   if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
@@ -6294,6 +6333,32 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       labelKey = "undo.label.rackValue";
       break;
     }
+    case RackNodeEdit::Action::SetOperands: {
+      if (edit.operands.empty()) break;
+      bool allOk = true;
+      for (std::size_t opIdx = 0; opIdx < edit.operands.size() && opIdx < 4; ++opIdx) {
+        auto result = akseq::edit::setControlEventOperand(seq_, track, edit.offsets.front(),
+                                                          static_cast<int>(opIdx), edit.operands[opIdx]);
+        if (!result.ok()) {
+          allOk = false;
+          break;
+        }
+      }
+      ok = allOk;
+      labelKey = "undo.label.rackValue";
+      break;
+    }
+    case RackNodeEdit::Action::Replace: {
+      auto result = akseq::edit::replaceControlEventBytes(
+          seq_, track, edit.offsets.front(), edit.opcode, edit.operands,
+          edit.mnemonic.empty() ? nullptr : edit.mnemonic.c_str(), &shifts);
+      ok = result.ok();
+      if (ok && rack_ != nullptr) {
+        rack_->noteMovedEvent(result.value.offset, result.value.offsetAfter);
+      }
+      labelKey = "undo.label.rackValue";
+      break;
+    }
     case RackNodeEdit::Action::Insert: {
       const auto& events = seq_.tracks[track].events;
       std::size_t insertIndex = events.size();
@@ -6306,6 +6371,25 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       auto result = akseq::edit::insertControlEventBytes(
           seq_, track, insertIndex, edit.opcode, edit.operands, edit.mnemonic.c_str(), &shifts);
       ok = result.ok();
+      labelKey = "undo.label.rackInsert";
+      break;
+    }
+    case RackNodeEdit::Action::BatchInsert: {
+      std::size_t inserted = 0;
+      for (const auto& bp : edit.batch) {
+        const auto& events = seq_.tracks[track].events;
+        std::size_t insertIndex = events.size();
+        for (std::size_t i = 0; i < events.size(); ++i) {
+          if (events[i].tick >= bp.targetTick) {
+            insertIndex = i;
+            break;
+          }
+        }
+        auto result = akseq::edit::insertControlEventBytes(
+            seq_, track, insertIndex, bp.opcode, bp.operands, bp.mnemonic.c_str(), &shifts);
+        if (result.ok()) ++inserted;
+      }
+      ok = inserted > 0;
       labelKey = "undo.label.rackInsert";
       break;
     }
@@ -11586,6 +11670,327 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
                                        {"detail", outcome.firstRefusal}}),
         6000);
   }
+}
+
+void MainWindow::resizeSelectedNotesLength(int deltaTicks) {
+  if (roll_ == nullptr || deltaTicks == 0) return;
+  const auto& selection = roll_->selectedNotes();
+  if (selection.empty()) return;
+
+  std::vector<std::pair<int, std::size_t>> targets;
+  std::set<std::pair<int, std::size_t>> seen;
+  for (const auto& item : selection) {
+    const int track = item.first;
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) continue;
+    const std::size_t idx = resolveModelEventIndex(track, item.second);
+    if (idx == static_cast<std::size_t>(-1) || idx >= seq_.tracks[track].events.size()) continue;
+    if (seq_.tracks[track].events[idx].category != akseq::codec::akao::Category::Note) continue;
+    if (seen.insert({track, idx}).second) targets.emplace_back(track, idx);
+  }
+  if (targets.empty()) return;
+  std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second > b.second;
+  });
+
+  if (isSourceByteDocument()) {
+    std::size_t changed = 0;
+    for (const auto& [track, idx] : targets) {
+      const int oldDur = std::max(1, seq_.tracks[track].events[idx].duration);
+      const int wanted = std::max(1, oldDur + deltaTicks);
+      if (akseq::edit::setSourceNoteDuration(seq_, static_cast<std::size_t>(track), idx, wanted).ok()) {
+        ++changed;
+      }
+    }
+    if (changed > 0) {
+      applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(changed)}})
+                           .toStdString()
+                           .c_str());
+    }
+    return;
+  }
+
+  const auto table = akseq::edit::deltaTimeTable();
+  for (const auto& [track, idx] : targets) {
+    auto& trk = seq_.tracks[track];
+    const int oldDur = std::max(1, trk.events[idx].duration);
+    const int ticks = std::max(1, oldDur + deltaTicks);
+    trk.events[idx].duration = ticks;
+    trk.events[idx].deltaTime = ticks;
+    int bestIdx = 0;
+    int bestErr = 1 << 30;
+    for (std::size_t d = 0; d < table.size(); ++d) {
+      const int err = std::abs(static_cast<int>(table[d]) - ticks);
+      if (err < bestErr) {
+        bestErr = err;
+        bestIdx = static_cast<int>(d);
+      }
+    }
+    const int pitchClass = trk.events[idx].key >= 0 ? (trk.events[idx].key % 12) : 0;
+    trk.events[idx].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+    checkSlurTrimmed(track, idx, ticks);
+  }
+  applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(targets.size())}})
+                       .toStdString()
+                       .c_str());
+}
+
+void MainWindow::resizeSelectedNotesStart(std::int32_t deltaStartTicks) {
+  if (roll_ == nullptr || deltaStartTicks == 0) return;
+  const auto& selection = roll_->selectedNotes();
+  if (selection.empty()) return;
+
+  std::vector<std::pair<int, std::size_t>> targets;
+  std::set<std::pair<int, std::size_t>> seen;
+  for (const auto& item : selection) {
+    const int track = item.first;
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) continue;
+    const std::size_t idx = resolveModelEventIndex(track, item.second);
+    if (idx == static_cast<std::size_t>(-1) || idx >= seq_.tracks[track].events.size()) continue;
+    if (seq_.tracks[track].events[idx].category != akseq::codec::akao::Category::Note) continue;
+    if (seen.insert({track, idx}).second) targets.emplace_back(track, idx);
+  }
+  if (targets.empty()) return;
+  std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second > b.second;
+  });
+
+  if (isSourceByteDocument()) {
+    std::size_t changed = 0;
+    for (const auto& [track, idx] : targets) {
+      const auto& note = seq_.tracks[track].events[idx];
+      const std::int32_t end = note.tick + std::max<std::int32_t>(1, note.deltaTime);
+      const std::int32_t newStart = std::clamp<std::int32_t>(note.tick + deltaStartTicks, 0, end - 1);
+      auto move = akseq::edit::moveSourceNote(seq_, static_cast<std::size_t>(track), idx, newStart);
+      if (move.ok()) {
+        const std::int32_t dur = std::max<std::int32_t>(1, end - seq_.tracks[track].events[move.eventIndex].tick);
+        (void)akseq::edit::setSourceNoteDuration(seq_, static_cast<std::size_t>(track), move.eventIndex, dur);
+        ++changed;
+      }
+    }
+    if (changed > 0) {
+      applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(changed)}})
+                           .toStdString()
+                           .c_str());
+    }
+    return;
+  }
+
+  const auto table = akseq::edit::deltaTimeTable();
+  std::set<int> touchedTracks;
+  for (const auto& [track, idx] : targets) {
+    auto& trk = seq_.tracks[track];
+    const std::int32_t oldStart = trk.events[idx].tick;
+    const int oldDur = std::max(1, trk.events[idx].duration);
+    const std::int32_t newStart = std::max<std::int32_t>(0, oldStart + deltaStartTicks);
+    const int newDur = std::max(1, static_cast<int>(oldStart + oldDur - newStart));
+    trk.events[idx].tick = newStart;
+    trk.events[idx].duration = newDur;
+    trk.events[idx].deltaTime = newDur;
+    int bestIdx = 0;
+    int bestErr = 1 << 30;
+    for (std::size_t d = 0; d < table.size(); ++d) {
+      const int err = std::abs(static_cast<int>(table[d]) - newDur);
+      if (err < bestErr) {
+        bestErr = err;
+        bestIdx = static_cast<int>(d);
+      }
+    }
+    const int pitchClass = trk.events[idx].key >= 0 ? (trk.events[idx].key % 12) : 0;
+    trk.events[idx].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+    touchedTracks.insert(track);
+  }
+  for (const int track : touchedTracks) {
+    auto& trk = seq_.tracks[track];
+    std::stable_sort(trk.events.begin(), trk.events.end(),
+                     [](const auto& a, const auto& b) {
+                       if (a.tick != b.tick) return a.tick < b.tick;
+                       const bool aNote = (a.category == akseq::codec::akao::Category::Note);
+                       const bool bNote = (b.category == akseq::codec::akao::Category::Note);
+                       if (aNote != bNote) return !aNote;
+                       return false;
+                     });
+  }
+  applyModelChange(uiText("undo.label.resizeSelection", {{"notes", std::to_string(targets.size())}})
+                       .toStdString()
+                       .c_str());
+}
+
+void MainWindow::changeSelectedNotesInstrument(int program) {
+  if (!hasSong() || program < 0 || program > 127) return;
+  std::map<int, std::set<std::size_t>> byTrack;
+  if (roll_ != nullptr && !roll_->selectedNotes().empty()) {
+    for (const auto& item : roll_->selectedNotes()) {
+      const int track = item.first;
+      if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) continue;
+      const std::size_t idx = resolveModelEventIndex(track, item.second);
+      if (idx == static_cast<std::size_t>(-1) || idx >= seq_.tracks[track].events.size()) continue;
+      if (seq_.tracks[track].events[idx].category == akseq::codec::akao::Category::Note) {
+        byTrack[track].insert(idx);
+      }
+    }
+  } else if (selectedEditTrack_ >= 0 && selectedEditTrack_ < static_cast<int>(seq_.tracks.size())) {
+    const std::size_t idx = resolveModelEventIndex(selectedEditTrack_, selectedEditIndex_);
+    if (idx != static_cast<std::size_t>(-1) && idx < seq_.tracks[selectedEditTrack_].events.size()) {
+      byTrack[selectedEditTrack_].insert(idx);
+    }
+  }
+  if (byTrack.empty()) return;
+
+  const auto isProgChange = [](const akseq::codec::akao::Event& e) {
+    if (e.category != akseq::codec::akao::Category::Control) return false;
+    if (e.opcode == 0xA1 || e.opcode == 0xF2) return true;
+    return e.mnemonic != nullptr &&
+           (std::string_view(e.mnemonic) == "ProgramChange" || std::string_view(e.mnemonic) == "prog");
+  };
+
+  std::vector<akseq::edit::Shift> shifts;
+  const bool imageBackedAkao = (seq_.driver == akseq::codec::akao::SourceDriver::Akao && seq_.length > 0);
+  const std::uint8_t progByte = static_cast<std::uint8_t>(program);
+
+  std::uint8_t progOpcode = 0xA1;
+  const char* progMnemonic = "ProgramChange";
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao &&
+      seq_.driver != akseq::codec::akao::SourceDriver::Nes) {
+    for (const auto& t : seq_.tracks) {
+      for (const auto& ev : t.events) {
+        if (isProgChange(ev)) {
+          progOpcode = ev.opcode;
+          progMnemonic = ev.mnemonic;
+          break;
+        }
+      }
+      if (progOpcode != 0xA1) break;
+    }
+  }
+
+  for (const auto& [track, selectedIndices] : byTrack) {
+    auto& events = seq_.tracks[static_cast<std::size_t>(track)].events;
+    // Build contiguous runs of selected notes (not interrupted by an unselected Note event).
+    std::vector<std::pair<std::size_t, std::size_t>> runs;
+    for (const std::size_t idx : selectedIndices) {
+      if (runs.empty()) {
+        runs.emplace_back(idx, idx);
+      } else {
+        bool hasUnselectedNoteBetween = false;
+        for (std::size_t k = runs.back().second + 1; k < idx; ++k) {
+          if (events[k].category == akseq::codec::akao::Category::Note) {
+            hasUnselectedNoteBetween = true;
+            break;
+          }
+        }
+        if (hasUnselectedNoteBetween) {
+          runs.emplace_back(idx, idx);
+        } else {
+          runs.back().second = idx;
+        }
+      }
+    }
+
+    // Snapshot the program in force after each run before mutating the track.
+    std::vector<int> restoreAfterRun(runs.size(), -1);
+    for (std::size_t r = 0; r < runs.size(); ++r) {
+      const std::size_t runEnd = runs[r].second;
+      int activeProg = 0;
+      for (std::size_t k = 0; k <= runEnd && k < events.size(); ++k) {
+        if (isProgChange(events[k])) activeProg = events[k].raw[0] & 0x7F;
+      }
+      bool hasLaterNote = false;
+      bool hasProgBeforeLaterNote = false;
+      for (std::size_t k = runEnd + 1; k < events.size(); ++k) {
+        if (isProgChange(events[k])) {
+          hasProgBeforeLaterNote = true;
+          break;
+        }
+        if (events[k].category == akseq::codec::akao::Category::Note) {
+          hasLaterNote = true;
+          break;
+        }
+      }
+      if (hasLaterNote && !hasProgBeforeLaterNote && activeProg != program) {
+        restoreAfterRun[r] = activeProg;
+      }
+    }
+
+    // Apply from highest run index to lowest so earlier event indices remain valid.
+    for (std::size_t r = runs.size(); r-- > 0;) {
+      const std::size_t runStart = runs[r].first;
+      const std::size_t runEnd = runs[r].second;
+      const int restoreProg = restoreAfterRun[r];
+
+      if (restoreProg >= 0) {
+        std::size_t nextNoteIdx = events.size();
+        for (std::size_t k = runEnd + 1; k < events.size(); ++k) {
+          if (events[k].category == akseq::codec::akao::Category::Note) {
+            nextNoteIdx = k;
+            break;
+          }
+        }
+        if (nextNoteIdx < events.size()) {
+          const std::uint8_t restByte = static_cast<std::uint8_t>(restoreProg & 0x7F);
+          if (imageBackedAkao) {
+            const std::uint8_t ops[1] = {restByte};
+            (void)akseq::edit::insertControlEventBytes(
+                seq_, static_cast<std::size_t>(track), nextNoteIdx, 0xA1, ops, "ProgramChange", &shifts);
+          } else {
+            akseq::codec::akao::Event ev;
+            ev.opcode = progOpcode;
+            ev.operandBytes = 1;
+            ev.raw[0] = restByte;
+            ev.operand = restByte;
+            ev.signedOperand = static_cast<std::int8_t>(restByte);
+            ev.category = akseq::codec::akao::Category::Control;
+            ev.mnemonic = progMnemonic;
+            ev.tick = events[nextNoteIdx].tick;
+            events.insert(events.begin() + static_cast<std::ptrdiff_t>(nextNoteIdx), ev);
+          }
+        }
+      }
+
+      // Check if a ProgramChange sits immediately before runStart at the same tick.
+      std::size_t existingProgIdx = static_cast<std::size_t>(-1);
+      const std::int32_t startTick = events[runStart].tick;
+      for (std::size_t k = runStart; k > 0; --k) {
+        const auto& ev = events[k - 1];
+        if (ev.tick != startTick || ev.category == akseq::codec::akao::Category::Note) break;
+        if (isProgChange(ev)) {
+          existingProgIdx = k - 1;
+          break;
+        }
+      }
+
+      if (existingProgIdx != static_cast<std::size_t>(-1)) {
+        if (imageBackedAkao) {
+          (void)akseq::edit::setControlEventOperand(
+              seq_, static_cast<std::size_t>(track), events[existingProgIdx].offset, 0, progByte);
+        } else {
+          events[existingProgIdx].raw[0] = progByte;
+          events[existingProgIdx].operand = progByte;
+          events[existingProgIdx].signedOperand = static_cast<std::int8_t>(progByte);
+        }
+      } else {
+        if (imageBackedAkao) {
+          const std::uint8_t ops[1] = {progByte};
+          (void)akseq::edit::insertControlEventBytes(
+              seq_, static_cast<std::size_t>(track), runStart, 0xA1, ops, "ProgramChange", &shifts);
+        } else {
+          akseq::codec::akao::Event ev;
+          ev.opcode = progOpcode;
+          ev.operandBytes = 1;
+          ev.raw[0] = progByte;
+          ev.operand = progByte;
+          ev.signedOperand = static_cast<std::int8_t>(progByte);
+          ev.category = akseq::codec::akao::Category::Control;
+          ev.mnemonic = progMnemonic;
+          ev.tick = startTick;
+          events.insert(events.begin() + static_cast<std::ptrdiff_t>(runStart), ev);
+        }
+      }
+    }
+  }
+
+  applyModelChange(uiText("undo.label.noteInstrument").toStdString().c_str(), std::move(shifts));
 }
 void MainWindow::deleteSelectedNotes() {
   if (rack_ != nullptr && rack_->hasSelectedNodes() &&
@@ -32568,6 +32973,43 @@ void MainWindow::refreshExpandedForViews() {
     // a lane that showed a counted loop once would disagree with the playhead above it, exactly as the
     // notation did.
     rack_->setSequence(forViews);
+    std::vector<akseq::ui::RackLoopRegion> rackRegions;
+    for (const auto& region : akseq::edit::loopRegions(seq_)) {
+      if (region.track >= seq_.tracks.size()) continue;
+      const auto& trk = seq_.tracks[region.track];
+      std::uint32_t probe = 0;
+      bool haveProbe = false;
+      for (const auto& ev : trk.events) {
+        if (ev.offset >= trk.loopPoint) {
+          probe = ev.offset;
+          haveProbe = true;
+          break;
+        }
+      }
+      std::int32_t bodyStart = region.startTick;
+      if (haveProbe && hasMusicTimeline_) {
+        const std::int32_t music =
+            akseq::play::musicTickForOffset(playback_.musicTimeline(), region.track, probe);
+        if (music >= 0) bodyStart = music;
+      }
+      const std::int32_t bodyLength = std::max<std::int32_t>(region.endTick - region.startTick, 1);
+      akseq::ui::RackLoopRegion rr;
+      rr.track = region.track;
+      rr.modelStartTick = region.startTick;
+      rr.modelEndTick = region.endTick;
+      rr.displayStartTick = bodyStart;
+      rr.uncounted = region.uncounted;
+      rr.count = region.uncounted ? 1 : std::max(region.count, 1);
+      rr.depth = region.depth;
+      rr.displayEndTick = bodyStart + bodyLength * rr.count;
+      for (int k = 0; k < rr.count; ++k) {
+        const std::int32_t from = bodyStart + static_cast<std::int32_t>(k) * bodyLength;
+        rr.passes.emplace_back(from, from + bodyLength);
+      }
+      rackRegions.push_back(std::move(rr));
+    }
+    rack_->setLoopRegions(rackRegions);
+    rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
     rack_->setTrack(selectedTrack());
   }
   // THE VELOCITY EXTENSION GOES INTO BOTH LANE VIEWS AFTER THE MODEL, because a lane is rebuilt from the
@@ -32823,10 +33265,27 @@ void MainWindow::refreshEffectRack() {
   {
     QStringList names;
     names.reserve(128);
+    const std::vector<std::string> scoreNames = scoreProgramNames();
     for (int program = 0; program < 128; ++program) {
-      names << QString::fromStdString(instrumentNames_.find(program));
+      std::string label = instrumentNames_.find(program);
+      if (label.empty() && program < static_cast<int>(scoreNames.size())) {
+        label = scoreNames[static_cast<std::size_t>(program)];
+      }
+      names << QString::fromStdString(label);
     }
     rack_->setProgramLabels(names);
+    if (roll_ != nullptr) {
+      QStringList rollNames;
+      rollNames.reserve(128);
+      for (int program = 0; program < 128; ++program) {
+        std::string label = program < static_cast<int>(scoreNames.size())
+                                ? scoreNames[static_cast<std::size_t>(program)]
+                                : std::string();
+        if (label.empty()) label = instrumentNames_.find(program);
+        rollNames << QString::fromStdString(label);
+      }
+      roll_->setProgramLabels(rollNames);
+    }
   }
   int track = selectedTrack();
   // A freshly loaded song may have no track selected yet; show the first track's rack instead of only Main. The

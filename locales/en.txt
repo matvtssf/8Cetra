@@ -2656,3 +2656,19 @@ library.cache.ask.single = Save a local cache of {game} in the library?\n\nThis 
 #. Shown when a NON-FF8 song exports through the FF8 writer: the file plays the ff8.psflib library's
 #. instruments; the FF9 target is the one that embeds the song's own converted samples.
 export.trade.ff8.foreignSource = FF8 export: this file plays the ff8.psflib library's own instruments — the song's converted samples are not embedded. To carry this song's own samples, export with the FF9 target.
+
+tool.line.desc = Draw a line of snapped nodes across the lane
+note.instrument.title = Select Instrument
+note.instrument.search = Filter instruments...
+effect.edit.type = Type
+effect.edit.echoTemplate = Template
+effect.edit.echoEnabled = Echo
+effect.edit.echoFir = FIR {tap}
+effect.edit.switchState = State
+effect.edit.bpm = BPM
+effect.edit.repeatCount = Repeats
+effect.edit.track = Track
+effect.edit.endTick = End Tick
+effect.markers.loopsCount = {markers} marker(s)   {loops} loop region(s)
+undo.label.noteInstrument = Change instrument
+undo.label.resizeSelection = Resize {notes} note(s)

@@ -394,6 +394,15 @@ struct ControlEventEdit {
                                                               std::uint32_t offset, int operandIndex,
                                                               int value);
 
+// Replace an existing control/tempo event's opcode and operand bytes at `offset` in place, shifting later
+// offsets if the byte width changes.
+[[nodiscard]] Result<ControlEventEdit> replaceControlEventBytes(Sequence& seq, std::size_t track,
+                                                                std::uint32_t offset,
+                                                                std::uint8_t newOpcode,
+                                                                std::span<const std::uint8_t> newOperands,
+                                                                const char* mnemonic,
+                                                                std::vector<Shift>* shifts);
+
 // ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------

@@ -2421,3 +2421,19 @@ library.cache.ask.single = {game} のローカルキャッシュをライブラ�
 #. FF8以外の曲をFF8ライターで書き出すときに出す: ファイルは ff8.psflib の音色で鳴り、曲の変換済み
 #. サンプルは埋め込まれない。曲自身のサンプルを運ぶのは FF9 ターゲット。
 export.trade.ff8.foreignSource = FF8 書き出し: このファイルは ff8.psflib ライブラリー本体の音色で鳴ります。曲の変換済みサンプルは埋め込まれません。曲自身のサンプルを持たせるには FF9 ターゲットで書き出してください。
+
+tool.line.desc = スナップに合わせて複数のノードを直線状に描画します
+note.instrument.title = 楽器を選択
+note.instrument.search = 楽器を検索...
+effect.edit.type = 種類
+effect.edit.echoTemplate = テンプレート
+effect.edit.echoEnabled = エコー
+effect.edit.echoFir = FIR {tap}
+effect.edit.switchState = 状態
+effect.edit.bpm = BPM
+effect.edit.repeatCount = 反復回数
+effect.edit.track = トラック
+effect.edit.endTick = 終了ティック
+effect.markers.loopsCount = マーカー {markers} 件   ループ領域 {loops} 件
+undo.label.noteInstrument = 楽器を変更
+undo.label.resizeSelection = {notes} 個のノートをリサイズ

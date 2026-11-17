@@ -13,7 +13,9 @@
 #include <QHash>
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLinearGradient>
+#include <QListWidget>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
@@ -247,6 +249,7 @@ const char* toolSvgId(PianoRollTool tool) {
     case PianoRollTool::Select: return "tool.select";
     case PianoRollTool::Move:   return "tool.move";
     case PianoRollTool::Delete: return "tool.delete";
+    case PianoRollTool::Line:   return nullptr;
   }
   return nullptr;
 }
@@ -258,6 +261,7 @@ QColor toolSvgInk(PianoRollTool tool, const Theme& theme) {
     case PianoRollTool::Select: return theme.accent;
     case PianoRollTool::Move:   return theme.accentHover;
     case PianoRollTool::Delete: return theme.warning;
+    case PianoRollTool::Line:   return theme.accent;
   }
   return theme.textPrimary;
 }
@@ -294,13 +298,13 @@ static QCursor stopSignCursor(const Theme& theme) {
 }  // namespace
 
 ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
-                                 PianoRollTool currentTool, QWidget* parent)
+                                 PianoRollTool currentTool, QWidget* parent, bool includeLineTool)
     : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint),
       onSelect_(std::move(onSelect)),
       currentTool_(currentTool),
       theme_(theme) {
   setAttribute(Qt::WA_DeleteOnClose, true);
-  setFixedSize(230, 90);
+  setFixedSize(includeLineTool ? 284 : 230, 90);
 
   auto* layout = new QVBoxLayout(this);
   layout->setContentsMargins(6, 6, 6, 6);
@@ -373,6 +377,14 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
           p.drawRoundedRect(QRectF(8, 10, 16, 16), 5, 5);
           p.drawLine(6, 10, 26, 10);
           p.drawLine(12, 6, 20, 6);
+        } else if (tool == PianoRollTool::Line) {
+          p.setPen(QPen(theme_.accentHover, 2.2, Qt::SolidLine, Qt::RoundCap));
+          p.drawLine(QPointF(6, 25), QPointF(26, 7));
+          p.setPen(QPen(theme_.windowBg, 1.0));
+          p.setBrush(theme_.accent);
+          p.drawEllipse(QPointF(6, 25), 3.2, 3.2);
+          p.drawEllipse(QPointF(16, 16), 2.8, 2.8);
+          p.drawEllipse(QPointF(26, 7), 3.2, 3.2);
         }
       }
       toolIcon = QIcon(px);
@@ -402,6 +414,9 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
   };
 
   buttonRow->addWidget(makeToolBtn(PianoRollTool::Pencil, "tool.pencil.desc"));
+  if (includeLineTool) {
+    buttonRow->addWidget(makeToolBtn(PianoRollTool::Line, "tool.line.desc"));
+  }
   buttonRow->addWidget(makeToolBtn(PianoRollTool::Select, "tool.select.desc"));
   buttonRow->addWidget(makeToolBtn(PianoRollTool::Move, "tool.move.desc"));
   buttonRow->addWidget(makeToolBtn(PianoRollTool::Delete, "tool.delete.desc"));
@@ -414,7 +429,8 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
       .arg(theme_.windowBg.name(), theme_.accent.name()));
 
   std::string initKey = "tool.pencil.desc";
-  if (currentTool_ == PianoRollTool::Select) initKey = "tool.select.desc";
+  if (currentTool_ == PianoRollTool::Line) initKey = "tool.line.desc";
+  else if (currentTool_ == PianoRollTool::Select) initKey = "tool.select.desc";
   else if (currentTool_ == PianoRollTool::Move) initKey = "tool.move.desc";
   else if (currentTool_ == PianoRollTool::Delete) initKey = "tool.delete.desc";
   descLabel_->setText(QString::fromStdString(akseq::loc::tr(initKey)));
@@ -2127,6 +2143,7 @@ int PianoRollView::pitchKeyAtY(int y) const {
 }
 
 void PianoRollView::setTool(PianoRollTool tool) {
+  if (tool == PianoRollTool::Line) return;
   if (currentTool_ == tool) return;
   currentTool_ = tool;
   const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
@@ -2139,6 +2156,119 @@ void PianoRollView::showToolPopup(const QPoint& globalPos) {
   auto* popup = new ToolPopupWidget(this, theme_);
   popup->move(globalPos - QPoint(popup->width() / 2, popup->height() / 2));
   popup->show();
+}
+
+void PianoRollView::setProgramLabels(const QStringList& labels) {
+  programLabels_ = labels;
+}
+
+bool PianoRollView::isSlurActiveAt(int track, std::int32_t tick) const {
+  if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return false;
+  if (seq_->driver == akseq::codec::akao::SourceDriver::LufiaSnes) return false;
+  bool slurOn = false;
+  for (const auto& ev : seq_->tracks[static_cast<std::size_t>(track)].events) {
+    if (ev.tick > tick) continue;
+    if (ev.category == akseq::codec::akao::Category::Control) {
+      if (ev.opcode == 0xCC) slurOn = true;
+      else if (ev.opcode == 0xCD) slurOn = false;
+    }
+  }
+  return slurOn;
+}
+
+bool PianoRollView::isSlurActiveInSpan(int track, std::int32_t startTick, std::int32_t endTick) const {
+  if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return false;
+  if (seq_->driver == akseq::codec::akao::SourceDriver::LufiaSnes) return false;
+  const std::int32_t lo = std::min(startTick, endTick);
+  const std::int32_t hi = std::max(startTick, endTick);
+  bool slurOn = false;
+  for (const auto& ev : seq_->tracks[static_cast<std::size_t>(track)].events) {
+    if (ev.tick > hi) continue;
+    if (ev.category == akseq::codec::akao::Category::Control) {
+      if (ev.opcode == 0xCC) {
+        slurOn = true;
+        if (ev.tick >= lo) return true;
+      } else if (ev.opcode == 0xCD) {
+        slurOn = false;
+      }
+    }
+  }
+  return slurOn;
+}
+
+void PianoRollView::showInstrumentPopup(const QPoint& globalPos, int currentProgram) {
+  auto* popup = new QWidget(this, Qt::Popup | Qt::FramelessWindowHint);
+  popup->setAttribute(Qt::WA_DeleteOnClose, true);
+  popup->setFixedSize(260, 300);
+  popup->setStyleSheet(QStringLiteral(
+      "QWidget#instPopup { background: %1; border: 1.5px solid %2; border-radius: 8px; }"
+      "QLabel { color: %3; font-weight: bold; background: transparent; }"
+      "QLineEdit { background: %4; color: %3; border: 1px solid %5; border-radius: 4px; padding: 3px 6px; }"
+      "QListWidget { background: %4; color: %3; border: 1px solid %5; border-radius: 4px; }"
+      "QListWidget::item { padding: 3px 6px; }"
+      "QListWidget::item:selected { background: %2; color: %6; }")
+      .arg(theme_.windowBg.name(), theme_.accent.name(), theme_.textPrimary.name(),
+           theme_.controlBg.name(), theme_.border.name(), theme_.textOnAccent.name()));
+  popup->setObjectName(QStringLiteral("instPopup"));
+
+  auto* layout = new QVBoxLayout(popup);
+  layout->setContentsMargins(8, 8, 8, 8);
+  layout->setSpacing(6);
+
+  auto* title = new QLabel(QString::fromStdString(akseq::loc::tr("note.instrument.title")), popup);
+  title->setFont(theme_.uiFont(-1, true));
+  layout->addWidget(title);
+
+  auto* filterEdit = new QLineEdit(popup);
+  filterEdit->setPlaceholderText(QString::fromStdString(akseq::loc::tr("note.instrument.search")));
+  filterEdit->setFont(theme_.uiFont(-2));
+  layout->addWidget(filterEdit);
+
+  auto* list = new QListWidget(popup);
+  list->setFont(theme_.uiFont(-2));
+  const auto populate = [this, list, currentProgram](const QString& needle) {
+    list->clear();
+    QListWidgetItem* currentItem = nullptr;
+    const QString query = needle.trimmed();
+    for (int program = 0; program < 128; ++program) {
+      const QString rawName =
+          program < programLabels_.size() ? programLabels_[program].trimmed() : QString();
+      const QString label = rawName.isEmpty()
+                                ? QStringLiteral("%1: Program %1").arg(program)
+                                : QStringLiteral("%1: %2").arg(program).arg(rawName);
+      if (!query.isEmpty() && !label.contains(query, Qt::CaseInsensitive)) continue;
+      auto* item = new QListWidgetItem(label, list);
+      item->setData(Qt::UserRole, program);
+      if (program == currentProgram) currentItem = item;
+    }
+    if (currentItem != nullptr) {
+      list->setCurrentItem(currentItem);
+      list->scrollToItem(currentItem, QAbstractItemView::PositionAtCenter);
+    } else if (list->count() > 0) {
+      list->setCurrentRow(0);
+    }
+  };
+  populate(QString());
+  layout->addWidget(list, 1);
+
+  connect(filterEdit, &QLineEdit::textChanged, popup, populate);
+  connect(list, &QListWidget::itemClicked, popup, [this, popup](QListWidgetItem* item) {
+    if (item == nullptr) return;
+    const int program = item->data(Qt::UserRole).toInt();
+    popup->close();
+    emit noteInstrumentChangeRequested(program);
+  });
+  connect(filterEdit, &QLineEdit::returnPressed, popup, [this, list, popup]() {
+    if (QListWidgetItem* item = list->currentItem()) {
+      const int program = item->data(Qt::UserRole).toInt();
+      popup->close();
+      emit noteInstrumentChangeRequested(program);
+    }
+  });
+
+  popup->move(globalPos);
+  popup->show();
+  filterEdit->setFocus();
 }
 
 bool PianoRollView::gridStripIsNotKeyboardForCheck() const {  // THE USER'S SECOND REPORT, AS A CHECK: a click on the grid to the LEFT of bar 1 must not audition.
@@ -2455,8 +2585,24 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
   }
   const QPoint pos = event->position().toPoint();
 
-  // Middle-click opens tool popup modal
+  // Middle-click on a note opens the instrument selector; on empty grid opens the tool popup modal.
   if (event->button() == Qt::MiddleButton) {
+    if (!hasLayout_) rebuildLayout();
+    if (hasLayout_) {
+      for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
+        if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
+        const NoteBox box = noteBoxFor(*it);
+        if (!box.visible || !noteShapeContains(box.rect, *it, pos)) continue;
+        const auto hitPair = std::make_pair(static_cast<int>(it->track), it->eventIndex);
+        if (selectedNotes_.count(hitPair) == 0) {
+          setSelectedEvent(hitPair.first, hitPair.second);
+          emit noteSelected(hitPair.first, hitPair.second);
+          viewport()->update();
+        }
+        showInstrumentPopup(event->globalPosition().toPoint(), it->program);
+        return;
+      }
+    }
     showToolPopup(event->globalPosition().toPoint());
     return;
   }
@@ -2595,11 +2741,21 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
                                    : pos.x() >= box.rect.center().x();
 
       if (groupDrag) {
-        // A multi-selection drag only MOVES. A group resize is a different edit (each note would need
-        // its own length), so an edge press is treated as a move rather than silently resizing one note
-        // out of the selection.
-        noteDrag_ = DragKind::Move;
-        viewport()->setCursor(Qt::SizeAllCursor);
+        const int groupHandle = box.rect.width() >= 3 * kResizeHandle
+                                    ? kResizeHandle
+                                    : (box.rect.width() >= 10 ? std::max(2, box.rect.width() / 4) : 0);
+        const bool groupLeftEdge = groupHandle > 0 && pos.x() <= box.rect.left() + groupHandle;
+        const bool groupRightEdge = groupHandle > 0 && pos.x() >= box.rect.right() - groupHandle;
+        if (groupLeftEdge) {
+          noteDrag_ = DragKind::ResizeStart;
+          viewport()->setCursor(Qt::SizeHorCursor);
+        } else if (groupRightEdge) {
+          noteDrag_ = DragKind::Length;
+          viewport()->setCursor(Qt::SizeHorCursor);
+        } else {
+          noteDrag_ = DragKind::Move;
+          viewport()->setCursor((event->modifiers() & Qt::ShiftModifier) ? Qt::SizeVerCursor : Qt::SizeAllCursor);
+        }
       } else if (onLeftEdge) {
         noteDrag_ = DragKind::ResizeStart;
         viewport()->setCursor(Qt::SizeHorCursor);
@@ -2749,8 +2905,17 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
       auditionKey(dragPendingKey_);
     }
     const std::int32_t endTick = applySnapToDrag(tickForX(pos.x()), dragOriginalStartTick_);
-    const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
-    dragPendingTicks_ = std::max(dragOriginalDuration_, newTicks);
+    int newTicks = std::max(dragOriginalDuration_,
+                            static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_));
+    if (!isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks)) {
+      for (const auto& other : layout_.notes) {
+        if (static_cast<int>(other.track) == dragTrack_ &&
+            static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
+          newTicks = std::min(newTicks, std::max(1, static_cast<int>(other.tick) - dragOriginalStartTick_));
+        }
+      }
+    }
+    dragPendingTicks_ = std::max(1, newTicks);
     viewport()->update();
     return;
   }
@@ -2773,7 +2938,60 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
       const std::int32_t deltaTicks =
           ppt > 0.0 ? static_cast<std::int32_t>(std::lround(static_cast<double>(dx) / ppt)) : 0;
       const std::int32_t target = applySnapToDrag(dragOriginalStartTick_ + deltaTicks, dragOriginalStartTick_);
-      dragPendingTick_ = std::max<std::int32_t>(target, 0);
+      std::int32_t clampedTarget = std::max<std::int32_t>(target, 0);
+      std::int32_t wantDelta = clampedTarget - dragOriginalStartTick_;
+
+      if (wantDelta != 0) {
+        if (dragIsGroup_) {
+          for (const auto& note : layout_.notes) {
+            if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
+            const std::int32_t noteStart = static_cast<std::int32_t>(note.tick);
+            const std::int32_t noteSpan = std::max<std::int32_t>(1, static_cast<std::int32_t>(note.ticks));
+            const std::int32_t candStart = std::max<std::int32_t>(0, noteStart + wantDelta);
+            if (isSlurActiveInSpan(static_cast<int>(note.track), std::min(noteStart, candStart),
+                                   std::max(noteStart + noteSpan, candStart + noteSpan))) {
+              continue;
+            }
+            for (const auto& other : layout_.notes) {
+              if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) {
+                continue;
+              }
+              const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
+              const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+              if (wantDelta < 0 && otherStart < noteStart) {
+                const std::int32_t minStart = std::min(noteStart, otherEnd);
+                if (noteStart + wantDelta < minStart) {
+                  wantDelta = minStart - noteStart;
+                }
+              } else if (wantDelta > 0 && otherStart > noteStart) {
+                const std::int32_t maxStart = std::max(noteStart, otherStart - noteSpan);
+                if (noteStart + wantDelta > maxStart) {
+                  wantDelta = maxStart - noteStart;
+                }
+              }
+            }
+          }
+          clampedTarget = std::max<std::int32_t>(0, dragOriginalStartTick_ + wantDelta);
+        } else {
+          const std::int32_t noteSpan = std::max<std::int32_t>(1, dragOriginalDuration_);
+          if (!isSlurActiveInSpan(dragTrack_, std::min(dragOriginalStartTick_, clampedTarget),
+                                  std::max(dragOriginalStartTick_ + noteSpan, clampedTarget + noteSpan))) {
+            for (const auto& other : layout_.notes) {
+              if (static_cast<int>(other.track) != dragTrack_ || other.eventIndex == dragEvent_) continue;
+              const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
+              const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+              if (clampedTarget < dragOriginalStartTick_ && otherStart < dragOriginalStartTick_) {
+                const std::int32_t minStart = std::min(dragOriginalStartTick_, otherEnd);
+                clampedTarget = std::max(clampedTarget, minStart);
+              } else if (clampedTarget > dragOriginalStartTick_ && otherStart > dragOriginalStartTick_) {
+                const std::int32_t maxStart = std::max(dragOriginalStartTick_, otherStart - noteSpan);
+                clampedTarget = std::min(clampedTarget, maxStart);
+              }
+            }
+          }
+        }
+      }
+      dragPendingTick_ = std::max<std::int32_t>(clampedTarget, 0);
     }
     viewport()->update();
     return;
@@ -2782,7 +3000,41 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   if (noteDrag_ == DragKind::ResizeStart) {
     viewport()->setCursor(Qt::SizeHorCursor);
     const std::int32_t target = applySnapToDrag(tickForX(pos.x()), dragOriginalStartTick_);
-    dragPendingStartTick_ = std::clamp<std::int32_t>(target, 0, std::max(0, static_cast<int>(dragOriginalEndTick_ - 1)));
+    std::int32_t clampedStart =
+        std::clamp<std::int32_t>(target, 0, std::max(0, static_cast<int>(dragOriginalEndTick_ - 1)));
+    std::int32_t wantDelta = clampedStart - dragOriginalStartTick_;
+    if (dragIsGroup_) {
+      for (const auto& note : layout_.notes) {
+        if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
+        const std::int32_t noteStart = static_cast<std::int32_t>(note.tick);
+        const std::int32_t noteSpan = std::max<std::int32_t>(1, static_cast<std::int32_t>(note.ticks));
+        if (wantDelta > noteSpan - 1) wantDelta = noteSpan - 1;
+        if (noteStart + wantDelta < 0) wantDelta = -noteStart;
+        if (wantDelta < 0 && !isSlurActiveInSpan(static_cast<int>(note.track), noteStart + wantDelta, noteStart)) {
+          for (const auto& other : layout_.notes) {
+            if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) continue;
+            const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
+            const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+            if (otherStart < noteStart) {
+              const std::int32_t minStart = std::min(noteStart, otherEnd);
+              if (noteStart + wantDelta < minStart) wantDelta = minStart - noteStart;
+            }
+          }
+        }
+      }
+      clampedStart = dragOriginalStartTick_ + wantDelta;
+    } else if (clampedStart < dragOriginalStartTick_ &&
+               !isSlurActiveInSpan(dragTrack_, clampedStart, dragOriginalStartTick_)) {
+      for (const auto& other : layout_.notes) {
+        if (static_cast<int>(other.track) != dragTrack_ || other.eventIndex == dragEvent_) continue;
+        const std::int32_t otherStart = static_cast<std::int32_t>(other.tick);
+        const std::int32_t otherEnd = otherStart + std::max<std::int32_t>(1, static_cast<std::int32_t>(other.ticks));
+        if (otherStart < dragOriginalStartTick_) {
+          clampedStart = std::max(clampedStart, std::min(dragOriginalStartTick_, otherEnd));
+        }
+      }
+    }
+    dragPendingStartTick_ = clampedStart;
     dragPendingTicks_ = std::max(1, static_cast<int>(dragOriginalEndTick_ - dragPendingStartTick_));
     dragPendingTick_ = dragPendingStartTick_;
     viewport()->update();
@@ -2792,9 +3044,40 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   if (noteDrag_ == DragKind::Length) {
     viewport()->setCursor(Qt::SizeHorCursor);
     const std::int32_t endTick = applySnapToDrag(tickForX(pos.x()), dragOriginalEndTick_);
-    const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
+    int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
     if (newTicks > 0) {
-      dragPendingTicks_ = newTicks;
+      if (dragIsGroup_) {
+        int deltaDur = newTicks - dragOriginalDuration_;
+        for (const auto& note : layout_.notes) {
+          if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
+          const int noteDur = std::max(1, static_cast<int>(note.ticks));
+          if (noteDur + deltaDur < 1) deltaDur = 1 - noteDur;
+          if (deltaDur > 0 &&
+              !isSlurActiveInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
+                                  static_cast<std::int32_t>(note.tick) + noteDur + deltaDur)) {
+            for (const auto& other : layout_.notes) {
+              if (other.track != note.track || isNoteSelected(static_cast<int>(other.track), other.eventIndex)) {
+                continue;
+              }
+              if (other.tick > note.tick) {
+                const int maxDur = std::max(noteDur, static_cast<int>(other.tick - note.tick));
+                if (noteDur + deltaDur > maxDur) deltaDur = maxDur - noteDur;
+              }
+            }
+          }
+        }
+        newTicks = std::max(1, dragOriginalDuration_ + deltaDur);
+      } else if (!isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + newTicks)) {
+        for (const auto& other : layout_.notes) {
+          if (static_cast<int>(other.track) == dragTrack_ &&
+              static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
+            const int maxDur = std::max(dragOriginalDuration_,
+                                        static_cast<int>(other.tick) - dragOriginalStartTick_);
+            newTicks = std::min(newTicks, maxDur);
+          }
+        }
+      }
+      dragPendingTicks_ = std::max(1, newTicks);
       viewport()->update();
     }
     return;
@@ -2829,19 +3112,35 @@ void PianoRollView::commitNoteDrag() {
     emit pianoKeyReleased();
     soundingKeys_.clear();
   } else if (kind == DragKind::ResizeStart) {
-    if (dragPendingStartTick_ != dragOriginalStartTick_ || dragPendingTicks_ != dragOriginalDuration_) {
+    if (group) {
+      const std::int32_t deltaStart = dragPendingStartTick_ - dragOriginalStartTick_;
+      if (deltaStart != 0) {
+        emit noteSelectionStartResized(deltaStart);
+      }
+    } else if (dragPendingStartTick_ != dragOriginalStartTick_ || dragPendingTicks_ != dragOriginalDuration_) {
       emit noteStartResized(dragTrack_, dragEvent_, dragPendingStartTick_, dragPendingTicks_);
     }
   } else if (kind == DragKind::Length) {
-    if (dragPendingTicks_ != dragOriginalDuration_) {
+    if (group) {
+      const int deltaDur = dragPendingTicks_ - dragOriginalDuration_;
+      if (deltaDur != 0) {
+        emit noteSelectionLengthChanged(deltaDur);
+      }
+    } else if (dragPendingTicks_ != dragOriginalDuration_) {
       bool extendedOverNext = false;
       std::size_t nextIdx = 0;
-      for (const auto& other : layout_.notes) {
-        if (static_cast<int>(other.track) == dragTrack_ && static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
-          if (!extendedOverNext || other.tick < layout_.notes[nextIdx].tick) {
-            nextIdx = other.eventIndex;
-            if (dragOriginalStartTick_ + dragPendingTicks_ > static_cast<std::int32_t>(other.tick)) {
-              extendedOverNext = true;
+      const bool slurOn =
+          isSlurActiveInSpan(dragTrack_, dragOriginalStartTick_, dragOriginalStartTick_ + dragPendingTicks_);
+      if (slurOn) {
+        std::uint32_t bestNextTick = UINT32_MAX;
+        for (const auto& other : layout_.notes) {
+          if (static_cast<int>(other.track) == dragTrack_ &&
+              static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
+            if (other.tick < bestNextTick) {
+              bestNextTick = other.tick;
+              nextIdx = other.eventIndex;
+              extendedOverNext =
+                  (dragOriginalStartTick_ + dragPendingTicks_ > static_cast<std::int32_t>(other.tick));
             }
           }
         }
@@ -3355,68 +3654,82 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
   // cache key would rebuild the whole static layer on every mouse move, which is the 28 ms path this cache
   // exists to avoid. An overlay is both correct and cheap.
   if (noteDrag_ != DragKind::None && dragTrack_ >= 0) {
-    for (const auto& note : layout_.notes) {
-      if (static_cast<int>(note.track) != dragTrack_ || note.eventIndex != dragEvent_) continue;
+    const int deltaKey = dragPendingKey_ - dragOriginalKey_;
+    const std::int32_t deltaTicks = dragPendingTick_ - dragOriginalStartTick_;
+    const int deltaDur = dragPendingTicks_ - dragOriginalDuration_;
+    const std::int32_t deltaStart = dragPendingStartTick_ - dragOriginalStartTick_;
+    const double layoutPpt =
+        sequenceLastTick() > 0
+            ? static_cast<double>(layout_.rollWidth) / static_cast<double>(sequenceLastTick())
+            : 0.0;
 
-      // The pending geometry, expressed as a `NoteRect` so `noteBoxFor` can be reused — one computation of
-      // where a note is, shared by the committed note, this preview and the hit test. `NoteRect` carries no
-      // duration field: the rect is derived from `tick` (left edge), `y` (which pitch row) and `w`, where
-      // `w` is a pixel width in the CORE's own scale and gets converted through ticks by `noteBoxFor`.
+    for (const auto& note : layout_.notes) {
+      if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+      const bool isGrabbed =
+          (static_cast<int>(note.track) == dragTrack_ && note.eventIndex == dragEvent_);
+      if (dragIsGroup_) {
+        if (!isNoteSelected(static_cast<int>(note.track), note.eventIndex)) continue;
+      } else {
+        if (!isGrabbed) continue;
+      }
+
       akseq::view::NoteRect preview = note;
-      const double layoutPpt =
-          sequenceLastTick() > 0
-              ? static_cast<double>(layout_.rollWidth) / static_cast<double>(sequenceLastTick())
-              : 0.0;
+      int previewTicks = dragIsGroup_ ? std::max(1, static_cast<int>(note.ticks)) : dragPendingTicks_;
+      std::int32_t previewTick = static_cast<std::int32_t>(note.tick);
+
       if (noteDrag_ == DragKind::Move) {
-        // The pending position, expressed as a `NoteRect` so `noteBoxFor` can be reused — one
-        // computation of where a note is, shared by the committed note, this preview and the hit test.
-        preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingTick_, 0));
+        previewTick = std::max<std::int32_t>(static_cast<std::int32_t>(note.tick) + deltaTicks, 0);
+        preview.tick = static_cast<std::uint32_t>(previewTick);
         if (layoutPpt > 0.0) {
           preview.x = static_cast<int>(std::lround(static_cast<double>(preview.tick) * layoutPpt)) + layout_.marginLeft;
         }
-        // AND THE SLIDES TRAVEL WITH IT. The slide ticks are absolute on the music timeline, so a
-        // preview whose note has moved but whose slides have not would draw the bend at the position the
-        // note is LEAVING — a preview that contradicts the gesture, which is the whole failure this
-        // overlay exists to prevent.
-        const std::int32_t shift =
-            static_cast<std::int32_t>(preview.tick) - static_cast<std::int32_t>(note.tick);
+        const std::int32_t shift = previewTick - static_cast<std::int32_t>(note.tick);
         for (auto& s : preview.pitchSlides) {
           s.tick = static_cast<std::uint32_t>(
               std::max<std::int32_t>(static_cast<std::int32_t>(s.tick) + shift, 0));
         }
-        if (dragPendingKey_ >= 0) {
-          for (const auto& row : layout_.rows) {
-            if (row.key == dragPendingKey_) {
-              preview.y = row.y;
-              break;
-            }
+        const int targetKey = std::clamp(note.key + deltaKey, 0, 127);
+        for (const auto& row : layout_.rows) {
+          if (row.key == targetKey) {
+            preview.y = row.y;
+            break;
           }
         }
-      } else if (noteDrag_ == DragKind::ResizeStart && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
-        preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingStartTick_, 0));
+      } else if (noteDrag_ == DragKind::ResizeStart && layoutPpt > 0.0) {
+        previewTick = dragIsGroup_
+                          ? std::max<std::int32_t>(0, static_cast<std::int32_t>(note.tick) + deltaStart)
+                          : std::max<std::int32_t>(0, dragPendingStartTick_);
+        previewTicks = dragIsGroup_
+                           ? std::max(1, static_cast<int>(note.ticks) - (previewTick - static_cast<std::int32_t>(note.tick)))
+                           : std::max(1, dragPendingTicks_);
+        preview.tick = static_cast<std::uint32_t>(previewTick);
         preview.x = static_cast<int>(std::lround(static_cast<double>(preview.tick) * layoutPpt)) + layout_.marginLeft;
-        preview.w = static_cast<int>(
-            std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
-      } else if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
-        preview.w = static_cast<int>(
-            std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
+        preview.w = static_cast<int>(std::lround(static_cast<double>(previewTicks) * layoutPpt));
+      } else if (noteDrag_ == DragKind::Length && layoutPpt > 0.0) {
+        previewTicks = dragIsGroup_
+                           ? std::max(1, static_cast<int>(note.ticks) + deltaDur)
+                           : std::max(1, dragPendingTicks_);
+        preview.w = static_cast<int>(std::lround(static_cast<double>(previewTicks) * layoutPpt));
       } else if (noteDrag_ == DragKind::Pitch && dragPendingKey_ >= 0) {
-        // The row's own `y`, looked up rather than computed: `layout_.rows` is the same table the axis and
-        // the committed notes are drawn from, so a preview cannot land on a different row than the one the
-        // note will occupy when the drag commits.
+        const int targetKey = std::clamp(note.key + deltaKey, 0, 127);
         for (const auto& row : layout_.rows) {
-          if (row.key == dragPendingKey_) {
+          if (row.key == targetKey) {
             preview.y = row.y;
             break;
           }
         }
       }
       const NoteBox box = noteBoxFor(preview);
-      if (!box.visible) break;
+      if (!box.visible) {
+        if (!dragIsGroup_) break;
+        continue;
+      }
 
       const QRect r = box.rect;
 
-      if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0) {
+      if (!dragIsGroup_ && noteDrag_ == DragKind::Length && previewTicks > 0 &&
+          isSlurActiveInSpan(static_cast<int>(note.track), static_cast<std::int32_t>(note.tick),
+                             static_cast<std::int32_t>(note.tick) + previewTicks)) {
         bool hasNextNote = false;
         akseq::view::NoteRect nextNoteRect;
         for (const auto& other : layout_.notes) {
@@ -3427,9 +3740,9 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
             }
           }
         }
-        if (hasNextNote && (preview.tick + static_cast<std::uint32_t>(dragPendingTicks_) > nextNoteRect.tick)) {
+        if (hasNextNote && (preview.tick + static_cast<std::uint32_t>(previewTicks) > nextNoteRect.tick)) {
           const int hxStart = xForTick(nextNoteRect.tick);
-          const int hxEnd = xForTick(preview.tick + dragPendingTicks_);
+          const int hxEnd = xForTick(preview.tick + previewTicks);
           const int hw = hxEnd - hxStart;
           if (hw > 0) {
             p.save();
@@ -3464,9 +3777,6 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       } else {
         p.setBrush(Qt::NoBrush);
       }
-      // A dashed rim in the playhead's colour: it has to read as "not committed yet" against a note that may
-      // be any track colour, and the playhead colour is the one the theme already reserves for "attention,
-      // transiently".
       p.setPen(QPen(theme_.playhead, 1.5, Qt::DashLine));
       if (!preview.pitchSlides.empty()) {
         p.drawPath(noteShapePath(r, preview));
@@ -3474,24 +3784,20 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
         p.drawRoundedRect(r.adjusted(0, 0, -1, -1), metrics::kRadiusSmall, metrics::kRadiusSmall);
       }
 
-      // The length readout, so a resize is a number rather than a guess — drawn only when the note is tall
-      // enough to hold text, because a clipped label is worse than none.
-      if ((noteDrag_ == DragKind::Length || noteDrag_ == DragKind::ResizeStart) &&
-          dragPendingTicks_ > 0 && r.height() >= 11) {
+      if (isGrabbed && (noteDrag_ == DragKind::Length || noteDrag_ == DragKind::ResizeStart) &&
+          previewTicks > 0 && r.height() >= 11) {
         p.setPen(theme_.textPrimary);
         p.setFont(theme_.uiFont(-1));
         p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
-                   QString::number(dragPendingTicks_));
+                   QString::number(previewTicks));
       }
-      // And the tick a MOVE would land on, for the same reason: a number is a readout, a moved ghost is
-      // a guess.
-      if (noteDrag_ == DragKind::Move && r.height() >= 11) {
+      if (isGrabbed && noteDrag_ == DragKind::Move && r.height() >= 11) {
         p.setPen(theme_.textPrimary);
         p.setFont(theme_.uiFont(-1));
         p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
-                   QString::number(dragPendingTick_));
+                   QString::number(previewTick));
       }
-      break;
+      if (!dragIsGroup_) break;
     }
   }
 

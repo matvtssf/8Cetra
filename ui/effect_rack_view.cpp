@@ -16,7 +16,10 @@
 // ninSpcTempoPeriodFor: an N-SPC document's tempo vcmd converted to the model's period, so the Tempo page reads
 // the source dialect through the bridge's own law instead of finding no 0xE8 event (docs/132 §2.3).
 #include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/chip/spu_reverb.h"
+#include "akseq/chip/spu2_reverb.h"
 #include "akseq/play/lfo_forms.h"
+#include "akseq/play/n64_reverb.h"
 #include "akseq/play/player.h"  // lfoRateHzForCode: the Player's own LFO rate law, so the scope zooms with the timeline
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
@@ -38,6 +41,7 @@
 #include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QWheelEvent>
 #include <QSignalBlocker>
@@ -210,14 +214,22 @@ class NodeEditorPanel : public QWidget {
     title_ = new QLabel(this);
     title_->setWordWrap(true);
     outer->addWidget(title_);
-    form_ = new QFormLayout();
-    form_->setContentsMargins(0, 0, 0, 0);
+
+    scrollArea_ = new QScrollArea(this);
+    scrollArea_->setFrameShape(QFrame::NoFrame);
+    scrollArea_->setWidgetResizable(true);
+    scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollArea_->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    auto* formContainer = new QWidget(scrollArea_);
+    formContainer->setStyleSheet(QStringLiteral("background: transparent;"));
+    form_ = new QFormLayout(formContainer);
+    form_->setContentsMargins(0, 0, 2, 0);
     form_->setHorizontalSpacing(6);
     form_->setVerticalSpacing(2);
     form_->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     form_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    outer->addLayout(form_);
-    outer->addStretch(1);
+    scrollArea_->setWidget(formContainer);
+    outer->addWidget(scrollArea_, 1);
     setAutoFillBackground(false);
   }
 
@@ -469,6 +481,7 @@ class NodeEditorPanel : public QWidget {
  private:
   Theme theme_ = Theme::dark();
   QLabel* title_ = nullptr;
+  QScrollArea* scrollArea_ = nullptr;
   QFormLayout* form_ = nullptr;
   std::function<void(const std::string&, int)> onEdit_;
   std::vector<EditorField> fields_;
@@ -877,16 +890,35 @@ class LaneCanvas : public QWidget {
   }
   void setSnapToNote(bool on) { snapToNote_ = on; }
   void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
+  void setN64ReverbPreset(int preset) {
+    n64ReverbPreset_ = preset;
+    updateEditor();
+  }
+  void setLoopRegions(const std::vector<RackLoopRegion>& regions) {
+    loopRegions_ = regions;
+    if (selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) {
+      selectedLoopRegion_ = -1;
+    }
+    if (page_ == 3) {
+      updateEditor();
+      update();
+    }
+  }
   void setRackView(EffectRackView* view) { rackView_ = view; }
   void setTool(PianoRollTool tool);
   void updateCursor() {
-    if (page_ < 2) {
+    if (page_ == 0) {
       unsetCursor();
+      return;
+    }
+    if (page_ == 3) {
+      setCursor(Qt::ArrowCursor);
       return;
     }
     if (currentTool_ == PianoRollTool::Pencil) {
       setCursor(getPencilCursor());
-    } else if (currentTool_ == PianoRollTool::Select || currentTool_ == PianoRollTool::Delete) {
+    } else if (currentTool_ == PianoRollTool::Line || currentTool_ == PianoRollTool::Select ||
+               currentTool_ == PianoRollTool::Delete) {
       setCursor(Qt::CrossCursor);
     } else {
       unsetCursor();
@@ -896,17 +928,29 @@ class LaneCanvas : public QWidget {
     selectedLevelNodes_.clear();
     selectedEffectNodes_.clear();
     selectedSwitchPoints_.clear();
+    selectedTempoNodes_.clear();
     selectedLevelNode_ = -1;
     selectedEffectNode_ = -1;
     selectedPoint_ = -1;
+    selectedTempoNode_ = -1;
+    selectedLoopRegion_ = -1;
+  }
+  [[nodiscard]] bool usesLanePointsSelection() const {
+    return isSwitchPage() || kind_ == EffectKind::ReverbDepth;
   }
   [[nodiscard]] bool hasSelection() const {
-    if (isSwitchPage()) return !selectedSwitchPoints_.empty() || selectedPoint_ >= 0;
+    if (page_ == 1) return !selectedTempoNodes_.empty() || selectedTempoNode_ >= 0;
+    if (page_ == 3) return selectedLoopRegion_ >= 0;
+    if (usesLanePointsSelection()) return !selectedSwitchPoints_.empty() || selectedPoint_ >= 0;
     if (kind_ == EffectKind::Volume) return !selectedLevelNodes_.empty() || selectedLevelNode_ >= 0;
     return !selectedEffectNodes_.empty() || selectedEffectNode_ >= 0;
   }
   [[nodiscard]] std::size_t selectedNodeCount() const {
-    if (isSwitchPage()) {
+    if (page_ == 1) {
+      return !selectedTempoNodes_.empty() ? selectedTempoNodes_.size() : (selectedTempoNode_ >= 0 ? 1 : 0);
+    }
+    if (page_ == 3) return selectedLoopRegion_ >= 0 ? 1 : 0;
+    if (usesLanePointsSelection()) {
       return !selectedSwitchPoints_.empty() ? selectedSwitchPoints_.size() : (selectedPoint_ >= 0 ? 1 : 0);
     }
     if (kind_ == EffectKind::Volume) {
@@ -917,7 +961,12 @@ class LaneCanvas : public QWidget {
   void selectSingleNode(int index) {
     clearNodeSelection();
     if (index < 0) return;
-    if (isSwitchPage()) {
+    if (page_ == 1) {
+      selectedTempoNodes_.insert(index);
+      selectedTempoNode_ = index;
+    } else if (page_ == 3) {
+      selectedLoopRegion_ = index;
+    } else if (usesLanePointsSelection()) {
       selectedSwitchPoints_.insert(index);
       selectedPoint_ = index;
     } else if (kind_ == EffectKind::Volume) {
@@ -930,7 +979,17 @@ class LaneCanvas : public QWidget {
   }
   void toggleNodeSelected(int index) {
     if (index < 0) return;
-    if (isSwitchPage()) {
+    if (page_ == 1) {
+      if (selectedTempoNodes_.count(index) > 0) {
+        selectedTempoNodes_.erase(index);
+        if (selectedTempoNode_ == index) {
+          selectedTempoNode_ = selectedTempoNodes_.empty() ? -1 : *selectedTempoNodes_.begin();
+        }
+      } else {
+        selectedTempoNodes_.insert(index);
+        selectedTempoNode_ = index;
+      }
+    } else if (usesLanePointsSelection()) {
       if (selectedSwitchPoints_.count(index) > 0) {
         selectedSwitchPoints_.erase(index);
         if (selectedPoint_ == index) {
@@ -961,6 +1020,10 @@ class LaneCanvas : public QWidget {
         selectedEffectNode_ = index;
       }
     }
+  }
+  [[nodiscard]] bool tempoNodeSelected(int index) const {
+    if (selectedTempoNodes_.count(index) > 0) return true;
+    return selectedTempoNode_ == index;
   }
   [[nodiscard]] bool pointSelected(int index) const {
     if (selectedSwitchPoints_.count(index) > 0) return true;
@@ -1010,7 +1073,10 @@ class LaneCanvas : public QWidget {
 
   [[nodiscard]] int laneCount() const {
     if (page_ == 1) return tempo_.empty() ? 0 : 1;
-    if (page_ == 3) return (seq_ != nullptr && !seq_->markers.empty()) ? static_cast<int>(seq_->markers.size()) : 0;
+    if (page_ == 3) {
+      const int markers = seq_ != nullptr ? static_cast<int>(seq_->markers.size()) : 0;
+      return markers + static_cast<int>(loopRegions_.size());
+    }
     return static_cast<int>(lanes_.size());
   }
   [[nodiscard]] QString pageValues() const {
@@ -1035,7 +1101,16 @@ class LaneCanvas : public QWidget {
       return range + QStringLiteral("   ") + parts.join(QStringLiteral("   "));
     }
     if (page_ == 3) {
-      if (seq_ == nullptr || seq_->markers.empty()) return QStringLiteral("No markers");
+      const std::size_t mCount = seq_ != nullptr ? seq_->markers.size() : 0;
+      const std::size_t lCount = loopRegions_.size();
+      if (mCount == 0 && lCount == 0) {
+        return QString::fromStdString(akseq::loc::tr("effect.markers.empty"));
+      }
+      if (lCount > 0) {
+        return QString::fromStdString(akseq::loc::tr(
+            "effect.markers.loopsCount",
+            {{"markers", std::to_string(mCount)}, {"loops", std::to_string(lCount)}}));
+      }
       QStringList parts;
       for (const auto& m : seq_->markers) {
         parts << QStringLiteral("%1 (t%2)").arg(QString::fromStdString(m.name)).arg(m.tick);
@@ -1052,7 +1127,7 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] double lastPaintMs() const { return lastPaintMs_; }
   [[nodiscard]] bool isEmptyPage() const {
     if (page_ == 1) return tempo_.empty();
-    if (page_ == 3) return seq_ == nullptr || seq_->markers.empty();
+    if (page_ == 3) return (seq_ == nullptr || seq_->markers.empty()) && loopRegions_.empty();
     return lanes_.empty();
   }
   // THE HEIGHT THIS PAGE'S BAND ACTUALLY PAINTS AT, for the rack's self-test: the vertical zoom control has to
@@ -1291,7 +1366,19 @@ class LaneCanvas : public QWidget {
     return page_ == 2 && akseq::edit::isSwitchEffect(kind_) && kind_ != EffectKind::ReverbDepth;
   }
   [[nodiscard]] int snapTick(int rawTick) const;
+  [[nodiscard]] int effectiveSnapStep() const;
   [[nodiscard]] int valueForY(int y) const;
+  [[nodiscard]] QRect tempoPageBandRect() const;
+  [[nodiscard]] double bpmForY(int y, const QRect& band) const;
+  [[nodiscard]] int yForBpmOnPage(double bpm, const QRect& band) const;
+  [[nodiscard]] int hitTempoNodeAt(const QPoint& pos) const;
+  [[nodiscard]] bool selectTempoNodeAt(const QPoint& pos);
+  [[nodiscard]] bool isDrawableStrokePage() const;
+  void addStrokePoint(int tick, int value);
+  void rebuildLineStrokePoints();
+  void commitStrokePoints();
+  [[nodiscard]] int hitLoopRegionAt(const QPoint& pos, bool* onBadge = nullptr) const;
+  [[nodiscard]] QRect loopRegionRect(int index, std::size_t pass) const;
   void insertNodeAt(int tick, int val);
   void handleQuickAddClick(const QPoint& pos);
   [[nodiscard]] bool selectSwitchPointAt(const QPoint& pos);
@@ -1343,7 +1430,24 @@ class LaneCanvas : public QWidget {
   // document or, for an N-SPC document, from its own tempo vcmd through the bridge's period law; drawn as the
   // Main page's TOP row and as the Tempo page.
   using TempoPoint = std::pair<std::int32_t, double>;
+  struct TempoNode {
+    int track = 0;
+    std::size_t eventIndex = 0;
+    std::uint32_t offset = 0xFFFFFFFFu;
+    std::int32_t tick = 0;
+    std::uint16_t period = 0;
+    double bpm = 120.0;
+  };
   std::vector<TempoPoint> tempo_;
+  std::vector<TempoNode> tempoNodes_;
+  int selectedTempoNode_ = -1;
+  std::unordered_set<int> selectedTempoNodes_;
+  std::vector<RackLoopRegion> loopRegions_;
+  int selectedLoopRegion_ = -1;
+  bool draggingLoop_ = false;
+  int dragLoopIndex_ = -1;
+  int dragLoopStartX_ = 0;
+  std::int32_t dragLoopWantStartTick_ = 0;
   double tempoMin_ = 0.0;
   double tempoMax_ = 0.0;
   // The RUNNING driver's supported BPM span, pushed by the shell (docs/92): shown on the Tempo page's strip.
@@ -1406,6 +1510,7 @@ class LaneCanvas : public QWidget {
   bool rememberIsLevel_ = false;
   bool rememberRampEnd_ = false;
   bool rememberIsSwitch_ = false;
+  bool rememberIsTempo_ = false;
   std::uint32_t rememberPointOffset_ = 0xFFFFFFFFu;
   std::uint32_t rememberOffset_ = 0xFFFFFFFFu;
   std::int32_t rememberTick_ = 0;
@@ -1417,6 +1522,14 @@ class LaneCanvas : public QWidget {
   bool suppressEditorRefresh_ = false;
   bool snapToNote_ = false;
   int gridSnapTicks_ = 0;
+  int n64ReverbPreset_ = -1;
+  bool pencilDrawing_ = false;
+  bool lineDrawing_ = false;
+  int lineStartTick_ = 0;
+  int lineStartValue_ = 0;
+  int lineEndTick_ = 0;
+  int lineEndValue_ = 0;
+  std::vector<std::pair<int, int>> strokePoints_;
   EffectRackView* rackView_ = nullptr;
 };
 
@@ -1475,10 +1588,17 @@ void LaneCanvas::rebuild() {
       (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size()))
           ? levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].offset
           : 0xFFFFFFFFu;
+  const std::uint32_t keepTempoOffset =
+      (selectedTempoNode_ >= 0 && selectedTempoNode_ < static_cast<int>(tempoNodes_.size()))
+          ? tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].offset
+          : 0xFFFFFFFFu;
   lanes_.clear();
   levelNodes_.clear();
   selectedLevelNode_ = -1;
   tempo_.clear();
+  tempoNodes_.clear();
+  selectedTempoNode_ = -1;
+  selectedTempoNodes_.clear();
   measureTicks_.clear();
   if (seq_ == nullptr) return;
 
@@ -1492,8 +1612,10 @@ void LaneCanvas::rebuild() {
   // the band and the bridge's playback cannot disagree. A tempo FADE is one step to its target at the command's
   // tick, which is exactly what the bridge emits ("a tempo fade is approximated by one step").
   const bool ninSpcDocument = seq_->driver == akseq::codec::akao::SourceDriver::NinSnes;
-  for (const auto& track : seq_->tracks) {
-    for (const auto& e : track.events) {
+  for (std::size_t trIdx = 0; trIdx < seq_->tracks.size(); ++trIdx) {
+    const auto& track = seq_->tracks[trIdx];
+    for (std::size_t evIdx = 0; evIdx < track.events.size(); ++evIdx) {
+      const auto& e = track.events[evIdx];
       if (ninSpcDocument) {
         const std::string_view mnemonic =
             e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
@@ -1501,17 +1623,25 @@ void LaneCanvas::rebuild() {
         const std::uint8_t operand = mnemonic == "Tempo" ? e.raw[0] : e.raw[1];
         const std::uint16_t period = akseq::codec::snes::ninSpcTempoPeriodFor(operand);
         if (period == 0) continue;
-        tempo_.push_back({e.tick, akseq::edit::bpmForPeriod(period, ppqn)});
+        const double bpm = akseq::edit::bpmForPeriod(period, ppqn);
+        tempo_.push_back({e.tick, bpm});
+        tempoNodes_.push_back(TempoNode{static_cast<int>(trIdx), evIdx, 0xFFFFFFFFu, e.tick, period, bpm});
         continue;
       }
       if (e.opcode != 0xE8 || e.category != akseq::codec::akao::Category::Tempo) continue;
       const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
       if (period == 0) continue;
-      tempo_.push_back({e.tick, akseq::edit::bpmForPeriod(period, ppqn)});
+      const double bpm = akseq::edit::bpmForPeriod(period, ppqn);
+      tempo_.push_back({e.tick, bpm});
+      tempoNodes_.push_back(TempoNode{static_cast<int>(trIdx), evIdx, e.offset, e.tick, period, bpm});
     }
   }
   std::sort(tempo_.begin(), tempo_.end(),
             [](const TempoPoint& a, const TempoPoint& b) { return a.first < b.first; });
+  std::sort(tempoNodes_.begin(), tempoNodes_.end(), [](const TempoNode& a, const TempoNode& b) {
+    if (a.tick != b.tick) return a.tick < b.tick;
+    return a.offset < b.offset;
+  });
   tempoMin_ = 0.0;
   tempoMax_ = 0.0;
   for (const TempoPoint& point : tempo_) {
@@ -1532,17 +1662,31 @@ void LaneCanvas::rebuild() {
     for (const auto& mark : gridLayout.measures) measureTicks_.push_back(mark.tick);
   }
 
+  if (page_ == 1) {
+    const bool restored = restoreSelectionAfterRebuild();
+    if (!restored && keepTempoOffset != 0xFFFFFFFFu) {
+      for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+        if (tempoNodes_[i].offset != keepTempoOffset) continue;
+        selectedTempoNode_ = static_cast<int>(i);
+        selectedTempoNodes_.insert(selectedTempoNode_);
+        break;
+      }
+    }
+    updateEditor();
+    return;
+  }
+
+  if (page_ == 3) {
+    updateEditor();
+    return;
+  }
+
   if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) {
     updateEditor();
     return;
   }
 
   const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), velocities_);
-  if (page_ == 1 || page_ == 3) {
-    // TEMPO / MARKERS TAB: uses tempo_ / markers and measureTicks_, already populated.
-    updateEditor();
-    return;
-  }
   if (page_ == 0) {
     // MAIN IS A SUMMARY OF THE TABS THAT EXIST (item 5, 2026-10-20). The user asked for "a summary of all tabs
     // that are in use", and that is literally one ROW per in-use EffectKind, in tab order: a tab whose effect
@@ -1623,6 +1767,23 @@ void LaneCanvas::rebuild() {
           }
         }
         if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
+      }
+    }
+  }
+  if (kind_ == EffectKind::ReverbDepth && !lanes_.empty() && !lanes_.front().points.empty()) {
+    const bool restored = restoreSelectionAfterRebuild();
+    if (!restored && (selectedPoint_ < 0 || selectedPoint_ >= static_cast<int>(lanes_.front().points.size()))) {
+      for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
+        if (lanes_.front().points[i].offset == 0xFFFFFFFFu) continue;
+        selectedPoint_ = static_cast<int>(i);
+        selectedSwitchPoints_.clear();
+        selectedSwitchPoints_.insert(selectedPoint_);
+        break;
+      }
+      if (selectedPoint_ < 0) {
+        selectedPoint_ = 0;
+        selectedSwitchPoints_.clear();
+        selectedSwitchPoints_.insert(0);
       }
     }
   }
@@ -3169,13 +3330,25 @@ bool LaneCanvas::effectNodeSelected(int index) const {
 
 std::vector<std::uint32_t> LaneCanvas::selectedNodeOffsets() const {
   std::vector<std::uint32_t> offsets;
-  if (page_ != 2) return offsets;
   const auto addUnique = [&offsets](std::uint32_t off) {
     if (off != 0xFFFFFFFFu && std::find(offsets.begin(), offsets.end(), off) == offsets.end()) {
       offsets.push_back(off);
     }
   };
-  if (isSwitchPage()) {
+  if (page_ == 1) {
+    for (int idx : selectedTempoNodes_) {
+      if (idx >= 0 && idx < static_cast<int>(tempoNodes_.size())) {
+        addUnique(tempoNodes_[static_cast<std::size_t>(idx)].offset);
+      }
+    }
+    if (offsets.empty() && selectedTempoNode_ >= 0 &&
+        selectedTempoNode_ < static_cast<int>(tempoNodes_.size())) {
+      addUnique(tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].offset);
+    }
+    return offsets;
+  }
+  if (page_ != 2) return offsets;
+  if (usesLanePointsSelection()) {
     if (!lanes_.empty()) {
       const auto& points = lanes_.front().points;
       for (int idx : selectedSwitchPoints_) {
@@ -3278,8 +3451,9 @@ void LaneCanvas::rememberSelectionForRebuild() {
   rememberSelection_ = true;
   rememberTick_ = 0;
   rememberOffset_ = 0xFFFFFFFFu;
-  rememberIsLevel_ = (kind_ == EffectKind::Volume);
-  rememberIsSwitch_ = isSwitchPage();
+  rememberIsTempo_ = (page_ == 1);
+  rememberIsLevel_ = (page_ == 2 && kind_ == EffectKind::Volume);
+  rememberIsSwitch_ = (page_ == 2 && usesLanePointsSelection());
   rememberRampEnd_ = selectedNodeIsRampEnd();
   rememberPointOffset_ = 0xFFFFFFFFu;
   if (rememberIsSwitch_ && !lanes_.empty() && selectedPoint_ >= 0 &&
@@ -3289,7 +3463,11 @@ void LaneCanvas::rememberSelectionForRebuild() {
   const auto offsets = selectedNodeOffsets();
   if (!offsets.empty()) rememberOffset_ = offsets.front();
   // The selection identity is the source event; the tick is a tie-breaker for a save where an event was moved.
-  if (rememberIsLevel_) {
+  if (rememberIsTempo_) {
+    if (selectedTempoNode_ >= 0 && selectedTempoNode_ < static_cast<int>(tempoNodes_.size())) {
+      rememberTick_ = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].tick;
+    }
+  } else if (rememberIsLevel_) {
     if (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
       rememberTick_ = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].tick;
     }
@@ -3301,15 +3479,56 @@ void LaneCanvas::rememberSelectionForRebuild() {
 bool LaneCanvas::restoreSelectionAfterRebuild() {
   if (!rememberSelection_) return false;
   rememberSelection_ = false;
+  if (rememberIsTempo_ != (page_ == 1)) return false;
+  if (rememberIsTempo_) {
+    const std::uint32_t hintFrom = movedHintFrom_;
+    const std::uint32_t hintTo = movedHintTo_;
+    movedHintFrom_ = 0;
+    movedHintTo_ = 0;
+    const bool movedUnderUs =
+        hintFrom != 0 && hintFrom != 0xFFFFFFFFu && hintTo != 0 && rememberOffset_ == hintFrom;
+    if (rememberOffset_ != 0xFFFFFFFFu) {
+      for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+        if (tempoNodes_[i].offset != rememberOffset_) continue;
+        selectedTempoNode_ = static_cast<int>(i);
+        selectedTempoNodes_.insert(selectedTempoNode_);
+        return true;
+      }
+      if (movedUnderUs) {
+        for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+          if (tempoNodes_[i].offset != hintTo) continue;
+          selectedTempoNode_ = static_cast<int>(i);
+          selectedTempoNodes_.insert(selectedTempoNode_);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   if (rememberOffset_ == 0xFFFFFFFFu) return false;
   if (rememberIsLevel_ != (kind_ == EffectKind::Volume)) return false;
-  if (rememberIsSwitch_ != isSwitchPage()) return false;
+  if (rememberIsSwitch_ != usesLanePointsSelection()) return false;
   if (rememberIsSwitch_) {
     if (lanes_.empty() || rememberPointOffset_ == 0xFFFFFFFFu) return false;
+    const std::uint32_t hintFrom = movedHintFrom_;
+    const std::uint32_t hintTo = movedHintTo_;
+    movedHintFrom_ = 0;
+    movedHintTo_ = 0;
+    const bool movedUnderUs =
+        hintFrom != 0 && hintFrom != 0xFFFFFFFFu && hintTo != 0 && rememberPointOffset_ == hintFrom;
     for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
       if (lanes_.front().points[i].offset != rememberPointOffset_) continue;
       selectedPoint_ = static_cast<int>(i);
+      selectedSwitchPoints_.insert(selectedPoint_);
       return true;
+    }
+    if (movedUnderUs) {
+      for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
+        if (lanes_.front().points[i].offset != hintTo) continue;
+        selectedPoint_ = static_cast<int>(i);
+        selectedSwitchPoints_.insert(selectedPoint_);
+        return true;
+      }
     }
     return false;
   }
@@ -3479,39 +3698,52 @@ bool LaneCanvas::selectMarqueeForCheck(const QRect& box) {
   marqueeStart_ = box.topLeft();
   marqueeRect_ = box.normalized();
   clearNodeSelection();
-  const QRect band = effectBandRect();
-  if (isSwitchPage()) {
-    if (!lanes_.empty()) {
-      const auto& points = lanes_.front().points;
-      for (std::size_t i = 0; i < points.size(); ++i) {
-        const int x = xForTick(points[i].tick);
-        const int y = yForEffectNode(points[i].value, band);
-        const QRect nodeBox(x - 8, y - 8, 16, 16);
-        if (marqueeRect_.intersects(nodeBox)) {
-          selectedSwitchPoints_.insert(static_cast<int>(i));
-          selectedPoint_ = static_cast<int>(i);
-        }
-      }
-    }
-  } else if (kind_ == EffectKind::Volume) {
-    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
-      const int x = xForTick(levelNodes_[i].tick);
-      const int y = yForLevel(levelNodes_[i].effective, band);
+  if (page_ == 1) {
+    const QRect band = tempoPageBandRect();
+    for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+      const int x = xForTick(tempoNodes_[i].tick);
+      const int y = yForBpmOnPage(tempoNodes_[i].bpm, band);
       const QRect nodeBox(x - 8, y - 8, 16, 16);
       if (marqueeRect_.intersects(nodeBox)) {
-        selectedLevelNodes_.insert(static_cast<int>(i));
-        selectedLevelNode_ = static_cast<int>(i);
+        selectedTempoNodes_.insert(static_cast<int>(i));
+        selectedTempoNode_ = static_cast<int>(i);
       }
     }
   } else {
-    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
-      const auto& node = effectNodes_[i];
-      const int x = xForTick(node.tick);
-      const int y = yForEffectNode(effectNodeLaneValue(node), band);
-      const QRect nodeBox(x - 8, y - 8, 16, 16);
-      if (marqueeRect_.intersects(nodeBox)) {
-        selectedEffectNodes_.insert(static_cast<int>(i));
-        selectedEffectNode_ = static_cast<int>(i);
+    const QRect band = effectBandRect();
+    if (usesLanePointsSelection()) {
+      if (!lanes_.empty()) {
+        const auto& points = lanes_.front().points;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+          const int x = xForTick(points[i].tick);
+          const int y = yForEffectNode(points[i].value, band);
+          const QRect nodeBox(x - 8, y - 8, 16, 16);
+          if (marqueeRect_.intersects(nodeBox)) {
+            selectedSwitchPoints_.insert(static_cast<int>(i));
+            selectedPoint_ = static_cast<int>(i);
+          }
+        }
+      }
+    } else if (kind_ == EffectKind::Volume) {
+      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+        const int x = xForTick(levelNodes_[i].tick);
+        const int y = yForLevel(levelNodes_[i].effective, band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedLevelNodes_.insert(static_cast<int>(i));
+          selectedLevelNode_ = static_cast<int>(i);
+        }
+      }
+    } else {
+      for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+        const auto& node = effectNodes_[i];
+        const int x = xForTick(node.tick);
+        const int y = yForEffectNode(effectNodeLaneValue(node), band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedEffectNodes_.insert(static_cast<int>(i));
+          selectedEffectNode_ = static_cast<int>(i);
+        }
       }
     }
   }
@@ -3522,11 +3754,42 @@ bool LaneCanvas::selectMarqueeForCheck(const QRect& box) {
   return selectedNodeCount() > 0;
 }
 
+namespace {
+
+struct SnesEchoTemplate {
+  int id;
+  const char* label;
+  bool enabled;
+  std::uint8_t delay;
+  std::int8_t feedback;
+  std::uint8_t volume;
+  std::array<std::int8_t, 8> fir;
+};
+
+constexpr SnesEchoTemplate kSnesEchoTemplates[] = {
+    {1, "FF4 Default (EDL 4, EFB -90)", true, 4, -90, 64, {12, 32, 48, 36, 0, 0, 0, 0}},
+    {2, "FF5 Default (EDL 5, EFB 64)", true, 5, 64, 56, {127, 0, 0, 0, 0, 0, 0, 0}},
+    {3, "FF6 / CT (EDL 4, EFB 64)", true, 4, 64, 52, {127, 0, 0, 0, 0, 0, 0, 0}},
+    {4, "Warm Lowpass (EDL 4, EFB 72)", true, 4, 72, 60, {24, 32, 24, 16, 12, 8, 6, 4}},
+    {5, "Bright Slapback (EDL 2, EFB 48)", true, 2, 48, 64, {96, 32, -16, 0, 0, 0, 0, 0}},
+    {6, "Off (Dry)", false, 0, 0, 0, {127, 0, 0, 0, 0, 0, 0, 0}},
+};
+
+}  // namespace
+
 // The node's kind as the user should read it: the registry's name, plus "start"/"landing" when the node is one
 // handle of a two-handle ramp (the two glyphs are one event, and the pane edits different numbers for them).
 QString LaneCanvas::editorTitleForSelection() const {
   if (selectedNodeCount() > 1) {
     return QStringLiteral("%1 nodes selected").arg(selectedNodeCount());
+  }
+  if (page_ == 1) {
+    if (selectedTempoNode_ < 0 || selectedTempoNode_ >= static_cast<int>(tempoNodes_.size())) return QString();
+    return QString::fromStdString(akseq::loc::tr("rack.tempo"));
+  }
+  if (page_ == 3) {
+    if (selectedLoopRegion_ < 0 || selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) return QString();
+    return QString::fromStdString(akseq::loc::tr("effect.markers.title"));
   }
   const auto suffix = [this](bool rampEnd) {
     if (!rampEnd) return QString();
@@ -3636,11 +3899,52 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
     fields.push_back(std::move(f));
   };
 
+  if (page_ == 1) {
+    if (selectedTempoNode_ < 0 || selectedTempoNode_ >= static_cast<int>(tempoNodes_.size())) return fields;
+    const auto& node = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)];
+    const int minBpm = std::max(20, static_cast<int>(std::ceil(driverTempoMin_)));
+    const int maxBpm = std::min(400, static_cast<int>(std::floor(driverTempoMax_)));
+    const int bpmInt = std::clamp(static_cast<int>(std::lround(node.bpm)), minBpm, maxBpm);
+    if (node.offset != 0xFFFFFFFFu) {
+      addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
+      addInt("bpm", "effect.edit.bpm", bpmInt, minBpm, maxBpm);
+    } else {
+      addReadOnly("tick", "effect.edit.tick", node.tick, 0, 1000000);
+      addReadOnly("bpm", "effect.edit.bpm", bpmInt, 20, 400);
+    }
+    return fields;
+  }
+
+  if (page_ == 3) {
+    if (selectedLoopRegion_ < 0 || selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) return fields;
+    const auto& r = loopRegions_[static_cast<std::size_t>(selectedLoopRegion_)];
+    addReadOnly("track", "effect.edit.track", static_cast<int>(r.track) + 1, 1, 64);
+    addInt("tick", "effect.edit.tick", r.modelStartTick, 0, 1000000);
+    addReadOnly("endTick", "effect.edit.endTick", r.modelEndTick, 0, 1000000);
+    if (!r.uncounted) {
+      addInt("repeatCount", "effect.edit.repeatCount", r.count, 1, 256);
+    }
+    return fields;
+  }
+
   if (kind_ == EffectKind::Volume) {
     if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return fields;
     const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
     if (node.offset == 0xFFFFFFFFu || node.readOnly) return fields;
     if (!node.rampEnd) addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
+    if (!node.rampEnd &&
+        (node.kind == akseq::edit::LevelNodeKind::VolumeSet ||
+         node.kind == akseq::edit::LevelNodeKind::ExpressionSet ||
+         node.kind == akseq::edit::LevelNodeKind::ExpressionRamp)) {
+      const int curType = node.kind == akseq::edit::LevelNodeKind::VolumeSet
+                              ? 0
+                              : (node.kind == akseq::edit::LevelNodeKind::ExpressionSet ? 1 : 2);
+      const QStringList typeNames = {
+          text(akseq::edit::levelNodeInfo(akseq::edit::LevelNodeKind::VolumeSet).nameKey),
+          text(akseq::edit::levelNodeInfo(akseq::edit::LevelNodeKind::ExpressionSet).nameKey),
+          text(akseq::edit::levelNodeInfo(akseq::edit::LevelNodeKind::ExpressionRamp).nameKey)};
+      addCombo("levelKind", "effect.edit.type", curType, {0, 1, 2}, typeNames);
+    }
     switch (node.kind) {
       case akseq::edit::LevelNodeKind::VolumeSet:
         addInt("value", "effect.edit.value", node.volume, 0, 127);
@@ -3670,38 +3974,106 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
     if (!lanes_.empty() && selectedPoint_ >= 0 &&
         selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
       const auto& pt = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)];
-      addInt("tick", "effect.edit.tick", pt.tick, 0, 1000000);
-      if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
-        int currentReverbType = (seq_ != nullptr) ? seq_->reverbType : 5;
+      bool isSwitchEvent = (pt.value <= 1);
+      bool hasEditableEvent = (pt.offset != 0xFFFFFFFFu);
+      if (seq_ != nullptr && track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size()) &&
+          pt.offset != 0xFFFFFFFFu) {
+        for (const auto& ev : seq_->tracks[static_cast<std::size_t>(track_)].events) {
+          if (ev.offset == pt.offset) {
+            isSwitchEvent = (ev.opcode == 0xC2 || ev.opcode == 0xC3 || ev.operandBytes == 0);
+            break;
+          }
+        }
+      }
+      if (hasEditableEvent) {
+        addInt("tick", "effect.edit.tick", pt.tick, 0, 1000000);
+        if (isSwitchEvent) {
+          addCombo("switchState", "effect.edit.switchState", pt.value != 0 ? 1 : 0, {0, 1},
+                   QStringList{text("effect.switch.off"), text("effect.switch.on")});
+        } else {
+          addInt("value", "effect.edit.depth", pt.value, 0, 127);
+        }
+      }
+    }
+    if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
+      if (levelTargetDriver_ == QStringLiteral("sm64") || levelTargetDriver_ == QStringLiteral("zelda64")) {
+        const auto sys = levelTargetDriver_ == QStringLiteral("zelda64")
+                             ? akseq::play::N64ReverbSystem::Zelda64
+                             : akseq::play::N64ReverbSystem::Sm64;
+        const int count = akseq::play::n64ReverbPresetCount(sys);
+        QStringList presetNames;
+        std::vector<int> presetValues;
+        for (int i = 0; i < count; ++i) {
+          const auto* p = akseq::play::n64ReverbPreset(sys, i);
+          if (p == nullptr) continue;
+          presetValues.push_back(i);
+          presetNames << QStringLiteral("%1: %2").arg(i).arg(QString::fromStdString(p->name));
+        }
+        if (!presetValues.empty()) {
+          const int cur = n64ReverbPreset_ >= 0 ? n64ReverbPreset_
+                                                : akseq::play::n64ReverbDefaultPresetIndex(sys);
+          addCombo("n64ReverbPreset", "reverb.col.preset", cur, std::move(presetValues), std::move(presetNames));
+        }
+      } else {
+        const int currentReverbType = (seq_ != nullptr) ? static_cast<int>(seq_->reverbType) : 0;
         QStringList presetNames = {
             QStringLiteral("0: None / Off"),
-            QStringLiteral("1: Room"),
-            QStringLiteral("2: Studio Small"),
-            QStringLiteral("3: Studio Medium"),
-            QStringLiteral("4: Studio Large"),
-            QStringLiteral("5: Hall"),
-            QStringLiteral("6: Space Echo"),
-            QStringLiteral("7: Echo"),
-            QStringLiteral("8: Delay"),
-            QStringLiteral("9: Half Echo")};
-        std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-        // The label key used to be `reverb.dialog.title`, which exists in NEITHER catalog: the form rendered
-        // the raw key in brackets. `reverb.col.preset` is the translated "Preset" header this drop-down is.
-        addCombo("reverbPreset", "reverb.col.preset", currentReverbType, presetValues, presetNames);
-        addInt("value", "effect.edit.depth", pt.value, 0, 127);
-      } else {
-        addInt("value", "effect.edit.depth", pt.value, 0, 127);
-        // THE S-DSP REGISTERS' OWN RANGES (docs/132 §2.6a; the register map was corrected 2026-10-25):
-        // EDL 0..15 x 16 ms, EFB SIGNED -128..127 (0xA6 = -90; masking bit 7 away read 38), EVOL 0..127.
-        const int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
-        const int efb = (seq_ != nullptr) ? static_cast<int>(static_cast<std::int8_t>(seq_->snesEcho.feedback)) : 0;
-        const int evol = (seq_ != nullptr) ? (seq_->snesEcho.volume & 0x7F) : 0;
-        addInt("echoDelay", "effect.edit.delay", edl, 0, 15);
-        addInt("echoFeedback", "effect.edit.rate", efb, -128, 127);
-        addInt("echoVolume", "effect.edit.value", evol, 0, 127);
+            QStringLiteral("1: Studio Small"),
+            QStringLiteral("2: Studio Medium"),
+            QStringLiteral("3: Studio Large"),
+            QStringLiteral("4: Hall"),
+            QStringLiteral("5: Space Echo"),
+            QStringLiteral("6: Half Echo")};
+        std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6};
+        addCombo("reverbPreset", "reverb.col.preset", currentReverbType, std::move(presetValues),
+                 std::move(presetNames));
       }
-      return fields;
+    } else {
+      const bool echoOn = (seq_ != nullptr) ? seq_->snesEcho.enabled : false;
+      const int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
+      const int efb = (seq_ != nullptr) ? static_cast<int>(static_cast<std::int8_t>(seq_->snesEcho.feedback)) : 0;
+      const int evol = (seq_ != nullptr) ? (seq_->snesEcho.volume & 0x7F) : 0;
+      int curTpl = 0;
+      for (const auto& tpl : kSnesEchoTemplates) {
+        bool match = (echoOn == tpl.enabled && edl == tpl.delay && efb == tpl.feedback && evol == tpl.volume);
+        if (match && seq_ != nullptr) {
+          for (int t = 0; t < 8; ++t) {
+            if (static_cast<std::int8_t>(seq_->snesEcho.fir[static_cast<std::size_t>(t)]) != tpl.fir[t]) {
+              match = false;
+              break;
+            }
+          }
+        }
+        if (match) {
+          curTpl = tpl.id;
+          break;
+        }
+      }
+      QStringList tplNames = {QStringLiteral("0: Custom / Current")};
+      std::vector<int> tplValues = {0};
+      for (const auto& tpl : kSnesEchoTemplates) {
+        tplValues.push_back(tpl.id);
+        tplNames << QString::fromLatin1(tpl.label);
+      }
+      addCombo("echoTemplate", "effect.edit.echoTemplate", curTpl, std::move(tplValues), std::move(tplNames));
+      addCombo("echoEnabled", "effect.edit.echoEnabled", echoOn ? 1 : 0, {0, 1},
+               QStringList{text("effect.switch.off"), text("effect.switch.on")});
+      addInt("echoDelay", "effect.edit.delay", edl, 0, 15);
+      addInt("echoFeedback", "effect.edit.rate", efb, -128, 127);
+      addInt("echoVolume", "effect.edit.value", evol, 0, 127);
+      for (int t = 0; t < 8; ++t) {
+        EditorField firField;
+        firField.id = "echoFir" + std::to_string(t);
+        firField.label = QString::fromStdString(akseq::loc::tr("effect.edit.echoFir", {{"tap", std::to_string(t)}}));
+        firField.value = seq_ != nullptr
+                             ? static_cast<int>(static_cast<std::int8_t>(seq_->snesEcho.fir[static_cast<std::size_t>(t)]))
+                             : (t == 0 ? 127 : 0);
+        firField.min = -128;
+        firField.max = 127;
+        fields.push_back(std::move(firField));
+      }
     }
+    return fields;
   }
 
   if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return fields;
@@ -3882,11 +4254,108 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
 }
 
 bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
+  if (page_ == 3) {
+    if (selectedLoopRegion_ < 0 || selectedLoopRegion_ >= static_cast<int>(loopRegions_.size()) ||
+        rackView_ == nullptr) {
+      return false;
+    }
+    const auto& r = loopRegions_[static_cast<std::size_t>(selectedLoopRegion_)];
+    if (fieldId == "tick") {
+      rackView_->requestRegionMove(r.track, r.modelStartTick, r.modelEndTick,
+                                   std::max<std::int32_t>(0, value));
+      return true;
+    }
+    if (fieldId == "repeatCount") {
+      rackView_->requestRegionRepeat(r.track, r.modelStartTick, r.modelEndTick,
+                                     std::clamp(value, 1, 256));
+      return true;
+    }
+    return false;
+  }
+
+  if (page_ == 2 && kind_ == EffectKind::ReverbDepth && rackView_ != nullptr) {
+    if (fieldId == "reverbPreset") {
+      rackView_->setReverbTypeRequested(value);
+      return true;
+    }
+    if (fieldId == "n64ReverbPreset") {
+      n64ReverbPreset_ = value;
+      rackView_->setN64ReverbPresetRequested(value);
+      return true;
+    }
+    if (fieldId == "echoTemplate") {
+      for (const auto& tpl : kSnesEchoTemplates) {
+        if (tpl.id != value) continue;
+        akseq::codec::akao::SnesEchoState next = seq_ != nullptr ? seq_->snesEcho : akseq::codec::akao::SnesEchoState{};
+        next.present = true;
+        next.enabled = tpl.enabled;
+        next.delay = tpl.delay;
+        next.feedback = static_cast<std::uint8_t>(tpl.feedback);
+        next.volume = tpl.volume;
+        for (int t = 0; t < 8; ++t) {
+          next.fir[static_cast<std::size_t>(t)] = static_cast<std::uint8_t>(tpl.fir[t]);
+        }
+        rackView_->setSnesEchoRequested(next);
+        return true;
+      }
+      return false;
+    }
+    if (fieldId == "echoEnabled" || fieldId == "echoDelay" || fieldId == "echoFeedback" ||
+        fieldId == "echoVolume" || fieldId.rfind("echoFir", 0) == 0) {
+      akseq::codec::akao::SnesEchoState next = seq_ != nullptr ? seq_->snesEcho : akseq::codec::akao::SnesEchoState{};
+      next.present = true;
+      if (fieldId == "echoEnabled") {
+        next.enabled = (value != 0);
+      } else if (fieldId == "echoDelay") {
+        next.delay = static_cast<std::uint8_t>(std::clamp(value, 0, 15));
+      } else if (fieldId == "echoFeedback") {
+        next.feedback = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(value, -128, 127)));
+      } else if (fieldId == "echoVolume") {
+        next.volume = static_cast<std::uint8_t>(std::clamp(value, 0, 127));
+      } else {
+        const int tap = std::atoi(fieldId.c_str() + 7);
+        if (tap < 0 || tap >= 8) return false;
+        next.fir[static_cast<std::size_t>(tap)] =
+            static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(value, -128, 127)));
+      }
+      rackView_->setSnesEchoRequested(next);
+      return true;
+    }
+  }
+
   const auto offsets = selectedNodeOffsets();
   if (offsets.empty() || editHandler_ == nullptr) return false;
   RackNodeEdit request;
   request.track = track_;
   request.offsets = offsets;
+
+  if (page_ == 1) {
+    if (selectedTempoNode_ < 0 || selectedTempoNode_ >= static_cast<int>(tempoNodes_.size())) return false;
+    const auto& node = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)];
+    if (node.offset == 0xFFFFFFFFu) return false;
+    request.track = node.track;
+    request.offsets = {node.offset};
+    if (fieldId == "tick") {
+      request.action = RackNodeEdit::Action::Move;
+      request.targetTick = std::max<std::int32_t>(0, value);
+      rememberSelectionForRebuild();
+      return editHandler_(request);
+    }
+    if (fieldId == "bpm") {
+      const int ppqn = (seq_ != nullptr && seq_->ppqn > 0) ? seq_->ppqn : 48;
+      const double minBpm = std::max(20.0, driverTempoMin_);
+      const double maxBpm = std::min(400.0, driverTempoMax_);
+      const double clampedBpm = std::clamp(static_cast<double>(value), minBpm, maxBpm);
+      const std::uint16_t period = akseq::edit::periodForBpm(clampedBpm, ppqn);
+      request.action = RackNodeEdit::Action::SetOperands;
+      request.opcode = 0xE8;
+      request.operands = {static_cast<std::uint8_t>(period & 0xFFu),
+                          static_cast<std::uint8_t>((period >> 8) & 0xFFu)};
+      rememberSelectionForRebuild();
+      return editHandler_(request);
+    }
+    return false;
+  }
 
   // THE ADSR KNOBS: each one writes the LAST command of its own field at or before the selected node, not the
   // selected command (which may be a different field's). That is what makes the knob bank a bank.
@@ -3989,6 +4458,27 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
   if (kind_ == EffectKind::Volume) {
     if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
     const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    if (fieldId == "levelKind") {
+      request.action = RackNodeEdit::Action::Replace;
+      const std::uint8_t levelByte = static_cast<std::uint8_t>(std::clamp(node.effective, 0, 127));
+      if (value == 0) {
+        request.opcode = 0xA3;
+        request.operands = {levelByte};
+        request.mnemonic = "Volume";
+      } else if (value == 1) {
+        request.opcode = 0xA8;
+        request.operands = {levelByte};
+        request.mnemonic = "Expression";
+      } else if (value == 2) {
+        request.opcode = 0xA9;
+        request.operands = {24, levelByte};
+        request.mnemonic = "ExpressionFade";
+      } else {
+        return false;
+      }
+      rememberSelectionForRebuild();
+      return editHandler_(request);
+    }
     if (fieldId == "target") {
       operand = 1;
       byte = value & 0x7F;
@@ -4001,13 +4491,14 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
     } else {
       return false;
     }
-    (void)node;
   } else if (kind_ == EffectKind::ReverbDepth) {
-    if (fieldId == "reverbPreset") {
-      if (rackView_ != nullptr) {
-        rackView_->setReverbTypeRequested(value);
-      }
-      return true;
+    if (fieldId == "switchState") {
+      request.action = RackNodeEdit::Action::Replace;
+      request.opcode = value > 0 ? 0xC2 : 0xC3;
+      request.operands.clear();
+      request.mnemonic = value > 0 ? "ReverbOn" : "ReverbOff";
+      rememberSelectionForRebuild();
+      return editHandler_(request);
     }
     if (fieldId == "value") {
       operand = 0;
@@ -4179,8 +4670,10 @@ void LaneCanvas::updateEditor() {
   }
   if (switchInfo_ != nullptr) switchInfo_->hide();
   const bool editablePage =
-      page_ == 2 && (kind_ == EffectKind::Volume || kind_ == EffectKind::ReverbDepth ||
-                     akseq::edit::tabHasEffectNodes(kind_));
+      (page_ == 1 && selectedTempoNode_ >= 0) ||
+      (page_ == 3 && selectedLoopRegion_ >= 0) ||
+      (page_ == 2 && (kind_ == EffectKind::Volume || kind_ == EffectKind::ReverbDepth ||
+                      akseq::edit::tabHasEffectNodes(kind_)));
   const QString title = editablePage ? editorTitleForSelection() : QString();
   if (!editablePage || title.isEmpty()) {
     editor_->clear();
@@ -4298,6 +4791,10 @@ bool LaneCanvas::moveSelectedNode(std::int32_t tick) {
   if (offsets.empty() || editHandler_ == nullptr) return false;
   RackNodeEdit request;
   request.track = track_;
+  if (page_ == 1 && selectedTempoNode_ >= 0 &&
+      selectedTempoNode_ < static_cast<int>(tempoNodes_.size())) {
+    request.track = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].track;
+  }
   request.offsets = offsets;
   if (selectedNodeIsRampEnd()) {
     // Moving a ramp's LANDING is editing the fade's LENGTH: the start is where the event is, and the landing
@@ -4321,16 +4818,15 @@ bool LaneCanvas::deleteSelectedNode() {
   if (offsets.empty() || editHandler_ == nullptr) return false;
   RackNodeEdit request;
   request.track = track_;
+  if (page_ == 1 && selectedTempoNode_ >= 0 &&
+      selectedTempoNode_ < static_cast<int>(tempoNodes_.size())) {
+    request.track = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].track;
+  }
   request.offsets = offsets;
   request.action = RackNodeEdit::Action::Delete;
   // The selection cannot be restored: the node is going away. Clear it so the editor shows the next node.
   rememberSelection_ = false;
-  selectedLevelNode_ = -1;
-  selectedEffectNode_ = -1;
-  selectedPoint_ = -1;
-  selectedLevelNodes_.clear();
-  selectedEffectNodes_.clear();
-  selectedSwitchPoints_.clear();
+  clearNodeSelection();
   const bool ok = editHandler_(request);
   if (!ok) {
     // Refused (e.g. a branch targets the bytes): restore the selection so the user can see what was refused.
@@ -4363,14 +4859,14 @@ QString LaneCanvas::mainRowsReport() const {
 }
 
 int LaneCanvas::snapTick(int rawTick) const {
-  int tick = rawTick;
+  int tick = std::max(0, rawTick);
   if (snapToNote_) {
     if (seq_ != nullptr && track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size())) {
       int bestTick = -1;
       int bestDist = 1000000;
       for (const auto& ev : seq_->tracks[track_].events) {
         if (ev.category == akseq::codec::akao::Category::Note) {
-          const int dist = std::abs(ev.tick - rawTick);
+          const int dist = std::abs(ev.tick - tick);
           if (dist < bestDist) {
             bestDist = dist;
             bestTick = ev.tick;
@@ -4384,8 +4880,255 @@ int LaneCanvas::snapTick(int rawTick) const {
   }
   if (gridSnapTicks_ > 1) {
     tick = ((tick + gridSnapTicks_ / 2) / gridSnapTicks_) * gridSnapTicks_;
+    return std::max(0, tick);
+  }
+  if (rackView_ != nullptr && rackView_->snapGrid().enabled) {
+    return rackView_->snapGrid().snapTick(tick, rackView_->snapTicksPerBeat(),
+                                          rackView_->snapBeatsPerMeasure(), rackView_->snapBpm(),
+                                          rackView_->pixelsPerTick());
   }
   return std::max(0, tick);
+}
+
+int LaneCanvas::effectiveSnapStep() const {
+  if (gridSnapTicks_ > 1) return gridSnapTicks_;
+  if (rackView_ != nullptr && rackView_->snapGrid().enabled) {
+    return std::max(1, rackView_->snapGrid().stepTicks(rackView_->snapTicksPerBeat(),
+                                                        rackView_->snapBeatsPerMeasure(),
+                                                        rackView_->snapBpm(), rackView_->pixelsPerTick()));
+  }
+  return 12;
+}
+
+QRect LaneCanvas::tempoPageBandRect() const {
+  const int bandW = std::max(1, width() - originX_);
+  const int bandTop = kHeaderHeight;
+  const int bandH = std::max(60, height() - bandTop - kPlotPad);
+  return QRect(originX_, bandTop, bandW, bandH);
+}
+
+double LaneCanvas::bpmForY(int y, const QRect& band) const {
+  const double dispMin = (driverTempoMin_ > 0.0) ? driverTempoMin_ : 20.0;
+  const double dispMax = (driverTempoMax_ > dispMin) ? driverTempoMax_ : 400.0;
+  const double span = std::max(1.0, dispMax - dispMin);
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  const double f = std::clamp(static_cast<double>(plotBottom - y) / plotH, 0.0, 1.0);
+  return dispMin + f * span;
+}
+
+int LaneCanvas::yForBpmOnPage(double bpm, const QRect& band) const {
+  const double dispMin = (driverTempoMin_ > 0.0) ? driverTempoMin_ : 20.0;
+  const double dispMax = (driverTempoMax_ > dispMin) ? driverTempoMax_ : 400.0;
+  const double span = std::max(1.0, dispMax - dispMin);
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  const double f = std::clamp((bpm - dispMin) / span, 0.0, 1.0);
+  return plotBottom - static_cast<int>(std::lround(f * plotH));
+}
+
+int LaneCanvas::hitTempoNodeAt(const QPoint& pos) const {
+  if (tempoNodes_.empty()) return -1;
+  const QRect band = tempoPageBandRect();
+  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return -1;
+  int best = -1;
+  long long bestDist = 14LL * 14LL;
+  for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+    const int x = xForTick(tempoNodes_[i].tick);
+    const int y = yForBpmOnPage(tempoNodes_[i].bpm, band);
+    const long long dx = x - pos.x();
+    const long long dy = y - pos.y();
+    const long long dist = dx * dx + dy * dy;
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = static_cast<int>(i);
+    }
+  }
+  return best;
+}
+
+bool LaneCanvas::selectTempoNodeAt(const QPoint& pos) {
+  const int best = hitTempoNodeAt(pos);
+  if (best < 0) return false;
+  selectSingleNode(best);
+  update();
+  return true;
+}
+
+bool LaneCanvas::isDrawableStrokePage() const {
+  if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) return false;
+  if (page_ == 1) return true;
+  if (page_ == 2) {
+    return kind_ == EffectKind::Volume || kind_ == EffectKind::Pan ||
+           kind_ == EffectKind::PitchWheel || kind_ == EffectKind::VibratoDepth ||
+           kind_ == EffectKind::TremoloDepth;
+  }
+  return false;
+}
+
+void LaneCanvas::addStrokePoint(int tick, int value) {
+  const int step = std::max(1, effectiveSnapStep());
+  if (strokePoints_.empty()) {
+    strokePoints_.push_back({tick, value});
+    return;
+  }
+  const int prevTick = strokePoints_.back().first;
+  const int prevValue = strokePoints_.back().second;
+  if (tick == prevTick) {
+    strokePoints_.back().second = value;
+    return;
+  }
+  const int delta = tick - prevTick;
+  const int dir = delta > 0 ? 1 : -1;
+  const int steps = std::min(128, std::abs(delta) / step);
+  for (int s = 1; s < steps; ++s) {
+    const int t = std::max(0, prevTick + dir * s * step);
+    const double frac = static_cast<double>(s) / static_cast<double>(steps);
+    const int v = static_cast<int>(std::lround(prevValue + frac * (value - prevValue)));
+    auto it = std::find_if(strokePoints_.begin(), strokePoints_.end(),
+                           [t](const std::pair<int, int>& pt) { return pt.first == t; });
+    if (it != strokePoints_.end()) {
+      it->second = v;
+    } else {
+      strokePoints_.push_back({t, v});
+    }
+  }
+  auto it = std::find_if(strokePoints_.begin(), strokePoints_.end(),
+                         [tick](const std::pair<int, int>& pt) { return pt.first == tick; });
+  if (it != strokePoints_.end()) {
+    it->second = value;
+  } else {
+    strokePoints_.push_back({tick, value});
+  }
+}
+
+void LaneCanvas::rebuildLineStrokePoints() {
+  strokePoints_.clear();
+  const int step = std::max(1, effectiveSnapStep());
+  const int t0 = std::min(lineStartTick_, lineEndTick_);
+  const int t1 = std::max(lineStartTick_, lineEndTick_);
+  if (t1 == t0) {
+    strokePoints_.push_back({lineStartTick_, lineEndValue_});
+    return;
+  }
+  int count = 0;
+  for (int t = t0; t <= t1 && count < 256; t += step, ++count) {
+    const int snapped = snapTick(t);
+    const double frac = (lineEndTick_ == lineStartTick_)
+                            ? 0.0
+                            : std::clamp(static_cast<double>(snapped - lineStartTick_) /
+                                             static_cast<double>(lineEndTick_ - lineStartTick_),
+                                         0.0, 1.0);
+    const int v = static_cast<int>(std::lround(lineStartValue_ + frac * (lineEndValue_ - lineStartValue_)));
+    if (strokePoints_.empty() || strokePoints_.back().first != snapped) {
+      strokePoints_.push_back({snapped, v});
+    } else {
+      strokePoints_.back().second = v;
+    }
+  }
+  if (strokePoints_.empty() || strokePoints_.back().first != lineEndTick_) {
+    strokePoints_.push_back({lineEndTick_, lineEndValue_});
+  }
+}
+
+void LaneCanvas::commitStrokePoints() {
+  if (strokePoints_.empty() || editHandler_ == nullptr || seq_ == nullptr) {
+    strokePoints_.clear();
+    return;
+  }
+  if (seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) {
+    strokePoints_.clear();
+    return;
+  }
+
+  std::sort(strokePoints_.begin(), strokePoints_.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  strokePoints_.erase(std::unique(strokePoints_.begin(), strokePoints_.end(),
+                                  [](const auto& a, const auto& b) { return a.first == b.first; }),
+                      strokePoints_.end());
+
+  RackNodeEdit edit;
+  edit.action = RackNodeEdit::Action::BatchInsert;
+  if (page_ == 1) {
+    const int targetTrack = !tempoNodes_.empty() ? tempoNodes_.front().track : std::max(0, track_);
+    if (targetTrack < 0 || targetTrack >= static_cast<int>(seq_->tracks.size())) {
+      strokePoints_.clear();
+      return;
+    }
+    const int ppqn = seq_->ppqn > 0 ? seq_->ppqn : 48;
+    const double minBpm = std::max(20.0, driverTempoMin_);
+    const double maxBpm = std::min(400.0, driverTempoMax_);
+    edit.track = targetTrack;
+    for (const auto& [t, v] : strokePoints_) {
+      const double clampedBpm = std::clamp(static_cast<double>(v), minBpm, maxBpm);
+      const std::uint16_t period = akseq::edit::periodForBpm(clampedBpm, ppqn);
+      RackNodeEdit::BatchPoint bp;
+      bp.targetTick = std::max<std::int32_t>(0, t);
+      bp.opcode = 0xE8;
+      bp.operands = {static_cast<std::uint8_t>(period & 0xFFu),
+                     static_cast<std::uint8_t>((period >> 8) & 0xFFu)};
+      bp.mnemonic = "Tempo";
+      edit.batch.push_back(std::move(bp));
+    }
+  } else {
+    if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) {
+      strokePoints_.clear();
+      return;
+    }
+    edit.track = track_;
+    const int slide = gridSnapTicks_ > 0 ? gridSnapTicks_ : 24;
+    for (const auto& [t, v] : strokePoints_) {
+      akseq::edit::EffectEvent chosen;
+      if (!akseq::edit::effectValueEvent(kind_, v, slide, &chosen)) continue;
+      RackNodeEdit::BatchPoint bp;
+      bp.targetTick = std::max<std::int32_t>(0, t);
+      bp.opcode = chosen.opcode;
+      bp.operands.assign(chosen.operands, chosen.operands + chosen.count);
+      bp.mnemonic = chosen.mnemonic;
+      edit.batch.push_back(std::move(bp));
+    }
+  }
+  strokePoints_.clear();
+  if (!edit.batch.empty()) {
+    editHandler_(edit);
+  }
+}
+
+QRect LaneCanvas::loopRegionRect(int index, std::size_t pass) const {
+  if (index < 0 || index >= static_cast<int>(loopRegions_.size())) return QRect();
+  const auto& r = loopRegions_[static_cast<std::size_t>(index)];
+  if (pass >= r.passes.size()) return QRect();
+  const int viewW = width();
+  const int bandW = std::max(1, viewW - originX_);
+  const QRect band(originX_, kHeaderHeight, bandW, std::max(60, height() - kHeaderHeight - kPlotPad));
+  const bool hasMarkers = seq_ != nullptr && !seq_->markers.empty();
+  const int regionsTop = (hasMarkers ? (band.top() + 36) : (band.top() + 8)) - scrollY_;
+  const int rowH = 18;
+  const int rowGap = 4;
+  const int y = regionsTop + index * (rowH + rowGap);
+  const auto [startTick, endTick] = r.passes[pass];
+  const int x0 = xForTick(startTick);
+  const int x1 = std::max(x0 + 18, xForTick(endTick));
+  return QRect(x0, y, x1 - x0, rowH);
+}
+
+int LaneCanvas::hitLoopRegionAt(const QPoint& pos, bool* onBadge) const {
+  if (onBadge != nullptr) *onBadge = false;
+  for (int i = 0; i < static_cast<int>(loopRegions_.size()); ++i) {
+    const auto& r = loopRegions_[static_cast<std::size_t>(i)];
+    for (std::size_t pIdx = 0; pIdx < r.passes.size(); ++pIdx) {
+      const QRect rect = loopRegionRect(i, pIdx);
+      if (!rect.isValid() || !rect.contains(pos)) continue;
+      if (onBadge != nullptr && pIdx == 0 && !r.uncounted) {
+        const QRect badgeHit(rect.right() - 28, rect.top(), 28, rect.height());
+        *onBadge = badgeHit.contains(pos);
+      }
+      return i;
+    }
+  }
+  return -1;
 }
 
 int LaneCanvas::valueForY(int y) const {
@@ -4492,34 +5235,168 @@ void LaneCanvas::keyPressEvent(QKeyEvent* event) {
 void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
   if (event->button() == Qt::MiddleButton) {
-    auto* popup = new ToolPopupWidget(theme_, [this](PianoRollTool t) { setTool(t); }, currentTool_, this);
+    auto* popup = new ToolPopupWidget(theme_, [this](PianoRollTool t) { setTool(t); }, currentTool_,
+                                      this, /*includeLineTool=*/true);
     popup->move(event->globalPosition().toPoint());
     popup->show();
     return;
   }
-  if (page_ == 0 || page_ == 1 || page_ == 3) {
-    if (page_ == 0 && lanes_.empty() && event->button() == Qt::LeftButton) {
-      handleQuickAddClick(event->position().toPoint());
+  if (page_ == 0) {
+    if (lanes_.empty() && event->button() == Qt::LeftButton) {
+      handleQuickAddClick(pos);
     }
     QWidget::mousePressEvent(event);
+    return;
+  }
+
+  if (page_ == 3) {
+    if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton) {
+      bool onBadge = false;
+      const int hit = hitLoopRegionAt(pos, &onBadge);
+      if (hit >= 0) {
+        selectSingleNode(hit);
+        updateEditor();
+        const auto& r = loopRegions_[static_cast<std::size_t>(hit)];
+        if (event->button() == Qt::RightButton && !r.uncounted && rackView_ != nullptr) {
+          const int nextCount = r.count > 1 ? r.count - 1 : 1;
+          rackView_->requestRegionRepeat(r.track, r.modelStartTick, r.modelEndTick, nextCount);
+          return;
+        }
+        if (onBadge && !r.uncounted && rackView_ != nullptr) {
+          const int nextCount = (r.count % 8) + 1;
+          rackView_->requestRegionRepeat(r.track, r.modelStartTick, r.modelEndTick, nextCount);
+          return;
+        }
+        if (event->button() == Qt::LeftButton && loopRegionRect(hit, 0).contains(pos)) {
+          draggingLoop_ = true;
+          dragMoved_ = false;
+          dragLoopIndex_ = hit;
+          dragLoopStartX_ = pos.x();
+          dragLoopWantStartTick_ = r.modelStartTick;
+          setCursor(Qt::SizeHorCursor);
+        }
+        update();
+        return;
+      }
+      if (event->button() == Qt::LeftButton) {
+        clearNodeSelection();
+        updateEditor();
+        update();
+      }
+    }
+    QWidget::mousePressEvent(event);
+    return;
+  }
+
+  if (page_ == 1) {
+    const QRect band = tempoPageBandRect();
+    const auto tempoValForY = [&](int y) {
+      const int minBpm = std::max(20, static_cast<int>(std::ceil(driverTempoMin_)));
+      const int maxBpm = std::min(400, static_cast<int>(std::floor(driverTempoMax_)));
+      return std::clamp(static_cast<int>(std::lround(bpmForY(y, band))), minBpm, maxBpm);
+    };
+
+    if (event->button() == Qt::RightButton) {
+      const int hit = hitTempoNodeAt(pos);
+      if (hit >= 0) {
+        if (!tempoNodeSelected(hit)) selectSingleNode(hit);
+        updateEditor();
+        (void)deleteSelectedNode();
+      }
+      return;
+    }
+    if (event->button() != Qt::LeftButton) {
+      QWidget::mousePressEvent(event);
+      return;
+    }
+    if (currentTool_ == PianoRollTool::Delete) {
+      const int hit = hitTempoNodeAt(pos);
+      if (hit >= 0) {
+        if (!tempoNodeSelected(hit)) selectSingleNode(hit);
+        updateEditor();
+        (void)deleteSelectedNode();
+      }
+      return;
+    }
+    if (currentTool_ == PianoRollTool::Line && pos.x() >= originX_ && isDrawableStrokePage()) {
+      lineDrawing_ = true;
+      strokePoints_.clear();
+      lineStartTick_ = snapTick(tickForX(pos.x()));
+      lineStartValue_ = tempoValForY(pos.y());
+      lineEndTick_ = lineStartTick_;
+      lineEndValue_ = lineStartValue_;
+      rebuildLineStrokePoints();
+      update();
+      return;
+    }
+    if (currentTool_ == PianoRollTool::Select) {
+      const int hit = hitTempoNodeAt(pos);
+      const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+      if (hit >= 0) {
+        if (shift) {
+          toggleNodeSelected(hit);
+        } else {
+          selectSingleNode(hit);
+        }
+        updateEditor();
+        if (!shift && tempoNodes_[static_cast<std::size_t>(hit)].offset != 0xFFFFFFFFu) {
+          dragging_ = true;
+          dragMoved_ = false;
+          dragStartX_ = pos.x();
+          dragTargetTick_ = tempoNodes_[static_cast<std::size_t>(hit)].tick;
+          setCursor(Qt::SizeHorCursor);
+        }
+        update();
+        return;
+      }
+      selectingMarquee_ = true;
+      marqueeStart_ = pos;
+      marqueeRect_ = QRect(pos, pos);
+      if (!shift) {
+        clearNodeSelection();
+        updateEditor();
+      }
+      update();
+      return;
+    }
+    if (selectTempoNodeAt(pos)) {
+      updateEditor();
+      if (tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].offset != 0xFFFFFFFFu) {
+        dragging_ = true;
+        dragMoved_ = false;
+        dragStartX_ = pos.x();
+        dragTargetTick_ = tempoNodes_[static_cast<std::size_t>(selectedTempoNode_)].tick;
+        setCursor(Qt::SizeHorCursor);
+      }
+      update();
+      return;
+    }
+    if (currentTool_ == PianoRollTool::Pencil && pos.x() >= originX_ && isDrawableStrokePage()) {
+      pencilDrawing_ = true;
+      strokePoints_.clear();
+      addStrokePoint(snapTick(tickForX(pos.x())), tempoValForY(pos.y()));
+      update();
+      return;
+    }
+    clearNodeSelection();
+    updateEditor();
+    update();
     return;
   }
 
   // Right-click: delete action!
   if (event->button() == Qt::RightButton) {
     int hit = -1;
-    if (isSwitchPage()) {
+    if (usesLanePointsSelection()) {
       hit = hitSwitchPointAt(pos);
     } else if (kind_ == EffectKind::Volume) {
       hit = hitLevelNodeAt(pos);
-    } else if (kind_ == EffectKind::ReverbDepth) {
-      hit = hitSwitchPointAt(pos);
     } else {
       hit = hitEffectNodeAt(pos);
     }
     if (hit >= 0) {
       bool alreadySelected = false;
-      if (isSwitchPage()) alreadySelected = pointSelected(hit);
+      if (usesLanePointsSelection()) alreadySelected = pointSelected(hit);
       else if (kind_ == EffectKind::Volume) alreadySelected = levelNodeSelected(hit);
       else alreadySelected = effectNodeSelected(hit);
 
@@ -4540,18 +5417,16 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   // Delete tool: click a node to delete it (or all selected nodes if clicked node is in selection)
   if (currentTool_ == PianoRollTool::Delete) {
     int hit = -1;
-    if (isSwitchPage()) {
+    if (usesLanePointsSelection()) {
       hit = hitSwitchPointAt(pos);
     } else if (kind_ == EffectKind::Volume) {
       hit = hitLevelNodeAt(pos);
-    } else if (kind_ == EffectKind::ReverbDepth) {
-      hit = hitSwitchPointAt(pos);
     } else {
       hit = hitEffectNodeAt(pos);
     }
     if (hit >= 0) {
       bool alreadySelected = false;
-      if (isSwitchPage()) alreadySelected = pointSelected(hit);
+      if (usesLanePointsSelection()) alreadySelected = pointSelected(hit);
       else if (kind_ == EffectKind::Volume) alreadySelected = levelNodeSelected(hit);
       else alreadySelected = effectNodeSelected(hit);
 
@@ -4564,15 +5439,26 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     return;
   }
 
+  // Line tool: drag to draw a linear ramp of snapped nodes
+  if (currentTool_ == PianoRollTool::Line && pos.x() >= originX_ && isDrawableStrokePage()) {
+    lineDrawing_ = true;
+    strokePoints_.clear();
+    lineStartTick_ = snapTick(tickForX(pos.x()));
+    lineStartValue_ = valueForY(pos.y());
+    lineEndTick_ = lineStartTick_;
+    lineEndValue_ = lineStartValue_;
+    rebuildLineStrokePoints();
+    update();
+    return;
+  }
+
   // Select tool: click node to select (or toggle with Shift), click empty grid to begin square (marquee) selection
   if (currentTool_ == PianoRollTool::Select) {
     int hit = -1;
-    if (isSwitchPage()) {
+    if (usesLanePointsSelection()) {
       hit = hitSwitchPointAt(pos);
     } else if (kind_ == EffectKind::Volume) {
       hit = hitLevelNodeAt(pos);
-    } else if (kind_ == EffectKind::ReverbDepth) {
-      hit = hitSwitchPointAt(pos);
     } else {
       hit = hitEffectNodeAt(pos);
     }
@@ -4654,12 +5540,20 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     hit = selectLevelNodeAt(pos);
   } else if (kind_ == EffectKind::ReverbDepth) {
     hit = selectSwitchPointAt(pos);
+    if (hit) selectSingleNode(selectedPoint_);
   } else {
     hit = selectEffectNodeAt(pos);
   }
   if (!hit) {
     dragging_ = false;
     if (currentTool_ == PianoRollTool::Pencil && pos.x() >= originX_) {
+      if (isDrawableStrokePage()) {
+        pencilDrawing_ = true;
+        strokePoints_.clear();
+        addStrokePoint(snapTick(tickForX(pos.x())), valueForY(pos.y()));
+        update();
+        return;
+      }
       const int targetTick = snapTick(tickForX(pos.x()));
       const int val = valueForY(pos.y());
       insertNodeAt(targetTick, val);
@@ -4687,8 +5581,48 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
 
 void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
+  if (lineDrawing_) {
+    lineEndTick_ = snapTick(tickForX(pos.x()));
+    if (page_ == 1) {
+      const QRect band = tempoPageBandRect();
+      const int minBpm = std::max(20, static_cast<int>(std::ceil(driverTempoMin_)));
+      const int maxBpm = std::min(400, static_cast<int>(std::floor(driverTempoMax_)));
+      lineEndValue_ = std::clamp(static_cast<int>(std::lround(bpmForY(pos.y(), band))), minBpm, maxBpm);
+    } else {
+      lineEndValue_ = valueForY(pos.y());
+    }
+    rebuildLineStrokePoints();
+    update();
+    return;
+  }
+  if (pencilDrawing_) {
+    const int tick = snapTick(tickForX(pos.x()));
+    int val = 0;
+    if (page_ == 1) {
+      const QRect band = tempoPageBandRect();
+      const int minBpm = std::max(20, static_cast<int>(std::ceil(driverTempoMin_)));
+      const int maxBpm = std::min(400, static_cast<int>(std::floor(driverTempoMax_)));
+      val = std::clamp(static_cast<int>(std::lround(bpmForY(pos.y(), band))), minBpm, maxBpm);
+    } else {
+      val = valueForY(pos.y());
+    }
+    addStrokePoint(tick, val);
+    update();
+    return;
+  }
+  if (draggingLoop_) {
+    if (std::abs(pos.x() - dragLoopStartX_) > 2) dragMoved_ = true;
+    if (dragMoved_ && dragLoopIndex_ >= 0 &&
+        dragLoopIndex_ < static_cast<int>(loopRegions_.size())) {
+      const auto& r = loopRegions_[static_cast<std::size_t>(dragLoopIndex_)];
+      const int deltaTicks = tickForX(pos.x()) - tickForX(dragLoopStartX_);
+      dragLoopWantStartTick_ = snapTick(std::max<std::int32_t>(0, r.modelStartTick + deltaTicks));
+      update();
+    }
+    return;
+  }
   if (!dragging_ && !selectingMarquee_) {
-    if (page_ >= 2 && pos.x() >= originX_) {
+    if ((page_ >= 1 && page_ != 3) && pos.x() >= originX_) {
       updateCursor();
     } else {
       unsetCursor();
@@ -4703,12 +5637,29 @@ void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
       selectedLevelNodes_.clear();
       selectedEffectNodes_.clear();
       selectedSwitchPoints_.clear();
+      selectedTempoNodes_.clear();
       selectedLevelNode_ = -1;
       selectedEffectNode_ = -1;
       selectedPoint_ = -1;
+      selectedTempoNode_ = -1;
+    }
+    if (page_ == 1) {
+      const QRect band = tempoPageBandRect();
+      for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+        const int x = xForTick(tempoNodes_[i].tick);
+        const int y = yForBpmOnPage(tempoNodes_[i].bpm, band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedTempoNodes_.insert(static_cast<int>(i));
+          selectedTempoNode_ = static_cast<int>(i);
+        }
+      }
+      updateEditor();
+      update();
+      return;
     }
     const QRect band = effectBandRect();
-    if (isSwitchPage()) {
+    if (usesLanePointsSelection()) {
       if (!lanes_.empty()) {
         const auto& points = lanes_.front().points;
         for (std::size_t i = 0; i < points.size(); ++i) {
@@ -4768,6 +5719,28 @@ void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void LaneCanvas::mouseReleaseEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && (pencilDrawing_ || lineDrawing_)) {
+    pencilDrawing_ = false;
+    lineDrawing_ = false;
+    commitStrokePoints();
+    update();
+    return;
+  }
+  if (event->button() == Qt::LeftButton && draggingLoop_) {
+    draggingLoop_ = false;
+    unsetCursor();
+    if (dragMoved_ && dragLoopIndex_ >= 0 &&
+        dragLoopIndex_ < static_cast<int>(loopRegions_.size()) && rackView_ != nullptr) {
+      const auto& r = loopRegions_[static_cast<std::size_t>(dragLoopIndex_)];
+      if (dragLoopWantStartTick_ != r.modelStartTick) {
+        rackView_->requestRegionMove(r.track, r.modelStartTick, r.modelEndTick, dragLoopWantStartTick_);
+      }
+    }
+    dragLoopIndex_ = -1;
+    dragMoved_ = false;
+    update();
+    return;
+  }
   if (selectingMarquee_) {
     selectingMarquee_ = false;
     marqueeRect_ = QRect();
@@ -4806,6 +5779,11 @@ int LaneCanvas::totalContentHeight() const {
     const int bandH = std::clamp(static_cast<int>(std::lround(kLaneHeight * verticalZoom_)), 18, 220);
     total += static_cast<int>(lanes_.size()) * (bandH + kLaneGap);
     return total;
+  }
+  if (page_ == 3) {
+    const bool hasMarkers = seq_ != nullptr && !seq_->markers.empty();
+    const int topPad = kHeaderHeight + (hasMarkers ? 36 : 8);
+    return topPad + static_cast<int>(loopRegions_.size()) * 22 + kPlotPad;
   }
   const int available = std::max(60, height() - kPlotPad);
   const int bandH = std::clamp(static_cast<int>(std::lround(static_cast<double>(available) * verticalZoom_)),
@@ -4875,15 +5853,42 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                Qt::AlignLeft | Qt::AlignVCenter, pageValues());
 
     // Full-height band spanning the vertical pane:
-    const int bandTop = kHeaderHeight;
-    const int bandH = std::max(60, height() - bandTop - kPlotPad);
-    const QRect band(originX_, bandTop, bandW, bandH);
-
+    const QRect band = tempoPageBandRect();
     paintFullTempoPage(p, band);
+
+    if (dragging_ && dragMoved_) {
+      const int ghostX = xForTick(dragTargetTick_);
+      if (ghostX >= originX_ && ghostX < width()) {
+        p.setPen(QPen(theme_.accent, 1.4, Qt::DashLine));
+        p.drawLine(ghostX, 0, ghostX, height());
+        const QString readout = QString::fromStdString(
+            akseq::loc::tr("effect.drag.tick", {{"tick", std::to_string(dragTargetTick_)}}));
+        p.setFont(theme_.uiFont(-3, true));
+        const QFontMetrics metrics(theme_.uiFont(-3, true));
+        const int textW = metrics.horizontalAdvance(readout) + 8;
+        const int textX = std::clamp(ghostX + 4, originX_ + 2, std::max(originX_ + 2, width() - textW - 2));
+        const QRect box(textX, 2, textW, 14);
+        p.fillRect(box, theme_.windowBg);
+        p.setPen(theme_.accent);
+        p.drawText(box, Qt::AlignCenter, readout);
+        p.setFont(theme_.uiFont(-1));
+      }
+    }
 
     p.setPen(theme_.border);
     p.drawLine(originX_ - 1, 0, originX_ - 1, height());
 
+    if (selectingMarquee_ && !marqueeRect_.isEmpty()) {
+      p.save();
+      p.setPen(QPen(theme_.accent, 1, Qt::DashLine));
+      QColor mFill = theme_.accent;
+      mFill.setAlpha(45);
+      p.setBrush(mFill);
+      p.drawRect(marqueeRect_);
+      p.restore();
+    }
+
+    paintSnapGuide(p);
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
@@ -4891,6 +5896,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   // PAGE 3: DEDICATED FULL-HEIGHT MARKERS TAB
   if (page_ == 3) {
     paintMarkersPage(p);
+    paintSnapGuide(p);
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
@@ -5029,6 +6035,40 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     }
   }
 
+  if ((pencilDrawing_ || lineDrawing_) && !strokePoints_.empty() && page_ == 2) {
+    const QRect band = effectBandRect();
+    const int plotTop = band.top() + kPlotPad;
+    const int plotBottom = band.bottom() - kPlotPad;
+    const int plotH = std::max(1, plotBottom - plotTop);
+    const auto yForStrokeVal = [&](int v) {
+      if (kind_ == akseq::edit::EffectKind::PitchWheel) {
+        const double f = std::clamp((v + 12.0) / 24.0, 0.0, 1.0);
+        return plotBottom - static_cast<int>(std::lround(f * plotH));
+      }
+      const double f = std::clamp(static_cast<double>(v) / kValueMax, 0.0, 1.0);
+      return plotBottom - static_cast<int>(std::lround(f * plotH));
+    };
+    p.save();
+    p.setClipRect(band.adjusted(1, 1, -1, -1));
+    std::vector<std::pair<int, int>> sorted = strokePoints_;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    QPainterPath strokePath;
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+      const QPoint pt(xForTick(sorted[i].first), yForStrokeVal(sorted[i].second));
+      if (i == 0) strokePath.moveTo(pt);
+      else strokePath.lineTo(pt);
+    }
+    p.setPen(QPen(theme_.accentHover, 1.6, Qt::DashLine));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(strokePath);
+    p.setPen(QPen(theme_.windowBg, 1.0));
+    p.setBrush(theme_.accent);
+    for (const auto& sp : sorted) {
+      p.drawEllipse(QPointF(xForTick(sp.first), yForStrokeVal(sp.second)), 3.2, 3.2);
+    }
+    p.restore();
+  }
+
   // The label column's right edge, drawn last so no lane paints over it. The left column itself belongs to the
   // node EDITOR (item 4); nothing is painted there any more - the explanations are gone.
   p.setPen(theme_.border);
@@ -5145,18 +6185,20 @@ void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
 
-  // BPM guide labels in the left column (outside the envelope pane):
-  p.setFont(theme_.uiFont(-3, true));
-  p.setPen(theme_.textFaint);
-  const int leftGutterW = originX_ - metrics::kPad * 2;
-  p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-             QStringLiteral("%1 BPM").arg(static_cast<int>(dispMax + 0.5)));
-  p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
-             Qt::AlignRight | Qt::AlignVCenter,
-             QStringLiteral("%1 BPM").arg(static_cast<int>((dispMin + dispMax) / 2.0 + 0.5)));
-  p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-             QStringLiteral("%1 BPM").arg(static_cast<int>(dispMin + 0.5)));
-  p.setFont(theme_.uiFont(-1));
+  // BPM guide labels in the left column (hidden when the node editor occupies the left column):
+  if (selectedTempoNode_ < 0) {
+    p.setFont(theme_.uiFont(-3, true));
+    p.setPen(theme_.textFaint);
+    const int leftGutterW = originX_ - metrics::kPad * 2;
+    p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("%1 BPM").arg(static_cast<int>(dispMax + 0.5)));
+    p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
+               Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("%1 BPM").arg(static_cast<int>((dispMin + dispMax) / 2.0 + 0.5)));
+    p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("%1 BPM").arg(static_cast<int>(dispMin + 0.5)));
+    p.setFont(theme_.uiFont(-1));
+  }
 
   const auto yForBpm = [&](double bpm) {
     const double f = std::clamp((bpm - dispMin) / span, 0.0, 1.0);
@@ -5221,10 +6263,36 @@ void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
   p.setBrush(Qt::NoBrush);
   p.drawPath(steps);
 
-  p.setPen(QPen(theme_.windowBg, 1.0));
-  p.setBrush(theme_.accent);
-  for (const TempoPoint& point : tempo_) {
-    p.drawEllipse(QPointF(xForTick(point.first), yForBpm(point.second)), 3.0, 3.0);
+  for (std::size_t i = 0; i < tempoNodes_.size(); ++i) {
+    const bool sel = tempoNodeSelected(static_cast<int>(i));
+    const QPointF pt(xForTick(tempoNodes_[i].tick), yForBpm(tempoNodes_[i].bpm));
+    if (sel) {
+      p.setPen(QPen(theme_.textPrimary, 1.5));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(pt, 6.0, 6.0);
+    }
+    p.setPen(QPen(theme_.windowBg, 1.0));
+    p.setBrush(sel ? theme_.accentHover : theme_.accent);
+    p.drawEllipse(pt, sel ? 4.2 : 3.2, sel ? 4.2 : 3.2);
+  }
+
+  if ((pencilDrawing_ || lineDrawing_) && !strokePoints_.empty()) {
+    std::vector<std::pair<int, int>> sorted = strokePoints_;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    QPainterPath preview;
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+      const QPointF pt(xForTick(sorted[i].first), yForBpm(sorted[i].second));
+      if (i == 0) preview.moveTo(pt);
+      else preview.lineTo(pt);
+    }
+    p.setPen(QPen(theme_.accentHover, 1.6, Qt::DashLine));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(preview);
+    p.setPen(QPen(theme_.windowBg, 1.0));
+    p.setBrush(theme_.accent);
+    for (const auto& sp : sorted) {
+      p.drawEllipse(QPointF(xForTick(sp.first), yForBpm(sp.second)), 3.2, 3.2);
+    }
   }
 
   p.restore();
@@ -5240,14 +6308,9 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
              Qt::AlignLeft | Qt::AlignVCenter,
              QString::fromStdString(akseq::loc::tr("effect.markers.title")));
 
-  const int markerCount = (seq_ != nullptr) ? static_cast<int>(seq_->markers.size()) : 0;
   p.setPen(theme_.textPrimary);
   p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
-             Qt::AlignLeft | Qt::AlignVCenter,
-             markerCount > 0
-                 ? QString::fromStdString(akseq::loc::trPlural(
-                       "effect.markers.count", markerCount, {{"count", std::to_string(markerCount)}}))
-                 : QString::fromStdString(akseq::loc::tr("effect.markers.empty")));
+             Qt::AlignLeft | Qt::AlignVCenter, pageValues());
 
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
@@ -5265,7 +6328,8 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
     p.drawLine(x, band.top() + 1, x, band.bottom());
   }
 
-  if (seq_ == nullptr || seq_->markers.empty()) {
+  const bool hasMarkers = seq_ != nullptr && !seq_->markers.empty();
+  if (!hasMarkers && loopRegions_.empty()) {
     p.setPen(theme_.textFaint);
     p.drawText(band, Qt::AlignCenter, QString::fromStdString(akseq::loc::tr("effect.markers.empty")));
     return;
@@ -5274,46 +6338,83 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
   p.save();
   p.setClipRect(band.adjusted(1, 1, -1, -1));
 
-  int rowY = band.top() + 16;
-  const int badgeH = 22;
-  QFont markerFont = p.font();
-  markerFont.setPixelSize(10);
-  p.setFont(markerFont);
+  if (hasMarkers) {
+    int rowY = band.top() + 12;
+    const int badgeH = 22;
+    QFont markerFont = p.font();
+    markerFont.setPixelSize(10);
+    p.setFont(markerFont);
 
-  for (const auto& marker : seq_->markers) {
-    const int x = xForTick(marker.tick);
-    if (x >= band.left() && x <= band.right()) {
-      p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
-      p.drawLine(x, band.top(), x, band.bottom());
+    for (const auto& marker : seq_->markers) {
+      const int x = xForTick(marker.tick);
+      if (x >= band.left() && x <= band.right()) {
+        p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
+        p.drawLine(x, band.top(), x, band.bottom());
+      }
+
+      const QString name = QString::fromStdString(marker.name);
+      const QString desc = QString::fromStdString(marker.description);
+      const QString label =
+          desc.isEmpty()
+              ? QString::fromStdString(akseq::loc::tr("effect.markers.badge",
+                                                      {{"name", name.toStdString()},
+                                                       {"tick", std::to_string(marker.tick)}}))
+              : QString::fromStdString(akseq::loc::tr("effect.markers.badge.described",
+                                                      {{"name", name.toStdString()},
+                                                       {"desc", desc.toStdString()},
+                                                       {"tick", std::to_string(marker.tick)}}));
+
+      const int textW = p.fontMetrics().horizontalAdvance(label);
+      const int badgeX = std::max(band.left() + 4, x);
+      const QRect badgeRect(badgeX, rowY, textW + 12, badgeH);
+
+      p.fillRect(badgeRect, theme_.accent.darker(160));
+      p.setPen(theme_.accent);
+      p.drawRect(badgeRect);
+      p.setPen(theme_.textPrimary);
+      p.drawText(badgeRect, Qt::AlignCenter, label);
+
+      rowY += badgeH + 6;
+      if (rowY + badgeH > band.bottom() - 8) {
+        rowY = band.top() + 12;
+      }
     }
+  }
 
-    // The NAME and DESCRIPTION are the song's own marker text (data, never translated); only the frame
-    // around them is catalogued, so the word "tick" follows the language.
-    const QString name = QString::fromStdString(marker.name);
-    const QString desc = QString::fromStdString(marker.description);
-    const QString label =
-        desc.isEmpty()
-            ? QString::fromStdString(akseq::loc::tr("effect.markers.badge",
-                                                    {{"name", name.toStdString()},
-                                                     {"tick", std::to_string(marker.tick)}}))
-            : QString::fromStdString(akseq::loc::tr("effect.markers.badge.described",
-                                                    {{"name", name.toStdString()},
-                                                     {"desc", desc.toStdString()},
-                                                     {"tick", std::to_string(marker.tick)}}));
+  if (!loopRegions_.empty()) {
+    QFont regFont = p.font();
+    regFont.setPixelSize(10);
+    p.setFont(regFont);
+    for (int i = 0; i < static_cast<int>(loopRegions_.size()); ++i) {
+      const auto& r = loopRegions_[static_cast<std::size_t>(i)];
+      const bool sel = (i == selectedLoopRegion_);
+      const QColor tc = theme_.trackColour(static_cast<int>(r.track));
+      for (std::size_t pIdx = 0; pIdx < r.passes.size(); ++pIdx) {
+        const QRect rect = loopRegionRect(i, pIdx);
+        if (!rect.isValid()) continue;
+        QColor fill = tc;
+        fill.setAlpha(pIdx == 0 ? (sel ? 110 : 75) : (sel ? 60 : 38));
+        p.fillRect(rect, fill);
+        p.fillRect(QRect(rect.left(), rect.top(), std::min(3, rect.width()), rect.height()), tc);
+        p.setPen(QPen(sel ? theme_.textPrimary : tc, pIdx == 0 && sel ? 1.5 : 1.0,
+                      pIdx == 0 ? Qt::SolidLine : Qt::DashLine));
+        p.drawRect(rect);
 
-    const int textW = p.fontMetrics().horizontalAdvance(label);
-    const int badgeX = std::max(band.left() + 4, x);
-    const QRect badgeRect(badgeX, rowY, textW + 12, badgeH);
-
-    p.fillRect(badgeRect, theme_.accent.darker(160));
-    p.setPen(theme_.accent);
-    p.drawRect(badgeRect);
-    p.setPen(theme_.textPrimary);
-    p.drawText(badgeRect, Qt::AlignCenter, label);
-
-    rowY += badgeH + 8;
-    if (rowY + badgeH > band.bottom() - 8) {
-      rowY = band.top() + 16;
+        if (pIdx == 0) {
+          const QString badge = r.uncounted ? QStringLiteral("T%1 #loop").arg(r.track + 1)
+                                            : QStringLiteral("T%1 x%2").arg(r.track + 1).arg(r.count);
+          p.setPen(theme_.textPrimary);
+          p.drawText(rect.adjusted(5, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, badge);
+        }
+      }
+      if (draggingLoop_ && dragMoved_ && dragLoopIndex_ == i && !r.passes.empty()) {
+        const int gx = xForTick(dragLoopWantStartTick_);
+        const QRect pass0 = loopRegionRect(i, 0);
+        const QRect ghost(gx, pass0.top(), pass0.width(), pass0.height());
+        p.setPen(QPen(theme_.accentHover, 1.5, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(ghost);
+      }
     }
   }
 
@@ -5873,7 +6974,7 @@ void EffectRackView::applyMarkersTabVisibility() {
   if (tabs_ == nullptr || tabs_->count() <= 2) return;
   const bool ninSpc = seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes;
   const bool hasMarkers = seq_ != nullptr && !seq_->markers.empty();
-  const bool show = !ninSpc || hasMarkers;
+  const bool show = !ninSpc || hasMarkers || !loopRegions_.empty();
   if (tabs_->isTabVisible(2) == show) return;
   tabs_->setTabVisible(2, show);
   // A tab that becomes hidden must not stay current: the user would be looking at a page whose tab is gone.
@@ -6363,6 +7464,8 @@ void EffectRackView::rebuildTabs() {
       page->setTool(currentTool_);
       page->setSnapToNote(snapToNote_);
       page->setGridSnapTicks(gridSnapTicks_);
+      page->setLoopRegions(loopRegions_);
+      page->setN64ReverbPreset(n64ReverbPreset_);
     }
   }
 
@@ -6464,6 +7567,40 @@ bool EffectRackView::requestDeleteEffectTabForCheck(int tabIndex) {
 }
 void EffectRackView::setReverbTypeRequested(int type) {
   emit reverbTypeChanged(type);
+}
+
+void EffectRackView::setN64ReverbPreset(int preset) {
+  n64ReverbPreset_ = preset;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setN64ReverbPreset(preset);
+  }
+}
+
+void EffectRackView::setN64ReverbPresetRequested(int preset) {
+  n64ReverbPreset_ = preset;
+  emit n64ReverbPresetChanged(preset);
+}
+
+void EffectRackView::setSnesEchoRequested(const akseq::codec::akao::SnesEchoState& echo) {
+  emit snesEchoChanged(echo);
+}
+
+void EffectRackView::setLoopRegions(std::vector<RackLoopRegion> regions) {
+  loopRegions_ = std::move(regions);
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setLoopRegions(loopRegions_);
+  }
+  applyMarkersTabVisibility();
+}
+
+void EffectRackView::requestRegionRepeat(std::size_t track, std::int32_t modelStartTick,
+                                         std::int32_t modelEndTick, int nextCount) {
+  emit regionRepeatRequested(track, modelStartTick, modelEndTick, nextCount);
+}
+
+void EffectRackView::requestRegionMove(std::size_t track, std::int32_t modelStartTick,
+                                       std::int32_t modelEndTick, std::int32_t newStartTick) {
+  emit regionMoveRequested(track, modelStartTick, modelEndTick, newStartTick);
 }
 
 bool EffectRackView::verticalButtonsReady() const {
