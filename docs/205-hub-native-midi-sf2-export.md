@@ -150,19 +150,32 @@ adapter fills the hub). Measured round on 2026-11-16, each exporting a `.mid` + 
 | Source | Presets | Samples | Zones | Notes |
 |---|---|---|---|---|
 | TP shop04 (GC) | 4 | 114 | 237 | 876 |
+| Wind Waker (GC, JAI v1) | 6 | 16 | 21 | 319 |
 | FF7 101 The Prelude | 6 | 6 | 6 | 2821 (7 slurs baked) |
+| FF7 120 Still More Fighting | 12 | 13 | 16 | 3644 (5 kit keys, 666 slurs baked) |
 | FF5 101 | 12 | 10 | 12 | 1644 |
 | N64 01 Title Theme | 12 | 7 | 12 | 424 |
-| FF8 102 Balamb Garden | 44 | 26 | 44 | — |
+| FF8 102 Balamb Garden | 44 | 26 | 44 | 958 (26 tracks, shared channels) |
 | FF9 103 Bonds of Sea and Fire | 27 | 13 | 27 | — |
 | FFX 102 In Zanarkand | 9 | 9 | 9 | — |
 | NDS CT 101 Presentiment | 30 | 19 | 30 | — |
+| NDS FF3 02 Prelude | 31 | 26 | — | 562 (10 transposes folded) |
+| NDS FF4 102 Prelude | 27 | 21 | — | 1746 (12 transposes folded) |
 | Impulse Tracker export | 50 | 28 | 49 | — |
 | FF6 101a | 4 | 4 | 4 | — |
 | CT-PSX 102 | 21 | 10 | 20 | — |
 | FF4 01 The Prelude | 8 | 3 | 7 | — |
 | Lufia 01 Departure | 14 | 13 | 13 | 9 kit zones at unity |
+| Lufia II / SD2 / RD / SD3 / SMRPG | — | — | — | all project and export (SD3 8 presets, SMRPG 26 with kit rows) |
+| Xenogears PSX (`xgpsx`) | 27 | 13 | — | 1038 |
+| FF1-PSX / FF12 (`ff1psx`) | 56 | 60 | — | 1107 |
+| FF5-PSX | — | 16 | — | 1600 |
 | MIDI import 110 Fighting | 19 | 13 | 19 | 1401 (89 slurs baked) |
+
+The Wii path is the one input family whose SF2 half can still be refused: its stereo RWAR waves are refused by name
+by the Wii ADPCM decoder (docs/197 §197, 20/69 waves in that BRSAR), so a song whose bank carries one has no PCM
+to write. The export states exactly that ("the song's samples could not be decoded, so there is no SF2 half") and
+still writes the MIDI. That is the input codec's documented gap, not an export fallback.
 
 FF7's The Prelude has four tracks whose hub states no program at all (the projection has no change for them);
 they export with no program change and the report counts them. That is the document's own statement, not a
