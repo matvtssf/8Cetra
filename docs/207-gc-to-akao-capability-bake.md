@@ -97,3 +97,24 @@ on one tick" — and the gate reads 249 passed / 4 failed.
 
 The GUI binary could not be relinked this round: the user's running `akseq-qt.exe` holds the link (`LNK1104`),
 which is the documented refusal. The core library and the gate are built and committed.
+
+## 207.6 Correction (2026-11-17, `0760a288`): the polyphonic split is NOT enabled
+
+§207.1's second item describes `splitPolyphonicTracks` as part of the realized path. It is not: enabling it
+unconditionally in `3bd1a6f5` turned a Wii Shop Channel export into a **hard FAIL**, because the rest of the
+pipeline still assumes ONE REALIZED TRACK PER HUB TRACK — `bakeSourceByteEffects` refuses a sequence whose track
+count differs from the hub's ("REFUSED: the sequence has 26 track(s) but the hub score has 12"). The split now sits
+behind `PsxRealizeOptions::splitPolyphonicTracks` (default **false**) with the refusal named at the option and at the
+call site; `tests/hub_planner.cpp` drives it with the flag ON, so the algorithm stays tested while it is unshipped.
+
+Consequences for the claims in this document:
+
+* §207.4's *"Wii Shop Channel → FF7 … keeps all 1326 notes instead of 840"* is the **flag-ON** measurement, not the
+  shipped behaviour. With the flag off (the shipped path) the export still writes a valid PSF and still keeps
+  **840 of 1326** notes: the 486 same-tick notes are dropped by the exporter's chord repair (`fe2d7e0a`).
+* §207.5's 5 checks and the non-vacuous 249/4 run stand: they pass the flag on, which is the point of the option.
+* The **tick-base rescale** (§207.1 item 1) ships and is untouched by `0760a288`; TP `shop04`'s realized length is
+  48.7 s, not 121.9 s.
+* The lane-map work needed to ship the split is the prerequisite for gaps A and B below it: `bakeSourceByteEffects`
+  (and anything else keyed by track index) must be handed the realized-track → hub-track map before the split can
+  be enabled in the product.
