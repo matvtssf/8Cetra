@@ -1354,6 +1354,8 @@ class MainWindow : public QMainWindow {
   // headless/MCP seam): runs the same `convertLoadedSongToTarget` the modal's accept branch runs, then reports
   // the converted bank, its bake and its export expectations. Returns true when the source bank is in force.
   bool applyConvertOriginalForCheck(std::vector<std::string>* report);
+  // THE ARRANGE HALF OF THE SAME MODAL ANSWER (`--arrange`). Returns whether the target palette was applied.
+  bool applyArrangeForCheck(std::vector<std::string>* report);
   // THE MIDI IMPORT WITHOUT THE DIALOG, for `--import-midi` (the user's 2026-11-03 silent-import report had no
   // headless reproduction at all). Parses and converts the file with the modal's RECOMMENDED choices, then
   // adopts the result through the same function File > Import MIDI's adopt step uses. Appends the conversion

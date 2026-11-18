@@ -30051,8 +30051,36 @@ bool MainWindow::applyConvertOriginalForCheck(std::vector<std::string>* report) 
   return converted && sourceConvertActive_;
 }
 
-std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
-  std::vector<std::string> out;
+// THE MAPPING MODAL'S OTHER ANSWER, HEADLESS (`--arrange`). Convert had a seam and Arrange did not, so the
+// arranged state - the target game's palette substituted row by row for the source's - could only be produced
+// by a click. That is why the user's "an FF4 song arranged to FF6 plays its samples out of tune" had nothing
+// to measure against: no script could reach the state.
+bool MainWindow::applyArrangeForCheck(std::vector<std::string>* report) {
+  if (report != nullptr) report->clear();
+  if (!hasSong()) {
+    if (report != nullptr) report->push_back("arrange: FAIL - no song is loaded");
+    return false;
+  }
+  // THE SAME FUNCTION THE MODAL'S ACCEPT BRANCH CALLS with `convertOriginalAnswer = false`, which is the
+  // Arrange button: the mapping is scored against the target library and the answered bank is installed.
+  const bool applied = mapLoadedSongIntoOutputTarget("--arrange", false, /*convertOriginalAnswer=*/false);
+  if (report != nullptr) {
+    report->push_back(std::string("arrange: ") + (applied ? "applied" : "FAILED"));
+    report->push_back("arrange summary: " + targetBankMappingSummary_);
+    report->push_back("arrange target library: " + targetBankFallbackDetail_);
+    if (!mappedTargetArticulations_.empty()) {
+      std::string rows;
+      for (const auto& [program, articulation] : mappedTargetArticulations_) {
+        if (!rows.empty()) rows += ", ";
+        rows += std::to_string(program) + "->" + std::to_string(articulation);
+      }
+      report->push_back("arrange rows (source program -> target articulation): " + rows);
+    }
+  }
+  return applied && targetBankMapApplied_;
+}
+
+std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {  std::vector<std::string> out;
   if (!hasSong()) {
     out.push_back("convert: FAIL - no song is loaded");
     return out;

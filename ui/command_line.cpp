@@ -165,6 +165,13 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                    "and export - the mapping modal's consolidation answer, without the modal."),
       QStringLiteral("tracks"));
   parser.addOption(opts.consolidateToOption);
+  // THE MAPPING MODAL'S OTHER ANSWER, HEADLESS. See command_line.h: `--convert-original` drives Convert, and
+  // this drives Arrange, so the arranged state is reproducible and a rendered file can be measured.
+  opts.arrangeOption = QCommandLineOption(
+      QStringLiteral("arrange"),
+      QStringLiteral("After the song loads, answer the mapping modal with Arrange to Driver: the song is "
+                     "mapped onto the output driver's own sound library, and the answer is printed."));
+  parser.addOption(opts.arrangeOption);
 
   opts.convertOriginalOption = QCommandLineOption(
       QStringLiteral("convert-original"),

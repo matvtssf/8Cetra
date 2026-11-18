@@ -22,6 +22,7 @@
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/lufia_rom.h"
 #include "akseq/codec/snes/lufia_spc.h"
 #include "akseq/codec/snes/ninspc_cart.h"
@@ -336,20 +337,34 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
   BankPtr bank;
   std::string detail;
   std::string ff5Title;
+  // WHY THE CARTRIDGE ROUTE DID NOT ANSWER. The fallback below used to overwrite `detail` with its own story,
+  // so "the app-supplied export base" was the ONLY thing a user or a check could see even when a cartridge had
+  // been found and its bank builder had refused with a precise reason. The FF4 -> FF6 arrangement report
+  // (2026-11-17) is the case: FF6SNES carries its cartridge, the bank came back from the supplied base, and
+  // nothing said whether the ROM had even been tried.
+  std::string cartridgeTried;
+  std::string cartridgeDetail;
+  std::size_t cartridgesSeen = 0;
   for (const fs::path& cartridge : cartridges) {
     std::vector<std::uint8_t> rom;
     if (!readFileBytes(cartridge, &rom)) continue;
     // A PLACEHOLDER IS NOT A CARTRIDGE (docs/177): some fixture sets carry 1-byte `.sfc` stand-ins.
     if (rom.size() < 0x80000) continue;
+    ++cartridgesSeen;
     std::string buildDetail;
     std::string songTitle;
     if (target == "ff6") {
-      // FF6's program map is PER SONG (akao_bank.cpp's buildFf6BankForImport refuses without one): the
-      // library's sample rows are still the game's whole set, and the first ROM song is the representative
-      // map. The mapping modal overwrites the program map with the user's answer anyway.
-      const std::vector<akseq::codec::snes::SnesSongEntry> songs =
-          akseq::codec::snes::listSnesSongs(rom);
-      if (!songs.empty()) songTitle = songs.front().title;
+      // THE TITLE MUST COME FROM FF6'S OWN TABLE, NOT THE GENERIC SNES ONE. `buildFf6BankForImport` keys its
+      // PER-SONG program map on `kFf6RomSongs`, and `listSnesSongs` is the generic cartridge table: feeding it
+      // a generic title made the builder answer "the song is not one of the 77 in the ROM table" for EVERY
+      // cartridge, so the FF6 target library ALWAYS fell back to the app-supplied export base - 19 unnamed
+      // samples, no program->sample map, the AKAO default envelope $FF/$E0 and unity key 72 for every row.
+      // That is the user's "an FF4 song arranged to FF6 has its samples out of tune and FF6's vibrato and
+      // reverb templates are not used" (2026-11-17): the arrangement was mapping onto a placeholder bank, not
+      // onto FF6's own instruments. Same shape as the FF5 branch below, which has always used its own table.
+      if (akseq::codec::snes::kFf6RomSongs[0].title != nullptr) {
+        songTitle = std::string(akseq::codec::snes::kFf6RomSongs[0].title);
+      }
     } else if (target == "ff5") {
       // Same reason, different table: FF5's slot map is keyed by the snapshot's ordinal, so the library
       // route names the FIRST ROM song as its representative (the bank still carries every library row;
@@ -370,7 +385,11 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
       }
       break;
     }
-    if (!buildDetail.empty()) detail = buildDetail;
+    if (!buildDetail.empty()) {
+      detail = buildDetail;
+      cartridgeTried = cartridge.filename().string();
+      cartridgeDetail = buildDetail;
+    }
   }
   if (bank == nullptr) {
     const std::span<const std::uint8_t> supplied = akseq::codec::snes::suppliedSnesExportBase(id);
@@ -380,6 +399,10 @@ TargetLibraryChoice snesAkaoLibrary(std::string_view id, const TargetLibrarySear
       if (built != nullptr && !built->empty()) {
         bank = std::move(built);
         detail = "the app-supplied " + target + " export base (a complete reference .spc; " + buildDetail + ")";
+        detail += " [cartridge candidate(s) read: " + std::to_string(cartridgesSeen) + "]";
+        if (!cartridgeTried.empty()) {
+          detail += "; THE CARTRIDGE ROUTE FAILED FIRST on \"" + cartridgeTried + "\": " + cartridgeDetail;
+        }
       } else {
         detail = "the app-supplied " + target + " export base yielded no bank: " + buildDetail;
       }
@@ -1078,3 +1101,4 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
 }
 
 }  // namespace akseq::ui
+

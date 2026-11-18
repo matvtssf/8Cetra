@@ -611,6 +611,16 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   }
 
+  // ARRANGE AT LOAD, WITHOUT THE MODAL — the mapping modal's other answer (`--arrange`). Runs after the song
+  // is loaded and the target is in force, exactly like `--convert-original` above.
+  if (parser.isSet(opts.arrangeOption)) {
+    std::vector<std::string> report;
+    const bool arranged = window.applyArrangeForCheck(&report);
+    std::printf("arrange: %s\n", arranged ? "applied" : "FAILED");
+    for (const std::string& line : report) std::printf("  %s\n", line.c_str());
+    std::fflush(stdout);
+  }
+
   // AN EXPLICIT WINDOW WIDTH, for checks that depend on how much room there is.
   //
   // The meter pane chooses one row of 24 or two rows of 12 from the width available — the user asked for

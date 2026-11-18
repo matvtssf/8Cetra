@@ -27,6 +27,12 @@ struct CommandLineOptions {
   // APPLY "CONVERT ORIGINAL" WITHOUT THE MODAL, after the song loads and the target is in force. The MCP /
   // headless seam: with `--mcp-port` the converted session stays alive to be queried (bank, bake, snapshot).
   QCommandLineOption convertOriginalOption{QStringLiteral("uninitialised")};
+  // THE OTHER HALF OF THE MAPPING MODAL'S ANSWER, WITHOUT THE MODAL. `--convert-original` drives the Convert
+  // button; nothing drove ARRANGE, so the arranged state (the target's own palette substituted for the
+  // source's) could not be reproduced by a script at all - which is why "an FF4 song arranged to FF6 plays its
+  // samples out of tune" had no measurement to argue with. This runs the same
+  // `mapLoadedSongIntoOutputTarget` the modal's accept branch runs.
+  QCommandLineOption arrangeOption{QStringLiteral("uninitialised")};
   // THE MIDI IMPORT WITHOUT A DIALOG. File > Import MIDI needs a native file picker and then the optimization
   // modal, so the import path had NO headless harness at all (docs/153 §153.11e item 6 said so in as many
   // words) — and a user report (2026-11-03: after loading a PSF, importing a MIDI played nothing and the
