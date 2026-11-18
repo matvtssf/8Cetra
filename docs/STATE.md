@@ -8,6 +8,22 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 23:05 (RECENT MENUS: ROM SONGS NOW RECORD, AND PACKAGING NO LONGER TOUCHES THE USER'S SETTINGS
+- user: "any idea why the recent menus aren't being persistent? do they clear every time I close the app?"):**
+the settings file/parser/writer round-trip correctly (measured), so the loss was at the RECORDING site. The
+recent-song record lived at the END of `openSnesSong`, and six synthesised-image family branches (FF5, the N-SPC
+cartridges, Suzuki/Snescart, **Lufia**, Radical Dreamers) return straight out of `openSpcBytes` before it - so
+File > Open Recent held the ROM in Files and NOTHING in Songs, which reads as the lists clearing themselves.
+Fixed: `openSnesSong` is a wrapper around `openSnesSongImpl` and records after ANY successful branch.
+Second cause found: `tools/package_dist.ps1`'s packaged checks ran without `AKSEQ_SETTINGS_FILE`, so they read
+and rewrote the machine's real `%APPDATA%\8Cetra\settings.txt`; on a machine whose history lived in the portable
+`akseq-settings.txt` (sessions launched from the repository) that could CREATE an empty APPDATA file which then
+shadowed it - the app resolves settings as the newest of its candidates, deliberately (one file per session).
+Fixed in package_dist (each packaged check now points `AKSEQ_SETTINGS_FILE` inside the staging tree). VERIFIED:
+`gate_song_info` 148/148 PASS with the new `[R]` check; the check FAILS on the old route (`song-calls=0
+last=(none)`) and passes with `song-calls=1 kind=snes index=11 source=Lufia1SNES/…`; docs/210 records the files,
+the timestamps and the rule.
+
 **2026-11-17 22:20 (LUFIA `$F6` PITCH BENDS CLIMB AGAIN - user: "bends are not working well" on Lufia 1
 "Battle #1"):** the Lufia adapter's mid-note bend target was `openNote.pitch - detuneSemitones + newDetune`,
 i.e. it subtracted the CURRENT detune from a pitch that had been folded with the detune AT NOTE-ON. The first

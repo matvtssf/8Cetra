@@ -594,6 +594,10 @@ class MainWindow : public QMainWindow {
   // two very different causes — the file was never written, or it was written and not read back — and a
   // round-trip check cannot tell them apart on its own.
   [[nodiscard]] std::string settingsPathReport() const;
+  // What the recent-song ROUTE did, for `gate_song_info`: how many ROM-song opens reached the recorder and
+  // the entry the last one handed it. See the members near `recentSongs_` for why the gate cannot read the
+  // settings file instead (a check run suppresses the write by design).
+  [[nodiscard]] QString recentRecordingReportForCheck() const;
   // What the STORED VIEW was, as this session read it at startup. Reported so "the zoom came back wrong" can be
   // attributed to the read, the apply, or the fit pass rather than guessed at.
   std::string storedViewReport_;
@@ -2164,6 +2168,14 @@ class MainWindow : public QMainWindow {
   std::vector<std::string> recentFolders_;
   std::vector<akseq::config::Settings::RecentSongEntry> recentSongs_;
   bool suppressRecentRecording_ = false;
+  // THE CALL SITE, COUNTED FOR `gate_song_info`. `recordRecentSong` itself returns early in a check run
+  // (`suppressModals_`), so a gate can never verify persistence through the settings file; what it CAN verify
+  // is that every ROM-song route reaches the recorder at all. That is the defect docs/210 fixed: six family
+  // branches returned before the shared tail, so File > Open Recent > Songs stayed empty on Lufia and the
+  // other synthesised-image families.
+  std::size_t recentSongRecordCalls_ = 0;
+  akseq::config::Settings::RecentSongEntry lastRecentSongRecord_{};
+  void noteRecentSongRecord(const akseq::config::Settings::RecentSongEntry& entry);
   void recordRecentFile(const std::filesystem::path& path);
   void recordRecentFolder(const std::filesystem::path& folder);
   void recordRecentSong(const akseq::config::Settings::RecentSongEntry& entry);
@@ -2800,7 +2812,12 @@ class MainWindow : public QMainWindow {
   // The probe's own facts for the open ROM — the game title the dialog's info column leads with. Set
   // with `snesSongs_` by `openRom`, cleared with it when a folder takes over.
   akseq::codec::snes::SnesRomInfo romInfo_{};
+  // THE WRAPPER RECORDS, THE IMPLEMENTATION LOADS. `openSnesSongImpl` is the family dispatch (FF5, N-SPC,
+  // Suzuki, Lufia, Radical Dreamers, FF6/CT, FF4) and most of its branches return straight out of
+  // `openSpcBytes`; the wrapper is what runs after ANY of them succeeds, so File > Open Recent > Songs gets
+  // one entry per opened ROM song (docs/210).
   bool openSnesSong(int songIndex, QString* error = nullptr, bool replaceBankForThisImport = false);
+  bool openSnesSongImpl(int songIndex, QString* error, bool replaceBankForThisImport);
 
   // ---- the one timeline axis, and the slot that keeps the panes on it -----------------------------
   //

@@ -681,6 +681,14 @@ function Invoke-Packaged([string]$arguments, [int]$timeoutMs, [hashtable]$extraE
     $psi.RedirectStandardOutput  = $true
     $psi.RedirectStandardError   = $true
     $psi.EnvironmentVariables['PATH'] = $cleanPath
+    # THE PACKAGE CHECK MUST NOT TOUCH THE USER'S OWN SETTINGS (2026-11-17, docs/210). The installed app's
+    # settings are `%APPDATA%\8Cetra\settings.txt`, and the checks below used it: every packaging run read and
+    # rewrote the real file, and on a machine whose history had lived in the portable `akseq-settings.txt`
+    # (written when the app ran from the repository) the first packaged run CREATED an empty APPDATA file that
+    # then shadowed that history - the user's "the recent menus don't persist / do they clear every time".
+    # `AKSEQ_SETTINGS_FILE` is the seam the shell's own gates already use; pointing it inside the staging tree
+    # makes the checks hermetic, so what they measure is the package and not this machine.
+    $psi.EnvironmentVariables['AKSEQ_SETTINGS_FILE'] = (Join-Path $staging 'verify-settings.txt')
     foreach ($name in $extraEnv.Keys) { $psi.EnvironmentVariables[$name] = $extraEnv[$name] }
     $p = [System.Diagnostics.Process]::Start($psi)
     $outTask = $p.StandardOutput.ReadToEndAsync()

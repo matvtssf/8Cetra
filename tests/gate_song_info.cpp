@@ -735,6 +735,40 @@ int main(int argc, char** argv) {
     } else {
       std::printf("  C lufia SKIP: no Lufia fixture at %s\n", lufiaFixture.string().c_str());
     }
+  // ---- [R] A ROM SONG REACHES FILE > OPEN RECENT > SONGS (docs/210) -------------------------------
+  //
+  // The user: "the recent menus aren't being persistent". MEASURED 2026-11-17: the recent-song record sat at
+  // the END of `openSnesSong`, and six family branches (FF5, the N-SPC cartridges, Suzuki/Snescart, **Lufia**,
+  // Radical Dreamers) return straight out of `openSpcBytes` before reaching it - so Files kept the ROM (the
+  // picker records that) while Songs stayed empty, which reads as the recents clearing themselves. The gate
+  // cannot read the settings file (a check run suppresses the write by design), so it reads the recording CALL
+  // SITE: the old route reported song-calls=0 here. The fixture is the Lufia 1 cartridge because it is the
+  // user's own failing case; it exercises the same early-return branch as the other five families.
+  {
+    const std::filesystem::path lufiaRom = "Lufia1SNES/Lufia & the Fortress of Doom (USA).sfc";
+    if (std::filesystem::exists(lufiaRom, ec)) {
+      QString romError;
+      const bool romOpened = window.openSnesRomForCheck(lufiaRom, &romError);
+      check(romOpened, "R: the Lufia cartridge opens for the recent-song route", romError.toStdString());
+      if (romOpened) {
+        // A row in the middle of the cartridge's list, through the same branch every Lufia row takes. The
+        // check is about the ROUTE (does the record call happen), not about which title this index is.
+        const int romSong = 11;
+        QString songError;
+        const bool songOpened = window.openSnesSongForCheck(romSong, /*autoMap=*/true, &songError);
+        check(songOpened, "R: a Lufia ROM song opens", songError.toStdString());
+        const QString record = window.recentRecordingReportForCheck();
+        std::printf("  R recent record: %s\n", qPrintable(record));
+        check(!contains(record, "song-calls=0") && contains(record, "kind=snes") &&
+                  contains(record, "index=11") &&
+                  record.contains(QStringLiteral("Lufia & the Fortress of Doom (USA).sfc")),
+              "R: opening a ROM song reaches the recent-song recorder (the early return that skipped it)",
+              record.toStdString());
+      }
+    } else {
+      std::printf("  R recent-song SKIP: no Lufia cartridge fixture\n");
+    }
+  }
   // ---- [P5] THE NES ENGINE BEHIND play::Renderer (docs/189 P5): a real NES import must run its OWN 2A03 renderer,
   // and the declared-vs-running surface must say so with no PS1 fallback. Fixture-gated on FF123NES/.
   {

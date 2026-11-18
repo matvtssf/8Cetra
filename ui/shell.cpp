@@ -26493,7 +26493,45 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   return true;
 }
 
+// THE RECORD IS THE WRAPPER'S JOB, NOT THE DISPATCH'S (2026-11-17, docs/210).
+//
+// `openSnesSongImpl` synthesises a `.spc` for most ROM families and returns straight out of `openSpcBytes`:
+// FF5, the N-SPC cartridges, the Suzuki/Snescart games, **Lufia**, Radical Dreamers. When the recent-song
+// record lived at the end of that function, those returns skipped it - only the FF4 tail ever reached it. The
+// user's symptom: after a session of "open the Lufia ROM, click a song", File > Open Recent held the ROM in
+// Files and NOTHING in Songs, which reads as "the recents clear themselves". `gate_song_info` pins the route
+// through `recentRecordingReportForCheck`.
 bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankForThisImport) {
+  const bool opened = openSnesSongImpl(songIndex, error, replaceBankForThisImport);
+  if (opened && !romPath_.empty()) {
+    const akseq::config::Settings::RecentSongEntry entry{
+        "snes", songIndex, akseq::ui::pathUtf8(romPath_), currentSongLabel()};
+    noteRecentSongRecord(entry);
+    recordRecentSong(entry);
+  }
+  return opened;
+}
+
+void MainWindow::noteRecentSongRecord(const akseq::config::Settings::RecentSongEntry& entry) {
+  ++recentSongRecordCalls_;
+  lastRecentSongRecord_ = entry;
+}
+
+QString MainWindow::recentRecordingReportForCheck() const {
+  QString out = QStringLiteral("recent-record: song-calls=%1").arg(recentSongRecordCalls_);
+  if (recentSongRecordCalls_ == 0) {
+    out += QStringLiteral(" last=(none)");
+    return out;
+  }
+  out += QStringLiteral(" last=kind=%1 index=%2 source=%3 label=%4")
+             .arg(QString::fromStdString(lastRecentSongRecord_.kind))
+             .arg(lastRecentSongRecord_.songIndex)
+             .arg(QString::fromStdString(lastRecentSongRecord_.sourcePath))
+             .arg(QString::fromStdString(lastRecentSongRecord_.label));
+  return out;
+}
+
+bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBankForThisImport) {
   clearVelocityExtension();  // a SNES song import has no per-note velocity extension (docs/138 §4.6)
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
   activeSnesSongIndex_ = songIndex;
@@ -27396,9 +27434,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   if (isVisible()) {
     maybeOfferTargetLibraryMapping("snes rom load", /*legacyImportAlreadyMapped=*/true);
   }
-  if (!romPath_.empty()) {
-    recordRecentSong({"snes", songIndex, akseq::ui::pathUtf8(romPath_), currentSongLabel()});
-  }
+  // THE RECENT-SONG RECORD IS THE WRAPPER'S (`openSnesSong`): this tail is reached only by the FF4/FF6/CT
+  // paths, and the six synthesised-image families return earlier. See the comment on the wrapper.
   return true;
 }
 
