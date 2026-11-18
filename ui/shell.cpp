@@ -23444,6 +23444,12 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   if (songIndex >= 0 && !gcSourcePath_.empty()) {
     recordRecentSong({"gc", songIndex, akseq::ui::pathUtf8(gcSourcePath_), currentSongLabel()});
   }
+  // THE USER'S UNIVERSAL RULE REACHES THIS FAMILY TOO (2026-11-17). `maybeOfferTargetLibraryMapping` is called
+  // by every other load path (n64, ISO, spc, NES, SNES ROM, IT) and by the driver change, but never by the
+  // GameCube/Wii load - so a Wii/GC source was the ONE family nobody ever asked "convert (keep its own samples)
+  // or arrange (use the target's)". Measured: the Wii Shop Channel under an FF7 target recorded
+  // `mapping modal: none`, and `mappingMatrixReport` had no GC row at all, which is why the sweep never noticed.
+  maybeOfferTargetLibraryMapping("gc load", /*legacyImportAlreadyMapped=*/false);
   return true;
 }
 
@@ -29483,7 +29489,7 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   // candidates because a fixture folder's first file is not necessarily a playable song (Super Mario World's
   // first `.spc` is an unreadable snapshot, measured), and the check must not call a whole family absent
   // because one file was odd.
-  enum class LoadKind { Psf, Spc, SnesRom, NesRom, N64Set, ItFile };
+  enum class LoadKind { Psf, Spc, SnesRom, NesRom, N64Set, ItFile, GcSet };
   struct SourceCase {
     const char* expectedId;
     std::vector<std::filesystem::path> candidates;
@@ -29517,6 +29523,12 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   sources.push_back({"lufia1", filesIn({"Lufia1SNES"}, {".spc"}, 6), LoadKind::Spc});
   sources.push_back({"lufia2", filesIn({"Lufia2SNES"}, {".spc"}, 6), LoadKind::Spc});
   sources.push_back({"n64", one(root / "Zelda64N64" / "82a End Credits A.miniusf"), LoadKind::N64Set});
+  // GAMECUBE / WII WAS THE MISSING ROW (2026-11-17). Without it the sweep proved every pair except the one the
+  // user reported: a GC/Wii source under a foreign target was never asked to map at all. The Wii Shop Channel
+  // folder's first four documents are one- and two-note jingles with no program change (the arrange arm skips
+  // them honestly: "the loaded sequence names no program"), so the row opens document 4 - the shop theme, the
+  // song the report was about - which carries 12 programs and both arms can run.
+  sources.push_back({"gc", one(root / "gc" / "wiishop"), LoadKind::GcSet});
   sources.push_back({"it", filesIn({""}, {".it"}, 3), LoadKind::ItFile});
   sources.push_back({"ff1", one(root / "FF123NES" / "Final Fantasy (USA).nes"), LoadKind::NesRom});
 
@@ -29580,6 +29592,9 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
           break;
         case LoadKind::N64Set:
           loaded = openN64FileForCheck(candidate, 0, &loadError);
+          break;
+        case LoadKind::GcSet:
+          loaded = openGcSource(candidate, 4, &loadError);
           break;
         case LoadKind::ItFile: {
           std::ifstream in(candidate, std::ios::binary);

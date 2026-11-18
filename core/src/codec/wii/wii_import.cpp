@@ -738,6 +738,14 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
       event.category = codec::akao::Category::Control;
       event.mnemonic = "ProgramChange";
       event.tick = change.tick;
+      // THE OPERAND WIDTH IS PART OF THE EVENT, NOT A DECORATION. Every consumer that asks "which programs does
+      // this sequence name?" tests `opcode == 0xA1 && operandBytes >= 1` (`MainWindow::psfBankRewrite`'s program
+      // span, the mapping modal's row list, the SF2/MIDI preset scan). Left at its 0 default the event looked
+      // like a program change with no operand: the modal answered "the loaded sequence names no program", the
+      // bank splice compacted to a ONE-program bank, and every note played program 0 - the user's "why does the
+      // Wii Shop Channel sound like NES tones" (2026-11-17). Measured: `gc -> ff7: SKIP not offered: the loaded
+      // sequence names no program` for a document whose hub carries twelve.
+      event.operandBytes = 1;
       event.operand = change.program;
       event.raw[0] = static_cast<std::uint8_t>(std::clamp(change.program, 0, 255));
       event.raw[1] = event.raw[0];

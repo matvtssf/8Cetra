@@ -546,6 +546,12 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       event.category = codec::akao::Category::Control;
       event.mnemonic = "ProgramChange";
       event.tick = change.tick;
+      // THE OPERAND WIDTH IS PART OF THE EVENT (2026-11-17). Consumers that ask "which programs does this
+      // sequence name?" test `opcode == 0xA1 && operandBytes >= 1` - `MainWindow::psfBankRewrite`'s program
+      // span, the mapping modal's rows, the SF2/MIDI preset scan. Left at its 0 default the event read as a
+      // program change with no operand, so the bank splice compacted to a ONE-program bank and every note
+      // played program 0. `<cstdint>`'s clamp cannot fix a field nobody set.
+      event.operandBytes = 1;
       const auto slot = slotByBankProgram.find({bankAt(hubTrack.id, change.tick), change.program});
       event.operand = slot == slotByBankProgram.end() ? 0 : static_cast<int>(slot->second);
       event.raw[0] = static_cast<std::uint8_t>(std::clamp(event.operand, 0, 255));
