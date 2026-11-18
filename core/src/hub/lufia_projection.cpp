@@ -281,8 +281,10 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     lengthTicks = std::max(lengthTicks, source.endTick);
     // THE $F6 DETUNE OFFSET (docs/179 3.2; the law is the bridge's own, lufia_to_akao.cpp case 0xF6): the driver's pitch
     // multiplier is `detune/0x80` in ratio (1200*log2(det/128) cents), with detune==0 meaning +12 semitones (2.0x).
-    // The hub carries absolute note pitches, so the offset is FOLDED INTO each following note's pitch. A mid-note retune
-    // of a still-sustained voice is not representable this way and is named in the report.
+    // The hub carries absolute note pitches, so the offset is FOLDED INTO each following note's pitch, and a retune
+    // that lands while the voice is still sounding is a PITCH SLIDE to `key + newDetune` (docs/209). `openNoteDetune`
+    // beside the note state remembers the offset the open note was folded with, which is what a slide's target is
+    // measured from - see the declaration in this function.
     double detuneSemitones = 0.0;
     std::size_t trackDetunedNotes = 0;
     // THE LUFIA II LFO (docs/179 4.3; laws MEASURED with four controlled spcplay probes, see the report line): the
@@ -336,6 +338,14 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
     HubNote openNote{};
     std::size_t openSegments = 0;
     std::uint8_t openVel = 0x7F;
+    // THE $F6 OFFSET THE OPEN NOTE'S PITCH WAS FOLDED WITH. A bend's target is the NOTE'S OWN KEY plus the new
+    // detune, so the slide needs the offset the note started at - NOT `detuneSemitones`, which moves with every
+    // step of the bend. Using the moving value made each step's target drift by the previous step's amount: on
+    // Lufia 1 "12 Battle #1" the lead's 9-step sweep (-2.005 -> -0.411 semitones on track 0 at tick 192) kept
+    // landing back near -2.0 after the first step instead of climbing, so the last slide asked for -1.879 where
+    // the driver plays -0.411 (measured 2026-11-17 against spcplay: the engine held ~623 Hz while the oracle
+    // swept 631 -> 678 Hz).
+    double openNoteDetune = 0.0;
     std::size_t l1RestsOverSounding = 0;
     std::vector<HubAdsrLane> percussionEnvelopes;
     int lastDrumRow = -1;
@@ -456,12 +466,23 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
             ++openSegments;
           } else {
             closeNote(event.tick);  // a new KON replaces the voice ($1E21) before its gate expires
+            // A SLIDE AT THIS VERY TICK BELONGED TO THE VOICE THE KON JUST REPLACED. `$F6` is read before the
+            // note in the stream, so when both share a tick the slide was appended for the note that ends
+            // here; the KON supersedes that PITCH write. Left in, the engine's note-on reset (delta 0) is
+            // followed by the dead slide's delta at this frame, detuning the NEW note until its next pitch
+            // event. Six such pairs exist in the Lufia corpus (L2 32/113), so this is a named edge, not a
+            // guess: every slide at or after this tick was created earlier in the stream.
+            track.slides.erase(
+                std::remove_if(track.slides.begin(), track.slides.end(),
+                               [&event](const HubPitchSlide& slide) { return slide.tick >= event.tick; }),
+                track.slides.end());
             HubNote note;
             note.startTick = event.tick;
             note.pitch = static_cast<double>(event.key) + detuneSemitones;
             note.velocity = noteVel;
             if (detuneSemitones != 0.0) ++trackDetunedNotes;
             openNote = note;
+            openNoteDetune = detuneSemitones;
             openSegments = 1;
             noteOpen = true;
           }
@@ -528,11 +549,17 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
             // before this) left every in-note retune unheard: the user's "pitch bends are missing". The hub
             // expresses it as a pitch slide (the engine applies a per-note pitch delta and resets it at the next
             // note-on, which is exactly the driver's own scope for the bend).
-            if (noteOpen && event.tick < koffTick) {
+            // A `$F6` that re-asserts the offset already in force rewrites the same PITCH value (measured on
+            // L2 "113 Battle #2" track 1: `$F6 80` at tick 576 when the detune was already 1.0x). It is not a
+            // bend, and emitting a zero-delta slide for it only inflates the bend count.
+            if (newDetune != detuneSemitones && noteOpen && event.tick < koffTick) {
               HubPitchSlide slide;
               slide.tick = event.tick;
               slide.durationTicks = 1;  // the driver's next-tick PITCH update, not an interpolated glide
-              slide.endPitch = openNote.pitch - detuneSemitones + newDetune;
+              // KEY + NEW DETUNE, written as the open note's folded pitch plus the difference from the offset
+              // THAT NOTE started with (`openNoteDetune`). See the declaration: using the current
+              // `detuneSemitones` here re-subtracted each earlier step and collapsed the whole sweep.
+              slide.endPitch = openNote.pitch - openNoteDetune + newDetune;
               track.slides.push_back(slide);
               ++midNoteBends;
             }
@@ -841,10 +868,11 @@ LufiaProjectionResult projectLufiaSequence(const Sequence& sequence, const play:
   if (midNoteBends > 0) {
     result.report.push_back(
         "lufia projection: " + std::to_string(midNoteBends) +
-        " $F6 retune(s) landed while the voice was still sounding and are projected as PITCH SLIDES (bends) - "
-        "measured 2026-11-15 on probe_detune_midnote.spc through spcplay: a tied C4 stepped 252 -> 287 Hz "
-        "(+204 cents = 12*log2(0x90/0x80)) at the command and back, so the driver rewrites a sounding voice's "
-        "PITCH; the slide is one tick long (the driver's next-tick update), not an interpolated glide");
+        " $F6 retune(s) landed while the voice was still sounding and are projected as PITCH SLIDES (bends) to "
+        "the note's key + detune/0x80 - measured 2026-11-15 on probe_detune_midnote.spc through spcplay: a tied C4 "
+        "stepped 252 -> 287 Hz (+204 cents = 12*log2(0x90/0x80)) at the command and back, so the driver rewrites a "
+        "sounding voice's PITCH; each step is one tick long (the driver's next-tick update), not an interpolated "
+        "glide, and a multi-step sweep ('12 Battle #1') climbs step by step - docs/209");
   }
   result.report.push_back(
       "lufia projection: NOT projected in this increment (named): " +

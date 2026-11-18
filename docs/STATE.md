@@ -8,6 +8,24 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 22:20 (LUFIA `$F6` PITCH BENDS CLIMB AGAIN - user: "bends are not working well" on Lufia 1
+"Battle #1"):** the Lufia adapter's mid-note bend target was `openNote.pitch - detuneSemitones + newDetune`,
+i.e. it subtracted the CURRENT detune from a pitch that had been folded with the detune AT NOTE-ON. The first
+step of a sweep was right and every later one fell back to the leaf pitch: "12 Battle #1" track 0's 9-step
+0x71->0x7D scoop produced slide targets 62.995, 63.143, 62.991, 62.989, ... instead of 62.995, 63.296 ...
+64.589, and the native engine held ~623 Hz while the spcplay solo swept 631 -> 678 Hz. Now the target is the
+note's own key + newDetune (a per-track `openNoteDetune` records the offset the open note was folded with),
+a `$F6` that re-asserts the offset in force emits no zero-delta slide, and a `$F6` that shares its tick with
+the next KON leaves no stale slide for the new note (six such pairs in the L2 corpus). MEASURED after: the
+post-sweep plateau matches spcplay to 0.1-0.5 cent; between steps the sweep follows within ~10 c, and at a
+step boundary the measured one-tick (8.1 ms) slide length leaves a single-tick gap of up to that step's size
+(the biggest, 0x7B->0x7D, is 48 c); whole-window mean -5.5 c (was -83 c, 3500 c max). VERIFIED: two new pins in
+`tests/lufia_spc` fail on the reverted code (worst error 1.33 semitones; stale slide) and pass after;
+`lufia_spc`/`lufia_lanes_audit`/`hub_planner` green; verify_area 99/100 (the one red is the pre-existing
+`ct_snes` scratch-BRR red named below); `gate_song_info` Lufia section green. docs/209 records the law,
+the before/after plan and the oracle numbers. The bridge (`lufia_to_akao.cpp`, the Player fallback) was
+already absolute and needs no change.
+
 **2026-11-17 01:20 (THE PERCUSSION SELECTION AND THE STUCK PITCH BEND FIXED - user: "some of the percussive
 instruments in tp_shop.mid/sf2 are incorrect" and "the pitch bends aren't resetting either"):** (1) PERCUSSION:
 every percussion track is on MIDI channel 10, so per-kit program changes (TP's two kits at programs 0 and 1) are

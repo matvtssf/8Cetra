@@ -1114,6 +1114,148 @@ int main() {
                 100.0 * (result.score.tracks[0].slides[0].endPitch - 60.0));
   }
 
+  // ---- A MULTI-STEP $F6 SWEEP CLIMBS; IT DOES NOT DRIFT BACK (2026-11-17, "bends are not working well") -----
+  //
+  // MEASURED on the real fixture (Lufia 1 "12 Battle #1" track 0): the lead starts a note at tick 192 with
+  // `$F6 0x71` (-2.005 semitones) and then walks the detune up in 9 steps to `0x7D` (-0.411) by tick 233 - a
+  // ~160-cent scoop. The projection's slide target used to be `openNote.pitch - detuneSemitones + newDetune`,
+  // i.e. it subtracted the CURRENT detune even though the open note's pitch had been folded with the detune at
+  // note-on. Each step therefore re-added only the LAST step's delta and the sweep collapsed: the plan asked for
+  // 62.995, 62.991, 62.989, 62.988 ... (the leaf pitch, ~63.0) instead of 62.995, 63.296, ... 64.589, and the
+  // native engine held ~623 Hz while spcplay's solo render swept 631 -> 678 Hz (measured 2026-11-17; after the
+  // fix the engine follows the oracle within a few cents and the post-sweep plateau is within 0.5 cent).
+  //
+  // The single-step case above cannot see this: with one retune from a 0x80 baseline the old formula is right
+  // by accident. This pin is the sweep.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    Sequence sequence;
+    sequence.driver = SourceDriver::LufiaSnes;
+    sequence.ppqn = 48;
+    Track track;
+    const auto detuneEvent = [](std::int32_t tick, std::uint8_t value) {
+      Event detune;
+      detune.category = Category::Control;
+      detune.mnemonic = "detune";
+      detune.opcode = 0xF6;
+      detune.tick = tick;
+      detune.raw = {0, value, 0};
+      return detune;
+    };
+    // The stream order of the real song: the detune is read BEFORE the note on the same tick.
+    track.events.push_back(detuneEvent(0, 0x71));
+    Event note;
+    note.category = Category::Note;
+    note.mnemonic = "note";
+    note.opcode = 60;
+    note.key = 60;
+    note.duration = 24;
+    note.tick = 0;
+    note.raw = {24, 192, 0x7F};  // a 192-tick gate keeps the voice sounding across the whole sweep
+    track.events.push_back(note);
+    const std::uint8_t kSteps[] = {0x72, 0x74, 0x7A, 0x7D};
+    for (std::size_t i = 0; i < std::size(kSteps); ++i) {
+      track.events.push_back(detuneEvent(24 * static_cast<std::int32_t>(i + 1), kSteps[i]));
+    }
+    track.endTick = 192;
+    sequence.tracks.push_back(track);
+    akseq::hub::LufiaProjectionOptions options;
+    options.driverId = "lufia1";
+    const akseq::hub::LufiaProjectionResult result =
+        akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+    constexpr std::size_t kStepCount = sizeof(kSteps) / sizeof(kSteps[0]);
+    const std::size_t slideCount = result.score.tracks.empty() ? 0 : result.score.tracks[0].slides.size();
+    double worstError = 0.0;
+    bool ok = !result.score.tracks.empty() && slideCount == kStepCount;
+    if (ok) {
+      const auto& slides = result.score.tracks[0].slides;
+      for (std::size_t i = 0; i < slides.size(); ++i) {
+        const double expected = 60.0 + 12.0 * std::log2(static_cast<double>(kSteps[i]) / 128.0);
+        const double error = std::abs(slides[i].endPitch - expected);
+        worstError = std::max(worstError, error);
+        if (error > 1e-9 || slides[i].tick != 24 * static_cast<std::int32_t>(i + 1)) ok = false;
+      }
+    }
+    if (!ok) {
+      std::fprintf(stderr,
+                   "FAIL: a multi-step $F6 sweep does not climb to the driver's pitches (slides=%zu worst "
+                   "error=%.6f semitone(s); the plan must follow detune/0x80 at EVERY step, not only the first)\n",
+                   slideCount, worstError);
+      return 1;
+    }
+    std::printf(
+        "PASS: a multi-step $F6 sweep climbs with the detune (0x71 -> 0x7D over 4 steps, worst error %.2e "
+        "semitone)\n",
+        worstError);
+  }
+
+  // ---- A $F6 THAT SHARES ITS TICK WITH THE NEXT NOTE IS NOT A BEND OF THE NEW NOTE ------------------------
+  //
+  // `$F6` is read before the note in the stream, so when both land on one tick the command rewrites the
+  // PITCH of the voice the note-on immediately replaces. The slide it used to leave behind then outlived the
+  // KON and detuned the NEW note (the engine resets its delta at every note-on, but the stale slide sorted
+  // after the reset at the same frame). Six such pairs exist in the Lufia corpus (L2 "32 Battle #3" track 1/5,
+  // "113 Battle #2" tracks 1/3/4/5); the projection now drops them.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::SourceDriver;
+    using akseq::codec::akao::Track;
+    Sequence sequence;
+    sequence.driver = SourceDriver::LufiaSnes;
+    sequence.ppqn = 48;
+    Track track;
+    Event detune;
+    detune.category = Category::Control;
+    detune.mnemonic = "detune";
+    detune.opcode = 0xF6;
+    detune.tick = 0;
+    detune.raw = {0, 0x80, 0};
+    track.events.push_back(detune);
+    Event first;
+    first.category = Category::Note;
+    first.mnemonic = "note";
+    first.opcode = 60;
+    first.key = 60;
+    first.duration = 24;
+    first.tick = 0;
+    first.raw = {24, 192, 0x7F};
+    track.events.push_back(first);
+    Event boundary = detune;
+    boundary.tick = 24;
+    boundary.raw = {0, 0x90, 0};
+    track.events.push_back(boundary);
+    Event second = first;
+    second.opcode = 62;
+    second.key = 62;
+    second.tick = 24;
+    track.events.push_back(second);
+    track.endTick = 192;
+    sequence.tracks.push_back(track);
+    akseq::hub::LufiaProjectionOptions options;
+    options.driverId = "lufia1";
+    const akseq::hub::LufiaProjectionResult result =
+        akseq::hub::projectLufiaSequence(sequence, nullptr, options);
+    const std::size_t slides = result.score.tracks.empty() ? 0 : result.score.tracks[0].slides.size();
+    const double secondPitch = result.score.tracks.empty() || result.score.tracks[0].notes.size() < 2
+                                   ? 0.0
+                                   : result.score.tracks[0].notes[1].pitch;
+    const double expected = 62.0 + 12.0 * std::log2(144.0 / 128.0);
+    if (slides != 0 || std::abs(secondPitch - expected) > 1e-9) {
+      std::fprintf(stderr,
+                   "FAIL: a $F6 sharing its tick with the next note left a stale bend (slides=%zu, new note "
+                   "pitch=%.6f want %.6f)\n",
+                   slides, secondPitch, expected);
+      return 1;
+    }
+    std::printf("PASS: a $F6 shared with the next note's tick does not bend the new note\n");
+  }
+
   // ---- EACH DRUM SOUNDS WITH ITS OWN KIT ENVELOPE (2026-11-15, the drums round) ---------------------------
   //
   // The driver's percussion path loads the kit entry's instrument (L1 `CALL $1EC9`, L2 `CALL $420F`) on every
