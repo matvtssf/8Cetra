@@ -23362,6 +23362,13 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   const bool builtBank = !imported.bank.empty();
   if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
+  // THE LOADED SOURCE BANK, WHICH THE CONVERT PATH READS. `convertLoadedSongToTarget` takes `loadedSourceBank_`
+  // (or a bank found in the document's own image) as "the library to keep", and this load path never set it -
+  // so a GameCube song whose bank HAD been baked answered Convert Original with "the source document carries
+  // no sample bank" while the very same bank was already installed in the Playback and being spliced by the
+  // export. Measured 2026-11-17 on TP shop04 with `--convert-original` (2026-11-17, the user's "I converted
+  // instead of arranged and it STILL isn't bringing the soundbank").
+  if (builtBank) loadedSourceBank_ = bank;
   const std::string bankLabel = imported.bankLabel;
   velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
   if (!imported.velocities.empty()) *velocities_ = std::move(imported.velocities);
