@@ -397,6 +397,71 @@ int main() {
     ++romsChecked;
   }
 
+  // ---- THE ROM ROUTE'S SAMPLE UPLOAD KEEPS THE KIT (2026-11-17, "crash cymbals aren't playing") ----------
+  //
+  // MEASURED across all 35 Lufia 1 snapshots: the game uploads samples 0..15 and then 48..63 (DIR 0 = $6200,
+  // slot 15 = $A04A, slot 48 = $A052, slot 63 = $E7E4; the two sums are 15954 + 18330 = 34284, byte-exact on
+  // every snapshot). The old synthesised-image loader walked slots 0..63 in order and filled ARAM by slot 53
+  // (cursor $FF71, sample 54 needs 2286 more), so the kit's SRCN 54 and 56..61 never loaded. Journey's End's
+  // kit rows 0 and 1 (notes 49 and 55) then mapped to -1 and the user's crash cymbal sample was absent from
+  // the bank. This pins the music bank on the cartridge that exhibits it: every kit row maps, note 36's row
+  // is SRCN 48, and every program the song selects has a row.
+  {
+    const fs::path romPath = l1Dir / "Lufia & the Fortress of Doom (USA).sfc";
+    if (fs::exists(romPath)) {
+      const auto rom = readFileBytes(romPath);
+      const auto image = akseq::codec::snes::buildLufiaSpcFromRom(rom, 12);  // "ENDING" = Journey's End
+      if (!image.ok()) {
+        std::fprintf(stderr, "FAIL: Journey's End ROM image: %s\n", image.error.detail.c_str());
+        return 1;
+      }
+      const auto dec = akseq::codec::snes::decodeLufiaSpc(*image);
+      if (!dec.ok()) {
+        std::fprintf(stderr, "FAIL: Journey's End ROM decode: %s\n", dec.error.detail.c_str());
+        return 1;
+      }
+      akseq::play::LufiaBankMaps maps;
+      const auto bank = akseq::play::buildLufiaSpcBankForImport(*image, dec.value, &maps);
+      if (!bank) {
+        std::fprintf(stderr, "FAIL: Journey's End ROM bank refused\n");
+        return 1;
+      }
+      int missingKit = 0;
+      for (const std::int16_t row : maps.percRow) {
+        if (row < 0) ++missingKit;
+      }
+      bool crashMapped = false;
+      for (std::size_t k = 0; k < dec.value.percussion.size(); ++k) {
+        const auto& p = dec.value.percussion[k];
+        if (p.note != 36 || maps.percRow[k] < 0) continue;
+        const auto& row = bank->articulations[static_cast<std::size_t>(maps.percRow[k])];
+        crashMapped = row.sourceDirSlot == 48;  // the kit's crash SRCN on every Lufia 1 snapshot
+      }
+      std::vector<int> missingPrograms;
+      for (const auto& track : dec.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.mnemonic != nullptr && std::string_view(event.mnemonic) == "prog" &&
+              event.operand >= 0) {
+            const int prog = static_cast<int>(event.operand) & 0x3F;
+            if (prog < static_cast<int>(maps.programMap.size()) && maps.programMap[prog] < 0) {
+              missingPrograms.push_back(prog);
+            }
+          }
+        }
+      }
+      if (missingKit != 0 || !crashMapped || !missingPrograms.empty()) {
+        std::fprintf(stderr,
+                     "FAIL: the ROM sample upload dropped the kit (kit rows missing=%d, note 36 -> SRCN 48=%d, "
+                     "referenced programs missing=%zu)\n",
+                     missingKit, crashMapped ? 1 : 0, missingPrograms.size());
+        return 1;
+      }
+      std::printf(
+          "PASS: the ROM sample upload keeps the kit (11/11 rows, note 36 -> SRCN 48, every referenced program "
+          "mapped)\n");
+    }
+  }
+
   // Verify $F6 pitch bend emits 0xC0 Transpose and preserves ties on held notes.
   {
     akseq::codec::akao::Sequence seq;

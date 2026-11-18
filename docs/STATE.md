@@ -8,6 +8,20 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 23:20 (LUFIA 1 ROM ROUTE: THE DRUM KIT NOW UPLOADS - user: "crash cymbals aren't playing ... I
+don't even see the sample in our load" on Journey's End):** the cartridges' synthesised image (`Lufia1`)
+loaded the 64 sample-table slots into ARAM **in slot order**, so the cursor reached `$FF71` by slot 53 and the
+kit's SRCN 54 (kick/snare) and 56..61 were dropped: Journey's End's bank had 39 rows and kit rows 0/1 mapped to
+-1, while the matching `.spc` snapshot has 48 rows and all 11 kit rows. MEASURED across all 35 snapshots: the
+game uploads its **music bank as slots 0..15 then 48..63** (DIR `$6200`/`$A04A`/`$A052`/`$E7E4` on every one;
+15954+18330 bytes, byte-exact), leaving 16..47 to the SFX region. The ROM loader now prioritises the SRCNs the
+song itself selects (its `$F7` programs and kit entries, from a preliminary decode), then that music bank, then
+16..47 as space allows, with DIR `$FFFF` for anything that cannot fit (a named absence). VERIFIED:
+`rom_all_songs` 37/37 L1 ROM songs with every selected instrument and every kit row mapped (Journey's End: 43
+rows, 11/11 kit, note 36 -> SRCN 48, programs 17/18/21 present); the new `lufia_spc` pin fails on the old loader
+(kit rows 0/1 = -1) and passes now; snapshot route unchanged (35 L1 + 63 L2 PASS). docs/211 records the layout
+and the numbers.
+
 **2026-11-17 23:05 (RECENT MENUS: ROM SONGS NOW RECORD, AND PACKAGING NO LONGER TOUCHES THE USER'S SETTINGS
 - user: "any idea why the recent menus aren't being persistent? do they clear every time I close the app?"):**
 the settings file/parser/writer round-trip correctly (measured), so the loss was at the RECORDING site. The

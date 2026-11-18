@@ -1,9 +1,12 @@
 #include "akseq/codec/snes/lufia_rom.h"
 
+#include "akseq/codec/snes/lufia_spc.h"  // decodeLufiaSpc: the ROM upload prioritises the song's own SRCNs
+
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace akseq::codec::snes {
@@ -290,30 +293,84 @@ base::Result<std::vector<std::uint8_t>> buildLufiaSpcFromRom(
     const std::size_t payloadLen = std::min<std::size_t>(dec.size() - 2, 0x10000 - 0x2800);
     std::memcpy(aram.data() + 0x2800, dec.data() + 2, payloadLen);
 
-    // 3. Load 64 resident samples from $048000 into DIR=$6000, instr=$6100, BRR=$6200+
-    std::uint16_t aramCursor = 0x6200;
+    // 3. THE SAMPLE UPLOAD, IN THE ORDER THE GAME'S BOOT USES (docs/211).
+    //
+    // MEASURED across all 35 Lufia 1 snapshots: DIR is $6000, slot 0 starts at $6200, slot 15 at $A04A,
+    // slot 48 at $A052 and slot 63 at $E7E4 - i.e. the game uploads **slots 0..15 and then 48..63** (its music
+    // bank; the sums match byte-for-byte: 15954 + 18330 = 34284) and leaves 16..47 for the SFX/resident engine.
+    // The old loader walked 0..63 in slot order, so by slot 53 it had filled ARAM (cursor $FF71, sample 54
+    // needs 2286 more bytes) and silently dropped **the whole kit**: samples 54 (the kit's kick/snare SRCN) and
+    // 56..61 never reached ARAM, their DIR entries stayed invalid, `buildLufiaSpcBankForImport` skipped them,
+    // and Journey's End's percussion rows 0/1 (notes 49 and 55) mapped to -1. The user's "crash cymbals aren't
+    // playing ... I don't even see the sample in our load" is that upload, not the song data.
+    //
+    // The order below is therefore: the samples THIS SONG references (its `$F7` programs, its kit's SRCNs and
+    // the boot default 0), then the game's music bank (0..15, 48..63), then the rest of 16..47 if they fit.
+    // A slot that does not fit keeps DIR $FFFF - a named absence, never a stale pointer into another sample.
+    // The song's own instruments are read from a preliminary decode of the image built so far, the same decoder
+    // the session uses, so the priority list cannot drift from what the sequence really selects.
+    for (int s = 0; s < 64; ++s) writeLe16(aram.data() + 0x6000 + s * 4, 0xFFFF);
     for (int s = 0; s < 64; ++s) {
       const std::size_t sp = info.sampleTableOffset + static_cast<std::size_t>(s) * 3u;
       if (sp + 3 > rom.size()) break;
-      const std::uint8_t b0 = rom[sp];
       const std::uint8_t b1 = rom[sp + 1];
       const std::uint8_t b2 = rom[sp + 2];
-      if (b2 < 0x09 || b2 > 0x1F || (b1 & 0x80u) == 0) break;
+      if (b2 < 0x09 || b2 > 0x1F || (b1 & 0x80u) == 0) continue;
       const std::size_t sfoff =
           (static_cast<std::size_t>(b2 & 0x7Fu) << 15) |
-          (static_cast<std::size_t>(b1 & 0x7Fu) << 8) | b0;
-      if (sfoff + 8 > rom.size()) break;
+          (static_cast<std::size_t>(b1 & 0x7Fu) << 8) | rom[sp];
+      if (sfoff + 8 > rom.size()) continue;
+      std::memcpy(aram.data() + 0x6100 + static_cast<std::size_t>(s) * 4, rom.data() + sfoff + 4, 4);
+    }
+
+    std::vector<int> priority;
+    {
+      const std::vector<std::uint8_t> prelim = buildSpcContainer(aram, dsp, 0x16C3);
+      const auto decoded = decodeLufiaSpc(prelim);
+      if (decoded.ok()) {
+        for (const auto& track : decoded.value.sequence.tracks) {
+          for (const auto& event : track.events) {
+            if (event.mnemonic != nullptr && std::string_view(event.mnemonic) == "prog" &&
+                event.operand >= 0) {
+              priority.push_back(static_cast<int>(event.operand) & 0x3F);
+            }
+          }
+        }
+        for (const auto& p : decoded.value.percussion) {
+          if (p.valid) priority.push_back(static_cast<int>(p.prog));
+        }
+      }
+      priority.push_back(0);
+      for (int s = 0; s < 16; ++s) priority.push_back(s);
+      for (int s = 48; s < 64; ++s) priority.push_back(s);
+      for (int s = 16; s < 48; ++s) priority.push_back(s);
+    }
+
+    std::array<bool, 64> loaded{};
+    std::uint16_t aramCursor = 0x6200;
+    for (const int slot : priority) {
+      if (slot < 0 || slot >= 64 || loaded[static_cast<std::size_t>(slot)]) continue;
+      const std::size_t sp = info.sampleTableOffset + static_cast<std::size_t>(slot) * 3u;
+      if (sp + 3 > rom.size()) continue;
+      const std::uint8_t b1 = rom[sp + 1];
+      const std::uint8_t b2 = rom[sp + 2];
+      if (b2 < 0x09 || b2 > 0x1F || (b1 & 0x80u) == 0) continue;
+      const std::size_t sfoff =
+          (static_cast<std::size_t>(b2 & 0x7Fu) << 15) |
+          (static_cast<std::size_t>(b1 & 0x7Fu) << 8) | rom[sp];
+      if (sfoff + 8 > rom.size()) continue;
       const std::uint16_t brrLen = readLe16(rom, sfoff);
       const std::uint16_t loopOff = readLe16(rom, sfoff + 2);
-      std::memcpy(aram.data() + 0x6100 + s * 4, rom.data() + sfoff + 4, 4);
-      writeLe16(aram.data() + 0x6000 + s * 4, aramCursor);
-      writeLe16(aram.data() + 0x6000 + s * 4 + 2,
-                static_cast<std::uint16_t>(aramCursor + loopOff));
-      if (brrLen > 0 && sfoff + 8 + brrLen <= rom.size() &&
-          static_cast<std::size_t>(aramCursor) + brrLen <= 0x10000u) {
-        std::memcpy(aram.data() + aramCursor, rom.data() + sfoff + 8, brrLen);
-        aramCursor = static_cast<std::uint16_t>(aramCursor + brrLen);
+      if (brrLen == 0 || sfoff + 8 + brrLen > rom.size() ||
+          static_cast<std::size_t>(aramCursor) + brrLen > 0x10000u) {
+        continue;  // no room: DIR stays $FFFF
       }
+      writeLe16(aram.data() + 0x6000 + static_cast<std::size_t>(slot) * 4, aramCursor);
+      writeLe16(aram.data() + 0x6000 + static_cast<std::size_t>(slot) * 4 + 2,
+                static_cast<std::uint16_t>(aramCursor + loopOff));
+      std::memcpy(aram.data() + aramCursor, rom.data() + sfoff + 8, brrLen);
+      aramCursor = static_cast<std::uint16_t>(aramCursor + brrLen);
+      loaded[static_cast<std::size_t>(slot)] = true;
     }
     dsp[0x5D] = 0x60;
     return {buildSpcContainer(aram, dsp, 0x16C3), {}};
