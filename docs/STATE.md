@@ -8,6 +8,16 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-17 23:35 (SOUND EFFECTS ARE ONE-SHOT IN EVERY DRIVER - user: "make sound effects not loop for the lufia
+drivers ... best if they don't loop in any drivers"):** the OPEN path already applied
+`applySoundEffectPlaybackPolicy` (loop off + follow-song-loops off) for NES/N64/SNES effects, but two paths
+escaped it: the Song List Effects tab preview (`previewPlaySong` builds its own sandbox Player / native engine
+with `loop = true` and returns before the policy) and disc-image effects (`openIsoSong` never applied it).
+`previewPlaySong` and `openIsoSong` are now wrappers around their existing bodies and apply the policy after ANY
+branch when the row is a `SoundEffect`. No decoder/bank/engine change; loop marks stay visible, playback never
+wraps. Compile-checked through the `gate_song_info` target (it builds the real shell); no behavioural run, at the
+user's request during peak hours. docs/212.
+
 **2026-11-17 23:20 (LUFIA 1 ROM ROUTE: THE DRUM KIT NOW UPLOADS - user: "crash cymbals aren't playing ... I
 don't even see the sample in our load" on Journey's End):** the cartridges' synthesised image (`Lufia1`)
 loaded the 64 sample-table slots into ARAM **in slot order**, so the cursor reached `$FF71` by slot 53 and the

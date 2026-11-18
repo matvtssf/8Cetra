@@ -1976,7 +1976,12 @@ class MainWindow : public QMainWindow {
   SongListPane* songListPane_ = nullptr;
   SongListDialog* activeSongListDialog_ = nullptr;
   void refreshSongListPane();
+  // The wrapper applies the sound-effect policy AFTER the branch started its own player/engine: every
+  // preview branch returns straight out of the dispatch, so the no-loop rule belongs here rather than in
+  // each of them (docs/212 - the user: "make sound effects not loop ... best if they don't loop in any
+  // drivers").
   void previewPlaySong(int row);
+  void previewPlaySongImpl(int row);
   void stopSongListPreview();
   // A SNES `.spc` row's preview, through the same decoder and bank the OPEN path uses (a list preview that
   // played something else would violate the one rule previewPlaySong's FF8/FF9 branch records). Returns
@@ -2467,6 +2472,7 @@ class MainWindow : public QMainWindow {
   bool openSnesSoundEffectImpl(int sfxIndex, QString* error = nullptr);
   bool openN64SoundEffectImpl(int sfxIndex, QString* error = nullptr);
   bool openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error = nullptr);
+  bool openIsoSongImpl(akseq::collection::SongKind kind, int sourceIndex, QString* error);
   // ONE ROW OF THE SNTp DISC'S PAIRED CATALOGUE. The PSX family decodes a disc overlay into the ordinary
   // PSF document path; the SNES family opens the embedded cartridge's own song through the existing ROM
   // route. Kept beside `openIsoSong` so a row family is one switch, never a scattered condition.

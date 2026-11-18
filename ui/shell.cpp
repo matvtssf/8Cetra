@@ -17050,7 +17050,24 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
   return true;
 }
 
+// AN EFFECT PREVIEW DOES NOT LOOP, IN ANY DRIVER (2026-11-17, docs/212).
+//
+// The user: "make sound effects not loop for the lufia drivers. Actually come to think of it, it would be
+// best if they don't loop in any drivers." The Song List's Effects tab previews through the same
+// `previewPlaySong` as songs, and every branch there builds its own Player or native engine with `loop = true`
+// and returns immediately - so the opened-document policy (`applySoundEffectPlaybackPolicy`, which runs after
+// `openSnesSoundEffect` and friends) never touched the preview. A guard in the wrapper runs after ANY branch,
+// including the early returns, and only for a row whose kind is a sound effect.
 void MainWindow::previewPlaySong(int row) {
+  // THE TAB IS THE AUTHORITY on what kind of row is being auditioned: the Effects tab previews with
+  // `activeKind() == SoundEffect`, and that is true before the row's own branch runs.
+  const bool effect = songListPane_ != nullptr &&
+                      songListPane_->activeKind() == akseq::collection::SongKind::SoundEffect;
+  previewPlaySongImpl(row);
+  if (effect) applySoundEffectPlaybackPolicy();
+}
+
+void MainWindow::previewPlaySongImpl(int row) {
   if (songListPane_ == nullptr || row < 0) return;
   // Remembered so a music-system change while the preview is playing can rebuild it (see `onDriverChange`).
   previewRow_ = row;
@@ -23947,7 +23964,15 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   }
 }
 
+// AN ISO EFFECT IS ONE-SHOT TOO (docs/212): this path reaches both the FF7 and the SNTp loaders and never
+// applied the policy, so an effect opened from the disc looped while the same effect from a ROM did not.
 bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
+  const bool opened = openIsoSongImpl(kind, sourceIndex, error);
+  if (opened && kind == akseq::collection::SongKind::SoundEffect) applySoundEffectPlaybackPolicy();
+  return opened;
+}
+
+bool MainWindow::openIsoSongImpl(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
   clearVelocityExtension();  // an ISO song import has no per-note velocity extension (docs/138 §4.6)
   // THE SECOND DISC FAMILY FIRST: its rows are not FF7 scan entries, so they must not reach the FF7 decode.
   if (sntpIsoScan_.isSntp) return openSntpIsoSong(kind, sourceIndex, error);
