@@ -176,6 +176,26 @@ Packaged (latest): `dist\8Cetra-d04bad81-win64.zip` SHA256 `49D1EF1E…FF9081` (
 PASS, Song Info screenshot byte-identical to the build tree's, "ARAM SNES S-DSP 57K / 64K (89%)"); full ctest
 249/250 with only the pre-existing `driver_fit` red.
 
+Snapshot: **2026-11-17** (`git log` is authoritative for the commit). **v0.8.10 is tagged and published** (tag
+`v0.8.10` = `3a9d04dc`; notes `docs/releases/0.8.10.md`; release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.10>; archive `8Cetra-0.8.10-win64.zip`, 42.7 MB, sha256
+`038afe2d…1a773460`; **519 commits since v0.8.9**, 2026-11-12 → 2026-11-17, docs/178–docs/207): **the central
+format is the playback path** (docs/188/189 — one `hub::HubScore` per session and six native engines: S-DSP, NES
+APU, N64 RSP, PS2 SPU2, the IT/NDS software mixer and the GC DSP; the PS1 Player is one engine among them, never
+the silent default), **four new input families** (Lufia 1/2 docs/179–183, GameCube/Wii JAudio docs/194–195, Wii
+JAudio2 / Mega Man 9 / WiiWare WAD docs/196–197, PSX disc streams docs/201), the **hub-native MIDI/SF2 export**
+(docs/205), the **every-output-format export audit** (docs/206, which found and fixed the Mario 64 track-rush),
+the **AKAO capability bake** (docs/207 plus `0760a288`, where the polyphonic split is written and tested but
+behind a default-off flag because `bakeSourceByteEffects` refuses a track count that differs from the hub's), and
+the SNES **preview == sequencer** round (docs/198/202/203/204, `gate_song_info` [P] 10/10 families). The version
+stayed on the 0.8 line at the owner's explicit request on 2026-11-17 (*"we're not near a 1 yet"*). Gate before
+release: full rebuild exit 0 with zero warnings from `ui/` and `core/`; full ctest **250 of 263** with the five
+pre-existing reds (driver_fit, target_effects, target_library, ct_snes, gc_engine) and 8 fixture skips;
+`selftests_all` **20/20**; `--ui-strings` **363/363** en+ja. Two `gate_` tests were fixed in `ac52696a` (the N64
+gate had silently required the caller to export `AKSEQ_N64_ENGINE=1`, and `autoSlurChanged` was an unconnected
+signal). The **GitHub release IS published**; the repository is still private, so in-app self-update stays dormant
+(docs/146).
+
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
 `v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9>; archive `8Cetra-0.8.9-win64.zip`, 24.2 MB, sha256

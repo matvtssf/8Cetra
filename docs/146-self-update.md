@@ -253,6 +253,27 @@ tag, created <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9> and upload
 deliberately not done, exactly as for 0.8.1-0.8.5 and 0.8.7-0.8.8; the in-app automatic check stays dormant
 until then.
 
+**Done for 0.8.10 (2026-11-17) — steps 1-4 ran; the GitHub release IS published.** Step 1: `kPatch` 9→10 in
+`core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.10, `kStage` empty) with
+`docs/releases/0.8.10.md` as the changelog — **519 commits since v0.8.9** (2026-11-12 → 2026-11-17) and the round
+documents docs/178–docs/207, the central-format playback rework included. The owner had first been offered a
+**0.9.0** milestone and rejected it the same day (*"change 0.9.0 to 0.8#.0 please, we're not near a 1 yet"*), so
+the version stays on the 0.8 line and the substance is in the notes rather than in the number. Step 2: the
+release-prep commit `3a9d04dc` is on `origin/main`. Step 3 and step 4 ran as one command,
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.10.md`, with the token again taken in-process from the
+machine's git credential store (`git credential fill`). It packaged from `build-ui` (the packaged executable
+reports 8Cetra 0.8.10; 75 shipped files), wrote `release.json` + `files.json`, produced
+`dist\8Cetra-0.8.10-win64.zip` (44,806,347 B, 42.7 MB, sha256
+`038afe2d3833c99ce2b036fc0b50c42140efe932cc5587d1ef0596f91a773460`), tagged `v0.8.10` = `3a9d04dc`, pushed the tag,
+created <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.10> and uploaded the zip, its `.sha256` (91 B) and
+`files.json` (12,880 B). Step 5 remains deliberately not done, so the script again printed `NOT ANONYMOUSLY
+VISIBLE` and the in-app automatic check stays dormant; the published asset's digest was verified equal to the
+local archive's after the upload. The gate before publishing: a full rebuild of the tree (exit 0, zero warnings
+from `ui/` and `core/`), full ctest **263 registered / 250 passed / 5 pre-existing reds / 8 skipped**, 
+`tools/selftests_all.ps1` **20/20**, `--ui-strings` **363/363** in en and ja. Two `gate_` tests were fixed in
+`ac52696a` because the release could not ship with them red (the N64 gate's environment dependence and the
+`autoSlurChanged` audit row).
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
