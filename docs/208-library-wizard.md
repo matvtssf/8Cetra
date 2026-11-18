@@ -9,6 +9,34 @@ The user, 2026-11-17:
 
 This is the design for that. It is a plan, not an implementation: nothing in this document ships yet.
 
+## 208.0 Runtime constraint: this is C++, and nothing may call Python
+
+The user, 2026-11-17, on the first draft of this design:
+
+> well just keep in mind people running this won't have python installed so this should be built directly into
+> the app
+
+So the `tools/*.py` scripts are the **specification and the dev-time regenerator for the compiled tables**, never
+a runtime dependency. Verified on the shipped tree: `dist/8Cetra` contains no `.py` file and no shell/core source
+launches an interpreter (the only mentions of "Python" in `core/` are comments naming it as the reference
+implementation). The wizard is a C++ module in `core/` with a modal in `ui/`, and it must run from a clean install.
+
+What that means for the port, honestly:
+
+| the scripts do | already C++ in the app? |
+|---|---|
+| decode a ROM/ISO/set into songs and banks | yes — the shipping importers |
+| build a bank (sample library, slot map, tuning, ADSR) from a cartridge | yes — `akao_bank.cpp`, `snes_auto_bank.cpp` |
+| classify a row as melodic/drum | yes — `config::inferInstrumentKindFromName` |
+| the ROM song tables (`kFf5RomSongs`, `kFf6RomSongs`, ...) | yes — generated headers, compiled in |
+| **poll many songs and reduce to a mode** | **no — this is the new work** |
+| **score a sample's pitch/loop/decay/brightness into a name suggestion** | **no — needs porting if wanted** |
+
+`tools/sample_namer.py` turns out to be a **tkinter audition GUI** (Loop, play, "is this a trumpet?"), not an
+automatic classifier: naming is a human act. In the app that step already exists — the Samples tab's audition
+row — so the wizard has no naming automation to port; it lists the unconfirmed rows and links the user to the
+tab they already use.
+
 ## 208.1 What already exists (so this is assembly, not new science)
 
 Most of the work exists as one-off scripts under `tools/`:
@@ -90,6 +118,7 @@ has edited.
 
 | stage | deliverable | why first |
 |---|---|---|
+| 0 | a C++ `core/library_poll` module: enumerate the source's songs through the shipping import path, histogram per program (slot, ADSR, vibrato/tremolo, echo, drum use, range), reduce to a mode with provenance | nothing else can be written until the statistics exist in C++; the scripts are the reference for which numbers to collect |
 | 1 | `library/banks/<driver>.templates.json` schema + a reader the arrangement uses for LFO/echo/ADSR | fixes the reported symptom with no new UI |
 | 2 | the poller behind a check seam (`--poll-library <source> <driver> <out-dir>`) | measurable in ctest, no modal risk |
 | 3 | the wizard as the second step of the existing cache modal | the user's ask; only after 1-2 are proven |
