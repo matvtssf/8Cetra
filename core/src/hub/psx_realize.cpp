@@ -236,7 +236,12 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
   PsxRealizeResult result;
   PreparationReport preparation;
   HubScore prepared = rescaleToPpq(scoreIn, codec::akao::kPpqn, &preparation);
-  prepared = splitPolyphonicTracks(prepared, &preparation);
+  // THE POLYPHONIC SPLIT IS NOT ENABLED YET. `splitPolyphonicTracks` is written and tested, but the rest of the
+  // pipeline still assumes ONE REALIZED TRACK PER HUB TRACK: `bakeSourceByteEffects` refuses a sequence whose
+  // track count differs from the hub's ("REFUSED: the sequence has 26 track(s) but the hub score has 12"), and
+  // that refusal turned a Wii Shop export into a hard FAIL. Until the lane map is threaded through those bakes
+  // (the next increment), the split stays off and the exporter's chord repair keeps dropping same-tick notes.
+  if (options.splitPolyphonicTracks) prepared = splitPolyphonicTracks(prepared, &preparation);
   const HubScore& score = prepared;
   Sequence& sequence = result.sequence;
   sequence.driver = codec::akao::SourceDriver::Akao;

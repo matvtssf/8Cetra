@@ -33,6 +33,12 @@ namespace akseq::hub {
 struct PsxRealizeOptions {
   // The driver id stamped on the realized sequence's provenance-facing fields. "ff7" is the PS1 model's own.
   std::string sourceDriverId = "ff7";
+  // SPLIT A POLYPHONIC HUB TRACK ONTO ONE REALIZED TRACK PER VOICE. Off by default because the rest of the
+  // pipeline still assumes one realized track per hub track: `bakeSourceByteEffects` refuses a sequence whose
+  // track count differs from the hub's, so enabling it before that lane map exists turns an export into a hard
+  // FAIL (measured 2026-11-17 on the Wii Shop Channel's main theme: 26 realized tracks against a 12-track hub).
+  // `tests/hub_planner.cpp` drives it with the flag on so the algorithm stays tested while it is not shipped.
+  bool splitPolyphonicTracks = false;
 };
 
 struct PsxRealizeResult {

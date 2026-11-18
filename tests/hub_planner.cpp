@@ -976,7 +976,9 @@ int main() {
       poly.notes = {low, high, later};
       dense.tracks.push_back(poly);
 
-      const akseq::hub::PsxRealizeResult baked = akseq::hub::realizePsxSequence(dense);
+      akseq::hub::PsxRealizeOptions bakeOptions;
+      bakeOptions.splitPolyphonicTracks = true;  // off in the shipped path until the lane map is threaded through
+      const akseq::hub::PsxRealizeResult baked = akseq::hub::realizePsxSequence(dense, bakeOptions);
       check(baked.sequence.ppqn == 48, "bake: the model is realized at the AKAO driver's 48 ticks per beat");
       check(baked.notes == 3, "bake: a chord on one track keeps every note");
       check(baked.sequence.tracks.size() == 2, "bake: a chord is split onto its own monophonic track");
