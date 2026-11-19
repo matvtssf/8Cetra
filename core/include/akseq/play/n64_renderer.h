@@ -55,6 +55,7 @@ struct N64RendererConfig {
   // feeds the full voice sum into the AL unit sends 1.6x too much and sounds like "the echo is far too deep" (the user's
   // report). 0.625 is that measurement, not a taste knob; the report names it.
   float reverbSendGain = 0.625f;
+  std::string targetDriver;
 };
 
 class N64Renderer final : public Renderer {

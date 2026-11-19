@@ -164,6 +164,8 @@ set(AKSEQ_CORE_SOURCES
   src/hub/midi_projection.cpp
   # HUB ADSR SECONDS -> PSX ADSR FIELDS (docs/156 increment 8): the H3c inverse through the measured law.
   src/hub/envelope_projection.cpp
+  # CROSS-SYSTEM UNIFIED ADSR MATRIX (FF4 GAIN / SNES S-DSP / PSX SPU / NDS Nitro / GC-Wii JAudio / N64).
+  src/hub/envelope_matrix.cpp
   # HUB SAMPLE-LIBRARY BUDGETS (docs/156 increment 9): target memory rows + transcode footprint estimate.
   src/hub/bank_budget.cpp
   # THE IMPULSE TRACKER IMPORT -> HUB ADAPTER (docs/156 increment 10): converted model, REAL velocity side

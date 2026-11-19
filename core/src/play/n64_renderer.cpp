@@ -26,6 +26,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // plays them at `config_.releaseScale` (0.5 by default - the user's measured-by-ear "2x too long" report). The
   // engine applies the product when it schedules each note, so the measured GAIN rate follows it.
   engineConfig.releaseScale = config_.releaseScale;
+  engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples.resize(material_->samples.size());
   nativeSamples_ = 0;
   for (std::size_t index = 0; index < material_->samples.size(); ++index) {

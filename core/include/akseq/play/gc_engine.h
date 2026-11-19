@@ -73,6 +73,7 @@ struct GcDspEngineConfig {
   // best evidence available, so the default stand-in is a two-tap DELAY; the room remains selectable.
   enum class AuxEffect : std::uint8_t { Delay = 0, Room = 1 };
   AuxEffect auxEffect = AuxEffect::Delay;
+  std::string targetDriver;
 };
 
 class GcAuxRoom;

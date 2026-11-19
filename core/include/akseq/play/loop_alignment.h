@@ -59,6 +59,9 @@ struct ExactLoopPlan {
 
 // The two grids. The PSX repeat address is a 16-byte block; the SPU encodes 28 samples per block.
 inline constexpr std::size_t kPsxSamplesPerBlock = 28;
+inline constexpr std::size_t kSnesBrrSamplesPerBlock = 16;
+inline constexpr std::size_t kN64VadpcmSamplesPerBlock = 16;
+inline constexpr std::size_t kGcAdpcm4SamplesPerBlock = 14;
 inline constexpr double kSnesSourceRate = 32000.0;
 
 // THE RATE THE SPU'S PITCH REGISTER ASSUMES. `chip::spu::kSpuNativeRate` is the authority and this is the
@@ -133,5 +136,38 @@ struct RateTuningShift {
 };
 
 [[nodiscard]] RateTuningShift rateTuningShift(double rateHz);
+
+// Generalized exact-grid solver for any hardware block granularity (28 for PSX ADPCM, 16 for SNES BRR / N64
+// VADPCM, 14 for GC/Wii ADPCM4) and any source sample rate: chooses `R = blockSamples * sourceRate / d` with
+// `d | gcd(start, total)` inside `[minRate, maxRate]`, keeping <=1.25x memory tier and closest to `preferredRate`.
+[[nodiscard]] ExactLoopPlan planExactLoopForBlockSize(std::size_t totalSource, std::size_t loopStartSource,
+                                                      double periodSource, double sourceRate,
+                                                      double minRate, double maxRate, double preferredRate,
+                                                      std::size_t maxCopies, std::size_t blockSamples);
+
+struct HardwareLoopAlignOptions {
+  double sourceRate = 44100.0;
+  double preferredRate = 44100.0;
+  std::size_t blockSamples = kPsxSamplesPerBlock;
+  std::size_t maxCopies = 8;
+  double minRateRatio = 0.70;
+  double maxRateRatio = 1.40;
+  bool allowMoveLoopStart = true;  // true: shift onto periodic grid when beneficial; false: keep recorded start
+};
+
+struct HardwareLoopAlignResult {
+  std::vector<std::int16_t> pcm;
+  std::size_t loopStart = 0;
+  double encodedRateHz = 0.0;
+  bool exactGrid = false;
+  std::size_t copies = 0;
+  double pitchErrorCents = 0.0;  // 0 when the loop length at encodedRateHz preserves source loop frequency
+};
+
+// Align a looped waveform for a hardware ADPCM/BRR block encoder so BOTH `loopStart % blockSamples == 0` AND
+// `pcm.size() % blockSamples == 0` (zero trailing zero-padding inside the loop), with exact 0-cent loop frequency.
+[[nodiscard]] HardwareLoopAlignResult alignLoopedPcmForHardwareBlock(
+    std::span<const std::int16_t> pcm, std::size_t loopStartSource,
+    const HardwareLoopAlignOptions& options);
 
 }  // namespace akseq::play

@@ -268,6 +268,57 @@ int main() {
     check(measureLoopPeriodSource(flat) == 0, "a near-DC body with no steps is refused");
   }
 
+  std::printf("\n--- Hardware-block generalized loop alignment (28-sample PSX & 16-sample BRR) ---\n");
+  {
+    // Unaligned sine loop: attack (501 samples) + periodic loop body (1237 samples) at 32000 Hz.
+    const std::size_t attackLen = 501;
+    const std::size_t bodyLen = 1237;
+    std::vector<std::int16_t> wave(attackLen + bodyLen);
+    constexpr double kPi = 3.14159265358979323846;
+    for (std::size_t i = 0; i < attackLen; ++i) {
+      wave[i] = static_cast<std::int16_t>(4000.0 * std::sin(2.0 * kPi * static_cast<double>(i) / 47.0));
+    }
+    for (std::size_t i = 0; i < bodyLen; ++i) {
+      wave[attackLen + i] = static_cast<std::int16_t>(
+          22000.0 * std::sin(2.0 * kPi * 12.0 * static_cast<double>(i) / static_cast<double>(bodyLen)));
+    }
+
+    // 1. 28-sample PSX ADPCM target at 44100 Hz
+    HardwareLoopAlignOptions psxOpts;
+    psxOpts.sourceRate = 32000.0;
+    psxOpts.preferredRate = 44100.0;
+    psxOpts.blockSamples = kPsxSamplesPerBlock;
+    psxOpts.maxCopies = 8;
+    const HardwareLoopAlignResult psxAligned = alignLoopedPcmForHardwareBlock(wave, attackLen, psxOpts);
+    check(!psxAligned.pcm.empty(), "PSX 28-sample alignment produces samples");
+    check(psxAligned.loopStart % kPsxSamplesPerBlock == 0,
+          "PSX loopStart lands on an exact 28-sample block boundary");
+    check(psxAligned.pcm.size() % kPsxSamplesPerBlock == 0,
+          "PSX output sample end lands on an exact 28-sample block boundary (no trailing zero pad)");
+    check(psxAligned.pcm.size() > psxAligned.loopStart, "PSX aligned loop body is non-empty");
+    check(std::abs(psxAligned.pitchErrorCents) < 0.05,
+          "PSX aligned loop frequency error is < 0.05 cents (0-cent pitch lock)");
+    const double psxWrapDiff = std::abs(static_cast<double>(psxAligned.pcm.back()) -
+                                        static_cast<double>(psxAligned.pcm[psxAligned.loopStart]));
+    check(psxWrapDiff < 2500.0,
+          "PSX aligned tail wraps smoothly to loopStart without pre-loop attack smear");
+
+    // 2. 16-sample SNES BRR target at 32000 Hz
+    HardwareLoopAlignOptions brrOpts;
+    brrOpts.sourceRate = 44100.0;
+    brrOpts.preferredRate = 32000.0;
+    brrOpts.blockSamples = kSnesBrrSamplesPerBlock;
+    brrOpts.maxCopies = 8;
+    const HardwareLoopAlignResult brrAligned = alignLoopedPcmForHardwareBlock(wave, attackLen, brrOpts);
+    check(!brrAligned.pcm.empty(), "BRR 16-sample alignment produces samples");
+    check(brrAligned.loopStart % kSnesBrrSamplesPerBlock == 0,
+          "BRR loopStart lands on an exact 16-sample block boundary");
+    check(brrAligned.pcm.size() % kSnesBrrSamplesPerBlock == 0,
+          "BRR output sample end lands on an exact 16-sample block boundary");
+    check(std::abs(brrAligned.pitchErrorCents) < 0.05,
+          "BRR aligned loop frequency error is < 0.05 cents (0-cent pitch lock)");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

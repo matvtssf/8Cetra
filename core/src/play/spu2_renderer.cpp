@@ -23,6 +23,7 @@ bool Spu2Renderer::configureFromPlan(const HubSchedule& schedule, std::string* e
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
   engineConfig.masterVolume = config_.masterVolume;
+  engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples = material_.sources;
   std::string engineError;
   if (!engine_.configure(engineConfig, schedule, &engineError)) {

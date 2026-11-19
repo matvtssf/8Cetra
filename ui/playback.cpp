@@ -3323,6 +3323,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     spu2Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 48000u;
     spu2Config.bank = *bank_;
     spu2Config.reverbPreset = seq.reverbType;
+    spu2Config.targetDriver = playbackTargetDriverId_;
     auto engine = std::make_unique<akseq::play::Spu2Renderer>(spu2Config);
     std::string engineError;
     if (!engine->configureFromPlan(plan, &engineError)) {
@@ -3378,6 +3379,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     akseq::play::N64RendererConfig n64Config;
     n64Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     n64Config.material = effectiveN64Bank;
+    n64Config.targetDriver = playbackTargetDriverId_;
   // THE SOURCE'S POOL, not the renderer's default (docs/200 §200.9): OoT/MM say 24 notes in their audio spec, and
   // a 16-voice engine steals/mutes the difference (measured: 16 of 20 notes on a synthetic chord vs 20 of 20).
   n64Config.maxVoices = n64NotePoolSize_;
@@ -3428,6 +3430,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     akseq::play::SoftwareMixerConfig mixerConfig;
     mixerConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
+    mixerConfig.targetDriver = playbackTargetDriverId_;
     auto engine = std::make_unique<akseq::play::SoftwareMixerRenderer>(mixerConfig, *bank_);
     std::string engineError;
     if (!engine->configureFromPlan(plan, &engineError)) {
@@ -3515,6 +3518,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     gcConfig.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
     gcConfig.material = effectiveGcMaterial;
+    gcConfig.targetDriver = playbackTargetDriverId_;
     auto engine = std::make_unique<akseq::play::GcDspRenderer>(gcConfig);
     std::string engineError;
     if (!engine->configureFromPlan(*activeGcPlan, &engineError)) {
@@ -3565,6 +3569,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // preview calls the same function with the same request shape, so a preview cannot assemble a different engine.
   akseq::play::SdspSessionRequest sessionRequest;
   sessionRequest.plan = planRequest;
+  sessionRequest.targetDriverId = playbackTargetDriverId_;
   sessionRequest.material.aram = sdspAram_;
   sessionRequest.material.directoryPage = sdspDirectoryPage_;
   sessionRequest.material.dspRegisters = sdspDspRegisters_;

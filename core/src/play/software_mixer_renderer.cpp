@@ -24,6 +24,7 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
   engineConfig.masterVolume = config_.masterVolume;
+  engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples = material_.sources;
   const bool configured = engine_.configure(engineConfig, schedule, error);
   return configured;

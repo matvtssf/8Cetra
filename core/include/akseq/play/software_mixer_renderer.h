@@ -45,6 +45,7 @@ struct SoftwareMixerConfig {
   unsigned sampleRate = 44100;
   int maxVoices = 64;
   double masterVolume = 0.5;
+  std::string targetDriver;
 };
 
 class SoftwareMixerRenderer final : public Renderer {

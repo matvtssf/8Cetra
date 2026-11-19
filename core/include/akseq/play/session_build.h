@@ -82,6 +82,7 @@ struct SdspSessionRequest {
   SessionPlanRequest plan;
   SdspSnapshotMaterial material;
   double sampleRate = 44100.0;
+  std::string targetDriverId;     // target driver id for hardware ADSR quantization (empty = keep source)
 };
 
 struct SdspSessionBuild {

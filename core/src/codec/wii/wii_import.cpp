@@ -4,6 +4,7 @@
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/wad/wad.h"
 #include "akseq/codec/wii/rbnk.h"
+#include "akseq/hub/envelope_matrix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -162,29 +163,6 @@ struct BrsarBody {
 //   sustain 127 -> sustainVolEnv 0 cB (full level)
 //   release 120..127 -> 45.3 / 36.9 / 30.1 / 22.6 / 15.1 / 7.48 / 3.77 / 1.31 ms
 //                     (measured 120,122,123,124,125,126,127; 121 is the geometric interpolation of its neighbours)
-// The rule is applied ONLY to that exact measured family (attack/decay/sustain all 127, hold 0); anything else
-// keeps the engine's documented default and is counted, because a table for the other byte values would be
-// invented. Every projected lane says so in the import report.
-struct WiiEnvelope {
-  bool valid = false;
-  double attackSeconds = 0.001;
-  double decaySeconds = 0.0;
-  double sustainLevel = 1.0;
-  double releaseSeconds = 0.1;
-};
-
-[[nodiscard]] WiiEnvelope rbnkMeasuredEnvelope(const RbnkInstParam& param) {
-  WiiEnvelope envelope;
-  if (param.attack != 127 || param.decay != 127 || param.sustain != 127 || param.hold != 0) return envelope;
-  static constexpr double kReleaseSeconds[8] = {0.0453, 0.0369, 0.0301, 0.0226,
-                                                0.0151, 0.00748, 0.00377, 0.00131};
-  envelope.valid = true;
-  if (param.release >= 120 && param.release <= 127) {
-    envelope.releaseSeconds = kReleaseSeconds[param.release - 120];
-  }
-  return envelope;
-}
-
 }  // namespace
 
 bool looksLikeWiiSet(std::span<const std::uint8_t> bytes) noexcept {
@@ -481,6 +459,7 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   std::map<int, bool> percussionTrack;
   std::size_t measuredEnvelopeLanes = 0;
   std::size_t unmeasuredEnvelopes = 0;
+  std::map<int, std::array<std::uint8_t, 8>> programAdsrFields;
   std::size_t noteIndex = 0;
   for (const auto& note : rseq.notes) {
     if (noteIndex < 5 || noteIndex % 50 == 0) {
@@ -545,19 +524,17 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
         break;
       }
       if (param == nullptr) continue;
-      const WiiEnvelope envelope = rbnkMeasuredEnvelope(*param);
-      if (!envelope.valid) {
+      bool approx = false;
+      const hub::HubAdsrLane lane = hub::hubEnvelopeFromWiiRbnkAdsr(
+          hub::WiiRbnkAdsrParams{param->attack, param->decay, param->sustain, param->release, param->hold},
+          &approx, change.tick);
+      if (approx) {
         ++unmeasuredEnvelopes;
-        continue;
+      } else {
+        ++measuredEnvelopeLanes;
       }
-      hub::HubAdsrLane lane;
-      lane.tick = change.tick;
-      lane.attackSeconds = envelope.attackSeconds;
-      lane.decaySeconds = envelope.decaySeconds;
-      lane.sustainLevel = envelope.sustainLevel;
-      lane.releaseSeconds = envelope.releaseSeconds;
       track.envelopes.push_back(lane);
-      ++measuredEnvelopeLanes;
+      programAdsrFields.try_emplace(change.program, hub::psxAdsrFromHubEnvelope(lane));
     }
     if (percussionTrack[id]) track.voiceKind = "percussion";
     result.score.tracks.push_back(std::move(track));
@@ -570,8 +547,8 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   }
   if (unmeasuredEnvelopes != 0) {
     result.report.push_back("RBNK envelope(s): " + std::to_string(unmeasuredEnvelopes) +
-                            " program(s) state a byte family whose JAS2 time law is not measured; they keep the "
-                            "engine's documented default ADSR");
+                            " hub ADSR lane point(s) from non-127 RBNK parameters projected via the "
+                            "cross-system ADSR matrix (Nitro-lineage approximation)");
   }
 
   // THE PARAMETER COMMANDS, PROJECTED AS THE EDITOR'S LANES (2026-11-14, user: "velocity is obviously being used
@@ -898,7 +875,8 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
                           std::to_string(result.trackCount) + " track(s); " +
                           std::to_string(result.nativeMaterial->samples.size()) + " PCM sample(s) for the GC DSP engine");
-  if (auto baked = codec::gc::bakeHubMaterialToAkaoBank(result.score, *result.nativeMaterial); baked.ok()) {
+  if (auto baked = codec::gc::bakeHubMaterialToAkaoBank(result.score, *result.nativeMaterial, programAdsrFields);
+      baked.ok()) {
     result.bank = std::move(baked.value.bank);
     result.report.push_back("baked " + std::to_string(result.bank.articulationCount()) +
                             " articulation(s) (" + std::to_string(result.bank.samples.size()) +

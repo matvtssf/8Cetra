@@ -115,6 +115,9 @@ struct SdspEngineConfig {
   // bits 0..4 ($6C) are the ONE noise rate shared by every voice (docs/189 P3c-7).
   std::uint8_t noiseMask = 0;
   int noiseRate = 0;
+  // Optional target driver id for cross-driver envelope simulation through the cross-system ADSR matrix.
+  // Empty keeps the schedule's source envelope unquantized.
+  std::string targetDriver;
 };
 
 struct SdspEngineStatus {

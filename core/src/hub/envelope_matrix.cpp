@@ -1,0 +1,456 @@
+#include "akseq/hub/envelope_matrix.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <sstream>
+
+#include "akseq/chip/snes_gain.h"
+#include "akseq/chip/snes_sdsp_envelope.h"
+#include "akseq/codec/nds/nds_envelope.h"
+#include "akseq/codec/snes/snes_conversion_table.h"
+#include "akseq/hub/adsr_time_law.h"
+#include "akseq/hub/envelope_projection.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/psx_envelope_law.h"
+
+namespace akseq::hub {
+namespace {
+
+constexpr double kSdspSampleRate = 32000.0;
+constexpr double kSdspKoffSeconds = 256.0 / kSdspSampleRate;  // 0.008 s hardware KOFF fade
+
+constexpr std::array<double, 8> kWiiMeasuredReleaseSeconds = {
+    0.0453, 0.0369, 0.0301, 0.0226, 0.0151, 0.00748, 0.00377, 0.00131,
+};
+
+[[nodiscard]] std::string toLowerAscii(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (const char ch : input) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
+[[nodiscard]] bool startsWithAny(std::string_view value,
+                                 std::initializer_list<std::string_view> prefixes) {
+  for (const std::string_view prefix : prefixes) {
+    if (value.rfind(prefix, 0) == 0) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] double sdspSimulatedSeconds(SdspAdsrParams params, double* outDecaySeconds) {
+  chip::SdspEnvelope::Registers reg;
+  reg.attackRate = static_cast<std::uint8_t>(std::clamp(params.ar, 0, 15));
+  reg.decayRate = static_cast<std::uint8_t>(std::clamp(params.dr, 0, 7));
+  reg.sustainLevel = static_cast<std::uint8_t>(std::clamp(params.sl, 0, 7));
+  reg.sustainRate = static_cast<std::uint8_t>(std::clamp(params.sr, 0, 31));
+  chip::SdspEnvelope env;
+  env.configure(reg);
+
+  constexpr std::uint32_t kCapSamples = 32000u * 30u;
+  std::uint32_t attackSamples = 0;
+  while (env.stage() == chip::SdspEnvelopeStage::Attack && attackSamples < kCapSamples) {
+    env.step();
+    ++attackSamples;
+  }
+  std::uint32_t decaySamples = 0;
+  while (env.stage() == chip::SdspEnvelopeStage::Decay && decaySamples < kCapSamples) {
+    env.step();
+    ++decaySamples;
+  }
+  if (outDecaySeconds != nullptr) {
+    *outDecaySeconds = static_cast<double>(decaySamples) / kSdspSampleRate;
+  }
+  return static_cast<double>(attackSamples) / kSdspSampleRate;
+}
+
+}  // namespace
+
+EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
+  const std::string lower = toLowerAscii(driverId);
+  if (lower == "ff4ds" || lower == "ds" || lower.ends_with("_ds") || lower.ends_with("-ds") ||
+      startsWithAny(lower, {"nds", "ds", "nitro", "2sf"})) {
+    return EnvelopeHardwareSystem::NdsNitroAdsr;
+  }
+  if (lower == "ff4" || lower == "ff4snes" || lower == "ff2us") {
+    return EnvelopeHardwareSystem::Ff4Gain;
+  }
+  if (startsWithAny(lower, {"ff5", "ff6", "snes", "lufia", "ct", "chrono_trigger", "som", "brr"})) {
+    return EnvelopeHardwareSystem::SnesSdspAdsr;
+  }
+  if (startsWithAny(lower, {"gc", "wii", "jaudio", "rbnk", "rsar", "mm9", "wiishop"})) {
+    return EnvelopeHardwareSystem::GcWiiJaudio;
+  }
+  if (startsWithAny(lower, {"n64", "z64", "usf", "oot", "mm"})) {
+    return EnvelopeHardwareSystem::N64Adsr;
+  }
+  return EnvelopeHardwareSystem::PsxSpuAdsr;
+}
+
+std::string_view envelopeSystemName(EnvelopeHardwareSystem system) {
+  switch (system) {
+    case EnvelopeHardwareSystem::Ff4Gain:
+      return "FF4 GAIN (S-DSP $02E1)";
+    case EnvelopeHardwareSystem::SnesSdspAdsr:
+      return "SNES S-DSP ADSR";
+    case EnvelopeHardwareSystem::PsxSpuAdsr:
+      return "PSX SPU ADSR";
+    case EnvelopeHardwareSystem::NdsNitroAdsr:
+      return "NDS Nitro ADSR";
+    case EnvelopeHardwareSystem::GcWiiJaudio:
+      return "GC/Wii JAudio/RBNK";
+    case EnvelopeHardwareSystem::N64Adsr:
+      return "N64 Audio ADSR";
+  }
+  return "Unknown";
+}
+
+HubAdsrLane hubEnvelopeFromFf4Gain(std::uint8_t gainRate, std::int32_t tick) {
+  HubAdsrLane lane;
+  lane.tick = tick;
+  lane.attackSeconds = 0.0;
+  lane.exponentialAttack = false;
+  lane.decaySeconds = 0.0;
+  lane.sustainLevel = 1.0;
+  lane.releaseSeconds = kSdspKoffSeconds;
+  if (gainRate == 0 || gainRate == 0xFF) {
+    lane.sustainDecaySeconds = 0.0;
+  } else {
+    const std::uint8_t clamped = static_cast<std::uint8_t>(std::min<int>(gainRate, 31));
+    lane.sustainDecaySeconds = chip::snes::gainDecayToSilenceMs(clamped) / 1000.0;
+  }
+  return lane;
+}
+
+Ff4GainResult ff4GainFromHubEnvelope(const HubAdsrLane& lane) {
+  Ff4GainResult result;
+  result.droppedAttack = lane.attackSeconds > 0.005;
+
+  double targetDecaySeconds = std::max(0.0, lane.sustainDecaySeconds);
+  if (targetDecaySeconds <= 1e-4 && lane.sustainLevel < 0.90 && lane.decaySeconds > 1e-4) {
+    // Fold decaying low-sustain envelopes into an approximate GAIN decay so plucked/piano notes
+    // do not turn into infinite holds on FF4 GAIN hardware.
+    const double drop = std::max(0.1, 1.0 - std::clamp(lane.sustainLevel, 0.0, 0.99));
+    targetDecaySeconds = lane.decaySeconds / drop;
+    result.sustainLevelFolded = true;
+  }
+
+  if (targetDecaySeconds <= 1e-4) {
+    result.gainRate = 0;
+    return result;
+  }
+
+  std::uint8_t bestRate = 1;
+  double bestErr = std::numeric_limits<double>::infinity();
+  for (std::uint8_t r = 1; r <= 31; ++r) {
+    const double ms = chip::snes::gainDecayToSilenceMs(r);
+    if (!std::isfinite(ms) || ms <= 0.0) continue;
+    const double sec = ms / 1000.0;
+    const double err = std::abs(std::log(std::max(1e-5, sec) / std::max(1e-5, targetDecaySeconds)));
+    if (err < bestErr) {
+      bestErr = err;
+      bestRate = r;
+    }
+  }
+  result.gainRate = bestRate;
+  return result;
+}
+
+HubAdsrLane hubEnvelopeFromSdspAdsr(SdspAdsrParams params, std::int32_t tick) {
+  HubAdsrLane lane;
+  lane.tick = tick;
+  params.ar = std::clamp(params.ar, 0, 15);
+  params.dr = std::clamp(params.dr, 0, 7);
+  params.sl = std::clamp(params.sl, 0, 7);
+  params.sr = std::clamp(params.sr, 0, 31);
+
+  double decaySeconds = 0.0;
+  lane.attackSeconds = sdspSimulatedSeconds(params, &decaySeconds);
+  lane.exponentialAttack = false;
+  lane.decaySeconds = decaySeconds;
+  lane.sustainLevel = std::clamp((static_cast<double>(params.sl) + 1.0) / 8.0, 0.0, 1.0);
+  lane.sustainDecaySeconds =
+      params.sr > 0 ? chip::snes::gainDecayToSilenceMs(params.sr) / 1000.0 : 0.0;
+  lane.releaseSeconds = kSdspKoffSeconds;
+  return lane;
+}
+
+SdspAdsrParams sdspAdsrFromHubEnvelope(const HubAdsrLane& lane) {
+  SdspAdsrParams best;
+  const double targetAttack = std::max(0.0, lane.attackSeconds);
+  const double targetSustain = std::clamp(lane.sustainLevel, 0.0, 1.0);
+  const double targetDecay = std::max(0.0, lane.decaySeconds);
+  const double targetSusDecay = std::max(0.0, lane.sustainDecaySeconds);
+
+  double bestAttackErr = std::numeric_limits<double>::infinity();
+  for (int ar = 0; ar <= 15; ++ar) {
+    SdspAdsrParams probe{ar, 7, 7, 0};
+    const double sec = sdspSimulatedSeconds(probe, nullptr);
+    const double err = std::abs(sec - targetAttack);
+    if (err < bestAttackErr) {
+      bestAttackErr = err;
+      best.ar = ar;
+    }
+  }
+
+  best.sl = std::clamp(static_cast<int>(std::lround(targetSustain * 8.0 - 1.0)), 0, 7);
+
+  if (best.sl == 7) {
+    best.dr = 7;
+  } else {
+    double bestDecayErr = std::numeric_limits<double>::infinity();
+    for (int dr = 0; dr <= 7; ++dr) {
+      double sec = 0.0;
+      (void)sdspSimulatedSeconds(SdspAdsrParams{15, dr, best.sl, 0}, &sec);
+      const double err = std::abs(sec - targetDecay);
+      if (err < bestDecayErr) {
+        bestDecayErr = err;
+        best.dr = dr;
+      }
+    }
+  }
+
+  if (targetSusDecay <= 1e-4) {
+    best.sr = 0;
+  } else {
+    double bestSrErr = std::numeric_limits<double>::infinity();
+    for (int sr = 1; sr <= 31; ++sr) {
+      const double ms = chip::snes::gainDecayToSilenceMs(sr);
+      if (!std::isfinite(ms) || ms <= 0.0) continue;
+      const double sec = ms / 1000.0;
+      const double err = std::abs(std::log(std::max(1e-5, sec) / std::max(1e-5, targetSusDecay)));
+      if (err < bestSrErr) {
+        bestSrErr = err;
+        best.sr = sr;
+      }
+    }
+  }
+  return best;
+}
+
+HubAdsrLane hubEnvelopeFromPsxAdsr(const std::array<std::uint8_t, 8>& fields, std::int32_t tick) {
+  const play::PsxEnvelopeTimes times = play::measurePsxEnvelope(fields);
+  HubAdsrLane lane;
+  lane.tick = tick;
+  lane.attackSeconds = times.attackSeconds;
+  lane.exponentialAttack = play::adsrFromFields(fields.data()).attackExponential;
+  lane.decaySeconds = times.decaySeconds;
+  lane.sustainLevel = times.sustainLevel;
+  lane.releaseSeconds = times.releaseSeconds;
+  lane.sustainDecaySeconds = times.sustainDecaySeconds;
+  return lane;
+}
+
+std::array<std::uint8_t, 8> psxAdsrFromHubEnvelope(const HubAdsrLane& lane) {
+  const std::optional<PsxEnvelopeProjection> proj = projectEnvelopeToPsx(lane);
+  std::array<std::uint8_t, 8> fields =
+      proj.has_value() ? proj->fields : std::array<std::uint8_t, 8>{1, 15, 15, 127, 0, 4, 0, 4};
+
+  if (lane.sustainDecaySeconds > 1e-4) {
+    std::array<std::uint8_t, 8> probe = fields;
+    probe[6] = codec::snes::kPsxSustainModeExponentialDecrease;
+    int bestSr = 126;
+    double bestErr = std::numeric_limits<double>::infinity();
+    for (int sr = 0; sr <= 126; ++sr) {
+      probe[3] = static_cast<std::uint8_t>(sr);
+      const double sec = play::measurePsxEnvelope(probe).sustainDecaySeconds;
+      if (!(sec > 0.0)) continue;
+      const double err =
+          std::abs(std::log(std::max(1e-5, sec) / std::max(1e-5, lane.sustainDecaySeconds)));
+      if (err < bestErr) {
+        bestErr = err;
+        bestSr = sr;
+      }
+    }
+    fields[3] = static_cast<std::uint8_t>(bestSr);
+    fields[6] = codec::snes::kPsxSustainModeExponentialDecrease;
+  } else {
+    fields[3] = 0x7F;
+    fields[6] = codec::snes::kPsxSustainModeHold;
+  }
+  return fields;
+}
+
+HubAdsrLane hubEnvelopeFromNdsAdsr(NdsAdsrParams params, std::int32_t tick) {
+  HubAdsrLane lane;
+  lane.tick = tick;
+  lane.attackSeconds = codec::nds::attackMs(params.attack) / 1000.0;
+  lane.exponentialAttack = true;
+  const double dMs = codec::nds::decayMs(params.decay, params.sustain);
+  lane.decaySeconds =
+      (params.sustain >= 127 || dMs > 4.0 * codec::nds::kPsxDecayFieldMs[15]) ? 0.0 : (dMs / 1000.0);
+  const double susNorm = std::clamp(static_cast<double>(params.sustain) / 127.0, 0.0, 1.0);
+  lane.sustainLevel = susNorm * susNorm;
+  lane.sustainDecaySeconds = 0.0;
+  lane.releaseSeconds = codec::nds::releaseDb40Ms(params.release) / 1000.0;
+  return lane;
+}
+
+NdsAdsrParams ndsAdsrFromHubEnvelope(const HubAdsrLane& lane) {
+  NdsAdsrParams params;
+
+  const double targetAttackMs = std::max(0.0, lane.attackSeconds * 1000.0);
+  double bestAtkErr = std::numeric_limits<double>::infinity();
+  for (int a = 0; a <= 127; ++a) {
+    const double err = std::abs(codec::nds::attackMs(a) - targetAttackMs);
+    if (err < bestAtkErr) {
+      bestAtkErr = err;
+      params.attack = static_cast<std::uint8_t>(a);
+    }
+  }
+
+  const double targetSus = std::clamp(lane.sustainLevel, 0.0, 1.0);
+  params.sustain =
+      static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(127.0 * std::sqrt(targetSus))),
+                                           0, 127));
+
+  if (params.sustain >= 127 || lane.decaySeconds <= 1e-6) {
+    params.decay = 127;
+  } else {
+    double bestDecErr = std::numeric_limits<double>::infinity();
+    for (int d = 0; d <= 127; ++d) {
+      const double sec = codec::nds::decayMs(d, params.sustain) / 1000.0;
+      const double err = std::abs(sec - lane.decaySeconds);
+      if (err < bestDecErr) {
+        bestDecErr = err;
+        params.decay = static_cast<std::uint8_t>(d);
+      }
+    }
+  }
+
+  const double targetRelMs = std::max(0.0, lane.releaseSeconds * 1000.0);
+  double bestRelErr = std::numeric_limits<double>::infinity();
+  for (int r = 0; r <= 127; ++r) {
+    const double err = std::abs(codec::nds::releaseDb40Ms(r) - targetRelMs);
+    if (err < bestRelErr) {
+      bestRelErr = err;
+      params.release = static_cast<std::uint8_t>(r);
+    }
+  }
+  return params;
+}
+
+HubAdsrLane hubEnvelopeFromWiiRbnkAdsr(WiiRbnkAdsrParams params, bool* approximate,
+                                         std::int32_t tick) {
+  if (params.attack == 127 && params.decay == 127 && params.sustain == 127 && params.hold == 0) {
+    if (approximate != nullptr) *approximate = false;
+    HubAdsrLane lane;
+    lane.tick = tick;
+    lane.attackSeconds = 0.0;
+    lane.exponentialAttack = false;
+    lane.decaySeconds = 0.0;
+    lane.sustainLevel = 1.0;
+    lane.sustainDecaySeconds = 0.0;
+    if (params.release >= 120 && params.release <= 127) {
+      lane.releaseSeconds = kWiiMeasuredReleaseSeconds[params.release - 120];
+    } else {
+      lane.releaseSeconds = codec::nds::releaseDb40Ms(params.release) / 1000.0;
+      if (approximate != nullptr) *approximate = true;
+    }
+    return lane;
+  }
+
+  if (approximate != nullptr) *approximate = true;
+  return hubEnvelopeFromNdsAdsr(
+      NdsAdsrParams{params.attack, params.decay, params.sustain, params.release}, tick);
+}
+
+WiiRbnkAdsrParams wiiRbnkAdsrFromHubEnvelope(const HubAdsrLane& lane) {
+  if (lane.attackSeconds <= 0.002 && lane.sustainLevel >= 0.95 &&
+      lane.decaySeconds <= 0.002 && lane.releaseSeconds <= 0.060) {
+    int bestIdx = 0;
+    double bestErr = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < static_cast<int>(kWiiMeasuredReleaseSeconds.size()); ++i) {
+      const double err = std::abs(kWiiMeasuredReleaseSeconds[i] - lane.releaseSeconds);
+      if (err < bestErr) {
+        bestErr = err;
+        bestIdx = i;
+      }
+    }
+    return WiiRbnkAdsrParams{127, 127, 127, static_cast<std::uint8_t>(120 + bestIdx), 0};
+  }
+  const NdsAdsrParams nds = ndsAdsrFromHubEnvelope(lane);
+  return WiiRbnkAdsrParams{nds.attack, nds.decay, nds.sustain, nds.release, 0};
+}
+
+HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_view targetDriverId,
+                                         std::string* note) {
+  if (note != nullptr) note->clear();
+  const EnvelopeHardwareSystem sys = envelopeSystemForDriver(targetDriverId);
+  switch (sys) {
+    case EnvelopeHardwareSystem::Ff4Gain: {
+      const Ff4GainResult gain = ff4GainFromHubEnvelope(lane);
+      if (note != nullptr && (gain.droppedAttack || gain.sustainLevelFolded)) {
+        *note = "FF4 GAIN quantization: ";
+        if (gain.droppedAttack) *note += "dropped attack; ";
+        if (gain.sustainLevelFolded) *note += "folded sustain level into GAIN decrease rate";
+      }
+      return hubEnvelopeFromFf4Gain(gain.gainRate, lane.tick);
+    }
+    case EnvelopeHardwareSystem::SnesSdspAdsr: {
+      const SdspAdsrParams snes = sdspAdsrFromHubEnvelope(lane);
+      if (note != nullptr && lane.releaseSeconds > 0.020) {
+        *note = "SNES S-DSP KOFF locks hardware release to 8 ms";
+      }
+      return hubEnvelopeFromSdspAdsr(snes, lane.tick);
+    }
+    case EnvelopeHardwareSystem::PsxSpuAdsr: {
+      const std::array<std::uint8_t, 8> psx = psxAdsrFromHubEnvelope(lane);
+      return hubEnvelopeFromPsxAdsr(psx, lane.tick);
+    }
+    case EnvelopeHardwareSystem::NdsNitroAdsr: {
+      const NdsAdsrParams nds = ndsAdsrFromHubEnvelope(lane);
+      return hubEnvelopeFromNdsAdsr(nds, lane.tick);
+    }
+    case EnvelopeHardwareSystem::GcWiiJaudio: {
+      bool approx = false;
+      const WiiRbnkAdsrParams wii = wiiRbnkAdsrFromHubEnvelope(lane);
+      return hubEnvelopeFromWiiRbnkAdsr(wii, &approx, lane.tick);
+    }
+    case EnvelopeHardwareSystem::N64Adsr: {
+      // N64 JFG/Z64 ADPCM envelopes support continuous millisecond ADSR segments in physical units.
+      return lane;
+    }
+  }
+  return lane;
+}
+
+EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane) {
+  EnvelopeMatrixRow row;
+  row.system = EnvelopeHardwareSystem::PsxSpuAdsr;
+  row.quantized = lane;
+  row.ff4 = ff4GainFromHubEnvelope(lane);
+  row.snes = sdspAdsrFromHubEnvelope(lane);
+  row.psx = psxAdsrFromHubEnvelope(lane);
+  row.nds = ndsAdsrFromHubEnvelope(lane);
+  row.wii = wiiRbnkAdsrFromHubEnvelope(lane);
+  return row;
+}
+
+std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane) {
+  const EnvelopeMatrixRow row = projectEnvelopeAcrossSystems(lane);
+  char buf[512];
+  std::snprintf(buf, sizeof(buf),
+                "Hub[A=%.4fs D=%.4fs SL=%.3f SD=%.4fs R=%.4fs] -> "
+                "FF4[GAIN=%u] SNES[AR=%d DR=%d SL=%d SR=%d] "
+                "PSX[AR=%u DR=%u SL=%u SR=%u RR=%u] "
+                "NDS[A=%u D=%u S=%u R=%u] WII[A=%u D=%u S=%u R=%u]",
+                lane.attackSeconds, lane.decaySeconds, lane.sustainLevel, lane.sustainDecaySeconds,
+                lane.releaseSeconds, static_cast<unsigned>(row.ff4.gainRate), row.snes.ar,
+                row.snes.dr, row.snes.sl, row.snes.sr, static_cast<unsigned>(row.psx[0]),
+                static_cast<unsigned>(row.psx[1]), static_cast<unsigned>(row.psx[2]),
+                static_cast<unsigned>(row.psx[3]), static_cast<unsigned>(row.psx[4]),
+                static_cast<unsigned>(row.nds.attack), static_cast<unsigned>(row.nds.decay),
+                static_cast<unsigned>(row.nds.sustain), static_cast<unsigned>(row.nds.release),
+                static_cast<unsigned>(row.wii.attack), static_cast<unsigned>(row.wii.decay),
+                static_cast<unsigned>(row.wii.sustain), static_cast<unsigned>(row.wii.release));
+  return std::string(buf);
+}
+
+}  // namespace akseq::hub

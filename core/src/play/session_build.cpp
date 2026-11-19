@@ -117,6 +117,7 @@ SdspSessionBuild buildSdspSession(const SdspSessionRequest& request) {
   config.pitchModulationMask = material.pitchModulationMask;  // the snapshot's own PMON routing
   config.noiseMask = material.noiseMask;                      // NON: which voices output the shared noise generator
   config.noiseRate = material.noiseRate;                      // FLG bits 0..4: the one noise clock
+  config.targetDriver = request.targetDriverId;
   config.samples = material.samples;
   auto renderer = std::make_unique<SdspRenderer>(config);
   std::string engineError;

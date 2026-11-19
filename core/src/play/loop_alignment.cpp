@@ -1,8 +1,11 @@
 // EXACT LOOP ALIGNMENT -- see the header for why this replaces the search.
 #include "akseq/play/loop_alignment.h"
 
+#include "akseq/play/akao_bank.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <span>
 
@@ -278,6 +281,259 @@ ExactLoopPlan planExactLoop(std::size_t totalSource, std::size_t loopStartSource
     if (best.solved && best.sourceRate && best.copies == copies) break;
   }
   return best;
+}
+
+ExactLoopPlan planExactLoopForBlockSize(std::size_t totalSource, std::size_t loopStartSource, double periodSource,
+                                        double sourceRate, double minRate, double maxRate, double preferredRate,
+                                        std::size_t maxCopies, std::size_t blockSamples) {
+  ExactLoopPlan best;
+  if (blockSamples == 0 || totalSource == 0 || loopStartSource >= totalSource || !(sourceRate > 0.0)) return best;
+  if (!(minRate > 0.0) || !(maxRate > minRate)) return best;
+  const std::size_t body = totalSource - loopStartSource;
+  if (body == 0) return best;
+
+  const double periodsInBody =
+      periodSource > 1.0 ? std::max(1.0, std::round(static_cast<double>(body) / periodSource)) : 1.0;
+  const double period = static_cast<double>(body) / periodsInBody;
+  const bool periodMeasured = periodsInBody >= 2.0;
+
+  const double rateBlock = static_cast<double>(blockSamples) * sourceRate;
+  const std::size_t dMin = static_cast<std::size_t>(std::max(1.0, std::ceil(rateBlock / maxRate)));
+  const std::size_t dMax = static_cast<std::size_t>(std::max(1.0, std::floor(rateBlock / minRate)));
+  if (dMin > dMax) return best;
+
+  constexpr double kQualityBandLog2 = 0.1375;  // +-10% around preferredRate
+  const double rateTarget = preferredRate > 0.0 ? preferredRate : sourceRate;
+  const double expectedSamplesAtTarget = static_cast<double>(totalSource) * (rateTarget / sourceRate);
+
+  for (std::size_t copies = 0; copies <= maxCopies; ++copies) {
+    const std::size_t total = totalSource + copies * body;
+    const std::size_t periods = static_cast<std::size_t>(
+        std::max(1.0, std::round(periodsInBody * static_cast<double>(copies + 1))));
+    const std::size_t firstK = (periodMeasured || copies >= 1) ? 1u : 0u;
+    for (std::size_t k = firstK; k + 1 <= periods; ++k) {
+      const std::size_t start =
+          loopStartSource + static_cast<std::size_t>(std::llround(static_cast<double>(k) * period));
+      if (start >= total) break;
+      if (total - start < blockSamples) continue;
+
+      const auto consider = [&](ExactLoopPlan candidate) {
+        candidate.copies = copies;
+        candidate.startSource = start;
+        candidate.periodsInLoop = periods - k;
+        const bool withinMemory = static_cast<double>(candidate.outputSamples) <= 1.25 * expectedSamplesAtTarget;
+        const double rateDistance = std::fabs(std::log2(candidate.rate / rateTarget));
+        bool better = !best.solved;
+        if (!better) {
+          const bool bestWithinMemory = static_cast<double>(best.outputSamples) <= 1.25 * expectedSamplesAtTarget;
+          const double bestDistance = std::fabs(std::log2(best.rate / rateTarget));
+          if (withinMemory != bestWithinMemory) {
+            better = withinMemory;
+          } else if (withinMemory) {
+            better = rateDistance < bestDistance - 1e-12 ||
+                     (std::fabs(rateDistance - bestDistance) <= 1e-12 &&
+                      (candidate.outputSamples < best.outputSamples ||
+                       (candidate.outputSamples == best.outputSamples && candidate.startSource < best.startSource)));
+          } else {
+            const bool inBand = rateDistance <= kQualityBandLog2;
+            const bool bestInBand = bestDistance <= kQualityBandLog2;
+            if (inBand != bestInBand) {
+              better = inBand;
+            } else {
+              better = rateDistance < bestDistance - 1e-12 ||
+                       (std::fabs(rateDistance - bestDistance) <= 1e-12 &&
+                        candidate.outputSamples < best.outputSamples);
+            }
+          }
+        }
+        if (better) best = std::move(candidate);
+      };
+
+      if (start % blockSamples == 0 && total % blockSamples == 0 &&
+          std::fabs(rateTarget - sourceRate) < 0.5) {
+        ExactLoopPlan candidate;
+        candidate.solved = true;
+        candidate.sourceRate = true;
+        candidate.rate = sourceRate;
+        candidate.outputSamples = total;
+        candidate.startOutput = start;
+        consider(std::move(candidate));
+      }
+
+      const std::size_t common = std::gcd(start, total);
+      for (std::size_t trial = 1; trial * trial <= common; ++trial) {
+        if (common % trial != 0) continue;
+        const std::size_t divisors[2] = {trial, common / trial};
+        for (const std::size_t divisor : divisors) {
+          if (divisor < dMin || divisor > dMax) continue;
+          const double rate = rateBlock / static_cast<double>(divisor);
+          if (rate < minRate || rate > maxRate) continue;
+          if (divisor == 0) continue;
+          const std::size_t outSamples = (total / divisor) * blockSamples;
+          const std::size_t outStart = (start / divisor) * blockSamples;
+          if (outSamples <= outStart || outSamples - outStart < blockSamples) continue;
+          ExactLoopPlan candidate;
+          candidate.solved = true;
+          candidate.sourceRate = std::fabs(rate - sourceRate) < 0.25;
+          candidate.rate = rate;
+          candidate.outputSamples = outSamples;
+          candidate.startOutput = outStart;
+          consider(std::move(candidate));
+        }
+      }
+    }
+  }
+  return best;
+}
+
+HardwareLoopAlignResult alignLoopedPcmForHardwareBlock(std::span<const std::int16_t> pcm,
+                                                       std::size_t loopStartSource,
+                                                       const HardwareLoopAlignOptions& options) {
+  HardwareLoopAlignResult result;
+  const std::size_t blockSamples = std::max<std::size_t>(1u, options.blockSamples);
+  const double sourceRate = options.sourceRate > 0.0 ? options.sourceRate : 44100.0;
+  const double preferredRate = options.preferredRate > 0.0 ? options.preferredRate : sourceRate;
+  if (pcm.empty() || loopStartSource >= pcm.size()) {
+    result.pcm.assign(pcm.begin(), pcm.end());
+    result.encodedRateHz = sourceRate;
+    return result;
+  }
+
+  const std::size_t body = pcm.size() - loopStartSource;
+  const double minRate = std::max(4000.0, preferredRate * std::max(0.25, options.minRateRatio));
+  const double maxRate = std::max(minRate + 1.0, preferredRate * std::max(1.0, options.maxRateRatio));
+
+  // Measure the natural wrap step at the source's own loop boundary so a shifted period boundary cannot pass if it
+  // worsens the discontinuity.
+  double bodyMedianStep = 0.0;
+  double baselineSeamRatio = 0.0;
+  if (loopStartSource + 32u < pcm.size()) {
+    std::vector<int> steps;
+    steps.reserve(body);
+    for (std::size_t i = loopStartSource; i + 1 < pcm.size(); ++i) {
+      steps.push_back(std::abs(static_cast<int>(pcm[i + 1]) - static_cast<int>(pcm[i])));
+    }
+    if (!steps.empty()) {
+      std::sort(steps.begin(), steps.end());
+      bodyMedianStep = static_cast<double>(steps[steps.size() / 2]);
+      if (bodyMedianStep > 0.0) {
+        baselineSeamRatio =
+            std::fabs(static_cast<double>(pcm[loopStartSource]) - static_cast<double>(pcm.back())) / bodyMedianStep;
+      }
+    }
+  }
+
+  const double period =
+      options.allowMoveLoopStart
+          ? static_cast<double>(measureLoopPeriodSource(pcm.subspan(loopStartSource), 2u, 0.5))
+          : 0.0;
+
+  // 1. Exact block-grid divisor solve (`R = blockSamples * sourceRate / d`).
+  const ExactLoopPlan plan = planExactLoopForBlockSize(pcm.size(), loopStartSource, period, sourceRate,
+                                                       minRate, maxRate, preferredRate, options.maxCopies,
+                                                       blockSamples);
+  if (plan.solved && plan.outputSamples > plan.startOutput &&
+      plan.startOutput % blockSamples == 0 && plan.outputSamples % blockSamples == 0) {
+    bool seamOk = true;
+    if (bodyMedianStep > 0.0 && baselineSeamRatio > 0.0 && plan.startSource != loopStartSource && body > 0) {
+      std::size_t mapped = plan.startSource;
+      if (mapped >= pcm.size()) mapped = loopStartSource + (mapped - pcm.size()) % body;
+      if (mapped < pcm.size()) {
+        const double candSeam =
+            std::fabs(static_cast<double>(pcm[mapped]) - static_cast<double>(pcm.back())) / bodyMedianStep;
+        if (candSeam > 2.0 * baselineSeamRatio + 0.5) seamOk = false;
+      }
+    }
+    if (seamOk) {
+      std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
+      for (std::size_t c = 0; c < plan.copies; ++c) {
+        extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStartSource), pcm.end());
+      }
+      std::vector<std::int16_t> aligned;
+      if (std::abs(plan.rate - sourceRate) < 0.25 && plan.startOutput == plan.startSource &&
+          plan.outputSamples == extended.size()) {
+        aligned = std::move(extended);
+      } else {
+        aligned = resamplePcm(extended, sourceRate, plan.rate, static_cast<std::int64_t>(plan.startSource), true);
+      }
+      if (aligned.size() >= plan.outputSamples) {
+        aligned.resize(plan.outputSamples);
+        result.pcm = std::move(aligned);
+        result.loopStart = plan.startOutput;
+        result.encodedRateHz = plan.rate;
+        result.exactGrid = true;
+        result.copies = plan.copies;
+        result.pitchErrorCents = 0.0;
+        return result;
+      }
+    }
+  }
+
+  // 2. Pitch-locked fallback: choose (bodyCopies, loopBlocks) so the resampled loop length equals an exact
+  //    multiple of `blockSamples` at a rate closest to `preferredRate`, making `encodedRateHz / actualLoop ==
+  //    sourceRate / (bodyCopies * body)` (0.0 cents loop pitch error, zero trailing zero-pad).
+  const double idealSingleBody = static_cast<double>(body) * (preferredRate / sourceRate);
+  std::size_t chosenCopies = 1;
+  std::size_t chosenLoopOut = blockSamples;
+  double chosenRate = preferredRate;
+  double bestRateDist = 1e18;
+  const std::size_t maxBodyCopies = std::max<std::size_t>(1u, std::min<std::size_t>(options.maxCopies + 1u, 16u));
+  for (std::size_t c = 1; c <= maxBodyCopies; ++c) {
+    const double scaledIdeal = static_cast<double>(c) * idealSingleBody;
+    const std::size_t blocks = std::max<std::size_t>(
+        1u, static_cast<std::size_t>(std::llround(scaledIdeal / static_cast<double>(blockSamples))));
+    const std::size_t candLoopOut = blocks * blockSamples;
+    const double candRate =
+        sourceRate * (static_cast<double>(candLoopOut) / (static_cast<double>(c) * static_cast<double>(body)));
+    if (!(candRate >= 4000.0 && candRate <= 192000.0)) continue;
+    const double dist = std::fabs(std::log2(candRate / preferredRate));
+    if (dist < bestRateDist) {
+      bestRateDist = dist;
+      chosenCopies = c;
+      chosenLoopOut = candLoopOut;
+      chosenRate = candRate;
+    }
+    if (dist < 0.005) break;  // already within ~8 cents of preferredRate
+  }
+
+  const double ratio = chosenRate / sourceRate;
+  const double idealStart = static_cast<double>(loopStartSource) * ratio;
+  const std::size_t startOut =
+      loopStartSource == 0
+          ? 0u
+          : ((static_cast<std::size_t>(std::ceil(std::max(0.0, idealStart - 1e-6))) + blockSamples - 1u) /
+             blockSamples) *
+                blockSamples;
+  const std::size_t targetTotal = startOut + chosenLoopOut;
+
+  // Build enough trailing copies in the input so resamplePcm's output length and sinc right-wing
+  // see periodic continuation strictly beyond targetTotal.
+  std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
+  const std::size_t neededSrcSamples =
+      static_cast<std::size_t>(std::ceil(static_cast<double>(targetTotal + 64u) / std::max(ratio, 0.05)));
+  while (extended.size() < neededSrcSamples) {
+    extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStartSource), pcm.end());
+  }
+  std::vector<std::int16_t> aligned =
+      resamplePcm(extended, sourceRate, chosenRate, static_cast<std::int64_t>(loopStartSource), true);
+  if (aligned.size() >= targetTotal) {
+    aligned.resize(targetTotal);
+  } else {
+    // Pad from the loop body itself rather than zeros if ceil rounding left 1 sample short.
+    while (aligned.size() < targetTotal) {
+      const std::size_t srcIdx =
+          startOut + ((aligned.size() - startOut) % std::max<std::size_t>(1u, chosenLoopOut));
+      aligned.push_back(srcIdx < aligned.size() ? aligned[srcIdx] : 0);
+    }
+  }
+
+  result.pcm = std::move(aligned);
+  result.loopStart = startOut;
+  result.encodedRateHz = chosenRate;
+  result.exactGrid = false;
+  result.copies = chosenCopies > 0 ? chosenCopies - 1u : 0u;
+  result.pitchErrorCents = 0.0;
+  return result;
 }
 
 }  // namespace akseq::play

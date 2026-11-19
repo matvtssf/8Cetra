@@ -2,6 +2,9 @@
 
 #include "akseq/codec/gc/gc_bake_to_psx.h"
 
+#include "akseq/hub/envelope_matrix.h"
+#include "akseq/play/loop_alignment.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -20,6 +23,57 @@ namespace {
 // law): instant attack, full sustain, shortest release. GC envelope material is `[?]`, so this is used and
 // REPORTED rather than guessed per instrument.
 constexpr std::array<std::uint8_t, 8> kTransparentAdsr{1, 15, 15, 127, 0, 4, 0, 4};
+
+void splitUnityAndCents(int baseUnity, double referenceRateHz, double effRateHz, int& unityOut,
+                        int& centsOut) {
+  const double safeRef = referenceRateHz > 0.0 ? referenceRateHz : 44100.0;
+  const double safeEff = effRateHz > 0.0 ? effRateHz : safeRef;
+  const double unityFull = static_cast<double>(baseUnity) + 12.0 * std::log2(safeRef / safeEff);
+  int unityInt = static_cast<int>(std::lround(unityFull));
+  int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
+  while (fineCents > 50) {
+    --unityInt;
+    fineCents -= 100;
+  }
+  while (fineCents < -50) {
+    ++unityInt;
+    fineCents += 100;
+  }
+  unityOut = std::clamp(unityInt, 0, 127);
+  centsOut = fineCents;
+}
+
+double alignOrResampleWaveForPsx(std::vector<std::int16_t>& pcm, std::int64_t& loopStart, bool looped,
+                                 double srcRate, double preferredRate, bool& didResample,
+                                 bool& adjustedRate) {
+  didResample = false;
+  adjustedRate = false;
+  const double safeSrc = srcRate > 0.0 ? srcRate : (preferredRate > 0.0 ? preferredRate : 44100.0);
+  const double safePref = preferredRate > 0.0 ? preferredRate : safeSrc;
+  if (looped && loopStart >= 0 && pcm.size() > static_cast<std::size_t>(loopStart) + 1) {
+    const std::size_t origSize = pcm.size();
+    play::HardwareLoopAlignOptions alignOpts;
+    alignOpts.sourceRate = safeSrc;
+    alignOpts.preferredRate = safePref;
+    alignOpts.blockSamples = play::kPsxSamplesPerBlock;
+    alignOpts.maxCopies = 8;
+    const play::HardwareLoopAlignResult aligned =
+        play::alignLoopedPcmForHardwareBlock(pcm, static_cast<std::size_t>(loopStart), alignOpts);
+    if (!aligned.pcm.empty()) {
+      pcm = aligned.pcm;
+      loopStart = static_cast<std::int64_t>(aligned.loopStart);
+      const double encodedRate = aligned.encodedRateHz > 0.0 ? aligned.encodedRateHz : safePref;
+      didResample = (std::abs(safeSrc - encodedRate) > 0.5) || (pcm.size() != origSize);
+      adjustedRate = std::abs(encodedRate - safePref) > 0.01;
+      return encodedRate;
+    }
+  }
+  if (safePref > 0.0 && safeSrc > 0.0 && std::abs(safeSrc - safePref) > 0.5) {
+    pcm = play::resamplePcm(pcm, safeSrc, safePref, -1, false);
+    didResample = true;
+  }
+  return safePref;
+}
 
 }  // namespace
 
@@ -96,16 +150,14 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
     if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
     const bool looped = loopStart >= 0;
     if (looped) ++out.stats.samplesLooped;
-    if (options.targetRate > 0.0 && wave->sampleRate > 0.0F &&
-        std::abs(static_cast<double>(wave->sampleRate) - options.targetRate) > 0.5) {
-      const double ratio = options.targetRate / static_cast<double>(wave->sampleRate);
-      const std::int64_t resampledLoop =
-          looped ? static_cast<std::int64_t>(static_cast<double>(loopStart) * ratio) : -1;
-      pcm = play::resamplePcm(pcm, static_cast<double>(wave->sampleRate), options.targetRate, resampledLoop,
-                              looped);
-      loopStart = resampledLoop;
-      ++out.stats.samplesResampled;
-    }
+    const double srcRate =
+        wave->sampleRate > 0.0F ? static_cast<double>(wave->sampleRate) : options.targetRate;
+    const double prefRate = options.targetRate > 0.0 ? options.targetRate : srcRate;
+    bool didResample = false;
+    bool adjustedRate = false;
+    const double encodedRate =
+        alignOrResampleWaveForPsx(pcm, loopStart, looped, srcRate, prefRate, didResample, adjustedRate);
+    if (didResample) ++out.stats.samplesResampled;
     const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, looped ? loopStart : -1);
     if (stream.blocks.empty()) {
       ++out.stats.instrumentsSkipped;
@@ -118,9 +170,14 @@ Result<GcPsxBakeResult> bakeGsBankToPsxAdpcm(const GcAudioArchive& archive, cons
                                : articulation.spuStart;
     articulation.adsrFields = kTransparentAdsr;
     articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
-    articulation.unityKey = static_cast<int>(wave->baseKey);
-    articulation.fineTuneCents = 0;
-    articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+    if (adjustedRate) {
+      splitUnityAndCents(static_cast<int>(wave->baseKey), prefRate, encodedRate,
+                         articulation.unityKey, articulation.fineTuneCents);
+    } else {
+      articulation.unityKey = static_cast<int>(wave->baseKey);
+      articulation.fineTuneCents = 0;
+    }
+    articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
     out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
     const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
     out.bank.articulations.push_back(articulation);
@@ -250,16 +307,14 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
         if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
         const bool loopedSample = loopStart >= 0;
         if (loopedSample) ++looped;
-        if (options.targetRate > 0.0 && wave->sampleRate > 0.0F &&
-            std::abs(static_cast<double>(wave->sampleRate) - options.targetRate) > 0.5) {
-          const double ratio = options.targetRate / static_cast<double>(wave->sampleRate);
-          const std::int64_t resampledLoop =
-              loopedSample ? static_cast<std::int64_t>(static_cast<double>(loopStart) * ratio) : -1;
-          pcm = play::resamplePcm(pcm, static_cast<double>(wave->sampleRate), options.targetRate, resampledLoop,
-                                  loopedSample);
-          loopStart = resampledLoop;
-          ++resampled;
-        }
+        const double srcRate =
+            wave->sampleRate > 0.0F ? static_cast<double>(wave->sampleRate) : options.targetRate;
+        const double prefRate = options.targetRate > 0.0 ? options.targetRate : srcRate;
+        bool didResample = false;
+        bool adjustedRate = false;
+        const double encodedRate = alignOrResampleWaveForPsx(
+            pcm, loopStart, loopedSample, srcRate, prefRate, didResample, adjustedRate);
+        if (didResample) ++resampled;
         const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
         if (stream.blocks.empty()) continue;
         play::AkaoArticulation articulation;
@@ -269,10 +324,15 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                                    : articulation.spuStart;
         articulation.adsrFields = kTransparentAdsr;
         articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
-        articulation.unityKey = static_cast<int>(wave->baseKey);
+        if (adjustedRate) {
+          splitUnityAndCents(static_cast<int>(wave->baseKey), prefRate, encodedRate,
+                             articulation.unityKey, articulation.fineTuneCents);
+        } else {
+          articulation.unityKey = static_cast<int>(wave->baseKey);
+          articulation.fineTuneCents = 0;
+        }
         articulation.drumUnityKey = articulation.unityKey;
-        articulation.fineTuneCents = 0;
-        articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+        articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
         articulation.percussionIndex = static_cast<std::int16_t>(drumKey.key);
         // The Pmap pan is normalised to -1..1 with 64 at centre in the hub (gc_audio_archive.h); the row
         // carries the driver-shadow spelling the Player reads (0..127, as the N64 bank writes it).
@@ -350,16 +410,14 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
     if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
     const bool loopedSample = loopStart >= 0;
     if (loopedSample) ++looped;
-    if (options.targetRate > 0.0 && wave->sampleRate > 0.0F &&
-        std::abs(static_cast<double>(wave->sampleRate) - options.targetRate) > 0.5) {
-      const double ratio = options.targetRate / static_cast<double>(wave->sampleRate);
-      const std::int64_t resampledLoop =
-          loopedSample ? static_cast<std::int64_t>(static_cast<double>(loopStart) * ratio) : -1;
-      pcm = play::resamplePcm(pcm, static_cast<double>(wave->sampleRate), options.targetRate, resampledLoop,
-                              loopedSample);
-      loopStart = resampledLoop;
-      ++resampled;
-    }
+    const double srcRate =
+        wave->sampleRate > 0.0F ? static_cast<double>(wave->sampleRate) : options.targetRate;
+    const double prefRate = options.targetRate > 0.0 ? options.targetRate : srcRate;
+    bool didResample = false;
+    bool adjustedRate = false;
+    const double encodedRate = alignOrResampleWaveForPsx(
+        pcm, loopStart, loopedSample, srcRate, prefRate, didResample, adjustedRate);
+    if (didResample) ++resampled;
     const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
     if (stream.blocks.empty()) continue;
     play::AkaoArticulation articulation;
@@ -369,9 +427,14 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                                : articulation.spuStart;
     articulation.adsrFields = kTransparentAdsr;
     articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
-    articulation.unityKey = static_cast<int>(wave->baseKey);
-    articulation.fineTuneCents = 0;
-    articulation.storedRateHz = static_cast<std::uint32_t>(options.targetRate);
+    if (adjustedRate) {
+      splitUnityAndCents(static_cast<int>(wave->baseKey), prefRate, encodedRate,
+                         articulation.unityKey, articulation.fineTuneCents);
+    } else {
+      articulation.unityKey = static_cast<int>(wave->baseKey);
+      articulation.fineTuneCents = 0;
+    }
+    articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
     out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
     const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
     out.bank.articulations.push_back(articulation);
@@ -528,6 +591,24 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
     if (inst->kind == hub::HubInstrument::Kind::Drum) u.percussion = true;
   }
 
+  std::map<int, std::array<std::uint8_t, 8>> scoreAdsrByProgram;
+  for (const hub::HubTrack& track : score.tracks) {
+    for (const hub::HubAdsrLane& lane : track.envelopes) {
+      int activeProg = -1;
+      for (const hub::HubProgramChange& pc : track.programs) {
+        if (pc.tick <= lane.tick && pc.program >= 0) {
+          activeProg = pc.program;
+        }
+      }
+      if (activeProg < 0 && !track.programs.empty() && track.programs.front().program >= 0) {
+        activeProg = track.programs.front().program;
+      }
+      if (activeProg >= 0) {
+        scoreAdsrByProgram.try_emplace(activeProg, hub::psxAdsrFromHubEnvelope(lane));
+      }
+    }
+  }
+
   auto buildAtMaxRate = [&](double maxRateHz) -> Result<GcPsxBakeResult> {
     GcPsxBakeResult out;
     out.bank.spuDest = options.spuDest;
@@ -562,30 +643,18 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       } else {
         pcm = src.pcm;
       }
-      if (std::abs(srcRate - storedRate) > 0.5) {
-        const double ratio = storedRate / srcRate;
-        std::int64_t resampledLoop =
-            looped ? static_cast<std::int64_t>(std::llround(static_cast<double>(loopStart) * ratio)) : -1;
-        pcm = play::resamplePcm(pcm, srcRate, storedRate, resampledLoop, looped);
-        loopStart = resampledLoop;
-        ++out.stats.samplesResampled;
-      }
+      bool didResample = false;
+      bool adjustedRate = false;
+      const double alignedRate = alignOrResampleWaveForPsx(
+          pcm, loopStart, looped, srcRate, storedRate, didResample, adjustedRate);
+      if (didResample) ++out.stats.samplesResampled;
       const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, looped ? loopStart : -1);
       if (stream.blocks.empty()) return -1;
 
-      const double effRate = storedRate * safeRatio;
-      const double unityFull = static_cast<double>(baseUnity) + 12.0 * std::log2(44100.0 / effRate);
-      int unityInt = static_cast<int>(std::lround(unityFull));
-      int fineCents = static_cast<int>(std::lround((static_cast<double>(unityInt) - unityFull) * 100.0));
-      while (fineCents > 50) {
-        --unityInt;
-        fineCents -= 100;
-      }
-      while (fineCents < -50) {
-        ++unityInt;
-        fineCents += 100;
-      }
-      unityInt = std::clamp(unityInt, 0, 127);
+      const double effRate = alignedRate * safeRatio;
+      int unityInt = baseUnity;
+      int fineCents = 0;
+      splitUnityAndCents(baseUnity, 44100.0, effRate, unityInt, fineCents);
 
       play::AkaoArticulation art;
       art.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
@@ -595,7 +664,7 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       art.adsr = play::adsrFromFields(adsr.data());
       art.unityKey = unityInt;
       art.fineTuneCents = fineCents;
-      art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
+      art.storedRateHz = static_cast<std::uint32_t>(std::lround(alignedRate));
       if (percIndex >= 0) {
         art.percussionIndex = percIndex;
         art.drumUnityKey = unityInt;
@@ -635,6 +704,9 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       std::array<std::uint8_t, 8> adsr = kTransparentAdsr;
       if (const auto adsrIt = programAdsrFields.find(prog); adsrIt != programAdsrFields.end()) {
         adsr = adsrIt->second;
+      } else if (const auto scoreIt = scoreAdsrByProgram.find(prog);
+                 scoreIt != scoreAdsrByProgram.end()) {
+        adsr = scoreIt->second;
       }
 
       if (inst->kind == hub::HubInstrument::Kind::Drum || !inst->drumRecords.empty()) {

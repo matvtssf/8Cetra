@@ -217,6 +217,43 @@ int main() {
           check(!shopSong.value.bank.empty() && shopSong.value.bank.articulationCount() > 0,
                 "Shop SEQ_4 bakes a non-empty PSX AkaoBank");
           {
+            const std::array<std::uint8_t, 8> kTransparentAdsr{1, 15, 15, 127, 0, 4, 0, 4};
+            std::size_t loopedCount = 0;
+            std::size_t nonTransparentAdsrCount = 0;
+            const std::uint32_t bankEnd =
+                shopSong.value.bank.spuDest +
+                static_cast<std::uint32_t>(shopSong.value.bank.samples.size());
+            for (std::size_t ai = 0; ai < shopSong.value.bank.articulations.size(); ++ai) {
+              const auto& art = shopSong.value.bank.articulations[ai];
+              if (art.adsrFields != kTransparentAdsr) ++nonTransparentAdsrCount;
+              std::uint32_t nextStart = bankEnd;
+              for (const auto& other : shopSong.value.bank.articulations) {
+                if (other.spuStart > art.spuStart && other.spuStart < nextStart) {
+                  nextStart = other.spuStart;
+                }
+              }
+              if (art.spuStart >= shopSong.value.bank.spuDest && nextStart > art.spuStart &&
+                  nextStart <= bankEnd) {
+                const std::size_t byteOff = art.spuStart - shopSong.value.bank.spuDest;
+                const std::size_t byteLen = nextStart - art.spuStart;
+                check(byteLen % 16 == 0, "Shop SEQ_4 ADPCM sample byte length is a 16-byte block multiple");
+                const std::span<const std::uint8_t> adpcmSpan(
+                    shopSong.value.bank.samples.data() + byteOff, byteLen);
+                const std::vector<std::int16_t> decoded = akseq::play::decodeSpuAdpcm(adpcmSpan);
+                check(decoded.size() % 28 == 0,
+                      "Shop SEQ_4 decoded PCM sample count is a 28-sample PSX block multiple");
+                if (art.spuLoop > art.spuStart && art.spuLoop < nextStart) {
+                  ++loopedCount;
+                  check((art.spuLoop - art.spuStart) % 16 == 0,
+                        "Shop SEQ_4 looped articulation spuLoop is 16-byte ADPCM block-aligned");
+                }
+              }
+            }
+            check(loopedCount > 0, "Shop SEQ_4 has looped articulations");
+            check(nonTransparentAdsrCount > 0,
+                  "Shop SEQ_4 baked articulations carry non-transparent ADSR from envelope_matrix");
+          }
+          {
             akseq::play::PlayerOptions psxOpts;
             psxOpts.sampleRate = 44100;
             psxOpts.bank = std::make_shared<akseq::play::AkaoBank>(shopSong.value.bank);

@@ -43,6 +43,7 @@ struct Spu2RendererConfig {
   AkaoBank bank;                // the session's sample bank (copied: the renderer must outlive a reload's replacement)
   int reverbPreset = -1;        // Sequence::reverbType; -1/out of range keeps the driver's startup default (Studio Large=3)
   int reverbWetPercent = 100;   // the measured unit's wet depth (the dialog's one meaning across both units)
+  std::string targetDriver;
 };
 
 class Spu2Renderer final : public Renderer {

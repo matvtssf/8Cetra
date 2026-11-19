@@ -247,6 +247,7 @@ bool GcDspRenderer::configureFromPlan(const HubSchedule& schedule, std::string* 
   engineConfig.masterVolume = config_.masterVolume;  // calibrated against the in-game capture; the GC mix clips at 1.0
   engineConfig.weightedAuxSend = true;  // the GC/Wii AUX bus follows each track's source send (register 2)
   engineConfig.auxStandInSend = config_.auxStandInSend;
+  engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples.reserve(config_.material->samples.size());
   engineConfig.sampleIds.reserve(config_.material->samples.size());
   for (const GcNativeSample& sample : config_.material->samples) {

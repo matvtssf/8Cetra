@@ -28,6 +28,7 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"       // kSpcAramOffset / kSpcMinSize: the .spc container layout
 #include "akseq/codec/snes/snes_spc.h"           // SpcSnapshot
+#include "akseq/play/loop_alignment.h"
 #include "akseq/play/snes_sample_transplant.h"   // snesTargetDirectoryWindow: the one slot-window derivation
 
 #include <algorithm>
@@ -57,7 +58,6 @@ constexpr std::uint32_t kBrrSamplesPerBlock = 16;  // the S-DSP repeat address i
 constexpr std::uint32_t kDirEntryBytes = 4;    // the S-DSP's own (start, loop) u16 LE, two words per slot
 constexpr std::uint32_t kResidentSampleSlots = 8;  // 0..7 in every one of the three drivers
 constexpr std::uint32_t kPsxBlockBytes = 16;       // one PSX ADPCM block: 28 samples
-constexpr std::uint32_t kPsxSamplesPerBlock = 28;
 constexpr std::uint32_t kAramSize = 0x10000;
 constexpr double kSdspRate = 32000.0;
 // The absolute-pitch resample is bounded to +/- two octaves around the S-DSP rate (8 kHz..128 kHz). A
@@ -637,62 +637,80 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     const double fromRate = static_cast<double>(sample.storedRateHz);
     // THE ABSOLUTE-PITCH RATE: kSdspRate when no target Kref is established (FF5/FF6, the old behaviour),
     // otherwise the rate that puts the sample's natural pitch at the target driver's Kref.
-    std::vector<std::int16_t> resampled =
-        resamplePcm(pcm, fromRate, sample.targetRateHz,
-                    sample.looped ? static_cast<std::int64_t>(sample.loopSample) : -1, sample.looped);
-    if (resampled.empty()) {
-      return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
-                  " resampled to no samples; nothing was written");
-    }
+    std::vector<std::int16_t> resampled;
     std::int64_t resampledLoop = -1;
     std::int64_t loopForEncoder = -1;
-    if (sample.looped) {
-      resampledLoop = static_cast<std::int64_t>(std::llround(
-          static_cast<double>(sample.loopSample) * (sample.targetRateHz / fromRate)));
-      if (resampledLoop < 0 || static_cast<std::size_t>(resampledLoop) >= resampled.size()) {
-        resampledLoop = -1;  // the snap left no loop to make; the END flag then stays a one-shot
+    if (!pitchCorrectionAvailable && sample.looped && sample.loopSample < pcm.size() &&
+        pcm.size() > static_cast<std::size_t>(sample.loopSample) + 1) {
+      HardwareLoopAlignOptions alignOpts;
+      alignOpts.sourceRate = fromRate;
+      alignOpts.preferredRate = sample.targetRateHz;
+      alignOpts.blockSamples = akseq::play::kSnesBrrSamplesPerBlock;
+      alignOpts.maxCopies = 8;
+      const HardwareLoopAlignResult aligned =
+          alignLoopedPcmForHardwareBlock(pcm, static_cast<std::size_t>(sample.loopSample), alignOpts);
+      if (!aligned.pcm.empty()) {
+        resampled = aligned.pcm;
+        resampledLoop = static_cast<std::int64_t>(aligned.loopStart);
+        loopForEncoder = resampledLoop;
       }
-      loopForEncoder = resampledLoop;
-      if (pitchCorrectionAvailable && resampledLoop >= 0) {
-        // THE LOOP BODY IS THE PITCH. A looped tone sounds at (rate / body length), and the S-DSP's
-        // repeat address is a whole 16-sample BRR block, so the body can only be a block multiple. Round
-        // the body the pitch correction asks for to the nearest block, then keep the encoder's own start
-        // at (encoded length - body) so the realized body IS that multiple; the residual between the
-        // rounded body and the ideal one is what the slot's tuning byte absorbs below.
-        const double sourceBody = static_cast<double>(pcm.size()) - static_cast<double>(sample.loopSample);
-        sample.loopBodyIdealSamples = sourceBody * (sample.targetRateHz / fromRate);
-        const std::int64_t blocks =
-            std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
-                                         sample.loopBodyIdealSamples / kBrrSamplesPerBlock)));
-        std::int64_t body = blocks * static_cast<std::int64_t>(kBrrSamplesPerBlock);
-        if (body > static_cast<std::int64_t>(resampled.size())) {
-          body = static_cast<std::int64_t>(resampled.size() / kBrrSamplesPerBlock) *
-                 static_cast<std::int64_t>(kBrrSamplesPerBlock);
+    }
+    if (resampled.empty()) {
+      resampled = resamplePcm(pcm, fromRate, sample.targetRateHz,
+                              sample.looped ? static_cast<std::int64_t>(sample.loopSample) : -1,
+                              sample.looped);
+      if (resampled.empty()) {
+        return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                    " resampled to no samples; nothing was written");
+      }
+      if (sample.looped) {
+        resampledLoop = static_cast<std::int64_t>(std::llround(
+            static_cast<double>(sample.loopSample) * (sample.targetRateHz / fromRate)));
+        if (resampledLoop < 0 || static_cast<std::size_t>(resampledLoop) >= resampled.size()) {
+          resampledLoop = -1;  // the snap left no loop to make; the END flag then stays a one-shot
         }
-        if (body <= 0) {
-          return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
-                      " has a loop body too short to encode at the pitch-corrected rate; nothing was written");
+        loopForEncoder = resampledLoop;
+        if (pitchCorrectionAvailable && resampledLoop >= 0) {
+          // THE LOOP BODY IS THE PITCH. A looped tone sounds at (rate / body length), and the S-DSP's
+          // repeat address is a whole 16-sample BRR block, so the body can only be a block multiple. Round
+          // the body the pitch correction asks for to the nearest block, then keep the encoder's own start
+          // at (encoded length - body) so the realized body IS that multiple; the residual between the
+          // rounded body and the ideal one is what the slot's tuning byte absorbs below.
+          const double sourceBody = static_cast<double>(pcm.size()) - static_cast<double>(sample.loopSample);
+          sample.loopBodyIdealSamples = sourceBody * (sample.targetRateHz / fromRate);
+          const std::int64_t blocks =
+              std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
+                                           sample.loopBodyIdealSamples / kBrrSamplesPerBlock)));
+          std::int64_t body = blocks * static_cast<std::int64_t>(kBrrSamplesPerBlock);
+          if (body > static_cast<std::int64_t>(resampled.size())) {
+            body = static_cast<std::int64_t>(resampled.size() / kBrrSamplesPerBlock) *
+                   static_cast<std::int64_t>(kBrrSamplesPerBlock);
+          }
+          if (body <= 0) {
+            return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                        " has a loop body too short to encode at the pitch-corrected rate; nothing was written");
+          }
+          sample.loopBodySamples = static_cast<double>(body);
+          sample.loopPitchErrorCents =
+              1200.0 * std::log2(sample.loopBodySamples / sample.loopBodyIdealSamples);
+          // The byte's job: whatever the resample did not carry, plus the loop-block rounding residual.
+          const double byteCents =
+              (sample.totalPitchCents - sample.pitchShiftCents) + sample.loopPitchErrorCents;
+          const std::optional<int> tuningByte = tuningByteForScale(std::pow(2.0, byteCents / 1200.0));
+          if (!tuningByte.has_value()) {
+            return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                        " needs its loop body " + std::to_string(sample.loopBodyIdealSamples) +
+                        " sample(s) but the S-DSP's 16-sample loop granularity forces " +
+                        std::to_string(sample.loopBodySamples) + " (" +
+                        std::to_string(static_cast<int>(std::lround(sample.loopPitchErrorCents))) +
+                        " cents); with the remainder of the absolute-pitch offset the " + facts.label +
+                        " driver's per-slot tuning byte would have to be " +
+                        std::to_string(byteCents / 100.0) + " semitones, outside its -12..+7 semitone range; "
+                        "nothing was written");
+          }
+          sample.tuningByte = *tuningByte;
+          loopForEncoder = static_cast<std::int64_t>(resampled.size()) - body;
         }
-        sample.loopBodySamples = static_cast<double>(body);
-        sample.loopPitchErrorCents =
-            1200.0 * std::log2(sample.loopBodySamples / sample.loopBodyIdealSamples);
-        // The byte's job: whatever the resample did not carry, plus the loop-block rounding residual.
-        const double byteCents =
-            (sample.totalPitchCents - sample.pitchShiftCents) + sample.loopPitchErrorCents;
-        const std::optional<int> tuningByte = tuningByteForScale(std::pow(2.0, byteCents / 1200.0));
-        if (!tuningByte.has_value()) {
-          return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
-                      " needs its loop body " + std::to_string(sample.loopBodyIdealSamples) +
-                      " sample(s) but the S-DSP's 16-sample loop granularity forces " +
-                      std::to_string(sample.loopBodySamples) + " (" +
-                      std::to_string(static_cast<int>(std::lround(sample.loopPitchErrorCents))) +
-                      " cents); with the remainder of the absolute-pitch offset the " + facts.label +
-                      " driver's per-slot tuning byte would have to be " +
-                      std::to_string(byteCents / 100.0) + " semitones, outside its -12..+7 semitone range; "
-                      "nothing was written");
-        }
-        sample.tuningByte = *tuningByte;
-        loopForEncoder = static_cast<std::int64_t>(resampled.size()) - body;
       }
     }
     const BrrEncodeResult brr =

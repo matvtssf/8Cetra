@@ -4,6 +4,7 @@
 
 #include "akseq/chip/snes_gain.h"
 #include "akseq/chip/snes_gaussian.h"
+#include "akseq/hub/envelope_matrix.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/lfo_forms.h"
 
@@ -554,8 +555,12 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       }
       on.pan = pan;
       sdspPanGains(pan, schedule_.sourceDriver, &on.panLeft, &on.panRight);
-      for (const hub::HubAdsrLane& lane : track.envelopes) {
-        if (lane.tick > note.startTick) break;
+      for (const hub::HubAdsrLane& rawLane : track.envelopes) {
+        if (rawLane.tick > note.startTick) break;
+        const hub::HubAdsrLane lane =
+            (!config_.targetDriver.empty() && config_.targetDriver != schedule_.sourceDriver)
+                ? hub::quantizeHubEnvelopeForTarget(rawLane, config_.targetDriver)
+                : rawLane;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
         on.exponentialAttack = lane.exponentialAttack;
         on.decaySeconds = std::max(0.0, lane.decaySeconds);

@@ -1,0 +1,91 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "akseq/hub/hub_score.h"
+
+namespace akseq::hub {
+
+enum class EnvelopeHardwareSystem {
+  Ff4Gain,
+  SnesSdspAdsr,
+  PsxSpuAdsr,
+  NdsNitroAdsr,
+  GcWiiJaudio,
+  N64Adsr,
+};
+
+[[nodiscard]] EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId);
+[[nodiscard]] std::string_view envelopeSystemName(EnvelopeHardwareSystem system);
+
+struct Ff4GainResult {
+  // 0 = hold (no decay), 1..31 = S-DSP exponential GAIN decay rate ($02E1).
+  std::uint8_t gainRate = 0;
+  bool droppedAttack = false;
+  bool sustainLevelFolded = false;
+};
+
+struct SdspAdsrParams {
+  int ar = 15;  // 0..15
+  int dr = 7;   // 0..7
+  int sl = 7;   // 0..7 -> sustain level = (sl + 1) / 8.0
+  int sr = 0;   // 0..31 (0 = infinite hold, 1..31 = exponential decrease)
+};
+
+struct NdsAdsrParams {
+  std::uint8_t attack = 127;
+  std::uint8_t decay = 127;
+  std::uint8_t sustain = 127;
+  std::uint8_t release = 127;
+};
+
+struct WiiRbnkAdsrParams {
+  std::uint8_t attack = 127;
+  std::uint8_t decay = 127;
+  std::uint8_t sustain = 127;
+  std::uint8_t release = 127;
+  std::uint8_t hold = 0;
+};
+
+// Pivot conversions through neutral physical HubAdsrLane values (seconds and linear sustain).
+[[nodiscard]] HubAdsrLane hubEnvelopeFromFf4Gain(std::uint8_t gainRate, std::int32_t tick = 0);
+[[nodiscard]] Ff4GainResult ff4GainFromHubEnvelope(const HubAdsrLane& lane);
+
+[[nodiscard]] HubAdsrLane hubEnvelopeFromSdspAdsr(SdspAdsrParams params, std::int32_t tick = 0);
+[[nodiscard]] SdspAdsrParams sdspAdsrFromHubEnvelope(const HubAdsrLane& lane);
+
+[[nodiscard]] HubAdsrLane hubEnvelopeFromPsxAdsr(const std::array<std::uint8_t, 8>& fields,
+                                                 std::int32_t tick = 0);
+[[nodiscard]] std::array<std::uint8_t, 8> psxAdsrFromHubEnvelope(const HubAdsrLane& lane);
+
+[[nodiscard]] HubAdsrLane hubEnvelopeFromNdsAdsr(NdsAdsrParams params, std::int32_t tick = 0);
+[[nodiscard]] NdsAdsrParams ndsAdsrFromHubEnvelope(const HubAdsrLane& lane);
+
+[[nodiscard]] HubAdsrLane hubEnvelopeFromWiiRbnkAdsr(WiiRbnkAdsrParams params,
+                                                     bool* approximate = nullptr,
+                                                     std::int32_t tick = 0);
+[[nodiscard]] WiiRbnkAdsrParams wiiRbnkAdsrFromHubEnvelope(const HubAdsrLane& lane);
+
+// Quantizes a neutral HubAdsrLane to the hardware envelope law of targetDriverId by
+// round-tripping through that target system's register parameter space.
+[[nodiscard]] HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane,
+                                                       std::string_view targetDriverId,
+                                                       std::string* note = nullptr);
+
+struct EnvelopeMatrixRow {
+  EnvelopeHardwareSystem system = EnvelopeHardwareSystem::PsxSpuAdsr;
+  HubAdsrLane quantized;
+  Ff4GainResult ff4;
+  SdspAdsrParams snes;
+  std::array<std::uint8_t, 8> psx{};
+  NdsAdsrParams nds;
+  WiiRbnkAdsrParams wii;
+};
+
+[[nodiscard]] EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane);
+[[nodiscard]] std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane);
+
+}  // namespace akseq::hub
