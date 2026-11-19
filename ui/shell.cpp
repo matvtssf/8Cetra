@@ -17059,10 +17059,13 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
 // `openSnesSoundEffect` and friends) never touched the preview. A guard in the wrapper runs after ANY branch,
 // including the early returns, and only for a row whose kind is a sound effect.
 void MainWindow::previewPlaySong(int row) {
-  // THE TAB IS THE AUTHORITY on what kind of row is being auditioned: the Effects tab previews with
-  // `activeKind() == SoundEffect`, and that is true before the row's own branch runs.
-  const bool effect = songListPane_ != nullptr &&
-                      songListPane_->activeKind() == akseq::collection::SongKind::SoundEffect;
+  // THE SELECTED CATALOG ROW IS THE AUTHORITY, and it knows about the Song List MODAL: `selectedCatalogSong`
+  // asks `activeSongListDialog_` first. MEASURED 2026-11-18 (the user's "still hearing looping sound effects
+  // when I preview sound effects in the song list modal"): this read `songListPane_->activeKind()`, which is the
+  // main window's tab and stays Music while the modal's Effects tab is being auditioned - so the one-shot
+  // policy never ran for a modal preview. The row's own kind is what the branch below will use anyway.
+  const akseq::collection::CatalogSong* picked = selectedCatalogSong();
+  const bool effect = picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
   previewPlaySongImpl(row);
   if (effect) applySoundEffectPlaybackPolicy();
 }

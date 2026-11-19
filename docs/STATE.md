@@ -8,6 +8,18 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-18 21:35 (THE MODAL'S EFFECT PREVIEW, THE THIRD PATH - user: "I am still hearing looping sound
+effects when I preview sound effects in the song list modal"):** docs/213's key-off worked for the opened effect,
+but the modal preview still looped through three gaps: (1) `previewPlaySong` decided "is this an effect?" from
+`songListPane_->activeKind()` - the MAIN window's tab, which stays Music while the modal's Effects tab is
+auditioned - so the policy never ran; it now reads `selectedCatalogSong()`, which asks
+`activeSongListDialog_` first. (2) the sandbox key-off required `sandboxRendererLoopEndTick_ >= 0`, but a Lufia
+effect's plan has no loop marks (start/end -1), so the user's exact case skipped `releaseAll`; it now uses the
+renderer's own length. (3) `setLooping`/`setFollowSongLoops` forwarded only to the session `player_`, never to
+`sandboxPlayer_` (the Player-fallback preview); both forward under the sandbox mutex now. gate_song_info 150/150
+including `[S]`; the modal itself cannot be driven headlessly (it execs), so this follow-up's evidence is the
+three call-site facts. docs/213's follow-up section.
+
 **2026-11-18 21:05 (SOUND EFFECTS ARE REALLY ONE-SHOT NOW - user: "you said sound effects were oneshot but when I
 play lufia sound effects it loops"):** docs/212's loop-switch policy was necessary but not sufficient: the Lufia
 effects carry NO loop marks (all 37 L1 + 143 L2 effect images decode `loop=[-1,-1]` and end with `end_track`),

@@ -240,9 +240,12 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
             sandboxRendererWraps_.fetch_add(1, std::memory_order_relaxed);
           }
         }
-      } else if (sdspOneShot_.load(std::memory_order_relaxed) && sandboxRendererLoopEndTick_ >= 0) {
+      } else if (sdspOneShot_.load(std::memory_order_relaxed)) {
         // THE EFFECT PREVIEW IS ONE-SHOT TOO (docs/213): the sandbox renderer has no "finished" flag, so the
-        // end is a key-off - without it a looped sample sustained through the whole preview.
+        // end is a key-off - without it a looped sample sustained through the whole preview. A preview with no
+        // loop marks (a Lufia effect: `HubLoop` start/end -1) still has an end - the renderer's own length -
+        // and the first version of this branch required `LoopEndTick >= 0`, so the exact case the user heard
+        // was skipped.
         const std::int32_t endTick = sandboxRendererLoopEndTick_ > sandboxRendererLoopStartTick_
                                          ? sandboxRendererLoopEndTick_
                                          : sandboxRenderer_->lengthTicks();
@@ -3612,6 +3615,13 @@ void Playback::setLooping(bool on) {
   // stop.
   sdspLoopRequested_.store(on, std::memory_order_relaxed);  // the engine path applies the brackets itself
   if (player_ != nullptr) player_->setLooping(on);
+  // THE SANDBOX PREVIEW'S PLAYER IS A SECOND PLAYER (docs/213): `playSandbox` keeps it in `sandboxPlayer_`,
+  // not `player_`, so this switch never reached a preview that fell back to the Player path. The user's
+  // "still looping when I preview ... in the song list modal" is this and the modal-row kind above.
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    if (sandboxPlayer_ != nullptr) sandboxPlayer_->setLooping(on);
+  }
 }
 
 void Playback::setSoundEffectOneShot(bool on) {
@@ -3628,6 +3638,10 @@ void Playback::setFollowSongLoops(bool on) {
   followSongLoopsRequested_ = on;
   sdspFollowSongLoops_.store(on, std::memory_order_relaxed);
   if (player_ != nullptr) player_->setFollowSongLoops(on);
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    if (sandboxPlayer_ != nullptr) sandboxPlayer_->setFollowSongLoops(on);
+  }
 }
 
 bool Playback::followSongLoops() const {

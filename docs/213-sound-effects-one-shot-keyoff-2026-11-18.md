@@ -42,5 +42,25 @@ gate_song_info: PASS (150 checks)
 On the old code the same measurement is `finished=0` (the `playing=1 tick=14/14` above). No music path change:
 the one-shot flag is cleared by every load, and the gate's music sections still pass.
 
+## Follow-up (same day): the Song List **modal** preview still looped
+
+The user: *"are you sure? because I am still hearing looping sound effects when I preview sound effects in the
+song list modal."* Three gaps remained, all in the preview path:
+
+1. **The wrapper read the wrong tab.** `previewPlaySong` decided "is this an effect?" from
+   `songListPane_->activeKind()` — the MAIN window's tab, which stays Music while the modal's Effects tab is
+   being auditioned. It now reads `selectedCatalogSong()`, which asks `activeSongListDialog_` first, so the
+   policy runs for a modal row.
+2. **A preview with no loop marks skipped the key-off.** The sandbox branch was guarded by
+   `sandboxRendererLoopEndTick_ >= 0`; a Lufia effect's plan has no loop (`HubLoop` start/end -1), so the exact
+   case the user heard never reached `releaseAll`. It now falls back to the renderer's own length.
+3. **The sandbox Player never got the loop switch.** `setLooping`/`setFollowSongLoops` forwarded only to the
+   session `player_`, not to `sandboxPlayer_` (the Player fallback preview). Both now forward under the sandbox
+   mutex.
+
+`gate_song_info` still passes 150/150, including `[S]` (`finished=1 tick=14`). The modal preview itself cannot be
+driven headlessly in the gate (the dialog runs modally), so the remaining evidence for this follow-up is the
+three call-site facts above; if it still loops, the next measurement is the sandbox renderer's own end tick.
+
 **Files:** `ui/playback.cpp`, `ui/playback.h`, `ui/shell.cpp`, `ui/shell.h`, `tests/gate_song_info.cpp`, this
 document.
