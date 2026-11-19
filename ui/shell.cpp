@@ -4159,8 +4159,18 @@ void MainWindow::buildUi() {
   // Open (2026-11-04): a project is the session's own document, and the File card's extension dispatch
   // is where every other document type is chosen from — a second opener would be two answers to "open
   // my file".
-  addFileAction("menu.file.saveProject", [this]() { onSaveProjectAs(); },
-                [this]() { return hasSong(); });
+  auto* saveAction = addFileAction("menu.file.save", [this]() { onSaveProject(); },
+                                   [this]() { return hasSong(); });
+  saveAction->setShortcut(QKeySequence::Save);
+  auto* saveAsAction = addFileAction("menu.file.saveProject", [this]() { onSaveProjectAs(); },
+                                     [this]() { return hasSong(); });
+  saveAsAction->setShortcut(QKeySequence::SaveAs);
+  embedSamplesAction_ = menuText(fileMenu, "menu.file.embedSamples");
+  embedSamplesAction_->setCheckable(true);
+  embedSamplesAction_->setChecked(projectEmbedSamples_);
+  connect(embedSamplesAction_, &QAction::toggled, this, [this](bool checked) {
+    projectEmbedSamples_ = checked;
+  });
   // ONE EXPORT ENTRY. The user: "The Export entries under the File menu can be consolidated to just 'Export' and
   // open the same modal." Four items made the user choose a format before seeing what the formats were, and each
   // opened a bare file picker with no say over length or fade. The four handlers still exist and still run — the
@@ -8437,6 +8447,25 @@ void MainWindow::onImportSoundFont() {
                            8000);
 }
 
+void MainWindow::onSaveProject() {
+  if (!hasSong()) return;
+  if (projectPath_.isEmpty() || !QFileInfo::exists(projectPath_)) {
+    onSaveProjectAs();
+    return;
+  }
+  std::string saveError;
+  std::uint64_t bytes = 0;
+  if (!saveSessionProject(projectPath_, &saveError, &bytes)) {
+    statusBar()->showMessage(
+        uiText("io.project.saveFailed", {{"detail", saveError.empty() ? "unknown" : saveError}}), 9000);
+    return;
+  }
+  statusBar()->showMessage(uiText("io.project.saved",
+                                  {{"name", QFileInfo(projectPath_).fileName().toStdString()},
+                                   {"bytes", std::to_string(bytes)}}),
+                           8000);
+}
+
 void MainWindow::onSaveProjectAs() {
   if (!hasSong()) return;
   const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
@@ -8461,9 +8490,19 @@ void MainWindow::onSaveProjectAs() {
 
 akseq::project::Project MainWindow::sessionProject() const {
   akseq::project::Project project;
+  project.embedSamples = projectEmbedSamples_;
   project.sequence = seq_;
   if (playback_.bankWasOverridden() && playback_.sharedBank() != nullptr) {
     project.bank = *playback_.sharedBank();
+  }
+  if (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+    project.sourceBank = *loadedSourceBank_;
+  }
+  if (playback_.gcNativeMaterial() != nullptr && !playback_.gcNativeMaterial()->samples.empty()) {
+    project.gcNativeMaterial = *playback_.gcNativeMaterial();
+  }
+  if (playback_.n64NativeBank() != nullptr && !playback_.n64NativeBank()->samples.empty()) {
+    project.n64NativeBank = *playback_.n64NativeBank();
   }
   project.instrumentModel = instrumentModel_;
   if (velocities_ != nullptr) project.velocities = *velocities_;
@@ -8482,6 +8521,28 @@ akseq::project::Project MainWindow::sessionProject() const {
   project.targetDriver = playback_.playbackTargetDriver();
   project.sourceName = songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
   project.sourceContainer = akseq::ui::songPathString(songPath_);
+  // v3 BASE: preserve lossless unarranged central document & sequence across saves.
+  project.hasUnarrangedBase = hasUnarrangedBase_;
+  if (hasUnarrangedBase_) {
+    if (std::optional<std::string> baseJson = akseq::hub::hubScoreToJson(unarrangedBaseHubScore_);
+        baseJson.has_value()) {
+      project.unarrangedBaseHubJson = std::move(*baseJson);
+    }
+    project.unarrangedBaseSequence = unarrangedBaseSeq_;
+  }
+  // v3 SESS: preserve mixer mutes/solos/reverb, convert/map state, playhead, N64 engine knobs.
+  project.sessionState["mutedMask"] = std::to_string(mutedMask_);
+  project.sessionState["soloMask"] = std::to_string(soloMask_);
+  project.sessionState["reverbBypassed"] = reverbBypassed_ ? "1" : "0";
+  project.sessionState["reverbSoloed"] = reverbSoloed_ ? "1" : "0";
+  project.sessionState["playheadTick"] = std::to_string(playheadTick_);
+  project.sessionState["sourceConvertActive"] = sourceConvertActive_ ? "1" : "0";
+  project.sessionState["convertedTargetDriverId"] = convertedTargetDriverId_;
+  project.sessionState["targetBankMapApplied"] = targetBankMapApplied_ ? "1" : "0";
+  project.sessionState["n64ReverbSystem"] = std::to_string(playback_.n64ReverbSystem());
+  project.sessionState["n64ReverbPreset"] = std::to_string(playback_.n64ReverbPreset());
+  project.sessionState["n64NotePoolSize"] = std::to_string(playback_.n64NotePoolSize());
+  project.sessionState["projectPath"] = akseq::ui::songPathString(projectPath_);
   // HUB0 (docs/156 H4; docs/189 item E): THE SESSION'S HUB DOCUMENT IS AUTHORITATIVE, so the chunk is written FROM the
   // session carrier when it carries one. The regeneration path stays the fallback for a session that never projected
   // (MIDI/IT import analysis a project does not store is still named by that regenerator, never faked).
@@ -8509,7 +8570,7 @@ bool MainWindow::saveSessionProject(const QString& path, std::string* error, std
   return true;
 }
 
-bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
+bool MainWindow::loadSessionProject(const QString& path, std::string* error, bool isRecovery) {
   if (error != nullptr) error->clear();
   auto loaded = akseq::project::loadProject(akseq::ui::songPathString(path), error);
   if (!loaded.has_value()) return false;
@@ -8517,6 +8578,26 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   const QString display = project.sourceName.empty()
                               ? QFileInfo(path).completeBaseName()
                               : QString::fromStdString(project.sourceName);
+
+  const auto sessStr = [&project](const char* key) -> std::string {
+    const auto it = project.sessionState.find(key);
+    return it == project.sessionState.end() ? std::string() : it->second;
+  };
+  const auto sessBool = [&sessStr](const char* key, bool fallback) -> bool {
+    const std::string v = sessStr(key);
+    if (v.empty()) return fallback;
+    return v == "1" || v == "true";
+  };
+  const auto sessU64 = [&sessStr](const char* key, std::uint64_t fallback) -> std::uint64_t {
+    const std::string v = sessStr(key);
+    if (v.empty()) return fallback;
+    return std::strtoull(v.c_str(), nullptr, 10);
+  };
+  const auto sessI32 = [&sessStr](const char* key, std::int32_t fallback) -> std::int32_t {
+    const std::string v = sessStr(key);
+    if (v.empty()) return fallback;
+    return static_cast<std::int32_t>(std::strtol(v.c_str(), nullptr, 10));
+  };
 
   // Adopt the session the same way the load/import paths do: velocities first (they are keyed by event
   // offsets), then the sequence and its document state, then the bank override and the views.
@@ -8554,6 +8635,11 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (!project.bank.empty()) {
     bankOverride = std::make_shared<const akseq::play::AkaoBank>(std::move(project.bank));
+  }
+  if (!project.sourceBank.empty()) {
+    loadedSourceBank_ =
+        std::make_shared<const akseq::play::AkaoBank>(std::move(project.sourceBank));
+  } else if (bankOverride != nullptr) {
     loadedSourceBank_ = bankOverride;
   } else if (!flattened_.empty()) {
     if (auto sourceBank = akseq::play::AkaoBank::find(flattened_)) {
@@ -8565,10 +8651,85 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
     loadedSourceBank_.reset();
   }
 
-  songPath_ = path;
+  std::shared_ptr<const akseq::play::GcNativeMaterial> restoredGcMat;
+  if (project.gcNativeMaterial.has_value() && !project.gcNativeMaterial->samples.empty()) {
+    restoredGcMat =
+        std::make_shared<const akseq::play::GcNativeMaterial>(std::move(*project.gcNativeMaterial));
+  }
+  std::shared_ptr<const akseq::codec::n64::N64NativeBank> restoredN64Bank;
+  if (project.n64NativeBank.has_value() && !project.n64NativeBank->samples.empty()) {
+    restoredN64Bank = std::make_shared<const akseq::codec::n64::N64NativeBank>(
+        std::move(*project.n64NativeBank));
+  }
+
+  bool strippedCacheHit = false;
+  bool strippedCacheMiss = false;
+  if (project.samplesStrippedOnSave) {
+    bool recoveredFromCache = false;
+    // Try cache fallback via flattened native image or stored driver container on disk.
+    if ((bankOverride == nullptr || bankOverride->samples.empty()) && !flattened_.empty()) {
+      if (auto cacheBank = akseq::play::AkaoBank::find(flattened_)) {
+        auto sharedCache = std::make_shared<const akseq::play::AkaoBank>(std::move(*cacheBank));
+        if (bankOverride == nullptr || bankOverride->articulations.empty()) {
+          bankOverride = sharedCache;
+        }
+        if (loadedSourceBank_ == nullptr || loadedSourceBank_->samples.empty()) {
+          loadedSourceBank_ = sharedCache;
+        }
+        recoveredFromCache = true;
+      }
+    }
+    if (!recoveredFromCache &&
+        (bankOverride != nullptr && bankOverride->samples.empty() && !bankOverride->articulations.empty())) {
+      const std::filesystem::path cachedEngine = akseq::driver::driverEnginePath(driverId_);
+      if (!cachedEngine.empty() && std::filesystem::exists(cachedEngine)) {
+        if (auto chain = akseq::psf::loadChain(cachedEngine); chain.ok()) {
+          if (auto flat = akseq::psf::flatten(chain.value); flat.ok()) {
+            if (auto cacheBank = akseq::play::AkaoBank::find(flat.value.image)) {
+              auto copy = *bankOverride;
+              copy.samples = cacheBank->samples;
+              copy.sampleSize = static_cast<std::uint32_t>(copy.samples.size());
+              bankOverride = std::make_shared<const akseq::play::AkaoBank>(std::move(copy));
+              recoveredFromCache = true;
+            }
+          }
+        }
+      }
+    }
+    const bool gcMissingPcm =
+        restoredGcMat != nullptr && restoredGcMat->samples.front().pcm.empty();
+    const bool n64MissingPcm =
+        restoredN64Bank != nullptr && restoredN64Bank->samples.front().pcm.empty();
+    const bool akaoMissingSamples =
+        bankOverride != nullptr && bankOverride->samples.empty() && !bankOverride->articulations.empty();
+    if (!recoveredFromCache && (gcMissingPcm || n64MissingPcm || akaoMissingSamples)) {
+      strippedCacheMiss = true;
+    } else if (recoveredFromCache) {
+      strippedCacheHit = true;
+    }
+  }
+
+  songPath_ = isRecovery && !sessStr("projectPath").empty()
+                  ? QString::fromStdString(sessStr("projectPath"))
+                  : path;
   songDisplayTitle_ = project.sourceName;
-  projectPath_ = path;
+  if (isRecovery) {
+    const std::string savedPath = sessStr("projectPath");
+    projectPath_ = savedPath.empty() ? QString() : QString::fromStdString(savedPath);
+  } else {
+    projectPath_ = path;
+  }
   clearUnarrangedBase();
+  if (project.hasUnarrangedBase) {
+    unarrangedBaseSeq_ = std::move(project.unarrangedBaseSequence);
+    if (!project.unarrangedBaseHubJson.empty()) {
+      if (auto baseHub = akseq::hub::hubScoreFromJson(project.unarrangedBaseHubJson)) {
+        unarrangedBaseHubScore_ = std::move(*baseHub);
+        unarrangedBaseHubAttempted_ = true;
+      }
+    }
+    hasUnarrangedBase_ = true;
+  }
   // HUB0 IS AUTHORITATIVE ON LOAD (docs/189 item E): when the project carries it, the session's hub document IS the
   // stored score - not a re-projection that would silently replace what the project says. The signature is pinned to the
   // loaded document so the first refresh does not overwrite it; the NEXT edit bumps the revision and the carrier
@@ -8600,9 +8761,23 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   }
   selectedEditTrack_ = -1;
   selectedEditIndex_ = 0;
-  mutedMask_ = 0;
-  soloMask_ = 0;
-  playheadTick_ = 0;
+  mutedMask_ = sessU64("mutedMask", 0);
+  soloMask_ = sessU64("soloMask", 0);
+  reverbBypassed_ = sessBool("reverbBypassed", false);
+  reverbSoloed_ = sessBool("reverbSoloed", false);
+  sourceConvertActive_ = sessBool("sourceConvertActive", false);
+  convertedTargetDriverId_ = sessStr("convertedTargetDriverId");
+  if (sourceConvertActive_) {
+    convertedSourceBank_ = bankOverride != nullptr ? bankOverride : loadedSourceBank_;
+  } else {
+    convertedSourceBank_.reset();
+  }
+  targetBankMapApplied_ = sessBool("targetBankMapApplied", false);
+  const std::int32_t restoredPlayheadTick = sessI32("playheadTick", 0);
+  playheadTick_ = std::max<std::int32_t>(0, restoredPlayheadTick);
+  const int n64RevSys = sessI32("n64ReverbSystem", -1);
+  const int n64RevPreset = sessI32("n64ReverbPreset", -1);
+  const int n64PoolSize = sessI32("n64NotePoolSize", 16);
   // HUB-FIRST PLAYBACK (docs/189 E+D): when the project's stored HUB0 DISAGREES with what the document projects, the
   // hub is authoritative - so the PS1 Player is handed the hub's OWN realization (`realizePsxSequence`), not the
   // native document. The reconciliation below reports the divergence; this decides what SOUNDS, and
@@ -8674,11 +8849,18 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   }
   playback_.setNoteVelocities(velocities_);
   std::string ignored;
-  playback_.load(*playbackModel, flattened_, 0.0, 0.0, &ignored, bankOverride);
+  playback_.load(*playbackModel, flattened_, 0.0, 0.0, &ignored, bankOverride, std::string(), false,
+                 false, n64RevSys, n64RevPreset, restoredN64Bank, restoredGcMat, n64PoolSize);
   applyMixer();
   applyMuteSolo();
   playback_.setReverbBypassed(reverbBypassed_);
   playback_.setReverbSoloed(reverbSoloed_);
+  if (playheadTick_ > 0) playback_.holdAtTick(playheadTick_);
+  if (strippedCacheMiss) {
+    statusBar()->showMessage(uiText("status.project.strippedCacheMiss"), 12000);
+  } else if (strippedCacheHit) {
+    statusBar()->showMessage(uiText("status.project.strippedCacheHit"), 8000);
+  }
   // RECONCILE THE ADOPTED HUB0 AGAINST THE DOCUMENT'S OWN PROJECTION (docs/189 item E). The stored hub stays
   // authoritative, but a disagreement is NAMED instead of invisible - and the line says what the next edit will do
   // (re-project from the native document), so a user is never looking at a hub the file and the model disagree about.
@@ -9634,10 +9816,7 @@ void MainWindow::openRecentSongEntry(const akseq::config::Settings::RecentSongEn
 }
 
 void MainWindow::onFileSaveRequested() {
-  // DELIBERATELY A PLACEHOLDER, at the user's request: "I want a save button (leave it as a place holder)."
-  // Said plainly rather than silently ignored — `exportPsf` patches into the SOURCE container and is not save,
-  // so there is nothing to route this to.
-  statusBar()->showMessage(uiText("status.save.placeholder"), 8000);
+  onSaveProject();
 }
 
 void MainWindow::onExportDialog() {
@@ -15122,9 +15301,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // so the picker's filter line was the one English-or-bracketed word in that dialog.
   "io.filter.soundfont",
   "menu.file.importSoundFont", "io.title.importSoundFont", "io.sf2.import", "io.sf2.loaded",
-  "menu.file.open", "menu.file.saveProject", "io.title.saveProject",
+  "menu.file.open", "menu.file.save", "menu.file.saveProject", "menu.file.embedSamples",
+  "io.title.saveProject",
   "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
-  "io.project.saveFailed",
+  "io.project.saveFailed", "status.project.strippedCacheHit", "status.project.strippedCacheMiss",
   // THE NINTENDO 64 OPEN ROUTE (docs/165-170, 2026-11-09). The status sentence is what a user reads after
   // opening a ROM or extracted set, and the badge is the Song List's family label; both are resolved
   // through the catalog at their call sites, so a missing ja entry is a bracketed key in one locale only.

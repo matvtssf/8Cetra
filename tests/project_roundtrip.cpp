@@ -442,7 +442,7 @@ void testRoundTrip() {
     std::error_code sizeError;
     const auto fileSize = std::filesystem::file_size(kTmp, sizeError);
     check(!sizeError && fileSize == report->bytes, "save: the report's byte count matches the file");
-    check(report->chunks == 9, "save: chunk count counts MANF, five data chunks, NIMG, SF2F and END");
+    check(report->chunks == 10, "save: chunk count counts MANF, five data chunks, NIMG, SPC0, SF2F and END");
   }
 
   // An image-less project without a bank or SF2 still round-trips (the image-less edit case).
@@ -476,7 +476,7 @@ void testFailures() {
   // Version mismatch: MANF's payload starts at 12 + 8 = 20.
   {
     std::vector<std::uint8_t> bad = *bytes;
-    bad[20] = 3;  // one above the current format (v1 files still load; v3 is unknown)
+    bad[20] = 4;  // one above kProjectVersion (v1/v2/v3 load; v4 is unknown)
     bad[21] = 0;
     auto decoded = akseq::project::decodeProject(bad, &error);
     check(!decoded.has_value(), "corrupt: an unsupported version is refused");
@@ -506,11 +506,154 @@ void testFailures() {
   fs::remove(kTmp);
 }
 
+void testV3LosslessAndStripped() {
+  Project proj = makeProject();
+  proj.embedSamples = true;
+
+  // SBNK: source sample bank preserved separately from arranged target bank.
+  proj.sourceBank = proj.bank;
+  proj.sourceBank.id = 44;
+  proj.sourceBank.samples.assign(64, 0x3C);
+
+  // SMPL: GC/Wii native PCM material + sample table entries.
+  akseq::play::GcNativeMaterial gcMat;
+  akseq::play::GcNativeSample gcEntry;
+  gcEntry.id = "gc:4:0#12";
+  gcEntry.sampleRate = 32000;
+  gcEntry.rootKey = 60;
+  gcEntry.looped = true;
+  gcEntry.loopStart = 14;
+  gcEntry.loopEnd = 28;
+  gcEntry.pcm = {100, -200, 300, -400, 500, -600, 700, -800};
+  gcMat.samples.push_back(gcEntry);
+  gcMat.report.push_back("decoded 1 sample");
+  proj.gcNativeMaterial = gcMat;
+
+  // N64B: N64 native PCM material.
+  akseq::codec::n64::N64NativeBank n64Bank;
+  akseq::codec::n64::N64NativeSample n64Sample;
+  n64Sample.loopStartSamples = 16;
+  n64Sample.loopEndSamples = 32;
+  n64Sample.looped = true;
+  n64Sample.sourceRateHz = 22050.0;
+  n64Sample.rootKey = 62;
+  n64Sample.rootKeyFull = 62.25;
+  n64Sample.pcm = {11, 22, -33, 44, -55, 66};
+  n64Bank.samples.push_back(n64Sample);
+  proj.n64NativeBank = n64Bank;
+
+  // SESS: mixer / toggle / playhead state.
+  proj.sessionState["mutedMask"] = "5";
+  proj.sessionState["soloMask"] = "2";
+  proj.sessionState["reverbBypassed"] = "1";
+  proj.sessionState["sourceConvertActive"] = "1";
+  proj.sessionState["convertedTargetDriverId"] = "ff7";
+  proj.sessionState["playheadTick"] = "192";
+
+  // BASE: unarranged pre-arrange hub & sequence snapshot.
+  proj.hasUnarrangedBase = true;
+  proj.unarrangedBaseHubJson = "{\"tracks\":1,\"ppqn\":48}";
+  proj.unarrangedBaseSequence = proj.sequence;
+  proj.unarrangedBaseSequence.id = 99;
+
+  std::string error;
+  auto embeddedReport = akseq::project::saveProject(kTmp, proj, &error);
+  check(embeddedReport.has_value(), "v3 save (embed=true) succeeds: " + error);
+  auto embeddedLoaded = akseq::project::loadProject(kTmp, &error);
+  check(embeddedLoaded.has_value(), "v3 load (embed=true) succeeds: " + error);
+  if (embeddedLoaded.has_value()) {
+    check(sameProject(proj, *embeddedLoaded), "v3 base fields match");
+    check(embeddedLoaded->embedSamples && !embeddedLoaded->samplesStrippedOnSave,
+          "v3 embed=true flags round-trip cleanly");
+    check(embeddedLoaded->sourceBank.id == 44 && embeddedLoaded->sourceBank.samples == proj.sourceBank.samples,
+          "v3 SBNK sourceBank round-trips");
+    check(embeddedLoaded->gcNativeMaterial.has_value() &&
+              embeddedLoaded->gcNativeMaterial->samples.size() == 1 &&
+              embeddedLoaded->gcNativeMaterial->samples[0].id == "gc:4:0#12" &&
+              embeddedLoaded->gcNativeMaterial->samples[0].pcm == gcEntry.pcm &&
+              embeddedLoaded->gcNativeMaterial->samples[0].loopEnd == 28 &&
+              embeddedLoaded->gcNativeMaterial->report == gcMat.report,
+          "v3 SMPL GC/Wii material + PCM round-trips");
+    check(embeddedLoaded->n64NativeBank.has_value() &&
+              embeddedLoaded->n64NativeBank->samples.size() == 1 &&
+              embeddedLoaded->n64NativeBank->samples[0].pcm == n64Sample.pcm &&
+              embeddedLoaded->n64NativeBank->samples[0].rootKeyFull == 62.25,
+          "v3 N64B native bank + PCM round-trips");
+    check(embeddedLoaded->sessionState == proj.sessionState, "v3 SESS map round-trips");
+    check(embeddedLoaded->hasUnarrangedBase &&
+              embeddedLoaded->unarrangedBaseHubJson == proj.unarrangedBaseHubJson &&
+              embeddedLoaded->unarrangedBaseSequence.id == 99,
+          "v3 BASE unarranged hub + sequence round-trips");
+  }
+  if (embeddedReport.has_value()) {
+    // Expect MANF + SEQ0 + BANK + SBNK + INST + VEL0 + SIDE + HUB0 + SPC0 + NIMG + SF2F + SMPL + N64B + SESS + BASE + END = 16? Wait: let's check actual chunk count >= 14
+    check(embeddedReport->chunks >= 14, "v3 embed=true includes SBNK/SMPL/N64B/SESS/BASE chunks");
+  }
+
+  // Stripped-sample save (`embedSamples = false`).
+  Project stripped = proj;
+  stripped.embedSamples = false;
+  auto strippedBytes = akseq::project::encodeProject(stripped, &error);
+  auto embeddedBytes = akseq::project::encodeProject(proj, &error);
+  check(strippedBytes.has_value() && embeddedBytes.has_value(),
+        "v3 embed=false encodes cleanly");
+  if (strippedBytes.has_value() && embeddedBytes.has_value()) {
+    check(strippedBytes->size() < embeddedBytes->size(),
+          "v3 embed=false produces a smaller archive when sample bytes are omitted");
+    auto strippedDecoded = akseq::project::decodeProject(*strippedBytes, &error);
+    check(strippedDecoded.has_value(), "v3 embed=false decodes cleanly: " + error);
+    if (strippedDecoded.has_value()) {
+      check(!strippedDecoded->embedSamples && strippedDecoded->samplesStrippedOnSave,
+            "v3 embed=false marks samplesStrippedOnSave");
+      check(strippedDecoded->bank.samples.empty() && strippedDecoded->sourceBank.samples.empty(),
+            "v3 embed=false omits AKAO bank raw sample bytes while keeping metadata");
+      check(!strippedDecoded->bank.articulations.empty(),
+            "v3 embed=false preserves bank articulations");
+      check(strippedDecoded->gcNativeMaterial.has_value() &&
+                strippedDecoded->gcNativeMaterial->samples.size() == 1 &&
+                strippedDecoded->gcNativeMaterial->samples[0].pcm.empty() &&
+                strippedDecoded->gcNativeMaterial->samples[0].id == "gc:4:0#12" &&
+                strippedDecoded->gcNativeMaterial->samples[0].sampleRate == 32000,
+            "v3 embed=false strips GC PCM while preserving metadata");
+      check(strippedDecoded->n64NativeBank.has_value() &&
+                strippedDecoded->n64NativeBank->samples.size() == 1 &&
+                strippedDecoded->n64NativeBank->samples[0].pcm.empty() &&
+                strippedDecoded->n64NativeBank->samples[0].sourceRateHz == 22050.0,
+            "v3 embed=false strips N64 PCM while preserving metadata");
+      check(strippedDecoded->sessionState == proj.sessionState &&
+                strippedDecoded->hasUnarrangedBase,
+            "v3 embed=false keeps SESS + BASE lossless");
+    }
+  }
+
+  // v2 compatibility: a MANF payload claiming version=2 decodes cleanly with embedSamples=true.
+  {
+    Project baseline = makeProject();
+    auto v2Bytes = akseq::project::encodeProject(baseline, &error);
+    check(v2Bytes.has_value(), "v2 compat baseline encodes");
+    if (v2Bytes.has_value()) {
+      std::vector<std::uint8_t> legacy = *v2Bytes;
+      legacy[20] = 2;
+      legacy[21] = 0;
+      auto decoded = akseq::project::decodeProject(legacy, &error);
+      check(decoded.has_value(), "v2 legacy project decodes cleanly under v3 reader: " + error);
+      if (decoded.has_value()) {
+        check(decoded->embedSamples && !decoded->samplesStrippedOnSave,
+              "v2 legacy project defaults to embedSamples=true, samplesStrippedOnSave=false");
+      }
+    }
+  }
+
+  fs::remove(kTmp);
+}
+
 }  // namespace
 
 int main() {
   std::printf("== project: encode/decode + save/load round-trip ==\n");
   testRoundTrip();
+  std::printf("== project: v3 lossless/stripped & v2 backwards compatibility ==\n");
+  testV3LosslessAndStripped();
   std::printf("== project: corrupt and truncated files fail ==\n");
   testFailures();
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

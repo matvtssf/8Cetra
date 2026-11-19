@@ -19,15 +19,26 @@
 
 #include "akseq/project/project_file.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
-#include <span>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -35,12 +46,12 @@
 namespace akseq::project {
 namespace {
 
-// 2: Sequence gained the Lufia header facts (headTempoPeriod + percussionMapping) so a saved/loaded Lufia project keeps
-// the plan's initial tempo and its percussion table mapping (docs/189 189.22). Version-1 files still load: the fields are
-// simply absent there and their Lufia plan falls back to the old behaviour.
-constexpr std::uint32_t kProjectVersion = 2;
+// 3: Lossless session chunks: embedSamples manifest bit 32, SBNK (source bank), SMPL (GC/Wii native PCM),
+// N64B (N64 native PCM), SESS (mixer/transport/flags state map), BASE (unarranged lossless hub+sequence).
+// Version-1 and version-2 project files continue to load cleanly with embedSamples defaulted to true.
+constexpr std::uint32_t kProjectVersion = 3;
 constexpr std::size_t kMaxChunkCount = 32;
-constexpr std::size_t kMaxStringBytes = 1u << 20;
+constexpr std::size_t kMaxStringBytes = 1u << 24;
 constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
 
 // ---------------------------------------------------------------------------------------------
@@ -966,9 +977,177 @@ std::optional<std::vector<std::uint8_t>> readFileBytes(const std::string& path, 
   return bytes;
 }
 
+[[nodiscard]] play::AkaoBank stripBankSampleBytes(const play::AkaoBank& source) {
+  play::AkaoBank stripped = source;
+  stripped.samples.clear();
+  stripped.sampleSize = 0;
+  for (play::AkaoSampleCollection& col : stripped.collections) {
+    col.samples.clear();
+    col.sampleSize = 0;
+  }
+  return stripped;
+}
+
+void writeGcMaterial(Writer& out, const play::GcNativeMaterial& mat, bool embedPcm) {
+  out.u32(static_cast<std::uint32_t>(mat.samples.size()));
+  for (const play::GcNativeSample& sample : mat.samples) {
+    out.str(sample.id);
+    out.u32(sample.sampleRate);
+    out.i32(static_cast<std::int32_t>(sample.rootKey));
+    out.b(sample.looped);
+    out.u32(static_cast<std::uint32_t>(sample.loopStart));
+    out.u32(static_cast<std::uint32_t>(sample.loopEnd));
+    const std::size_t pcmCount = embedPcm ? sample.pcm.size() : 0u;
+    out.u32(static_cast<std::uint32_t>(pcmCount));
+    for (std::size_t i = 0; i < pcmCount; ++i) {
+      out.u16(static_cast<std::uint16_t>(sample.pcm[i]));
+    }
+  }
+  out.u32(static_cast<std::uint32_t>(mat.report.size()));
+  for (const std::string& line : mat.report) {
+    out.str(line);
+  }
+}
+
+bool readGcMaterial(Reader& in, play::GcNativeMaterial& mat) {
+  const std::uint32_t count = in.u32();
+  if (!in.ok || count > 65536u) {
+    in.ok = false;
+    in.error = "Malformed project: implausible GC/Wii sample count";
+    return false;
+  }
+  mat.samples.clear();
+  mat.samples.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    play::GcNativeSample s;
+    s.id = in.str();
+    s.sampleRate = in.u32();
+    s.rootKey = in.i32();
+    s.looped = in.b();
+    s.loopStart = in.u32();
+    s.loopEnd = in.u32();
+    const std::uint32_t pcmCount = in.u32();
+    if (!in.ok || pcmCount > (1u << 25)) {
+      in.ok = false;
+      in.error = "Malformed project: implausible GC/Wii PCM length";
+      return false;
+    }
+    s.pcm.resize(pcmCount);
+    for (std::uint32_t j = 0; j < pcmCount; ++j) {
+      s.pcm[j] = static_cast<std::int16_t>(in.u16());
+    }
+    if (!in.ok) return false;
+    mat.samples.push_back(std::move(s));
+  }
+  mat.report.clear();
+  if (in.pos < in.bytes.size()) {
+    const std::uint32_t reportCount = in.u32();
+    if (!in.ok || reportCount > 65536u) {
+      in.ok = false;
+      in.error = "Malformed project: implausible GC/Wii report count";
+      return false;
+    }
+    mat.report.reserve(reportCount);
+    for (std::uint32_t i = 0; i < reportCount; ++i) {
+      mat.report.push_back(in.str());
+      if (!in.ok) return false;
+    }
+  }
+  return in.ok;
+}
+
+void writeN64NativeBank(Writer& out, const codec::n64::N64NativeBank& bank, bool embedPcm) {
+  out.u32(static_cast<std::uint32_t>(bank.samples.size()));
+  for (const codec::n64::N64NativeSample& sample : bank.samples) {
+    out.u32(sample.loopStartSamples);
+    out.u32(sample.loopEndSamples);
+    out.b(sample.looped);
+    out.f64(sample.sourceRateHz);
+    out.i32(static_cast<std::int32_t>(sample.rootKey));
+    out.f64(sample.rootKeyFull);
+    const std::size_t pcmCount = embedPcm ? sample.pcm.size() : 0u;
+    out.u32(static_cast<std::uint32_t>(pcmCount));
+    for (std::size_t i = 0; i < pcmCount; ++i) {
+      out.u16(static_cast<std::uint16_t>(sample.pcm[i]));
+    }
+  }
+}
+
+bool readN64NativeBank(Reader& in, codec::n64::N64NativeBank& bank) {
+  const std::uint32_t count = in.u32();
+  if (!in.ok || count > 65536u) {
+    in.ok = false;
+    in.error = "Malformed project: implausible N64 sample count";
+    return false;
+  }
+  bank.samples.clear();
+  bank.samples.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    codec::n64::N64NativeSample s;
+    s.loopStartSamples = in.u32();
+    s.loopEndSamples = in.u32();
+    s.looped = in.b();
+    s.sourceRateHz = in.f64();
+    s.rootKey = in.i32();
+    s.rootKeyFull = in.f64();
+    const std::uint32_t pcmCount = in.u32();
+    if (!in.ok || pcmCount > (1u << 25)) {
+      in.ok = false;
+      in.error = "Malformed project: implausible N64 PCM length";
+      return false;
+    }
+    s.pcm.resize(pcmCount);
+    for (std::uint32_t j = 0; j < pcmCount; ++j) {
+      s.pcm[j] = static_cast<std::int16_t>(in.u16());
+    }
+    if (!in.ok) return false;
+    bank.samples.push_back(std::move(s));
+  }
+  return in.ok;
+}
+
+void writeSessionState(Writer& out, const std::map<std::string, std::string>& state) {
+  out.u32(static_cast<std::uint32_t>(state.size()));
+  for (const auto& [k, v] : state) {
+    out.str(k);
+    out.str(v);
+  }
+}
+
+bool readSessionState(Reader& in, std::map<std::string, std::string>& state) {
+  const std::uint32_t count = in.u32();
+  if (!in.ok || count > 8192u) {
+    in.ok = false;
+    in.error = "Malformed project: implausible SESS count";
+    return false;
+  }
+  state.clear();
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::string key = in.str();
+    const std::string val = in.str();
+    if (!in.ok) return false;
+    state.emplace(key, val);
+  }
+  return in.ok;
+}
+
+void writeBaseState(Writer& out, const Project& project) {
+  out.b(project.hasUnarrangedBase);
+  out.str(project.unarrangedBaseHubJson);
+  writeSequence(out, project.unarrangedBaseSequence);
+}
+
+bool readBaseState(Reader& in, Project& project, std::uint32_t version) {
+  project.hasUnarrangedBase = in.b();
+  project.unarrangedBaseHubJson = in.str();
+  return readSequence(in, project.unarrangedBaseSequence, version) && in.ok;
+}
+
 }  // namespace
 
-std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, std::string* error) {
+std::optional<std::vector<std::uint8_t>> encodeProjectWithChunkCount(const Project& project,
+                                                                     std::uint32_t* outChunkCount,
+                                                                     std::string* error) {
   auto fail = [error](std::string message) -> std::optional<std::vector<std::uint8_t>> {
     if (error != nullptr) *error = std::move(message);
     return std::nullopt;
@@ -982,8 +1161,34 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   }
   {
     Writer out;
-    writeBank(out, project.bank);
+    writeBank(out, project.embedSamples ? project.bank : stripBankSampleBytes(project.bank));
     chunks.push_back(ChunkData{"BANK", std::move(out.bytes)});
+  }
+  if (!project.sourceBank.empty()) {
+    Writer out;
+    writeBank(out, project.embedSamples ? project.sourceBank
+                                        : stripBankSampleBytes(project.sourceBank));
+    chunks.push_back(ChunkData{"SBNK", std::move(out.bytes)});
+  }
+  if (project.gcNativeMaterial.has_value() && !project.gcNativeMaterial->samples.empty()) {
+    Writer out;
+    writeGcMaterial(out, *project.gcNativeMaterial, project.embedSamples);
+    chunks.push_back(ChunkData{"SMPL", std::move(out.bytes)});
+  }
+  if (project.n64NativeBank.has_value() && !project.n64NativeBank->samples.empty()) {
+    Writer out;
+    writeN64NativeBank(out, *project.n64NativeBank, project.embedSamples);
+    chunks.push_back(ChunkData{"N64B", std::move(out.bytes)});
+  }
+  if (!project.sessionState.empty()) {
+    Writer out;
+    writeSessionState(out, project.sessionState);
+    chunks.push_back(ChunkData{"SESS", std::move(out.bytes)});
+  }
+  if (project.hasUnarrangedBase) {
+    Writer out;
+    writeBaseState(out, project);
+    chunks.push_back(ChunkData{"BASE", std::move(out.bytes)});
   }
   {
     Writer out;
@@ -1022,7 +1227,7 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   manf.u32(kProjectVersion);
   manf.u32((project.nativeAnchor ? 1u : 0u) | (project.nativeImage.empty() ? 0u : 2u) |
            (project.soundFont.empty() ? 0u : 4u) | (project.hubJson.empty() ? 0u : 8u) |
-           (project.sourceSnapshot.empty() ? 0u : 16u));
+           (project.sourceSnapshot.empty() ? 0u : 16u) | (project.embedSamples ? 32u : 0u));
   manf.str(project.sourceDriver);
   manf.str(project.targetDriver);
   manf.str(project.sourceName);
@@ -1107,7 +1312,12 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   for (const ChunkData& chunk : chunks) appendChunk(out, chunk.id.c_str(), chunk.bytes);
   appendChunk(out, "END ", {});
   if (out.size() != cursor) return fail("Internal project layout error");
+  if (outChunkCount != nullptr) *outChunkCount = static_cast<std::uint32_t>(chunks.size() + 2);
   return out;
+}
+
+std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, std::string* error) {
+  return encodeProjectWithChunkCount(project, nullptr, error);
 }
 
 std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std::string* error) {
@@ -1161,6 +1371,8 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
   const std::uint32_t flags = manifest.u32();
   Project project;
   project.nativeAnchor = (flags & 1u) != 0;
+  project.embedSamples = (version < 3) ? true : ((flags & 32u) != 0);
+  project.samplesStrippedOnSave = (version >= 3) && !project.embedSamples;
   project.sourceDriver = manifest.str();
   project.targetDriver = manifest.str();
   project.sourceName = manifest.str();
@@ -1241,16 +1453,101 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
                                   bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
                                                                               it->second.second));
   }
+  if (const auto it = spans.find("SBNK"); it != spans.end()) {
+    Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
+    if (!readBank(r, project.sourceBank) || !r.atEnd()) {
+      return fail(r.error.empty() ? "Malformed project: the source-bank chunk is not fully readable"
+                                  : r.error);
+    }
+  }
+  if (const auto it = spans.find("SMPL"); it != spans.end()) {
+    Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
+    play::GcNativeMaterial mat;
+    if (!readGcMaterial(r, mat) || !r.atEnd()) {
+      return fail(r.error.empty() ? "Malformed project: the GC/Wii sample chunk is not fully readable"
+                                  : r.error);
+    }
+    project.gcNativeMaterial = std::move(mat);
+  }
+  if (const auto it = spans.find("N64B"); it != spans.end()) {
+    Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
+    codec::n64::N64NativeBank n64;
+    if (!readN64NativeBank(r, n64) || !r.atEnd()) {
+      return fail(r.error.empty() ? "Malformed project: the N64 bank chunk is not fully readable"
+                                  : r.error);
+    }
+    project.n64NativeBank = std::move(n64);
+  }
+  if (const auto it = spans.find("SESS"); it != spans.end()) {
+    Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
+    if (!readSessionState(r, project.sessionState) || !r.atEnd()) {
+      return fail(r.error.empty() ? "Malformed project: the SESS state chunk is not fully readable"
+                                  : r.error);
+    }
+  }
+  if (const auto it = spans.find("BASE"); it != spans.end()) {
+    Reader r{std::span<const std::uint8_t>(bytes.data() + it->second.first, it->second.second)};
+    if (!readBaseState(r, project, version) || !r.atEnd()) {
+      return fail(r.error.empty() ? "Malformed project: the BASE state chunk is not fully readable"
+                                  : r.error);
+    }
+  }
   return project;
 }
 
 std::optional<SaveReport> saveProject(const std::string& path, const Project& project,
                                       std::string* error) {
-  auto bytes = encodeProject(project, error);
+  std::uint32_t chunkCount = 0;
+  auto bytes = encodeProjectWithChunkCount(project, &chunkCount, error);
   if (!bytes.has_value()) return std::nullopt;
   const std::filesystem::path target(path);
+  const std::filesystem::path parent = target.parent_path();
+  if (!parent.empty()) {
+    std::error_code mkEc;
+    std::filesystem::create_directories(parent, mkEc);
+  }
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
   const std::filesystem::path temporary =
-      target.parent_path() / (target.filename().string() + ".tmp-" + std::to_string(0));
+      parent / (target.filename().string() + ".tmp-" + std::to_string(pid));
+  const std::wstring tmpW = temporary.wstring();
+  const std::wstring dstW = target.wstring();
+  HANDLE file = CreateFileW(tmpW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    if (error != nullptr) *error = "Failed to open the project file for writing: " + path;
+    return std::nullopt;
+  }
+  const std::uint8_t* ptr = bytes->data();
+  std::size_t remaining = bytes->size();
+  while (remaining > 0) {
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 1u << 24));
+    DWORD written = 0;
+    if (!WriteFile(file, ptr, chunk, &written, nullptr) || written != chunk) {
+      CloseHandle(file);
+      DeleteFileW(tmpW.c_str());
+      if (error != nullptr) *error = "Failed to write the project file: " + path;
+      return std::nullopt;
+    }
+    ptr += written;
+    remaining -= written;
+  }
+  if (!FlushFileBuffers(file)) {
+    CloseHandle(file);
+    DeleteFileW(tmpW.c_str());
+    if (error != nullptr) *error = "Failed to flush the project file: " + path;
+    return std::nullopt;
+  }
+  CloseHandle(file);
+  if (!MoveFileExW(tmpW.c_str(), dstW.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmpW.c_str());
+    if (error != nullptr) *error = "Failed to atomically replace the project file: " + path;
+    return std::nullopt;
+  }
+#else
+  const std::filesystem::path temporary =
+      parent / (target.filename().string() + ".tmp-0");
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -1275,13 +1572,11 @@ std::optional<SaveReport> saveProject(const std::string& path, const Project& pr
     std::filesystem::remove(temporary, ignored);
     return std::nullopt;
   }
+#endif
   SaveReport report;
   report.path = path;
   report.bytes = bytes->size();
-  report.chunks = 0;
-  // Count the chunks the same way the encoder wrote them (MANF + data + END).
-  report.chunks = 2 + static_cast<std::uint32_t>(project.nativeImage.empty() ? 0 : 1) +
-                  static_cast<std::uint32_t>(project.soundFont.empty() ? 0 : 1) + 5;
+  report.chunks = chunkCount;
   return report;
 }
 

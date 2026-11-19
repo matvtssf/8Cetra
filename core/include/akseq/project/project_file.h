@@ -19,12 +19,15 @@
 #define AKSEQ_PROJECT_PROJECT_FILE_H
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/n64/n64_bank.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/edit/effect_lanes.h"  // edit::NoteVelocities (the velocity side table)
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/gc_material.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -51,6 +54,17 @@ struct Project {
   // predates the chunk. It is what lets a saved project re-open with its ARAM/DIR/echo material, so the native S-DSP
   // engine (and the same-driver SPC export) survive save/load instead of refusing "no SPC material".
   std::vector<std::uint8_t> sourceSnapshot;
+
+  // v3 lossless session chunks (all optional when reading older v1/v2 projects).
+  bool embedSamples = true;            // MANF flag bit 32; false strips raw PCM/ADPCM sample bytes
+  bool samplesStrippedOnSave = false;  // set on decode when a v3 project was saved with embedSamples == false
+  play::AkaoBank sourceBank;           // SBNK: unarranged captured source sample bank (Convert Original)
+  std::optional<play::GcNativeMaterial> gcNativeMaterial;  // SMPL: GC/Wii native PCM material
+  std::optional<codec::n64::N64NativeBank> n64NativeBank;  // N64B: N64 native PCM material
+  std::map<std::string, std::string> sessionState;         // SESS: mixer mutes/solos/reverb/playhead/flags
+  bool hasUnarrangedBase = false;                          // BASE: lossless pre-arrange/convert hub + sequence
+  std::string unarrangedBaseHubJson;
+  codec::akao::Sequence unarrangedBaseSequence;
 };
 
 struct SaveReport {

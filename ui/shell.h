@@ -1212,13 +1212,15 @@ class MainWindow : public QMainWindow {
   // Opening a project is a PATH IN (2026-11-04): the card's `.8ct` dispatch replaced the old bare-picker
   // menu entry, and it is exactly the post-picker body that entry ran.
   void openProjectAt(const QString& path);
+  void onSaveProject();
   void onSaveProjectAs();
   // THE SAME TWO PATHS WITHOUT A FILE DIALOG, so `--selftest-project` can exercise what the menu does: the
   // session->project assembly (including the HUB0 regeneration) and the project->session adoption.
   [[nodiscard]] akseq::project::Project sessionProject() const;
   [[nodiscard]] bool saveSessionProject(const QString& path, std::string* error,
                                         std::uint64_t* bytes = nullptr);
-  [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error);
+  [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error,
+                                        bool isRecovery = false);
   void onExportMidiSf2();
   // THE HUB-NATIVE PAIR (docs/205). `exportMidiSf2Pair` writes `<stem>.mid` and, when asked, `<stem>.sf2` from
   // the session's central hub document (falling back to the legacy sequence/model path only when the source
@@ -2700,6 +2702,8 @@ class MainWindow : public QMainWindow {
   std::array<int, 12> convertedDrumRecordArticulations_{};
   // The `.8CT` file this session was opened from (or last saved to), for the Save entry's default path.
   QString projectPath_;
+  bool projectEmbedSamples_ = true;
+  QAction* embedSamplesAction_ = nullptr;
   // The playback window the document declared, kept so a reload (target change / Convert) preserves the
   // song's own end rather than silently looping the whole control flow.
   double loadedPlaybackSeconds_ = 0.0;
