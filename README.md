@@ -21,10 +21,16 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.9** (released 2026-11-12). Download `8Cetra-0.8.9-win64.zip` from the release page (the
-verified portable folder is also in `dist/`), verify it with the sibling `.sha256`, unzip and run
+**8Cetra 0.8.11** (released 2026-11-18). Download `8Cetra-0.8.11-win64.zip` from the release page (the
+verified portable folder is also in `dist/8Cetra`), verify it with the sibling `.sha256`, unzip and run
 `8Cetra.exe`. Portable — no installer; the binary is unsigned, so Windows shows one SmartScreen warning.
-Release notes: `docs/releases/0.8.9.md`; self-update: Help ▸ Check for Updates (docs/146).
+Release notes: [docs/releases/0.8.11.md](docs/releases/0.8.11.md); self-update: Help ▸ Check for Updates (docs/146).
+
+## Screenshots
+
+| Sequencer & Piano Roll | Instruments & Envelope | Song Info (Wii -> FF7 Convert) |
+|---|---|---|
+| ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
 
 ## What works
 

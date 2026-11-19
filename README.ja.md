@@ -22,10 +22,16 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.9** (2026-11-12 リリース)。`8Cetra-0.8.9-win64.zip` をリリースページ (または `dist/` の
+**8Cetra 0.8.11** (2026-11-18 リリース)。`8Cetra-0.8.11-win64.zip` をリリースページ (または `dist/8Cetra` の
 検証済みポータブルフォルダ) から取得し、隣の `.sha256` で検証して解凍し、`8Cetra.exe` を実行してください。
 ポータブル版 (インストーラなし)、署名なしのため Windows で SmartScreen の警告が 1 回表示されます。
-リリースノート: `docs/releases/0.8.9.md`、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+リリースノート: [docs/releases/0.8.11.md](docs/releases/0.8.11.md)、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+
+## スクリーンショット
+
+| シーケンサ / ピアノロール | インストゥルメント / エンベロープ | 曲情報 (Wii -> FF7 変換) |
+|---|---|---|
+| ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
 
 ## 動作するもの
 
