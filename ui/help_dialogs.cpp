@@ -4,6 +4,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFont>
 #include <QFormLayout>
@@ -11,6 +12,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
@@ -85,7 +87,7 @@ PreferencesDialog::PreferencesDialog(const Theme& theme, const PreferencesState&
   setWindowTitle(locText("preferences.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(600, 520);
+  setMinimumSize(600, 560);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
@@ -444,6 +446,27 @@ void PreferencesDialog::buildInterfaceTab(QWidget* page) {
   leadIn->setToolTip(locText("preferences.metronome.leadIn.hint"));
   form->addRow(locText("preferences.metronome.leadIn"), leadIn);
 
+  auto* autosaveEnable = new QCheckBox(locText("preferences.autosave.enable"), page);
+  autosaveEnable->setObjectName(QStringLiteral("preferencesAutosaveEnable"));
+  autosaveEnable->setChecked(state_.autosaveEnabled);
+  autosaveEnable->setToolTip(locText("preferences.autosave.hint"));
+  form->addRow(QString(), autosaveEnable);
+
+  auto* autosaveInterval = new QSpinBox(page);
+  autosaveInterval->setObjectName(QStringLiteral("preferencesAutosaveInterval"));
+  autosaveInterval->setRange(1, 120);
+  autosaveInterval->setValue(std::clamp(state_.autosaveIntervalMinutes, 1, 120));
+  autosaveInterval->setSuffix(QStringLiteral(" ") + locText("preferences.autosave.minutes"));
+  autosaveInterval->setToolTip(locText("preferences.autosave.hint"));
+  autosaveInterval->setEnabled(state_.autosaveEnabled);
+  connect(autosaveEnable, &QCheckBox::toggled, autosaveInterval, &QWidget::setEnabled);
+  form->addRow(locText("preferences.autosave.interval"), autosaveInterval);
+
+  auto* embedSamples = new QCheckBox(locText("preferences.project.embedSamples"), page);
+  embedSamples->setObjectName(QStringLiteral("preferencesProjectEmbedSamples"));
+  embedSamples->setChecked(state_.projectEmbedSamples);
+  form->addRow(QString(), embedSamples);
+
   auto* clearRecentRow = new QHBoxLayout();
   clearRecentRow->setContentsMargins(0, 0, 0, 0);
   clearRecentRow->setSpacing(8);
@@ -655,6 +678,15 @@ void PreferencesDialog::readWidgetsIntoState() {
   if (auto* leadIn = findChild<QSpinBox*>(QStringLiteral("preferencesMetronomeLeadIn"))) {
     state_.metronomeLeadIn = leadIn->value();
   }
+  if (auto* autosave = findChild<QCheckBox*>(QStringLiteral("preferencesAutosaveEnable"))) {
+    state_.autosaveEnabled = autosave->isChecked();
+  }
+  if (auto* interval = findChild<QSpinBox*>(QStringLiteral("preferencesAutosaveInterval"))) {
+    state_.autosaveIntervalMinutes = std::clamp(interval->value(), 1, 120);
+  }
+  if (auto* embed = findChild<QCheckBox*>(QStringLiteral("preferencesProjectEmbedSamples"))) {
+    state_.projectEmbedSamples = embed->isChecked();
+  }
 
   // WHETHER THE STREAM HAS TO BE RE-OPENED. A rate, a device, a driver, a width, a period or a quality
   // change all mean a new device stream; the locale and the reverb level do not. The shell uses this
@@ -699,6 +731,15 @@ void PreferencesDialog::applyDefaults() {
   }
   if (auto* reverb = findChild<QSpinBox*>(QStringLiteral("preferencesReverbWet"))) {
     reverb->setValue(100);
+  }
+  if (auto* autosave = findChild<QCheckBox*>(QStringLiteral("preferencesAutosaveEnable"))) {
+    autosave->setChecked(true);
+  }
+  if (auto* interval = findChild<QSpinBox*>(QStringLiteral("preferencesAutosaveInterval"))) {
+    interval->setValue(10);
+  }
+  if (auto* embed = findChild<QCheckBox*>(QStringLiteral("preferencesProjectEmbedSamples"))) {
+    embed->setChecked(true);
   }
 }
 
@@ -959,6 +1000,108 @@ HelpDialog::HelpDialog(const Theme& theme, QWidget* parent)
 }
 
 void HelpDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+// ============================================================================
+// RecoveryDialog
+// ============================================================================
+
+RecoveryDialog::RecoveryDialog(const Theme& theme,
+                               const std::vector<akseq::project::RecoveryEntry>& entries,
+                               QWidget* parent)
+    : QDialog(parent), theme_(theme) {
+  setWindowTitle(locText("recovery.title"));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setModal(true);
+  setMinimumSize(560, 380);
+  setStyleSheet(theme.dialogStyleSheet());
+
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 16, 18, 18);
+  column->setSpacing(12);
+
+  column->addLayout(makeHeaderRow(this, locText("recovery.title")));
+
+  auto* card = new QFrame(this);
+  card->setObjectName(QStringLiteral("dialogCard"));
+  auto* cardLayout = new QVBoxLayout(card);
+  cardLayout->setContentsMargins(16, 14, 16, 14);
+  cardLayout->setSpacing(10);
+
+  auto* intro = new QLabel(locText("recovery.intro"), card);
+  intro->setObjectName(QStringLiteral("dialogNote"));
+  intro->setWordWrap(true);
+  cardLayout->addWidget(intro);
+
+  auto* list = new QListWidget(card);
+  list->setObjectName(QStringLiteral("recoveryList"));
+  for (const auto& entry : entries) {
+    const QString title = entry.meta.songTitle.empty()
+                              ? locText("recovery.item.untitled")
+                              : QString::fromUtf8(entry.meta.songTitle);
+    const QString when =
+        entry.meta.savedUnixSeconds > 0
+            ? QDateTime::fromSecsSinceEpoch(entry.meta.savedUnixSeconds)
+                  .toLocalTime()
+                  .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
+            : QStringLiteral("-");
+    QString line = QStringLiteral("%1  (%2)").arg(title, when);
+    if (!entry.meta.sourceDriver.empty() || !entry.meta.targetDriver.empty()) {
+      line += QStringLiteral("\n  %1 -> %2")
+                  .arg(QString::fromStdString(entry.meta.sourceDriver),
+                       QString::fromStdString(entry.meta.targetDriver));
+    }
+    if (!entry.meta.projectPath.empty()) {
+      line += QStringLiteral("\n  %1").arg(QString::fromUtf8(entry.meta.projectPath));
+    }
+    list->addItem(line);
+  }
+  if (list->count() > 0) list->setCurrentRow(0);
+  listWidget_ = list;
+  cardLayout->addWidget(list, 1);
+
+  column->addWidget(card, 1);
+
+  auto* buttons = new QDialogButtonBox(this);
+  auto* laterBtn = buttons->addButton(locText("recovery.later"), QDialogButtonBox::RejectRole);
+  auto* discardBtn = buttons->addButton(locText("recovery.discard"), QDialogButtonBox::DestructiveRole);
+  auto* recoverBtn = buttons->addButton(locText("recovery.recover"), QDialogButtonBox::AcceptRole);
+  recoverBtn->setObjectName(QStringLiteral("primaryButton"));
+  recoverBtn->setDefault(true);
+  recoverBtn->setEnabled(list->count() > 0);
+  discardBtn->setEnabled(list->count() > 0);
+
+  connect(list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
+    action_ = Action::Recover;
+    accept();
+  });
+  connect(laterBtn, &QPushButton::clicked, this, [this]() {
+    action_ = Action::Later;
+    reject();
+  });
+  connect(discardBtn, &QPushButton::clicked, this, [this]() {
+    action_ = Action::Discard;
+    accept();
+  });
+  connect(recoverBtn, &QPushButton::clicked, this, [this]() {
+    action_ = Action::Recover;
+    accept();
+  });
+  column->addWidget(buttons);
+}
+
+int RecoveryDialog::selectedIndex() const {
+  auto* list = static_cast<const QListWidget*>(listWidget_);
+  return list == nullptr ? -1 : list->currentRow();
+}
+
+void RecoveryDialog::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
     windowHandle()->startSystemMove();
     event->accept();

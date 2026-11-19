@@ -300,6 +300,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-edit")) ||
                         parser.isSet(opts.editAudioTestOption) ||
                         parser.isSet(opts.projectTestOption) ||
+                        parser.isSet(opts.recoveryTestOption) ||
                         parser.isSet(QStringLiteral("mml-click")) ||
                         parser.isSet(QStringLiteral("mml-spans")) ||
                         parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
@@ -674,6 +675,7 @@ int main(int argc, char** argv) {
   // what keeps --screenshot/--selftest/--report runs off the network.
   window.maybeAutoCheckForUpdates(checkRun, parser.isSet(opts.noUpdateCheckOption),
                                   parser.value(opts.updateSourceOption).toStdString());
+  window.maybeOfferCrashRecovery(checkRun);
 
   if (parser.isSet(QStringLiteral("width")) || parser.isSet(QStringLiteral("height"))) {
     const int w = parser.value(QStringLiteral("width")).toInt();
@@ -1314,6 +1316,19 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("project self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(opts.recoveryTestOption)) {
+    QTimer::singleShot(1200, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.recoverySelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("recovery self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

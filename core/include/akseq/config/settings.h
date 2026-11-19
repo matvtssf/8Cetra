@@ -194,6 +194,13 @@ struct Settings {
   std::string vstBridgeInstallPath;  // where the bridge was installed, when there is one
 
   // -------------------------------------------------------------------------------------------
+  // AUTOSAVE & PROJECT SAMPLE EMBEDDING.
+  // -------------------------------------------------------------------------------------------
+  bool autosaveEnabled = true;
+  int autosaveIntervalMinutes = 10;
+  bool projectEmbedSamples = true;
+
+  // -------------------------------------------------------------------------------------------
   // RECENT HISTORY (up to kMaxRecentEntries = 10 entries each).
   // -------------------------------------------------------------------------------------------
   static constexpr std::size_t kMaxRecentEntries = 10;
@@ -276,5 +283,7 @@ inline constexpr int kMinArrangementHeightPx = 132;
 inline constexpr int kMinWindowWidth = 640;
 inline constexpr int kMinWindowHeight = 480;
 inline constexpr int kMaxWindowSize = 32768;
+inline constexpr int kMinAutosaveMinutes = 1;
+inline constexpr int kMaxAutosaveMinutes = 120;
 
 }  // namespace akseq::config

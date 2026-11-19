@@ -2726,3 +2726,19 @@ roll.mode.free.hint = Chord-capable driver: notes can freely overlap anywhere.
 roll.mode.slur.hint = 0xCC Slur state at cursor or selection on the active track.
 roll.mode.autoSlur.hint = When ON, dragging a note slightly past the next note wraps the pair in SlurOn/SlurOff.
 roll.mode.legato.hint = 0xD0 Legato state at cursor or selection (when OFF, monophonic notes cut 2 ticks early).
+
+# --- Preferences autosave & crash recovery --------------------------------------------------
+preferences.autosave.enable = Enable automatic project autosaving
+preferences.autosave.interval = Autosave interval
+preferences.autosave.minutes = min
+preferences.autosave.hint = Automatically saves recovery snapshots and updates the active .8ct project file at the chosen interval.
+preferences.project.embedSamples = Embed session samples in .8ct project files
+status.autosave.done = Autosaved project: {name}
+recovery.title = Recover Unsaved Session
+recovery.intro = 8Cetra found one or more sessions that did not close cleanly. Choose a session to restore, or discard it.
+recovery.recover = Recover Selected
+recovery.discard = Discard
+recovery.later = Remind Me Later
+recovery.item.untitled = Untitled Session
+recovery.status.restored = Recovered session: {name}
+recovery.status.failed = Could not recover session: {detail}

@@ -2491,3 +2491,19 @@ roll.mode.free.hint = 和音対応ドライバー: ノートを自由に重ね�
 roll.mode.slur.hint = 選択中または再生位置でのスラー(0xCC)状態です。
 roll.mode.autoSlur.hint = ON の場合、次のノートに少し重ねると自動的にスラー(0xCC/0xCD)を設定します。
 roll.mode.legato.hint = 選択中または再生位置でのレガート(0xD0)状態です（OFF時は単音ノート末尾に2ティックのギャップが入ります）。
+
+# --- 環境設定の自動保存とクラッシュリカバリ --------------------------------------------------
+preferences.autosave.enable = プロジェクトの自動保存を有効にする
+preferences.autosave.interval = 自動保存の間隔
+preferences.autosave.minutes = 分
+preferences.autosave.hint = 指定した間隔でリカバリスナップショットを自動保存し、開いている .8ct プロジェクトを更新します。
+preferences.project.embedSamples = .8ct プロジェクトファイルにセッションサンプルを埋め込む
+status.autosave.done = プロジェクトを自動保存しました: {name}
+recovery.title = 未保存セッションの復元
+recovery.intro = 正常に終了しなかったセッションが見つかりました。復元するセッションを選ぶか破棄してください。
+recovery.recover = 選択したセッションを復元
+recovery.discard = 破棄
+recovery.later = 後で確認
+recovery.item.untitled = 無題のセッション
+recovery.status.restored = セッションを復元しました: {name}
+recovery.status.failed = セッションを復元できませんでした: {detail}

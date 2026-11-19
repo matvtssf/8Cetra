@@ -57,6 +57,7 @@
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/project/project_file.h"
+#include "akseq/project/recovery.h"
 #include "akseq/hub/document.h"
 #include "akseq/hub/editor.h"
 #include "akseq/hub/multisample_bake.h"
@@ -177,6 +178,7 @@
 #include <QSpinBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QFileSystemWatcher>
@@ -2455,6 +2457,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   syncMcpServer();
 }
 
+MainWindow::~MainWindow() {
+  if (autosaveTimer_ != nullptr) autosaveTimer_->stop();
+  if (recoveryDebounceTimer_ != nullptr) recoveryDebounceTimer_->stop();
+  if (!recoveryCleanlyCleared_) {
+    akseq::project::markCleanExitAndRemove(akseq::project::resolveRecoveryRootDir());
+    recoveryCleanlyCleared_ = true;
+  }
+}
+
 void MainWindow::buildUi() {
   auto* central = new QWidget(this);
   auto* column = new QVBoxLayout(central);
@@ -4170,6 +4181,7 @@ void MainWindow::buildUi() {
   embedSamplesAction_->setChecked(projectEmbedSamples_);
   connect(embedSamplesAction_, &QAction::toggled, this, [this](bool checked) {
     projectEmbedSamples_ = checked;
+    saveViewSettings();
   });
   // ONE EXPORT ENTRY. The user: "The Export entries under the File menu can be consolidated to just 'Export' and
   // open the same modal." Four items made the user choose a format before seeing what the formats were, and each
@@ -4451,6 +4463,14 @@ void MainWindow::buildUi() {
     (void)checkAudioHealth();
   });
   audioHealthTimer_->start();
+
+  autosaveTimer_ = new QTimer(this);
+  connect(autosaveTimer_, &QTimer::timeout, this, &MainWindow::performAutosaveTick);
+
+  recoveryDebounceTimer_ = new QTimer(this);
+  recoveryDebounceTimer_->setSingleShot(true);
+  recoveryDebounceTimer_->setInterval(5000);
+  connect(recoveryDebounceTimer_, &QTimer::timeout, this, &MainWindow::writeRecoverySnapshotNow);
 
   // LAST, and deliberately so: the rail's initial selection swaps the sidebar's content, so it must run
   // after every widget it can show or hide exists. Calling it mid-build showed songs but left the MML
@@ -5665,6 +5685,9 @@ PreferencesState MainWindow::preferencesState() const {
   state.metronomeSounds =
       playback_.metronomeSoundSet() == akseq::ui::MetronomeSoundSet::Beep ? "beep" : "nostalgic";
   state.metronomeLeadIn = metronomeLeadInMeasures_;
+  state.autosaveEnabled = autosaveEnabled_;
+  state.autosaveIntervalMinutes = autosaveIntervalMinutes_;
+  state.projectEmbedSamples = projectEmbedSamples_;
   return state;
 }
 
@@ -5730,6 +5753,16 @@ void MainWindow::applyPersistedPreferences() {
   mcpPort_ = settings.mcpPort;
   vstBridgeEnabled_ = settings.vstBridgeEnabled;
   vstBridgeInstallPath_ = settings.vstBridgeInstallPath;
+  autosaveEnabled_ = settings.autosaveEnabled;
+  autosaveIntervalMinutes_ = std::clamp(settings.autosaveIntervalMinutes,
+                                        akseq::config::kMinAutosaveMinutes,
+                                        akseq::config::kMaxAutosaveMinutes);
+  projectEmbedSamples_ = settings.projectEmbedSamples;
+  if (embedSamplesAction_ != nullptr) {
+    const QSignalBlocker block(embedSamplesAction_);
+    embedSamplesAction_->setChecked(projectEmbedSamples_);
+  }
+  configureAutosaveTimer();
   recentFiles_ = settings.recentFiles;
   recentFolders_ = settings.recentFolders;
   recentSongs_ = settings.recentSongs;
@@ -5862,6 +5895,17 @@ void MainWindow::applyPreferences(const PreferencesState& state) {
     clearRecentHistory();
   }
 
+  autosaveEnabled_ = state.autosaveEnabled;
+  autosaveIntervalMinutes_ = std::clamp(state.autosaveIntervalMinutes,
+                                        akseq::config::kMinAutosaveMinutes,
+                                        akseq::config::kMaxAutosaveMinutes);
+  projectEmbedSamples_ = state.projectEmbedSamples;
+  if (embedSamplesAction_ != nullptr) {
+    const QSignalBlocker block(embedSamplesAction_);
+    embedSamplesAction_->setChecked(projectEmbedSamples_);
+  }
+  configureAutosaveTimer();
+
   // Persisted immediately: a user who changes the device and closes the app with the window's X has
   // made a choice that must survive, and the exit path is not guaranteed to run on every exit route.
   saveViewSettings();
@@ -5887,6 +5931,100 @@ void MainWindow::maybeAutoCheckForUpdates(bool checkRun, bool disabledByFlag, co
                                         akseq::ui::presentUpdateCheckResult(this, theme_, std::move(outcome));
                                       }
                                     });
+  });
+}
+
+void MainWindow::configureAutosaveTimer() {
+  if (autosaveTimer_ == nullptr) return;
+  if (!autosaveEnabled_) {
+    autosaveTimer_->stop();
+    return;
+  }
+  const int minutes = std::clamp(autosaveIntervalMinutes_,
+                                 akseq::config::kMinAutosaveMinutes,
+                                 akseq::config::kMaxAutosaveMinutes);
+  autosaveTimer_->setInterval(minutes * 60 * 1000);
+  if (!autosaveTimer_->isActive()) autosaveTimer_->start();
+}
+
+void MainWindow::scheduleRecoverySnapshot() {
+  if (!hasSong() || suppressModals_ || recoveryDebounceTimer_ == nullptr) return;
+  recoveryDebounceTimer_->start();
+}
+
+void MainWindow::writeRecoverySnapshotNow() {
+  if (!hasSong()) return;
+  const akseq::project::Project proj = sessionProject();
+  akseq::project::RecoveryMetadata meta;
+  meta.pid = akseq::project::currentProcessId();
+  meta.savedUnixSeconds = QDateTime::currentSecsSinceEpoch();
+  meta.songTitle = proj.sourceName;
+  meta.sourceDriver = proj.sourceDriver;
+  meta.targetDriver = proj.targetDriver;
+  meta.projectPath = akseq::ui::songPathString(projectPath_);
+  meta.songPath = akseq::ui::songPathString(songPath_);
+  (void)akseq::project::writeRecoverySession(
+      akseq::project::resolveRecoveryRootDir(), proj, meta, nullptr);
+  recoveryCleanlyCleared_ = false;
+}
+
+void MainWindow::performAutosaveTick() {
+  if (!hasSong() || suppressModals_) return;
+  writeRecoverySnapshotNow();
+  if (!projectPath_.isEmpty() && isSongUnsaved()) {
+    std::string saveError;
+    if (saveSessionProject(projectPath_, &saveError, nullptr)) {
+      statusBar()->showMessage(
+          uiText("status.autosave.done",
+                 {{"name", QFileInfo(projectPath_).fileName().toStdString()}}),
+          4000);
+    }
+  }
+}
+
+void MainWindow::maybeOfferCrashRecovery(bool checkRun) {
+  if (checkRun || suppressModals_) return;
+  QTimer::singleShot(350, this, [this]() {
+    if (suppressModals_) return;
+    const std::filesystem::path root = akseq::project::resolveRecoveryRootDir();
+    std::vector<akseq::project::RecoveryEntry> entries =
+        akseq::project::scanRecoverableSessions(root);
+    while (!entries.empty()) {
+      RecoveryDialog dialog(theme_, entries, this);
+      dialog.exec();
+      const RecoveryDialog::Action action = dialog.action();
+      const int row = dialog.selectedIndex();
+      if (action == RecoveryDialog::Action::Later || row < 0 ||
+          static_cast<std::size_t>(row) >= entries.size()) {
+        break;
+      }
+      const akseq::project::RecoveryEntry chosen = entries[static_cast<std::size_t>(row)];
+      if (action == RecoveryDialog::Action::Discard) {
+        akseq::project::removeRecoverySession(chosen.sessionDir);
+        entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(row));
+        continue;
+      }
+      if (action == RecoveryDialog::Action::Recover) {
+        std::string loadError;
+        if (loadSessionProject(akseq::ui::pathText(chosen.projectFile), &loadError, true)) {
+          akseq::project::removeRecoverySession(chosen.sessionDir);
+          const std::string label =
+              chosen.meta.songTitle.empty()
+                  ? akseq::loc::tr("recovery.item.untitled")
+                  : chosen.meta.songTitle;
+          statusBar()->showMessage(
+              uiText("recovery.status.restored", {{"name", label}}), 8000);
+          writeRecoverySnapshotNow();
+        } else {
+          statusBar()->showMessage(
+              uiText("recovery.status.failed",
+                     {{"detail", loadError.empty() ? "unknown" : loadError}}),
+              10000);
+        }
+        break;
+      }
+      break;
+    }
   });
 }
 
@@ -8543,6 +8681,7 @@ akseq::project::Project MainWindow::sessionProject() const {
   project.sessionState["n64ReverbPreset"] = std::to_string(playback_.n64ReverbPreset());
   project.sessionState["n64NotePoolSize"] = std::to_string(playback_.n64NotePoolSize());
   project.sessionState["projectPath"] = akseq::ui::songPathString(projectPath_);
+  project.sessionState["songPath"] = akseq::ui::songPathString(songPath_);
   // HUB0 (docs/156 H4; docs/189 item E): THE SESSION'S HUB DOCUMENT IS AUTHORITATIVE, so the chunk is written FROM the
   // session carrier when it carries one. The regeneration path stays the fallback for a session that never projected
   // (MIDI/IT import analysis a project does not store is still named by that regenerator, never faked).
@@ -8709,16 +8848,16 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error, boo
     }
   }
 
-  songPath_ = isRecovery && !sessStr("projectPath").empty()
-                  ? QString::fromStdString(sessStr("projectPath"))
-                  : path;
-  songDisplayTitle_ = project.sourceName;
   if (isRecovery) {
+    const std::string savedSongPath = sessStr("songPath");
+    songPath_ = savedSongPath.empty() ? QString() : QString::fromStdString(savedSongPath);
     const std::string savedPath = sessStr("projectPath");
     projectPath_ = savedPath.empty() ? QString() : QString::fromStdString(savedPath);
   } else {
+    songPath_ = path;
     projectPath_ = path;
   }
+  songDisplayTitle_ = project.sourceName;
   clearUnarrangedBase();
   if (project.hasUnarrangedBase) {
     unarrangedBaseSeq_ = std::move(project.unarrangedBaseSequence);
@@ -9025,6 +9164,91 @@ std::vector<std::string> MainWindow::projectSelfTest() {
 
   QFile::remove(path);  // the scratch file is a throwaway, never committed
   out.push_back(std::string("project self-test: ") + (ok ? "PASS" : "FAIL"));
+  return out;
+}
+
+std::vector<std::string> MainWindow::recoverySelfTest() {
+  std::vector<std::string> out;
+  if (!hasSong()) {
+    out.push_back("recovery self-test: FAIL - no song is loaded (pass one)");
+    return out;
+  }
+  const std::filesystem::path testRoot =
+      std::filesystem::current_path() / "scratch" / "selftest-recovery";
+  std::error_code ec;
+  std::filesystem::remove_all(testRoot, ec);
+  std::filesystem::create_directories(testRoot, ec);
+
+  bool ok = true;
+  const auto check = [&out, &ok](bool condition, const std::string& what) {
+    if (!condition) ok = false;
+    out.push_back(std::string("recovery self-test: ") + (condition ? "PASS" : "FAIL") + " - " + what);
+  };
+
+  const bool origEmbed = projectEmbedSamples_;
+  const std::uint64_t origMute = mutedMask_;
+  const bool origBypass = reverbBypassed_;
+  const QString origProjectPath = projectPath_;
+
+  // Simulate dirty live session state with normal sample embedding disabled to prove recovery forces embed=true.
+  projectEmbedSamples_ = false;
+  mutedMask_ = 3;
+  reverbBypassed_ = true;
+  projectPath_.clear();
+
+  const akseq::project::Project snap = sessionProject();
+  akseq::project::RecoveryMetadata meta;
+  meta.pid = 99999991;
+  meta.savedUnixSeconds = QDateTime::currentSecsSinceEpoch();
+  meta.songTitle = snap.sourceName;
+  meta.sourceDriver = snap.sourceDriver;
+  meta.targetDriver = snap.targetDriver;
+  meta.projectPath = "";
+  meta.songPath = akseq::ui::songPathString(songPath_);
+
+  std::string err;
+  check(akseq::project::writeRecoverySession(testRoot, snap, meta, &err),
+        "writes recovery.8ct + session.txt atomically: " + err);
+
+  const auto found = akseq::project::scanRecoverableSessions(
+      testRoot, [](std::uint64_t) { return false; });
+  check(found.size() == 1, "scans dead synthetic PID session");
+  if (found.size() == 1) {
+    check(found[0].meta.pid == 99999991 && found[0].meta.sourceDriver == driverId_,
+          "discovered entry preserves PID and source driver");
+
+    // Mutate current session away so adopt truly proves recovery restoration.
+    mutedMask_ = 0;
+    reverbBypassed_ = false;
+    check(loadSessionProject(akseq::ui::pathText(found[0].projectFile), &err, true),
+          "adopts recovery session cleanly: " + err);
+    check(mutedMask_ == 3 && reverbBypassed_,
+          "restored mixer mute/reverb bypass state from recovery snapshot");
+    check(projectPath_.isEmpty(),
+          "adopted unsaved crash session does not hijack recovery.8ct as projectPath");
+    check(playback_.sharedBank() != nullptr && !playback_.sharedBank()->samples.empty(),
+          "recovery forced embedded sample bank despite projectEmbedSamples=false");
+    check(akseq::project::removeRecoverySession(found[0].sessionDir),
+          "removes adopted recovery directory");
+    const auto after = akseq::project::scanRecoverableSessions(
+        testRoot, [](std::uint64_t) { return false; });
+    check(after.empty(), "rescan is empty after recovery cleanup");
+  }
+
+  // Restore original shell flags so `--selftest-recovery`'s closeEvent does not alter saved preferences.
+  projectEmbedSamples_ = origEmbed;
+  if (embedSamplesAction_ != nullptr) {
+    const QSignalBlocker block(embedSamplesAction_);
+    embedSamplesAction_->setChecked(origEmbed);
+  }
+  mutedMask_ = origMute;
+  reverbBypassed_ = origBypass;
+  projectPath_ = origProjectPath;
+  applyMuteSolo();
+  playback_.setReverbBypassed(reverbBypassed_);
+
+  std::filesystem::remove_all(testRoot, ec);
+  out.push_back(std::string("recovery self-test: ") + (ok ? "PASS" : "FAIL"));
   return out;
 }
 
@@ -15305,6 +15529,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "io.title.saveProject",
   "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
   "io.project.saveFailed", "status.project.strippedCacheHit", "status.project.strippedCacheMiss",
+  "preferences.autosave.enable", "preferences.autosave.interval", "preferences.autosave.minutes",
+  "preferences.autosave.hint", "preferences.project.embedSamples", "status.autosave.done",
+  "recovery.title", "recovery.intro", "recovery.recover", "recovery.discard",
+  "recovery.later", "recovery.item.untitled", "recovery.status.restored", "recovery.status.failed",
   // THE NINTENDO 64 OPEN ROUTE (docs/165-170, 2026-11-09). The status sentence is what a user reads after
   // opening a ROM or extracted set, and the badge is the Song List's family label; both are resolved
   // through the catalog at their call sites, so a missing ja entry is a bracketed key in one locale only.
@@ -20979,6 +21207,22 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   }
   if (which == QLatin1String("help")) {
     return new HelpDialog(theme_, this);
+  }
+  if (which == QLatin1String("recovery")) {
+    akseq::project::RecoveryEntry one;
+    one.meta.pid = 42420;
+    one.meta.savedUnixSeconds = QDateTime::currentSecsSinceEpoch() - 120;
+    one.meta.songTitle = "105 Tifa's Theme";
+    one.meta.sourceDriver = "ff7";
+    one.meta.targetDriver = "ff9";
+    akseq::project::RecoveryEntry two;
+    two.meta.pid = 42421;
+    two.meta.savedUnixSeconds = QDateTime::currentSecsSinceEpoch() - 600;
+    two.meta.songTitle = "Wii Shop Channel (SEQ_4)";
+    two.meta.sourceDriver = "wii";
+    two.meta.targetDriver = "ff7";
+    two.meta.projectPath = "D:/Projects/wii_shop_ff7.8ct";
+    return new RecoveryDialog(theme_, {one, two}, this);
   }
   if (which == QLatin1String("open")) {
     return new OpenChoiceDialog(theme_, this);
@@ -33299,6 +33543,7 @@ void MainWindow::refreshFromModel() {
   setEnclosedSamplesNotice(samplesEnclosedOnly);
   // (The target-bank binding is driven by the user-facing Change dialog and a visible load; an automatic
   // re-entry from here stalled a headless run on 2026-10-18, so it is deliberately not scheduled here.)
+  scheduleRecoverySnapshot();
 }
 
 // =================================================================================================
@@ -34226,6 +34471,9 @@ void MainWindow::saveViewSettings() {
     settings.mcpPort = mcpPort_;
     settings.vstBridgeEnabled = vstBridgeEnabled_;
     settings.vstBridgeInstallPath = vstBridgeInstallPath_;
+    settings.autosaveEnabled = autosaveEnabled_;
+    settings.autosaveIntervalMinutes = autosaveIntervalMinutes_;
+    settings.projectEmbedSamples = projectEmbedSamples_;
     settings.recentFiles = recentFiles_;
     settings.recentFolders = recentFolders_;
     settings.recentSongs = recentSongs_;
@@ -34356,6 +34604,10 @@ std::string MainWindow::settingsPathReport() const {
 // leave no settings file while an identical run without it did — so the check flags call `close()` first and
 // this is the function that writes the view and the window down.
 void MainWindow::closeEvent(QCloseEvent* event) {
+  if (autosaveTimer_ != nullptr) autosaveTimer_->stop();
+  if (recoveryDebounceTimer_ != nullptr) recoveryDebounceTimer_->stop();
+  akseq::project::markCleanExitAndRemove(akseq::project::resolveRecoveryRootDir());
+  recoveryCleanlyCleared_ = true;
   saveViewSettings();
   QMainWindow::closeEvent(event);
 }

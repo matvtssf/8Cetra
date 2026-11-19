@@ -374,6 +374,7 @@ class MainWindow : public QMainWindow {
 
  public:
   explicit MainWindow(QWidget* parent = nullptr);
+  ~MainWindow() override;
 
   // Opens a .minipsf through the same three core calls the Win32 shell uses.
   bool openSong(const QString& path, QString* error);
@@ -392,6 +393,7 @@ class MainWindow : public QMainWindow {
   // release only, once a day, never during a screenshot/selftest run) lives in ui/update_flow.cpp. The Help
   // menu's manual check goes through the same flow with `userInitiated` set.
   void maybeAutoCheckForUpdates(bool checkRun, bool disabledByFlag, const std::string& sourceOverride);
+  void maybeOfferCrashRecovery(bool checkRun);
 
   void setShowKeyboardVelocityMeter(bool show) {
     if (instruments_ != nullptr) instruments_->setShowVelocityMeter(show);
@@ -1003,6 +1005,7 @@ class MainWindow : public QMainWindow {
   // save it under scratch/, reopen it, and assert the model, the embedded SoundFont blob and the file report.
   // A project file that only passes its core ctest has not proved the session fields travel; this does.
   [[nodiscard]] std::vector<std::string> projectSelfTest();
+  [[nodiscard]] std::vector<std::string> recoverySelfTest();
   // THE ISO SOURCE, drivable without the file picker: scan the image, report what it found, and open a
   // catalogue row through `openIsoSong`. `row` is the row WITHIN the kind's tab (0-based), which is what
   // `--iso-song N` / `--iso-sfx N` mean to a user reading the list. Non-FF7/malformed images refuse with
@@ -2704,6 +2707,15 @@ class MainWindow : public QMainWindow {
   QString projectPath_;
   bool projectEmbedSamples_ = true;
   QAction* embedSamplesAction_ = nullptr;
+  bool autosaveEnabled_ = true;
+  int autosaveIntervalMinutes_ = 10;
+  QTimer* autosaveTimer_ = nullptr;
+  QTimer* recoveryDebounceTimer_ = nullptr;
+  bool recoveryCleanlyCleared_ = false;
+  void configureAutosaveTimer();
+  void scheduleRecoverySnapshot();
+  void writeRecoverySnapshotNow();
+  void performAutosaveTick();
   // The playback window the document declared, kept so a reload (target change / Convert) preserves the
   // song's own end rather than silently looping the whole control flow.
   double loadedPlaybackSeconds_ = 0.0;

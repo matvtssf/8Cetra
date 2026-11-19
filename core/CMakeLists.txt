@@ -142,6 +142,7 @@ set(AKSEQ_CORE_SOURCES
   src/sf2/sf2_import.cpp
   # .8CT PROJECT FILE (docs/155): the self-contained editable save.
   src/project/project_file.cpp
+  src/project/recovery.cpp
   # THE PSX ENVELOPE IN PHYSICAL UNITS (docs/156 increment 2): ADSR operand -> seconds through the
   # shipping SPU model, for the neutral hub's envelope projection.
   src/play/psx_envelope_law.cpp

@@ -343,6 +343,10 @@ add_executable(project_roundtrip project_roundtrip.cpp)
 target_link_libraries(project_roundtrip PRIVATE akseq_core)
 target_compile_options(project_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME project_roundtrip COMMAND project_roundtrip)
+add_executable(project_recovery project_recovery.cpp)
+target_link_libraries(project_recovery PRIVATE akseq_core)
+target_compile_options(project_recovery PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME project_recovery COMMAND project_recovery)
 # PSX ENVELOPE IN PHYSICAL UNITS (docs/156 increment 2): ADSR operands -> seconds through the shipping SPU
 # model; the analytic attack is checked against a brute-force state-machine run.
 add_executable(psx_envelope_law psx_envelope_law.cpp)

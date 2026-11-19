@@ -316,6 +316,8 @@ void clampSettings(Settings& settings) noexcept {
   if (settings.recentSongs.size() > Settings::kMaxRecentEntries) {
     settings.recentSongs.resize(Settings::kMaxRecentEntries);
   }
+  settings.autosaveIntervalMinutes =
+      std::clamp(settings.autosaveIntervalMinutes, kMinAutosaveMinutes, kMaxAutosaveMinutes);
 }
 
 // Is a `key=value` line's value an UNTERMINATED quoted string? If so the value continues on the next line, and
@@ -504,6 +506,12 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.vstBridgeEnabled);
         } else if (key == "vstBridgeInstallPath") {
           settings.vstBridgeInstallPath = value;
+        } else if (key == "autosaveEnabled") {
+          ok = parseBool(value, settings.autosaveEnabled);
+        } else if (key == "autosaveIntervalMinutes") {
+          ok = parseInt(value, settings.autosaveIntervalMinutes);
+        } else if (key == "projectEmbedSamples") {
+          ok = parseBool(value, settings.projectEmbedSamples);
         } else if (key.rfind("recentFile", 0) == 0 && key.size() == 11 &&
                    key[10] >= '0' && key[10] <= '9') {
           recentFilesSlots[static_cast<std::size_t>(key[10] - '0')] = value;
@@ -629,6 +637,11 @@ std::string formatSettings(const Settings& settings) {
   out += "#\n# The VST bridge is not implemented yet; these record the switch and its install path.\n";
   appendBool(out, "vstBridgeEnabled", value.vstBridgeEnabled);
   appendStr(out, "vstBridgeInstallPath", value.vstBridgeInstallPath);
+
+  out += "#\n# Project autosave (interval in minutes, 1..120) and .8ct session sample embedding.\n";
+  appendBool(out, "autosaveEnabled", value.autosaveEnabled);
+  appendInt(out, "autosaveIntervalMinutes", value.autosaveIntervalMinutes);
+  appendBool(out, "projectEmbedSamples", value.projectEmbedSamples);
 
   out += "#\n# Recent history (up to 10 entries each: files, folders, individual songs).\n";
   for (std::size_t i = 0; i < value.recentFiles.size(); ++i) {

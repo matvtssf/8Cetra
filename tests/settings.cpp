@@ -54,6 +54,9 @@ int main() {
     check(s.tagCodePage == "system", "the default code page is the system's");
     check(s.windowW == 1440 && s.windowH == 900, "a sensible default window size");
     check(s.lastSong == -1, "no song remembered");
+    check(s.autosaveEnabled, "autosave defaults on");
+    check(s.autosaveIntervalMinutes == 10, "autosave defaults to 10 minutes");
+    check(s.projectEmbedSamples, "sample embedding defaults on");
     check(s.diagnostics.empty(), "and nothing to report");
   }
 
@@ -484,6 +487,24 @@ int main() {
               back.recentSongs.front().kind == "snes" && back.recentSongs.front().songIndex == 0 &&
               back.recentSongs.front().label == "Song #0",
           "recent file, folder, and song entries round-trip intact");
+  }
+
+  {
+    Settings a;
+    a.autosaveEnabled = false;
+    a.autosaveIntervalMinutes = 25;
+    a.projectEmbedSamples = false;
+    const Settings b = parseSettings(formatSettings(a));
+    check(!b.autosaveEnabled, "autosaveEnabled=false round-trips");
+    check(b.autosaveIntervalMinutes == 25, "autosaveIntervalMinutes=25 round-trips");
+    check(!b.projectEmbedSamples, "projectEmbedSamples=false round-trips");
+
+    const Settings clampedLow = parseSettings("autosaveIntervalMinutes=0\n");
+    const Settings clampedHigh = parseSettings("autosaveIntervalMinutes=999\n");
+    check(clampedLow.autosaveIntervalMinutes == kMinAutosaveMinutes,
+          "autosaveIntervalMinutes clamps below min to 1");
+    check(clampedHigh.autosaveIntervalMinutes == kMaxAutosaveMinutes,
+          "autosaveIntervalMinutes clamps above max to 120");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

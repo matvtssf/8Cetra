@@ -318,6 +318,10 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("selftest-project"),
       QStringLiteral("Save the loaded song as a .8CT project, reload and adopt it, then exit."));
   parser.addOption(opts.projectTestOption);
+  opts.recoveryTestOption = QCommandLineOption(
+      QStringLiteral("selftest-recovery"),
+      QStringLiteral("Simulate crash recovery snapshot, scan, adopt, and cleanup, then exit."));
+  parser.addOption(opts.recoveryTestOption);
   opts.uiTestOption = QCommandLineOption(
       QStringLiteral("selftest-ui"),
       QStringLiteral("Check what stays visible across rail tabs, then exit."));

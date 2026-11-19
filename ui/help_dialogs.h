@@ -5,8 +5,10 @@
 #include <QStringList>
 
 #include <string>
+#include <vector>
 
 #include <akseq/audio/audio_devices.h>
+#include <akseq/project/recovery.h>
 
 namespace akseq::ui {
 
@@ -49,6 +51,9 @@ struct PreferencesState {
   bool metronomeOn = false;
   std::string metronomeSounds = "nostalgic";  // "nostalgic" (the FF5 WAVs) | "beep"
   int metronomeLeadIn = 0;                    // measures of count-in before the song starts, 0 = none
+  bool autosaveEnabled = true;
+  int autosaveIntervalMinutes = 10;
+  bool projectEmbedSamples = true;
   bool clearRecentRequested = false;          // set by Preferences > Interface > Clear button
 };
 
@@ -169,6 +174,29 @@ class HelpDialog : public QDialog {
 
  private:
   const Theme& theme_;
+};
+
+// Startup crash recovery prompt showing unsaved sessions whose owning PIDs exited abnormally.
+class RecoveryDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  enum class Action { Later, Recover, Discard };
+
+  RecoveryDialog(const Theme& theme,
+                 const std::vector<akseq::project::RecoveryEntry>& entries,
+                 QWidget* parent = nullptr);
+
+  [[nodiscard]] Action action() const { return action_; }
+  [[nodiscard]] int selectedIndex() const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
+ private:
+  const Theme& theme_;
+  Action action_ = Action::Later;
+  void* listWidget_ = nullptr;
 };
 
 }  // namespace akseq::ui
