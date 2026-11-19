@@ -524,8 +524,22 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
                    [](const PitchSlideEvent& a, const PitchSlideEvent& b) { return a.frame < b.frame; });
 
   // ---- schedule the notes: resolve the sample, the track's volume/pan, its ADSR lane ----------------------
+  const bool quantizeTarget =
+      !config_.targetDriver.empty() &&
+      hub::envelopeSystemForDriver(config_.targetDriver) !=
+          hub::envelopeSystemForDriver(schedule_.sourceDriver);
   std::uint64_t nextNoteId = 1;
   for (const ScheduleTrack& track : schedule_.tracks) {
+    std::vector<hub::HubAdsrLane> quantizedEnvelopes;
+    const std::vector<hub::HubAdsrLane>* activeEnvelopes = &track.envelopes;
+    if (quantizeTarget && !track.envelopes.empty()) {
+      quantizedEnvelopes.reserve(track.envelopes.size());
+      for (const hub::HubAdsrLane& rawLane : track.envelopes) {
+        quantizedEnvelopes.push_back(
+            hub::quantizeHubEnvelopeForTarget(rawLane, config_.targetDriver));
+      }
+      activeEnvelopes = &quantizedEnvelopes;
+    }
     for (const ScheduleNote& note : track.notes) {
       NoteOn on;
       on.frame = frameAtTick(note.startTick);
@@ -555,12 +569,8 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       }
       on.pan = pan;
       sdspPanGains(pan, schedule_.sourceDriver, &on.panLeft, &on.panRight);
-      for (const hub::HubAdsrLane& rawLane : track.envelopes) {
-        if (rawLane.tick > note.startTick) break;
-        const hub::HubAdsrLane lane =
-            (!config_.targetDriver.empty() && config_.targetDriver != schedule_.sourceDriver)
-                ? hub::quantizeHubEnvelopeForTarget(rawLane, config_.targetDriver)
-                : rawLane;
+      for (const hub::HubAdsrLane& lane : *activeEnvelopes) {
+        if (lane.tick > note.startTick) break;
         on.attackSeconds = std::max(0.0, lane.attackSeconds);
         on.exponentialAttack = lane.exponentialAttack;
         on.decaySeconds = std::max(0.0, lane.decaySeconds);

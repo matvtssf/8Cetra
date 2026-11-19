@@ -33,6 +33,10 @@ namespace akseq::hub {
 struct PsxRealizeOptions {
   // The driver id stamped on the realized sequence's provenance-facing fields. "ff7" is the PS1 model's own.
   std::string sourceDriverId = "ff7";
+  // Target driver id used to bake multi-region/drum instruments into per-note program switches when
+  // the target driver cannot represent multi-sample instruments natively (e.g. "ff7", "ff4", "ff5", "ff6").
+  std::string targetDriverId;
+  bool bakeMultiSampleForTarget = true;
   // SPLIT A POLYPHONIC HUB TRACK ONTO ONE REALIZED TRACK PER VOICE. Off by default because the rest of the
   // pipeline still assumes one realized track per hub track: `bakeSourceByteEffects` refuses a sequence whose
   // track count differs from the hub's, so enabling it before that lane map exists turns an export into a hard
@@ -44,8 +48,11 @@ struct PsxRealizeOptions {
 struct PsxRealizeResult {
   bool ok = false;
   codec::akao::Sequence sequence;
+  std::vector<std::size_t> realizedTrackToHubTrack;
   std::size_t notes = 0;
   std::size_t programChanges = 0;
+  std::size_t multiSampleProgramsInserted = 0;
+  std::size_t multiSampleInstrumentsSplit = 0;
   std::size_t tempoPoints = 0;
   std::size_t controlPointsRealized = 0;   // level lanes that became AKAO commands
   std::size_t vibratoPointsApproximated = 0;  // 0xB4/0xB5 emitted from the hub rate/depth (depth law is pitch-relative)

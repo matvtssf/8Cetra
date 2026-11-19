@@ -5,9 +5,11 @@
 #include "akseq/play/psx_envelope_law.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace akseq::hub {
@@ -39,6 +41,46 @@ int sustainIndexClosest(double level) {
   return std::clamp(index, 0, 15);
 }
 
+struct SustainEnvelopeCache {
+  std::once_flag once;
+  std::array<double, 16> decaySeconds{};
+  std::array<std::array<double, 32>, 2> releaseSeconds{};
+};
+
+const std::array<std::array<double, 127>, 2>& attackSecondsTable() {
+  static const std::array<std::array<double, 127>, 2> table = [] {
+    std::array<std::array<double, 127>, 2> out{};
+    for (int exp = 0; exp <= 1; ++exp) {
+      for (int rate = 0; rate < 127; ++rate) {
+        out[static_cast<std::size_t>(exp)][static_cast<std::size_t>(rate)] =
+            play::measurePsxEnvelope(buildFields(rate, exp == 1, 0, 15, 0), kSampleRate).attackSeconds;
+      }
+    }
+    return out;
+  }();
+  return table;
+}
+
+const SustainEnvelopeCache& sustainRowCache(int sustainIndex) {
+  static std::array<SustainEnvelopeCache, 16> rows;
+  const int clamped = std::clamp(sustainIndex, 0, 15);
+  SustainEnvelopeCache& row = rows[static_cast<std::size_t>(clamped)];
+  std::call_once(row.once, [&row, clamped]() {
+    for (int shift = 0; shift < 16; ++shift) {
+      row.decaySeconds[static_cast<std::size_t>(shift)] =
+          play::measurePsxEnvelope(buildFields(0, false, shift, clamped, 0), kSampleRate).decaySeconds;
+    }
+    for (int exp = 0; exp <= 1; ++exp) {
+      for (int shift = 0; shift < 32; ++shift) {
+        row.releaseSeconds[static_cast<std::size_t>(exp)][static_cast<std::size_t>(shift)] =
+            play::measurePsxEnvelope(buildFields(0, false, 0, clamped, shift, exp == 1), kSampleRate)
+                .releaseSeconds;
+      }
+    }
+  });
+  return row;
+}
+
 }  // namespace
 
 bool isPsxEnvelopeTarget(std::string_view targetDriverId) noexcept {
@@ -58,17 +100,18 @@ std::optional<PsxEnvelopeProjection> projectEnvelopeToPsx(const HubAdsrLane& lan
 
   PsxEnvelopeProjection projection;
   const int sustainIndex = sustainIndexClosest(lane.sustainLevel);
+  const auto& attacks = attackSecondsTable();
+  const SustainEnvelopeCache& row = sustainRowCache(sustainIndex);
 
-  // Attack: search the 7-bit rate and both segment shapes. Attack time does not depend on the other fields,
-  // but measuring through the shipping model also validates the candidate.
+  // Attack: search the 7-bit rate and both segment shapes against the memoized measured table.
   double bestAttackError = std::numeric_limits<double>::max();
   int bestAttackRate = 0;
   bool bestAttackExponential = false;
   for (int exponential = 0; exponential <= 1; ++exponential) {
     for (int rate = 0; rate < 0x7F; ++rate) {
-      const auto fields = buildFields(rate, exponential == 1, 0, sustainIndex, 0);
-      const auto measured = play::measurePsxEnvelope(fields, kSampleRate);
-      const double error = std::abs(measured.attackSeconds - lane.attackSeconds);
+      const double error = std::abs(
+          attacks[static_cast<std::size_t>(exponential)][static_cast<std::size_t>(rate)] -
+          lane.attackSeconds);
       if (error < bestAttackError) {
         bestAttackError = error;
         bestAttackRate = rate;
@@ -81,9 +124,8 @@ std::optional<PsxEnvelopeProjection> projectEnvelopeToPsx(const HubAdsrLane& lan
   double bestDecayError = std::numeric_limits<double>::max();
   int bestDecayShift = 0;
   for (int shift = 0; shift < 16; ++shift) {
-    const auto fields = buildFields(bestAttackRate, bestAttackExponential, shift, sustainIndex, 0);
-    const auto measured = play::measurePsxEnvelope(fields, kSampleRate);
-    const double error = std::abs(measured.decaySeconds - lane.decaySeconds);
+    const double error =
+        std::abs(row.decaySeconds[static_cast<std::size_t>(shift)] - lane.decaySeconds);
     if (error < bestDecayError) {
       bestDecayError = error;
       bestDecayShift = shift;
@@ -97,10 +139,9 @@ std::optional<PsxEnvelopeProjection> projectEnvelopeToPsx(const HubAdsrLane& lan
   bool bestReleaseExponential = false;
   for (int exponential = 0; exponential <= 1; ++exponential) {
     for (int shift = 0; shift < 32; ++shift) {
-      const auto fields = buildFields(bestAttackRate, bestAttackExponential, bestDecayShift,
-                                      sustainIndex, shift, exponential == 1);
-      const auto measured = play::measurePsxEnvelope(fields, kSampleRate);
-      const double error = std::abs(measured.releaseSeconds - lane.releaseSeconds);
+      const double error = std::abs(
+          row.releaseSeconds[static_cast<std::size_t>(exponential)][static_cast<std::size_t>(shift)] -
+          lane.releaseSeconds);
       if (error < bestReleaseError) {
         bestReleaseError = error;
         bestReleaseShift = shift;

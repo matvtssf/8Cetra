@@ -70,6 +70,45 @@ constexpr std::array<double, 8> kWiiMeasuredReleaseSeconds = {
   return static_cast<double>(attackSamples) / kSdspSampleRate;
 }
 
+const std::array<double, 127>& psxExpSustainSecondsTable() {
+  static const std::array<double, 127> table = [] {
+    std::array<double, 127> out{};
+    std::array<std::uint8_t, 8> probe{0, 0, 15, 0, 0, 0, codec::snes::kPsxSustainModeExponentialDecrease, 0};
+    for (int sr = 0; sr <= 126; ++sr) {
+      probe[3] = static_cast<std::uint8_t>(sr);
+      out[static_cast<std::size_t>(sr)] = play::measurePsxEnvelope(probe).sustainDecaySeconds;
+    }
+    return out;
+  }();
+  return table;
+}
+
+const std::array<double, 16>& sdspAttackSecondsTable() {
+  static const std::array<double, 16> table = [] {
+    std::array<double, 16> out{};
+    for (int ar = 0; ar <= 15; ++ar) {
+      out[static_cast<std::size_t>(ar)] = sdspSimulatedSeconds(SdspAdsrParams{ar, 7, 7, 0}, nullptr);
+    }
+    return out;
+  }();
+  return table;
+}
+
+const std::array<std::array<double, 8>, 8>& sdspDecaySecondsTable() {
+  static const std::array<std::array<double, 8>, 8> table = [] {
+    std::array<std::array<double, 8>, 8> out{};
+    for (int sl = 0; sl <= 7; ++sl) {
+      for (int dr = 0; dr <= 7; ++dr) {
+        double sec = 0.0;
+        (void)sdspSimulatedSeconds(SdspAdsrParams{15, dr, sl, 0}, &sec);
+        out[static_cast<std::size_t>(sl)][static_cast<std::size_t>(dr)] = sec;
+      }
+    }
+    return out;
+  }();
+  return table;
+}
+
 }  // namespace
 
 EnvelopeHardwareSystem envelopeSystemForDriver(std::string_view driverId) {
@@ -170,10 +209,10 @@ HubAdsrLane hubEnvelopeFromSdspAdsr(SdspAdsrParams params, std::int32_t tick) {
   params.sl = std::clamp(params.sl, 0, 7);
   params.sr = std::clamp(params.sr, 0, 31);
 
-  double decaySeconds = 0.0;
-  lane.attackSeconds = sdspSimulatedSeconds(params, &decaySeconds);
+  lane.attackSeconds = sdspAttackSecondsTable()[static_cast<std::size_t>(params.ar)];
   lane.exponentialAttack = false;
-  lane.decaySeconds = decaySeconds;
+  lane.decaySeconds =
+      sdspDecaySecondsTable()[static_cast<std::size_t>(params.sl)][static_cast<std::size_t>(params.dr)];
   lane.sustainLevel = std::clamp((static_cast<double>(params.sl) + 1.0) / 8.0, 0.0, 1.0);
   lane.sustainDecaySeconds =
       params.sr > 0 ? chip::snes::gainDecayToSilenceMs(params.sr) / 1000.0 : 0.0;
@@ -188,10 +227,12 @@ SdspAdsrParams sdspAdsrFromHubEnvelope(const HubAdsrLane& lane) {
   const double targetDecay = std::max(0.0, lane.decaySeconds);
   const double targetSusDecay = std::max(0.0, lane.sustainDecaySeconds);
 
+  const auto& attackTable = sdspAttackSecondsTable();
+  const auto& decayTable = sdspDecaySecondsTable();
+
   double bestAttackErr = std::numeric_limits<double>::infinity();
   for (int ar = 0; ar <= 15; ++ar) {
-    SdspAdsrParams probe{ar, 7, 7, 0};
-    const double sec = sdspSimulatedSeconds(probe, nullptr);
+    const double sec = attackTable[static_cast<std::size_t>(ar)];
     const double err = std::abs(sec - targetAttack);
     if (err < bestAttackErr) {
       bestAttackErr = err;
@@ -206,8 +247,8 @@ SdspAdsrParams sdspAdsrFromHubEnvelope(const HubAdsrLane& lane) {
   } else {
     double bestDecayErr = std::numeric_limits<double>::infinity();
     for (int dr = 0; dr <= 7; ++dr) {
-      double sec = 0.0;
-      (void)sdspSimulatedSeconds(SdspAdsrParams{15, dr, best.sl, 0}, &sec);
+      const double sec =
+          decayTable[static_cast<std::size_t>(best.sl)][static_cast<std::size_t>(dr)];
       const double err = std::abs(sec - targetDecay);
       if (err < bestDecayErr) {
         bestDecayErr = err;
@@ -253,13 +294,11 @@ std::array<std::uint8_t, 8> psxAdsrFromHubEnvelope(const HubAdsrLane& lane) {
       proj.has_value() ? proj->fields : std::array<std::uint8_t, 8>{1, 15, 15, 127, 0, 4, 0, 4};
 
   if (lane.sustainDecaySeconds > 1e-4) {
-    std::array<std::uint8_t, 8> probe = fields;
-    probe[6] = codec::snes::kPsxSustainModeExponentialDecrease;
+    const auto& sustainTable = psxExpSustainSecondsTable();
     int bestSr = 126;
     double bestErr = std::numeric_limits<double>::infinity();
     for (int sr = 0; sr <= 126; ++sr) {
-      probe[3] = static_cast<std::uint8_t>(sr);
-      const double sec = play::measurePsxEnvelope(probe).sustainDecaySeconds;
+      const double sec = sustainTable[static_cast<std::size_t>(sr)];
       if (!(sec > 0.0)) continue;
       const double err =
           std::abs(std::log(std::max(1e-5, sec) / std::max(1e-5, lane.sustainDecaySeconds)));

@@ -59,8 +59,10 @@
 #include "akseq/project/project_file.h"
 #include "akseq/hub/document.h"
 #include "akseq/hub/editor.h"
+#include "akseq/hub/multisample_bake.h"
 #include "akseq/hub/planner.h"
 #include "akseq/hub/psx_realize.h"
+#include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/hub/source_byte_effect_bake.h"
 #include "akseq/hub/akao_effect_bake.h"
 #include "akseq/hub/project_hub.h"
@@ -10536,10 +10538,37 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // HUB-FIRST EXPORT (docs/189 C/D): when the session's hub carrier DISAGREES with the document and the target declares
   // the PS1 SPU engine, the writer is handed the HUB'S OWN realization - the central format is what gets baked. The
   // detail names it, so a file cannot be silently written from a model the hub says is stale.
+  const bool hubDivergent = sessionHubDisagreesWithDocument();
+  const akseq::hub::HubScore& exportHubSource =
+      (hasUnarrangedBase_ && !hubDivergent && !unarrangedBaseHubScore_.tracks.empty())
+          ? unarrangedBaseHubScore_
+          : sessionHubScore_;
+  const auto hasPolyChords = [](const akseq::hub::HubScore& sc) {
+    for (const auto& t : sc.tracks) {
+      if (t.notes.size() < 2) continue;
+      std::vector<std::int32_t> starts;
+      starts.reserve(t.notes.size());
+      for (const auto& n : t.notes) starts.push_back(n.startTick);
+      std::sort(starts.begin(), starts.end());
+      for (std::size_t i = 1; i < starts.size(); ++i) {
+        if (starts[i] == starts[i - 1]) return true;
+      }
+    }
+    return false;
+  };
+  const bool hubNeedsMultiSampleSplit =
+      !akseq::hub::driverSupportsNativeMultisample(driver->id()) && !exportHubSource.tracks.empty() &&
+      akseq::hub::bakeMultiSampleInstrumentsForTarget(exportHubSource, driver->id()).applied;
   if (akseq::config::playbackProfileForDriver(std::string(driver->id())).engine ==
           akseq::config::PlaybackEngine::PsxSpu &&
-      sessionHubDisagreesWithDocument()) {
-    akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(sessionHubScore_);
+      (hubDivergent || hubNeedsMultiSampleSplit)) {
+    akseq::hub::PsxRealizeOptions realizeOpts;
+    realizeOpts.sourceDriverId = driverId_;
+    realizeOpts.targetDriverId = driver->id();
+    realizeOpts.bakeMultiSampleForTarget = true;
+    realizeOpts.splitPolyphonicTracks = hasPolyChords(exportHubSource);
+    akseq::hub::PsxRealizeResult realized =
+        akseq::hub::realizePsxSequence(exportHubSource, realizeOpts);
     if (realized.ok) {
       exportModel =
           std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
@@ -10547,7 +10576,14 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
           "export: the writer was handed the session HUB0 realization (" +
           std::to_string(realized.notes) + " note(s), " +
           std::to_string(realized.controlPointsRealized) +
-          " level lane point(s)) - the stored hub disagrees with the document and is authoritative (docs/189 E)");
+          " level lane point(s)" +
+          (realized.multiSampleInstrumentsSplit > 0
+               ? (", " + std::to_string(realized.multiSampleInstrumentsSplit) +
+                  " multi-sample instrument(s) split, " +
+                  std::to_string(realized.multiSampleProgramsInserted) +
+                  " program change(s) baked")
+               : std::string()) +
+          ")");
     } else {
       psfExportDetail_.push_back("export: the session hub could not be realized; the document model is used");
     }
@@ -30365,6 +30401,58 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   // the other SNES drivers), the target's S-DSP echo, and the voice ceiling. Same two ids
   // `applyOutputTarget`/`onDriverChange` set, so a manual Convert and an automatic target cannot disagree
   // about what the session is playing.
+  // MULTI-SAMPLE BAKING ON DERIVED TARGET COPY ONLY (unarrangedBaseHubScore_ stays lossless and unmodified).
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    akseq::hub::MultiSampleBakeResult msb =
+        akseq::hub::bakeMultiSampleInstrumentsForTarget(sessionHubScore_, target);
+    if (msb.applied) {
+      sessionHubScore_ = std::move(msb.score);
+      const auto& nativeMat = playback_.gcNativeMaterial();
+      if (nativeMat != nullptr && !nativeMat->samples.empty()) {
+        if (auto reBaked =
+                akseq::codec::gc::bakeHubMaterialToAkaoBank(sessionHubScore_, *nativeMat);
+            reBaked.ok()) {
+          playbackBank =
+              std::make_shared<const akseq::play::AkaoBank>(std::move(reBaked.value.bank));
+        }
+      } else {
+        auto splitBank = std::make_shared<akseq::play::AkaoBank>(*playbackBank);
+        for (const auto& track : sessionHubScore_.tracks) {
+          for (const auto& pc : track.programs) {
+            if (pc.program < 0) continue;
+            for (const auto& inst : sessionHubScore_.instruments) {
+              if (inst.id != pc.instrumentId || inst.regions.empty()) continue;
+              const std::string& smpId = inst.regions.front().sample;
+              if (smpId.rfind("psx:smp:", 0) == 0 && smpId.size() > 8) {
+                const int artIdx = std::atoi(smpId.c_str() + 8);
+                if (artIdx >= 0 &&
+                    static_cast<std::size_t>(artIdx) < splitBank->articulations.size()) {
+                  if (splitBank->programMap.size() <= static_cast<std::size_t>(pc.program)) {
+                    splitBank->programMap.resize(static_cast<std::size_t>(pc.program) + 1, -1);
+                  }
+                  splitBank->programMap[static_cast<std::size_t>(pc.program)] = artIdx;
+                }
+              }
+              break;
+            }
+          }
+        }
+        playbackBank = std::move(splitBank);
+      }
+      akseq::hub::PsxRealizeOptions realizeOpts;
+      realizeOpts.sourceDriverId = source;
+      realizeOpts.targetDriverId = target;
+      realizeOpts.bakeMultiSampleForTarget = false;
+      realizeOpts.splitPolyphonicTracks =
+          (akseq::config::playbackProfileForDriver(target).engine ==
+           akseq::config::PlaybackEngine::PsxSpu);
+      const akseq::hub::PsxRealizeResult realized =
+          akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+      if (realized.ok) {
+        seq_ = realized.sequence;
+      }
+    }
+  }
   playback_.setPlaybackTarget(target, source);
   if (const akseq::config::MusicSystemDriver* targetDriver = akseq::config::driverById(target);
       targetDriver != nullptr) {

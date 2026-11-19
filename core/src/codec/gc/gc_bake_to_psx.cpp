@@ -614,6 +614,8 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
     out.bank.spuDest = options.spuDest;
     std::map<std::string, std::int32_t> encodedArtCache;
     std::vector<std::int32_t> programMap;
+    std::map<int, config::BankInstrumentLayout> layoutsByProg;
+    bool anyMultiRegion = false;
 
     auto ensureEncodedArt = [&](const play::GcNativeSample& src, const std::array<std::uint8_t, 8>& adsr,
                                 double pitchRatio, int forcedUnityKey, std::int16_t percIndex,
@@ -711,6 +713,9 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
 
       if (inst->kind == hub::HubInstrument::Kind::Drum || !inst->drumRecords.empty()) {
         std::int32_t firstDrumArt = -1;
+        config::BankInstrumentLayout layout;
+        layout.name = inst->name.empty() ? ("Program " + std::to_string(prog)) : inst->name;
+        layout.drum = true;
         for (const hub::HubDrumRecord& rec : inst->drumRecords) {
           const auto smpIt = sampleById.find(rec.sample);
           if (smpIt == sampleById.end()) continue;
@@ -719,6 +724,15 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
               inst->name.empty() ? ("Drum " + std::to_string(rec.key)) : inst->name);
           if (artIdx < 0) continue;
           if (firstDrumArt < 0) firstDrumArt = artIdx;
+          const int k = std::clamp(rec.key, 0, 127);
+          config::BankRegionLayout rl;
+          rl.articulation = artIdx;
+          rl.keyLow = k;
+          rl.keyHigh = k;
+          rl.pan = rec.pan.has_value()
+                       ? std::clamp(static_cast<int>(std::lround((*rec.pan + 1.0) * 63.5)), 0, 127)
+                       : 64;
+          layout.regions.push_back(rl);
           if (rec.key >= 0 && rec.key < 64) {
             const std::size_t pSlot =
                 static_cast<std::size_t>(play::AkaoBank::kPercussionProgramBase) +
@@ -736,6 +750,14 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
               inst->name.empty() ? ("Drum " + std::to_string(repKey)) : inst->name);
           if (artIdx < 0) continue;
           if (firstDrumArt < 0) firstDrumArt = artIdx;
+          config::BankRegionLayout rl;
+          rl.articulation = artIdx;
+          rl.keyLow = std::clamp(reg.lowKey, 0, 127);
+          rl.keyHigh = std::clamp(reg.highKey, rl.keyLow, 127);
+          rl.pan = reg.pan.has_value()
+                       ? std::clamp(static_cast<int>(std::lround((*reg.pan + 1.0) * 63.5)), 0, 127)
+                       : 64;
+          layout.regions.push_back(rl);
           if (repKey >= 0 && repKey < 64) {
             const std::size_t pSlot =
                 static_cast<std::size_t>(play::AkaoBank::kPercussionProgramBase) +
@@ -748,14 +770,17 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
           const std::size_t uProg = static_cast<std::size_t>(prog);
           if (programMap.size() <= uProg) programMap.resize(uProg + 1, -1);
           programMap[uProg] = firstDrumArt;
+          if (layout.regions.size() > 1) anyMultiRegion = true;
+          if (!layout.regions.empty()) layoutsByProg[prog] = std::move(layout);
         } else if (firstDrumArt < 0) {
           ++out.stats.instrumentsSkipped;
         }
         continue;
       }
 
-      // Melodic instrument: pick the region covering key 60, else covering median played pitch, else first
-      // resolvable region.
+      // Melodic instrument: encode every resolvable region into `instrumentLayout` so multi-sample
+      // targets retain all key splits, while keeping the representative region (covering key 60 or
+      // median played pitch) in `programMap[prog]` for single-program paths.
       const hub::HubRegion* chosen = nullptr;
       const play::GcNativeSample* chosenSample = nullptr;
       int targetKey = 60;
@@ -765,43 +790,60 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
                          sorted.end());
         targetKey = sorted[sorted.size() / 2];
       }
+      const std::string label = inst->name.empty() ? ("Program " + std::to_string(prog)) : inst->name;
+      config::BankInstrumentLayout layout;
+      layout.name = label;
+      layout.drum = false;
+      std::int32_t chosenArtIdx = -1;
       for (const hub::HubRegion& reg : inst->regions) {
         const auto smpIt = sampleById.find(reg.sample);
         if (smpIt == sampleById.end()) continue;
-        if (chosen == nullptr) {
+        const std::int32_t regArtIdx =
+            ensureEncodedArt(*smpIt->second, adsr, reg.pitchRatio, -1, -1, label);
+        if (regArtIdx < 0) continue;
+        config::BankRegionLayout rl;
+        rl.articulation = regArtIdx;
+        rl.keyLow = std::clamp(reg.lowKey, 0, 127);
+        rl.keyHigh = std::clamp(reg.highKey, rl.keyLow, 127);
+        rl.pan = reg.pan.has_value()
+                     ? std::clamp(static_cast<int>(std::lround((*reg.pan + 1.0) * 63.5)), 0, 127)
+                     : 64;
+        layout.regions.push_back(rl);
+
+        const bool preferTarget = (targetKey >= reg.lowKey && targetKey <= reg.highKey);
+        const bool preferMiddle = (60 >= reg.lowKey && 60 <= reg.highKey);
+        if (chosen == nullptr || preferTarget ||
+            (preferMiddle && !(targetKey >= chosen->lowKey && targetKey <= chosen->highKey))) {
           chosen = &reg;
           chosenSample = smpIt->second;
-        }
-        if (targetKey >= reg.lowKey && targetKey <= reg.highKey) {
-          chosen = &reg;
-          chosenSample = smpIt->second;
-          break;
-        }
-        if (60 >= reg.lowKey && 60 <= reg.highKey) {
-          chosen = &reg;
-          chosenSample = smpIt->second;
+          chosenArtIdx = regArtIdx;
         }
       }
-      if (chosen == nullptr || chosenSample == nullptr) {
+      if (chosen == nullptr || chosenSample == nullptr || chosenArtIdx < 0) {
         ++out.stats.wavesMissing;
-        ++out.stats.instrumentsSkipped;
-        continue;
-      }
-      const std::string label = inst->name.empty() ? ("Program " + std::to_string(prog)) : inst->name;
-      const std::int32_t artIdx = ensureEncodedArt(*chosenSample, adsr, chosen->pitchRatio, -1, -1, label);
-      if (artIdx < 0) {
         ++out.stats.instrumentsSkipped;
         continue;
       }
       if (prog >= 0) {
         const std::size_t uProg = static_cast<std::size_t>(prog);
         if (programMap.size() <= uProg) programMap.resize(uProg + 1, -1);
-        programMap[uProg] = artIdx;
+        programMap[uProg] = chosenArtIdx;
+        if (layout.regions.size() > 1) anyMultiRegion = true;
+        if (!layout.regions.empty()) layoutsByProg[prog] = std::move(layout);
       }
     }
 
     out.bank.sampleSize = static_cast<std::uint32_t>(out.bank.samples.size());
     out.bank.programMap = std::move(programMap);
+    if (anyMultiRegion && !layoutsByProg.empty()) {
+      out.bank.instrumentLayout.resize(
+          static_cast<std::size_t>(layoutsByProg.rbegin()->first + 1));
+      for (auto& [p, lay] : layoutsByProg) {
+        if (p >= 0 && static_cast<std::size_t>(p) < out.bank.instrumentLayout.size()) {
+          out.bank.instrumentLayout[static_cast<std::size_t>(p)] = std::move(lay);
+        }
+      }
+    }
     if (out.bank.articulations.empty()) {
       return {.error = {.code = Code::NoSequence,
                         .detail = "no hub instrument resolved to a decoded wave",

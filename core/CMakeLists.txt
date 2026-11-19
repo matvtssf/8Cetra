@@ -166,6 +166,8 @@ set(AKSEQ_CORE_SOURCES
   src/hub/envelope_projection.cpp
   # CROSS-SYSTEM UNIFIED ADSR MATRIX (FF4 GAIN / SNES S-DSP / PSX SPU / NDS Nitro / GC-Wii JAudio / N64).
   src/hub/envelope_matrix.cpp
+  # MULTI-SAMPLE SEQUENCE BAKING: splits multi-region/drum instruments for single-sample targets.
+  src/hub/multisample_bake.cpp
   # HUB SAMPLE-LIBRARY BUDGETS (docs/156 increment 9): target memory rows + transcode footprint estimate.
   src/hub/bank_budget.cpp
   # THE IMPULSE TRACKER IMPORT -> HUB ADAPTER (docs/156 increment 10): converted model, REAL velocity side

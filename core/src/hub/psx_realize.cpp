@@ -11,6 +11,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/hub/adsr_time_law.h"
+#include "akseq/hub/multisample_bake.h"
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/play/lfo_forms.h"
 
@@ -116,6 +117,7 @@ struct PreparationReport {
   std::size_t splitTracks = 0;
   std::size_t addedTracks = 0;
   std::size_t droppedForTrackLimit = 0;
+  std::vector<std::size_t> realizedTrackToHubTrack;
 };
 
 std::int32_t scaleTick(std::int32_t tick, double factor) {
@@ -184,7 +186,9 @@ HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report)
   HubScore out = score;
   out.tracks.clear();
   out.tracks.reserve(score.tracks.size());
-  for (const HubTrack& track : score.tracks) {
+  report->realizedTrackToHubTrack.clear();
+  for (std::size_t hubTrackIdx = 0; hubTrackIdx < score.tracks.size(); ++hubTrackIdx) {
+    const HubTrack& track = score.tracks[hubTrackIdx];
     std::vector<HubNote> sorted = track.notes;
     std::stable_sort(sorted.begin(), sorted.end(), [](const HubNote& a, const HubNote& b) {
       if (a.startTick != b.startTick) return a.startTick < b.startTick;
@@ -209,7 +213,12 @@ HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report)
       laneNotes[lane].push_back(i);
     }
     if (laneNotes.size() <= 1) {
-      out.tracks.push_back(track);
+      if (out.tracks.size() < kMaxAkaoTracks) {
+        out.tracks.push_back(track);
+        report->realizedTrackToHubTrack.push_back(hubTrackIdx);
+      } else {
+        report->droppedForTrackLimit += sorted.size();
+      }
       continue;
     }
     ++report->splitTracks;
@@ -226,6 +235,7 @@ HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report)
       split.notes.reserve(laneNotes[lane].size());
       for (std::size_t index : laneNotes[lane]) split.notes.push_back(sorted[index]);
       out.tracks.push_back(std::move(split));
+      report->realizedTrackToHubTrack.push_back(hubTrackIdx);
       ++report->addedTracks;
     }
   }
@@ -234,14 +244,32 @@ HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report)
 
 PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOptions& options) {
   PsxRealizeResult result;
+  const HubScore* workingInput = &scoreIn;
+  HubScore multiSampleBaked;
+  if (options.bakeMultiSampleForTarget && !options.targetDriverId.empty() &&
+      !driverSupportsNativeMultisample(options.targetDriverId)) {
+    MultiSampleBakeResult msb = bakeMultiSampleInstrumentsForTarget(scoreIn, options.targetDriverId);
+    result.multiSampleInstrumentsSplit = msb.splitInstruments;
+    result.multiSampleProgramsInserted = msb.programChangesInserted;
+    for (std::string& diag : msb.diagnostics) result.report.push_back(std::move(diag));
+    if (msb.applied) {
+      multiSampleBaked = std::move(msb.score);
+      workingInput = &multiSampleBaked;
+    }
+  }
   PreparationReport preparation;
-  HubScore prepared = rescaleToPpq(scoreIn, codec::akao::kPpqn, &preparation);
+  HubScore prepared = rescaleToPpq(*workingInput, codec::akao::kPpqn, &preparation);
+  preparation.realizedTrackToHubTrack.reserve(prepared.tracks.size());
+  for (std::size_t i = 0; i < prepared.tracks.size(); ++i) {
+    preparation.realizedTrackToHubTrack.push_back(i);
+  }
   // THE POLYPHONIC SPLIT IS NOT ENABLED YET. `splitPolyphonicTracks` is written and tested, but the rest of the
   // pipeline still assumes ONE REALIZED TRACK PER HUB TRACK: `bakeSourceByteEffects` refuses a sequence whose
   // track count differs from the hub's ("REFUSED: the sequence has 26 track(s) but the hub score has 12"), and
   // that refusal turned a Wii Shop export into a hard FAIL. Until the lane map is threaded through those bakes
   // (the next increment), the split stays off and the exporter's chord repair keeps dropping same-tick notes.
   if (options.splitPolyphonicTracks) prepared = splitPolyphonicTracks(prepared, &preparation);
+  result.realizedTrackToHubTrack = std::move(preparation.realizedTrackToHubTrack);
   const HubScore& score = prepared;
   Sequence& sequence = result.sequence;
   sequence.driver = codec::akao::SourceDriver::Akao;
