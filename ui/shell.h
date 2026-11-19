@@ -2652,7 +2652,7 @@ class MainWindow : public QMainWindow {
   // source bank (already PSX-ADPCM for every importer) is loaded verbatim and the writer carries it.
   //
   // Returns true when the converted bank is in force. `reason` names the caller for the summary line.
-  bool convertLoadedSongToTarget(const char* reason);
+  bool convertLoadedSongToTarget(const char* reason, bool preservePreAppliedEdits = false);
   // THE MAPPING MODAL'S CONSOLIDATION ANSWER, applied to the editing model before any bank is built or the
   // Player reloaded. The user's 2026-10-19 report: an FF7 song with more tracks than the S-DSP's eight voices
   // must offer "consolidate any tracks it can to 8 tracks then truncate the rest" ON THE MAPPING MODAL, not
@@ -2666,6 +2666,22 @@ class MainWindow : public QMainWindow {
   // The FF7/FF8/FF9 bank the LOADED document carries, captured at load time (before any target-bank mapping
   // replaced the playback bank). Null for a song with no source sample set of its own.
   std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank_;
+  // SNAPSHOT OF THE SOURCE DOCUMENT BEFORE ANY TARGET-DRIVER ARRANGE TRANSPOSE MUTATES `seq_`, so
+  // re-opening the mapping modal, changing transpose, or switching to Convert Original always starts from
+  // the un-transposed source pitches rather than compounding semitone shifts.
+  bool hasUnarrangedBase_ = false;
+  akseq::codec::akao::Sequence unarrangedBaseSeq_;
+  akseq::hub::HubScore unarrangedBaseHubScore_;
+  bool unarrangedBaseHubAttempted_ = false;
+  bool unarrangedBaseHubDivergent_ = false;
+  // Test-seam transpose overrides (program -> semitones) applied on top of modal values during headless
+  // checks.
+  std::map<int, int> arrangeTransposeOverrideForCheck_;
+  void clearUnarrangedBase() noexcept;
+  void captureOrRestoreUnarrangedBase();
+  static std::size_t applyProgramTransposeToSequence(akseq::codec::akao::Sequence& seq,
+                                                     const std::map<int, int>& transpose,
+                                                     const akseq::codec::akao::Sequence* bridgedSeq = nullptr);
   // The converted source bank in force, the writer it was baked for, the one printable summary, and how
   // many drum rows were appended. Reset by every load and by a driver change that leaves the pair.
   std::shared_ptr<const akseq::play::AkaoBank> convertedSourceBank_;

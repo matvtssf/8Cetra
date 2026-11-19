@@ -19,6 +19,7 @@
 #include "akseq/play/spc_material.h"  // the shared snapshot -> S-DSP material join (sequencer and preview)
 #include "akseq/play/session_build.h"  // the ONE plan + native S-DSP session build (sequencer, preview and probe)
 #include "akseq/play/spu2_renderer.h"  // the PS2 SPU2 target's own engine (docs/189 P5, docs/122)
+#include "akseq/play/bank_pcm_material.h"
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
@@ -32,6 +33,80 @@
 #if AKSEQ_PLAYBACK_TARGET_BAKE_LINKED
 #include "akseq/play/target_bake.h"
 #endif
+
+namespace {
+
+[[nodiscard]] std::shared_ptr<const akseq::codec::n64::N64NativeBank>
+synthesizeN64NativeBankFromAkaoBank(const akseq::play::AkaoBank& bank) {
+  auto native = std::make_shared<akseq::codec::n64::N64NativeBank>();
+  akseq::play::BankPcmMaterial mat = akseq::play::buildBankPcmMaterial(bank);
+  native->samples.resize(bank.articulations.size());
+  std::size_t nonEmpty = 0;
+  for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
+    akseq::codec::n64::N64NativeSample& dst = native->samples[i];
+    if (i < mat.pcm.size()) dst.pcm = std::move(mat.pcm[i]);
+    if (dst.pcm.empty()) continue;
+    ++nonEmpty;
+    if (i < mat.sources.size() && mat.sources[i].looped) {
+      dst.looped = true;
+      dst.loopStartSamples = static_cast<std::uint32_t>(mat.sources[i].loopStartSamples);
+      dst.loopEndSamples = static_cast<std::uint32_t>(mat.sources[i].loopEndSamples);
+    }
+    const akseq::play::AkaoArticulation& art = bank.articulations[i];
+    double rate = 44100.0;
+    int unity = art.unityKey;
+    int fine = art.fineTuneCents;
+    while (fine > 49) {
+      --unity;
+      fine -= 100;
+    }
+    while (fine < -50) {
+      ++unity;
+      fine += 100;
+    }
+    while (unity < 2) {
+      unity += 12;
+      rate *= 2.0;
+    }
+    while (unity > 125) {
+      unity -= 12;
+      rate *= 0.5;
+    }
+    dst.sourceRateHz = rate;
+    dst.rootKey = unity;
+    dst.rootKeyFull = static_cast<double>(unity) + static_cast<double>(fine) / 100.0;
+  }
+  if (nonEmpty == 0) return nullptr;
+  return native;
+}
+
+[[nodiscard]] std::shared_ptr<const akseq::play::GcNativeMaterial>
+synthesizeGcNativeMaterialFromAkaoBank(const akseq::play::AkaoBank& bank) {
+  auto material = std::make_shared<akseq::play::GcNativeMaterial>();
+  akseq::play::BankPcmMaterial mat = akseq::play::buildBankPcmMaterial(bank);
+  material->samples.resize(bank.articulations.size());
+  std::size_t nonEmpty = 0;
+  for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
+    akseq::play::GcNativeSample& dst = material->samples[i];
+    dst.id = "psx:smp:" + std::to_string(i);
+    if (i < mat.pcm.size()) dst.pcm = std::move(mat.pcm[i]);
+    if (dst.pcm.empty()) continue;
+    ++nonEmpty;
+    if (i < mat.sources.size() && mat.sources[i].looped) {
+      dst.looped = true;
+      dst.loopStart = mat.sources[i].loopStartSamples;
+      dst.loopEnd = mat.sources[i].loopEndSamples;
+    }
+    dst.sampleRate = 44100u;
+    dst.rootKey = bank.articulations[i].unityKey;
+  }
+  if (nonEmpty == 0) return nullptr;
+  material->report.push_back("synthesized " + std::to_string(nonEmpty) +
+                             " GC sample(s) from session PSX bank");
+  return material;
+}
+
+}  // namespace
 
 #include <algorithm>
 #include <array>
@@ -1363,12 +1438,41 @@ int Playback::debugLiveVoiceCount() const {
 }
 
 int Playback::debugRenderLivePeak(int frames) {
-  if (frames <= 0 || player_ == nullptr) return 0;
+  if (frames <= 0) return 0;
   // SAFETY, and it is the whole reason this hook exists as a separate call: the device callback renders
   // this Player ONLY while `playing_` is true (or while a ring-out tail is being heard), so refuse to
-  // render here in those states - a check must never race the audio thread. An idle loaded Player (the
+  // render here in those states - a check must never race the audio thread. An idle loaded engine/Player (the
   // state a headless check measures after a load or a target change) is safe to render on this thread.
   if (playing_.load(std::memory_order_relaxed) || tailActive_.load(std::memory_order_relaxed)) return -1;
+  if (sdspRendererActive_.load(std::memory_order_relaxed) && sdspEngine_ != nullptr) {
+    const std::uint64_t savedFrame = sdspEngineFrames_;
+    sdspEngine_->reset();
+    std::vector<float> left(4096, 0.0f);
+    std::vector<float> right(4096, 0.0f);
+    int peak = 0;
+    int remaining = frames;
+    while (remaining > 0) {
+      const std::size_t chunk = static_cast<std::size_t>(std::min(remaining, 4096));
+      std::fill(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+      std::fill(right.begin(), right.begin() + static_cast<std::ptrdiff_t>(chunk), 0.0f);
+      sdspEngine_->render(left.data(), right.data(), chunk);
+      for (std::size_t i = 0; i < chunk; ++i) {
+        const float l = std::max(-1.0f, std::min(1.0f, left[i]));
+        const float r = std::max(-1.0f, std::min(1.0f, right[i]));
+        peak = std::max(peak, static_cast<int>(std::lround(std::fabs(l) * 32767.0f)));
+        peak = std::max(peak, static_cast<int>(std::lround(std::fabs(r) * 32767.0f)));
+      }
+      remaining -= static_cast<int>(chunk);
+    }
+    if (savedFrame > 0) {
+      sdspSeekToFrame(savedFrame);
+    } else {
+      sdspEngine_->reset();
+      sdspEngineFrames_ = 0;
+    }
+    return peak;
+  }
+  if (player_ == nullptr) return 0;
   std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
   player_->render(buffer.data(), static_cast<std::size_t>(frames));
   int peak = 0;
@@ -2037,9 +2141,11 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
        (declaredEngine == akseq::config::PlaybackEngine::SoftwareMixer && bank_ != nullptr && !bank_->empty()) ||
        (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
         (akseq::config::kN64Playback.rendererBuilt || n64EngineForcedByEnvironment()) &&
-        n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty()) ||
-       (declaredEngine == akseq::config::PlaybackEngine::GcDsp && gcNativeMaterial_ != nullptr &&
-        !gcNativeMaterial_->samples.empty()) ||
+        ((n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty()) ||
+         (bank_ != nullptr && !bank_->empty()))) ||
+       (declaredEngine == akseq::config::PlaybackEngine::GcDsp &&
+        ((gcNativeMaterial_ != nullptr && !gcNativeMaterial_->samples.empty()) ||
+         (bank_ != nullptr && !bank_->empty()))) ||
        (declaredEngine == akseq::config::PlaybackEngine::Spu2 && bank_ != nullptr && !bank_->empty()));
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
   const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning() &&
@@ -3260,13 +3366,18 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // leaves the PS1 SPU fallback in place, which is what "rendererBuilt = false" states.
   if (declaredEngine == akseq::config::PlaybackEngine::N64Audio &&
       (akseq::config::kN64Playback.rendererBuilt || n64EngineForcedByEnvironment())) {
-    if (n64NativeBank_ == nullptr || n64NativeBank_->samples.empty()) {
+    std::shared_ptr<const akseq::codec::n64::N64NativeBank> effectiveN64Bank = n64NativeBank_;
+    if ((effectiveN64Bank == nullptr || effectiveN64Bank->samples.empty()) &&
+        bank_ != nullptr && !bank_->empty()) {
+      effectiveN64Bank = synthesizeN64NativeBankFromAkaoBank(*bank_);
+    }
+    if (effectiveN64Bank == nullptr || effectiveN64Bank->samples.empty()) {
       sdspEngineRefusal_ = "the N64 renderer has no native material (the bank path did not build)";
       return;
     }
     akseq::play::N64RendererConfig n64Config;
     n64Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
-    n64Config.material = n64NativeBank_;
+    n64Config.material = effectiveN64Bank;
   // THE SOURCE'S POOL, not the renderer's default (docs/200 §200.9): OoT/MM say 24 notes in their audio spec, and
   // a 16-voice engine steals/mutes the difference (measured: 16 of 20 notes on a synthetic chord vs 20 of 20).
   n64Config.maxVoices = n64NotePoolSize_;
@@ -3354,7 +3465,34 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
   // the same native-engine slot as the S-DSP/N64/SPU2 renderers, so the callback, seek, tail and VU paths are the
   // ones already written against play::Renderer.
   if (declaredEngine == akseq::config::PlaybackEngine::GcDsp) {
-    if (gcNativeMaterial_ == nullptr || gcNativeMaterial_->samples.empty()) {
+    std::shared_ptr<const akseq::play::GcNativeMaterial> effectiveGcMaterial = gcNativeMaterial_;
+    const akseq::play::HubSchedule* activeGcPlan = &plan;
+    akseq::play::HubSchedule synthesizedGcPlan;
+    if ((effectiveGcMaterial == nullptr || effectiveGcMaterial->samples.empty()) &&
+        bank_ != nullptr && !bank_->empty()) {
+      effectiveGcMaterial = synthesizeGcNativeMaterialFromAkaoBank(*bank_);
+      synthesizedGcPlan = plan;
+      for (akseq::hub::HubSample& sample : synthesizedGcPlan.samples) {
+        if (sample.id.rfind("psx:smp:", 0) != 0 || sample.id.size() <= 8) continue;
+        bool allDigits = true;
+        std::size_t idx = 0;
+        for (std::size_t p = 8; p < sample.id.size(); ++p) {
+          const unsigned char ch = static_cast<unsigned char>(sample.id[p]);
+          if (ch < '0' || ch > '9') {
+            allDigits = false;
+            break;
+          }
+          idx = idx * 10 + static_cast<std::size_t>(ch - '0');
+        }
+        if (allDigits && idx < bank_->articulations.size()) {
+          sample.sampleRate = 44100u;
+          sample.rootKey = bank_->articulations[idx].unityKey;
+          sample.tuneCents = bank_->articulations[idx].fineTuneCents;
+        }
+      }
+      activeGcPlan = &synthesizedGcPlan;
+    }
+    if (effectiveGcMaterial == nullptr || effectiveGcMaterial->samples.empty()) {
       sdspEngineRefusal_ = "the GC DSP renderer has no native material (no decoded ADPCM4 sample)";
       return;
     }
@@ -3376,10 +3514,10 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     }
     gcConfig.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     gcConfig.maxVoices = 320;  // the software pool, sized to the measured peak (Zora 258); docs/195
-    gcConfig.material = gcNativeMaterial_;
+    gcConfig.material = effectiveGcMaterial;
     auto engine = std::make_unique<akseq::play::GcDspRenderer>(gcConfig);
     std::string engineError;
-    if (!engine->configureFromPlan(plan, &engineError)) {
+    if (!engine->configureFromPlan(*activeGcPlan, &engineError)) {
       sdspEngineRefusal_ = engineError;
       return;
     }

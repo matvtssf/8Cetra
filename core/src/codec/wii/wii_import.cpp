@@ -1,6 +1,7 @@
 // Akao Sequencer — Wii JAudio2 import (implementation): BRSAR asset scan, RSEQ + RBNK/RWAR -> hub.
 #include "akseq/codec/wii/wii_import.h"
 
+#include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/wad/wad.h"
 #include "akseq/codec/wii/rbnk.h"
 
@@ -897,6 +898,12 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
   result.report.push_back("projected " + std::to_string(result.noteCount) + " notes over " +
                           std::to_string(result.trackCount) + " track(s); " +
                           std::to_string(result.nativeMaterial->samples.size()) + " PCM sample(s) for the GC DSP engine");
+  if (auto baked = codec::gc::bakeHubMaterialToAkaoBank(result.score, *result.nativeMaterial); baked.ok()) {
+    result.bank = std::move(baked.value.bank);
+    result.report.push_back("baked " + std::to_string(result.bank.articulationCount()) +
+                            " articulation(s) (" + std::to_string(result.bank.samples.size()) +
+                            " PSX-ADPCM bytes) for cross-driver playback and Convert Original");
+  }
   return {.value = std::move(result)};
 }
 

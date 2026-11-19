@@ -694,6 +694,7 @@ class GcInputDriver final : public InputDriver {
       song.songName = imported.value.title;
       song.versionText = imported.value.versionText;
       song.sequence = std::move(imported.value.sequence);
+      song.bank = std::move(imported.value.bank);
       song.report = std::move(imported.value.report);
       song.bankLabel = imported.value.bankLabel;
       song.hubScore = std::move(imported.value.score);
@@ -745,6 +746,12 @@ class GcInputDriver final : public InputDriver {
       song.hubProjectionAttempted = true;
       song.report = jai.value.report;
       song.gcNativeMaterial = std::make_shared<play::GcNativeMaterial>(std::move(jai.value.material));
+      if (song.gcNativeMaterial != nullptr && !song.gcNativeMaterial->samples.empty()) {
+        if (auto baked = codec::gc::bakeHubMaterialToAkaoBank(song.hubScore, *song.gcNativeMaterial);
+            baked.ok()) {
+          song.bank = std::move(baked.value.bank);
+        }
+      }
       song.instrumentModel = sourceInstrumentModelFromHub(song.hubScore, "GC");
       return {.value = std::move(song)};
     }

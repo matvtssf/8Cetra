@@ -533,13 +533,13 @@ class InstrumentMappingDialog : public QDialog {
       // `nameForArticulation`. Defaulted, so every existing caller keeps compiling and behaving the same.
       const std::vector<std::string>& targetRowNames = {},
       // WHETHER THE "CONVERT ORIGINAL" BUTTON IS OFFERED. The target-library mapping is the general answer
-      // for EVERY output driver; Convert Original (keep the SOURCE song's own samples and let the target
-      // writer carry them) is offered exactly where the writer can carry a kept bank - the shared rule
-      // `akseq::ui::targetCarriesConvertedSourceBank` (SNES AKAO writers, ff7, ff9, ffx). ff8 (composes
-      // around ff8.psflib) and n64 (sequence-only writer) pass false, so the modal offers the mapping alone
-      // rather than a button whose answer the shell would have to refuse. Defaulted true, so every existing
-      // caller is unchanged.
-      bool offerConvertOriginal = true);
+      // for EVERY output driver except `it` (`targetCarriesConvertedSourceBank`), enabling live Convert
+      // Original across all session output targets.
+      bool offerConvertOriginal = true,
+      // REFERENCE KEY THE MODAL'S AUDITION PREVIEW DEFAULTS TO BEFORE THE ROW'S OUTPUT TRANSPOSE SPINBOX
+      // IS ADDED. Families anchored at N64 unity (39) vs MIDI middle C (60) share one pitch base so
+      // comparing input vs transposed output auditions the same sounding pitch.
+      int previewBaseKey = 60);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -562,6 +562,7 @@ class InstrumentMappingDialog : public QDialog {
   // buttons run, so "the mapping result carries the dropdown's choice" is checked on the code path a user
   // takes rather than on a second derivation that could agree with a broken widget.
   [[nodiscard]] std::map<int, int> mappingForCheck();
+  [[nodiscard]] std::map<int, int> transposeForCheck();
 
   // THE BANK THE INPUT COLUMN'S AUDITION PLAYS, for the headless check. The user's 2026-10-19 report:
   // "While it DOES show the correct imported samples in the list, when you play them they are absolutely not
@@ -638,6 +639,7 @@ class InstrumentMappingDialog : public QDialog {
   std::map<int, int> preferredPrograms_;
   // THE TRANSPOSE EACH ROW STARTS ON, by input id. Read when the row's box is built, and never written back.
   std::map<int, int> preferredTranspose_;
+  int previewBaseKey_ = 60;
   // THE PROGRAM THE INPUT COLUMN ASKS ITS BANK FOR, by input id, when that is not simply the id. See the
   // constructor's comment: this is what makes a NES mapper row audition its own 2A03 voice.
   std::map<int, int> inputPrograms_;

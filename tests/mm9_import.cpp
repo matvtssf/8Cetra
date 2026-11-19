@@ -2,6 +2,7 @@
 // the GC DSP engine. Synthetic half always runs; the fixture half is gated on AKSEQ_MM9_APP_DIR (exit 3 = SKIP).
 #include "akseq/codec/wii/wii_import.h"
 #include "akseq/play/gc_engine.h"
+#include "akseq/play/player.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/hub_schedule.h"
 
@@ -101,6 +102,34 @@ int main() {
   double energy = 0.0;
   for (std::size_t i = 0; i < left.size(); ++i) energy += std::abs(left[i]) + std::abs(right[i]);
   check(energy > 1.0, "the GC DSP engine renders the Wii song audibly");
+  check(!song.value.bank.empty() && song.value.bank.articulationCount() > 0,
+        "the Wii import bakes a non-empty PSX AkaoBank");
+  {
+    akseq::play::PlayerOptions psxOpts;
+    psxOpts.sampleRate = 44100;
+    psxOpts.bank = std::make_shared<akseq::play::AkaoBank>(song.value.bank);
+    const std::vector<std::int16_t> psxPcm = akseq::play::renderPcm(song.value.sequence, psxOpts, 3.0);
+    int peak = 0;
+    for (const std::int16_t s : psxPcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+    if (peak <= 0) {
+      std::printf("  diag mm9: arts=%zu samplesBytes=%zu pmapSize=%zu tracks=%zu frames=%zu\n",
+                  song.value.bank.articulationCount(), song.value.bank.samples.size(),
+                  song.value.bank.programMap.size(), song.value.sequence.tracks.size(),
+                  psxPcm.size() / 2);
+      for (std::size_t p = 0; p < song.value.bank.programMap.size(); ++p) {
+        std::printf("  pmap[%zu]=%d\n", p, song.value.bank.programMap[p]);
+      }
+      if (!song.value.sequence.tracks.empty()) {
+        std::printf("  track0 events=%zu first5:\n", song.value.sequence.tracks[0].events.size());
+        for (std::size_t i = 0; i < std::min<std::size_t>(5, song.value.sequence.tracks[0].events.size()); ++i) {
+          const auto& ev = song.value.sequence.tracks[0].events[i];
+          std::printf("    [%zu] op=0x%02X tick=%d dur=%d key=%d opd=%d\n",
+                      i, ev.opcode, ev.tick, ev.duration, ev.key, ev.operand);
+        }
+      }
+    }
+    check(peak > 0, "the baked MM9 AkaoBank renders non-zero PCM through play::Player");
+  }
   }  // haveMm9
 
   // THE MULTI-BANK BRSAR (docs/197 §197.12). The Wii Shop Channel BRSAR holds 5 RBNKs and 7 RWARs; the music
@@ -185,6 +214,18 @@ int main() {
                 "the GC DSP engine configures the Shop music plan");
           check(shopRenderer.plannedNotesWithSample() == 1326 && shopRenderer.plannedNotes() == 1326,
                 "every Shop music note resolves to a native sample (1326/1326)");
+          check(!shopSong.value.bank.empty() && shopSong.value.bank.articulationCount() > 0,
+                "Shop SEQ_4 bakes a non-empty PSX AkaoBank");
+          {
+            akseq::play::PlayerOptions psxOpts;
+            psxOpts.sampleRate = 44100;
+            psxOpts.bank = std::make_shared<akseq::play::AkaoBank>(shopSong.value.bank);
+            const std::vector<std::int16_t> psxPcm =
+                akseq::play::renderPcm(shopSong.value.sequence, psxOpts, 1.5);
+            int peak = 0;
+            for (const std::int16_t s : psxPcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+            check(peak > 0, "Shop SEQ_4 baked AkaoBank renders non-zero PCM through play::Player");
+          }
         }
         auto shopSfx = akseq::codec::wii::importBrsarSong(shopBrsar.value, 0);
         check(shopSfx.ok() && shopSfx.value.bankLabel.find("11 waves, 11 programs") != std::string::npos,

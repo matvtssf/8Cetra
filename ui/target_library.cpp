@@ -33,6 +33,9 @@
 #include "akseq/config/instrument_model.h"
 #include "akseq/driver/driver_repository.h"
 #include "akseq/psf/psf_file.h"
+#include "akseq/codec/gc/gc_set.h"
+#include "akseq/codec/wii/wii_import.h"
+#include "akseq/driver/registry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1029,21 +1032,159 @@ TargetLibraryChoice n64Library(const TargetLibrarySearch& search) {
   choice.rowNames = std::move(rowNames);
   choice.detail = detail;
   choice.built = true;
-  choice.offerConvertOriginal = false;
+  choice.offerConvertOriginal = true;
+  return choice;
+}
+
+// =========================================================================================================
+// GameCube / Wii (`gc`) — cached GC/Wii set or fixture folders (`gc/wiishop`, `gc/mm9`, `gc/windwaker*`,
+// `gc/twilight`), imported via the registered `gc` driver so Wii RBNK/RWAR, JAI v1, and JAS2 sets expose a
+// unified target bank for cross-driver Arrange & Convert.
+// =========================================================================================================
+TargetLibraryChoice gcLibrary(const TargetLibrarySearch& search) {
+  TargetLibraryChoice choice;
+  choice.titleKey = "driver.title.gc";
+  std::vector<fs::path> sources = cacheFiles("gc", {".gcset", ".baa", ".wad"});
+  for (const fs::path& folder :
+       gameFolders(search, {"gc/wiishop", "gc/mm9", "gc/windwakerdemo", "gc/windwaker", "gc/twilight",
+                            "wiishop", "mm9", "windwakerdemo", "windwaker", "twilight"})) {
+    if (isDirectory(folder)) sources.push_back(folder);
+  }
+  const akseq::driver::InputDriver* const gcDriver = akseq::driver::inputDriverById("gc");
+  if (gcDriver == nullptr) {
+    choice.detail = "gc target: the built-in gc input driver is not registered in this build";
+    return choice;
+  }
+  BankPtr bank;
+  std::vector<std::string> rowNames;
+  std::string detail;
+  for (const fs::path& source : sources) {
+    std::vector<std::uint8_t> setBytes;
+    if (isDirectory(source)) {
+      auto dirHasApp = [](const fs::path& dir) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+          if (!entry.is_regular_file()) continue;
+          std::string ext = entry.path().extension().string();
+          std::transform(ext.begin(), ext.end(), ext.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (ext == ".app") return true;
+        }
+        return false;
+      };
+      fs::path wiiRoot;
+      if (dirHasApp(source)) {
+        wiiRoot = source;
+      } else {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(source, ec)) {
+          if (entry.is_directory() && dirHasApp(entry.path())) {
+            wiiRoot = entry.path();
+            break;
+          }
+        }
+      }
+      if (!wiiRoot.empty()) {
+        std::string wiiError;
+        auto builtWii = akseq::codec::wii::buildWiiSetFromExtractedFolder(wiiRoot, &wiiError);
+        if (!builtWii.ok()) {
+          detail = "the Wii folder \"" + wiiRoot.string() + "\" was refused: " +
+                   (wiiError.empty() ? builtWii.error.detail : wiiError);
+          continue;
+        }
+        setBytes = std::move(builtWii.value);
+      } else {
+        std::string buildDetail;
+        auto builtSet = akseq::codec::gc::buildSetFromDirectory(source, &buildDetail);
+        if (!builtSet.ok()) {
+          detail = "the GC/Wii folder \"" + source.string() + "\" was refused: " + builtSet.error.detail;
+          continue;
+        }
+        auto serialised = akseq::codec::gc::serialiseSetImage(builtSet.value);
+        if (!serialised.ok()) {
+          detail = "the GC/Wii folder \"" + source.string() + "\" could not be packed: " +
+                   serialised.error.detail;
+          continue;
+        }
+        setBytes = std::move(serialised.value);
+      }
+    } else {
+      std::ifstream in(source, std::ios::binary);
+      setBytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      if (setBytes.empty()) continue;
+    }
+    akseq::driver::InputBytes input;
+    input.image = setBytes;
+    input.kind = akseq::driver::InputKind::SetImage;
+    input.path = source.string();
+    std::vector<int> slots;
+    if (gcDriver->hasCatalogue()) {
+      auto cat = gcDriver->list(input);
+      if (cat.ok()) {
+        for (std::size_t i = 0; i < cat.value.music.size() && slots.size() < 8; ++i) {
+          slots.push_back(cat.value.music[i].sourceIndex);
+        }
+      }
+    }
+    if (slots.empty()) slots.push_back(0);
+    std::size_t bestRows = 0;
+    for (const int slot : slots) {
+      akseq::driver::ImportOptions opts;
+      opts.sourceSlot = slot;
+      auto imported = gcDriver->read(input, opts);
+      if (!imported.ok() || imported.value.bank.articulations.empty()) {
+        if (!imported.ok() && detail.empty()) {
+          detail = "the GC/Wii source \"" + source.string() + "\": " + imported.error.detail;
+        }
+        continue;
+      }
+      const std::size_t rows = imported.value.bank.articulationCount();
+      if (bank != nullptr && rows <= bestRows) continue;
+      bestRows = rows;
+      bank = std::make_shared<const AkaoBank>(std::move(imported.value.bank));
+      rowNames = bankRowNames(*bank);
+      detail = "the GC/Wii source \"" + source.string() + "\" slot " + std::to_string(slot) + "'s bank, " +
+               std::to_string(rows) + " articulation(s)";
+    }
+    if (bank != nullptr) break;
+  }
+  if (bank == nullptr) {
+    choice.detail = "gc target: no cached GC/Wii set and no GC/Wii fixture folder beside the app, so the "
+                    "GC/Wii sound library cannot be built" +
+                    (detail.empty() ? std::string() : " (" + detail + ")");
+    return choice;
+  }
+  choice.bank = bank;
+  choice.rowNames = std::move(rowNames);
+  choice.detail = detail;
+  choice.built = true;
+  choice.offerConvertOriginal = true;
   return choice;
 }
 
 }  // namespace
 
-bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept {
-  // THE ONE RULE THE MODAL, THE SHELL'S CONVERT PATH AND THE TARGET LIBRARY SHARE. A "Convert Original"
-  // answer keeps the SOURCE song's own bank; that answer is only honest where the writer can put that bank
-  // in the FILE. ff7 splices it into the host image, ff9 embeds it as the PSF's own collection, ffx
-  // transcodes it into the WD bank, and the SNES AKAO writers transcode the used samples to BRR into their
-  // .spc snapshot. ff8 composes around the user's ff8.psflib (docs/180) and the n64 writer emits a sequence
-  // and never reads a bank, so neither can carry it - the arrangement is their honest answer.
+int driverReferenceKey(std::string_view driverId) noexcept {
+  return driverId == "n64" ? 39 : 60;
+}
+
+int defaultCrossDriverTranspose(std::string_view sourceDriverId,
+                                std::string_view targetDriverId) noexcept {
+  return driverReferenceKey(targetDriverId) - driverReferenceKey(sourceDriverId);
+}
+
+bool targetWriterEmbedsConvertedBank(std::string_view targetDriverId) noexcept {
   if (targetDriverId == "ff7" || targetDriverId == "ff9" || targetDriverId == "ffx") return true;
   return akseq::config::isSnesWriterDriverId(targetDriverId);
+}
+
+bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept {
+  // EVERY REGISTERED OUTPUT DRIVER EXCEPT `it` (tracker export) SUPPORTS "CONVERT ORIGINAL" IN THE SESSION:
+  // `targetWriterEmbedsConvertedBank` tracks which drivers also serialize the kept source bank into their
+  // exported container, while `ff8`, `n64`, and `gc` still play/audition the converted source bank live in
+  // 8Cetra through the session bank.
+  if (targetDriverId == "it") return false;
+  return akseq::config::driverById(targetDriverId) != nullptr;
 }
 
 TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
@@ -1091,6 +1232,7 @@ TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
   else if (id == "lufia1") choice = lufiaLibrary(id, search, {"Lufia1SNES"});
   else if (id == "lufia2") choice = lufiaLibrary(id, search, {"Lufia2SNES"});
   else if (id == "n64") choice = n64Library(search);
+  else if (id == "gc") choice = gcLibrary(search);
   else {
     choice.detail = "the target '" + id + "' is a registered writer without a target-library route; this "
                     "is a programming error in the resolver's dispatch, not a missing file";

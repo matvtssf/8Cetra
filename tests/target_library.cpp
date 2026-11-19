@@ -198,32 +198,82 @@ int main() {
     check(choice.built, "n64 target builds from the set/ROM fixture");
     if (choice.built) check(anyNonEmptyName(choice.rowNames), "n64: the import's instrument rows are named");
   }
+  {
+    const auto choice = akseq::ui::resolveTargetLibrary("gc", search);
+    check(choice.titleKey == "driver.title.gc", "gc target carries the driver.title.gc key");
+    check(choice.offerConvertOriginal, "gc target offers Convert Original");
+    const bool hasGcFixture =
+        std::filesystem::exists("gc/wiishop") || std::filesystem::exists("gc/mm9") ||
+        std::filesystem::exists("gc/windwakerdemo") || std::filesystem::exists("gc/windwaker");
+    if (hasGcFixture) {
+      check(choice.built && choice.bank != nullptr && !choice.bank->empty(),
+            "gc target builds a non-empty bank from local GC/Wii fixtures");
+    }
+  }
 
-  // ---- [5] THE CONVERT-ORIGINAL RULE ---------------------------------------------------------------
+  // ---- [5] REFERENCE KEY & CROSS-DRIVER TRANSPOSE -------------------------------------------------
+  {
+    check(akseq::ui::driverReferenceKey("n64") == 39, "N64 driver reference key is 39");
+    check(akseq::ui::driverReferenceKey("ff7") == 60, "FF7 driver reference key is 60");
+    check(akseq::ui::driverReferenceKey("gc") == 60, "GC driver reference key is 60");
+    check(akseq::ui::defaultCrossDriverTranspose("n64", "ff7") == 21,
+          "default transpose n64 -> ff7 is +21 semitones");
+    check(akseq::ui::defaultCrossDriverTranspose("ff7", "n64") == -21,
+          "default transpose ff7 -> n64 is -21 semitones");
+    check(akseq::ui::defaultCrossDriverTranspose("ff4", "n64") == -21,
+          "default transpose ff4 -> n64 is -21 semitones");
+    check(akseq::ui::defaultCrossDriverTranspose("ff4", "ff7") == 0,
+          "default transpose ff4 -> ff7 is 0 semitones");
+  }
+
+  // ---- [6] THE CONVERT-ORIGINAL RULE ---------------------------------------------------------------
   //
-  // The user's 2026-11-13 report: "for games that support certain drivers but don't have a target output
-  // driver only allow for 'arrangements' in the mapping modal and doesn't have the 'Convert' button so
-  // xenogear songs when loaded have FF9 samples". The modal's Convert Original is offered exactly where the
-  // target writer CAN CARRY A KEPT source bank; this pins that answer for the WHOLE registry, so a new
-  // writer can neither silently default to arrange-only nor offer a button the shell would have to refuse.
+  // Session-level Convert Original keeps the SOURCE samples inside the live session bank for every target
+  // driver except `it`, while `targetWriterEmbedsConvertedBank` distinguishes the writers that embed that
+  // bank directly into exported files.
   {
     const auto expectCarries = [](const std::string& id, bool expected) {
       check(akseq::ui::targetCarriesConvertedSourceBank(id) == expected,
             "the Convert Original predicate says " + std::string(expected ? "yes" : "no") + " for '" + id +
                 "'");
     };
-    expectCarries("ff7", true);   // the kept bank is spliced into the host image
-    expectCarries("ff9", true);   // the kept bank becomes the PSF's own collection
-    expectCarries("ffx", true);   // the kept bank is transcoded into the WD bank
-    expectCarries("ff4", true);   // the SNES AKAO writers transcode the used samples to BRR
+    const auto expectEmbeds = [](const std::string& id, bool expected) {
+      check(akseq::ui::targetWriterEmbedsConvertedBank(id) == expected,
+            "the writer-embeds predicate says " + std::string(expected ? "yes" : "no") + " for '" + id +
+                "'");
+    };
+    expectCarries("ff7", true);
+    expectCarries("ff9", true);
+    expectCarries("ffx", true);
+    expectCarries("ff4", true);
     expectCarries("ff5", true);
     expectCarries("ff6", true);
     expectCarries("ct", true);
-    expectCarries("ff8", false);  // composes around ff8.psflib and cannot carry a foreign bank (docs/180)
-    expectCarries("n64", false);  // a sequence-only writer that never reads a bank
-    expectCarries("it", false);   // the user's exception: no game library at all
+    expectCarries("ff8", true);
+    expectCarries("n64", true);
+    expectCarries("lufia1", true);
+    expectCarries("lufia2", true);
+    expectCarries("gc", true);
+    expectCarries("it", false);
+
+    expectEmbeds("ff7", true);
+    expectEmbeds("ff9", true);
+    expectEmbeds("ffx", true);
+    expectEmbeds("ff4", true);
+    expectEmbeds("ff5", true);
+    expectEmbeds("ff6", true);
+    expectEmbeds("ct", true);
+    expectEmbeds("ff8", false);
+    expectEmbeds("n64", false);
+    expectEmbeds("lufia1", true);
+    expectEmbeds("lufia2", true);
+    expectEmbeds("gc", false);
+    expectEmbeds("it", false);
+
     std::size_t offered = 0;
     std::size_t notOffered = 0;
+    std::size_t embedded = 0;
+    std::size_t notEmbedded = 0;
     for (const akseq::driver::OutputDriver* driver : akseq::driver::outputDrivers()) {
       if (driver == nullptr) continue;
       const std::string id(driver->id());
@@ -235,19 +285,21 @@ int main() {
       } else {
         ++notOffered;
       }
+      if (akseq::ui::targetWriterEmbedsConvertedBank(id)) {
+        ++embedded;
+      } else {
+        ++notEmbedded;
+      }
     }
-    // The registry has 19 writers today. FOURTEEN can carry a kept bank: the three PlayStation writers
-    // (ff7 splice, ff9 collection, ffx WD) plus the eleven SNES writers whose catalogue rows declare a real
-    // SPC snapshot output (ff4/5/6, ct, rd, actraiser, actraiser2, smw, sd2, sd3, smrpg). FIVE cannot, and
-    // the list is the point: ff8 composes around ff8.psflib, n64 is sequence-only, `it` is the user's
-    // exception, and lufia1/lufia2 are PENDING writer stubs whose catalogue rows correctly leave
-    // `writesSpcSnapshot` false until they emit real bytes (docs/185 G-1) - so they must not promise a
-    // conversion either. A count change means a writer was added or a flag moved; re-read this check then.
-    check(offered + notOffered == 19, "the registry enumerated nineteen writers (got " +
+    check(offered + notOffered == 20, "the registry enumerated twenty writers (got " +
                                          std::to_string(offered + notOffered) + ")");
-    check(offered == 14, "fourteen writers offer Convert Original (got " + std::to_string(offered) + ")");
-    check(notOffered == 5, "five writers refuse it by rule: ff8, n64, it, lufia1, lufia2 (got " +
+    check(offered == 19, "nineteen writers offer session Convert Original (got " + std::to_string(offered) + ")");
+    check(notOffered == 1, "one writer refuses Convert Original by rule: it (got " +
                                std::to_string(notOffered) + ")");
+    check(embedded == 16, "sixteen writers embed a kept bank into exported files (got " +
+                              std::to_string(embedded) + ")");
+    check(notEmbedded == 4, "four writers bind external/resident libraries, GC archive, or module export: "
+                            "ff8, n64, gc, it (got " + std::to_string(notEmbedded) + ")");
   }
 
   std::printf("target_library: %d passed, %d failed\n", gChecks, gFailures);

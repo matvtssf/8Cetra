@@ -20,11 +20,15 @@
 #pragma once
 
 #include "akseq/codec/gc/gc_audio_archive.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/gc_material.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,5 +84,13 @@ struct GcInstrumentRequest {
     const GcAudioArchive& archive, const std::vector<GcInstrumentRequest>& requests,
     const GcWaveArchiveLoader& loadArchive, const GcPsxBakeOptions& options = {});
 
+// Bake any hub-native PCM song (Wii BRSAR/RBNK or JAI v1) into a portable `play::AkaoBank` so the session,
+// mapping modal, Convert Original, and PSX/SNES/N64 targets share one source sample bank instead of failing
+// with "missing sample bank". `programAdsrFields` optionally supplies custom 8-byte AKAO ADSR fields by
+// program id (otherwise uses the documented transparent full-sustain envelope).
+[[nodiscard]] Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
+    const hub::HubScore& score, const play::GcNativeMaterial& material,
+    const std::map<int, std::array<std::uint8_t, 8>>& programAdsrFields = {},
+    const GcPsxBakeOptions& options = {});
 
 }  // namespace akseq::codec::gc

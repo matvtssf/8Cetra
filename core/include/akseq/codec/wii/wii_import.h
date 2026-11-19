@@ -20,6 +20,7 @@
 #include "akseq/codec/wii/rseq.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/play/gc_material.h"
 
 #include <cstdint>
@@ -43,6 +44,7 @@ struct WiiSequenceInfo {
 struct WiiImportResult {
   hub::HubScore score;  // AUTHORITATIVE for playback
   codec::akao::Sequence sequence;  // display-only canonical model (notes + A1 + E8)
+  play::AkaoBank bank;  // PSX-ADPCM conversion bank for Convert Original & cross-driver Arrange
   std::shared_ptr<const play::GcNativeMaterial> nativeMaterial;  // decoded PCM for the GC DSP engine
   std::vector<std::string> report;
   // Per-note velocity (the RSEQ velocity byte), keyed by the display note's byte offset.

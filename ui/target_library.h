@@ -88,17 +88,31 @@ struct TargetLibrarySearch {
   std::filesystem::path songFolder;
 };
 
-// THE SHARED "CAN THIS WRITER CARRY A KEPT SOURCE BANK?" RULE. True for the writers whose export puts the
-// session bank into the file (ff7 host-image splice, ff9 embedded collection, ffx WD bank) and for the SNES
-// AKAO writers (used samples transcoded to BRR into the .spc snapshot). False for ff8 (composes around the
-// user's ff8.psflib, docs/180) and n64 (a sequence-only writer). The mapping modal shows "Convert Original"
-// only when this is true, and the shell's convert path uses it as its gate, so a button can never promise a
-// conversion the writer cannot carry.
+// THE SHARED "CAN THIS TARGET RUN A KEPT SOURCE BANK IN THIS SESSION?" RULE. True for every registered
+// output driver except `it` (tracker export). File writers that cannot embed a custom bank (ff8, n64, gc)
+// still run Convert Original cleanly inside the live session bank (so the user can audition or convert any
+// source on that target's playback engine), while `targetWriterEmbedsConvertedBank` distinguishes which
+// drivers actually serialize that converted source bank into an exported game file.
 [[nodiscard]] bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept;
+
+// True when the target's file writer serializes the converted source bank into its exported file (ff7
+// host-image splice, ff9 embedded collection, ffx WD bank, and SNES BRR snapshots). False for ff8, n64,
+// and gc, whose on-disk sequence writers bind to external/resident libraries while still supporting live
+// in-session source-bank conversion.
+[[nodiscard]] bool targetWriterEmbedsConvertedBank(std::string_view targetDriverId) noexcept;
+
+// Reference unity key used by each driver's default pitch table (N64 uses 39, every other driver uses MIDI
+// middle C = 60).
+[[nodiscard]] int driverReferenceKey(std::string_view driverId) noexcept;
+
+// Signed semitone shift needed to align sequences imported from `sourceDriverId` onto `targetDriverId`'s
+// default pitch reference (e.g. n64 -> ff7 yields +21, ff7 -> n64 yields -21).
+[[nodiscard]] int defaultCrossDriverTranspose(std::string_view sourceDriverId,
+                                              std::string_view targetDriverId) noexcept;
 
 // Resolve the target driver's own sound library. `targetDriverId` is a registered output driver id
 // (ff7, ff8, ff9, ff4, ff5, ff6, ct, rd, ffx, actraiser, actraiser2, smw, sd2, sd3, smrpg, lufia1,
-// lufia2, n64); `it` is refused by name. An unknown id is refused by name too, never answered with FF7.
+// lufia2, n64, gc); `it` is refused by name. An unknown id is refused by name too, never answered with FF7.
 [[nodiscard]] TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
                                                        const TargetLibrarySearch& search);
 

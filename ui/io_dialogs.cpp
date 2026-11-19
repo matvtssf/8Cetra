@@ -235,10 +235,7 @@ class TransposeSpinBox : public QSpinBox {
   }
 };
 
-// THE KEY A PREVIEW AUDITIONS ON, and the empty image the INPUT column passes. A preview is a single note
-// about one sample, not a phrase: middle C is the key a person expects to hear when they ask "what does this
-// one sound like", and it resolves on every bank these dialogs are given.
-constexpr int kPreviewKey = 60;
+// THE EMPTY IMAGE THE INPUT COLUMN PASSES.
 const std::vector<std::uint8_t> kNoImage{};
 
 // THE WIDEST VALUE THE BOX CAN SHOW, so the column is measured from the font rather than guessed. "-48" is
@@ -1296,9 +1293,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::string& targetDriverTitle,
     int consolidateBudget,
     const std::vector<std::string>& targetRowNames,
-    bool offerConvertOriginal)
+    bool offerConvertOriginal,
+    int previewBaseKey)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
-      noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
+      noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose),
+      previewBaseKey_(std::max(0, std::min(127, previewBaseKey))), inputPrograms_(inputPrograms),
       reverbChoice_(reverbChoice), targetBankOutput_(targetBankOutput),
       targetDriverTitle_(targetDriverTitle), targetRowNames_(targetRowNames),
       offerConvertOriginal_(offerConvertOriginal), consolidateBudget_(consolidateBudget) {
@@ -2067,6 +2066,11 @@ std::map<int, int> InstrumentMappingDialog::mappingForCheck() {
   return result_.mapping;
 }
 
+std::map<int, int> InstrumentMappingDialog::transposeForCheck() {
+  collectResult();
+  return result_.transpose;
+}
+
 // =====================================================================================================
 // "IMPORT FROM INPUT" AND THE TARGET-BANK LISTING (the user's 2026-10-18 report)
 // =====================================================================================================
@@ -2307,7 +2311,7 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
 
   // THE ROW'S TRANSPOSE APPLIES TO THE OUTPUT ONLY, which is the contract in the header: the source is not
   // retuned, so the input button keeps the pitch the input driver plays it at.
-  int key = kPreviewKey;
+  int key = previewBaseKey_;
   // ...AND SO DO THE REVERB AND THE NOISE FLAG, for the same reason: the OUTPUT column is auditioning what the
   // IMPORT will sound like, and the import now carries both. The user: *"can you make the reverb apply to the
   // output preview sounds?"* and *"we also need to make the noise play when the preview plays if their noise
@@ -2317,7 +2321,9 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   bool previewNoise = false;
   if (output) {
     const auto box = transpose_.find(snesId);
-    if (box != transpose_.end() && box->second != nullptr) key += box->second->value();
+    if (box != transpose_.end() && box->second != nullptr) {
+      key = std::max(0, std::min(127, key + box->second->value()));
+    }
     lastOutputProgram_ = program;
     lastOutputKey_ = key;
     if (reverbBox_ != nullptr) previewReverb = reverbBox_->currentData().toInt();

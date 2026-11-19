@@ -8566,6 +8566,7 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   songPath_ = path;
   songDisplayTitle_ = project.sourceName;
   projectPath_ = path;
+  clearUnarrangedBase();
   // HUB0 IS AUTHORITATIVE ON LOAD (docs/189 item E): when the project carries it, the session's hub document IS the
   // stored score - not a re-projection that would silently replace what the project says. The signature is pinned to the
   // loaded document so the first refresh does not overwrite it; the NEXT edit bumps the revision and the carrier
@@ -13699,17 +13700,37 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
     // same reload `onDriverChange` performs.
     playback_.setPlaybackTarget(currentDriverId_, driverId_);
     if (hasSong()) {
-      const auto keepBank = playback_.bankWasOverridden()
-                                ? playback_.sharedBank()
-                                : std::shared_ptr<const akseq::play::AkaoBank>();
+      std::shared_ptr<const akseq::play::AkaoBank> keepBank =
+          playback_.bankWasOverridden() ? playback_.sharedBank() : nullptr;
+      if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+        keepBank = loadedSourceBank_;
+      }
+      auto hubSampleIdsCompatible = [](const akseq::hub::HubScore& score, std::string_view targetId) {
+        if (targetId == "gc") return true;
+        for (const auto& sample : score.samples) {
+          if (sample.id.rfind("psx:smp:", 0) != 0) return false;
+        }
+        return true;
+      };
       if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
-          !sessionHubScore_.tracks.empty()) {
+          !sessionHubScore_.tracks.empty() && !targetBankMapApplied_ &&
+          hubSampleIdsCompatible(sessionHubScore_, currentDriverId_)) {
         playback_.setHubOverrideForNextLoad(sessionHubScore_);
       }
+      const auto keepN64Native =
+          (currentDriverId_ == "n64" && driverId_ == "n64" && !targetBankMapApplied_ && !sourceConvertActive_)
+              ? playback_.n64NativeBank()
+              : nullptr;
+      const auto keepGcNative =
+          (currentDriverId_ == "gc" && driverId_ == "gc" && !targetBankMapApplied_ && !sourceConvertActive_)
+              ? playback_.gcNativeMaterial()
+              : nullptr;
       std::string ignored;
-      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
-                     playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
-                     playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
+      if (playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                         playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), keepN64Native,
+                         keepGcNative, playback_.n64NotePoolSize())) {
+        clearAudioAlert();
+      }
       if (instruments_ != nullptr) applyInstrumentPaneModel();
       applyMixer();
       applyMuteSolo();
@@ -13782,20 +13803,40 @@ void MainWindow::onDriverChange(const QString& driverId) {
     // Change and an automatic target cannot disagree about what the session is playing.
     playback_.setPlaybackTarget(currentDriverId_, driverId_);
     if (hasSong()) {
-      const auto keepBank = playback_.bankWasOverridden()
-                                ? playback_.sharedBank()
-                                : std::shared_ptr<const akseq::play::AkaoBank>();
+      std::shared_ptr<const akseq::play::AkaoBank> keepBank =
+          playback_.bankWasOverridden() ? playback_.sharedBank() : nullptr;
+      if (keepBank == nullptr && loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) {
+        keepBank = loadedSourceBank_;
+      }
+      auto hubSampleIdsCompatible = [](const akseq::hub::HubScore& score, std::string_view targetId) {
+        if (targetId == "gc") return true;
+        for (const auto& sample : score.samples) {
+          if (sample.id.rfind("psx:smp:", 0) != 0) return false;
+        }
+        return true;
+      };
       if (sessionHubAttempted_ && (sessionHubDivergent_ || playback_.gcNativeMaterial() != nullptr) &&
-          !sessionHubScore_.tracks.empty()) {
+          !sessionHubScore_.tracks.empty() && !targetBankMapApplied_ &&
+          hubSampleIdsCompatible(sessionHubScore_, currentDriverId_)) {
         playback_.setHubOverrideForNextLoad(sessionHubScore_);
       }
+      const auto keepN64Native =
+          (currentDriverId_ == "n64" && driverId_ == "n64" && !targetBankMapApplied_ && !sourceConvertActive_)
+              ? playback_.n64NativeBank()
+              : nullptr;
+      const auto keepGcNative =
+          (currentDriverId_ == "gc" && driverId_ == "gc" && !targetBankMapApplied_ && !sourceConvertActive_)
+              ? playback_.gcNativeMaterial()
+              : nullptr;
       std::string ignored;
       // NOT a model edit: a driver change re-plays the song under a different music system, and the outgoing
       // performance's voices belong to the previous system's bank/voice layout. `carrySoundingState` stays false
       // and `Playback` crossfades the new performance in instead of inheriting the old one.
-      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
-                     playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), playback_.n64NativeBank(),
-                     playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
+      if (playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                         playback_.n64ReverbSystem(), playback_.n64ReverbPreset(), keepN64Native,
+                         keepGcNative, playback_.n64NotePoolSize())) {
+        clearAudioAlert();
+      }
       // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE. `InstrumentPanel` holds a
       // raw `AkaoBank*`; the load above replaces the Player, and when nothing else owns the previous bank it
       // is freed with it. `rebuildInstrumentModelFromTargetManifest` below reads that pointer, which ASan
@@ -23388,7 +23429,12 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   // no sample bank" while the very same bank was already installed in the Playback and being spliced by the
   // export. Measured 2026-11-17 on TP shop04 with `--convert-original` (2026-11-17, the user's "I converted
   // instead of arranged and it STILL isn't bringing the soundbank").
-  if (builtBank) loadedSourceBank_ = bank;
+  if (builtBank) {
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
   const std::string bankLabel = imported.bankLabel;
   velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
   if (!imported.velocities.empty()) *velocities_ = std::move(imported.velocities);
@@ -23606,6 +23652,12 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
       std::move(imported.instrumentModel));
   playback_.setNoteVelocities(velocities_);
+  if (builtBank && bank != nullptr && !bank->empty()) {
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
   // A DEGRADED, NAMED BANK STILL OPENS (playback.h's `allowPreviewBankWhenNoBank`): a Zelda64 set whose
   // soundfont transcode refuses still imports a complete canonical model, so the session must accept it as a
   // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
@@ -24914,20 +24966,18 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   std::string bankLabel;
   if (replaceSnesBank_) {
-    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image, so
-    // the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
-    // refused by name rather than falling back to some other game's bank, which would play wrong samples and
-    // look exactly like success. THE BANK IS THE ONE BUILT BEFORE THE MODAL (named, and for an unknown game
-    // built from the snapshot's own directory), so the audition and the playback cannot be different banks.
     bankOverride = bankChoice.bank;
     snesBankDetail_ = bankChoice.detail;
     if (bankOverride == nullptr) {
-      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
-      // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
-      // than playing silence as though the replacement had worked.
       if (snesBankDetail_.empty()) snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
     }
   }
+  if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+    loadedSourceBank_ = bankChoice.bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
 
   akseq::codec::snes::Ff5ConvertOptions opts{};
   opts.songSampleIds = song.sampleIds;
@@ -25155,7 +25205,11 @@ bool MainWindow::openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, co
   if (bank != nullptr && !bank->empty()) {
     bankLabel = "FF4 sample bank (" + std::to_string(bank->articulationCount()) + " articulation" +
                 (bank->articulationCount() == 1 ? "" : "s") + ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -25309,7 +25363,11 @@ bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error,
     bankLabel = "Suzuki sample bank (" + std::to_string(bank->articulationCount()) +
                 " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
                 ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -25429,7 +25487,11 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
     bankLabel = "Lufia sample bank (" + std::to_string(bank->articulationCount()) +
                 " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
                 ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -25579,7 +25641,11 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   if (bank != nullptr && !bank->empty()) {
     bankLabel = "N-SPC sample bank (" + std::to_string(bank->articulationCount()) +
                 " articulation" + (bank->articulationCount() == 1 ? "" : "s") + ", from this snapshot)";
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -25732,7 +25798,11 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
     const long long articulations = static_cast<long long>(bank->articulationCount());
     bankLabel = akseq::loc::trPlural(slotKeyed ? "bank.name.gameSlotKeyed" : "bank.name.gameAuto",
                                      articulations, {{"count", std::to_string(articulations)}});
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -26110,6 +26180,12 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // built. `nesBankForDecodedSong` owns that, so a song and an effect from the same source cannot sound
   // different for the same reason.
   std::shared_ptr<const akseq::play::AkaoBank> bank = nesBankForDecodedSong(nesVoiceSpecs, song);
+  if (bank != nullptr && !bank->empty()) {
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
 
   // THE FF7 IMAGE STILL HAS TO EXIST. The NES bank replaces the SAMPLES, not the session: the
   // player and the panes read the FF7 image for everything else, and `openSnesSong` makes the same
@@ -26274,6 +26350,12 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
 
   const std::shared_ptr<const akseq::play::AkaoBank> bank =
       nesBankForDecodedSong(nesVoiceSpecs, sfx);
+  if (bank != nullptr && !bank->empty()) {
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string playError;
@@ -27100,6 +27182,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
         snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
       }
     }
+    if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+      loadedSourceBank_ = bankChoice.bank;
+    } else {
+      loadedSourceBank_.reset();
+    }
+    clearUnarrangedBase();
     // THE LABEL NAMES WHAT IS ACTUALLY PLAYING. "FF6 sample bank" is right for FF6's cartridge; a foreign
     // image's own records are a different thing and say so, because a wrong name on the transport is the
     // defect the FF5 label was added to fix. Chrono Trigger's recorded slot bank is a THIRD thing again: its
@@ -27453,6 +27541,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
       snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
     }
   }
+  if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+    loadedSourceBank_ = bankChoice.bank;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
   // THE FF4 BANK NAMES ITSELF, the same way the FF5 path does. Without this the transport reports a generic
   // "replaced sample bank" for a Super Famicom import that has a perfectly specific name, which is the same
   // defect the FF5 label fixed in the opposite direction -- and both were found by reading the transport
@@ -27674,6 +27768,12 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
       snesBankDetail_ = "no game bank built; playing through the FF7 bank";
     }
   }
+  if (bankOverride != nullptr && !bankOverride->empty()) {
+    loadedSourceBank_ = bankOverride;
+  } else {
+    loadedSourceBank_.reset();
+  }
+  clearUnarrangedBase();
 
   // THE "[Active]" MARKER IS THE ROW THE USER SEES, not the family's effect index: FF4's first row
   // carries index 1, so the raw index would mark the SECOND row while the first is the loaded one.
@@ -29231,11 +29331,16 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
   // call passes more than the modal's first eight parameters.
   const std::map<int, int> noPreferredPrograms;
   const std::set<int> noNoiseRows;
-  const std::map<int, int> noPreferredTranspose;
+  std::map<int, int> preferredTranspose;
+  const int defaultSemi = akseq::ui::defaultCrossDriverTranspose(driverId_, currentDriverId_);
+  if (defaultSemi != 0) {
+    for (const int row : rows) preferredTranspose[row] = defaultSemi;
+  }
+  const int previewBaseKey = akseq::ui::driverReferenceKey(driverId_);
   const std::map<int, int> noInputPrograms;
   return std::make_unique<akseq::ui::InstrumentMappingDialog>(
       theme_, rows, names, gmPatches, targetModel, this, kinds, preview, noPreferredPrograms, noNoiseRows,
-      noPreferredTranspose, noInputPrograms,
+      preferredTranspose, noInputPrograms,
       /*reverbChoice=*/-1,
       /*offerMergeTracks=*/false,
       /*mergeTracksDefault=*/true,
@@ -29243,7 +29348,66 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       /*targetDriverTitle=*/choice.titleKey,
       /*consolidateBudget=*/consolidateBudget,
       /*targetRowNames=*/choice.rowNames,
-      /*offerConvertOriginal=*/choice.offerConvertOriginal);
+      /*offerConvertOriginal=*/choice.offerConvertOriginal,
+      /*previewBaseKey=*/previewBaseKey);
+}
+
+void MainWindow::clearUnarrangedBase() noexcept {
+  hasUnarrangedBase_ = false;
+  unarrangedBaseSeq_ = {};
+  unarrangedBaseHubScore_ = {};
+  unarrangedBaseHubAttempted_ = false;
+  unarrangedBaseHubDivergent_ = false;
+}
+
+void MainWindow::captureOrRestoreUnarrangedBase() {
+  if (!hasUnarrangedBase_) {
+    unarrangedBaseSeq_ = seq_;
+    unarrangedBaseHubScore_ = sessionHubScore_;
+    unarrangedBaseHubAttempted_ = sessionHubAttempted_;
+    unarrangedBaseHubDivergent_ = sessionHubDivergent_;
+    hasUnarrangedBase_ = true;
+  } else {
+    seq_ = unarrangedBaseSeq_;
+    sessionHubScore_ = unarrangedBaseHubScore_;
+    sessionHubAttempted_ = unarrangedBaseHubAttempted_;
+    sessionHubDivergent_ = unarrangedBaseHubDivergent_;
+  }
+}
+
+std::size_t MainWindow::applyProgramTransposeToSequence(
+    akseq::codec::akao::Sequence& seq, const std::map<int, int>& transpose,
+    const akseq::codec::akao::Sequence* bridgedSeq) {
+  std::size_t shiftedNotes = 0;
+  for (std::size_t trackIdx = 0; trackIdx < seq.tracks.size(); ++trackIdx) {
+    auto& track = seq.tracks[trackIdx];
+    int bridgedDefaultProgram = -1;
+    if (bridgedSeq != nullptr && trackIdx < bridgedSeq->tracks.size()) {
+      for (const auto& bEv : bridgedSeq->tracks[trackIdx].events) {
+        if (bEv.opcode == 0xA1 && bEv.operandBytes >= 1) {
+          bridgedDefaultProgram = static_cast<int>(bEv.raw[0]);
+          break;
+        }
+      }
+    }
+    int currentProgram = -1;
+    for (auto& event : track.events) {
+      if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+        currentProgram = static_cast<int>(event.raw[0]);
+        continue;
+      }
+      if (event.category != akseq::codec::akao::Category::Note || event.key < 0) continue;
+      const int effProg =
+          currentProgram >= 0 ? currentProgram : (bridgedDefaultProgram >= 0 ? bridgedDefaultProgram : 0);
+      const auto found = transpose.find(effProg);
+      if (found == transpose.end() || found->second == 0) continue;
+      const int shifted = std::clamp(event.key + found->second, 0, 127);
+      if (shifted != event.key) ++shiftedNotes;
+      event.key = shifted;
+      if (event.opcode == 0x80) event.operand = shifted;
+    }
+  }
+  return shiftedNotes;
 }
 
 bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput,
@@ -29290,11 +29454,10 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   if (convertOriginalAnswer) {
     if (!akseq::ui::targetCarriesConvertedSourceBank(target)) {
       targetBankMappingSummary_ =
-          "Convert Original is not offered for the '" + target +
-          "' output driver: its writer cannot carry a kept source bank (ff8 composes around ff8.psflib; "
-          "n64 writes the sequence only), so the arrangement is its answer";
+          "Convert Original is not offered for the '" + target + "' output driver";
       return false;
     }
+    captureOrRestoreUnarrangedBase();
     // The headless seam stands in for the accept button; a script cannot tick the consolidation checkbox, so
     // the check says what the answer would have been through this member (0 = leave the track list alone).
     if (snesConsolidateBudgetForCheck_ > 0) {
@@ -29302,7 +29465,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     }
     targetBankMappingSummary_ =
         "Convert Original answered (check seam): the source samples are kept; no target-bank mapping is used";
-    return convertLoadedSongToTarget(reason);
+    return convertLoadedSongToTarget(reason, /*preservePreAppliedEdits=*/true);
   }
   const akseq::ui::TargetLibraryChoice choice = targetBankForMapping(target);
   targetBankFallbackDetail_ = choice.detail;
@@ -29325,11 +29488,15 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   targetBankModalOffered_ = true;
   // A HEADLESS mapping accept takes its consolidation budget from the check seam for the same reason the
   // Convert Original branch does: the checkbox is a user gesture.
-  if (suppressModals_ && snesConsolidateBudgetForCheck_ > 0) {
-    applyTrackConsolidation(snesConsolidateBudgetForCheck_, reason);
+  if (suppressModals_) {
+    captureOrRestoreUnarrangedBase();
+    if (snesConsolidateBudgetForCheck_ > 0) {
+      applyTrackConsolidation(snesConsolidateBudgetForCheck_, reason);
+    }
   }
 
   std::map<int, int> mapping;
+  std::map<int, int> transpose;
   std::shared_ptr<const akseq::play::AkaoBank> resultBank;
   if (suppressModals_) {
     // HEADLESS: run the modal's OWN suggestion pass and one "Import from input" on the first row, then take
@@ -29341,6 +29508,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
       targetBankImportLines_ = dialog->importFromInputForCheck(rows.front());
     }
     mapping = dialog->mappingForCheck();
+    transpose = dialog->transposeForCheck();
     resultBank = dialog->result().targetBank;
     // A CHECK RUN MUST STILL PROVE THE PIPELINE when no row got a suggestion and "Import from input" could
     // not add one (the ff7 target's bank is read from an image, so its sample sections are at fixed SPU
@@ -29366,6 +29534,7 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
       return false;
     }
     const akseq::ui::InstrumentMappingResult answer = dialog->result();
+    captureOrRestoreUnarrangedBase();
     // CONSOLIDATION IS APPLIED BEFORE ANY BANK IS BUILT OR THE PLAYER RELOADED, so the conversion the buttons
     // ask for and the track list the user chose are the same model (the user's "consolidate any tracks it
     // can to 8 tracks then truncate the rest"). It applies to BOTH buttons: the option is about the target's
@@ -29382,22 +29551,24 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     if (answer.replaceSoundbank) {
       if (!choice.offerConvertOriginal) {
         targetBankMappingSummary_ =
-            "Convert Original is not offered for the '" + target +
-            "' output driver: its writer cannot carry a kept source bank (ff8 composes around ff8.psflib; "
-            "n64 writes the sequence only), so the arrangement is its answer";
+            "Convert Original is not offered for the '" + target + "' output driver";
         return false;
       }
       targetBankMappingSummary_ =
           "Convert Original accepted: the source samples are kept and baked for the target (no target-bank "
           "mapping)";
-      return convertLoadedSongToTarget(reason);
+      return convertLoadedSongToTarget(reason, /*preservePreAppliedEdits=*/true);
     }
     mapping = answer.mapping;
+    transpose = answer.transpose;
     resultBank = answer.targetBank;
   }
   if (resultBank == nullptr) {
     targetBankMappingSummary_ = "FAIL: the mapping modal returned no target bank";
     return false;
+  }
+  for (const auto& [prog, semi] : arrangeTransposeOverrideForCheck_) {
+    transpose[prog] = semi;
   }
 
   // THE PLAYBACK BANK: a copy of the answered bank whose program map points each mapped source program at
@@ -29419,6 +29590,16 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
         "FAIL: the modal's answer mapped no row, so nothing would play through the target's samples";
     return false;
   }
+  const std::size_t notesTransposed =
+      applyProgramTransposeToSequence(seq_, transpose, playback_.playbackSequence());
+  // Clear stale source native/S-DSP material and divergent hub carriers so the arranged target bank and
+  // transposed sequence actually sound on the active target engine.
+  playback_.clearSdspMaterial();
+  sessionHubScore_ = {};
+  sessionHubAttempted_ = false;
+  sessionHubDivergent_ = false;
+  sourceConvertActive_ = false;
+  convertedSourceBank_.reset();
   targetBankPlaybackOverride_ = playbackBank;
   std::string loadError;
   if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
@@ -29432,6 +29613,8 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     targetBankMappingSummary_ = "FAIL: the Player refused the mapped bank: " + loadError;
     return false;
   }
+  clearAudioAlert();
+  if (notesTransposed > 0) undo_.reset(seq_);
   if (qEnvironmentVariableIsSet("AKSEQ_MATRIX_TRACE")) {
     std::fprintf(stderr, "mapping trace: player loaded for %s\n", target.c_str());
     std::fflush(stderr);
@@ -29443,12 +29626,12 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   applyMixer();
   applyMuteSolo();
   targetBankMapApplied_ = true;
-  char summary[640];
+  char summary[704];
   std::snprintf(summary, sizeof(summary),
-                "applied (%s): %s -> %s; %zu row(s) mapped onto the target library's own articulations, bank "
-                "now %zu articulation(s)%s. PLAYBACK mapping: the sequencer plays through the mapped target "
-                "bank; each output writer's own export rule is unchanged",
-                reason, source.c_str(), target.c_str(), mappedTargetArticulations_.size(),
+                "applied (%s): %s -> %s; %zu row(s) mapped onto the target library's own articulations, "
+                "%zu note(s) transposed, bank now %zu articulation(s)%s. PLAYBACK mapping: the sequencer "
+                "plays through the mapped target bank; each output writer's own export rule is unchanged",
+                reason, source.c_str(), target.c_str(), mappedTargetArticulations_.size(), notesTransposed,
                 playbackBank->articulationCount(),
                 targetBankImportLines_.empty() ? "" : ", 1 sample imported from input");
   targetBankMappingSummary_ = summary;
@@ -29855,6 +30038,198 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
     }
   }
 
+  // ---- CROSS-DRIVER TRANSPOSE, SOURCE BANK & LIVE CONVERT-ORIGINAL AUDIO VERIFICATION ----------------
+  {
+    const auto collectNoteKeys = [](const akseq::codec::akao::Sequence& seq) {
+      std::vector<int> keys;
+      for (const auto& track : seq.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Note && event.key >= 0) {
+            keys.push_back(event.key);
+          }
+        }
+      }
+      return keys;
+    };
+    const auto checkShiftedKeys = [&](const std::vector<int>& baseKeys, const std::vector<int>& nowKeys,
+                                      int delta, const std::string& label) {
+      if (baseKeys.empty() || nowKeys.size() != baseKeys.size()) {
+        ++failed;
+        out.push_back(label + ": FAIL note count mismatch (" + std::to_string(nowKeys.size()) + " vs " +
+                      std::to_string(baseKeys.size()) + ")");
+        return;
+      }
+      for (std::size_t i = 0; i < baseKeys.size(); ++i) {
+        const int expected = std::clamp(baseKeys[i] + delta, 0, 127);
+        if (nowKeys[i] != expected) {
+          ++failed;
+          out.push_back(label + ": FAIL note[" + std::to_string(i) + "] key=" + std::to_string(nowKeys[i]) +
+                        " expected=" + std::to_string(expected) + " (base=" + std::to_string(baseKeys[i]) +
+                        ", delta=" + std::to_string(delta) + ")");
+          return;
+        }
+      }
+      out.push_back(label + ": PASS (" + std::to_string(nowKeys.size()) + " notes, delta=" +
+                    std::to_string(delta) + ")");
+    };
+    const auto checkLiveAudio = [&](const std::string& label) {
+      const int peak = playback_.debugRenderLivePeak(22050);
+      if (peak <= 0 || !lastAudioAlert_.empty()) {
+        ++failed;
+        out.push_back(label + ": FAIL live peak=" + std::to_string(peak) +
+                      " alert='" + lastAudioAlert_ + "'");
+      } else {
+        out.push_back(label + ": PASS audio peak=" + std::to_string(peak) + " alert=(none)");
+      }
+    };
+
+    // 1. Zelda's Theme (N64 unity 39) -> FF7 default +21 Arrange, custom +12 Arrange (no double-shift),
+    //    then Convert Original restoring original keys and playing on FF7 & GC.
+    const std::filesystem::path zeldaPath = root / "Zelda64N64" / "26 Zelda's Theme.miniusf";
+    std::error_code zeldaEc;
+    if (std::filesystem::exists(zeldaPath, zeldaEc)) {
+      QString err;
+      if (!openN64FileForCheck(zeldaPath, 0, &err)) {
+        ++failed;
+        out.push_back("cross-driver n64 zelda open: FAIL (" + err.toStdString() + ")");
+      } else {
+        if (loadedSourceBank_ == nullptr || loadedSourceBank_->empty()) {
+          ++failed;
+          out.push_back("cross-driver n64 zelda bank: FAIL loadedSourceBank_ is empty");
+        }
+        const std::vector<int> baseKeys = collectNoteKeys(seq_);
+        applyOutputTarget("ff7");
+        if (!mapLoadedSongIntoOutputTarget("matrix-zelda-default") || !targetBankMapApplied_) {
+          ++failed;
+          out.push_back("cross-driver n64->ff7 arrange default: FAIL " + targetBankMappingSummary_);
+        } else {
+          checkShiftedKeys(baseKeys, collectNoteKeys(seq_), 21, "cross-driver n64->ff7 arrange (+21)");
+          checkLiveAudio("cross-driver n64->ff7 arrange (+21) audio");
+        }
+        arrangeTransposeOverrideForCheck_.clear();
+        for (const int prog : programsUsedBySequence()) arrangeTransposeOverrideForCheck_[prog] = 12;
+        const bool customApplied = mapLoadedSongIntoOutputTarget("matrix-zelda-custom");
+        arrangeTransposeOverrideForCheck_.clear();
+        if (!customApplied || !targetBankMapApplied_) {
+          ++failed;
+          out.push_back("cross-driver n64->ff7 arrange custom (+12): FAIL " + targetBankMappingSummary_);
+        } else {
+          checkShiftedKeys(baseKeys, collectNoteKeys(seq_), 12, "cross-driver n64->ff7 arrange (+12)");
+        }
+        if (!convertLoadedSongToTarget("matrix-zelda-convert") || !sourceConvertActive_) {
+          ++failed;
+          out.push_back("cross-driver n64->ff7 convert: FAIL " + convertedBankSummary_);
+        } else {
+          checkShiftedKeys(baseKeys, collectNoteKeys(seq_), 0, "cross-driver n64->ff7 convert (restored)");
+          checkLiveAudio("cross-driver n64->ff7 convert audio");
+        }
+        applyOutputTarget("gc");
+        if (!convertLoadedSongToTarget("matrix-n64-to-gc") || !sourceConvertActive_) {
+          ++failed;
+          out.push_back("cross-driver n64->gc convert: FAIL " + convertedBankSummary_);
+        } else {
+          checkLiveAudio("cross-driver n64->gc convert audio");
+        }
+      }
+    } else {
+      out.push_back("cross-driver n64 zelda: SKIP fixture absent");
+    }
+
+    // 2. Wii Shop Channel (SEQ_4) -> FF7, N64, FF6 Convert Original (baked bank + live audio).
+    const std::filesystem::path shopPath = root / "gc" / "wiishop";
+    std::error_code shopEc;
+    if (std::filesystem::exists(shopPath, shopEc)) {
+      QString err;
+      if (!openGcSource(shopPath, 4, &err)) {
+        ++failed;
+        out.push_back("cross-driver wii shop SEQ_4 open: FAIL (" + err.toStdString() + ")");
+      } else {
+        if (loadedSourceBank_ == nullptr || loadedSourceBank_->empty()) {
+          ++failed;
+          out.push_back("cross-driver wii shop SEQ_4 bank: FAIL loadedSourceBank_ is empty");
+        } else {
+          out.push_back("cross-driver wii shop SEQ_4 bank: PASS (" +
+                        std::to_string(loadedSourceBank_->articulationCount()) + " articulations)");
+        }
+        for (const char* targetId : {"ff7", "n64", "ff6"}) {
+          applyOutputTarget(targetId);
+          if (!convertLoadedSongToTarget("matrix-wiishop") || !sourceConvertActive_) {
+            ++failed;
+            out.push_back(std::string("cross-driver wii->") + targetId + " convert: FAIL " +
+                          convertedBankSummary_);
+          } else {
+            checkLiveAudio(std::string("cross-driver wii->") + targetId + " convert audio");
+          }
+        }
+      }
+    } else {
+      out.push_back("cross-driver wii shop: SKIP fixture absent");
+    }
+
+    // 3. SNES (FF4, FF6) -> N64 (-21 Arrange + Convert) & GC (Convert), and Lufia 2 -> FF6 (Convert).
+    const auto loadFirstSpcFrom = [&](const char* folder) -> std::filesystem::path {
+      for (const auto& candidate : filesIn({folder}, {".spc"}, 6)) {
+        QString err;
+        if (openSpc(candidate, &err)) return candidate;
+      }
+      return {};
+    };
+    for (const char* snesFolder : {"FF4SNES", "FF6SNES"}) {
+      if (loadFirstSpcFrom(snesFolder).empty()) {
+        out.push_back(std::string("cross-driver ") + snesFolder + ": SKIP fixture absent/unreadable");
+        continue;
+      }
+      if (loadedSourceBank_ == nullptr || loadedSourceBank_->empty()) {
+        ++failed;
+        out.push_back(std::string("cross-driver ") + snesFolder + " bank: FAIL loadedSourceBank_ empty");
+        continue;
+      }
+      const std::vector<int> baseKeys = collectNoteKeys(seq_);
+      applyOutputTarget("n64");
+      if (!mapLoadedSongIntoOutputTarget("matrix-snes-to-n64") || !targetBankMapApplied_) {
+        ++failed;
+        out.push_back(std::string("cross-driver ") + snesFolder + "->n64 arrange: FAIL " +
+                      targetBankMappingSummary_);
+      } else {
+        checkShiftedKeys(baseKeys, collectNoteKeys(seq_), -21,
+                         std::string("cross-driver ") + snesFolder + "->n64 arrange (-21)");
+        checkLiveAudio(std::string("cross-driver ") + snesFolder + "->n64 arrange audio");
+      }
+      if (!convertLoadedSongToTarget("matrix-snes-to-n64-convert") || !sourceConvertActive_) {
+        ++failed;
+        out.push_back(std::string("cross-driver ") + snesFolder + "->n64 convert: FAIL " +
+                      convertedBankSummary_);
+      } else {
+        checkShiftedKeys(baseKeys, collectNoteKeys(seq_), 0,
+                         std::string("cross-driver ") + snesFolder + "->n64 convert (restored)");
+        checkLiveAudio(std::string("cross-driver ") + snesFolder + "->n64 convert audio");
+      }
+      applyOutputTarget("gc");
+      if (!convertLoadedSongToTarget("matrix-snes-to-gc-convert") || !sourceConvertActive_) {
+        ++failed;
+        out.push_back(std::string("cross-driver ") + snesFolder + "->gc convert: FAIL " +
+                      convertedBankSummary_);
+      } else {
+        checkLiveAudio(std::string("cross-driver ") + snesFolder + "->gc convert audio");
+      }
+    }
+    if (!loadFirstSpcFrom("Lufia2SNES").empty()) {
+      if (loadedSourceBank_ == nullptr || loadedSourceBank_->empty()) {
+        ++failed;
+        out.push_back("cross-driver lufia2 bank: FAIL loadedSourceBank_ empty");
+      } else {
+        applyOutputTarget("ff6");
+        if (!convertLoadedSongToTarget("matrix-lufia2-to-ff6") || !sourceConvertActive_) {
+          ++failed;
+          out.push_back("cross-driver lufia2->ff6 convert: FAIL " + convertedBankSummary_);
+        } else {
+          checkLiveAudio("cross-driver lufia2->ff6 convert audio");
+        }
+      }
+    }
+  }
+
+  arrangeTransposeOverrideForCheck_.clear();
   suppressModals_ = previousSuppress;
   char summary[512];
   std::snprintf(summary, sizeof(summary),
@@ -29930,7 +30305,7 @@ bool MainWindow::applyTrackConsolidation(int budget, const char* reason) {
 //     Unused's 125 hits are baked rather than counted unmapped.
 //   * THE EXPORT ENCODES THE USED SAMPLES AS BRR (see `exportPsfWithOutputDriver`): only the samples the
 //     song actually sounds are converted and written into the target snapshot, never the target library.
-bool MainWindow::convertLoadedSongToTarget(const char* reason) {
+bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreAppliedEdits) {
   const auto fail = [this, reason](const std::string& why) {
     convertedBankSummary_ =
         "FAIL (" + std::string(reason == nullptr ? "convert" : reason) + "): " + why;
@@ -29944,28 +30319,14 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   if (!hasSong()) return fail("no song is loaded");
   const std::string source = driverId_;
   const std::string target = currentDriverId_;
-  // THE USER'S 2026-11-13 REPORT, verbatim: "for games that support certain drivers but don't have a target
-  // output driver only allow for 'arrangements' in the mapping modal and doesn't have the 'Convert' button
-  // so xenogear songs when loaded have FF9 samples". A source-only game (Xenogears, the other PSX
-  // source-only families, NDS, NES) has no writer of its own, so its default target is the catalogue's
-  // fallback (ff9, or ff7 for the NES family); the mapping modal must not answer that with "Arrange to
-  // Driver" alone, because arranging REPLACES the song's own samples with the fallback game's library.
-  // Convert Original is that answer: keep the SOURCE bank and let the target writer carry it.
-  //
-  // THE GATE IS THE SHARED PREDICATE, not "is a SNES writer": ff7 splices the kept bank into the host
-  // image, ff9 embeds it as the PSF's own collection, ffx transcodes it into the WD bank, and the SNES AKAO
-  // writers transcode the used samples to BRR into their snapshot. ff8 composes around the user's
-  // ff8.psflib and n64 emits a sequence only, so for those the modal keeps the arrangement as its honest
-  // answer instead of offering a conversion their writer cannot carry.
   if (!akseq::ui::targetCarriesConvertedSourceBank(target)) {
-    return fail("the '" + target + "' writer cannot carry a kept source bank into its file, so Convert "
-                "Original would only change playback; its own library (Arrange to Driver) is the honest "
-                "answer for this target");
+    return fail("the '" + target + "' target does not support Convert Original");
   }
   if (source == target) {
     return fail("source and target are the same music system ('" + source + "'), so there is nothing to "
                 "convert");
   }
+  if (!preservePreAppliedEdits) captureOrRestoreUnarrangedBase();
   // THE SOURCE BANK, NOT `playback_.sharedBank()`. For a PS1 -> SNES load the playback bank is the TARGET
   // game's derived bank (docs/88 §11.1) - which is precisely the bank Convert must not use - so the source
   // bank is the one captured at load, or found in the document's own image.
@@ -30018,13 +30379,21 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   // edited document is converted from its HUB state rather than a stale legacy projection. The bank override
   // is independent of the plan - the target writer carries the kept bank either way - so this is a one-line
   // bridge, not a second conversion path.
-  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+  playback_.clearSdspMaterial();
+  auto hubIdsArePsx = [](const akseq::hub::HubScore& score) {
+    for (const auto& sample : score.samples) {
+      if (sample.id.rfind("psx:smp:", 0) != 0) return false;
+    }
+    return true;
+  };
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty() && hubIdsArePsx(sessionHubScore_)) {
     playback_.setHubOverrideForNextLoad(sessionHubScore_);
   }
   if (!playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError,
                       playbackBank, label)) {
     return fail("the Player refused the converted source bank: " + loadError);
   }
+  clearAudioAlert();
   // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the heap-use-after-free ASan
   // found on 2026-10-18): the load above replaces the Player and frees the previous bank.
   if (instruments_ != nullptr) applyInstrumentPaneModel();
@@ -30065,7 +30434,12 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
           ? "the export splices the kept bank's records and sample bytes into the host FF7 image"
       : target == "ff9"
           ? "the export embeds the kept bank's own samples as the target PSF's collection"
-          : "the export transcodes the kept bank into the FFX PS2 WD bank";
+      : target == "ffx"
+          ? "the export transcodes the kept bank into the FFX PS2 WD bank"
+      : !akseq::ui::targetWriterEmbedsConvertedBank(target)
+          ? "the converted source bank is active in this session's playback bank (note: the on-disk writer for "
+            "this target binds to its own external/resident library)"
+          : "the kept source bank is active for playback and export";
   char summary[1200];
   std::snprintf(
       summary, sizeof(summary),
@@ -30886,7 +31260,11 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   if (!imported.value.bank.empty()) {
     bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+    loadedSourceBank_ = bank;
+  } else {
+    loadedSourceBank_.reset();
   }
+  clearUnarrangedBase();
   const std::string bankLabel = imported.value.bankLabel;
   velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.value.velocities));
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
@@ -31351,6 +31729,20 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         // in FF8 to FF7 music would just utilize FF7's samples". The previous arrangement redirected a
         // COPY of the FF7 bank's program map while leaving FF8 program numbers in the sequence, which could
         // not be exported as an FF7 sequence because its programs were not the host's.
+        if (!answer.transpose.empty()) {
+          std::map<int, int> progTranspose;
+          if (!imported.value.programRow.empty()) {
+            for (std::size_t prog = 0; prog < imported.value.programRow.size(); ++prog) {
+              const int row = imported.value.programRow[prog];
+              if (const auto t = answer.transpose.find(row); t != answer.transpose.end() && t->second != 0) {
+                progTranspose[static_cast<int>(prog)] = t->second;
+              }
+            }
+          } else {
+            progTranspose = answer.transpose;
+          }
+          applyProgramTransposeToSequence(seq_, progTranspose);
+        }
         const std::size_t rewritten = akseq::codec::akao::arrangeFf8SequenceOnFf7(
             seq_, imported.value.programRow, answer.mapping);
         importedBank.reset();
@@ -31589,6 +31981,20 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         // because its programs were not the host's - the export then tried to splice an FF9-sized bank
         // into the FF7 host ("the replacement bank needs 483232 byte(s) of the host's sample section,
         // which holds 483216").
+        if (!answer.transpose.empty()) {
+          std::map<int, int> progTranspose;
+          if (!imported.value.programRow.empty()) {
+            for (std::size_t prog = 0; prog < imported.value.programRow.size(); ++prog) {
+              const int row = imported.value.programRow[prog];
+              if (const auto t = answer.transpose.find(row); t != answer.transpose.end() && t->second != 0) {
+                progTranspose[static_cast<int>(prog)] = t->second;
+              }
+            }
+          } else {
+            progTranspose = answer.transpose;
+          }
+          applyProgramTransposeToSequence(seq_, progTranspose);
+        }
         const std::size_t rewritten = akseq::codec::akao::arrangeFf9SequenceOnFf7(
             seq_, imported.value.programRow, answer.mapping);
         importedBank.reset();
@@ -31904,6 +32310,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                               ? std::make_optional(akseq::config::kN64Profile)
                               : std::nullopt;
   applyOutputTarget(outputTarget);
+  clearUnarrangedBase();
 
   // A bank or device failure is reported, not fatal: the UI still opens, seeks and edits, which is
   // what the Win32 shell did when the audio backend was absent.
