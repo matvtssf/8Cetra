@@ -769,6 +769,31 @@ int main(int argc, char** argv) {
       std::printf("  R recent-song SKIP: no Lufia cartridge fixture\n");
     }
   }
+  // ---- [S] A SOUND EFFECT IS ONE-SHOT (docs/213) ----------------------------------------------------
+  //
+  // The user: "when I play lufia sound effects it loops. I would like all sound effects to be one shot."
+  // MEASURED 2026-11-18 on Lufia 1 effect 0: the sequence ends at tick 14, there are no loop marks, and the
+  // transport still read `playing=1 tick=14/14` at 1.2 s and 3.2 s - the effect's sample is a LOOPED BRR, so
+  // nothing ever released the voice. The fix keys every voice off at the plan's end; this check plays the open
+  // effect past its end and requires the transport to have finished. On the old code `finished=0`.
+  {
+    const std::filesystem::path lufiaRom = "Lufia1SNES/Lufia & the Fortress of Doom (USA).sfc";
+    if (std::filesystem::exists(lufiaRom, ec)) {
+      QString sfxError;
+      const bool sfxOpened = window.openSnesSoundEffectForCheck(0, &sfxError);
+      check(sfxOpened, "S: a Lufia sound effect opens", sfxError.toStdString());
+      if (sfxOpened) {
+        const QString report = window.soundEffectOneShotReportForCheck();
+        std::printf("  S sfx one-shot: %s\n", qPrintable(report));
+        check(contains(report, "finished=1"),
+              "S: the effect is one-shot (the transport finished at the effect's end, not looping on a looped "
+              "sample)",
+              report.toStdString());
+      }
+    } else {
+      std::printf("  S one-shot SKIP: no Lufia cartridge/effect fixture\n");
+    }
+  }
   // ---- [P5] THE NES ENGINE BEHIND play::Renderer (docs/189 P5): a real NES import must run its OWN 2A03 renderer,
   // and the declared-vs-running surface must say so with no PS1 fallback. Fixture-gated on FF123NES/.
   {

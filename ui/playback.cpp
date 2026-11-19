@@ -240,6 +240,17 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
             sandboxRendererWraps_.fetch_add(1, std::memory_order_relaxed);
           }
         }
+      } else if (sdspOneShot_.load(std::memory_order_relaxed) && sandboxRendererLoopEndTick_ >= 0) {
+        // THE EFFECT PREVIEW IS ONE-SHOT TOO (docs/213): the sandbox renderer has no "finished" flag, so the
+        // end is a key-off - without it a looped sample sustained through the whole preview.
+        const std::int32_t endTick = sandboxRendererLoopEndTick_ > sandboxRendererLoopStartTick_
+                                         ? sandboxRendererLoopEndTick_
+                                         : sandboxRenderer_->lengthTicks();
+        const std::uint64_t endFrame = sandboxRenderer_->frameAtTick(endTick);
+        if (endFrame > 0 && sandboxRendererFrames_.load(std::memory_order_relaxed) >= endFrame &&
+            !sandboxOneShotReleased_.exchange(true)) {
+          sandboxRenderer_->releaseAll();
+        }
       }
       const std::size_t capacity = std::min(frames, sandboxRendererLeft_.size());
       std::fill_n(sandboxRendererLeft_.begin(), capacity, 0.0f);
@@ -1884,6 +1895,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     std::shared_ptr<const akseq::codec::n64::N64NativeBank> n64NativeBank,
                     std::shared_ptr<const akseq::play::GcNativeMaterial> gcNativeMaterial,
                     int n64NotePoolSize) {
+  // A NEW LOAD IS NOT AN EFFECT until the shell's policy says so (docs/213): a music song loaded after an
+  // effect must not inherit the one-shot key-off at its end.
+  setSoundEffectOneShot(false);
   // later in this call: the native N64 renderer is handed the import's VADPCM-decoded PCM and the AL aux bus system/preset.
   n64NativeBank_ = std::move(n64NativeBank);
   gcNativeMaterial_ = std::move(gcNativeMaterial);
@@ -3514,9 +3528,16 @@ bool Playback::renderSdspBlock(std::int16_t* interleaved, std::size_t frames, bo
     } else if (allowLoop && !shouldWrap) {
       const std::int32_t songEndTick = sdspEngine_->lengthTicks();
       const std::uint64_t endFrame = sdspFrameAtTick(songEndTick);
-      if (songEndTick > 0 && endFrame > 0 && sdspEngineFrames_ >= endFrame &&
-          sdspEngine_->soundingVoiceCount() == 0) {
-        sdspFinished_.store(true, std::memory_order_relaxed);
+      if (songEndTick > 0 && endFrame > 0 && sdspEngineFrames_ >= endFrame) {
+        // ONE-SHOT SOUND EFFECT (docs/213): key every voice off at the plan's end. A looped BRR sample never
+        // releases itself, so before this the effect sustained for ever and the transport stayed playing at
+        // the end tick (measured on Lufia 1 effect 0: tick 14/14 at 1.2 s and 3.2 s).
+        if (sdspOneShot_.load(std::memory_order_relaxed) && !sdspOneShotReleased_.exchange(true)) {
+          sdspEngine_->releaseAll();
+        }
+        if (sdspEngine_->soundingVoiceCount() == 0) {
+          sdspFinished_.store(true, std::memory_order_relaxed);
+        }
       }
     }
   }
@@ -3591,6 +3612,13 @@ void Playback::setLooping(bool on) {
   // stop.
   sdspLoopRequested_.store(on, std::memory_order_relaxed);  // the engine path applies the brackets itself
   if (player_ != nullptr) player_->setLooping(on);
+}
+
+void Playback::setSoundEffectOneShot(bool on) {
+  // Pushed to the live render paths, like the loop switches: no rebuild, no restart.
+  sdspOneShot_.store(on, std::memory_order_relaxed);
+  sdspOneShotReleased_.store(false, std::memory_order_relaxed);
+  sandboxOneShotReleased_.store(false, std::memory_order_relaxed);
 }
 
 void Playback::setFollowSongLoops(bool on) {

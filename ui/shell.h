@@ -598,6 +598,10 @@ class MainWindow : public QMainWindow {
   // the entry the last one handed it. See the members near `recentSongs_` for why the gate cannot read the
   // settings file instead (a check run suppresses the write by design).
   [[nodiscard]] QString recentRecordingReportForCheck() const;
+  // Plays the OPEN document past its end and reports whether the transport finished. For gate_song_info's
+  // one-shot sound-effect check (docs/213): before the fix a looped effect sample kept the session playing at
+  // the end tick forever, so `finished=0` is the failing answer.
+  [[nodiscard]] QString soundEffectOneShotReportForCheck();
   // What the STORED VIEW was, as this session read it at startup. Reported so "the zoom came back wrong" can be
   // attributed to the read, the apply, or the fit pass rather than guessed at.
   std::string storedViewReport_;

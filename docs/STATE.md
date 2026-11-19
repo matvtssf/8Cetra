@@ -8,6 +8,17 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-18 21:05 (SOUND EFFECTS ARE REALLY ONE-SHOT NOW - user: "you said sound effects were oneshot but when I
+play lufia sound effects it loops"):** docs/212's loop-switch policy was necessary but not sufficient: the Lufia
+effects carry NO loop marks (all 37 L1 + 143 L2 effect images decode `loop=[-1,-1]` and end with `end_track`),
+but their instruments are **looped BRR samples**, so the sequence ended and the voice sustained for ever - the
+engine's finish test needed `soundingVoiceCount()==0`. Measured on the open path: `playing=1 tick=14/14` at 1.2 s
+and 3.2 s for Lufia 1 effect 0. FIX: `Playback::setSoundEffectOneShot` (set by `applySoundEffectPlaybackPolicy`,
+cleared by every `load`) keys every voice off at the plan's end in the engine path and in the sandbox preview,
+then finishes on the release tail. VERIFIED: new `gate_song_info [S]` check plays effect 0 through the shipping
+path and reads `sfx-oneshot: length=14 finished=1 tick=14` (the old code answers `finished=0`); gate 150/150 PASS.
+docs/213.
+
 **2026-11-17 23:35 (SOUND EFFECTS ARE ONE-SHOT IN EVERY DRIVER - user: "make sound effects not loop for the lufia
 drivers ... best if they don't loop in any drivers"):** the OPEN path already applied
 `applySoundEffectPlaybackPolicy` (loop off + follow-song-loops off) for NES/N64/SNES effects, but two paths

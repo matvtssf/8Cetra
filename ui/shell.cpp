@@ -23766,6 +23766,10 @@ void MainWindow::applySoundEffectPlaybackPolicy() {
   // stay visible in the Markers tab - playback simply never wraps at them.
   playback_.setLooping(false);
   playback_.setFollowSongLoops(false);
+  // AND THE END IS A KEY-OFF, not just "no wrap" (docs/213): an effect's sample is usually a LOOPED BRR, so
+  // without this the sequence ends at its last tick and the sample sustains for ever - the user's "when I
+  // play lufia sound effects it loops" (measured: the transport stayed playing at tick 14/14).
+  playback_.setSoundEffectOneShot(true);
 }
 
 bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
@@ -26540,6 +26544,25 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 void MainWindow::noteRecentSongRecord(const akseq::config::Settings::RecentSongEntry& entry) {
   ++recentSongRecordCalls_;
   lastRecentSongRecord_ = entry;
+}
+
+QString MainWindow::soundEffectOneShotReportForCheck() {
+  if (!hasSong()) return QStringLiteral("sfx-oneshot: no document");
+  std::int32_t lengthTicks = 0;
+  for (const auto& track : seq_.tracks) lengthTicks = std::max(lengthTicks, track.endTick);
+  playback_.play();
+  constexpr std::size_t kBlock = 4410;  // 100 ms at 44.1 kHz
+  std::vector<std::int16_t> pcm(kBlock * 2, 0);
+  const double seconds = playback_.secondsAt(lengthTicks) + 2.0;  // the end plus a release tail
+  const auto blocks = static_cast<std::size_t>(seconds * 10.0) + 1;
+  for (std::size_t i = 0; i < blocks; ++i) playback_.renderForDevice(pcm.data(), kBlock);
+  const bool finished = playback_.finished();
+  const std::int32_t tick = playback_.currentTick();
+  playback_.stop();
+  return QStringLiteral("sfx-oneshot: length=%1 finished=%2 tick=%3")
+      .arg(lengthTicks)
+      .arg(finished ? 1 : 0)
+      .arg(tick);
 }
 
 QString MainWindow::recentRecordingReportForCheck() const {

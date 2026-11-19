@@ -380,6 +380,12 @@ class Playback {
   // running Player so toggling the box changes playback without restarting the song.
   void setFollowSongLoops(bool on);
   [[nodiscard]] bool followSongLoops() const;
+  // A SOUND EFFECT PLAYS ONCE (docs/213). Looping/loop marks are not enough: an effect's sample is often a
+  // LOOPED BRR, so even a sequence that ends at tick N sustains for ever - measured on Lufia 1 effect 0, the
+  // transport stayed `playing=1 tick=14/14` at 1.2 s and 3.2 s and the user heard the effect "loop". With this
+  // set, the engine path and the sandbox preview key every voice off when the plan's end is reached, so the
+  // release tail is the last thing heard. Cleared by every `load`.
+  void setSoundEffectOneShot(bool on);
   void setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz);
   [[nodiscard]] bool hasPwmPulse() const;
   [[nodiscard]] std::optional<akseq::play::AkaoBank::PwmPulse> pwmPulse() const;
@@ -1104,6 +1110,9 @@ void triggerMetronomeClick(int sound);
   std::int32_t sdspLoopStartTick_{0};
   std::int32_t sdspLoopEndTick_{0};
   std::atomic<bool> sdspFinished_{false};
+  std::atomic<bool> sdspOneShot_{false};
+  std::atomic<bool> sdspOneShotReleased_{false};
+  std::atomic<bool> sandboxOneShotReleased_{false};
   std::atomic<std::uint32_t> sdspDropped_{0};
   // THE RING-OUT TAIL (docs/189 P3c-3 part 4): pause/stop key off every engine voice and keep rendering the release
   // for kTailSeconds, exactly the window the Player path rings its reverb out for. A stop's rewind is deferred until
