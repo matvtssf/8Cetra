@@ -2356,3 +2356,53 @@ adaptation prelude->ff6: PASS tracks=8 poly=8 ramBytes=11259 hasBank=1 peak=2905
 
 The SMS row is the user's scenario end to end: all 1294 hub notes realized on 20 monophonic tracks, under FF7's
 24-track mask, and the converted sequence renders at peak 10279 through the PS1 engine - not silence.
+
+## 194.23 Super Mario Galaxy: what its audio is, what already works, and the two missing pieces (2026-11-19)
+
+THE USER: "I have smg in the folder (Super Mario Galaxy Wii). Can you see if it's supportable?" then "can you extract
+something I can use to play the sequences though? I want to test them" and "like I want to simulate what a user would
+need to do to get the music".
+
+### The disc, measured with Dolphin's own tool [V]
+
+Dolphin carries `DolphinTool.exe` (`I:\Emulators\wii\DolphinTool.exe`), which lists and extracts a Wii RVZ without the
+GUI menu the owner could not find:
+
+```
+DolphinTool extract -i "gc\smg\...rvz" -l                     # 2,474 files
+DolphinTool extract -i "gc\smg\...rvz" -s AudioRes -o K:\smg_audio -q
+```
+
+`AudioRes/` is 130 files / 738.5 MB: **74 `Stream/*.ast`**, `SMR.szs`, `Seqs/JaiSeq.arc`, 50 `Waves/*.aw`, and the
+`Info/*.arc` side tables. No BRSTM: Galaxy's music is AST streams plus BMS sequences inside a Yaz0 BAA, i.e. the same
+two formats the GameCube route already reads.
+
+### What already works [V]
+
+* **Streams: 74/74 decode** after the short-final-block fix (§194.22): all are format 1 PCM16 at 32 kHz - 59 stereo
+  looped, 4 stereo one-shot, 11 four-channel looped.
+* **Sequences: 105/105 decode** with the new JAudio2 walker (`JaiSeqDialect::V2` in `gc_jai_seq.h`): 195,360 notes in
+  total, tempo and PPQN read (e.g. `smg_astrodome_midi_cnv`: tempo 112, timebase 120, 8 tracks, 5,917 notes), bank and
+  program from `E1/E2/E3` on every note.
+
+The v2 table (the Galaxy modding wiki's `JASSeqParser` list, minus the tail the page truncates) is: notes `00..7F`
+`{key}{voice}{velocity}` with a variable wait when the voice's low three bits are clear (the GATE form: voice byte
+`0x08` = voice 1), `0x81..87` note off, `0x90..9F` reg command, `0xB8/B9/BA/BB` parameter set/fade, `0xC1` open track,
+`0xC2` close, `0xC3/C5` call/ret, `0xC7` jmp, `0xD0/D1` ports, `0xD8` reg load (`0x62` = PPQN), `0xE0` tempo, `0xE1`
+bank+program, `0xE2` bank, `0xE3` program, `0xE9` simple ADSR (11 bytes), `0xEA` bus connect, `0xEB/0xEC` IIR,
+`0xED` FIR, `0xF0` wait (7 bits per byte, high bit continues), `0xFF` end. A command outside that set stops the track
+and is NAMED, never skipped by guesswork.
+
+### What is still missing for in-app playback [V]
+
+1. **The SMR.szs bank reader.** The BAA (Yaz0-inflated, 596,320 bytes) is NOT the v1 AAF: its header is
+   `AA_<`/`bst`/`bstn`/`bsc`, then at 0x28 **48 `ws  ` entries** (id + offset + preload bitfield), at 0x328 **48
+   `bnk ` entries** (id + offset, 0xC each) and a `>_AA` terminator at 0x568. Its IBNK bodies are an `ENVT`/`INST`
+   tag container (at +0x20 `ENVT`, `INST` at +0x240), while `parseIbnk` expects the v1 shape (a `BANK` offset table at
+   +0x20) and refuses with "BANK magic is missing". A JAS2 IBNK parser (and the WSYS v2 wave table) is the missing
+   piece; the wave systems and `.aw` names are all in the file.
+2. **A set image the app can open.** With (1) done, the GCJ1 set is: the 105 BMS bodies as documents, the BAA as the
+   audio archive, the 50 `.aw` files as wave archives - the same shape the SMS set has.
+
+Neither is a format unknown; both are new parsers for a tag container already present in the repo's v1 code path.
+

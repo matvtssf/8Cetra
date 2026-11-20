@@ -1750,8 +1750,58 @@ void checkAstShortFinalBlock() {
   }
 }
 
+// THE JAUDIO2 (v2) COMMAND SET (docs/194 §194.23, measured on Super Mario Galaxy's 105 sequences). The v1 walker read
+// Galaxy's streams as v1 bytes and stopped at 0xD8 (PPQN) on the master track, so every cue parsed with ZERO notes.
+// This builds the smallest v2 stream that exercises the new table: PPQN by D8/0x62, tempo by E0, an open track, a
+// bank/program by E1, two notes on one voice and a gate note that carries its own wait.
+void checkJaiSeqV2() {
+  const std::vector<std::uint8_t> bytes = {
+      0xC1, 0x00, 0x00, 0x00, 0x12,              // open track 0 at 0x12 (directly after the root)
+      0xD8, 0x62, 0x00, 0x78,                    // PPQN 120 (setting 0x62)
+      0xE0, 0x00, 0x70,                          // tempo 112
+      0xC1, 0x01, 0xFF, 0xFF, 0xFF,              // a track pointer past the file: refused by the queue
+      0xFF,                                      // end of the root track (0x11)
+      // 0x12: the music track
+      0xE1, 0x01, 0x0F,                          // bank 1, program 15
+      0x64, 0x02, 0x68,                          // note E4, voice 2, velocity 104 (3 bytes, no wait)
+      0xF0, 0x0A,                                // wait 10 ticks
+      0x81,                                      // note off voice 1
+      0x60, 0x01, 0x50,                          // note C4, voice 1, velocity 80
+      0xF0, 0x05,                                // wait 5
+      0x81,                                      // note off voice 1
+      0x62, 0x08, 0x40, 0x05,                    // GATE note (voice 0), velocity 64, wait 5 ticks
+      0xFF};
+  const auto parsed = akseq::codec::gc::parseJaiSequence(bytes, akseq::codec::gc::JaiSeqDialect::V2);
+  check(parsed.ok(), "the JAudio2 stream parses");
+  if (!parsed.ok()) return;
+  const std::string summary = "v2 header: tempo " + std::to_string(parsed.value.tempo) + ", timebase " +
+      std::to_string(parsed.value.timebase) + ", " + std::to_string(parsed.value.tracks.size()) + " track(s)";
+  check(parsed.value.tempo == 112 && parsed.value.timebase == 120, summary.c_str());
+  std::size_t notes = 0;
+  std::size_t withBank = 0;
+  for (const auto& track : parsed.value.tracks) {
+    notes += track.notes.size();
+    for (const auto& note : track.notes) {
+      if (note.bank == 1 && note.program == 15) ++withBank;
+    }
+  }
+  const std::string noteCount = "v2 notes: three note-on(s) decoded (" + std::to_string(notes) + ")";
+  check(notes == 3, noteCount.c_str());
+  const std::string bankCount = "v2 E1 bank/program reaches every note (" + std::to_string(withBank) + ")";
+  check(withBank == notes && notes != 0, bankCount.c_str());
+  // The gate note's own wait is its duration; the two voice-2 notes are closed by the note-off.
+  bool gateSeen = false;
+  for (const auto& track : parsed.value.tracks) {
+    for (const auto& note : track.notes) {
+      if (note.pitch == 0x62 && note.durationTicks == 5) gateSeen = true;
+    }
+  }
+  check(gateSeen, "a v2 gate note's trailing wait becomes its duration");
+}
+
 int main() {
   checkAstShortFinalBlock();
+  checkJaiSeqV2();
   checkSetImageSynthetic();
   checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();

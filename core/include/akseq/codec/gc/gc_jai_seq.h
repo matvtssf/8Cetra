@@ -81,8 +81,19 @@ struct JaiSequence {
   std::vector<std::string> report;
 };
 
-// Parse one JAI v1 sequence. The walk follows the root track, the tracks it opens, calls and forward jumps;
+// WHICH JAS COMMAND SET THE STREAM USES (docs/194 §194.23). Sim JAS (Super Mario Sunshine, Wind Waker) reads the v1
+// set; JAudio2 (Super Mario Galaxy and later Wii titles) reads the v2 set, whose notes state a VOICE (1..7) and a
+// velocity, whose tempo is E0, whose PPQN is D8/0x62, and whose bank/program are E1/E2/E3 instead of register
+// writes. The two dialects disagree on nearly every opcode above 0x80, so the walk picks one table, never a mix.
+enum class JaiSeqDialect : std::uint8_t {
+  V1 = 0,
+  V2 = 1,
+};
+
+// Parse one JAI sequence. The walk follows the root track, the tracks it opens, calls and forward jumps;
 // a back edge (a jump to a pc already visited) ends that track's walk so a loop cannot hang the parser.
-[[nodiscard]] Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, std::size_t maxSteps = 4000000);
+[[nodiscard]] Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes,
+                                                   JaiSeqDialect dialect = JaiSeqDialect::V1,
+                                                   std::size_t maxSteps = 4000000);
 
 }  // namespace akseq::codec::gc

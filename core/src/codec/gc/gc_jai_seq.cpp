@@ -30,6 +30,7 @@ struct Walker {
   std::vector<QueueEntry>& queue;
   std::size_t steps = 0;
   std::size_t maxSteps = 4000000;
+  JaiSeqDialect dialect = JaiSeqDialect::V1;
 
   void closeVoices(JaiSeqTrack& track, std::array<std::optional<std::size_t>, 7>& active, std::uint32_t tick) {
     for (auto& slot : active) {
@@ -54,6 +55,178 @@ struct Walker {
     while (pc < bytes.size() && steps < maxSteps) {
       ++steps;
       const std::uint8_t op = bytes[pc];
+      // JAudio2 (v2) COMMAND SET. The table is the Galaxy modding wiki's measured JASSeqParser list (docs/194
+      // §194.23); every length below is that table's operand list. A command the table marks and this walk does not
+      // yet carry stops the track and is NAMED, never skipped by guesswork: a wrong operand length desynchronises
+      // every following byte, which is how a parser "succeeds" with zero notes.
+      if (dialect == JaiSeqDialect::V2) {
+        if (op < 0x80) {
+          if (pc + 3 > bytes.size()) {
+            sequence.report.push_back("track " + std::to_string(id) + " note past EOF");
+            break;
+          }
+          const std::uint8_t voice = bytes[pc + 1];
+          const std::uint8_t velocity = bytes[pc + 2];
+          std::size_t length = 3;
+          std::uint32_t gateTicks = 0;
+          bool gateUntilOff = false;
+          if ((voice & 0x07) == 0 && voice != 0) {
+            // A MIDI GATE note carries its own wait: 7 bits per byte, high bit = another byte follows.
+            std::uint32_t wait = 0;
+            std::size_t at = pc + 3;
+            while (at < bytes.size() && at - (pc + 3) < 4) {
+              const std::uint8_t b = bytes[at++];
+              wait = (wait << 7) | (b & 0x7F);
+              if ((b & 0x80) == 0) break;
+            }
+            length = at - pc;
+            if (wait == 0) gateUntilOff = true; else gateTicks = wait;
+            tick += gateTicks;
+          }
+          // A GATE NOTE states its voice with the low three bits clear (0x08 = voice 1, 0x10 = voice 2): the
+          // voice index is the byte shifted down three, not the byte itself (measured against the wiki table).
+          const std::uint8_t channel = (voice & 0x07) == 0 ? static_cast<std::uint8_t>(voice >> 3) : voice;
+          if (channel >= 1 && channel <= 7) {
+            JaiSeqNote note;
+            note.startTick = tick - gateTicks;
+            note.pitch = op;
+            note.velocity = velocity;
+            note.bank = bank;
+            note.program = program;
+            note.voice = channel;
+            if (gateUntilOff || gateTicks == 0) {
+              // The length is the NEXT note-off's tick, or the next note on the same voice: closed below.
+            } else {
+              note.durationTicks = gateTicks;
+            }
+            track.notes.push_back(note);
+            if (active[channel - 1].has_value()) {
+              JaiSeqNote& previous = track.notes[*active[voice - 1]];
+              if (previous.durationTicks == 0) {
+                previous.durationTicks = std::max<std::uint32_t>(1, note.startTick - previous.startTick);
+              }
+            }
+            active[channel - 1] = track.notes.size() - 1;
+          }
+          pc += length;
+        } else if (op == 0x80) {
+          pc += 1;  // cmdWaitByte: the table says it does nothing
+        } else if (op >= 0x81 && op <= 0x87) {
+          const std::uint8_t voice = op & 0x07;
+          if (voice >= 1 && voice <= 7 && active[voice - 1].has_value()) {
+            JaiSeqNote& note = track.notes[*active[voice - 1]];
+            if (note.durationTicks == 0) note.durationTicks = std::max<std::uint32_t>(1, tick - note.startTick);
+            active[voice - 1].reset();
+          }
+          pc += 1;
+        } else if (op >= 0x90 && op <= 0x9F) {
+          // parseRegCommand: {regBits} {targetOp} {params[(op&7)+1]}
+          const std::size_t params = static_cast<std::size_t>(op & 0x07) + 1;
+          pc += 3 + params;
+        } else if (op >= 0xA0 && op <= 0xAF) {
+          pc += 1;  // NULL
+        } else if (op == 0xB8) {
+          // cmdParamE {target} {param}: target 0 volume (0..127), 2 reverb, 3 pan.
+          if (pc + 3 > bytes.size()) break;
+          const std::uint8_t target = bytes[pc + 1];
+          const std::uint8_t value = bytes[pc + 2];
+          if (target == 0 || target == 2 || target == 3) {
+            JaiSeqControl control;
+            control.tick = tick;
+            control.param = target == 0 ? 0 : (target == 2 ? 2 : 3);
+            control.value = static_cast<float>(value & 0x7F) / 127.0F;
+            track.controls.push_back(control);
+          }
+          pc += 3;
+        } else if (op == 0xB9) {
+          pc += 4;  // cmdParamI {target} {param16}
+        } else if (op == 0xBA) {
+          pc += 5;  // cmdParamEI {target} {param} {fade16}
+        } else if (op == 0xBB) {
+          pc += 6;  // cmdParamII {target} {param16} {fade16}
+        } else if (op == 0xC1) {
+          if (pc + 5 > bytes.size()) break;
+          const std::uint8_t trackId = bytes[pc + 1];
+          const std::uint32_t offset = be24(bytes, pc + 2);
+          if (queue.size() < kMaxTracks && offset < bytes.size()) queue.push_back({trackId, offset});
+          pc += 5;
+        } else if (op == 0xC2) {
+          pc += 1;  // cmdCloseTrack
+        } else if (op == 0xC3) {
+          if (pc + 4 > bytes.size() || callstack.size() >= kMaxCallDepth) break;
+          callstack.push_back(pc + 4);
+          pc = be24(bytes, pc + 1);
+        } else if (op == 0xC5 || op == 0xC6) {
+          if (callstack.empty()) break;
+          pc = callstack.back();
+          callstack.pop_back();
+        } else if (op == 0xC7) {
+          if (pc + 4 > bytes.size()) break;
+          const std::uint32_t target = be24(bytes, pc + 1);
+          if (target >= bytes.size() || target <= pc || jumpTargets.count(target) != 0) {
+            stopped = true;
+            break;
+          }
+          jumpTargets.insert(target);
+          pc = target;
+        } else if (op == 0xD0 || op == 0xD1) {
+          pc += 3;  // port read/write {a} {b}
+        } else if (op == 0xD8) {
+          // cmdRegLoad {setting} {unknown} {variable}: setting 0x62 sets the PPQN.
+          if (pc + 4 > bytes.size()) break;
+          if (bytes[pc + 1] == 0x62) sequence.timebase = bytes[pc + 3];
+          pc += 4;
+        } else if (op == 0xE0) {
+          // cmdTempo {unknown} {bpm}
+          if (pc + 3 > bytes.size()) break;
+          sequence.tempo = bytes[pc + 2];
+          pc += 3;
+        } else if (op == 0xE1) {
+          // cmdBankPrg {bank} {program}
+          if (pc + 3 > bytes.size()) break;
+          bank = bytes[pc + 1];
+          program = bytes[pc + 2];
+          pc += 3;
+        } else if (op == 0xE2) {
+          if (pc + 2 > bytes.size()) break;
+          bank = bytes[pc + 1];
+          pc += 2;
+        } else if (op == 0xE3) {
+          if (pc + 2 > bytes.size()) break;
+          program = bytes[pc + 1];
+          pc += 2;
+        } else if (op == 0xE9) {
+          pc += 11;  // cmdSimpleADSR: attack/sustain/decay/amplitude/release, 16 bits each
+        } else if (op == 0xEA) {
+          pc += 4;  // cmdBusConnect {a} {b} {c}
+        } else if (op == 0xEB) {
+          pc += 2;  // cmdIIRCutOff {cutoff}
+        } else if (op == 0xEC) {
+          pc += 9;  // cmdIIRSet {p1..p4} 16 bits each
+        } else if (op == 0xED) {
+          pc += 4;  // cmdFIRSet {pointer24}
+        } else if (op == 0xF0) {
+          // cmdWait {waitTime[n]}: 7 bits per byte, high bit = another byte follows.
+          std::uint32_t wait = 0;
+          std::size_t at = pc + 1;
+          std::size_t used = 0;
+          while (at < bytes.size() && used < 4) {
+            const std::uint8_t b = bytes[at++];
+            wait = (wait << 7) | (b & 0x7F);
+            ++used;
+            if ((b & 0x80) == 0) break;
+          }
+          tick += wait;
+          pc = at;
+        } else if (op == 0xFF) {
+          break;
+        } else {
+          sequence.report.push_back("track " + std::to_string(id) + ": unknown JAudio2 opcode " +
+                                    std::to_string(op) + " at " + std::to_string(pc));
+          break;
+        }
+        continue;
+      }
       if (op < 0x80) {
         if (pc + 3 > bytes.size()) { sequence.report.push_back("track " + std::to_string(id) + " note past EOF"); break; }
         const std::uint8_t voice = bytes[pc + 1];
@@ -204,11 +377,12 @@ struct Walker {
 
 }  // namespace
 
-Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, std::size_t maxSteps) {
+Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, JaiSeqDialect dialect,
+                                     std::size_t maxSteps) {
   if (bytes.empty()) return {.error = Error{.code = Code::TooSmall, .detail = "JAI sequence is empty"}};
   JaiSequence sequence;
   std::vector<QueueEntry> queue;
-  Walker walker{bytes, sequence, queue, 0, maxSteps};
+  Walker walker{bytes, sequence, queue, 0, maxSteps, dialect};
   // The root track is pc 0; the tracks it opens run from tick 0.
   walker.walkTrack(255, 0, 0);
   std::size_t next = 0;

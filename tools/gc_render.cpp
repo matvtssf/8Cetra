@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
   std::string jaiInfoPath;
   int jaiBankId = 0;
   std::string jaiSeqPath;
+  akseq::codec::gc::JaiSeqDialect jaiDialect = akseq::codec::gc::JaiSeqDialect::V1;
   std::string jaiSongAaf;
   std::string jaiSongSeq;
   std::string jaiAwDir;
@@ -147,6 +148,8 @@ int main(int argc, char** argv) {
       jaiInfoPath = value();
     } else if (arg == "--jai-bank-id") {
       jaiBankId = std::atoi(value().c_str());
+    } else if (arg == "--v2") {
+      jaiDialect = akseq::codec::gc::JaiSeqDialect::V2;
     } else if (arg == "--jai-seq") {
       jaiSeqPath = value();
     } else if (arg == "--jai-song") {
@@ -291,7 +294,7 @@ int main(int argc, char** argv) {
       return 3;
     }
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    auto parsed = akseq::codec::gc::parseJaiSequence(bytes);
+    auto parsed = akseq::codec::gc::parseJaiSequence(bytes, jaiDialect, 4000000);
     if (!parsed.ok()) {
       std::fprintf(stderr, "jai seq: %s\n", parsed.error.detail.c_str());
       return 3;
