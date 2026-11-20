@@ -357,6 +357,19 @@ struct Walker {
         pc += 3;
       } else if (op == 0xFF) {
         break;
+      } else if (op == 0xA5 || op == 0xD2) {
+        // MEASURED OPERAND LENGTH ONLY (2026-11-20, docs/194 §194.24). Luigi's Mansion's 81 cues use seven opcodes the
+        // Sunshine-derived table never had; their operand lengths were recovered from the corpus itself - the only
+        // assignment under which all 672 tracks walk cleanly to their final 0xFF with no unknown opcode left, a jump
+        // from 630 clean tracks and 34,950 notes to 672 and 37,685. What each one DOES is not measured, so it is
+        // carried and named, never invented: the walk treats it as a no-op with its measured operands.
+        if (pc + 2 > bytes.size()) break;
+        pc += 2;
+      } else if (op == 0xAD || op == 0xD6) {
+        pc += 1;  // measured: no operands (0xAD in 8 tracks, 0xD6 in 62)
+      } else if (op == 0xD9 || op == 0xDD || op == 0xDF) {
+        if (pc + 3 > bytes.size()) break;
+        pc += 3;  // measured: two operands
       } else {
         sequence.report.push_back("track " + std::to_string(id) + ": unknown opcode " + std::to_string(op) + " at " +
                                   std::to_string(pc));
