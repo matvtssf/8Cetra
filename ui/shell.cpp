@@ -17778,6 +17778,17 @@ void MainWindow::previewPlaySongImpl(int row) {
             false, QString::fromStdString(reason.empty() ? std::string("GC preview refused") : reason));
       }
     };
+    // A PATH-BACKED Wii AudioRes TREE HAS NO SET IMAGE (2026-11-19): its rows are file paths, so the preview goes
+    // through `openGcSong`, which reads the stream and starts the same sandbox engine. Without this branch the gate
+    // below returned silently - the user's "it loads but nothing plays when I click on a file".
+    if (gcSetBytes_.empty() && !gcStreamPaths_.empty()) {
+      QString streamError;
+      if (!openGcSong(documentIndex, &streamError)) {
+        previewFailed(streamError.isEmpty() ? std::string("the stream preview refused") 
+                                            : streamError.toStdString());
+      }
+      return;
+    }
     if (gcSetBytes_.empty() || documentIndex < 0) {
       previewFailed("no GameCube/Wii set is installed for this preview");
       return;
