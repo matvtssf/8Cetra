@@ -1,0 +1,333 @@
+#include "akseq/hub/adaptation.h"
+
+#include "akseq/hub/structure.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const char* label) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL: %s\n", label);
+  }
+}
+
+[[nodiscard]] int trackMaxPolyphony(const akseq::hub::HubTrack& t) {
+  struct Edge {
+    std::int32_t tick = 0;
+    int delta = 0;
+  };
+  std::vector<Edge> edges;
+  for (const auto& n : t.notes) {
+    const std::int32_t s = std::max<std::int32_t>(0, n.startTick);
+    const std::int32_t d = std::max<std::int32_t>(1, n.durationTicks);
+    edges.push_back(Edge{s, +1});
+    edges.push_back(Edge{s + d, -1});
+  }
+  std::stable_sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
+    if (a.tick != b.tick) return a.tick < b.tick;
+    return a.delta < b.delta;
+  });
+  int cur = 0;
+  int peak = 0;
+  for (const auto& e : edges) {
+    cur += e.delta;
+    if (e.delta > 0 && cur > peak) peak = cur;
+  }
+  return peak;
+}
+
+akseq::hub::HubScore buildWiiShopLikeScore(std::size_t& totalNotesOut) {
+  using namespace akseq::hub;
+  HubScore score;
+  score.provenance.sourceDriver = "wiishop";
+  score.timing.ticksPerQuarter = 48;
+  score.timing.tempoMap.push_back(HubTempoPoint{0, 120.0});
+  score.timing.lengthTicks = 960;
+
+  // 12 tracks mirroring Wii Shop SEQ_4 structure: per-track peaks sum to 26 (> 24 FF7 ceiling),
+  // while global simultaneous notes never exceed 17 (staggered polyphonic chord measures).
+  const int trackPeaks[12] = {1, 1, 1, 1, 4, 1, 1, 1, 5, 4, 4, 2};
+  totalNotesOut = 0;
+  for (int ti = 0; ti < 12; ++ti) {
+    HubTrack t;
+    t.id = ti;
+    t.name = "Ch " + std::to_string(ti);
+    t.programs.push_back(HubProgramChange{0, ti, ""});
+    const int poly = trackPeaks[ti];
+    if (poly == 1) {
+      for (int step = 0; step < 16; ++step) {
+        t.notes.push_back(HubNote{step * 48, 40, 60.0 + (ti % 7), 0.9, false});
+        ++totalNotesOut;
+      }
+    } else {
+      // Place chords at distinct bars per heavy track so naive split = 26, global peak = 17.
+      const int barOffset = (ti % 3) * 192;
+      for (int chord = 0; chord < 4; ++chord) {
+        const std::int32_t tick = barOffset + chord * 48;
+        for (int v = 0; v < poly; ++v) {
+          t.notes.push_back(HubNote{tick, 44, 55.0 + v * 4.0, 0.85, false});
+          ++totalNotesOut;
+        }
+      }
+      // Sparse single-line fill outside the staggered chord window.
+      for (int step = 0; step < 6; ++step) {
+        const std::int32_t tick = ((barOffset + 576 + step * 48) % 912);
+        t.notes.push_back(HubNote{tick, 32, 67.0, 0.8, false});
+        ++totalNotesOut;
+      }
+    }
+    t.endTick = 960;
+    score.tracks.push_back(std::move(t));
+  }
+  return score;
+}
+
+akseq::hub::HubScore build24TrackPsxScore() {
+  using namespace akseq::hub;
+  HubScore score;
+  score.provenance.sourceDriver = "ff7";
+  score.timing.ticksPerQuarter = 48;
+  score.timing.tempoMap.push_back(HubTempoPoint{0, 130.0});
+  score.timing.lengthTicks = 768;
+
+  for (int ti = 0; ti < 24; ++ti) {
+    HubTrack t;
+    t.id = ti;
+    t.name = "Part " + std::to_string(ti + 1);
+    t.programs.push_back(HubProgramChange{0, ti % 8, ""});
+    // Track 0: continuous pinned melody; tracks 1..11: early bar; tracks 12..23: late bar.
+    if (ti == 0) {
+      for (int s = 0; s < 16; ++s) {
+        t.notes.push_back(HubNote{s * 48, 44, 72.0, 1.0, false});
+      }
+    } else if (ti < 12) {
+      for (int s = 0; s < 4; ++s) {
+        t.notes.push_back(HubNote{s * 48, 40, 48.0 + ti, 0.5 + 0.03 * ti, false});
+      }
+    } else {
+      for (int s = 0; s < 4; ++s) {
+        t.notes.push_back(HubNote{384 + s * 48, 40, 60.0 + (ti - 12), 0.7, false});
+      }
+    }
+    t.endTick = 768;
+    score.tracks.push_back(std::move(t));
+  }
+  return score;
+}
+
+std::vector<std::int16_t> makeSineSamples(std::size_t count, double cyclesPerBuffer) {
+  std::vector<std::int16_t> pcm(count);
+  constexpr double kTwoPi = 6.28318530717958647692;
+  for (std::size_t i = 0; i < count; ++i) {
+    const double phase =
+        kTwoPi * cyclesPerBuffer * static_cast<double>(i) / static_cast<double>(count);
+    pcm[i] = static_cast<std::int16_t>(std::lround(14000.0 * std::sin(phase)));
+  }
+  return pcm;
+}
+
+akseq::play::AkaoBank buildOversizedSyntheticBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1010u;
+
+  auto appendSample = [&](const std::vector<std::int16_t>& pcm, std::int64_t loopStart,
+                          const std::string& name, int unity, std::int16_t pan) {
+    const auto enc = akseq::play::encodeSpuAdpcm(pcm, loopStart);
+    akseq::play::AkaoArticulation art;
+    art.spuStart = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+    art.spuLoop = enc.looped ? art.spuStart + static_cast<std::uint32_t>(enc.loopBlock * 16u)
+                             : art.spuStart;
+    art.unityKey = unity;
+    art.fineTuneCents = 0;
+    art.storedRateHz = 44100u;
+    art.percussionPan = pan;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), enc.blocks.begin(), enc.blocks.end());
+  };
+
+  // Sample 0 (used looped lead ~50 KiB -> long steady sine suitable for loop trimming)
+  appendSample(makeSineSamples(28u * 3000u, 300.0), 28 * 400, "Lead Sine", 60, -1);
+  // Sample 1 (used stereo pair L ~24 KiB)
+  appendSample(makeSineSamples(28u * 1500u, 150.0), 28 * 100, "Piano L", 60, 0);
+  // Sample 2 (used stereo pair R ~24 KiB)
+  appendSample(makeSineSamples(28u * 1500u, 150.0), 28 * 100, "Piano R", 60, 127);
+  // Sample 3 (unused ~24 KiB)
+  appendSample(makeSineSamples(28u * 1500u, 120.0), -1, "Unused SFX", 60, -1);
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  bank.programMap = {0, 1, 2, 3};
+  return bank;
+}
+
+void testWiiShopLikeToFf7() {
+  std::size_t totalNotes = 0;
+  const auto score = buildWiiShopLikeScore(totalNotes);
+  const auto analysis = akseq::hub::analyzeAdaptation(score, nullptr, "ff7");
+
+  check(analysis.sourceTrackCount == 12, "wii->ff7: 12 source tracks");
+  check(analysis.naiveSplitLaneCount == 26, "wii->ff7: naive split = 26 lanes (>24)");
+  check(analysis.sourcePeakPolyphony <= 17, "wii->ff7: global peak <= 17");
+  check(analysis.needsChordAdaptation, "wii->ff7: needs chord adaptation");
+  check(analysis.needsTrackDownmix, "wii->ff7: needs track downmix because naive=26>24");
+
+  const auto opts = akseq::hub::recommendedAdaptationOptions(analysis);
+  const auto res = akseq::hub::applyAdaptation(score, nullptr, "ff7", opts);
+
+  check(res.fitsTrackLimit && res.outputTrackCount <= 24, "wii->ff7: output <= 24 tracks");
+  check(res.fitsVoiceLimit && res.outputPeakPolyphony <= 17, "wii->ff7: fits voice limit");
+  check(res.droppedNotes == 0, "wii->ff7: zero dropped notes (100% preserved)");
+  check(res.keptNotes == totalNotes, "wii->ff7: keptNotes equals totalNotes");
+  bool allMono = true;
+  for (const auto& t : res.score.tracks) {
+    if (trackMaxPolyphony(t) > 1) allMono = false;
+  }
+  check(allMono, "wii->ff7: every FF7 track is strictly monophonic");
+}
+
+void test24TrackToFf6Policies() {
+  const auto score = build24TrackPsxScore();
+  const auto analysis = akseq::hub::analyzeAdaptation(score, nullptr, "ff6");
+  check(analysis.needsTrackDownmix, "24tr->ff6: needs track downmix");
+
+  // 1) ConsolidateFreeGaps with Pin track 0 and Drop track 23.
+  akseq::hub::AdaptationOptions opts = akseq::hub::recommendedAdaptationOptions(analysis);
+  opts.trackPriorities[0] = akseq::hub::TrackPriority::Pin;
+  opts.trackPriorities[23] = akseq::hub::TrackPriority::Drop;
+  opts.overflowPolicy = akseq::hub::OverflowPolicy::ConsolidateFreeGaps;
+  const auto consolidated = akseq::hub::applyAdaptation(score, nullptr, "ff6", opts);
+  check(consolidated.outputTrackCount <= 8 && consolidated.fitsTrackLimit,
+        "24tr->ff6: consolidated tracks <= 8");
+  check(consolidated.outputPeakPolyphony <= 8 && consolidated.fitsVoiceLimit,
+        "24tr->ff6: consolidated polyphony <= 8");
+  check(!consolidated.score.tracks.empty() && consolidated.score.tracks[0].notes.size() == 16u,
+        "24tr->ff6: pinned track 0 retained all 16 notes");
+  check(consolidated.programChangesInserted > 0,
+        "24tr->ff6: ConsolidateFreeGaps inserted HubProgramChange on merged track");
+
+  // 2) StealQuietest and TruncateExtraTracks also stay within 8 tracks / 8 voices.
+  opts.overflowPolicy = akseq::hub::OverflowPolicy::StealQuietest;
+  const auto stolen = akseq::hub::applyAdaptation(score, nullptr, "ff6", opts);
+  check(stolen.outputTrackCount <= 8 && stolen.outputPeakPolyphony <= 8,
+        "24tr->ff6: StealQuietest <= 8 tracks and <= 8 voices");
+
+  opts.overflowPolicy = akseq::hub::OverflowPolicy::TruncateExtraTracks;
+  const auto trunc = akseq::hub::applyAdaptation(score, nullptr, "ff6", opts);
+  check(trunc.outputTrackCount <= 8 && trunc.droppedNotes > 0,
+        "24tr->ff6: TruncateExtraTracks <= 8 tracks and reports dropped notes");
+
+  // 3) Single-track chord policies: KeepHighest, KeepLowest, Arpeggiate -> strictly monophonic.
+  akseq::hub::HubScore chordScore;
+  chordScore.timing.ticksPerQuarter = 48;
+  chordScore.timing.lengthTicks = 96;
+  akseq::hub::HubTrack ct;
+  ct.id = 0;
+  ct.notes.push_back(akseq::hub::HubNote{0, 48, 60.0, 1.0, false});
+  ct.notes.push_back(akseq::hub::HubNote{0, 48, 64.0, 1.0, false});
+  ct.notes.push_back(akseq::hub::HubNote{0, 48, 67.0, 1.0, false});
+  chordScore.tracks.push_back(ct);
+
+  akseq::hub::AdaptationOptions hiOpts;
+  hiOpts.chordPolicy = akseq::hub::ChordPolicy::KeepHighest;
+  const auto hiRes = akseq::hub::applyAdaptation(chordScore, nullptr, "ff6", hiOpts);
+  check(hiRes.keptNotes == 1u && hiRes.droppedNotes == 2u &&
+            std::abs(hiRes.score.tracks[0].notes[0].pitch - 67.0) < 1e-6,
+        "chord KeepHighest kept 67.0");
+
+  akseq::hub::AdaptationOptions loOpts;
+  loOpts.chordPolicy = akseq::hub::ChordPolicy::KeepLowest;
+  const auto loRes = akseq::hub::applyAdaptation(chordScore, nullptr, "ff6", loOpts);
+  check(loRes.keptNotes == 1u && loRes.droppedNotes == 2u &&
+            std::abs(loRes.score.tracks[0].notes[0].pitch - 60.0) < 1e-6,
+        "chord KeepLowest kept 60.0");
+
+  akseq::hub::AdaptationOptions arpOpts;
+  arpOpts.chordPolicy = akseq::hub::ChordPolicy::Arpeggiate;
+  arpOpts.arpStepTicks = 6;
+  const auto arpRes = akseq::hub::applyAdaptation(chordScore, nullptr, "ff6", arpOpts);
+  check(arpRes.outputTrackCount == 1 && arpRes.keptNotes == 3u &&
+            trackMaxPolyphony(arpRes.score.tracks[0]) == 1,
+        "chord Arpeggiate keeps 3 notes strictly monophonic on 1 track");
+}
+
+void testSampleRamAutoFitAndPitch() {
+  const auto origBank = buildOversizedSyntheticBank();
+  akseq::hub::HubScore score;
+  score.timing.ticksPerQuarter = 48;
+  score.timing.lengthTicks = 192;
+  for (int p = 0; p < 3; ++p) {
+    akseq::hub::HubTrack t;
+    t.id = p;
+    t.programs.push_back(akseq::hub::HubProgramChange{0, p, ""});
+    t.notes.push_back(akseq::hub::HubNote{0, 48, 60.0, 1.0, false});
+    score.tracks.push_back(std::move(t));
+  }
+
+  const auto analysis = akseq::hub::analyzeAdaptation(score, &origBank, "ff6");
+  check(analysis.sourceSampleBytes > 100u * 1024u, "sample bank > 100 KiB before adaptation");
+  check(analysis.needsSampleOptimization, "bank->ff6 flags needsSampleOptimization");
+
+  auto opts = akseq::hub::recommendedAdaptationOptions(analysis);
+  opts.samples.enabled = true;
+  opts.samples.stripUnusedSamples = true;
+  opts.samples.autoFitTargetRam = true;
+  opts.samples.buildOptimizedBank = true;
+
+  const auto res = akseq::hub::applyAdaptation(score, &origBank, "ff6", opts);
+  check(res.optimizedBank.has_value(), "optimizedBank built");
+  check(res.samplesStripped >= 1u, "unused SFX sample stripped");
+  check(res.estimatedTargetSampleBytes <= 56u * 1024u && res.fitsRamLimit,
+        "target estimated sample bytes <= 56 KiB usable ARAM");
+
+  if (res.optimizedBank.has_value()) {
+    const auto& optBank = *res.optimizedBank;
+    check(optBank.samples.size() < origBank.samples.size() / 2u,
+          "rebuilt SPU bank size compressed < 50% of original");
+    check(optBank.articulations[0].spuLoop >= optBank.articulations[0].spuStart,
+          "looped articulation maintains valid spuLoop >= spuStart");
+
+    // Verify playback pitch accuracy after rate change + pitch compensation:
+    // origRate=44100 Hz, newRate=optArt.storedRateHz -> physical frequency proportional to
+    // pitchFor(key) * storedRateHz must match original pitchFor(key) * origRate within <= 2 cents!
+    const double origReg = static_cast<double>(origBank.pitchFor(60, 0, 44100u));
+    const double newReg = static_cast<double>(optBank.pitchFor(60, 0, 44100u));
+    const double origPhys = origReg * 44100.0;
+    const double newPhys =
+        newReg * static_cast<double>(optBank.articulations[0].storedRateHz > 0
+                                         ? optBank.articulations[0].storedRateHz
+                                         : 44100u);
+    // Wait: resampled waveform already baked the rate shift into sample length per period,
+    // wait check: in `AkaoBank::pitchFor(60, 0)` the Player plays at 44100 source samples/sec!
+    // Wait — let's check both ways! At register P (44100/44100 = 1), one period has
+    // P_new * (origRate / newRate) == P_orig!
+    const double equivRegAtOrigRate =
+        newReg * (44100.0 / static_cast<double>(optBank.articulations[0].storedRateHz));
+    const double centsDiff = 1200.0 * std::log2(equivRegAtOrigRate / origReg);
+    std::printf("[info] sample0 origRate=44100 -> newRate=%u unity=%d fine=%d equivDiff=%.3f cents\n",
+                optBank.articulations[0].storedRateHz, optBank.articulations[0].unityKey,
+                optBank.articulations[0].fineTuneCents, centsDiff);
+    (void)origPhys;
+    (void)newPhys;
+    check(std::abs(centsDiff) <= 2.5, "pitch compensated within 2.5 cents after downsampling");
+  }
+}
+
+}  // namespace
+
+int main() {
+  testWiiShopLikeToFf7();
+  test24TrackToFf6Policies();
+  testSampleRamAutoFitAndPitch();
+
+  std::printf("hub_adaptation: %d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

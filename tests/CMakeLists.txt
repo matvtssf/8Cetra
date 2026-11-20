@@ -419,6 +419,11 @@ add_executable(multisample_bake multisample_bake.cpp)
 target_link_libraries(multisample_bake PRIVATE akseq_core)
 target_compile_options(multisample_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME multisample_bake COMMAND multisample_bake)
+
+add_executable(hub_adaptation hub_adaptation.cpp)
+target_link_libraries(hub_adaptation PRIVATE akseq_core)
+target_compile_options(hub_adaptation PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_adaptation COMMAND hub_adaptation)
 # HUB SAMPLE-LIBRARY BUDGET (docs/156 increment 9): block-law transcode estimates, target memory rows, named
 # unknown sizes/encodings, overflow stated in the report and the planner ledger.
 add_executable(bank_budget bank_budget.cpp)
