@@ -72,7 +72,15 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   // and later groups only fill ids it lacks. A container with several wave-system ids (Wind Waker, Twilight
   // Princess) keeps the positional path untouched.
   struct WaveSystem {
+    // BY WAVE ID: the pre-2026-11 rule, kept as the fallback. It is LOSSY when one system holds several `aw`
+    // groups whose wave ids overlap (every Galaxy-generation container numbers each group from 0), because the
+    // first group wins every id and the later groups become unreachable.
     std::map<std::uint16_t, const JaiWaveInfo*> byWaveId;
+    // BY (AW, WAVE): what a wave region actually names. Measured 2026-11-19 on Luigi's Mansion, whose ONE wave
+    // system holds LuiSec0_0.aw, LuiSec1_0.aw, LuiSec2_0.aw and LuiSe2_0.aw: bank 6 names `aw 2 wave 101`, id 101
+    // exists only in that group, and the id-only map made every one of the song's instruments unresolvable
+    // ("0 sample(s), 6124 missing wave(s)") even though the archive holds all 1030 waves.
+    std::map<std::uint32_t, const JaiWaveInfo*> byAwWave;
     std::size_t waveCount = 0;
     std::string groupSummary;
   };
@@ -82,6 +90,8 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     ++system.waveCount;
     const auto id = static_cast<std::uint16_t>(wave.waveId);
     if (system.byWaveId.find(id) == system.byWaveId.end()) system.byWaveId[id] = &wave;
+    const std::uint32_t awWaveKey = (static_cast<std::uint32_t>(wave.awId & 0xFFFF) << 16) | id;
+    if (system.byAwWave.find(awWaveKey) == system.byAwWave.end()) system.byAwWave[awWaveKey] = &wave;
     if (system.groupSummary.find(wave.awFile) == std::string::npos) {
       if (!system.groupSummary.empty()) system.groupSummary += ", ";
       system.groupSummary += wave.awFile;
@@ -102,8 +112,12 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       for (const auto& region : instrument.regions) {
         for (const auto& velocity : region.keys) {
           ++addressed;
-          covered += waveSystems[chosen == 0xFFFFFFFFu ? 0 : chosen].byWaveId.count(
-                         static_cast<std::uint16_t>(velocity.waveId)) != 0
+          const WaveSystem& scoring = waveSystems[chosen == 0xFFFFFFFFu ? 0 : chosen];
+          const std::uint32_t scoringKey =
+              (static_cast<std::uint32_t>(velocity.awId & 0xFFFF) << 16) |
+              static_cast<std::uint16_t>(velocity.waveId);
+          covered += (scoring.byAwWave.count(scoringKey) != 0 ||
+                      scoring.byWaveId.count(static_cast<std::uint16_t>(velocity.waveId)) != 0)
                          ? 1
                          : 0;
         }
@@ -140,13 +154,28 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   // wave-system id); by wave id inside the bank's own wave system for the early-JAI container.
   const auto resolveWave = [&](std::uint16_t bankId, const JaiBank& bank,
                                const JaiVelocityRegion& velocity) -> const JaiWaveInfo* {
+    // THE REGION NAMES ITS WAVE SYSTEM (2026-11-19, Luigi's Mansion). A JAI v1 wave region carries `aw` and `wave`, and
+    // in every early-JAI container measured so far the `aw` value IS the wave system's id: Super Mario Sunshine's scene
+    // `aw` files and Luigi's Mansion's `LuiSec0_0.aw`/`LuiSec1_0.aw`/`LuiSec2_0.aw`/`LuiSe2_0.aw` (system ids 0, 1, 2
+    // and 8), and EACH SYSTEM NUMBERS ITS WAVES FROM 0, so ids collide across systems.
+    //
+    // LM's banks say `wsysId = 6`, which is not a system at all, and the old lookup was `(bank.wsysId, waveId)` - so
+    // `bank 6 program 50 names aw 2 wave 101` failed for every region and the song imported with 0 samples, 0
+    // instruments and 6,124 missing waves while the archive held all 1,030. The order below resolves by the pair the
+    // region itself names first, then the bank's own system, then the bank's chosen system by wave id alone (the
+    // pre-2026-11 rule, kept so a container whose regions all say `aw 0` still resolves as it did).
+    const std::uint16_t waveId = static_cast<std::uint16_t>(velocity.waveId);
+    if (const auto named = waves.find({static_cast<std::uint32_t>(velocity.awId), waveId}); named != waves.end()) {
+      return named->second;
+    }
+    if (const auto own = waves.find({static_cast<std::uint32_t>(bank.wsysId), waveId}); own != waves.end()) {
+      return own->second;
+    }
     if (earlyJai) {
       const WaveSystem& system = waveSystems[waveSystemForBank(bankId, bank)];
-      const auto found = system.byWaveId.find(static_cast<std::uint16_t>(velocity.waveId));
-      return found == system.byWaveId.end() ? nullptr : found->second;
+      if (const auto legacy = system.byWaveId.find(waveId); legacy != system.byWaveId.end()) return legacy->second;
     }
-    const auto found = waves.find({bank.wsysId, velocity.waveId});
-    return found == waves.end() ? nullptr : found->second;
+    return nullptr;
   };
 
   // Decoded wave cache: key -> native sample index in the material.

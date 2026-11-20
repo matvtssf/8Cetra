@@ -784,7 +784,13 @@ int main(int argc, char** argv) {
     usage();
     return 2;
   }
-  auto set = akseq::codec::gc::buildSetFromDirectory(setPath);
+  // A DISC IMAGE AS WELL AS A TREE (2026-11-19): the render path only knew directories, so every measurement of a
+  // disc-only source (Luigi's Mansion's RVZ) had to go through the app. The factory streams the image and stops at
+  // the FST, exactly like the app's own open route.
+  std::error_code setKindEc;
+  auto set = std::filesystem::is_directory(setPath, setKindEc)
+                 ? akseq::codec::gc::buildSetFromDirectory(setPath)
+                 : akseq::codec::gc::buildSetFromDiscImageFile(setPath, nullptr);
   if (!set.ok()) {
     std::fprintf(stderr, "set: %s\n", set.error.detail.c_str());
     return 3;
@@ -829,29 +835,65 @@ int main(int argc, char** argv) {
     dump.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     std::printf("dumped %zu bytes to %s\n", bytes.size(), dumpBms.c_str());
   }
-  auto imported = akseq::codec::gc::importGcSong(set.value, index);
-  if (!imported.ok()) {
-    std::fprintf(stderr, "import: %s\n", imported.error.detail.c_str());
-    return 3;
+  // TWO IMPORTERS, ONE RENDER PATH (2026-11-19). The JAI v1 container (Super Mario Sunshine, Luigi's Mansion, the
+  // Wind Waker demo) is built by `buildJaiSong`; a JAudio2 `.baa` set by `importGcSong`. Both land on a hub score plus
+  // native material, so the schedule and the engine below are shared. This is what lets a disc image be MEASURED
+  // (report lines + WAV) without going through the application.
+  akseq::hub::HubScore score;
+  std::shared_ptr<akseq::play::GcNativeMaterial> native = std::make_shared<akseq::play::GcNativeMaterial>();
+  if (!set.value.jaiInit.empty()) {
+    const auto aaf = akseq::codec::gc::parseJaiAaf(set.value.jaiInit);
+    if (!aaf.ok()) {
+      std::fprintf(stderr, "jai: %s\n", aaf.error.detail.c_str());
+      return 3;
+    }
+    const auto sequence = akseq::codec::gc::parseJaiSequence(set.value.sequences[index].bytes);
+    if (!sequence.ok()) {
+      std::fprintf(stderr, "jai seq: %s\n", sequence.error.detail.c_str());
+      return 3;
+    }
+    const auto provider = [&set](const std::string& awFile)
+        -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
+      for (const auto& wave : set.value.waveArchives) {
+        if (wave.name == awFile) {
+          return {.value = std::span<const std::uint8_t>(wave.bytes.data(), wave.bytes.size())};
+        }
+      }
+      return {.error = {.code = akseq::base::Code::Io, .detail = "missing .aw " + awFile}};
+    };
+    auto built = akseq::codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
+    if (!built.ok()) {
+      std::fprintf(stderr, "jai song: %s\n", built.error.detail.c_str());
+      return 3;
+    }
+    for (const std::string& line : built.value.report) std::printf("  %s\n", line.c_str());
+    score = std::move(built.value.score);
+    native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(built.value.material));
+  } else {
+    auto imported = akseq::codec::gc::importGcSong(set.value, index);
+    if (!imported.ok()) {
+      std::fprintf(stderr, "import: %s\n", imported.error.detail.c_str());
+      return 3;
+    }
+    // The import carries the SOURCE-ENCODED samples; the engine takes decoded PCM, so build the native material the
+    // same way the application does (decodeAdpcm4, loop points clamped to the decoded length).
+    for (const auto& sample : imported.value.material.samples) {
+      const auto pcm = akseq::codec::gc::decodeAdpcm4(sample.frames);
+      if (!pcm.ok()) continue;
+      akseq::play::GcNativeSample decoded;
+      decoded.id = sample.id;
+      decoded.pcm = std::move(pcm.value);
+      decoded.looped = sample.loops && decoded.pcm.size() > 1;
+      decoded.loopStart = sample.loops ? std::min<std::size_t>(sample.loopStart, decoded.pcm.size() - 1) : 0;
+      decoded.loopEnd = sample.loops ? std::min<std::size_t>(sample.loopEnd, decoded.pcm.size()) : decoded.pcm.size();
+      if (decoded.loopEnd <= decoded.loopStart) decoded.looped = false;
+      decoded.sampleRate = sample.sampleRate;
+      decoded.rootKey = sample.rootKey;
+      native->samples.push_back(std::move(decoded));
+    }
+    score = std::move(imported.value.score);
   }
-  // The import carries the SOURCE-ENCODED samples; the engine takes decoded PCM, so build the native material the
-  // same way the application does (decodeAdpcm4, loop points clamped to the decoded length).
-  auto native = std::make_shared<akseq::play::GcNativeMaterial>();
-  for (const auto& sample : imported.value.material.samples) {
-    const auto pcm = akseq::codec::gc::decodeAdpcm4(sample.frames);
-    if (!pcm.ok()) continue;
-    akseq::play::GcNativeSample decoded;
-    decoded.id = sample.id;
-    decoded.pcm = std::move(pcm.value);
-    decoded.looped = sample.loops && decoded.pcm.size() > 1;
-    decoded.loopStart = sample.loops ? std::min<std::size_t>(sample.loopStart, decoded.pcm.size() - 1) : 0;
-    decoded.loopEnd = sample.loops ? std::min<std::size_t>(sample.loopEnd, decoded.pcm.size()) : decoded.pcm.size();
-    if (decoded.loopEnd <= decoded.loopStart) decoded.looped = false;
-    decoded.sampleRate = sample.sampleRate;
-    decoded.rootKey = sample.rootKey;
-    native->samples.push_back(std::move(decoded));
-  }
-  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(imported.value.score);
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(score);
   std::printf("plan: %d ticks/quarter, %d ticks, %zu track(s), %zu note(s)\n", plan.ticksPerQuarter,
               plan.lengthTicks, plan.tracks.size(),
               std::accumulate(plan.tracks.begin(), plan.tracks.end(), std::size_t{0},
