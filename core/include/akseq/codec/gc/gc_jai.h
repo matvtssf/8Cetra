@@ -83,7 +83,8 @@ struct JaiInstrument {
   // relative to the IBNK base. `valid=false` means the instrument states none and the engine default applies —
   // the measured reason a JAI song's notes used to stop dead instead of releasing (docs/194 §194.18).
   GcAdsr envelope;
-  int otherOscillators = 0;  // Pitch/Pan/FX oscillator records (named, not sounded in this increment)
+  int otherOscillators = 0;     // Pitch/Pan/FX oscillator records (named, not sounded in this increment)
+  int modulatedOscillators = 0;  // ...of which state a real curve (not the unity-constant shape): a vibrato source
 };
 
 inline constexpr std::size_t kJaiInstrumentCount = 245;

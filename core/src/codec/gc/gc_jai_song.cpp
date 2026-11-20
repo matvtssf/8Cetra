@@ -496,6 +496,27 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     song.report.push_back(std::to_string(instrumentsWithoutEnvelope) +
                           " instrument(s) state no volume oscillator; the engine default ADSR shapes those notes");
   }
+  // THE INSTRUMENT-INTERNAL LFO QUESTION (2026-11-19): the user hears an LFO on t_select.com's chord. Measured:
+  // all 590 instruments across the 13 banks carry ZERO non-volume oscillators, so no instrument carries a vibrato
+  // table; the LFO is the sequencer's alternating pitch ramps (track 6: 49 writes of +-1000, one tick apart),
+  // which the slides above reproduce. The self-oscillator (osc1 depth/rate) writes are carried and named.
+  {
+    std::size_t modulated = 0;
+    std::size_t other = 0;
+    for (const JaiBank& bank : aaf.banks) {
+      for (const JaiInstrument& instrument : bank.instruments) {
+        other += static_cast<std::size_t>(instrument.otherOscillators);
+        modulated += static_cast<std::size_t>(instrument.modulatedOscillators);
+      }
+    }
+    if (other == 0) {
+      song.report.push_back("no instrument carries a non-volume oscillator (the banks state no vibrato table; "
+                            "the sequenced pitch ramps are the LFO)");
+    } else {
+      song.report.push_back(std::to_string(other) + " non-volume oscillator(s) on used instruments, " +
+                            std::to_string(modulated) + " with a real curve (carried, not sounded)");
+    }
+  }
   song.report.push_back("display model: " + std::to_string(song.displaySequence.tracks.size()) +
                         " canonical track(s) synthesized from the JAI notes (playback reads the hub)");
   song.report.push_back("JAI song: tempo " + std::to_string(sequence.tempo) + ", timebase " +

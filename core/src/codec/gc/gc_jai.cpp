@@ -176,8 +176,12 @@ Result<JaiBank> parseIbnk(std::span<const std::uint8_t> bytes, std::uint32_t off
         if (readGcOscillator(bytes, static_cast<std::uint32_t>(off) + osciOffset, static_cast<std::uint32_t>(off),
                              /*v2=*/false, /*zeroBasedTargets=*/true,
                              static_cast<std::uint32_t>(off) + size, oscillator)) {
-          if (oscillator.target == GcOscillatorTarget::Volume) parsed.envelope = fitVolumeEnvelope(oscillator);
-          else ++parsed.otherOscillators;
+          if (oscillator.target == GcOscillatorTarget::Volume) {
+            parsed.envelope = fitVolumeEnvelope(oscillator);
+          } else {
+            ++parsed.otherOscillators;
+            if (!oscillatorIsUnity(oscillator)) ++parsed.modulatedOscillators;
+          }
         }
       }
       // THE KEY-REGION TABLE IS AT +0x28, NOT +0x34: the header is magic, pad, volume, pitch, osci offset
