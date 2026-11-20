@@ -2046,3 +2046,56 @@ and the last ends exactly at the archive's end. The document names are the game'
 - `title.afc` is an AFC stream; the stream path decodes AST, so it is not listed as a row.
 - Luigi's Mansion is the same SeqBank shape (its BARC table lives in `JaiInit.aaf`); the loader rule covers it, but
   there is no fixture, so it is untested.
+
+## 194.17 The sample banks: the early JAI container addresses waves by C-DF id, not by list position (2026-11-19)
+
+THE USER'S REPORT after the first increment: "the soundbanks are definitely off, the sequences sound good though!" The
+notes, timing, tracks and engines were right; every instrument played the wrong sample. This section is the
+measurement and the fix.
+
+### The measurement [V]
+
+On Super Mario Sunshine's `audi/msound.aaf` (`gc/supermariosunshine/Super Mario Sunshine (USA).nkit.iso`):
+
+- A bank's velocity region names `(aw id, wave id)` — the format's wave address (`gc_jai.h`), and every bank here
+  names aw 0.
+- The authoring tool stores the wave entries in DATA order: in `w2ndLoad_0.aw` (the 1,034-wave instrument bank) the
+  data offsets ascend with the ENTRY index (0, 21440, 136608, 240096, …), while the entries' C-DF ids are a
+  PERMUTATION of 0..1033: entry 0 carries id 0, entry 1 id **7**, entry 2 id 1, entry 3 id 2, entry 4 id 3, …
+- So the id is not the list position. Indexing the wave list by position — the Wind Waker path's rule, correct
+  only while a system's C-DF order equals its entry order — plays a different sample for nearly every id: the user's
+  wrong bank.
+- Every bank's addresses fit that one archive (bank 0: 0..65, bank 1: 168..366, bank 2: 727..1031, bank 12:
+  0..565); the scene wave systems are addressed by their own aw ids (1..21) and cannot cover them, and `w1stLoad`
+  only owns ids 0..4. The bank's header id (0..12) is not a wave-system selector in this container: all three WSYS
+  chunks carry one id.
+
+### The fix [V]
+
+`gc_jai_song.cpp`: when the init container holds exactly ONE wave-system id (the early-JAI shape), a bank's waves
+are resolved by their `(aw id, wave id)` ADDRESS inside the wave system that contains every address the bank uses;
+where several systems contain them all (w1stLoad also owns 0..4) the one with the most waves is chosen — the global
+instrument bank — and the choice is reported per bank
+(`bank 0: samples from wave system 1 (w2ndLoad_0.aw, 1034 wave(s)); 66/66 wave addresses land there`). A container
+with several wave-system ids (Wind Waker, Twilight Princess) keeps the positional path unchanged. `JaiWaveInfo` now
+carries the wave system's AAF record ordinal (`systemIndex`), and the native-sample cache key includes it, so two
+systems that share an id cannot collide.
+
+### Verification
+
+- `gc_codec` gains a synthetic two-system container: system 0 holds ids 0..1, system 1's entries carry ids
+  {2, 0, 3, 1}, and the bank asks for `(aw 0, wave 3)` — which only system 1 contains, at its THIRD entry. The
+  check pins the resolved sample id to `jai:0:second.aw#0.3`; positional indexing would resolve `#0.1`. The report
+  must name wave system 1 and `1/1 wave addresses land there`. This fails on the pre-fix code.
+- The real container: bank 0's and bank 1's addresses resolve inside `w2ndLoad_0.aw` (system 1) with the ids the
+  banks name, so the piano's five key regions take the waves whose C-DF ids are 2, 0, 3, 1, 4 instead of the
+  fourteenth, twelfth, … entries.
+- The shipped binary relink for this change was NOT done in the same pass: the user had `build-ui/ui/akseq-qt.exe`
+  open (listening) at the time, so the link was refused with LNK1104 and the app was left untouched. The core and
+  test builds are green; the re-package follows when the window is closed.
+
+### Still open [V]
+
+The game's per-song scene wave group (`MSBgm::getSceneNo` in the decompiled source) is not applied. It cannot change
+a music bank's samples here — every bank's addresses land in the instrument bank and nowhere else — but it would
+matter for a bank whose ids fall inside a scene system's id set, and for the environment sounds those groups carry.

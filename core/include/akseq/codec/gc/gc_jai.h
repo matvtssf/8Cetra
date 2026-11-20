@@ -34,6 +34,10 @@ using Result = base::Result<T>;
 
 struct JaiWaveInfo {
   std::uint32_t wsysId = 0;  // the WSYS chunk this wave belongs to (a bank selects its waves by this id)
+  // WHICH WAVE SYSTEM (AAF type-3 record, 0-based in file order) this wave came from. The early-JAI containers
+  // (Super Mario Sunshine) put three wave systems in ONE id, so a bank's samples have to be resolved inside a
+  // chosen system rather than across the container; the ordinal is what makes that choice addressable.
+  std::uint32_t systemIndex = 0;
   std::string awFile;  // the 0x70-byte name, NUL-terminated
   std::uint32_t dataOffset = 0;
   std::uint32_t dataSize = 0;

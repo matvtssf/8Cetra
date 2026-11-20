@@ -22,6 +22,9 @@
 #include "akseq/codec/gc/gc_hub_material.h"
 #include "akseq/codec/gc/gc_import.h"
 #include "akseq/codec/gc/gc_disc_image.h"
+#include "akseq/codec/gc/gc_jai.h"
+#include "akseq/codec/gc/gc_jai_seq.h"
+#include "akseq/codec/gc/gc_jai_song.h"
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/hub/hub_score.h"
@@ -1179,6 +1182,193 @@ void checkBmsV1Synthetic() {
   const auto v2 = akseq::codec::gc::decodeBms(doc);
   check(!v2.ok() || v2.value.notes.size() != 2,
         "the v2 grammar does not reinterpret the v1 document as the same two notes (syntax is named)");
+}
+
+// WAVE ADDRESSING IN THE EARLY JAI CONTAINER (2026-11-19, docs/194 §194.17). The user's report: "the soundbanks are
+// definitely off, the sequences sound good though". A bank's velocity region names an (aw id, wave id) ADDRESS, and
+// the container's wave systems all carry one id; a system's C-DF order can be a PERMUTATION of its entry order
+// (Super Mario Sunshine's 1,034-wave instrument bank stores ids 0, 7, 1, 2, 3, ...), so indexing the wave list
+// positionally plays a different sample for nearly every id. This synthetic container has two wave systems: one
+// with ids 0..1 and one whose entries carry ids {2, 0, 3, 1}. The bank asks for (aw 0, wave 3), which only the
+// second system contains and only at its THIRD entry. Address resolution must pick that wave ("#0.3"); the old
+// positional index would have picked the fourth entry, whose id is 1 ("#0.1").
+void checkJaiWaveAddressing() {
+  namespace gc = akseq::codec::gc;
+  const auto patch32 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+    out[at] = static_cast<std::uint8_t>(value >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(value >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(value >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(value);
+  };
+  const auto append16 = [](std::vector<std::uint8_t>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>(value >> 8));
+    out.push_back(static_cast<std::uint8_t>(value));
+  };
+  const auto writeFloat = [&](std::vector<std::uint8_t>& out, std::size_t at, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    patch32(out, at, bits);
+  };
+  const auto appendFloat = [](std::vector<std::uint8_t>& out, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append32(out, bits);
+  };
+
+  // ---- one IBNK bank with program 0 = one key region = one velocity region naming (aw 0, wave 3) --------------
+  std::vector<std::uint8_t> bank(0x500, 0);
+  std::memcpy(bank.data(), "IBNK", 4);
+  patch32(bank, 4, static_cast<std::uint32_t>(bank.size()));
+  patch32(bank, 8, 0);  // bank id 0 (the bank's header id; the AAF record id is separate)
+  std::memcpy(bank.data() + 0x20, "BANK", 4);
+  const std::size_t instrumentAt = 0x400;
+  patch32(bank, 0x24, static_cast<std::uint32_t>(instrumentAt));  // program 0's instrument pointer
+  std::memcpy(bank.data() + instrumentAt, "INST", 4);
+  writeFloat(bank, instrumentAt + 8, 1.0F);
+  writeFloat(bank, instrumentAt + 12, 1.0F);
+  patch32(bank, instrumentAt + 0x28, 1);                    // key-region count
+  patch32(bank, instrumentAt + 0x2C, 0x430);                // key region
+  bank[0x430] = 60;                                          // max key
+  patch32(bank, 0x434, 1);                                   // velocity-region count
+  patch32(bank, 0x438, 0x450);                               // velocity region
+  bank[0x450] = 127;                                         // max velocity
+  bank[0x454] = 0; bank[0x455] = 0;                          // aw id 0
+  bank[0x456] = 0; bank[0x457] = 3;                          // wave id 3
+  writeFloat(bank, 0x458, 1.0F);                          // volume
+  writeFloat(bank, 0x45C, 1.0F);                          // pitch
+
+  // ---- one wave system: a named group of waves, each with its C-DF (aw id, wave id) address -------------------
+  const auto buildWsys = [&](const std::string& awName, const std::vector<std::pair<std::uint16_t, std::uint16_t>>& ids) {
+    std::vector<std::uint8_t> w = {'W', 'S', 'Y', 'S'};
+    append32(w, 0);                       // file size, patched below
+    append32(w, 0);                       // wave-system id: ALL systems share 0, as the early JAI containers do
+    append32(w, 0);
+    const std::size_t winfOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t wbctOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t winfAt = w.size();
+    w.insert(w.end(), {'W', 'I', 'N', 'F'});
+    append32(w, 1);
+    const std::size_t winfGroupAt = w.size();
+    append32(w, 0);
+    const std::size_t groupAt = w.size();
+    w.resize(w.size() + 0x70, 0);
+    for (std::size_t i = 0; i < awName.size() && i < 0x70; ++i) w[groupAt + i] = static_cast<std::uint8_t>(awName[i]);
+    append32(w, static_cast<std::uint32_t>(ids.size()));
+    const std::size_t wavePointerAt = w.size();
+    for (std::size_t i = 0; i < ids.size(); ++i) append32(w, 0);
+    std::vector<std::size_t> waveAt;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      waveAt.push_back(w.size());
+      w.push_back(0);                     // unknown
+      w.push_back(0);                     // format 0 = GC ADPCM4
+      w.push_back(60);                    // base key
+      w.push_back(0);
+      appendFloat(w, 32000.0F);
+      append32(w, 0);                     // data offset in the .aw
+      append32(w, 18);                    // data size (two 9-byte frames)
+      append32(w, 0);                     // loop flag
+      append32(w, 0); append32(w, 0); append32(w, 18);
+    }
+    const std::size_t wbctAt = w.size();
+    w.insert(w.end(), {'W', 'B', 'C', 'T'});
+    append32(w, 0);
+    append32(w, 1);
+    const std::size_t wbctGroupAt = w.size();
+    append32(w, 0);
+    const std::size_t sceneAt = w.size();
+    w.insert(w.end(), {'S', 'C', 'N', 'E'});
+    append32(w, 0); append32(w, 0);
+    const std::size_t cdfOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t cdfAt = w.size();
+    w.insert(w.end(), {'C', '-', 'D', 'F'});
+    append32(w, static_cast<std::uint32_t>(ids.size()));
+    const std::size_t cdfPointerAt = w.size();
+    for (std::size_t i = 0; i < ids.size(); ++i) append32(w, 0);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      patch32(w, wavePointerAt + i * 4, static_cast<std::uint32_t>(waveAt[i]));
+      patch32(w, cdfPointerAt + i * 4, static_cast<std::uint32_t>(w.size()));
+      append16(w, ids[i].first);
+      append16(w, ids[i].second);
+    }
+    patch32(w, winfOffsetAt, static_cast<std::uint32_t>(winfAt));
+    patch32(w, wbctOffsetAt, static_cast<std::uint32_t>(wbctAt));
+    patch32(w, winfGroupAt, static_cast<std::uint32_t>(groupAt));
+    patch32(w, wbctGroupAt, static_cast<std::uint32_t>(sceneAt));
+    patch32(w, cdfOffsetAt, static_cast<std::uint32_t>(cdfAt));
+    patch32(w, 4, static_cast<std::uint32_t>(w.size()));
+    return w;
+  };
+  const std::vector<std::uint8_t> first = buildWsys("first.aw", {{0, 0}, {0, 1}});
+  const std::vector<std::uint8_t> second = buildWsys("second.aw", {{0, 2}, {0, 0}, {0, 3}, {0, 1}});
+
+  // ---- the AAF: type 2 (the bank), type 3 (both wave systems), end ---------------------------------------------
+  std::vector<std::uint8_t> aaf;
+  append32(aaf, 2);
+  const std::size_t bankOffsetAt = aaf.size();
+  append32(aaf, 0);
+  append32(aaf, static_cast<std::uint32_t>(bank.size()));
+  append32(aaf, 0);
+  append32(aaf, 0);
+  append32(aaf, 3);
+  const std::size_t firstRecordOffAt = aaf.size();
+  append32(aaf, 0);
+  append32(aaf, static_cast<std::uint32_t>(first.size()));
+  append32(aaf, 0);
+  const std::size_t secondRecordOffAt = aaf.size();
+  append32(aaf, 0);
+  append32(aaf, static_cast<std::uint32_t>(second.size()));
+  append32(aaf, 0);
+  append32(aaf, 0);
+  append32(aaf, 0);  // the file's end
+  patch32(aaf, bankOffsetAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), bank.begin(), bank.end());
+  patch32(aaf, firstRecordOffAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), first.begin(), first.end());
+  patch32(aaf, secondRecordOffAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), second.begin(), second.end());
+
+  const auto parsedAaf = gc::parseJaiAaf(aaf);
+  check(parsedAaf.ok(), "the synthetic two-system AAF parses");
+  if (!parsedAaf.ok()) {
+    std::printf("       AAF refusal: %s\n", parsedAaf.error.detail.c_str());
+    return;
+  }
+  check(parsedAaf.value.banks.size() == 1 && parsedAaf.value.waves.size() == 6,
+        "the synthetic AAF carries one bank and six waves");
+  check(parsedAaf.value.waves.size() == 6 && parsedAaf.value.waves[2].systemIndex == 1,
+        "each wave keeps the wave system it came from");
+  // A minimal JAS v1 document: tempo 140, one note on voice 1, one wait, note off, FIN.
+  const std::vector<std::uint8_t> document = {0xFE, 0x00, 0x8C, 0x6C, 0x01, 0x64, 0x80, 0x30, 0x81, 0xFF};
+  const auto sequence = gc::parseJaiSequence(document);
+  check(sequence.ok(), "the synthetic JAI sequence parses");
+  if (!sequence.ok()) return;
+  std::vector<std::uint8_t> awBytes(0x40, 0);
+  const auto provider = [&](const std::string&) -> gc::Result<std::span<const std::uint8_t>> {
+    return {.value = std::span<const std::uint8_t>(awBytes.data(), awBytes.size())};
+  };
+  const auto song = gc::buildJaiSong(parsedAaf.value, sequence.value, provider);
+  check(song.ok(), "the synthetic JAI song builds");
+  if (!song.ok()) {
+    std::printf("       song refusal: %s\n", song.error.detail.c_str());
+    return;
+  }
+  check(song.value.score.samples.size() == 1, "the bank's one wave address resolves to one sample");
+  if (song.value.score.samples.size() == 1) {
+    const std::string id = song.value.score.samples[0].id;
+    check(id == "jai:0:second.aw#0.3",
+          ("the (aw 0, wave 3) address picks the C-DF id 3 wave, not the third list entry (got " + id + ")").c_str());
+  }
+  bool namedSystem = false;
+  bool coversAll = false;
+  for (const std::string& line : song.value.report) {
+    if (line.find("samples from wave system 1") != std::string::npos) namedSystem = true;
+    if (line.find("1/1 wave addresses land there") != std::string::npos) coversAll = true;
+  }
+  check(namedSystem, "the report names the wave system the samples came from");
+  check(coversAll, "the report says every bank wave address landed there");
 }
 
 // THE SEQBANK (2026-11-19, docs/194 §194.16). The early JAudio discs (Super Mario Sunshine, Luigi's Mansion) keep

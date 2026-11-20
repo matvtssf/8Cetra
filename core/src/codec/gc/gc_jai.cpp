@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace akseq::codec::gc {
 namespace {
@@ -50,7 +51,7 @@ constexpr std::array<std::array<int, 2>, 16> kAfcCoefs = {{
 }};
 
 Result<std::vector<JaiWaveInfo>> parseWsys(std::span<const std::uint8_t> bytes, std::uint32_t off,
-                                           std::uint32_t size) {
+                                           std::uint32_t size, std::uint32_t systemIndex) {
   if (!has(bytes, off, size) || size < 0x20) return {.error = fail(Code::CorruptHeader, "WSYS chunk is out of bounds")};
   auto at = [&](std::size_t rel) { return static_cast<std::size_t>(off) + rel; };
   if (std::memcmp(bytes.data() + at(0), "WSYS", 4) != 0) {
@@ -114,6 +115,7 @@ Result<std::vector<JaiWaveInfo>> parseWsys(std::span<const std::uint8_t> bytes, 
       }
       JaiWaveInfo wave;
       wave.wsysId = wsysId;
+      wave.systemIndex = systemIndex;
       wave.awFile = awFile;
       wave.format = bytes[at(waveOffset + 1)];
       wave.baseKey = bytes[at(waveOffset + 2)];
@@ -317,9 +319,10 @@ Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes) {
   if (!ended) return {.error = fail(Code::CorruptHeader, "AAF has no end chunk")};
 
   JaiAaf aaf;
+  std::uint32_t waveSystem = 0;
   for (const Chunk& chunk : chunks) {
     if (chunk.type == 3) {
-      auto waves = parseWsys(bytes, chunk.offset, chunk.size);
+      auto waves = parseWsys(bytes, chunk.offset, chunk.size, waveSystem++);
       if (!waves.ok()) return {.error = waves.error};
       aaf.waves.insert(aaf.waves.end(), waves.value.begin(), waves.value.end());
     } else if (chunk.type == 2) {
@@ -339,6 +342,24 @@ Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes) {
   }
   aaf.report.push_back("JAI v1 init: " + std::to_string(aaf.banks.size()) + " bank(s), " +
                        std::to_string(aaf.waves.size()) + " wave(s)");
+  // ONE LINE PER WAVE SYSTEM: the early-JAI containers put several systems in ONE id, and the import resolves a
+  // bank's samples inside a chosen one (gc_jai_song.cpp), so the report has to say which systems exist.
+  {
+    std::map<std::uint32_t, std::pair<std::string, std::size_t>> systems;
+    for (const auto& wave : aaf.waves) {
+      auto& entry = systems[wave.systemIndex];
+      if (entry.first.empty()) {
+        entry.first = wave.awFile;
+      } else if (entry.first.find(wave.awFile) == std::string::npos) {
+        entry.first += ", " + wave.awFile;
+      }
+      ++entry.second;
+    }
+    for (const auto& [index, entry] : systems) {
+      aaf.report.push_back("wave system " + std::to_string(index) + ": " + std::to_string(entry.second) +
+                           " wave(s) in " + entry.first);
+    }
+  }
   if (!aaf.sequences.empty()) {
     aaf.report.push_back("sequence archive table: " + std::to_string(aaf.sequences.size()) + " document(s) in \"" +
                          aaf.sequenceArchive + "\"");
