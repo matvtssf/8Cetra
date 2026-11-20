@@ -1673,6 +1673,23 @@ int checkSmsPsxConversion() {
     checkText(unresolved == 0, std::string(songName) +
                                    ": every realized note's program resolves in the baked bank: " +
                                    std::to_string(unresolved) + " unresolved");
+    // THE EFFECT LANES BECOME AKAO COMMANDS: a conversion that realized notes but dropped every volume/pan/reverb
+    // lane would play at one flat level - the defect the rack's Volume/Pan/Reverb tabs would show as empty curves.
+    checkText(realized.controlPointsRealized > 0,
+              std::string(songName) + ": the hub's level lanes became AKAO command(s): " +
+                  std::to_string(realized.controlPointsRealized));
+    // THE BANK'S SAMPLES ARE WHOLE SPU BLOCKS AND ITS LOOPS ARE BLOCK-ALIGNED (28-sample PSX frames = 16 bytes per
+    // frame): a loop that starts mid-block is the classic converted-bank click.
+    checkText(baked.value.bank.samples.size() % 16u == 0,
+              std::string(songName) + ": the baked sample section is whole 16-byte SPU blocks: " +
+                  std::to_string(baked.value.bank.samples.size()) + " byte(s)");
+    std::size_t misalignedLoops = 0;
+    for (const auto& articulation : baked.value.bank.articulations) {
+      if (articulation.spuLoop > articulation.spuStart && articulation.spuLoop % 16u != 0) ++misalignedLoops;
+    }
+    checkText(misalignedLoops == 0, std::string(songName) +
+                                        ": every looped articulation's loop point is block-aligned: " +
+                                        std::to_string(misalignedLoops) + " misaligned");
   }
   return 0;
 }
