@@ -65,8 +65,9 @@ void rewriteEchoMask(Sequence& sequence, std::uint8_t mask) {
   }
 }
 
-// Insert at absolute tick and remap branch-target indices for the shifted positions.
-void insertCommand(Track& track, Event event) {
+// Insert at absolute tick and remap branch-target indices for the shifted positions. Returns the index the
+// command landed at, so an insert-with-value caller can write its operand in the same gesture.
+std::size_t insertCommand(Track& track, Event event) {
   std::size_t position = track.events.size();
   for (std::size_t i = 0; i < track.events.size(); ++i) {
     if (track.events[i].tick > event.tick) {
@@ -79,6 +80,7 @@ void insertCommand(Track& track, Event event) {
     if (other.target >= position) other.target += 1;
   }
   track.events.insert(track.events.begin() + static_cast<std::ptrdiff_t>(position), event);
+  return position;
 }
 
 std::uint8_t volumeOpcode(const Sequence& sequence) noexcept {
@@ -228,7 +230,7 @@ SourceEffectResult addSourceEffect(Sequence& sequence, std::size_t trackIndex, E
       event.raw = {64, 0, 0};
       event.operand = 64;
     }
-    insertCommand(track, event);
+    result.insertedIndex = insertCommand(track, event);
     result.okValue = true;
     result.detail = std::string(volume ? "a volume command was added" : "a centre-pan command was added");
     return result;
@@ -257,7 +259,7 @@ SourceEffectResult addSourceEffect(Sequence& sequence, std::size_t trackIndex, E
   Event event = *templateEvent;
   event.tick = at;
   event.offset = 0;
-  insertCommand(track, event);
+  result.insertedIndex = insertCommand(track, event);
   result.okValue = true;
   result.detail = std::string("a ") + what + " command was added from the song's own measured vocabulary";
   return result;

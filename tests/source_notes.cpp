@@ -12,6 +12,7 @@
 #include "akseq/edit/source_notes.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/song_edit.h"  // the public gesture primitives the dispatch must route by driver
 
 #include <cmath>
 #include <cstdint>
@@ -358,6 +359,127 @@ int main() {
     const std::size_t moved = transposeSourceNotes(sequence, 0, 2, &skipped);
     check(moved == 0 && skipped == 1,
           "transpose suzuki: percussion notes are a fixed kit row and are skipped, counted");
+  }
+
+  // ---- THE DRIVER DISPATCH: EVERY INPUT FAMILY, EVERY GESTURE (2026-11-20 input-driver audit) ----
+  //
+  // The owner's report was "cannot move: insertControlEventBytes: this document is written in its source
+  // driver's own bytes, not AKAO's, so the AKAO byte editor cannot edit it" — a note drag on an imported song.
+  // The sentence came from the AKAO byte editor being reached by a source-byte document; the 2026-11-12 guard
+  // that produced it made every imported song's effects read-only, and it was reached because
+  // `isSourceByteDocument` listed three families by name and Lufia had been forgotten.
+  //
+  // This block walks EVERY SourceDriver through the PUBLIC primitives the gestures reach and pins three things:
+  // the predicate covers every non-AKAO family; a source document's gesture edits its own model and reports
+  // success; and no family can produce the retired sentence (which no longer exists in the source).
+  {
+    struct Family {
+      SourceDriver driver;
+      std::uint8_t noteOpcode;  // a note byte the family really decodes to
+      int noteKey;              // what that byte means
+      std::uint8_t controlOpcode;
+      std::uint8_t controlBytes;  // operands on the control command (Lufia's carry a length first)
+      std::uint8_t controlRaw0;
+      int semitones;  // the pitch distance this family's note byte can carry in one edit
+      bool canAddEffect;
+    };
+    const Family families[] = {
+        {SourceDriver::NinSnes, 0xB0, 60, 0xED, 1, 64, 12, true},     // $80 + (60 - 24); $ED volume
+        {SourceDriver::SuzukiSnes, 0x59, 79, 0xE2, 1, 64, 2, true},  // durIndex 6, noteIndex 5; $E2 volume
+        {SourceDriver::LufiaSnes, 0x3C, 60, 0xF1, 2, 12, 12, false}, // a long note: the byte IS the key; $F1 vol
+        {SourceDriver::Nes, 0x30, 60, 0xA3, 1, 64, 12, false},       // 2A03 stream byte; key is the model pitch
+    };
+    check(!isSourceByteDocument(Sequence{}),
+          "dispatch: a default (AKAO) document is not a source-byte document");
+    for (const Family& family : families) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.driver = family.driver;
+      Track track;
+      track.voiceKind = akseq::codec::akao::VoiceKind::Melodic;
+      track.endTick = 48;
+      Event control;
+      control.offset = 0x20;
+      control.opcode = family.controlOpcode;
+      control.operandBytes = family.controlBytes;
+      control.raw = {family.controlRaw0, 0, 0};
+      control.operand = family.controlRaw0;
+      control.category = Category::Control;
+      control.mnemonic = "Volume";
+      control.tick = 0;
+      Event note;
+      note.offset = 0x30;
+      note.category = Category::Note;
+      note.mnemonic = "Note";
+      note.opcode = family.noteOpcode;
+      note.raw[0] = family.noteOpcode;
+      note.key = family.noteKey;
+      note.tick = 24;
+      note.duration = 24;
+      note.deltaTime = 24;
+      track.events.push_back(control);
+      track.events.push_back(note);
+      seq.tracks = {track};
+
+      check(isSourceByteDocument(seq),
+            "dispatch: driver " + std::to_string(static_cast<int>(family.driver)) +
+                " is a source-byte document");
+
+      std::vector<akseq::edit::Shift> shifts;
+      // THE VALUE EDIT writes the dialect's own value byte (Lufia's commands carry a length first, so the value
+      // is its LAST byte; N-SPC/Suzuki/NES write their only operand).
+      const auto operand = setControlEventOperand(seq, 0, 0x20, 0, 42);
+      const std::size_t valueByte = family.driver == SourceDriver::LufiaSnes ? 1 : 0;
+      check(operand.ok() && seq.tracks[0].events[0].raw[valueByte] == 42,
+            "dispatch: a value edit lands in the dialect's own operand byte (driver " +
+                std::to_string(static_cast<int>(family.driver)) + ")");
+      // THE MOVE changes the model's tick and nothing else.
+      const auto moved = moveControlEventToTick(seq, 0, 0x20, 24);
+      check(moved.ok() && seq.tracks[0].events[0].tick == 24,
+            "dispatch: an effect-node drag moves the command's model tick (driver " +
+                std::to_string(static_cast<int>(family.driver)) + ")");
+      // THE DELETE removes the command from the model.
+      const auto dropped = deleteControlEvent(seq, 0, 0x20, &shifts);
+      check(dropped.ok() && seq.tracks[0].events.size() == 1,
+            "dispatch: deleting an effect node removes its command (driver " +
+                std::to_string(static_cast<int>(family.driver)) + ")");
+      // THE PITCH GESTURE the owner's report came from: a model-field key edit that needs no AKAO octave event.
+      const int targetKey = family.noteKey + family.semitones;
+      const auto keyed = setNoteKeyAcrossOctaves(seq, 0, 0, targetKey, &shifts);
+      check(keyed.ok() && seq.tracks[0].events[0].key == targetKey,
+            "dispatch: a pitch drag edits the model key (driver " +
+                std::to_string(static_cast<int>(family.driver)) + ")");
+      // THE INSERT: the dialect's own command where the family has a wired table, a NAMED refusal otherwise —
+      // never the retired sentence.
+      Sequence insertable = seq;
+      const std::uint8_t operands[1] = {9};
+      const auto added = insertControlEventBytes(insertable, 0, 0, 0xA3, operands, "Volume", &shifts);
+      check(added.ok() == family.canAddEffect,
+            "dispatch: a command insert answers for its own dialect (driver " +
+                std::to_string(static_cast<int>(family.driver)) + ")");
+      if (!added.ok()) {
+        check(!added.error.detail.empty() &&
+                  added.error.detail.find("source driver's own bytes") == std::string::npos,
+              "dispatch: the refusal for a family without the command names the command, not the source");
+      }
+    }
+    // THE AKAO DOCUMENT KEEPS THE BYTE EDITOR: the dispatch must not send its gestures down the model path.
+    Sequence akao;
+    akao.ppqn = 48;
+    akao.driver = SourceDriver::Akao;
+    Track akaoTrack;
+    Event akaoControl;
+    akaoControl.category = Category::Control;
+    akaoControl.opcode = 0xA3;
+    akaoControl.operandBytes = 1;
+    akaoControl.raw = {64, 0, 0};
+    akaoControl.offset = 0x20;
+    akaoTrack.events.push_back(akaoControl);
+    akao.tracks = {akaoTrack};
+    std::vector<akseq::edit::Shift> akaoShifts;
+    const auto akaoOperand = setControlEventOperand(akao, 0, 0x20, 0, 42);
+    check(akaoOperand.ok() && akao.tracks[0].events[0].raw[0] == 42,
+          "dispatch: an AKAO document still takes the AKAO byte editor");
   }
 
   std::printf("source notes: %d check(s), %d failure(s)\n", g_checks, g_failures);

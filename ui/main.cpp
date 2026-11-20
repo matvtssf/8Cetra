@@ -1274,6 +1274,11 @@ int main(int argc, char** argv) {
       for (const std::string& line : window.uiSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("  %s\n", line.c_str());
+        // FLUSHED PER LINE (2026-11-20). The lines are the only record of how far the walk got, and a crash
+        // inside one of the checks used to lose everything still buffered — the run then looked like "it
+        // printed up to <some earlier check>" no matter where it actually died. A check that can crash must not
+        // swallow its own trail.
+        std::fflush(stdout);
       }
       std::printf("ui self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);

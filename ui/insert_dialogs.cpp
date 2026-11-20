@@ -2,6 +2,8 @@
 #include "dialog_chrome.h"
 
 #include "akseq/edit/song_edit.h"
+#include "akseq/edit/source_control.h"  // insertSourceTempo: the dialect's own tempo command
+#include "akseq/edit/source_notes.h"    // isSourceByteDocument: which model these events belong to
 #include "akseq/loc/loc.h"
 
 #include <QDialogButtonBox>
@@ -310,6 +312,22 @@ InsertOutcome insertTempoEvent(akseq::codec::akao::Sequence& seq, int tick, doub
     out.detail = "insertTempoEvent: the sequence has no tracks";
     return out;
   }
+  // A SOURCE-BYTE DOCUMENT: the tempo is the DIALECT's own command (N-SPC's vcmd at base + $08, measured law
+  // BPM = 625 * operand / 256), not an AKAO 0xE8. Writing an AKAO opcode into this model would be a foreign
+  // command the writer cannot re-emit; the dialect command both plays and exports.
+  if (akseq::edit::isSourceByteDocument(seq)) {
+    auto inserted = akseq::edit::insertSourceTempo(seq, 0, tick, bpm);
+    if (!inserted.ok()) {
+      out.detail = inserted.detail;
+      return out;
+    }
+    out.ok = true;
+    out.eventIndex = inserted.eventIndex;
+    out.tick = inserted.tick;
+    out.label = akseq::loc::tr("undo.label.tempoInsert",
+                               {{"bpm", std::to_string(static_cast<int>(bpm + 0.5))}});
+    return out;
+  }
   const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
   const std::uint16_t period = akseq::edit::periodForBpm(bpm, ppqn);
   if (period == 0) {
@@ -350,6 +368,14 @@ InsertOutcome insertMeterEvent(akseq::codec::akao::Sequence& seq, int tick, int 
   }
   if (numerator <= 0 || numerator > 255 || denominator <= 0) {
     out.detail = "insertMeterEvent: bad metre";
+    return out;
+  }
+  // A SOURCE-BYTE DOCUMENT: these drivers have no time-signature command at all (the N-SPC, Neverland and
+  // 2A03 streams only advance a tick clock), so the bar grid a metre change would feed does not exist in the
+  // model. Said by name rather than attempted as an AKAO 0xFD, which the source stream would reject.
+  if (akseq::edit::isSourceByteDocument(seq)) {
+    out.detail =
+        "this driver's own stream has no time-signature command, so a metre change cannot be written into it";
     return out;
   }
   const int whole = (ppqn > 0 ? ppqn : 48) * 4;

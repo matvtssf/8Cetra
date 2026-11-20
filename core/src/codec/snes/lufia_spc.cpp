@@ -694,6 +694,16 @@ base::Result<LufiaSong> decodeLufiaSpc(std::span<const std::uint8_t> spcBytes) {
         }
       }
     }
+    // THE MODEL'S OWN DELTA FIELD (2026-11-20, the input-driver edit audit). `edit/source_notes.cpp` reads
+    // `Event::deltaTime` as a timed event's WRITTEN SPAN (`spanOf`), and this decoder filled `duration` alone.
+    // Every Lufia note therefore looked ONE TICK long to `moveSourceNote`/`setSourceNoteDuration` — a drag moved
+    // a note's start and then resized it to a single tick, and a group drag's "end held" rule compared spans of
+    // 1. The Neverland stream's wait IS the command's own length byte, which is what `duration` already carries
+    // for notes, rests and the timed control commands, so the delta is filled from it. The loop copies appended
+    // below inherit the field.
+    for (akao::Event& timedEvent : track.events) {
+      if (timedEvent.duration > 0) timedEvent.deltaTime = timedEvent.duration;
+    }
     track.endTick = tick;
     if (trackLoopStart >= 0 && trackLoopEnd > trackLoopStart) {
       trackLoops[static_cast<std::size_t>(tr)] = {trackLoopStart, trackLoopEnd};

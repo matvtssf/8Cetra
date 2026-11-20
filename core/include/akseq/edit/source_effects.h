@@ -36,6 +36,9 @@ struct SourceEffectResult {
   std::string detail;        // one sentence on refusal or on what changed
   std::size_t removedEvents = 0;
   bool echoChanged = false;
+  // Where an ADDED command landed, so a caller can set its value in the same gesture (the mixer's write mode and
+  // the rack's node insert both add a command WITH a value). Unused by a delete.
+  std::size_t insertedIndex = 0;
 
   [[nodiscard]] bool ok() const noexcept { return okValue; }
 };

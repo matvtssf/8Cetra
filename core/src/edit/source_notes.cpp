@@ -168,8 +168,76 @@ void shiftBranchesForErase(Track& track, std::size_t first, std::size_t last) {
   }
 }
 
-bool validNoteIndex(const Track& track, std::size_t eventIndex, std::string* detail) {
-  if (eventIndex >= track.events.size()) {
+// ---- the per-driver NOTE BYTE law (2026-11-20 input-driver audit) ---------------------------------
+//
+// A key edit has to rewrite the byte the DRIVER reads, and each family reads a different one. The old code
+// applied AKAO's law (`opcode += delta`, valid only for $80..$C5) to every family, which was already wrong for
+// Suzuki (its note byte is `durationIndex*14 + noteIndex`, often below $80) and made a Lufia document
+// uneditable the moment it reached this module: a Lufia LONG note's opcode IS the key (0..127), and its
+// `raw[0]` is the DURATION byte, so the AKAO law both refused every long note as out of range and would have
+// written a pitch into a duration byte. The law is stated once, per driver, here.
+//
+// Returns false (with a sentence) when the target key is outside what the driver's own byte can name; that is
+// a capability limit of the dialect, never a statement about the source being read-only.
+bool rewriteSourceNoteByte(SourceDriver driver, Event& note, int newKey, std::string* detail) {
+  const int oldKey = note.key;
+  const int delta = newKey - oldKey;
+  if (delta == 0) return true;
+  switch (driver) {
+    case SourceDriver::Nes:
+      // The 2A03 model's converted output and export read `key`; the source byte is provenance.
+      note.key = newKey;
+      return true;
+    case SourceDriver::LufiaSnes: {
+      // Long note: the byte IS the (transposed) key, 0..127. Short note: bit 7 marks the short form and the
+      // low seven bits are the key. `raw[0]` is the DURATION in both forms and must not be touched.
+      if (newKey < 0 || newKey > 0x7F) {
+        *detail = "the target pitch is outside the 0..127 a Neverland note byte can name";
+        return false;
+      }
+      note.opcode = note.opcode < 0x80 ? static_cast<std::uint8_t>(newKey)
+                                       : static_cast<std::uint8_t>(0x80 | newKey);
+      note.key = newKey;
+      return true;
+    }
+    case SourceDriver::SuzukiSnes: {
+      // A note byte is `durationIndex*14 + noteIndex`; the absolute pitch is
+      // `octave*12 + noteIndex + transpose`, so a semitone delta is a shift of the NOTE INDEX inside its own
+      // duration group. Crossing the octave boundary would need an octave command that changes the meaning of
+      // every following note, so it is refused rather than guessed.
+      const int durationIndex = static_cast<int>(note.opcode) / 14;
+      const int noteIndex = static_cast<int>(note.opcode) % 14;
+      if (durationIndex == 13 || noteIndex >= 12) {
+        *detail = "this event is a rest or a tie in the Suzuki note group, not a pitched note";
+        return false;
+      }
+      const int shifted = noteIndex + delta;
+      if (shifted < 0 || shifted > 11) {
+        *detail = "crossing the octave boundary would need an octave command that retimes every later note";
+        return false;
+      }
+      note.opcode = static_cast<std::uint8_t>(durationIndex * 14 + shifted);
+      note.raw[0] = note.opcode;
+      note.key = newKey;
+      return true;
+    }
+    default: {
+      // N-SPC (and any future AKAO-shaped source): the note command byte is $80 + (key - 24 - transpose).
+      const int opcode = static_cast<int>(note.opcode) + delta;
+      if (opcode < static_cast<int>(kLowestNoteOpcode) ||
+          opcode > static_cast<int>(kHighestNoteOpcode)) {
+        *detail = "the target pitch is outside this driver's note range";
+        return false;
+      }
+      note.opcode = static_cast<std::uint8_t>(opcode);
+      note.raw[0] = note.opcode;
+      note.key = newKey;
+      return true;
+    }
+  }
+}
+
+bool validNoteIndex(const Track& track, std::size_t eventIndex, std::string* detail) {  if (eventIndex >= track.events.size()) {
     *detail = "no such event on this track";
     return false;
   }
@@ -183,8 +251,14 @@ bool validNoteIndex(const Track& track, std::size_t eventIndex, std::string* det
 }  // namespace
 
 bool isSourceByteDocument(const Sequence& sequence) noexcept {
-  return sequence.driver == SourceDriver::NinSnes || sequence.driver == SourceDriver::SuzukiSnes ||
-         sequence.driver == SourceDriver::Nes;
+  // EVERY NON-AKAO DRIVER, BY DEFINITION (2026-11-20 audit). This predicate used to list NinSnes, SuzukiSnes
+  // and Nes by name, and LufiaSnes — added later — was simply forgotten. `Sequence::driver` is the model's own
+  // statement about what its `opcode` bytes ARE: `Akao` means an AKAO opcode, and anything else means the source
+  // driver's own byte (akao_seq.h's `SourceDriver` contract). A family list here is therefore a bug waiting for
+  // the next driver: the moment a new source family landed, every `if (isSourceByteDocument())` branch routed
+  // it into the AKAO byte editor and the user saw "this document is written in its source driver's own bytes".
+  // The question this answers is "are these bytes AKAO's?", so it is asked of the enum's meaning, not of a list.
+  return sequence.driver != SourceDriver::Akao;
 }
 
 SourceNoteResult moveSourceNote(Sequence& sequence, std::size_t trackIndex, std::size_t eventIndex,
@@ -283,24 +357,14 @@ SourceNoteResult setSourceNoteKey(Sequence& sequence, std::size_t trackIndex, st
     result.eventIndex = eventIndex;
     return result;
   }
-  // THE NES MODEL'S NOTE IS A 2A03 STREAM BYTE, NOT AN AKAO NOTE BYTE: the converted output and the export
-  // read `key`, so a NES key edit is a model-field edit. (The source byte stays as provenance; there is no NES
-  // writer that would re-emit it.)
-  if (sequence.driver == SourceDriver::Nes) {
-    note.key = newKey;
-    result.okValue = true;
-    result.eventIndex = eventIndex;
-    result.detail = "key " + std::to_string(newKey);
+  // THE DRIVER'S OWN NOTE BYTE (see `rewriteSourceNoteByte`): AKAO's `opcode += delta` law is only valid for
+  // N-SPC's $80..$C5 note commands. Suzuki's byte is a duration/note-index pair and a Lufia note's byte is the
+  // resolved key (with bit 7 marking the short form), so each family rewrites its own.
+  std::string refusal;
+  if (!rewriteSourceNoteByte(sequence.driver, note, newKey, &refusal)) {
+    result.detail = refusal;
     return result;
   }
-  const int opcode = static_cast<int>(note.opcode) + delta;
-  if (opcode < static_cast<int>(kLowestNoteOpcode) || opcode > static_cast<int>(kHighestNoteOpcode)) {
-    result.detail = "the target pitch is outside this driver's note range";
-    return result;
-  }
-  note.opcode = static_cast<std::uint8_t>(opcode);
-  note.raw[0] = note.opcode;
-  note.key = newKey;
   result.okValue = true;
   result.eventIndex = eventIndex;
   result.detail = "key " + std::to_string(newKey);
@@ -409,23 +473,14 @@ SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, st
     }
     if (best < track.events.size()) {
       note = track.events[best];
-      note.key = key;
-      if (sequence.driver == SourceDriver::Nes) {
-        // See setSourceNoteKey: the NES output reads `key`; the source byte is provenance and is left as the
-        // template's, so no AKAO note-byte arithmetic is applied to a 2A03 byte.
-        haveTemplate = true;
-      } else {
-        const int delta = key - track.events[best].key;
-        const int opcode = static_cast<int>(note.opcode) + delta;
-        if (opcode < static_cast<int>(kLowestNoteOpcode) ||
-            opcode > static_cast<int>(kHighestNoteOpcode)) {
-          result.detail = "the target pitch is outside this driver's note range";
-          return result;
-        }
-        note.opcode = static_cast<std::uint8_t>(opcode);
-        note.raw[0] = note.opcode;
-        haveTemplate = true;
+      // The template's own key is the ORIGIN: the dialect law measures the delta from it and rewrites its own
+      // byte (Lufia's raw[0] is the duration and must survive; Suzuki's byte is a duration/note-index pair).
+      std::string refusal;
+      if (!rewriteSourceNoteByte(sequence.driver, note, key, &refusal)) {
+        result.detail = refusal;
+        return result;
       }
+      haveTemplate = true;
     }
   }
   if (!haveTemplate) {
@@ -496,51 +551,21 @@ std::size_t transposeSourceNotes(Sequence& sequence, int trackIndex, int semiton
   const auto transposeTrack = [&](Track& track) {
     for (Event& event : track.events) {
       if (event.category != Category::Note || event.key < 0) continue;
-      if (sequence.driver == SourceDriver::Nes) {
-        event.key += semitones;  // the 2A03 byte is provenance; the converted output reads `key`
-        ++moved;
-        continue;
-      }
-      // THE SUZUKI DIALECT (docs/134, docs/189 189.10.3): a note byte is `durationIndex*14 + noteIndex`, where a
-      // MELODIC noteIndex is 0..11 and the absolute pitch is `octave*12 + noteIndex + transpose`. The AKAO law below
-      // (`opcode += semitones`, valid only for $80..$C5) skipped every Suzuki note below $80 and mis-shifted the rest.
-      // The model's `key` is the decoder's resolved absolute pitch, so the faithful edit is: shift the note INDEX inside
-      // its own duration group. A note that would cross the octave boundary would need an octave command that changes
-      // the meaning of every FOLLOWING note, so it is SKIPPED and counted rather than guessed (the gesture reports
-      // skipped notes). Percussion notes are a fixed per-index kit row and are skipped too.
-      if (sequence.driver == SourceDriver::SuzukiSnes) {
-        if (track.voiceKind == akseq::codec::akao::VoiceKind::Percussion) {
-          ++missed;
-          continue;
-        }
-        const int durationIndex = static_cast<int>(event.opcode) / 14;
-        const int noteIndex = static_cast<int>(event.opcode) % 14;
-        if (durationIndex == 13 || noteIndex >= 12) {
-          // The explicit-length group (durIndex 13) holds note/tie/rest with the SAME noteIndex, but raw index 12/13 are
-          // rest/tie, not pitched notes; only 0..11 are transposable.
-          ++missed;
-          continue;
-        }
-        const int shiftedIndex = noteIndex + semitones;
-        if (shiftedIndex < 0 || shiftedIndex > 11) {
-          ++missed;
-          continue;
-        }
-        event.opcode = static_cast<std::uint8_t>(durationIndex * 14 + shiftedIndex);
-        event.raw[0] = event.opcode;
-        event.key += semitones;
-        ++moved;
-        continue;
-      }
-      const int opcode = static_cast<int>(event.opcode) + semitones;
-      if (opcode < static_cast<int>(kLowestNoteOpcode) ||
-          opcode > static_cast<int>(kHighestNoteOpcode)) {
+      // A percussion track's "notes" are kit rows, not pitches: shifting them would pick other drums.
+      if (track.voiceKind == akseq::codec::akao::VoiceKind::Percussion) {
         ++missed;
         continue;
       }
-      event.opcode = static_cast<std::uint8_t>(opcode);
-      event.raw[0] = event.opcode;
-      event.key += semitones;
+      // ONE LAW, PER DRIVER (2026-11-20 audit). Every family's note byte is rewritten by its own rule:
+      // N-SPC's command byte, Suzuki's duration/note-index pair, Lufia's resolved key or `0x80|key`, and the NES
+      // model's `key` field alone. The old code carried the NES and Suzuki branches plus an AKAO fallback, so a
+      // Lufia note (byte 0..127, or 0x80|key) was either SKIPPED as "outside the driver's note range" or, for a
+      // short note, shifted blindly; and a note that cannot cross its driver's octave is counted, not guessed.
+      std::string refusal;
+      if (!rewriteSourceNoteByte(sequence.driver, event, event.key + semitones, &refusal)) {
+        ++missed;
+        continue;
+      }
       ++moved;
     }
   };

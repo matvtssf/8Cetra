@@ -2079,20 +2079,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   const bool previousSdspActive =
       sdspRendererActive_.load(std::memory_order_relaxed) && playing_.load(std::memory_order_relaxed);
   const std::uint64_t previousSdspFrames = previousSdspActive ? sdspEngineFrames_ : 0;
-  sdspEngine_.reset();
-  sdspEngineFrames_ = 0;
-  // THE REPORT BELONGS TO THE SONG THAT JUST LOADED, NOT THE PREVIOUS ONE. `buildSdspEngine` fills these on a
-  // successful build; a refusal that left the old summary in place made a session with no engine describe the last
-  // song's plan (measured by the preview-parity gate: SMRPG reported SD3's 49 notes and 120.48 BPM).
-  sdspEngineBuildSummary_.clear();
-  sdspEngineRefusal_.clear();
-  sdspPlanFromCarrier_ = false;
-  sdspRendererActive_.store(false, std::memory_order_relaxed);
-  sdspSeekTick_.store(-1, std::memory_order_relaxed);
-  sdspTailActive_.store(false, std::memory_order_relaxed);
-  sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
-  sdspTailRewind_.store(false, std::memory_order_relaxed);
-  sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
+  // THE OUTGOING ENGINE IS *NOT* DESTROYED HERE (2026-11-20). `renderForDevice` reads `sdspEngine_` through
+  // `sdspRendererActive_` on the DEVICE thread, and this function used to reset the engine and its flags at this
+  // point — long before `stopAudio()` joins that thread. An edit reload while a device is live therefore freed an
+  // object the callback could still be inside: a use-after-free that measured as an access violation
+  // (0xC0000005) on the first successful Lufia note edit, because every earlier Lufia edit was refused and never
+  // reached this teardown with the native engine live. The teardown now happens after the join, below.
 
   bank_.reset();
   image_ = image;
@@ -2154,6 +2146,27 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   if (!seamless) {
     stopAudio();
     playing_.store(false, std::memory_order_relaxed);
+    // THE CALLBACK IS JOINED, SO THE OUTGOING ENGINE MAY NOW BE DESTROYED. The flag is cleared first anyway, so a
+    // late callback (a backend that delivers one buffer while stopping) chooses silence instead of a freed engine.
+    sdspRendererActive_.store(false, std::memory_order_relaxed);
+    sdspEngine_.reset();
+    sdspEngineFrames_ = 0;
+    // THE REPORT BELONGS TO THE SONG THAT JUST LOADED, NOT THE PREVIOUS ONE. `buildSdspEngine` fills these on a
+    // successful build; a refusal that left the old summary in place made a session with no engine describe the
+    // last song's plan (measured by the preview-parity gate: SMRPG reported SD3's 49 notes and 120.48 BPM).
+    sdspEngineBuildSummary_.clear();
+    sdspEngineRefusal_.clear();
+    sdspPlanFromCarrier_ = false;
+    sdspSeekTick_.store(-1, std::memory_order_relaxed);
+    sdspTailActive_.store(false, std::memory_order_relaxed);
+    sdspTailFramesLeft_.store(0, std::memory_order_relaxed);
+    sdspTailRewind_.store(false, std::memory_order_relaxed);
+    sdspTailRewindTick_.store(-1, std::memory_order_relaxed);
+  } else {
+    // THE DEVICE IS STILL RUNNING for this seamless swap, so the outgoing engine stays ALIVE until that swap has
+    // happened; only the flag that lets the callback choose it is cleared. It is freed by the next non-seamless
+    // load, or by this object's destructor, either of which has joined the device first.
+    sdspRendererActive_.store(false, std::memory_order_relaxed);
   }
 
   akseq::play::PlayerOptions options;

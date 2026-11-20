@@ -98,6 +98,10 @@ struct RackNodeEdit {
   std::vector<std::uint8_t> operands;
   std::string mnemonic;
   std::vector<BatchPoint> batch;
+  // THE PAGE'S EFFECT FAMILY, for an insert on a SOURCE-BYTE document. Those models have no AKAO opcodes to
+  // splice, so the shell adds the DIALECT's own command through `addSourceEffect(kind, tick)`; the opcode above
+  // is only meaningful for an AKAO document (2026-11-20 input-driver audit).
+  akseq::edit::EffectKind kind = akseq::edit::EffectKind::Volume;
 };
 
 struct RackLoopRegion {

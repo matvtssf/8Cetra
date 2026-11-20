@@ -4966,8 +4966,11 @@ bool LaneCanvas::selectTempoNodeAt(const QPoint& pos) {
 }
 
 bool LaneCanvas::isDrawableStrokePage() const {
-  if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) return false;
-  if (page_ == 1) return true;
+  // A SOURCE-BYTE DOCUMENT'S STROKE IS A RUN OF ITS OWN COMMANDS (2026-11-20): the shell adds the page's
+  // dialect command per stroke point, so a drawn curve is a stepped curve the writer can re-emit. The TEMPO page
+  // is the exception: a tempo change is one dialog (`Insert > Tempo Change`), not a freehand run of commands.
+  const bool sourceDocument = seq_ != nullptr && seq_->driver != akseq::codec::akao::SourceDriver::Akao;
+  if (page_ == 1) return !sourceDocument;
   if (page_ == 2) {
     return kind_ == EffectKind::Volume || kind_ == EffectKind::Pan ||
            kind_ == EffectKind::PitchWheel || kind_ == EffectKind::VibratoDepth ||
@@ -5046,7 +5049,9 @@ void LaneCanvas::commitStrokePoints() {
     strokePoints_.clear();
     return;
   }
-  if (seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) {
+  if (seq_ != nullptr && seq_->driver != akseq::codec::akao::SourceDriver::Akao && page_ == 1) {
+    // The tempo page's stroke would be a run of the DIALECT's tempo command, which is a single song-level
+    // change; the Insert dialog owns it.
     strokePoints_.clear();
     return;
   }
@@ -5059,6 +5064,7 @@ void LaneCanvas::commitStrokePoints() {
 
   RackNodeEdit edit;
   edit.action = RackNodeEdit::Action::BatchInsert;
+  edit.kind = kind_;
   if (page_ == 1) {
     const int targetTrack = !tempoNodes_.empty() ? tempoNodes_.front().track : std::max(0, track_);
     if (targetTrack < 0 || targetTrack >= static_cast<int>(seq_->tracks.size())) {
@@ -5158,16 +5164,18 @@ int LaneCanvas::valueForY(int y) const {
 
 void LaneCanvas::insertNodeAt(int tick, int val) {
   if (editHandler_ == nullptr || track_ < 0) return;
-  // THE INSERT GESTURES BELOW SPEAK AKAO OPCODES, because that is what an AKAO-shaped target writes. An N-SPC
-  // document's bytes are the SNAPSHOT's own language (docs/132 §4), and e.g. AKAO's 0xC6 PitchModOn is N-SPC's
-  // tie byte - so an insert here would change the song into something else. Refuse the gesture rather than
-  // corrupt the source stream; the add-effect path is reported with the lane work (ui/shell.cpp is the owner).
-  if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) return;
+  // A SOURCE-BYTE DOCUMENT INSERTS ITS OWN DIALECT'S COMMAND (2026-11-20 input-driver audit). The opcode table
+  // below speaks AKAO, and a source stream cannot carry those bytes (AKAO's 0xC6 PitchModOn is N-SPC's tie
+  // byte), so for a source document the request carries the page's FAMILY and the shell writes the command that
+  // family actually has (`addSourceEffect`). The TEMPO page has no family: its change is the Insert dialog's.
+  const bool sourceDocument = seq_ != nullptr && seq_->driver != akseq::codec::akao::SourceDriver::Akao;
+  if (sourceDocument && page_ == 1) return;
   RackNodeEdit edit;
   edit.action = RackNodeEdit::Action::Insert;
   edit.track = track_;
   edit.targetTick = tick;
   edit.value = val;
+  edit.kind = kind_;  // a source-byte document inserts this family's own dialect command
 
   // THE EVENTS COME FROM THE CORE'S ONE TABLE (2026-11-06 note-tools audit). This function used to carry
   // its own opcode list, and several of its entries did not mean what AKAO VERSION_1_0 means by them:

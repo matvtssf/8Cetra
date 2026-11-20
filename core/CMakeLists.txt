@@ -63,6 +63,10 @@ set(AKSEQ_CORE_SOURCES
   # editable as the output music): model-field note operations for N-SPC/Suzuki/NES documents, whose events are not
   # AKAO bytes. The source image stays the native anchor; the same-driver writer re-encodes from these fields.
   src/edit/source_notes.cpp
+  # CONTROL-EVENT EDITING FOR SOURCE-BYTE DOCUMENTS (2026-11-20 input-driver audit): the effect rack's node
+  # drags/values/deletes and the mixer's inserts edit the dialect's own model events instead of being refused by
+  # the AKAO byte editor. Every non-AKAO driver routes here (the old refusal is retired).
+  src/edit/source_control.cpp
   src/edit/undo.cpp
   src/edit/loop_regions.cpp
   src/edit/slur_spans.cpp

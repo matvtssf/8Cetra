@@ -732,13 +732,16 @@ int main() {
     }
   }
 
-  // ---- THE AKAO BYTE EDITOR REFUSES SOURCE-BYTE DOCUMENTS (2026-11-12, the effect-rack lane-drag hole) ----
+  // ---- SOURCE-BYTE DOCUMENTS ARE EDITABLE BY THE EFFECT RACK'S GESTURES (2026-11-20 input-driver audit) ----
   //
-  // `MainWindow::applyRackNodeEdit` - the effect rack's node drags / value edits / deletes - calls these four
-  // primitives directly. On a source-byte document the event's `opcode` is the SOURCE driver's own byte
-  // (Lufia's `$F2` is pan, N-SPC's `$F4` is tuning, a short note is `0x80|note`), so the old code spliced and
-  // rewrote the .spc's own stream as if it were AKAO. The guard lives in the primitives so Lufia, N-SPC,
-  // Suzuki and NES documents all get an honest refusal without the shell needing a per-driver branch.
+  // `MainWindow::applyRackNodeEdit` - the effect rack's node drags / value edits / deletes - calls the four
+  // control-event primitives directly. The 2026-11-12 round made those primitives REFUSE every source-byte
+  // document ("this document is written in its source driver's own bytes..."), which stopped the corruption but
+  // left every imported song's effects read-only and leaked the sentence into the status bar. docs/158 §158.8
+  // is the owner's ruling that decide it: imported music is always editable as the output music, and the
+  // decoded model is the editable document. The primitives now DISPATCH: an AKAO document keeps the AKAO byte
+  // editor, and every source-byte document edits its model's own tick/operand/event list. This check pins both
+  // halves: the gestures WORK on a source document, they touch only the model, and the old sentence is gone.
   {
     using akseq::codec::akao::Category;
     using akseq::codec::akao::Event;
@@ -751,39 +754,92 @@ int main() {
       seq.length = 8192;
       seq.size = 8192 - 0x10;
       seq.tracks.resize(1);
-      Event control;
-      control.offset = 0x20;
-      control.opcode = 0xA3;
-      control.operandBytes = 1;
-      control.raw = {64, 0, 0};
-      control.category = Category::Control;
-      seq.tracks[0].events.push_back(control);
+      Event first;
+      first.offset = 0x20;
+      first.opcode = 0xA3;  // the byte the RACK says (the model may interpret it as its own command)
+      first.operandBytes = 1;
+      first.raw = {64, 0, 0};
+      first.category = Category::Control;
+      first.mnemonic = "Volume";
+      first.tick = 0;
+      Event note;
+      note.offset = 0x21;
+      note.opcode = 0x60;  // a Lufia long-note byte is the key itself; N-SPC/Suzuki have their own shapes
+      note.category = Category::Note;
+      note.mnemonic = "note";
+      note.key = 60;
+      note.tick = 48;
+      note.duration = 48;
+      note.deltaTime = 48;
+      seq.tracks[0].events.push_back(first);
+      seq.tracks[0].events.push_back(note);
       return seq;
     };
     const std::uint8_t operands[1] = {9};
-    const auto mentionsDriverGuard = [](const auto& result) {
+    const auto mentionsOldRefusal = [](const auto& result) {
       return !result.ok() && result.error.detail.find("source driver's own bytes") != std::string::npos;
     };
     for (const SourceDriver source : {SourceDriver::LufiaSnes, SourceDriver::NinSnes,
                                       SourceDriver::SuzukiSnes, SourceDriver::Nes}) {
       Sequence seq = makeSequence(source);
       std::vector<akseq::edit::Shift> shifts;
+      // THE VALUE EDIT: the model's own operand byte changes; the event does not move.
       const auto set = akseq::edit::setControlEventOperand(seq, 0, 0x20, 0, 42);
-      const auto insert =
-          akseq::edit::insertControlEventBytes(seq, 0, 0, 0xA8, operands, "volume", &shifts);
-      const auto drop = akseq::edit::deleteControlEvent(seq, 0, 0x20, &shifts);
-      const auto move = akseq::edit::moveControlEventToTick(seq, 0, 0x20, 0);
-      if (!mentionsDriverGuard(set) || !mentionsDriverGuard(insert) || !mentionsDriverGuard(drop) ||
-          !mentionsDriverGuard(move)) {
-        std::fprintf(stderr,
-                     "FAIL: an AKAO byte edit was not refused for a source-byte document "
-                     "(driver=%d set=%d insert=%d delete=%d move=%d)\n",
-                     static_cast<int>(source), set.ok() ? 1 : 0, insert.ok() ? 1 : 0,
-                     drop.ok() ? 1 : 0, move.ok() ? 1 : 0);
+      if (!set.ok() || mentionsOldRefusal(set) || seq.tracks[0].events[0].raw[0] != 42) {
+        std::fprintf(stderr, "FAIL: setControlEventOperand did not edit a source-byte document (driver=%d)\n",
+                     static_cast<int>(source));
         return 1;
       }
-      if (seq.tracks[0].events.size() != 1 || seq.tracks[0].events[0].raw[0] != 64) {
-        std::fprintf(stderr, "FAIL: a refused AKAO edit still mutated the source-byte document\n");
+      // THE MOVE: the event's model tick changes and nothing else does.
+      const auto move = akseq::edit::moveControlEventToTick(seq, 0, 0x20, 24);
+      if (!move.ok() || mentionsOldRefusal(move) || seq.tracks[0].events[0].tick != 24) {
+        std::fprintf(stderr, "FAIL: moveControlEventToTick did not move a source-byte document (driver=%d)\n",
+                     static_cast<int>(source));
+        return 1;
+      }
+      // THE DELETE: the event is removed from the model.
+      const auto drop = akseq::edit::deleteControlEvent(seq, 0, 0x20, &shifts);
+      if (!drop.ok() || mentionsOldRefusal(drop) || seq.tracks[0].events.size() != 1) {
+        std::fprintf(stderr, "FAIL: deleteControlEvent did not remove a source-byte command (driver=%d)\n",
+                     static_cast<int>(source));
+        return 1;
+      }
+      // THE INSERT: mapped onto the dialect's own volume command where the dialect has one (N-SPC/Suzuki), and
+      // refused BY NAME - never with the old sentence - where it does not yet (Lufia/NES).
+      Sequence insertable = makeSequence(source);
+      const auto insert = akseq::edit::insertControlEventBytes(insertable, 0, 0, 0xA3, operands, "Volume",
+                                                               &shifts);
+      if (mentionsOldRefusal(insert)) {
+        std::fprintf(stderr, "FAIL: the retired source-byte refusal is still produced (driver=%d)\n",
+                     static_cast<int>(source));
+        return 1;
+      }
+      if (source == SourceDriver::NinSnes || source == SourceDriver::SuzukiSnes) {
+        if (!insert.ok()) {
+          std::fprintf(stderr, "FAIL: a volume command could not be added to a dialect that has one (driver=%d): %s\n",
+                       static_cast<int>(source), insert.error.detail.c_str());
+          return 1;
+        }
+      } else if (insert.ok() || insert.error.detail.empty()) {
+        std::fprintf(stderr, "FAIL: an unsupported dialect insert answered without a named reason (driver=%d)\n",
+                     static_cast<int>(source));
+        return 1;
+      }
+      // THE NOTE GESTURES, INCLUDING THE ONE THE OWNER HIT: a pitch drag that crosses an octave used to route
+      // into `insertControlEventBytes` and surface the refusal as "cannot move: ...". It is a model-field edit
+      // now, for every source family.
+      Sequence notes = makeSequence(source);
+      std::vector<akseq::edit::Shift> noteShifts;
+      const auto key = akseq::edit::setNoteKeyAcrossOctaves(notes, 0, 1, 72, &noteShifts);
+      if (key.ok()) {
+        if (notes.tracks[0].events[1].key != 72) {
+          std::fprintf(stderr, "FAIL: the key edit reported success without setting the key (driver=%d)\n",
+                       static_cast<int>(source));
+          return 1;
+        }
+      } else if (mentionsOldRefusal(key)) {
+        std::fprintf(stderr, "FAIL: a pitch drag still hit the retired refusal (driver=%d)\n",
+                     static_cast<int>(source));
         return 1;
       }
     }
@@ -807,8 +863,8 @@ int main() {
       return 1;
     }
     const auto move = akseq::edit::moveControlEventToTick(akao, 0, 0x20, 0);
-    if (!move.ok() && move.error.detail.find("source driver's own bytes") != std::string::npos) {
-      std::fprintf(stderr, "FAIL: an AKAO document hit the source-byte driver guard\n");
+    if (!move.ok()) {
+      std::fprintf(stderr, "FAIL: moveControlEventToTick no longer works on an AKAO document\n");
       return 1;
     }
   }

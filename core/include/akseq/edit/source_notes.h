@@ -1,5 +1,6 @@
 // Akao Sequencer — note editing for documents whose model carries a SOURCE DRIVER's own bytes
-// (N-SPC / Suzuki / NES; docs/158, the user's 2026-11-07 ruling).
+// (every `SourceDriver` other than `Akao`: N-SPC / Suzuki / NES / Lufia; docs/158, the user's 2026-11-07
+// ruling).
 //
 // THE RULING THIS IMPLEMENTS. "Imported music is ALWAYS editable as the output music. Editing the music is
 // NOT changing the source, and nothing in this editor should ever be considered read-only from source." The

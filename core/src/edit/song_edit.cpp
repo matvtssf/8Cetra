@@ -3,6 +3,8 @@
 
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"  // ninSpcTempoPeriodFor: the N-SPC tempo law (findTempo)
+#include "akseq/edit/source_control.h"        // the source-byte dialect's own control-event edits
+#include "akseq/edit/source_notes.h"          // the source-byte dialect's own note edits
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -20,24 +22,23 @@
 namespace akseq::edit {
 namespace {
 
-// THE AKAO BYTE EDITOR'S DRIVER GUARD (2026-11-12: the effect-rack lane-drag hole).
+// THE DRIVER DISPATCH (2026-11-20, the input-driver edit audit).
 //
-// Four public primitives below splice or alter AKAO OPCODE BYTES: `insertControlEventBytes`,
-// `moveControlEventToTick`, `deleteControlEvent`, `setControlEventOperand`. They assume an event's `opcode`
-// is an AKAO VERSION_1_0 opcode with an AKAO width and that a byte offset names an AKAO byte. A
-// SOURCE-BYTE document is different: its `Event::opcode` is the source driver's own byte (Lufia's `$F2` is
-// pan, not ProgramChangeNoAttack; N-SPC's `$F4` is tuning, not OverlayVoiceOn; a short note is `0x80|note`,
-// not a command), so using these on one rewrites the song's own stream as if it were AKAO. The effect
-// rack's node gestures reach them directly (`MainWindow::applyRackNodeEdit`), which is how a drag on a
-// Lufia effect lane could corrupt the .spc bytes; N-SPC and Suzuki documents had the same hole. The refusal
-// is named so the status bar can say why: editing a source-byte document belongs to its own dialect
-// (`addSourceEffect` / `deleteSourceEffect` / `moveSourceNote`), never to this editor.
-[[nodiscard]] std::optional<Error> akaoByteEditRefusal(const Sequence& seq, std::string_view what) {
-  if (seq.driver == codec::akao::SourceDriver::Akao) return std::nullopt;
-  return Error{Code::UnsupportedValue,
-               std::string(what) + ": this document is written in its source driver's own bytes, not " +
-                   "AKAO's, so the AKAO byte editor cannot edit it"};
-}
+// Every primitive below used to guard non-AKAO documents with one refusal: "this document is written in its
+// source driver's own bytes, not AKAO's, so the AKAO byte editor cannot edit it". The guard was right about the
+// HAZARD (an AKAO byte offset spliced into a source stream corrupts it) and wrong about the ANSWER: it made every
+// imported family's notes and effects read-only, and the sentence leaked into the status bar ("cannot move:
+// ...") on a real gesture. docs/158 §158.8 is the owner's ruling that decide this: imported music is always
+// editable as the output music, nothing is read-only because of its source, and the original image is only the
+// native anchor.
+//
+// So each primitive asks which DOCUMENT it has and routes to the implementation that speaks its language:
+//   * `Akao`: the AKAO byte editor below (unchanged);
+//   * anything else: `edit/source_notes` (model-field note edits) or `edit/source_control` (model-field
+//     control-event edits), which edit the model's own ticks/keys/operands and never splice source bytes.
+// There is no per-driver list here: `isSourceByteDocument` is "the driver is not AKAO", so a family added later
+// is covered the day it lands instead of the day someone remembers to add it.
+[[nodiscard]] bool isAkaoDocument(const Sequence& seq) noexcept { return !isSourceByteDocument(seq); }
 
 using codec::akao::ByteRange;
 using codec::akao::Category;
@@ -79,6 +80,26 @@ std::span<const std::uint16_t> deltaTimeTable() noexcept { return codec::akao::d
 
 Result<NoteChange> setNoteKey(Sequence& seq, std::size_t track, std::size_t eventIndex,
                               int newKey) {
+  // A SOURCE-BYTE DOCUMENT: the note's pitch is a MODEL field on a source dialect's own byte, so the edit goes
+  // through the dialect law (N-SPC's command byte, Suzuki's duration/note-index pair, Lufia's resolved key or
+  // `0x80|key`). A source model's key is absolute, so an octave crossing needs no inserted command here.
+  if (!isAkaoDocument(seq)) {
+    auto found = noteAt(seq, track, eventIndex, "setNoteKey");
+    if (!found.ok()) return failChange(found.error.code, found.error.detail);
+    const Event& note = *found.value;
+    NoteChange change;
+    change.track = track;
+    change.eventIndex = eventIndex;
+    change.offset = note.offset;
+    change.before = note.opcode;
+    change.keyBefore = note.key;
+    SourceNoteResult edited = setSourceNoteKey(seq, track, eventIndex, newKey);
+    if (!edited.ok()) return failChange(Code::UnsupportedValue, edited.detail);
+    change.eventIndex = edited.eventIndex;
+    change.after = seq.tracks[track].events[edited.eventIndex].opcode;
+    change.keyAfter = newKey;
+    return Result<NoteChange>{change, Error{}};
+  }
   auto found = noteAt(seq, track, eventIndex, "setNoteKey");
   if (!found.ok()) return failChange(found.error.code, found.error.detail);
   Event& e = *found.value;
@@ -146,6 +167,25 @@ std::vector<int> achievableDurations(const Sequence& seq, std::size_t track,
 
 Result<NoteChange> setNoteDuration(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                    int ticks) {
+  // A SOURCE-BYTE DOCUMENT: the written duration is a MODEL field (the writer re-encodes from it), so the edit
+  // is a model-field resize, clamped to the room before the next timed event rather than to a delta table.
+  if (!isAkaoDocument(seq)) {
+    auto found = noteAt(seq, track, eventIndex, "setNoteDuration");
+    if (!found.ok()) return failChange(found.error.code, found.error.detail);
+    const Event& note = *found.value;
+    NoteChange change;
+    change.track = track;
+    change.eventIndex = eventIndex;
+    change.offset = note.offset;
+    change.before = note.opcode;
+    change.keyBefore = note.key;
+    change.keyAfter = note.key;
+    SourceNoteResult edited = setSourceNoteDuration(seq, track, eventIndex, ticks);
+    if (!edited.ok()) return failChange(Code::UnsupportedValue, edited.detail);
+    change.eventIndex = edited.eventIndex;
+    change.after = seq.tracks[track].events[edited.eventIndex].opcode;
+    return Result<NoteChange>{change, Error{}};
+  }
   auto found = noteAt(seq, track, eventIndex, "setNoteDuration");
   if (!found.ok()) return failChange(found.error.code, found.error.detail);
   Event& e = *found.value;
@@ -245,6 +285,37 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
   const auto fail = [](Code code, std::string detail) {
     return Result<NoteMove>{NoteMove{}, Error{code, std::move(detail)}};
   };
+
+  // A SOURCE-BYTE DOCUMENT: the move is a MODEL-field edit (the end stays fixed and the written duration
+  // absorbs the difference), bounded by the neighbouring timed events rather than by a delta table.
+  if (!isAkaoDocument(seq)) {
+    if (track >= seq.tracks.size()) {
+      return fail(Code::TrackOutOfRange,
+                  "moveNoteStart: track " + std::to_string(track) + " does not exist");
+    }
+    auto& events = seq.tracks[track].events;
+    if (eventIndex >= events.size()) {
+      return fail(Code::TrackOutOfRange,
+                  "moveNoteStart: event " + std::to_string(eventIndex) + " does not exist");
+    }
+    if (events[eventIndex].category != Category::Note || events[eventIndex].key < 0) {
+      return fail(Code::UnknownOpcode,
+                  "moveNoteStart: event " + std::to_string(eventIndex) + " is a " +
+                      categoryName(events[eventIndex].category) + ", not a note");
+    }
+    NoteMove move;
+    move.track = track;
+    move.eventIndex = eventIndex;
+    move.tickBefore = events[eventIndex].tick;
+    move.requestedTick = newTick;
+    SourceNoteResult moved = moveSourceNote(seq, track, eventIndex, newTick);
+    if (!moved.ok()) return fail(Code::UnsupportedValue, moved.detail);
+    move.eventIndex = moved.eventIndex;
+    move.tickAfter = seq.tracks[track].events[moved.eventIndex].tick;
+    move.movedTicks = moved.movedTicks;
+    move.carriedEvents = 0;  // a source move carries no control events: every other tick is untouched
+    return Result<NoteMove>{move, Error{}};
+  }
 
   if (track >= seq.tracks.size()) {
     return fail(Code::TrackOutOfRange,
@@ -582,6 +653,12 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
 }
 
 std::size_t transposeTrack(Sequence& seq, std::size_t track, int semitones) {
+  // A SOURCE-BYTE DOCUMENT: every family's note byte has its own law, and a note that cannot cross its
+  // driver's octave is skipped and counted rather than guessed (the gesture reports the skips).
+  if (!isAkaoDocument(seq)) {
+    if (track >= seq.tracks.size() || semitones == 0) return 0;
+    return transposeSourceNotes(seq, static_cast<int>(track), semitones, nullptr);
+  }
   if (track >= seq.tracks.size() || semitones == 0) return 0;
   std::size_t moved = 0;
   auto& events = seq.tracks[track].events;
@@ -1149,6 +1226,38 @@ bool isTimedEvent(const Event& e) {
 
 Result<NoteEdit> insertNote(Sequence& seq, std::size_t track, std::size_t eventIndex, int key,
                             std::vector<Shift>* shifts) {
+  // A SOURCE-BYTE DOCUMENT: insert a model note after the selected event, giving it that event's written span
+  // and growing the timeline (the rule `insertSourceNote` documents and the same one the shell's own insert
+  // gesture uses). A source model has no delta table to subdivide, so "take time from the predecessor" does
+  // not apply.
+  if (!isAkaoDocument(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "insertNote: no such track"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (trackEvents.empty()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, "insertNote: the track is empty"}};
+    }
+    const std::size_t anchor = std::min(eventIndex, trackEvents.size() - 1);
+    const Event& reference = trackEvents[anchor];
+    const std::int32_t span = std::max<std::int32_t>(1, reference.deltaTime);
+    SourceNoteResult inserted =
+        insertSourceNote(seq, track, anchor, key, reference.tick + span, span);
+    if (!inserted.ok()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, inserted.detail}};
+    }
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = inserted.eventIndex;
+    edit.offset = 0;  // synthesized: a source model has no byte address for a new event
+    edit.delta = 0;
+    edit.predecessorTicksBefore = span;
+    edit.predecessorTicksAfter = span;
+    edit.insertedTicks = span;
+    edit.key = key;
+    (void)shifts;  // no bytes move in a tick-authoritative model
+    return Result<NoteEdit>{edit, Error{}};
+  }
   if (track >= seq.tracks.size()) {
     return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "insertNote: no such track"}};
   }
@@ -1266,6 +1375,32 @@ Result<NoteEdit> insertNote(Sequence& seq, std::size_t track, std::size_t eventI
 
 Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventIndex,
                             std::vector<Shift>* shifts) {
+  // A SOURCE-BYTE DOCUMENT: the note and its ties are removed and their time becomes a silent gap, so no other
+  // note moves (the same contract `deleteSourceNote` documents).
+  if (!isAkaoDocument(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "deleteNote: no such track"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (eventIndex >= trackEvents.size()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, "deleteNote: no such event"}};
+    }
+    const std::uint32_t at = trackEvents[eventIndex].offset;
+    const int width = 1 + trackEvents[eventIndex].operandBytes;
+    SourceNoteResult removed = deleteSourceNote(seq, track, eventIndex);
+    if (!removed.ok()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, removed.detail}};
+    }
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = removed.eventIndex;
+    edit.offset = at;
+    edit.delta = -1;
+    edit.predecessorTicksBefore = width;
+    edit.predecessorTicksAfter = 0;
+    (void)shifts;
+    return Result<NoteEdit>{edit, Error{}};
+  }
   if (track >= seq.tracks.size()) {
     return Result<NoteEdit>{NoteEdit{}, Error{Code::TrackOutOfRange, "deleteNote: no such track"}};
   }
@@ -1397,6 +1532,40 @@ bool findTempo(const Sequence& seq, std::uint16_t* period, double* bpm) {
 }
 
 Result<TempoChange> setTempo(Sequence& seq, double bpm) {
+  // A SOURCE-BYTE DOCUMENT: the tempo lives in the dialect's own command (N-SPC's vcmd, measured law
+  // BPM = 625 * operand / 256), not in an AKAO 0xE8. The edit rewrites that command's operand.
+  if (!isAkaoDocument(seq)) {
+    if (!(bpm >= 20.0 && bpm <= 400.0)) {
+      return Result<TempoChange>{
+          TempoChange{}, Error{Code::UnsupportedValue,
+                               "setTempo: " + std::to_string(bpm) +
+                                   " BPM is outside the 20..400 the format can express"}};
+    }
+    TempoChange change;
+    const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+    for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+      const auto& events = seq.tracks[t].events;
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].category != Category::Tempo || events[i].operandBytes < 1) continue;
+        if (events[i].mnemonic == nullptr || std::string_view(events[i].mnemonic) != "Tempo") continue;
+        change.track = t;
+        change.eventIndex = i;
+        change.offset = events[i].offset;
+        change.periodBefore = codec::snes::ninSpcTempoPeriodFor(events[i].raw[0]);
+        change.bpmBefore = bpmForPeriod(change.periodBefore, ppqn);
+      }
+    }
+    SourceControlResult applied = setSourceTempo(seq, bpm);
+    if (!applied.ok()) return Result<TempoChange>{TempoChange{}, Error{Code::UnsupportedValue, applied.detail}};
+    change.bpmRequested = bpm;
+    const std::size_t trackIndex = change.track < seq.tracks.size() ? change.track : 0;
+    if (trackIndex < seq.tracks.size() && applied.eventIndex < seq.tracks[trackIndex].events.size()) {
+      change.periodAfter = codec::snes::ninSpcTempoPeriodFor(
+          seq.tracks[trackIndex].events[applied.eventIndex].raw[0]);
+      change.bpmAfter = bpmForPeriod(change.periodAfter, ppqn);
+    }
+    return Result<TempoChange>{change, Error{}};
+  }
   if (!(bpm >= 20.0 && bpm <= 400.0)) {
     return Result<TempoChange>{
         TempoChange{}, Error{Code::UnsupportedValue,
@@ -1477,8 +1646,35 @@ Result<NoteEdit> insertControlEvent(Sequence& seq, std::size_t track, std::size_
 Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                          std::uint8_t opcode, std::span<const std::uint8_t> operands,
                                          const char* mnemonic, std::vector<Shift>* shifts) {
-  if (const auto refused = akaoByteEditRefusal(seq, "insertControlEventBytes")) {
-    return Result<NoteEdit>{NoteEdit{}, *refused};
+  // A SOURCE-BYTE DOCUMENT: the command is added as a MODEL EVENT at the insertion point's tick, through the
+  // dialect's own vocabulary (volume/pan map onto the family's own command; anything it has no command for is
+  // refused by name). No byte offset is touched and no AKAO opcode is written into the stream.
+  if (!isAkaoDocument(seq)) {
+    if (track >= seq.tracks.size()) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::TrackOutOfRange, "insertControlEventBytes: no such track"}};
+    }
+    auto& trackEvents = seq.tracks[track].events;
+    if (eventIndex > trackEvents.size()) {
+      return Result<NoteEdit>{
+          NoteEdit{}, Error{Code::UnsupportedValue, "insertControlEventBytes: index past the end"}};
+    }
+    const std::int32_t at = eventIndex < trackEvents.size()
+                                ? trackEvents[eventIndex].tick
+                                : (trackEvents.empty() ? 0 : trackEvents.back().tick);
+    SourceControlResult added =
+        insertSourceControlEvent(seq, track, at, opcode, operands, mnemonic);
+    if (!added.ok()) {
+      return Result<NoteEdit>{NoteEdit{}, Error{Code::UnsupportedValue, added.detail}};
+    }
+    NoteEdit edit;
+    edit.track = track;
+    edit.eventIndex = added.eventIndex;
+    edit.offset = added.offset;
+    edit.delta = 0;  // the model grew an event; no AKAO byte moved
+    edit.insertedTicks = 0;
+    (void)shifts;    // the model is tick-authoritative: there are no byte shifts to report
+    return Result<NoteEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) {
     return Result<NoteEdit>{
@@ -1553,6 +1749,27 @@ Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::
 
 Result<NoteChange> setNoteKeyAcrossOctaves(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                            int newKey, std::vector<Shift>* shifts) {
+  // A SOURCE-BYTE DOCUMENT: a source model's `key` is ABSOLUTE, so crossing an octave needs no inserted 0xA5
+  // command — and writing one would put an AKAO opcode into a source stream. The dialect law rewrites the
+  // note's own byte; a key its byte cannot name is refused by that law, not by provenance.
+  if (!isAkaoDocument(seq)) {
+    auto found = noteAt(seq, track, eventIndex, "setNoteKey");
+    if (!found.ok()) return failChange(found.error.code, found.error.detail);
+    const Event& note = *found.value;
+    NoteChange change;
+    change.track = track;
+    change.eventIndex = eventIndex;
+    change.offset = note.offset;
+    change.before = note.opcode;
+    change.keyBefore = note.key;
+    SourceNoteResult edited = setSourceNoteKey(seq, track, eventIndex, newKey);
+    if (!edited.ok()) return failChange(Code::UnsupportedValue, edited.detail);
+    change.eventIndex = edited.eventIndex;
+    change.after = seq.tracks[track].events[edited.eventIndex].opcode;
+    change.keyAfter = newKey;
+    (void)shifts;  // no bytes move in a tick-authoritative model
+    return Result<NoteChange>{change, Error{}};
+  }
   if (track >= seq.tracks.size()) {
     return Result<NoteChange>{NoteChange{}, Error{Code::TrackOutOfRange, "setNoteKey: no such track"}};
   }
@@ -1673,8 +1890,30 @@ Result<ControlEventEdit> controlEditError(Code code, std::string detail) {
 
 Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track, std::uint32_t offset,
                                                 std::int32_t newTick) {
-  if (const auto refused = akaoByteEditRefusal(seq, "moveControlEvent")) {
-    return controlEditError(refused->code, refused->detail);
+  // A SOURCE-BYTE DOCUMENT: the event's MODEL TICK is the edit. There are no byte offsets or reorderable
+  // delta bytes to reason about, so the event is moved in the track's own tick order and nothing else moves.
+  if (!isAkaoDocument(seq)) {
+    std::int32_t before = 0;
+    int beforeBytes = 0;
+    if (track < seq.tracks.size()) {
+      for (const Event& event : seq.tracks[track].events) {
+        if (event.offset != offset) continue;
+        before = event.tick;
+        beforeBytes = 1 + event.operandBytes;
+        break;
+      }
+    }
+    SourceControlResult moved = moveSourceControlEvent(seq, track, offset, newTick);
+    if (!moved.ok()) return controlEditError(Code::UnsupportedValue, moved.detail);
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = before;
+    edit.tickAfter = moved.tick;
+    edit.requestedTick = newTick;
+    edit.bytes = beforeBytes;
+    edit.offsetAfter = offset;  // the model offset names the same event before and after
+    return Result<ControlEventEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "moveControlEvent: no such track");
   Track& t = seq.tracks[track];
@@ -1781,8 +2020,30 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
 
 Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, std::uint32_t offset,
                                             std::vector<Shift>* shifts) {
-  if (const auto refused = akaoByteEditRefusal(seq, "deleteControlEvent")) {
-    return controlEditError(refused->code, refused->detail);
+  // A SOURCE-BYTE DOCUMENT: the command's model event is removed and its branch targets are remapped. The time
+  // it occupied becomes a silent gap (the writer pads it), exactly as `deleteSourceNote` leaves one.
+  if (!isAkaoDocument(seq)) {
+    std::int32_t at = 0;
+    int width = 0;
+    if (track < seq.tracks.size()) {
+      for (const Event& event : seq.tracks[track].events) {
+        if (event.offset != offset) continue;
+        at = event.tick;
+        width = 1 + event.operandBytes;
+        break;
+      }
+    }
+    SourceControlResult removed = deleteSourceControlEvent(seq, track, offset);
+    if (!removed.ok()) return controlEditError(Code::UnsupportedValue, removed.detail);
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = at;
+    edit.tickAfter = at;
+    edit.bytes = width;
+    edit.deleted = true;
+    (void)shifts;  // the model is tick-authoritative: there are no byte shifts to report
+    return Result<ControlEventEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "deleteControlEvent: no such track");
   Track& t = seq.tracks[track];
@@ -1831,8 +2092,29 @@ Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, st
 
 Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track, std::uint32_t offset,
                                                 int operandIndex, int value) {
-  if (const auto refused = akaoByteEditRefusal(seq, "setControlEventOperand")) {
-    return controlEditError(refused->code, refused->detail);
+  // A SOURCE-BYTE DOCUMENT: the byte is written into the dialect's own operand layout (a Neverland command
+  // carries its length first, so its value sits one byte further in than an AKAO command's). No offset moves.
+  if (!isAkaoDocument(seq)) {
+    std::int32_t at = 0;
+    int width = 0;
+    if (track < seq.tracks.size()) {
+      for (const Event& event : seq.tracks[track].events) {
+        if (event.offset != offset) continue;
+        at = event.tick;
+        width = 1 + event.operandBytes;
+        break;
+      }
+    }
+    SourceControlResult written = setSourceControlOperand(seq, track, offset, operandIndex, value);
+    if (!written.ok()) return controlEditError(Code::UnsupportedValue, written.detail);
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = at;
+    edit.tickAfter = at;
+    edit.bytes = width;
+    edit.offsetAfter = offset;
+    return Result<ControlEventEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "setControlEventOperand: no such track");
   Track& t = seq.tracks[track];
@@ -1870,8 +2152,32 @@ Result<ControlEventEdit> replaceControlEventBytes(Sequence& seq, std::size_t tra
                                                   std::uint8_t newOpcode,
                                                   std::span<const std::uint8_t> newOperands,
                                                   const char* mnemonic, std::vector<Shift>* shifts) {
-  if (const auto refused = akaoByteEditRefusal(seq, "replaceControlEventBytes")) {
-    return controlEditError(refused->code, refused->detail);
+  // A SOURCE-BYTE DOCUMENT: the gesture keeps the dialect's own command and sets the value it carries (the
+  // rack's Volume/Expression toggle is the field edit it comes from). An AKAO opcode is never written into a
+  // source stream — the model has no AKAO opcodes at all.
+  if (!isAkaoDocument(seq)) {
+    std::int32_t at = 0;
+    int width = 0;
+    if (track < seq.tracks.size()) {
+      for (const Event& event : seq.tracks[track].events) {
+        if (event.offset != offset) continue;
+        at = event.tick;
+        width = 1 + event.operandBytes;
+        break;
+      }
+    }
+    SourceControlResult replaced =
+        replaceSourceControlEvent(seq, track, offset, newOpcode, newOperands, mnemonic);
+    if (!replaced.ok()) return controlEditError(Code::UnsupportedValue, replaced.detail);
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = at;
+    edit.tickAfter = at;
+    edit.bytes = width;
+    edit.offsetAfter = offset;
+    (void)shifts;
+    return Result<ControlEventEdit>{edit, Error{}};
   }
   if (track >= seq.tracks.size()) {
     return controlEditError(Code::TrackOutOfRange, "replaceControlEventBytes: no such track");

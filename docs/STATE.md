@@ -8,6 +8,26 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-20 (THE INPUT-DRIVER EDIT AUDIT - user: "cannot move: insertControlEventBytes: this document is written
+in its source driver's own bytes, not AKAO's … every input driver should be checked for that error, fixed, and
+then that error should be erradicated"):** docs/216. The refusal was the 2026-11-12 stop-gap that made every
+source-byte document's effect rack read-only, and the gesture that produced it was a **Lufia** note drag:
+`edit::isSourceByteDocument` listed N-SPC/Suzuki/NES by name and Lufia had been forgotten, so the pitch drag took
+the AKAO branch into `insertControlEventBytes`. The predicate is now `driver != Akao`; the five AKAO byte
+primitives and the note primitives DISPATCH to a new `edit/source_control` model-field layer (move/delete/
+operand/replace/insert) and to `source_notes`' per-driver note-byte laws (N-SPC command byte, Suzuki
+duration/note-index pair, Lufia's resolved key or `0x80|key` with the duration byte untouched, NES key-only); the
+Lufia decoder fills `deltaTime`; the rack's insert/stroke and Insert ▸ Tempo/Metre route through the dialect
+(N-SPC tempo law `BPM = 625*operand/256`); and the refusal sentence is deleted. The first real Lufia edit also
+exposed a pre-existing use-after-free: `Playback::load` freed the native S-DSP engine before `stopAudio()` joined
+the device thread — the engine teardown now happens after the join. Measured with `--selftest-ui` on Lufia II 101,
+SMW 005, SD3 101, FF1 (NES) and FF7 101 against the old deployed binary: **zero refusal strings in every family**,
+Lufia's real-mouse group drag PASSes (2 notes moved, ends held), and the pre-existing NES/AKAO drag results are
+unchanged. Fixture-free coverage in `tests/source_notes.cpp` (five drivers × every gesture) and the inverted
+`tests/lufia_spc.cpp` pin. Named residuals: NES's tick-authoritative drags, the Lufia bridge's missing model
+binding (the Lufia note-drag check reports "not measured"; the group drag runs), and Lufia/Suzuki/NES effect-tab
+add/delete capability limits.
+
 **2026-11-18 21:35 (THE MODAL'S EFFECT PREVIEW, THE THIRD PATH - user: "I am still hearing looping sound
 effects when I preview sound effects in the song list modal"):** docs/213's key-off worked for the opened effect,
 but the modal preview still looped through three gaps: (1) `previewPlaySong` decided "is this an effect?" from

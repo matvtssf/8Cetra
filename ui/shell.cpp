@@ -6613,6 +6613,16 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       break;
     }
     case RackNodeEdit::Action::Insert: {
+      // A SOURCE-BYTE DOCUMENT INSERTS ITS OWN DIALECT'S COMMAND (2026-11-20 input-driver audit): the request
+      // carries the page's family, and `addSourceEffect` writes the command that family actually has. The AKAO
+      // opcode in `edit.opcode` is meaningless in a source stream, so it is not used here.
+      if (isSourceByteDocument()) {
+        auto added = akseq::edit::addSourceEffect(seq_, track, edit.kind, edit.targetTick);
+        if (!added.ok()) return refuse(QString::fromStdString(added.detail));
+        ok = true;
+        labelKey = "undo.label.rackInsert";
+        break;
+      }
       const auto& events = seq_.tracks[track].events;
       std::size_t insertIndex = events.size();
       for (std::size_t i = 0; i < events.size(); ++i) {
@@ -6630,6 +6640,12 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
     case RackNodeEdit::Action::BatchInsert: {
       std::size_t inserted = 0;
       for (const auto& bp : edit.batch) {
+        // A stroke's points are one command per point in the dialect's own vocabulary on a source-byte
+        // document (each point is a real command, so a drawn curve becomes a stepped curve — never AKAO bytes).
+        if (isSourceByteDocument()) {
+          if (akseq::edit::addSourceEffect(seq_, track, edit.kind, bp.targetTick).ok()) ++inserted;
+          continue;
+        }
         const auto& events = seq_.tracks[track].events;
         std::size_t insertIndex = events.size();
         for (std::size_t i = 0; i < events.size(); ++i) {
