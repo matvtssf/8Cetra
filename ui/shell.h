@@ -2370,6 +2370,18 @@ class MainWindow : public QMainWindow {
   std::vector<std::uint8_t> gcSetBytes_;
   std::vector<std::string> gcSongTitles_;
   std::filesystem::path gcSourcePath_;
+  // A WII "AudioRes" TREE LISTED BY PATH (docs/194 §194.23): its 74 streams are 715 MB, so they are not read into
+  // a set image; each catalogue row is a file path and the bytes are read when the row is opened.
+  std::filesystem::path gcAudioResRoot_;
+  std::vector<std::filesystem::path> gcStreamPaths_;
+  // THE SEQUENCED CUES OF A Wii AudioRes TREE (docs/194 §194.23): JaiSeq.arc names each cue and its bank is the
+  // SMR.szs JAS2 container the app cannot read yet, so a cue row previews the STREAM of the same tune when one
+  // exists and refuses by name when it does not. Empty path = no stream counterpart.
+  struct GcCueRow {
+    std::string title;
+    std::filesystem::path streamPath;
+  };
+  std::vector<GcCueRow> gcCueRows_;
   int gcActiveSongIndex_ = -1;
   std::vector<std::string> gcImportReport_;
   // THE OPEN SET'S CATALOGUE (docs/194): the rows the song-list modal shows, kept so a picker click and a
@@ -2378,6 +2390,8 @@ class MainWindow : public QMainWindow {
   akseq::collection::SongCatalog gcCatalog_;
   int gcSongListModalRequests_ = 0;
   bool openGcSong(int songIndex, QString* error);
+  // One stream file, decoded and previewed: shared by the Wii tree's Stream rows and by a cue row's stream.
+  bool openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride, QString* error);
   [[nodiscard]] akseq::collection::SongCatalog gcCollectionCatalog() const;
   // HOW MANY TIMES THE N64 OPEN BODY ASKED FOR THE SONG-LIST PICKER. The modal itself cannot run in a
   // headless check run (it would block the run), so `openN64Rom` records the request before the

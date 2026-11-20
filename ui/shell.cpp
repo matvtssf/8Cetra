@@ -32,6 +32,7 @@
 #include "akseq/sf2/sf2_export.h"  // exportSf2FromSamples/exportSf2: the check seam's SF2 half
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "n64_preview.h"
+#include "akseq/codec/gc/gc_container.h"  // readRarc: the Wii AudioRes tree's JaiSeq.arc cue names
 #include "akseq/codec/gc/gc_set.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
 #include "akseq/codec/gc/gc_audio_archive.h"  // decodeAdpcm4 for the GC preview material
 #include "akseq/codec/gc/gc_hub_material.h"
@@ -23662,6 +23663,176 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   gcSourcePath_ = path;
   std::vector<std::uint8_t> bytes;
 
+  // A WII "AudioRes" TREE, LISTED BY PATH (2026-11-19). An extracted Super Mario Galaxy disc keeps its music as
+  // AudioRes/Stream/*.ast - the GameCube AST format this build already decodes - plus a Seqs/JaiSeq.arc of JAI2 BMS
+  // cues whose bank is the SMR.szs JAS2 container (not readable yet, docs/194 §194.23). Those 74 streams are 715 MB,
+  // so they are NOT read into a set image here: the tree becomes a path-backed catalogue and each row is read when
+  // it is opened. The owner's workflow is then just "extract the disc, open the extracted folder".
+  {
+    const auto hasAudioResStreams = [](const std::filesystem::path& root, std::filesystem::path* audioRes) {
+      std::error_code inner;
+      const std::vector<std::filesystem::path> candidates = {root, root / "AudioRes", root / "files" / "AudioRes",
+                                                             root / "DATA" / "files" / "AudioRes"};
+      for (const auto& candidate : candidates) {
+        const std::filesystem::path streams = candidate / "Stream";
+        if (!std::filesystem::is_directory(streams, inner)) continue;
+        for (auto it = std::filesystem::directory_iterator(streams, inner);
+             it != std::filesystem::directory_iterator(); it.increment(inner)) {
+          if (inner) break;
+          std::string extension = akseq::ui::pathUtf8(it->path().extension());
+          std::transform(extension.begin(), extension.end(), extension.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (it->is_regular_file(inner) && extension == ".ast") {
+            *audioRes = candidate;
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    std::filesystem::path audioRes;
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec) && hasAudioResStreams(path, &audioRes)) {
+      gcAudioResRoot_ = audioRes;
+      const std::filesystem::path streams = audioRes / "Stream";
+      std::vector<std::filesystem::path> astFiles;
+      for (auto it = std::filesystem::directory_iterator(streams, ec);
+           it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        std::string extension = akseq::ui::pathUtf8(it->path().extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (it->is_regular_file(ec) && extension == ".ast") astFiles.push_back(it->path());
+      }
+      std::sort(astFiles.begin(), astFiles.end());
+      gcStreamPaths_ = astFiles;
+      std::size_t sequenced = 0;
+      {
+        const auto seqArc = audioRes / "Seqs" / "JaiSeq.arc";
+        if (std::filesystem::exists(seqArc, ec)) sequenced = 1;  // its count is not known without the RARC walk
+      }
+      for (std::size_t i = 0; i < astFiles.size(); ++i) {
+        akseq::collection::CatalogSong row;
+        row.kind = akseq::collection::SongKind::Music;
+        row.title = "Stream: " + akseq::ui::pathUtf8(astFiles[i].stem());
+        row.sourceIndex = static_cast<int>(i);
+        std::error_code sizeError;
+        row.length = static_cast<std::size_t>(std::filesystem::file_size(astFiles[i], sizeError));
+        gcCatalog_.music.push_back(std::move(row));
+      }
+      gcImportReport_.push_back("Wii AudioRes tree: " + std::to_string(astFiles.size()) +
+                                " streamed track(s) under " + akseq::ui::pathUtf8(audioRes));
+      if (sequenced != 0) {
+        gcImportReport_.push_back(
+            "the sequenced cues in Seqs/JaiSeq.arc decode (JAI2 BMS) but their bank (SMR.szs, a JAS2 IBNT/ENVT "
+            "container) is not readable yet, so they are not listed (docs/194 §194.23)");
+      }
+      if (astFiles.empty()) {
+        if (error != nullptr) *error = QStringLiteral("the AudioRes tree lists no .ast streams");
+        return false;
+      }
+      // THE SEQUENCED CUES, LISTED BESIDE THE STREAMS (2026-11-19). `Seqs/JaiSeq.arc` is a plain RARC of Yaz0-wrapped
+      // BMS bodies named `smg_<tune>_midi_cnv.szs`. 61 of the 105 share their tune with a stream, so each such row can
+      // PREVIEW that tune today; the rest refuse by name until the SMR.szs JAS2 bank reader lands (docs/194 §194.23).
+      {
+        const auto tuneKey = [](std::string name) {
+          std::transform(name.begin(), name.end(), name.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          const auto stripPrefix = [&name](const char* prefix) {
+            const std::string text(prefix);
+            if (name.rfind(text, 0) == 0) name.erase(0, text.size());
+          };
+          const auto stripSuffix = [&name](const char* suffix) {
+            const std::string text(suffix);
+            if (name.size() >= text.size() && name.compare(name.size() - text.size(), text.size(), text) == 0) {
+              name.erase(name.size() - text.size());
+            }
+          };
+          stripPrefix("smg_");
+          stripSuffix("_midi_cnv.szs");
+          stripSuffix("_midi_cnv");
+          stripSuffix(".ast");
+          stripSuffix("_strm");
+          stripSuffix("_multi");
+          return name;
+        };
+        std::map<std::string, std::filesystem::path> streamByTune;
+        for (const auto& streamPath : astFiles) {
+          streamByTune.emplace(tuneKey(akseq::ui::pathUtf8(streamPath.stem())), streamPath);
+        }
+        const std::filesystem::path seqArc = audioRes / "Seqs" / "JaiSeq.arc";
+        std::error_code arcEc;
+        if (std::filesystem::exists(seqArc, arcEc)) {
+          std::ifstream arcIn(seqArc, std::ios::binary);
+          std::vector<std::uint8_t> arcBytes((std::istreambuf_iterator<char>(arcIn)),
+                                             std::istreambuf_iterator<char>());
+          const auto members = akseq::codec::gc::readRarc(arcBytes, 4096, 16u * 1024u * 1024u);
+          if (members.ok()) {
+            for (const auto& member : members.value) {
+              if (member.path.empty()) continue;
+              std::string title = akseq::ui::pathUtf8(
+                  std::filesystem::path(member.path).stem());  // drop the .szs wrapper
+              const std::string key = tuneKey(title);
+              GcCueRow cue;
+              cue.title = "BGM: " + (key.empty() ? title : key);
+              if (const auto found = streamByTune.find(key); found != streamByTune.end()) {
+                cue.streamPath = found->second;
+              }
+              gcCueRows_.push_back(std::move(cue));
+            }
+          } else {
+            gcImportReport_.push_back("the sequenced cue archive did not parse: " + members.error.detail);
+          }
+        }
+        std::sort(gcCueRows_.begin(), gcCueRows_.end(),
+                  [](const GcCueRow& a, const GcCueRow& b) { return a.title < b.title; });
+        std::size_t previewable = 0;
+        for (const auto& cue : gcCueRows_) {
+          if (!cue.streamPath.empty()) ++previewable;
+        }
+        for (std::size_t i = 0; i < gcCueRows_.size(); ++i) {
+          akseq::collection::CatalogSong row;
+          row.kind = akseq::collection::SongKind::Music;
+          row.title = gcCueRows_[i].title;
+          row.sourceIndex = static_cast<int>(astFiles.size() + i);
+          gcCatalog_.music.push_back(std::move(row));
+        }
+        if (!gcCueRows_.empty()) {
+          gcImportReport_.push_back(
+              "sequenced cues: " + std::to_string(gcCueRows_.size()) + " listed, " +
+              std::to_string(previewable) +
+              " with a stream of the same tune (its preview plays that stream; the sequenced arrangement needs the "
+              "SMR.szs JAS2 bank, docs/194 §194.23)");
+        }
+      }
+      for (const auto& row : gcCatalog_.music) gcSongTitles_.push_back(row.title);
+      // THE SAME ROW-SELECTION RULE AS THE SET PATH: an explicit index opens it, a single document opens itself,
+      // a headless check opens the first, and an interactive open raises the previewer without importing yet.
+      int slot = requestedSong;
+      if (slot < 0 && !preferredDocument.isEmpty()) {
+        for (std::size_t i = 0; i < gcSongTitles_.size(); ++i) {
+          if (QString::fromStdString(gcSongTitles_[i]).compare(preferredDocument, Qt::CaseInsensitive) == 0) {
+            slot = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (slot < 0) {
+        if (gcSongTitles_.size() == 1 || suppressModals_) {
+          slot = 0;
+          if (gcSongTitles_.size() > 1) ++gcSongListModalRequests_;
+        } else {
+          ++gcSongListModalRequests_;
+          showSongListDialog(SongListDialog::Mode::Gc);
+          return true;
+        }
+      }
+      return openGcSong(slot, error);
+    }
+  }
+  gcAudioResRoot_.clear();
+  gcStreamPaths_.clear();
+
   // THE LOAD IS LONG ENOUGH TO NEED A PROGRESS BAR (the user, 2026-11-14: "we also need a progress bar for
   // when the isos are loading"): a 1.4 GiB disc image is streamed, and Twilight Princess reads 232 wave
   // archives. The loader reports each audio file it reads; this modal is determinate from the first tick
@@ -23919,8 +24090,77 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   return openGcSong(slot, error);
 }
 
+
+// PLAY ONE STREAM FILE (2026-11-19): shared by a Wii AudioRes tree's Stream rows and by a sequenced cue that has a
+// stream of the same tune. The decode and the preview engine are the set-image stream path, unchanged.
+bool MainWindow::openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride,
+                                  QString* error) {
+  std::ifstream in(streamPath, std::ios::binary);
+  if (!in) {
+    if (error != nullptr) *error = QString::fromStdString("cannot open " + streamPath.string());
+    return false;
+  }
+  std::vector<std::uint8_t> streamBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto decoded = akseq::codec::gc::decodeGcStream(streamBytes);
+  if (!decoded.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(decoded.error.detail);
+    return false;
+  }
+  const std::string streamName = labelOverride.empty() ? akseq::ui::pathUtf8(streamPath.stem()) : labelOverride;
+  auto song = akseq::play::buildGcStreamSong(decoded.value, streamName);
+  playback_.setGcDocumentKey("stream:" + streamName);
+  auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
+  const std::string label =
+      "GC stream preview (" + std::to_string(decoded.value.info.totalSamples) + " frames)";
+  if (!startGcPreviewEngine(song.schedule, std::move(native), label, playback_.audioSampleRate(), false)) {
+    if (error != nullptr) *error = QString::fromStdString(previewRendererRefusal_);
+    return false;
+  }
+  return true;
+}
+
 bool MainWindow::openGcSong(int songIndex, QString* error) {
   if (error != nullptr) error->clear();
+  // A PATH-BACKED Wii AudioRes STREAM ROW (2026-11-19): the tree is not a set image, so the row is a path and
+  // the bytes are read here. The decode and the preview engine are the set-image stream path, unchanged.
+  if (!gcStreamPaths_.empty() && songIndex >= 0 &&
+      static_cast<std::size_t>(songIndex) < gcStreamPaths_.size()) {
+    std::ifstream in(gcStreamPaths_[static_cast<std::size_t>(songIndex)], std::ios::binary);
+    if (!in) {
+      if (error != nullptr) {
+        *error = QString::fromStdString("cannot open " + gcStreamPaths_[static_cast<std::size_t>(songIndex)].string());
+      }
+      return false;
+    }
+    (void)in;
+    if (openGcStreamPath(gcStreamPaths_[static_cast<std::size_t>(songIndex)], std::string(), error)) {
+      gcActiveSongIndex_ = songIndex;
+      return true;
+    }
+    return false;
+  }
+  // A SEQUENCED CUE ROW (2026-11-19): its own bank (SMR.szs) is a JAS2 container this build cannot read yet, so the
+  // row previews the STREAM of the same tune when the tree has one and otherwise refuses by name. The status text
+  // says which of the two happened, so a cue preview is never mistaken for the sequenced arrangement.
+  if (!gcCueRows_.empty() && songIndex >= 0 &&
+      static_cast<std::size_t>(songIndex) < gcStreamPaths_.size() + gcCueRows_.size()) {
+    const std::size_t cueIndex = static_cast<std::size_t>(songIndex) - gcStreamPaths_.size();
+    const GcCueRow& cue = gcCueRows_[cueIndex];
+    if (cue.streamPath.empty()) {
+      if (error != nullptr) {
+        *error = QString::fromStdString(
+            "the cue '" + cue.title +
+            "' has no stream of the same tune in this tree, and its bank (SMR.szs, a JAS2 container) is not "
+            "readable yet - docs/194 §194.23");
+      }
+      return false;
+    }
+    if (openGcStreamPath(cue.streamPath, cue.title, error)) {
+      gcActiveSongIndex_ = songIndex;
+      return true;
+    }
+    return false;
+  }
   if (gcSetBytes_.empty() || songIndex < 0 || songIndex >= static_cast<int>(gcSongTitles_.size())) {
     if (error != nullptr) {
       *error = QStringLiteral("no such GameCube song: %1 (the open set offers %2)")
