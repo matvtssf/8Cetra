@@ -80,7 +80,7 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
 // the audio archive and the wave archives. Everything else in a disc/tree is skipped without reporting.
 [[nodiscard]] bool isGcAudioFile(const std::string& lowerNameU8) {
   if (endsWith(lowerNameU8, ".bms") || endsWith(lowerNameU8, ".baa") || endsWith(lowerNameU8, ".aw") ||
-      endsWith(lowerNameU8, ".ast") || endsWith(lowerNameU8, ".aaf")) {
+      endsWith(lowerNameU8, ".ast") || endsWith(lowerNameU8, ".afc") || endsWith(lowerNameU8, ".aaf")) {
     return true;
   }
   return endsWith(lowerNameU8, ".arc") && lowerNameU8.find("seq") != std::string::npos;
@@ -350,7 +350,7 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
       image.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
-    } else if (endsWith(lower, ".ast")) {
+    } else if (endsWith(lower, ".ast") || endsWith(lower, ".afc")) {
       auto bytes = readFileBytes(path, &ignoredArchiveNote);
       if (bytes.empty()) continue;
       image.streams.push_back({.name = name, .bytes = std::move(bytes)});
@@ -534,7 +534,8 @@ namespace {
     } else if (endsWith(path, ".aw")) {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.waveArchives.push_back({.name = name, .bytes = std::move(bytes)});
-    } else if (endsWith(path, ".ast")) {
+    } else if (endsWith(path, ".ast") || endsWith(path, ".afc")) {
+      // Streams: AST (Zelda) and the bare AFC stream (Super Mario Sunshine's title.afc, gc_stream.h).
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.streams.push_back({.name = name, .bytes = std::move(bytes)});
     } else if (endsWith(path, ".aaf")) {

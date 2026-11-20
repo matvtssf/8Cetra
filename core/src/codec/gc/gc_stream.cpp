@@ -39,9 +39,80 @@ constexpr std::array<std::array<int, 2>, 16> kAfcCoefs = {{
     {1024, -1024}, {-1024, 1024},  {-1024, 0},    {-2048, 0},
 }};
 
+// ONE AFC FRAME (9 bytes: a header + 8 data bytes = 16 nibbles) decoded into 16 samples, carrying the channel's
+// predictor history across frames. Shared by the AST block decoder and the bare `.afc` stream reader.
+constexpr std::size_t kAfcFrameBytes = 9;
+
+void decodeAfcFrame(const std::uint8_t* frame, std::int32_t& hist1, std::int32_t& hist2, float* out) {
+  const std::uint8_t header = frame[0];
+  const std::int32_t scale = 1 << ((header >> 4) & 0x0F);
+  const auto& coefs = kAfcCoefs[header & 0x0F];
+  for (int n = 0; n < 16; ++n) {
+    const std::uint8_t byte = frame[1 + n / 2];
+    int nibble = (n % 2 == 0) ? (byte >> 4) : (byte & 0x0F);
+    if (nibble >= 8) nibble -= 16;
+    std::int32_t sample = ((nibble * scale) << 11) + coefs[0] * hist1 + coefs[1] * hist2;
+    sample >>= 11;
+    sample = std::clamp(sample, -32768, 32767);
+    hist2 = hist1;
+    hist1 = sample;
+    *out++ = static_cast<float>(sample) / 32768.0F;
+  }
+}
+
+// THE BARE `.afc` STREAM (Super Mario Sunshine's `AudioRes/Streams/title.afc`). It has no "STRM" magic: a 0x20-byte
+// header then the same 9-byte AFC frames, written as INTERLEAVED channel frames (L,R,L,R). Measured on the disc's
+// title theme (1,600,160 bytes): the header's +0x08 u16 is 32000 Hz and its +0x04 u32 is the sample count
+// (1,421,296); the body is 177,792 frames, i.e. 88,896 per channel, i.e. 1,422,336 samples per channel = 44.4 s.
+// THE INTERLEAVE IS MEASURED, NOT ASSUMED: decoding frame pairs as L/R gives L/R correlation 0.75 with balanced
+// levels (RMS 3152/2742), while splitting the body into two halves gives correlation ~0.02 and 7576/14746 - the
+// wrong reading. Anything whose header does not look like this is refused by name rather than guessed.
+bool looksLikeAfcStream(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 0x20 + 2 * kAfcFrameBytes) return false;
+  const std::uint16_t rate = readBe16(bytes, 0x08);
+  if (rate < 8000 || rate > 48000) return false;
+  return (bytes.size() - 0x20) % kAfcFrameBytes == 0;
+}
+
+Result<GcStream> decodeAfcStream(std::span<const std::uint8_t> bytes, std::size_t maxFrames) {
+  const std::uint16_t rate = readBe16(bytes, 0x08);
+  const std::size_t frames = (bytes.size() - 0x20) / kAfcFrameBytes;
+  const std::size_t perChannelFrames = frames / 2;
+  const std::size_t samplesPerChannel = perChannelFrames * 16;
+  const std::size_t total = std::min(samplesPerChannel, maxFrames);
+  if (total < 16) return {.error = fail(Code::CorruptHeader, "AFC stream holds no whole frame pair")};
+  GcStream out;
+  out.info.format = 0;  // the same 4-bit AFC ADPCM AST format 0 uses
+  out.info.bitDepth = 4;
+  out.info.channels = 2;
+  out.info.sampleRate = rate;
+  out.info.loops = false;  // the header's 0x10..0x1F table is zero on this disc (no loop points stated)
+  out.pcm.assign(total * 2, 0.0F);
+  std::int32_t hist1[2] = {0, 0};
+  std::int32_t hist2[2] = {0, 0};
+  for (std::size_t frame = 0; frame * 16 < total; ++frame) {
+    float decoded[2][16] = {};
+    for (int channel = 0; channel < 2; ++channel) {
+      const std::size_t at = 0x20 + (frame * 2 + static_cast<std::size_t>(channel)) * kAfcFrameBytes;
+      if (at + kAfcFrameBytes > bytes.size()) break;
+      decodeAfcFrame(bytes.data() + at, hist1[channel], hist2[channel], decoded[channel]);
+    }
+    for (std::size_t n = 0; n < 16 && frame * 16 + n < total; ++n) {
+      out.pcm[(frame * 16 + n) * 2] = decoded[0][n];
+      out.pcm[(frame * 16 + n) * 2 + 1] = decoded[1][n];
+    }
+  }
+  out.info.totalSamples = static_cast<std::uint32_t>(total);
+  return {.value = std::move(out)};
+}
+
 }  // namespace
 
 Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t maxFrames) {
+  // A BARE AFC STREAM carries no STRM magic: hand it to the header-less reader instead of refusing it.
+  if (bytes.size() >= 4 && std::memcmp(bytes.data(), "STRM", 4) != 0 && looksLikeAfcStream(bytes)) {
+    return decodeAfcStream(bytes, maxFrames);
+  }
   if (bytes.size() < 0x40) return {.error = fail(Code::TooSmall, "AST is smaller than the STRM header")};
   if (std::memcmp(bytes.data(), "STRM", 4) != 0) {
     return {.error = fail(Code::BadSignature, "not an AST (the STRM magic is missing)")};
@@ -154,6 +225,16 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
 }
 
 Result<GcStreamInfo> probeGcStream(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() >= 4 && std::memcmp(bytes.data(), "STRM", 4) != 0 && looksLikeAfcStream(bytes)) {
+    GcStreamInfo info;
+    info.format = 0;
+    info.bitDepth = 4;
+    info.channels = 2;
+    info.sampleRate = readBe16(bytes, 0x08);
+    info.totalSamples = static_cast<std::uint32_t>(std::min<std::size_t>(
+        ((bytes.size() - 0x20) / kAfcFrameBytes / 2) * 16, 0xFFFFFFFFu));
+    return {.value = info};
+  }
   if (bytes.size() < 0x40) return {.error = fail(Code::TooSmall, "AST is smaller than the STRM header")};
   if (std::memcmp(bytes.data(), "STRM", 4) != 0) {
     return {.error = fail(Code::BadSignature, "not an AST (the STRM magic is missing)")};
@@ -185,11 +266,11 @@ Result<std::vector<GcStreamDocument>> listGcStreamsFromDirectory(const std::file
     std::string extension = it->path().extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (extension != ".ast") continue;
+    if (extension != ".ast" && extension != ".afc") continue;
     std::ifstream in(it->path(), std::ios::binary);
     if (!in) continue;
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (bytes.size() < 0x40) continue;
+    if (bytes.size() < 0x20) continue;
     out.push_back({.name = it->path().filename().string(), .bytes = std::move(bytes)});
   }
   std::sort(out.begin(), out.end(), [](const GcStreamDocument& a, const GcStreamDocument& b) {

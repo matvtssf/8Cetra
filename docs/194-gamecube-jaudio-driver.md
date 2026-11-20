@@ -2220,3 +2220,36 @@ unmeasured and the corpus's depth writes are all 0).
 t_chuboss.com 9 lanes + 58 slides + vibrato timing writes, k_chika.com vibrato timing writes on all tracks;
 `gc_codec` passes (synthetic + fixture-gated SeqBank census). Full-suite/package verification follows with the
 remaining items (drums, streams, UI lanes, reverb).
+
+## 194.20 SMS streams (`title.afc`) and the reverb the archive does and does not state (2026-11-19)
+
+THE USER: "We also need to put any detected streams in there. 'Stream: <whatever' just like zelda." and "if there are
+any reverb settings we're missing we need to add them. Though the soundtrack version does sound very dry so maybe
+there isn't any reverb used?"
+
+### The AFC stream [V]
+
+`AudioRes/Streams/title.afc` (1,600,160 bytes) is NOT an AST: it has no `STRM` magic. Measured layout: a 0x20-byte
+header (u32 sample count 1,421,296 at +0x04; u16 sample rate **32000** at +0x08; the +0x10..0x1F table is zero = no
+loop points), then the same 9-byte AFC frames AST format 0 uses, written as **interleaved channel frames (L,R,L,R)**.
+The interleave is measured, not assumed: decoding frame pairs as L/R gives L/R correlation 0.75 with balanced levels
+(RMS 3152/2742), while splitting the body into two halves gives correlation ~0.02 and 7576/14746 - the wrong reading.
+The body is 177,792 frames = 88,896 per channel = 1,422,336 samples per channel = **44.4 s** at 32 kHz.
+
+`decodeGcStream`/`probeGcStream` now recognise that header (`looksLikeAfcStream`), and the loader collects `.afc`
+alongside `.ast` into the set image (the disc and directory paths). Result: the Super Mario Sunshine catalogue lists
+**49 rows** - the 48 sequence documents plus `48 Stream: title.afc` - and opening the stream row runs the same preview
+path as Zelda's `Stream: 64zelda_gc.ast`. A stream row is a preview, not an editable document, so the window still
+says "no song is loaded" exactly as it does for the Zelda stream.
+
+### Reverb: what is stated, and what is not [V]
+
+- The sequence commands DO state a per-track **FX send** (`writeTimeParam` timed parameter 2, "fxmix"): measured 312
+  writes across 22 of the 48 documents, typically 0.118-0.20, with one song sweeping to 1.0. These were parsed and
+  dropped before §194.19; they now become the track's `ReverbSend` lane, so the AX AUX bus receives the amount the
+  game asked for.
+- The corpus uses no IIR/FIR/EXT command opcodes (the opcode census has none), and the AAF carries no global effect
+  chunk: the AXFX parameters (room size, damping, delay) are set by the game's code, not by the disc's audio files -
+  the same conclusion docs/194 §194.13 reached for Twilight Princess. So the honest answer to the user's question is:
+  the music is meant to be near-dry with a small per-track send; the engine's clean-room AUX room (pre-delay 20 ms,
+  feedback 0.90, damping 0.25, wet 0.30) is the stand-in for the game code's effect, not a value this disc states.
