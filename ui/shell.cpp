@@ -23783,6 +23783,25 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
         *error = QString::fromStdString(akseq::loc::tr("wad.extract.body"));
       }
       return false;
+    }
+    // WII DISC IMAGES (2026-11-19, the user's Super Mario Galaxy report): a Wii disc's files live in AES-encrypted
+    // partitions and the product neither reads the encrypted container nor handles a Wii common key, so the
+    // extracted folder is the supported route. Same one-sentence refusal shape as the WAD above ("put the same kind
+    // of error that the wad file puts up"): RVZ stores the disc type in its disc-info block at +0x48, and a Wii ISO
+    // carries the Wii magic at 0x18.
+    const auto be32At = [&header](std::size_t at) {
+      return (static_cast<std::uint32_t>(header[at]) << 24) |
+             (static_cast<std::uint32_t>(header[at + 1]) << 16) |
+             (static_cast<std::uint32_t>(header[at + 2]) << 8) | static_cast<std::uint32_t>(header[at + 3]);
+    };
+    const bool isWiiDiscRvz = headerBytes >= 0x4C && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
+                              header[3] == 0x01 && be32At(0x48) == 2;
+    const bool isWiiDiscIso = headerBytes >= 0x1C && be32At(0x18) == 0x5D1C9EA3;
+    if (isWiiDiscRvz || isWiiDiscIso) {
+      if (error != nullptr) {
+        *error = QString::fromStdString(akseq::loc::tr("wii.disc.extract.body"));
+      }
+      return false;
     } else if (isSetImage) {
       std::ifstream in(path, std::ios::binary);
       bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
