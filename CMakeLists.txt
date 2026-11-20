@@ -274,6 +274,8 @@ set(AKSEQ_UI_SOURCES
   aram_pane.cpp
   export_dialog.h
   export_dialog.cpp
+  adaptation_dialog.h
+  adaptation_dialog.cpp
   help_dialogs.h
   help_dialogs.cpp
   piano_roll_view.h
