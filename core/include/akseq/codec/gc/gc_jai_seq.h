@@ -38,17 +38,36 @@ struct JaiSeqNote {
   std::uint8_t voice = 0;
 };
 
+// ONE `writeTimeParam` COMMAND (opcodes 0x94..0x9F). The first operand is NOT a semantic type: it is the index of
+// the engine's TIMED PARAMETER (JASystem AInnerParam_, 0x10 bytes per entry), and the value is normalized the way
+// the engine does it — `value / 32768` — with the value FORM chosen by the opcode's bits:
+//   0x94 u8 (raw byte), 0x98 s16-from-8 (byte<<8 | byte<<1, or byte<<8 when the high bit is set),
+//   0x9C s16. The duration bits are 0x02 = u8 duration and 0x00 = immediate (the corpus uses 0x9A/0x9E with a
+//   one-byte duration = a RAMP over that many ticks).
+// THE PARAMETER INDICES (measured against the decompiled engine, docs/194 §194.18):
+//   0 volume, 1 pitch, 2 fxmix (FX send), 3 pan, 4 dolby, 5 dist filter, 6/7/8 osc0 depth/rate/bias,
+//   9/10/11 osc1 depth/rate/bias, 12.. IIR filters, 16 pause volume, 17 mixer delay balance.
 struct JaiSeqControl {
   std::uint32_t tick = 0;
-  std::uint8_t type = 0;  // 0 volume, 1 pitch, 2 reverb, 3 pan
-  float value = 0.0F;
-  std::uint32_t durationTicks = 0;  // >0 for a slide
+  std::uint8_t param = 0;  // AInnerParam_ index (0 volume, 1 pitch, 2 fxmix, 3 pan, 9 osc1 depth, 10 osc1 rate)
+  float value = 0.0F;      // normalized the engine's way: value / 32768 (pitch is signed)
+  std::uint32_t durationTicks = 0;  // >0 = a ramp over this many ticks (the engine's mStepPerTick)
+};
+
+// ONE `writeRegParam` COMMAND (0xA4 = u8 value, 0xAC = u16 value). Sound Mario Sunshine writes register 7
+// (REG_BEND_SENSE, default 12) before its pitch bends, plus 0x20/0x21 (bank/program) and the pan-power registers
+// 8..12; the bank/program writes are consumed by the walker itself, the rest are carried for the projection.
+struct JaiSeqRegisterWrite {
+  std::uint32_t tick = 0;
+  std::uint8_t reg = 0;
+  std::uint16_t value = 0;
 };
 
 struct JaiSeqTrack {
   std::uint8_t id = 0;
   std::vector<JaiSeqNote> notes;
   std::vector<JaiSeqControl> controls;
+  std::vector<JaiSeqRegisterWrite> registers;
   std::uint32_t endTick = 0;
   std::uint16_t bank = 0;
   std::uint16_t program = 0;

@@ -137,6 +137,14 @@ struct GcAdsr {
 // or one with no AS vectors.
 [[nodiscard]] GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept;
 
+// READ ONE JAS OSCILLATOR RECORD. The v1 layout (the JAI/JAudio 1 banks, and the Collector's Edition shells) is a
+// 0x1C-byte record whose target is 1..5 and whose envelope-table offsets are relative to `environmentBase` (the
+// IBNK base). `v2` selects the "Osci" record of the JAudio 2 banks. Returns false for a record that does not
+// validate; a caller keeps the engine default rather than inventing an envelope.
+[[nodiscard]] bool readGcOscillator(std::span<const std::uint8_t> bytes, std::uint32_t offset,
+                                    std::uint32_t environmentBase, bool v2, bool zeroBasedTargets,
+                                    std::uint32_t bankEnd, GcOscillator& oscillator);
+
 // TRUE when an oscillator emits one constant level: width 1, vertex 0, every attack/sustain value at full scale
 // (32767) and every release/decay value at 0. Such an oscillator modulates nothing, so a Pitch/Pan/FX record with
 // this shape is carried by the parser and has no audible effect to project. Measured on TP's whole archive

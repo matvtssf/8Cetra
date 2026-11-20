@@ -17,6 +17,7 @@
 #pragma once
 
 #include "akseq/base/error.h"
+#include "akseq/codec/gc/gc_audio_archive.h"
 
 #include <array>
 #include <cstdint>
@@ -77,6 +78,12 @@ struct JaiInstrument {
   float volume = 1.0F;
   float pitch = 1.0F;
   std::vector<JaiKeyRegion> regions;
+  // THE INSTRUMENT'S VOLUME ENVELOPE, fitted from the JAS oscillator the INST record points at (+0x10). JAI v1
+  // instruments carry the same 0x1C-byte oscillator record the v2 banks do: target 1 = volume, envelope tables
+  // relative to the IBNK base. `valid=false` means the instrument states none and the engine default applies —
+  // the measured reason a JAI song's notes used to stop dead instead of releasing (docs/194 §194.18).
+  GcAdsr envelope;
+  int otherOscillators = 0;  // Pitch/Pan/FX oscillator records (named, not sounded in this increment)
 };
 
 inline constexpr std::size_t kJaiInstrumentCount = 245;

@@ -95,9 +95,9 @@ constexpr std::int16_t kCoefficients[16][2] = {
 // offset u32 + width f32 + vertex f32 (0x1C bytes), with the two envelope offsets relative to ENVT + 8. The v1 form
 // is the same 0x1C-byte record WITHOUT the "Osci" marker, its target is 1..5 (v2 uses 0..4), and its envelope
 // offsets are relative to the IBNK base. `environmentBase` is where the envelope offsets are measured from.
-[[nodiscard]] bool readOscillator(std::span<const std::uint8_t> bytes, std::uint32_t at,
-                                  std::uint32_t environmentBase, bool v2, std::uint32_t bankEnd,
-                                  GcOscillator& oscillator) {
+bool readOscillatorInternal(std::span<const std::uint8_t> bytes, std::uint32_t at,
+                                  std::uint32_t environmentBase, bool v2, bool zeroBasedTargets,
+                                  std::uint32_t bankEnd, GcOscillator& oscillator) {
   if (!inBounds(bytes, at, 0x1C)) return false;
   std::uint32_t pos = at;
   if (v2) {
@@ -105,7 +105,12 @@ constexpr std::int16_t kCoefficients[16][2] = {
     pos += 4;
   }
   unsigned target = bytes[pos];
+  // THE TARGET NUMBERING IS THE CALLER'S TO NAME: the Collector's Edition v1 banks count 1..5, while the
+  // SMS JAI banks (and the v2 banks) count 0..4 - Super Mario Sunshine's volume oscillator has target 0.
   if (v2) {
+    if (target > 4) return false;
+    oscillator.target = static_cast<GcOscillatorTarget>(target);
+  } else if (zeroBasedTargets) {
     if (target > 4) return false;
     oscillator.target = static_cast<GcOscillatorTarget>(target);
   } else {
@@ -399,7 +404,7 @@ template <class VelocityReader>
         GcOscillator oscillator;
         // A v1 INST's two oscillator pointers are optional and are not present in every corpus; a record that does
         // not validate is skipped (the instrument keeps the engine default) rather than failing the whole bank.
-        if (!readOscillator(bytes, base + oscillatorOffset, base, /*v2=*/false, bankEnd, oscillator)) continue;
+        if (!readOscillatorInternal(bytes, base + oscillatorOffset, base, /*v2=*/false, /*zeroBased=*/false, bankEnd, oscillator)) continue;
         instrument.oscillators.push_back(std::move(oscillator));
       }
       for (const GcOscillator& oscillator : instrument.oscillators) {
@@ -465,7 +470,9 @@ template <class VelocityReader>
     for (std::uint32_t i = 0; i < oscillatorCount; ++i) {
       GcOscillator oscillator;
       const std::uint32_t at = osctAt + 0x0C + i * 0x1C;
-      if (!hasEnvelopes || !readOscillator(bytes, at, envelopeBase, /*v2=*/true, end - base, oscillator)) {
+      if (!hasEnvelopes ||
+          !readOscillatorInternal(bytes, at, envelopeBase, /*v2=*/true, /*zeroBased=*/true, end - base,
+                                oscillator)) {
         return {.error = fail(Code::CorruptHeader, "IBNK v2 oscillator record is invalid", at)};
       }
       bankOscillators.push_back(std::move(oscillator));
@@ -576,6 +583,12 @@ template <class VelocityReader>
 }
 
 }  // namespace
+
+// THE PUBLIC RECORD READER (the JAI v1 bank reader needs the same oscillator for its instruments' envelopes).
+bool readGcOscillator(std::span<const std::uint8_t> bytes, std::uint32_t offset, std::uint32_t environmentBase,
+                      bool v2, bool zeroBasedTargets, std::uint32_t bankEnd, GcOscillator& oscillator) {
+  return readOscillatorInternal(bytes, offset, environmentBase, v2, zeroBasedTargets, bankEnd, oscillator);
+}
 
 GcAdsr fitVolumeEnvelope(const GcOscillator& oscillator) noexcept { return fitEnvelope(oscillator); }
 

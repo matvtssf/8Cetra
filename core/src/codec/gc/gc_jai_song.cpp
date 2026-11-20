@@ -155,6 +155,12 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   std::map<std::uint32_t, std::size_t> instrumentIndex;  // (aafId << 8 | program) -> schedule instrument index
   std::size_t missingWaves = 0;
   std::size_t missingInstruments = 0;
+  // THE ADSR LANES (2026-11-19, docs/194 §194.18): each instrument's volume oscillator is fitted once, and a lane is
+  // emitted at every program change that names it - the same projection the v2 import makes. The user's "notes stop
+  // instantly" was the absence of exactly this: no instrument carried an envelope into the hub.
+  std::map<std::string, GcAdsr> instrumentEnvelopes;
+  std::size_t instrumentsWithoutEnvelope = 0;
+  std::size_t envelopeLanes = 0;
 
   const auto resolveInstrument = [&](std::uint16_t bankId, std::uint16_t program) -> std::string {
     const std::uint32_t key = (static_cast<std::uint32_t>(bankId) << 8) | program;
@@ -260,6 +266,8 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
                             " resolved no region");
       return {};
     }
+    instrumentEnvelopes[instrument.id] = source.envelope;
+    if (!source.envelope.valid) ++instrumentsWithoutEnvelope;
     instrumentIndex.emplace(key, song.score.instruments.size());
     song.score.instruments.push_back(std::move(instrument));
     return song.score.instruments[instrumentIndex[key]].id;
@@ -307,23 +315,81 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       ++notes;
     }
     track.voiceKind = percussion ? "percussion" : "melodic";
+    for (const hub::HubProgramChange& change : track.programs) {
+      const auto envelope = instrumentEnvelopes.find(change.instrumentId);
+      if (envelope == instrumentEnvelopes.end() || !envelope->second.valid) continue;
+      hub::HubAdsrLane lane;
+      lane.tick = change.tick;
+      lane.attackSeconds = envelope->second.attackSeconds;
+      lane.decaySeconds = envelope->second.decaySeconds;
+      lane.sustainLevel = envelope->second.sustainLevel;
+      // The four-point fit is tighter than the oscillator tail by ear (gc_import.cpp measured the same on TP).
+      lane.releaseSeconds = envelope->second.releaseSeconds * 2.0;
+      track.envelopes.push_back(lane);
+      ++envelopeLanes;
+    }
+    // THE PERFORMANCE LANES (2026-11-19, docs/194 §194.18). The `writeTimeParam` commands carry the engine's own
+    // timed-parameter indices (gc_jai_seq.h): 0 volume, 1 PITCH, 2 fxmix (FX send), 3 pan, 4 dolby, 9/10 osc1
+    // vibrato depth/rate. Volume/pan/fx become level lanes; a pitch write becomes a hub slide whose absolute
+    // endPitch is the note's pitch plus the engine's bend: semitones = value * 4 * bendSense, where the value is
+    // the normalized pitch (s16 / 32768) and bendSense is register 7 (default 12) - exactly
+    // `Player::pitchToCent(pitch, getBendSense())`'s `pitch * 4 * bendSense`. The engine resolves a slide against
+    // the latest note at or before its tick, so this projection uses the same rule to build the endPitch.
+    double bendSense = 12.0;
+    std::size_t pitchSlides = 0;
+    std::size_t vibratoWrites = 0;
+    std::vector<std::pair<std::uint32_t, std::uint16_t>> bendSenseWrites;
+    for (const JaiSeqRegisterWrite& write : source.registers) {
+      if (write.reg == 7) bendSenseWrites.emplace_back(write.tick, write.value);
+    }
+    std::stable_sort(bendSenseWrites.begin(), bendSenseWrites.end());
+    std::size_t nextBendWrite = 0;
     for (const auto& control : source.controls) {
-      if (control.type == 0) {
-        track.controls.push_back({.tick = static_cast<std::int32_t>(control.tick),
-                                  .param = akseq::hub::HubLevelParam::Volume,
-                                  .value = clampLevel(control.value),
-                                  .fadeTicks = static_cast<int>(control.durationTicks)});
-      } else if (control.type == 2) {
-        track.controls.push_back({.tick = static_cast<std::int32_t>(control.tick),
-                                  .param = akseq::hub::HubLevelParam::ReverbSend,
-                                  .value = clampLevel(control.value),
-                                  .fadeTicks = static_cast<int>(control.durationTicks)});
-      } else if (control.type == 3) {
-        track.controls.push_back({.tick = static_cast<std::int32_t>(control.tick),
-                                  .param = akseq::hub::HubLevelParam::Pan,
-                                  .value = std::clamp(control.value * 2.0F - 1.0F, -1.0F, 1.0F),
-                                  .fadeTicks = static_cast<int>(control.durationTicks)});
+      while (nextBendWrite < bendSenseWrites.size() && bendSenseWrites[nextBendWrite].first <= control.tick) {
+        bendSense = static_cast<double>(bendSenseWrites[nextBendWrite].second);
+        ++nextBendWrite;
       }
+      const std::int32_t tick = static_cast<std::int32_t>(control.tick);
+      const int fade = static_cast<int>(control.durationTicks);
+      if (control.param == 0) {
+        track.controls.push_back({.tick = tick,
+                                  .param = akseq::hub::HubLevelParam::Volume,
+                                  .value = clampLevel(static_cast<double>(control.value)),
+                                  .fadeTicks = fade});
+      } else if (control.param == 2) {
+        track.controls.push_back({.tick = tick,
+                                  .param = akseq::hub::HubLevelParam::ReverbSend,
+                                  .value = clampLevel(static_cast<double>(control.value)),
+                                  .fadeTicks = fade});
+      } else if (control.param == 3) {
+        track.controls.push_back({.tick = tick,
+                                  .param = akseq::hub::HubLevelParam::Pan,
+                                  .value = std::clamp(static_cast<double>(control.value) * 2.0 - 1.0, -1.0, 1.0),
+                                  .fadeTicks = fade});
+      } else if (control.param == 1) {
+        // The from-pitch is the latest note at or before the slide tick (the engine's own rule).
+        double fromPitch = 60.0;
+        for (const hub::HubNote& note : track.notes) {
+          if (note.startTick <= tick) fromPitch = note.pitch;
+        }
+        const double semitones = static_cast<double>(control.value) * 4.0 * bendSense;
+        hub::HubPitchSlide slide;
+        slide.tick = tick;
+        slide.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, control.durationTicks));
+        slide.endPitch = fromPitch + semitones;
+        track.slides.push_back(slide);
+        ++pitchSlides;
+      } else if (control.param == 9 || control.param == 10) {
+        ++vibratoWrites;
+      }
+    }
+    if (pitchSlides != 0) {
+      song.report.push_back("track " + std::to_string(source.id) + ": " + std::to_string(pitchSlides) +
+                            " pitch ramp(s) projected as hub slides (semitones = value * 4 * bend sense)");
+    }
+    if (vibratoWrites != 0) {
+      song.report.push_back("track " + std::to_string(source.id) + ": " + std::to_string(vibratoWrites) +
+                            " osc1 vibrato timing write(s) (the level unit is unmeasured; carried, not sounded)");
     }
     track.endTick = static_cast<std::int32_t>(source.endTick);
     lengthTicks = std::max(lengthTicks, track.endTick);
@@ -411,6 +477,14 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       tempoEvent.operand = period;
       host.events.push_back(tempoEvent);
     }
+  }
+  if (envelopeLanes != 0) {
+    song.report.push_back("JAS instrument envelope(s): " + std::to_string(envelopeLanes) +
+                          " ADSR lane point(s) fitted from the volume oscillator (release x2, the measured " "tight four-point fit; docs/194 §194.18)");
+  }
+  if (instrumentsWithoutEnvelope != 0 && envelopeLanes == 0) {
+    song.report.push_back(std::to_string(instrumentsWithoutEnvelope) +
+                          " instrument(s) state no volume oscillator; the engine default ADSR shapes those notes");
   }
   song.report.push_back("display model: " + std::to_string(song.displaySequence.tracks.size()) +
                         " canonical track(s) synthesized from the JAI notes (playback reads the hub)");

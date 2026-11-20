@@ -103,32 +103,43 @@ struct Walker {
         tick += bytes[pc + 1];
         pc += 2;
       } else if (op >= 0x94 && op <= 0x9F) {
-        const std::uint8_t type = bytes[pc + 1];
-        const std::uint8_t mode = op & 0xFC;
-        const std::size_t valueSize = mode == 0x9C ? 2 : 1;
-        if (pc + 2 + valueSize > bytes.size()) break;
+        // writeTimeParam: [param idx] [value] [duration]. See gc_jai_seq.h for the parameter table and the value
+        // forms; the engine normalizes by /32768 whatever the width, and a duration turns the write into a ramp.
+        const std::uint8_t param = bytes[pc + 1];
+        const std::uint8_t valueForm = op & 0x0C;   // 0x04 u8, 0x08 s16-from-8, 0x0C s16
+        const std::uint8_t durationForm = op & 0x03;  // 0x00 immediate, 0x01 register, 0x02 u8, 0x03 u16
+        const std::size_t valueSize = valueForm == 0x0C ? 2 : 1;
+        const std::size_t durationSize = durationForm == 0x03 ? 2 : (durationForm == 0x00 ? 0 : 1);
+        if (pc + 2 + valueSize + durationSize > bytes.size()) break;
         std::int32_t value = 0;
-        if (mode == 0x94) value = bytes[pc + 2];
-        else if (mode == 0x98) value = static_cast<std::int8_t>(bytes[pc + 2]);
-        else if (mode == 0x9C) value = static_cast<std::int16_t>(be16(bytes, pc + 2));
+        if (valueForm == 0x04) {
+          value = bytes[pc + 2];
+        } else if (valueForm == 0x08) {
+          const std::uint8_t byte = bytes[pc + 2];
+          value = (byte & 0x80) != 0 ? (byte << 8) : ((byte << 8) | (byte << 1));
+        } else {
+          value = static_cast<std::int16_t>(be16(bytes, pc + 2));
+        }
         std::uint32_t duration = 0;
-        if ((op & 0x03) == 0x02) duration = bytes[pc + 2 + valueSize];
-        else if ((op & 0x03) == 0x03) duration = be16(bytes, pc + 2 + valueSize);
-        const float normalized = mode == 0x9C ? static_cast<float>(value) / 32767.0F
-                                              : static_cast<float>(static_cast<std::int8_t>(value)) / 127.0F;
+        if (durationForm == 0x02) duration = bytes[pc + 2 + valueSize];
+        else if (durationForm == 0x03) duration = be16(bytes, pc + 2 + valueSize);
+        else if (durationForm == 0x01) duration = 0;  // the corpus uses no register-form duration
         JaiSeqControl control;
         control.tick = tick;
-        control.type = type;
-        control.value = normalized;
+        control.param = param;
+        control.value = static_cast<float>(value) / 32768.0F;
         control.durationTicks = duration;
         track.controls.push_back(control);
-        pc += 2 + valueSize + ((op & 0x03) == 0x02 ? 1 : ((op & 0x03) == 0x03 ? 2 : 0));
+        pc += 2 + valueSize + durationSize;
       } else if (op == 0xA4 || op == 0xAC) {
         if (pc + (op == 0xAC ? 4 : 3) > bytes.size()) break;
-        const std::uint8_t type = bytes[pc + 1];
+        const std::uint8_t reg = bytes[pc + 1];
         const std::uint16_t value = op == 0xAC ? be16(bytes, pc + 2) : bytes[pc + 2];
-        if (type == 0x20) bank = value;
-        else if (type == 0x21) program = value;
+        if (reg == 0x20) bank = value;
+        else if (reg == 0x21) program = value;
+        // Every write is carried, including bank/program: the projection needs register 7 (bend sense) and the
+        // report counts the rest (docs/194 §194.18).
+        track.registers.push_back({.tick = tick, .reg = reg, .value = value});
         pc += op == 0xAC ? 4 : 3;
       } else if (op == 0xC1) {
         if (pc + 5 > bytes.size()) break;

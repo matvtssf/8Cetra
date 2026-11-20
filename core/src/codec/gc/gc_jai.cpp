@@ -165,6 +165,21 @@ Result<JaiBank> parseIbnk(std::span<const std::uint8_t> bytes, std::uint32_t off
       parsed.volume = beFloat(bytes, instAt + 8);
       parsed.pitch = beFloat(bytes, instAt + 12);
       const std::uint32_t osciOffset = be32(bytes, instAt + 16);
+      // THE INSTRUMENT'S VOLUME ENVELOPE (2026-11-19, docs/194 §194.18): the INST record points at a JAS oscillator
+      // (v1 layout, envelope tables relative to the IBNK base). The user's "the notes stop instantly" is exactly
+      // the case where this record was ignored and every note took the engine's default release. A record that does
+      // not validate leaves `envelope.valid = false`, and the report says how many did.
+      if (osciOffset != 0) {
+        GcOscillator oscillator;
+        // The offset is relative to the IBNK base (the v1 loader's `base`, not the INST record): reading it from the
+        // instruction record pointed into the middle of the bank and every instrument looked envelope-less.
+        if (readGcOscillator(bytes, static_cast<std::uint32_t>(off) + osciOffset, static_cast<std::uint32_t>(off),
+                             /*v2=*/false, /*zeroBasedTargets=*/true,
+                             static_cast<std::uint32_t>(off) + size, oscillator)) {
+          if (oscillator.target == GcOscillatorTarget::Volume) parsed.envelope = fitVolumeEnvelope(oscillator);
+          else ++parsed.otherOscillators;
+        }
+      }
       // THE KEY-REGION TABLE IS AT +0x28, NOT +0x34: the header is magic, pad, volume, pitch, osci offset
       // (+0x10), 0x14 zero bytes, then a u32 count at +0x28 and the region offsets at +0x2C (measured on bank 0
       // program 0: count 5, offsets 0x1070,0x1080,0x1090,0x10A0,0x10B0). Reading +0x34/+0x38 treats region
@@ -202,7 +217,6 @@ Result<JaiBank> parseIbnk(std::span<const std::uint8_t> bytes, std::uint32_t off
           }
         }
       }
-      (void)osciOffset;
     } else if (std::memcmp(bytes.data() + instAt, "PER2", 4) == 0) {
       parsed.percussion = true;
       const std::size_t keyTable = instAt + 4 + 0x84;

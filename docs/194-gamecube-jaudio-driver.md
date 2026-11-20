@@ -2167,3 +2167,56 @@ Multi-wave-system containers (Wind Waker, Twilight Princess) are untouched (posi
   group loaded for them. The first-group-wins union is an approximation of that stage load, not the game's own
   per-song choice (`MSBgm::getSceneNo`), which would need the BGM id table.
 - PER2 percussion instruments' 128-key maps are counted but their wave mapping follows the same rule.
+
+## 194.19 SMS playback: instrument envelopes and the performance lanes (2026-11-19)
+
+THE USER'S LIST (working from the OST): t_select.com's xylophone notes "fade out too quickly" and a chord on tracks
+7/8 has an LFO; no velocity/volume/vibrato/pitch-bend/reverb tabs appear for the song; k_airport.com and
+t_shine_appea notes "stop instantly" instead of releasing; t_chuboss.com has "no pitch bends playing"; k_chika.com's
+velocities/echo fade are shallower than the OST; k_dolpic.com's yoshi-mix drums and t_boss.com's timpani sit at the
+wrong pitch; reverb settings missing if any exist; detected streams should be listed as `Stream: <name>` rows.
+
+### What the engine actually does (decompiled, docs/194 §194.18 cites) [V]
+
+`gc_jai_seq.cpp` used to treat 0x94..0x9F as a "perf type" and drop the result except volume/pan/reverb. The
+decompiled `JASTrack::writeTimeParam` shows the truth: the first operand is the index of a TIMED PARAMETER
+(`AInnerParam_`, 0x10 bytes each), and the value is normalized `value / 32768` with the form chosen by the opcode:
+
+| index | parameter | index | parameter |
+|---|---|---|---|
+| 0 | volume | 6/7/8 | osc0 depth/rate/bias |
+| 1 | **pitch** | 9/10/11 | **osc1 vibrato** depth/rate/bias |
+| 2 | fxmix (FX send) | 12.. | IIR filters |
+| 3 | pan | 16 | pause volume |
+| 4 | dolby | 17 | mixer delay balance |
+
+The value forms are 0x94 = u8, 0x98 = s16-from-8 (byte<<8 | byte<<1), 0x9C/0x9E = s16; the duration bits are 0x02 =
+u8 ramp and 0x00 = immediate. SMS's corpus uses only 0x98/0x9A/0x9C/0x9E, with types 0 (8,073 writes), 1 pitch
+(9,258), 2 fxmix (226), 3 pan (601), 4 dolby (4), 9 (1,797) and 10 (102). `0xA4/0xAC` are `writeRegParam`:
+register 0x20 bank, 0x21 program, **7 = REG_BEND_SENSE** (default 12), 8..12 = pan powers, 46/47 priorities.
+`Player::pitchToCent(pitch, bendSense)` computes `pitch * 4 * bendSense` semitones, so a pitch write's value times
+4 times the bend sense is the bend in semitones.
+
+### The instrument's volume envelope [V]
+
+`parseIbnk` read the INST oscillator pointer at +0x10 and threw it away (`(void)osciOffset`). It is a JAS
+oscillator record whose envelope tables are relative to the IBNK base — and SMS's records use **0-based targets**
+(the first instrument's record is `00 00 00 00 3EB18A44 00000820 00000760 3F800000 00000000`: target 0 = volume,
+rate 0.347, AS table at +0x820, RD at +0x760). `readGcOscillator` gained a `zeroBasedTargets` flag for that; the
+instrument now carries a fitted `GcAdsr`, and the import emits a hub ADSR lane at every program change (release x2,
+the same correction the v2 import makes). Report: `JAS instrument envelope(s): N ADSR lane point(s) ...`.
+
+### The performance lanes [V]
+
+Volume/fxmix/pan become hub level lanes with their ramps; a **pitch write becomes a hub slide** whose absolute
+`endPitch` is the latest note's pitch at/before the tick (the engine's own rule) plus `value * 4 * bendSense`.
+Measured on the disc: t_select.com projects **49 pitch ramps on track 6**, t_chuboss.com **58 on track 9** (the
+missing bends the user heard), and the osc1 vibrato timing writes are carried and named (their level unit is
+unmeasured and the corpus's depth writes are all 0).
+
+### Verification
+
+`--gc-song` runs on the user's ISO: k_airport.com 7 ADSR lanes, t_select.com 8 lanes + 49 slides on track 6,
+t_chuboss.com 9 lanes + 58 slides + vibrato timing writes, k_chika.com vibrato timing writes on all tracks;
+`gc_codec` passes (synthetic + fixture-gated SeqBank census). Full-suite/package verification follows with the
+remaining items (drums, streams, UI lanes, reverb).
