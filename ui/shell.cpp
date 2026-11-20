@@ -32028,6 +32028,54 @@ std::vector<std::string> MainWindow::adaptationSelfTest() {
     out.push_back("adaptation wii->ff7: SKIP gc/wiishop fixture absent");
   }
 
+  // Case 1b: SUPER MARIO SUNSHINE (JAI v1) -> FF7, the user's own scenario: "If I convert the song to PSX I should
+  // hopefully expect it to play properly" (2026-11-19). The Wii Shop case above covers the JAI v2 route; this one
+  // drives the v1 route (SMS banks, the same import the disc uses), converts, and measures a live render, so a
+  // conversion that produces a silent or note-less PS1 sequence fails here rather than in the user's ears.
+  {
+    std::vector<std::filesystem::path> isos;
+    if (qEnvironmentVariableIsSet("AKSEQ_GC_SEQBANK_ISO")) {
+      // A QSTRING, not getenv: ui/ builds with warnings as errors and MSVC rejects the C library call (C4996).
+      const QString envIso = qEnvironmentVariable("AKSEQ_GC_SEQBANK_ISO");
+      if (!envIso.isEmpty()) isos.emplace_back(envIso.toStdString());
+    }
+    isos.emplace_back(std::filesystem::path("gc") / "supermariosunshine" /
+                      "Super Mario Sunshine (USA).nkit.iso");
+    std::filesystem::path iso;
+    for (const auto& candidate : isos) {
+      std::error_code ec;
+      if (std::filesystem::exists(candidate, ec)) {
+        iso = candidate;
+        break;
+      }
+    }
+    if (iso.empty()) {
+      out.push_back("adaptation sms->ff7: SKIP fixture absent (set AKSEQ_GC_SEQBANK_ISO)");
+    } else {
+      QString err;
+      // Slot 0 is k_airport.com: 1294 notes on 20 monophonic lanes, so nothing needs dropping and the note count is
+      // an exact expectation rather than a tolerance.
+      if (!openGcSource(iso, 0, &err)) {
+        out.push_back("adaptation sms->ff7: FAIL openGcSource: " + err.toStdString());
+        ok = false;
+      } else {
+        std::size_t hubNotes = 0;
+        for (const auto& track : sessionHubScore_.tracks) hubNotes += track.notes.size();
+        (void)setOutputDriverForCheck(QStringLiteral("ff7"));
+        const bool conv = convertLoadedSongToTarget("selftest-adaptation-sms");
+        const std::size_t noteCount = countSeqNotes(seq_);
+        const int peak = playback_.debugRenderLivePeak(22050);
+        const bool pass = conv && seq_.tracks.size() <= 24u && noteCount == hubNotes && peak > 100;
+        if (!pass) ok = false;
+        out.push_back(std::string("adaptation sms->ff7: ") + (pass ? "PASS" : "FAIL") +
+                      " conv=" + std::to_string(conv ? 1 : 0) +
+                      " tracks=" + std::to_string(seq_.tracks.size()) +
+                      " notes=" + std::to_string(noteCount) + " of " + std::to_string(hubNotes) +
+                      " peak=" + std::to_string(peak));
+      }
+    }
+  }
+
   // Case 2: FF7PSF/101 The Prelude.minipsf -> FF6 (<=8 tracks, <=8 polyphony, <=56 KiB RAM, optimized bank, live peak > 100)
   const std::filesystem::path preludePath = std::filesystem::path("FF7PSF") / "101 The Prelude.minipsf";
   std::error_code preEc;

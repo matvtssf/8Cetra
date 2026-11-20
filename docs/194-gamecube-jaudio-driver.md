@@ -2341,3 +2341,18 @@ states its programs, and that every realized note's program resolves in the bake
 `articulationForProgram`, not the modulo rule). A conversion that loses a note silently, exceeds the track mask, or
 addresses a program the bank lacks fails it.
 
+
+### The shipped-path check (2026-11-19, later the same day) [V]
+
+`--selftest-adaptation` gained Case 1b: it opens the SMS disc image's own `k_airport.com` through the shipping GC
+route (slot 0, `AKSEQ_GC_SEQBANK_ISO` or the local ISO path; SKIP when neither exists), sets the output driver to
+`ff7`, runs Convert Original and measures a live render. Measured on the disc:
+
+```
+adaptation wii->ff7:   PASS conv=1 tracks=24 notes=1326 peak=16665
+adaptation sms->ff7:   PASS conv=1 tracks=20 notes=1294 of 1294 peak=10279
+adaptation prelude->ff6: PASS tracks=8 poly=8 ramBytes=11259 hasBank=1 peak=2905
+```
+
+The SMS row is the user's scenario end to end: all 1294 hub notes realized on 20 monophonic tracks, under FF7's
+24-track mask, and the converted sequence renders at peak 10279 through the PS1 engine - not silence.
