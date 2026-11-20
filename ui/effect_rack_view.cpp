@@ -862,6 +862,11 @@ class LaneCanvas : public QWidget {
     track_ = track;
     rebuild();
   }
+  // A HUB-DRIVEN SONG: the lanes come from the hub score, not from an AKAO event stream (docs/194 §194.21).
+  void setHubTrack(const akseq::hub::HubTrack* track) {
+    hubTrack_ = track;
+    rebuild();
+  }
   // The one effect this page shows. Ignored on the Main page.
   void setKind(EffectKind kind) {
     kind_ = kind;
@@ -1426,6 +1431,7 @@ class LaneCanvas : public QWidget {
   // The PitchWheel insert's SNES opcode selector: false = V3's $D6, true = V4's $C8.
   bool snesSlideIsV4_ = false;
   std::vector<EffectLane> lanes_;
+  const akseq::hub::HubTrack* hubTrack_ = nullptr;  // non-null: lanes come from the hub (C++ JAI songs)
   // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events of an AKAO
   // document or, for an N-SPC document, from its own tempo vcmd through the bridge's period law; drawn as the
   // Main page's TOP row and as the Tempo page.
@@ -1686,7 +1692,8 @@ void LaneCanvas::rebuild() {
     return;
   }
 
-  const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), velocities_);
+  const auto all = hubTrack_ != nullptr ? akseq::edit::hubEffectLanes(*hubTrack_)
+                                         : akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), velocities_);
   if (page_ == 0) {
     // MAIN IS A SUMMARY OF THE TABS THAT EXIST (item 5, 2026-10-20). The user asked for "a summary of all tabs
     // that are in use", and that is literally one ROW per in-use EffectKind, in tab order: a tab whose effect
@@ -1694,7 +1701,8 @@ void LaneCanvas::rebuild() {
     // different pictures of the same song. The tempo map is the TOP row of these rows, not a band pinned to
     // the bottom of the pane (see paintEvent).
     lanes_.clear();
-    const auto rack = akseq::edit::effectRack(*seq_, static_cast<std::uint8_t>(track_), velocities_);
+    const auto rack = hubTrack_ != nullptr ? akseq::edit::hubEffectRack(*hubTrack_)
+                                          : akseq::edit::effectRack(*seq_, static_cast<std::uint8_t>(track_), velocities_);
     for (const auto& row : rack) {
       if (!row.inUse) continue;
       EffectLane summary;
@@ -6954,6 +6962,15 @@ void EffectRackView::setSequence(const akseq::codec::akao::Sequence* seq) {
   // in rebuildTabs because a load does not necessarily rebuild the tab list (`setTabs` is a no-op when the
   // in-use set is unchanged), and a hidden tab left behind would be offered for a song that has no markers.
   applyMarkersTabVisibility();
+}
+
+void EffectRackView::setHubTrack(const akseq::hub::HubTrack* track) {
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setHubTrack(track);
+  }
+  // NO INSERT ON A HUB-DRIVEN SONG: its display model is synthesized from the hub and is never re-encoded, so an
+  // inserted AKAO effect would draw a lane the audio does not play. The tabs still show what the hub states.
+  if (addTabBtn_ != nullptr) addTabBtn_->setVisible(track == nullptr);
 }
 
 // THE MARKERS TAB EXISTS ONLY WHEN THERE IS A MARKER TO SHOW.

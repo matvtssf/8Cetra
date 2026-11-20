@@ -2305,4 +2305,131 @@ std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uin
   return offsets;
 }
 
+
+
+// ---------------------------------------------------------------------------
+// THE HUB-DRIVEN LANES (2026-11-19, docs/194 §194.21)
+// ---------------------------------------------------------------------------
+//
+// A document whose playback is a HUB SCORE has no AKAO-shaped effect stream: the GameCube JAI import (Super Mario
+// Sunshine) builds its `hub::HubScore` from the JAS banks and sequence commands, and the hub's own lanes are the
+// authoritative ones - `HubControlPoint` for volume/pan/FX send, `HubVibrato` for depth, `HubPitchSlide` for bends.
+// The rack used to read only the AKAO event stream, so a GC song offered NO effect tabs at all (the user's "I am
+// noticing there's no velocity, volume, vibrato, pitch bend, reverb tabs or anything"). These two functions read the
+// hub instead, and convert its physical units to the rack's dial units ONCE, here:
+//   * levels (volume / pan / FX send) are 0..127 with 64 = centre for pan (the rack's own convention);
+//   * the pitch wheel is expressed in SEMITONES (the lane draws +-12), taken as the slide's bend against the note
+//     sounding at its tick - the same rule the renderer uses;
+//   * vibrato depth is the hub's cents mapped onto the 0..127 depth dial (one cent per step), which is a display
+//     unit: the engine renders the cents themselves.
+[[nodiscard]] std::vector<EffectLane> hubEffectLanes(const akseq::hub::HubTrack& track) {
+  std::vector<EffectLane> lanes;
+  const auto dial = [](double normalised) {
+    return static_cast<int>(std::lround(std::clamp(normalised, 0.0, 1.0) * 127.0));
+  };
+  // LEVEL LANES: volume, pan and the FX send all arrive as hub control points with an optional ramp.
+  const auto levelLane = [&](EffectKind kind, akseq::hub::HubLevelParam param, const auto& convert) {
+    EffectLane lane;
+    lane.kind = kind;
+    double current = param == akseq::hub::HubLevelParam::Pan ? 0.0 : 1.0;
+    for (const auto& point : track.controls) {
+      if (point.param != param) continue;
+      if (point.fadeTicks > 0) {
+        EffectPoint start;
+        start.tick = point.tick;
+        start.value = convert(current);
+        start.rawValue = start.value;
+        start.fadeStart = true;
+        lane.points.push_back(start);
+        EffectPoint end;
+        end.tick = point.tick + point.fadeTicks;
+        end.value = convert(point.value);
+        end.rawValue = end.value;
+        end.fadeEnd = true;
+        lane.points.push_back(end);
+      } else {
+        EffectPoint at;
+        at.tick = point.tick;
+        at.value = convert(point.value);
+        at.rawValue = at.value;
+        lane.points.push_back(at);
+      }
+      current = point.value;
+    }
+    if (!lane.points.empty()) lanes.push_back(std::move(lane));
+  };
+  levelLane(EffectKind::Volume, akseq::hub::HubLevelParam::Volume,
+            [&](double level) { return dial(level); });
+  levelLane(EffectKind::Pan, akseq::hub::HubLevelParam::Pan,
+            [&](double pan) { return dial((std::clamp(pan, -1.0, 1.0) + 1.0) * 0.5); });
+  levelLane(EffectKind::ReverbDepth, akseq::hub::HubLevelParam::ReverbSend,
+            [&](double send) { return dial(send); });
+  // VIBRATO DEPTH: the hub states cents; the dial is 0..127.
+  {
+    EffectLane lane;
+    lane.kind = EffectKind::VibratoDepth;
+    for (const auto& vibrato : track.vibratos) {
+      EffectPoint point;
+      point.tick = vibrato.tick;
+      point.value = static_cast<int>(std::lround(std::clamp(vibrato.depthCents, 0.0, 127.0)));
+      point.rawValue = point.value;
+      lane.points.push_back(point);
+      if (vibrato.rateHz > 0.0) lane.banded = true;
+    }
+    if (!lane.points.empty()) lanes.push_back(std::move(lane));
+  }
+  // VELOCITY: the hub notes carry the source's own velocity (a GC note names it per note; 1.0 is the default),
+  // so the tab shows real per-note levels instead of the editor side table.
+  {
+    EffectLane lane;
+    lane.kind = EffectKind::Velocity;
+    for (const auto& note : track.notes) {
+      EffectPoint point;
+      point.tick = note.startTick;
+      point.value = static_cast<int>(std::lround(std::clamp(note.velocity, 0.0, 1.0) * 127.0));
+      point.rawValue = point.value;
+      lane.points.push_back(point);
+    }
+    if (!lane.points.empty()) lanes.push_back(std::move(lane));
+  }
+  // PITCH WHEEL: a slide's bend in semitones against the note sounding at its tick (the renderer's own rule).
+  {
+    EffectLane lane;
+    lane.kind = EffectKind::PitchWheel;
+    for (const auto& slide : track.slides) {
+      double base = 60.0;
+      for (const auto& note : track.notes) {
+        if (note.startTick <= slide.tick) base = note.pitch;
+      }
+      EffectPoint point;
+      point.tick = slide.tick;
+      point.value = static_cast<int>(std::lround(std::clamp(slide.endPitch - base, -12.0, 12.0)));
+      point.rawValue = point.value;
+      lane.points.push_back(point);
+    }
+    if (!lane.points.empty()) lanes.push_back(std::move(lane));
+  }
+  return lanes;
+}
+
+// THE RACK ROWS for a hub track, in the rack's fixed order. A row is in use exactly when its lane has points; the
+// switch-style `on` is the last point's value being non-zero (the rack's convention for a level lane).
+[[nodiscard]] std::vector<EffectRackEntry> hubEffectRack(const akseq::hub::HubTrack& track) {
+  const std::vector<EffectLane> lanes = hubEffectLanes(track);
+  std::vector<EffectRackEntry> rows;
+  for (const EffectKind kind : {EffectKind::Volume, EffectKind::Pan, EffectKind::VibratoDepth,
+                                EffectKind::ReverbDepth, EffectKind::PitchWheel, EffectKind::Velocity}) {
+    EffectRackEntry row;
+    row.kind = kind;
+    for (const EffectLane& lane : lanes) {
+      if (lane.kind != kind || lane.points.empty()) continue;
+      row.inUse = true;
+      row.on = lane.points.back().value != 0;
+      break;
+    }
+    rows.push_back(row);
+  }
+  return rows;
+}
+
 }  // namespace akseq::edit

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/edit/song_edit.h"  // Shift: a length-changing edit's byte moves
 
 namespace akseq::edit {
@@ -353,6 +354,11 @@ struct EffectLane {
 [[nodiscard]] std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
                                                   const NoteVelocities* velocities = nullptr);
 
+// THE HUB-DRIVEN HALF (2026-11-19, docs/194 §194.21): a document whose playback is a hub::HubScore (the GameCube
+// JAI driver) has no AKAO-shaped effect stream, so its rack reads the hub lanes instead. The unit conversion to the
+// rack's dials happens once in the implementation (levels 0..127, pan 64 = centre, the wheel in semitones).
+[[nodiscard]] std::vector<EffectLane> hubEffectLanes(const akseq::hub::HubTrack& track);
+
 // ---------------------------------------------------------------------------
 // Per-note velocity - the editor's extension (see EffectKind::Velocity)
 // ---------------------------------------------------------------------------
@@ -472,6 +478,8 @@ struct EffectRackEntry {
 // the AKAO rows byte for byte.
 [[nodiscard]] std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
                                                       const NoteVelocities* velocities = nullptr);
+// The same rows from a hub score (see hubEffectLanes above; docs/194 §194.21).
+[[nodiscard]] std::vector<EffectRackEntry> hubEffectRack(const akseq::hub::HubTrack& track);
 
 // The control events that switch an effect ON or OFF, with the operands to write, so the rack does not
 // carry a second copy of the opcode table. `count` is 0 for an event with no operands (0xC3 ReverbOff).

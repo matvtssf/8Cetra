@@ -36,6 +36,7 @@
 #include "snap_grid.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/level_nodes.h"
 
@@ -132,6 +133,10 @@ class EffectRackView : public QWidget {
   // found again for this pane by the bilingual-audit round.
   void retranslate();
   void setSequence(const akseq::codec::akao::Sequence* seq);
+  // A HUB-DRIVEN SONG (2026-11-19, docs/194 §194.21): the GameCube JAI import has no AKAO effect stream, so the
+  // rack reads the hub lanes instead (Volume, Pan, Vibrato, Reverb send, Pitch Wheel). Pass nullptr for an
+  // AKAO-shaped document, which is every other driver.
+  void setHubTrack(const akseq::hub::HubTrack* track);
   void setTrack(int track);
   // EVERY NODE GESTURE GOES THROUGH HERE (drag, right-click delete, editor field). The shell resolves the
   // offsets against the model, applies the core edit primitive, commits undo and refreshes the views; the

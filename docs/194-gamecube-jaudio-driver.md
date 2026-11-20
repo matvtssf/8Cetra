@@ -2253,3 +2253,41 @@ says "no song is loaded" exactly as it does for the Zelda stream.
   the same conclusion docs/194 §194.13 reached for Twilight Princess. So the honest answer to the user's question is:
   the music is meant to be near-dry with a small per-track send; the engine's clean-room AUX room (pre-delay 20 ms,
   feedback 0.90, damping 0.25, wet 0.30) is the stand-in for the game code's effect, not a value this disc states.
+
+## 194.21 The effect tabs for a hub-driven song (2026-11-19)
+
+THE USER: "I am noticing there's no velocity, volume, vibrato, pitch bend, reverb tabs or anything of the sort when
+I open the song." The rack built its tabs from `effectRack(seq_, …)`, which reads the AKAO event stream; a GameCube
+JAI song has no AKAO-shaped effect stream at all (its display model is synthesized from the hub and carries notes and
+program changes only), so every row read "not in use" and the strip showed nothing but Main/Tempo/Markers.
+
+### The fix [V]
+
+A hub-driven rack, not a re-labelled AKAO one: `edit::hubEffectLanes(hub::HubTrack)` and `edit::hubEffectRack` read
+the lanes the engine actually plays, and `EffectRackView::setHubTrack` switches the pages to them. The shell passes
+the selected hub track only when the running driver is the GameCube one, so every other driver keeps its
+AKAO/SNES/PSX reading byte for byte. The unit conversion is stated once, in core:
+
+| hub lane | rack unit |
+|---|---|
+| `HubControlPoint` Volume / Expression | 0..127 level (fades become a start/end pair) |
+| `HubControlPoint` Pan | 0..127 with 64 = centre |
+| `HubControlPoint` ReverbSend | 0..127 depth |
+| `HubVibrato` | depth in cents onto the 0..127 dial; `banded` when a rate is stated |
+| `HubPitchSlide` | the bend in SEMITONES against the note sounding at the slide tick (the renderer's rule) |
+| `HubNote::velocity` | per-note velocity 0..127 |
+
+The insert button ("+") is hidden for a hub-driven song: its display model is synthesized and never re-encoded, so an
+inserted AKAO effect would draw a lane the audio does not play.
+
+### Verification
+
+`tests/effect_nodes.cpp` gains `checkHubLanes()`: a synthetic hub track with a 1.0 -> 0.5 volume ramp, centred pan,
+0.5 FX send, a 6 Hz/40-cent vibrato, a +2-semitone slide over a note at pitch 60, and a 0.5-velocity note must produce
+two volume points (127 then 64 at tick 144), pan 64, send 64, vibrato 40 + banded, wheel +2 and velocity 64, and the
+rack must report exactly six used rows. The screenshot of `k_manma.com` in the shipped build shows the strip as
+**Main, Tempo, Markers, Volume, Pan, Reverb, Velocity** (Vibrato and Pitch Wheel appear on a track that states them,
+e.g. `t_select.com`'s track 6 slides).
+
+Named limits: the velocity *layer* rule is the first region per key (as the v2 path documents), and editing a GC
+song's effects is not offered (the display model is not the source).

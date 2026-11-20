@@ -101,7 +101,89 @@ int countKind(const std::vector<EffectNode>& nodes, EffectNodeKind kind) {
 
 }  // namespace
 
+// THE HUB-DRIVEN LANES (2026-11-19, docs/194 §194.21): a GameCube JAI song plays from a hub score and has no AKAO
+// effect stream, so the rack reads the hub. This pins the unit conversion: levels to 0..127 (pan 64 = centre), the
+// pitch wheel in semitones against the note sounding at the slide, vibrato depth in cents, and the per-note
+// velocity lane.
+void checkHubLanes() {
+  akseq::hub::HubTrack track;
+  track.id = 0;
+  akseq::hub::HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 480;
+  note.pitch = 60.0;
+  note.velocity = 0.5;
+  track.notes.push_back(note);
+  akseq::hub::HubControlPoint volume;
+  volume.tick = 96;
+  volume.param = akseq::hub::HubLevelParam::Volume;
+  volume.value = 0.5;
+  volume.fadeTicks = 48;
+  track.controls.push_back(volume);
+  akseq::hub::HubControlPoint pan;
+  pan.tick = 0;
+  pan.param = akseq::hub::HubLevelParam::Pan;
+  pan.value = 0.0;  // centre
+  track.controls.push_back(pan);
+  akseq::hub::HubControlPoint send;
+  send.tick = 0;
+  send.param = akseq::hub::HubLevelParam::ReverbSend;
+  send.value = 0.5;
+  track.controls.push_back(send);
+  akseq::hub::HubVibrato vibrato;
+  vibrato.tick = 64;
+  vibrato.rateHz = 6.0;
+  vibrato.depthCents = 40.0;
+  track.vibratos.push_back(vibrato);
+  akseq::hub::HubPitchSlide slide;
+  slide.tick = 96;
+  slide.durationTicks = 32;
+  slide.endPitch = 62.0;  // two semitones above the note
+  track.slides.push_back(slide);
+  const auto lanes = akseq::edit::hubEffectLanes(track);
+  const auto laneFor = [&](akseq::edit::EffectKind kind) -> const akseq::edit::EffectLane* {
+    for (const auto& lane : lanes) {
+      if (lane.kind == kind) return &lane;
+    }
+    return nullptr;
+  };
+  const auto* volumeLane = laneFor(akseq::edit::EffectKind::Volume);
+  check(volumeLane != nullptr && volumeLane->points.size() == 2,
+        "a volume ramp yields its start and end points");
+  if (volumeLane != nullptr && volumeLane->points.size() == 2) {
+    check(volumeLane->points[0].value == 127 && volumeLane->points[1].value == 64,
+          "the volume ramp converts 1.0 -> 127 and 0.5 -> 64");
+    check(volumeLane->points[1].tick == 144, "the ramp lands at its tick + fade");
+  }
+  const auto* panLane = laneFor(akseq::edit::EffectKind::Pan);
+  check(panLane != nullptr && panLane->points.front().value == 64, "centred pan converts to the rack's 64");
+  const auto* sendLane = laneFor(akseq::edit::EffectKind::ReverbDepth);
+  check(sendLane != nullptr && sendLane->points.front().value == 64, "a 0.5 FX send converts to 64");
+  const auto* vibratoLane = laneFor(akseq::edit::EffectKind::VibratoDepth);
+  check(vibratoLane != nullptr && vibratoLane->points.front().value == 40 && vibratoLane->banded,
+        "vibrato depth is carried in cents and marks the lane banded when it has a rate");
+  const auto* wheelLane = laneFor(akseq::edit::EffectKind::PitchWheel);
+  check(wheelLane != nullptr && wheelLane->points.front().value == 2,
+        "the pitch slide is two semitones against the sounding note");
+  const auto* velocityLane = laneFor(akseq::edit::EffectKind::Velocity);
+  check(velocityLane != nullptr && velocityLane->points.front().value == 64,
+        "the hub note velocity becomes a per-note velocity point");
+  const auto rack = akseq::edit::hubEffectRack(track);
+  int inUse = 0;
+  for (const auto& row : rack) {
+    if (!row.inUse) continue;
+    ++inUse;
+    check(row.kind == akseq::edit::EffectKind::Volume || row.kind == akseq::edit::EffectKind::Pan ||
+              row.kind == akseq::edit::EffectKind::ReverbDepth ||
+              row.kind == akseq::edit::EffectKind::VibratoDepth ||
+              row.kind == akseq::edit::EffectKind::PitchWheel || row.kind == akseq::edit::EffectKind::Velocity,
+          "the hub rack only offers the lanes it can be true about");
+  }
+  check(inUse == 6, "the hub rack reports all six used lanes as tabs");
+}
+
 int main() {
+  checkHubLanes();
   std::printf("modulation nodes: the typed breakdown of pan/panbrello (docs/93)\n");
 
   // ---- Pan set and a completed pan ramp: two handles on the ramp, and no invented landing ----------------

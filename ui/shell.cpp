@@ -35515,13 +35515,32 @@ void MainWindow::refreshEffectRack() {
   // points, play straight through) and whatever the user last asked for otherwise.
   rack_->setFollowSongLoops(playback_.followSongLoops());
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) {
+    rack_->setHubTrack(nullptr);
     rack_->setTabs({});
     return;
   }
+  // A HUB-DRIVEN SONG (2026-11-19, docs/194 §194.21): the GameCube JAI driver plays from the hub score and its
+  // display model has no AKAO effect events, so the rack used to offer no tabs at all for those songs (the
+  // user's "no velocity, volume, vibrato, pitch bend, reverb tabs"). The hub lanes ARE the authoritative ones,
+  // so hand the rack the track whenever the running driver is the GameCube one; every other driver keeps its
+  // AKAO/SNES/PSX reading.
+  const akseq::hub::HubTrack* hubTrack = nullptr;
+  if (runningDriver().id == "gc" && !sessionHubScore_.tracks.empty()) {
+    for (const akseq::hub::HubTrack& candidate : sessionHubScore_.tracks) {
+      if (candidate.id == track) { hubTrack = &candidate; break; }
+    }
+  }
+  rack_->setHubTrack(hubTrack);
   std::vector<akseq::edit::EffectKind> kinds;
-  for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
-                                                   noteVelocities())) {
-    if (entry.inUse) kinds.push_back(entry.kind);
+  if (hubTrack != nullptr) {
+    for (const auto& entry : akseq::edit::hubEffectRack(*hubTrack)) {
+      if (entry.inUse) kinds.push_back(entry.kind);
+    }
+  } else {
+    for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
+                                                     noteVelocities())) {
+      if (entry.inUse) kinds.push_back(entry.kind);
+    }
   }
   rack_->setTabs(kinds);
 }
