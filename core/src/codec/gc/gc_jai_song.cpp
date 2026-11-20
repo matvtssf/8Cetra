@@ -244,16 +244,26 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
         hubRegion.lowKey = source.percussion ? region.maxKey : previousMaxKey + 1;
         hubRegion.highKey = region.maxKey;
         hubRegion.sample = song.material.samples[native->second].id;
-        hubRegion.volume = clampLevel(velocity.volume > 0.0F ? velocity.volume : 1.0F);
-        hubRegion.pitchRatio =
-            (velocity.pitch >= 0.5F && velocity.pitch <= 2.0F) ? velocity.pitch : 1.0F;
+        // THE PERCUSSION KEY'S OWN SCALARS (2026-11-19, docs/194 §194.19). A PER2 key carries a volume at +0x00 and
+        // a PITCH MULTIPLIER at +0x04 (frequency ratios: 0.707 = six semitones down, 1.26 = four up; measured on
+        // bank 0's drum programs 228-230). The projection used only the velocity region's scalars, so every drum
+        // whose key states a tuning played at the wave's own root - the user's "the timpani sounds lower than
+        // normal" (t_boss.com) and the yoshi-mix kit's high drums (k_dolpic.com). The ratios compose.
+        double regionVolume = static_cast<double>(velocity.volume > 0.0F ? velocity.volume : 1.0F);
+        double regionPitch = (velocity.pitch >= 0.5F && velocity.pitch <= 2.0F) ? velocity.pitch : 1.0F;
+        if (source.percussion) {
+          if (region.volume > 0.0F) regionVolume *= static_cast<double>(region.volume);
+          if (region.pitch >= 0.25F && region.pitch <= 4.0F) regionPitch *= static_cast<double>(region.pitch);
+        }
+        hubRegion.volume = clampLevel(regionVolume);
+        hubRegion.pitchRatio = regionPitch;
         instrument.regions.push_back(std::move(hubRegion));
         if (source.percussion) {
           akseq::hub::HubDrumRecord drum;
           drum.key = region.maxKey;
           drum.sample = instrument.regions.back().sample;
           drum.relUnityKey = wave.baseKey;
-          drum.volume = static_cast<int>(std::lround(clampLevel(velocity.volume) * 100.0F));
+          drum.volume = static_cast<int>(std::lround(clampLevel(regionVolume) * 100.0F));
           instrument.drumRecords.push_back(std::move(drum));
         }
         break;
