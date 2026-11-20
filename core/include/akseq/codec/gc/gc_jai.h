@@ -38,6 +38,10 @@ struct JaiWaveInfo {
   // (Super Mario Sunshine) put three wave systems in ONE id, so a bank's samples have to be resolved inside a
   // chosen system rather than across the container; the ordinal is what makes that choice addressable.
   std::uint32_t systemIndex = 0;
+  // WHICH GROUP of that system (WINF order): a system may hold many `.aw` archives, and the wave id space is
+  // shared across them (the scene banks). The game's own loader keys one table per system and the most recently
+  // loaded group wins a colliding id; the first group that owns an id is recorded here for resolution.
+  std::uint32_t groupIndex = 0;
   std::string awFile;  // the 0x70-byte name, NUL-terminated
   std::uint32_t dataOffset = 0;
   std::uint32_t dataSize = 0;

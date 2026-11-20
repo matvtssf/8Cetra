@@ -1310,7 +1310,7 @@ void checkJaiWaveAddressing() {
   const std::size_t bankOffsetAt = aaf.size();
   append32(aaf, 0);
   append32(aaf, static_cast<std::uint32_t>(bank.size()));
-  append32(aaf, 0);
+  append32(aaf, 1);  // the bank record id = the wave system it reads (0 boot, 1 SE, 2 scene/BGM)
   append32(aaf, 0);
   append32(aaf, 3);
   const std::size_t firstRecordOffAt = aaf.size();
@@ -1365,10 +1365,28 @@ void checkJaiWaveAddressing() {
   bool coversAll = false;
   for (const std::string& line : song.value.report) {
     if (line.find("samples from wave system 1") != std::string::npos) namedSystem = true;
-    if (line.find("1/1 wave addresses land there") != std::string::npos) coversAll = true;
+    if (line.find("1/1 wave ids land there") != std::string::npos) coversAll = true;
   }
   check(namedSystem, "the report names the wave system the samples came from");
-  check(coversAll, "the report says every bank wave address landed there");
+  check(coversAll, "the report says every bank wave id landed there");
+  // THE RECORD ID SELECTS THE SYSTEM (docs/194 §194.18): the same bank pointed at system 0, which owns only
+  // ids 0..1, must name its wave 3 as missing rather than borrow system 1's sample.
+  std::vector<std::uint8_t> misdirected = aaf;
+  patch32(misdirected, bankOffsetAt + 8, 0);
+  const auto otherAaf = gc::parseJaiAaf(misdirected);
+  check(otherAaf.ok(), "the misdirected AAF still parses");
+  if (otherAaf.ok()) {
+    const auto other = gc::buildJaiSong(otherAaf.value, sequence.value, provider);
+    check(other.ok(), "the misdirected song still builds");
+    if (other.ok()) {
+      bool missingNamed = false;
+      for (const std::string& line : other.value.report) {
+        if (line.find("samples from wave system 0") != std::string::npos) missingNamed = true;
+      }
+      check(missingNamed, "a bank whose record id names system 0 reads system 0, not the nearest sample");
+      check(other.value.score.samples.empty(), "system 0 has no wave 3, so that bank contributes no sample");
+    }
+  }
 }
 
 // THE SEQBANK (2026-11-19, docs/194 §194.16). The early JAudio discs (Super Mario Sunshine, Luigi's Mansion) keep

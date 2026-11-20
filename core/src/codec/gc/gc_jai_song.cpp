@@ -15,11 +15,15 @@ std::string sampleId(const JaiWaveInfo& wave) {
          std::to_string(wave.waveId);
 }
 
+// The native-sample cache key. Two wave systems can hold different waves with the same (wsys id, aw id, wave id)
+// in the early-JAI containers (all their systems share one id), so the system ordinal is part of the key.
 struct WaveKey {
+  std::uint32_t systemIndex = 0;
   std::uint32_t wsysId = 0;
   std::uint16_t awId = 0;
   std::uint16_t waveId = 0;
   bool operator<(const WaveKey& other) const {
+    if (systemIndex != other.systemIndex) return systemIndex < other.systemIndex;
     if (wsysId != other.wsysId) return wsysId < other.wsysId;
     if (awId != other.awId) return awId < other.awId;
     return waveId < other.waveId;
@@ -48,81 +52,98 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     waves[{wave.wsysId, waveCounts[wave.wsysId]++}] = &wave;
     systemIds.insert(wave.wsysId);
   }
-  // THE EARLY JAI CONTAINER ADDRESSES WAVES BY THEIR C-DF (aw id, wave id) PAIR, AND ITS WAVE SYSTEMS SHARE ONE
-  // ID (2026-11-19, docs/194 §194.17). The user's report: "the soundbanks are definitely off, the sequences sound
-  // good though". Measured on Super Mario Sunshine's msound.aaf:
-  //   * the container holds THREE wave systems (w1stLoad_0.aw 5 waves, w2ndLoad_0.aw 1,034 waves, wScene_0..21.aw
-  //     641 waves) and all three carry wave-system id 0;
-  //   * w2ndLoad's C-DF order is a PERMUTATION of 0..1033 (its first entries carry ids 0, 7, 1, 2, 3), so indexing
-  //     its waves positionally plays a different sample for nearly every id — the wrong-bank report;
-  //   * every bank's velocity regions name (aw id 0, wave id) and every bank's ids fit w2ndLoad's id space (bank
-  //     0: 0..65, bank 1: 168..366, bank 2: 727..1031, bank 12: 0..565); the scene systems are addressed by their
-  //     own aw ids (1..21) and cannot cover them.
-  // So when the container offers exactly ONE wave-system id, a bank's waves are resolved by ADDRESS inside the
-  // wave system that contains every address the bank uses (several such systems — w1stLoad also owns ids 0..4 —
-  // resolve to the one with the most waves, the global sample bank). The choice is reported per bank. A container
-  // with several wave-system ids (Wind Waker, Twilight Princess) keeps the positional path untouched.
+  // THE EARLY JAI CONTAINER: A BANK'S SAMPLES COME FROM THE WAVE SYSTEM ITS AAF RECORD ID NAMES
+  // (2026-11-19, docs/194 §194.18). The user, after the first sample fix: "the samples were all like 'unh unh yeah
+  // yeah yeah yeah yeah!'" — the music banks were reading the SOUND-EFFECT/VOICE archive. Measured on Super Mario
+  // Sunshine's msound.aaf:
+  //   * the container holds THREE wave systems in AAF order — w1stLoad_0.aw (5 waves), w2ndLoad_0.aw (1,034 waves:
+  //     sound effects and character voices), wScene_0..21.aw (641 waves: the instruments);
+  //   * every bank's velocity region names (aw id 0, wave id), and that wave id is a TABLE KEY, not a list
+  //     position: the engine's JASWSParser fills `setWaveInfo(index, low_half_of_C-DF, info)` and
+  //     JASBasicWaveBank's `getWaveHandle(id)` indexes `mWaveTable[id]`, sized from the largest id in the container;
+  //   * the banks' AAF record ids are 0, 1 and 2 — the game's own wave-bank numbering (`MSound::loadGroupWave`
+  //     and `MSound::loadWave` use wave bank 2 for the scene/BGM groups, whose global group 0x10 is
+  //     wScene_16.aw). Bank 0's 138 wave ids are covered by wScene_0.aw EXACTLY (138/138, and by no other single
+  //     group), bank 3's five ids are exactly w1stLoad's 0..4, and the SE banks' ids run to 1031 (only w2ndLoad's
+  //     space). The instrument bank cannot be resolved from the SE archive — that is what played the voices.
+  // So when the container offers exactly ONE wave-system id, a bank's wave numbers are looked up in the wave system
+  // its AAF record id selects (0 -> first system, 1 -> second, 2 -> third), keyed by wave id. Inside a multi-group
+  // system (the scene banks) the FIRST group that owns an id wins, so the base instrument group stays authoritative
+  // and later groups only fill ids it lacks. A container with several wave-system ids (Wind Waker, Twilight
+  // Princess) keeps the positional path untouched.
   struct WaveSystem {
-    std::map<std::pair<std::uint16_t, std::uint16_t>, const JaiWaveInfo*> byAddress;
+    std::map<std::uint16_t, const JaiWaveInfo*> byWaveId;
     std::size_t waveCount = 0;
-    std::string firstArchive;
+    std::string groupSummary;
   };
   std::map<std::uint32_t, WaveSystem> waveSystems;
   for (const auto& wave : aaf.waves) {
     WaveSystem& system = waveSystems[wave.systemIndex];
-    system.byAddress[{static_cast<std::uint16_t>(wave.awId), static_cast<std::uint16_t>(wave.waveId)}] = &wave;
-    if (system.waveCount++ == 0) system.firstArchive = wave.awFile;
+    ++system.waveCount;
+    const auto id = static_cast<std::uint16_t>(wave.waveId);
+    if (system.byWaveId.find(id) == system.byWaveId.end()) system.byWaveId[id] = &wave;
+    if (system.groupSummary.find(wave.awFile) == std::string::npos) {
+      if (!system.groupSummary.empty()) system.groupSummary += ", ";
+      system.groupSummary += wave.awFile;
+    }
   }
   const bool earlyJai = systemIds.size() == 1;
   std::map<std::uint16_t, std::uint32_t> bankWaveSystem;  // bank id -> chosen wave system (early JAI only)
   const auto waveSystemForBank = [&](std::uint16_t bankId, const JaiBank& bank) -> std::uint32_t {
     const auto known = bankWaveSystem.find(bankId);
     if (known != bankWaveSystem.end()) return known->second;
-    std::vector<std::pair<std::uint16_t, std::uint16_t>> addresses;
+    // THE BANK'S OWN WAVE BANK, from its AAF record id; when that id names no system, the system that covers most
+    // of the bank's wave ids.
+    std::uint32_t chosen = 0xFFFFFFFFu;
+    if (waveSystems.find(bank.aafId) != waveSystems.end()) chosen = bank.aafId;
+    std::size_t covered = 0;
+    std::size_t addressed = 0;
     for (const auto& instrument : bank.instruments) {
       for (const auto& region : instrument.regions) {
         for (const auto& velocity : region.keys) {
-          addresses.emplace_back(static_cast<std::uint16_t>(velocity.awId),
-                                 static_cast<std::uint16_t>(velocity.waveId));
+          ++addressed;
+          covered += waveSystems[chosen == 0xFFFFFFFFu ? 0 : chosen].byWaveId.count(
+                         static_cast<std::uint16_t>(velocity.waveId)) != 0
+                         ? 1
+                         : 0;
         }
       }
     }
-    std::uint32_t chosen = waveSystems.empty() ? 0 : waveSystems.begin()->first;
-    std::size_t bestCovered = 0;
-    std::size_t bestWaves = 0;
-    for (const auto& [index, system] : waveSystems) {
-      std::size_t covered = 0;
-      for (const auto& address : addresses) covered += system.byAddress.count(address) != 0 ? 1 : 0;
-      const bool coversAll = !addresses.empty() && covered == addresses.size();
-      if (coversAll) {
-        if (bestCovered != addresses.size() || system.waveCount > bestWaves) {
+    if (chosen == 0xFFFFFFFFu) {
+      std::size_t best = 0;
+      for (const auto& [index, system] : waveSystems) {
+        std::size_t hits = 0;
+        for (const auto& instrument : bank.instruments) {
+          for (const auto& region : instrument.regions) {
+            for (const auto& velocity : region.keys) {
+              hits += system.byWaveId.count(static_cast<std::uint16_t>(velocity.waveId)) != 0 ? 1 : 0;
+            }
+          }
+        }
+        if (hits > best) {
+          best = hits;
           chosen = index;
-          bestCovered = addresses.size();
-          bestWaves = system.waveCount;
+          covered = hits;
         }
-      } else if (bestCovered != addresses.size() && covered > bestCovered) {
-        chosen = index;
-        bestCovered = covered;
-        bestWaves = system.waveCount;
       }
     }
+    if (chosen == 0xFFFFFFFFu) chosen = waveSystems.empty() ? 0 : waveSystems.begin()->first;
     bankWaveSystem[bankId] = chosen;
     const WaveSystem& system = waveSystems[chosen];
-    song.report.push_back("bank " + std::to_string(bankId) + ": samples from wave system " +
-                          std::to_string(chosen) + " (" + system.firstArchive + ", " +
-                          std::to_string(system.waveCount) + " wave(s)); " + std::to_string(bestCovered) + "/" +
-                          std::to_string(addresses.size()) + " wave addresses land there");
+    song.report.push_back("bank " + std::to_string(bankId) + " (record id " + std::to_string(bank.aafId) +
+                          "): samples from wave system " + std::to_string(chosen) + " \"" + system.groupSummary +
+                          "\" (" + std::to_string(system.waveCount) + " wave(s)); " + std::to_string(covered) + "/" +
+                          std::to_string(addressed) + " wave ids land there");
     return chosen;
   };
   // Resolve one velocity region's wave. Positional for a multi-system container (its banks carry a usable
-  // wave-system id); by C-DF address for the early-JAI container.
+  // wave-system id); by wave id inside the bank's own wave system for the early-JAI container.
   const auto resolveWave = [&](std::uint16_t bankId, const JaiBank& bank,
                                const JaiVelocityRegion& velocity) -> const JaiWaveInfo* {
     if (earlyJai) {
       const WaveSystem& system = waveSystems[waveSystemForBank(bankId, bank)];
-      const auto found = system.byAddress.find({static_cast<std::uint16_t>(velocity.awId),
-                                                static_cast<std::uint16_t>(velocity.waveId)});
-      return found == system.byAddress.end() ? nullptr : found->second;
+      const auto found = system.byWaveId.find(static_cast<std::uint16_t>(velocity.waveId));
+      return found == system.byWaveId.end() ? nullptr : found->second;
     }
     const auto found = waves.find({bank.wsysId, velocity.waveId});
     return found == waves.end() ? nullptr : found->second;
@@ -170,7 +191,8 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
           continue;
         }
         const JaiWaveInfo& wave = *resolved;
-        const WaveKey waveKey{wave.systemIndex, static_cast<std::uint16_t>(wave.awId), static_cast<std::uint16_t>(wave.waveId)};
+        const WaveKey waveKey{wave.systemIndex, wave.wsysId, static_cast<std::uint16_t>(wave.awId),
+                              static_cast<std::uint16_t>(wave.waveId)};
         auto native = nativeIndex.find(waveKey);
         if (native == nativeIndex.end()) {
           auto cached = awCache.find(wave.awFile);

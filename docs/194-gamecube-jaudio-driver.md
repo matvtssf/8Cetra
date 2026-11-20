@@ -2119,3 +2119,51 @@ covers the keys — measured here as `w2ndLoad_0.aw` (ids 0..1033). The scene gr
 `wScene_1.aw`, 8..376 for `wScene_16.aw`) cannot answer bank 0's 0..65 or bank 1's 168..366, which is why the
 instrument banks resolve there. This is the reason the pre-fix code produced the right notes with the wrong
 samples.
+
+## 194.18 The sample banks, corrected again: a bank's AAF record id names its WAVE BANK (2026-11-19)
+
+THE USER AFTER §194.17: "that last test sounded strangely sexual because the samples were all like 'unh unh yeah
+yeah yeah yeah yeah!' .. the samples are definitely not right lol." The §194.17 fix had the right indexing rule (a
+wave id is a table key, not a list position) but sent the music banks into the **sound-effect/voice** archive.
+
+### The measurement [V]
+
+- The container holds three wave systems, in AAF order: `w1stLoad_0.aw` (5 waves), `w2ndLoad_0.aw` (1,034 waves —
+  sound effects and character voices), `wScene_0..21.aw` (641 waves — the instruments).
+- The banks' AAF **record ids are 0, 1 and 2** — the game's own wave-bank numbering: `MSound::loadGroupWave(bank,
+  group)` and `MSound::loadWave` load the scene/BGM groups into wave bank **2** (its global group `0x10` is
+  `wScene_16.aw`), and `MSound`'s own wave path is `/AudioRes/Banks/`.
+- Bank 0's 138 wave ids are covered by `wScene_0.aw` **exactly** (138/138; the next best single group covers 46);
+  bank 3's five ids are exactly `w1stLoad`'s 0..4; the SE banks' ids run to 1031, which only `w2ndLoad`'s id space
+  holds. So each record id names the system: **0 -> boot, 1 -> SE/voices, 2 -> scene instruments**.
+- The samples confirm it: the wave that played as "unh unh yeah" is `w2ndLoad_0.aw` id 2 — 8.68 s, mostly silence,
+  zero-crossing rate 0.159; the `wScene_0.aw` waves it was confused with are 1–2.2 s, tonal (ZCR 0.008–0.078).
+
+### The fix [V]
+
+`gc_jai_song.cpp`, early-JAI containers only: a bank's wave numbers are looked up in the wave system its **AAF
+record id** selects, keyed by wave id. Inside the multi-group scene system the FIRST group that owns an id wins, so
+the base instrument group stays authoritative and later groups only fill ids it lacks. The report names the system
+and its coverage per bank:
+
+`bank 0 (record id 2): samples from wave system 2 "wScene_0.aw, ... wScene_21.aw" (641 wave(s)); 195/195 wave ids land there`
+
+Multi-wave-system containers (Wind Waker, Twilight Princess) are untouched (positional path).
+
+### Verification [V]
+
+- Bank 0 (Delfino Plaza): 195/195 ids into the scene system; the loaded samples are all `wScene_0.aw`
+  (`jai:0:wScene_0.aw#0.27` …). Bank 1 (`t_boss.com`): 231/233 into the scene system, 0 missing instruments.
+- THE INSTRUMENT IS NOW COHERENT: the guitar's zones map to samples whose spectral centroids ascend with the zone
+  pitch — 467, 867, 969, 2125, 2921, 2306, 3384, 4052 Hz for zones 0..46, 47..51, 52..56, 57..61, 62..66, 67..71,
+  72..76, 77..127 — where the SE archive's waves are mostly silence with a voice burst.
+- `gc_codec`'s synthetic container now checks the record-id rule: the bank in system 1 resolves `jai:0:second.aw#0.3`;
+  the same bank re-pointed at record id 0 reads system 0, which has no wave 3, and contributes no sample (it must
+  not borrow the nearest one).
+
+### Still open [V]
+
+- Two of bank 1's 233 wave ids are in no scene group (the coverage line says so); the game would have had a stage
+  group loaded for them. The first-group-wins union is an approximation of that stage load, not the game's own
+  per-song choice (`MSBgm::getSceneNo`), which would need the BGM id table.
+- PER2 percussion instruments' 128-key maps are counted but their wave mapping follows the same rule.

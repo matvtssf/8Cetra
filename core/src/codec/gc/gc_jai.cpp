@@ -116,6 +116,7 @@ Result<std::vector<JaiWaveInfo>> parseWsys(std::span<const std::uint8_t> bytes, 
       JaiWaveInfo wave;
       wave.wsysId = wsysId;
       wave.systemIndex = systemIndex;
+      wave.groupIndex = group;
       wave.awFile = awFile;
       wave.format = bytes[at(waveOffset + 1)];
       wave.baseKey = bytes[at(waveOffset + 2)];
