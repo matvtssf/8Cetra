@@ -2099,3 +2099,23 @@ systems that share an id cannot collide.
 The game's per-song scene wave group (`MSBgm::getSceneNo` in the decompiled source) is not applied. It cannot change
 a music bank's samples here — every bank's addresses land in the instrument bank and nowhere else — but it would
 matter for a bank whose ids fall inside a scene system's id set, and for the environment sounds those groups carry.
+
+### The engine source settles the index rule (2026-11-19, same day)
+
+The decompiled JAS library (zeldaret/tww, `libs/JSystem/src/JAudio/`, read as format documentation) states the rule
+the way the fix implements it:
+
+- `JASWSParser.cpp` parses a WSYS' `C-DF` table and calls
+  `waveGroup->setWaveInfo(waveIndex, JSULoHalf(ctrlWave->field_0x0), info)` — the second half of the 4-byte C-DF
+  entry (the `wave id` this codec reads at +2) is the wave's ID, while `waveIndex` is only its slot in the group.
+- `JASBasicWaveBank.cpp`: `incWaveTable` inserts each wave at `mWaveTable[getWaveID(i)]`;
+  `setWaveTableSize(maxSize + 1)` sizes that table from the LARGEST id in the container; `getWaveHandle(id)`
+  returns `mWaveTable[id]` and NULL for `id >= mWaveCount`.
+- Colliding ids across a container's groups are chained and the most recently loaded group wins, which is how the
+  scene wave groups shadow each other.
+
+So a bank's number is a TABLE KEY, never a list position, and the instrument bank is the system whose id space
+covers the keys — measured here as `w2ndLoad_0.aw` (ids 0..1033). The scene groups' id sets (18..44 for
+`wScene_1.aw`, 8..376 for `wScene_16.aw`) cannot answer bank 0's 0..65 or bank 1's 168..366, which is why the
+instrument banks resolve there. This is the reason the pre-fix code produced the right notes with the wrong
+samples.
