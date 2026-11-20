@@ -403,7 +403,8 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
       hub.regions.push_back({.lowKey = region.lowKey,
                              .highKey = region.highKey,
                              .sample = region.sample,
-                             .volume = region.volume});
+                             .volume = region.volume,
+                             .pitchRatio = region.pitchRatio});
     }
     if (!hub.regions.empty()) result.score.instruments.push_back(std::move(hub));
   }
@@ -569,6 +570,21 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     }
     if (track == nullptr) continue;
     double modSpeed = 8.0;
+    int transposeSemitones = 0;
+    int pitchBendRaw = 0;
+    int pitchBendRangeSemitones = 2;  // JAudio2 / SSEQ default: +/-2 semitones across -128..+127
+    auto emitHubPitch = [&](std::uint32_t tick) {
+      double lastPitch = track->notes.empty() ? 60.0 : track->notes.front().pitch;
+      for (const auto& note : track->notes) {
+        if (note.startTick <= static_cast<std::int32_t>(tick)) lastPitch = note.pitch;
+      }
+      const double totalSemitones =
+          static_cast<double>(transposeSemitones) +
+          static_cast<double>(std::clamp(pitchBendRaw, -128, 127)) *
+              static_cast<double>(pitchBendRangeSemitones) / 128.0;
+      track->slides.push_back(
+          {static_cast<std::int32_t>(tick), 1, lastPitch + totalSemitones});
+    };
     for (const RseqCommand* command : commands) {
       if (command->operandCount < 1) continue;
       const int value = command->operands[0];
@@ -605,24 +621,18 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
           track->vibratos.push_back(vibrato);
           break;
         }
-        case 0xC3: {  // Transpose: a standing signed semitone offset, represented as a pitch slide point
-          const auto signedValue = static_cast<std::int8_t>(value);
-          double lastPitch = 60.0;
-          for (const auto& note : track->notes) {
-            if (note.startTick <= static_cast<std::int32_t>(command->tick)) lastPitch = note.pitch;
-          }
-          track->slides.push_back({static_cast<std::int32_t>(command->tick), 1, lastPitch + signedValue});
+        case 0xC3:  // Transpose: signed semitone offset
+          transposeSemitones = static_cast<int>(static_cast<std::int8_t>(value));
+          emitHubPitch(command->tick);
           break;
-        }
-        case 0xC4: {  // Pitch bend: signed semitones, represented as the canonical pitch-wheel slide
-          const auto signedValue = static_cast<std::int8_t>(value);
-          double lastPitch = 60.0;
-          for (const auto& note : track->notes) {
-            if (note.startTick <= static_cast<std::int32_t>(command->tick)) lastPitch = note.pitch;
-          }
-          track->slides.push_back({static_cast<std::int32_t>(command->tick), 1, lastPitch + signedValue});
+        case 0xC4:  // Pitch bend: signed s8 scaled by bendRange / 128 (NOT raw semitones)
+          pitchBendRaw = static_cast<int>(static_cast<std::int8_t>(value));
+          emitHubPitch(command->tick);
           break;
-        }
+        case 0xC5:  // Bend range: semitones at +/-128 (default 2)
+          pitchBendRangeSemitones = std::clamp(value, 1, 24);
+          if (pitchBendRaw != 0) emitHubPitch(command->tick);
+          break;
         default:
           break;
       }
@@ -752,60 +762,103 @@ Result<WiiImportResult> importBrsarSong(std::span<const std::uint8_t> brsar, int
     result.sequence.tracks.push_back(std::move(display));
   }
   // THE EDITOR'S EFFECT EVENTS, from the same commands. Without these the rack only offers Main/Tempo/Markers:
-  // `effectRack` reads the canonical events, not the hub. A4 = pitch wheel (raw[0] length, raw[1] signed delta),
-  // B5 = vibrato depth, AA pan, A3 volume, A8 expression, C0 standing transpose. Velocity is the side table below.
-  for (const auto& command : rseq.commands) {
-    if (command.operandCount < 1) continue;
-    codec::akao::Event event;
-    event.tick = static_cast<std::int32_t>(command.tick);
-    event.category = codec::akao::Category::Control;
-    const int value = command.operands[0];
-    switch (command.opcode) {
-      case 0xC0:
-        event.opcode = 0xAA;
-        event.mnemonic = "Pan";
-        event.operand = value;
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        break;
-      case 0xC1:
-        event.opcode = 0xA3;
-        event.mnemonic = "Volume";
-        event.operand = value;
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        break;
-      case 0xD5:
-        event.opcode = 0xA8;
-        event.mnemonic = "Expression";
-        event.operand = value;
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        break;
-      case 0xCA:
-        event.opcode = 0xB5;
-        event.mnemonic = "VibratoDepth";
-        event.operand = value;
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        break;
-      case 0xC3:
-        event.opcode = 0xC0;
-        event.mnemonic = "Transpose";
-        event.operand = static_cast<std::int8_t>(value);
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        break;
-      case 0xC4:
-        // The pitch lane's standing form. The audio hub still carries the gesture as a HubPitchSlide; the
-        // canonical Pitch page reads the signed semitone value without a synthetic A4 gesture length.
-        event.opcode = 0xC0;
-        event.mnemonic = "PitchBend";
-        event.raw[0] = static_cast<std::uint8_t>(value);
-        event.operand = static_cast<std::int8_t>(value);
-        break;
-      default:
-        continue;
-    }
+  // `effectRack` reads the canonical events, not the hub. A4 = pitch wheel, B5 = vibrato depth,
+  // AA pan, A3 volume, A8 expression, C0 whole-semitone transpose + D8 sub-semitone tuning.
+  struct DisplayPitchState {
+    int transpose = 0;
+    int bend = 0;
+    int bendRange = 2;
+    int lastWhole = 0;
+    int lastTuning = 0;
+    bool pitchTabTouched = false;
+  };
+  for (auto& [trackId, cmds] : commandsByTrack) {
+    codec::akao::Track* displayTarget = nullptr;
     for (auto& display : result.sequence.tracks) {
-      if (display.offset != static_cast<std::uint32_t>(command.track)) continue;
-      display.events.push_back(event);
-      break;
+      if (display.offset == static_cast<std::uint32_t>(trackId)) {
+        displayTarget = &display;
+        break;
+      }
+    }
+    if (displayTarget == nullptr) continue;
+    DisplayPitchState pitchState;
+    for (const RseqCommand* command : cmds) {
+      if (command->operandCount < 1) continue;
+      const int value = command->operands[0];
+      const std::int32_t tick = static_cast<std::int32_t>(command->tick);
+      if (command->opcode == 0xC3 || command->opcode == 0xC4 || command->opcode == 0xC5) {
+        if (command->opcode == 0xC3) pitchState.transpose = static_cast<int>(static_cast<std::int8_t>(value));
+        else if (command->opcode == 0xC4) pitchState.bend = static_cast<int>(static_cast<std::int8_t>(value));
+        else pitchState.bendRange = std::clamp(value, 1, 24);
+        const double total =
+            static_cast<double>(pitchState.transpose) +
+            static_cast<double>(std::clamp(pitchState.bend, -128, 127)) *
+                static_cast<double>(pitchState.bendRange) / 128.0;
+        const int whole = std::clamp(static_cast<int>(std::lround(total)), -128, 127);
+        const double residual = total - static_cast<double>(whole);
+        const int tuningRaw = std::clamp(static_cast<int>(std::lround(residual / 0.09375)), -64, 63);
+        if (whole != pitchState.lastWhole) {
+          codec::akao::Event ev;
+          ev.tick = tick;
+          ev.category = codec::akao::Category::Control;
+          ev.opcode = 0xC0;
+          ev.mnemonic = command->opcode == 0xC3 ? "Transpose" : "PitchBend";
+          ev.operandBytes = 1;
+          ev.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(whole));
+          ev.operand = whole;
+          displayTarget->events.push_back(ev);
+          pitchState.lastWhole = whole;
+          pitchState.pitchTabTouched = true;
+        }
+        if (tuningRaw != pitchState.lastTuning ||
+            (!pitchState.pitchTabTouched && command->opcode == 0xC4 && value != 0)) {
+          codec::akao::Event ev;
+          ev.tick = tick;
+          ev.category = codec::akao::Category::Control;
+          ev.opcode = 0xD8;
+          ev.mnemonic = "Tuning";
+          ev.operandBytes = 1;
+          ev.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw));
+          ev.operand = tuningRaw;
+          displayTarget->events.push_back(ev);
+          pitchState.lastTuning = tuningRaw;
+          pitchState.pitchTabTouched = true;
+        }
+        continue;
+      }
+      codec::akao::Event event;
+      event.tick = tick;
+      event.category = codec::akao::Category::Control;
+      event.operandBytes = 1;
+      switch (command->opcode) {
+        case 0xC0:
+          event.opcode = 0xAA;
+          event.mnemonic = "Pan";
+          event.operand = value;
+          event.raw[0] = static_cast<std::uint8_t>(value);
+          break;
+        case 0xC1:
+          event.opcode = 0xA3;
+          event.mnemonic = "Volume";
+          event.operand = value;
+          event.raw[0] = static_cast<std::uint8_t>(value);
+          break;
+        case 0xD5:
+          event.opcode = 0xA8;
+          event.mnemonic = "Expression";
+          event.operand = value;
+          event.raw[0] = static_cast<std::uint8_t>(value);
+          break;
+        case 0xCA:
+          event.opcode = 0xB5;
+          event.mnemonic = "VibratoDepth";
+          event.operand = value;
+          event.raw[0] = static_cast<std::uint8_t>(value);
+          break;
+        default:
+          continue;
+      }
+      displayTarget->events.push_back(event);
     }
   }
   for (auto& display : result.sequence.tracks) {

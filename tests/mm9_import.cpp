@@ -1,11 +1,13 @@
 // Akao Sequencer — Mega Man 9 (Wii JAudio2) integration test: decrypted ShowMiiWads folder -> BRSAR -> hub and
 // the GC DSP engine. Synthetic half always runs; the fixture half is gated on AKSEQ_MM9_APP_DIR (exit 3 = SKIP).
 #include "akseq/codec/wii/wii_import.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/play/player.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/hub_schedule.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -203,6 +205,41 @@ int main() {
                 "Shop program 1's release byte 120 becomes 45 ms");
           check(releaseTrack3 > 0.0012 && releaseTrack3 < 0.0015,
                 "Shop program 3's release byte 127 becomes 1.3 ms");
+          // Wii RSEQ 0xC4 pitch bend must scale by bendRange/128 (default 2 semitones), NOT raw -64/-128 or +1 st.
+          {
+            double maxAbsTrack5Delta = 0.0;
+            double track9Tick0Delta = -1.0;
+            for (const auto& track : shopSong.value.score.tracks) {
+              for (const auto& slide : track.slides) {
+                double ref = track.notes.empty() ? 60.0 : track.notes.front().pitch;
+                for (const auto& n : track.notes) {
+                  if (n.startTick <= slide.tick) ref = n.pitch;
+                }
+                const double delta = std::abs(slide.endPitch - ref);
+                if (track.id == 5) maxAbsTrack5Delta = std::max(maxAbsTrack5Delta, delta);
+                if (track.id == 9 && slide.tick == 0) track9Tick0Delta = delta;
+              }
+            }
+            check(maxAbsTrack5Delta > 0.5 && maxAbsTrack5Delta <= 2.05,
+                  "Shop track 5 0xC4 bends scale within +/-2 semitones instead of -64/-128 st");
+            check(track9Tick0Delta >= 0.0 && track9Tick0Delta < 0.05,
+                  "Shop track 9 subtle tick-0 detune is < 0.05 st instead of +100 cents");
+            const auto realized = akseq::hub::realizePsxSequence(shopSong.value.score);
+            bool badSlide = false;
+            if (realized.ok && realized.sequence.tracks.size() > 9) {
+              for (const auto& ev : realized.sequence.tracks[5].events) {
+                if (ev.opcode == 0xA4 && std::abs(static_cast<int>(static_cast<std::int8_t>(ev.raw[1]))) > 2) {
+                  badSlide = true;
+                }
+              }
+              for (const auto& ev : realized.sequence.tracks[9].events) {
+                if (ev.opcode == 0xA4 && std::abs(static_cast<int>(static_cast<std::int8_t>(ev.raw[1]))) > 0) {
+                  badSlide = true;
+                }
+              }
+            }
+            check(!badSlide, "PSX realization emits bounded bends on track 5 and no coarse jump on track 9");
+          }
           const akseq::play::HubSchedule shopPlan = akseq::play::scheduleFromHub(shopSong.value.score);
           akseq::play::GcDspEngineConfig shopConfig;
           shopConfig.sampleRate = 44100;

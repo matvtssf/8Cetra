@@ -307,6 +307,7 @@ struct WiiHubRegion {
   int highKey = 127;
   std::string sample;        // matches a WiiHubSample::id
   double volume = 1.0;       // the InstParam's 0..127 volume scaled to 0..1
+  double pitchRatio = 1.0;   // InstParam's f32 frequency ratio
   int originalKey = 60;      // the region's own tuning key
   int waveIndex = 0;
 };

@@ -516,22 +516,69 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
       track.events.push_back(depth);
       ++result.vibratoPointsApproximated;
     }
-    for (const HubPitchSlide& slide : hubTrack.slides) {
-      Event event;
-      event.category = Category::Control;
-      event.opcode = 0xA4;
-      event.mnemonic = "PitchSlide";
-      event.tick = std::max<std::int32_t>(0, slide.tick);
-      event.operandBytes = 2;
-      const long long length = slide.durationTicks == 256 ? 0 : std::clamp<long long>(slide.durationTicks, 1, 255);
-      event.raw[0] = static_cast<std::uint8_t>(length);
-      const double slideRefPitch = referencePitchAtTick(slide.tick);
-      const long long semitones =
-          std::clamp<long long>(static_cast<long long>(std::llround(slide.endPitch - slideRefPitch)), -128, 127);
-      event.raw[1] = static_cast<std::uint8_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones)));
-      event.operand = event.raw[0];
-      track.events.push_back(event);
-      ++result.slidePointsApproximated;
+    std::vector<HubPitchSlide> sortedSlides = hubTrack.slides;
+    std::stable_sort(sortedSlides.begin(), sortedSlides.end(),
+                     [](const HubPitchSlide& a, const HubPitchSlide& b) { return a.tick < b.tick; });
+    double activeSlideSemitones = 0.0;
+    std::int32_t lastSlideNoteTick = -1;
+    int lastTuningRaw = 0;
+    for (const HubPitchSlide& slide : sortedSlides) {
+      const std::int32_t slideTick = std::max<std::int32_t>(0, slide.tick);
+      bool hasPrecedingNote = false;
+      std::int32_t noteTick = -1;
+      for (const HubNote& hubNote : hubTrack.notes) {
+        if (hubNote.startTick <= slideTick && hubNote.startTick >= noteTick) {
+          noteTick = hubNote.startTick;
+          hasPrecedingNote = true;
+        }
+      }
+      const double slideRefPitch = referencePitchAtTick(slideTick);
+      if (hasPrecedingNote && noteTick != lastSlideNoteTick) {
+        activeSlideSemitones = 0.0;
+        lastSlideNoteTick = noteTick;
+      }
+      const double targetDelta = slide.endPitch - slideRefPitch;
+      if (!hasPrecedingNote ||
+          (slide.durationTicks <= 1 && std::abs(targetDelta) < 0.5 && activeSlideSemitones == 0.0)) {
+        const int tuningRaw = std::clamp<int>(
+            static_cast<int>(std::lround(targetDelta / 0.09375)), -64, 63);
+        if (tuningRaw != lastTuningRaw) {
+          track.events.push_back(makeControl(
+              slideTick, 0xD8, "Tuning",
+              static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
+          lastTuningRaw = tuningRaw;
+        }
+        continue;
+      }
+      const long long semitones = std::clamp<long long>(
+          static_cast<long long>(std::llround(targetDelta - activeSlideSemitones)), -128, 127);
+      if (semitones != 0) {
+        Event event;
+        event.category = Category::Control;
+        event.opcode = 0xA4;
+        event.mnemonic = "PitchSlide";
+        event.tick = slideTick;
+        event.operandBytes = 2;
+        const long long length =
+            slide.durationTicks == 256 ? 0 : std::clamp<long long>(slide.durationTicks, 1, 255);
+        event.raw[0] = static_cast<std::uint8_t>(length);
+        event.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+        event.operand = event.raw[0];
+        track.events.push_back(event);
+        activeSlideSemitones += static_cast<double>(semitones);
+        ++result.slidePointsApproximated;
+      }
+      if (slide.durationTicks <= 1) {
+        const double residual = targetDelta - activeSlideSemitones;
+        const int tuningRaw = std::clamp<int>(
+            static_cast<int>(std::lround(residual / 0.09375)), -64, 63);
+        if (tuningRaw != lastTuningRaw) {
+          track.events.push_back(makeControl(
+              slideTick, 0xD8, "Tuning",
+              static_cast<std::uint8_t>(static_cast<std::int8_t>(tuningRaw))));
+          lastTuningRaw = tuningRaw;
+        }
+      }
     }
     // THE ADSR ENVELOPE LANE (docs/189 C/D): the four AKAO ADSR commands carry RATE FIELDS, and each field is chosen by
     // the shared measured law (`adsr_time_law`: it SIMULATES the chip's own `chip::spu::Ramp` generator), so the

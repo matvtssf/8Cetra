@@ -718,6 +718,10 @@ Result<WiiHubMaterial> buildHubMaterial(const RbnkBank& bank, const WaveArchive&
         hubRegion.highKey = region.keyHigh;
         hubRegion.sample = sampleId;
         hubRegion.volume = static_cast<double>(region.param.volume) / 127.0;
+        hubRegion.pitchRatio =
+            (region.param.pitch >= 0.25F && region.param.pitch <= 4.0F)
+                ? static_cast<double>(region.param.pitch)
+                : 1.0;
         hubRegion.originalKey = region.param.originalKey;
         hubRegion.waveIndex = region.param.waveIndex;
         instrument.regions.push_back(std::move(hubRegion));
@@ -731,6 +735,10 @@ Result<WiiHubMaterial> buildHubMaterial(const RbnkBank& bank, const WaveArchive&
         hubRegion.highKey = 127;
         hubRegion.sample = sampleId;
         hubRegion.volume = static_cast<double>(program.param.volume) / 127.0;
+        hubRegion.pitchRatio =
+            (program.param.pitch >= 0.25F && program.param.pitch <= 4.0F)
+                ? static_cast<double>(program.param.pitch)
+                : 1.0;
         hubRegion.originalKey = program.param.originalKey;
         hubRegion.waveIndex = program.param.waveIndex;
         instrument.regions.push_back(std::move(hubRegion));
