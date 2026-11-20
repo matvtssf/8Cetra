@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace akseq::codec::gc {
@@ -41,7 +42,27 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   // across the system's groups.
   std::map<std::pair<std::uint32_t, std::uint32_t>, const JaiWaveInfo*> waves;
   std::map<std::uint32_t, std::uint32_t> waveCounts;
-  for (const auto& wave : aaf.waves) waves[{wave.wsysId, waveCounts[wave.wsysId]++}] = &wave;
+  std::set<std::uint32_t> systemIds;
+  for (const auto& wave : aaf.waves) {
+    waves[{wave.wsysId, waveCounts[wave.wsysId]++}] = &wave;
+    systemIds.insert(wave.wsysId);
+  }
+  // THE EARLY JAI ARCHIVES DO NOT DISTINGUISH WAVE SYSTEMS PER BANK (2026-11-19, docs/194 §194.16). Super Mario
+  // Sunshine's init container holds THREE WSYS chunks that all carry wave-system id 0, while its thirteen banks
+  // carry header ids 0..12 — so the bank id is not a wave-system id at all, and the bank's wave indices run over
+  // the concatenation of every wave system the container holds (measured: bank 2 names waves 727..1031, inside
+  // the 1039 waves of the container's first two systems; bank 0 names 0..65). When the container offers exactly
+  // ONE wave-system id, a bank that names a different one is resolved against it and the substitution is named,
+  // never silent. A container with several systems (Wind Waker, Twilight Princess) is untouched.
+  const std::uint32_t soleSystem = systemIds.size() == 1 ? *systemIds.begin() : 0xFFFFFFFFu;
+  const auto findWave = [&](std::uint32_t bankWsysId,
+                            std::uint16_t waveId) -> std::map<std::pair<std::uint32_t, std::uint32_t>,
+                                                               const JaiWaveInfo*>::const_iterator {
+    auto found = waves.find({bankWsysId, waveId});
+    if (found != waves.end() || soleSystem == 0xFFFFFFFFu || soleSystem == bankWsysId) return found;
+    return waves.find({soleSystem, waveId});
+  };
+  std::set<std::uint32_t> substitutedSystems;
 
   // Decoded wave cache: key -> native sample index in the material.
   std::map<WaveKey, std::size_t> nativeIndex;
@@ -76,7 +97,7 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     for (const auto& region : source.regions) {
       if (region.keys.empty()) continue;
       for (const auto& velocity : region.keys) {
-        const auto waveIt = waves.find({bank.wsysId, velocity.waveId});
+        const auto waveIt = findWave(bank.wsysId, velocity.waveId);
         if (waveIt == waves.end()) {
           ++missingWaves;
           song.report.push_back("bank " + std::to_string(bankId) + " program " + std::to_string(program) +
@@ -85,6 +106,11 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
           continue;
         }
         const JaiWaveInfo& wave = *waveIt->second;
+        if (wave.wsysId != bank.wsysId && substitutedSystems.insert(bank.wsysId).second) {
+          song.report.push_back("bank " + std::to_string(bankId) + ": the init container has no wave system " +
+                                std::to_string(bank.wsysId) + "; its wave ids index its only wave system " +
+                                std::to_string(wave.wsysId));
+        }
         const WaveKey waveKey{wave.wsysId, wave.awId, wave.waveId};
         auto native = nativeIndex.find(waveKey);
         if (native == nativeIndex.end()) {

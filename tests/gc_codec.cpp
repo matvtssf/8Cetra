@@ -1181,6 +1181,124 @@ void checkBmsV1Synthetic() {
         "the v2 grammar does not reinterpret the v1 document as the same two notes (syntax is named)");
 }
 
+// THE SEQBANK (2026-11-19, docs/194 §194.16). The early JAudio discs (Super Mario Sunshine, Luigi's Mansion) keep
+// every BMS body back to back in ONE raw archive whose index is the audio archive's own type-4 `BARC` chunk;
+// Super Mario Sunshine's lives in `data/nintendo.szs -> audi/msound.aaf`. This builds that pair synthetically and
+// drives the DIRECTORY loader: the raw archive must be cut at the table's offsets, the documents must keep the
+// table's names, and a table that names a different archive must not cut it.
+void checkSequenceBankSynthetic() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path root = fs::current_path(ec) / "gc_seqbank_test";
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "Seqs", ec);
+  fs::create_directories(root / "Banks", ec);
+  if (!fs::is_directory(root / "Banks", ec)) {
+    std::printf("       cannot create the test tree: %s (%s)\n", root.string().c_str(), ec.message().c_str());
+    check(false, "the SeqBank test tree can be created");
+    return;
+  }
+  const std::vector<std::uint8_t> firstDocument = {0xC1, 0x00, 0x00, 0x00, 0x00, 0xFE, 0x00, 0x30};
+  const std::vector<std::uint8_t> secondDocument = {0xE0, 0x00, 0x8C, 0xFF};
+  std::vector<std::uint8_t> bank = firstDocument;
+  bank.insert(bank.end(), secondDocument.begin(), secondDocument.end());
+  const auto appendName = [](std::vector<std::uint8_t>& out, const std::string& text) {
+    for (const char ch : text) out.push_back(static_cast<std::uint8_t>(ch));
+    for (std::size_t i = text.size(); i < 0x0E; ++i) out.push_back(0);
+    out.push_back(0xFF);  // the measured terminator: NUL padding, then 0xFFFF
+    out.push_back(0xFF);
+  };
+  // BARC: "BARC" + "----", 0, entryCount, char[0x10] archive name, then entryCount x 0x20 rows.
+  std::vector<std::uint8_t> barc = {'B', 'A', 'R', 'C', '-', '-', '-', '-'};
+  append32(barc, 0);
+  append32(barc, 2);
+  appendName(barc, "sequence.arc");
+  const auto appendRow = [&](const std::string& name, std::uint32_t offset, std::uint32_t size) {
+    appendName(barc, name);
+    append32(barc, 0);
+    append32(barc, 0);
+    append32(barc, offset);
+    append32(barc, size);
+  };
+  appendRow("first", 0, static_cast<std::uint32_t>(firstDocument.size()));
+  appendRow("second", static_cast<std::uint32_t>(firstDocument.size()),
+            static_cast<std::uint32_t>(secondDocument.size()));
+  // AAF: a type-4 group with one record, its terminator, then the file's end (type 0). The chunk follows the
+  // 0x14-byte table, which is where the record points.
+  std::vector<std::uint8_t> aaf;
+  append32(aaf, 4);
+  append32(aaf, 0x14);
+  append32(aaf, static_cast<std::uint32_t>(barc.size()));
+  append32(aaf, 0);
+  append32(aaf, 0);
+  aaf.insert(aaf.end(), barc.begin(), barc.end());
+  {
+    std::ofstream aafFile(root / "Banks" / "JaiInit.aaf", std::ios::binary);
+    aafFile.write(reinterpret_cast<const char*>(aaf.data()), static_cast<std::streamsize>(aaf.size()));
+    std::ofstream bankFile(root / "Seqs" / "sequence.arc", std::ios::binary);
+    bankFile.write(reinterpret_cast<const char*>(bank.data()), static_cast<std::streamsize>(bank.size()));
+  }
+  const auto set = akseq::codec::gc::buildSetFromDirectory(root, nullptr, {});
+  check(set.ok(), "the SeqBank pair builds a set through the directory loader");
+  if (!set.ok()) {
+    std::printf("       SeqBank refusal: %s\n", set.error.detail.c_str());
+  } else {
+    check(!set.value.jaiInit.empty(), "the .aaf is carried as the JAI init container");
+    check(set.value.sequences.size() == 2, "the SeqBank is cut into the table's two documents");
+    if (set.value.sequences.size() == 2) {
+      check(set.value.sequences[0].name == "first" && set.value.sequences[1].name == "second",
+            "the documents keep the sequence table's own names");
+      check(set.value.sequences[0].bytes == firstDocument && set.value.sequences[1].bytes == secondDocument,
+            "each document is the table's byte range of the raw archive");
+    }
+  }
+  // A table that names another archive must NOT cut this one: the file is renamed, so the loader has no index and
+  // refuses by name instead of inventing documents from another disc's offsets.
+  {
+    std::error_code renameError;
+    fs::rename(root / "Seqs" / "sequence.arc", root / "Seqs" / "other_seq.arc", renameError);
+    std::ofstream aafFile(root / "Banks" / "JaiInit.aaf", std::ios::binary);
+    aafFile.write(reinterpret_cast<const char*>(aaf.data()), static_cast<std::streamsize>(aaf.size()));
+  }
+  const auto foreign = akseq::codec::gc::buildSetFromDirectory(root, nullptr, {});
+  check(!foreign.ok() && foreign.error.code == Code::NoSequence,
+        "a sequence table naming a different archive cuts nothing (named NoSequence refusal)");
+  fs::remove_all(root, ec);
+}
+
+// THE SEQBANK ON A REAL DISC (fixture-gated, AKSEQ_GC_SEQBANK_ISO = the disc image): Super Mario Sunshine keeps
+// its audio archive inside `data/nintendo.szs` and its eleven-hundred-kilobyte sequence bank cut by that archive's
+// table. The numbers pinned here are the disc's own: 48 documents, the game's names, and 24 `.aw` wave archives.
+int checkSeqBankDisc() {
+  const std::string isoPath = readEnv("AKSEQ_GC_SEQBANK_ISO");
+  if (isoPath.empty()) {
+    std::printf("SKIP  SeqBank disc census (set AKSEQ_GC_SEQBANK_ISO to a Super Mario Sunshine image)\n");
+    return 0;
+  }
+  akseq::codec::gc::GcSetLoadProgress progress;
+  const akseq::codec::gc::GcSetLoadProgressFn onProgress =
+      [&](const akseq::codec::gc::GcSetLoadProgress& update) { progress = update; };
+  const auto set = akseq::codec::gc::buildSetFromDiscImageFile(isoPath, nullptr, onProgress);
+  check(set.ok(), "the SeqBank disc image builds a set");
+  if (!set.ok()) {
+    std::printf("       SeqBank disc refusal: %s\n", set.error.detail.c_str());
+    return failures != 0 ? 1 : 0;
+  }
+  check(progress.filesTotal > 0 && progress.filesDone == progress.filesTotal,
+        "the SeqBank disc load reports determinate progress that reaches 100%");
+  std::printf("     SeqBank disc set: sequences=%zu aaf=%zu waves=%zu\n", set.value.sequences.size(),
+              set.value.jaiInit.size(), set.value.waveArchives.size());
+  check(!set.value.jaiInit.empty(), "the audio archive is found inside the disc's scene archive");
+  check(set.value.sequences.size() == 48, "the disc catalogue carries the sequence table's 48 documents");
+  check(set.value.waveArchives.size() == 24, "the disc set carries the 24 .aw wave archives");
+  bool dolpic = false;
+  for (const auto& document : set.value.sequences) {
+    if (document.name == "k_dolpic.com") dolpic = true;
+  }
+  check(dolpic, "the catalogue carries the game's own document name (k_dolpic.com)");
+  return failures != 0 ? 1 : 0;
+}
+
 // THE WIND WAKER v1 CORPUS (fixture-gated, AKSEQ_WW_SEQ_DIR = gc/windwakerdemo/Seqs): decode every .bms with the v1
 // grammar and print the census. The numbers are the deliverable; the assertion is that the corpus yields documents,
 // with the measured totals pinned once they stop moving.
@@ -1256,6 +1374,8 @@ int main() {
   checkContainers();
   checkBms();
   checkBmsV1Synthetic();
+  checkSequenceBankSynthetic();
+  const int seqBank = checkSeqBankDisc();
   const int ww = checkWindWakerCensus();
   const int corpus = checkCorpus();
   if (failures != 0) {
@@ -1263,5 +1383,5 @@ int main() {
     return 1;
   }
   std::printf("all checks passed\n");
-  return corpus != 0 ? corpus : ww;
+  return corpus != 0 ? corpus : (ww != 0 ? ww : seqBank);
 }

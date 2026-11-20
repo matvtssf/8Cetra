@@ -244,6 +244,34 @@ Result<JaiBank> parseIbnk(std::span<const std::uint8_t> bytes, std::uint32_t off
   return {.value = std::move(bank)};
 }
 
+// THE SEQUENCE ARCHIVE TABLE (AAF type 4). See gc_jai.h: a SeqBank's index, one 0x20-byte row per document.
+Result<std::pair<std::string, std::vector<JaiSequenceEntry>>> parseBarc(std::span<const std::uint8_t> bytes,
+                                                                        std::uint32_t off, std::uint32_t size) {
+  if (!has(bytes, off, size) || size < 0x20) {
+    return {.error = fail(Code::CorruptHeader, "sequence archive table is out of bounds")};
+  }
+  auto at = [&](std::size_t rel) { return static_cast<std::size_t>(off) + rel; };
+  if (std::memcmp(bytes.data() + at(0), "BARC", 4) != 0) {
+    return {.error = fail(Code::BadSignature, "BARC magic is missing", off)};
+  }
+  const std::uint32_t count = be32(bytes, at(0x0C));
+  if (count > kMaxChunks) return {.error = fail(Code::CorruptHeader, "BARC entry count is implausible", off)};
+  const std::uint64_t tableEnd = 0x20ull + static_cast<std::uint64_t>(count) * 0x20ull;
+  if (tableEnd > size) return {.error = fail(Code::CorruptHeader, "BARC entry table is truncated", off)};
+  std::vector<JaiSequenceEntry> entries;
+  entries.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::size_t row = at(0x20 + i * 0x20);
+    JaiSequenceEntry entry;
+    entry.name = cString(bytes, row, 0x10);
+    entry.offset = be32(bytes, row + 0x18);
+    entry.size = be32(bytes, row + 0x1C);
+    if (entry.name.empty()) return {.error = fail(Code::CorruptHeader, "BARC entry has no name", row)};
+    entries.push_back(std::move(entry));
+  }
+  return {.value = {cString(bytes, at(0x10), 0x10), std::move(entries)}};
+}
+
 }  // namespace
 
 Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes) {
@@ -299,10 +327,22 @@ Result<JaiAaf> parseJaiAaf(std::span<const std::uint8_t> bytes) {
       if (!bank.ok()) return {.error = bank.error};
       bank.value.aafId = chunk.id;
       aaf.banks.push_back(std::move(bank.value));
+    } else if (chunk.type == 4) {
+      // THE SEQUENCE ARCHIVE TABLE (Super Mario Sunshine's SeqBank index; docs/194 §194.16). A non-BARC type-4
+      // chunk is not this table and is skipped by name rather than failing the whole AAF.
+      if (has(bytes, chunk.offset, 4) && std::memcmp(bytes.data() + chunk.offset, "BARC", 4) != 0) continue;
+      auto barc = parseBarc(bytes, chunk.offset, chunk.size);
+      if (!barc.ok()) return {.error = barc.error};
+      aaf.sequenceArchive = std::move(barc.value.first);
+      aaf.sequences = std::move(barc.value.second);
     }
   }
   aaf.report.push_back("JAI v1 init: " + std::to_string(aaf.banks.size()) + " bank(s), " +
                        std::to_string(aaf.waves.size()) + " wave(s)");
+  if (!aaf.sequences.empty()) {
+    aaf.report.push_back("sequence archive table: " + std::to_string(aaf.sequences.size()) + " document(s) in \"" +
+                         aaf.sequenceArchive + "\"");
+  }
   return {.value = std::move(aaf)};
 }
 

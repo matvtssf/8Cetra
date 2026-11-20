@@ -1954,3 +1954,95 @@ only C0/C1/C3/C4/C5/CA/CB/D5, so:
   (0xCD mod range scaling, 0xCC waveform, 0xE0 delay) is still not implemented, which is likely why some songs
   sound right and others do not. A true remeasure needs the NW4R player source or a game audio capture, neither of
   which is available in this environment.
+
+## 194.16 Super Mario Sunshine's SeqBank: ISO support for the early JAudio discs (2026-11-19)
+
+THE USER'S REPORT (2026-11-19): "I have an ISO of Super Mario Sunshine (a gamecube disc) that the app can't seem to
+open, can you add iso support for gc music?" The image opens now, lists the game's 48 sequence documents under
+their own names, and imports/plays them.
+
+### Why it refused [V]
+
+The disc filesystem and the disc-image reader were fine. Measured on the user's
+`gc/supermariosunshine/Super Mario Sunshine (USA).nkit.iso` (GMSE01, 1,175,812,096 bytes): every `.thp` FST offset
+lands on `THP`, every `.szs` on `Yaz0`, and the `.aw` heads are ADPCM frame data — so NKit's compaction does not
+move the file bodies the FST names. What the loader could not find was a **sequence archive**: this is an
+early-JAudio ("JAudio v1" / MSound) disc whose layout is not the JAudio v2 `.baa` + `*.arc` shape, nor the Wind
+Waker JAI shape. `--gc-set <iso>` refused with `no BMS sequences found` — the truth was "found the archive, but it
+is a SeqBank, and its index lives somewhere else".
+
+### The disc's audio layout [V]
+
+- `AudioRes/Banks/w1stLoad_0.aw`, `w2ndLoad_0.aw` (11.4 MB), `wScene_0.aw` … `wScene_21.aw` — 24 wave archives.
+- `AudioRes/Seqs/sequence.arc` — 800,704 bytes of **48 BMS bodies back to back**. Not Yaz0, not RARC.
+- `AudioRes/Banks/mSound.asn` — the sound-name table (`MSD_*` names with their ids), not a bank.
+- `data/nintendo.szs` — Yaz0 -> JKRArchive (543,584 bytes decompressed); its member `audi/msound.aaf`
+  (368,896 bytes) is the JAI init container: **13 IBNK banks, 3 WSYS wave systems (1,680 waves), and the sequence
+  table**. The game's own strings confirm this shape: `/AudioRes/mSound.aaf` and `/AudioRes/mSound.asn`.
+- `AudioRes/Streams/title.afc` — one streamed title track (an AFC stream; the stream path reads AST).
+
+### The sequence table (the AAF's type-4 `BARC` chunk) [V]
+
+```
+0x00 "BARC"; 0x04 "----"; 0x08 u32 (0); 0x0C u32 entryCount; 0x10 char[0x10] archive name ("sequence.arc");
+0x20 + i*0x20: char[0x10] document name, u32 (0), u32 (0x0040CF6D in all 48 rows), u32 offset, u32 size
+```
+
+Measured: entryCount 48, and the rows are contiguous from offset 0 (`se.scom` 0x00000000 + 0xE600, `k_dolpic.com`
+0x00E600 + 0x7220, `k_bianco.com` 0x015820 + 0x6120, …); each row's offset equals the previous row's offset + size,
+and the last ends exactly at the archive's end. The document names are the game's own (`k_*` area themes,
+`t_*` scene/jingle cues, `se.scom` the sound-effect collection).
+
+### The wave systems, and why a bank's id is not a wave-system id [V]
+
+- WSYS (a): `w1stLoad_0.aw`, 5 waves. (b): `w2ndLoad_0.aw`, 1,034 waves. (c): `wScene_0..21.aw`, 641 waves.
+- All three AAF type-3 records carry id **2**; all three WSYS headers say **0**. The 13 IBNK banks carry header ids
+  **0..12**, and every velocity region in every bank names wave-system **0**.
+- The banks' wave indices, measured per bank: bank 0 `0..65`, bank 1 `168..366`, bank 2 `727..1031`, bank 4
+  `437..475`, bank 12 `0..565` — all inside the 1,039-wave span of systems (a)+(b). So the bank's wave index runs
+  over the container's concatenated wave list, and only bank 0 would resolve if the bank id were treated as a
+  wave-system id (the pre-existing behaviour, measured: a bank-1 song reported "missing wave(s)").
+- RULE ADDED (`gc_jai_song.cpp`): when the init container holds exactly ONE wave-system id and a bank names another,
+  the bank's wave ids resolve against the one system, and the substitution is named in the report
+  (`bank 1: the init container has no wave system 1; its wave ids index its only wave system 0`). A container with
+  several wave systems (Wind Waker, Twilight Princess) is untouched.
+
+### The loader rule [V]
+
+`buildSetFromDiscImage` (and the directory loader) now:
+
+1. locate the AAF first — a `.aaf` FILE when the disc has one, else (only when a raw SeqBank `.arc` is present,
+   which is what needs it) the first `.szs` whose JKRArchive carries an `.aaf` member (`nintendo.szs ->
+   audi/msound.aaf` is the first `.szs` in FST order on this disc, so 107 KB are decompressed, not the 128 scene
+   archives);
+2. parse it with `parseJaiAaf`, which now reads the type-4 `BARC` table into `JaiAaf::sequenceArchive` /
+   `JaiAaf::sequences`;
+3. when a `*seq*.arc` file is not a RARC, cut it with the table whose archive name matches that file's name. A table
+   naming a different file cuts nothing (named refusal), so a stray `.arc` cannot be sliced with another disc's
+   offsets.
+
+### Verification (all against the user's ISO) [V]
+
+- `--gc-set <iso> --gc-songs`: 48 rows, names as authored (`k_airport.com` … `k_dolpic.com` … `t_corona.com` …).
+- `--gc-song 6 --gc-engine-report` (Delfino Plaza): tempo 140, timebase 120, 6 tracks, **4,068 notes, 21 samples,
+  6 instruments, 0 missing waves, 0 missing instruments**; engine GC DSP, 4,068/4,068 planned notes resolve to a
+  sample.
+- `--gc-song 18` (`t_boss.com`, a **bank 1** song): tempo 190, 14 tracks, 3,606 notes, 20 samples, 12 instruments,
+  0 missing, with the wave-system substitution named.
+- `--gc-audition-sample 0`: `frames=17727 rate=44100 playing=1 peak=1732` — the decoded samples reach the audio
+  device through the shipping audition path.
+- Regression: the Collector's Edition RVZ still reports its 2 rows (`zeldamain.bms`, the stream).
+- `gc_codec`: a new synthetic SeqBank check (a BARC + raw archive pair in a temp tree; the documents keep the
+  table's names and bytes, and a table naming another archive cuts nothing), plus a fixture-gated disc census
+  (`AKSEQ_GC_SEQBANK_ISO`: 48 documents, the 368,896-byte AAF found inside the scene archive, 24 `.aw` archives,
+  `k_dolpic.com` present).
+
+### What is NOT in this increment (named) [V]
+
+- The AAF's sound table (type 1) and the ASN name table are not read: the catalogue shows the BARC names
+  (`k_dolpic.com`) rather than friendly titles, and the per-BGM scene wave group (`MSBgm::getSceneNo` in the game)
+  is not applied — the flat-index rule above resolves the music banks into the measured sample bank instead, and
+  says so.
+- `title.afc` is an AFC stream; the stream path decodes AST, so it is not listed as a row.
+- Luigi's Mansion is the same SeqBank shape (its BARC table lives in `JaiInit.aaf`); the loader rule covers it, but
+  there is no fixture, so it is untested.

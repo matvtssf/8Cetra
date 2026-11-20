@@ -6,6 +6,7 @@
 
 #include "akseq/codec/gc/gc_container.h"
 #include "akseq/codec/gc/gc_disc_image.h"
+#include "akseq/codec/gc/gc_jai.h"
 
 #include <algorithm>
 #include <cctype>
@@ -89,6 +90,69 @@ void appendBlob(std::vector<std::uint8_t>& out, const std::vector<std::uint8_t>&
   std::transform(text.begin(), text.end(), text.begin(),
                  [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
   return text;
+}
+
+// A SeqBank IS NOT A RARC (2026-11-19, docs/194 §194.16). The early JAudio discs — Super Mario Sunshine, Luigi's
+// Mansion — store every BMS body back to back in ONE raw archive (`AudioRes/Seqs/sequence.arc`), and the index
+// that says where each body starts and ends is the audio archive's own sequence table (the AAF type-4 `BARC`
+// chunk parsed into `JaiAaf::sequences`). `cutSeqBank` turns that table plus the raw bytes into catalogue
+// documents. It returns false, without touching `out`, when the table names a different file: a stray `.arc`
+// must not be cut with another archive's offsets.
+[[nodiscard]] bool cutSeqBank(const std::string& archiveFileName, std::span<const std::uint8_t> bank,
+                              const JaiAaf& jai, std::vector<GcSequenceDocument>& out,
+                              std::vector<std::string>& notes) {
+  if (jai.sequences.empty() || jai.sequenceArchive.empty()) return false;
+  if (lowerAscii(baseName(std::filesystem::path(jai.sequenceArchive))) != lowerAscii(archiveFileName)) return false;
+  std::size_t cut = 0;
+  for (const JaiSequenceEntry& entry : jai.sequences) {
+    if (entry.size == 0 || !inBounds(bank, entry.offset, entry.size)) {
+      notes.push_back("sequence table row " + entry.name + " is outside " + archiveFileName + " and was skipped");
+      continue;
+    }
+    GcSequenceDocument document;
+    document.name = entry.name;
+    const auto first = bank.begin() + static_cast<std::ptrdiff_t>(entry.offset);
+    document.bytes.assign(first, first + static_cast<std::ptrdiff_t>(entry.size));
+    out.push_back(std::move(document));
+    ++cut;
+  }
+  if (cut != 0) {
+    notes.push_back("sequence bank " + archiveFileName + ": " + std::to_string(cut) + " document(s) cut with the " +
+                    "audio archive's own sequence table");
+  }
+  return cut != 0;
+}
+
+// THE AUDIO ARCHIVE OF A DISC THAT KEEPS IT IN A SCENE FILE (Super Mario Sunshine): Super Mario Sunshine's
+// `mSound.aaf` lives inside `data/nintendo.szs` (a Yaz0-compressed JKRArchive) as the member `audi/msound.aaf`.
+// The disc also has a raw SeqBank whose index is inside that AAF, so the AAF has to be found BEFORE the SeqBank
+// can be cut. `findAafInArchives` walks the disc's `.szs` files in filesystem order, decompresses and lists each
+// one, and returns the first member whose name ends in `.aaf`. Only the archives up to the hit are read.
+template <class Reader>
+[[nodiscard]] bool findAafInArchives(const std::vector<GcFileEntry>& files, Reader&& readRange,
+                                     std::vector<std::uint8_t>& out, std::string& provenance) {
+  for (const GcFileEntry& entry : files) {
+    if (entry.directory) continue;
+    const std::string lower = lowerAscii(entry.path);
+    if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".szs") != 0) continue;
+    std::vector<std::uint8_t> bytes;
+    if (!readRange(entry.offset, entry.size, bytes)) continue;
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "Yaz0", 4) == 0) {
+      auto unpacked = decompressYaz0(bytes, 64u * 1024u * 1024u);
+      if (!unpacked.ok()) continue;
+      bytes = std::move(unpacked.value);
+    }
+    auto members = readRarc(bytes, /*maxFiles=*/512, /*maxMemberBytes=*/64u * 1024u * 1024u);
+    if (!members.ok()) continue;
+    for (auto& member : members.value) {
+      const std::string memberLower = lowerAscii(member.path);
+      if (memberLower.size() < 4 || memberLower.compare(memberLower.size() - 4, 4, ".aaf") != 0) continue;
+      provenance = entry.path + " -> " + member.path;
+      out = std::move(member.bytes);
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -244,6 +308,9 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
   GcSetImage image;
   image.provenance = "directory: " + directory.string();
   std::string ignoredArchiveNote;
+  // A `.arc` that is not a RARC/Yaz0 archive is held here until the whole tree is walked: it may be a SeqBank
+  // whose index lives in the tree's `.aaf` (which is not necessarily read before it).
+  std::vector<std::pair<std::string, std::vector<std::uint8_t>>> rawArchives;
   for (const auto& path : files) {
     const std::string name = baseName(path);
     const std::string lower = lowerAscii(name);
@@ -263,7 +330,8 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       if (bytes.empty()) continue;
       auto members = readRarc(bytes);
       if (!members.ok()) {
-        image.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
+        // NOT A RARC: a SeqBank, cut below once the tree's audio archive is known.
+        rawArchives.emplace_back(name, std::move(bytes));
         continue;
       }
       for (auto& member : members.value) {
@@ -299,6 +367,28 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
       if (progress) progress(report);
     }
   }
+  // THE SEQBANK HALF, once the tree's `.aaf` is known (Super Mario Sunshine's `sequence.arc`).
+  if (!rawArchives.empty()) {
+    if (image.jaiInit.empty()) {
+      for (const auto& archive : rawArchives) {
+        image.loaderNotes.push_back("sequence archive " + archive.first +
+                                    " is not a RARC and the tree has no .aaf to index it");
+      }
+    } else {
+      auto jai = parseJaiAaf(image.jaiInit);
+      if (!jai.ok()) {
+        for (const auto& archive : rawArchives) {
+          image.loaderNotes.push_back("sequence archive " + archive.first + " did not parse: " + jai.error.detail);
+        }
+      } else {
+        for (const auto& archive : rawArchives) {
+          if (cutSeqBank(archive.first, archive.second, jai.value, image.sequences, image.loaderNotes)) continue;
+          image.loaderNotes.push_back("sequence archive " + archive.first +
+                                      " is not a RARC and the .aaf indexes no such sequence bank");
+        }
+      }
+    }
+  }
   // A tree can hold an archive AND an already-extracted copy of the same BMS; the catalogue must not show the
   // same document twice. Identical (name, bytes) pairs are deduplicated with a report line.
   std::vector<GcSequenceDocument> unique;
@@ -322,7 +412,7 @@ Result<GcSetImage> buildSetFromDirectory(const std::filesystem::path& directory,
                   "no BMS sequences found under " + directory.string() +
                       " (expected *.bms files or a JAudio sequence archive)");
   }
-  if (image.audioArchive.empty()) {
+  if (image.audioArchive.empty() && image.jaiInit.empty()) {
     image.loaderNotes.push_back("no JAudio v2 .baa audio archive found in the tree; a driver import will "
                                 "refuse the bank by name (the Wind Waker demo uses the older JAI init "
                                 "container, which is a separate format)");
@@ -357,6 +447,48 @@ namespace {
   }
   auto files = parseFstTable(fst, image.size());
   if (!files.ok()) return refuse(files.error.code, files.error.detail);
+  GcSetImage set;
+  set.provenance = "disc: " + imagePath.string() + " (" + std::string(image.formatName()) + ")";
+  const auto readRange = [&](std::uint32_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) -> bool {
+    if (size == 0 || !inBoundsSize(image.size(), offset, size)) return false;
+    out.resize(size);
+    return image.read(offset, out);
+  };
+  // THE AUDIO ARCHIVE, BEFORE THE SEQUENCES (2026-11-19, docs/194 §194.16). Early JAudio discs (Super Mario
+  // Sunshine, Luigi's Mansion) keep their BMS bodies in a raw SeqBank whose index is the AAF's sequence table, so
+  // the AAF must be known before a `.arc` can be cut. Super Mario Sunshine does not even have an `.aaf` FILE: its
+  // `mSound.aaf` is the member `audi/msound.aaf` of `data/nintendo.szs`. So: a `.aaf` file when the disc has one,
+  // else — and only when a raw SeqBank `.arc` is actually present, which is what needs it — the first `.szs`
+  // archive that carries an `.aaf` member.
+  bool seqBankOnDisc = false;
+  for (const GcFileEntry& entry : files.value) {
+    if (entry.directory) continue;
+    const std::string path = lowerAscii(entry.path);
+    if (!isGcAudioFile(path) || !endsWith(path, ".arc") || entry.size < 4) continue;
+    std::vector<std::uint8_t> magicBytes;
+    if (!readRange(entry.offset, 4, magicBytes)) continue;
+    const bool compressed = std::memcmp(magicBytes.data(), "Yaz0", 4) == 0;
+    const bool rarc = std::memcmp(magicBytes.data(), "RARC", 4) == 0;
+    if (!compressed && !rarc) {
+      seqBankOnDisc = true;
+      break;
+    }
+  }
+  bool haveAafFile = false;
+  for (const GcFileEntry& entry : files.value) {
+    if (entry.directory) continue;
+    const std::string path = lowerAscii(entry.path);
+    if (!isGcAudioFile(path) || !endsWith(path, ".aaf")) continue;
+    if (!readRange(entry.offset, entry.size, set.jaiInit)) continue;
+    haveAafFile = true;
+    set.loaderNotes.push_back("JAI v1 init container: " + entry.path);
+  }
+  if (!haveAafFile && seqBankOnDisc) {
+    std::string provenance;
+    if (findAafInArchives(files.value, readRange, set.jaiInit, provenance)) {
+      set.loaderNotes.push_back("JAI v1 init container: " + provenance);
+    }
+  }
   GcSetLoadProgress report;
   report.phase = "reading disc image";
   for (const GcFileEntry& entry : files.value) {
@@ -366,13 +498,9 @@ namespace {
     report.bytesTotal += entry.size;
   }
   if (progress) progress(report);
-  GcSetImage set;
-  set.provenance = "disc: " + imagePath.string() + " (" + std::string(image.formatName()) + ")";
-  const auto readRange = [&](std::uint32_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) -> bool {
-    if (size == 0 || !inBoundsSize(image.size(), offset, size)) return false;
-    out.resize(size);
-    return image.read(offset, out);
-  };
+  // A `.arc` that is not a RARC/Yaz0 archive is a SeqBank: held until the loop ends, then cut with the AAF's
+  // sequence table (the same rule the directory loader applies).
+  std::vector<std::pair<std::string, std::vector<std::uint8_t>>> rawArchives;
   for (const GcFileEntry& entry : files.value) {
     if (entry.directory) continue;
     const std::string path = lowerAscii(entry.path);
@@ -387,14 +515,15 @@ namespace {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       auto members = readRarc(bytes);
       if (!members.ok()) {
-        set.loaderNotes.push_back("sequence archive " + name + " did not parse: " + members.error.detail);
-        continue;
-      }
-      for (auto& member : members.value) {
-        if (!endsWith(member.path, ".bms")) continue;
-        const auto slash = member.path.find_last_of('/');
-        const std::string memberName = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
-        set.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
+        // NOT A RARC: a SeqBank, cut below once the disc's audio archive is known.
+        rawArchives.emplace_back(name, std::move(bytes));
+      } else {
+        for (auto& member : members.value) {
+          if (!endsWith(member.path, ".bms")) continue;
+          const auto slash = member.path.find_last_of('/');
+          const std::string memberName = slash == std::string::npos ? member.path : member.path.substr(slash + 1);
+          set.sequences.push_back({.name = memberName, .bytes = std::move(member.bytes)});
+        }
       }
     } else if (endsWith(path, ".baa")) {
       if (!set.audioArchive.empty()) {
@@ -409,13 +538,38 @@ namespace {
       if (!readRange(entry.offset, entry.size, bytes)) continue;
       set.streams.push_back({.name = name, .bytes = std::move(bytes)});
     } else if (endsWith(path, ".aaf")) {
-      if (!readRange(entry.offset, entry.size, bytes)) continue;
-      set.jaiInit = std::move(bytes);
+      // Already located by the discovery pass above; the file still counts towards the progress denominator.
+      if (set.jaiInit.empty()) {
+        if (!readRange(entry.offset, entry.size, bytes)) continue;
+        set.jaiInit = std::move(bytes);
+      }
     }
     ++report.filesDone;
     report.file = name;
     report.bytesDone += entry.size;
     if (progress) progress(report);
+  }
+  // THE SEQBANK HALF, once the disc's `.aaf` (a file, or a scene archive's member) is known.
+  if (!rawArchives.empty()) {
+    if (set.jaiInit.empty()) {
+      for (const auto& archive : rawArchives) {
+        set.loaderNotes.push_back("sequence archive " + archive.first +
+                                  " is not a RARC and the disc image has no .aaf to index it");
+      }
+    } else {
+      auto jai = parseJaiAaf(set.jaiInit);
+      if (!jai.ok()) {
+        for (const auto& archive : rawArchives) {
+          set.loaderNotes.push_back("sequence archive " + archive.first + " did not parse: " + jai.error.detail);
+        }
+      } else {
+        for (const auto& archive : rawArchives) {
+          if (cutSeqBank(archive.first, archive.second, jai.value, set.sequences, set.loaderNotes)) continue;
+          set.loaderNotes.push_back("sequence archive " + archive.first +
+                                    " is not a RARC and the .aaf indexes no such sequence bank");
+        }
+      }
+    }
   }
   std::vector<GcSequenceDocument> unique;
   for (auto& document : set.sequences) {
@@ -436,7 +590,7 @@ namespace {
   if (set.sequences.empty()) {
     return refuse(Code::NoSequence, "no BMS sequences found in " + imagePath.string());
   }
-  if (set.audioArchive.empty()) {
+  if (set.audioArchive.empty() && set.jaiInit.empty()) {
     set.loaderNotes.push_back("no JAudio v2 .baa audio archive found on the disc image");
   }
   return {.value = std::move(set)};

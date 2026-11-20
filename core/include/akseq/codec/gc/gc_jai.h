@@ -79,10 +79,25 @@ struct JaiBank {
   std::array<JaiInstrument, kJaiInstrumentCount> instruments{};
 };
 
+// ONE ROW OF THE SEQUENCE ARCHIVE TABLE (the AAF's type-4 `BARC` chunk): a BMS document's name and the byte
+// range it occupies inside the archive `sequenceArchive` names. Measured on Super Mario Sunshine (docs/194
+// §194.16): `BARC` + `----`, u32 (0), u32 entry count, char[0x10] archive name, then entry count x 0x20 bytes:
+// char[0x10] document name, u32 (0), u32 (flags), u32 offset, u32 size. The offsets are relative to the
+// sequence archive file's start — the file is a raw SeqBank (all BMS bodies back to back), not a RARC.
+struct JaiSequenceEntry {
+  std::string name;      // "k_dolpic.com" — the game's own document name
+  std::uint32_t offset = 0;
+  std::uint32_t size = 0;
+};
+
 struct JaiAaf {
   std::vector<JaiBank> banks;
   std::vector<JaiWaveInfo> waves;
   std::vector<std::string> report;
+  // THE SEQUENCE ARCHIVE TABLE, when the AAF carries one (type 4). `sequenceArchive` is the file name the table
+  // indexes ("sequence.arc"); empty when the AAF has no such chunk (Wind Waker keeps its sequences in a RARC).
+  std::string sequenceArchive;
+  std::vector<JaiSequenceEntry> sequences;
 };
 
 // Parse JaiInit.aaf (or any JAI v1 `.aaf`). Every count/offset is bounded and a malformed file is a named error.
