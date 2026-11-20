@@ -151,11 +151,29 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
     if (std::memcmp(bytes.data() + pos, "BLCK", 4) != 0) {
       return {.error = fail(Code::CorruptHeader, "AST chunk is not BLCK", pos)};
     }
-    const std::uint32_t blockSize = readBe32(bytes, pos + 4);
-    const std::uint64_t dataBytes = static_cast<std::uint64_t>(blockSize) * channels;
-    if (blockSize == 0 || pos + 0x20 + dataBytes > bytes.size()) {
-      return {.error = fail(Code::CorruptHeader, "AST block data runs past the file", pos)};
+    const std::uint32_t declaredBlockSize = readBe32(bytes, pos + 4);
+    if (declaredBlockSize == 0) {
+      return {.error = fail(Code::CorruptHeader, "AST block declares no data", pos)};
     }
+    // A FINAL BLOCK MAY BE SHORT, AND THAT IS NOT A CORRUPT FILE (measured 2026-11-19 on Super Mario Galaxy: 11 of
+    // its 74 streams end mid-block because the encoder writes only the samples that exist). Refusing them lost the
+    // whole track - 63 of 74 decoded - so a block that overruns the file is clamped to the bytes present, floored to
+    // whole samples (PCM16: 2 bytes) or whole AFC frames (9 bytes), decoded, and the walk stops there.
+    std::uint32_t blockSize = declaredBlockSize;
+    bool truncatedFinalBlock = false;
+    if (pos + 0x20 + static_cast<std::uint64_t>(blockSize) * channels > bytes.size()) {
+      const std::uint64_t available = bytes.size() - (pos + 0x20);
+      if (available < channels) {
+        return {.error = fail(Code::CorruptHeader, "AST block data runs past the file", pos)};
+      }
+      const std::uint32_t perChannel = static_cast<std::uint32_t>(available / channels);
+      blockSize = perChannel - (out.info.format == 1 ? (perChannel % 2u) : (perChannel % 9u));
+      if (blockSize == 0) {
+        return {.error = fail(Code::CorruptHeader, "AST final block holds no whole sample", pos)};
+      }
+      truncatedFinalBlock = true;
+    }
+    const std::uint64_t dataBytes = static_cast<std::uint64_t>(blockSize) * channels;
     // The BLCK header's 0x18 bytes are NOT our decode history (the reference AST layout ignores them); the AFC
     // decoder carries hist1/hist2 continuously from the previous block, which removes the block-boundary
     // discontinuity that was audible as periodic distortion on every stream.
@@ -206,6 +224,8 @@ Result<GcStream> decodeGcStream(std::span<const std::uint8_t> bytes, std::size_t
     if (blockDecoded == 0 || blockDecoded == std::numeric_limits<std::size_t>::max()) break;
     frames += blockDecoded;
     pos += 0x20 + static_cast<std::size_t>(dataBytes);
+    // A clamped block consumed the end of the file: there is nothing after it.
+    if (truncatedFinalBlock) break;
   }
   // Interleave, up to the shortest decoded channel (a truncated final block can leave channels unequal).
   std::size_t total = channelPcm.empty() ? 0 : channelPcm.front().size();

@@ -9,7 +9,15 @@
 // measured on `room_vol2.ast`: 10080 bytes per channel divide into 1120 frames of 9, and 1120 x 16 x 155 blocks
 // matches the header's 2,776,096 samples.
 //
-// PCM16 streams (format 1) are decoded as interleaved s16; the AST corpus examined so far uses format 0.
+// PCM16 streams (format 1) are decoded as interleaved s16. MEASURED 2026-11-19 on Super Mario Galaxy: all 74 of its
+
+// streams are format 1, 16-bit, 32 kHz (59 stereo looped, 4 stereo one-shot, 11 four-channel looped), and 11 of
+
+// them END MID-BLOCK: the encoder writes only the samples that exist, so the last BLCK overruns the file. That
+
+// final block is clamped to the bytes present (whole s16 samples, whole AFC frames), decoded, and the walk stops;
+
+// refusing it lost the whole track.
 //
 // The decoder returns interleaved float PCM at the stream's own rate and carries the loop points, so the player can
 // loop the ambience without resampling metadata.

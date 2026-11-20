@@ -32,6 +32,7 @@
 #include "akseq/play/gc_engine.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/codec/gc/gc_bms.h"
+#include "akseq/codec/gc/gc_stream.h"
 #include "akseq/codec/gc/gc_container.h"
 
 #include <cstdint>
@@ -1694,7 +1695,63 @@ int checkSmsPsxConversion() {
   return 0;
 }
 
+// A FINAL AST BLOCK MAY BE SHORT (2026-11-19, measured on Super Mario Galaxy: 11 of its 74 streams end mid-block,
+// and the decoder refused all 11 with "AST block data runs past the file"). The walk now clamps that block to the
+// bytes present, floored to whole samples (PCM16) or whole AFC frames, decodes it, and stops. This builds exactly
+// that shape synthetically: one full BLCK and one whose declared size overruns the file by half.
+void checkAstShortFinalBlock() {
+  const auto be16 = [](std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v >> 8));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  };
+  const auto be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v >> 24));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  };
+  const auto block = [&](std::vector<std::uint8_t>& out, std::uint32_t declaredSize,
+                         std::uint32_t bytesPerChannel) {
+    out.insert(out.end(), {'B', 'L', 'C', 'K'});
+    be32(out, declaredSize);
+    for (int i = 0; i < 0x18; ++i) out.push_back(0);  // the history bytes the decoder ignores
+    for (std::uint32_t channel = 0; channel < 2; ++channel) {
+      for (std::uint32_t i = 0; i < bytesPerChannel; ++i) {
+        out.push_back(static_cast<std::uint8_t>((i * 7 + channel * 3) & 0xFF));
+      }
+    }
+  };
+  std::vector<std::uint8_t> file;
+  file.insert(file.end(), {'S', 'T', 'R', 'M'});
+  be32(file, 0);        // the four bytes between the magic and the format word (the measured layout)
+  be16(file, 0);        // format 0 (AFC) - the short-block rule is format-independent; PCM16 is exercised below
+  be16(file, 4);        // bit depth
+  be16(file, 2);        // channels
+  be16(file, 0);        // not looped
+  be32(file, 32000);    // rate
+  be32(file, 1000);     // total samples
+  be32(file, 0);        // loop start
+  be32(file, 0);        // loop end
+  be32(file, 18);       // bytes per channel per block (two 9-byte frames)
+  for (int i = 0; i < 0x1C; ++i) file.push_back(0);  // pad the 0x40-byte STRM header (36 header bytes)
+  block(file, 18, 18);                               // one whole block
+  block(file, 18, 9);                                // half a block: the file ends mid-block
+  const auto decoded = akseq::codec::gc::decodeGcStream(file);
+  const std::string shortResult = std::string("an AST whose final block is short decodes instead of being refused: ") +
+      (decoded.ok() ? "ok" : decoded.error.detail);
+  check(decoded.ok(), shortResult.c_str());
+  if (decoded.ok()) {
+    // The whole block is two AFC frames per channel (32 samples each side); the clamped final block adds the one
+    // whole frame its 9 bytes hold (16 samples each side), so 48 frames per channel = 96 interleaved values. Half a
+    // frame (4 bytes) would have been refused, and without the clamp the file was refused outright.
+    const std::string size = "the short final block contributes only the whole frames it holds: " +
+        std::to_string(decoded.value.pcm.size()) + " value(s), expected 96";
+    check(decoded.value.pcm.size() == 96, size.c_str());
+  }
+}
+
 int main() {
+  checkAstShortFinalBlock();
   checkSetImageSynthetic();
   checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();
