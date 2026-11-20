@@ -101,6 +101,7 @@ struct CommandLineOptions {
   // dialog: save the loaded song to a temp project, reload it, adopt it, then remove the file (docs/155/156).
   QCommandLineOption projectTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption recoveryTestOption{QStringLiteral("uninitialised")};
+  QCommandLineOption adaptationTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption uiTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption localeOption{QStringLiteral("uninitialised")};
   QCommandLineOption stringsOption{QStringLiteral("uninitialised")};

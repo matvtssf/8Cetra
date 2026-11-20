@@ -22,11 +22,13 @@
 #include "akseq/config/output_driver_voices.h"  // virtualVoicesForDriver: the engine's simultaneous-voice fact
 #include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"
+#include "akseq/hub/adaptation.h"
 #include "akseq/loc/loc.h"
 
 #include <QString>
 #include <QStringLiteral>
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -84,6 +86,55 @@ namespace akseq::ui {
        {"outputs", std::to_string(akseq::config::driverHardwareOutputChannels(driver))},
        {"voices", voices},
        {"version", version}}));
+}
+
+[[nodiscard]] inline QString driverCapabilitySummary(std::string_view driverId) {
+  const akseq::hub::AdaptationTargetLimits lim = akseq::hub::targetLimitsForDriver(driverId);
+  const akseq::config::MusicSystemDriver* drv = akseq::config::driverById(driverId);
+
+  const std::string tracksStr =
+      lim.maxTracks > 0 ? std::to_string(lim.maxTracks) : akseq::loc::tr("adaptation.summary.unlimited");
+  const std::string voicesStr =
+      lim.maxVoices > 0 ? std::to_string(lim.maxVoices) : akseq::loc::tr("adaptation.summary.unlimited");
+
+  const char* allocKey = "driver.cap.alloc.oneToOne";
+  if ((drv != nullptr && akseq::config::driverChannelsAreSoftware(*drv)) || lim.maxTracks == 0) {
+    allocKey = "driver.cap.alloc.unlimited";
+  } else if (!lim.oneToOneVoiceMap) {
+    allocKey = "driver.cap.alloc.dynamic";
+  }
+  const QString allocLine = QString::fromStdString(
+      akseq::loc::tr(allocKey, {{"tracks", tracksStr}, {"voices", voicesStr}}));
+
+  const QString polyLine = QString::fromStdString(akseq::loc::tr(
+      driverId == "ff9" ? "driver.cap.ff9Note"
+                        : (lim.monophonicTracks ? "driver.cap.monoNoArp" : "driver.cap.polyTracks")));
+
+  QString sampleLine = QString::fromStdString(
+      akseq::loc::tr(lim.supportsMultisample ? "driver.cap.multisample.yes"
+                                             : "driver.cap.multisample.no"));
+  if (lim.totalSampleRamBytes > 0) {
+    const auto formatRam = [](std::uint64_t bytes) -> std::string {
+      if (bytes >= 1024u * 1024u && (bytes % (1024u * 1024u)) == 0) {
+        return std::to_string(bytes / (1024u * 1024u)) + " MiB";
+      }
+      if (bytes >= 1024u) {
+        return std::to_string((bytes + 512u) / 1024u) + " KiB";
+      }
+      return std::to_string(bytes) + " B";
+    };
+    const std::string encoding =
+        lim.sampleEncoding.empty() ? std::string("pcm") : lim.sampleEncoding;
+    const std::string ramText = akseq::loc::tr(
+        "driver.cap.ramLine",
+        {{"usable", formatRam(lim.usableSampleRamBytes)},
+         {"total", formatRam(lim.totalSampleRamBytes)},
+         {"encoding", encoding},
+         {"block", std::to_string(lim.loopBlockSamples)}});
+    sampleLine += QStringLiteral(" \u00B7 ") + QString::fromStdString(ramText);
+  }
+
+  return allocLine + QStringLiteral("\n") + polyLine + QStringLiteral("\n") + sampleLine;
 }
 
 [[nodiscard]] inline QString driverPickerLabelWithStatus(const akseq::config::MusicSystemDriver& driver) {

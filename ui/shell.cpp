@@ -1,5 +1,6 @@
 #include <QSettings>
 #include "shell.h"
+#include "adaptation_dialog.h"
 
 #include "aram_pane.h"
 #include "driver_change_dialog.h"
@@ -4365,6 +4366,11 @@ void MainWindow::buildUi() {
     statusBar()->showMessage(
         uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on", {{"effect", effectName().toStdString()}}), 5000);
   });
+  optionsMenu->addSeparator();
+  {
+    auto* adaptAction = menuText(optionsMenu, "menu.options.adapt");
+    connect(adaptAction, &QAction::triggered, this, &MainWindow::openAdaptationDialog);
+  }
   optionsMenu->addSeparator();
   {
     auto* prefsAction = menuText(optionsMenu, "menu.options.preferences");
@@ -15537,6 +15543,31 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // opening a ROM or extracted set, and the badge is the Song List's family label; both are resolved
   // through the catalog at their call sites, so a missing ja entry is a bracketed key in one locale only.
   "status.n64.loaded", "songlist.badge.n64",
+  "menu.options.adapt",
+  "adaptation.title", "adaptation.subtitle", "adaptation.autoFit", "adaptation.apply",
+  "adaptation.cancel", "adaptation.summary.tracks", "adaptation.summary.voices",
+  "adaptation.summary.notes", "adaptation.summary.ram", "adaptation.summary.unlimited",
+  "adaptation.tab.chords", "adaptation.tab.samples", "adaptation.tab.report",
+  "adaptation.chordPolicy", "adaptation.chord.voiceLead", "adaptation.chord.perTrack",
+  "adaptation.chord.keepHighest", "adaptation.chord.keepLowest", "adaptation.chord.arpeggiate",
+  "adaptation.overflowPolicy", "adaptation.overflow.consolidate", "adaptation.overflow.stealQuietest",
+  "adaptation.overflow.truncate", "adaptation.arpStep", "adaptation.bakeMultisample",
+  "adaptation.col.track", "adaptation.col.instrument", "adaptation.col.notes",
+  "adaptation.col.peak", "adaptation.col.action", "adaptation.action.auto",
+  "adaptation.action.pin", "adaptation.action.merge", "adaptation.action.drop",
+  "adaptation.samples.autoFit", "adaptation.samples.stripUnused", "adaptation.samples.globalRate",
+  "adaptation.samples.rateOriginal", "adaptation.samples.trimLoops", "adaptation.samples.foldStereo",
+  "adaptation.samples.maxPreLoop", "adaptation.samples.msSuffix", "adaptation.samples.colName",
+  "adaptation.samples.colUsed", "adaptation.samples.colLoop", "adaptation.samples.colOrigRate",
+  "adaptation.samples.colTargetRate", "adaptation.samples.colOrigBytes", "adaptation.samples.colEstBytes",
+  "adaptation.samples.colAudition", "adaptation.samples.auditionBtn", "adaptation.samples.yes",
+  "adaptation.samples.no", "adaptation.samples.stereoBadge", "adaptation.cap.driver",
+  "adaptation.cap.tracksVoices", "adaptation.cap.mono", "adaptation.cap.monoSingle",
+  "adaptation.cap.monoPoly", "adaptation.cap.multisample", "adaptation.cap.ram",
+  "adaptation.cap.notes", "adaptation.reportHeading",
+  "driver.cap.alloc.oneToOne", "driver.cap.alloc.dynamic", "driver.cap.alloc.unlimited",
+  "driver.cap.monoNoArp", "driver.cap.polyTracks", "driver.cap.multisample.yes",
+  "driver.cap.multisample.no", "driver.cap.ff9Note", "driver.cap.ramLine",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -15612,6 +15643,19 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"programs", "128"},
         {"samples", "3"},
         {"presets", "3"},
+        {"target", "FF6"},
+        {"before", "12"},
+        {"after", "8"},
+        {"limit", "8"},
+        {"kept", "120"},
+        {"total", "120"},
+        {"dropped", "0"},
+        {"used", "48 KiB"},
+        {"tracks", "32"},
+        {"voices", "24"},
+        {"usable", "56 KiB"},
+        {"encoding", "brr"},
+        {"block", "16"},
     };
     for (const auto& [name, value] : extra) subs.push_back({name, value});
     const std::string text = akseq::loc::tr(key, std::span<const akseq::loc::Substitution>(subs));
@@ -21814,6 +21858,88 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     std::printf("%s\n", midiDialog->summary().toUtf8().constData());
     std::fflush(stdout);
     return midiDialog;
+  }
+  if (which == QLatin1String("adaptation") || which == QLatin1String("adaptation-samples")) {
+    static akseq::play::AkaoBank sShowcaseBank;
+    if (sShowcaseBank.empty()) {
+      sShowcaseBank.spuDest = 0x1010u;
+      sShowcaseBank.samples.assign(0x20000u, 0);
+      const char* names[4] = {"Grand Piano L", "Grand Piano R", "Warm Strings", "Unused Choir"};
+      for (std::size_t i = 0; i < 4u; ++i) {
+        const std::size_t byteOff = i * 0x8000u;
+        sShowcaseBank.samples[byteOff + 1u] = 0x04u;
+        sShowcaseBank.samples[byteOff + 0x7FF0u + 1u] = (i < 3u) ? 0x03u : 0x01u;
+        akseq::play::AkaoArticulation art;
+        art.spuStart = static_cast<std::uint32_t>(sShowcaseBank.spuDest + byteOff);
+        art.spuLoop = art.spuStart;
+        art.storedRateHz = 44100u;
+        art.unityKey = 60;
+        sShowcaseBank.articulations.push_back(std::move(art));
+        sShowcaseBank.articulationNames.push_back(names[i]);
+        sShowcaseBank.programMap.push_back(static_cast<int>(i));
+      }
+      sShowcaseBank.sampleSize = static_cast<std::uint32_t>(sShowcaseBank.samples.size());
+    }
+    akseq::hub::HubScore score;
+    const akseq::play::AkaoBank* bankPtr = nullptr;
+    std::string target = currentDriverId_;
+    if (hasSong() && sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+      score = sessionHubScore_;
+      bankPtr = loadedSourceBank_ != nullptr ? loadedSourceBank_.get() : playback_.bank();
+    } else {
+      const char* names[4] = {"Grand Piano L", "Grand Piano R", "Warm Strings", "Unused Choir"};
+      target = "ff6";
+      score.timing.ticksPerQuarter = 48;
+      score.timing.lengthTicks = 768;
+      for (int s = 0; s < 4; ++s) {
+        akseq::hub::HubSample hs;
+        hs.id = "psx:smp:" + std::to_string(s);
+        hs.name = names[s];
+        hs.encoding = "psx_adpcm";
+        hs.sampleRate = 44100u;
+        hs.encodedBytes = 0x8000u;
+        hs.loop.repeat = (s < 3);
+        score.samples.push_back(std::move(hs));
+        akseq::hub::HubInstrument inst;
+        inst.id = "psx:art:" + std::to_string(s);
+        inst.name = hs.name;
+        akseq::hub::HubRegion reg;
+        reg.lowKey = 0;
+        reg.highKey = 127;
+        reg.sample = "psx:smp:" + std::to_string(s);
+        inst.regions.push_back(std::move(reg));
+        score.instruments.push_back(std::move(inst));
+      }
+      for (int t = 0; t < 10; ++t) {
+        akseq::hub::HubTrack ht;
+        ht.id = t;
+        ht.name = "Part " + std::to_string(t + 1);
+        const int prog = t % 3;
+        ht.programs.push_back(akseq::hub::HubProgramChange{0, prog, "psx:art:" + std::to_string(prog)});
+        for (int k = 0; k < 4; ++k) {
+          const std::int32_t tick = k * 96;
+          ht.notes.push_back(akseq::hub::HubNote{tick, 72, 60.0 + (t % 5) * 2.0, 0.9, false});
+          if (t < 3) {
+            ht.notes.push_back(akseq::hub::HubNote{tick, 72, 64.0 + (t % 5) * 2.0, 0.85, false});
+            ht.notes.push_back(akseq::hub::HubNote{tick, 72, 67.0 + (t % 5) * 2.0, 0.8, false});
+          }
+        }
+        ht.endTick = 480;
+        score.tracks.push_back(std::move(ht));
+      }
+      bankPtr = &sShowcaseBank;
+    }
+    const akseq::hub::AdaptationAnalysis analysis =
+        akseq::hub::analyzeAdaptation(score, bankPtr, target);
+    const akseq::hub::AdaptationOptions opts =
+        akseq::hub::recommendedAdaptationOptions(analysis);
+    auto* dlg = new akseq::ui::AdaptationDialog(theme_, score, bankPtr, target, opts, false, this);
+    dlg->setAuditionCallback([this, bankPtr, target](std::size_t artIdx,
+                                                     const akseq::hub::SampleOptimizationOptions& sampleOpts) {
+      if (bankPtr != nullptr) auditionAdaptedSample(*bankPtr, artIdx, target, sampleOpts);
+    });
+    if (which == QLatin1String("adaptation-samples")) dlg->setInitialTab(1);
+    return dlg;
   }
   return nullptr;
 }
@@ -29818,6 +29944,9 @@ void MainWindow::clearUnarrangedBase() noexcept {
   unarrangedBaseHubScore_ = {};
   unarrangedBaseHubAttempted_ = false;
   unarrangedBaseHubDivergent_ = false;
+  hasLastAdaptationOptions_ = false;
+  lastAdaptationOptions_ = {};
+  adaptationReport_.clear();
 }
 
 void MainWindow::captureOrRestoreUnarrangedBase() {
@@ -29833,6 +29962,159 @@ void MainWindow::captureOrRestoreUnarrangedBase() {
     sessionHubAttempted_ = unarrangedBaseHubAttempted_;
     sessionHubDivergent_ = unarrangedBaseHubDivergent_;
   }
+}
+
+void MainWindow::auditionAdaptedSample(const akseq::play::AkaoBank& sourceBank,
+                                       std::size_t artIdx,
+                                       const std::string& target,
+                                       const akseq::hub::SampleOptimizationOptions& sampleOpts) {
+  if (artIdx >= sourceBank.articulations.size()) return;
+  if (!sampleOpts.enabled) {
+    auto bankPtr = std::make_shared<const akseq::play::AkaoBank>(sourceBank);
+    playback_.playAuditionSampleFromBank(
+        bankPtr, flattened_, static_cast<int>(artIdx), 60, 100,
+        akseq::play::fieldsFromRegister(sourceBank.articulations[artIdx].adsr), -1, 127, 64);
+    return;
+  }
+  std::uint32_t effectiveRateHz = 0;
+  if (sampleOpts.autoFitTargetRam && !sessionHubScore_.tracks.empty()) {
+    akseq::hub::AdaptationOptions estOpts;
+    estOpts.samples = sampleOpts;
+    estOpts.samples.buildOptimizedBank = false;
+    const akseq::hub::AdaptationResult est =
+        akseq::hub::applyAdaptation(sessionHubScore_, &sourceBank, target, estOpts);
+    if (artIdx < est.sampleSummaries.size()) {
+      effectiveRateHz = est.sampleSummaries[artIdx].targetRateHz;
+    }
+  }
+  akseq::hub::AdaptationOptions oneOpts;
+  oneOpts.samples = sampleOpts;
+  oneOpts.samples.enabled = true;
+  oneOpts.samples.stripUnusedSamples = false;
+  oneOpts.samples.foldStereoPairs = false;
+  oneOpts.samples.autoFitTargetRam = false;
+  oneOpts.samples.buildOptimizedBank = true;
+  if (effectiveRateHz > 0u) {
+    oneOpts.samples.perSampleMaxRateHz[artIdx] = effectiveRateHz;
+  }
+  for (std::size_t i = 0; i < sourceBank.articulations.size(); ++i) {
+    if (i != artIdx) oneOpts.samples.excludedSamples.insert(i);
+  }
+  akseq::hub::HubScore dummyScore;
+  const akseq::hub::AdaptationResult res =
+      akseq::hub::applyAdaptation(dummyScore, &sourceBank, target, oneOpts);
+  if (res.optimizedBank.has_value() && artIdx < res.optimizedBank->articulations.size()) {
+    auto bankPtr = std::make_shared<const akseq::play::AkaoBank>(*res.optimizedBank);
+    playback_.playAuditionSampleFromBank(
+        bankPtr, flattened_, static_cast<int>(artIdx), 60, 100,
+        akseq::play::fieldsFromRegister(res.optimizedBank->articulations[artIdx].adsr), -1, 127, 64);
+    return;
+  }
+  auto bankPtr = std::make_shared<const akseq::play::AkaoBank>(sourceBank);
+  playback_.playAuditionSampleFromBank(
+      bankPtr, flattened_, static_cast<int>(artIdx), 60, 100,
+      akseq::play::fieldsFromRegister(sourceBank.articulations[artIdx].adsr), -1, 127, 64);
+}
+
+bool MainWindow::maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
+                                        std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                        const std::string& target,
+                                        bool interactive,
+                                        bool forceDialog) {
+  if (hubScore.tracks.empty()) return false;
+  const akseq::hub::AdaptationAnalysis analysis =
+      akseq::hub::analyzeAdaptation(hubScore, bank.get(), target);
+  if (!forceDialog && !analysis.needsAnyAdaptation) return false;
+  if (!interactive && !forceDialog) {
+    if (!analysis.needsChordAdaptation) return false;
+    akseq::hub::AdaptationOptions opts = akseq::hub::recommendedAdaptationOptions(analysis);
+    opts.samples.enabled = false;
+    opts.samples.buildOptimizedBank = false;
+    const akseq::hub::AdaptationResult result =
+        akseq::hub::applyAdaptation(hubScore, bank.get(), target, opts);
+    hubScore = result.score;
+    lastAdaptationOptions_ = opts;
+    hasLastAdaptationOptions_ = true;
+    adaptationReport_ = result.report;
+    return true;
+  }
+  const akseq::hub::AdaptationOptions initialOpts =
+      hasLastAdaptationOptions_ ? lastAdaptationOptions_
+                                : akseq::hub::recommendedAdaptationOptions(analysis);
+  const akseq::play::AkaoBank* bankPtr = bank.get();
+  akseq::ui::AdaptationDialog dialog(theme_, hubScore, bankPtr, target, initialOpts, false, this);
+  dialog.setAuditionCallback(
+      [this, bankPtr, target](std::size_t artIdx,
+                              const akseq::hub::SampleOptimizationOptions& sampleOpts) {
+        if (bankPtr != nullptr) auditionAdaptedSample(*bankPtr, artIdx, target, sampleOpts);
+      });
+  if (dialog.exec() != QDialog::Accepted) return false;
+  const akseq::hub::AdaptationResult& result = dialog.result();
+  hubScore = result.score;
+  if (result.optimizedBank.has_value()) {
+    bank = std::make_shared<const akseq::play::AkaoBank>(*result.optimizedBank);
+  }
+  lastAdaptationOptions_ = dialog.options();
+  hasLastAdaptationOptions_ = true;
+  adaptationReport_ = result.report;
+  return true;
+}
+
+void MainWindow::openAdaptationDialog() {
+  if (!hasSong()) return;
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+    const akseq::driver::HubCarrierResult projected =
+        akseq::driver::projectToHub(seq_, playback_.bank(), driverId_, songPathString(songPath_));
+    if (projected.projected && !projected.score.tracks.empty()) {
+      sessionHubScore_ = projected.score;
+      sessionHubReport_ = projected.report;
+      sessionHubAttempted_ = true;
+    }
+  }
+  if (sessionHubScore_.tracks.empty()) {
+    statusBar()->showMessage(uiText("song.hub.refused"), 5000);
+    return;
+  }
+  captureOrRestoreUnarrangedBase();
+  akseq::hub::HubScore workingHub = sessionHubScore_;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
+                                                                   : playback_.sharedBank();
+  if (!maybeAdaptHubForTarget(workingHub, bank, currentDriverId_, true, true)) return;
+  sessionHubScore_ = std::move(workingHub);
+  sessionHubAttempted_ = true;
+  sessionHubDivergent_ = true;
+  akseq::hub::PsxRealizeOptions realizeOpts;
+  realizeOpts.sourceDriverId = driverId_;
+  realizeOpts.targetDriverId = currentDriverId_;
+  realizeOpts.bakeMultiSampleForTarget = false;
+  realizeOpts.splitPolyphonicTracks = false;
+  const akseq::hub::PsxRealizeResult realized =
+      akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+  if (realized.ok) {
+    seq_ = realized.sequence;
+  }
+  if (bank != nullptr) {
+    playback_.clearSdspMaterial();
+    auto hubIdsArePsx = [](const akseq::hub::HubScore& score) {
+      for (const auto& sample : score.samples) {
+        if (sample.id.rfind("psx:smp:", 0) != 0) return false;
+      }
+      return true;
+    };
+    if (hubIdsArePsx(sessionHubScore_)) {
+      playback_.setHubOverrideForNextLoad(sessionHubScore_);
+    }
+    std::string loadError;
+    playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError, bank,
+                   "adapted bank (" + currentDriverId_ + ")");
+    if (instruments_ != nullptr) applyInstrumentPaneModel();
+    applyMixer();
+    applyMuteSolo();
+  }
+  undo_.reset(seq_);
+  refreshFromModel();
+  refreshSongPanel();
 }
 
 std::size_t MainWindow::applyProgramTransposeToSequence(
@@ -30049,6 +30331,32 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     targetBankMappingSummary_ =
         "FAIL: the modal's answer mapped no row, so nothing would play through the target's samples";
     return false;
+  }
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+    const akseq::hub::AdaptationAnalysis preArrangeAnalysis =
+        akseq::hub::analyzeAdaptation(sessionHubScore_, playbackBank.get(), target);
+    const bool shouldAdapt =
+        suppressModals_ ? preArrangeAnalysis.needsChordAdaptation
+                        : preArrangeAnalysis.needsAnyAdaptation;
+    if (shouldAdapt) {
+      akseq::hub::HubScore adaptedHub = sessionHubScore_;
+      std::shared_ptr<const akseq::play::AkaoBank> arrangeBank = playbackBank;
+      if (maybeAdaptHubForTarget(adaptedHub, arrangeBank, target, !suppressModals_, false)) {
+        if (arrangeBank != nullptr && arrangeBank != playbackBank) {
+          playbackBank = std::make_shared<akseq::play::AkaoBank>(*arrangeBank);
+        }
+        akseq::hub::PsxRealizeOptions realizeOpts;
+        realizeOpts.sourceDriverId = source;
+        realizeOpts.targetDriverId = target;
+        realizeOpts.bakeMultiSampleForTarget = false;
+        realizeOpts.splitPolyphonicTracks = false;
+        const akseq::hub::PsxRealizeResult realized =
+            akseq::hub::realizePsxSequence(adaptedHub, realizeOpts);
+        if (realized.ok) {
+          seq_ = realized.sequence;
+        }
+      }
+    }
   }
   const std::size_t notesTransposed =
       applyProgramTransposeToSequence(seq_, transpose, playback_.playbackSequence());
@@ -30825,12 +31133,30 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
   // the other SNES drivers), the target's S-DSP echo, and the voice ceiling. Same two ids
   // `applyOutputTarget`/`onDriverChange` set, so a manual Convert and an automatic target cannot disagree
   // about what the session is playing.
-  // MULTI-SAMPLE BAKING ON DERIVED TARGET COPY ONLY (unarrangedBaseHubScore_ stays lossless and unmodified).
+  // MULTI-SAMPLE BAKING + TARGET ADAPTATION ON DERIVED TARGET COPY ONLY (unarrangedBaseHubScore_ stays lossless).
+  if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) {
+    const akseq::driver::HubCarrierResult projected =
+        akseq::driver::projectToHub(seq_, playbackBank.get(), source, songPathString(songPath_));
+    if (projected.projected && !projected.score.tracks.empty()) {
+      sessionHubScore_ = projected.score;
+      sessionHubAttempted_ = true;
+    }
+  }
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
-    akseq::hub::MultiSampleBakeResult msb =
-        akseq::hub::bakeMultiSampleInstrumentsForTarget(sessionHubScore_, target);
-    if (msb.applied) {
-      sessionHubScore_ = std::move(msb.score);
+    const akseq::hub::AdaptationAnalysis preAnalysis =
+        akseq::hub::analyzeAdaptation(sessionHubScore_, playbackBank.get(), target);
+    const bool adapted =
+        maybeAdaptHubForTarget(sessionHubScore_, playbackBank, target, !suppressModals_, false);
+    bool needsRealize = adapted;
+    if (!adapted && preAnalysis.needsMultisampleBake) {
+      akseq::hub::MultiSampleBakeResult msb =
+          akseq::hub::bakeMultiSampleInstrumentsForTarget(sessionHubScore_, target);
+      if (msb.applied) {
+        sessionHubScore_ = std::move(msb.score);
+        needsRealize = true;
+      }
+    }
+    if (needsRealize) {
       const auto& nativeMat = playback_.gcNativeMaterial();
       if (nativeMat != nullptr && !nativeMat->samples.empty()) {
         if (auto reBaked =
@@ -30839,7 +31165,7 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
           playbackBank =
               std::make_shared<const akseq::play::AkaoBank>(std::move(reBaked.value.bank));
         }
-      } else {
+      } else if (playbackBank != nullptr) {
         auto splitBank = std::make_shared<akseq::play::AkaoBank>(*playbackBank);
         for (const auto& track : sessionHubScore_.tracks) {
           for (const auto& pc : track.programs) {
@@ -30868,8 +31194,9 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason, bool preservePreA
       realizeOpts.targetDriverId = target;
       realizeOpts.bakeMultiSampleForTarget = false;
       realizeOpts.splitPolyphonicTracks =
-          (akseq::config::playbackProfileForDriver(target).engine ==
-           akseq::config::PlaybackEngine::PsxSpu);
+          adapted ? false
+                  : (akseq::config::playbackProfileForDriver(target).engine ==
+                     akseq::config::PlaybackEngine::PsxSpu);
       const akseq::hub::PsxRealizeResult realized =
           akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
       if (realized.ok) {
@@ -31646,6 +31973,110 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {  s
     }
   }
   out.push_back(ok ? "convert: PASS" : "convert: FAIL");
+  return out;
+}
+
+std::vector<std::string> MainWindow::adaptationSelfTest() {
+  std::vector<std::string> out;
+  const bool prevSuppress = suppressModals_;
+  suppressModals_ = true;
+  bool ok = true;
+
+  const auto countSeqNotes = [](const akseq::codec::akao::Sequence& seq) {
+    std::size_t total = 0;
+    for (const auto& t : seq.tracks) {
+      for (const auto& ev : t.events) {
+        if (ev.category == akseq::codec::akao::Category::Note) ++total;
+      }
+    }
+    return total;
+  };
+
+  // Case 1: Wii Shop Channel SEQ_4 -> FF7 (split chords, <=24 tracks, preserve all 1326 notes, live peak > 100)
+  const std::filesystem::path shopPath = std::filesystem::path("gc") / "wiishop";
+  std::error_code shopEc;
+  if (std::filesystem::exists(shopPath, shopEc)) {
+    QString err;
+    if (!openGcSource(shopPath, 4, &err)) {
+      out.push_back("adaptation wii->ff7: FAIL openGcSource: " + err.toStdString());
+      ok = false;
+    } else {
+      (void)setOutputDriverForCheck(QStringLiteral("ff7"));
+      const bool conv = convertLoadedSongToTarget("selftest-adaptation-wii");
+      const std::size_t noteCount = countSeqNotes(seq_);
+      const int peak = playback_.debugRenderLivePeak(22050);
+      const bool pass =
+          conv && seq_.tracks.size() <= 24u && noteCount == 1326u && peak > 100;
+      if (!pass) ok = false;
+      out.push_back(std::string("adaptation wii->ff7: ") + (pass ? "PASS" : "FAIL") +
+                    " conv=" + std::to_string(conv ? 1 : 0) +
+                    " tracks=" + std::to_string(seq_.tracks.size()) +
+                    " notes=" + std::to_string(noteCount) +
+                    " peak=" + std::to_string(peak));
+    }
+  } else {
+    out.push_back("adaptation wii->ff7: SKIP gc/wiishop fixture absent");
+  }
+
+  // Case 2: FF7PSF/101 The Prelude.minipsf -> FF6 (<=8 tracks, <=8 polyphony, <=56 KiB RAM, optimized bank, live peak > 100)
+  const std::filesystem::path preludePath = std::filesystem::path("FF7PSF") / "101 The Prelude.minipsf";
+  std::error_code preEc;
+  if (std::filesystem::exists(preludePath, preEc)) {
+    QString err;
+    if (!openSong(akseq::ui::pathText(preludePath), &err)) {
+      out.push_back("adaptation prelude->ff6: FAIL openSong: " + err.toStdString());
+      ok = false;
+    } else {
+      (void)setOutputDriverForCheck(QStringLiteral("ff6"));
+      std::shared_ptr<const akseq::play::AkaoBank> bank =
+          (loadedSourceBank_ != nullptr && !loadedSourceBank_->empty()) ? loadedSourceBank_
+                                                                       : playback_.sharedBank();
+      const akseq::hub::AdaptationAnalysis analysis =
+          akseq::hub::analyzeAdaptation(sessionHubScore_, bank.get(), "ff6");
+      akseq::hub::AdaptationOptions opts = akseq::hub::recommendedAdaptationOptions(analysis);
+      opts.samples.enabled = true;
+      opts.samples.stripUnusedSamples = true;
+      opts.samples.autoFitTargetRam = true;
+      opts.samples.buildOptimizedBank = true;
+      const akseq::hub::AdaptationResult res =
+          akseq::hub::applyAdaptation(sessionHubScore_, bank.get(), "ff6", opts);
+      akseq::hub::PsxRealizeOptions rOpts;
+      rOpts.sourceDriverId = driverId_;
+      rOpts.targetDriverId = "ff6";
+      rOpts.bakeMultiSampleForTarget = false;
+      rOpts.splitPolyphonicTracks = false;
+      const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(res.score, rOpts);
+      int peak = -1;
+      if (realized.ok && res.optimizedBank.has_value()) {
+        seq_ = realized.sequence;
+        sessionHubScore_ = res.score;
+        playback_.setPlaybackTarget("ff6", driverId_);
+        playback_.clearSdspMaterial();
+        playback_.setHubOverrideForNextLoad(sessionHubScore_);
+        auto optBankPtr = std::make_shared<const akseq::play::AkaoBank>(*res.optimizedBank);
+        std::string loadErr;
+        if (playback_.load(seq_, flattened_, 0.0, 0.0, &loadErr, optBankPtr, "selftest-adaptation-ff6")) {
+          peak = playback_.debugRenderLivePeak(22050);
+        }
+      }
+      const bool pass =
+          realized.ok && res.outputTrackCount <= 8 && res.outputPeakPolyphony <= 8 &&
+          res.estimatedTargetSampleBytes <= 56ull * 1024ull && res.optimizedBank.has_value() &&
+          peak > 100;
+      if (!pass) ok = false;
+      out.push_back(std::string("adaptation prelude->ff6: ") + (pass ? "PASS" : "FAIL") +
+                    " tracks=" + std::to_string(res.outputTrackCount) +
+                    " poly=" + std::to_string(res.outputPeakPolyphony) +
+                    " ramBytes=" + std::to_string(res.estimatedTargetSampleBytes) +
+                    " hasBank=" + std::to_string(res.optimizedBank.has_value() ? 1 : 0) +
+                    " peak=" + std::to_string(peak));
+    }
+  } else {
+    out.push_back("adaptation prelude->ff6: SKIP FF7PSF/101 fixture absent");
+  }
+
+  suppressModals_ = prevSuppress;
+  if (!ok) out.push_back("adaptation: FAIL");
   return out;
 }
 

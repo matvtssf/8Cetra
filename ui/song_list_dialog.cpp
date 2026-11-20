@@ -1462,7 +1462,8 @@ void SongListDialog::refreshDriverNote() {
   // hardware-voice vs software-channel wording, the measured virtual-voice count, and the version string that
   // already carries its own family name. The New Song dialog calls the same function — the two used to be
   // copies, and the 2026-11-12 `.hw`/`.sw` key split left the New Song copy calling a removed key.
-  driverNote_->setText(akseq::ui::driverPlayableNote(*d));
+  driverNote_->setText(akseq::ui::driverPlayableNote(*d) + QStringLiteral("\n") +
+                       akseq::ui::driverCapabilitySummary(id.toStdString()));
 
   if (!akseq::driver::isDriverUnlocked(id.toStdString())) {
     const std::string req = akseq::driver::driverRequirementDescription(id.toStdString());

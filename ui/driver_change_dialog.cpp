@@ -9,6 +9,7 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -22,7 +23,7 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
   theme_ = theme;
   setWindowTitle(QString::fromStdString(akseq::loc::tr("driver.dialog.title")));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
-  setMinimumWidth(380);
+  setMinimumWidth(460);
 
   auto* column = new QVBoxLayout(this);
   column->setContentsMargins(18, 16, 18, 18);
@@ -82,6 +83,16 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
 
   column->addLayout(form);
 
+  auto* capCard = new QFrame(this);
+  capCard->setObjectName(QStringLiteral("dialogCard"));
+  auto* capLayout = new QVBoxLayout(capCard);
+  capLayout->setContentsMargins(12, 8, 12, 8);
+  capabilityLabel_ = new QLabel(capCard);
+  capabilityLabel_->setObjectName(QStringLiteral("dialogNote"));
+  capabilityLabel_->setWordWrap(true);
+  capLayout->addWidget(capabilityLabel_);
+  column->addWidget(capCard);
+
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
   // QT'S OWN STANDARD-BUTTON TEXT IS ENGLISH HERE, because this build loads no qtbase_ja translator — the
   // Japanese run otherwise shows a translated dialog with an English "OK"/"Cancel" row. The catalog already
@@ -95,6 +106,9 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
 
   const auto updateLockStatus = [this]() {
     const std::string id = driverId();
+    if (capabilityLabel_ != nullptr) {
+      capabilityLabel_->setText(driverCapabilitySummary(id));
+    }
     const bool unlocked = akseq::driver::isDriverUnlocked(id);
     if (unlocked) {
       warningLabel_->setVisible(false);
@@ -105,6 +119,7 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
       warningLabel_->setVisible(true);
       if (okButton_) okButton_->setEnabled(false);
     }
+    if (isVisible()) adjustSize();
   };
   connect(driver_, &QComboBox::currentIndexChanged, this, [updateLockStatus](int) {
     updateLockStatus();

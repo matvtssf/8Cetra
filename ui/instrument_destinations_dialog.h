@@ -110,6 +110,7 @@ class InstrumentDestinationsDialog : public QDialog {
   QLabel* outputDriverValue_ = nullptr;
   QComboBox* target_ = nullptr;
   QTableWidget* table_ = nullptr;
+  QLabel* capabilities_ = nullptr;
   QLabel* application_ = nullptr;
 };
 

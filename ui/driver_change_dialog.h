@@ -27,6 +27,8 @@
 #include <string>
 
 class QComboBox;
+class QLabel;
+class QPushButton;
 
 namespace akseq::ui {
 
@@ -50,6 +52,7 @@ class DriverChangeDialog : public QDialog {
  private:
   Theme theme_;
   QComboBox* driver_ = nullptr;
+  QLabel* capabilityLabel_ = nullptr;
   QLabel* warningLabel_ = nullptr;
   QPushButton* okButton_ = nullptr;
 };

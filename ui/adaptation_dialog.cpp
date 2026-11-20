@@ -3,6 +3,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
+#include "driver_picker.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -391,6 +392,10 @@ void AdaptationDialog::buildUi() {
                                                      : locText("adaptation.samples.no"),
                              capCard));
   capForm->addRow(locText("adaptation.cap.ram"), new QLabel(ramCapText, capCard));
+  auto* notesCapLabel = new QLabel(driverCapabilitySummary(targetDriverId_), capCard);
+  notesCapLabel->setObjectName(QStringLiteral("dialogNote"));
+  notesCapLabel->setWordWrap(true);
+  capForm->addRow(locText("adaptation.cap.notes"), notesCapLabel);
   reportLayout->addWidget(capCard);
 
   reportLayout->addWidget(new QLabel(locText("adaptation.reportHeading"), reportPage));
@@ -489,7 +494,9 @@ void AdaptationDialog::populateSampleTable() {
       return item;
     };
     QString displayName = QString::fromStdString(smp.name);
-    if (smp.stereoPairCandidate) displayName += locText("adaptation.samples.stereoBadge");
+    if (smp.stereoPairCandidate) {
+      displayName += QLatin1Char(' ') + locText("adaptation.samples.stereoBadge");
+    }
 
     sampleTable_->setItem(row, 0, makeItem(displayName, Qt::AlignLeft | Qt::AlignVCenter));
     sampleTable_->setItem(

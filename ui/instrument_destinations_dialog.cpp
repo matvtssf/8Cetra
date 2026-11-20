@@ -162,6 +162,11 @@ InstrumentDestinationsDialog::InstrumentDestinationsDialog(const Theme& theme,
                          kTableRowHeight * akseq::config::kInstrumentEffectCount + 4);
   column->addWidget(table_);
 
+  capabilities_ = new QLabel(this);
+  capabilities_->setObjectName(QStringLiteral("dialogNote"));
+  capabilities_->setWordWrap(true);
+  column->addWidget(capabilities_);
+
   // THE APPLICATION SENTENCE says what THIS build would do with the values for the selected target; the
   // word behind it is one of three, and the sentence is resolved from the same word the summary prints.
   application_ = new QLabel(this);
@@ -315,6 +320,9 @@ void InstrumentDestinationsDialog::rebuildDestTable() {
     table_->setItem(i, 0, effectItem);
     table_->setItem(i, 1, storageItem);
     table_->setItem(i, 2, carrierItem);
+  }
+  if (capabilities_ != nullptr) {
+    capabilities_->setText(driverCapabilitySummary(targetDriverId().toStdString()));
   }
 }
 

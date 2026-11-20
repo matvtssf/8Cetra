@@ -24,6 +24,7 @@
 #include "akseq/codec/gc/gc_set.h"  // the GameCube set catalogue + open-route state (docs/194)
 #include "akseq/play/gc_engine.h"  // the GC DSP preview engine (docs/195)
 #include "akseq/play/hub_schedule.h"
+#include "akseq/hub/adaptation.h"
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
 #include "song_panel.h"
@@ -1363,6 +1364,7 @@ class MainWindow : public QMainWindow {
   // FF7's through the FF4 driver" and "the sequence plays back exactly as the sequencer" are measured, not
   // claimed. `outDir` must exist. Any line containing "FAIL" means the scenario is not fixed.
   [[nodiscard]] std::vector<std::string> convertSelfTest(const QString& outDir);
+  [[nodiscard]] std::vector<std::string> adaptationSelfTest();
   // APPLY "CONVERT ORIGINAL" FOR THE SESSION'S TARGET WITHOUT THE MODAL, for `--convert-original` (the
   // headless/MCP seam): runs the same `convertLoadedSongToTarget` the modal's accept branch runs, then reports
   // the converted bank, its bake and its export expectations. Returns true when the source bank is in force.
@@ -2082,6 +2084,7 @@ class MainWindow : public QMainWindow {
   QLabel* emptyHint_ = nullptr;
   // The New Song dialog, shared by the File menu and the Song panel's button so they cannot diverge.
   void openNewSongDialog();
+  void openAdaptationDialog();
   void openPreferencesDialog();
  public:
   // `--mcp-port N` PUSHES THE FLAG THROUGH THE SAME TWO MEMBERS THE PANE SETS, so there is one path to
@@ -2684,6 +2687,15 @@ class MainWindow : public QMainWindow {
   std::map<int, int> arrangeTransposeOverrideForCheck_;
   void clearUnarrangedBase() noexcept;
   void captureOrRestoreUnarrangedBase();
+  void auditionAdaptedSample(const akseq::play::AkaoBank& sourceBank, std::size_t artIdx,
+                             const std::string& target,
+                             const akseq::hub::SampleOptimizationOptions& sampleOpts);
+  bool maybeAdaptHubForTarget(akseq::hub::HubScore& hubScore,
+                              std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                              const std::string& target, bool interactive, bool forceDialog);
+  akseq::hub::AdaptationOptions lastAdaptationOptions_;
+  bool hasLastAdaptationOptions_ = false;
+  std::vector<std::string> adaptationReport_;
   static std::size_t applyProgramTransposeToSequence(akseq::codec::akao::Sequence& seq,
                                                      const std::map<int, int>& transpose,
                                                      const akseq::codec::akao::Sequence* bridgedSeq = nullptr);

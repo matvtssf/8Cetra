@@ -631,6 +631,10 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("no-update-check"),
       QStringLiteral("Do not run the automatic update check on this launch."));
   parser.addOption(opts.noUpdateCheckOption);
+  opts.adaptationTestOption = QCommandLineOption(
+      QStringLiteral("selftest-adaptation"),
+      QStringLiteral("Verify Wii Shop SEQ_4 -> ff7 and FF7PSF/101 -> ff6 target adaptation flows (chords, tracks, RAM, audio)."));
+  parser.addOption(opts.adaptationTestOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
 }
 
