@@ -33,6 +33,126 @@
 
 namespace {
 
+// A STANDARD MIDI FILE from a decoded JAI sequence. This exists so a Super Mario Galaxy cue can be HEARD before the
+// SMR.szs JAS2 bank reader lands: the notes, velocities, durations, tempo and program numbers are the sequence's own
+// (docs/194 §194.23); only the sound source is a GM approximation of the E3 program. Format 1, one MIDI track per
+// JAI track with notes, channel = track index modulo 16.
+void writeMidiFile(const std::string& path, const akseq::codec::gc::JaiSequence& sequence) {
+  const auto vlq = [](std::uint32_t value, std::vector<std::uint8_t>& out) {
+    std::uint8_t buffer[5] = {};
+    int count = 0;
+    buffer[count++] = static_cast<std::uint8_t>(value & 0x7F);
+    while ((value >>= 7) != 0) buffer[count++] = static_cast<std::uint8_t>((value & 0x7F) | 0x80);
+    for (int i = count - 1; i >= 0; --i) out.push_back(buffer[i]);
+  };
+  const auto be16 = [](std::uint16_t v, std::vector<std::uint8_t>& out) {
+    out.push_back(static_cast<std::uint8_t>(v >> 8));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  };
+  const auto be32 = [](std::uint32_t v, std::vector<std::uint8_t>& out) {
+    out.push_back(static_cast<std::uint8_t>(v >> 24));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  };
+  const std::uint16_t ppqn = sequence.timebase != 0 ? sequence.timebase : 120;
+  std::vector<const akseq::codec::gc::JaiSeqTrack*> withNotes;
+  for (const auto& track : sequence.tracks) {
+    if (!track.notes.empty()) withNotes.push_back(&track);
+  }
+  std::vector<std::uint8_t> file = {'M', 'T', 'h', 'd'};
+  be32(6, file);
+  be16(1, file);  // format 1
+  be16(static_cast<std::uint16_t>(withNotes.size() + 1), file);
+  be16(ppqn, file);
+  // Track 0: tempo.
+  std::vector<std::uint8_t> meta;
+  if (sequence.tempo != 0) {
+    const std::uint32_t micros = 60000000u / sequence.tempo;
+    vlq(0, meta);
+    meta.push_back(0xFF);
+    meta.push_back(0x51);
+    meta.push_back(0x03);
+    meta.push_back(static_cast<std::uint8_t>((micros >> 16) & 0xFF));
+    meta.push_back(static_cast<std::uint8_t>((micros >> 8) & 0xFF));
+    meta.push_back(static_cast<std::uint8_t>(micros & 0xFF));
+  }
+  vlq(0, meta);
+  meta.push_back(0xFF);
+  meta.push_back(0x2F);
+  meta.push_back(0x00);
+  file.insert(file.end(), {'M', 'T', 'r', 'k'});
+  be32(static_cast<std::uint32_t>(meta.size()), file);
+  file.insert(file.end(), meta.begin(), meta.end());
+  for (std::size_t index = 0; index < withNotes.size(); ++index) {
+    const auto& track = *withNotes[index];
+    const std::uint8_t channel = static_cast<std::uint8_t>(index % 16);
+    struct Event {
+      std::uint32_t tick = 0;
+      bool on = false;
+      std::uint8_t key = 0;
+      std::uint8_t velocity = 0;
+      std::uint8_t program = 0;
+      bool programChange = false;
+    };
+    std::vector<Event> events;
+    std::uint8_t lastProgram = 0xFF;
+    for (const auto& note : track.notes) {
+      if (note.program != lastProgram) {
+        Event pc;
+        pc.tick = note.startTick;
+        pc.programChange = true;
+        pc.program = static_cast<std::uint8_t>(note.program & 0x7F);
+        events.push_back(pc);
+        lastProgram = pc.program;
+      }
+      Event on;
+      on.tick = note.startTick;
+      on.on = true;
+      on.key = static_cast<std::uint8_t>(note.pitch & 0x7F);
+      on.velocity = static_cast<std::uint8_t>(note.velocity & 0x7F);
+      events.push_back(on);
+      Event off;
+      off.tick = note.startTick + std::max<std::uint32_t>(1, note.durationTicks);
+      off.key = on.key;
+      events.push_back(off);
+    }
+    std::stable_sort(events.begin(), events.end(), [](const Event& a, const Event& b) {
+      if (a.tick != b.tick) return a.tick < b.tick;
+      if (a.programChange != b.programChange) return a.programChange;
+      return a.on && !b.on;  // note offs before note ons at the same tick
+    });
+    std::vector<std::uint8_t> body;
+    std::uint32_t previous = 0;
+    for (const Event& event : events) {
+      vlq(event.tick - previous, body);
+      previous = event.tick;
+      if (event.programChange) {
+        body.push_back(static_cast<std::uint8_t>(0xC0 | channel));
+        body.push_back(event.program);
+      } else if (event.on) {
+        body.push_back(static_cast<std::uint8_t>(0x90 | channel));
+        body.push_back(event.key);
+        body.push_back(event.velocity);
+      } else {
+        body.push_back(static_cast<std::uint8_t>(0x80 | channel));
+        body.push_back(event.key);
+        body.push_back(0x00);
+      }
+    }
+    vlq(0, body);
+    body.push_back(0xFF);
+    body.push_back(0x2F);
+    body.push_back(0x00);
+    file.insert(file.end(), {'M', 'T', 'r', 'k'});
+    be32(static_cast<std::uint32_t>(body.size()), file);
+    file.insert(file.end(), body.begin(), body.end());
+  }
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+}
+
+
 void usage() {
   std::fprintf(stderr,
                "usage: gc_render --set <tree|gcset> --song <name-or-index> --seconds <n> --out <wav>\n"
@@ -103,6 +223,7 @@ int main(int argc, char** argv) {
   int jaiBankId = 0;
   std::string jaiSeqPath;
   akseq::codec::gc::JaiSeqDialect jaiDialect = akseq::codec::gc::JaiSeqDialect::V1;
+  std::string smgMidiDir;
   std::string jaiSongAaf;
   std::string jaiSongSeq;
   std::string jaiAwDir;
@@ -148,6 +269,8 @@ int main(int argc, char** argv) {
       jaiInfoPath = value();
     } else if (arg == "--jai-bank-id") {
       jaiBankId = std::atoi(value().c_str());
+    } else if (arg == "--smg-midi-dir") {
+      smgMidiDir = value();
     } else if (arg == "--v2") {
       jaiDialect = akseq::codec::gc::JaiSeqDialect::V2;
     } else if (arg == "--jai-seq") {
@@ -316,6 +439,33 @@ int main(int argc, char** argv) {
       }
     }
     return 0;
+  }
+  if (!smgMidiDir.empty()) {
+    std::size_t written = 0;
+    std::size_t failed = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(smgMidiDir, ec)) {
+      if (!entry.is_regular_file() || entry.path().extension() != ".bms") continue;
+      std::ifstream in(entry.path(), std::ios::binary);
+      if (!in) continue;
+      std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      auto parsed = akseq::codec::gc::parseJaiSequence(bytes, akseq::codec::gc::JaiSeqDialect::V2, 4000000);
+      if (!parsed.ok()) {
+        std::fprintf(stderr, "smg-midi: %s: %s\n", entry.path().string().c_str(), parsed.error.detail.c_str());
+        ++failed;
+        continue;
+      }
+      std::filesystem::path out = entry.path();
+      out.replace_extension(".mid");
+      writeMidiFile(out.string(), parsed.value);
+      std::size_t notes = 0;
+      for (const auto& track : parsed.value.tracks) notes += track.notes.size();
+      std::printf("%s: tempo %u, ppqn %u, %zu track(s), %zu note(s) -> %s\n", entry.path().filename().string().c_str(),
+                  parsed.value.tempo, parsed.value.timebase, parsed.value.tracks.size(), notes, out.string().c_str());
+      ++written;
+    }
+    std::printf("smg-midi: wrote %zu MIDI file(s), %zu failure(s)\n", written, failed);
+    return failed == 0 ? 0 : 1;
   }
   if (!jaiWaveAaf.empty()) {
     std::ifstream aafIn(jaiWaveAaf, std::ios::binary);
