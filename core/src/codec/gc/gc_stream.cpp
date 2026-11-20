@@ -71,7 +71,11 @@ bool looksLikeAfcStream(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < 0x20 + 2 * kAfcFrameBytes) return false;
   const std::uint16_t rate = readBe16(bytes, 0x08);
   if (rate < 8000 || rate > 48000) return false;
-  return (bytes.size() - 0x20) % kAfcFrameBytes == 0;
+  // THE BODY NEED NOT BE A WHOLE NUMBER OF FRAMES: Luigi's Mansion's TMansion.afc/TMOpen.afc carry the same
+  // interleaved L,R 9-byte frames as Sunshine's title.afc but pad the end by a few bytes (2 and 4 on the US disc),
+  // so a strict % 9 == 0 refused both streams of the disc's mansion music. A frame pair is what the decoder needs;
+  // the remainder is padding and is dropped by the floor division below.
+  return (bytes.size() - 0x20) / (2 * kAfcFrameBytes) >= 1;
 }
 
 Result<GcStream> decodeAfcStream(std::span<const std::uint8_t> bytes, std::size_t maxFrames) {
