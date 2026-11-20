@@ -10993,6 +10993,16 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
                   " program change(s) baked")
                : std::string()) +
           ")");
+      // THE TARGET'S OWN LIMITS SAY SO (2026-11-19): a GC source can need more monophonic lanes than the PS1
+      // addresses, and the realization counts what it could not carry. That line used to be missing, so the export
+      // looked lossless while the writer silently truncated tracks.
+      if (realized.notesDroppedForTrackLimit != 0) {
+        psfExportDetail_.push_back(
+            "export: " + std::to_string(realized.notesDroppedForTrackLimit) +
+            " note(s) could not fit the target's " + std::to_string(realized.sequence.tracks.size()) +
+            "-track realization and were dropped (counted, not silent)");
+      }
+      for (const std::string& line : realized.report) psfExportDetail_.push_back("export: " + line);
     } else {
       psfExportDetail_.push_back("export: the session hub could not be realized; the document model is used");
     }

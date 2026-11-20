@@ -43,6 +43,11 @@ struct PsxRealizeOptions {
   // FAIL (measured 2026-11-17 on the Wii Shop Channel's main theme: 26 realized tracks against a 12-track hub).
   // `tests/hub_planner.cpp` drives it with the flag on so the algorithm stays tested while it is not shipped.
   bool splitPolyphonicTracks = false;
+  // THE TARGET TRACK CEILING the split is held to. FF7 (V1_0) carries a 24-bit track mask and sounds one channel
+  // per track, so 24 is that format's real limit; the default is the model ceiling. When the source needs more
+  // monophonic lanes than this, the busiest lanes are kept and the rest are COUNTED in the report, never truncated
+  // silently by the writer.
+  std::size_t maxTracks = static_cast<std::size_t>(codec::akao::kMaxTracks);
 };
 
 struct PsxRealizeResult {
@@ -50,6 +55,9 @@ struct PsxRealizeResult {
   codec::akao::Sequence sequence;
   std::vector<std::size_t> realizedTrackToHubTrack;
   std::size_t notes = 0;
+  // Notes the target track ceiling could not hold (see PsxRealizeOptions::maxTracks). Never silent: the report names
+  // the count and the ceiling, and `notes + notesDroppedForTrackLimit` equals the hub's own note count.
+  std::size_t notesDroppedForTrackLimit = 0;
   std::size_t programChanges = 0;
   std::size_t multiSampleProgramsInserted = 0;
   std::size_t multiSampleInstrumentsSplit = 0;

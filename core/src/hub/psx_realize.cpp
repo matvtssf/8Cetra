@@ -117,6 +117,8 @@ struct PreparationReport {
   std::size_t splitTracks = 0;
   std::size_t addedTracks = 0;
   std::size_t droppedForTrackLimit = 0;
+  std::size_t trackBudget = 0;        // the target track ceiling the split was held to (0 = not binding)
+  std::size_t lanesOverBudget = 0;    // monophonic lanes the source needed beyond that ceiling
   std::vector<std::size_t> realizedTrackToHubTrack;
 };
 
@@ -182,11 +184,22 @@ HubScore rescaleToPpq(const HubScore& score, int targetPpq, PreparationReport* r
 // (channel, layer) with notes to its own model track" arrives at, and it keeps every note.
 constexpr std::size_t kMaxAkaoTracks = 63;  // the sequence header's track mask is 64 bits
 
-HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report) {
+HubScore splitPolyphonicTracks(const HubScore& score, std::size_t maxTracks, PreparationReport* report) {
   HubScore out = score;
   out.tracks.clear();
-  out.tracks.reserve(score.tracks.size());
   report->realizedTrackToHubTrack.clear();
+  // EVERY LANE FIRST, THEN THE BUDGET. An AKAO track is one voice (FF7's 24-bit mask sounds one channel per track),
+  // so a polyphonic source must be split into monophonic parts and the parts must fit the target's track count. The
+  // lanes are collected across ALL hub tracks before any is chosen: building them per hub track and stopping at the
+  // ceiling let a quiet later track lose everything while an earlier track's thin lane kept its place. Measured
+  // 2026-11-19 on Super Mario Sunshine's k_manma.com: 10 hub tracks split into 26 lanes against FF7's 24, and the
+  // writer then truncated the last two tracks - 38 notes gone with no report line. Now the busiest lanes are kept and
+  // what cannot fit is COUNTED and named.
+  struct Lane {
+    std::size_t hubTrack = 0;
+    std::vector<HubNote> notes;
+  };
+  std::vector<Lane> lanes;
   for (std::size_t hubTrackIdx = 0; hubTrackIdx < score.tracks.size(); ++hubTrackIdx) {
     const HubTrack& track = score.tracks[hubTrackIdx];
     std::vector<HubNote> sorted = track.notes;
@@ -212,35 +225,46 @@ HubScore splitPolyphonicTracks(const HubScore& score, PreparationReport* report)
       laneFreeAt[lane] = start + std::max<std::int32_t>(1, sorted[i].durationTicks);
       laneNotes[lane].push_back(i);
     }
-    if (laneNotes.size() <= 1) {
-      if (out.tracks.size() < kMaxAkaoTracks) {
-        out.tracks.push_back(track);
-        report->realizedTrackToHubTrack.push_back(hubTrackIdx);
-      } else {
-        report->droppedForTrackLimit += sorted.size();
-      }
-      continue;
+    if (laneNotes.size() > 1) ++report->splitTracks;
+    for (const std::vector<std::size_t>& indices : laneNotes) {
+      if (indices.empty()) continue;
+      Lane one;
+      one.hubTrack = hubTrackIdx;
+      one.notes.reserve(indices.size());
+      for (const std::size_t index : indices) one.notes.push_back(sorted[index]);
+      lanes.push_back(std::move(one));
     }
-    ++report->splitTracks;
-    for (std::size_t lane = 0; lane < laneNotes.size(); ++lane) {
-      if (out.tracks.size() >= kMaxAkaoTracks) {
-        // Past the ceiling the notes are COUNTED, never folded back onto a track that cannot hold them.
-        for (std::size_t rest = lane; rest < laneNotes.size(); ++rest) {
-          report->droppedForTrackLimit += laneNotes[rest].size();
-        }
-        break;
-      }
-      HubTrack split = track;  // programs/controls/envelopes are per-track state: every lane keeps them
-      split.notes.clear();
-      split.notes.reserve(laneNotes[lane].size());
-      for (std::size_t index : laneNotes[lane]) split.notes.push_back(sorted[index]);
+  }
+  const std::size_t budget = maxTracks == 0 ? lanes.size() : maxTracks;
+  std::vector<std::size_t> kept(lanes.size());
+  for (std::size_t i = 0; i < kept.size(); ++i) kept[i] = i;
+  if (lanes.size() > budget) {
+    // KEEP THE BUSIEST LANES, and emit them in their original order so the realized track numbering stays stable for
+    // the callers that read `realizedTrackToHubTrack`.
+    std::stable_sort(kept.begin(), kept.end(), [&lanes](std::size_t a, std::size_t b) {
+      return lanes[a].notes.size() > lanes[b].notes.size();
+    });
+    for (std::size_t i = budget; i < kept.size(); ++i) report->droppedForTrackLimit += lanes[kept[i]].notes.size();
+    kept.resize(budget);
+    std::sort(kept.begin(), kept.end());
+    report->trackBudget = budget;
+    report->lanesOverBudget = lanes.size() - budget;
+  }
+  for (const std::size_t index : kept) {
+    const Lane& lane = lanes[index];
+    if (lane.notes.size() == static_cast<std::size_t>(score.tracks[lane.hubTrack].notes.size())) {
+      out.tracks.push_back(score.tracks[lane.hubTrack]);  // the whole track fits one lane: keep its state as-is
+    } else {
+      HubTrack split = score.tracks[lane.hubTrack];  // programs/controls/envelopes are per-track state: every lane keeps them
+      split.notes = lane.notes;
       out.tracks.push_back(std::move(split));
-      report->realizedTrackToHubTrack.push_back(hubTrackIdx);
       ++report->addedTracks;
     }
+    report->realizedTrackToHubTrack.push_back(lane.hubTrack);
   }
   return out;
 }
+
 
 PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOptions& options) {
   PsxRealizeResult result;
@@ -268,8 +292,17 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
   // track count differs from the hub's ("REFUSED: the sequence has 26 track(s) but the hub score has 12"), and
   // that refusal turned a Wii Shop export into a hard FAIL. Until the lane map is threaded through those bakes
   // (the next increment), the split stays off and the exporter's chord repair keeps dropping same-tick notes.
-  if (options.splitPolyphonicTracks) prepared = splitPolyphonicTracks(prepared, &preparation);
+  if (options.splitPolyphonicTracks) prepared = splitPolyphonicTracks(prepared, options.maxTracks, &preparation);
   result.realizedTrackToHubTrack = std::move(preparation.realizedTrackToHubTrack);
+  result.notesDroppedForTrackLimit = preparation.droppedForTrackLimit;
+  if (preparation.droppedForTrackLimit != 0) {
+    result.report.push_back(
+        "psx realize: " + std::to_string(preparation.droppedForTrackLimit) +
+        " note(s) dropped: the source needs " +
+        std::to_string(preparation.lanesOverBudget + preparation.trackBudget) +
+        " monophonic lane(s) and the target addresses " + std::to_string(preparation.trackBudget) +
+        " (an AKAO track is one voice; the busiest lanes are kept)");
+  }
   const HubScore& score = prepared;
   Sequence& sequence = result.sequence;
   sequence.driver = codec::akao::SourceDriver::Akao;

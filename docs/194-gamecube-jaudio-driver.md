@@ -2291,3 +2291,53 @@ e.g. `t_select.com`'s track 6 slides).
 
 Named limits: the velocity *layer* rule is the first region per key (as the v2 path documents), and editing a GC
 song's effects is not offered (the display model is not the source).
+
+## 194.22 The GC driver as a conversion SOURCE: what works, and what the target's limits cost (2026-11-19)
+
+THE USER: "if it's got its own output driver, we just need to ensure that it does all the things the other output
+drivers do. IE: If I convert the song to PSX I should hopefully expect it to play properly."
+
+### What the GC driver already did [V]
+
+`GcOutput` (id `gc`, `AkaoVersion::JAudio`) is a real output driver with its own renderer (`play::GcDspEngine`, GC
+ADPCM4 sounded natively, a 320-voice pool, AX AUX sends), and its `canEncode()` refuses by name: writing a GCJ1 set is
+a separate increment. As a SOURCE it is complete for the exports the other drivers offer, measured on the disc's
+`k_manma.com` (10 tracks, 3174 notes) and `k_airport.com` (1294 notes):
+
+| export | result |
+|---|---|
+| Adapt/Convert to ff7 (PS1) | conversion applies; the source bank is baked (GC ADPCM4 -> resampled -> SPU ADPCM, hub ADSR fields carried, loops aligned to 28-sample blocks) |
+| PSF export | 122 records / 311,696 sample bytes spliced into the host image; the exported `.psf` loads and PLAYS through the PS1 SPU (screenshot: 24 tracks, live meters) |
+| MIDI + SF2 export | 14 presets, 3174 notes, 13 envelopes baked from the hub ADSR lanes, 1839 drum hits merged into one bank-128 kit, 5140 pitch-bend events, 951 slides baked, 46 native PCM samples |
+| Convert to ff6 (SNES) | `baked=yes`, 8 tracks / 2475 notes (the 8-channel budget), ADSR field commands KEPT, the 3 release-rate overrides named as dropped |
+
+### What was NOT feature-complete: the PS1 track budget [V]
+
+An AKAO track is monophonic and FF7 (V1_0) carries a 24-bit track mask with one channel per track
+(`codec::akao::kMaxTracks` = 24, `kMaxTrackBits` = 0xFFFFFF), so a polyphonic source must be split into monophonic
+lanes and the lanes must fit 24. `splitPolyphonicTracks` built lanes **per hub track** and stopped at a 63-track
+ceiling - but the shipped exporter then handed the sequence to the writer, which truncated to 24 tracks **silently**:
+measured on `k_manma.com`, 26 lanes against 24, 38 notes gone with no line in the export detail.
+
+Fixed in `hub::realizePsxSequence`:
+- `PsxRealizeOptions::maxTracks` (default 24) is the ceiling the split is held to;
+- lanes are collected across ALL hub tracks first, then the **busiest** lanes are kept and emitted in their original
+  order (so a quiet later track no longer loses everything to an earlier track's thin lane);
+- what cannot fit is counted (`PsxRealizeResult::notesDroppedForTrackLimit`) and NAMED:
+  `psx realize: N note(s) dropped: the source needs K monophonic lane(s) and the target addresses 24 ...`, and the
+  PSF export detail prints it. `notes + notesDroppedForTrackLimit` equals the hub's note count - the accounting closes.
+
+Measured after the change: `k_airport.com` 1294 -> 1294 notes on 20 tracks (nothing dropped); `k_manma.com` 3174 ->
+3167 notes on 24 tracks, 7 dropped (0.2 %), counted and reported. The writer additionally names attacks it cannot
+space (the AKAO delta table has no 1- or 2-tick wait): 19 attacks on each of two dense tracks - a format limit,
+reported per track.
+
+### The check [V]
+
+`tests/gc_codec.cpp` gains `checkSmsPsxConversion()`, fixture-gated on `AKSEQ_GC_SEQBANK_ISO`: for both songs it
+builds the JAI hub, bakes the GC -> PS1 bank, realizes the PS1 sequence and asserts that the bank carries
+articulations, that every hub note is **realized or counted**, that the realized sequence fits 24 tracks, that it
+states its programs, and that every realized note's program resolves in the baked bank (through the bank's own
+`articulationForProgram`, not the modulo rule). A conversion that loses a note silently, exceeds the track mask, or
+addresses a program the bank lacks fails it.
+

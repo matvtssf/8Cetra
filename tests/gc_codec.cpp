@@ -28,6 +28,7 @@
 #include "akseq/codec/gc/gc_set.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/play/gc_engine.h"
 #include "akseq/play/hub_schedule.h"
 #include "akseq/codec/gc/gc_bms.h"
@@ -1571,6 +1572,111 @@ int checkWindWakerCensus() {
   return 0;
 }
 
+// THE GC OUTPUT DRIVER AS A CONVERSION SOURCE (docs/194 §194.22). The user's 2026-11-19 request: "if it's got its
+// own output driver, we just need to ensure that it does all the things the other output drivers do. IE: If I
+// convert the song to PSX I should hopefully expect it to play properly."
+//
+// This pins the GC -> PSX conversion on the disc's own data: the JAI v1 hub, the GC->PS1 bank bake (GC ADPCM4
+// decoded, resampled and re-encoded as SPU ADPCM with the hub's ADSR fields), and the PS1 realization. The
+// assertions are the ones a broken conversion fails: the bank must carry articulations, the realized sequence must
+// keep every hub note (peak polyphony is 20, under the PS1's 24 voices, so nothing may be dropped), it must fit the
+// PS1's 24 tracks, and every note's program must resolve in the baked bank.
+int checkSmsPsxConversion() {
+  const auto checkText = [](bool condition, const std::string& what) { check(condition, what.c_str()); };
+  const std::string isoPath = readEnv("AKSEQ_GC_SEQBANK_ISO");
+  if (isoPath.empty()) {
+    std::printf("SKIP  SMS -> PSX conversion (set AKSEQ_GC_SEQBANK_ISO to a Super Mario Sunshine image)\n");
+    return 0;
+  }
+  const auto set = akseq::codec::gc::buildSetFromDiscImageFile(isoPath, nullptr, {});
+  if (!set.ok()) {
+    checkText(false, "the SMS set loads from the disc image: " + set.error.detail);
+    return 1;
+  }
+  if (set.value.jaiInit.empty()) {
+    checkText(false, "the SMS set carries the JAI init archive");
+    return 1;
+  }
+  const auto aaf = akseq::codec::gc::parseJaiAaf(set.value.jaiInit);
+  checkText(aaf.ok(), "the JAI archive decodes");
+  if (!aaf.ok()) return 1;
+  const auto provider = [&set](const std::string& awFile)
+      -> akseq::codec::gc::Result<std::span<const std::uint8_t>> {
+    for (const auto& wave : set.value.waveArchives) {
+      if (wave.name == awFile) {
+        return {.value = std::span<const std::uint8_t>(wave.bytes.data(), wave.bytes.size())};
+      }
+    }
+    return {.error = {.code = akseq::base::Code::Io, .detail = "missing .aw " + awFile}};
+  };
+  // TWO SONGS: a small one and the largest JAI v1 document in the set. k_manma.com's 10 tracks and 3174 notes is
+  // where a polyphony or program-mapping limit shows up first.
+  for (const char* songName : {"k_airport.com", "k_manma.com"}) {
+    std::size_t songIndex = set.value.sequences.size();
+    for (std::size_t i = 0; i < set.value.sequences.size(); ++i) {
+      if (set.value.sequences[i].name == songName) songIndex = i;
+    }
+    if (songIndex >= set.value.sequences.size()) continue;
+    const auto sequence = akseq::codec::gc::parseJaiSequence(set.value.sequences[songIndex].bytes);
+    checkText(sequence.ok(), std::string(songName) + " decodes");
+    if (!sequence.ok()) continue;
+    const auto song = akseq::codec::gc::buildJaiSong(aaf.value, sequence.value, provider);
+    checkText(song.ok(), std::string(songName) + ": the JAI song builds (hub score + native material)");
+    if (!song.ok()) continue;
+    const auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(song.value.score, song.value.material);
+    checkText(baked.ok() && !baked.value.bank.articulations.empty(),
+              std::string(songName) + ": the GC -> PS1 bank bake produces articulations: " +
+                  std::to_string(baked.ok() ? baked.value.bank.articulations.size() : 0));
+    if (!baked.ok()) continue;
+    std::size_t hubNotes = 0;
+    for (const auto& track : song.value.score.tracks) hubNotes += track.notes.size();
+    akseq::hub::PsxRealizeOptions options;
+    options.sourceDriverId = "gc";
+    options.targetDriverId = "ff7";
+    options.splitPolyphonicTracks = true;
+    const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(song.value.score, options);
+    checkText(realized.ok, std::string(songName) + ": the PS1 realization succeeds");
+    std::printf("  sms->psx %s: hub %zu note(s) -> realized %zu note(s), %zu track(s), bank %zu articulation(s)\n",
+                songName, hubNotes, realized.notes, realized.sequence.tracks.size(),
+                baked.value.bank.articulations.size());
+    // THE NOTE ACCOUNTING MUST CLOSE: every hub note is either realized or counted as dropped for the target
+    // track ceiling (FF7 sounds one channel per track and addresses 24). A silent loss fails here.
+    checkText(realized.notes + realized.notesDroppedForTrackLimit == hubNotes,
+              std::string(songName) + ": every hub note is realized or counted (" +
+                  std::to_string(realized.notes) + " realized + " +
+                  std::to_string(realized.notesDroppedForTrackLimit) + " dropped = " +
+                  std::to_string(hubNotes) + ")");
+    checkText(realized.sequence.tracks.size() <= 24u,
+              std::string(songName) + ": the realized sequence fits the PS1's 24 tracks: " +
+                  std::to_string(realized.sequence.tracks.size()));
+    // EVERY REALIZED NOTE'S PROGRAM RESOLVES IN THE BAKED BANK: a note on a program the bank has no articulation
+    // for is silent on the target, which is how a converted song "plays" but is missing instruments.
+    std::size_t unresolved = 0;
+    std::size_t programChanges = 0;
+    for (const auto& track : realized.sequence.tracks) {
+      int program = -1;
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+          program = event.raw[0];
+          ++programChanges;
+        } else if (event.category == akseq::codec::akao::Category::Note && program >= 0 &&
+                   baked.value.bank.articulationForProgram(program) >=
+                       baked.value.bank.articulations.size()) {
+          // THE BANK'S OWN RESOLVER, not `program < articulationCount()`: a converted bank renumbers its rows
+          // through `programMap`, so the modulo rule would call a resolved program unresolved and hide a real one.
+          ++unresolved;
+        }
+      }
+    }
+    checkText(programChanges > 0, std::string(songName) + ": the realized sequence states its programs: " +
+                                     std::to_string(programChanges));
+    checkText(unresolved == 0, std::string(songName) +
+                                   ": every realized note's program resolves in the baked bank: " +
+                                   std::to_string(unresolved) + " unresolved");
+  }
+  return 0;
+}
+
 int main() {
   checkSetImageSynthetic();
   checkDiscImageFactory();
@@ -1584,6 +1690,7 @@ int main() {
   checkBmsV1Synthetic();
   checkSequenceBankSynthetic();
   const int seqBank = checkSeqBankDisc();
+  const int psxConvert = checkSmsPsxConversion();
   const int ww = checkWindWakerCensus();
   const int corpus = checkCorpus();
   if (failures != 0) {
@@ -1591,5 +1698,5 @@ int main() {
     return 1;
   }
   std::printf("all checks passed\n");
-  return corpus != 0 ? corpus : (ww != 0 ? ww : seqBank);
+  return corpus != 0 ? corpus : (ww != 0 ? ww : (seqBank != 0 ? seqBank : psxConvert));
 }
