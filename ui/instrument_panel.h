@@ -235,7 +235,11 @@ class InstrumentPanel : public QWidget {
   [[nodiscard]] QString listHeading(int shown) const;
   void showInstrument(int program);
   void showSample(int id);
-  void commitFields();
+  // WHICH FIELD THE EDIT CAME FROM. A focus change emits `editingFinished` for the widget that lost focus,
+  // and the old handler wrote EVERY field back: clicking Source re-committed the Name box (stale from the
+  // previously selected row) onto the current instrument. Each field now commits only itself.
+  enum class FieldEdit { All, Name, Source, Patch, DrumNote };
+  void commitFields(FieldEdit field = FieldEdit::All);
   void updateSummary();
   // The kind switch, read and written as one thing: `kindFromWidgets` is the only reader and
   // `applyKindToWidgets` the only writer, so a click and a model load cannot leave the two disagreeing.

@@ -464,8 +464,8 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // The switch commits through the SAME path the text fields use, so a click and an Enter cannot leave the
   // model and the widgets describing different states — the failure this project has hit before, of one
   // control having two implementations.
-  connect(kindMelodic_, &QToolButton::clicked, this, &InstrumentPanel::commitFields);
-  connect(kindDrum_, &QToolButton::clicked, this, &InstrumentPanel::commitFields);
+  connect(kindMelodic_, &QToolButton::clicked, this, [this] { commitFields(); });
+  connect(kindDrum_, &QToolButton::clicked, this, [this] { commitFields(); });
 
   // ---- 2. THE KEYBOARD, ABOVE THE KEY MAP ---------------------------------------------------------
   //
@@ -634,14 +634,14 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
 
   // Every field commits on losing focus or on Enter. Committing per keystroke would fill the manifest's
   // dirty state with half-typed names and make "has the user changed anything" meaningless.
-  connect(name_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
-  connect(source_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
-  connect(gmPatch_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
-  connect(gmDrumNote_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
+  connect(name_, &QLineEdit::editingFinished, this, [this] { commitFields(FieldEdit::Name); });
+  connect(source_, &QLineEdit::editingFinished, this, [this] { commitFields(FieldEdit::Source); });
+  connect(gmPatch_, &QLineEdit::editingFinished, this, [this] { commitFields(FieldEdit::Patch); });
+  connect(gmDrumNote_, &QLineEdit::editingFinished, this, [this] { commitFields(FieldEdit::DrumNote); });
   // A CLICKED STEP BUTTON COMMITS AT ONCE TOO: the field's own arrow press changes the value, and the
   // model has to follow without waiting for a focus change.
-  gmPatch_->setChanged([this](int) { commitFields(); });
-  gmDrumNote_->setChanged([this](int) { commitFields(); });
+  gmPatch_->setChanged([this](int) { commitFields(FieldEdit::Patch); });
+  gmDrumNote_->setChanged([this](int) { commitFields(FieldEdit::DrumNote); });
 
   connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
     if (row < 0 || loading_) return;
@@ -1512,15 +1512,15 @@ QString InstrumentPanel::instrumentTip(const akseq::config::Instrument& instrume
   return tip;
 }
 
-void InstrumentPanel::commitFields() {
+void InstrumentPanel::commitFields(FieldEdit field) {
   if (loading_) return;
 
-  const std::string newName = name_->text().toStdString();
-  const std::string newSource = source_->text().toStdString();
-  const int newPatch = gmPatch_->value();
-  // 0 IS THE CONTROL'S "—" AND THE MODEL'S kDrumNoteAny, so it maps straight through; a melodic row
-  // commits -1 instead, because it has no kit piece and "unassigned" is the honest value for one.
-  const int newDrumNote = gmDrumNote_->value();
+  // THE VISIBLE SELECTION IS THE AUTHORITY. A queued row change can leave `instrumentRow_` one behind the
+  // list the user is looking at; committing to the stale row is how a Source click renamed its neighbour.
+  if (tab_ == 0 && list_ != nullptr && list_->currentRow() >= 0 &&
+      list_->currentRow() != instrumentRow_) {
+    instrumentRow_ = list_->currentRow();
+  }
 
   bool changed = false;
   if (tab_ == 0) {
@@ -1530,9 +1530,22 @@ void InstrumentPanel::commitFields() {
     // agree, which is the kind of coincidence that breaks the moment a program is missing.
     if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
     auto& instrument = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+    // ONLY THE FIELD THAT FINISHED EDITING IS READ FROM ITS WIDGET. The other fields stay at the model's
+    // values, so clicking Source cannot re-commit a stale Name (or a stale GM number) onto this row.
+    const bool fromAll = field == FieldEdit::All;
+    const std::string newName =
+        fromAll || field == FieldEdit::Name ? name_->text().toStdString() : instrument.name;
+    const std::string newSource =
+        fromAll || field == FieldEdit::Source ? source_->text().toStdString() : instrument.source;
+    const int newPatch =
+        fromAll || field == FieldEdit::Patch ? gmPatch_->value() : instrument.generalMidiPatch;
+    // 0 IS THE CONTROL'S "—" AND THE MODEL'S kDrumNoteAny, so it maps straight through; a melodic row
+    // commits -1 instead, because it has no kit piece and "unassigned" is the honest value for one.
+    const int newDrumNote =
+        fromAll || field == FieldEdit::DrumNote ? gmDrumNote_->value() : instrument.drumNote;
     // THE TYPE SWITCH COMMITS THROUGH HERE TOO, so a click on it and an Enter in a text field cannot leave
-    // the model and the widgets describing different states.
-    const auto newKind = kindFromWidgets();
+    // the model and the widgets describing different states. A per-field edit does not touch the kind.
+    const auto newKind = fromAll ? kindFromWidgets() : instrument.kind;
     const int drumNote = newKind == akseq::config::InstrumentKind::Drum
                              ? newDrumNote
                              : akseq::config::kDrumNoteUnassigned;
@@ -1558,7 +1571,7 @@ void InstrumentPanel::commitFields() {
     if (auto* item = list_->item(instrumentRow_)) {
       item->setText(QStringLiteral("%1  %2")
                         .arg(instrument.program, 3, 10, QLatin1Char('0'))
-                        .arg(name_->text()));
+                        .arg(QString::fromStdString(instrument.name)));
       item->setToolTip(instrumentTip(instrument));
     }
     if (kindChanged) {
@@ -1573,6 +1586,14 @@ void InstrumentPanel::commitFields() {
     // `sampleById`, which agreed with the id only while the two happened to be in the same order.
     auto* sample = model_.sampleById(currentSampleId_);
     if (sample == nullptr) return;
+    // Same rule as the instrument branch: only the field that finished editing is taken from its widget.
+    const bool fromAll = field == FieldEdit::All;
+    const std::string newName =
+        fromAll || field == FieldEdit::Name ? name_->text().toStdString() : sample->name;
+    const std::string newSource =
+        fromAll || field == FieldEdit::Source ? source_->text().toStdString() : sample->source;
+    const int newPatch =
+        fromAll || field == FieldEdit::Patch ? gmPatch_->value() : sample->generalMidiPatch;
     changed = sample->name != newName || sample->source != newSource ||
               sample->generalMidiPatch != newPatch;
     if (!changed) return;

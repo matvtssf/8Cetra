@@ -17,6 +17,18 @@ AquaMIDI**, with the detailed sheets maintained by Mudstep, Aged String and Sesh
 Square-Enix tab is maintained by Mudstep. This document and the JSON field values are the application
 of their work; the findings are theirs.
 
+## 218.0 AI-assisted prefill — read this first
+
+**Some of the Source values in these definitions were prefilled by an AI from the VGM Sound Sources
+workbook, and some of those prefills are wrong.** They were copied from the sheet as leads, not
+verified by listening, spectral analysis, or a hardware check. The sheet itself marks rows UNKNOWN and
+"Stuff to Find"; those were kept. The owner has since corrected the FF4 rows listed in §218.3a and the
+FF5 oboe in §218.3b, but the remaining prefills must be treated as **unconfirmed**.
+
+The correction policy is: keep the AI/sheet value visible, add the owner-confirmed value in front of it,
+and never silently replace a claim with another. The Driver Status list carries the same warning in
+brief so a user meets it before trusting a Source field.
+
 ---
 
 ## 218.1 What changed

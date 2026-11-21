@@ -38,8 +38,8 @@ ja: 動作します。JAS の波形参照は C-DF WaveID で引くようにな�
 ## AKAO PlayStation
 
 ### Final Fantasy 7 — ファイナルファンタジー VII
-en: near completion. Import, playback and export verified end to end, and exports load in the real FF7 player. Open: sequence-side reverb conversion and the deep audit round.
-ja: 完成に近づいています。取り込み・再生・書き出しを検証済みで、書き出しは実 FF7 プレイヤーで読み込み確認済み。残項目: シーケンス側リバーブ変換、詳細監査
+en: near completion. Import, playback and export verified end to end, and exports load in the real FF7 player. Open: sequence-side reverb conversion and the deep audit round. Source prefill: some instrument source attributions were AI-prefilled from the VGM Sound Sources workbook and are not verified - treat them as leads; owner-confirmed rows are marked user-confirmed.
+ja: 完成に近づいています。取り込み・再生・書き出しを検証済みで、書き出しは実 FF7 プレイヤーで読み込み確認済み。残項目: シーケンス側リバーブ変換、詳細監査 出典の一部は VGM Sound Sources から AI で仮入力した未検証の情報で、誤りを含みます。手がかりとして扱い、所有者が確認した行は user-confirmed と表示します。
 
 ### Final Fantasy 8 — ファイナルファンタジー VIII
 en: near completion. The retail corpus imports and plays with multisample instruments, and the MiniPSF writer round-trips. Open: the deep audit round.
@@ -52,16 +52,16 @@ ja: 完成に近づいています。1,696 曲の市販曲を取り込み・再�
 ## AKAO SNES
 
 ### Final Fantasy 4 SNES — ファイナルファンタジー IV SNES
-en: near completion. Pitch, volume and decay laws are measured against the cartridge (+14-cent pitch correction landed) and ROM-route SFX keep MVOL at unity. Open: per-row pitch, the Fight 2 loop swallowing the ending, SFX pitch bends, and Red Wings / Kingdom Baron unverified.
-ja: 完成に近づいています。ピッチ・音量・減衰の法則をカートリッジと照合（+14セント補正済み）し、ROM 効果音も MVOL unity を維持します。残項目: 行単位ピッチ、Fight 2 ループの終端問題、効果音のピッチベンド、Red Wings / Kingdom Baron 未検証
+en: near completion. Pitch, volume and decay laws are measured against the cartridge (+14-cent pitch correction landed) and ROM-route SFX keep MVOL at unity. Open: per-row pitch, the Fight 2 loop swallowing the ending, SFX pitch bends, and Red Wings / Kingdom Baron unverified. Source prefill: some instrument source attributions were AI-prefilled from the VGM Sound Sources workbook and are not verified - treat them as leads; owner-confirmed rows are marked user-confirmed.
+ja: 完成に近づいています。ピッチ・音量・減衰の法則をカートリッジと照合（+14セント補正済み）し、ROM 効果音も MVOL unity を維持します。残項目: 行単位ピッチ、Fight 2 ループの終端問題、効果音のピッチベンド、Red Wings / Kingdom Baron 未検証 出典の一部は VGM Sound Sources から AI で仮入力した未検証の情報で、誤りを含みます。手がかりとして扱い、所有者が確認した行は user-confirmed と表示します。
 
 ### Final Fantasy 5 / 6 SNES — ファイナルファンタジー V / VI SNES
-en: near completion. FF5's vibrato depth ramp, slide laws, MVOL dry-path scaling and FF6's loop-tone blips, tuning and noise cycles are all fixed against the cartridge. Open: FF6 tracks 5/6 loop tones, Devil's Lab noise acceptance, the doubled-take loop seam, and follow-loop UI wiring.
-ja: 完成に近づいています。FF5 のビブラート深さランプ・スライド則・MVOL ドライ経路則、FF6 のループ音ブリップ・チューニング・ノイズ周期を実機照合の上で修正済み。残項目: FF6 トラック 5/6 のループ音、Devil's Lab のノイズ判定、テイク 2 倍のループ継ぎ目、ループ追従 UI 配線
+en: near completion. FF5's vibrato depth ramp, slide laws, MVOL dry-path scaling and FF6's loop-tone blips, tuning and noise cycles are all fixed against the cartridge. Open: FF6 tracks 5/6 loop tones, Devil's Lab noise acceptance, the doubled-take loop seam, and follow-loop UI wiring. Source prefill: some instrument source attributions were AI-prefilled from the VGM Sound Sources workbook and are not verified - treat them as leads; owner-confirmed rows are marked user-confirmed.
+ja: 完成に近づいています。FF5 のビブラート深さランプ・スライド則・MVOL ドライ経路則、FF6 のループ音ブリップ・チューニング・ノイズ周期を実機照合の上で修正済み。残項目: FF6 トラック 5/6 のループ音、Devil's Lab のノイズ判定、テイク 2 倍のループ継ぎ目、ループ追従 UI 配線 出典の一部は VGM Sound Sources から AI で仮入力した未検証の情報で、誤りを含みます。手がかりとして扱い、所有者が確認した行は user-confirmed と表示します。
 
 ### Chrono Trigger SNES — クロノ・トリガー SNES
-en: near completion. Whole-corpus cartridge A/B leaves only 3 small residuals, and the PWM instrument, loop markers and real SFX captures (Ozzie Laugh/Scream) play through the cartridge's SFX route. Open: Fall of Zeal's bends, 102's ending decode, SFX extraction, and follow-loop UI wiring.
-ja: 完成に近づいています。全曲カートリッジ比較の残差は 3 件のみで、PWM 楽器・ループマーカー・実効果音（オズジーの笑い/悲鳴）もカートリッジの SFX 経路で再生します。残項目: Fall of Zeal のベンド、102 のエンディング解読、効果音抽出、ループ追従 UI 配線
+en: near completion. Whole-corpus cartridge A/B leaves only 3 small residuals, and the PWM instrument, loop markers and real SFX captures (Ozzie Laugh/Scream) play through the cartridge's SFX route. Open: Fall of Zeal's bends, 102's ending decode, SFX extraction, and follow-loop UI wiring. Source prefill: some instrument source attributions were AI-prefilled from the VGM Sound Sources workbook and are not verified - treat them as leads; owner-confirmed rows are marked user-confirmed.
+ja: 完成に近づいています。全曲カートリッジ比較の残差は 3 件のみで、PWM 楽器・ループマーカー・実効果音（オズジーの笑い/悲鳴）もカートリッジの SFX 経路で再生します。残項目: Fall of Zeal のベンド、102 のエンディング解読、効果音抽出、ループ追従 UI 配線 出典の一部は VGM Sound Sources から AI で仮入力した未検証の情報で、誤りを含みます。手がかりとして扱い、所有者が確認した行は user-confirmed と表示します。
 
 ### Radical Dreamers — ラジカルドリーマーズ
 en: working. Imports, plays and writes its own BSGAME-dialect .spc, with the 446-check profile gate green. Open: a whole-corpus cartridge A/B (only 24 snapshot fixtures exist).
