@@ -2457,7 +2457,8 @@ Isolated render of tracks 0+4 of `howl_tamashii_duo.bms` through the shipping pa
   `596.6 Hz (wave #600's measured f0) x 2^(19/12) x 0.218267 = 389.9 Hz`.
 
 The stone variant of the same song is unaffected: `howl_tamashii_stone.bms` plays the howl on bank 11 program 197
-(wave `Z2BgmWave_0.aw#89`, baseKey 83, pitch 1.0), so its 794 Hz howl does not move.
+(wave `Z2BgmWave_0.aw#89`, baseKey 83, pitch 1.0), so its howl does not move - rendered and measured after the fix,
+its dominant peak is 796.7 Hz (the law predicts 1000 Hz x 2^(-4/12) = 793.7 Hz).
 
 ### Why a window cannot be used at all [V]
 
@@ -2473,9 +2474,12 @@ noise. The code now applies `velocityPitch * instrumentPitch` bounded only by th
   `gc:51:Z2SeWave_0.aw#598` at ratio 3.775497 and its baseKey-127 region `#600` at 0.218267, and it asserts the two
   region samples differ. **Negative control:** with the old clamp restored the pin FAILs both ratio checks (exit 1);
   with the fix, `gc_codec` exits 0 on the full fixture set (`AKSEQ_GC_TP_ARC` + `AKSEQ_GC_TP_BAA` + shell fixtures).
-* Shipped path: `dist\8Cetra\8Cetra.exe --gc-set <disc> --song howl_tamashii_duo.bms --export-hub <json>` writes the
-  session hub; the howl region's `pitch_ratio` must read `0.218267`, and the isolated-render measurement above is the
-  audible consequence (see the packaging note at the end of this section).
+* Shipped path: `dist\8Cetra\8Cetra.exe --gc-set <TP disc image> --gc-song 102 --export-hub <json>` writes the
+  session hub; the howl region's `pitch_ratio` must read `0.218267`. Measured on the packaged binary: provenance
+  `howl_tamashii_duo.bms`, 7 tracks / 56 notes, `gc:51:program4` regions `keys 0..59 -> #598 3.775497` and
+  `keys 60..127 -> #600 0.218267` (the pre-fix binary wrote 1.0 for both).
+* Package: `dist/8Cetra-3802aa86-win64.zip`, SHA256 `C7599CED7166FF65639C6E25CBF79F2079D44F1747521C49985EDDB3D4CF8EE5`,
+  built by `tools/package_dist.ps1 -BuildDir build-ui` (which also ran the UI self-test and both `--ui-strings` locales).
 
 ### The next latent octave risk: transpose is a TRACK register [V]
 
