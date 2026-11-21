@@ -1,8 +1,9 @@
 # 8Cetra driver status
 
-This file is the **editable source of truth** for the list the app shows in **Help ▸ Driver Status**
-(the Song Info modal's "i" button). Edit it and restart 8Cetra — no rebuild is needed. The packaged app
-ships this same file beside `8Cetra.exe`; a development run reads it from this path.
+This file is the **editable source of truth** for the list the app shows in the **Driver Status**
+modal (the "i" button in the Open dialog and in the Song List modal's Target Driver pane). Edit it and
+restart 8Cetra — no rebuild is needed. The packaged app ships this same file beside `8Cetra.exe`; a
+development run reads it from this path.
 
 How to edit:
 
@@ -13,14 +14,26 @@ How to edit:
   other language is then used for both.
 * Keep one `en:`/`ja:` line per entry. Long sentences wrap fine in the app.
 
-Updated 2026-11-12: the Lufia (Neverland) family is new, the Zelda 64 entries carry the voice-length
-gate fix of docs/181, and every entry below is a short summary; the measurement detail lives in `docs/`.
+Updated 2026-11-21: the GameCube/Wii entries now cover the JAS/JAI/JAudio2 work (Luigi's Mansion, Super
+Mario Sunshine, Mega Man 9/Wii Shop, Twilight Princess); every other entry is the 2026-11-12 summary.
 
 ## Nintendo GameCube / Wii
 
-### GameCube JAudio (Zelda Collector's Edition, Wind Waker demo, Twilight Princess)
-en: playable through its OWN GameCube DSP output engine (2026-11-14): `GcDspRenderer` sounds the source's own ADPCM4 samples through a 64-voice software simulation, so the UI says playback "GC DSP" (declared "GC DSP") and the PS1 SPU is no longer the fallback. Open > Folder on an extracted GameCube tree (or File > a `.gcset`, ISO/GCM/RVZ disc image) and the set's own sequence documents are listed; per-track bank selection (a TP document picks bank 13 on some tracks and bank 11 on others) and the program timeline are carried, so each track sounds its own instrument. Collector's Edition shell: `zeldamain.bms` (4 tracks, 2,713 notes, 6 native samples; the sequenced song is the disc's dummy test BGM - its menu theme is streamed and not sequenced). Twilight Princess: 168 documents, song 0 has 1434 notes / 780 native samples (u16 drum wave ids and note-off lengths included). Named limits, printed by the engine: GC envelopes are unmeasured (hub ADSR lane/default), the AX reverb room table is unmeasured (plays dry), and GC SET EXPORT is a named refusal. Remaining open: tempo map/display loop markers, WW demo JAI v1 bank, and streamed BGM/stream playback.
-ja: 独自のゲームキューブ DSP 出力エンジンで再生できます（2026-11-14）: `GcDspRenderer` は入力の ADPCM4 サンプルをそのまま 64 ボイスのソフトウェアシミュレーションで鳴らし、UI は再生 "GC DSP"（宣言 "GC DSP"）と表示します。PS1 SPU フォールバックは不要になりました。展開済み GC ツリー（または `.gcset`、ISO/GCM/RVZ ディスクイメージ）を開くとセット内の文書が一覧表示されます。トラックごとのバンク選択（TP の文書はトラックによってバンク 13 と 11 を選ぶ）とプログラムタイムラインを保持するため、各トラックが自分の楽器で鳴ります。コレクターズエディション: `zeldamain.bms`（4 トラック、2,733 ノート、6 ネイティブサンプル。この曲はディスクのダミーテスト BGM で、メニューテーマはストリームです）。トワイライトプリンセス: 168 文書（曲 0 で 1434 ノート / 673 ネイティブサンプル）。制限（エンジンが報告）: GC エンベロープは未測定（ハブ ADSR または既定値）、AX リバーブは未測定のためドライ、GC SET 書き出しは未実装の明示的拒否。残項目: テンポマップ/表示ループマーカー、WW デモの JAI v1 バンク、ストリーム再生。
+### GameCube JAudio (Zelda Collector's Edition, Wind Waker, Twilight Princess)
+en: working. Imports and plays through its own GC DSP (AX) engine — a 320-voice pool, JAS envelopes and a fitted AX room stand-in — with per-track bank selection and the program timeline carried. Open: real AX room laws, streamed BGM, and GC SET export (a named refusal).
+ja: 動作します。独自の GC DSP (AX) エンジン（320 ボイスプール、JAS エンベロープ、調整済み AX ルーム代替）で再生し、トラックごとのバンク選択とプログラムタイムラインを保持します。残項目: 実機 AX ルーム法則、ストリーム BGM、GC SET 書き出し（明示的な拒否）。
+
+### Super Mario Sunshine (early JAI)
+en: working. ISO/GCM discs open, and the early JAI sample banks are keyed by the C-DF wave id and the AAF wave-bank id — the list-position lookup that loaded wrong waves is fixed. Open: the remaining envelope and stream edges.
+ja: 動作します。ISO/GCM ディスクを開け、初期 JAI のサンプルバンクは C-DF ウェーブ ID と AAF ウェーブバンク ID で引きます（リスト位置で誤った波形を読む不具合は修正済み）。残項目: 残るエンベロープとストリームの境界。
+
+### Wii JAudio2 (Mega Man 9, Wii Shop Channel)
+en: working. RSEQ + RBNK/RWAR/RWSD import, and the source bank bakes into the portable AkaoBank so a converted Wii song plays on the other engines. Open: stereo RWAR waves are refused, and the mod range/type/delay commands are unmeasured.
+ja: 動作します。RSEQ + RBNK/RWAR/RWSD を取り込み、元のバンクを移植可能な AkaoBank に焼き込むため、変換した Wii 曲を他のエンジンでも再生できます。残項目: ステレオ RWAR 波形は拒否、モジュレーションの範囲/種類/遅延は未測定。
+
+### Luigi's Mansion (JAS)
+en: working. The JAS wave lookup now keys on the C-DF WaveID (every WSYS entry differs from list position), and the early-walker fixes restore note-on voices, the 0x08 shift / 0x0C sign-extension and the tempo map. Open: a full-set listening audit.
+ja: 動作します。JAS の波形参照は C-DF WaveID で引くようになり（WSYS の全エントリがリスト位置と不一致）、初期ウォーカーの修正でノートオン時のボイス、0x08 シフト / 0x0C 符号拡張、テンポマップを復元しました。残項目: 全曲の聴き比べ監査。
 
 ## AKAO PlayStation
 

@@ -202,6 +202,7 @@
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGridLayout>
+#include <QLayout>
 #include <array>
 #include <QLabel>
 #include <QLineEdit>
@@ -15593,8 +15594,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "effect.markers.empty", "effect.markers.title", "effect.page.echoSettings", "effect.page.reverbSettings",
       "effect.rack.automation", "effect.switch.program", "open.category.file", "open.category.folder",
       "open.driver_status.heading", "rack.grid.bar", "rack.grid.eighth", "rack.grid.off", "rack.grid.quarter",
-      "rack.grid.sixteenth", "songlist.active", "songlist.tip.bytes", "songlist.unnamed", "undo.label.meterInsert",
-      "undo.label.tempoInsert",
+      "rack.grid.sixteenth", "songlist.active", "songlist.tip.bytes", "songlist.unnamed",
+      "songlist.output.info", "undo.label.meterInsert", "undo.label.tempoInsert",
       "open.driver_status.game.ff123", "open.driver_status.game.ff456", "open.driver_status.game.ctSnes", 
       "open.driver_status.game.ff7", "open.driver_status.game.ff8", "open.driver_status.game.ff9", 
       "open.driver_status.game.sd2", "open.driver_status.game.sd3", "open.driver_status.game.smrpg", 
@@ -15605,6 +15606,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "open.driver_status.sdEcho", "open.driver_status.smrpg", "open.driver_status.beta", 
       "open.driver_status.actraiser", "open.driver_status.ctpsx", "open.driver_status.ff34ds", 
       "open.driver_status.ctds", "open.driver_status.editable",
+      // THE GAMECUBE / WII ROWS (2026-11-21): the fallback pair a source build without driver-status.md
+      // still draws, refreshed with the JAS/JAI/JAudio2 work so the stale "beta" sentence cannot come back.
+      "open.driver_status.game.gc", "open.driver_status.gc",
       // THE EFFECT DISPLAY NAMES (docs/21 Part III follow-up): the automation lane labels, rack tabs and
       // Add Effect list were still reading the core's format identifiers (Volume/Pan/Reverb...). These are
       // the catalogue's words, checked in both languages like every other new surface.
@@ -19042,6 +19046,59 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
                   ": GAME \"" + label.toStdString() + "\" (catalogue source \"" +
                   catalog.sourceName + "\"), want GAME \"" + labelCase.title +
                   "\" - this cartridge's own internal header title");
+  }
+
+  // ---- 0c. THE TARGET-DRIVER "i" CARRIES THE CAPABILITIES (2026-11-21) ---------------------------
+  //
+  // The user asked for the block under the Music system driver dropdown to move into a tooltip on an "i"
+  // to its right, reusing the Open modal's "i". A tooltip cannot be photographed by --shot-dialog, so the
+  // check builds the shipped dialog and reads the button: the text must be multi-line, must change with
+  // the driver, must not leak an unsubstituted {hole}, and the button must sit right of the dropdown.
+  {
+    QWidget* built = dialogForCheck(QStringLiteral("songlist"));
+    auto* modal = qobject_cast<SongListDialog*>(built);
+    QPushButton* info = modal != nullptr
+                            ? modal->findChild<QPushButton*>(QStringLiteral("songListDriverInfo"))
+                            : nullptr;
+    QComboBox* combo = modal != nullptr
+                           ? modal->findChild<QComboBox*>(QStringLiteral("songListOutputDriverCombo"))
+                           : nullptr;
+    bool infoOk = built != nullptr && modal != nullptr && info != nullptr && combo != nullptr;
+    QString ff7Tip;
+    QString ff4Tip;
+    bool rightOfCombo = false;
+    if (infoOk) {
+      // THE ORDER IS MEASURED IN THE FIELD ROW, NOT IN PIXELS: this dialog is not shown here, and an
+      // unshown nested layout leaves both children at x=0 (which made a correct arrangement fail). The
+      // layout's index of the button after the combo is the fact "the i is to the right of the dropdown"
+      // is made of; the screenshot of the shown dialog is what proves the pixels.
+      const auto readTip = [combo, modal](const QString& driverId, QString* out) {
+        const int index = combo->findData(driverId);
+        if (index < 0) return false;
+        combo->setCurrentIndex(index);
+        *out = modal->driverInfoToolTipForCheck();
+        return !out->isEmpty();
+      };
+      infoOk = readTip(QStringLiteral("ff7"), &ff7Tip) && readTip(QStringLiteral("ff4"), &ff4Tip);
+      QWidget* infoParent = info->parentWidget();
+      QWidget* comboParent = combo->parentWidget();
+      rightOfCombo = infoParent != nullptr && infoParent == comboParent &&
+                     infoParent->layout() != nullptr &&
+                     infoParent->layout()->indexOf(info) > infoParent->layout()->indexOf(combo);
+      infoOk = infoOk && ff7Tip.contains(QLatin1Char('\n')) && ff7Tip != ff4Tip &&
+               !ff7Tip.contains(QLatin1Char('{')) && !ff4Tip.contains(QLatin1Char('{')) &&
+               rightOfCombo;
+      const int lines = ff7Tip.isEmpty() ? 0 : ff7Tip.count(QLatin1Char('\n')) + 1;
+      out.push_back("song list target info: " + std::string(infoOk ? "PASS" : "FAIL") +
+                    ": i button tooltip " + std::to_string(lines) + " line(s), ff7 vs ff4 " +
+                    (ff7Tip != ff4Tip ? "changes" : "SAME") + ", " +
+                    (rightOfCombo ? "i follows the dropdown in the field row"
+                                  : "i does NOT follow the dropdown"));
+    } else {
+      out.push_back(
+          "song list target info: FAIL: no songListDriverInfo button / combo in the shipped dialog");
+    }
+    delete built;
   }
 
   for (const SongTabsCase& testCase : cases) {

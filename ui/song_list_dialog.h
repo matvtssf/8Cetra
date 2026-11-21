@@ -101,6 +101,11 @@ class SongListDialog : public QDialog {
   // disc's volume label) beats the driver registry's fallback; a check opens several sources in one session
   // and asserts each names ITSELF, which is how a stale "FINAL FANTASY 4" was found (2026-11-16).
   [[nodiscard]] QString gameLabelForCheck() const;
+  // THE TARGET-DRIVER "i" BUTTON'S TOOLTIP, for a headless check. A tooltip cannot be photographed by
+  // `--shot-dialog`, so the check builds the real dialog and reads the button's own text: the capability
+  // block that used to sit under the dropdown now lives here. Empty when the dialog has no button.
+  [[nodiscard]] QString driverInfoToolTipForCheck() const;
+
   // WHICH TAB IS ACTIVE, and the accepted row as the catalogue row it is - `kind` plus `sourceIndex`,
   // the family's own handle. Nullptr when no catalogue is set or the selection is out of range.
   [[nodiscard]] akseq::collection::SongKind activeKind() const noexcept { return activeKind_; }
@@ -154,7 +159,7 @@ class SongListDialog : public QDialog {
   // ff9 output, anything without a writer of its own -> the lowest target (ff7). The suggestion only moves
   // the combo while the user has not chosen a target by hand, so an explicit choice is never overwritten.
   void suggestOutputDriver(const std::string& driverId);
-  void refreshDriverNote();
+  void refreshDriverInfo();
   [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
   void setRowVisible(Field field, bool visible);
   void onRowChanged(int row);
@@ -186,7 +191,9 @@ class SongListDialog : public QDialog {
   // TRUE once the user has picked a target in the combo. The per-song suggestion then stops moving it, so
   // an override chosen before opening (e.g. an FF8 song into the FF9 writer) survives the row change.
   bool outputDriverUserChosen_ = false;
-  QLabel* driverNote_ = nullptr;
+  // The "i" to the right of the output-driver combo. Its tooltip is the capability block that used to be
+  // the label under the combo; its click opens the same Driver Status modal the Open modal's "i" opens.
+  class QPushButton* driverInfo_ = nullptr;
   QLabel* cacheBadge_ = nullptr;
   class QPushButton* clearCacheBtn_ = nullptr;
   void refreshCacheStatus();

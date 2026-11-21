@@ -514,6 +514,10 @@ QString SongListDialog::gameLabelForCheck() const {
   return row.value == nullptr ? QString() : row.value->text();
 }
 
+QString SongListDialog::driverInfoToolTipForCheck() const {
+  return driverInfo_ == nullptr ? QString() : driverInfo_->toolTip();
+}
+
 void SongListDialog::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
     windowHandle()->startSystemMove();
@@ -1424,21 +1428,42 @@ void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
   const int defaultIndex = outputDriverCombo_->findData(
       QString::fromStdString(std::string(akseq::config::kDefaultDriverId)), Qt::UserRole);
   outputDriverCombo_->setCurrentIndex(defaultIndex >= 0 ? defaultIndex : 0);
-  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), outputDriverCombo_);
+  // THE "i" TO THE RIGHT OF THE DROPDOWN, using the Open modal's design: a text `i` in the same 24x24
+  // square as that modal's close button, styled by `songListDriverInfo` (theme.cpp carries it in the
+  // `modalCloseButton` rule, so the two surfaces cannot drift apart).
+  //
+  // THE CAPABILITY BLOCK MOVED INTO ITS TOOLTIP, at the user's request, 2026-11-21: "all the information
+  // under it (that shows the driver's capabilities) shows up in a tooltip popup when someone hovers over
+  // the 'i'". Hovering reads the selected driver's playable note and the same three capability lines the
+  // label used to show; clicking opens the Driver Status modal, exactly as the Open modal's "i" does, so
+  // that modal now has a second visible route instead of being reachable only from the Open dialog.
+  auto* driverField = new QWidget(this);
+  auto* driverFieldRow = new QHBoxLayout(driverField);
+  driverFieldRow->setContentsMargins(0, 0, 0, 0);
+  driverFieldRow->setSpacing(6);
+  driverFieldRow->addWidget(outputDriverCombo_, 1);
+  driverInfo_ = new QPushButton(QStringLiteral("i"), driverField);
+  driverInfo_->setObjectName(QStringLiteral("songListDriverInfo"));
+  driverInfo_->setFixedSize(24, 24);
+  driverInfo_->setCursor(Qt::PointingHandCursor);
+  driverInfo_->setAccessibleName(QString::fromStdString(akseq::loc::tr("songlist.output.info")));
+  // THE SAME MODAL THE OPEN MODAL'S "i" OPENS. It is shown without a click target of its own here because
+  // the hover tooltip already carries the selected driver's answer; the click is for the whole list.
+  connect(driverInfo_, &QPushButton::clicked, this, [this]() {
+    DriverStatusDialog dlg(theme_, this);
+    dlg.exec();
+  });
+  driverFieldRow->addWidget(driverInfo_, 0, Qt::AlignVCenter);
+  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), driverField);
   column->addLayout(form);
 
-  driverNote_ = new QLabel(this);
-  driverNote_->setObjectName(QStringLiteral("songListCaption"));
-  driverNote_->setWordWrap(true);
-  column->addWidget(driverNote_);
-
-  connect(outputDriverCombo_, &QComboBox::currentIndexChanged, this, [this](int) { refreshDriverNote(); });
+  connect(outputDriverCombo_, &QComboBox::currentIndexChanged, this, [this](int) { refreshDriverInfo(); });
   // `activated` IS THE USER, `currentIndexChanged` IS NOT: the per-song suggestion below calls
   // `setCurrentIndex`, so marking the choice there would make the first row look like a manual override
   // and freeze the target for every later row.
   connect(outputDriverCombo_, QOverload<int>::of(&QComboBox::activated), this,
           [this](int) { outputDriverUserChosen_ = true; });
-  refreshDriverNote();
+  refreshDriverInfo();
 }
 
 void SongListDialog::suggestOutputDriver(const std::string& driverId) {
@@ -1447,30 +1472,36 @@ void SongListDialog::suggestOutputDriver(const std::string& driverId) {
       outputDriverCombo_->findData(QString::fromStdString(driverId), Qt::UserRole);
   if (wanted < 0 || wanted == outputDriverCombo_->currentIndex()) return;
   outputDriverCombo_->setCurrentIndex(wanted);
-  refreshDriverNote();
+  refreshDriverInfo();
 }
 
-void SongListDialog::refreshDriverNote() {
-  if (driverNote_ == nullptr || outputDriverCombo_ == nullptr) return;
+void SongListDialog::refreshDriverInfo() {
+  if (driverInfo_ == nullptr || outputDriverCombo_ == nullptr) return;
   const QString id = outputDriverCombo_->currentData(Qt::UserRole).toString();
   const auto* d = akseq::config::driverById(id.toStdString());
   if (d == nullptr) {
-    driverNote_->setText(QString());
+    driverInfo_->setToolTip(QString());
     return;
   }
   // THE NOTE IS COMPOSED IN ONE PLACE (ui/driver_picker.h `driverPlayableNote`): playable/roadmap, the
   // hardware-voice vs software-channel wording, the measured virtual-voice count, and the version string that
   // already carries its own family name. The New Song dialog calls the same function — the two used to be
   // copies, and the 2026-11-12 `.hw`/`.sw` key split left the New Song copy calling a removed key.
-  driverNote_->setText(akseq::ui::driverPlayableNote(*d) + QStringLiteral("\n") +
-                       akseq::ui::driverCapabilitySummary(id.toStdString()));
+  //
+  // IT IS THE TOOLTIP NOW, not a label under the combo: the user asked for the capability block to move
+  // behind the "i" so the Target Driver pane holds one row of controls instead of a paragraph. The
+  // `[Locked]` sentence stays in the same text rather than being appended to the combo's item label, whose
+  // plain form the `--selftest-ui` driver-picker check pins.
+  QString tip = akseq::ui::driverPlayableNote(*d) + QStringLiteral("\n") +
+                akseq::ui::driverCapabilitySummary(id.toStdString());
 
   if (!akseq::driver::isDriverUnlocked(id.toStdString())) {
     const std::string req = akseq::driver::driverRequirementDescription(id.toStdString());
     if (!req.empty()) {
-      driverNote_->setText(driverNote_->text() + QStringLiteral("\n[Locked] ") + QString::fromStdString(req));
+      tip += QStringLiteral("\n[Locked] ") + QString::fromStdString(req);
     }
   }
+  driverInfo_->setToolTip(tip);
 }
 
 std::string SongListDialog::selectedOutputDriverId() const {

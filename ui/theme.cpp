@@ -464,8 +464,8 @@ QString Theme::dialogStyleSheet() const {
              " padding: 2px 7px; font-weight: bold; font-size: " AKSEQ_QSS_PX_10 "; color: @accent; }"
              "QLabel#openCardArrow { font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: @textDim; }"
              "QFrame#openCard:hover QLabel#openCardArrow { color: @accentHover; }"
-             "QPushButton#modalCloseButton { background: transparent; border: none; color: @textDim; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 4px; }"
-             "QPushButton#modalCloseButton:hover { background: @controlHover; color: #ffffff; }"
+             "QPushButton#modalCloseButton, QPushButton#songListDriverInfo { background: transparent; border: none; color: @textDim; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 4px; }"
+             "QPushButton#modalCloseButton:hover, QPushButton#songListDriverInfo:hover { background: @controlHover; color: #ffffff; }"
 
              // ---- popups ----
              // The effect rack's tab context menu is built with this same sheet, and a QMenu is a QWidget:
