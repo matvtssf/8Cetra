@@ -412,6 +412,14 @@ unpushed in the working tree. So:
 - Say in your final report what you committed for other agents and what you deliberately left dirty, so the user
   and the next round can see the tree's state without reading `git status`.
 
+### 11i. Commit credit for the agent
+
+Every commit an agent makes carries a `Co-authored-by: <Agent> <email>` trailer naming the agent that did the
+work, using the identity listed in `CONTRIBUTORS.md`. The human owner stays the commit's author; the trailer is
+the agent's durable credit and is what a GitHub account can later be linked to (see `CONTRIBUTORS.md` for why an
+unlinked email does not appear in the contributor graph). One trailer, the agent that did the work — not a list
+of every agent that has ever touched the tree.
+
 ## 12. NEVER DELETE USER DATA — no exceptions, no "cleanup"
 
 **The user's instruction, 2026-10-27:** *"it is deeply concerning to me that you delete anything on here without

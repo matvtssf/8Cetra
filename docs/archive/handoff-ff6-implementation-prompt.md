@@ -18,9 +18,9 @@ The completed research is in the tree — **read these three first, before writi
 
 | document | why |
 |---|---|
-| [docs/49-ff6-snes-akao-reference.md](docs/49-ff6-snes-akao-reference.md) | The verified FF6 driver reference: ROM/ARAM mapping, song table, command set, tables, slur/echo/envelope mechanics |
-| [docs/50-ff6-effects-specification.md](docs/50-ff6-effects-specification.md) | Every effect with its arithmetic and units, the echo templates, the per-song census, and the conversion rules |
-| [docs/44-ff5-snes-akao-reference.md](docs/44-ff5-snes-akao-reference.md) | The V3 reference — FF6 is the version *after* this, so the FF5 code path is the closest model to copy |
+| [docs/49-ff6-snes-akao-reference.md](../49-ff6-snes-akao-reference.md) | The verified FF6 driver reference: ROM/ARAM mapping, song table, command set, tables, slur/echo/envelope mechanics |
+| [docs/50-ff6-effects-specification.md](../50-ff6-effects-specification.md) | Every effect with its arithmetic and units, the echo templates, the per-song census, and the conversion rules |
+| [docs/44-ff5-snes-akao-reference.md](../44-ff5-snes-akao-reference.md) | The V3 reference — FF6 is the version *after* this, so the FF5 code path is the closest model to copy |
 
 Evidence from the research round is under `scratch/ff6/` (six reports: layout, VGMTrans semantics, driver
 disassembly, Mesen measurements, song census, adversarial verification). `scratch/ff6/lead/handlers_final.txt`
@@ -235,7 +235,7 @@ in this project has: a loop *selected by game state*.
 
 | oracle | lives | use it for |
 |---|---|---|
-| **Mesen 2 MCP** | headless, via `tools/mesen_launch.ps1` | the S-DSP and ARAM ground truth. Rules in [docs/48-snes-oracle-trace.md](docs/48-snes-oracle-trace.md): `memory_type 23` = the 128-byte DSP register file, `memory_type 21` = ARAM (decimal addresses only), **one socket**, **never call `load_rom`**, discard the first ~1000 frames. **New from this round:** `step_frame` exists (`pause`/`resume` do not); the memory-read path can die with `{"ok":false,"error":"debugger not available"}` and never recover — a client that reads only `.get("result")` turns that into a silent "0 bytes"; and a trace can contain a **frame-counter seam**, so never read across one. `scratch/ff6/D/verify_report.py` re-derives the round's live numbers in one command — reuse it. |
+| **Mesen 2 MCP** | headless, via `tools/mesen_launch.ps1` | the S-DSP and ARAM ground truth. Rules in [docs/48-snes-oracle-trace.md](../48-snes-oracle-trace.md): `memory_type 23` = the 128-byte DSP register file, `memory_type 21` = ARAM (decimal addresses only), **one socket**, **never call `load_rom`**, discard the first ~1000 frames. **New from this round:** `step_frame` exists (`pause`/`resume` do not); the memory-read path can die with `{"ok":false,"error":"debugger not available"}` and never recover — a client that reads only `.get("result")` turns that into a silent "0 bytes"; and a trace can contain a **frame-counter seam**, so never read across one. `scratch/ff6/D/verify_report.py` re-derives the round's live numbers in one command — reuse it. |
 | **PSF SPU MCP** | `C:\AI_Tools\PSF-SPU-Player-v1.62-win32\`, driven by `tools/psf_trace.ps1` | the **FF7 target** side: verify a converted file is still recognised as AKAO (`akaoDetected=1`) and that voices actually sound. Ordered recipe: docs/20 §20.9. |
 | **8Cetra's own MCP** | `akseq-mcp`, `POST /mcp` loopback (docs/47) | the app's own state: what it decoded, what it plays, what the UI shows. Read docs/47 §5 before diagnosing a reported defect. |
 

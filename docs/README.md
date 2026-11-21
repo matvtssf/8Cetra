@@ -45,6 +45,8 @@ same change that creates it — an index that lags is worse than no index, becau
 - **[archive/](archive/)** — historical round logs, plans and resumes, plus the Phase 0 dossier,
   decision log and verification log that used to live in this file
   ([archive/README-pre-taxonomy-2026-11-07.md](archive/README-pre-taxonomy-2026-11-07.md)).
+  Two retired hand-off briefs live here too: [CT playback/output](archive/handoff-ct-playback-and-output-prompt.md)
+  and [FF6 implementation](archive/handoff-ff6-implementation-prompt.md).
   Evidence of what was tried — never current state.
 - **[../AGENTS.md](../AGENTS.md)** — workspace rules: how to verify, commit, search, what not to do.
 

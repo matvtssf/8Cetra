@@ -25,19 +25,17 @@ CMakeUserPresets.json
 
 # User-supplied copyrighted fixtures — NEVER committed (dossier D9).
 #
-# ⚠ THESE ARE FILE RULES, NOT DIRECTORY RULES, AND THAT IS DELIBERATE. `FF7PSF/` and `FF123NES/`
-# were ignored as WHOLE DIRECTORIES until this change, which is broader than the policy it was
-# implementing: the user's instruction is "ff7 should not be gitignored, only the PSF files and CD
-# image should be". The directories also hold THIS PROJECT'S OWN DATA — FF7PSF/instruments.json and
-# FF7PSF/names.json are hand-maintained instrument names and GM numbers, the same kind of file as
-# FF4SNES/instruments.json, which has always been tracked. Ignoring the directory also contradicted
-# the ignore list itself, whose own comment says the repository "ships a hash manifest instead".
+# These file rules and the whole-directory rules further down both apply. Until docs/117 moved the
+# project-owned catalogues (FF7PSF/instruments.json, FF4SNES/names.json, FF5SNES/sample_library.json,
+# ...) into library/banks/, those folders also held data this project maintains, so they could not be
+# ignored as directories. That migration is complete: nothing tracked lives in a game-data folder now,
+# and the directory rules below are what keep a future `git add` out of them. The file rules stay for a
+# fixture set kept outside those folders.
 #
 # THE DANGER THIS ORDER AVOIDS, stated because it nearly happened: the FF7 disc image is a 710 MB
-# `.bin`, and NOTHING ELSE IN THIS FILE IGNORED `.bin`. The directory rule was the only thing standing
+# `.bin`, and NOTHING ELSE IN THIS FILE IGNORED `.bin`. A directory rule was the only thing standing
 # between `git add -A` and a 710 MB permanent blob. The disc-image rules below therefore come BEFORE
-# the directory rules are removed, and `*.nes` was a second such gap (three NES ROMs, unignored for
-# the same reason).
+# the directory rules, and `*.nes` was a second such gap (three NES ROMs, unignored for the same reason).
 #
 # Audio fixtures: the PSF set, its .psflib sample bank, rendered audio, the NSF rips, SNES snapshots.
 *.psf
@@ -77,6 +75,37 @@ CMakeUserPresets.json
 *.m3u
 *.m3u8
 /testdata/
+
+# Game-data folders, ignored whole (2026-11-21). Their project-owned catalogues now live in
+# library/banks/ (docs/117), so no tracked file belongs inside any of them. A clone without these
+# folders runs the fixture-gated tests as SKIP (exit 3) by design, exactly as it already did for the
+# sets that were file-level only. Add a new game's folder here when its fixtures first arrive; the
+# older DS/, Mario64N64/ and Zelda64N64/ rules further down predate this block and stay where they are.
+/ActRaiser1and2/
+/CCPSX/
+/CTPSX/
+/CTSNES/
+/FF123NES/
+/FF12PSF/
+/FF4SNES/
+/FF5SNES/
+/FF6SNES/
+/FF7PSF/
+/FF8PSF/
+/FF9PSF/
+/FFAPSX/
+/FFXPS2/
+/gc/
+/Lufia1SNES/
+/Lufia2SNES/
+/RDSNES/
+/SD2SNES/
+/SD3SNES/
+/SMRPGSNES/
+/SMW/
+/wave/
+/XGPSX/
+/zelda64_mm_n64/
 
 # AUDIT 04 G-02: ad-hoc verification screenshots, not documentation. `docs/images/` and `docs/shots/` are the
 # documented sets; `shots/` grew without bound and was tracked.
@@ -145,6 +174,13 @@ LOOPAUDITION/
 # AUDIT H-01/H-04 cleanup: local-only artefacts that must not be committed again.
 /test.mid
 /FF7PSF/instruments.txt
+
+# The user's own music projects at the working-directory root: MIDI, Cakewalk and Impulse Tracker
+# exports the app or another editor wrote. Working files, not source - the app is a sequencer, so
+# they appear at the root constantly. (`.sf2` is ignored globally above.)
+/*.mid
+/*.cwp
+/*.it
 
 # AUDIT 04 B-05: the locale catalog is generated into the build tree; if an old tool writes it back here it
 # must not be committed again.

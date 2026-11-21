@@ -323,6 +323,9 @@ as ports and transcriptions, so they are listed apart from the reading list abov
 The About modal's Acknowledgements section states the same thing; if the two ever disagree, the
 file headers in `core/` are authoritative and both are wrong.
 
+**AI contributors.** Parts of the project were built with AI coding agents. They are credited by name,
+with the commit identity each one uses, in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 **Verification.** Playback was measured against BRR890's
 [PSF SPU Player](https://github.com/brr890/PSF-SPU-Player) (GPL-2.0-or-later), who also donated
 the AKAO MML compiler that settled our MML dialect. SNES and NES behaviour was measured with the
