@@ -1690,6 +1690,12 @@ class MainWindow : public QMainWindow {
   // output driver changes, and a stub that set the id alone would measure nothing. Returns the driver id that
   // ended up in force, or empty when the id is not a `Current` driver this build can run.
   [[nodiscard]] std::string setOutputDriverForCheck(const QString& driverId);
+  // THE CHANGE BUTTON'S PATH, WITH A SONG ALREADY OPEN - the order a user takes and the one
+  // `setOutputDriverForCheck` cannot reach (it runs before the load, whose own `applyOutputTarget` then wins).
+  // This calls `onDriverChange` and nothing else, so a check measures the real refresh: the session model
+  // rebuild, the Player reload and every pane that follows them. Returns the driver id in force, or empty when
+  // no song is loaded or the id is not a `Current` driver this build can run.
+  [[nodiscard]] std::string changeDriverAfterLoadForCheck(const QString& driverId);
   // CHECK SEAM: the user's own driver-base document for a non-FF7 PSF export.
   void setOutputDriverBaseForCheck(const QString& path);
   // CHECK SEAM: the mapping modal's consolidation answer for a HEADLESS Convert Original (the modal reads

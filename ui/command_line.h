@@ -153,6 +153,15 @@ struct CommandLineOptions {
   QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
   QCommandLineOption newSongOption{QStringLiteral("uninitialised")};
   QCommandLineOption outputDriverOption{QStringLiteral("uninitialised")};
+  // THE CHANGE BUTTON IN THE SONG INFO PANE, WITHOUT THE MODAL, AND AFTER A SONG IS LOADED.
+  //
+  // WHY IT IS A SEPARATE FLAG FROM `--output-driver`. That one is applied BEFORE any song loads, which is the
+  // right seam for "encode this song with that writer" - but a load re-derives its target from the source, and
+  // the order a user actually takes is the opposite one: open the song, then Change the output driver. That
+  // order runs `onDriverChange`, which rebuilds the session's instrument model and refreshes every pane, and
+  // those are exactly the surfaces the 2026-11-21 report names ("converting a Twilight Princess song to
+  // Impulse Tracker and all the instrument names are using FF7 instruments"). Nothing could drive it headlessly.
+  QCommandLineOption driverChangeOption{QStringLiteral("uninitialised")};
   // THE USER'S OWN DRIVER-BASE DOCUMENT for a non-FF7 PSF export (an FF9 .psf's 0xF0000 prefix
   // or an ff8.psflib). A check must name the copy it used; the build never ships one.
   QCommandLineOption driverBaseOption{QStringLiteral("uninitialised")};

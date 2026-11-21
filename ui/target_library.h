@@ -95,6 +95,18 @@ struct TargetLibrarySearch {
 // drivers actually serialize that converted source bank into an exported game file.
 [[nodiscard]] bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept;
 
+// DOES THIS TARGET HAVE A SOUND LIBRARY AT ALL? False for exactly one registered output driver: `it`, whose
+// output is a module carrying its own samples ("Impulse Tracker's output because that isn't technically a
+// game" - the user's exception, restated at `resolveTargetLibrary`). Every other driver writes a game's
+// sequence against a bank of that game's own.
+//
+// IT EXISTS SO THE EXCEPTION HAS ONE HOME. The 2026-11-21 report - "converting a Twilight Princess song to
+// Impulse Tracker and all the instrument names are using FF7 instruments??" - was a caller that asked
+// `targetInstrumentManifestPath()` for the target's catalogue and got the project's FF7 one back, because that
+// function answers FF7 for every driver. A driver with no library has no catalogue, and a caller that needs
+// one must say "this target has none" instead of borrowing FF7's.
+[[nodiscard]] bool targetHasSoundLibrary(std::string_view targetDriverId) noexcept;
+
 // True when the target's file writer serializes the converted source bank into its exported file (ff7
 // host-image splice, ff9 embedded collection, ffx WD bank, and SNES BRR snapshots). False for ff8, n64,
 // and gc, whose on-disk sequence writers bind to external/resident libraries while still supporting live

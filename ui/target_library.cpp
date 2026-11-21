@@ -1187,6 +1187,12 @@ bool targetCarriesConvertedSourceBank(std::string_view targetDriverId) noexcept 
   return akseq::config::driverById(targetDriverId) != nullptr;
 }
 
+bool targetHasSoundLibrary(std::string_view targetDriverId) noexcept {
+  // THE ONE EXCEPTION, IN ONE PLACE (see target_library.h). `resolveTargetLibrary` below states the same
+  // answer as a refusal; the sentence here is the predicate a model/catalogue caller can ask.
+  return targetDriverId != "it";
+}
+
 TargetLibraryChoice resolveTargetLibrary(std::string_view targetDriverId,
                                          const TargetLibrarySearch& search) {
   const std::string id(targetDriverId);

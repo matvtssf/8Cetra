@@ -635,18 +635,42 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   // PERIOD, not a BPM (the editor's own periodForBpm law), and any track may carry it: write the map onto the
   // first canonical track, whose events every reader already scans for a global tempo.
   std::size_t tempoEvents = 0;
+  // THE 16-BIT PERIOD IS A CEILING, AND HITTING IT MUST NOT BE SILENT (2026-11-21).
+  //
+  // The law above is scaled by the tick base: `period = 65536 * ppq * bpm / 60` units, so at the hub's own
+  // 120 ticks per quarter the field saturates at 121.93 BPM. Twilight Princess `shop04.bms` is 128 BPM, so the
+  // model was written with period 65535 and every reader of it - the Song Info KPI, the PS1 fallback Player,
+  // the Impulse Tracker export - was told 121.93 BPM: the user's "the tempo for the music is slower" (measured
+  // on the shipped binary: the exported module's header tempo was 203/speed 1 = 121.93 against a hub saying
+  // 128.00, and it played 5 % slow). The clamp itself is the AKAO encoding's, not a mistake; saying nothing
+  // about it is. The hub keeps the true tempo and is what playback reads, so the loss is confined to the
+  // canonical model - and is now named, per docs/217 §217.8's rule about silent clamps.
+  std::size_t clampedTempoPoints = 0;
+  double fastestClampedBpm = 0.0;
+  double clampedToBpm = 0.0;
   if (!result.sequence.tracks.empty() && !score.timing.tempoMap.empty()) {
     codec::akao::Track& host = result.sequence.tracks.front();
     const int ppqn = result.sequence.ppqn > 0 ? result.sequence.ppqn : 48;
+    constexpr double kFreqV1 = 0x43D1;
+    constexpr double kClockPer8 = 33868800.0 / 8.0;
+    // The BPM at which the field saturates, for the report: the same law, solved for bpm at period 65535.
+    const double ceilingBpm =
+        65535.0 * 60.0 /
+        (65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8));
     for (const hub::HubTempoPoint& point : score.timing.tempoMap) {
       if (point.bpm <= 0.0) continue;
-      constexpr double kFreqV1 = 0x43D1;
-      constexpr double kClockPer8 = 33868800.0 / 8.0;
       const double periodValue =
           65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8) * point.bpm / 60.0;
       if (periodValue < 1.0) continue;
       const auto period = static_cast<std::uint16_t>(std::min(65535.0, periodValue) + 0.5);
       if (period == 0) continue;
+      if (periodValue > 65535.0) {
+        ++clampedTempoPoints;
+        fastestClampedBpm = std::max(fastestClampedBpm, point.bpm);
+        // What the model will read back: the period law inverted at the clamped value.
+        clampedToBpm = 65535.0 * 60.0 /
+                       (65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8));
+      }
       codec::akao::Event event;
       event.opcode = 0xE8;
       event.category = codec::akao::Category::Tempo;
@@ -657,6 +681,16 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       event.operand = period;
       host.events.push_back(event);
       ++tempoEvents;
+    }
+    if (clampedTempoPoints > 0) {
+      char line[512];
+      std::snprintf(line, sizeof(line),
+                    "%zu tempo point(s) exceed what a 16-bit AKAO period can state at %d ticks per quarter "
+                    "(the ceiling is %.2f BPM there): the canonical model says %.2f BPM where the hub says "
+                    "%.2f BPM. Playback reads the hub and is unaffected; a writer that reads the model's "
+                    "0xE8 (the Impulse Tracker export) would be slow by that ratio. The hub is right.",
+                    clampedTempoPoints, ppqn, ceilingBpm, clampedToBpm, fastestClampedBpm);
+      result.report.push_back(line);
     }
     std::stable_sort(host.events.begin(), host.events.end(),
                      [](const codec::akao::Event& left, const codec::akao::Event& right) {

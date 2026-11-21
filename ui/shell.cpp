@@ -10704,11 +10704,75 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   // takes — the 2026-11-05 PSF-route fix, which never reached this path.
   // THE IT WRITER CONSUMES THE SIDE TABLE ITSELF: it must receive the UNTRANSFORMED model, with the table
   // handed over below, or the accent would be counted twice (the writer also folds baked level events).
-  const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
+  std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
       exportSequenceForOutputTarget("it");
+  // A HUB-FIRST DOCUMENT IS REALIZED FOR THE WRITER, THE SAME WAY EVERY OTHER PSX-FAMILY EXPORT IS.
+  //
+  // THE USER, 2026-11-21: "I just tried converting a twilight princess song to impulse tracker ... The tempo
+  // for the music is slower etc too". Measured on the shipped binary (TP `shop04.bms`, GC song 139): the
+  // module came out at header tempo 203 / speed 1 = 121.93 BPM while the hub and the transport both say
+  // 128.00 BPM, so the file played 5 % slow.
+  //
+  // WHY, AND WHY THIS ROUTE ONLY. A GameCube/Wii document's canonical model is built at the SOURCE's tick
+  // base (the hub's 120 ticks per quarter) and it states its tempo through AKAO's 16-bit `0xE8` period, whose
+  // law is `65536 * ppq * bpm / (clock relation)`. At 120 ppq that field tops out at 121.93 BPM, so 128 BPM
+  // is CLAMPED in the model and every reader of it — this writer included — is told 121.93. `psx_realize`
+  // exists for exactly this (docs/207 §207.1: "the AKAO driver's beat is 48 ticks ... while
+  // `HubTiming::ticksPerQuarter` is the SOURCE's base") and `exportPsfWithOutputDriver` already hands its
+  // writers the hub's own realization. This function never did: it went straight from the display model, so
+  // the one writer that reads tempo off the model kept the clamped value.
+  //
+  // THE CONDITION IS THE TICK BASE, NOT A DRIVER LIST: a document already at the AKAO base (FF7/FF8/FF9/SNES
+  // and any imported module) is realized by nothing and keeps today's byte-for-byte route. Only a model whose
+  // base is NOT the AKAO one is re-projected — which is the case in which the model's own tempo cannot be
+  // trusted and the hub's map is the authority.
+  std::vector<std::string> realizationDetail;
+  if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty() && exportModel != nullptr &&
+      !exportModel->tracks.empty() && exportModel->ppqn != akseq::codec::akao::kPpqn) {
+    const int documentPpqn = exportModel->ppqn;
+    akseq::hub::PsxRealizeOptions realizeOpts;
+    realizeOpts.sourceDriverId = driverId_;
+    realizeOpts.targetDriverId = "it";
+    // THE MODULE'S INSTRUMENTS ARE THE BANK'S OWN SLICES, so no multi-sample split is needed: the IT writer
+    // builds one instrument per used articulation/program itself and its keyboard map carries the regions.
+    realizeOpts.bakeMultiSampleForTarget = false;
+    // THE LANE SPLIT STAYS OFF for the same reason docs/207 §207.6 records for every other caller: the
+    // pipeline keys per-track state by index. This writer counts what a shared row costs instead.
+    realizeOpts.splitPolyphonicTracks = false;
+    akseq::hub::PsxRealizeResult realized =
+        akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
+    if (realized.ok && !realized.sequence.tracks.empty()) {
+      const int tempoPoints = static_cast<int>(realized.tempoPoints);
+      exportModel = std::make_shared<const akseq::codec::akao::Sequence>(std::move(realized.sequence));
+      realizationDetail.push_back(
+          "export: the writer was handed the session HUB0 realization (" + std::to_string(realized.notes) +
+          " note(s), " + std::to_string(tempoPoints) + " tempo point(s), " +
+          std::to_string(exportModel->ppqn) + " ticks per quarter) instead of the " +
+          std::to_string(documentPpqn) +
+          "-ppqn document model, whose 16-bit AKAO tempo period cannot state this song's tempo");
+      for (const std::string& line : realized.report) realizationDetail.push_back("export: " + line);
+    } else {
+      realizationDetail.push_back(
+          "export: WARNING - the session hub could not be realized for this writer; the document model is "
+          "used, and its tempo may be the clamped one (see the import report)");
+    }
+  }
   request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
-  request.velocities = noteVelocities();
+  // THE VELOCITY TABLE IS KEYED BY (track, the note event's byte offset) AND A REALIZATION REBUILDS THE
+  // EVENTS, so it cannot travel with a realized model. It is empty for every document that takes this route
+  // today (the GameCube/Wii import carries its accents in the hub, not in this table); when it is not, the
+  // drop is named rather than silently applied to the wrong notes.
+  const akseq::edit::NoteVelocities* velocities = noteVelocities();
+  if (velocities != nullptr && !velocities->empty() &&
+      request.sequence->ppqn != akseq::codec::akao::kPpqn) {
+    realizationDetail.push_back(
+        "export: the per-note velocity table (" + std::to_string(velocities->size()) +
+        " entr(ies)) is keyed by the document's own note offsets and cannot follow a hub realization; the "
+        "module carries the hub's level lanes instead");
+    velocities = nullptr;
+  }
+  request.velocities = velocities;
   request.instrumentModel = importedInstrumentModel_.get();
   request.title = exportTitleFallback().toStdString();
   if (request.bank == nullptr) {
@@ -10716,6 +10780,7 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     return false;
   }
   psfExportDetail_.clear();
+  for (std::string& line : realizationDetail) psfExportDetail_.push_back(std::move(line));
   const auto encoded = driver->encode(request);
   if (!encoded.ok()) {
     if (error != nullptr) *error = QString::fromStdString(encoded.error.detail);
@@ -14310,6 +14375,20 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
   // THE SAME WRITE THE ACCEPTED DIALOG PERFORMS. A check that set `currentDriverId_` itself would pass even
   // if the path a click takes had no refresh in it, which is the defect being measured.
   if (wanted.empty() || wanted == currentDriverId_) return currentDriverId_;
+  const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(wanted);
+  if (chosen == nullptr || chosen->status != akseq::config::DriverStatus::Current) return std::string();
+  onDriverChange(driverId);
+  return currentDriverId_;
+}
+
+// THE CHANGE BUTTON'S ORDER (see shell.h). `setOutputDriverForCheck` above is the PRE-LOAD seam: the load then
+// re-derives the target from its source. A user opens the song first and changes the driver second, which runs
+// `onDriverChange` - the one path that rebuilds the session instrument model - and that path had no headless
+// entry point at all, which is why "the instrument names are FF7's after I switch to Impulse Tracker" could not
+// be reproduced by a script.
+std::string MainWindow::changeDriverAfterLoadForCheck(const QString& driverId) {
+  if (!hasSong()) return std::string();
+  const std::string wanted = driverId.toStdString();
   const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(wanted);
   if (chosen == nullptr || chosen->status != akseq::config::DriverStatus::Current) return std::string();
   onDriverChange(driverId);
@@ -33992,6 +34071,36 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::rebuildInstrumentModelFromTargetManifest() {
+  // A TARGET WITH NO SOUND LIBRARY MUST NOT BORROW FF7'S — AND A LOADED DOCUMENT'S OWN INSTRUMENT LIST IS THE
+  // TRUTH FOR IT.
+  //
+  // The user, 2026-11-21: "I just tried converting a twilight princess song to impulse tracker and all the
+  // instrument names are using FF7 instruments?? I thought we stopped making FF7 Akao the basis of the hub
+  // format?" They are right, and this function was the reason. Everything below is written to answer "which
+  // set is this sequence converted INTO", and `targetInstrumentManifestPath()` answers the project's FF7
+  // catalogue for EVERY driver (shell.cpp's own comment says so: "this build produces exactly one target:
+  // FF7"). For `it` that answer is not even wrong-but-approximate, it is meaningless: Impulse Tracker's
+  // output carries the module's own samples and the target-library resolver refuses it by name as the
+  // documented exception (ui/target_library.h). So changing the output driver to Impulse Tracker replaced a
+  // GameCube song's four instruments, named from its own bank, with FF7's 128 programs — and the pane, the
+  // mapping modal and every row that reads `instrumentModel_` called the result the song's instruments.
+  //
+  // WHAT THIS DOES INSTEAD. When the target has no library of its own and the loaded document brought its
+  // instrument list (a GC/Wii hub import, an N64 set, an `.it` module), that list stays the session model.
+  // Nothing is invented and nothing FF7-owned is shown. A target that DOES have a library keeps the behaviour
+  // below unchanged, FF7 included, because the mapping modal's OUTPUT column is a real question there.
+  if (!akseq::ui::targetHasSoundLibrary(runningDriver().id) && importedInstrumentModel_ != nullptr &&
+      !importedInstrumentModel_->empty()) {
+    instrumentModel_ = *importedInstrumentModel_;
+    // The pane gets the same model. `applyInstrumentPaneModel` prefers the imported model and is the load
+    // path's own call, so the screen and the shell cannot describe two different catalogues.
+    applyInstrumentPaneModel();
+    std::fprintf(stderr,
+                 "instruments: the target '%s' has no sound library of its own; the loaded document's %zu "
+                 "instrument(s) stay the session model (the FF7 catalogue is not borrowed)\n",
+                 std::string(runningDriver().id).c_str(), instrumentModel_.instruments.size());
+    return;
+  }
   // THE SHAPE COMES FROM THE FF7 IMAGE, THE WORDS FROM THE TARGET CATALOGUE. `instrumentNames_` is the FF7
   // bank's own name seed; the file at `targetInstrumentManifestPath()` is the set the sequence is converted
   // INTO and it is what the mapping modal scores the INPUT rows against. The fallback is kept even though

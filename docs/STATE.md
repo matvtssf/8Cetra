@@ -8,6 +8,27 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-21 (A TWILIGHT PRINCESS SONG CONVERTED TO IMPULSE TRACKER - user: "all the instrument names are using
+FF7 instruments?? I thought we stopped making FF7 Akao the basis of the hub format? I also thought we fixed cross
+platform conversions? The tempo for the music is slower etc too"):** docs/219. Two measured, unrelated faults,
+neither of them in the IT writer. **Tempo:** TP `shop04.bms` (GC song 139) exported as `speed=1 tempo=203` =
+**121.93 BPM** against a hub saying 128.00 - 5 % slow - because the GC/Wii display model states its tempo with a
+16-bit AKAO period at the hub's 120 ppq, where that field saturates at 121.93 BPM, and the import clamped
+silently. `exportItModule` now takes the session hub's own `realizePsxSequence` projection (48 ppq, the hub's
+tempo map) when the document's tick base is not `akao::kPpqn` - the same realization the PSF writers have had
+since docs/207 - so the module now reads `tempo=128` and runs its real 48.74 s; and the GC import COUNTS the
+saturated tempo points instead of clamping them in silence (docs/217 §217.8's rule). **Names:** the `.it` never
+had FF7 names - the session model did, because changing the output driver to Impulse Tracker ran
+`rebuildInstrumentModelFromTargetManifest`, which rebuilds from the FF7 name seed plus the FF7 catalogue for
+EVERY target, and `it` has no sound library at all by design. `targetHasSoundLibrary` is now the one home of that
+exception and a loaded document's own instrument list (GC/Wii, N64, `.it`) survives a target change: measured
+`INSTRUMENTS (128)` FF7 names before, `INSTRUMENTS (4)` `GC bank 11 program 0/190/7/120` after, with the guard
+disabled to prove the check is not vacuous. New seam `--driver-change <id>` runs the Change button's own
+`onDriverChange` AFTER the load - the pre-load `--output-driver` never took that path, which is why docs/206's
+export audit could not see this. Open: in-session playback on a model-reading target is still 121.93 BPM (the
+mixer reads the model, and the hub's sample ids cannot drive it); the GC hub's loop reads `1766..1766` at 48 ppq,
+start equals end, so the module carries no `Bxx`.
+
 **2026-11-20 (THE INPUT-DRIVER EDIT AUDIT - user: "cannot move: insertControlEventBytes: this document is written
 in its source driver's own bytes, not AKAO's … every input driver should be checked for that error, fixed, and
 then that error should be erradicated"):** docs/216. The refusal was the 2026-11-12 stop-gap that made every

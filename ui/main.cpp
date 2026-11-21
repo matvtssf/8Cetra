@@ -1367,6 +1367,25 @@ int main(int argc, char** argv) {
     });
   }
 
+  // THE CHANGE BUTTON, HEADLESSLY, AFTER THE LOAD (2026-11-21). `--output-driver` is applied BEFORE any song
+  // opens, so the load's own `applyOutputTarget` decides the target from the source; the order a user takes is
+  // "open the song, then Change the output driver", and that order runs `onDriverChange`. Placing this at
+  // 600 ms puts it after every load flag and before the 900 ms export seams, so one command line can
+  // reproduce load -> change -> export and the file it writes is the one the report describes.
+  if (parser.isSet(opts.driverChangeOption)) {
+    const QString wanted = parser.value(opts.driverChangeOption);
+    QTimer::singleShot(600, &window, [&window, wanted]() {
+      const std::string inForce = window.changeDriverAfterLoadForCheck(wanted);
+      if (inForce.empty()) {
+        std::printf("driver-change: FAIL - '%s' is not a Current driver this build can run, or no song is "
+                    "loaded\n", wanted.toUtf8().constData());
+      } else {
+        std::printf("driver-change: %s in force\n", inForce.c_str());
+      }
+      std::fflush(stdout);
+    });
+  }
+
   // THE PSF EXPORT, HEADLESSLY. Runs after the import above (a ROM song is loaded before the window is
   // shown), prints what went into the file, and exits non-zero if any line says FAIL.
   if (parser.isSet(opts.exportPsfOption)) {

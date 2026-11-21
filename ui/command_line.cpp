@@ -518,6 +518,16 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Put this driver in force for the run (e.g. ff5), as the Song Info pane's change does."),
       QStringLiteral("id"));
   parser.addOption(opts.outputDriverOption);
+  // THE CHANGE BUTTON'S ORDER, WITH THE SONG ALREADY OPEN. `--output-driver` runs before the load, so a load
+  // re-derives the target from the source; the user's own move is the other order, and that order is the one
+  // that rebuilds the session instrument model (`onDriverChange`). Paired with `--report`/`--screenshot` this
+  // makes "what does the Instruments tab say after I switch to Impulse Tracker" a measurement.
+  opts.driverChangeOption = QCommandLineOption(
+      QStringLiteral("driver-change"),
+      QStringLiteral("After the song loads, change the output driver to this id through the same path the "
+                     "Song Info pane's Change button runs (a headless check seam)."),
+      QStringLiteral("id"));
+  parser.addOption(opts.driverChangeOption);
   // THE DRIVER-BASE DOCUMENT for a non-FF7 export (docs/83 §6): FF8 composes around the user's
   // ff8.psflib, FF9 around any real FF9 document's 0xF0000 driver prefix. Required by the export
   // check for ff8/ff9, ignored by ff7.
