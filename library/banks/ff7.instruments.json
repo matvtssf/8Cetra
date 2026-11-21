@@ -3,19 +3,22 @@
     "gm_bank": 0,
     "gm_patch": 80,
     "is_drum": false,
-    "name": "Sine Wave Mid"
+    "name": "Sine Wave Mid",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "1": {
     "gm_bank": 0,
     "gm_patch": 38,
     "is_drum": false,
-    "name": "Bsine"
+    "name": "Bsine",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "10": {
     "gm_bank": 1,
     "gm_patch": 127,
     "is_drum": false,
-    "name": "machinegun"
+    "name": "machinegun",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "100": {
     "gm_bank": 0,
@@ -81,7 +84,8 @@
     "gm_bank": 1,
     "gm_patch": 90,
     "is_drum": false,
-    "name": "prophet"
+    "name": "prophet",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "110": {
     "gm_bank": 0,
@@ -147,7 +151,8 @@
     "gm_bank": 0,
     "gm_patch": 81,
     "is_drum": false,
-    "name": "fm"
+    "name": "fm",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "120": {
     "gm_bank": 0,
@@ -201,555 +206,643 @@
     "gm_bank": 1,
     "gm_patch": 81,
     "is_drum": false,
-    "name": "fm2"
+    "name": "fm2",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "14": {
     "gm_bank": 1,
     "gm_patch": 80,
     "is_drum": false,
-    "name": "moveDuty10"
+    "name": "moveDuty10",
+    "source": "VGM: UNKNOWN, SAME SOURCE AS SAMPLES 15, 23, 24, 25"
   },
   "15": {
     "gm_bank": 0,
     "gm_patch": 82,
     "is_drum": false,
-    "name": "moveTri"
+    "name": "moveTri",
+    "source": "VGM: UNKNOWN, SAME SOURCE AS SAMPLES 14, 23, 24, 25"
   },
   "16": {
     "drum_note": 54,
     "gm_bank": 1,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "tamb"
+    "name": "tamb",
+    "source": "VGM: AMG & Hit Music - JJ Jeczalik's Art of Sampling | Track 27 -> Sample 1 | Ambient Tambourine Hit"
   },
   "17": {
     "drum_note": 41,
     "gm_bank": 0,
     "gm_patch": 116,
     "is_drum": true,
-    "name": "Mdaiko"
+    "name": "Mdaiko",
+    "source": "VGM: E-MU Systems - Proteus/3 | Bank 0 | 067 Miya Daiko"
   },
   "18": {
     "gm_bank": 0,
     "gm_patch": 4,
     "is_drum": false,
-    "name": "epiano"
+    "name": "epiano",
+    "source": "VGM: Kurzweil - K1200 | 100 Bank | 3 Chorused E Piano [G#5]"
   },
   "19": {
     "gm_bank": 2,
     "gm_patch": 80,
     "is_drum": false,
-    "name": "square"
+    "name": "square",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "2": {
     "gm_bank": 0,
     "gm_patch": 90,
     "is_drum": false,
-    "name": "prophet"
+    "name": "prophet",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "20": {
     "gm_bank": 2,
     "gm_patch": 81,
     "is_drum": false,
-    "name": "saw"
+    "name": "saw",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "21": {
     "gm_bank": 1,
     "gm_patch": 82,
     "is_drum": false,
-    "name": "triS"
+    "name": "triS",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "22": {
     "gm_bank": 3,
     "gm_patch": 80,
     "is_drum": false,
-    "name": "sine2"
+    "name": "sine2",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "23": {
     "gm_bank": 4,
     "gm_patch": 80,
     "is_drum": false,
-    "name": "moveDuty10 check"
+    "name": "moveDuty10 check",
+    "source": "VGM: UNKNOWN, SAME SOURCE AS SAMPLES 14, 15, 24, 25"
   },
   "24": {
     "gm_bank": 2,
     "gm_patch": 82,
     "is_drum": false,
-    "name": "moveTri"
+    "name": "moveTri",
+    "source": "VGM: UNKNOWN, SAME SOURCE AS SAMPLES 14, 15, 23, 25"
   },
   "25": {
     "gm_bank": 0,
     "gm_patch": 84,
     "is_drum": false,
-    "name": "pulse_arp"
+    "name": "pulse_arp",
+    "source": "VGM: UNKNOWN, SAME SOURCE AS SAMPLES 14, 15, 23, 24"
   },
   "26": {
     "drum_note": 52,
     "gm_bank": 0,
     "gm_patch": 119,
     "is_drum": true,
-    "name": "Ocym2"
+    "name": "Ocym2",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partition B -> ORCH.PERC. 2 | ORCH.CYMBALS"
   },
   "27": {
     "gm_bank": 0,
     "gm_patch": 25,
     "is_drum": false,
-    "name": "steel2"
+    "name": "steel2",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partition A - AC 6-STRING | AC.GUITAR 1 [B2]"
   },
   "28": {
     "gm_bank": 0,
     "gm_patch": 36,
     "is_drum": false,
-    "name": "sbass"
+    "name": "sbass",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "29": {
     "drum_note": 69,
     "gm_bank": 1,
     "gm_patch": 116,
     "is_drum": true,
-    "name": "per1"
+    "name": "per1",
+    "source": "VGM: Alesis - D4 | EFX | 09 Door Slam"
   },
   "3": {
     "gm_bank": 0,
     "gm_patch": 39,
     "is_drum": false,
-    "name": "moog"
+    "name": "moog",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "30": {
     "drum_note": 56,
     "gm_bank": 2,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "per2"
+    "name": "per2",
+    "source": "VGM: Alesis - D4 | EFX | 19 Trq Wrench"
   },
   "31": {
     "gm_bank": 0,
     "gm_patch": 68,
     "is_drum": false,
-    "name": "oboe2"
+    "name": "oboe2",
+    "source": "VGM: Best Service - Gigapack | CD 2 -> BRA:Brass&Woods1 -> BRA:Oboe | BRA:Oboe"
   },
   "32": {
     "gm_bank": 0,
     "gm_patch": 70,
     "is_drum": false,
-    "name": "bassoon"
+    "name": "bassoon",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 1 | OrchestralComp#1 | Bassoon"
   },
   "33": {
     "gm_bank": 0,
     "gm_patch": 57,
     "is_drum": false,
-    "name": "trombone"
+    "name": "trombone",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 1 | Solo Trombone 4M | Hard Trombone"
   },
   "34": {
     "gm_bank": 0,
     "gm_patch": 60,
     "is_drum": false,
-    "name": "horn"
+    "name": "horn",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 3 | Solo Fr Horns 8M | ff St Fr Horn"
   },
   "35": {
     "gm_bank": 0,
     "gm_patch": 58,
     "is_drum": false,
-    "name": "tuba"
+    "name": "tuba",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 3 | Solo Tuba&Bones | St Tuba"
   },
   "36": {
     "drum_note": 40,
     "gm_bank": 3,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "Rsnare"
+    "name": "Rsnare",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partition B -> SNARES ONE | SNARES MAP 1 [A1 note]"
   },
   "37": {
     "drum_note": 42,
     "gm_bank": 4,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "Chh"
+    "name": "Chh",
+    "source": "VGM: InVision Interactive - Lightware Vol. 6 - Ethnic, Guitar, Synth & Percussion | Partition B -> VOLUME 005 | T1 DRUMS"
   },
   "38": {
     "drum_note": 46,
     "gm_bank": 1,
     "gm_patch": 119,
     "is_drum": true,
-    "name": "Ohh"
+    "name": "Ohh",
+    "source": "VGM: InVision Interactive - Lightware Vol. 6 - Ethnic, Guitar, Synth & Percussion | Partition B -> VOLUME 005 | T1 DRUMS"
   },
   "39": {
     "gm_bank": 0,
     "gm_patch": 55,
     "is_drum": false,
-    "name": "orchhit"
+    "name": "orchhit",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "4": {
     "gm_bank": 0,
     "gm_patch": 103,
     "is_drum": false,
-    "name": "resonantnoise"
+    "name": "resonantnoise",
+    "source": "VGM: Northstar - The Wizard | FLOURESCENCE | A#3 FLOUR00"
   },
   "40": {
     "gm_bank": 0,
     "gm_patch": 1,
     "is_drum": false,
-    "name": "lpiano"
+    "name": "lpiano",
+    "source": "VGM: AKAI - CD-ROM Sound Library Vol. 2 | Partition A -> STEREO G.PF1 | STW GRAND PF"
   },
   "41": {
     "drum_note": 67,
     "gm_bank": 0,
     "gm_patch": 115,
     "is_drum": true,
-    "name": "per3"
+    "name": "per3",
+    "source": "VGM: Alesis - D4 | EFX | 23 Thrash Lid"
   },
   "42": {
     "gm_bank": 0,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "strings"
+    "name": "strings",
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 73 Fast Strings [F5]"
   },
   "43": {
     "gm_bank": 0,
     "gm_patch": 49,
     "is_drum": false,
-    "name": "Hstr"
+    "name": "Hstr",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "44": {
     "gm_bank": 0,
     "gm_patch": 52,
     "is_drum": false,
-    "name": "choir"
+    "name": "choir",
+    "source": "VGM: Best Service - Classical Choir | Partition C -> AHH SL 16 MB | Ahh 3R"
   },
   "45": {
     "gm_bank": 0,
     "gm_patch": 47,
     "is_drum": false,
-    "name": "timpani"
+    "name": "timpani",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Parition B -> ORCH.PERC. 2 | ORCH.PERC.#2 [C3 note]"
   },
   "46": {
     "gm_bank": 0,
     "gm_patch": 73,
     "is_drum": false,
-    "name": "flute"
+    "name": "flute",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 1 | OrchestralComp#1 | Flute"
   },
   "47": {
     "gm_bank": 0,
     "gm_patch": 46,
     "is_drum": false,
-    "name": "harp"
+    "name": "harp",
+    "source": "VGM: Best Service - Gigapack | CD 2 -> STR:Orchestral -> STR:Harp | STR:Harp"
   },
   "48": {
     "gm_bank": 0,
     "gm_patch": 71,
     "is_drum": false,
-    "name": "clarinet"
+    "name": "clarinet",
+    "source": "VGM: Fairlight - CMI III | Reeds | Clarinet12"
   },
   "49": {
     "gm_bank": 0,
     "gm_patch": 56,
     "is_drum": false,
-    "name": "trumpet"
+    "name": "trumpet",
+    "source": "VGM: ILIO - Synclavier Brass and Winds | Partition A -> 010 1.7MB | TPT SOLO FF"
   },
   "5": {
     "gm_bank": 0,
     "gm_patch": 122,
     "is_drum": false,
-    "name": "pinknoise"
+    "name": "pinknoise",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "50": {
     "gm_bank": 0,
     "gm_patch": 14,
     "is_drum": false,
-    "name": "Tbell"
+    "name": "Tbell",
+    "source": "VGM: E-MU Systems - Classic Series Vol. 14 | 4M General Midi | Tubular Bells"
   },
   "51": {
     "gm_bank": 0,
     "gm_patch": 45,
     "is_drum": false,
-    "name": "pizz"
+    "name": "pizz",
+    "source": "VGM: ILIO - Synclaiver Strings | Partition F -> 087 3.8MB | VLN SEC PZ 1"
   },
   "52": {
     "gm_bank": 0,
     "gm_patch": 0,
     "is_drum": false,
-    "name": "piano"
+    "name": "piano",
+    "source": "VGM: Digidesign - SampleCell II CD-ROM Library #2 | Big Pianos | Yamaha C5 Stereo 1"
   },
   "53": {
     "drum_note": 50,
     "gm_bank": 0,
     "gm_patch": 117,
     "is_drum": true,
-    "name": "tom"
+    "name": "tom",
+    "source": "VGM: Alesis - D4 | TOMS | 01 Hi Power"
   },
   "54": {
     "drum_note": 47,
     "gm_bank": 5,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "drumroll"
+    "name": "drumroll",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "55": {
     "gm_bank": 0,
     "gm_patch": 43,
     "is_drum": false,
-    "name": "Kbass"
+    "name": "Kbass",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "56": {
     "gm_bank": 0,
     "gm_patch": 32,
     "is_drum": false,
-    "name": "Abass"
+    "name": "Abass",
+    "source": "VGM: Digidesign - SampleCell II CD-ROM Library #2 | Bass -> Upright Bass | Upright Bass"
   },
   "57": {
     "gm_bank": 0,
     "gm_patch": 105,
     "is_drum": false,
-    "name": "banjo"
+    "name": "banjo",
+    "source": "VGM: Fairlight - CMI III | Plucked Instruments | Banjo11"
   },
   "58": {
     "gm_bank": 0,
     "gm_patch": 110,
     "is_drum": false,
-    "name": "fiddle"
+    "name": "fiddle",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partion B -> FIDDLE ONE | FIDDLE ONE"
   },
   "59": {
     "gm_bank": 1,
     "gm_patch": 25,
     "is_drum": false,
-    "name": "mandolin"
+    "name": "mandolin",
+    "source": "VGM: Ensoniq InVision - CDR-9 Ethnic | STRINGED -> ETHNIC+MISC | MANDOLIN"
   },
   "6": {
     "drum_note": 40,
     "gm_bank": 0,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "cnoise"
+    "name": "cnoise",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "60": {
     "gm_bank": 1,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "gSTR"
+    "name": "gSTR",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partion B -> WAVESYNTH | WRM.SYNSTRINGS"
   },
   "61": {
     "gm_bank": 0,
     "gm_patch": 88,
     "is_drum": false,
-    "name": "Mistpad"
+    "name": "Mistpad",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partion B -> WAVESYNTH | WRM.SYNSTRINGS"
   },
   "62": {
     "gm_bank": 2,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "Jstr"
+    "name": "Jstr",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partion B -> WAVESYNTH | WRM.SYNSTRINGS"
   },
   "63": {
     "gm_bank": 0,
     "gm_patch": 92,
     "is_drum": false,
-    "name": "laments"
+    "name": "laments",
+    "source": "VGM: InVision Interactive - Lightware Vol. 1 - Instruments & Percussions | Partion B -> WAVESYNTH | WRM.SYNSTRINGS"
   },
   "64": {
     "drum_note": 35,
     "gm_bank": 2,
     "gm_patch": 116,
     "is_drum": true,
-    "name": "kick"
+    "name": "kick",
+    "source": "VGM: Alesis - D4 | KICKS | 11 Foot"
   },
   "65": {
     "drum_note": 49,
     "gm_bank": 2,
     "gm_patch": 119,
     "is_drum": true,
-    "name": "crash"
+    "name": "crash",
+    "source": "VGM: Alesis - D4 | CYMBALS | 44 Medium"
   },
   "66": {
     "drum_note": 38,
     "gm_bank": 6,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "snare"
+    "name": "snare",
+    "source": "VGM: Alesis - D4 | SNARES | 70 Bad Punch"
   },
   "67": {
     "gm_bank": 3,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "Jstr"
+    "name": "Jstr",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "68": {
     "gm_bank": 0,
     "gm_patch": 24,
     "is_drum": false,
-    "name": "nylon2"
+    "name": "nylon2",
+    "source": "VGM: InVision Interactive - Lightware Vol. 4 - Symphonic II | Classical Guitar | Classical Gtr"
   },
   "69": {
     "drum_note": 50,
     "gm_bank": 3,
     "gm_patch": 116,
     "is_drum": true,
-    "name": "drum1"
+    "name": "drum1",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "7": {
     "gm_bank": 0,
     "gm_patch": 127,
     "is_drum": false,
-    "name": "gun1"
+    "name": "gun1",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "70": {
     "drum_note": 47,
     "gm_bank": 1,
     "gm_patch": 117,
     "is_drum": true,
-    "name": "drum2"
+    "name": "drum2",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "71": {
     "gm_bank": 0,
     "gm_patch": 120,
     "is_drum": false,
-    "name": "guitar fret"
+    "name": "guitar fret",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "72": {
     "drum_note": 51,
     "gm_bank": 3,
     "gm_patch": 119,
     "is_drum": true,
-    "name": "ride"
+    "name": "ride",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "73": {
     "gm_bank": 0,
     "gm_patch": 27,
     "is_drum": false,
-    "name": "Eguitar"
+    "name": "Eguitar",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "74": {
     "gm_bank": 0,
     "gm_patch": 16,
     "is_drum": false,
-    "name": "organ"
+    "name": "organ",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "75": {
     "drum_note": 39,
     "gm_bank": 7,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "Vsnare"
+    "name": "Vsnare",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "76": {
     "gm_bank": 0,
     "gm_patch": 28,
     "is_drum": false,
-    "name": "cutting"
+    "name": "cutting",
+    "source": "VGM: Zero-G - Ethnic | FILL IN | Track 78"
   },
   "77": {
     "gm_bank": 0,
     "gm_patch": 29,
     "is_drum": false,
-    "name": "ventur"
+    "name": "ventur",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "78": {
     "gm_bank": 0,
     "gm_patch": 33,
     "is_drum": false,
-    "name": "Ebass"
+    "name": "Ebass",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "79": {
     "drum_note": 37,
     "gm_bank": 1,
     "gm_patch": 115,
     "is_drum": true,
-    "name": "rim"
+    "name": "rim",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "8": {
     "gm_bank": 0,
     "gm_patch": 98,
     "is_drum": false,
-    "name": "restone"
+    "name": "restone",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "80": {
     "drum_note": 64,
     "gm_bank": 4,
     "gm_patch": 116,
     "is_drum": true,
-    "name": "congaL"
+    "name": "congaL",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "81": {
     "drum_note": 62,
     "gm_bank": 2,
     "gm_patch": 117,
     "is_drum": true,
-    "name": "congaH"
+    "name": "congaH",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "82": {
     "drum_note": 70,
     "gm_bank": 8,
     "gm_patch": 118,
     "is_drum": true,
-    "name": "maracas"
+    "name": "maracas",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "83": {
     "gm_bank": 4,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "stringsN"
+    "name": "stringsN",
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 73 Fast Strings [C5]"
   },
   "84": {
     "gm_bank": 5,
     "gm_patch": 48,
     "is_drum": false,
-    "name": "stringsF"
+    "name": "stringsF",
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 73 Fast Strings [C5]"
   },
   "85": {
     "gm_bank": 0,
     "gm_patch": 54,
     "is_drum": false,
-    "name": "yapoo"
+    "name": "yapoo",
+    "source": "VGM: Warner Bros. Sound Effects Library | CARTOON, YELL | 'YAHOO', COWBOY"
   },
   "86": {
     "gm_bank": 0,
     "gm_patch": 30,
     "is_drum": false,
-    "name": "Dguitar"
+    "name": "Dguitar",
+    "source": "VGM: Spectrasonics - Hans Zimmer Guitars Vol. 1 | Partition A -> PRS LEAD | PRS LEAD B [A2]"
   },
   "87": {
     "gm_bank": 0,
     "gm_patch": 18,
     "is_drum": false,
-    "name": "B3"
+    "name": "B3",
+    "source": "VGM: E-MU Classic Series - Vol. 8 | Tone Wheel Organ | Rock Percussion"
   },
   "88": {
     "drum_note": 39,
     "gm_bank": 2,
     "gm_patch": 115,
     "is_drum": true,
-    "name": "snap"
+    "name": "snap",
+    "source": "VGM: AMG & Hit Music - JJ Jeczalik's Art of Sampling | Track 29 -> Sample 28 | FILL IN"
   },
   "89": {
     "drum_note": 40,
     "gm_bank": 3,
     "gm_patch": 115,
     "is_drum": true,
-    "name": "pop"
+    "name": "pop",
+    "source": "VGM: Alesis - D4 | EFX | 07 Lip Pop"
   },
   "9": {
     "gm_bank": 0,
     "gm_patch": 99,
     "is_drum": false,
-    "name": "source3"
+    "name": "source3",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "90": {
     "drum_note": 76,
     "gm_bank": 4,
     "gm_patch": 115,
     "is_drum": true,
-    "name": "block"
+    "name": "block",
+    "source": "VGM: Alesis - D4 | PERC | 38 Hi Wood"
   },
   "91": {
     "gm_bank": 0,
     "gm_patch": 15,
     "is_drum": false,
-    "name": "dulcimer"
+    "name": "dulcimer",
+    "source": "VGM: E-MU Classic Series - Vol. 5 | Hmrd Dulcimer | Short Dulcimer"
   },
   "92": {
     "gm_bank": 1,
     "gm_patch": 54,
     "is_drum": false,
-    "name": "grunt"
+    "name": "grunt",
+    "source": "VGM: UNKNOWN (not identified in the sheet)"
   },
   "93": {
     "gm_bank": 1,

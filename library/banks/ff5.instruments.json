@@ -43,6 +43,7 @@
       40,
       41
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 2 | 033 Stereo Drums 2 | DBL TOMS * [D#5]",
     "usedBySongs": 10
   },
   "100": {
@@ -127,6 +128,7 @@
       38,
       39
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 125 Hats & Rides | Hi-Hats [E5]",
     "usedBySongs": 15
   },
   "110": {
@@ -212,6 +214,7 @@
       38,
       39
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 125 Hats & Rides | Hi-Hats [C4]",
     "usedBySongs": 15
   },
   "120": {
@@ -299,6 +302,7 @@
       38,
       39
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 194 Orchestral Percussions #2 | P9 Timpani [A5]",
     "usedBySongs": 25
   },
   "130": {
@@ -386,6 +390,7 @@
       39,
       40
     ],
+    "source": "VGM: Roland - L-CD1 | Mallet Vol. 1 | P6 J.Wind Bell1 [A4]",
     "usedBySongs": 30
   },
   "140": {
@@ -468,6 +473,7 @@
       34,
       35
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 197 Marimba 2 | Marimba [B4]",
     "usedBySongs": 3
   },
   "150": {
@@ -554,6 +560,7 @@
       37,
       41
     ],
+    "source": "VGM: Roland - L-CD702 Orchestral Family Vol. 1 | CMB:Combos | CMB:RadicalRosin",
     "usedBySongs": 54
   },
   "160": {
@@ -639,6 +646,7 @@
       38,
       41
     ],
+    "source": "VGM: Roland - L-CD1 | New Strings, E.Piano, Choir | Choir 4 [A5]",
     "usedBySongs": 8
   },
   "170": {
@@ -726,6 +734,7 @@
       39,
       40
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 038 Harp Plucks | Harp [E5]",
     "usedBySongs": 27
   },
   "180": {
@@ -812,6 +821,7 @@
       39,
       40
     ],
+    "source": "VGM: Club50 - Foundations | BRS:*Trumpets 1 -> BRS:*Trumpets 1 | BRS:*Trumpet 1aS [A4]",
     "usedBySongs": 41
   },
   "190": {
@@ -914,6 +924,7 @@
       33,
       34
     ],
+    "source": "VGM: Roland - L-CD1 | Woodwind #2 | P2 Oboe 1 [B4]",
     "usedBySongs": 18
   },
   "200": {
@@ -1000,6 +1011,7 @@
       37,
       38
     ],
+    "source": "VGM: Roland - L-CD1 | Flute & Piccolo JP | P1 Flute V-sw [A5]",
     "usedBySongs": 29
   },
   "210": {
@@ -1083,6 +1095,7 @@
       35,
       36
     ],
+    "source": "VGM: Roland - L-CD1 | Electric Organ #1 | P4 E.Organ [A4]",
     "usedBySongs": 12
   },
   "220": {
@@ -1164,6 +1177,7 @@
       32,
       33
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 2 | 057 Hammer Dulcimer | P1 DULCIMER 1 [A4]",
     "usedBySongs": 3
   },
   "230": {
@@ -1245,6 +1259,7 @@
       35,
       36
     ],
+    "source": "VGM: UNKNOWN (not identified in the sheet)",
     "usedBySongs": 3
   },
   "240": {
@@ -1332,6 +1347,7 @@
       40,
       41
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 001 Kool Bass | P1 Kool Bass 1 [F#1]",
     "usedBySongs": 43
   },
   "250": {
@@ -1413,6 +1429,7 @@
       34,
       35
     ],
+    "source": "VGM: Kurzweil - K1200? | Check this again",
     "usedBySongs": 2
   },
   "260": {
@@ -1496,6 +1513,7 @@
       35,
       37
     ],
+    "source": "VGM: Roland - L-CD1 | Effects #1 | P6 Music Box [A5]",
     "usedBySongs": 5
   },
   "270": {
@@ -1577,6 +1595,7 @@
       36,
       37
     ],
+    "source": "VGM: UNKNOWN (not identified in the sheet)",
     "usedBySongs": 2
   },
   "280": {
@@ -1658,6 +1677,7 @@
       34,
       37
     ],
+    "source": "VGM: UNKNOWN (not identified in the sheet)",
     "usedBySongs": 4
   },
   "290": {
@@ -1758,6 +1778,7 @@
     "slots": [
       39
     ],
+    "source": "VGM: UNKNOWN (not identified in the sheet)",
     "usedBySongs": 1
   },
   "300": {
@@ -1841,6 +1862,7 @@
       38,
       41
     ],
+    "source": "VGM: Club50 - Foundations | GTR:*Power Chds1 -> GTR:*Metal Chds1 | GTR:*Power Chds1 [A4]",
     "usedBySongs": 9
   },
   "310": {
@@ -1922,6 +1944,7 @@
       33,
       37
     ],
+    "source": "VGM: UNKNOWN (not identified in the sheet)",
     "usedBySongs": 5
   },
   "320": {
@@ -2007,6 +2030,7 @@
       38,
       39
     ],
+    "source": "VGM: Roland - L-CD1 | Brass Section #1 | P7 French Hornz [B4]",
     "usedBySongs": 29
   },
   "330": {
@@ -2091,6 +2115,7 @@
       36,
       38
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 043 Bozouki | P1 Bozouki [A3]",
     "usedBySongs": 18
   },
   "340": {
@@ -2174,6 +2199,7 @@
       38,
       39
     ],
+    "source": "VGM: Roland - L-CD1 | Latin Percussion #2 | P1 Latin Perc 2 [D#4]",
     "usedBySongs": 9
   },
   "350": {
@@ -2256,6 +2282,7 @@
       37,
       39
     ],
+    "source": "VGM: Roland - L-CD1 | Latin Percussion #2 | P1 Latin Perc 2 [A4]",
     "usedBySongs": 5
   },
   "360": {
@@ -2340,6 +2367,7 @@
       37,
       41
     ],
+    "source": "VGM: Roland - L-CD1 | Latin Percussion #2 | P1 Latin Perc 2 [D#5]",
     "usedBySongs": 13
   },
   "370": {
@@ -2422,6 +2450,7 @@
       36,
       38
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 2 | 063 F3 Perc | Human Perc [G#2]",
     "usedBySongs": 5
   },
   "380": {
@@ -2503,6 +2532,7 @@
       35,
       38
     ],
+    "source": "VGM: Roland - L-CD1 | Latin Percussion #2 | P1 Latin Perc 2 [D6]",
     "usedBySongs": 3
   },
   "390": {
@@ -2597,6 +2627,7 @@
     "slots": [
       33
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 171 Steel Drums | P1 Steel Drums",
     "usedBySongs": 1
   },
   "41": {
@@ -2757,6 +2788,7 @@
       39,
       40
     ],
+    "source": "VGM: Roland - L-CD701 Rhythm Section Vol. 1 | KIK:Natural Kick -> KIK:Natural | KIK:Sun K1",
     "usedBySongs": 23
   },
   "60": {
@@ -2844,6 +2876,7 @@
       40,
       41
     ],
+    "source": "VGM: E-MU Systems - Proteus 1 | Bank 0 | 14 Rock Drums [A3]",
     "usedBySongs": 34
   },
   "70": {
@@ -2927,6 +2960,7 @@
       39,
       40
     ],
+    "source": "VGM: E-MU Systems - Proteus 1 | Bank 0 | 14 Rock Drums [D2]",
     "usedBySongs": 7
   },
   "80": {
@@ -3014,6 +3048,7 @@
       40,
       41
     ],
+    "source": "VGM: Optical Media International - Universe of Sounds Vol. 1 | 139 Machine Set | Machine [D5]",
     "usedBySongs": 43
   },
   "90": {

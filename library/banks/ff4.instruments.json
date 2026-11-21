@@ -5,14 +5,14 @@
     "gm_patch": 48,
     "is_drum": false,
     "name": "strings",
-    "source": "measured: looped (BRR end+repeat), 0.336 s, steady f0 around A4 for all 16 windows with 40-100% amplitude modulation = a sustained tone. The descriptive file's 'Harp Arpeggio' is contradicted: an arpeggio steps pitch and this does not. Sustained-string family only; the exact instrument is not established."
+    "source": "VGM: Roland - U-220 | Tone | F-067: Strings 2 [A5] || measured: looped (BRR end+repeat), 0.336 s, steady f0 around A4 for all 16 windows with 40-100% amplitude modulation = a sustained tone. The descriptive file's 'Harp Arpeggio' is contradicted: an arpeggio steps pitch and this does not. Sustained-string family only; the exact instrument is not established."
   },
   "10": {
     "gm_bank": 0,
     "gm_patch": 47,
     "is_drum": false,
     "name": "timpani",
-    "source": "measured: one-shot (BRR end-without-repeat), 0.5 s, decays to silence, lowest strong partial 100-150 Hz, two attacks. The descriptive file's 'Choir Aahs' is contradicted: a choir sustains and sits far higher. Low tuned drum confirmed."
+    "source": "VGM: Roland - SN-U110-06 Orchestral Winds | F-034: Timpani 1 [A2] || measured: one-shot (BRR end-without-repeat), 0.5 s, decays to silence, lowest strong partial 100-150 Hz, two attacks. The descriptive file's 'Choir Aahs' is contradicted: a choir sustains and sits far higher. Low tuned drum confirmed."
   },
   "100": {
     "gm_bank": 0,
@@ -68,139 +68,139 @@
     "gm_patch": 1,
     "is_drum": false,
     "name": "bpianostr",
-    "source": "measured: looped (BRR end+repeat), 0.298 s, 46% sustain, centroid 639 Hz. The descriptive file's 'Pizzicato Strings' is contradicted: a pizzicato is a short pluck and this loops. What the compound 'bpianostr' names is NOT established; the patch (GM 1, Bright Acoustic Piano) is the strongest remaining evidence."
+    "source": "VGM: UNKNOWN (not identified in the sheet) || measured: looped (BRR end+repeat), 0.298 s, 46% sustain, centroid 639 Hz. The descriptive file's 'Pizzicato Strings' is contradicted: a pizzicato is a short pluck and this loops. What the compound 'bpianostr' names is NOT established; the patch (GM 1, Bright Acoustic Piano) is the strongest remaining evidence."
   },
   "12": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "rsnare",
-    "source": "measured: one-shot, 0.219 s, zero-crossing rate 0.20, spectral flatness 0.049, 51% of its energy above 4 kHz = a noisy hit. The descriptive file's 'French Horn' is contradicted (a horn is tonal). Snare family confirmed; whether this is the roll or another snare is not established."
+    "source": "VGM: Kurzweil - K1200 | 100 Bank | 8 16 Kit/Roll/Perc [D4] || measured: one-shot, 0.219 s, zero-crossing rate 0.20, spectral flatness 0.049, 51% of its energy above 4 kHz = a noisy hit. The descriptive file's 'French Horn' is contradicted (a horn is tonal). Snare family confirmed; whether this is the roll or another snare is not established."
   },
   "13": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "kick",
-    "source": "measured: one-shot, 75 ms, fundamental 67 Hz and no energy above 500 Hz = a bass drum. The descriptive file's 'Oboe' is contradicted (an oboe cannot sound at 67 Hz)."
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 37 Clean Kit 1 [C3] || measured: one-shot, 75 ms, fundamental 67 Hz and no energy above 500 Hz = a bass drum. The descriptive file's 'Oboe' is contradicted (an oboe cannot sound at 67 Hz)."
   },
   "14": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "hsnare",
-    "source": "measured: 4 ms attack, one-shot 0.266 s, spectral flatness 0.058, centroid 4.2 kHz, 55% of energy above 4 kHz = a noisy hit. The descriptive file's 'Acoustic Guitar Pluck' is contradicted (a pluck is tonal)."
+    "source": "VGM: Kurzweil - K1200 | 100 Bank | 8 16 Kit/Roll/Perc [C3] || measured: 4 ms attack, one-shot 0.266 s, spectral flatness 0.058, centroid 4.2 kHz, 55% of energy above 4 kHz = a noisy hit. The descriptive file's 'Acoustic Guitar Pluck' is contradicted (a pluck is tonal)."
   },
   "15": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "hkick",
-    "source": "measured: one-shot 0.266 s, low (90% of energy below 500 Hz), THREE separate attacks, no stable pitch. The descriptive file's 'Acoustic Bass' is unlikely (a bass note does not re-attack three times), and this is the weakest label in the set: only the low-percussion family is confirmed, not which low drum."
+    "source": "VGM: Kurzweil - K1200 | 100 Bank | 8 16 Kit/Roll/Perc [C2] || measured: one-shot 0.266 s, low (90% of energy below 500 Hz), THREE separate attacks, no stable pitch. The descriptive file's 'Acoustic Bass' is unlikely (a bass note does not re-attack three times), and this is the weakest label in the set: only the low-percussion family is confirmed, not which low drum."
   },
   "16": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "crash",
-    "source": "measured: looped (BRR end+repeat) with a flat envelope (100% sustain), noisy: flatness 0.043, centroid 4.4 kHz, 57% of energy above 4 kHz. The descriptive file's 'Clarinet' is contradicted (a clarinet is tonal). Looped-noise cymbal confirmed."
+    "source": "VGM: E-MU Systems - Proteus 1 | Bank 0 | 14 Rock Drums || measured: looped (BRR end+repeat) with a flat envelope (100% sustain), noisy: flatness 0.043, centroid 4.4 kHz, 57% of energy above 4 kHz. The descriptive file's 'Clarinet' is contradicted (a clarinet is tonal). Looped-noise cymbal confirmed."
   },
   "17": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "phh",
-    "source": "measured: one-shot 0.110 s, zero-crossing rate 0.59, flatness 0.052, 95% of its energy above 4 kHz = a hi-hat. The descriptive file's 'Tubular Bell / Chime' is contradicted (a bell is tonal). Pedal vs closed hat is not distinguishable."
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 37 Clean Kit 1 [C4] || measured: one-shot 0.110 s, zero-crossing rate 0.59, flatness 0.052, 95% of its energy above 4 kHz = a hi-hat. The descriptive file's 'Tubular Bell / Chime' is contradicted (a bell is tonal). Pedal vs closed hat is not distinguishable."
   },
   "18": {
     "gm_bank": 0,
     "gm_patch": 113,
     "is_drum": true,
     "name": "agogo",
-    "source": "measured: one-shot 0.126 s, tonal (flatness 0.005) with a lowest strong partial near 490 Hz and a fast decay = a struck pitched idiophone. The descriptive file's 'Slap Bass' is not supported (nothing in the bass register). Agogo against another metal click cannot be settled by these statistics."
+    "source": "VGM: E-MU Systems - Proteus 1 | Bank 0 | 46 Latin Percussion [G6] || measured: one-shot 0.126 s, tonal (flatness 0.005) with a lowest strong partial near 490 Hz and a fast decay = a struck pitched idiophone. The descriptive file's 'Slap Bass' is not supported (nothing in the bass register). Agogo against another metal click cannot be settled by these statistics."
   },
   "19": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "maracas",
-    "source": "measured: one-shot 63 ms, the noisiest of the 22 (flatness 0.113), centroid 8.0 kHz = a shaker. The descriptive file's 'Synth Lead' is contradicted (a lead is tonal)."
+    "source": "VGM: Yamaha - RX5 | Internal | Shaker || measured: one-shot 63 ms, the noisiest of the 22 (flatness 0.113), centroid 8.0 kHz = a shaker. The descriptive file's 'Synth Lead' is contradicted (a lead is tonal)."
   },
   "2": {
     "gm_bank": 0,
     "gm_patch": 24,
     "is_drum": false,
     "name": "guit",
-    "source": "measured: a 15 ms (480-sample) LOOPED tonal waveform, flatness 0.023 - a wavetable rather than a recorded pluck. The descriptive file's 'Snare Drum' is contradicted (a snare is noise). Which instrument the wave was taken from is NOT established."
+    "source": "VGM: Roland - U-220 | Tone | F-007: Acoustic Piano 7 [B5] || measured: a 15 ms (480-sample) LOOPED tonal waveform, flatness 0.023 - a wavetable rather than a recorded pluck. The descriptive file's 'Snare Drum' is contradicted (a snare is noise). Which instrument the wave was taken from is NOT established."
   },
   "20": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "cuica",
-    "source": "measured: one-shot 0.103 s whose lowest strong partial GLIDES from 550 Hz to 850 Hz over the first 40 ms and then holds = a friction-drum squeak. The descriptive file's 'Harpsichord' is contradicted (a harpsichord does not glide). This is the strongest identification in the set."
+    "source": "VGM: Yamaha - RX5 | Waveform Data Cartridge | Cuica || measured: one-shot 0.103 s whose lowest strong partial GLIDES from 550 Hz to 850 Hz over the first 40 ms and then holds = a friction-drum squeak. The descriptive file's 'Harpsichord' is contradicted (a harpsichord does not glide). This is the strongest identification in the set."
   },
   "21": {
     "gm_bank": 0,
     "gm_patch": 128,
     "is_drum": true,
     "name": "timbale",
-    "source": "measured: one-shot 0.219 s, 2 ms attack, tonal (flatness 0.003), decays = a pitched drum. The descriptive file's 'Tambourine' is contradicted (jingles are noise, not one held tone)."
+    "source": "VGM: E-MU Systems - Proteus 1 | Bank 0 | 30 Latin Drums [G6] || measured: one-shot 0.219 s, 2 ms attack, tonal (flatness 0.003), decays = a pitched drum. The descriptive file's 'Tambourine' is contradicted (jingles are noise, not one held tone)."
   },
   "22": {
     "gm_bank": 0,
     "gm_patch": 78,
     "is_drum": false,
     "name": "whistle",
-    "source": "measured: looped (BRR end+repeat), 40 ms attack, 29% sustain, tonal (flatness 0.004) at 2.8 kHz = a sustained pipe. The descriptive file's 'Castanet / Percussion' is contradicted (a castanet is a click, not a looped tone)."
+    "source": "VGM: Yamaha - RX5 | Waveform Data Cartridge | Whstl || measured: looped (BRR end+repeat), 40 ms attack, 29% sustain, tonal (flatness 0.004) at 2.8 kHz = a sustained pipe. The descriptive file's 'Castanet / Percussion' is contradicted (a castanet is a click, not a looped tone)."
   },
   "3": {
     "gm_bank": 0,
     "gm_patch": 0,
     "is_drum": false,
     "name": "piano",
-    "source": "measured: a 43 ms LOOPED tonal waveform at about 250 Hz (flatness 0.003). The descriptive file's 'Bass Drum' is contradicted (a drum hit does not loop as a pure tone). A keyboard family is plausible; 'piano' specifically is not established."
+    "source": "VGM: Roland - U-220 | Tone | F-007: Acoustic Piano [B3] || measured: a 43 ms LOOPED tonal waveform at about 250 Hz (flatness 0.003). The descriptive file's 'Bass Drum' is contradicted (a drum hit does not loop as a pure tone). A keyboard family is plausible; 'piano' specifically is not established."
   },
   "4": {
     "gm_bank": 0,
     "gm_patch": 46,
     "is_drum": false,
     "name": "harp",
-    "source": "measured: one-shot (BRR end-without-repeat), 0.5 s, decays to silence, strongly harmonic with a steady f0 near 900 Hz = a pluck. The descriptive file's 'Strings Ensemble' is contradicted (strings sustain; this decays). Plucked-string family confirmed, harp not proven."
+    "source": "VGM: Roland - SN-U110-05 Orchestral Strings | F-010: Harp 1 [A5] || measured: one-shot (BRR end-without-repeat), 0.5 s, decays to silence, strongly harmonic with a steady f0 near 900 Hz = a pluck. The descriptive file's 'Strings Ensemble' is contradicted (strings sustain; this decays). Plucked-string family confirmed, harp not proven."
   },
   "5": {
     "gm_bank": 0,
     "gm_patch": 19,
     "is_drum": false,
     "name": "organ",
-    "source": "measured: looped (BRR end+repeat) with a flat envelope (100% sustain) at about 220 Hz. The descriptive file's 'Timpani' is contradicted (a timpani decays and this never does). Sustained-tone family confirmed."
+    "source": "VGM: UNKNOWN (not identified in the sheet) || measured: looped (BRR end+repeat) with a flat envelope (100% sustain) at about 220 Hz. The descriptive file's 'Timpani' is contradicted (a timpani decays and this never does). Sustained-tone family confirmed."
   },
   "6": {
     "gm_bank": 0,
     "gm_patch": 56,
     "is_drum": false,
     "name": "trumpet",
-    "source": "measured: a 24 ms LOOPED tonal waveform (flatness 0.004). Both FF4 name files agree on trumpet; the waveform alone does not identify a brass instrument."
+    "source": "VGM: Roland - U-220 | Tone | F-081: Soft Trumpet 1 [B4] || measured: a 24 ms LOOPED tonal waveform (flatness 0.004). Both FF4 name files agree on trumpet; the waveform alone does not identify a brass instrument."
   },
   "7": {
     "gm_bank": 0,
     "gm_patch": 73,
     "is_drum": false,
     "name": "flute",
-    "source": "measured: a 21 ms LOOPED tonal waveform, flatness 0.001. The descriptive file's 'Crash Cymbal' is contradicted (a cymbal is noise; this is a pure tone). A wind wavetable is plausible, the specific instrument is not established."
+    "source": "VGM: Roland - U-220 | Tone | F-092: Flute 1 [B5] || measured: a 21 ms LOOPED tonal waveform, flatness 0.001. The descriptive file's 'Crash Cymbal' is contradicted (a cymbal is noise; this is a pure tone). A wind wavetable is plausible, the specific instrument is not established."
   },
   "8": {
     "gm_bank": 0,
     "gm_patch": 12,
     "is_drum": false,
     "name": "marimba",
-    "source": "measured: one-shot, 0.438 s, decays to silence, low (99% of energy below 500 Hz, f0 near 444 Hz) and strongly harmonic = a struck tonal hit. The descriptive file's 'Organ Sustained' is contradicted (an organ sustains). Mallet family plausible; 'marimba' specifically is not established."
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 27 Bright Marimba [A4] || measured: one-shot, 0.438 s, decays to silence, low (99% of energy below 500 Hz, f0 near 444 Hz) and strongly harmonic = a struck tonal hit. The descriptive file's 'Organ Sustained' is contradicted (an organ sustains). Mallet family plausible; 'marimba' specifically is not established."
   },
   "9": {
     "gm_bank": 0,
     "gm_patch": 33,
     "is_drum": false,
     "name": "dbass",
-    "source": "measured: looped (BRR end+repeat), 0.084 s, centroid 175 Hz, no energy above 500 Hz = a deep bass wavetable. The descriptive file's 'Flute / Piccolo' is contradicted (an octave-class error). Which bass this is cannot be settled from these statistics."
+    "source": "VGM: Kurzweil - K1200 | 000 Bank | 36 Dual Bass [A2] || measured: looped (BRR end+repeat), 0.084 s, centroid 175 Hz, no energy above 500 Hz = a deep bass wavetable. The descriptive file's 'Flute / Piccolo' is contradicted (an octave-class error). Which bass this is cannot be settled from these statistics."
   }
 }
