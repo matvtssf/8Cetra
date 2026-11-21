@@ -2519,12 +2519,49 @@ void InstrumentPanel::setSourceDriverId(const std::string& driverId) {
 void InstrumentPanel::applyDefinitionSources() {
   definitionSources_.clear();
   definitionArticulationSources_.clear();
+  definitionArticulationNames_.clear();
+  definitionArticulationPatches_.clear();
   const std::string json = akseq::config::readInstrumentCatalog(sourceDriverId_, "instruments");
   if (json.empty()) return;  // FF6/CT: the bank carries the same fact
   akseq::config::InstrumentModel catalogue;
   std::string error;
   if (!akseq::config::loadInstrumentJson(json, catalogue, &error)) return;
+
+  // ---- WHICH KEY SPACE THE CATALOGUE IS IN, AND WHY THAT HAD TO BE ASKED --------------------------
+  //
+  // `instrument.program` is NOT always a program. Every source-keyed catalogue this build reads counts
+  // in the GAME's own numbering: FF4's `ff4.instruments.json` is keyed by the CARTRIDGE SAMPLE ID
+  // (1..22 and 100..106), FF5's by its library index. Only the FF7 catalogue is keyed by ProgramChange
+  // number. Joining a source-keyed catalogue through `articulationForProgram` therefore crossed two
+  // number spaces through that function's `program % rows` fallback, and the visible result was the
+  // reported defect: an FF4 `.spc` bank of SIX rows gave its first row the Source text of sample id
+  // 102 (`102 % 6 == 0`) and its neighbours ids 100/101's texts, while the catalogue's NAMES were never
+  // applied at all because nothing on this path read `name`.
+  //
+  // THE BANK SAYS WHICH SPACE IT IS IN. `AkaoArticulation::sourceSampleId` is the source's own sample id
+  // for the row's bytes, resolved by content when the bank was built from a snapshot
+  // (`buildFf4SpcBankForImport`). When any row carries one, the catalogue is joined BY THAT ID - never
+  // through a program - and a row the cartridge does not account for (a leftover from the previously
+  // loaded song) is left with no catalogue text rather than borrowing a neighbour's.
+  const bool bankCarriesSampleIds = [this] {
+    if (bank_ == nullptr) return false;
+    for (const akseq::play::AkaoArticulation& articulation : bank_->articulations) {
+      if (articulation.sourceSampleId >= 0) return true;
+    }
+    return false;
+  }();
   for (const auto& instrument : catalogue.instruments) {
+    if (bankCarriesSampleIds) {
+      for (std::size_t row = 0; row < bank_->articulations.size(); ++row) {
+        if (bank_->articulations[row].sourceSampleId != instrument.program) continue;
+        if (!instrument.source.empty()) definitionArticulationSources_[row] = instrument.source;
+        if (!instrument.name.empty()) definitionArticulationNames_[row] = instrument.name;
+        // A GM number is a property of the definition, like the name: the bank carries none, so
+        // without this every FF4 snapshot row showed the model's "unassigned" 80.
+        if (instrument.generalMidiPatch >= 0) definitionArticulationPatches_[row] = instrument.generalMidiPatch;
+      }
+      continue;
+    }
     if (instrument.source.empty()) continue;
     definitionSources_[instrument.program] = instrument.source;
     if (bank_ != nullptr && !bank_->articulations.empty()) {
@@ -2535,6 +2572,44 @@ void InstrumentPanel::applyDefinitionSources() {
   if (model_.instruments.empty()) return;
   // ALSO PUT IT ON THE MODEL, so the Samples tab and any model reader see the same text while this model
   // is current. The cache above is what `showInstrument` trusts when the target catalogue overwrites it.
+  //
+  // A 1:1 BANK-DERIVED MODEL'S ARRANGEMENT IS THE BANK'S: `modelFromBank` builds one instrument and one
+  // sample per articulation, in articulation order, so row i of either is articulation i. That is the
+  // only place a source-keyed catalogue's name can land, and it is what makes the pane read "strings",
+  // "flute", "timpani" instead of "Sample 01", "Sample 02", "Sample 03".
+  if (bankCarriesSampleIds) {
+    for (std::size_t row = 0; row < model_.samples.size() && bank_ != nullptr &&
+                             row < bank_->articulations.size();
+         ++row) {
+      if (const auto found = definitionArticulationSources_.find(row);
+          found != definitionArticulationSources_.end()) {
+        model_.samples[row].source = found->second;
+      }
+      if (const auto found = definitionArticulationNames_.find(row);
+          found != definitionArticulationNames_.end()) {
+        model_.samples[row].name = found->second;
+      }
+      if (const auto found = definitionArticulationPatches_.find(row);
+          found != definitionArticulationPatches_.end()) {
+        model_.samples[row].generalMidiPatch = found->second;
+      }
+    }
+    for (std::size_t row = 0; row < model_.instruments.size(); ++row) {
+      if (const auto found = definitionArticulationSources_.find(row);
+          found != definitionArticulationSources_.end()) {
+        model_.instruments[row].source = found->second;
+      }
+      if (const auto found = definitionArticulationNames_.find(row);
+          found != definitionArticulationNames_.end()) {
+        model_.instruments[row].name = found->second;
+      }
+      if (const auto found = definitionArticulationPatches_.find(row);
+          found != definitionArticulationPatches_.end()) {
+        model_.instruments[row].generalMidiPatch = found->second;
+      }
+    }
+    return;
+  }
   for (auto& instrument : model_.instruments) {
     const auto found = definitionSources_.find(instrument.program);
     if (found != definitionSources_.end()) instrument.source = found->second;

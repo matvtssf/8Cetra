@@ -364,7 +364,18 @@ bool rowsAreConsistent(const play::AkaoBank& bank) {
     if (!looped && articulation.spuLoop != articulation.spuStart) return false;
     if (articulation.adsrFields != play::ff4AdsrFields()) return false;
     if (articulation.storedRateHz == 0) return false;
-    if (bank.articulationNames[i].rfind("Sample ", 0) != 0) return false;
+    // A ROW'S NAME IS EITHER THE CARTRIDGE'S OR THE HONEST PLACEHOLDER, and which one it is is decided
+    // by `sourceSampleId`: the bank resolves a record's bytes against the cartridge's own sample streams
+    // (the content join), so an identified row must carry that sample's catalogue name and a record left
+    // over from a previous song (unidentifiable) must keep `Sample NN`. Before this rule the builder named
+    // every row `Sample NN`, which is the user's 2026-11-21 "sample names in the instrument jsons are
+    // missing from the instrument tab".
+    const bool placeholder = bank.articulationNames[i].rfind("Sample ", 0) == 0;
+    if (placeholder == (articulation.sourceSampleId > 0)) return false;
+    if (!placeholder) {
+      const std::string catalogueName = snes::ff4SampleName(articulation.sourceSampleId);
+      if (catalogueName.empty() || bank.articulationNames[i] != catalogueName) return false;
+    }
   }
   if (bank.articulations.back().spuStart >= bank.spuDest + bank.sampleSize) return false;
   return true;

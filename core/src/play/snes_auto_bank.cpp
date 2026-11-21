@@ -2973,6 +2973,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
   std::size_t tunedRows = 0;
   std::size_t loopedRows = 0;
   std::size_t oneShotRows = 0;
+  std::size_t identifiedRows = 0;
   bool terminated = false;
   for (std::size_t record = 0; record < kRecordCount; ++record) {
     const std::size_t at = kRecordTableAram + record * kRecordBytes;
@@ -3077,10 +3078,31 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     articulation.loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     if (tuningByte != 0x00) ++tunedRows;
+    // ---- WHICH CARTRIDGE SAMPLE THIS RECORD IS, BY CONTENT (the name/source join) ----------------
+    //
+    // The row's PROGRAM is `0x40 + k` (the V1 converter's own no-manifest operand), but every catalogue
+    // that describes the sample is keyed by the CARTRIDGE's sample id: `library/banks/ff4.names.json` and
+    // `ff4.instruments.json` carry ids 1..22 and 100..106, and never a program. Resolving the record's
+    // bytes against the cartridge's own sample streams is what lets the row carry the game's name at
+    // all, and it is the only answer available from a snapshot (which names no samples and no manifest).
+    //
+    // `brr` is the record's payload exactly as the cartridge stores it, which is why the keys can be
+    // (length, FNV-1a 64) of these bytes. A record that resolves to nothing is a LEFTOVER from the
+    // previously loaded song (the APU's record table is not cleared between songs): it keeps the
+    // `Sample NN` placeholder and `sourceSampleId` stays -1, so no catalogue text is invented for it.
+    const std::span<const std::uint8_t> recordBrr = brr.first(lengthBytes);
+    articulation.sourceSampleId = static_cast<std::int16_t>(snes::ff4SampleIdForBrr(recordBrr));
     bank.articulations.push_back(articulation);
-    // NO NAME IS INVENTED. The FF4 name table is cartridge data, and no sample manifest is in a snapshot
-    // either, so the positional `Sample NN` placeholder is the honest label the auto bank uses too.
-    bank.articulationNames.push_back(sampleName(bank.articulations.size() - 1u));
+    if (articulation.sourceSampleId > 0) {
+      ++identifiedRows;
+      const std::string catalogueName = snes::ff4SampleName(articulation.sourceSampleId);
+      bank.articulationNames.push_back(catalogueName.empty() ? sampleName(bank.articulations.size() - 1u)
+                                                             : catalogueName);
+    } else {
+      // NO NAME IS INVENTED for a row the cartridge does not account for: the positional placeholder is
+      // the honest label the auto bank uses too.
+      bank.articulationNames.push_back(sampleName(bank.articulations.size() - 1u));
+    }
     // RECORD k IS PROGRAM 0x40+k. The map stores the ARTICULATION the record became, which is this same k
     // while no record before it was skipped; if one was, the map still points at the row that record built.
     if (static_cast<std::size_t>(0x40u) + record < kFf4ProgramMapSize) {
@@ -3114,24 +3136,25 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
   bank.programMapIsPerSong = true;
 
   if (detail != nullptr) {
-    char line[2048];
+    char line[2560];
     std::snprintf(
         line, sizeof line,
         "FF4 snapshot bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu record(s) read at ARAM "
         "$1F00 (%s), %u bytes of SPU-ADPCM; program 0x40+k selects loaded record k; %zu row(s) tuned from "
         "the driver's own per-slot tuning table at ARAM $FF40 (the same page the game's ProgramChange "
-        "reads); no sample manifest or name table is "
-        "in a snapshot either, so every row keeps the 'Sample NN' placeholder; %zu record(s) skipped (zero "
-        "start %zu, no END block %zu, shorter than two BRR blocks %zu, not encodable %zu); %zu loop field(s) "
-        "ignored because they are not a whole BRR block inside the stream; the ENVELOPE's limit is stated "
-        "rather than left silent: the $1F00 record table carries each sample's START and LOOP point only "
-        "and has no envelope field, so no per-slot envelope is in this file -- every row keeps the AKAO "
-        "family default $FF/$E0 (the cartridge route's FF4 rows carry the same default; FF4's "
-        "per-instrument GAIN shape is applied by the FF4 output bake, not by a bank row), and the song's "
-        "own $DD-$E0 commands still shape a track at their own ticks",
+        "reads); %zu of %zu row(s) identified against the cartridge's own BRR streams and named from the "
+        "FF4 catalogue, the rest are records the PREVIOUSLY loaded song left in ARAM (the record table is "
+        "not cleared between songs) and keep the 'Sample NN' placeholder rather than borrow a name; %zu "
+        "record(s) skipped (zero start %zu, no END block %zu, shorter than two BRR blocks %zu, not "
+        "encodable %zu); %zu loop field(s) ignored because they are not a whole BRR block inside the "
+        "stream; the ENVELOPE's limit is stated rather than left silent: the $1F00 record table carries "
+        "each sample's START and LOOP point only and has no envelope field, so no per-slot envelope is in "
+        "this file -- every row keeps the AKAO family default $FF/$E0 (the cartridge route's FF4 rows carry "
+        "the same default; FF4's per-instrument GAIN shape is applied by the FF4 output bake, not by a bank "
+        "row), and the song's own $DD-$E0 commands still shape a track at their own ticks",
         bank.articulations.size(), loopedRows, oneShotRows, recordsRead,
         terminated ? "0xFFFF terminator found" : "record table full with no terminator", bank.sampleSize,
-        tunedRows,
+        tunedRows, identifiedRows, bank.articulations.size(),
         skippedZeroStart + skippedNoEnd + skippedShort + skippedUnusable, skippedZeroStart, skippedNoEnd,
         skippedShort, skippedUnusable, loopsIgnored);
     *detail = line;

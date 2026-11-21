@@ -157,6 +157,16 @@ struct AkaoArticulation {
   // (`MainWindow::exportSpcWithOutputDriver` -> `encodeSnesSnapshot` builds the program map from this). It is NOT
   // read by the Player: playback resolves articulations through `programMap`/`articulationForProgram`.
   std::uint16_t sourceDirSlot = 0xFFFF;
+  // THE SOURCE GAME'S OWN SAMPLE ID for these bytes, when the builder could prove it. -1 = unknown.
+  //
+  // THE INSTRUMENT CATALOGUES ARE KEYED BY IT, NOT BY PROGRAM, and the two are different number spaces for
+  // every SNES family whose banks are per-song slot sets: an FF4 `.spc` bank's programs are `0x40 + slot`,
+  // while `library/banks/ff4.instruments.json` is keyed by CARTRIDGE sample id (1..22, 100..106). Joining
+  // that catalogue through `articulationForProgram` therefore wrapped (`102 % 6 = 0`, so the 6-row FF4
+  // snapshot bank gave its FIRST row the text of sample 102) and the names never reached the pane at all.
+  // The FF4 snapshot builder now resolves each record's cartridge id BY CONTENT
+  // (`snes::ff4SampleIdForBrr`), so the id travels here and every sample-keyed join reads it.
+  std::int16_t sourceSampleId = -1;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //

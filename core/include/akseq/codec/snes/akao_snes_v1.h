@@ -508,6 +508,17 @@ using chip::reverbTypeForDelay;
 // extended: pass SnesConvertOptions::ff4SampleNames to override). Empty for an unknown id.
 [[nodiscard]] std::string ff4SampleName(int sampleId);
 
+// WHICH CARTRIDGE SAMPLE A RECORD'S BYTES ARE, by content. `brr` is one `.spc` record's payload
+// (the BRR blocks from the record's start through its END-flagged block, a whole number of 9-byte
+// blocks). Returns the FF4 sample id 1..22, or -1 when the bytes are not one of the cartridge's own
+// samples - which is the honest answer for the leftovers a snapshot carries from the previously
+// loaded song, since the APU's `$1F00` record table is not cleared between songs.
+//
+// The keys are baked from the cartridge by `tools/make_ff4_sample_content_ids.py`; see that tool and
+// the generated header for the measurement (414 of 521 non-empty records over the 67 snapshots
+// resolve, and The Prelude comes out 4, 1, 7 as docs/24 section 4 records).
+[[nodiscard]] std::int32_t ff4SampleIdForBrr(std::span<const std::uint8_t> brr);
+
 // The FF7 program whose name is closest to `wantedName`, or -1 when `programs` is empty. Case- and
 // separator-insensitive; exact match wins, then whole-token overlap, then longest common prefix.
 [[nodiscard]] int closestFf7ProgramForName(const std::map<int, std::string>& programs,

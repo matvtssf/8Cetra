@@ -19,6 +19,7 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // kFf7DefaultVibrato*: the arrange quad's home
+#include "akseq/codec/snes/ff4_sample_content_ids_generated.h"  // the cartridge sample content keys
 #include "akseq/codec/snes/snes_conversion_table.h"  // THE GAIN <-> PSX ADSR conversion matrix
 
 #include "akseq/chip/spu_reverb.h"
@@ -2867,6 +2868,41 @@ std::string ff4SampleName(int sampleId) {
     case 106: return "sfx6";
     default: return {};
   }
+}
+
+// WHICH CARTRIDGE SAMPLE A RECORD'S BYTES ARE.
+//
+// An FF4 `.spc` names no samples: its driver's runtime record table at ARAM `$1F00` (DIR entries
+// `0x40 + k`) holds a BRR start and loop pair and nothing else. The cartridge, however, names its 22
+// instrument samples by id, so the join "which sample is this record" is answerable BY CONTENT -
+// which is the only way it can be answered from the file alone.
+//
+// The keys are generated from the cartridge by `tools/make_ff4_sample_content_ids.py` and are
+// (length, FNV-1a 64) over the sample's whole BRR stream, both of which must match AND be unique
+// (the generator refuses two rows that share a key). MEASURED over all 67 snapshots in FF4SNES/:
+// 414 of 521 non-empty records resolve, and the ids are the documented per-song manifests -
+// The Prelude's records 0-2 come out 4, 1, 7, which docs/24 section 4 records as ROM song 21's
+// manifest and docs/108 re-measured against the cartridge. The records that resolve to nothing are
+// the PREVIOUS song's leftovers (the APU's record table is not cleared between songs), and they are
+// left unnamed rather than guessed at.
+//
+// Returns the sample id (1..22), or -1 when no row matches.
+std::int32_t ff4SampleIdForBrr(std::span<const std::uint8_t> brr) {
+  if (brr.size() < 9 || brr.size() % 9 != 0) return -1;
+  std::uint64_t fingerprint = 0xCBF29CE484222325ULL;
+  for (const std::uint8_t byte : brr) {
+    fingerprint ^= byte;
+    fingerprint *= 0x100000001B3ULL;
+  }
+  std::int32_t found = -1;
+  for (std::size_t position = 0; position < kFf4SampleContentIdCount; ++position) {
+    const Ff4SampleContentId& key = kFf4SampleContentIds[position];
+    if (static_cast<std::size_t>(key.lengthBytes) != brr.size()) continue;
+    if (key.fnv1a64 != fingerprint) continue;
+    if (found >= 0) return -1;  // two rows agree: refuse the identity rather than pick one
+    found = static_cast<std::int32_t>(position) + 1;
+  }
+  return found;
 }
 
 int closestFf7ProgramForName(const std::map<int, std::string>& programs,

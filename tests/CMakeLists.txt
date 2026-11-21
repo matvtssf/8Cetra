@@ -1999,6 +1999,18 @@ target_compile_definitions(ff4_spc_import PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURC
 add_test(NAME ff4_spc_import COMMAND ff4_spc_import)
 set_tests_properties(ff4_spc_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# WHAT AN FF4 `.spc` ACTUALLY PLAYS (2026-11-21, three user reports in one): the bank's rows must
+# resolve to the cartridge's own samples by CONTENT and carry the catalogue's names, the SESSION and the
+# PREVIEW shapes of `buildSdspSession` must render byte-identical PCM from one snapshot, and the plan's
+# S-DSP echo must actually emit wet energy when it says it is enabled. `gate_song_info` [P] compares
+# plan counts and the echo LABEL; this compares the samples, the audio and the wet signal.
+add_executable(ff4_snapshot_bank ff4_snapshot_bank.cpp)
+target_link_libraries(ff4_snapshot_bank PRIVATE akseq_core)
+target_compile_options(ff4_snapshot_bank PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_snapshot_bank PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_snapshot_bank COMMAND ff4_snapshot_bank)
+set_tests_properties(ff4_snapshot_bank PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 600)
+
 # THE FF4 "OUT OF MEMORY" EXPORT REGRESSION (user report, 2026-10-19). A long/edited song must re-export by
 # placing its track streams in the base snapshot's free ARAM spans instead of refusing, with every sample and
 # the driver image byte-identical. Fixture-free: the supplied base is compiled in and the song is synthesised.

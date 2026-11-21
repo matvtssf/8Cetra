@@ -33,6 +33,11 @@ MAPPING = {
         ["tools/make_ff5_sample_library.py"],
     "core/include/akseq/codec/snes/ff5_slot_map_generated.h":
         ["tools/make_ff5_slot_map.py"],
+    # THE FF4 CARTRIDGE SAMPLE CONTENT IDS: one (length, FNV-1a 64) key per instrument sample (ids 1..22),
+    # so the `.spc` bank builder can recover WHICH cartridge sample each of the driver's `$1F00` records
+    # holds - the join that lets an FF4 snapshot row carry the game's own name instead of `Sample NN`.
+    "core/include/akseq/codec/snes/ff4_sample_content_ids_generated.h":
+        ["tools/make_ff4_sample_content_ids.py"],
     "core/include/akseq/codec/snes/ff6_rom_songs_generated.h":
         ["tools/make_ff6_rom_songs.py"],
     "core/include/akseq/codec/snes/ff6_sample_library_generated.h":

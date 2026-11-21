@@ -405,6 +405,13 @@ class InstrumentPanel : public QWidget {
   // (FF4's sample ids are 1-based, and a per-song FF6 map points programs anywhere). `showInstrument` asks
   // the bank for the articulation first, then this map.
   std::map<std::size_t, std::string> definitionArticulationSources_;
+  // THE CATALOGUE'S NAME AND GM NUMBER FOR THE SAME ARTICULATION, when the catalogue is keyed by the
+  // source's own sample id (`ff4.instruments.json`: ids 1..22, 100..106) rather than by program. The
+  // user's report is exactly this gap: *"when I load an SPC, sample names in the instrument jsons are
+  // missing from the instrument tab"* - the FILES carried "strings", "flute", "timpani" and the pane
+  // showed "Sample 01".."Sample 06", because nothing on this path read `name` at all.
+  std::map<std::size_t, std::string> definitionArticulationNames_;
+  std::map<std::size_t, int> definitionArticulationPatches_;
   // The running driver's word for the song-level effect, upper-cased for the strip captions.
   QString effectNameUpper_ = QStringLiteral("REVERB");
   // TRUE WHEN THE MODEL CAME FROM `setSourceModel` RATHER THAN A BANK. The FF8/FF9 import's synthesized
