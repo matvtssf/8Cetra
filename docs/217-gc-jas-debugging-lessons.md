@@ -108,3 +108,38 @@ contradicts a source edit is the stale-library smell first, the decoder second.
 * `docs/194` still describes the family's command set as the Sunshine/Wind Waker one in places; the early
   dialect measured in `gc_jai_seq.cpp` (`EarlyWalker`) is the Luigi's Mansion truth and should be folded into
   the driver document when that section is next touched.
+
+## 217.8 Wind Waker's drum octaves: the field existed, and was clamped twice (2026-11-21) [V]
+
+The owner, with `sea.bms` playing in the shipped build: "the snare is playing very low pitched, the timpani is
+playing very high pitched, likely a couple of octaves below and a couple of octaves above". That estimate was
+exact, and it named the defect better than any of the earlier analysis.
+
+`JaiInit.aaf` (the Collector's Edition demo, the same 65-bank / 2 042-wave container the running app reports)
+carries a **velocity-region pitch ratio** on the two offending instruments of bank 0:
+
+| cue track | program | region pitch ratio | musical meaning |
+|---|---|---|---|
+| 0 — snare | 13 | 3.563595 / 3.174802 | a little over two octaves UP |
+| 13 — timpani | 14 | 0.125 (the zone its keys land in) | exactly three octaves DOWN |
+| every other track | 0..36 | 1.0 | — |
+
+Two independent defects discarded it:
+
+1. `gc_jai_song.cpp` accepted `velocity.pitch` only inside `[0.5, 2.0]` and silently substituted `1.0` outside
+   it. 3.56 and 0.125 both fell outside, so both became 1.0 — the discard was invisible because the fallback is
+   a legitimate value.
+2. `sdsp_engine.cpp` applied `HubRegion::pitchRatio` only inside the key-selected-drum branch. Even a ratio that
+   survived the builder did nothing for a melodic note.
+
+Fix `79e76a60`: the builder accepts any finite positive ratio (the engine multiplies `basePitch` by it as-is,
+`Play_1shot` in the decompilation) and the engine adds the region ratio in semitones for **every** note, once —
+the drum branch sets its root key and then takes the same addition, so drums do not get it twice.
+
+Verification: before/after rendering of `sea.bms` through the product engine moved the spectral centroid
+1889 Hz -> 1489 Hz over the same 3.0 s (the timpani's three-octave drop dominating the snare's two-octave rise),
+`gc_codec` all checks passed, `verify_fast` 7/7, and the owner confirmed by ear. `dist` packaged at 11:41.
+
+**Rule.** A clamp on a data value is a silent data corruption unless the clamped case is reported. This one
+survived two different reviews because the substituted value (1.0) is plausible, the field was present and
+correct in the source, and the wrongness surfaced only as timbre. When a value is rejected, count it and say so.
