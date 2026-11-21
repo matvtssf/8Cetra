@@ -412,6 +412,11 @@ std::string AkaoBank::nameForArticulation(std::size_t articulation) const {
   return articulationNames[articulation];
 }
 
+std::string AkaoBank::sourceForArticulation(std::size_t articulation) const {
+  if (articulation >= articulationSources.size()) return {};
+  return articulationSources[articulation];
+}
+
 std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate,
                                  bool wrapRegister, bool noCeiling) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
@@ -2440,6 +2445,7 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
   }
   if (detail != nullptr) *detail = summary;
 
+  built.bank.sourceDriverId = "ff4";
   return std::make_shared<const AkaoBank>(std::move(built.bank));
 }
 
@@ -3252,6 +3258,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     std::string zoneDetail;
     (void)installFf5NoiseKeyZones(bank, row, &zoneDetail);
   }
+  bank.sourceDriverId = "ff5";
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
@@ -3357,6 +3364,32 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   // order. The count is CHECKED anyway -- a manifest that gained a `name` elsewhere would shift every
   // instrument onto its neighbour's name, and a silent mis-join is worse than no names at all.
   std::vector<std::string> ff6LibraryNames;
+  std::vector<std::string> ff6LibrarySources;
+  // A SOURCE MAY CONTAIN A QUOTED PATCH NAME (`(pro.vox) \"Atmen\"`), so the simple "next quote" scan the
+  // names use is not enough here: this walks the JSON string and unescapes it, returning the closing quote
+  // position or npos.
+  const auto parseJsonStringAt = [](const std::string& text, std::size_t openQuote,
+                                    std::string& out) -> std::size_t {
+    out.clear();
+    for (std::size_t i = openQuote + 1; i < text.size(); ++i) {
+      const char c = text[i];
+      if (c == '"') return i;
+      if (c != '\\' || i + 1 >= text.size()) {
+        out.push_back(c);
+        continue;
+      }
+      const char escaped = text[++i];
+      switch (escaped) {
+        case 'n': out.push_back('\n'); break;
+        case 't': out.push_back('\t'); break;
+        case 'r': out.push_back('\r'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        default: out.push_back(escaped); break;
+      }
+    }
+    return std::string::npos;
+  };
   {
     const std::string body = akseq::config::readInstrumentCatalog("ff6", "sample_library");
     if (!body.empty()) {
@@ -3370,6 +3403,22 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
         const std::size_t closeQuote = body.find('"', openQuote + 1);
         if (closeQuote == std::string::npos) break;
         ff6LibraryNames.push_back(body.substr(openQuote + 1, closeQuote - openQuote - 1));
+        // THE SOURCE IS AT THE END OF THE SAME ROW (the generator appends it after `wav`). Parse it only
+        // when it occurs before the next row's `"index":`, so a row without one cannot borrow its
+        // neighbour's attribution.
+        std::string source;
+        const std::size_t sourceKey = body.find("\"source\":", closeQuote + 1);
+        const std::size_t nextRow = body.find("\"index\":", closeQuote + 1);
+        if (sourceKey != std::string::npos && (nextRow == std::string::npos || sourceKey < nextRow)) {
+          const std::size_t sourceOpen = body.find('"', sourceKey + 9);
+          if (sourceOpen != std::string::npos) {
+            std::string decoded;
+            if (parseJsonStringAt(body, sourceOpen, decoded) != std::string::npos) {
+              source = std::move(decoded);
+            }
+          }
+        }
+        ff6LibrarySources.push_back(std::move(source));
         at = closeQuote + 1;
       }
       if (ff6LibraryNames.size() != snes::kFf6LibrarySampleCount) {
@@ -3381,6 +3430,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
                     "neighbour's";
         }
         ff6LibraryNames.clear();
+        ff6LibrarySources.clear();
       }
     }
   }
@@ -3694,6 +3744,8 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // builder has pushed `row.name` here all along; FF6's pushed an empty string.
     bank.articulationNames.push_back(
         i < ff6LibraryNames.size() ? ff6LibraryNames[i] : std::string());
+    bank.articulationSources.push_back(
+        i < ff6LibrarySources.size() ? ff6LibrarySources[i] : std::string());
 
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
@@ -3840,6 +3892,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     std::string zoneDetail;
     (void)installFf5NoiseKeyZones(bank, row, &zoneDetail);
   }
+  bank.sourceDriverId = "ff6";
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 

@@ -9,7 +9,7 @@ sound effects, and if we are we can autoname them sfx."*
 WHAT THE MANIFEST ALREADY SAYS. `library/banks/ct.sample_library.json` has 87 rows. Rows 1..62 are the cartridge's
 packed BRR records -- the game's melodic bank -- and the user named them. Rows 63..87 are the snapshot-only
 set: samples that are NOT in the cartridge's packed bank and are only seen in the snapshots' live DSP
-directories (`source: "spc"`). Some of them are the short looped waveforms the user left blank.
+directories (`extraction: "spc"`). Some of them are the short looped waveforms the user left blank.
 
 WHAT THIS TOOL MEASURES, so "sfx" is a conclusion rather than a guess:
   * LOADED BY WHICH SONGS. The manifest's `slotsBySong` (written by `tools/make_ct_sample_library.py` from

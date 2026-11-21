@@ -197,6 +197,9 @@ std::map<std::string, CtSampleName> parseCtSampleNames(std::string_view json) {
     if (!name || name->empty()) continue;      // an unnamed row is neutral, not a name
     CtSampleName entry;
     entry.name = *name;
+    if (const std::optional<std::string> source = stringField(body, from, to, "source")) {
+      entry.source = *source;
+    }
     entry.gmPatch = intField(body, from, to, "gm_patch", -1);
     entry.gmBank = intField(body, from, to, "gm_bank", 0);
     entry.isDrum = boolField(body, from, to, "is_drum", false);
@@ -238,6 +241,11 @@ const CtSampleName* ctSampleNameForBrr(std::span<const std::uint8_t> brr) {
 std::string ctSampleNameForBrrText(std::span<const std::uint8_t> brr) {
   const CtSampleName* name = ctSampleNameForBrr(brr);
   return name == nullptr ? std::string() : name->name;
+}
+
+std::string ctSampleSourceForBrrText(std::span<const std::uint8_t> brr) {
+  const CtSampleName* name = ctSampleNameForBrr(brr);
+  return name == nullptr ? std::string() : name->source;
 }
 
 }  // namespace akseq::codec::snes

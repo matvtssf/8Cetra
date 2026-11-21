@@ -47,6 +47,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <memory>
 #include <vector>
@@ -93,6 +94,16 @@ class InstrumentPanel : public QWidget {
   // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to
   // the default driver rather than inventing a title.
   void setOutputDriverId(const std::string& driverId);
+  // WHICH DRIVER'S DEFINITION THE SOURCE BOX DESCRIBES. `setOutputDriverId` is the stream being written;
+  // after an FF4/FF5/FF6/CT import that is FF7, while the instruments and their sources still came from the
+  // source game. The shell passes its provenance id (`driverId_`) here so the Source box reads the same
+  // definition the instrument list does.
+  void setSourceDriverId(const std::string& driverId);
+  // THE SESSION DRIVER'S OWN SOURCE NOTES. FF4/FF5/FF7 have an `instruments.json` whose `source` is the
+  // VGM attribution; FF6/CT have no such file and carry the same value on `AkaoBank::articulationSources`.
+  // This reads the definition for the driver the song came from and puts its sources on the model, so the
+  // Source box describes the same definition the instrument list does instead of the FF7 target catalogue.
+  void applyDefinitionSources();
   // THE SONG-LEVEL EFFECT'S WORD IN UPPER CASE, for the key map's REVERB/ECHO column caption and tooltip:
   // "REVERB" under a PlayStation output target and "ECHO" under a Super Famicom one (the user's rule,
   // 2026-10-19). Uppercase because the strip captions are; the shell passes it already upper-cased so a
@@ -378,6 +389,18 @@ class InstrumentPanel : public QWidget {
   // without the shell having to call setOutputDriverId again for a language switch.
   std::string runningDriverId_ = std::string(akseq::config::kDefaultDriverId);
   std::string runningDriverTitleKey_;
+  // The provenance id of the loaded song's own driver (ff4/ff5/ff6/ct/ff7/...), used only to find that
+  // driver's instrument definition for the Source column.
+  std::string sourceDriverId_ = std::string(akseq::config::kDefaultDriverId);
+  // PROGRAM -> SOURCE from the SESSION driver's own `instruments.json`. Kept apart from `model_` because
+  // the shell overlays the FF7 target catalogue on that model for the mapping modal, and that overlay would
+  // otherwise replace the Source box with FF7's value. Empty for FF6/CT (no instruments file); their
+  // `AkaoBank::articulationSources` is the same fact.
+  std::map<int, std::string> definitionSources_;
+  // The same fact keyed by ARTICULATION, because a 1:1 model's program is not always the bank's articulation
+  // (FF4's sample ids are 1-based, and a per-song FF6 map points programs anywhere). `showInstrument` asks
+  // the bank for the articulation first, then this map.
+  std::map<std::size_t, std::string> definitionArticulationSources_;
   // The running driver's word for the song-level effect, upper-cased for the strip captions.
   QString effectNameUpper_ = QStringLiteral("REVERB");
   // TRUE WHEN THE MODEL CAME FROM `setSourceModel` RATHER THAN A BANK. The FF8/FF9 import's synthesized

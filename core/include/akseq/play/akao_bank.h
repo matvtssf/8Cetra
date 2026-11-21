@@ -301,6 +301,20 @@ struct AkaoBank {
   // names like they do in FF7". Parallel to `articulations`; a name may be empty.
   std::vector<std::string> articulationNames;
 
+  // SOURCES FOR THE ARTICULATIONS, when the source definition carries them. This is the SAME free-text
+  // provenance `config::Instrument::source` / `config::Sample::source` carry, kept on the BANK because a
+  // cartridge build that has no `instruments.json` (FF6, Chrono Trigger) still has a sample library whose
+  // rows say where each sample came from. The Instrument panel reads it when the model has no source of its
+  // own, so every driver's Source box is fed by the same rule rather than FF6/CT being the exception.
+  // Parallel to `articulations`; an entry may be empty.
+  std::vector<std::string> articulationSources;
+
+  // WHICH GAME'S DEFINITION THIS BANK WAS BUILT FROM ("ff4", "ff5", "ff6", "ct", ...). Empty when the
+  // builder does not know. The interface uses it to read that game's own `instruments.json` for the Source
+  // column: after an import converted to FF7 the running driver is FF7, but the instruments are still the
+  // source game's, so the running driver id cannot answer this question.
+  std::string sourceDriverId;
+
   // =============================================================================
   // THE BANK'S OWN INSTRUMENT GROUPING (config/instrument_layout.h)
   // =============================================================================
@@ -577,6 +591,8 @@ struct AkaoBank {
 
   // The name for an articulation index, or an empty string when this bank does not carry one.
   [[nodiscard]] std::string nameForArticulation(std::size_t articulation) const;
+  // The VGM Sound Sources attribution for an articulation index, or empty when the bank does not carry one.
+  [[nodiscard]] std::string sourceForArticulation(std::size_t articulation) const;
   [[nodiscard]] bool empty() const noexcept { return articulations.empty() || samples.empty(); }
 
   // Locate the bank in a flattened PSF image. STRUCTURAL, NOT OFFSET-BASED, and that is now load

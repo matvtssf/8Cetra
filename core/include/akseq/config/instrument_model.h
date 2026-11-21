@@ -493,6 +493,13 @@ struct GmCatalogueSummary {
 [[nodiscard]] InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
                                             int programCount = 128);
 
+// THE SAME MODEL WITH THE BANK'S OWN SOURCE NOTES. `sources[i]` is the VGM Sound Sources attribution for
+// articulation i (the bank's `articulationSources`); it lands on both the Sample and, in the 1:1 shape, the
+// Instrument for that program. This is what makes FF6 and Chrono Trigger show a Source exactly as FF4/FF5/FF7
+// do: those two have no `instruments.json`, only a sample library whose rows carry the attribution.
+[[nodiscard]] InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
+                                            int programCount, const std::vector<std::string>* sources);
+
 // THE GROUPED FORM: one Instrument per SOURCE instrument instead of one per articulation.
 //
 // WHY. "One sample per program" is FF4-FF7's shape, not every bank's. FFX's WD bank gives one
@@ -520,7 +527,8 @@ struct GmCatalogueSummary {
 // catalog's 93-articulation tests assert today's shape (128 programs, one sample each) byte for byte.
 [[nodiscard]] InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
                                             int programCount,
-                                            const std::vector<BankInstrumentLayout>& layout);
+                                            const std::vector<BankInstrumentLayout>& layout,
+                                            const std::vector<std::string>* sources = nullptr);
 
 }  // namespace akseq::config
 

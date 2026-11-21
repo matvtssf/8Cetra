@@ -27,9 +27,10 @@ namespace akseq::codec::snes {
 
 // One named sample, as the manifest records it. The metadata columns are the same vocabulary the FF5/FF6
 // namers write (gm_patch / gm_bank / is_drum / drum_note) and are carried so a later consumer does not
-// have to re-read the JSON; this round only the NAME is displayed.
+// have to re-read the JSON; `source` is the VGM Sound Sources attribution the same row carries.
 struct CtSampleName {
   std::string name;
+  std::string source;
   int gmPatch = -1;
   int gmBank = 0;
   bool isDrum = false;
@@ -52,5 +53,9 @@ struct CtSampleName {
 
 // Convenience: the name, or an empty string (never a placeholder).
 [[nodiscard]] std::string ctSampleNameForBrrText(std::span<const std::uint8_t> brr);
+
+// Convenience: the VGM Sound Sources attribution for one sample's BRR payload, or empty when the payload
+// is not in the library (or its row carries none).
+[[nodiscard]] std::string ctSampleSourceForBrrText(std::span<const std::uint8_t> brr);
 
 }  // namespace akseq::codec::snes

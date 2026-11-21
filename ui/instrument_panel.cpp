@@ -9,6 +9,7 @@
 
 #include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor — the APPLICATION verdict's middle case
 #include "akseq/config/driver.h"                    // the destination modal lists every registered driver
+#include "akseq/config/instrument_catalog.h"        // the session driver's own source definition
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
 
 #include <QButtonGroup>
@@ -802,7 +803,8 @@ void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
   // gets exactly the 1:1 model it always had.
   model_ = akseq::config::modelFromBank(
       count, effective, 128,
-      bank_ == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{} : bank_->instrumentLayout);
+      bank_ == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{} : bank_->instrumentLayout,
+      bank_ == nullptr ? nullptr : &bank_->articulationSources);
 
   // The bank's own hardware numbers are copied into the sample records so a view can report them
   // without holding the bank — the same thing the Win32 shell did, for the same reason.
@@ -818,6 +820,14 @@ void InstrumentPanel::setBank(std::shared_ptr<const akseq::play::AkaoBank> bank,
   }
 
   dirty_ = false;
+  // THE BANK KNOWS WHICH GAME'S DEFINITION IT CAME FROM, even when the session has already been converted
+  // to FF7. Prefer that id for the Source column; the shell's provenance id is the fallback for a bank that
+  // predates this field.
+  if (bank_ != nullptr && !bank_->sourceDriverId.empty()) sourceDriverId_ = bank_->sourceDriverId;
+  // THE SOURCE COLUMN FOLLOWS THE SONG'S DEFINITION. The shell applies the FF7 target catalogue to this
+  // pane for the mapping modal; without this re-read the Source box would show FF7's value for FF4, FF5 and
+  // FF7 even though their own `instruments.json` (or bank) carries the answer.
+  applyDefinitionSources();
   // The sample list is the sample view's left column now, and its rows come from the MODEL — the names are
   // the user's documentation, which the bank does not carry — so it is handed over here, in the same call
   // that gives the panel its own model.
@@ -906,6 +916,10 @@ void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   // refused whole.
   const bool ok = akseq::config::loadInstrumentJson(jsonText, model_, &error);
   jsonStatus_ = ok ? QStringLiteral("applied") : QStringLiteral("refused");
+  // THE TARGET CATALOGUE MUST NOT REPLACE THE SONG'S OWN SOURCE. The shell applies the FF7 set here for
+  // the mapping modal; FF4/FF5/FF7 have their own `instruments.json` answer, so re-read it after the
+  // overlay. (FF6/CT have no file; their bank sources are displayed by `showInstrument`.)
+  if (ok) applyDefinitionSources();
   if (!ok) {
     // NOTHING IS SAID TO THE USER ABOUT A REFUSAL, and that is a catalog gap rather than a decision: there is
     // no key for "the instruments file could not be read". The report carries the state instead of inventing
@@ -1326,7 +1340,34 @@ void InstrumentPanel::showInstrument(int row) {
     }
     name_->setText(QString::fromStdString(shown));
   }
-  source_->setText(QString::fromStdString(instrument.source));
+  // THE SOURCE FOLLOWS THE SAME RULE AS THE NAME, for the same reason: a bank that carries its own sources
+  // (FF6, Chrono Trigger) must not show FF7's catalogue source when FF4/FF5/FF7 show the definition's own
+  // attribution. The bank's value wins while it has one, exactly as `displayedSampleName` wins for the name.
+  {
+    std::string shownSource = instrument.source;
+    bool foundDefinition = false;
+    if (bank_ != nullptr && !bank_->articulations.empty()) {
+      const auto articulation = bank_->articulationForProgram(instrument.program);
+      const auto byArticulation = definitionArticulationSources_.find(articulation);
+      if (byArticulation != definitionArticulationSources_.end()) {
+        shownSource = byArticulation->second;
+        foundDefinition = true;
+      }
+    }
+    if (!foundDefinition) {
+      const auto byProgram = definitionSources_.find(instrument.program);
+      if (byProgram != definitionSources_.end()) shownSource = byProgram->second;
+    }
+    if (!foundDefinition && bank_ != nullptr && !bank_->articulationSources.empty()) {
+      const std::string bankSource =
+          bank_->sourceForArticulation(bank_->articulationForProgram(instrument.program));
+      if (!bankSource.empty()) shownSource = bankSource;
+    }
+    source_->setText(QString::fromStdString(shownSource));
+    // A long attribution starts at the left: `setText` leaves the caret at the end, which scrolls the
+    // interesting `VGM: <library>` prefix out of view in the narrow field.
+    source_->setCursorPosition(0);
+  }
   gmPatch_->setValue(instrument.generalMidiPatch);
   // A MELODIC ROW SHOWS THE PLACEHOLDER, not the model's -1: this spinbox is 0-based (`0` is its
   // "—"), so -1 would be clamped to 0 and read as "a kit piece was chosen".
@@ -2440,6 +2481,47 @@ void InstrumentPanel::setOutputDriverId(const std::string& driverId) {
     updateInstrumentTuningWidgets();
   }
   updateSummary();
+}
+
+void InstrumentPanel::setSourceDriverId(const std::string& driverId) {
+  // THE BANK'S OWN ID WINS. After an FF4/FF5/FF6/CT import the shell's `driverId_` is the OUTPUT driver
+  // (ff7), while the bank still knows it was built from ff4/ff5/ff6/ct; only an empty bank id (a PSF bank,
+  // or a builder that does not stamp one) falls back to the shell's provenance id.
+  sourceDriverId_ =
+      bank_ != nullptr && !bank_->sourceDriverId.empty() ? bank_->sourceDriverId : driverId;
+  applyDefinitionSources();
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    showInstrument(instrumentRow_);
+  }
+}
+
+void InstrumentPanel::applyDefinitionSources() {
+  definitionSources_.clear();
+  definitionArticulationSources_.clear();
+  const std::string json = akseq::config::readInstrumentCatalog(sourceDriverId_, "instruments");
+  if (json.empty()) return;  // FF6/CT: the bank carries the same fact
+  akseq::config::InstrumentModel catalogue;
+  std::string error;
+  if (!akseq::config::loadInstrumentJson(json, catalogue, &error)) return;
+  for (const auto& instrument : catalogue.instruments) {
+    if (instrument.source.empty()) continue;
+    definitionSources_[instrument.program] = instrument.source;
+    if (bank_ != nullptr && !bank_->articulations.empty()) {
+      definitionArticulationSources_[bank_->articulationForProgram(instrument.program)] =
+          instrument.source;
+    }
+  }
+  if (model_.instruments.empty()) return;
+  // ALSO PUT IT ON THE MODEL, so the Samples tab and any model reader see the same text while this model
+  // is current. The cache above is what `showInstrument` trusts when the target catalogue overwrites it.
+  for (auto& instrument : model_.instruments) {
+    const auto found = definitionSources_.find(instrument.program);
+    if (found != definitionSources_.end()) instrument.source = found->second;
+  }
+  for (auto& sample : model_.samples) {
+    const auto found = definitionSources_.find(sample.id);
+    if (found != definitionSources_.end()) sample.source = found->second;
+  }
 }
 
 void InstrumentPanel::openDestinationsDialog() {

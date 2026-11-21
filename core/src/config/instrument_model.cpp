@@ -334,8 +334,15 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
 }
 
 InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
+                             int programCount, const std::vector<std::string>* sources) {
+  return modelFromBank(articulationCount, names, programCount,
+                       std::vector<BankInstrumentLayout>{}, sources);
+}
+
+InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
                              int programCount,
-                             const std::vector<BankInstrumentLayout>& layout) {
+                             const std::vector<BankInstrumentLayout>& layout,
+                             const std::vector<std::string>* sources) {
   InstrumentModel model;
 
   // SAMPLES. One per bank articulation, carrying its name. The address and pitch fields are left at
@@ -346,6 +353,7 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
     Sample sample;
     sample.id = static_cast<int>(i);
     sample.name = names.find(static_cast<int>(i));  // empty when unnamed, which is the common case
+    if (sources != nullptr && i < sources->size()) sample.source = (*sources)[i];
     model.samples.push_back(std::move(sample));
   }
 

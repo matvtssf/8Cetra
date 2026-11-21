@@ -1145,6 +1145,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       ctImage = v4.isFf6 && v4.variant == snes::Ff6Variant::ChronoTrigger;
     }
   }
+  if (ctImage) bank.sourceDriverId = "ct";
   // THE SNAPSHOT'S OWN DIRECTORY SLOTS, keyed by the ARAM address each entry starts at. The PS1 -> SNES SPC
   // export needs an articulation's SLOT rather than its address: the exported file keeps the supplied
   // snapshot's bank, so the sequence's program-change operands must name these DIR entries
@@ -1288,12 +1289,15 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     }
     // THE USER'S CT NAME, joined on the BRR content hash. An unnamed row (the state before the user's
     // naming pass) is not in the map, so the placeholder above stands -- an empty name never wins.
+    std::string articulationSource;
     if (ctImage) {
-      if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) {
-        articulationName = ctName;
+      if (const snes::CtSampleName* ct = snes::ctSampleNameForBrr(brr)) {
+        if (!ct->name.empty()) articulationName = ct->name;
+        articulationSource = ct->source;
       }
     }
     bank.articulationNames.push_back(std::move(articulationName));
+    bank.articulationSources.push_back(std::move(articulationSource));
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
   }
@@ -1554,6 +1558,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
 
   AkaoBank bank;
   bank.spuDest = base;
+  bank.sourceDriverId = source->sourceDriverId;
   std::uint32_t cursor = base;
   std::vector<std::int32_t> programMap(static_cast<std::size_t>(pieces.back().slot) + 1u, -1);
   std::size_t tuned = 0;
@@ -1705,16 +1710,21 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     }
     // THE USER'S CT NAME, joined on the BRR content hash of the snapshot's own payload for this row. An
     // unnamed row (the state before the naming pass, or a screenshot bank) keeps the slot placeholder.
+    std::string slotSource;
     if (probe.variant == snes::Ff6Variant::ChronoTrigger && art.sourceBrrBytes != 0 &&
         static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes <= spc.size()) {
-      const std::string ctName = snes::ctSampleNameForBrrText(
-          std::span<const std::uint8_t>(spc).subspan(art.sourceBrrOffset, art.sourceBrrBytes));
-      if (!ctName.empty()) {
-        slotName = ctName;
-        ++namedRows;
+      const std::span<const std::uint8_t> brrPayload =
+          std::span<const std::uint8_t>(spc).subspan(art.sourceBrrOffset, art.sourceBrrBytes);
+      if (const snes::CtSampleName* ct = snes::ctSampleNameForBrr(brrPayload)) {
+        if (!ct->name.empty()) {
+          slotName = ct->name;
+          ++namedRows;
+        }
+        slotSource = ct->source;
       }
     }
     bank.articulationNames.push_back(std::move(slotName));
+    bank.articulationSources.push_back(std::move(slotSource));
   }
 
   // ---- THE RESIDENT PWM PULSE (CT's instrument 16) ----------------------------------------------
@@ -2385,6 +2395,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
 
   AkaoBank bank;
   bank.spuDest = kAutoBankSpuDest;
+  bank.sourceDriverId = "ct";
   std::uint32_t cursor = bank.spuDest;
   std::vector<std::int32_t> programMap;
   std::size_t loopedRows = 0;
@@ -2584,11 +2595,16 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     // THE NAME, BY THE SAME RULE THE `.spc` SLOT BANK USES: the slot placeholder, replaced by the user's name
     // for this exact BRR content when one exists. Same bytes -> same name on both routes.
     std::string articulationName = "Sample " + std::to_string(entry.slot);
-    if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) {
-      articulationName = ctName;
-      ++namedRows;
+    std::string articulationSource;
+    if (const snes::CtSampleName* ct = snes::ctSampleNameForBrr(brr)) {
+      if (!ct->name.empty()) {
+        articulationName = ct->name;
+        ++namedRows;
+      }
+      articulationSource = ct->source;
     }
     bank.articulationNames.push_back(std::move(articulationName));
+    bank.articulationSources.push_back(std::move(articulationSource));
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
     resolvedOffsets.push_back(locatedOffset);
@@ -2776,8 +2792,13 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       // THE NAME BY CONTENT HASH, and a "library" placeholder carrying the ROM offset when the manifest has
       // no row for these bytes (an unnamed row must never borrow another row's name).
       std::string name = "Sample @0x" + std::to_string(record.offset) + " (library)";
-      if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) name = ctName;
+      std::string ctSource;
+      if (const snes::CtSampleName* ct = snes::ctSampleNameForBrr(brr)) {
+        if (!ct->name.empty()) name = ct->name;
+        ctSource = ct->source;
+      }
       bank.articulationNames.push_back(std::move(name));
+      bank.articulationSources.push_back(std::move(ctSource));
       bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
       cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
       ++libraryRows;
@@ -2940,6 +2961,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
 
   AkaoBank bank;
   bank.spuDest = kAutoBankSpuDest;
+  bank.sourceDriverId = "ff4";
   std::uint32_t cursor = bank.spuDest;
   std::vector<std::int32_t> programMap(kFf4ProgramMapSize, -1);
   std::size_t recordsRead = 0;

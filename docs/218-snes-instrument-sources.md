@@ -49,18 +49,33 @@ deleted:
 "source": "VGM: Roland - U-220 | Tone | F-067: Strings 2 [A5] || measured: looped (BRR end+repeat), …"
 ```
 
-**FF6 and CT needed a schema decision.** FF6's manifest had no `source` field at all, so the field was
-added and the generator was taught to carry it. CT's manifest already has `source`, but it is a
-**generated extraction fact** (`rom` or `spc`) that `tools/make_ct_sample_library.py`,
-`tools/make_ct_rom_slot_map.py` and `tools/name_ct_samples.py` compare with exact string equality.
-Overwriting it would have broken those tools. CT therefore carries the VGM attribution in a new
-**`vgmSource`** field, and its `source` remains `rom`/`spc`. The note in the manifest says so.
+**FF6 and CT now use the same field as the rest.** FF6's manifest had no `source` field at all, so the
+field was added. CT's manifest already had `source`, but it was the **generated extraction fact**
+(`rom` or `spc`) that `tools/make_ct_sample_library.py`, `tools/make_ct_rom_slot_map.py` and
+`tools/name_ct_samples.py` compared with exact string equality. That fact moved to a new **`extraction`**
+field (same values, same semantics), and `source` now holds the VGM attribution like every other game.
+The CT generator writes `extraction`, carries `source` across a regeneration, and the three tools compare
+`extraction`.
 
-Both generators now carry the new field across a regeneration, keyed by the row's stable identity
-(`key` for FF6, `sha256` for CT), so a future re-run will not wipe this pass:
+Both sample-library generators carry the new field across a regeneration, keyed by the row's stable
+identity (`key` for FF6, `sha256` for CT), so a future re-run will not wipe this pass:
 
 * `tools/make_ff6_sample_library.py` — `carried_source` / `_carry_source`
-* `tools/make_ct_sample_library.py` — `carry_previous` now includes `vgmSource`
+* `tools/make_ct_sample_library.py` — `carry_previous` now includes `source`; `extraction` is generated
+
+## 218.1a The Source box reads one rule for every driver
+
+The panel used to show the FF7 target catalogue's source for every imported song, because the shell
+applies that catalogue to the pane for the mapping modal. Two facts now feed the box, in this order:
+
+1. **The song's own definition** — FF4/FF5/FF7 read their `instruments.json`; FF6/CT have no such file,
+   so their bank carries `AkaoBank::articulationSources` from the sample library.
+2. **The FF7 target catalogue** — only when neither of the above has a value.
+
+The bank stamps `AkaoBank::sourceDriverId` (`ff4`/`ff5`/`ff6`/`ct`), so an import that has already been
+converted to FF7 still reads its own definition rather than FF7's. The panel caches the definition's
+sources by program and by articulation (FF4's sample ids are 1-based, and FF6's program map is per song),
+so the row the user sees and the source it shows are the same record.
 
 ## 218.2 Unknowns, kept as unknowns
 
@@ -103,6 +118,29 @@ Crash cymbal, Music Box, OH Voice/Chant, FM pad, Fretless Bass, Orchestral Snare
 match is weaker evidence than a sample-number match; it is labelled as such here and in the field
 value (`CT` values do not claim a sample number).
 
+## 218.3a The owner's FF4 corrections (2026-11-21)
+
+The FF4 section is not fully documented, so the owner supplied the first-hand corrections after the
+sheet pass. They are now the primary value, with the sheet's contradicted claim kept after it:
+
+* **The five drum rows are Kurzweil K1200 Pro I, `100 Bank`, program 8 `16 Kit / Roll / Perc`** — the
+  heavy snare (id 14), heavy kick (id 15), regular snare (id 12), regular kick (id 13) and pedal hi-hat
+  (id 17). The sheet had the kick and hi-hat on `000 Bank 37 Clean Kit 1`; those two are corrected. The
+  patch list is <https://www.k1000.net/sounds-pro1.htm> (100 Bank #8 is written "16 Kit / Roll/ Perc").
+* **`dbass` is K1200 `36 Dual Bass`; the marimba is K1200 `27 Bright Marimba`** — both as the sheet says,
+  now marked `user-confirmed`.
+* **Strings (id 1), trumpet (id 6) and flute (id 7) are from the Roland U-110's banks**, not the U-220
+  tones the sheet names. The exact U-110 patch is not established, so the value says so rather than
+  inventing one.
+* **The rest of the percussion (ids 18–22) is also from the Roland U-110's banks**, contradicting the
+  sheet's E-MU/Yamaha rows.
+* **The crash (id 16) is from the E-MU Emulator III**, most likely the version used in the E-MU Proteus 1
+  rock kit (the sheet's Proteus 1 attribution is the likely relative, not an independent source).
+
+Owner-supplied claims are tagged `user-confirmed:`; the previous `VGM:` value is retained in square
+brackets where the two disagree. They are recollections about hardware, not re-measurements by this
+round, and are recorded as such.
+
 ## 218.4 Verification
 
 The data files were round-tripped through Python's `json` decoder after the edit and re-emitted with
@@ -137,7 +175,8 @@ and the model tests are run as recorded below.
   The project's "do not reinterpret patch names" rule applies to quotations like these.
 * The FF7 detailed tab is explicitly a work in progress ("things may be incomplete or inaccurate");
   its 42 UNKNOWN rows are left as UNKNOWN rather than filled from the main tab's track-level examples.
-* The source values are UI data. The FF6/CT Instrument panel's Source box is fed by
-  `Instrument::source`, which those two games' bank-derived models do not populate from the sample
-  manifest; the values are in the definition files and are carried by the generators, not injected
-  into the panel by this round.
+* The source values are UI data, and this round wires them through: the FF4/FF5/FF7 catalogues and the
+  FF6/CT banks now feed the same Source box, and the mapping-modal target catalogue no longer replaces
+  it. Verified by screenshots of the Instruments tab on FF4 (`VGM: Roland - U-220 …`), CT
+  (`VGM: EastWest …`) and FF6 (its resident `sfx1` row correctly reads the sheet's UNKNOWN/not-listed
+  state); the FF5 route uses the same bank id + definition map.

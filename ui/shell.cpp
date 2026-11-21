@@ -34270,6 +34270,10 @@ void MainWindow::applyInstrumentPanelContext() {
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   // THE OUTPUT DRIVER, as a fact from the shell: the pane never guesses which stream is being written.
   instruments_->setOutputDriverId(std::string(driver.id));
+  // THE SOURCE BOX READS THE SONG'S OWN DEFINITION, which is not the output driver after a conversion:
+  // `driverId_` is the provenance id (ff4/ff5/ff6/ct/ff7) the load stamped, and it is what selects the
+  // `instruments.json` whose `source` the pane shows.
+  instruments_->setSourceDriverId(driverId_);
   // AN IMPULSE TRACKER IMPORT CARRIES ITS OWN INSTRUMENT LIST (docs/138 §4.5). The importer resolved every
   // module instrument's 120-key map against the bank, so the pane takes that model directly — the same
   // `setSourceModel` entry point the FF8/FF9 source-instrument path below uses. `driver.id()` is checked so a

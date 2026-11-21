@@ -493,7 +493,7 @@ def report(manifest: Manifest) -> int:
                                               evidence["matches"]))
     by_source = {}
     for row in manifest.rows_by_index.values():
-        by_source[row.get("source", "?")] = by_source.get(row.get("source", "?"), 0) + 1
+        by_source[row.get("extraction", "?")] = by_source.get(row.get("extraction", "?"), 0) + 1
     print("  row sources: %s" % ", ".join("%s=%d" % kv for kv in sorted(by_source.items())))
     unnamed = [row["key"] for row in manifest.rows_by_index.values()
                if not str(row.get("name", "")).strip()]
@@ -527,8 +527,8 @@ def selftest() -> int:
     check(all(r.get("key") == KEY_FORMAT % r.get("index", 0)
               for r in manifest.rows_by_index.values()),
           "every row's key is ct_sample_NN for its index")
-    rom_rows = [r for r in manifest.rows_by_index.values() if r.get("source") == "rom"]
-    spc_rows = [r for r in manifest.rows_by_index.values() if r.get("source") == "spc"]
+    rom_rows = [r for r in manifest.rows_by_index.values() if r.get("extraction") == "rom"]
+    spc_rows = [r for r in manifest.rows_by_index.values() if r.get("extraction") == "spc"]
     check(len(rom_rows) == 62 and len(spc_rows) == 25,
           "62 cartridge rows + 25 snapshot-only rows", "%d + %d" % (len(rom_rows), len(spc_rows)))
     check(all(str(r.get("sha256", "")).strip() for r in manifest.rows_by_index.values()),

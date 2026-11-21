@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
@@ -59,6 +60,33 @@ void testNamesMigrateToSamplesWithoutLoss() {
   // An unnamed index must still read as something, never as an empty string in a list.
   CHECK(model.labelForSample(7) == "Sample #7", "unnamed sample reads", model.labelForSample(7),
         "Sample #7");
+}
+
+void testBankSourcesLandOnSamplesNotOnUntouchedInstruments() {
+  // FF6/CT have no instruments.json; their attribution lives in the sample library, which the bank now
+  // carries. The source must land on the SAMPLE (the Samples tab reads it there), and the INSTRUMENT must
+  // start empty so the panel's bank fallback can map it through the bank's own program map -- otherwise a
+  // per-song program map would show a program the wrong row's source.
+  InstrumentNames names;
+  names.set(0, "clap");
+  std::vector<std::string> sources(3);
+  sources[0] = "VGM: EastWest - Bob Clearmountain Drums 1 | Partition G -> 87 CLAPS";
+  sources[2] = "VGM: not listed";
+  const InstrumentModel model = modelFromBank(3, names, 128, &sources);
+
+  CHECK(model.samples.size() == 3, "one sample per articulation",
+        std::to_string(model.samples.size()), "3");
+  CHECK(model.samples[0].source == sources[0], "source 0 lands on the sample", model.samples[0].source,
+        sources[0]);
+  CHECK(model.samples[1].source.empty(), "a missing source stays empty", model.samples[1].source, "");
+  CHECK(model.samples[2].source == sources[2], "source 2 lands on the sample", model.samples[2].source,
+        sources[2]);
+  const Instrument* instrument = model.instrumentForProgram(0);
+  CHECK(instrument != nullptr, "program 0 exists", instrument ? "yes" : "no", "yes");
+  if (instrument != nullptr) {
+    CHECK(instrument->source.empty(), "instrument source starts empty for the panel fallback",
+          instrument->source, "");
+  }
 }
 
 void testInstrumentsAreSeparateObjectsFromSamples() {
@@ -1594,6 +1622,7 @@ void testStandardGeneralMidiCatalogueIsTheGmIdentity() {
 
 int main() {
   testNamesMigrateToSamplesWithoutLoss();
+  testBankSourcesLandOnSamplesNotOnUntouchedInstruments();
   testInstrumentsAreSeparateObjectsFromSamples();
   testUserFieldsExistAndDefaultToUnset();
   testSampleAssignmentIsAList();
