@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace akseq::play {
@@ -36,6 +38,16 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
   schedule.echo = score.echo;
   schedule.instruments = score.instruments;
   schedule.samples = score.samples;
+  // Instrument kind by id, built once: a note's percussion flag follows the instrument its program resolved to.
+  std::unordered_map<std::string, hub::HubInstrument::Kind> instrumentKinds;
+  for (const hub::HubInstrument& instrument : schedule.instruments) {
+    instrumentKinds.emplace(instrument.id, instrument.kind);
+  }
+  const auto kindOfInstrument = [&instrumentKinds](const std::string& id) -> hub::HubInstrument::Kind {
+    if (id.empty()) return hub::HubInstrument::Kind::Melodic;
+    const auto found = instrumentKinds.find(id);
+    return found == instrumentKinds.end() ? hub::HubInstrument::Kind::Melodic : found->second;
+  };
 
   int notesWithInstrument = 0;
   int notesWithProgramOnly = 0;
@@ -75,7 +87,13 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
       out.velocity = note.velocity;
       out.program = currentProgram;
       out.instrumentId = currentInstrument;
-      out.percussion = track.percussion;
+      // PERCUSSION IS A PROPERTY OF THE NOTE'S INSTRUMENT, NOT OF ITS TRACK (2026-11-21). JAS decides between the
+      // melodic and percussion note-on by the program in force at that note (0xE4..0xEF is the drum table, docs/194
+      // §194.25's Play_1shot_Perc), and a JAI track can change program mid-cue. Carrying one flag per track made
+      // every note of a mixed track take the other branch: drum notes transposed by their key instead of sounding
+      // at their kit's tuning, and melodic notes on a drum-flagged track losing their transpose - the user's "drum
+      // kit sample pitches seem off". The track-level flag stays only as the display hint it always was.
+      out.percussion = kindOfInstrument(currentInstrument) == hub::HubInstrument::Kind::Drum;
       track.notes.push_back(std::move(out));
       ++totalNotes;
       if (!currentInstrument.empty()) {

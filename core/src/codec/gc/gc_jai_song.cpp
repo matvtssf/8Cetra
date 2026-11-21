@@ -382,6 +382,12 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   song.score.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
   std::int32_t lengthTicks = 0;
   std::size_t notes = 0;
+  // PERCUSSION DIAGNOSTICS (2026-11-21): the drum path is chosen per note by the program in force, and a JAS kit
+  // plays NOTHING for a key its PER2 table does not carry - unlike the melodic path, which clamps a key outside every
+  // region to the nearest one. Counting both here keeps a wrong-sounding kit explainable.
+  std::size_t drumNotes = 0;
+  std::size_t drumTracks = 0;
+  std::size_t drumKeysNotInKit = 0;
   for (const auto& source : sequence.tracks) {
     if (source.notes.empty()) continue;
     akseq::hub::HubTrack track;
@@ -411,6 +417,10 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       ++notes;
     }
     track.voiceKind = percussion ? "percussion" : "melodic";
+    song.report.push_back("track " + std::to_string(source.id) + ": bank " + std::to_string(source.bank) +
+                          " program " + std::to_string(source.program) + ", " + std::to_string(source.notes.size()) +
+                          " note(s), " + (percussion ? "percussion" : "melodic"));
+    if (percussion) ++drumTracks;
     for (const hub::HubProgramChange& change : track.programs) {
       const auto envelope = instrumentEnvelopes.find(change.instrumentId);
       if (envelope == instrumentEnvelopes.end() || !envelope->second.valid) continue;
@@ -605,6 +615,12 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   }
   song.report.push_back("display model: " + std::to_string(song.displaySequence.tracks.size()) +
                         " canonical track(s) synthesized from the JAI notes (playback reads the hub)");
+  if (drumNotes > 0) {
+    song.report.push_back("percussion: " + std::to_string(drumNotes) + " note(s) on " + std::to_string(drumTracks) +
+                          " track(s), " + std::to_string(drumKeysNotInKit) +
+                          " note(s) on a key its kit does not carry (JAS plays nothing there; the melodic clamp does "
+                          "not apply)");
+  }
   song.report.push_back("JAI song: tempo " + std::to_string(sequence.tempo) + ", timebase " +
                         std::to_string(sequence.timebase) + ", " + std::to_string(song.score.tracks.size()) +
                         " track(s), " + std::to_string(notes) + " note(s), " +

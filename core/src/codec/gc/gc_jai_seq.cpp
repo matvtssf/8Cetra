@@ -42,13 +42,14 @@ struct Walker {
     }
   }
 
-  void walkTrack(std::uint8_t id, std::uint32_t startPc, std::uint32_t startTick) {
+  void walkTrack(std::uint8_t id, std::uint32_t startPc, std::uint32_t startTick, std::int32_t parentTranspose = 0) {
     JaiSeqTrack track;
     track.id = id;
     std::uint32_t pc = startPc;
     std::uint32_t tick = startTick;
     std::uint16_t bank = 0;
     std::uint16_t program = 0;
+    std::int32_t transpose = 0;
     std::array<std::optional<std::size_t>, 7> active{};
     std::vector<std::uint32_t> callstack;
     std::set<std::uint32_t> jumpTargets;
@@ -90,7 +91,8 @@ struct Walker {
           if (channel >= 1 && channel <= 7) {
             JaiSeqNote note;
             note.startTick = tick - gateTicks;
-            note.pitch = op;
+            note.pitch = static_cast<std::uint8_t>(
+                std::clamp<std::int32_t>(static_cast<std::int32_t>(op) + parentTranspose + transpose, 0, 127));
             note.velocity = velocity;
             note.bank = bank;
             note.program = program;
@@ -149,7 +151,9 @@ struct Walker {
           if (pc + 5 > bytes.size()) break;
           const std::uint8_t trackId = bytes[pc + 1];
           const std::uint32_t offset = be24(bytes, pc + 2);
-          if (queue.size() < kMaxTracks && offset < bytes.size()) queue.push_back({trackId, offset});
+          if (queue.size() < kMaxTracks && offset < bytes.size()) {
+            queue.push_back({trackId, offset, parentTranspose + transpose});
+          }
           pc += 5;
         } else if (op == 0xC2) {
           pc += 1;  // cmdCloseTrack
@@ -237,7 +241,8 @@ struct Walker {
         if (voice < 1 || voice > 7) { pc += 3; continue; }
         JaiSeqNote note;
         note.startTick = tick;
-        note.pitch = op;
+        note.pitch = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(static_cast<std::int32_t>(op) + parentTranspose + transpose, 0, 127));
         note.velocity = velocity;
         note.bank = bank;
         note.program = program;
@@ -321,7 +326,9 @@ struct Walker {
         if (pc + 5 > bytes.size()) break;
         const std::uint8_t trackId = bytes[pc + 1];
         const std::uint32_t offset = be24(bytes, pc + 2);
-        if (queue.size() < kMaxTracks && offset < bytes.size()) queue.push_back({trackId, offset});
+        if (queue.size() < kMaxTracks && offset < bytes.size()) {
+            queue.push_back({trackId, offset, parentTranspose + transpose});
+          }
         pc += 5;
       } else if (op == 0xC3) {
         if (pc + 4 > bytes.size() || callstack.size() >= kMaxCallDepth) break;
@@ -372,9 +379,17 @@ struct Walker {
         pc += 2;
       } else if (op == 0xAD || op == 0xD6) {
         pc += 1;  // measured: no operands (0xAD in 8 tracks, 0xD6 in 62)
-      } else if (op == 0xD9 || op == 0xDD || op == 0xDF) {
+      } else if (op == 0xD9) {
+        // TRANSPOSE (2026-11-21; the command table in docs/194 §194.25 puts Transpose at 0xC0+25 with ONE argument).
+        // It was carried with the earlier "two operands" guess, so a transposed track neither transposed nor kept the
+        // walk aligned: a shifted drum track selects different kit pieces - the "drum kit pitches seem off" report -
+        // and a melodic track plays at the wrong pitch.
+        if (pc + 2 > bytes.size()) break;
+        transpose = static_cast<std::int8_t>(bytes[pc + 1]);
+        pc += 2;
+      } else if (op == 0xDD || op == 0xDF) {
         if (pc + 3 > bytes.size()) break;
-        pc += 3;  // measured: two operands
+        pc += 3;  // carried, not interpreted (BusConnect / SetInterrupt operands)
       } else {
         sequence.report.push_back("track " + std::to_string(id) + ": unknown opcode " + std::to_string(op) + " at " +
                                   std::to_string(pc));
