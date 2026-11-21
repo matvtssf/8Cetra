@@ -451,6 +451,24 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   switchRow->addWidget(kindMelodic_);
   switchRow->addWidget(kindDrum_);
   typeColumn->addLayout(switchRow);
+
+  // THE EXPORT VERB (the user, 2026-11-21). It opens a modal that names the instrument formats this pane is
+  // headed for; nothing is written yet, and a modal that says so is honest where a file picker would produce
+  // an empty file or a refusal. It sits with TYPE because it exports what that switch describes: instruments.
+  exportButton_ = new QToolButton(typeBlock_);
+  exportButton_->setObjectName(QStringLiteral("instrumentExportButton"));
+  exportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export")));
+  exportButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.export.hint")));
+  exportButton_->setCursor(Qt::PointingHandCursor);
+  typeColumn->addWidget(exportButton_);
+  connect(exportButton_, &QToolButton::clicked, this, [this]() {
+    QMessageBox box(this);
+    box.setWindowTitle(QString::fromStdString(akseq::loc::tr("instrument.export.title")));
+    box.setIcon(QMessageBox::Information);
+    box.setText(QString::fromStdString(akseq::loc::tr("instrument.export.body")));
+    box.setInformativeText(QString::fromStdString(akseq::loc::tr("instrument.export.detail")));
+    box.exec();
+  });
   fieldRowLayout->addWidget(typeBlock_, 0, Qt::AlignTop);
 
   detailColumn->addWidget(fieldRow);
@@ -620,6 +638,8 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   connect(sampleView_, &SampleViewPane::loopStartEdited, this, [this](int id, int block) {
     emit sampleLoopStartEdited(id, block);
   });
+  connect(sampleView_, &SampleViewPane::sampleImportRequested, this,
+          &InstrumentPanel::sampleImportRequested);
   connect(sampleView_, &SampleViewPane::pwmPulseSettingsEdited, this,
           [this](double minDuty, double maxDuty, double lfoHz, double updateHz) {
             emit pwmPulseSettingsEdited(minDuty, maxDuty, lfoHz, updateHz);
@@ -888,6 +908,23 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
 
 void InstrumentPanel::setNativeSamples(std::vector<SampleViewPane::NativeSample> samples) {
   if (sampleView_ != nullptr) sampleView_->setNativeSamples(std::move(samples));
+}
+
+void InstrumentPanel::addImportedSample(int id, const QString& name,
+                                        const SampleViewPane::NativeSample& sample) {
+  if (sampleView_ != nullptr) {
+    sampleView_->addNativeSample(sample);
+    sampleView_->setSelectedSample(id);
+  }
+  // A MODEL ROW, because the Samples tab's list is built from `model_.samples` (pushSampleList). No
+  // instrument is added: assigning it is the user's job, and inventing a program would claim a decision.
+  akseq::config::Sample entry;
+  entry.id = id;
+  entry.name = name.toStdString();
+  model_.samples.push_back(std::move(entry));
+  pushSampleList();
+  if (tab_ == 1) showSample(id);
+  updateSummary();
 }
 
 void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
@@ -2733,6 +2770,10 @@ void InstrumentPanel::retranslate() {
     gmDrumNote_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote.set")));
   }
   if (typeLabel_ != nullptr) typeLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind")));
+  if (exportButton_ != nullptr) {
+    exportButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.export")));
+    exportButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.export.hint")));
+  }
   if (gainReadoutLabel_ != nullptr) {
     gainReadoutLabel_->setToolTip(
         QString::fromStdString(akseq::loc::tr("instrument.gain.tooltip")));

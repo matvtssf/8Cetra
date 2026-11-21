@@ -3622,6 +3622,7 @@ void MainWindow::buildUi() {
           });
   connect(instruments_, &InstrumentPanel::auditionStopped, this,
           [this]() { playback_.stopAudition(); });
+  connect(instruments_, &InstrumentPanel::sampleImportRequested, this, &MainWindow::importSampleFromWav);
   // ---- THE LOOP-START EDIT, APPLIED WHERE THE BANK LIVES ----------------------------------------------
   //
   // The user asked for the control outright -- *"you need to give me looping controls in the sample menu so I
@@ -3978,18 +3979,24 @@ void MainWindow::buildUi() {
     // checked first because a folder collection has no catalogue row at all.
     const akseq::collection::CatalogSong* picked = songListPane_->selectedSong();
     QString error;
-    if (isIsoDiscOpen() && picked != nullptr) {
+    // THE ROW'S OWN LIST DECIDES THE DECODE, exactly as the preview path already does (docs/124): the
+    // session's predicates can change under the list. `isN64SetOpen()` requires `driverId_ == "n64"`, and
+    // a load may leave the session naming another driver - so pressing Open a second time fell through to
+    // the folder branch, whose path list has no catalogue row, and the second song "would not open"
+    // (user report 2026-11-21). The pane's mode is the list the user is actually looking at.
+    const SongListPane::Mode openMode = songListPane_->mode();
+    if (openMode == SongListPane::Mode::Iso && picked != nullptr) {
       if (!openIsoSong(picked->kind, picked->sourceIndex, &error) && !error.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
       }
-    } else if (isNesRomOpen() && picked != nullptr) {
+    } else if (openMode == SongListPane::Mode::Nes && picked != nullptr) {
       const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
                           ? openNesSoundEffect(picked->sourceIndex, &error)
                           : openNesSong(picked->sourceIndex, &error);
       if (!ok && !error.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
       }
-    } else if (isN64SetOpen() && picked != nullptr) {
+    } else if (openMode == SongListPane::Mode::N64 && picked != nullptr) {
       // THE N64 SET'S ROWS (docs/165-170): a music row is a Sequence-blob index the driver imports; an
       // effects row is the N7b one-document decode of that row. A row that cannot decode reports its named
       // reason instead of loading something else (the NES/SNES branches' rule).
@@ -3999,7 +4006,14 @@ void MainWindow::buildUi() {
       if (!ok && !error.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
       }
-    } else if (!snesSongs_.empty() && picked != nullptr) {
+    } else if (openMode == SongListPane::Mode::Gc && picked != nullptr) {
+      // A GAMECUBE/WII ROW HAD NO BRANCH AT ALL, so Open on the Songs tab fell through to the folder
+      // list (empty for a set) and nothing happened. A stream row is loaded as the stream DOCUMENT
+      // (two long L/R samples); a sequenced row goes through `openGcSong`.
+      if (!openGcSongAsDocument(picked->sourceIndex, &error) && !error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+    } else if (openMode == SongListPane::Mode::Rom && picked != nullptr) {
       const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
                           ? openSnesSoundEffect(picked->sourceIndex, &error)
                           : openSnesSong(picked->sourceIndex, &error);
@@ -18034,7 +18048,7 @@ void MainWindow::previewPlaySongImpl(int row) {
     // below returned silently - the user's "it loads but nothing plays when I click on a file".
     if (gcSetBytes_.empty() && !gcStreamPaths_.empty()) {
       QString streamError;
-      if (!openGcSong(documentIndex, &streamError)) {
+      if (!openGcSong(documentIndex, &streamError, /*previewOnly=*/true)) {
         previewFailed(streamError.isEmpty() ? std::string("the stream preview refused") 
                                             : streamError.toStdString());
       }
@@ -24415,7 +24429,7 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
 // PLAY ONE STREAM FILE (2026-11-19): shared by a Wii AudioRes tree's Stream rows and by a sequenced cue that has a
 // stream of the same tune. The decode and the preview engine are the set-image stream path, unchanged.
 bool MainWindow::openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride,
-                                  QString* error) {
+                                  QString* error, bool previewOnly) {
   std::ifstream in(streamPath, std::ios::binary);
   if (!in) {
     if (error != nullptr) *error = QString::fromStdString("cannot open " + streamPath.string());
@@ -24428,6 +24442,12 @@ bool MainWindow::openGcStreamPath(const std::filesystem::path& streamPath, const
     return false;
   }
   const std::string streamName = labelOverride.empty() ? akseq::ui::pathUtf8(streamPath.stem()) : labelOverride;
+  if (!previewOnly) {
+    // THE OPEN VERB LOADS A DOCUMENT (the user, 2026-11-21: streamed music "should probably just be one
+    // long sample that plays in 2 tracks (one L one R)"). It used to start the sandbox engine and return
+    // true, so the status line said it opened while no song was loaded and no tab changed.
+    return loadGcStreamDocument(decoded.value, streamName, -1, error);
+  }
   auto song = akseq::play::buildGcStreamSong(decoded.value, streamName);
   playback_.setGcDocumentKey("stream:" + streamName);
   auto native = std::make_shared<akseq::play::GcNativeMaterial>(std::move(song.material));
@@ -24440,7 +24460,144 @@ bool MainWindow::openGcStreamPath(const std::filesystem::path& streamPath, const
   return true;
 }
 
-bool MainWindow::openGcSong(int songIndex, QString* error) {
+// A STREAM AS A DOCUMENT (2026-11-21). A stream row has no sequence to import, so the session holds what
+// the stream actually is: two long mono samples, L and R, each on its own track for the whole stream. The
+// Samples tab lists them and the arrangement draws the two tracks; playback still goes through the same GC
+// DSP engine, because the hub score and the native material are the same ones the preview engine receives.
+bool MainWindow::loadGcStreamDocument(const akseq::codec::gc::GcStream& stream,
+                                      const std::string& streamName, int songIndex, QString* error) {
+  if (error != nullptr) error->clear();
+  auto streamSong = akseq::play::buildGcStreamSong(stream, streamName);
+  const std::int32_t lengthTicks = std::max<std::int32_t>(1, streamSong.schedule.lengthTicks);
+
+  akseq::driver::ImportedSong imported;
+  imported.sourceDriverId = "gc";
+  imported.songName = streamName;
+  imported.bankLabel = streamName + " (stream)";
+  imported.versionText = "GameCube/Wii stream";
+  // THE HUB SCORE. `buildGcStreamSong` states the arrangement as the ENGINE schedule (play::HubSchedule);
+  // a loaded session hands the Player a hub::HubScore, so the same two-track/one-long-note shape is stated
+  // here in the hub's own types. Both say one note per channel at the root key, hard-panned, over the
+  // stream's loop - which is why the preview and the opened document sound the same thing.
+  const std::size_t channelCount = std::max<std::size_t>(1, stream.info.channels);
+  const std::size_t frameCount = stream.pcm.size() / channelCount;
+  const double streamRate =
+      stream.info.sampleRate > 0 ? static_cast<double>(stream.info.sampleRate) : 44100.0;
+  akseq::hub::HubScore score;
+  score.timing.ticksPerQuarter = 120;
+  score.timing.lengthTicks = lengthTicks;
+  score.timing.tempoMap.push_back({.tick = 0, .bpm = 120.0});
+  score.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
+  const bool loops = stream.info.loops && stream.info.loopEnd > stream.info.loopStart;
+  if (loops) {
+    score.timing.loop.kind = akseq::hub::HubLoopKind::Infinite;
+    score.timing.loop.startTick =
+        static_cast<std::int32_t>(static_cast<double>(stream.info.loopStart) / streamRate * 240.0);
+    score.timing.loop.endTick =
+        static_cast<std::int32_t>(static_cast<double>(stream.info.loopEnd) / streamRate * 240.0);
+  }
+  for (int channel = 0; channel < 2; ++channel) {
+    const std::string id = channel == 0 ? "gc:stream:L" : "gc:stream:R";
+    const std::string sampleName = streamName + (channel == 0 ? " L" : " R");
+    akseq::hub::HubSample hubSample;
+    hubSample.id = id;
+    hubSample.name = sampleName;
+    hubSample.encoding = "pcm_s16";
+    hubSample.sampleRate = static_cast<std::uint32_t>(std::lround(streamRate));
+    hubSample.rootKey = 60;
+    hubSample.loop.start = static_cast<std::uint32_t>(std::min<std::size_t>(stream.info.loopStart, frameCount));
+    hubSample.loop.end = static_cast<std::uint32_t>(std::min<std::size_t>(stream.info.loopEnd, frameCount));
+    hubSample.loop.repeat = loops;
+    score.samples.push_back(std::move(hubSample));
+
+    akseq::hub::HubInstrument instrument;
+    instrument.id = id;
+    instrument.name = sampleName;
+    instrument.regions.push_back({.lowKey = 0,
+                                  .highKey = 127,
+                                  .sample = id,
+                                  .volume = 1.0,
+                                  .pitchRatio = 1.0,
+                                  .pan = channel == 0 ? -1.0 : 1.0});
+    score.instruments.push_back(std::move(instrument));
+
+    akseq::hub::HubTrack track;
+    track.id = channel;
+    track.name = sampleName;
+    track.notes.push_back({.startTick = 0, .durationTicks = lengthTicks, .pitch = 60.0, .velocity = 1.0});
+    track.programs.push_back({.tick = 0, .program = channel, .instrumentId = id});
+    track.controls.push_back({.tick = 0,
+                              .param = akseq::hub::HubLevelParam::Pan,
+                              .value = channel == 0 ? -1.0 : 1.0,
+                              .fadeTicks = 0});
+    track.endTick = lengthTicks;
+    score.tracks.push_back(std::move(track));
+  }
+  imported.hubScore = std::move(score);
+  imported.hubProjectionProvided = true;  // the score IS the projection; do not re-project a canonical model
+  imported.hubReport.push_back(
+      "hub: adopted the stream's own two-track projection - one long sample per channel (L/R)");
+  imported.report.push_back("stream: " + std::to_string(stream.info.totalSamples) + " frames at " +
+                            std::to_string(stream.info.sampleRate) + " Hz, " +
+                            std::to_string(stream.info.channels) + " channel(s), split into two mono samples");
+  imported.gcNativeMaterial =
+      std::make_shared<akseq::play::GcNativeMaterial>(std::move(streamSong.material));
+
+  // THE SAMPLES TAB PAIRS BY INDEX: model sample i is native sample i. Two rows, L then R.
+  const std::size_t sampleCount = imported.gcNativeMaterial->samples.size();
+  for (std::size_t i = 0; i < sampleCount; ++i) {
+    akseq::config::Sample sample;
+    sample.id = static_cast<int>(i);
+    sample.name = streamName + (i == 0 ? " L" : " R");
+    sample.unityKey = 60;
+    imported.instrumentModel.samples.push_back(std::move(sample));
+    akseq::config::Instrument instrument;
+    instrument.program = static_cast<int>(i);
+    instrument.name = imported.instrumentModel.samples.back().name;
+    instrument.samples.push_back(static_cast<int>(i));
+    imported.instrumentModel.instruments.push_back(std::move(instrument));
+  }
+
+  // THE DISPLAY MODEL: one long note per channel, so the arrangement shows the stream's two tracks.
+  imported.sequence.ppqn = 120;
+  imported.sequence.trackBits = sampleCount >= 63 ? ~0ull : ((1ull << sampleCount) - 1);
+  for (std::size_t i = 0; i < sampleCount; ++i) {
+    akseq::codec::akao::Track track;
+    track.offset = static_cast<std::uint32_t>(i);
+    track.endTick = lengthTicks;
+    akseq::codec::akao::Event program;
+    program.opcode = 0xA1;
+    program.category = akseq::codec::akao::Category::Control;
+    program.mnemonic = "ProgramChange";
+    program.operandBytes = 1;
+    program.operand = static_cast<std::int32_t>(i);
+    program.raw[0] = static_cast<std::uint8_t>(i);
+    program.raw[1] = static_cast<std::uint8_t>(i);
+    program.offset = static_cast<std::uint32_t>(track.events.size());
+    track.events.push_back(program);
+    akseq::codec::akao::Event note;
+    note.opcode = 0x80;  // a legal AKAO note opcode; the fields below are what every consumer reads
+    note.category = akseq::codec::akao::Category::Note;
+    note.mnemonic = "Note";
+    note.key = 60;
+    note.operand = 60;
+    note.duration = lengthTicks;
+    note.deltaTime = lengthTicks;
+    note.offset = static_cast<std::uint32_t>(track.events.size());
+    track.events.push_back(note);
+    imported.sequence.tracks.push_back(std::move(track));
+  }
+  playback_.setGcDocumentKey(streamName);
+  const std::string provenance =
+      gcSourcePath_.empty() ? "gc stream: " + streamName : "gc stream: " + akseq::ui::pathUtf8(gcSourcePath_);
+  return loadGcImportedSong(std::move(imported), streamName, provenance, songIndex, error);
+}
+
+bool MainWindow::openGcSongAsDocument(int songIndex, QString* error) {
+  return openGcSong(songIndex, error, /*previewOnly=*/false);
+}
+
+bool MainWindow::openGcSong(int songIndex, QString* error, bool previewOnly) {
   if (error != nullptr) error->clear();
   // A PATH-BACKED Wii AudioRes STREAM ROW (2026-11-19): the tree is not a set image, so the row is a path and
   // the bytes are read here. The decode and the preview engine are the set-image stream path, unchanged.
@@ -24454,7 +24611,8 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
       return false;
     }
     (void)in;
-    if (openGcStreamPath(gcStreamPaths_[static_cast<std::size_t>(songIndex)], std::string(), error)) {
+    if (openGcStreamPath(gcStreamPaths_[static_cast<std::size_t>(songIndex)], std::string(), error,
+                         previewOnly)) {
       gcActiveSongIndex_ = songIndex;
       return true;
     }
@@ -24476,7 +24634,7 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
       }
       return false;
     }
-    if (openGcStreamPath(cue.streamPath, cue.title, error)) {
+    if (openGcStreamPath(cue.streamPath, cue.title, error, previewOnly)) {
       gcActiveSongIndex_ = songIndex;
       return true;
     }
@@ -24505,6 +24663,11 @@ bool MainWindow::openGcSong(int songIndex, QString* error) {
     if (!decoded.ok()) {
       if (error != nullptr) *error = QString::fromStdString(decoded.error.detail);
       return false;
+    }
+    if (!previewOnly) {
+      // THE OPEN VERB: a stream row is not a sequence the GC driver can import, so the session holds the
+      // stream's own two-track L/R document. The sandbox path below is unchanged for the preview.
+      return loadGcStreamDocument(decoded.value, stream.name, songIndex, error);
     }
     auto song = akseq::play::buildGcStreamSong(decoded.value, stream.name);
     playback_.setGcDocumentKey("stream:" + stream.name);
@@ -36957,6 +37120,121 @@ void MainWindow::applyInstrumentPaneModel() {
   // owner, not a raw pointer into this load's bank — the next load destroys the object the pointer names
   // (the SMW-to-IT open crash was exactly that read).
   instruments_->setBank(playback_.sharedBank(), instrumentNames_);
+}
+
+// CANONICAL RIFF/WAVE PCM ONLY. The sample model is mono 16-bit PCM, so an 8-bit file is widened and a
+// stereo file is averaged; anything compressed (or float) is refused by name instead of being reinterpreted
+// as PCM, which would load noise with a straight face.
+namespace {
+bool decodeWavPcm(const QByteArray& bytes, std::vector<std::int16_t>* pcm, int* rateOut, QString* error) {
+  const auto le16 = [&bytes](int at) {
+    return static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[at])) |
+           (static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[at + 1])) << 8);
+  };
+  const auto le32 = [&bytes](int at) {
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[at])) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[at + 1])) << 8) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[at + 2])) << 16) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[at + 3])) << 24);
+  };
+  if (bytes.size() < 44 || bytes.mid(0, 4) != "RIFF" || bytes.mid(8, 4) != "WAVE") {
+    *error = QStringLiteral("not a RIFF/WAVE file");
+    return false;
+  }
+  int format = 0;
+  int channels = 0;
+  int bits = 0;
+  int rate = 0;
+  int dataAt = -1;
+  int dataLen = 0;
+  int pos = 12;
+  while (pos + 8 <= bytes.size()) {
+    const QByteArray id = bytes.mid(pos, 4);
+    const std::uint32_t size = le32(pos + 4);
+    const int body = pos + 8;
+    if (id == "fmt " && size >= 16 && body + 16 <= bytes.size()) {
+      format = le16(body);
+      channels = le16(body + 2);
+      rate = static_cast<int>(le32(body + 4));
+      bits = le16(body + 14);
+    } else if (id == "data") {
+      dataAt = body;
+      dataLen = static_cast<int>(std::min<std::uint32_t>(size, static_cast<std::uint32_t>(bytes.size() - body)));
+    }
+    pos = body + static_cast<int>(size) + static_cast<int>(size & 1u);
+  }
+  if (format != 1 || channels < 1 || (bits != 8 && bits != 16) || dataAt < 0 || dataLen <= 0) {
+    *error = QStringLiteral("the WAV is not 8/16-bit PCM (format %1, %2 bit, %3 channel(s))")
+                 .arg(format)
+                 .arg(bits)
+                 .arg(channels);
+    return false;
+  }
+  const int bytesPerFrame = (bits / 8) * channels;
+  const int frames = dataLen / bytesPerFrame;
+  pcm->resize(static_cast<std::size_t>(frames));
+  for (int i = 0; i < frames; ++i) {
+    int sum = 0;
+    for (int channel = 0; channel < channels; ++channel) {
+      const int at = dataAt + i * bytesPerFrame + channel * (bits / 8);
+      if (bits == 8) {
+        sum += (static_cast<int>(static_cast<unsigned char>(bytes[at])) - 128) * 256;
+      } else {
+        sum += static_cast<std::int16_t>(le16(at));
+      }
+    }
+    (*pcm)[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(sum / channels);
+  }
+  *rateOut = rate > 0 ? rate : 44100;
+  return true;
+}
+}  // namespace
+
+void MainWindow::importSampleFromWav() {
+  if (!hasSong()) {
+    statusBar()->showMessage(uiText("sample.import.nosong"), 5000);
+    return;
+  }
+  const QString startFolder = songFolder_.empty() ? QDir::homePath() : akseq::ui::pathText(songFolder_);
+  const QString path = QFileDialog::getOpenFileName(
+      this, QString::fromStdString(akseq::loc::tr("sample.import")), startFolder,
+      QStringLiteral("WAV (*.wav)"));
+  if (path.isEmpty()) return;
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly)) {
+    statusBar()->showMessage(file.errorString(), 5000);
+    return;
+  }
+  const QByteArray bytes = file.readAll();
+  std::vector<std::int16_t> pcm;
+  int rate = 44100;
+  QString error;
+  if (!decodeWavPcm(bytes, &pcm, &rate, &error)) {
+    statusBar()->showMessage(error, 8000);
+    return;
+  }
+  int nextId = 0;
+  for (const SampleViewPane::NativeSample& existing : nativeSamples_) {
+    nextId = std::max(nextId, existing.id + 1);
+  }
+  SampleViewPane::NativeSample sample;
+  sample.id = nextId;
+  sample.samples = std::move(pcm);
+  sample.loopStart = -1;
+  sample.loopEnd = -1;
+  sample.loopRepeats = false;
+  sample.rootKey = 60;
+  sample.sampleRate = rate;
+  nativeSamples_.push_back(sample);
+  if (instruments_ != nullptr) {
+    instruments_->setNativeSamples(nativeSamples_);
+    instruments_->addImportedSample(nextId, QFileInfo(path).completeBaseName(), sample);
+  }
+  auditionNativeSample(nextId, 60, 100);
+  statusBar()->showMessage(uiText("sample.import.added",
+                                  {{"name", QFileInfo(path).completeBaseName().toStdString()},
+                                   {"frames", std::to_string(sample.samples.size())}}),
+                           8000);
 }
 
 void MainWindow::auditionNativeSample(int sampleId, int key, int velocity) {

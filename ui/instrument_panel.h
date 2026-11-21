@@ -89,6 +89,9 @@ class InstrumentPanel : public QWidget {
   // and the audition bytes. `setSourceModel` alone leaves the pane on the AkaoBank decode path, which has no
   // bank for a GC/Wii import.
   void setNativeSamples(std::vector<SampleViewPane::NativeSample> samples);
+  // ONE WAV THE SHELL DECODED (2026-11-21). Adds the pane's drawing copy, a model row so the Samples list
+  // shows it, and selects it. No instrument is assigned: an imported sample is a sample, not a program.
+  void addImportedSample(int id, const QString& name, const SampleViewPane::NativeSample& sample);
   // WHICH DRIVER THIS BUILD PLAYS, as a fact from the shell: called on song load and on driver change.
   // It is shown in the EFFECT DESTINATIONS modal's OUTPUT DRIVER line and used as that dialog's default
   // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to
@@ -208,6 +211,9 @@ class InstrumentPanel : public QWidget {
   // (PSX rules; see SampleViewPane::setLoopStartBlock for why the unit is the output mode's). The panel does
   // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
   void sampleLoopStartEdited(int sampleId, int block);
+  // The Samples tab's Import button reached this panel from the sample pane; the shell owns the model and
+  // the session's sample table, so it opens the picker and adds the row.
+  void sampleImportRequested();
   void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
   // Per-instrument or per-region tuning edited in the panel (coarse semitones, fine cents).
   void instrumentTuningEdited(int program, int sampleId, int coarseSemitones, int fineCents);
@@ -364,6 +370,7 @@ class InstrumentPanel : public QWidget {
   QLabel* typeLabel_ = nullptr;
   QToolButton* kindMelodic_ = nullptr;
   QToolButton* kindDrum_ = nullptr;
+  QToolButton* exportButton_ = nullptr;
   QToolButton* destinationsButton_ = nullptr;
   EnvelopePreview* envelopePreview_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;

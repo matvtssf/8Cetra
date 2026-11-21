@@ -3,12 +3,17 @@
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — the pane's title, list heading and empty state
 
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -250,6 +255,41 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   // cannot hold ("click a sample to show it; the keys above show the sample number that serves them").
   list_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.list.hint")));
   listColumn->addWidget(list_, 1);
+
+  // THE TWO FILE VERBS (the user, 2026-11-21: "add sample saving in the sample tab, and sample importation
+  // buttons"). Save writes the sample the waveform is showing - both the bank decode and a source PCM sample
+  // arrive here through the same `samples_`, so one button serves every family. Import is the shell's job
+  // (it owns the model and the session's sample table), so the button only asks for it.
+  {
+    auto* fileRow = new QHBoxLayout();
+    fileRow->setContentsMargins(0, 0, 0, 0);
+    fileRow->setSpacing(metrics::kPadSmall);
+    saveSampleBtn_ = new QPushButton(this);
+    saveSampleBtn_->setObjectName(QStringLiteral("sampleSaveButton"));
+    saveSampleBtn_->setText(QString::fromStdString(akseq::loc::tr("sample.save")));
+    saveSampleBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.save.hint")));
+    saveSampleBtn_->setCursor(Qt::PointingHandCursor);
+    fileRow->addWidget(saveSampleBtn_, 1);
+    importSampleBtn_ = new QPushButton(this);
+    importSampleBtn_->setObjectName(QStringLiteral("sampleImportButton"));
+    importSampleBtn_->setText(QString::fromStdString(akseq::loc::tr("sample.import")));
+    importSampleBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.import.hint")));
+    importSampleBtn_->setCursor(Qt::PointingHandCursor);
+    fileRow->addWidget(importSampleBtn_, 1);
+    connect(saveSampleBtn_, &QPushButton::clicked, this, [this]() {
+      if (samples_.empty()) return;
+      const QString suggested = QDir(QDir::homePath()).filePath(QStringLiteral("sample-%1.wav").arg(articulationId_));
+      const QString path = QFileDialog::getSaveFileName(this, QString::fromStdString(akseq::loc::tr("sample.save.title")),
+                                                        suggested, QStringLiteral("WAV (*.wav)"));
+      if (path.isEmpty()) return;
+      QString error;
+      if (!saveSelectedSample(path, &error)) {
+        QMessageBox::warning(this, QString::fromStdString(akseq::loc::tr("sample.save.title")), error);
+      }
+    });
+    connect(importSampleBtn_, &QPushButton::clicked, this, &SampleViewPane::sampleImportRequested);
+    listColumn->addLayout(fileRow);
+  }
   row->addLayout(listColumn);
 
   // NO STRETCH AFTER THE COLUMNS: the waveform's own column is the stretch (it was given stretch 1 above), so
@@ -297,6 +337,14 @@ void SampleViewPane::retranslate() {
   }
   if (pwmUpdateLabel_ != nullptr) {
     pwmUpdateLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.pwm.updateHz")));
+  }
+  if (saveSampleBtn_ != nullptr) {
+    saveSampleBtn_->setText(QString::fromStdString(akseq::loc::tr("sample.save")));
+    saveSampleBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.save.hint")));
+  }
+  if (importSampleBtn_ != nullptr) {
+    importSampleBtn_->setText(QString::fromStdString(akseq::loc::tr("sample.import")));
+    importSampleBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.import.hint")));
   }
   // The info line and the metadata carry NUMBERS the catalog composes sentences around, so they are rebuilt
   // rather than re-worded: `rebuild` re-resolves every key and re-derives the numbers from the same bank.
@@ -439,6 +487,61 @@ void SampleViewPane::setNativeSamples(std::vector<NativeSample> samples) {
   if (articulationId_ >= 0) setArticulation(articulationId_);
 }
 
+void SampleViewPane::addNativeSample(NativeSample sample) {
+  nativeSamples_.push_back(std::move(sample));
+  // The pane already draws an imported sample through the native lane, so selecting it is all that is
+  // needed for the waveform; the shell owns the list row and the model entry.
+  if (articulationId_ < 0 && !nativeSamples_.empty()) setArticulation(nativeSamples_.back().id);
+}
+
+bool SampleViewPane::saveSelectedSample(const QString& path, QString* error) const {
+  if (samples_.empty()) {
+    if (error != nullptr) *error = QStringLiteral("there is no sample on screen to save");
+    return false;
+  }
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly)) {
+    if (error != nullptr) *error = file.errorString();
+    return false;
+  }
+  QByteArray bytes;
+  bytes.resize(static_cast<int>(samples_.size() * 2));
+  for (std::size_t i = 0; i < samples_.size(); ++i) {
+    const std::uint16_t value = static_cast<std::uint16_t>(samples_[i]);
+    bytes[static_cast<int>(i * 2)] = static_cast<char>(value & 0xFF);
+    bytes[static_cast<int>(i * 2 + 1)] = static_cast<char>((value >> 8) & 0xFF);
+  }
+  const auto write32 = [&file](std::uint32_t value) {
+    const char out[4] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF),
+                         static_cast<char>((value >> 16) & 0xFF), static_cast<char>((value >> 24) & 0xFF)};
+    file.write(out, 4);
+  };
+  const auto write16 = [&file](std::uint16_t value) {
+    const char out[2] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF)};
+    file.write(out, 2);
+  };
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(bytes.size());
+  const std::uint32_t rate = static_cast<std::uint32_t>(currentSampleRate_ > 0 ? currentSampleRate_ : 44100);
+  file.write("RIFF", 4);
+  write32(36u + dataBytes);
+  file.write("WAVE", 4);
+  file.write("fmt ", 4);
+  write32(16);          // PCM fmt chunk size
+  write16(1);           // PCM
+  write16(1);           // mono: a sample is one channel
+  write32(rate);
+  write32(rate * 2);    // byte rate
+  write16(2);           // block align
+  write16(16);          // bits per sample
+  file.write("data", 4);
+  write32(dataBytes);
+  if (file.write(bytes) != bytes.size() || !file.flush()) {
+    if (error != nullptr) *error = file.errorString();
+    return false;
+  }
+  return true;
+}
+
 void SampleViewPane::clear() {
   samples_.clear();
   loopStart_ = loopEnd_ = -1;
@@ -489,6 +592,8 @@ void SampleViewPane::rebuild() {
   loopRepeats_ = false;
   sampleStartAddr_ = sampleEndAddr_ = 0;
   emptyReason_.clear();
+  // An AKAO bank's sample plays at the SPU's own rate; a source sample states its rate below.
+  currentSampleRate_ = 44100;
 
   // GC/WII SOURCE PCM FIRST. These samples are decoded PCM, not PSX ADPCM blocks; there is no AkaoBank to
   // parse, which is why the Samples tab used to show 459 names beside "no bank parsed".
@@ -498,6 +603,7 @@ void SampleViewPane::rebuild() {
     loopStart_ = native.loopStart;
     loopEnd_ = native.loopEnd >= 0 ? native.loopEnd : static_cast<int>(samples_.size());
     loopRepeats_ = native.loopRepeats;
+    currentSampleRate_ = native.sampleRate > 0 ? native.sampleRate : 44100;
     sampleStartAddr_ = 0;
     sampleEndAddr_ = static_cast<std::uint32_t>(samples_.size() * 2);
     title_->setText(QStringLiteral("  %1  %2 Hz  root %3")

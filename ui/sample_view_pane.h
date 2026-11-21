@@ -68,6 +68,14 @@ class SampleViewPane : public QWidget {
     int sampleRate = 44100;
   };
   void setNativeSamples(std::vector<NativeSample> samples);
+  // A SAMPLE IMPORTED FROM DISK (the user, 2026-11-21: "sample importation buttons"). The PCM arrives the
+  // same way a source sample does, so it is drawn, auditioned and saved by the identical path; it joins this
+  // pane's own list so a session with no model row for it still shows it.
+  void addNativeSample(NativeSample sample);
+  [[nodiscard]] const std::vector<NativeSample>& nativeSamples() const noexcept { return nativeSamples_; }
+  // Save the sample currently on screen as a canonical mono 16-bit RIFF/WAVE file. Returns false with a
+  // sentence in `error` when there is nothing to write or the file cannot be created.
+  bool saveSelectedSample(const QString& path, QString* error = nullptr) const;
 
   // One row of the left column: the sample id and the text to show for it. The TEXT comes from the caller
   // because the names are the MODEL's documentation, not the bank's hardware — this pane holds the bank,
@@ -142,6 +150,9 @@ class SampleViewPane : public QWidget {
   // so it applies this and re-keys playback; the pane only reports the intent.
   void loopStartEdited(int articulationId, int block);
   void pwmPulseSettingsEdited(double dutyMin, double dutyMax, double lfoHz, double updateHz);
+  // The user pressed Import Sample: the shell owns the model and the session's sample table, so it opens the
+  // picker, decodes the file and adds the row. The pane only reports the intent (the loop-start rule).
+  void sampleImportRequested();
 
  private:
   void rebuild();
@@ -196,6 +207,11 @@ class SampleViewPane : public QWidget {
   // the samples the caller handed over, and the highlighted one is the sample the instrument uses.
   QListWidget* list_ = nullptr;
   QLabel* listHeading_ = nullptr;
+  QPushButton* saveSampleBtn_ = nullptr;
+  QPushButton* importSampleBtn_ = nullptr;
+  // The rate of the sample on screen, for the WAV header. A source sample states its own; an AKAO bank's
+  // plays at the SPU's 44.1 kHz.
+  int currentSampleRate_ = 44100;
   // The waveform is a CHILD WIDGET, not a region of this widget's paint, for the reason the envelope pane
   // records: painting a sub-region by arithmetic is wrong the moment a font or a margin changes, and its
   // failure mode is drawing over a control. The layout cannot do that.

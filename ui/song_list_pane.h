@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -85,6 +86,13 @@ class SongListPane : public QWidget {
   [[nodiscard]] int soundEffectRow() const;
 
   void setPreviewStatus(bool playing, const QString& statusText);
+
+  // WHETHER A HIGHLIGHTED ROW PREVIEWS BY ITSELF (the user, 2026-11-21: "a check box in the song list to
+  // show that song previewing is automatic (ie: when it's off, it doesn't preview the music)"). Both the
+  // mouse click and the keyboard highlight consult this; the Preview button never does, so the explicit
+  // verb still works with automatic preview off.
+  [[nodiscard]] bool autoPreviewEnabled() const noexcept { return autoPreview_; }
+  void setAutoPreviewEnabled(bool enabled);
 
   // A CHECK HOOK: select `row` and press the Preview button, so a headless check drives the SAME
   // button -> signal -> shell connection a user's click drives instead of calling the shell's slot
@@ -158,6 +166,8 @@ class SongListPane : public QWidget {
   QLabel* emptyLabel_ = nullptr;
   QListWidget* list_ = nullptr;
   QLineEdit* filter_ = nullptr;
+  QCheckBox* autoPreviewBox_ = nullptr;
+  bool autoPreview_ = true;
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QPushButton* openBtn_ = nullptr;

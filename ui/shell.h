@@ -95,6 +95,10 @@ class QMouseEvent;
 class QTimer;
 class QFileSystemWatcher;
 
+namespace akseq::codec::gc {
+struct GcStream;  // the decoded stream a stream row loads as a two-track document (shell.cpp)
+}
+
 namespace akseq::ui {
 
 // The NES mapper's construction site returns this by pointer; `io_dialogs.h` carries its definition.
@@ -2045,6 +2049,10 @@ class MainWindow : public QMainWindow {
   // Decoded source PCM for the GC/Wii Samples tab and its audition; empty for every other family.
   std::vector<SampleViewPane::NativeSample> nativeSamples_;
   void auditionNativeSample(int sampleId, int key, int velocity);
+  // THE SAMPLES TAB'S IMPORT (2026-11-21): pick a WAV, decode it to PCM, add it to the session's sample list
+  // and audition it. The decode is canonical RIFF/WAVE PCM (8- or 16-bit, mono or stereo); compression and
+  // float formats are refused by name rather than guessed at.
+  void importSampleFromWav();
   [[nodiscard]] bool startGcPreviewEngine(const akseq::play::HubSchedule& plan,
                                           std::shared_ptr<const akseq::play::GcNativeMaterial> material,
                                           const std::string& label, unsigned sampleRate,
@@ -2402,9 +2410,19 @@ class MainWindow : public QMainWindow {
   // for the picker (the modal cannot run in a check run), exactly like the N64 route's counter.
   akseq::collection::SongCatalog gcCatalog_;
   int gcSongListModalRequests_ = 0;
-  bool openGcSong(int songIndex, QString* error);
+  bool openGcSong(int songIndex, QString* error, bool previewOnly = false);
+  // THE ROW'S OPEN VERB (2026-11-21). A stream row is not a sequence the GC driver can import, so it is
+  // loaded as a two-track document: one long sample per channel (L and R), which is what the stream IS.
+  // Every other row is the normal `openGcSong`. The Song List's Open button calls this; the sandbox preview
+  // keeps calling `openGcSong(..., previewOnly = true)` so a preview never replaces the session.
+  bool openGcSongAsDocument(int songIndex, QString* error);
+  // Decode one AST/BRSTM stream and load it as the two-track document above. `songIndex` is the row's own
+  // catalogue handle, so the opened row keeps its [Active] marker; -1 for a row addressed by path only.
+  bool loadGcStreamDocument(const akseq::codec::gc::GcStream& stream, const std::string& streamName,
+                            int songIndex, QString* error);
   // One stream file, decoded and previewed: shared by the Wii tree's Stream rows and by a cue row's stream.
-  bool openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride, QString* error);
+  bool openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride,
+                        QString* error, bool previewOnly = false);
   [[nodiscard]] akseq::collection::SongCatalog gcCollectionCatalog() const;
   // HOW MANY TIMES THE N64 OPEN BODY ASKED FOR THE SONG-LIST PICKER. The modal itself cannot run in a
   // headless check run (it would block the run), so `openN64Rom` records the request before the

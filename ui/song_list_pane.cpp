@@ -18,6 +18,8 @@
 #include "song_list_tabs.h"
 
 #include <QComboBox>
+#include <QApplication>
+#include <QCheckBox>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -173,6 +175,17 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   filter_ = makeSongListFilterBox(left->parentWidget(), list_);
   filter_->setFixedWidth(340);
   left->addWidget(filter_);
+
+  // AUTOMATIC PREVIEW, on by default and visible: unchecked, a highlighted row is described but not
+  // played, and the Preview button is still the explicit way to hear it. Kept beside the list it governs.
+  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")),
+                                  left->parentWidget());
+  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
+  autoPreviewBox_->setChecked(autoPreview_);
+  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
+  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
+  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
+  left->addWidget(autoPreviewBox_);
   left->addWidget(list_, 1);
 
   // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1). It REPLACES the list when the active tab
@@ -186,9 +199,23 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   left->addWidget(emptyLabel_, 1);
 
   connect(list_, &QListWidget::currentRowChanged, this, &SongListPane::onRowChanged);
+  // THE HIGHLIGHT IS THE PREVIEW (the user, 2026-11-21: "if someone clicks on a song in the song list and
+  // they push up / down, the new song is highlighted but doesn't preview ... maybe the preview should play
+  // when highlighted instead?"). The mouse path is `itemClicked` (release); the keyboard path only ever
+  // fires `currentRowChanged`, and it fires DURING the key press, with no mouse button down. So:
+  //   * a mouse press changes the row too - `mouseButtons()` says so, and `itemClicked` owns that case,
+  //     which keeps one preview per click;
+  //   * the filter box's reselect and a rebuild run with focus elsewhere, so `hasFocus()` keeps a list
+  //     refresh from sounding a song by itself;
+  //   * and the checkbox above is the user's switch for both paths.
+  connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
+    if (row < 0 || !autoPreview_ || !list_->hasFocus()) return;
+    if (QApplication::mouseButtons() != Qt::NoButton) return;
+    emit songSelected(row);
+  });
   connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) {
     const int row = list_->currentRow();
-    if (row >= 0) emit songSelected(row);
+    if (autoPreview_ && row >= 0) emit songSelected(row);
   });
   connect(list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
     const int row = list_->currentRow();
@@ -399,6 +426,10 @@ void SongListPane::retranslate() {
   if (filter_ != nullptr) {
     filter_->setPlaceholderText(
         QString::fromStdString(akseq::loc::tr("songlist.filter.placeholder")));
+  }
+  if (autoPreviewBox_ != nullptr) {
+    autoPreviewBox_->setText(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")));
+    autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
   }
 
   for (auto& row : rows_) {
@@ -966,12 +997,25 @@ void SongListPane::setPreviewStatus(bool playing, const QString& statusText) {
 
 bool SongListPane::clickPreviewForCheck(int row) {
   if (list_ == nullptr || row < 0 || row >= list_->count()) return false;
-  list_->setCurrentRow(row);
+  {
+    // The check drives the BUTTON, not the highlight: a programmatic selection must not also fire the
+    // automatic-preview path, or the check would count two starts where a user's click makes one.
+    const QSignalBlocker blocker(list_);
+    list_->setCurrentRow(row);
+  }
   if (playPreviewBtn_ == nullptr) return false;
   // `click()`, not `emit previewPlayRequested(row)`: the button's own connection is the shipped path,
   // and it is the half a direct call would skip.
   playPreviewBtn_->click();
   return true;
+}
+
+void SongListPane::setAutoPreviewEnabled(bool enabled) {
+  autoPreview_ = enabled;
+  if (autoPreviewBox_ != nullptr) {
+    const QSignalBlocker blocker(autoPreviewBox_);
+    autoPreviewBox_->setChecked(enabled);
+  }
 }
 
 void SongListPane::updateInfoRow(int row) {

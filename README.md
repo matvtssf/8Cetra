@@ -21,10 +21,10 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.11** (released 2026-11-18). Download `8Cetra-0.8.11-win64.zip` from the release page (the
+**8Cetra 0.8.12** (released 2026-11-21). Download `8Cetra-0.8.12-win64.zip` from the release page (the
 verified portable folder is also in `dist/8Cetra`), verify it with the sibling `.sha256`, unzip and run
 `8Cetra.exe`. Portable — no installer; the binary is unsigned, so Windows shows one SmartScreen warning.
-Release notes: [docs/releases/0.8.11.md](docs/releases/0.8.11.md); self-update: Help ▸ Check for Updates (docs/146).
+Release notes: [docs/releases/0.8.12.md](docs/releases/0.8.12.md); self-update: Help ▸ Check for Updates (docs/146).
 
 ## Screenshots
 
