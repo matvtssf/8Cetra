@@ -1005,11 +1005,14 @@ int checkCorpus() {
             }
           }
         }
-        // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.13, corrected 2026-11-15): bank 51 program 4's
-        // two regions state 3.7755 (+22 semitones) and 0.2183 (-25 semitones) on the SAME wave. Applying both as
-        // playback-rate multipliers makes the howl melody jump about four octaves at the key boundary - the user's
-        // "howl_* is still playing octaves too high". The law now treats ratios outside 0.5..2.0 as rate/key data
-        // and ignores them (fine-tune ~0.99 values still apply), so both regions must reach the hub at 1.0.
+        // THE VELOCITY-REGION PITCH MULTIPLIERS (docs/194 §194.24, corrected 2026-11-21): bank 51 program 4's
+        // two key regions name TWO DIFFERENT waves and state 3.775497 (baseKey 59 -> Z2SeWave_0.aw#598) and
+        // 0.218267 (baseKey 127 -> #600). The game applies both as playback-rate multipliers with no window
+        // (JASBank::noteOn sets the channel pitch to `instPitch * sampleRate/dacRate` with the key
+        // `note - wave.baseKey`; JASBNKParser::Ver1 takes the FIRST velocity region's pitch for the key region), so
+        // both must reach the hub unchanged. The 2026-11-15 pin this replaces required both regions to be 1.0,
+        // which played every howl note in the baseKey-127 region about 2.2 octaves high
+        // (howl_tamashii_duo.bms: 1787 Hz against the law's 390 Hz).
         if (!tpBaaPath.empty()) {
           const std::filesystem::path treeRoot = std::filesystem::path(tpBaaPath).parent_path().parent_path().parent_path();
           const auto treeSet = akseq::codec::gc::buildSetFromDirectory(treeRoot.string());
@@ -1024,16 +1027,36 @@ int checkCorpus() {
               const auto zelda = akseq::codec::gc::importGcSong(treeSet.value, zeldaSlot);
               check(zelda.ok(), "zeldasong imports from the TP set");
               if (zelda.ok()) {
-                bool extremesIgnored = true;
+                bool found = false;
+                bool lowRegion = false;
+                bool highRegion = false;
+                bool distinctSamples = false;
                 for (const auto& instrument : zelda.value.score.instruments) {
                   if (instrument.id != "gc:51:program4") continue;
+                  found = true;
                   for (const auto& region : instrument.regions) {
-                    if (std::abs(region.pitchRatio - 1.0) > 1e-9) extremesIgnored = false;
+                    if (region.lowKey == 0 && region.highKey == 59) {
+                      lowRegion = region.sample == "gc:51:Z2SeWave_0.aw#598" &&
+                                  std::abs(region.pitchRatio - 3.775497) < 1e-4;
+                    } else if (region.lowKey == 60 && region.highKey == 127) {
+                      highRegion = region.sample == "gc:51:Z2SeWave_0.aw#600" &&
+                                   std::abs(region.pitchRatio - 0.218267) < 1e-4;
+                    }
+                  }
+                  if (instrument.regions.size() == 2) {
+                    distinctSamples = instrument.regions[0].sample != instrument.regions[1].sample;
                   }
                 }
-                check(extremesIgnored,
-                      "bank 51 program 4's extreme velocity pitch ratios (3.7755 / 0.2183) are ignored as "
-                      "rate/key data (the howl played octaves high); fine-tune ratios still apply");
+                check(found, "the TP set carries bank 51 program 4 (the howl instrument)");
+                check(lowRegion,
+                      "bank 51 program 4's baseKey-59 region keeps its 3.775497 playback-rate multiplier "
+                      "(wave #598), as the game applies it");
+                check(highRegion,
+                      "bank 51 program 4's baseKey-127 region keeps its 0.218267 playback-rate multiplier "
+                      "(wave #600): ignoring it played howl_tamashii_duo.bms about 2.2 octaves high");
+                check(distinctSamples,
+                      "bank 51 program 4's two regions name DIFFERENT waves (#598 and #600): the 2026-11-15 "
+                      "'share one wave, so the ratios are rate/key data' premise was wrong");
               }
             }
           }

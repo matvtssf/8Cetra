@@ -1620,6 +1620,10 @@ playing octaves too high" and part of the "wrong samples" report. Ratios outside
 are rate/key data, not fine-tune); fine-tune-range ratios (~0.99) still apply. This affects the other extreme-ratio
 instruments too (the bank has 1,218 such velocity regions).
 
+> **WITHDRAWN 2026-11-21 — see §194.24.** Both halves of the premise above are wrong: the two regions name
+> different waves (`Z2SeWave_0.aw#598` and `#600`), and the game applies these ratios with no fine-tune window. The
+> 0.5..2.0 filter made `howl_tamashii_duo.bms` play its howl ~2.2 octaves too high. The filter is removed.
+
 **The ADSR release was too tight** (user: "ADSR R is a bit tight"); the fitted four-point release is doubled
 (`gc_import.cpp`), because the bank's volume oscillator has a longer tail than the four-point fit keeps.
 
@@ -2406,3 +2410,77 @@ and is NAMED, never skipped by guesswork.
 
 Neither is a format unknown; both are new parsers for a tag container already present in the repo's v1 code path.
 
+## 194.24 The howl octave: the pitch-ratio window was not the game's law (2026-11-21)
+
+The user: *"howl_tamashii_duo.bms has a howl that's playing at the wrong octave and we need to fix why"*. The cause
+was the 2026-11-15 correction recorded further up this document (§"Howl octaves, the release, and the echo"), not
+the bank data.
+
+### What the document actually plays [V]
+
+`howl_tamashii_duo.bms` (168 documents extracted from `Audiores/Seqs/Z2SoundSeqs.arc`, GameCube disc
+`gc/twilight/...Twilight Princess (USA).rvz`) opens 8 tracks. The howl is **bank 51 program 4** on tracks 0 and 4
+(notes 79/79 and 79/86); the other five tracks are bank 11 programs 11, 12 and 79 (the accompaniment). Bank 51
+program 4's two key regions, dumped from `Z2Sound.baa`:
+
+| region (high key) | velocity region | wave | wave baseKey | rate | pitch |
+|---|---|---|---|---|---|
+| 59 | 127 | `Z2SeWave_0.aw#598` (wave id 4684) | 60 | 22050 Hz | **3.775497** |
+| 127 | 127 | `Z2SeWave_0.aw#600` (wave id 4686) | 60 | 22050 Hz | **0.218267** |
+
+The two regions name **different waves**; the "share one wave" premise in the 2026-11-15 note was never true.
+
+### The law, from the game's own code [V]
+
+The decompiled JAS2 in [zeldaret/tp](https://github.com/zeldaret/tp) (`libs/JSystem/src/JAudio2/`) settles what the
+field means:
+
+* `JASBNKParser::Ver1::createBasicBank` (`'Inst'` case) reads the **first velocity region's** pitch as the key
+  region's pitch: `keymap->field_0xc = *(f32*)&data[5]`, then `instp->setPitch(...)` for the instrument's own.
+* `JASBasicInst::getParam` multiplies them: `param_2->mPitch = mPitch; ... param_2->mPitch *= keyMap->field_0xc;`
+* `JASBank::noteOn` then sets `channel->setInitPitch(stack_60.mPitch * (waveInfo->mSampleRate / JASDriver::getDacRate()))`
+  and `channel->setKey(param_2 - waveInfo->mBaseKey)`.
+* `JASChannel::updateDSPChannel` forms the playback ratio:
+  `pitch = 2^(field_0x8 + key/12 + bend) * mSoundParams.mPitch * effectOsc * mParams.mPitch * 4096`.
+
+So the rate is `2^((note - waveBaseKey)/12) * velocityPitch * instrumentPitch * sampleRate` - a plain multiplier with
+**no 0.5..2.0 window anywhere**. The 2026-11-15 filter was an invented law: it read a large ratio as "rate/key data"
+and silently replaced it with 1.0.
+
+### What it cost, measured [V]
+
+Isolated render of tracks 0+4 of `howl_tamashii_duo.bms` through the shipping path
+(`buildSetFromDiscImageFile` -> `importGcSong` -> `scheduleFromHub` -> `GcDspRenderer`), first howl note window:
+
+* before (ratio ignored): dominant spectral peak **1787.3 Hz** (autocorrelation 1837 Hz);
+* after (ratio applied): dominant peak **387.6 Hz**, which is the law's
+  `596.6 Hz (wave #600's measured f0) x 2^(19/12) x 0.218267 = 389.9 Hz`.
+
+The stone variant of the same song is unaffected: `howl_tamashii_stone.bms` plays the howl on bank 11 program 197
+(wave `Z2BgmWave_0.aw#89`, baseKey 83, pitch 1.0), so its 794 Hz howl does not move.
+
+### Why a window cannot be used at all [V]
+
+A census of every melodic velocity region in TP's `Z2Sound.baa` (`probe_bank`, 2026-11-21): **2,500 regions**, pitch
+range **0.03125 .. 16.951410** (-60 to +49 semitones); **1,218** outside 0.9..1.1 and **837** outside 0.5..2.0. A
+fine-tune window therefore silently retuned a third of the bank; the ratios are the game's own register data, not
+noise. The code now applies `velocityPitch * instrumentPitch` bounded only by the engine's representable range
+(1/64..64, which no corpus value reaches).
+
+### Verification (shipped binary and check) [V]
+
+* Check: `gc_codec`'s TP pin now requires `gc:51:program4`'s baseKey-59 region to keep sample
+  `gc:51:Z2SeWave_0.aw#598` at ratio 3.775497 and its baseKey-127 region `#600` at 0.218267, and it asserts the two
+  region samples differ. **Negative control:** with the old clamp restored the pin FAILs both ratio checks (exit 1);
+  with the fix, `gc_codec` exits 0 on the full fixture set (`AKSEQ_GC_TP_ARC` + `AKSEQ_GC_TP_BAA` + shell fixtures).
+* Shipped path: `dist\8Cetra\8Cetra.exe --gc-set <disc> --song howl_tamashii_duo.bms --export-hub <json>` writes the
+  session hub; the howl region's `pitch_ratio` must read `0.218267`, and the isolated-render measurement above is the
+  audible consequence (see the packaging note at the end of this section).
+
+### The next latent octave risk: transpose is a TRACK register [V]
+
+`JASTrack::noteOn` adds the **track's** transpose (`getTransposeTotal()`) before `JASBank::noteOn` subtracts the wave
+base key, and `0xD8 0x63` / `0xB8 0x63` write it per track. `importGcSong` instead applies one `sequence.transpose`
+(the last 0x63 value decoded anywhere in the file) to **every** note. Measured on the corpus: **0 of 168** TP
+documents write register 0x63 at all, so it cannot explain a TP octave error today; it is named here because a
+document that does use it would transpose all tracks at once.

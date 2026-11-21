@@ -116,13 +116,22 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       // its two regions - the user's "howl_whatever notes are playing a couple octaves too high".
       const double velocityPitch = velocity.pitch > 0.01 ? static_cast<double>(velocity.pitch) : 1.0;
       const double instrumentPitch = instrument.pitch > 0.01 ? static_cast<double>(instrument.pitch) : 1.0;
-      // EXTREME PITCH VALUES ARE NOT FINE-TUNE (2026-11-15). The velocity/instrument ratio is a fine-tune for
-      // normal instruments (~0.99), but some programs carry values like 3.7755 / 0.2183: the howl program's two
-      // regions share one wave and applying both ratios makes the melody jump four octaves at the key boundary
-      // (the user's howl "still playing octaves too high"). Those extremes are rate/key data, not a pitch
-      // multiplier, so they are ignored; only fine-tune-range ratios are applied.
+      // THE RATIO IS APPLIED WITH NO FINE-TUNE WINDOW (corrected 2026-11-21; docs/194 §194.24). The 2026-11-15
+      // change ignored ratios outside 0.5..2.0 on the premise that bank 51 program 4's two regions "share one
+      // wave" and that applying both would jump four octaves at the key boundary. Both halves of that premise are
+      // wrong for this program: the regions name TWO DIFFERENT waves (baseKey 59 -> Z2SeWave_0.aw#598 with pitch
+      // 3.775497, baseKey 127 -> #600 with pitch 0.218267), and the GAME has no such filter. The decompiled JAS2
+      // (zeldaret/tp, libs/JSystem/src/JAudio2) is explicit: JASBNKParser::Ver1 'Inst' stores the FIRST velocity
+      // region's pitch as the key region's pitch (JASBasicInst::TKeymap::field_0xc -> JASInstParam::mPitch),
+      // JASBank::noteOn sets the channel's init pitch to `instPitch * sampleRate / dacRate` with the key
+      // `note - wave.baseKey`, and JASChannel::updateDSPChannel multiplies by it:
+      //   rate = 2^((note - baseKey)/12) * velocityPitch * instrumentPitch * sampleRate
+      // Ignoring 0.218267 therefore played every howl note of a document that uses the baseKey-127 region about
+      // 2.2 octaves high (howl_tamashii_duo.bms: 1787 Hz measured against the 390 Hz this law gives).
+      // The only bound is the engine's own representable range; the TP corpus spans 0.03125..16.95 and 837 of its
+      // 2,500 melodic velocity regions sit outside 0.5..2.0, so a narrow window silently retunes them all.
       const double rawPitchRatio = velocityPitch * instrumentPitch;
-      const double pitchRatio = (rawPitchRatio >= 0.5 && rawPitchRatio <= 2.0) ? rawPitchRatio : 1.0;
+      const double pitchRatio = std::clamp(rawPitchRatio, 1.0 / 64.0, 64.0);
       mapped.regions.push_back({.lowKey = lowKey, .highKey = highKey, .sample = sampleId, .volume = volume,
                                 .pitchRatio = pitchRatio});
     }
