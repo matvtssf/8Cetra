@@ -35,6 +35,25 @@ float clampLevel(float value) { return std::clamp(value, 0.0F, 1.0F); }
 }  // namespace
 
 Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, const JaiAwProvider& awProvider) {
+  // REFUSE DATA THAT IS NOT A SEQUENCE (2026-11-21). A file that never sets tempo/timebase is not a JAS sequence:
+  // every real cue writes both with 0xFD/0xFE from its root track. Without this guard a mis-extracted or
+  // non-sequence file parses into a handful of accidental notes over an enormous tick range, and the editor built
+  // a song that reported hundreds of measures and loop points that never ended - the user's "a bunch of loop points
+  // on screen, this song is playing up to like 345 measures which is odd". The same guard rejects a cue whose
+  // length is implausible even at a valid tempo, which is what a desynchronised walk produces.
+  if (sequence.tempo == 0 || sequence.timebase == 0) {
+    return {.error = {.code = Code::UnsupportedValue,
+                      .detail = "this is not a JAS sequence (no tempo/timebase in its root track); the file is "
+                                "probably mis-extracted, truncated or not a sequence at all"}};
+  }
+  const double seconds =
+      static_cast<double>(sequence.lengthTicks) * 60.0 / (static_cast<double>(sequence.tempo) * static_cast<double>(sequence.timebase));
+  if (seconds > 3600.0) {
+    return {.error = {.code = Code::UnsupportedValue,
+                      .detail = "this sequence runs for " + std::to_string(static_cast<long long>(seconds)) +
+                                " seconds at its own tempo, which no cue does; the descriptor walk is probably "
+                                "desynchronised"}};
+  }
   JaiSong song;
   std::unordered_map<std::uint32_t, const JaiBank*> banks;
   // A SEQUENCE NAMES A BANK BY THE IBNK HEADER ID (its wave-system id), not the AAF record id: the reference

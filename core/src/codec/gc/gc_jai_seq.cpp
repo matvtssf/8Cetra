@@ -776,8 +776,28 @@ Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, JaiSeq
       ++trackCount;
     }
     std::size_t earlyNotes = 0;
-    for (const auto& track : early.tracks) earlyNotes += track.notes.size();
-    if (earlyWalker.unknownOpcodes == 0 && earlyNotes > 0) {
+    bool earlyHasBankOrProgram = false;
+    std::uint32_t earlyLength = 0;
+    for (const auto& track : early.tracks) {
+      earlyNotes += track.notes.size();
+      earlyLength = std::max(earlyLength, track.endTick);
+      if (track.bank != 0 || track.program != 0) earlyHasBankOrProgram = true;
+    }
+    early.lengthTicks = earlyLength;
+    // THE DIALECTS BOTH "PARSE" A FILE, SO THE CHOICE NEEDS A DISCRIMINATOR (2026-11-21). The early command set is
+    // accepted only when it found the thing that distinguishes it from the later one: a track that actually SET its
+    // bank/program through the 0x20/0x21 register writes. Wind Waker's real sequences, walked with the early table,
+    // happen to reach their end without an unknown opcode but produce notes of pitch 0 / velocity 0 on tracks whose
+    // bank and program are both 0 - the signature of a desynchronised walk - and that parse then reported 20,518,029
+    // ticks (85,424 seconds) for a 15 KB cue. Requiring a bank or program write sends those files back to the later
+    // table where they belong, while Luigi's Mansion's cues (bank 4/6 set on every music track) still take the early
+    // path.
+    const double earlySeconds = early.tempo > 0 && early.timebase > 0
+                                    ? static_cast<double>(earlyLength) * 60.0 /
+                                          (static_cast<double>(early.tempo) * static_cast<double>(early.timebase))
+                                    : 0.0;
+    if (earlyWalker.unknownOpcodes == 0 && earlyNotes > 0 && earlyHasBankOrProgram &&
+        (earlySeconds == 0.0 || earlySeconds < 3600.0)) {
       std::uint32_t length = 0;
       for (const auto& track : early.tracks) length = std::max(length, track.endTick);
       early.lengthTicks = length;
