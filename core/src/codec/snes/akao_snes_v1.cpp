@@ -683,6 +683,12 @@ class SongDecoder {
 
   void walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track, Ff7TrackBuild* build);
 
+  // THE ECHO THE SONG ITSELF COMMANDS (`$D4` EVOL, `$D5` EFB), -1 when it never issues the command. Read
+  // after the walk and carried on `Ff4Song`; see that field's comment for why the stream outranks the
+  // snapshot's captured DSP block.
+  [[nodiscard]] int commandedEchoVolume() const noexcept { return echoVolumeCommanded_; }
+  [[nodiscard]] int commandedEchoFeedback() const noexcept { return echoFeedbackCommanded_; }
+
   void reportTallies() {
     if (diagnostics_ == nullptr) return;
     auto report = [&](const std::map<int, DropTally>& tallies, const char* verb) {
@@ -813,6 +819,9 @@ class SongDecoder {
   // The echo mapping is one decision for the whole song, so its diagnostic is printed once rather than
   // once per D4 event - a song may set the volume repeatedly inside a fade.
   bool echoReported_ = false;
+  // The driver's own $D4/$D5 operands, for the song-level S-DSP echo state (`Ff4Song`'s fields).
+  int echoVolumeCommanded_ = -1;
+  int echoFeedbackCommanded_ = -1;
   double currentBpm_ = 100.0;
 
   std::vector<std::uint8_t> executed_;
@@ -1180,6 +1189,10 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // halving FF5's `$F5` and FF6's `$F2` have. Mapping the operand 1:1 doubled the echo (the user's
       // "far too much reverb").
       const PsxReverbChoice echo = psxReverbFromEchoDelay(static_cast<std::uint8_t>(args[0] >> 1), 0.0);
+      // THE S-DSP EVOL THE DRIVER WRITES, kept for the song-level echo state: the driver's handler
+      // stores `operand >> 1` into the EVOL shadows ($05xx), and this is the same halving (see the
+      // measurement above). `Ff4Song::commandedEchoVolume` carries it to `decodeSpcToFf7`.
+      echoVolumeCommanded_ = static_cast<int>(static_cast<std::uint8_t>(args[0] >> 1));
       const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(echo.depth & 0xFFu),
                                             static_cast<std::uint8_t>(echo.depth >> 8)};
       pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
@@ -1211,6 +1224,12 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
             "the echo feedback (EFB) and the FIR coefficient set have no PSX counterpart: the preset's "
             "own comb coefficients fix the decay and the PSX reverb has no user filter. Only the echo "
             "volume (D4) reaches the PSX side, as reverb depth");
+      // FOR THE S-DSP TARGET BOTH OPERANDS ARE REAL: EFB is the chip's feedback register and the FIR set
+      // index is the driver's own coefficient set. The S-DSP engine plays from the song-level echo state,
+      // so the feedback travels there (`commandedEchoFeedback`); the FIR SET INDEX cannot travel - the
+      // coefficients live in the driver's table, not in the stream - so the captured block keeps them and
+      // the loss is named here rather than silently substituted.
+      echoFeedbackCommanded_ = static_cast<int>(args[0]);
       break;
     }
     case 0xD6: {
@@ -2332,6 +2351,10 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
     if (sequenceOut != nullptr) order.push_back(i);
   }
   decoder.reportTallies();
+  // THE ECHO THE SONG COMMANDED TRAVELS WITH THE SONG, so `decodeSpcToFf7` can put it on the model's
+  // S-DSP echo state instead of trusting a captured DSP block the driver rewrites at load.
+  song.commandedEchoVolume = decoder.commandedEchoVolume();
+  song.commandedEchoFeedback = decoder.commandedEchoFeedback();
   if (sequenceOut == nullptr) return ok(std::move(song));
 
   Sequence seq;
@@ -3008,13 +3031,48 @@ Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
                   snapshotDelayMs, static_cast<unsigned>(edl), options.echoDelayMs);
     seq.diagnostics.push_back(line);
   }
-  // THE S-DSP ECHO STATE, FROM THE SNAPSHOT'S OWN REGISTER BLOCK (docs/31 sections 1 and 5.2): EON $4D,
-  // EDL $7D, EFB $0D, EVOL $2C/$3C, FIR $0F..$7F and FLG $6C, through the one shared reader so FF4 and
-  // FF5 cannot disagree about a register address. This is the whole song-level echo configuration the
-  // hardware held at capture time. A snapshot's EON is ONE INSTANT (docs/31 section 2.4), so when it is
-  // empty the mask falls back to the union of the per-track EA commands the song itself carries.
+  // THE S-DSP ECHO STATE: THE SONG'S OWN $D4/$D5 WIN OVER THE CAPTURED BLOCK, AND THE CAPTURE FILLS IN
+  // WHAT NO FF4 COMMAND STATES.
+  //
+  // docs/31 sections 1 and 5.2 read EON $4D, EDL $7D, EFB $0D, EVOL $2C/$3C, FIR $0F..$7F and FLG $6C,
+  // and for EDL and the FIR coefficients the capture IS the only source (the driver has no command for
+  // them). But the driver does have commands for the echo's VOLUME and FEEDBACK, and it REWRITES the
+  // captured registers when the song starts - measured 2026-11-21 with the spcplay oracle: a copy of
+  // "01 The Prelude" whose DSP block had EON/EVOL zeroed and FLG's echo-write bit set rendered a
+  // BYTE-IDENTICAL WAV to the original (peak 8603.0, RMS 1387.9), while zeroing one sample's BRR in ARAM
+  // changed the render (peak 7613.5). On the corpus EDL is 5 in 67 of 67 snapshots, EVOL is 35 in 62 and
+  // EFB is 70 in 61 - i.e. the driver's own defaults - and the snapshots that disagree with the default
+  // are moments when the echo was somewhere else (a fade), not the song's setting.
+  //
+  // So: a commanded $D4/$D5 sets the model's EVOL/EFB; a song that carries NEITHER keeps the capture
+  // (nothing better exists) but SAYS SO when the capture routes echo with a zero volume, which is a
+  // wired-but-inaudible state worth reporting rather than silently sounding dry.
   seq.snesEcho = chip::snesEchoStateFromDsp(spc.value.dsp, "FF4 snapshot DSP registers (docs/31)");
+  if (song.value.commandedEchoVolume >= 0) {
+    seq.snesEcho.volume = static_cast<std::uint8_t>(song.value.commandedEchoVolume);
+    seq.snesEcho.source += "; EVOL from the song's own $D4 (the driver writes it at run time)";
+  }
+  if (song.value.commandedEchoFeedback >= 0) {
+    seq.snesEcho.feedback = static_cast<std::uint8_t>(song.value.commandedEchoFeedback);
+    seq.snesEcho.source += "; EFB from the song's own $D5";
+  }
   if (seq.snesEcho.routingMask == 0) seq.snesEcho.routingMask = echoRoutingMaskFromTracks(seq);
+  // A WIRED-BUT-INAUDIBLE CAPTURE IS NAMED. EON routes voices and EVOL/EFB are zero: the chip would send
+  // them into a unit with no wet level. That is either a dry song or a capture taken before the driver
+  // set the echo up, and the two cannot be told apart from the file - so it is stated, not hidden.
+  if (seq.snesEcho.enabled && seq.snesEcho.routingMask != 0 && seq.snesEcho.volume == 0 &&
+      song.value.commandedEchoVolume < 0) {
+    int routed = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      if (((seq.snesEcho.routingMask >> bit) & 1u) != 0u) ++routed;
+    }
+    seq.diagnostics.push_back(
+        "echo: the snapshot's captured EVOL is 0 while its EON routes " + std::to_string(routed) +
+        " voice(s), and the song carries no $D4 to set it - so this model plays DRY. The capture may be a "
+        "moment before the driver's own echo init; the corpus default EVOL is 35 (62 of 67 snapshots) and "
+        "EFB 70, but neither is written here because a snapshot's captured state is the only evidence this "
+        "file gives");
+  }
   return ok(std::move(seq));
 }
 

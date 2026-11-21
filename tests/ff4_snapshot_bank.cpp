@@ -302,7 +302,46 @@ int main() {
     totalRows += bank->articulations.size();
 
     const std::set<int> programs = selectedPrograms(document);
-    std::string unnamed;
+    // THE NOTE GATES AND LEVEL CUES, for an oracle comparison of note SHAPE (the user's 2026-11-21
+    // "notes that should be playing at lower velocities"): the driver's own per-note length and the
+    // volume/envelope events that set its level. `AKSEQ_FF4_DUMP_NOTES` selects one fixture.
+    if (const std::string only = akseq::base::debugEnvValue("AKSEQ_FF4_DUMP_NOTES");
+        !only.empty() && name.find(only) != std::string::npos) {
+      for (std::size_t track = 0; track < document.tracks.size(); ++track) {
+        std::printf("  notes track %zu:", track);
+        int shown = 0;
+        for (std::size_t index = 0; index < document.tracks[track].events.size(); ++index) {
+          const akseq::codec::akao::Event& event = document.tracks[track].events[index];
+          if (event.category == akseq::codec::akao::Category::Note) {
+            const std::int32_t audible =
+                akseq::codec::akao::audibleTicksOfNote(document.tracks[track], index);
+            std::printf(" (t%d k%d len%d)", event.tick, event.key, audible);
+            if (++shown >= 12) break;
+          }
+        }
+        std::printf("\n  level events track %zu:", track);
+        shown = 0;
+        int count = 0;
+        for (const akseq::codec::akao::Event& event : document.tracks[track].events) {
+          if (event.category == akseq::codec::akao::Category::Control &&
+              (event.opcode == 0xA3 || event.opcode == 0xA8 || event.opcode == 0xA9)) {
+            ++count;
+            if (shown < 10) {
+              std::printf(" (t%d %02X=%d)", event.tick, event.opcode, event.operand);
+              ++shown;
+            }
+          }
+        }
+        std::printf("  [%d total]\n", count);
+      }
+      std::printf("  decays: %zu\n", document.driverExpressionDecays.size());
+      for (std::size_t i = 0; i < document.driverExpressionDecays.size() && i < 10; ++i) {
+        const akseq::codec::akao::Sequence::DriverExpressionDecay& decay = document.driverExpressionDecays[i];
+        std::printf("    decay t%d track %d %d -> %d over %d tick(s)\n", decay.tick,
+                    static_cast<int>(decay.track), static_cast<int>(decay.from), static_cast<int>(decay.to),
+                    static_cast<int>(decay.length));
+      }
+    }    std::string unnamed;
     std::set<int> usedIds;
     for (const int program : programs) {
       const std::size_t row = bank->articulationForProgram(program);

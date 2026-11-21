@@ -318,6 +318,20 @@ struct Ff4Song {
   std::size_t noteCount = 0;
   // opcode -> times seen, over every track. This is the census the mapping policy is written from.
   std::map<int, std::size_t> commandCounts;
+  // THE DRIVER'S OWN ECHO STATE, when its stream commands set it: `$D4 EchoVolume`'s EVOL (already
+  // halved the way the driver's handler halves it) and `$D5 EchoFeedbackFIR`'s EFB. -1 means the song
+  // never issued that command.
+  //
+  // WHY THE STREAM OUTRANKS THE CAPTURED DSP BLOCK. A `.spc`'s 128 S-DSP registers are the state at the
+  // capture instant, and the driver REWRITES them when the song starts - proved by the spcplay oracle on
+  // 2026-11-21: rendering an otherwise identical copy of "01 The Prelude" whose DSP block has EON, EVOL
+  // and FLG's echo-disable bit zeroed produced a BYTE-IDENTICAL WAV (same peak 8603.0, same RMS 1387.9),
+  // while zeroing one sample's BRR data in ARAM changed it (peak 7613.5). So the echo the hardware ends
+  // up playing is the one the SONG's commands set, and a captured block can be a moment before (or
+  // after) them. `decodeSpcToFf7` therefore prefers these two values and keeps the capture for what no
+  // FF4 command states (EDL, the FIR coefficients, the EON instant).
+  int commandedEchoVolume = -1;
+  int commandedEchoFeedback = -1;
   std::vector<std::string> diagnostics;
 };
 
