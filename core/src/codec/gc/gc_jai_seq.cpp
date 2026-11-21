@@ -388,11 +388,386 @@ struct Walker {
   }
 };
 
+// THE EARLIER JAS DIALECT (Luigi's Mansion; docs/194 §194.25). The decompilation (SomeJakeGuy/lm-decomp,
+// libs/jaudio/src/jaudio/jammain_2.c, the "Jam_SeqmainNote" dispatcher) shows a command set that is NOT the
+// Sunshine/Wind Waker one this file was written from, and the difference is exactly what made every Luigi's Mansion
+// cue play on the wrong instruments: the bank/program writes are not `A4 <reg> <value>`, the note command carries a
+// flags byte and possibly a duration, and the register writes have variable operand formats. The dispatch:
+//   op < 0x80            note <flags:u8> <velocity:u8> [<gate:u8> <duration:n>]
+//                        flags bit7 = key from a register, bits 6/5 note mode, bits 4/3 duration byte count,
+//                        bits 2..0 voice; voice 0 = the extended form that carries gate + duration, and the
+//                        carried duration IS the wait (the note consumes that many ticks).
+//   (op & 0xF0) == 0x80  voice 0 = wait (1 byte, or 2 for voice 8); 1..7 = note off; 9..0xF = release then off
+//   (op & 0xF0) == 0x90  timed parameter: <index:u8> + value by bits 3..2 + duration by bits 1..0
+//   (op & 0xF0) == 0xA0  register parameter: value format from bits 3..2 (with 9/A/ B forms), then the register
+//                        index byte; register 0x20 = bank, 0x21 = program, 6 = both, exactly as the decomp's
+//                        Jam_WriteRegParam switch does it.
+//   (op & 0xF0) == 0xB0  register command: <cmd:u8> [<argument mask:u8>] then cmd's own arguments, masked ones
+//                        read from registers.
+//   op >= 0xC0           the command table below (opcode - 0xC0): each argument is 1, 2 or 3 bytes or a register.
+struct EarlyWalker {
+  std::span<const std::uint8_t> bytes;
+  JaiSequence& sequence;
+  std::vector<QueueEntry>& queue;
+  std::size_t steps = 0;
+  std::size_t maxSteps = 4000000;
+  std::size_t unknownOpcodes = 0;
+
+  // Arglist[op - 0xC0] from the decompilation: 2 bits per argument - 0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes,
+  // 3 = register read. 0xC1 open track, 0xC3 call, 0xC7 jump, 0xD9 transpose, 0xFD tempo, 0xFE timebase.
+  static constexpr std::uint16_t kArgTypes[64] = {
+      0x0000, 0x0008, 0x0008, 0x0002, 0x0000, 0x0000, 0x0000, 0x0002, 0x0000, 0x0001, 0x0000, 0x0000,
+      0x000c, 0x0000, 0x0000, 0x0003, 0x0005, 0x000c, 0x000c, 0x000f, 0x0000, 0x0000, 0x0000, 0x0008,
+      0x0155, 0x0000, 0x0000, 0x0000, 0x0001, 0x0004, 0x0000, 0x0008, 0x0000, 0x0000, 0x0000, 0x0000,
+      0x0004, 0x0000, 0x0000, 0x0001, 0x0000, 0x0000, 0x0002, 0x0000, 0x0055, 0x0002, 0x0002, 0x0000,
+      0x0000, 0x0000, 0x0028, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+      0x0000, 0x0001, 0x0001, 0x0000};
+
+  bool readBytes(std::uint32_t& pc, std::uint32_t& out, int count) {
+    if (pc + static_cast<std::uint32_t>(count) > bytes.size()) return false;
+    out = 0;
+    for (int i = 0; i < count; ++i) out = (out << 8) | bytes[pc + i];
+    pc += static_cast<std::uint32_t>(count);
+    return true;
+  }
+
+  bool readArgs(std::uint32_t& pc, std::uint16_t types, int count, std::uint32_t* args) {
+    for (int i = 0; i < count; ++i) {
+      const int type = types & 0x03;
+      types >>= 2;
+      const int width = type == 0 ? 1 : (type == 1 ? 2 : (type == 2 ? 3 : 1));
+      if (!readBytes(pc, args[i], width)) return false;
+    }
+    return true;
+  }
+
+  void walkTrack(std::uint8_t id, std::uint32_t startPc, std::int32_t parentTranspose) {
+    JaiSeqTrack track;
+    track.id = id;
+    std::uint32_t pc = startPc;
+    std::uint32_t tick = 0;
+    std::uint16_t bank = 0;
+    std::uint16_t program = 0;
+    std::int32_t transpose = 0;
+    std::array<std::optional<std::size_t>, 7> active{};
+    std::vector<std::uint32_t> callstack;
+    std::vector<std::pair<std::uint32_t, int>> loops;
+    std::set<std::uint32_t> jumpTargets;
+    std::uint8_t regs[16] = {};
+    bool stopped = false;
+    while (pc < bytes.size() && steps < maxSteps) {
+      ++steps;
+      const std::uint8_t op = bytes[pc];
+      ++pc;  // the operand reads below start after the opcode byte
+      const std::int32_t finalTranspose = parentTranspose + transpose;
+      if (op < 0x80) {
+        std::uint32_t next = 0;
+        if (!readBytes(pc, next, 1)) break;  // flags
+        const std::uint8_t flags = static_cast<std::uint8_t>(next);
+        std::uint32_t keyValue = op;
+        if ((flags & 0x80) != 0) keyValue = regs[keyValue & 0x0F];
+        std::uint32_t velocityValue = 0;
+        if (!readBytes(pc, velocityValue, 1)) break;
+        if (velocityValue >= 0x80) velocityValue = regs[(velocityValue - 0x80) & 0x0F];
+        std::uint32_t duration = 0;
+        bool hasDuration = false;
+        if ((flags & 0x07) == 0) {
+          std::uint32_t gate = 0;
+          if (!readBytes(pc, gate, 1)) break;
+          const int count = (flags >> 3) & 0x03;
+          if (count > 0) {
+            std::uint32_t value = 0;
+            if (!readBytes(pc, value, count)) break;
+            duration = value;
+            hasDuration = value != 0;
+          }
+        }
+        JaiSeqNote note;
+        note.startTick = tick;
+        note.pitch = static_cast<std::uint8_t>(std::clamp<std::int32_t>(
+            static_cast<std::int32_t>(keyValue) + finalTranspose, 0, 127));
+        note.velocity = static_cast<std::uint8_t>(velocityValue & 0x7F);
+        note.bank = bank;
+        note.program = program;
+        note.voice = static_cast<std::uint8_t>(flags & 0x07);
+        track.notes.push_back(note);
+        const std::size_t index = track.notes.size() - 1;
+        for (auto& slot : active) {
+          if (slot.has_value() && *slot != index) {
+            JaiSeqNote& previous = track.notes[*slot];
+            if (previous.durationTicks == 0) previous.durationTicks = std::max<std::uint32_t>(1, tick - previous.startTick);
+            slot.reset();
+          }
+        }
+        active[note.voice == 0 ? 0 : (note.voice - 1) % active.size()] = index;
+        if (hasDuration) tick += duration;
+        continue;
+      }
+      if ((op & 0xF0) == 0x80) {
+        int voice = op & 0x0F;
+        int waitBytes = 1;
+        bool isNoteOff = false;
+        if (voice == 8) {
+          waitBytes = 2;
+          voice = 0;
+        } else if (voice > 8) {
+          voice -= 8;
+          std::uint32_t release = 0;
+          if (!readBytes(pc, release, 1)) break;
+          isNoteOff = true;
+        }
+        if (!isNoteOff && voice == 0) {
+          std::uint32_t wait = 0;
+          if (!readBytes(pc, wait, waitBytes)) break;
+          tick += wait;
+          continue;
+        }
+        if (voice >= 1 && voice <= 7) {
+          auto& slot = active[static_cast<std::size_t>(voice - 1)];
+          if (slot.has_value()) {
+            JaiSeqNote& previous = track.notes[*slot];
+            if (previous.durationTicks == 0) previous.durationTicks = std::max<std::uint32_t>(1, tick - previous.startTick);
+            slot.reset();
+          }
+        }
+        continue;
+      }
+      if ((op & 0xF0) == 0x90) {
+        std::uint32_t index = 0;
+        if (!readBytes(pc, index, 1)) break;
+        std::uint32_t value = 0;
+        const int valueWidth = (op & 0x0C) == 0x0C ? 2 : 1;
+        if (!readBytes(pc, value, valueWidth)) break;
+        JaiSeqControl control;
+        control.tick = tick;
+        control.param = static_cast<std::uint8_t>(index);
+        control.value = static_cast<float>(value) / 32768.0F;
+        const int durationWidth = (op & 0x03) == 0x03 ? 2 : ((op & 0x03) == 0 ? 0 : 1);
+        if (durationWidth > 0) {
+          std::uint32_t duration = 0;
+          if (!readBytes(pc, duration, durationWidth)) break;
+          control.durationTicks = duration;
+        }
+        track.controls.push_back(control);
+        continue;
+      }
+      if ((op & 0xF0) == 0xA0) {
+        std::uint32_t low = op & 0x0F;
+        std::uint32_t format = low & 0x0C;
+        std::uint32_t operation = low & 0x03;
+        if (low == 0x0B) {
+          format = 0;
+          operation = 0x0B;
+        } else if (low == 0x0A) {
+          std::uint32_t control = 0;
+          if (!readBytes(pc, control, 1)) break;
+          format = control & 0x0C;
+          operation = 0x0A;
+        } else if (low == 0x09) {
+          std::uint32_t control = 0;
+          if (!readBytes(pc, control, 1)) break;
+          format = control & 0x0C;
+          if (format == 0x08) format = 0x10;
+          operation = control & 0xF0;
+        }
+        std::uint32_t regIndex = 0;
+        if (!readBytes(pc, regIndex, 1)) break;
+        if (operation == 0x0A) {
+          std::uint32_t source = 0;
+          if (!readBytes(pc, source, 1)) break;
+        }
+        std::uint32_t value = 0;
+        if (format == 0x10) {
+          value = 0xFFFF;
+        } else {
+          const int width = format == 0x0C ? 2 : 1;
+          if (!readBytes(pc, value, width)) break;
+          if (format == 0x08) value = (value & 0xFF) << 8;
+        }
+        if (operation == 0x00) {
+          if (regIndex == 0x20) {
+            bank = static_cast<std::uint16_t>(value & 0xFF);
+          } else if (regIndex == 0x21) {
+            program = static_cast<std::uint16_t>(value & 0xFF);
+          } else if (regIndex == 6) {
+            bank = static_cast<std::uint16_t>((value >> 8) & 0xFF);
+            program = static_cast<std::uint16_t>(value & 0xFF);
+          } else if (regIndex < 16) {
+            regs[regIndex] = static_cast<std::uint8_t>(value & 0xFF);
+          }
+        }
+        JaiSeqRegisterWrite write;
+        write.tick = tick;
+        write.reg = static_cast<std::uint8_t>(regIndex);
+        write.value = static_cast<std::uint16_t>(value);
+        track.registers.push_back(write);
+        continue;
+      }
+      if ((op & 0xF0) == 0xB0) {
+        const bool fromRegister = (op & 0x08) != 0;
+        const std::uint32_t maskBits = op & 0x07;
+        std::uint32_t command = 0;
+        if (!readBytes(pc, command, 1)) break;
+        if (fromRegister) command = regs[command & 0x0F];
+        std::uint16_t types = 0;
+        if (!fromRegister || maskBits != 0) {
+          std::uint32_t mask = 0;
+          if (!readBytes(pc, mask, 1)) break;
+          types = 0;
+          std::uint8_t bit = 0x80;
+          for (std::uint32_t i = 0; i < maskBits + 1; ++i) {
+            if ((mask & bit) != 0) types = static_cast<std::uint16_t>(types | (0x03u << (2 * i)));
+            bit = static_cast<std::uint8_t>(bit >> 1);
+          }
+        }
+        if (command < 0xC0 || command > 0xFF) {
+          ++unknownOpcodes;
+          sequence.report.push_back("track " + std::to_string(id) + ": register command " + std::to_string(command) +
+                                    " is not a sequence command");
+          break;
+        }
+        const std::size_t slot = command - 0xC0;
+        const std::uint16_t entry = kArgTypes[slot];
+        int count = 0;
+        for (std::uint16_t t = entry; t != 0 && count < 5; t >>= 2) ++count;
+        std::uint32_t args[5] = {};
+        const std::uint16_t merged = static_cast<std::uint16_t>(entry | types);
+        if (!readArgs(pc, merged, count, args)) break;
+        continue;
+      }
+      const std::size_t slot = static_cast<std::size_t>(op) - 0xC0;
+      const std::uint16_t types = kArgTypes[slot];
+      int count = 0;
+      for (std::uint16_t t = types; t != 0 && count < 5; t >>= 2) ++count;
+      std::uint32_t args[5] = {};
+      // 0xC4 CallF / 0xC8 JmpF read their own condition byte and target (the decomp's Cmd_CallF): a condition byte,
+      // then a 24-bit target - or, when the condition's high bit is set, a register index and a second form.
+      if (op == 0xC4 || op == 0xC8) {
+        std::uint32_t condition = 0;
+        if (!readBytes(pc, condition, 1)) break;
+        std::uint32_t target = 0;
+        if ((condition & 0x80) != 0) {
+          std::uint32_t extra = 0;
+          if (!readBytes(pc, extra, 1)) break;
+          if ((condition & 0x40) != 0) {
+            if ((condition & 0x20) != 0) {
+              if (!readBytes(pc, extra, 1)) break;
+            } else {
+              if (!readBytes(pc, target, 3)) break;
+            }
+          } else {
+            if (!readBytes(pc, target, 3)) break;
+          }
+        } else {
+          if (!readBytes(pc, target, 3)) break;
+        }
+        if (op == 0xC4) {
+          if ((condition & 0x0F) != 0 && target < bytes.size() && callstack.size() < kMaxCallDepth) {
+            callstack.push_back(pc);
+            pc = target;
+          }
+        } else if ((condition & 0x0F) != 0 && target < bytes.size()) {
+          pc = target;
+        }
+        continue;
+      }
+      if (!readArgs(pc, types, count, args)) break;
+      if (op == 0xC1 || op == 0xC2) {
+        const std::uint8_t child = static_cast<std::uint8_t>(args[0]);
+        const std::uint32_t offset = args[1];
+        if (offset < bytes.size() && queue.size() < 64) queue.push_back({child, offset});
+      } else if (op == 0xC3 || op == 0xC4) {
+        if (args[0] < bytes.size() && callstack.size() < kMaxCallDepth) {
+          callstack.push_back(pc);
+          pc = args[0];
+        }
+      } else if (op == 0xC5 || op == 0xC6) {
+        if (callstack.empty()) break;
+        pc = callstack.back();
+        callstack.pop_back();
+      } else if (op == 0xC7 || op == 0xC8) {
+        const std::uint32_t target = args[0];
+        if (target >= bytes.size() || target <= pc || jumpTargets.count(target) != 0) {
+          stopped = true;
+          break;
+        }
+        jumpTargets.insert(target);
+        pc = target;
+      } else if (op == 0xC9) {
+        if (loops.size() < 8) loops.push_back({pc, static_cast<int>(args[0])});
+      } else if (op == 0xCA) {
+        if (!loops.empty() && loops.back().second > 1) {
+          --loops.back().second;
+          pc = loops.back().first;
+        } else if (!loops.empty()) {
+          loops.pop_back();
+        }
+      } else if (op == 0xD9) {
+        transpose = static_cast<std::int8_t>(args[0] & 0xFF);
+      } else if (op == 0xDA) {
+        break;
+      } else if (op == 0xFD) {
+        sequence.tempo = static_cast<std::uint16_t>(args[0]);
+      } else if (op == 0xFE) {
+        sequence.timebase = static_cast<std::uint16_t>(args[0]);
+      } else if (op == 0xFF) {
+        break;
+      } else if (op == 0xFB) {
+        ++unknownOpcodes;
+        sequence.report.push_back("track " + std::to_string(id) + ": printf command is not supported");
+        break;
+      }
+    }
+    for (auto& slot : active) {
+      if (!slot.has_value()) continue;
+      JaiSeqNote& note = track.notes[*slot];
+      if (note.durationTicks == 0) note.durationTicks = std::max<std::uint32_t>(1, tick - note.startTick);
+      slot.reset();
+    }
+    track.endTick = tick;
+    track.bank = bank;
+    track.program = program;
+    if (stopped || steps >= maxSteps) {
+      sequence.report.push_back("track " + std::to_string(id) + " stopped at a loop/step limit (pc " +
+                                std::to_string(pc) + ", tick " + std::to_string(tick) + ")");
+    }
+    sequence.tracks.push_back(std::move(track));
+  }
+};
+
 }  // namespace
 
 Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, JaiSeqDialect dialect,
                                      std::size_t maxSteps) {
   if (bytes.empty()) return {.error = Error{.code = Code::TooSmall, .detail = "JAI sequence is empty"}};
+  // DIALECT DETECTION: the early (Luigi's Mansion) command set is tried first and accepted only when it walks the
+  // whole file with no unknown command; otherwise the Sunshine/Wind Waker table is used. This keeps one parser for
+  // both without a flag on the disc format, and a file that the early table cannot read falls back unchanged.
+  if (dialect == JaiSeqDialect::V1) {
+    JaiSequence early;
+    std::vector<QueueEntry> earlyQueue;
+    EarlyWalker earlyWalker{bytes, early, earlyQueue, 0, maxSteps, 0};
+    earlyWalker.walkTrack(255, 0, 0);
+    std::size_t next = 0;
+    std::size_t trackCount = 1;
+    while (next < earlyQueue.size() && trackCount < kMaxTracks) {
+      const QueueEntry entry = earlyQueue[next++];
+      earlyWalker.walkTrack(entry.id, entry.pc, 0);
+      ++trackCount;
+    }
+    std::size_t earlyNotes = 0;
+    for (const auto& track : early.tracks) earlyNotes += track.notes.size();
+    if (earlyWalker.unknownOpcodes == 0 && earlyNotes > 0) {
+      std::uint32_t length = 0;
+      for (const auto& track : early.tracks) length = std::max(length, track.endTick);
+      early.lengthTicks = length;
+      early.report.push_back("JAI sequence (early command set): tempo " + std::to_string(early.tempo) +
+                             ", timebase " + std::to_string(early.timebase) + ", " +
+                             std::to_string(early.tracks.size()) + " track(s), " +
+                             std::to_string(earlyNotes) + " note(s), " + std::to_string(length) + " tick(s)");
+      return {.value = std::move(early)};
+    }
+  }
   JaiSequence sequence;
   std::vector<QueueEntry> queue;
   Walker walker{bytes, sequence, queue, 0, maxSteps, dialect};
