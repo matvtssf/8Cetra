@@ -73,9 +73,15 @@ struct JaiSeqTrack {
   std::uint16_t program = 0;
 };
 
+struct JaiSeqTempo {
+  std::uint32_t tick = 0;
+  std::uint16_t bpm = 0;
+};
+
 struct JaiSequence {
   std::uint16_t tempo = 0;
   std::uint16_t timebase = 0;
+  std::vector<JaiSeqTempo> tempoMap;
   std::vector<JaiSeqTrack> tracks;
   std::uint32_t lengthTicks = 0;
   std::vector<std::string> report;

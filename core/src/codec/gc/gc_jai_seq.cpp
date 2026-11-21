@@ -22,6 +22,7 @@ std::uint32_t be24(std::span<const std::uint8_t> d, std::size_t at) {
 struct QueueEntry {
   std::uint8_t id = 0;
   std::uint32_t pc = 0;
+  std::int32_t parentTranspose = 0;
 };
 
 struct Walker {
@@ -179,7 +180,9 @@ struct Walker {
         } else if (op == 0xE0) {
           // cmdTempo {unknown} {bpm}
           if (pc + 3 > bytes.size()) break;
-          sequence.tempo = bytes[pc + 2];
+          const std::uint16_t bpm = bytes[pc + 2];
+          if (sequence.tempo == 0) sequence.tempo = bpm;
+          if (bpm != 0) sequence.tempoMap.push_back({.tick = tick, .bpm = bpm});
           pc += 3;
         } else if (op == 0xE1) {
           // cmdBankPrg {bank} {program}
@@ -349,7 +352,9 @@ struct Walker {
         pc += 2;
       } else if (op == 0xFD) {
         if (pc + 3 > bytes.size()) break;
-        sequence.tempo = be16(bytes, pc + 1);
+        const std::uint16_t bpm = be16(bytes, pc + 1);
+        if (sequence.tempo == 0) sequence.tempo = bpm;
+        if (bpm != 0) sequence.tempoMap.push_back({.tick = tick, .bpm = bpm});
         pc += 3;
       } else if (op == 0xFE) {
         if (pc + 3 > bytes.size()) break;
@@ -492,14 +497,15 @@ struct EarlyWalker {
         note.voice = static_cast<std::uint8_t>(flags & 0x07);
         track.notes.push_back(note);
         const std::size_t index = track.notes.size() - 1;
-        for (auto& slot : active) {
-          if (slot.has_value() && *slot != index) {
-            JaiSeqNote& previous = track.notes[*slot];
-            if (previous.durationTicks == 0) previous.durationTicks = std::max<std::uint32_t>(1, tick - previous.startTick);
-            slot.reset();
+        const std::size_t slotIndex = note.voice == 0 ? 0 : static_cast<std::size_t>(note.voice - 1) % active.size();
+        if (active[slotIndex].has_value() && *active[slotIndex] != index) {
+          JaiSeqNote& previous = track.notes[*active[slotIndex]];
+          if (previous.durationTicks == 0) {
+            previous.durationTicks = std::max<std::uint32_t>(1, tick - previous.startTick);
           }
+          active[slotIndex].reset();
         }
-        active[note.voice == 0 ? 0 : (note.voice - 1) % active.size()] = index;
+        active[slotIndex] = index;
         if (hasDuration) tick += duration;
         continue;
       }
@@ -535,18 +541,30 @@ struct EarlyWalker {
       if ((op & 0xF0) == 0x90) {
         std::uint32_t index = 0;
         if (!readBytes(pc, index, 1)) break;
-        std::uint32_t value = 0;
-        const int valueWidth = (op & 0x0C) == 0x0C ? 2 : 1;
-        if (!readBytes(pc, value, valueWidth)) break;
+        const std::uint8_t valueForm = op & 0x0C;     // 0x04 u8, 0x08 s16-from-8, 0x0C s16
+        const std::uint8_t durationForm = op & 0x03;  // 0x00 immediate, 0x01 register, 0x02 u8, 0x03 u16
+        std::uint32_t rawValue = 0;
+        const int valueWidth = valueForm == 0x0C ? 2 : 1;
+        if (!readBytes(pc, rawValue, valueWidth)) break;
+        std::int32_t signedValue = 0;
+        if (valueForm == 0x04) {
+          signedValue = static_cast<std::int32_t>(rawValue & 0xFFu);
+        } else if (valueForm == 0x08) {
+          const std::uint8_t byte = static_cast<std::uint8_t>(rawValue & 0xFFu);
+          signedValue = (byte & 0x80u) != 0 ? static_cast<std::int32_t>(static_cast<std::int16_t>(byte << 8))
+                                            : static_cast<std::int32_t>((byte << 8) | (byte << 1));
+        } else {
+          signedValue = static_cast<std::int16_t>(rawValue & 0xFFFFu);
+        }
         JaiSeqControl control;
         control.tick = tick;
         control.param = static_cast<std::uint8_t>(index);
-        control.value = static_cast<float>(value) / 32768.0F;
-        const int durationWidth = (op & 0x03) == 0x03 ? 2 : ((op & 0x03) == 0 ? 0 : 1);
+        control.value = static_cast<float>(signedValue) / 32768.0F;
+        const int durationWidth = durationForm == 0x03 ? 2 : (durationForm == 0 ? 0 : 1);
         if (durationWidth > 0) {
           std::uint32_t duration = 0;
           if (!readBytes(pc, duration, durationWidth)) break;
-          control.durationTicks = duration;
+          control.durationTicks = durationForm == 0x01 ? 0 : duration;
         }
         track.controls.push_back(control);
         continue;
@@ -675,7 +693,7 @@ struct EarlyWalker {
       if (op == 0xC1 || op == 0xC2) {
         const std::uint8_t child = static_cast<std::uint8_t>(args[0]);
         const std::uint32_t offset = args[1];
-        if (offset < bytes.size() && queue.size() < 64) queue.push_back({child, offset});
+        if (offset < bytes.size() && queue.size() < 64) queue.push_back({child, offset, finalTranspose});
       } else if (op == 0xC3 || op == 0xC4) {
         if (args[0] < bytes.size() && callstack.size() < kMaxCallDepth) {
           callstack.push_back(pc);
@@ -707,7 +725,9 @@ struct EarlyWalker {
       } else if (op == 0xDA) {
         break;
       } else if (op == 0xFD) {
-        sequence.tempo = static_cast<std::uint16_t>(args[0]);
+        const std::uint16_t bpm = static_cast<std::uint16_t>(args[0]);
+        if (sequence.tempo == 0) sequence.tempo = bpm;
+        if (bpm != 0) sequence.tempoMap.push_back({.tick = tick, .bpm = bpm});
       } else if (op == 0xFE) {
         sequence.timebase = static_cast<std::uint16_t>(args[0]);
       } else if (op == 0xFF) {
@@ -752,7 +772,7 @@ Result<JaiSequence> parseJaiSequence(std::span<const std::uint8_t> bytes, JaiSeq
     std::size_t trackCount = 1;
     while (next < earlyQueue.size() && trackCount < kMaxTracks) {
       const QueueEntry entry = earlyQueue[next++];
-      earlyWalker.walkTrack(entry.id, entry.pc, 0);
+      earlyWalker.walkTrack(entry.id, entry.pc, entry.parentTranspose);
       ++trackCount;
     }
     std::size_t earlyNotes = 0;

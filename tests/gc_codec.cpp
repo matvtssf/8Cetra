@@ -1799,9 +1799,195 @@ void checkJaiSeqV2() {
   check(gateSeen, "a v2 gate note's trailing wait becomes its duration");
 }
 
+// LUIGI'S MANSION JAI REGRESSION (2026-11-21): multi-system WSYS lookup must match by C-DF WaveID rather than list
+// position (WSYS 1/2 in Luigi's Mansion have 100% non-identity C-DF order), early-dialect polyphonic notes must
+// only close their own voice slot, 0x9A s16-from-8 controls must scale by << 8, and multi-tempo 0xFD writes must
+// populate tempoMap rather than overwriting a single scalar with the final tempo.
+void checkEarlyJaiCdfAndControls() {
+  namespace gc = akseq::codec::gc;
+  const auto append16 = [](std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v >> 8));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  };
+  const auto patch32 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t v) {
+    out[at] = static_cast<std::uint8_t>(v >> 24);
+    out[at + 1] = static_cast<std::uint8_t>(v >> 16);
+    out[at + 2] = static_cast<std::uint8_t>(v >> 8);
+    out[at + 3] = static_cast<std::uint8_t>(v);
+  };
+  const auto appendFloat = [](std::vector<std::uint8_t>& out, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append32(out, bits);
+  };
+  const auto writeFloat = [&](std::vector<std::uint8_t>& out, std::size_t at, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    patch32(out, at, bits);
+  };
+
+  // Two distinct WSYS ids (0 and 1), where WSYS 1 stores C-DF waveId 358 at positional index 1 (and id 999 at 0).
+  const auto buildWsys = [&](std::uint32_t wsysId, const std::string& awName,
+                             const std::vector<std::uint16_t>& waveIds) {
+    std::vector<std::uint8_t> w = {'W', 'S', 'Y', 'S'};
+    append32(w, 0);
+    append32(w, wsysId);
+    append32(w, 0);
+    const std::size_t winfOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t wbctOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t winfAt = w.size();
+    w.insert(w.end(), {'W', 'I', 'N', 'F'});
+    append32(w, 1);
+    const std::size_t winfGroupAt = w.size();
+    append32(w, 0);
+    const std::size_t groupAt = w.size();
+    w.resize(w.size() + 0x70, 0);
+    for (std::size_t i = 0; i < awName.size() && i < 0x70; ++i) w[groupAt + i] = static_cast<std::uint8_t>(awName[i]);
+    append32(w, static_cast<std::uint32_t>(waveIds.size()));
+    const std::size_t wavePointerAt = w.size();
+    for (std::size_t i = 0; i < waveIds.size(); ++i) append32(w, 0);
+    std::vector<std::size_t> waveAt;
+    for (std::size_t i = 0; i < waveIds.size(); ++i) {
+      waveAt.push_back(w.size());
+      w.push_back(0);
+      w.push_back(0);   // format 0 (AFC)
+      w.push_back(60);  // baseKey
+      w.push_back(0);
+      appendFloat(w, 32000.0F);
+      append32(w, 0);
+      append32(w, 9);
+      append32(w, 0);
+      append32(w, 0);
+      append32(w, 0);
+      append32(w, 16);
+    }
+    const std::size_t wbctAt = w.size();
+    w.insert(w.end(), {'W', 'B', 'C', 'T'});
+    append32(w, 0);
+    append32(w, 1);
+    const std::size_t wbctGroupAt = w.size();
+    append32(w, 0);
+    const std::size_t sceneAt = w.size();
+    w.insert(w.end(), {'S', 'C', 'N', 'E'});
+    append32(w, 0);
+    append32(w, 0);
+    const std::size_t cdfOffsetAt = w.size();
+    append32(w, 0);
+    const std::size_t cdfAt = w.size();
+    w.insert(w.end(), {'C', '-', 'D', 'F'});
+    append32(w, static_cast<std::uint32_t>(waveIds.size()));
+    const std::size_t cdfPointerAt = w.size();
+    for (std::size_t i = 0; i < waveIds.size(); ++i) append32(w, 0);
+    for (std::size_t i = 0; i < waveIds.size(); ++i) {
+      patch32(w, wavePointerAt + i * 4, static_cast<std::uint32_t>(waveAt[i]));
+      patch32(w, cdfPointerAt + i * 4, static_cast<std::uint32_t>(w.size()));
+      append16(w, 0);
+      append16(w, waveIds[i]);
+    }
+    patch32(w, winfOffsetAt, static_cast<std::uint32_t>(winfAt));
+    patch32(w, wbctOffsetAt, static_cast<std::uint32_t>(wbctAt));
+    patch32(w, winfGroupAt, static_cast<std::uint32_t>(groupAt));
+    patch32(w, wbctGroupAt, static_cast<std::uint32_t>(sceneAt));
+    patch32(w, cdfOffsetAt, static_cast<std::uint32_t>(cdfAt));
+    patch32(w, 4, static_cast<std::uint32_t>(w.size()));
+    return w;
+  };
+
+  // Bank 4, program 57 -> Vmap (aw 1, wave 358).
+  std::vector<std::uint8_t> bank(0x500, 0);
+  std::memcpy(bank.data(), "IBNK", 4);
+  patch32(bank, 4, static_cast<std::uint32_t>(bank.size()));
+  patch32(bank, 8, 4);
+  std::memcpy(bank.data() + 0x20, "BANK", 4);
+  const std::size_t instAt = 0x400;
+  patch32(bank, 0x24 + 57 * 4, static_cast<std::uint32_t>(instAt));
+  std::memcpy(bank.data() + instAt, "INST", 4);
+  writeFloat(bank, instAt + 8, 1.0F);
+  writeFloat(bank, instAt + 12, 1.0F);
+  patch32(bank, instAt + 0x28, 1);
+  patch32(bank, instAt + 0x2C, 0x430);
+  bank[0x430] = 127;
+  patch32(bank, 0x434, 1);
+  patch32(bank, 0x438, 0x450);
+  bank[0x450] = 127;
+  bank[0x454] = 0; bank[0x455] = 1;    // awId = 1 (WSYS 1)
+  bank[0x456] = 1; bank[0x457] = 102;  // waveId = 358
+  writeFloat(bank, 0x458, 1.0F);
+  writeFloat(bank, 0x45C, 1.0F);
+
+  const std::vector<std::uint8_t> wsys0 = buildWsys(0, "sec0.aw", {10});
+  const std::vector<std::uint8_t> wsys1 = buildWsys(1, "sec1.aw", {999, 358});
+
+  std::vector<std::uint8_t> aaf;
+  append32(aaf, 2);
+  const std::size_t bankOffAt = aaf.size();
+  append32(aaf, 0); append32(aaf, static_cast<std::uint32_t>(bank.size())); append32(aaf, 0);
+  append32(aaf, 0);
+  append32(aaf, 3);
+  const std::size_t w0OffAt = aaf.size();
+  append32(aaf, 0); append32(aaf, static_cast<std::uint32_t>(wsys0.size())); append32(aaf, 1);
+  const std::size_t w1OffAt = aaf.size();
+  append32(aaf, 0); append32(aaf, static_cast<std::uint32_t>(wsys1.size())); append32(aaf, 1);
+  append32(aaf, 0);
+  append32(aaf, 0);
+  patch32(aaf, bankOffAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), bank.begin(), bank.end());
+  patch32(aaf, w0OffAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), wsys0.begin(), wsys0.end());
+  patch32(aaf, w1OffAt, static_cast<std::uint32_t>(aaf.size()));
+  aaf.insert(aaf.end(), wsys1.begin(), wsys1.end());
+
+  // Early JAI sequence: open track 0, timebase 120, two tempos (60 -> 120), polyphonic voice 1 + 2, 0x9A pan 0x40.
+  const std::vector<std::uint8_t> seqBytes = {
+      0xC1, 0x00, 0x00, 0x00, 0x11,        // open track 0 at 0x11
+      0xFE, 0x00, 0x78,                    // timebase 120
+      0xFD, 0x00, 0x3C,                    // tempo 60 at tick 0
+      0x80, 0x78,                          // wait 120
+      0xFD, 0x00, 0x78,                    // tempo 120 at tick 120
+      0xFF,                                // root end (0x10)
+      // 0x11: track 0
+      0xA4, 0x20, 0x04,                    // bank 4
+      0xA4, 0x21, 0x39,                    // program 57
+      0x9A, 0x03, 0x40, 0x0A,              // pan 0x40 (center), fade 10
+      0x3C, 0x01, 0x7F,                    // C4, voice 1, vel 127
+      0x40, 0x02, 0x60,                    // E4, voice 2, vel 96 (simultaneous!)
+      0x80, 0x18,                          // wait 24
+      0x81,                                // note-off voice 1
+      0x80, 0x18,                          // wait 24
+      0x82,                                // note-off voice 2
+      0xFF,
+  };
+  const auto parsedAaf = gc::parseJaiAaf(aaf);
+  const auto parsedSeq = gc::parseJaiSequence(seqBytes);
+  check(parsedAaf.ok() && parsedSeq.ok(), "synthetic multi-WSYS AAF and early JAI sequence parse");
+  if (!parsedAaf.ok() || !parsedSeq.ok()) return;
+  check(parsedSeq.value.tempo == 60 && parsedSeq.value.tempoMap.size() == 2 &&
+            parsedSeq.value.tempoMap[1].tick == 120 && parsedSeq.value.tempoMap[1].bpm == 120,
+        "JAI sequence preserves initial tempo and full tempoMap");
+  std::vector<std::uint8_t> awBytes(18, 0);
+  const auto provider = [&](const std::string&) -> gc::Result<std::span<const std::uint8_t>> {
+    return {.value = std::span<const std::uint8_t>(awBytes.data(), awBytes.size())};
+  };
+  const auto song = gc::buildJaiSong(parsedAaf.value, parsedSeq.value, provider);
+  check(song.ok(), "synthetic multi-WSYS JAI song builds");
+  if (!song.ok()) return;
+  check(song.value.score.samples.size() == 1 && song.value.score.samples[0].id == "jai:1:sec1.aw#0.358",
+        "multi-WSYS lookup resolves Vmap (1, 358) by C-DF waveId, not list position");
+  check(song.value.score.tracks.size() == 1 && song.value.score.tracks[0].notes.size() == 2 &&
+            song.value.score.tracks[0].notes[0].durationTicks == 24 &&
+            song.value.score.tracks[0].notes[1].durationTicks == 48,
+        "early-dialect voice 2 note-on does not truncate simultaneous voice 1 note");
+  check(!song.value.score.tracks.empty() && !song.value.score.tracks[0].controls.empty() &&
+            std::abs(song.value.score.tracks[0].controls[0].value) < 0.05,
+        "early-dialect 0x9A s16-from-8 pan 0x40 scales to center (~0.0), not hard left");
+}
+
 int main() {
   checkAstShortFinalBlock();
   checkJaiSeqV2();
+  checkEarlyJaiCdfAndControls();
   checkSetImageSynthetic();
   checkDiscImageFactory();
   checkDirectoryLoaderIgnoresQuarantine();

@@ -46,10 +46,12 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   // across the system's groups. THIS POSITIONAL INDEX IS ONLY CORRECT WHILE a system's C-DF order equals its entry
   // order, which is why the early-JAI path below does not use it.
   std::map<std::pair<std::uint32_t, std::uint32_t>, const JaiWaveInfo*> waves;
+  std::map<std::pair<std::uint32_t, std::uint32_t>, const JaiWaveInfo*> wavesById;
   std::map<std::uint32_t, std::uint32_t> waveCounts;
   std::set<std::uint32_t> systemIds;
   for (const auto& wave : aaf.waves) {
     waves[{wave.wsysId, waveCounts[wave.wsysId]++}] = &wave;
+    wavesById.emplace(std::make_pair(wave.wsysId, static_cast<std::uint32_t>(wave.waveId)), &wave);
     systemIds.insert(wave.wsysId);
   }
   // THE EARLY JAI CONTAINER: A BANK'S SAMPLES COME FROM THE WAVE SYSTEM ITS AAF RECORD ID NAMES
@@ -165,15 +167,28 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
     // region itself names first, then the bank's own system, then the bank's chosen system by wave id alone (the
     // pre-2026-11 rule, kept so a container whose regions all say `aw 0` still resolves as it did).
     const std::uint16_t waveId = static_cast<std::uint16_t>(velocity.waveId);
+    if (earlyJai) {
+      const WaveSystem& system = waveSystems[waveSystemForBank(bankId, bank)];
+      const std::uint32_t awWaveKey = (static_cast<std::uint32_t>(velocity.awId & 0xFFFF) << 16) | waveId;
+      if (const auto exact = system.byAwWave.find(awWaveKey); exact != system.byAwWave.end()) return exact->second;
+      if (const auto legacy = system.byWaveId.find(waveId); legacy != system.byWaveId.end()) return legacy->second;
+      return nullptr;
+    }
+    // Match by C-DF WaveID first (the engine's JASWSParser keys mWaveTable by the low 16 bits of each C-DF
+    // entry, not by list position; in Luigi's Mansion WSYS 1/2 have 100% non-identity C-DF order).
+    if (const auto namedById = wavesById.find({static_cast<std::uint32_t>(velocity.awId), waveId});
+        namedById != wavesById.end()) {
+      return namedById->second;
+    }
+    if (const auto ownById = wavesById.find({static_cast<std::uint32_t>(bank.wsysId), waveId});
+        ownById != wavesById.end()) {
+      return ownById->second;
+    }
     if (const auto named = waves.find({static_cast<std::uint32_t>(velocity.awId), waveId}); named != waves.end()) {
       return named->second;
     }
     if (const auto own = waves.find({static_cast<std::uint32_t>(bank.wsysId), waveId}); own != waves.end()) {
       return own->second;
-    }
-    if (earlyJai) {
-      const WaveSystem& system = waveSystems[waveSystemForBank(bankId, bank)];
-      if (const auto legacy = system.byWaveId.find(waveId); legacy != system.byWaveId.end()) return legacy->second;
     }
     return nullptr;
   };
@@ -280,7 +295,10 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
         // normal" (t_boss.com) and the yoshi-mix kit's high drums (k_dolpic.com). The ratios compose.
         double regionVolume = static_cast<double>(velocity.volume > 0.0F ? velocity.volume : 1.0F);
         double regionPitch = (velocity.pitch >= 0.5F && velocity.pitch <= 2.0F) ? velocity.pitch : 1.0F;
-        if (source.percussion) {
+        if (!source.percussion) {
+          if (source.volume > 0.0F) regionVolume *= static_cast<double>(source.volume);
+          if (source.pitch >= 0.25F && source.pitch <= 4.0F) regionPitch *= static_cast<double>(source.pitch);
+        } else {
           if (region.volume > 0.0F) regionVolume *= static_cast<double>(region.volume);
           if (region.pitch >= 0.25F && region.pitch <= 4.0F) regionPitch *= static_cast<double>(region.pitch);
         }
@@ -322,7 +340,26 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
   song.score.provenance.sourceDriver = "gc";
   song.score.provenance.sourceName = "JAI v1";
   song.score.timing.ticksPerQuarter = timebase;
-  song.score.timing.tempoMap.push_back({.tick = 0, .bpm = tempo});
+  if (!sequence.tempoMap.empty()) {
+    std::vector<JaiSeqTempo> sorted = sequence.tempoMap;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const JaiSeqTempo& a, const JaiSeqTempo& b) { return a.tick < b.tick; });
+    for (const JaiSeqTempo& point : sorted) {
+      if (point.bpm == 0) continue;
+      const std::int32_t tick = static_cast<std::int32_t>(point.tick);
+      if (!song.score.timing.tempoMap.empty() && song.score.timing.tempoMap.back().tick == tick) {
+        song.score.timing.tempoMap.back().bpm = static_cast<double>(point.bpm);
+      } else {
+        song.score.timing.tempoMap.push_back({.tick = tick, .bpm = static_cast<double>(point.bpm)});
+      }
+    }
+  }
+  if (song.score.timing.tempoMap.empty()) {
+    song.score.timing.tempoMap.push_back({.tick = 0, .bpm = tempo});
+  } else if (song.score.timing.tempoMap.front().tick > 0) {
+    song.score.timing.tempoMap.insert(song.score.timing.tempoMap.begin(),
+                                      {.tick = 0, .bpm = song.score.timing.tempoMap.front().bpm});
+  }
   song.score.timing.meterMap.push_back({.tick = 0, .numerator = 4, .denominator = 4});
   std::int32_t lengthTicks = 0;
   std::size_t notes = 0;
@@ -338,7 +375,8 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
       out.startTick = static_cast<std::int32_t>(note.startTick);
       out.durationTicks = static_cast<std::int32_t>(std::max<std::uint32_t>(1, note.durationTicks));
       out.pitch = note.pitch;
-      out.velocity = static_cast<double>(note.velocity) / 127.0;
+      const double normVel = std::clamp(static_cast<double>(note.velocity) / 127.0, 0.0, 1.0);
+      out.velocity = normVel * normVel;
       const std::string instrumentId = resolveInstrument(note.bank, note.program);
       if (instrumentId != currentInstrument) {
         track.programs.push_back({.tick = out.startTick, .program = note.program, .instrumentId = instrumentId});
