@@ -2021,7 +2021,12 @@ void zeldaBankPhase(SetImportContext& ctx) {
     const int sequenceCount =
         sequenceTable != nullptr ? static_cast<int>(sequenceTable->entries.size())
                                  : static_cast<int>(ctx.set.blobCount(N64BlobKind::Sequence));
-    const auto ids = zeldaFontIdsForSequence(fontList->aux, ctx.bankSequenceId, sequenceCount,
+    int fontSeqId = ctx.bankSequenceId;
+    if ((fontSeqId < 0 || fontSeqId >= sequenceCount) && ctx.sequenceIndex >= 0 &&
+        ctx.sequenceIndex < sequenceCount) {
+      fontSeqId = ctx.sequenceIndex;
+    }
+    const auto ids = zeldaFontIdsForSequence(fontList->aux, fontSeqId, sequenceCount,
                                              static_cast<int>(soundfontTable->entries.size()));
     if (ids.ok()) {
       fontIds = ids.value;

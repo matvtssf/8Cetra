@@ -49,6 +49,7 @@
 #include <process.h>
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <thread>
 #endif
 
@@ -730,9 +731,12 @@ struct SnesEncodeJob {
   base::Result<OutputResult> result;
 };
 
-#if defined(_WIN32)
 struct SnesEncodeTrampoline {
+#if defined(_WIN32)
   static unsigned __stdcall run(void* raw) {
+#else
+  static void* run(void* raw) {
+#endif
     auto* work = static_cast<SnesEncodeJob*>(raw);
     try {
       work->result = encodeSnesSnapshotBody(*work->request, work->driverId, work->form);
@@ -743,9 +747,22 @@ struct SnesEncodeTrampoline {
       work->result.error = base::Error{base::Code::UnsupportedValue,
                                        std::string(work->driverId) + " output threw an unknown exception", 0};
     }
-    return 0u;
+    return 0;
   }
 };
+
+#if !defined(_WIN32)
+bool runOnPosixStack16Mib(void* (*fn)(void*), void* arg) {
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return false;
+  (void)pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+  pthread_t thr{};
+  const int rc = pthread_create(&thr, &attr, fn, arg);
+  pthread_attr_destroy(&attr);
+  if (rc != 0) return false;
+  (void)pthread_join(thr, nullptr);
+  return true;
+}
 #endif
 
 base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std::string_view driverId,
@@ -768,19 +785,13 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
   CloseHandle(reinterpret_cast<HANDLE>(handle));
 #else
-  // POSIX threads get 8 MiB by default, which is the headroom this chain needs.
-  std::thread worker([&job] {
-    try {
-      job.result = encodeSnesSnapshotBody(*job.request, job.driverId, job.form);
-    } catch (const std::exception& ex) {
-      job.result.error = base::Error{base::Code::UnsupportedValue,
-                                       std::string(job.driverId) + " output threw: " + ex.what(), 0};
-    } catch (...) {
-      job.result.error = base::Error{base::Code::UnsupportedValue,
-                                       std::string(job.driverId) + " output threw an unknown exception", 0};
-    }
-  });
-  worker.join();
+  // macOS pthreads default to 512 KiB stack; reserve 16 MiB explicitly on POSIX just as on Windows.
+  if (!runOnPosixStack16Mib(&SnesEncodeTrampoline::run, &job)) {
+    return base::Result<OutputResult>{
+        OutputResult{},
+        base::Error{base::Code::Io,
+                    std::string(driverId) + " output: failed to create 16 MiB encoder worker thread", 0}};
+  }
 #endif
   return std::move(job.result);
 }
@@ -1040,8 +1051,13 @@ base::Result<OutputResult> encodeNinSpcSnapshot(const OutputRequest& request,
     CloseHandle(reinterpret_cast<HANDLE>(handle));
   }
 #else
-  std::thread worker([&job] { NinSpcEncodeTrampoline::run(&job); });
-  worker.join();
+  if (!runOnPosixStack16Mib([](void* raw) -> void* {
+        NinSpcEncodeTrampoline::run(raw);
+        return nullptr;
+      }, &job)) {
+    job.outcome.error =
+        std::string(driverId) + " output: failed to create 16 MiB encoder worker thread";
+  }
 #endif
 
   if (job.outcome.error.empty()) {
@@ -1358,8 +1374,12 @@ class Sd2SuzukiOutputDriver final : public OutputDriver {
       CloseHandle(reinterpret_cast<HANDLE>(handle));
     }
 #else
-    std::thread worker([&job] { Trampoline::run(&job); });
-    worker.join();
+    if (!runOnPosixStack16Mib([](void* raw) -> void* {
+          Trampoline::run(raw);
+          return nullptr;
+        }, &job)) {
+      job.error = std::string(id_) + " output: failed to create 16 MiB encoder worker thread";
+    }
 #endif
     if (job.error.empty()) {
       return {.value = std::move(job.result), .error = {}};

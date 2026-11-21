@@ -15,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 
 namespace akseq::update {
@@ -58,6 +60,18 @@ std::filesystem::path appDirectory() {
       path.resize(written);
       std::filesystem::path exePath(path);
       return exePath.parent_path();
+    }
+  }
+  return std::filesystem::current_path();
+#elif defined(__APPLE__)
+  std::uint32_t size = 0;
+  (void)_NSGetExecutablePath(nullptr, &size);
+  if (size > 0) {
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+      std::error_code ec;
+      const auto canon = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+      return (ec ? std::filesystem::path(buf.c_str()) : canon).parent_path();
     }
   }
   return std::filesystem::current_path();

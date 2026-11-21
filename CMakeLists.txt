@@ -388,7 +388,7 @@ endif()
 # ui/CMakeLists.txt skips itself when Qt6 is absent rather than failing, so a machine without a Qt kit
 # still builds the core and the gates. That is a deliberate difference from a hard `find_package(... REQUIRED)`:
 # the gates must stay runnable on a box that only wants to verify the core, which is what they are for.
-if(WIN32 AND NOT AKSEQ_NO_CHIP)
+if((WIN32 OR APPLE) AND NOT AKSEQ_NO_CHIP)
   add_subdirectory(ui)
 endif()
 

@@ -285,7 +285,7 @@ TargetLibraryChoice ff7Library(const TargetLibrarySearch& search) {
     }
   }
   if (bank == nullptr) {
-    std::vector<fs::path> files;
+    std::vector<fs::path> files = cacheFiles("ff7", {".minipsf", ".psf", ".psflib"});
     for (const fs::path& folder : gameFolders(search, {"FF7PSF"})) {
       const fs::path preferred = folder / preferenceFile.filename();
       if (isFile(preferred)) files.push_back(preferred);

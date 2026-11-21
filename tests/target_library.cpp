@@ -155,6 +155,38 @@ int main() {
     check(!n64.built, "n64 with no set or fixture is refused");
     check(n64.detail.find("FF7 catalogue") == std::string::npos,
           "the n64 refusal never falls back to the FF7 catalogue");
+    // ff7 with no fixture root and no cached library must also refuse cleanly (and when cached in
+    // library/banks/ff7, must resolve from cache even when the search roots have no FF7PSF folder).
+    const fs::path preludeFixture = root / "FF7PSF" / "101 The Prelude.minipsf";
+    const fs::path psflibFixture = root / "FF7PSF" / "ff7.psflib";
+    if (std::filesystem::exists(preludeFixture, removeError) &&
+        std::filesystem::exists(psflibFixture, removeError)) {
+      const fs::path tempLib = emptyRoot / "lib_cache";
+      const fs::path tempFf7 = tempLib / "banks" / "ff7";
+      std::filesystem::create_directories(tempFf7, removeError);
+      std::filesystem::copy_file(preludeFixture, tempFf7 / "101 The Prelude.minipsf",
+                                 std::filesystem::copy_options::overwrite_existing, removeError);
+      std::filesystem::copy_file(psflibFixture, tempFf7 / "ff7.psflib",
+                                 std::filesystem::copy_options::overwrite_existing, removeError);
+#if defined(_MSC_VER)
+      _putenv_s("AKSEQ_LIBRARY_DIR", tempLib.string().c_str());
+#else
+      setenv("AKSEQ_LIBRARY_DIR", tempLib.string().c_str(), 1);
+#endif
+      const akseq::ui::TargetLibraryChoice ff7Cached = akseq::ui::resolveTargetLibrary("ff7", bare);
+      check(ff7Cached.built && ff7Cached.bank != nullptr && !ff7Cached.bank->empty(),
+            "ff7 target resolves from the local library cache when FF7PSF/ is absent from search roots");
+#if defined(_MSC_VER)
+      _putenv_s("AKSEQ_LIBRARY_DIR", "");
+#else
+      unsetenv("AKSEQ_LIBRARY_DIR");
+#endif
+      std::filesystem::remove(tempFf7 / "101 The Prelude.minipsf", removeError);
+      std::filesystem::remove(tempFf7 / "ff7.psflib", removeError);
+      std::filesystem::remove(tempFf7, removeError);
+      std::filesystem::remove(tempLib / "banks", removeError);
+      std::filesystem::remove(tempLib, removeError);
+    }
     std::filesystem::remove(emptyRoot, removeError);
   }
 

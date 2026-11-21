@@ -362,6 +362,34 @@ std::filesystem::path defaultSongFolder() {
   return {};
 }
 
+// Resolve an FF7 host PSF container when a non-FF7 session needs the FF7 base image or sample bank:
+// checks defaultSongFolder() (walks up from the app executable directory as well as CWD), then the
+// user's local library cache (library/banks/ff7 and library/drivers/ff7), before falling back to the
+// CWD-relative fixture path.
+std::filesystem::path fallbackFf7HostPsf() {
+  std::error_code ec;
+  const std::filesystem::path defDir = defaultSongFolder();
+  if (!defDir.empty()) {
+    const std::filesystem::path inDef = defDir / "101 The Prelude.minipsf";
+    if (std::filesystem::exists(inDef, ec)) return inDef;
+  }
+  const std::filesystem::path cwdFallback = "FF7PSF/101 The Prelude.minipsf";
+  if (std::filesystem::exists(cwdFallback, ec)) return cwdFallback;
+  const std::filesystem::path bankDir = akseq::driver::soundBankDirectory("ff7");
+  if (!bankDir.empty() && std::filesystem::is_directory(bankDir, ec)) {
+    const std::filesystem::path cachedPrelude = bankDir / "101 The Prelude.minipsf";
+    if (std::filesystem::exists(cachedPrelude, ec)) return cachedPrelude;
+    for (const auto& entry : std::filesystem::directory_iterator(bankDir, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      const std::string ext = entry.path().extension().string();
+      if (ext == ".psf" || ext == ".minipsf") return entry.path();
+    }
+  }
+  const std::filesystem::path engine = akseq::driver::driverEnginePath("ff7");
+  if (!engine.empty() && std::filesystem::exists(engine, ec)) return engine;
+  return cwdFallback;
+}
+
 // UI-02: wait for a child process WITHOUT blocking Qt's event loop. The old waitForFinished() calls
 // blocked the GUI thread for 180 s / 300 s while the MCP job deadline was 60 s, so the window stopped
 // repainting and the client had already been told the call failed. Pumping the loop keeps the window alive
@@ -7166,7 +7194,7 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
                                         ? std::filesystem::path()
                                         : (songFolder_ / "101 The Prelude.minipsf");
     if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-      hostPsf = std::filesystem::path("FF7PSF/101 The Prelude.minipsf");
+      hostPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(hostPsf)) {
       if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -10389,7 +10417,7 @@ QString MainWindow::psfExportHost() const {
   if (!imported && !songPath_.isEmpty() && QFile::exists(songPath_)) return songPath_;
   std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
   if (!std::filesystem::exists(defaultPsf)) {
-    defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    defaultPsf = fallbackFf7HostPsf();
   }
   if (!std::filesystem::exists(defaultPsf)) {
     for (const auto& dir : {songFolder_, std::filesystem::path("FF7PSF")}) {
@@ -17913,7 +17941,7 @@ void MainWindow::previewPlaySongImpl(int row) {
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
@@ -20192,7 +20220,13 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     if (expectsSdspEcho) {
       std::size_t audible = 0;
       const std::size_t at = effects.find(",audible=");
-      if (at != std::string::npos) audible = std::stoul(effects.substr(at + 9));
+      if (at != std::string::npos) {
+        try {
+          audible = std::stoul(effects.substr(at + 9));
+        } catch (...) {
+          audible = 0;
+        }
+      }
       // SMW's Overworld enters with echo disabled in this capture and turns it on in the
       // stream, so its requirement stops at "present" (the defect this catches is the
       // PlayStation default, which reports `snesEcho[absent]`).
@@ -25710,7 +25744,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
@@ -26297,7 +26331,7 @@ bool MainWindow::openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, co
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto hostChain = akseq::psf::loadChain(defaultPsf);
@@ -26454,7 +26488,7 @@ bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error,
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto hostChain = akseq::psf::loadChain(defaultPsf);
@@ -26578,7 +26612,7 @@ bool MainWindow::openLufiaSpc(std::vector<std::uint8_t>& bytes, QString* error, 
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto hostChain = akseq::psf::loadChain(defaultPsf);
@@ -26733,7 +26767,7 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto hostChain = akseq::psf::loadChain(defaultPsf);
@@ -26854,7 +26888,7 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
                                            ? std::filesystem::path()
                                            : (songFolder_ / "101 The Prelude.minipsf");
     if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
@@ -27124,7 +27158,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // column is empty is the "every target row came back unnamed" defect that round already fixed.
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
-    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = fallbackFf7HostPsf();
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
       if (chain.ok()) {
@@ -27301,7 +27335,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // would hand `load` an empty image.
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
-    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = fallbackFf7HostPsf();
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
       if (chain.ok()) {
@@ -27410,7 +27444,7 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
   }
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
-    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = fallbackFf7HostPsf();
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
       if (chain.ok()) {
@@ -28036,7 +28070,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
                                              ? std::filesystem::path()
                                              : (songFolder_ / "101 The Prelude.minipsf");
       if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
-        defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+        defaultPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(defaultPsf)) {
         auto chain = akseq::psf::loadChain(defaultPsf);
@@ -28417,7 +28451,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
     if (!std::filesystem::exists(defaultPsf)) {
-      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      defaultPsf = fallbackFf7HostPsf();
     }
     if (std::filesystem::exists(defaultPsf)) {
       auto chain = akseq::psf::loadChain(defaultPsf);
@@ -28465,7 +28499,7 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   // Collect SNES instrument metadata from FF4SNES/names.json and instruments.json
   std::map<int, std::string> snesNames;
   std::map<int, int> snesGm;
-  const std::filesystem::path ff4NamesPath = "FF4SNES/names.json";
+  const std::filesystem::path ff4NamesPath = akseq::config::instrumentCatalogPath("ff4", "names");
   if (std::filesystem::exists(ff4NamesPath)) {
     std::ifstream nf(ff4NamesPath);
     if (nf) {
@@ -29363,7 +29397,7 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
   std::filesystem::path other = songFolder_.empty()
                                     ? std::filesystem::path()
                                     : (songFolder_ / "101 The Prelude.minipsf");
-  if (!std::filesystem::exists(other)) other = "FF7PSF/101 The Prelude.minipsf";
+  if (!std::filesystem::exists(other)) other = fallbackFf7HostPsf();
   QString error;
   const bool otherLoaded = std::filesystem::exists(other) &&
                            openSong(akseq::ui::pathText(other), &error);
@@ -33114,7 +33148,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -33174,7 +33208,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -33445,7 +33479,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -33633,7 +33667,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -33695,7 +33729,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
@@ -33749,7 +33783,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
       if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
-        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+        hostPsf = fallbackFf7HostPsf();
       }
       if (std::filesystem::exists(hostPsf)) {
         if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
