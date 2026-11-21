@@ -636,9 +636,16 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       }
       if (on.sampleIndex >= 0 && keySelectedDrum) {
         on.pitch = static_cast<double>(samples_[static_cast<std::size_t>(on.sampleIndex)].rootKey);
-        if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
-          on.pitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 0.1, 8.0));
-        }
+      }
+      // A REGION'S PITCH RATIO APPLIES TO EVERY NOTE, NOT ONLY TO A DRUM (2026-11-21). JAS multiplies the note's
+      // pitch by the velocity region's ratio (`basePitch = map->_0C * ...`, docs/194 §194.25), and a source may state
+      // a tuning far outside an octave: Wind Waker's bank 0 program 13 (sea.bms's snare) is 3.563595/3.174802 - about
+      // two octaves up - and program 14 (the timpani) is 0.125, three octaves down. The melodic path ignored the ratio
+      // entirely, which is exactly the owner's "the snare is playing very low pitched, the timpani is playing very
+      // high pitched, likely a couple of octaves below and a couple of octaves above". Drums already carried it, so
+      // this branch is the only change and they do not get it twice.
+      if (matchedRegion != nullptr && matchedRegion->pitchRatio != 1.0) {
+        on.pitch += 12.0 * std::log2(std::clamp(matchedRegion->pitchRatio, 1.0 / 64.0, 64.0));
       }
       // THE ENGINE'S OWN DEFAULT INSTRUMENT (the schedule's own contract): a note that states NO PROGRAM has no
       // instrument id, and the target engine sounds its DEFAULT — the caller's sample 0 — instead of dropping the

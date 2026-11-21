@@ -313,13 +313,24 @@ Result<JaiSong> buildJaiSong(const JaiAaf& aaf, const JaiSequence& sequence, con
         // whose key states a tuning played at the wave's own root - the user's "the timpani sounds lower than
         // normal" (t_boss.com) and the yoshi-mix kit's high drums (k_dolpic.com). The ratios compose.
         double regionVolume = static_cast<double>(velocity.volume > 0.0F ? velocity.volume : 1.0F);
-        double regionPitch = (velocity.pitch >= 0.5F && velocity.pitch <= 2.0F) ? velocity.pitch : 1.0F;
+        // THE VELOCITY REGION'S PITCH IS A FREQUENCY RATIO AND MUST NOT BE CLAMPED TO ONE OCTAVE (2026-11-21). This
+        // guard used to accept the value only inside [0.5, 2.0] and silently substitute 1.0 outside it. Wind Waker's
+        // drum programs state their tuning well beyond that: bank 0 program 13 (the snare on sea.bms's track 0) is
+        // 3.563595 / 3.174802 - a little over two octaves UP - and program 14 (the timpani, track 13) is 0.125, three
+        // octaves DOWN. Dropping them made the snare play about twenty semitones flat and the timpani about thirty-six
+        // sharp, exactly the owner's "the snare is playing very low pitched, the timpani is playing very high pitched,
+        // likely a couple of octaves below and a couple of octaves above". The engine applies the ratio as-is
+        // (`basePitch = map->_0C * ...`, docs/194 §194.25), so only a nonsense value is rejected here.
+        const auto ratioOf = [](float value) -> double {
+          return (std::isfinite(value) && value > 0.0F) ? static_cast<double>(value) : 1.0;
+        };
+        double regionPitch = ratioOf(velocity.pitch);
         if (!source.percussion) {
           if (source.volume > 0.0F) regionVolume *= static_cast<double>(source.volume);
-          if (source.pitch >= 0.25F && source.pitch <= 4.0F) regionPitch *= static_cast<double>(source.pitch);
+          regionPitch *= ratioOf(source.pitch);
         } else {
           if (region.volume > 0.0F) regionVolume *= static_cast<double>(region.volume);
-          if (region.pitch >= 0.25F && region.pitch <= 4.0F) regionPitch *= static_cast<double>(region.pitch);
+          regionPitch *= ratioOf(region.pitch);
         }
         hubRegion.volume = clampLevel(regionVolume);
         hubRegion.pitchRatio = regionPitch;
