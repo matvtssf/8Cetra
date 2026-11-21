@@ -10764,9 +10764,15 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     // THE MODULE'S INSTRUMENTS ARE THE BANK'S OWN SLICES, so no multi-sample split is needed: the IT writer
     // builds one instrument per used articulation/program itself and its keyboard map carries the regions.
     realizeOpts.bakeMultiSampleForTarget = false;
-    // THE LANE SPLIT STAYS OFF for the same reason docs/207 §207.6 records for every other caller: the
-    // pipeline keys per-track state by index. This writer counts what a shared row costs instead.
-    realizeOpts.splitPolyphonicTracks = false;
+    // THE LANE SPLIT IS ON FOR THIS TARGET, AND THAT IS THE OPPOSITE OF THE PSF ROUTE (docs/207 §207.6).
+    // There the split was refused because `bakeSourceByteEffects` keys its work by hub track index and a
+    // realized sequence with more tracks than the hub is a hard FAIL. This writer has no such bake and no
+    // channel ceiling below the format's own: Impulse Tracker addresses 64 channels, and a monophonic lane per
+    // voice is exactly what a tracker holds. MEASURED on TP `shop04` without it: 739 of the hub's 876 notes
+    // reached the module and the other 137 were reported as "shared a row/channel after quantisation" — every
+    // one of them a second voice on one of the song's two melodic tracks.
+    realizeOpts.splitPolyphonicTracks = true;
+    realizeOpts.maxTracks = 64;  // IT's channel count (it_write's own kMaxChannels)
     akseq::hub::PsxRealizeResult realized =
         akseq::hub::realizePsxSequence(sessionHubScore_, realizeOpts);
     if (realized.ok && !realized.sequence.tracks.empty()) {
@@ -10801,7 +10807,35 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     velocities = nullptr;
   }
   request.velocities = velocities;
-  request.instrumentModel = importedInstrumentModel_.get();
+  // WHOSE MODEL THE WRITER MAY USE — AND WHY A GAME-CUBE ONE IS NOT ONE IT CAN JOIN (2026-11-21, the owner's
+  // "samples are still wrong when converted to IT").
+  //
+  // The writer reads `config::Sample::id` as "the bank's articulation index" (its documented meaning, and what
+  // `it_bank.cpp` produces for a module). A GameCube/Wii document's model is built from the SOURCE's hub graph
+  // instead: `gcSlotInstrumentModelFromHub` numbers its samples by the hub's own sample list — 684 entries on
+  // TP `shop04.bms` against a 115-articulation baked bank — so a region's "sample id" is a hub sample position,
+  // not an articulation, and joining the two light up the wrong samples. MEASURED on `shop04` before this:
+  // the module carried 4 samples, instrument 2 (the lead) had all 120 keys mapped to sample 0 (silent) and
+  // instrument 1 had 109 of 120 silent, which is exactly "the samples are wrong".
+  //
+  // The bank itself is the right answer for this family: the bake publishes one articulation per (bank,
+  // program) slot with `programMap`, so the writer's own no-model route resolves every note's program to its
+  // baked PSX-ADPCM run, and names the instrument from the bank ("GC bank 11 program 190" — the same words the
+  // model carried). What is lost is the model's key-region map, which this bake does not carry anyway: only the
+  // FIRST region of a multi-region instrument is baked (the import reports those instruments by name).
+  //
+  // A MODEL-BACKED DOCUMENT KEEPS ITS MODEL: an `.it` or N64 session's model is built from its own bank, which
+  // is the numbering the writer documents.
+  const bool hubKeyedModel = playback_.gcNativeMaterial() != nullptr;
+  request.instrumentModel = hubKeyedModel ? nullptr : importedInstrumentModel_.get();
+  if (hubKeyedModel && importedInstrumentModel_ != nullptr) {
+    realizationDetail.push_back(
+        "export: the module's instruments are built 1:1 from the bank's program map, not from the session's "
+        "instrument model: that model numbers its samples by the SOURCE's hub sample list (" +
+        std::to_string(importedInstrumentModel_->samples.size()) + " row(s)), not by this bank's " +
+        std::to_string(request.bank != nullptr ? request.bank->articulationCount() : 0) +
+        " articulation(s), so joining it would map most keys to no sample");
+  }
   request.title = exportTitleFallback().toStdString();
   if (request.bank == nullptr) {
     if (error != nullptr) *error = QStringLiteral("the it writer needs the song's sample bank");

@@ -100,7 +100,60 @@ which is why the defect was reproduced first.
 bank (`GC bank 11 program 0`, …). The wrong names were in the session model — the pane, the track rows and
 anything else reading `instrumentModel_`.
 
-## 219.3 The seam that made it unreproducible
+## 219.3 The samples (same day, the owner's follow-up: "samples are still wrong when converted to IT")
+
+The tempo and the names were right and the module still did not sound like the song, because **the samples were
+not the song's instruments**. Measured on the module the tempo fix produced (4 samples, 5 instruments):
+
+| instrument | what its key map named | notes that reached it |
+|---|---|---|
+| 1, program 0 | sample 0 for **109 of 120 keys** | 47 |
+| 2, program 190 (the lead) | sample 0 for **120 of 120 keys** — silent | 0 |
+| 3-5, appended 1:1 | one sample across the whole keyboard | rest |
+| the song's drums | a **melodic** slot, transposed by key | 612 of 876 notes |
+
+Four separate causes, all four fixed:
+
+**1. The writer only counted articulations a PROGRAM event names.** `instrumentFromModel` builds each written
+instrument's keyboard table from the model's regions/kit records/assigned samples, and none of those are
+program events, so those articulations were never written and every map entry they needed was clamped to "no
+sample". Fixed in `collectUsedArticulations`: every sample id an exported instrument's key map names is
+collected, and an id that is not a bank articulation is *counted and named* rather than joined by accident
+(the silent-clamp rule, docs/217 §217.8). New `it_write` check: a two-zone key split whose high zone names an
+articulation the sequence never plays must still write that sample and name it in the map.
+
+**2. The GameCube/Wii model does not index the bank at all, so that join cannot be made.**
+`config::Sample::id` means "the bank's articulation index" (what `it_bank.cpp` produces for a module), but
+`gcSlotInstrumentModelFromHub` numbers its samples by the SOURCE's hub sample list — **684 rows against a
+115-articulation baked bank**. The shell therefore no longer hands this writer a hub-keyed model
+(`exportItModule` reports why), and the writer builds its instruments 1:1 from the bank's `programMap`, which is
+the bake's own (bank, program) → articulation answer.
+
+**3. A percussion track's key selects a bank kit row, and nothing said so.** The bake publishes each kit piece
+as its own articulation carrying `percussionIndex`, addressed from a sequence through
+`programMap[64 + key]` — a region that reaches only keys 0..63, while TP `shop04`'s kit runs 30..100 and no
+event in the sequence emits even the half that fits. Impulse Tracker needs no such convention: the instrument
+column addresses any instrument. The writer now resolves a percussion-track note by the bank's own
+`percussionIndex`, writes it at the row's **unity pitch** (a kick is a kick whatever key triggered it, the same
+law the 0xEC overlay path already used), and reuses the bank route's instrument instead of appending a
+duplicate (the first version wrote 30 instruments for 17 sounds — caught by reading the module, not the report).
+
+**4. The PSF route's polyphonic split was refused for the wrong reason, and this writer does not share it.**
+docs/207 §207.6 kept `splitPolyphonicTracks` off because `bakeSourceByteEffects` keys its work by hub track
+index and refuses a track-count mismatch. The IT writer has no such bake and no ceiling below IT's 64 channels,
+so the split is ON for this target. MEASURED on `shop04`: the hub's 876 notes reached the module as **739** with
+the split off and the other 137 were dropped as "shared a row/channel after quantisation"; with it on, **876**.
+
+**Measured after** (same command line, same song): `orders=8 instruments=19 samples=17 patterns=7 speed=6
+tempo=128` — **876 note cells**, 19 channels all used, every instrument's 120 keys naming a real sample, the 14
+percussion instruments each written at unity note 48 (0-based C-5), the 3 melodic lanes carrying their own
+pitches, and the music still 48.74 s at 128 BPM.
+
+**Regression:** FF7 `101 The Prelude` -> IT is byte-for-byte unchanged at **159,856 bytes** (that document is
+48 ppq, so no realization runs and its model-free route is untouched); an `.it` re-opened and re-exported keeps
+its 7 samples and its tempo.
+
+## 219.4 The seam that made it unreproducible
 
 `--output-driver` is applied **before** any song opens, and a load then re-derives its target from the source, so
 the pre-load flag never takes the `onDriverChange` path — which is the path that rebuilds the instrument model.
@@ -110,7 +163,7 @@ That is why this defect survived a round of export auditing (docs/206) that meas
 Change button calls, at 600 ms: after every load flag, before the 900 ms export seams, so
 `load → change → export` is one reproducible command line.
 
-## 219.4 Still open (named, not fixed)
+## 219.5 Still open (named, not fixed)
 
 * **In-app playback after switching a GC/Wii song to a target that plays the model.** The software-mixer target
   reads the canonical model, not the hub, so it plays 121.93 BPM — the transport shows `121.93` and `51.17 s`
@@ -125,8 +178,14 @@ Change button calls, at 600 ms: after every load flag, before the 900 ms export 
   realization reports `NOT realized (named): the hub's loop structure (kind infinite, ticks 1766..1766) has no
   AKAO spelling` and the module carries no `Bxx`. `shop04` loops in game; the projection is taking the wrong
   tick for one end.
+* **The bake still bakes 113 kit rows for a song that keys 13.** 98 of the bank's 115 articulations are never
+  played, so they are (correctly) not written — but the bake's Perc-table census is the whole bank's, and the
+  same limitation the module path already reports applies to the model: only the FIRST key region of a
+  multi-region instrument is baked, so a key-split instrument still plays one sample in the module.
+* **A song needing more than 64 monophonic lanes** would now be held to IT's channel count by the split's own
+  budget; the realization names what it dropped, and this song needed 19.
 
-## 219.5 Verification
+## 219.6 Verification
 
 | what | how | result |
 |---|---|---|
@@ -134,9 +193,12 @@ Change button calls, at 600 ms: after every load flag, before the 900 ms export 
 | tempo after | `dump_it.py shop04-fixed.it` | `speed=1 tempo=128` → 128 BPM |
 | names before | `--driver-change it --rail 3 --screenshot` (guard off) | `INSTRUMENTS (128)`, `Sine Wave Mid`… |
 | names after | same command, guard on | `INSTRUMENTS (4)`, `GC bank 11 program 0`… |
+| samples before | `shop04-kit2.it` decoded | 4 samples; lead instrument 120/120 keys → sample 0 |
+| samples after | `shop04-split.it` decoded | 17 samples / 19 instruments; 876 note cells; 14 drums at unity note 48; tempo 128 |
+| FF7 regression | `101 The Prelude` → IT | 159,856 bytes, unchanged |
+| tests | `ctest -R "it_write|it_import|hub_planner|gate_ui|instrument_standard"` | all passed (2 new sample checks in `it_write`) |
 | build | `pwsh -File tools/devbuild.ps1 -Target akseq_core,akseq-qt` | exit 0, zero warnings (`/W4 /WX`) |
-| per-push gate | `pwsh -File tools/verify_area.ps1` | 9/9 passed (`gc_codec`/`gc_driver` SKIP: the extracted TP `.arc` fixtures are not on disk) |
-| affected tests | `ctest -R "hub_planner|it_write|it_import|akao_encode|gate_ui|gate_song_info|gate_mcp_transport|instrument_standard|driver_registry|loc_catalog|unit_known_answers"` | all passed |
+| per-push gate | `pwsh -File tools/verify_area.ps1` | 17/17 passed (`gc_codec`/`gc_driver` SKIP: extracted TP `.arc` fixtures not on disk) |
 
 Artefacts: `scratch/tp-it/` (`shop04.it`, `shop04-fixed.it`, `export.log`, `export-fixed.log`,
 `instruments-probe.png`, `instruments-fixed.png`, `dump_it.py`).

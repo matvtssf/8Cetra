@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -497,6 +498,8 @@ struct BuildTally {
   int pitchBendRuns = 0;               // 0xA4 bends written as Exx/Fxx portamento runs
   int shortInstruments = 0;            // "short" instrument copies created (the user's envelope cut)
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
+  int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
+  int bankKitNotes = 0;                // notes placed through a bank kit row
   int drumNotes = 0;                   // notes placed through a kit record
   int shortInstrumentNotes = 0;        // notes ended by a short copy's envelope instead of a cut cell
   int glideOverriddenEffects = 0;      // G FF cells that displaced a command on a slur-target row
@@ -948,6 +951,108 @@ class SongBuilder {
         usedArticulations_[static_cast<std::size_t>(split.lowArticulation)] = true;
       }
     }
+    // AN EXPORTED INSTRUMENT'S KEY MAP IS A USER TOO (2026-11-21, "samples are still wrong when converted to
+    // IT"). `instrumentFromModel` builds each written instrument's keyboard table from the model instrument's
+    // REGIONS (a key-split multisample), its KIT RECORDS, or its assigned samples, and each of those names a
+    // bank articulation through `config::Sample::id`. None of them come from a program event, so none were
+    // collected here, so those articulations were never written, so `sampleNumberForModelSample` answered 0 and
+    // the header's own guard wrote NO SAMPLE for that key.
+    //
+    // MEASURED on Twilight Princess `shop04.bms` (GC song 139): the module carried 4 samples while its
+    // instruments' key maps named other articulations, and instrument 2 (the lead, program 190) mapped 120 of
+    // 120 keys to sample 0 - every one of its notes silent - with instrument 1 at 109 of 120 silent.
+    //
+    // IT IS ALSO A DEFECT DETECTOR, not only a fix. `config::Sample::id` is documented as "the bank's
+    // articulation index", and a model built from a DIFFERENT numbering (the GameCube/Wii one indexes the
+    // source's own hub sample list, 684 entries against a 115-articulation bank) cannot be joined to this bank
+    // at all: marking those ids would light up the wrong articulations. An id outside the bank is counted and
+    // named here instead of being mapped by accident, and the shell no longer hands this writer a hub-keyed
+    // model (see `exportItModule`'s report line).
+    std::size_t modelSamplesAdded = 0;
+    std::size_t modelSamplesOutsideBank = 0;
+    if (model_ != nullptr) {
+      const auto mark = [&](int sampleId) {
+        if (sampleId < 0) return;
+        if (static_cast<std::size_t>(sampleId) >= available) {
+          ++modelSamplesOutsideBank;
+          return;
+        }
+        if (usedArticulations_[static_cast<std::size_t>(sampleId)]) return;
+        usedArticulations_[static_cast<std::size_t>(sampleId)] = true;
+        ++modelSamplesAdded;
+      };
+      for (const config::Instrument& instrument : model_->instruments) {
+        for (const config::InstrumentRegion& region : instrument.regions) mark(region.sample);
+        for (const config::InstrumentDrumRecord& record : instrument.drumRecords) mark(record.sample);
+        for (const int sample : instrument.samples) mark(sample);
+      }
+    }
+    if (modelSamplesAdded > 0) {
+      report_.diagnostics.push_back(
+          std::to_string(modelSamplesAdded) +
+          " bank articulation(s) were added to the written samples because an exported instrument's key map "
+          "names them: a key-region or kit instrument selects its sample by KEY, not by any program the "
+          "sequence emits, so an entry whose sample is not written reads as no sample and the note is silent");
+    }
+    if (modelSamplesOutsideBank > 0) {
+      report_.diagnostics.push_back(
+          std::to_string(modelSamplesOutsideBank) +
+          " instrument key-map reference(s) name a sample id outside this bank's " +
+          std::to_string(available) +
+          " articulation(s): the model does not index this bank (its ids come from the source's own sample "
+          "list), so those keys were written WITHOUT a sample rather than joined to the wrong one");
+    }
+    // THE BANK'S KIT ROWS ARE USERS TOO (2026-11-21). A percussion track's keys select the articulation whose
+    // `percussionIndex` is that key — no program event names it, so without this the drum samples were dropped
+    // from the module exactly as the model-keyed maps were. Counted separately from the model's own references
+    // so a report can say which of the two caused a sample to be written.
+    std::size_t bankKitRowsUsed = 0;
+    std::set<int> missedPercussionKeys;
+    for (const play::ExpandedTrack& track : timeline_.tracks) {
+      // The timeline's tracks are the EXPANDED ones (one per source track plus the loop unrolling), and the
+      // voice kind lives on the source track it came from.
+      const bool percussion =
+          track.sourceTrack < sequence_.tracks.size() &&
+          sequence_.tracks[track.sourceTrack].voiceKind == codec::akao::VoiceKind::Percussion;
+      if (!percussion) continue;
+      for (const Event& event : track.events) {
+        if (event.category != Category::Note || event.key < 0) continue;
+        const int row = bankKitRowFor(event.key);
+        if (row < 0) {
+          missedPercussionKeys.insert(event.key);
+          continue;
+        }
+        const auto index = static_cast<std::size_t>(row);
+        if (index >= available) continue;
+        if (usedArticulations_[index]) continue;
+        usedArticulations_[index] = true;
+        ++bankKitRowsUsed;
+      }
+    }
+    if (bankKitRowsUsed > 0) {
+      report_.diagnostics.push_back(
+          std::to_string(bankKitRowsUsed) +
+          " bank kit row(s) were added because a percussion track's keys name them: the bake publishes each "
+          "kit piece as its own articulation carrying a `percussionIndex`, which no program event in the "
+          "sequence selects (the 64+key program region only covers keys 0..63)");
+    }
+    if (!missedPercussionKeys.empty()) {
+      std::string keys;
+      std::size_t shown = 0;
+      for (const int key : missedPercussionKeys) {
+        if (shown++ == 16) {
+          keys += " ...";
+          break;
+        }
+        if (!keys.empty()) keys += ", ";
+        keys += std::to_string(key);
+      }
+      report_.diagnostics.push_back(
+          std::to_string(missedPercussionKeys.size()) +
+          " percussion key(s) name no bank kit row and stay on their track's melodic program: " + keys +
+          " (the bank publishes a kit row only for the keys its own Perc table lists; a key with no row "
+          "cannot be sounded as a drum)");
+    }
   }
 
   void buildSamples() {
@@ -1134,6 +1239,10 @@ class SongBuilder {
         articulationToInstrument.emplace(articulation, static_cast<int>(instruments_.size()) + 1);
         instruments_.push_back(std::move(instrument));
       }
+      // THE KIT PATH REUSES THESE (see `kitInstrumentForBankRow`): the no-model route has ALREADY written one
+      // instrument per used articulation, kit rows included, so a percussion note must name that instrument
+      // rather than appending a byte-identical copy of it.
+      articulationToWritten_ = articulationToInstrument;
       // EVERY AKAO PROGRAM maps to its articulation's instrument (0 for an unused one), so
       // instrumentForProgram never falls into the position-based guess below — that guess assumed
       // instrument i IS program i, which the dedupe broke by design.
@@ -1289,7 +1398,74 @@ class SongBuilder {
     return number;
   }
 
-  int shortInstrumentFor(int baseNumber, int lengthItTicks) {    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return 0;
+  // THE BANK KIT ROW FOR A PERCUSSION KEY (2026-11-21). A target bake with no 0xEC overlay publishes each
+  // kit piece as an articulation carrying `percussionIndex` - the key it answers - so this is the bank's own
+  // statement of "which sample is this drum", not a name or a guess. Two banks can publish the same key, and
+  // only one of them may have been baked with a decodable run, so the choice is DATA-FIRST: the first row with
+  // a run wins, and a run-less row is only the fallback. IT MUST NOT CONSULT `articulationToSample_`: it is
+  // called from `collectUsedArticulations`, which runs BEFORE that table is laid out, and a lookup that read it
+  // there answered "no row" for every key (the first version of this fix did exactly that, and the own test
+  // caught it).
+  [[nodiscard]] bool articulationHasRun(std::size_t articulation) {
+    if (const auto found = runHasData_.find(articulation); found != runHasData_.end()) return found->second;
+    const bool has = !decodeArticulationRun(bank_, articulation).pcm.empty();
+    runHasData_.emplace(articulation, has);
+    return has;
+  }
+
+  [[nodiscard]] int bankKitRowFor(int key) {
+    int runlessMatch = -1;
+    for (std::size_t i = 0; i < bank_.articulations.size(); ++i) {
+      if (bank_.articulations[i].percussionIndex != key) continue;
+      if (articulationHasRun(i)) return static_cast<int>(i);
+      if (runlessMatch < 0) runlessMatch = static_cast<int>(i);
+    }
+    return runlessMatch;
+  }
+
+  // ONE IT INSTRUMENT PER BANK KIT ROW THE SONG HITS, named from the row it plays. The keyboard map is 1:1 and
+  // the note cell is forced to the row's unity pitch (see `placeNote`), which is the same shape the overlay
+  // kit path uses: the written key is the drum's identity, never its transposition.
+  int kitInstrumentForBankRow(int articulation) {
+    if (articulation < 0) return 0;
+    const std::size_t row = static_cast<std::size_t>(articulation);
+    if (const auto found = drumInstruments_.find(row); found != drumInstruments_.end()) {
+      return found->second;
+    }
+    // THE BANK'S OWN INSTRUMENT FOR THIS ROW, when the no-model route already wrote one (it writes an
+    // instrument per used articulation, kit rows included). Appending a second byte-identical one made every
+    // percussion instrument appear twice in the module's list (measured on TP `shop04`: 30 instruments for 17
+    // sounds).
+    if (const auto already = articulationToWritten_.find(row); already != articulationToWritten_.end()) {
+      drumInstruments_.emplace(row, already->second);
+      return already->second;
+    }
+    if (row >= articulationToSample_.size() || articulationToSample_[row] <= 0) {
+      return 0;  // the row has no decodable run
+    }
+    if (instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) return 0;
+    Instrument instrument;
+    instrument.present = true;
+    const std::string bankName = bank_.nameForArticulation(row);
+    instrument.name = bankName.empty() ? ("Drum " + std::to_string(row + 1)) : bankName;
+    instrument.globalVolume = 128;
+    instrument.defaultPan = 128;
+    const int sampleNumber = articulationToSample_[row];
+    for (int key = 0; key < kKeyboardKeys; ++key) {
+      instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+      instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+    }
+    applyAdsrEnvelope(instrument, &bank_.articulations[row]);
+    const int number = static_cast<int>(instruments_.size()) + 1;
+    instruments_.push_back(std::move(instrument));
+    drumInstruments_.emplace(row, number);
+    ++tally_.drumInstruments;
+    ++tally_.bankKitInstruments;
+    return number;
+  }
+
+  int shortInstrumentFor(int baseNumber, int lengthItTicks) {
+    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return 0;
     const int length = std::max(lengthItTicks, 1);
     const auto key = std::make_pair(baseNumber, length);
     if (const auto found = shortVariants_.find(key); found != shortVariants_.end()) return found->second;
@@ -2406,8 +2582,29 @@ class SongBuilder {
         const auto& record = kit.records[static_cast<std::size_t>(((event.key % 12) + 12) % 12)];
         if (record.used) drum = &record;
       }
-      const int instrument = drum != nullptr ? drumInstrumentFor(*drum)
-                                             : instrumentForStreamNote(state.program, clampedKey);
+      // A PERCUSSION TRACK'S KEY SELECTS A BANK KIT ROW (2026-11-21, the owner's "samples are still wrong
+      // when converted to IT"). AKAO's kit is the 0xEC overlay handled just above, but the GameCube/Wii target
+      // bake has no 0xEC: it publishes each kit piece as its OWN ARTICULATION carrying `percussionIndex` (the
+      // JAudio Perc key the piece answers), addressed from a sequence through `programMap[64 + key]`. That
+      // program convention only reaches 64 keys, and TP `shop04.bms`'s kit runs 30..100, so nothing in the
+      // canonical model ever selects those rows - every drum note played the track's MELODIC slot transposed.
+      // MEASURED on `shop04` before this: 663 of 876 notes are on percussion tracks and all of them went to
+      // one of the four melodic samples. Impulse Tracker needs no program convention at all - the instrument
+      // column addresses any instrument - so the kit row is selected directly here, by the bank's own
+      // `percussionIndex`, and the note is forced to the row's unity pitch (a kick is a kick whatever key
+      // triggered it, the same law the overlay path above applies through `relUnityKey`).
+      const play::AkaoArticulation* kitRow = nullptr;
+      int kitRowArticulation = -1;
+      if (drum == nullptr && track < sequence_.tracks.size() &&
+          sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion) {
+        kitRowArticulation = bankKitRowFor(event.key);
+        if (kitRowArticulation >= 0) kitRow = &bank_.articulations[static_cast<std::size_t>(kitRowArticulation)];
+      }
+      int instrument = drum != nullptr ? drumInstrumentFor(*drum) : 0;
+      if (drum == nullptr) {
+        instrument = kitRow != nullptr ? kitInstrumentForBankRow(kitRowArticulation)
+                                       : instrumentForStreamNote(state.program, clampedKey);
+      }
       if (instrument > 0) {
         cell.instrument = static_cast<std::int16_t>(instrument);
         if (drum != nullptr) {
@@ -2417,6 +2614,14 @@ class SongBuilder {
               clampInt(itNoteForModelKey(drum->relUnityKey != 0 ? drum->relUnityKey : 60),
                        kNoteMin, kNoteMax));
           ++tally_.drumNotes;
+        } else if (kitRow != nullptr) {
+          // THE BANK ROW'S UNITY PITCH: the articulation's own `drumUnityKey` is the model key at which the
+          // wave's recorded rate plays, so the instrument's 1:1 map sounds the piece untransposed there.
+          const int unityKey = kitRow->drumUnityKey != 0 ? kitRow->drumUnityKey : kitRow->unityKey;
+          cell.note = static_cast<std::int16_t>(
+              clampInt(itNoteForModelKey(unityKey), kNoteMin, kNoteMax));
+          ++tally_.drumNotes;
+          ++tally_.bankKitNotes;
         }
       } else {
         ++tally_.notesWithoutInstrument;
@@ -2853,9 +3058,15 @@ class SongBuilder {
     if (tally_.drumInstruments > 0) {
       add(std::to_string(tally_.drumNotes) + " drum note(s) placed through " +
           std::to_string(tally_.drumInstruments) +
-          " per-drum-key instrument(s) built from the overlay's 0xEC kits (each carries its record's "
-          "articulation, pitch and attenuation; the record's pan is not carried — IT has no "
-          "per-instrument pan and the track's own pan stands)");
+          " per-drum-key instrument(s) (each carries its record's articulation, pitch and attenuation; the "
+          "record's pan is not carried — IT has no per-instrument pan and the track's own pan stands)");
+    }
+    if (tally_.bankKitInstruments > 0) {
+      add(std::to_string(tally_.bankKitNotes) + " percussion note(s) placed through " +
+          std::to_string(tally_.bankKitInstruments) +
+          " instrument(s) built from the BANK's own kit rows: the target bake publishes each kit piece as an "
+          "articulation with a `percussionIndex`, whose 64+key program region reaches only keys 0..63, so a "
+          "percussion track is resolved by its key instead and the note is written at the row's unity pitch");
     }
     if (tally_.shortInstruments > 0) {
       add(std::to_string(tally_.shortInstrumentNotes) + " note(s) ended by " +
@@ -2962,6 +3173,12 @@ class SongBuilder {
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
   std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
   std::map<std::size_t, int> drumInstruments_;        // kit record articulation -> written instrument
+  // The no-model route's articulation -> written instrument, so a percussion note names the instrument the bank
+  // route already wrote instead of appending a duplicate (see `kitInstrumentForBankRow`).
+  std::map<std::size_t, int> articulationToWritten_;
+  // Whether an articulation decodes to any PCM, cached because `bankKitRowFor` asks before the sample table
+  // exists (see its comment) and the ADPCM decode is not free.
+  std::map<std::size_t, bool> runHasData_;
   std::vector<int> articulationToSample_;
   std::map<int, int> programToInstrument_;
   std::map<int, int> fallbackInstrumentBySample_;  // written sample number -> appended 1:1 instrument

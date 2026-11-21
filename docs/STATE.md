@@ -25,9 +25,19 @@ exception and a loaded document's own instrument list (GC/Wii, N64, `.it`) survi
 `INSTRUMENTS (128)` FF7 names before, `INSTRUMENTS (4)` `GC bank 11 program 0/190/7/120` after, with the guard
 disabled to prove the check is not vacuous. New seam `--driver-change <id>` runs the Change button's own
 `onDriverChange` AFTER the load - the pre-load `--output-driver` never took that path, which is why docs/206's
-export audit could not see this. Open: in-session playback on a model-reading target is still 121.93 BPM (the
-mixer reads the model, and the hub's sample ids cannot drive it); the GC hub's loop reads `1766..1766` at 48 ppq,
-start equals end, so the module carries no `Bxx`.
+export audit could not see this. **Samples (the owner's same-day follow-up "samples are still wrong when
+converted to IT"):** the tempo-correct module still had 4 samples, the lead instrument mapped 120 of 120 keys to
+NO sample and 612 of the hub's 876 notes played a melodic slot transposed, because (a) the writer collected only
+the articulations a PROGRAM event names, never the ones an exported instrument's key map names, (b) the
+GameCube/Wii model numbers its samples by the hub's own list (684) against a 115-articulation bank, so it cannot
+be joined to this bank at all and the shell now stops handing it over, (c) the bake publishes kit rows with
+`percussionIndex` that the 64+key program region reaches only half of, so percussion now resolves by the bank's
+own kit row at the row's unity pitch (sharing the bank route's instrument instead of duplicating it), and (d)
+the polyphonic lane split, refused for the PSF route by a track-index-keyed bake, is ON for this writer: 739 ->
+**876 of 876** notes. Measured after: 19 instruments / 17 samples / 876 note cells / 14 drums all at unity /
+tempo 128; FF7 `101 The Prelude` -> IT still 159,856 bytes byte-for-byte. Open: in-session playback on a
+model-reading target is still 121.93 BPM (the mixer reads the model, and the hub's sample ids cannot drive it);
+the GC hub's loop reads `1766..1766` at 48 ppq, start equals end, so the module carries no `Bxx`.
 
 **2026-11-20 (THE INPUT-DRIVER EDIT AUDIT - user: "cannot move: insertControlEventBytes: this document is written
 in its source driver's own bytes, not AKAO's … every input driver should be checked for that error, fixed, and

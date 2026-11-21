@@ -316,9 +316,8 @@ akseq::config::InstrumentModel makeFixtureModel() {
   return model;
 }
 
-// =============================================================================
 // LAYER 1 — fixture-free writer checks (no parser needed)
-// =============================================================================
+// ============================================================
 
 struct ExportResult {
   Module module;
@@ -345,6 +344,132 @@ ExportResult runExport(const Sequence& sequence, const akseq::play::AkaoBank& ba
   check(module.ok(), "moduleFromSong succeeds (error: " + module.error.detail + ")");
   if (module.ok()) out.module = std::move(module.value);
   return out;
+}
+
+// =============================================================================
+// THE KEY MAP SELECTS SAMPLES TOO (2026-11-21, the owner's "samples are still wrong when converted to IT")
+// =============================================================================
+//
+// Two defects of one shape: an articulation no PROGRAM event names was never written, so the instrument's
+// keyboard entry that needed it read as "no sample". The first is a key-region instrument (the GameCube/Wii
+// model is all regions); the second is a percussion kit row (`percussionIndex`, which the 64+key program
+// region only half addresses). Both are asserted on the module the writer builds, not on the report's prose.
+
+// A bank with TWO articulations: block 0 at 0x1000 (the melodic one) and block 1 at 0x1020 (unplayed by any
+// program). Articulation 1 is where a region or a kit row can point without the sequence naming it.
+akseq::play::AkaoBank makeTwoArticulationBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.sampleSize = 64;
+  bank.samples.assign(64, 0);
+  for (std::size_t base = 0; base < 64; base += 32) {
+    for (std::size_t i = 2; i < 16; ++i) bank.samples[base + i] = 0x11;
+    bank.samples[base + 16] = 0x00;
+    bank.samples[base + 17] = 0x03;  // END | REPEAT
+    for (std::size_t i = 18; i < 32; ++i) bank.samples[base + i] = 0x11;
+  }
+  for (int index = 0; index < 2; ++index) {
+    akseq::play::AkaoArticulation articulation;
+    articulation.spuStart = static_cast<std::uint32_t>(0x1000 + index * 0x20);
+    articulation.spuLoop = articulation.spuStart + 0x10;
+    articulation.unityKey = 72;
+    articulation.fineTuneCents = 0;
+    articulation.storedRateHz = 44100;
+    bank.articulations.push_back(articulation);
+    bank.articulationNames.push_back(index == 0 ? "Melodic" : "Second");
+  }
+  return bank;
+}
+
+// A song whose notes only ever select program 0, so articulation 1 has no program path to it.
+Sequence makeOneProgramSong(int key) {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track notes;
+  notes.offset = 0;
+  notes.endTick = 48;
+  notes.reachedEnd = true;
+  notes.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  notes.events.push_back(makeNote(0, key, 24, 1));
+  notes.events.push_back(makeEnd(48, 2));
+  sequence.tracks.push_back(std::move(notes));
+  return sequence;
+}
+
+void testModelKeyMapWritesTheSamplesItNames() {
+  // THE MODEL IS A TWO-ZONE KEY SPLIT: model keys 12..71 play sample 0, 72..131 play sample 1. The song's only
+  // note is in the low zone, so nothing the sequence emits names articulation 1.
+  akseq::config::InstrumentModel model;
+  for (int id = 0; id < 2; ++id) {
+    akseq::config::Sample sample;
+    sample.id = id;
+    sample.name = id == 0 ? "Piano low" : "Piano high";
+    sample.unityKey = 72;
+    model.samples.push_back(sample);
+  }
+  akseq::config::Instrument instrument;
+  instrument.program = 0;
+  instrument.name = "Piano";
+  akseq::config::InstrumentRegion low;
+  low.lowKey = 12;
+  low.highKey = 71;
+  low.sample = 0;
+  akseq::config::InstrumentRegion high;
+  high.lowKey = 72;
+  high.highKey = 131;
+  high.sample = 1;
+  instrument.regions.push_back(low);
+  instrument.regions.push_back(high);
+  instrument.samples = {0, 1};
+  model.instruments.push_back(instrument);
+
+  const ExportResult out = runExport(makeOneProgramSong(40), makeTwoArticulationBank(), &model);
+  // THE SAMPLE THE MAP NAMES IS WRITTEN. Before the fix only the program's articulation was collected, so this
+  // was 1 sample and every key >= 72 carried sample 0 ("no sample").
+  checkEq(static_cast<long long>(out.module.samples.size()), 2LL,
+          "a sample named only by the model's key-region map is still written");
+  bool zonesNameTheRightSamples = false;
+  if (!out.module.instruments.empty()) {
+    const auto& written = out.module.instruments.front();
+    zonesNameTheRightSamples = written.keyboardSample[80] == 2 && written.keyboardSample[40] == 1;
+  }
+  check(zonesNameTheRightSamples,
+        "the key map's high zone names the second written sample, and its low zone the first");
+}
+
+void testPercussionTrackUsesTheBankKitRow() {
+  // A BANK KIT ROW: articulation 1 answers `percussionIndex` 38 and carries its own unity key. No program event
+  // in the song names it — a GameCube percussion track keys the kit directly — so the writer must resolve the
+  // note by its key, place it at the row's unity pitch and write the row's sample.
+  akseq::play::AkaoBank bank = makeTwoArticulationBank();
+  bank.articulations[1].percussionIndex = 38;
+  bank.articulations[1].drumUnityKey = 60;
+  bank.articulations[1].unityKey = 60;
+
+  Sequence sequence = makeOneProgramSong(38);
+  sequence.tracks.front().voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+
+  const ExportResult out = runExport(sequence, bank, nullptr);
+  checkEq(static_cast<long long>(out.module.samples.size()), 2LL,
+          "the kit row's sample is written for a percussion track");
+  bool kitInstrumentUsed = false;
+  int kitNote = -1;
+  for (const Row& row : out.module.patterns.front().rowsData) {
+    for (const Cell& cell : row.cells) {
+      if (cell.note < 0 || cell.instrument < 0 || cell.instrument == 0) continue;
+      kitInstrumentUsed = cell.instrument >= 2;  // the melodic instrument is 1; the kit row is its own
+      kitNote = cell.note;
+    }
+  }
+  check(kitInstrumentUsed, "a percussion note names the bank kit row's own instrument");
+  // 38 - 12 = 26 is the note the key would write; the kit row's unity key 60 -> IT note 48.
+  checkEq(static_cast<long long>(kitNote), 48LL,
+          "a percussion note is written at the kit row's unity pitch, not at its key");
+  bool reportNamesIt = false;
+  for (const std::string& line : out.report.diagnostics) {
+    if (line.find("bank kit row") != std::string::npos) reportNamesIt = true;
+  }
+  check(reportNamesIt, "the report names the bank kit rows it added and why");
 }
 
 // The pinned layout of the fixture export. PAT_OFF is pinned because it is the sum of everything before the
@@ -2162,6 +2287,8 @@ int main() {
   testFixtureExport();
   testAdsrEnvelopeFromRealRegister();
   testUsedSamplesOnly();
+  testModelKeyMapWritesTheSamplesItNames();
+  testPercussionTrackUsesTheBankKitRow();
   testTremoloRunsPerRowWithWaveform();
   testVibratoDelayUsesFineU();
   testTempoLawAtPpqn48();
