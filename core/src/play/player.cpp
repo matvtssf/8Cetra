@@ -1230,6 +1230,22 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           const int start = pitchSlideOfTrack[t];
           const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
           const int target = start + semitones * 16;
+          // A new note-on clears the track's pitch slide offset, so no step from this slide may fire after
+          // the next note's tick (`stepTick > nextNoteTick`). In PARTICULAR, `snesAdditiveSlideSeries` and
+          // `snesDriverSlideSeries` emit `length + 1` steps at `e.tick + 1 .. e.tick + length + 1`: when a
+          // delayed slide ends at the note boundary (`e.tick + length == nextNoteTick`, as in FF4's "34 Land
+          // of Dwarves" dbass track: 48-tick note, 24-tick head, 24-tick `-11` slide), step `k = length`
+          // lands at `nextNoteTick + 1` — one tick AFTER the next note's key-on reset — and re-bends the new
+          // note by `-11` semitones.
+          std::int32_t nextNoteTick = std::numeric_limits<std::int32_t>::max();
+          const std::size_t currentIdx = static_cast<std::size_t>(&e - eventsForCues.data());
+          for (std::size_t look = currentIdx + 1; look < eventsForCues.size(); ++look) {
+            if (eventsForCues[look].category == Category::Note && eventsForCues[look].key >= 0 &&
+                eventsForCues[look].tick > e.tick) {
+              nextNoteTick = eventsForCues[look].tick;
+              break;
+            }
+          }
           if (snesAdditivePitchSlide_) {
             // THE DRIVER'S OWN TRAJECTORY, WHEN THE DECODER RECORDED ONE (docs/94 section 6C2). Its target is
             // computed through the driver's pitch table with a 16-bit shift that WRAPS, so it is not
@@ -1259,12 +1275,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                 transposeAtPreStep[t] = transposeOfTrack[t];
                 preStepOffset[t] = driverSeries.front() - transposeOfTrack[t];
                 for (std::size_t k = 1; k < driverSeries.size(); ++k) {
-                  cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k)),
+                  const std::int32_t stepTick = e.tick + static_cast<std::int32_t>(k);
+                  if (stepTick >= nextNoteTick) break;
+                  cues_.push_back(Cue{frameOf(stepTick),
                                       CueKind::PitchSlide, track, driverSeries[k], 0});
                 }
               } else {
                 for (std::size_t k = 0; k < driverSeries.size(); ++k) {
-                  cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
+                  const std::int32_t stepTick = e.tick + static_cast<std::int32_t>(k + 1);
+                  if (stepTick >= nextNoteTick) break;
+                  cues_.push_back(Cue{frameOf(stepTick),
                                       CueKind::PitchSlide, track, driverSeries[k], 0});
                 }
               }
@@ -1300,12 +1320,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
               preStepOffset[t] = start + series.front() - transposeOfTrack[t];
               // k = 1.. => hardware step 2.. at tick + 1, + 2, ...
               for (std::size_t k = 1; k < series.size(); ++k) {
-                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k)), CueKind::PitchSlide,
+                const std::int32_t stepTick = e.tick + static_cast<std::int32_t>(k);
+                if (stepTick >= nextNoteTick) break;
+                cues_.push_back(Cue{frameOf(stepTick), CueKind::PitchSlide,
                                     track, start + series[k], 0});
               }
             } else {
               for (std::size_t k = 0; k < series.size(); ++k) {
-                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
+                const std::int32_t stepTick = e.tick + static_cast<std::int32_t>(k + 1);
+                if (stepTick >= nextNoteTick) break;
+                cues_.push_back(Cue{frameOf(stepTick),
                                     CueKind::PitchSlide, track, start + series[k], 0});
               }
             }
@@ -1317,6 +1341,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           for (int s = 1; s <= steps; ++s) {
             const int value = start + (target - start) * s / steps;
             const std::int32_t tick = e.tick + (length * s) / steps;
+            if (tick > nextNoteTick) break;
             cues_.push_back(Cue{frameOf(tick), CueKind::PitchSlide, track, value, 0});
           }
           pitchSlideOfTrack[t] = target;

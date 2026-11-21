@@ -2818,6 +2818,64 @@ int main() {
       }
     }
 
+    // ---- 34 Land of Dwarves dbass (track 0): slide ending at the next note's tick resets to 0 -------
+    const std::string dwarvesPath = findSpc("FF4SNES/34 Land of Dwarves.spc");
+    if (!dwarvesPath.empty()) {
+      const std::vector<std::uint8_t> spc = readAll(dwarvesPath);
+      const auto converted = snes::decodeSpcToFf7(spc, snes::SnesConvertOptions{});
+      AKSEQ_CHECK(converted.ok());
+      if (converted.ok()) {
+        namespace play = akseq::play;
+        play::PlayerOptions options;
+        options.loop = false;
+        options.sampleRate = 44100;
+        options.snesAdditivePitchSlide = true;
+        play::Player player(converted.value, options);
+        player.startCueTrace();
+        std::vector<std::int16_t> pcm(4096 * 2, 0);
+        std::vector<play::Player::CueRecord> recs(play::Player::kCueTraceMaxRead);
+        struct CueAt {
+          std::uint64_t frame;
+          std::uint8_t track;
+          std::uint8_t kind;
+          std::int32_t a;
+        };
+        std::vector<CueAt> cues;
+        std::uint64_t cursor = 0;
+        for (int block = 0; block < 400; ++block) {
+          player.render(pcm.data(), 4096);
+          std::size_t n = 0;
+          std::uint64_t skipped = 0;
+          while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+            for (std::size_t i = 0; i < n; ++i) {
+              if (recs[i].track == 0) {
+                cues.push_back({recs[i].frame, recs[i].track, recs[i].kind, recs[i].a});
+              }
+            }
+            if (n < recs.size()) break;
+          }
+        }
+        int renderSlide = 0;
+        std::size_t noteIndex = 0;
+        int slideAfterDisarmNote = 0;
+        for (std::size_t i = 0; i < cues.size(); ++i) {
+          const std::string kind(play::cueKindName(cues[i].kind));
+          if (kind == "PitchSlide") {
+            renderSlide = cues[i].a;
+            if (noteIndex >= 7) slideAfterDisarmNote = renderSlide;
+            continue;
+          }
+          if (kind != "NoteOn") continue;
+          ++noteIndex;
+        }
+        std::printf("  Land of Dwarves track 1 (dbass) under snesAdditivePitchSlide: %zu note-ons, "
+                    "slide offset after disarm note = %d\n",
+                    noteIndex, slideAfterDisarmNote);
+        AKSEQ_CHECK(noteIndex >= 8);
+        AKSEQ_CHECK_EQ(slideAfterDisarmNote, 0);
+      }
+    }
+
     // ---- AND THE WHOLE ROM, so the two songs above cannot be passing by luck ----------------------
     //
     // Every ROM song is converted and every `0xA4` in the result is checked twice: it must sit at a note

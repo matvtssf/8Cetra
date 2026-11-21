@@ -390,6 +390,55 @@ int main() {
     check(transposeLaneOk, "a TransposeSet is already semitones: lane point and glyph value are the same 5");
   }
 
+  // ---- [5] Land of Dwarves dbass shape: delayed slide ending on the next note's tick under snesAdditivePitchSlide ----
+  //
+  // FF4 "34 Land of Dwarves" track 0 (dbass): a 48-tick note with a 24-tick head and a 24-tick `-11` slide
+  // at tick 24 (`24 + 24 == 48`, the exact start tick of the next note). Under `snesAdditivePitchSlide = true`
+  // `snesAdditiveSlideSeries(-11, 24)` produces `24 + 1 = 25` steps (`k = 0..24`), whose last step would land
+  // at `24 + 25 = 49` (one tick AFTER the next note's key-on reset at tick 48) and leave the next note bent
+  // at `-11` semitones (-176 sixteenths).
+  {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track track;
+    track.events.push_back(note(0, 48));
+    track.events.push_back(slide(24, 24, -11));
+    track.events.push_back(note(48, 48));
+    Event end;
+    end.category = Category::End;
+    end.mnemonic = "End";
+    end.opcode = 0xA0;
+    end.tick = 96;
+    end.operandBytes = 0;
+    track.events.push_back(end);
+    seq.tracks.push_back(track);
+
+    PlayerOptions options;
+    options.sampleRate = 8000;
+    options.loop = false;
+    options.snesAdditivePitchSlide = true;
+    Player player(seq, options);
+    player.startCueTrace();
+    std::vector<std::int16_t> block(1024 * 2, 0);
+    std::vector<int> values;
+    std::uint64_t cursor = 0;
+    for (int i = 0; i < 16; ++i) {
+      player.render(block.data(), 1024);
+      for (;;) {
+        Player::CueRecord record{};
+        std::uint64_t next = cursor;
+        std::uint64_t skipped = 0;
+        if (player.peekCues(cursor, &record, 1, &next, &skipped) == 0) break;
+        cursor = next;
+        if (std::string(akseq::play::cueKindName(record.kind)) == "PitchSlide") {
+          values.push_back(record.a);
+        }
+      }
+    }
+    check(!values.empty() && values.back() == 0,
+          "a slide ending on the next note's tick under snesAdditivePitchSlide resets to 0 and is not overwritten by step L+1");
+  }
+
   std::printf("pitch_slide_semantics: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -486,10 +486,15 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     for (const hub::HubPitchSlide& slide : track.slides) {
       double fromPitch = 60.0;
       std::int32_t noteTick = -1;
+      bool hasNextNote = false;
+      std::uint64_t nextNoteFrame = 0;
       for (const ScheduleNote& note : track.notes) {
         if (note.startTick <= slide.tick) {
           fromPitch = note.pitch;
           noteTick = note.startTick;
+        } else if (!hasNextNote) {
+          hasNextNote = true;
+          nextNoteFrame = frameAtTick(note.startTick);
         }
       }
       if (noteTick != lastNoteTick) {
@@ -506,6 +511,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
           PitchSlideEvent stepEv;
           stepEv.frame = startFrame + static_cast<std::uint64_t>(
                                           std::llround(static_cast<double>(endFrame > startFrame ? endFrame - startFrame : 0) * frac));
+          if (hasNextNote && stepEv.frame >= nextNoteFrame) break;
           stepEv.track = track.id;
           stepEv.semitones = currentDelta + (targetDelta - currentDelta) * frac;
           pitchSlideEvents_.push_back(stepEv);
