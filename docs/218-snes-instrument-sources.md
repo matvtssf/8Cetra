@@ -141,6 +141,10 @@ Owner-supplied claims are tagged `user-confirmed:`; the previous `VGM:` value is
 brackets where the two disagree. They are recollections about hardware, not re-measurements by this
 round, and are recorded as such.
 
+**FF5 oboe (id 20).** The owner confirms it is Roland and says to put it at the **L-CD1** level: it uses
+the same bank as FF6's oboe, with a different sample. The sheet's `Woodwind #2 | P2 Oboe 1 [B4]` detail
+is kept in brackets rather than presented as the confirmed patch.
+
 ## 218.4 Verification
 
 The data files were round-tripped through Python's `json` decoder after the edit and re-emitted with
