@@ -1160,6 +1160,13 @@ class MainWindow : public QMainWindow {
   void resizeSelectedNotesStart(std::int32_t deltaStartTicks);
   void changeSelectedNotesInstrument(int program);
   [[nodiscard]] std::size_t resolveModelEventIndex(int track, std::size_t rollEventIndex) const;
+  // THE TICK A ROLL GESTURE NAMES, EXPRESSED ON THE MODEL (2026-11-21). A roll index and a roll tick live in
+  // the PLAYER's space when the view is a bridged or loop-unrolled document, so a gesture that reaches a core
+  // primitive taking a model tick (duplicate, split, effect insert) must translate: the resolved model event's
+  // own tick, moved by the DISTANCE the gesture crossed in the view. Returns -1 when the note cannot be
+  // resolved (a bridged note the bridge did not bind), which the caller must treat as a refusal.
+  [[nodiscard]] std::int32_t modelTickForRollGesture(int track, std::size_t rollEventIndex,
+                                                     std::int32_t rollTick) const;
   struct TrackAuditionState {
     int program = 0;
     int volume = 127;

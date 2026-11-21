@@ -702,6 +702,12 @@ void triggerMetronomeClick(int sound);
   [[nodiscard]] bool sdspRendererActiveForCheck() const noexcept {
     return sdspRendererActive_.load(std::memory_order_relaxed);
   }
+  // WHETHER THE PLAYER IS WALKING A BRIDGE'S CONVERSION RATHER THAN THE DOCUMENT (N-SPC, Suzuki, Lufia). Those
+  // families cannot be played as their own bytes, so `load` converts them; the piano roll then draws the
+  // CONVERSION, whose event list is not the model's. Every note tool has to resolve through the binding the
+  // bridge stamps, so a check that asks "did this converted note bind to its model note" needs this answer:
+  // a bridged document with no binding is a defect, not a song that happens not to exercise it.
+  [[nodiscard]] bool bridgedPlaybackCopy() const noexcept { return bridgedPlaybackCopy_; }
   [[nodiscard]] bool sdspRendererActive() const noexcept { return sdspRendererActiveForCheck(); }
   // WHAT THE ENGINE LOADED FROM THE SNAPSHOT'S OWN SAMPLE MEMORY (docs/189 P3c-3 part 3): the BRR bytes of the
   // DIR rows it resolved plus the S-DSP echo delay line the plan's echo state needs. The ARAM pane prints THESE

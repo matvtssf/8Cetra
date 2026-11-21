@@ -9,6 +9,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
 #include <cmath>
@@ -98,6 +99,89 @@ bool testSynthetic() {
   return true;
 }
 
+// ---- THE NOTE TOOLS' BINDING: every converted Note names the landed model event it came from (2026-11-21) ----
+//
+// THE OWNER'S REPORT: "we need to fix note editing any such. In Lufia 1's 'Departure' song, I tried
+// transposing a single note up from the piano roll and the second note moved."
+//
+// The piano roll draws the PLAYER timeline. For a source-byte document that timeline is the BRIDGE's output,
+// and a bridge is a RE-TIMED CONVERSION, not a copy: it inserts a `0xC2` reverb command at the head of a
+// track, turns the tail of a note's span into rests and ties, and drops commands it cannot speak. So a note's
+// index in the roll is NOT its index in the landed model, and `MainWindow::resolveModelEventIndex` resolves a
+// grabbed note through the 1-based model-event index the bridge stamps into the converted Note's unused
+// `target` field -- the binding `ninspc_to_akao.cpp` and `suzuki_to_akao.cpp` already stamp for their
+// families. Lufia's bridge stamped nothing, the resolver's last resort is "the same index", and on Departure
+// model event #1 of the edited track is a different note than roll note #1 -- so the drag moved the second
+// note and left the grabbed one alone. Nothing refused: a wrong edit is silent by construction.
+//
+// WHAT THIS PINS, over every song of both corpora:
+//   * every converted Note carries a binding (target != 0);
+//   * the binding names a model Note (a control/rest/tie there would make the edit refuse instead);
+//   * that model Note has the SAME key, so a pitch drag edits the pitch the user grabbed;
+//   * `sameIndexEditsADifferentNote` counts the notes the pre-fix fallback would have edited wrongly --
+//     printed rather than asserted, because it is the measurement that identifies the class, not a
+//     separate requirement (a song can legitimately have them at 0 and still need the binding, e.g. any
+//     pitch drag that crosses into a control event).
+struct NoteBindingAudit {
+  std::size_t rollNotes = 0;
+  std::size_t unbound = 0;
+  std::size_t boundToNonNote = 0;
+  std::size_t boundToOtherKey = 0;
+  std::size_t sameIndexEditsADifferentNote = 0;
+  std::string firstWitness;
+};
+
+void auditNoteBindings(const akseq::codec::akao::Sequence& model,
+                       const akseq::codec::akao::Sequence& bridged, const std::string& label,
+                       NoteBindingAudit* audit) {
+  using akseq::codec::akao::Category;
+  const akseq::play::ExpandedTimeline expanded = akseq::play::buildExpandedTimeline(bridged);
+  const std::size_t tracks = std::min(model.tracks.size(), expanded.tracks.size());
+  for (std::size_t t = 0; t < tracks; ++t) {
+    const auto& modelEvents = model.tracks[t].events;
+    const auto& rollEvents = expanded.tracks[t].events;
+    for (std::size_t i = 0; i < rollEvents.size(); ++i) {
+      const akseq::codec::akao::Event& e = rollEvents[i];
+      if (e.category != Category::Note) continue;
+      ++audit->rollNotes;
+      const std::string where = label + ": track " + std::to_string(t) + " roll note #" + std::to_string(i) +
+                                " key " + std::to_string(e.key);
+      // What the resolver's same-index fallback edits (the shipped behaviour before the binding existed).
+      if (i < modelEvents.size() && modelEvents[i].category == Category::Note &&
+          modelEvents[i].key != e.key) {
+        ++audit->sameIndexEditsADifferentNote;
+      }
+      if (e.target == 0) {
+        ++audit->unbound;
+        if (audit->firstWitness.empty()) {
+          audit->firstWitness = where + " has NO binding (target=0), so it resolves by index: model event " +
+                                std::to_string(i) + " is " +
+                                (i < modelEvents.size() ? std::string(categoryName(modelEvents[i].category)) +
+                                                              " key " + std::to_string(modelEvents[i].key)
+                                                        : std::string("past the model's end"));
+        }
+        continue;
+      }
+      const std::size_t m = static_cast<std::size_t>(e.target - 1);
+      if (m >= modelEvents.size() || modelEvents[m].category != Category::Note) {
+        ++audit->boundToNonNote;
+        if (audit->firstWitness.empty()) {
+          audit->firstWitness = where + " is bound to model event " + std::to_string(m) +
+                                ", which is not a note";
+        }
+        continue;
+      }
+      if (modelEvents[m].key != e.key) {
+        ++audit->boundToOtherKey;
+        if (audit->firstWitness.empty()) {
+          audit->firstWitness = where + " is bound to model event " + std::to_string(m) + ", a note of key " +
+                                std::to_string(modelEvents[m].key);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -113,6 +197,9 @@ int main() {
   int l1Count = 0;
   int l2Count = 0;
   bool verifiedPlayback = false;
+  NoteBindingAudit bindingAudit;
+  std::string bindingAuditL1Witness;
+  std::size_t bindingAuditSongs = 0;
 
   for (const auto& entry : fs::directory_iterator(l1Dir)) {
     if (entry.path().extension() != ".spc") continue;
@@ -134,11 +221,18 @@ int main() {
     akseq::codec::snes::LufiaTargetOptions opt;
     opt.version = dec.value.version;
     opt.programMap = &maps.programMap;
+    // THE SHELL'S OWN BRIDGE SHAPE: `MainWindow` hands the bridge the percussion table and the row map (the
+    // kit's program/pan pair per note), so the audit below must see the same conversion the piano roll draws.
+    opt.percussion = &dec.value.percussion;
+    opt.percRow = &maps.percRow;
     opt.loopStartTick = dec.value.loopStartTick;
     opt.loopEndTick = dec.value.loopEndTick;
     opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
     const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
     if (bridged.sequence.tracks.size() != 8) return 1;
+    auditNoteBindings(dec.value.sequence, bridged.sequence, entry.path().filename().string(),
+                      &bindingAudit);
+    ++bindingAuditSongs;
     if (!verifiedPlayback) {
       akseq::play::PlayerOptions pOpts;
       pOpts.bank = bank;
@@ -176,11 +270,16 @@ int main() {
     akseq::codec::snes::LufiaTargetOptions opt;
     opt.version = dec.value.version;
     opt.programMap = &maps.programMap;
+    opt.percussion = &dec.value.percussion;
+    opt.percRow = &maps.percRow;
     opt.loopStartTick = dec.value.loopStartTick;
     opt.loopEndTick = dec.value.loopEndTick;
     opt.headTempoPeriod = akseq::codec::snes::lufiaTempoPeriodFor(dec.value.initialTimer0);
     const auto bridged = akseq::codec::snes::lufiaToAkao(dec.value.sequence, opt);
     if (bridged.sequence.tracks.size() != 8) return 1;
+    auditNoteBindings(dec.value.sequence, bridged.sequence, entry.path().filename().string(),
+                      &bindingAudit);
+    ++bindingAuditSongs;
     ++l2Count;
   }
 
@@ -188,6 +287,22 @@ int main() {
     std::fprintf(stderr, "Expected 35 L1 + 63 L2 SPCs, got %d + %d\n", l1Count, l2Count);
     return 1;
   }
+
+  // THE NOTE TOOLS' BINDING, over both corpora. A note the bridge cannot bind is a note the piano roll
+  // cannot edit safely: the resolver has nothing to resolve it to and its last resort is the same index.
+  if (bindingAudit.unbound != 0 || bindingAudit.boundToNonNote != 0 || bindingAudit.boundToOtherKey != 0 ||
+      bindingAudit.rollNotes == 0) {
+    std::fprintf(stderr,
+                 "FAIL: the bridged Notes do not bind to the landed model (%zu songs, %zu roll notes, "
+                 "unbound=%zu -> non-note=%zu -> other key=%zu)\n  first: %s\n",
+                 bindingAuditSongs, bindingAudit.rollNotes, bindingAudit.unbound,
+                 bindingAudit.boundToNonNote, bindingAudit.boundToOtherKey,
+                 bindingAudit.firstWitness.c_str());
+    return 1;
+  }
+  std::printf("PASS: every bridged Note binds to its landed model note (%zu songs, %zu roll notes, 0 unbound; "
+              "%zu note(s) where the same-index fallback would edit another note)\n",
+              bindingAuditSongs, bindingAudit.rollNotes, bindingAudit.sameIndexEditsADifferentNote);
 
   // Output target, S-DSP hardware flag, and targetEffectCapabilities checks.
   if (akseq::config::preferredOutputTargetForSource("lufia1") != "lufia1" ||

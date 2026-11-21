@@ -3794,6 +3794,42 @@ int PianoRollView::commitTimeDragForCheck(int track, std::size_t rollEventIndex,
   return committed;
 }
 
+int PianoRollView::commitKeyDragForCheck(int track, std::size_t rollEventIndex, std::int32_t rollTick,
+                                         int newKey) {
+  if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return 0;
+  if (rollEventIndex >= seq_->tracks[track].events.size()) return 0;
+  const auto& event = seq_->tracks[track].events[rollEventIndex];
+  const int key = event.key >= 0 ? event.key : 0;
+
+  // THE SAME CLEAN STATE A PRESS SETS UP, with the tick held and the pitch moved: this is the owner's
+  // "transposing a single note up from the piano roll". The view works on ITS sequence (the unrolled timeline),
+  // so the shell converts the emitted key target back to a model note; the check below verifies WHICH one it hit.
+  noteDrag_ = DragKind::Move;
+  dragIsGroup_ = false;
+  isDuplicateDrag_ = false;
+  dragTrack_ = track;
+  dragEvent_ = rollEventIndex;
+  dragOriginalKey_ = key;
+  dragPendingKey_ = newKey;
+  dragOriginalStartTick_ = rollTick;
+  dragPendingTick_ = rollTick;
+  dragOriginalDuration_ = event.duration;
+  dragPendingTicks_ = event.duration;
+  dragMoved_ = true;
+
+  int committed = 0;
+  QMetaObject::Connection link = connect(
+      this, &PianoRollView::noteMoved, this,
+      [&committed](int, std::size_t, int, std::int32_t) { ++committed; });
+  commitNoteDrag();
+  disconnect(link);
+
+  noteDrag_ = DragKind::None;
+  dragMoved_ = false;
+  dragIsGroup_ = false;
+  return committed;
+}
+
 void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
 

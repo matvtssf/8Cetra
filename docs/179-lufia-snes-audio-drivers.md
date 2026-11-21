@@ -226,3 +226,38 @@ The `0x80`-bit playlist tokens and multi-section `$FB`/`$FC` loops are now **aud
   (an extra low artifact note appears either way). **All 35 L1 songs contain zero occurrences of these
   opcodes**, so the decode length cannot affect playback of the corpus; left as-is.
 
+---
+
+## 10. The note tools' binding in the bridge (2026-11-21)
+
+**The owner's report:** *"we need to fix note editing any such. In Lufia 1's 'Departure' song, I tried
+transposing a single note up from the piano roll and the second note moved."* It was a bridge defect, not a
+decoder one, and it affected **every** single-note gesture (pitch, time, length, duplicate, split) on every
+Lufia song.
+
+- **Why an index is not an identity here.** The piano roll draws the **player timeline**, and this family
+  cannot be played as its own bytes, so `Playback::load` hands the Player `lufiaToAkao`'s conversion. That
+  conversion is re-timed and its event list is not the model's: it inserts a `0xC2` ReverbOn command at the
+  head of an echo-routed track, splits a note's span into `Rest`/`Tie` events from the FF6 delta table, and
+  drops commands it cannot speak. `MainWindow::resolveModelEventIndex` therefore resolves a grabbed roll note
+  through the **1-based model-event index stamped into the converted Note's unused `target` field** — the
+  binding `ninspc_to_akao.cpp` and `suzuki_to_akao.cpp` already stamp. Lufia's bridge stamped nothing, so the
+  resolver fell through to "the same index", and in `01 Departure` the roll's first note (key 52, model event
+  #6) resolved to **model event #7 — the second note (key 55)**. Nothing refused; the wrong note just moved.
+- **The fix** is `lufiaToAkao`'s walk being indexed (`sourceIndex + 1` → `Event::target` on the one emitted
+  event that is a Note); rests and ties carry 0. Measured by `tests/lufia_spc.cpp`: **100,670 of 100,670**
+  converted notes were unbound across the 35 L1 + 63 L2 SPCs before, **0** after, and **26,385** of them were
+  notes the old same-index fallback would have edited wrongly.
+- **The resolver refuses instead of guessing** for a source-byte document whose note cannot be bound
+  (`resolveModelEventIndex` returns -1 rather than the same index), and the sibling gestures that read
+  `selectedEditIndex_` raw (insert-at-selection, the AKAO insert, the single-note keyboard transpose, the
+  length/duplicate/split drags, the effect-insert tick) now resolve it too — `modelTickForRollGesture`
+  translates a roll tick by the distance from the grabbed note.
+- **Verification, on the shipped gesture path.** `--selftest-ui Lufia1SNES/01\ Departure.spc` on the rebuilt
+  `build-ui\ui\akseq-qt.exe`: `note drag: pitch drag emitted=1, track 1 model note #6 key 52 -> 53, 1 note(s)
+  changed pitch` → PASS; the repeated-pass identity check now finds a binding (`view index 103 → model index
+  66`) where it previously reported "not measured"; the real-mouse group drag targets **24 of 24** selected
+  notes (19 of 24 before). With the stamp temporarily reverted the same run reports `FAIL: the bridged
+  conversion binds no note to the document` — the check fails without the fix.
+
+

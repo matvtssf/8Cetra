@@ -141,6 +141,12 @@ class PianoRollView : public QAbstractScrollArea {
   // index and tick. Returns the number of commit signals (1 when the gesture reached the shell).
   [[nodiscard]] int commitTimeDragForCheck(int track, std::size_t rollEventIndex,
                                            std::int32_t originalRollTick, std::int32_t targetRollTick);
+  // ONE COMPLETE PITCH DRAG ON A NAMED NOTE through the same commit path - the owner's own gesture ("I tried
+  // transposing a single note up from the piano roll"). Same contract as the time drag: the shell chooses a note
+  // it can resolve and verify, and the return value is the number of commit signals (1 when it reached the
+  // shell). The tick is held, so this exercises the key half of `noteMoved` alone.
+  [[nodiscard]] int commitKeyDragForCheck(int track, std::size_t rollEventIndex,
+                                          std::int32_t rollTick, int newKey);
   // The first few notes as drawn: tick, key and the y of the rectangle. Descending keys must have ASCENDING y
   // (higher pitch is drawn higher, i.e. a SMALLER y), so a reader can see at once whether the pane is inverted.
   [[nodiscard]] std::string noteOrderReport() const;

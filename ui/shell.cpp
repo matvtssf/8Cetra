@@ -2832,10 +2832,15 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteLengthChanged, this,
           [this](int track, std::size_t eventIndex, int ticks) {
+            // THE INDEX IS THE ROLL'S, NOT THE MODEL'S (2026-11-21): a bridged source document draws a re-timed
+            // conversion and a loop-unrolled one repeats its body, so the index has to be resolved first or the
+            // end grab resizes a different note - the same class as the owner's "the second note moved".
+            const std::size_t modelIndex = resolveModelEventIndex(track, eventIndex);
+            if (modelIndex == static_cast<std::size_t>(-1)) return;
             if (isSourceByteDocument()) {
               if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
               auto result = akseq::edit::setSourceNoteDuration(seq_, static_cast<std::size_t>(track),
-                                                               eventIndex, ticks);
+                                                               modelIndex, ticks);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.drag.refused", {{"detail", result.detail}}));
                 return;
@@ -2845,10 +2850,10 @@ void MainWindow::buildUi() {
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
+            if (modelIndex >= trk.events.size()) return;
 
-            trk.events[eventIndex].duration = std::max(1, ticks);
-            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
+            trk.events[modelIndex].duration = std::max(1, ticks);
+            trk.events[modelIndex].deltaTime = trk.events[modelIndex].duration;
 
             const auto table = akseq::edit::deltaTimeTable();
             int bestIdx = 0;
@@ -2860,10 +2865,10 @@ void MainWindow::buildUi() {
                 bestIdx = static_cast<int>(d);
               }
             }
-            const int pitchClass = trk.events[eventIndex].key % 12;
-            trk.events[eventIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+            const int pitchClass = trk.events[modelIndex].key % 12;
+            trk.events[modelIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
 
-            checkSlurTrimmed(track, eventIndex, ticks);
+            checkSlurTrimmed(track, modelIndex, ticks);
             applyModelChange("Resize note end");
           });
   // A NOTE MOVE FROM THE NOTATION (2026-11-06 note-tools audit). This handler used to write the tick field
@@ -3066,11 +3071,19 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteDuplicateRequested, this,
           [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick, int duration) {
+            // THE ANCHOR AND THE LANDING TICK ARE BOTH IN THE VIEW'S SPACE (2026-11-21): resolve the grabbed
+            // note to its model event, and translate the landing tick by the DISTANCE the drag crossed, so a
+            // bridged or loop-unrolled document duplicates the note that was grabbed rather than the one whose
+            // index it happens to share.
+            const std::size_t modelIndex = resolveModelEventIndex(track, eventIndex);
+            if (modelIndex == static_cast<std::size_t>(-1)) return;
+            const std::int32_t modelTick = modelTickForRollGesture(track, eventIndex, newTick);
+            if (modelTick < 0) return;
             if (isSourceByteDocument()) {
               if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
               const std::int32_t span = duration > 0 ? duration : (seq_.ppqn > 0 ? seq_.ppqn : 48);
-              auto result = akseq::edit::insertSourceNote(seq_, static_cast<std::size_t>(track), eventIndex,
-                                                          newKey, newTick, span);
+              auto result = akseq::edit::insertSourceNote(seq_, static_cast<std::size_t>(track), modelIndex,
+                                                          newKey, modelTick, span);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.insert.refused", {{"detail", result.detail}}));
                 return;
@@ -3081,7 +3094,7 @@ void MainWindow::buildUi() {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             std::vector<akseq::edit::Shift> shifts;
             auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
-                                             eventIndex + 1, newKey, &shifts);
+                                             modelIndex + 1, newKey, &shifts);
             if (r.ok()) {
               std::size_t newIdx = r.value.eventIndex;
               if (newIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[newIdx].key) {
@@ -3091,8 +3104,8 @@ void MainWindow::buildUi() {
                 seq_.tracks[track].events[newIdx].duration = duration;
                 seq_.tracks[track].events[newIdx].deltaTime = duration;
               }
-              if (newIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[newIdx].tick) {
-                seq_.tracks[track].events[newIdx].tick = std::max<std::int32_t>(0, newTick);
+              if (newIdx < seq_.tracks[track].events.size() && modelTick != seq_.tracks[track].events[newIdx].tick) {
+                seq_.tracks[track].events[newIdx].tick = std::max<std::int32_t>(0, modelTick);
                 std::stable_sort(seq_.tracks[track].events.begin(), seq_.tracks[track].events.end(),
                                  [](const auto& a, const auto& b) { return a.tick < b.tick; });
               }
@@ -3103,10 +3116,16 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteSplitRequested, this,
           [this](int track, std::size_t eventIndex, std::int32_t splitTick) {
+            // THE CUT LANDS ON THE RESOLVED NOTE (2026-11-21): index and tick are both the view's, and the split
+            // tick is translated by the distance from the grabbed note, exactly like the duplicate above.
+            const std::size_t modelIndex = resolveModelEventIndex(track, eventIndex);
+            if (modelIndex == static_cast<std::size_t>(-1)) return;
+            const std::int32_t modelSplitTick = modelTickForRollGesture(track, eventIndex, splitTick);
+            if (modelSplitTick < 0) return;
             if (isSourceByteDocument()) {
               if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-              auto result = akseq::edit::splitSourceNote(seq_, static_cast<std::size_t>(track), eventIndex,
-                                                          splitTick);
+              auto result = akseq::edit::splitSourceNote(seq_, static_cast<std::size_t>(track), modelIndex,
+                                                          modelSplitTick);
               if (!result.ok()) {
                 statusBar()->showMessage(uiText("status.insert.refused", {{"detail", result.detail}}));
                 return;
@@ -3116,11 +3135,11 @@ void MainWindow::buildUi() {
             }
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             const auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
-            const int key = trk.events[eventIndex].key;
+            if (modelIndex >= trk.events.size()) return;
+            const int key = trk.events[modelIndex].key;
             std::vector<akseq::edit::Shift> shifts;
             auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
-                                             eventIndex + 1, key, &shifts);
+                                             modelIndex + 1, key, &shifts);
             if (r.ok()) {
               std::size_t secondNoteIdx = r.value.eventIndex;
               // Cutting a note: shut off slurring for that one single note, then restore for notes after it
@@ -6694,11 +6713,16 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   // always editable as the output music, and editing it is not changing the source). The add lands in the
   // decoded model - the editable output document - and the same-driver writer re-encodes from it.
   if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
-    const std::int32_t at =
-        selectedEditTrack_ == track &&
-                selectedEditIndex_ < seq_.tracks[static_cast<std::size_t>(track)].events.size()
-            ? seq_.tracks[static_cast<std::size_t>(track)].events[selectedEditIndex_].tick
-            : 0;
+    // THE TICK COMES FROM THE MODEL EVENT THE SELECTION NAMES (2026-11-21), not from its index in the roll:
+    // on a bridged or loop-unrolled document the two index the same list differently.
+    std::int32_t at = 0;
+    if (selectedEditTrack_ == track) {
+      const std::size_t modelIndex = resolveModelEventIndex(track, selectedEditIndex_);
+      if (modelIndex != static_cast<std::size_t>(-1) &&
+          modelIndex < seq_.tracks[static_cast<std::size_t>(track)].events.size()) {
+        at = seq_.tracks[static_cast<std::size_t>(track)].events[modelIndex].tick;
+      }
+    }
     auto result = akseq::edit::addSourceEffect(seq_, static_cast<std::size_t>(track), kind, at);
     if (!result.ok()) {
       statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", result.detail}}));
@@ -7476,10 +7500,16 @@ bool MainWindow::addEffectThroughHub(int track, akseq::hub::HubLevelParam param)
   if (!sessionHubAttempted_ || sessionHubScore_.tracks.empty()) return false;
   if (track < 0 || track >= static_cast<int>(sessionHubScore_.tracks.size())) return false;
   if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) return false;
-  // THE ADD LANDS AT THE SELECTED EVENT'S TICK (or the track start), like the native insert.
+  // THE ADD LANDS AT THE SELECTED EVENT'S TICK (or the track start), like the native insert. The index the
+  // selection holds is the ROLL's (2026-11-21): on a loop-unrolled document it names another model event, so
+  // the tick it reads has to be resolved first or the effect lands at a stranger's tick.
   std::int32_t tick = 0;
-  if (selectedEditTrack_ == track && selectedEditIndex_ < seq_.tracks[static_cast<std::size_t>(track)].events.size()) {
-    tick = seq_.tracks[static_cast<std::size_t>(track)].events[selectedEditIndex_].tick;
+  if (selectedEditTrack_ == track) {
+    const std::size_t modelIndex = resolveModelEventIndex(track, selectedEditIndex_);
+    if (modelIndex != static_cast<std::size_t>(-1) &&
+        modelIndex < seq_.tracks[static_cast<std::size_t>(track)].events.size()) {
+      tick = seq_.tracks[static_cast<std::size_t>(track)].events[modelIndex].tick;
+    }
   }
   double value = 1.0;  // volume/expression/reverb full, pan centre
   if (param == akseq::hub::HubLevelParam::Pan) value = 0.0;
@@ -12308,7 +12338,19 @@ void MainWindow::sourceInsertNoteAtSelection() {
     return;
   }
   auto& track = seq_.tracks[static_cast<std::size_t>(selectedEditTrack_)];
-  std::size_t index = selectedEditIndex_;
+  // THE SELECTION IS IN THE ROLL'S INDEX SPACE, NOT THE MODEL'S (2026-11-21). A bridged source document
+  // (Lufia, N-SPC, Suzuki) draws a RE-TIMED CONVERSION in the piano roll, so `selectedEditIndex_` is an index
+  // into the PLAYER timeline; reading it as a model index inserted after the wrong event. That is the same
+  // defect class as the owner's "I tried transposing a single note up from the piano roll and the second note
+  // moved" - the sibling gestures were already resolving through `resolveModelEventIndex`, and this one was
+  // not.
+  std::size_t index = resolveModelEventIndex(selectedEditTrack_, selectedEditIndex_);
+  if (index == static_cast<std::size_t>(-1)) {
+    // NO MODEL EVENT FOR THE SELECTION: inserting "after" it would be inserting after nothing at all, and the
+    // old clamp to event 0 put the new note at the head of the track instead. Say so.
+    statusBar()->showMessage(uiText("status.insert.notanote"));
+    return;
+  }
   if (index >= track.events.size()) index = 0;
   const auto& event = track.events[index];
   const int key = event.key >= 0 ? event.key : 60;
@@ -12465,10 +12507,42 @@ std::size_t MainWindow::resolveModelEventIndex(int track, std::size_t rollEventI
       for (std::size_t i = 0; i < modelEvents.size(); ++i) {
         if (modelEvents[i].offset == target.offset) return i;
       }
+      // A SOURCE-BYTE DOCUMENT WHOSE NOTE COULD NOT BE RESOLVED IS REFUSED, NOT GUESSED (2026-11-21).
+      //
+      // The fall-through below assumes the roll's index IS the model's, and for a bridged document that is
+      // simply false: the converted track inserts a $C2 reverb command, splits a note's tail into rests and
+      // ties, and drops commands it cannot speak, so index N in the roll is a different event in the model.
+      // Before this line existed, a note the bridge could not bind (Lufia's bridge bound none of them until
+      // 2026-11-21) was edited by ITS INDEX - the owner's "I tried transposing a single note up from the piano
+      // roll and the second note moved". A gesture that does nothing is a visible problem; a gesture that
+      // edits another note is not, so this returns the refusal and the caller says so.
+      //
+      // An AKAO document keeps the fall-through: its roll IS its model (expanded by repetition), so the index
+      // is a real model index for the first pass and the offset match above covers the rest.
+      if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) return static_cast<std::size_t>(-1);
     }
   }
   if (rollEventIndex < seq_.tracks[track].events.size()) return rollEventIndex;
   return static_cast<std::size_t>(-1);
+}
+
+std::int32_t MainWindow::modelTickForRollGesture(int track, std::size_t rollEventIndex,
+                                                 std::int32_t rollTick) const {
+  if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return -1;
+  const std::size_t modelIndex = resolveModelEventIndex(track, rollEventIndex);
+  if (modelIndex == static_cast<std::size_t>(-1) ||
+      modelIndex >= seq_.tracks[static_cast<std::size_t>(track)].events.size()) {
+    return -1;
+  }
+  const std::int32_t modelTick = seq_.tracks[static_cast<std::size_t>(track)].events[modelIndex].tick;
+  // THE VIEW'S OWN TICK FOR THAT NOTE: the same event in the unrolled timeline the pane draws, when it is.
+  // Without the expansion the two are the same list and the distance is zero by construction.
+  std::int32_t rollBase = modelTick;
+  if (hasExpandedSeq_ && track < static_cast<int>(expandedSeq_.tracks.size()) &&
+      rollEventIndex < expandedSeq_.tracks[static_cast<std::size_t>(track)].events.size()) {
+    rollBase = expandedSeq_.tracks[static_cast<std::size_t>(track)].events[rollEventIndex].tick;
+  }
+  return modelTick + (rollTick - rollBase);
 }
 void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   if (isSourceByteDocument()) {
@@ -13105,11 +13179,19 @@ void MainWindow::insertNoteAtSelection() {
     statusBar()->showMessage(uiText("status.insert.selectfirst"));
     return;
   }
+  // THE SELECTION IS IN THE ROLL'S INDEX SPACE, NOT THE MODEL'S (2026-11-21, the same class as
+  // `sourceInsertNoteAtSelection` above): the roll draws a loop-unrolled timeline, so a note's index there is
+  // not its model index once a counted loop has repeated. Resolve before reading the note the insert splits.
+  const std::size_t insertIndex = resolveModelEventIndex(selectedEditTrack_, selectedEditIndex_);
+  if (insertIndex == static_cast<std::size_t>(-1)) {
+    statusBar()->showMessage(uiText("status.insert.notanote"));
+    return;
+  }
   // The key comes from the selected note itself: inserting "a note here" means a note at the pitch
   // the user is already looking at, which is the only reading that needs no second control.
   const auto& track = seq_.tracks[static_cast<std::size_t>(selectedEditTrack_)];
-  if (selectedEditIndex_ >= track.events.size()) return;
-  const int key = track.events[selectedEditIndex_].key;
+  if (insertIndex >= track.events.size()) return;
+  const int key = track.events[insertIndex].key;
   if (key < 0) {
     statusBar()->showMessage(uiText("status.insert.notanote"));
     return;
@@ -13117,7 +13199,7 @@ void MainWindow::insertNoteAtSelection() {
 
   std::vector<akseq::edit::Shift> shifts;
   auto result = akseq::edit::insertNote(seq_, static_cast<std::size_t>(selectedEditTrack_),
-                                       selectedEditIndex_ + 1, key, &shifts);
+                                       insertIndex + 1, key, &shifts);
   if (!result.ok()) {
     // `status.insert.refused` — "cannot insert: {detail}" (docs/21).
     statusBar()->showMessage(uiText(
@@ -13163,14 +13245,22 @@ void MainWindow::transposeSelection(int semitones, bool wholeSong) {
     }
 
     auto& trk = seq_.tracks[track];
-    if (selectedEditTrack_ == track && selectedEditIndex_ < trk.events.size() &&
-        trk.events[selectedEditIndex_].category == akseq::codec::akao::Category::Note &&
-        trk.events[selectedEditIndex_].key >= 0) {
-      const int keyBefore = trk.events[selectedEditIndex_].key;
+    // THE SELECTED NOTE'S INDEX IS THE ROLL'S, NOT THE MODEL'S (2026-11-21). The roll draws a loop-unrolled
+    // timeline, so on a song with a counted loop the same index names another event in the model; the pitch
+    // went to whatever that was. The delete and move gestures already resolve through
+    // `resolveModelEventIndex`; this one read the raw index, which is the owner's "the second note moved"
+    // one keyboard transpose away from the drag he reported.
+    const std::size_t selectedIndex =
+        selectedEditTrack_ == track ? resolveModelEventIndex(track, selectedEditIndex_)
+                                    : static_cast<std::size_t>(-1);
+    if (selectedIndex != static_cast<std::size_t>(-1) && selectedIndex < trk.events.size() &&
+        trk.events[selectedIndex].category == akseq::codec::akao::Category::Note &&
+        trk.events[selectedIndex].key >= 0) {
+      const int keyBefore = trk.events[selectedIndex].key;
       const int targetKey = std::clamp(keyBefore + semitones, 0, 127);
       std::vector<akseq::edit::Shift> shifts;
       auto r = akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
-                                                    selectedEditIndex_, targetKey, &shifts);
+                                                    selectedIndex, targetKey, &shifts);
       if (r.ok()) {
         selectedEditIndex_ = r.value.eventIndex;
         if (playback_.auditionActive()) {
@@ -38861,7 +38951,17 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
       }
     }
     if (identityTrack < 0) {
-      out.push_back("note drag: source document has no mapped repeated-pass note to attempt - not measured");
+      // NOTHING TO MEASURE IS NOT A PASS WHEN THE DOCUMENT IS BRIDGED. A bridged family's roll draws the
+      // conversion, where a note's index is not its model index, so every converted note MUST carry a binding;
+      // "no converted note binds to anything" is exactly the defect the owner hit on Lufia 1 "Departure" ("I
+      // tried transposing a single note up from the piano roll and the second note moved"), and reporting it as
+      // "not measured" let it pass. A non-bridged source document (NES) resolves by source offset instead and
+      // can legitimately have no repeated pass, which is why the informative line survives for it.
+      out.push_back(playback_.bridgedPlaybackCopy()
+                        ? std::string("note drag: FAIL: the bridged conversion binds no note to the document, so a "
+                                      "piano-roll edit resolves by index and edits a DIFFERENT note")
+                        : std::string("note drag: source document has no mapped repeated-pass note to attempt - "
+                                      "not measured"));
       return out;
     }
     const std::size_t resolved = resolveModelEventIndex(identityTrack, identityView);
@@ -38977,6 +39077,63 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
                                                                                                  : "FAIL") +
                   ": an imported source document's drag edits the output model, and only the dragged note "
                   "moves (its END held)");
+
+    // (b2) THE OWNER'S OWN GESTURE: TRANSPOSE ONE NOTE UP, ON THE NOTE THE PANE DREW (2026-11-21).
+    //
+    // The report was "I tried transposing a single note up from the piano roll and the second note moved". A
+    // pitch drag reaches the shell exactly like the time drag above (`noteMoved`), so it must land on the SAME
+    // model note - and this measures the landing directly: EVERY note's key of that track before and after, with
+    // exactly one allowed to change, and it must be the one the roll's note binds to. Everything else is the
+    // defect itself: another note's pitch moved while the grabbed note did not.
+    {
+      int pitchTrack = -1;
+      std::size_t pitchModel = 0;
+      std::size_t pitchRoll = 0;
+      std::int32_t pitchRollTick = 0;
+      int pitchKey = 0;
+      for (std::size_t t = 0; t < seq_.tracks.size() && pitchTrack < 0; ++t) {
+        for (std::size_t i = 0; i < seq_.tracks[t].events.size() && pitchTrack < 0; ++i) {
+          const auto& event = seq_.tracks[t].events[i];
+          if (event.category != akseq::codec::akao::Category::Note || event.key < 0) continue;
+          if (event.key >= 127) continue;  // a semitone up needs a key a Neverland byte can name
+          const std::size_t view = bindingOf(static_cast<int>(t), i);
+          if (view == static_cast<std::size_t>(-1)) continue;
+          pitchTrack = static_cast<int>(t);
+          pitchModel = i;
+          pitchRoll = view;
+          pitchRollTick = expandedSeq_.tracks[t].events[view].tick;
+          pitchKey = event.key;
+        }
+      }
+      if (pitchTrack < 0) {
+        out.push_back("note drag: no bound note with a semitone above it - pitch drag not measured");
+      } else {
+        std::vector<int> keysBefore;
+        keysBefore.reserve(seq_.tracks[static_cast<std::size_t>(pitchTrack)].events.size());
+        for (const auto& e : seq_.tracks[static_cast<std::size_t>(pitchTrack)].events) {
+          keysBefore.push_back(e.key);
+        }
+        const std::int32_t keysBeforeCount = static_cast<std::int32_t>(keysBefore.size());
+        const int pitchCommitted =
+            roll_->commitKeyDragForCheck(pitchTrack, pitchRoll, pitchRollTick, pitchKey + 1);
+        const auto& pitchEvents = seq_.tracks[static_cast<std::size_t>(pitchTrack)].events;
+        std::vector<std::size_t> changed;
+        for (std::size_t i = 0; i < pitchEvents.size() && i < keysBefore.size(); ++i) {
+          if (pitchEvents[i].key != keysBefore[i]) changed.push_back(i);
+        }
+        const bool pitchLanded = changed.size() == 1 && changed[0] == pitchModel &&
+                                 pitchEvents[pitchModel].key == pitchKey + 1;
+        std::snprintf(line, sizeof(line),
+                      "note drag: pitch drag emitted=%d, track %d model note #%zu key %d -> %d, %zu note(s) "
+                      "changed pitch (events %d -> %zu)",
+                      pitchCommitted, pitchTrack + 1, pitchModel, pitchKey,
+                      pitchModel < pitchEvents.size() ? pitchEvents[pitchModel].key : -1, changed.size(),
+                      keysBeforeCount, pitchEvents.size());
+        out.push_back(line);
+        out.push_back(std::string("note drag: ") + (pitchCommitted == 1 && pitchLanded ? "PASS" : "FAIL") +
+                      ": transposing one note up moves THAT note's pitch and leaves every other note alone");
+      }
+    }
 
     // (c) THE GROUP GESTURE (the user's 2026-11-07 report: box-select several notes, drag one, nothing moves).
     // Choose two notes of one track that the bounds admit moving by the SAME distance, select them through the

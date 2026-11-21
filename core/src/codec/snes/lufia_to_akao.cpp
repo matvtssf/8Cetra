@@ -26,8 +26,17 @@ using akseq::codec::akao::Track;
   return static_cast<std::uint8_t>(13 * 11 + lengthIndex);
 }
 
+// `sourceBinding` IS THE LANDED MODEL EVENT THIS SPAN CAME FROM, 1-BASED (0 = unset), and it is stamped on the
+// one event that is a NOTE. The piano roll draws the PLAYER timeline, which for this family is the bridge's
+// own conversion - re-timed, with a $C2 reverb command inserted at the head of a track and a note's tail split
+// into rests and ties - so a note's index in the roll is not its index in the model. `MainWindow::
+// resolveModelEventIndex` resolves a grabbed note through this binding (the same one ninspc_to_akao.cpp and
+// suzuki_to_akao.cpp stamp), and the expanded timeline copies it through loop repetition. Without it the
+// resolver's last resort is "the same index": MEASURED on Lufia 1 "01 Departure", the roll's first note
+// (key 52) resolved to model event 7 - the song's SECOND note (key 55) - which is the owner's "I tried
+// transposing a single note up from the piano roll and the second note moved".
 void pushSplitSpan(Track& dst, std::int32_t& tick, int ticks, std::uint8_t baseNote,
-                   bool isRest, bool isTie, int& currentOctave) {
+                   bool isRest, bool isTie, int& currentOctave, std::uint32_t sourceBinding) {
   if (ticks <= 0) return;
   // NO OCTAVE EVENT IS EMITTED. Each note event carries its absolute `key` and the Player reads that key
   // directly; the former 0xA4 "octave" event was, to the Player, a PitchSlide (length = octave, 0 semitones)
@@ -59,6 +68,7 @@ void pushSplitSpan(Track& dst, std::int32_t& tick, int ticks, std::uint8_t baseN
         ev.key = baseNote;
         ev.category = Category::Note;
         ev.mnemonic = "note";
+        ev.target = sourceBinding;  // the landed model event, for the note tools (0 = none)
       }
       dst.events.push_back(std::move(ev));
       tick += dur;
@@ -141,10 +151,10 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
       if (dur == 0) return;
       if (prevTiedOut && prevNote >= 0) {
         pushSplitSpan(dst, tick, dur, static_cast<std::uint8_t>(prevNote), false, true,
-                      currentOctave);
+                      currentOctave, 0);
         ++tiesEmitted;
       } else {
-        pushSplitSpan(dst, tick, dur, 0, true, false, currentOctave);
+        pushSplitSpan(dst, tick, dur, 0, true, false, currentOctave, 0);
         ++restsEmitted;
       }
     };
@@ -162,7 +172,12 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
       dst.events.push_back(std::move(rev));
     }
 
-    for (const Event& ev : src.events) {
+    // THE WALK IS INDEXED so each converted note can name the model event it came from. The loop reads the
+    // model's own list once, so `sourceIndex` is the index `resolveModelEventIndex` needs, and the binding is
+    // `sourceIndex + 1` (0 = unset) - the convention the other source-byte bridges use.
+    for (std::size_t sourceIndex = 0; sourceIndex < src.events.size(); ++sourceIndex) {
+      const Event& ev = src.events[sourceIndex];
+      const std::uint32_t sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
       if (hasLoop && !loopStartEmitted && ev.tick >= options.loopStartTick) {
         Event ls;
         ls.tick = tick;
@@ -207,16 +222,16 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         const bool isPerc = (src.voiceKind == akao::VoiceKind::Percussion);
 
         if (gate == 0) {
-          pushSplitSpan(dst, tick, dur, note, true, false, currentOctave);
+          pushSplitSpan(dst, tick, dur, note, true, false, currentOctave, 0);
           ++restsEmitted;
           prevTiedOut = false;
           prevNote = -1;
         } else if (prevTiedOut && prevNote == static_cast<std::int16_t>(note)) {
           const int activeDur = (gate >= dur) ? dur : gate;
-          pushSplitSpan(dst, tick, activeDur, note, false, true, currentOctave);
+          pushSplitSpan(dst, tick, activeDur, note, false, true, currentOctave, 0);
           ++tiesEmitted;
           if (gate < dur) {
-            pushSplitSpan(dst, tick, dur - gate, note, true, false, currentOctave);
+            pushSplitSpan(dst, tick, dur - gate, note, true, false, currentOctave, 0);
             ++restsEmitted;
           }
           prevTiedOut = (gate > dur);
@@ -264,17 +279,17 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
           }
           percSilent = isPerc && !isL2 && !percMatched;
           if (percSilent) {
-            pushSplitSpan(dst, tick, dur, note, true, false, currentOctave);
+            pushSplitSpan(dst, tick, dur, note, true, false, currentOctave, 0);
             ++restsEmitted;
             prevTiedOut = false;
             prevNote = -1;
             continue;
           }
           const int activeDur = (gate >= dur) ? dur : gate;
-          pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave);
+          pushSplitSpan(dst, tick, activeDur, note, false, false, currentOctave, sourceBinding);
           ++notesEmitted;
           if (gate < dur) {
-            pushSplitSpan(dst, tick, dur - gate, note, true, false, currentOctave);
+            pushSplitSpan(dst, tick, dur - gate, note, true, false, currentOctave, 0);
             ++restsEmitted;
           }
           prevTiedOut = (gate > dur);
@@ -305,7 +320,7 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
             dst.events.push_back(std::move(vib));
             advanceControlDur(dur);
           } else if (!isL2 && ev.operandBytes >= 1 && ev.raw[0] > 0) {
-            pushSplitSpan(dst, tick, ev.raw[0], 0, true, false, currentOctave);
+            pushSplitSpan(dst, tick, ev.raw[0], 0, true, false, currentOctave, 0);
             ++restsEmitted;
           }
           break;
@@ -347,7 +362,7 @@ LufiaTargetSong lufiaToAkao(const akao::Sequence& landed,
         }
         case 0xF3: {
           if (isL2 && ev.operandBytes >= 1 && ev.raw[0] > 0) {
-            pushSplitSpan(dst, tick, ev.raw[0], 0, true, false, currentOctave);
+            pushSplitSpan(dst, tick, ev.raw[0], 0, true, false, currentOctave, 0);
             ++restsEmitted;
           }
           break;
