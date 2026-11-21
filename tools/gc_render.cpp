@@ -224,6 +224,9 @@ int main(int argc, char** argv) {
   std::string jaiSeqPath;
   akseq::codec::gc::JaiSeqDialect jaiDialect = akseq::codec::gc::JaiSeqDialect::V1;
   std::string smgMidiDir;
+  std::string jaiInstAaf;
+  int jaiInstBank = -1;
+  int jaiInstProgram = -1;
   std::string jaiSongAaf;
   std::string jaiSongSeq;
   std::string jaiAwDir;
@@ -271,6 +274,10 @@ int main(int argc, char** argv) {
       jaiBankId = std::atoi(value().c_str());
     } else if (arg == "--smg-midi-dir") {
       smgMidiDir = value();
+    } else if (arg == "--jai-inst") {
+      jaiInstAaf = value();
+      jaiInstBank = std::atoi(value().c_str());
+      jaiInstProgram = std::atoi(value().c_str());
     } else if (arg == "--v2") {
       jaiDialect = akseq::codec::gc::JaiSeqDialect::V2;
     } else if (arg == "--jai-seq") {
@@ -436,6 +443,41 @@ int main(int argc, char** argv) {
         const auto& note = track.notes[i];
         std::printf("    note %zu: tick %u dur %u pitch %u vel %u bank %u prog %u voice %u\n", i, note.startTick,
                     note.durationTicks, note.pitch, note.velocity, note.bank, note.program, note.voice);
+      }
+    }
+    return 0;
+  }
+  if (!jaiInstAaf.empty()) {
+    std::ifstream in(jaiInstAaf, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "jai-inst: cannot open %s\n", jaiInstAaf.c_str());
+      return 3;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto aaf = akseq::codec::gc::parseJaiAaf(bytes);
+    if (!aaf.ok()) {
+      std::fprintf(stderr, "jai-inst: %s\n", aaf.error.detail.c_str());
+      return 3;
+    }
+    for (const auto& bank : aaf.value.banks) {
+      if (jaiInstBank >= 0 && static_cast<int>(bank.wsysId) != jaiInstBank) continue;
+      std::printf("bank id %u: %zu instrument(s)\n", bank.wsysId, bank.instruments.size());
+      for (std::size_t program = 0; program < bank.instruments.size(); ++program) {
+        if (jaiInstProgram >= 0 && static_cast<int>(program) != jaiInstProgram) continue;
+        const auto& inst = bank.instruments[program];
+        if (!inst.present) continue;
+        std::printf("  program %zu: %zu key region(s), volume %.3f\n", program, inst.regions.size(),
+                    static_cast<double>(inst.volume));
+        for (std::size_t r = 0; r < std::min<std::size_t>(inst.regions.size(), 4); ++r) {
+          const auto& region = inst.regions[r];
+          for (std::size_t v = 0; v < std::min<std::size_t>(region.keys.size(), 3); ++v) {
+            const auto& key = region.keys[v];
+            std::printf("    key<=%u vel<=%u: aw %d wave %d volume %.3f pitch %.3f\n",
+                        static_cast<unsigned>(region.maxKey), static_cast<unsigned>(key.maxVel),
+                        static_cast<int>(key.awId), static_cast<int>(key.waveId),
+                        static_cast<double>(key.volume), static_cast<double>(key.pitch));
+          }
+        }
       }
     }
     return 0;

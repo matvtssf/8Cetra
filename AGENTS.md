@@ -438,3 +438,27 @@ Rules, for every agent and subagent in this checkout:
   the user's backups if anything was lost — then say so plainly, with what is still missing.
 - This rule overrides any convenience or cleanup instinct, and it is not waived by "the task needed a clean
   build" or by another agent's instructions.
+
+## 13. Prove the rule, then check OUR code implements it
+
+The Luigi's Mansion instruments were wrong for a day because a mapping rule was correctly derived and never
+traced into our own lookup. `docs/217-gc-jas-debugging-lessons.md` records the full post-mortem; the five
+habits below are the durable part.
+
+- **A proven rule is not an implemented rule.** When a spec or a probe establishes how a mapping works, open the
+  live code that performs it and print what our code resolves next to what the spec says. "The structure is
+  right" and "our code uses it" are different claims, and only the second one ships. The wave lookup was keyed
+  by list position while the format keys it by C-DF entry id — 559/559 entries differed, and every instrument
+  silently loaded the wrong sample with 0 missing waves.
+- **Measure a hunch against the corpus before patching.** "AFC probably uses only 8 coefficient pairs" would
+  have broken the decoder; a histogram showed 411,643 frames using indices 8-15. Count usages first; the probe is
+  cheaper than the review.
+- **Diff a new implementation against the working one in the same file.** A second walker re-introduced three
+  bugs the first one did not have (voices killed on note-on, missing `0x08`/`0x0C` parameter scaling, a tempo
+  scalar instead of a tempo map). The old code is the cheapest specification available.
+- **Slice a score over time before believing it.** One number over a whole clip mixes code defects with
+  recording artifacts: 0.484 aggregate was 0.82 over the real music and a menu SFX plus fadeout over the rest.
+  Print per-second correlation and RMS whenever a medium score appears at `lag = 0, transpose = 0`.
+- **Name the library behind every measurement.** `tools/build_gc_render.ps1` links `build-ui/core/akseq_core.lib`
+  and compiles only the tool, so a `core/` edit has no effect until `pwsh -File tools/devbuild.ps1 -Target
+  akseq_core` runs. A result that contradicts a source edit is the stale-library smell first, the decoder second.
