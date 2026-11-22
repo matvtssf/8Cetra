@@ -44,7 +44,7 @@ void put16(std::vector<std::uint8_t>& b, std::size_t off, std::uint16_t v) {
 }
 
 std::vector<std::uint8_t> varlen(std::uint32_t n) {
-  std::vector<std::uint8_t> out{(n & 0x7F)};
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(n & 0x7F)};
   n >>= 7;
   while (n != 0) {
     out.push_back(static_cast<std::uint8_t>(0x80 | (n & 0x7F)));

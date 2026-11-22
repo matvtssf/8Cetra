@@ -171,6 +171,9 @@
 // headers that use `std::uint8_t` without including <cstdint> themselves, so they depend on whatever
 // happened to come first. Last, every dependency they need is already in place and the tree compiles.
 
+#include <sstream>
+#include <unordered_map>
+
 #include <QAction>
 #include <QApplication>
 #include <QButtonGroup>
@@ -300,11 +303,21 @@ std::vector<std::filesystem::path> settingsCandidates() {
   // `putenv`. The copy is owned here, so the paths below cannot be reading freed memory. This is the one
   // place in this file that needed a Windows-specific call; the alternative would be a blanket
   // _CRT_SECURE_NO_WARNINGS, which would hide the next real one too.
+  std::optional<std::filesystem::path> appDataBase;
+#ifdef _WIN32
   char* appData = nullptr;
   std::size_t appDataLen = 0;
   if (_dupenv_s(&appData, &appDataLen, "APPDATA") == 0 && appData != nullptr) {
-    const std::filesystem::path base(appData);
+    appDataBase = std::filesystem::path(appData);
     std::free(appData);
+  }
+#else
+  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+    appDataBase = std::filesystem::path(home) / "Library" / "Application Support";
+  }
+#endif
+  if (appDataBase.has_value()) {
+    const std::filesystem::path base = *appDataBase;
     std::error_code ec;
     // THE RENAME MUST NOT ORPHAN EXISTING SETTINGS. The candidate list is tried in order, so the product's
     // current name is written and the earlier names are still READ — the same rule this list already followed
@@ -17421,12 +17434,18 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
   // wrong and the echo is far too deep now". One gate, both paths.
   // THE SAME A/B SWITCH AS PLAYBACK (docs/200 §200.16): AKSEQ_N64_ENGINE=1 exercises the unverified engine on purpose;
   // unset, the preview stays on the documented Player fallback like the sequencer.
+#ifdef _WIN32
   char* n64EngineOverride = nullptr;
   std::size_t n64EngineOverrideSize = 0;
   const bool n64EngineForced =
       _dupenv_s(&n64EngineOverride, &n64EngineOverrideSize, "AKSEQ_N64_ENGINE") == 0 &&
       n64EngineOverride != nullptr && n64EngineOverride[0] != '\0' && n64EngineOverride[0] != '0';
   std::free(n64EngineOverride);
+#else
+  const char* n64EngineOverride = std::getenv("AKSEQ_N64_ENGINE");
+  const bool n64EngineForced =
+      n64EngineOverride != nullptr && n64EngineOverride[0] != '\0' && n64EngineOverride[0] != '0';
+#endif
   if (!akseq::config::kN64Playback.rendererBuilt && !n64EngineForced) return false;
   if (imported.n64NativeBank == nullptr || imported.n64NativeBank->samples.empty()) return false;
   std::shared_ptr<const akseq::play::AkaoBank> bank;
@@ -29701,12 +29720,18 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
   // `_dupenv_s` rather than `getenv`: the CRT deprecates the latter (C4996) and this tree holds a
   // zero-warning bar. The value is only READ.
   std::string root;
+#ifdef _WIN32
   char* value = nullptr;
   std::size_t valueSize = 0;
   if (_dupenv_s(&value, &valueSize, "AKSEQ_N64_DIR") == 0 && value != nullptr) {
     root = value;
     std::free(value);
   }
+#else
+  if (const char* value = std::getenv("AKSEQ_N64_DIR"); value != nullptr) {
+    root = value;
+  }
+#endif
   if (root.empty()) {
     out.push_back("SKIP: AKSEQ_N64_DIR is not set (no N64 fixtures to open)");
     return out;

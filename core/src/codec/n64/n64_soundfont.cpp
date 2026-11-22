@@ -9,6 +9,7 @@
 
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -48,11 +49,14 @@ constexpr std::uint64_t align16(std::uint64_t value) noexcept {
 
 [[nodiscard]] constexpr std::int32_t beS32(std::span<const std::uint8_t> bytes,
                                            std::uint64_t offset) noexcept {
-  return std::bit_cast<std::int32_t>(beU32(bytes, offset));
+  return static_cast<std::int32_t>(beU32(bytes, offset));
 }
 
-[[nodiscard]] constexpr float beF32(std::span<const std::uint8_t> bytes, std::uint64_t offset) noexcept {
-  return std::bit_cast<float>(beU32(bytes, offset));
+[[nodiscard]] float beF32(std::span<const std::uint8_t> bytes, std::uint64_t offset) noexcept {
+  const std::uint32_t raw = beU32(bytes, offset);
+  float value = 0.0f;
+  std::memcpy(&value, &raw, sizeof(value));
+  return value;
 }
 
 [[nodiscard]] std::string hexValue(std::uint64_t value) {

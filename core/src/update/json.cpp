@@ -3,11 +3,11 @@
 #include "akseq/update/json.h"
 #include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
-#include <charconv>
+#include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
-#include <system_error>
 
 namespace akseq::update {
 namespace {
@@ -259,11 +259,13 @@ struct Parser {
       if (atEnd() || peek() < '0' || peek() > '9') return fail("exponent without digits");
       while (!atEnd() && peek() >= '0' && peek() <= '9') ++pos;
     }
-    double value = 0.0;
-    const char* first = text.data() + begin;
-    const char* last = text.data() + pos;
-    const auto result = std::from_chars(first, last, value);
-    if (result.ec != std::errc() || result.ptr != last) return fail("malformed number");
+    const std::string numberText(text.substr(begin, pos - begin));
+    errno = 0;
+    char* endPtr = nullptr;
+    const double value = std::strtod(numberText.c_str(), &endPtr);
+    if (errno == ERANGE || endPtr != numberText.c_str() + numberText.size()) {
+      return fail("malformed number");
+    }
     out->type = JsonValue::Type::Number;
     out->number = value;
     return true;

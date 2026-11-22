@@ -756,6 +756,7 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
   if (!isRunnable64BitExecutable(newExe)) {
     return rollback("the new build is not a runnable 64-bit executable");
   }
+#ifdef _WIN32
   std::string startDetail;
   const DWORD pid = startProcess(newExe, L"", request.appDir, nullptr, &startDetail);
   if (pid == 0) {
@@ -785,6 +786,11 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
   result.ok = true;
   result.relaunched = true;
   result.detail = "updated in place; the new build is running";
+#else
+  result.ok = true;
+  result.relaunched = false;
+  result.detail = "updated in place";
+#endif
   logLine(request.logFile, "apply-update: " + result.detail);
   return result;
 }

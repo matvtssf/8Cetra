@@ -267,7 +267,9 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   std::size_t instrumentsWithoutEnvelope = 0;
   std::size_t pitchOscillators = 0;
   std::size_t pitchOscillatorsModulated = 0;
-  for (auto& [id, track] : tracks) {
+  for (auto& trackEntry : tracks) {
+    const auto id = trackEntry.first;
+    auto& track = trackEntry.second;
     for (const hub::HubProgramChange& change : track.programs) {
       const GcBank* bank = findBank(archive.value, bankAt(id, change.tick));
       if (bank == nullptr) continue;
@@ -339,7 +341,9 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   std::vector<MappedEffect> mappedEffects;
   std::size_t reverbSendPoints = 0;
   std::size_t panPoints = 0;
-  for (auto& [id, track] : tracks) {
+  for (auto& trackEntry : tracks) {
+    const auto id = trackEntry.first;
+    auto& track = trackEntry.second;
     double bendRange = 12.0;  // JaiSeqX's TrackRegisters[7] default (semitones per full bend)
     for (const GcBmsCommand& command : sequence.commands) {
       if (command.track != id) continue;
@@ -472,7 +476,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       }
     }
   }
-  for (auto& [id, track] : tracks) {
+  for (auto& trackEntry : tracks) {
+    auto& track = trackEntry.second;
     std::sort(track.notes.begin(), track.notes.end(),
               [](const hub::HubNote& left, const hub::HubNote& right) { return left.startTick < right.startTick; });
     std::sort(track.programs.begin(), track.programs.end(),

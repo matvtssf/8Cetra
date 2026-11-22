@@ -188,11 +188,15 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber,
     // reference is 506/776/646 notes: if these match, the defect is in the landing; if not, it is here.
     // `_dupenv_s` rather than `std::getenv`: the CRT deprecates the latter (C4996), and this tree holds
     // a zero-WARNING bar, not merely a zero-error one.
+#ifdef _WIN32
     char* traceValue = nullptr;
     std::size_t traceSize = 0;
     _dupenv_s(&traceValue, &traceSize, "AKSEQ_NES_TRACE");
     const bool traceDecode = traceValue != nullptr;
     std::free(traceValue);
+#else
+    const bool traceDecode = std::getenv("AKSEQ_NES_TRACE") != nullptr;
+#endif
     if (traceDecode) {
       std::fprintf(stderr, "ff2 decode: song %d ->", static_cast<int>(songNumber));
       for (const auto& track : ff2->tracks) {

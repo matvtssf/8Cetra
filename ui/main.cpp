@@ -1628,6 +1628,7 @@ int main(int argc, char** argv) {
     } else {
       // `_dupenv_s` rather than `getenv`: the CRT deprecates the latter (C4996) and this tree holds a
       // zero-warning bar, not merely a zero-error one.
+#ifdef _WIN32
       char* envValue = nullptr;
       std::size_t envSize = 0;
       if (_dupenv_s(&envValue, &envSize, "AKSEQ_MCP_PORT") == 0 && envValue != nullptr) {
@@ -1641,6 +1642,15 @@ int main(int argc, char** argv) {
           }
         }
       }
+#else
+      if (const char* envValue = std::getenv("AKSEQ_MCP_PORT"); envValue != nullptr && envValue[0] != '\0') {
+        mcpPort = std::atoi(envValue);
+        if (mcpPort < 0 || mcpPort > 65535) {
+          std::fprintf(stderr, "AKSEQ_MCP_PORT: expected a port number 0..65535\n");
+          return 1;
+        }
+      }
+#endif
     }
     if (mcpPort > 0) {
       // THE WINDOW OWNS THE SEAM. It has already applied the stored switch in its constructor; this

@@ -75,7 +75,11 @@ struct Writer {
   void i32(std::int32_t value) { u32(static_cast<std::uint32_t>(value)); }
   void i64(std::int64_t value) { u64(static_cast<std::uint64_t>(value)); }
   void i16(std::int16_t value) { u16(static_cast<std::uint16_t>(value)); }
-  void f64(double value) { u64(std::bit_cast<std::uint64_t>(value)); }
+  void f64(double value) {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    u64(bits);
+  }
   void b(bool value) { u8(value ? 1 : 0); }
   void raw(const std::uint8_t* data, std::size_t size) {
     if (size != 0) bytes.insert(bytes.end(), data, data + size);
@@ -129,7 +133,12 @@ struct Reader {
   std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
   std::int64_t i64() { return static_cast<std::int64_t>(u64()); }
   std::int16_t i16() { return static_cast<std::int16_t>(u16()); }
-  double f64() { return std::bit_cast<double>(u64()); }
+  double f64() {
+    const std::uint64_t bits = u64();
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  }
   bool b() { return u8() != 0; }
   std::vector<std::uint8_t> blob() {
     const std::uint32_t size = u32();

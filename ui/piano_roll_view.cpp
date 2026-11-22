@@ -214,12 +214,16 @@ static QPixmap assignedCursorPixmap(const Theme& theme, const char* id, const QC
   if (plain.isNull()) return {};
   QImage glyph = plain.toImage();
   if (flipX || flipY) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     // Qt 6.12's spelling: `QImage::mirrored` is deprecated (C4996 + /WX) in favour of `flipped`. The flags
     // mean the same thing — Horizontal mirrors about the vertical axis, Vertical about the horizontal one.
     Qt::Orientations flip;
     if (flipX) flip |= Qt::Horizontal;
     if (flipY) flip |= Qt::Vertical;
     glyph = glyph.flipped(flip);
+#else
+    glyph = glyph.mirrored(flipX, flipY);
+#endif
   }
   QImage halo(glyph.size(), QImage::Format_ARGB32_Premultiplied);
   halo.fill(Qt::transparent);

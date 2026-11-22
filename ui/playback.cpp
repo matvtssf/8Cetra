@@ -1986,12 +1986,17 @@ namespace {
 // playback and the song-list preview stay on the PS1 SPU fallback. This exists so the engine can be judged by ear on a
 // real build without shipping it as the default, which is exactly what went wrong on 2026-11-15.
 bool n64EngineForcedByEnvironment() {
+#ifdef _WIN32
   char* buffer = nullptr;
   std::size_t size = 0;
   const bool present = _dupenv_s(&buffer, &size, "AKSEQ_N64_ENGINE") == 0 && buffer != nullptr;
   const bool forced = present && buffer[0] != '\0' && buffer[0] != '0';
   std::free(buffer);
   return forced;
+#else
+  const char* buffer = std::getenv("AKSEQ_N64_ENGINE");
+  return buffer != nullptr && buffer[0] != '\0' && buffer[0] != '0';
+#endif
 }
 }  // namespace
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,

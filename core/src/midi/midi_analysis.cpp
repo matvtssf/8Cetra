@@ -209,7 +209,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
           if (state.sustainPedal) {
             match->sustained = true;
           } else {
-            state.spans.emplace_back(match->startTick, event.tick);
+            state.spans.push_back(MidiNoteSpan{match->startTick, event.tick});
             state.sounding.erase(match);
           }
         }
@@ -259,7 +259,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
               // Pedal released: every note it was holding ends now.
               for (auto it = state.sounding.begin(); it != state.sounding.end();) {
                 if (it->sustained) {
-                  state.spans.emplace_back(it->startTick, event.tick);
+                  state.spans.push_back(MidiNoteSpan{it->startTick, event.tick});
                   it = state.sounding.erase(it);
                 } else {
                   ++it;
@@ -303,7 +303,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
   // Notes the file never closed still have a span up to the last event: the detector should see them.
   for (ChannelState& state : channels) {
     for (const ChannelState::SoundingNote& note : state.sounding) {
-      state.spans.emplace_back(note.startTick, lastTick);
+      state.spans.push_back(MidiNoteSpan{note.startTick, lastTick});
     }
     std::sort(state.spans.begin(), state.spans.end(),
               [](const MidiNoteSpan& a, const MidiNoteSpan& b) { return a.startTick < b.startTick; });
