@@ -283,9 +283,67 @@ int main() {
     check(schedule.tracks[0].notes[2].program == 7 &&
               schedule.tracks[0].notes[2].instrumentId == "ff7:art:7",
           "schedule: a program change at the note's own tick already applies");
-    check(schedule.tracks[1].notes[0].percussion && schedule.tracks[1].notes[0].program == -1 &&
-              schedule.tracks[1].notes[0].instrumentId.empty(),
-          "schedule: a percussion track is flagged and an unassigned note invents no program or id");
+    // THE TRACK FLAG IS A DISPLAY HINT; THE NOTE FLAG FOLLOWS ITS INSTRUMENT (e7c55f7d, 2026-11-21: JAS
+    // reads the program in force at the note). The old check demanded the note flag from the track's
+    // voiceKind, which that change deliberately dropped - the stale expectation, not the code, was wrong:
+    // a note with no instrument has no program and cannot be known to be a drum. Re-asserting the track
+    // hint AND the note's false flag keeps the check non-vacuous against a regression to per-track flags.
+    check(schedule.tracks[1].percussion && !schedule.tracks[1].notes[0].percussion &&
+              schedule.tracks[1].notes[0].program == -1 && schedule.tracks[1].notes[0].instrumentId.empty(),
+          "schedule: a percussion track is flagged as a hint, an unassigned note invents no program or id, "
+          "and its own percussion flag stays false without an instrument");
+    // SAME-TICK CHANGES ARE PER-NOTE, IN ORDER (2026-11-21, the FFX WD piano). A family may put one
+    // ProgramChange immediately before EACH note at a tick - FFX's stereo pair is two notes of one key at
+    // one tick, each with its own region's program, and 102 In Zanarkand's chord at tick 156 is ten of
+    // them. Resolving the whole tick to the LAST change made both halves of every pair play the right
+    // sample (the user's "not the L samples") and gave a high note a low region's unity ("the high notes
+    // are playing at the wrong octave"). The two notes below are that shape in miniature.
+    {
+      HubScore pairSource;
+      pairSource.provenance.sourceDriver = "ffx";
+      pairSource.timing.ticksPerQuarter = 48;
+      pairSource.timing.lengthTicks = 96;
+      pairSource.timing.tempoMap = {{0, 120.0}};
+      HubTrack pairTrack;
+      pairTrack.id = 0;
+      pairTrack.endTick = 96;
+      pairTrack.programs = {{0, 18, "psx:art:18"}, {0, 19, "psx:art:19"}};
+      pairTrack.notes = {{0, 48, 88.0, 1.0}, {0, 48, 88.0, 1.0}};
+      pairSource.tracks.push_back(pairTrack);
+      const akseq::play::HubSchedule pairPlan = akseq::play::scheduleFromHub(pairSource);
+      const bool pairOk = pairPlan.tracks.size() == 1 && pairPlan.tracks[0].notes.size() == 2 &&
+                          pairPlan.tracks[0].notes[0].instrumentId == "psx:art:18" &&
+                          pairPlan.tracks[0].notes[0].program == 18 &&
+                          pairPlan.tracks[0].notes[1].instrumentId == "psx:art:19" &&
+                          pairPlan.tracks[0].notes[1].program == 19;
+      check(pairOk, std::string("schedule: two notes at one tick take their own two changes in order "
+                               "(got ") +
+                        (pairPlan.tracks.empty() || pairPlan.tracks[0].notes.size() < 2
+                             ? std::string("fewer than two notes")
+                             : pairPlan.tracks[0].notes[0].instrumentId + " and " +
+                                   pairPlan.tracks[0].notes[1].instrumentId) +
+                        ")");
+      // ONE change at a tick still governs every note of that tick (the ordinary chord): the pairing must
+      // not invent per-note programs where the source wrote none.
+      HubScore chordSource = pairSource;
+      chordSource.tracks[0].programs = {{0, 5, "ff7:art:5"}};
+      chordSource.tracks[0].notes = {{0, 48, 60.0, 1.0}, {0, 48, 64.0, 1.0}, {0, 48, 67.0, 1.0}};
+      const akseq::play::HubSchedule chordPlan = akseq::play::scheduleFromHub(chordSource);
+      bool chordOk = chordPlan.tracks.size() == 1 && chordPlan.tracks[0].notes.size() == 3;
+      for (const akseq::play::ScheduleNote& n : chordPlan.tracks.empty()
+                                                     ? std::vector<akseq::play::ScheduleNote>{}
+                                                     : chordPlan.tracks[0].notes) {
+        chordOk = chordOk && n.instrumentId == "ff7:art:5" && n.program == 5;
+      }
+      check(chordOk, "schedule: one change at a tick still governs every note of that tick");
+      // A note AFTER the tick inherits the LAST change at it, not the first.
+      HubScore carrySource = pairSource;
+      carrySource.tracks[0].notes = {{0, 48, 88.0, 1.0}, {0, 48, 88.0, 1.0}, {24, 48, 88.0, 1.0}};
+      const akseq::play::HubSchedule carryPlan = akseq::play::scheduleFromHub(carrySource);
+      check(carryPlan.tracks.size() == 1 && carryPlan.tracks[0].notes.size() == 3 &&
+                carryPlan.tracks[0].notes[2].instrumentId == "psx:art:19",
+            "schedule: a later note inherits the last change of a multi-change tick");
+    }
     check(schedule.tracks[0].controls.size() == 1 && schedule.tracks[0].vibratos.size() == 1,
           "schedule: the level controls and typed effect lanes travel in hub units");
     std::string reportText;

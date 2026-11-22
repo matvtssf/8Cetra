@@ -52,6 +52,9 @@
 
 #include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/hub/document.h"
+#include "akseq/hub/hub_score.h"
+#include "akseq/play/hub_schedule.h"
 #include "akseq/play/player.h"
 #include "akseq/psf/psf_file.h"
 
@@ -1295,6 +1298,119 @@ void pitchBendSuite(const fs::path& dir) {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// [10b] THE PLAYBACK PLAN KEEPS EACH NOTE'S OWN REGION (2026-11-21, the user's "not playing the right
+//       samples and not the L samples" + "the high notes are playing at the wrong octave" on 102 In
+//       Zanarkand).
+//
+//       The FFX import is right: every source note-on writes its own 0xA1 immediately before its note,
+//       and a stereo pair is two notes of ONE key at one tick, each with its own region's program (the
+//       [10] suite pins that model). What sounds is the NATIVE SPU2 ENGINE's plan, built by
+//       projectDocument -> scheduleFromHub (play/session_build.cpp). That resolution used to advance past
+//       every change with tick <= the note's tick before building the FIRST note of that tick, so every
+//       note at a chord tick took the LAST change: both halves of a pair played the right-half sample,
+//       and a high note took whatever low region happened to be last - heard as the wrong sample AND,
+//       because that region's unity key is up to an octave away, the wrong octave.
+//
+//       The falsifier is the BANK's own key map: a note may only sound an articulation whose region
+//       covers the note's key. Pre-fix, In Zanarkand's 10-note chord at tick 156 resolves all ten notes
+//       to one region (key 91 makes the violation obvious); post-fix every note keeps its own row, and
+//       a two-note pair resolves to two different rows.
+// ---------------------------------------------------------------------------------------------------
+void scheduleAssignmentSuite(const fs::path& dir) {
+  std::printf("-- [10b] 102 In Zanarkand: the plan gives every note its own region\n");
+  const auto parsed = parseFile(dir / "102 In Zanarkand.minipsf2");
+  check(parsed.ok(), "102 In Zanarkand.minipsf2 parses for the plan suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "102 In Zanarkand holds a BGM and a WD");
+    return;
+  }
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(bgm, wd, options);
+  check(imported.ok(), "102 In Zanarkand imports for the plan suite");
+  if (!imported.ok()) return;
+  const PsxImport& song = imported.value;
+
+  hub::DocumentProjectionOptions projectionOptions;
+  projectionOptions.sourceDriver = "ffx";
+  projectionOptions.nativeAnchor = true;
+  const hub::DocumentProjectionResult projection =
+      hub::projectDocument(song.sequence, &song.bank, projectionOptions);
+  check(projection.projected, "the FFX model projects to a hub score (" + projection.reason + ")");
+  if (!projection.projected) return;
+  const play::HubSchedule plan = play::scheduleFromHub(projection.score);
+  std::string validationError;
+  check(play::validateHubSchedule(plan, &validationError),
+        "the FFX plan passes validateHubSchedule (" + validationError + ")");
+
+  const auto articulationOf = [](const std::string& id) -> int {
+    const std::string prefix = "psx:art:";
+    if (id.rfind(prefix, 0) != 0) return -1;
+    int value = 0;
+    for (std::size_t i = prefix.size(); i < id.size(); ++i) {
+      if (id[i] < '0' || id[i] > '9') return -1;
+      value = value * 10 + (id[i] - '0');
+    }
+    return value;
+  };
+  // The bank's own key map: articulation -> (keyLow, keyHigh). The FFX bank declares ONE instrument whose
+  // regions are the WD chain, so this is the ground truth the plan must sound within.
+  std::vector<std::pair<int, int>> keyRange(song.bank.articulations.size(), {-1, -1});
+  for (const config::BankInstrumentLayout& layout : song.bank.instrumentLayout) {
+    for (const config::BankRegionLayout& region : layout.regions) {
+      if (region.articulation >= 0 && static_cast<std::size_t>(region.articulation) < keyRange.size()) {
+        keyRange[static_cast<std::size_t>(region.articulation)] = {region.keyLow, region.keyHigh};
+      }
+    }
+  }
+
+  std::size_t notes = 0;
+  std::size_t notesWithInstrument = 0;
+  std::size_t notesOutsideTheirRegion = 0;
+  std::size_t pairTicks = 0;
+  std::size_t pairTicksNotTwoRows = 0;
+  int worstKey = -1;
+  int worstArt = -1;
+  for (const play::ScheduleTrack& track : plan.tracks) {
+    for (std::size_t i = 0; i < track.notes.size(); ++i) {
+      const play::ScheduleNote& note = track.notes[i];
+      ++notes;
+      const int art = articulationOf(note.instrumentId);
+      if (art < 0 || static_cast<std::size_t>(art) >= keyRange.size()) continue;
+      ++notesWithInstrument;
+      const int key = static_cast<int>(std::lround(note.pitch));
+      const auto [low, high] = keyRange[static_cast<std::size_t>(art)];
+      if (low >= 0 && (key < low || key > high)) {
+        ++notesOutsideTheirRegion;
+        worstKey = key;
+        worstArt = art;
+      }
+      // A stereo pair: two notes of the SAME key at one tick must be two different rows.
+      if (i + 1 < track.notes.size() && track.notes[i + 1].startTick == note.startTick &&
+          std::lround(track.notes[i + 1].pitch) == key) {
+        ++pairTicks;
+        if (track.notes[i + 1].instrumentId == note.instrumentId) ++pairTicksNotTwoRows;
+        ++i;  // count the pair once
+      }
+    }
+  }
+  std::printf("  plan: %zu note(s), %zu with a region, %zu pair tick(s), %zu outside their region\n",
+              notes, notesWithInstrument, pairTicks, notesOutsideTheirRegion);
+  check(notes > 0 && notesWithInstrument == notes,
+        "every planned note names an articulation (" + std::to_string(notesWithInstrument) + "/" +
+            std::to_string(notes) + ")");
+  check(notesOutsideTheirRegion == 0,
+        "every planned note sounds a region that covers its key (got " +
+            std::to_string(notesOutsideTheirRegion) + " outside; e.g. key " +
+            std::to_string(worstKey) + " on art " + std::to_string(worstArt) + ")");
+  check(pairTicks > 0 && pairTicksNotTwoRows == 0,
+        "every stereo-pair tick resolves to TWO rows, not the last change twice (" +
+            std::to_string(pairTicksNotTwoRows) + " of " + std::to_string(pairTicks) + " repeated)");
+}
+
+// ---------------------------------------------------------------------------------------------------
 // [12b] ONE INSTRUMENT, NOT TWENTY: the user's "fix the way these instruments are parsed ... it should
 //      be one piano instrument with all samples assigned to it (and if it's a stereo pair, the samples
 //      should be listed in rows hard panned left and right)".
@@ -1449,6 +1565,7 @@ int main() {
   velocitySuite(dir);
   reverbRouteSuite(dir);
   stereoPairSuite(dir);
+  scheduleAssignmentSuite(dir);
   pitchBendSuite(dir);
   instrumentGroupingSuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);

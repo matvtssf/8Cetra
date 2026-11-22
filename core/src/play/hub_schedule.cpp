@@ -69,40 +69,73 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
 
     const std::vector<hub::HubProgramChange> programs = sortedPrograms(source.programs);
     std::size_t nextProgram = 0;
-    int currentProgram = -1;
-    std::string currentInstrument;
-    for (const hub::HubNote& note : source.notes) {
-      // The assignment in force at the note: every change at or before its tick, latest wins. A change at the
-      // SAME tick as the note already applies (the import convention: a ProgramChange lands before its note).
-      while (nextProgram < programs.size() && programs[nextProgram].tick <= note.startTick) {
-        currentProgram = programs[nextProgram].program;
-        currentInstrument = programs[nextProgram].instrumentId;
+    hub::HubProgramChange carried;  // the assignment in force before the tick being walked
+    carried.program = -1;
+    // SAME-TICK CHANGES ARE PER-NOTE, IN ORDER (2026-11-21, the FFX piano).
+    //
+    // A family may put a change immediately before EACH note at one tick: FFX's WD writes one 0xA1 per
+    // note, and a stereo pair is two notes of the SAME key at the same tick, each followed by its own
+    // region's program (102 In Zanarkand's chord at tick 156 is ten notes with ten changes). Resolving
+    // every note at the tick to the LAST change - the old loop advanced past all of them before it built
+    // the first note - made both halves of every pair sound the right-half sample (the user's "not the L
+    // samples"), and gave a high note a low region's unity, which is heard as the wrong octave ("the high
+    // notes are playing at the wrong octave"). The note order and the change order are both the source's
+    // event order, so pairing them k-th to k-th reconstructs "a change lands before its note"; a tick with
+    // fewer changes than notes keeps the last change for the remaining notes, which is the old behaviour
+    // for the common one-change chord.
+    for (std::size_t noteIndex = 0; noteIndex < source.notes.size();) {
+      const std::int32_t tick = source.notes[noteIndex].startTick;
+      std::size_t tickEnd = noteIndex;
+      while (tickEnd < source.notes.size() && source.notes[tickEnd].startTick == tick) ++tickEnd;
+      // Every change strictly before this tick is simply in force.
+      while (nextProgram < programs.size() && programs[nextProgram].tick < tick) {
+        carried = programs[nextProgram];
         ++nextProgram;
       }
-      ScheduleNote out;
-      out.track = track.id;
-      out.startTick = note.startTick;
-      out.durationTicks = note.durationTicks;
-      out.pitch = note.pitch;
-      out.velocity = note.velocity;
-      out.program = currentProgram;
-      out.instrumentId = currentInstrument;
-      // PERCUSSION IS A PROPERTY OF THE NOTE'S INSTRUMENT, NOT OF ITS TRACK (2026-11-21). JAS decides between the
-      // melodic and percussion note-on by the program in force at that note (0xE4..0xEF is the drum table, docs/194
-      // §194.25's Play_1shot_Perc), and a JAI track can change program mid-cue. Carrying one flag per track made
-      // every note of a mixed track take the other branch: drum notes transposed by their key instead of sounding
-      // at their kit's tuning, and melodic notes on a drum-flagged track losing their transpose - the user's "drum
-      // kit sample pitches seem off". The track-level flag stays only as the display hint it always was.
-      out.percussion = kindOfInstrument(currentInstrument) == hub::HubInstrument::Kind::Drum;
-      track.notes.push_back(std::move(out));
-      ++totalNotes;
-      if (!currentInstrument.empty()) {
-        ++notesWithInstrument;
-      } else if (currentProgram >= 0) {
-        ++notesWithProgramOnly;
-      } else {
-        ++notesWithoutProgram;
+      const std::size_t atTickBegin = nextProgram;
+      std::size_t atTickEnd = atTickBegin;
+      while (atTickEnd < programs.size() && programs[atTickEnd].tick == tick) ++atTickEnd;
+      const std::size_t atTick = atTickEnd - atTickBegin;
+      for (std::size_t i = noteIndex; i < tickEnd; ++i) {
+        const hub::HubNote& note = source.notes[i];
+        // k-th note <-> k-th change at this tick; past the changes, the last one governs (as it always did).
+        const hub::HubProgramChange* assigned = nullptr;
+        if (atTick > 0) {
+          assigned = &programs[atTickBegin + std::min(i - noteIndex, atTick - 1)];
+        } else if (carried.program >= 0 || !carried.instrumentId.empty()) {
+          assigned = &carried;
+        }
+        const int currentProgram = assigned != nullptr ? assigned->program : -1;
+        const std::string currentInstrument = assigned != nullptr ? assigned->instrumentId : std::string();
+        ScheduleNote out;
+        out.track = track.id;
+        out.startTick = note.startTick;
+        out.durationTicks = note.durationTicks;
+        out.pitch = note.pitch;
+        out.velocity = note.velocity;
+        out.program = currentProgram;
+        out.instrumentId = currentInstrument;
+        // PERCUSSION IS A PROPERTY OF THE NOTE'S INSTRUMENT, NOT OF ITS TRACK (2026-11-21). JAS decides between the
+        // melodic and percussion note-on by the program in force at that note (0xE4..0xEF is the drum table, docs/194
+        // §194.25's Play_1shot_Perc), and a JAI track can change program mid-cue. Carrying one flag per track made
+        // every note of a mixed track take the other branch: drum notes transposed by their key instead of sounding
+        // at their kit's tuning, and melodic notes on a drum-flagged track losing their transpose - the user's "drum
+        // kit sample pitches seem off". The track-level flag stays only as the display hint it always was.
+        out.percussion = kindOfInstrument(currentInstrument) == hub::HubInstrument::Kind::Drum;
+        track.notes.push_back(std::move(out));
+        ++totalNotes;
+        if (!currentInstrument.empty()) {
+          ++notesWithInstrument;
+        } else if (currentProgram >= 0) {
+          ++notesWithProgramOnly;
+        } else {
+          ++notesWithoutProgram;
+        }
       }
+      // What a note after this tick inherits is the LAST change at this tick.
+      if (atTick > 0) carried = programs[atTickEnd - 1];
+      nextProgram = atTickEnd;
+      noteIndex = tickEnd;
     }
     schedule.tracks.push_back(std::move(track));
   }
