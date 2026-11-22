@@ -11,6 +11,7 @@
 #include <vector>
 #include <cstdint>
 
+class QLabel;
 class QScrollBar;
 class QToolButton;
 
@@ -74,7 +75,7 @@ class TrackerView : public QWidget {
   const akseq::config::MusicSystemDriver* driver_ = nullptr;
   QStringList programLabels_;
 
-  class QLabel* title_ = nullptr;
+  QLabel* title_ = nullptr;
   QWidget* headerBar_ = nullptr;
   QToolButton* expandChordsBtn_ = nullptr;
   TrackerGrid* grid_ = nullptr;

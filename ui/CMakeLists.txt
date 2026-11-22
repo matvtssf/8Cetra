@@ -136,6 +136,12 @@ endif()
 # deploy below.
 set_target_properties(akseq-qt PROPERTIES
   VS_DEBUGGER_ENVIRONMENT "PATH=${Qt6_DIR}/../../../bin;$ENV{PATH}")
+if(APPLE)
+  set_target_properties(akseq-qt PROPERTIES
+    OUTPUT_NAME "8Cetra"
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_BUNDLE_NAME "8Cetra")
+endif()
 
 # THE QT RUNTIME BESIDE THE EXE. See the long note above `akseq_deploy_qt_runtime` in the root CMakeLists:
 # without this the build-tree exe -- which is the one docs/47's MCP command line names -- only starts from a

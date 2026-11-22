@@ -484,7 +484,7 @@ endif()  # BUILD_TESTING (audit 04 B-09): gates belong to the test suite.
 # install tree that starts only on a developer machine is not a distribution.
 # ---------------------------------------------------------------------------
 if(TARGET akseq-qt)
-  install(TARGETS akseq-qt RUNTIME DESTINATION .)
+  install(TARGETS akseq-qt RUNTIME DESTINATION . BUNDLE DESTINATION .)
 endif()
 install(TARGETS akseq_core ARCHIVE DESTINATION lib)
 install(DIRECTORY core/include/akseq DESTINATION include)

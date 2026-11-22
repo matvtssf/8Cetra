@@ -29,6 +29,8 @@
 #include <vector>
 #include <set>
 
+class QLabel;
+
 namespace akseq::ui {
 
 class CakewalkZoomWidget;
@@ -52,7 +54,7 @@ class ToolPopupWidget : public QWidget {
   ToolCallback onSelect_;
   PianoRollTool currentTool_ = PianoRollTool::Pencil;
   Theme theme_;
-  class QLabel* descLabel_ = nullptr;
+  QLabel* descLabel_ = nullptr;
 };
 
 class PianoRollView : public QAbstractScrollArea {

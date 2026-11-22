@@ -15,6 +15,7 @@
 // implemented in this build" rather than an empty success. That is deliberate: a tool listed and silently
 // doing nothing is the failure mode this whole document is written against.
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -27,6 +28,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 #include "akseq_mcp.h"
 
@@ -37,6 +47,7 @@
 #include <QObject>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -46,7 +57,9 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace akseq::mcp {
 namespace {
@@ -87,9 +100,14 @@ std::string g_lastError() {
   std::lock_guard<std::mutex> lock(g_errorMutex);
   return g_errorText;
 }
+std::uint64_t steadyMillis() {
+  using namespace std::chrono;
+  return static_cast<std::uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 std::uint64_t g_uptimeSeconds() {
   if (!g_running.load()) return 0;
-  const std::uint64_t now = GetTickCount64();
+  const std::uint64_t now = steadyMillis();
   return now > g_startTick ? (now - g_startTick) / 1000ULL : 0;
 }
 
@@ -1837,11 +1855,28 @@ std::string handleRpcDocument(const std::string& body) {
 // in a loop too, and a second concurrent client simply waits — which is the right trade for a debug seam:
 // no per-connection state to leak, no pool, and the deadline still bounds a wedged reader to 5 s.
 
-SOCKET g_listenSocket = INVALID_SOCKET;
+#ifdef _WIN32
+using SocketHandle = SOCKET;
+constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+using SockLen = int;
+void closeSocket(SocketHandle s) { closesocket(s); }
+int lastSocketError() { return WSAGetLastError(); }
+#else
+using SocketHandle = int;
+constexpr SocketHandle kInvalidSocket = -1;
+using SockLen = socklen_t;
+void closeSocket(SocketHandle s) {
+  ::shutdown(s, SHUT_RDWR);
+  ::close(s);
+}
+int lastSocketError() { return errno; }
+#endif
+
+SocketHandle g_listenSocket = kInvalidSocket;
 std::thread g_serverThread;
 std::atomic<bool> g_threadAlive{false};
 
-void httpSend(SOCKET s, int code, const char* status, const std::string& body,
+void httpSend(SocketHandle s, int code, const char* status, const std::string& body,
               const char* contentType) {
   char header[512];
   int n = std::snprintf(header, sizeof(header),
@@ -1855,7 +1890,7 @@ void httpSend(SOCKET s, int code, const char* status, const std::string& body,
   send(s, header, n, 0);
   std::size_t sent = 0;
   while (sent < body.size()) {
-    const int k = send(s, body.data() + sent, static_cast<int>(body.size() - sent), 0);
+    const int k = static_cast<int>(send(s, body.data() + sent, static_cast<int>(body.size() - sent), 0));
     if (k <= 0) break;
     sent += static_cast<std::size_t>(k);
   }
@@ -1863,14 +1898,14 @@ void httpSend(SOCKET s, int code, const char* status, const std::string& body,
 
 // Read one request, bounded. Returns false on timeout, oversize, or a closed socket — the repo's "never
 // spin without a global deadline" rule, applied to serving as well as to probing.
-bool httpReadRequest(SOCKET s, std::string& method, std::string& target, std::string& body) {
+bool httpReadRequest(SocketHandle s, std::string& method, std::string& target, std::string& body) {
   std::string raw;
   char buf[4096];
   std::size_t headerEnd = std::string::npos;
-  const DWORD deadline = GetTickCount() + kJobTimeoutMs;
+  const std::uint64_t deadline = steadyMillis() + kJobTimeoutMs;
   while (headerEnd == std::string::npos) {
-    if (GetTickCount() > deadline) return false;
-    const int n = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+    if (steadyMillis() > deadline) return false;
+    const int n = static_cast<int>(recv(s, buf, static_cast<int>(sizeof(buf)), 0));
     if (n <= 0) return false;
     raw.append(buf, static_cast<std::size_t>(n));
     if (raw.size() > 65536) return false;
@@ -1900,8 +1935,8 @@ bool httpReadRequest(SOCKET s, std::string& method, std::string& target, std::st
   if (contentLength > 262144) return false;
   body = already;
   while (body.size() < contentLength) {
-    if (GetTickCount() > deadline) return false;
-    const int n = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+    if (steadyMillis() > deadline) return false;
+    const int n = static_cast<int>(recv(s, buf, static_cast<int>(sizeof(buf)), 0));
     if (n <= 0) return false;
     body.append(buf, static_cast<std::size_t>(n));
     if (body.size() > 262144) return false;
@@ -1913,21 +1948,29 @@ bool httpReadRequest(SOCKET s, std::string& method, std::string& target, std::st
 void serverThreadMain() {
   for (;;) {
     sockaddr_in peer{};
-    int peerLen = sizeof(peer);
-    const SOCKET client =
+    SockLen peerLen = sizeof(peer);
+    const SocketHandle client =
         accept(g_listenSocket, reinterpret_cast<sockaddr*>(&peer), &peerLen);
-    if (client == INVALID_SOCKET) break;  // the listener was closed: stop
+    if (client == kInvalidSocket) break;  // the listener was closed: stop
     // LOOPBACK ONLY. A peer that is not 127.0.0.1 is closed without being served, so the seam cannot be
     // reached from another machine even if the port is guessed.
     if (peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
-      closesocket(client);
+      closeSocket(client);
       continue;
     }
     g_clientsActive.fetch_add(1);
     g_clientsTotal.fetch_add(1);
+#ifdef _WIN32
     DWORD timeout = kJobTimeoutMs;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+    timeval timeout{};
+    timeout.tv_sec = kJobTimeoutMs / 1000;
+    timeout.tv_usec = (kJobTimeoutMs % 1000) * 1000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
 
     std::string method;
     std::string target;
@@ -1948,7 +1991,7 @@ void serverThreadMain() {
         httpSend(client, 405, "Method Not Allowed", "{\"error\":\"use POST /mcp\"}", "application/json");
       }
     }
-    closesocket(client);
+    closeSocket(client);
     g_clientsActive.fetch_sub(1);
   }
   g_threadAlive.store(false);
@@ -1978,6 +2021,7 @@ bool start(int port, DebugSeam* seam) {
   }
   g_seam = seam;
 
+#ifdef _WIN32
   WSADATA wsa;
   if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
     std::printf("[akseq-mcp] WSAStartup failed\n");
@@ -1985,6 +2029,7 @@ bool start(int port, DebugSeam* seam) {
     g_setError("WSAStartup failed");
     return false;
   }
+#endif
 
   // THE DISPATCHER IS CREATED HERE, ON THE GUI THREAD — which is what makes every tool call run on the
   // thread that owns the widgets and the Player. `main()` calls this after the window exists and before
@@ -1992,47 +2037,53 @@ bool start(int port, DebugSeam* seam) {
   g_dispatcher = new Dispatcher(&runJob);
 
   g_listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (g_listenSocket == INVALID_SOCKET) {
+  if (g_listenSocket == kInvalidSocket) {
     std::printf("[akseq-mcp] socket() failed\n");
     g_setError("socket() failed");
     releaseDispatcher();
+#ifdef _WIN32
     WSACleanup();
+#endif
     return false;
   }
-  BOOL noDelay = TRUE;
+  int noDelay = 1;
   setsockopt(g_listenSocket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
              sizeof(noDelay));
   // SO_REUSEADDR so a restart during development does not need a minute of TIME_WAIT.
-  BOOL reuse = TRUE;
+  int reuse = 1;
   setsockopt(g_listenSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
              sizeof(reuse));
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 ONLY
-  addr.sin_port = htons(static_cast<u_short>(port));
+  addr.sin_port = htons(static_cast<std::uint16_t>(port));
   if (bind(g_listenSocket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    std::printf("[akseq-mcp] bind 127.0.0.1:%d failed (%d) - port in use?\n", port, WSAGetLastError());
+    std::printf("[akseq-mcp] bind 127.0.0.1:%d failed (%d) - port in use?\n", port, lastSocketError());
     std::fflush(stdout);
     g_setError("bind failed - port in use");
-    closesocket(g_listenSocket);
-    g_listenSocket = INVALID_SOCKET;
+    closeSocket(g_listenSocket);
+    g_listenSocket = kInvalidSocket;
     releaseDispatcher();
+#ifdef _WIN32
     WSACleanup();
+#endif
     return false;
   }
   if (listen(g_listenSocket, 4) != 0) {
-    std::printf("[akseq-mcp] listen failed (%d)\n", WSAGetLastError());
+    std::printf("[akseq-mcp] listen failed (%d)\n", lastSocketError());
     g_setError("listen failed");
-    closesocket(g_listenSocket);
-    g_listenSocket = INVALID_SOCKET;
+    closeSocket(g_listenSocket);
+    g_listenSocket = kInvalidSocket;
     releaseDispatcher();
+#ifdef _WIN32
     WSACleanup();
+#endif
     return false;
   }
 
   g_listenPort = port;
-  g_startTick = GetTickCount64();
+  g_startTick = steadyMillis();
   g_setError("none");
   g_running.store(true);
   g_threadAlive.store(true);
@@ -2045,11 +2096,11 @@ bool start(int port, DebugSeam* seam) {
 }
 
 void stop() {
-  if (!g_threadAlive.load() && g_listenSocket == INVALID_SOCKET) return;
+  if (!g_threadAlive.load() && g_listenSocket == kInvalidSocket) return;
   g_running.store(false);
-  if (g_listenSocket != INVALID_SOCKET) {
-    closesocket(g_listenSocket);  // unblocks accept()
-    g_listenSocket = INVALID_SOCKET;
+  if (g_listenSocket != kInvalidSocket) {
+    closeSocket(g_listenSocket);  // unblocks accept()
+    g_listenSocket = kInvalidSocket;
   }
   if (g_serverThread.joinable()) g_serverThread.join();
   g_threadAlive.store(false);
@@ -2083,7 +2134,9 @@ void stop() {
     std::fflush(stdout);
   }
   g_listenPort = 0;
+#ifdef _WIN32
   WSACleanup();
+#endif
 }
 
 bool running() { return g_running.load() && g_threadAlive.load(); }

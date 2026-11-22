@@ -921,12 +921,9 @@ TargetLibraryChoice ffxLibrary(const TargetLibrarySearch& search) {
     std::span<const std::uint8_t> bgm;
     std::span<const std::uint8_t> wd;
     for (const auto& [name, bytes] : parsed.value.psf2Files) {
-      const std::string lower = [&name] {
-        std::string copy = name;
-        std::transform(copy.begin(), copy.end(), copy.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return copy;
-      }();
+      std::string lower = name;
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
       if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".bgm") == 0) bgm = bytes;
       if (lower.size() >= 3 && lower.compare(lower.size() - 3, 3, ".wd") == 0) wd = bytes;
     }
