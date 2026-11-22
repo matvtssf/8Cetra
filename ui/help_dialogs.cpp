@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTextBrowser>
 #include <QTimer>
@@ -98,6 +99,9 @@ PreferencesDialog::PreferencesDialog(const Theme& theme, const PreferencesState&
 
   auto* tabs = new QTabWidget(this);
   tabs->setObjectName(QStringLiteral("preferencesTabs"));
+  tabs->tabBar()->setExpanding(false);
+  tabs->tabBar()->setElideMode(Qt::ElideNone);
+  tabs->tabBar()->setUsesScrollButtons(false);
 
   auto* hardware = new QWidget(tabs);
   buildHardwareTab(hardware);
@@ -160,6 +164,7 @@ void PreferencesDialog::buildHardwareTab(QWidget* page) {
   layout->setSpacing(10);
 
   auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   form->setContentsMargins(0, 0, 0, 0);
   form->setHorizontalSpacing(16);
   form->setVerticalSpacing(9);
@@ -168,6 +173,10 @@ void PreferencesDialog::buildHardwareTab(QWidget* page) {
   // DRIVER. ASIO appears only when this build carries the SDK; a build without it says so in the row
   // rather than offering a driver it cannot open.
   auto* driverCombo = new QComboBox(page);
+#ifdef Q_OS_MACOS
+  driverCombo->addItem(locText("preferences.driver.coreaudio"),
+                       static_cast<int>(akseq::audio::DriverKind::Wasapi));
+#else
   driverCombo->addItem(locText("preferences.driver.wasapi"),
                        static_cast<int>(akseq::audio::DriverKind::Wasapi));
   if (akseq::audio::asioAvailable()) {
@@ -176,6 +185,7 @@ void PreferencesDialog::buildHardwareTab(QWidget* page) {
   } else {
     driverCombo->addItem(locText("preferences.driver.asio.unavailable"), -1);
   }
+#endif
   driverCombo_ = driverCombo;
   form->addRow(locText("preferences.driver"), driverCombo);
 
@@ -301,6 +311,7 @@ void PreferencesDialog::buildMcpTab(QWidget* page) {
   layout->addWidget(enable);
 
   auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   form->setHorizontalSpacing(16);
   form->setVerticalSpacing(9);
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -375,6 +386,7 @@ void PreferencesDialog::buildVstTab(QWidget* page) {
 
   layout->addSpacing(4);
   auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   form->setHorizontalSpacing(16);
   form->setVerticalSpacing(9);
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -395,6 +407,7 @@ void PreferencesDialog::buildInterfaceTab(QWidget* page) {
   layout->setSpacing(10);
 
   auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   form->setHorizontalSpacing(16);
   form->setVerticalSpacing(9);
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -551,8 +564,13 @@ void PreferencesDialog::refreshDevices() {
     }
     deviceCombo->setCurrentIndex(wanted);
     if (deviceNote != nullptr) {
+#ifdef Q_OS_MACOS
+      QString note = locText("preferences.device.count.mac",
+                             {{"count", std::to_string(devices_.size())}});
+#else
       QString note = locText("preferences.device.count",
                              {{"count", std::to_string(devices_.size())}});
+#endif
       deviceNote->setText(note);
     }
   }

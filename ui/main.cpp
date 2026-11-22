@@ -26,6 +26,7 @@
 #include <QFile>
 #include <QIcon>
 #include <QStatusBar>
+#include <QStyleFactory>
 #include <QTabWidget>
 #include <QTimer>
 
@@ -78,6 +79,11 @@ int main(int argc, char** argv) {
   if (hasApplyUpdateArgument(argc, argv)) return runSwapperMode();
 
   QApplication app(argc, argv);
+#ifdef Q_OS_MACOS
+  // macOS Aqua QMacStyle elides QTabBar tabs and uses FieldsStayAtSizeHint / native combo heights
+  // that clash with our dark QSS; Fusion matches the Windows layout geometry across all dialogs.
+  QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
+#endif
   // THE APPLICATION IS 8CETRA. "We called this Cetra, why is it called Akao sequencer?" — AKAO is the FORMAT the
   // songs are in; the program is 8Cetra. The window title in `ui/shell.cpp` says the same name, which is why
   // both carry this comment: two strings, one product name.

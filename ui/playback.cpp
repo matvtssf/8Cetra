@@ -1880,7 +1880,12 @@ void Playback::startAudio() {
 
 std::string Playback::describeAudioStream() const {
   const bool asio = audioDesc_.driver == akseq::audio::DriverKind::Asio;
-  std::string text = std::string(asio ? "ASIO " : "WASAPI ") + std::to_string(audioRate_) +
+#ifdef __APPLE__
+  const char* driverLabel = asio ? "ASIO " : "CoreAudio ";
+#else
+  const char* driverLabel = asio ? "ASIO " : "WASAPI ";
+#endif
+  std::string text = std::string(driverLabel) + std::to_string(audioRate_) +
                      " Hz stereo " + std::to_string(audioDesc_.bitsPerSample) + "-bit";
   if (audioDesc_.quality == akseq::audio::AudioQuality::High) text += " high";
   return text;
