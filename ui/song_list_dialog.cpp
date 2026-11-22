@@ -180,16 +180,6 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   filter_ = makeSongListFilterBox(this, list_);
   filter_->setFixedWidth(340);
   listColumn->addWidget(filter_);
-  // THE SAME SWITCH AS THE SIDEBAR PANE (2026-11-21, the user's follow-up: the modal is the list they browse
-  // when a ROM/disc is opened, so a checkbox that lived only in the sidebar was invisible here). On by default;
-  // the explicit Preview button below never consults it.
-  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")), this);
-  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
-  autoPreviewBox_->setChecked(autoPreview_);
-  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
-  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
-  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
-  listColumn->addWidget(autoPreviewBox_);
   listColumn->addWidget(list_);
   // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1): it replaces the list when the active tab
   // has no rows, because a bare empty list beside blank detail fields reads as a broken list.
@@ -257,6 +247,19 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   buttons->addWidget(stopPreviewBtn_);
 
   buttons->addStretch(1);
+
+  // THE PREVIEW TOGGLE SITS LEFT OF CANCEL, WITH THE DIALOG'S OWN ACTIONS (the user, 2026-11-21), not in the
+  // list column: it is a setting for the list, and the footer is where this dialog's verbs live. On by
+  // default; the Preview button still plays the row regardless, and the black plate is styled away.
+  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")), this);
+  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
+  autoPreviewBox_->setChecked(autoPreview_);
+  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
+  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
+  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
+  buttons->addWidget(autoPreviewBox_);
+  buttons->addSpacing(8);
+
   auto* cancel = new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.cancel")), this);
   connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
   buttons->addWidget(cancel);
@@ -303,7 +306,9 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
           "QFrame#songListTileContainer { background: transparent; border: none; }"
           "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 5px; }"
           "QFrame#songListDetails { background: transparent; border: none; padding: 2px 0px; }"
-          "QWidget#songListDetailRow { background: transparent; }")
+          "QWidget#songListDetailRow { background: transparent; }"
+          "QCheckBox#songListAutoPreview { background: transparent; color: %2; font-size: " AKSEQ_QSS_PX_11 "; }"
+          "QCheckBox#songListAutoPreview::indicator { background: transparent; }")
           .arg(theme_.textDim.name(),      // %1
                theme_.textPrimary.name(),  // %2
                theme_.panelAltBg.name(),   // %3

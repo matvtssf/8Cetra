@@ -1406,7 +1406,7 @@ song.nothing.hint = Use Open on the ribbon to load a song.
 # ---- The SongListDialog modal: the picker the Songs tab's file list became ----
 songlist.title = Song List
 songlist.filter.placeholder = Filter songs...
-songlist.autoPreview = Preview on highlight
+songlist.autoPreview = Preview
 songlist.autoPreview.hint = When checked, selecting a song plays a short preview. Uncheck it to browse silently; the Preview button still plays the selected song.
 songlist.hint = Select a song to see its details.
 songlist.folder = FOLDER

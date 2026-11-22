@@ -175,17 +175,6 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   filter_ = makeSongListFilterBox(left->parentWidget(), list_);
   filter_->setFixedWidth(340);
   left->addWidget(filter_);
-
-  // AUTOMATIC PREVIEW, on by default and visible: unchecked, a highlighted row is described but not
-  // played, and the Preview button is still the explicit way to hear it. Kept beside the list it governs.
-  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")),
-                                  left->parentWidget());
-  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
-  autoPreviewBox_->setChecked(autoPreview_);
-  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
-  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
-  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
-  left->addWidget(autoPreviewBox_);
   left->addWidget(list_, 1);
 
   // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1). It REPLACES the list when the active tab
@@ -207,7 +196,7 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   //     which keeps one preview per click;
   //   * the filter box's reselect and a rebuild run with focus elsewhere, so `hasFocus()` keeps a list
   //     refresh from sounding a song by itself;
-  //   * and the checkbox above is the user's switch for both paths.
+  //   * and the Preview checkbox in the action strip is the user's switch for both paths.
   connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
     if (row < 0 || !autoPreview_ || !list_->hasFocus()) return;
     if (QApplication::mouseButtons() != Qt::NoButton) return;
@@ -256,7 +245,25 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
     const int row = list_->currentRow();
     if (row >= 0) emit songOpenRequested(row);
   });
-  actionRow->addWidget(openBtn_, 1);
+  // SMALLER, NOT FULL WIDTH (the user, 2026-11-21: "make the 'open in editor' button smaller and put the
+  // checkbox there"). The button takes its natural width and the checkbox shares the strip with it.
+  openBtn_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+  actionRow->addWidget(openBtn_);
+  actionRow->addSpacing(4);
+
+  // AUTOMATIC PREVIEW, on by default: unchecked, a highlighted row is described but not played, and the
+  // Preview button is still the explicit way to hear it. It lives in the action strip because that is where
+  // the list's verbs are, and its own background is transparent so it sits on the pane rather than on a
+  // black plate.
+  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")),
+                                  left->parentWidget());
+  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
+  autoPreviewBox_->setChecked(autoPreview_);
+  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
+  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
+  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
+  actionRow->addWidget(autoPreviewBox_);
+  actionRow->addStretch(1);
 
   left->addLayout(actionRow);
 }
@@ -389,7 +396,11 @@ void SongListPane::applyStyles() {
           "QPushButton#primaryButton { background: %5; color: %8; border: none; border-radius: 5px; padding: 5px 12px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
           "QPushButton#primaryButton:hover { background: %9; }"
           "QPushButton#secondaryButton { background: %7; color: %2; border: 1px solid %4; border-radius: 5px; padding: 4px 10px; font-size: " AKSEQ_QSS_PX_11 "; }"
-          "QPushButton#secondaryButton:hover { background: %3; }")
+          "QPushButton#secondaryButton:hover { background: %3; }"
+          // THE PREVIEW TOGGLE SITS ON THE PANE, NOT ON A PLATE: a plain checkbox inherits the window's
+          // black fill and reads as a block beside the buttons.
+          "QCheckBox#songListAutoPreview { background: transparent; color: %2; font-size: " AKSEQ_QSS_PX_11 "; }"
+          "QCheckBox#songListAutoPreview::indicator { background: transparent; }")
           .arg(theme_.textDim.name(),          // %1
                theme_.textPrimary.name(),      // %2
                theme_.panelAltBg.name(),       // %3

@@ -1178,7 +1178,7 @@ song.nothing.hint = リボンの「開く」から曲を読み込んでくださ
 # ---- The SongListDialog modal: the picker the Songs tab's file list became ----
 songlist.title = 曲一覧
 songlist.filter.placeholder = 曲を絞り込む...
-songlist.autoPreview = 選択時にプレビュー
+songlist.autoPreview = プレビュー
 songlist.autoPreview.hint = チェックすると、曲を選んだときに短いプレビューを再生します。オフにすると静かに曲を探せます。プレビューボタンは常に選択中の曲を再生します。
 songlist.hint = 曲を選ぶと詳細が表示されます
 songlist.folder = フォルダー
