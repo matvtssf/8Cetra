@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -64,6 +65,10 @@ class SongListDialog : public QDialog {
   // XGPSX, I'm hearing zelda music") — the same click previewed the right file after a restart, when no
   // N64 session was loaded. The mode is fixed at construction, so this accessor cannot go stale.
   [[nodiscard]] Mode mode() const noexcept { return mode_; }
+  // Automatic preview on the highlighted row (the checkbox under the filter). The dialog is rebuilt for every
+  // opening, so the setting lives for that browsing session; the sidebar pane carries its own copy.
+  [[nodiscard]] bool autoPreviewEnabled() const noexcept { return autoPreview_; }
+  void setAutoPreviewEnabled(bool enabled);
 
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
@@ -185,6 +190,8 @@ class SongListDialog : public QDialog {
   QLabel* emptyLabel_ = nullptr;
   QListWidget* list_ = nullptr;
   QLineEdit* filter_ = nullptr;
+  QCheckBox* autoPreviewBox_ = nullptr;
+  bool autoPreview_ = true;
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QComboBox* outputDriverCombo_ = nullptr;

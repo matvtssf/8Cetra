@@ -29,6 +29,8 @@
 #include "song_list_filter.h"
 #include "song_list_tabs.h"
 
+#include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -178,6 +180,16 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   filter_ = makeSongListFilterBox(this, list_);
   filter_->setFixedWidth(340);
   listColumn->addWidget(filter_);
+  // THE SAME SWITCH AS THE SIDEBAR PANE (2026-11-21, the user's follow-up: the modal is the list they browse
+  // when a ROM/disc is opened, so a checkbox that lived only in the sidebar was invisible here). On by default;
+  // the explicit Preview button below never consults it.
+  autoPreviewBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("songlist.autoPreview")), this);
+  autoPreviewBox_->setObjectName(QStringLiteral("songListAutoPreview"));
+  autoPreviewBox_->setChecked(autoPreview_);
+  autoPreviewBox_->setToolTip(QString::fromStdString(akseq::loc::tr("songlist.autoPreview.hint")));
+  autoPreviewBox_->setCursor(Qt::PointingHandCursor);
+  connect(autoPreviewBox_, &QCheckBox::toggled, this, [this](bool on) { autoPreview_ = on; });
+  listColumn->addWidget(autoPreviewBox_);
   listColumn->addWidget(list_);
   // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1): it replaces the list when the active tab
   // has no rows, because a bare empty list beside blank detail fields reads as a broken list.
@@ -256,9 +268,18 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   column->addLayout(buttons);
 
   connect(list_, &QListWidget::currentRowChanged, this, &SongListDialog::onRowChanged);
+  // THE HIGHLIGHT IS THE PREVIEW, the sidebar pane's rule (the user, 2026-11-21: "the song play when
+  // scrolling up and down the song list"). The keyboard only ever changes the row, with no mouse button down;
+  // a mouse press also changes the row, and `itemClicked` owns that case so a click still previews once. The
+  // focus test keeps a list rebuild or a filter reselect from sounding a song by itself.
+  connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
+    if (row < 0 || !autoPreview_ || !list_->hasFocus()) return;
+    if (QApplication::mouseButtons() != Qt::NoButton) return;
+    emit songSelected(row);
+  });
   connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) {
     const int row = list_->currentRow();
-    if (row >= 0) emit songSelected(row);
+    if (autoPreview_ && row >= 0) emit songSelected(row);
   });
   connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) { accept(); });
 
@@ -799,6 +820,14 @@ int SongListDialog::musicRow() const {
 
 int SongListDialog::soundEffectRow() const {
   return hasCatalog_ ? tabRow_[kSongListTabSoundEffect] : -1;
+}
+
+void SongListDialog::setAutoPreviewEnabled(bool enabled) {
+  autoPreview_ = enabled;
+  if (autoPreviewBox_ != nullptr) {
+    const QSignalBlocker blocker(autoPreviewBox_);
+    autoPreviewBox_->setChecked(enabled);
+  }
 }
 
 void SongListDialog::setPreviewStatus(bool playing) {
