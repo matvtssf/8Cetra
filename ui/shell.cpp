@@ -6571,6 +6571,7 @@ void MainWindow::clearVelocityExtension() {
   velocities_.reset();
   importedInstrumentModel_.reset();
   playback_.setNoteVelocities(nullptr);
+  applyVelocityExtensionToViews();
 }
 
 const akseq::edit::NoteVelocities& MainWindow::undoVelocities() const {
@@ -7179,6 +7180,7 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
   } else {
     velocities_.reset();
   }
+  applyVelocityExtensionToViews();
   // The song changed underneath every derived thing, and the shell owns those resets — the same list the
   // New Song path clears. `flattened_` is left alone: an import does not give us a source image to
   // preserve, and clearing it would make an export claim to preserve bytes that were never read.

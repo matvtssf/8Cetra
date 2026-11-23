@@ -306,9 +306,7 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
           "QFrame#songListTileContainer { background: transparent; border: none; }"
           "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 5px; }"
           "QFrame#songListDetails { background: transparent; border: none; padding: 2px 0px; }"
-          "QWidget#songListDetailRow { background: transparent; }"
-          "QCheckBox#songListAutoPreview { background: transparent; color: %2; font-size: " AKSEQ_QSS_PX_11 "; }"
-          "QCheckBox#songListAutoPreview::indicator { background: transparent; }")
+          "QWidget#songListDetailRow { background: transparent; }")
           .arg(theme_.textDim.name(),      // %1
                theme_.textPrimary.name(),  // %2
                theme_.panelAltBg.name(),   // %3

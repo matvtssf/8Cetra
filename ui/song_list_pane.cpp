@@ -397,10 +397,11 @@ void SongListPane::applyStyles() {
           "QPushButton#primaryButton:hover { background: %9; }"
           "QPushButton#secondaryButton { background: %7; color: %2; border: 1px solid %4; border-radius: 5px; padding: 4px 10px; font-size: " AKSEQ_QSS_PX_11 "; }"
           "QPushButton#secondaryButton:hover { background: %3; }"
-          // THE PREVIEW TOGGLE SITS ON THE PANE, NOT ON A PLATE: a plain checkbox inherits the window's
-          // black fill and reads as a block beside the buttons.
-          "QCheckBox#songListAutoPreview { background: transparent; color: %2; font-size: " AKSEQ_QSS_PX_11 "; }"
-          "QCheckBox#songListAutoPreview::indicator { background: transparent; }")
+          "QCheckBox#songListAutoPreview { background: transparent; color: %2; font-size: " AKSEQ_QSS_PX_12 "; spacing: 8px; }"
+          "QCheckBox#songListAutoPreview::indicator { width: 15px; height: 15px; border: 1px solid %4; border-radius: 4px; background: %10; }"
+          "QCheckBox#songListAutoPreview::indicator:hover { border-color: %5; }"
+          "QCheckBox#songListAutoPreview::indicator:checked { background: %5; border-color: %5; }"
+          "QCheckBox#songListAutoPreview::indicator:checked:hover { background: %9; border-color: %9; }")
           .arg(theme_.textDim.name(),          // %1
                theme_.textPrimary.name(),      // %2
                theme_.panelAltBg.name(),       // %3
@@ -413,7 +414,8 @@ void SongListPane::applyStyles() {
                // "black backgrounds behind text" audit. The Theme has carried `textOnAccent` for exactly this
                // since the UI-10 audit; the row is one more place that needed it.
                theme_.textOnAccent.name(),     // %8
-               theme_.accentHover.name())      // %9
+               theme_.accentHover.name(),      // %9
+               theme_.controlBg.name())        // %10
       // THE EMPTY-TAB SENTENCE, a quiet line where the list would be.
       + QStringLiteral(
             "QLabel#songListEmpty { color: %1; font-size: " AKSEQ_QSS_PX_12
