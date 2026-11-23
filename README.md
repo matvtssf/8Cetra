@@ -26,7 +26,7 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 - **Windows:** `8Cetra-0.8.13-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
 - **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
 
-Release notes: [docs/releases/0.8.13.md](docs/releases/0.8.13.md); self-update: Help ▸ Check for Updates (docs/146).
+Release notes: [docs/releases/0.8.13.md](docs/releases/0.8.13.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer in this release, so macOS updates are manual downloads.
 
 ## Screenshots
 

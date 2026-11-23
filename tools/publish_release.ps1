@@ -36,6 +36,10 @@ param(
     [switch]$Prerelease,
     # Release notes (markdown). Default: commit subjects since the previous tag.
     [string]$NotesFile = '',
+    # Optional macOS archive (`8Cetra-<version>-macos-x86_64.zip`) to publish beside the Windows package. The
+    # in-app updater does not consume it; it is the manual-download artifact produced on the Mac (AGENTS.md
+    # section 14). Its sibling `.sha256` is uploaded too, and generated when the Mac did not write one.
+    [string]$MacPackage = '',
     # Owner/repo that receives the release.
     [string]$Repo = 'matvtssf/8Cetra',
     # Feed URL written into release.json. Defaults to this repository's latest release.
@@ -184,6 +188,31 @@ Set-Content -LiteralPath $checksumPath -Value "$zipHash  $zipName" -Encoding ASC
 Note "archive:  $zipName ($([math]::Round($zipSize / 1MB, 1)) MB)"
 Note "sha256:   $zipHash"
 
+# --- 5b. the macOS archive, when one was supplied ---------------------------------------------------------
+# The Windows updater has no macOS payload to validate, so this archive is deliberately only an asset: the
+# mac app is a manual download until its updater path exists. The name is checked against the version because
+# a mac zip built for the wrong release is otherwise indistinguishable from the right one in the asset list.
+$macZipPath = $null
+$macChecksumPath = $null
+$macZipName = $null
+if (-not [string]::IsNullOrWhiteSpace($MacPackage)) {
+    Step 'Checking the macOS archive'
+    $macZipPath = if ([System.IO.Path]::IsPathRooted($MacPackage)) { $MacPackage } else { Join-Path $repoRoot $MacPackage }
+    if (-not (Test-Path -LiteralPath $macZipPath)) { Fail "no macOS archive at $macZipPath" }
+    $macZipName = Split-Path -Leaf $macZipPath
+    if ($macZipName -notmatch [regex]::Escape($Version)) {
+        Fail "the macOS archive '$macZipName' does not name release $Version"
+    }
+    $macChecksumPath = "$macZipPath.sha256"
+    if (-not (Test-Path -LiteralPath $macChecksumPath)) {
+        $macHash = (Get-FileHash -LiteralPath $macZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Set-Content -LiteralPath $macChecksumPath -Value "$macHash  $macZipName" -Encoding ASCII
+    }
+    $macHash = (Get-FileHash -LiteralPath $macZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Note "macOS archive: $macZipName ($([math]::Round((Get-Item -LiteralPath $macZipPath).Length / 1MB, 1)) MB)"
+    Note "sha256:        $macHash"
+}
+
 # --- 6. notes ---------------------------------------------------------------------------------------------
 Step 'Preparing release notes'
 if (-not [string]::IsNullOrWhiteSpace($NotesFile)) {
@@ -212,6 +241,10 @@ if ($DryRun) {
     Note "assets:        $zipName"
     Note "               $zipName.sha256"
     Note "               files.json"
+    if ($macZipPath) {
+        Note "               $macZipName"
+        Note "               $macZipName.sha256"
+    }
     Note "gate feed:     $Feed"
     if ($Channel -eq 'stable') {
         Note 'reminder: the application can only READ this release once the repository is public'
@@ -274,6 +307,10 @@ function Publish-Asset([string]$path, [string]$name, [string]$contentType) {
 Publish-Asset $zipPath $zipName 'application/zip'
 Publish-Asset $checksumPath "$zipName.sha256" 'text/plain'
 Publish-Asset $manifestPath 'files.json' 'application/json'
+if ($macZipPath) {
+    Publish-Asset $macZipPath $macZipName 'application/zip'
+    Publish-Asset $macChecksumPath "$macZipName.sha256" 'text/plain'
+}
 
 # --- 9. the check a client would do ----------------------------------------------------------------------
 Step 'Verifying the published feed'

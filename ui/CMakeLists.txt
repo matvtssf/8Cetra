@@ -140,7 +140,12 @@ if(APPLE)
   set_target_properties(akseq-qt PROPERTIES
     OUTPUT_NAME "8Cetra"
     MACOSX_BUNDLE TRUE
-    MACOSX_BUNDLE_BUNDLE_NAME "8Cetra")
+    MACOSX_BUNDLE_BUNDLE_NAME "8Cetra"
+    # THE BUNDLE MUST REPORT THE SAME VERSION AS THE BINARY (0.8.13): without these two properties the
+    # generated Info.plist carries empty CFBundleVersion/CFBundleShortVersionString, so Finder's Get Info
+    # disagrees with Help > About even when the executable is correct.
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
 endif()
 
 # THE QT RUNTIME BESIDE THE EXE. See the long note above `akseq_deploy_qt_runtime` in the root CMakeLists:

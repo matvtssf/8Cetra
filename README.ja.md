@@ -27,7 +27,7 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 - **Windows:** `8Cetra-0.8.13-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
 - **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
 
-リリースノート: [docs/releases/0.8.13.md](docs/releases/0.8.13.md)、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+リリースノート: [docs/releases/0.8.13.md](docs/releases/0.8.13.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版にはこのリリースでは自動インストーラーがないため、更新は手動ダウンロードになります。
 
 ## スクリーンショット
 
