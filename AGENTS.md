@@ -470,3 +470,36 @@ habits below are the durable part.
 - **Name the library behind every measurement.** `tools/build_gc_render.ps1` links `build-ui/core/akseq_core.lib`
   and compiles only the tool, so a `core/` edit has no effect until `pwsh -File tools/devbuild.ps1 -Target
   akseq_core` runs. A result that contradicts a source edit is the stale-library smell first, the decoder second.
+
+## 14. Building & packaging on macOS (`8Cetra.app`)
+
+Every agent working in this repository must know how the macOS build works so Windows changes do not break
+macOS and macOS packages can be produced consistently:
+
+- **Environment & tree:** Built on the macOS (`x86_64`, Apple Clang 14+, Qt 6.7+, Ninja) machine/VM against
+  the repo (e.g. mounted via SMB share `Akao_Sequencer`). Always use a **local** out-of-tree build directory
+  on macOS (e.g. `~/build-mac`), never a Windows `build-ui/` tree over SMB.
+- **Configure & build:**
+  ```sh
+  cmake -S <repo-path> -B ~/build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/path/to/Qt/6.x/macos
+  cmake --build ~/build-mac --target akseq-qt
+  ```
+  On `APPLE`, `ui/CMakeLists.txt` sets `OUTPUT_NAME "8Cetra"`, `MACOSX_BUNDLE TRUE`, and
+  `MACOSX_BUNDLE_BUNDLE_NAME "8Cetra"`, producing `~/build-mac/ui/8Cetra.app` (`Contents/MacOS/8Cetra`) with
+  the CoreAudio backend (`app/audio/coreaudio_output.cpp`, `app/audio/audio_devices_mac.cpp`).
+- **Bundle & package:**
+  1. Run `macdeployqt ~/build-mac/ui/8Cetra.app` so Qt frameworks/plugins are embedded in the `.app` bundle.
+  2. Copy `library/banks/` and `locales/` into `8Cetra.app/Contents/MacOS/` so instrument catalogues and
+     translations ship inside the bundle.
+  3. Archive with symlink preservation (`ditto -c -k --sequesterRsrc --keepParent 8Cetra.app 8Cetra-<ver>-macos-x86_64.zip`
+     or `zip -ry`) plus `shasum -a 256` into `dist/`.
+  4. **Watch out when packaging Windows afterwards:** `tools/package_dist.ps1` prunes older `8Cetra-*.zip`
+     files in `dist/` (section 5), so move or back up `dist/8Cetra-*-macos-x86_64.zip` before running it.
+- **Verification on macOS:**
+  - `cmake --build ~/build-mac --target test_audio_devices` and run `~/build-mac/app/audio/test_audio_devices`
+    to verify CoreAudio endpoint enumeration.
+  - Launch `~/build-mac/ui/8Cetra.app/Contents/MacOS/8Cetra --exit-after 2000` (or `--shot-dialog preferences`)
+    to confirm the bundle starts and renders with `Fusion` style and CoreAudio labels.
+- **Apple Clang 14 / Qt 6.7 portability:** Avoid MSVC-only `_dupenv_s`, `std::from_chars` on `double`,
+  structured-binding lambda captures, and parenthesized aggregate `emplace_back(...)` (`2e3dc62e`, `97a2f303`).
