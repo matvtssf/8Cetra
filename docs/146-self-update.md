@@ -274,6 +274,32 @@ from `ui/` and `core/`), full ctest **263 registered / 250 passed / 5 pre-existi
 `ac52696a` because the release could not ship with them red (the N64 gate's environment dependence and the
 `autoSlurChanged` audit row).
 
+**Done for 0.8.13 (2026-11-22) — steps 1-4 ran; the GitHub release IS published, with the first macOS asset.**
+Step 1: `kPatch` 12→13 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.13, `kStage` empty) with
+`docs/releases/0.8.13.md` as the changelog; the release also carries the post-bump NoteVelocities fix
+(`364e614a`) and the macOS port (`2e3dc62e`, `97a2f303`, `80621490`). Step 2: the release commit `a1f25956` is on
+`origin/main`. Step 3 and step 4 ran as one command, `tools/publish_release.ps1 -NotesFile docs/releases/0.8.13.md
+-MacPackage scratch/release-0813/verified/8Cetra-0.8.13-macos-x86_64.zip`, with the token again taken in-process
+from the machine's git credential store (`git credential fill`); the script now accepts `-MacPackage` and uploads
+the macOS zip plus its `.sha256` beside the Windows assets. The Windows package (74 files, 83.3 MB) reports
+`8Cetra 0.8.13` and produced `dist\8Cetra-0.8.13-win64.zip` (45,099,155 B, 43.0 MB, sha256
+`2a16a2fe822dd06746e936fec9074f82b11d96d297a9950e19b4cd0e1790b73f`). The macOS bundle was built clean on
+macOS 12.7.6 / x86_64 (Apple Clang 14, Qt 6.7.3), `macdeployqt`-bundled with `library/banks`, `locales`, `sound`
+and `driver-status.md`, and produced `8Cetra-0.8.13-macos-x86_64.zip` (47,761,113 B, 45.5 MB, sha256
+`12b5e700e3e242b95ee17db48ddc73f90cf87852469c626cc6146da9c01dcb85`). Tag `v0.8.13` = `a1f25956`, release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.13>; the five assets are both zips, both `.sha256` files
+and `files.json` (12,880 B). Step 5 remains deliberately not done (private repository), so the script printed
+`NOT ANONYMOUSLY VISIBLE`; in-app updates stay dormant and macOS updates are manual downloads. Gate before
+publishing: a full rebuild (zero `ui/` warnings on Windows), full ctest **268 registered / 251 passed / 4 failed /
+13 skipped**, `gate_` tests **14/14** green; the four reds are the documented pre-existing `driver_fit`,
+`target_effects` and `gc_engine`, plus `ct_sfx_samples`, whose suite-only SEGFAULT passed standalone in 1.18 s.
+Packaged-exe checks: launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` 457/457 in en and ja,
+and the instrument catalogue. macOS checks: `test_audio_devices` 17/17, `--ui-strings` 457/457 in both locales,
+About and Preferences screenshotted and inspected, `Info.plist` and the binary both report 0.8.13, and the zip
+passes `unzip -t`. The macOS build carries pre-existing Clang warnings in unrelated `ui/` files (unused captures,
+constants and literal conversions); they are not new in 0.8.13 and were not fixed in this release. Every published
+asset was downloaded again after upload and its SHA-256 matched the local file's.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
