@@ -22,16 +22,18 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 ## ダウンロード
 
-**8Cetra 0.8.12** (2026-11-21 リリース)。`8Cetra-0.8.12-win64.zip` をリリースページ (または `dist/8Cetra` の
-検証済みポータブルフォルダ) から取得し、隣の `.sha256` で検証して解凍し、`8Cetra.exe` を実行してください。
-ポータブル版 (インストーラなし)、署名なしのため Windows で SmartScreen の警告が 1 回表示されます。
-リリースノート: [docs/releases/0.8.12.md](docs/releases/0.8.12.md)、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+**8Cetra 0.8.13** (2026-11-22 リリース)。リリースページから取得し、隣の `.sha256` で検証してください:
+
+- **Windows:** `8Cetra-0.8.13-win64.zip` (または `dist/8Cetra` のポータブルフォルダ) — 解凍して `8Cetra.exe` を実行してください (署名なしのため SmartScreen の警告が 1 回表示されます)。
+- **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — 解凍して `8Cetra.app` を開いてください (未署名バンドルのため、初回は右クリック ▸ 開く)。
+
+リリースノート: [docs/releases/0.8.13.md](docs/releases/0.8.13.md)、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
 
 ## スクリーンショット
 
-| シーケンサ / ピアノロール | インストゥルメント / エンベロープ | 曲情報 (Wii -> FF7 変換) |
-|---|---|---|
-| ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
+| 背景 (曲未読込) | シーケンサ / ピアノロール | インストゥルメント / エンベロープ | 曲情報 (Wii -> FF7 変換) |
+|---|---|---|---|
+| ![8Cetra Background](docs/images/8cetra-background.png) | ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
 
 ## 動作するもの
 
@@ -47,9 +49,9 @@ SNES・NES・N64・GameCube/Wii・PS1・PS2・NDS・トラッカー形式。各�
 | **再生** | 選択中の出力ドライバ自身のエンジン — PS1 SPU、SNES S-DSP、NES 2A03、N64 RSP、GameCube DSP、PS2 SPU2、あるいは NDS/IT のソフトウェアミキサ — と実サンプルバンク、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
 | **編集** | ノートをドラッグして音高を変更、端をドラッグして長さを変更、トラックまたは曲単位の移調、ノートの挿入と削除、拍子の変更、テンポの設定、無制限の undo/redo |
 | **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、N64 シーケンスファイル、IT モジュール、WAV — いずれも選択中のターゲット自身のライタが再生と同じ経路で書き出します (GameCube セットはライタが未実装で、名前付きの拒否になります) |
-| **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、トランスポートリボン、シークルーラー、スクロールバー、フォルダ選択 |
+| **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、トランスポートリボン、シークルーラー、スクロールバー、サイドレールタブ (曲未読込時は非表示)、ハイライト再生対応の Song List モーダルとサイドバーペイン、環境設定 (オーディオデバイス/バックエンド、MCP サーバ、VST) |
 | **言語** | 英語と日本語に対応 (完全)。F2 で切り替え |
-| **設定** | ウィンドウ位置、言語、コードページ、最後に開いた曲を `%APPDATA%\AkaoSequencer\settings.txt` に保存 |
+| **設定** | ウィンドウ位置、言語、コードページ、オーディオデバイス、最後に開いた曲を `%APPDATA%\AkaoSequencer\settings.txt` (Windows) または `~/Library/Application Support/AkaoSequencer/settings.txt` (macOS) に保存 |
 
 ## まだ動作しないもの
 
@@ -245,7 +247,7 @@ core/       エンジン: UI もツールキット型も含まない
   include/akseq/view/    ピアノロールと曲配置のジオメトリ
   include/akseq/loc/     ローカライズ
 ui/         8Cetra デスクトップアプリケーション (Qt 6 シェル)
-app/audio/  WASAPI/ASIO オーディオバックエンド
+app/audio/  WASAPI/ASIO (Windows) および CoreAudio (macOS) オーディオバックエンド
 legacy/     引退した Win32 シェル (既定ではビルドされません)
 tools/      コマンドラインフロントエンド
 tests/      ゲート

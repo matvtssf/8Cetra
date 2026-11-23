@@ -21,16 +21,18 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.12** (released 2026-11-21). Download `8Cetra-0.8.12-win64.zip` from the release page (the
-verified portable folder is also in `dist/8Cetra`), verify it with the sibling `.sha256`, unzip and run
-`8Cetra.exe`. Portable — no installer; the binary is unsigned, so Windows shows one SmartScreen warning.
-Release notes: [docs/releases/0.8.12.md](docs/releases/0.8.12.md); self-update: Help ▸ Check for Updates (docs/146).
+**8Cetra 0.8.13** (released 2026-11-22). Download from the release page and verify with the sibling `.sha256`:
+
+- **Windows:** `8Cetra-0.8.13-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
+- **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
+
+Release notes: [docs/releases/0.8.13.md](docs/releases/0.8.13.md); self-update: Help ▸ Check for Updates (docs/146).
 
 ## Screenshots
 
-| Sequencer & Piano Roll | Instruments & Envelope | Song Info (Wii -> FF7 Convert) |
-|---|---|---|
-| ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
+| Background (No Song) | Sequencer & Piano Roll | Instruments & Envelope | Song Info (Wii -> FF7 Convert) |
+|---|---|---|---|
+| ![8Cetra Background](docs/images/8cetra-background.png) | ![8Cetra Sequencer](docs/images/8cetra-sequencer.png) | ![8Cetra Instruments](docs/images/8cetra-instruments.png) | ![8Cetra Song Info](docs/images/8cetra-song-info.png) |
 
 ## What works
 
@@ -46,9 +48,9 @@ PS1, PS2, NDS and tracker format listed. Each family's own reference document is
 | **Play** | The selected output driver's own engine — PS1 SPU, SNES S-DSP, NES 2A03, N64 RSP, GameCube DSP, PS2 SPU2, or the NDS/IT software mixer — with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
 | **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), N64 sequence file, IT module, WAV — each written by the selected target's own writer, through the path playback uses (a GameCube set has no writer yet and refuses by name) |
-| **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, folder picker |
+| **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, side-rail tabs (hidden until a song loads), Song List modal & sidebar pane with preview-on-highlight, and Preferences (audio device/backend, MCP server, VST) |
 | **Language** | English and Japanese, complete — switch with F2 |
-| **Settings** | Window geometry, language, code page and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` |
+| **Settings** | Window geometry, language, code page, audio device and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` (Windows) or `~/Library/Application Support/AkaoSequencer/settings.txt` (macOS) |
 
 ## What does not work yet
 
@@ -142,6 +144,16 @@ build-ui/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
 On Windows use PowerShell, never `run-cetra.cmd` or `vcvars64.bat` (AGENTS.md §7):
 `. .\tools\devshell.ps1` puts the toolchain on PATH, and `cmake --build build-ui --parallel` is the one-tree
 build. The release packages from that tree with `tools/package_dist.ps1 -BuildDir build-ui`.
+
+On **macOS** (x86_64, Apple Clang 14+ and Qt 6):
+
+```sh
+cmake -S . -B build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=/path/to/Qt/6.x/macos
+cmake --build build-mac --target akseq-qt
+```
+
+`macdeployqt` bundles Qt into `build-mac/ui/8Cetra.app` using the CoreAudio backend.
 
 ### The retired Win32 shell
 
@@ -261,7 +273,7 @@ core/       the engine: no UI, no toolkit types
   include/akseq/view/    piano-roll and song layout geometry
   include/akseq/loc/     localization
 ui/         the 8Cetra desktop application (Qt 6 shell)
-app/audio/  the WASAPI/ASIO audio backend
+app/audio/  the WASAPI/ASIO (Windows) and CoreAudio (macOS) audio backends
 legacy/     the retired Win32 shell (not built by default)
 tools/      command-line front ends
 tests/      the gates
