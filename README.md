@@ -56,12 +56,11 @@ PS1, PS2, NDS and tracker format listed. Each family's own reference document is
 
 Stated plainly, because a README that oversells is worse than none:
 
-- **FF8 and FF9 are current, not early.** Dynamic allocation keeps 26- and 27-track songs, and per-region
-  pan/attenuation/reverb are carried — see `docs/68`, `docs/76`, `docs/82`, `docs/86`.
+- **GameCube/Wii JAudio export writer is not implemented yet.** GameCube/Wii songs can be opened,
+  played, edited, and converted to other targets or WAV; writing back to a `.gcset`/JAudio image
+  refuses by name.
 - **Japanese text input (IME) is not wired up.** The Japanese interface renders correctly; you
-  cannot type Japanese into the tempo field.
-- **Custom sample banks remain out of scope.** The app edits sequences; it does not re-lay-out
-  a game's sample bank.
+  cannot type Japanese into text fields.
 
 ## You must supply your own fixtures
 
