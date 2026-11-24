@@ -1,10 +1,18 @@
 #include "akseq/hub/adaptation.h"
 
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/driver/import_hub.h"
+#include "akseq/hub/psx_realize.h"
 #include "akseq/hub/structure.h"
+#include "akseq/play/player.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/target_bake.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -321,12 +329,76 @@ void testSampleRamAutoFitAndPitch() {
   }
 }
 
+void testHardwareDowngradeGating() {
+  check(!akseq::hub::isHardwareDowngrade("ff4", "ff6"), "SNES ff4->ff6 is not a downgrade");
+  check(!akseq::hub::isHardwareDowngrade("ff6", "ff4"), "SNES ff6->ff4 is not a downgrade");
+  check(!akseq::hub::isHardwareDowngrade("lufia2", "ff6"), "SNES lufia2->ff6 is not a downgrade");
+  check(!akseq::hub::isHardwareDowngrade("ff4", "ff7"), "SNES->PS1 ff4->ff7 is not a downgrade");
+  check(!akseq::hub::isHardwareDowngrade("ff7", "ffx"), "PS1->PS2 ff7->ffx is not a downgrade");
+  check(!akseq::hub::isHardwareDowngrade("ff1", "ff4"), "NES->SNES ff1->ff4 is not a downgrade");
+  check(akseq::hub::isHardwareDowngrade("ff7", "ff6"), "PS1->SNES ff7->ff6 is a downgrade");
+  check(akseq::hub::isHardwareDowngrade("wiishop", "ff7"), "Wii->PS1 wiishop->ff7 is a downgrade");
+  check(akseq::hub::isHardwareDowngrade("gc", "ff6"), "GC->SNES gc->ff6 is a downgrade");
+  check(akseq::hub::isHardwareDowngrade("it", "ff6"), "IT->SNES it->ff6 is a downgrade");
+
+  // Even with an oversized sample bank (> 56 KiB), SNES -> SNES must not require adaptation.
+  const auto origBank = buildOversizedSyntheticBank();
+  akseq::hub::HubScore snesScore;
+  snesScore.provenance.sourceDriver = "ff4";
+  snesScore.timing.ticksPerQuarter = 48;
+  snesScore.timing.lengthTicks = 192;
+  akseq::hub::HubTrack t;
+  t.id = 0;
+  t.programs.push_back(akseq::hub::HubProgramChange{0, 0, ""});
+  t.notes.push_back(akseq::hub::HubNote{0, 48, 60.0, 1.0, false});
+  snesScore.tracks.push_back(std::move(t));
+
+  const auto snesAnalysis = akseq::hub::analyzeAdaptation(snesScore, &origBank, "ff6");
+  check(!snesAnalysis.needsAnyAdaptation, "ff4->ff6 never sets needsAnyAdaptation");
+  check(!snesAnalysis.needsSampleOptimization, "ff4->ff6 never sets needsSampleOptimization");
+
+  const std::filesystem::path romPath("FF4SNES/Final Fantasy IV (Japan).sfc");
+  if (!std::filesystem::exists(romPath)) {
+    std::printf("[skip] FF4 ROM not present\n");
+    return;
+  }
+  std::ifstream in(romPath, std::ios::binary | std::ios::ate);
+  const auto sz = static_cast<std::size_t>(in.tellg());
+  in.seekg(0);
+  std::vector<std::uint8_t> romBytes(sz);
+  in.read(reinterpret_cast<char*>(romBytes.data()), static_cast<std::streamsize>(sz));
+
+  auto seqRes = akseq::codec::snes::decodeSnesSongToFf7(romBytes, 1);
+  check(seqRes.ok(), "ff4 rom song 1 decodes");
+  auto bank = akseq::play::buildFf4BankForImport(romBytes);
+  check(bank != nullptr && !bank->empty(), "ff4 rom bank built");
+  auto hubRes = akseq::driver::projectToHub(seqRes.value, bank.get(), "ff4", "Final Fantasy IV (Japan).sfc");
+  check(hubRes.projected, "ff4 rom projects to hub");
+
+  const auto analysis = akseq::hub::analyzeAdaptation(hubRes.score, bank.get(), "ff6");
+  check(!analysis.needsAnyAdaptation, "real ff4 ROM -> ff6 does not trigger adaptation modal");
+
+  auto baked = akseq::play::bakeForTargetDriver(seqRes.value, bank, "ff6", "ff4");
+  akseq::play::PlayerOptions po;
+  po.sampleRate = 44100u;
+  po.bank = (baked.bank && !baked.bank->empty()) ? baked.bank : bank;
+  po.image = romBytes;
+  po.hardwareVoices = 8;
+  akseq::play::Player player(baked.report.baked ? baked.sequence : seqRes.value, po);
+  std::vector<std::int16_t> pcm(44100 * 2);
+  player.render(pcm.data(), 44100);
+  int peak = 0;
+  for (const auto s : pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+  check(peak > 100, "real ff4 ROM -> ff6 renders non-silent audio");
+}
+
 }  // namespace
 
 int main() {
   testWiiShopLikeToFf7();
   test24TrackToFf6Policies();
   testSampleRamAutoFitAndPitch();
+  testHardwareDowngradeGating();
 
   std::printf("hub_adaptation: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

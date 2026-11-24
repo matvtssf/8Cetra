@@ -1269,6 +1269,69 @@ void resolveEffectiveSampleOptions(const AdaptationTargetLimits& limits,
 
 }  // namespace
 
+namespace {
+
+enum class HardwareTier : int {
+  Unknown = 0,
+  Nes = 1,       // NES 2A03 APU (5 voices, synthetic)
+  Snes = 2,      // SNES S-DSP (8 voices, 64 KiB ARAM, BRR, monophonic tracks)
+  Ps1 = 3,       // PS1 SPU (24 voices, 512 KiB RAM, PSX ADPCM, monophonic tracks)
+  N64 = 4,       // N64 RSP (ROM-backed, note pool, VADPCM)
+  Ps2 = 4,       // PS2 SPU2 (48 voices, 2 MiB RAM, PSX ADPCM)
+  GameCube = 5,  // GameCube / Wii DSP (64+ voices, 16 MiB ARAM, polyphonic tracks, ADPCM4)
+  Host = 6,      // Software mixer / PC / MIDI / IT / NDS (unlimited voices/RAM)
+};
+
+[[nodiscard]] HardwareTier hardwareTierForDriver(std::string_view driverId) {
+  const std::string lower = normalizeLowerAscii(driverId);
+  if (lower.empty()) return HardwareTier::Unknown;
+  if (const config::MusicSystemDriver* drv = config::driverById(lower); drv != nullptr) {
+    switch (config::playbackProfileForVersion(drv->akaoVersion).engine) {
+      case config::PlaybackEngine::NesApu: return HardwareTier::Nes;
+      case config::PlaybackEngine::Sdsp: return HardwareTier::Snes;
+      case config::PlaybackEngine::PsxSpu: return HardwareTier::Ps1;
+      case config::PlaybackEngine::N64Audio: return HardwareTier::N64;
+      case config::PlaybackEngine::Spu2: return HardwareTier::Ps2;
+      case config::PlaybackEngine::GcDsp: return HardwareTier::GameCube;
+      case config::PlaybackEngine::SoftwareMixer: return HardwareTier::Host;
+    }
+  }
+  if (lower == "nes" || lower == "ff1" || lower == "ff2" || lower == "ff3") {
+    return HardwareTier::Nes;
+  }
+  if (lower == "lufia" || lower == "lufia1" || lower == "lufia2" || lower == "snes" ||
+      lower == "spc" || lower == "nspc" || lower == "ninspc" || lower == "suzuki") {
+    return HardwareTier::Snes;
+  }
+  if (lower == "psx" || lower == "ps1") {
+    return HardwareTier::Ps1;
+  }
+  if (lower == "n64" || lower == "z64" || lower == "usf" || lower == "oot" || lower == "mm") {
+    return HardwareTier::N64;
+  }
+  if (lower == "ps2" || lower == "ffx") {
+    return HardwareTier::Ps2;
+  }
+  if (lower == "gc" || lower == "wii" || lower == "wiishop" || lower == "jaudio") {
+    return HardwareTier::GameCube;
+  }
+  if (lower == "midi" || lower == "mid" || lower == "it" || lower == "sf2" ||
+      lower == "nds" || lower == "nitro" || lower == "2sf") {
+    return HardwareTier::Host;
+  }
+  return HardwareTier::Unknown;
+}
+
+}  // namespace
+
+bool isHardwareDowngrade(std::string_view sourceDriverId, std::string_view targetDriverId) {
+  if (sourceDriverId.empty() || targetDriverId.empty()) return true;
+  const HardwareTier sourceTier = hardwareTierForDriver(sourceDriverId);
+  const HardwareTier targetTier = hardwareTierForDriver(targetDriverId);
+  if (sourceTier == HardwareTier::Unknown || targetTier == HardwareTier::Unknown) return true;
+  return static_cast<int>(sourceTier) > static_cast<int>(targetTier);
+}
+
 AdaptationTargetLimits targetLimitsForDriver(std::string_view targetDriverId) {
   AdaptationTargetLimits limits;
   limits.targetDriverId = std::string(targetDriverId);
@@ -1363,8 +1426,10 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
   a.sourcePeakPolyphony = poly.peakNotes;
   a.peakTick = poly.peakTick;
 
+  const bool downgrade = isHardwareDowngrade(score.provenance.sourceDriver, targetDriverId);
+
   HubScore bakedPreview = score;
-  if (!a.limits.supportsMultisample) {
+  if (downgrade && !a.limits.supportsMultisample) {
     const MultiSampleBakeResult bake = bakeMultiSampleInstrumentsForTarget(score, targetDriverId);
     if (bake.applied && (bake.splitInstruments > 0 || bake.programChangesInserted > 0)) {
       a.needsMultisampleBake = true;
@@ -1407,7 +1472,7 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
     a.tracks.push_back(std::move(ts));
   }
 
-  if (a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
+  if (downgrade && a.limits.monophonicTracks && a.polyphonicTrackCount > 0) {
     a.needsChordAdaptation = true;
     a.warnings.push_back(std::to_string(a.polyphonicTrackCount) +
                          " track(s) contain overlapping chord notes (naive mono split expands " +
@@ -1418,9 +1483,10 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
 
   const int trackCap = a.limits.maxTracks;
   const int voiceCap = a.limits.maxVoices;
-  if ((trackCap > 0 && (a.sourceTrackCount > trackCap ||
-                        (a.limits.monophonicTracks && a.naiveSplitLaneCount > trackCap))) ||
-      (voiceCap > 0 && a.sourcePeakPolyphony > voiceCap)) {
+  if (downgrade &&
+      ((trackCap > 0 && (a.sourceTrackCount > trackCap ||
+                         (a.limits.monophonicTracks && a.naiveSplitLaneCount > trackCap))) ||
+       (voiceCap > 0 && a.sourcePeakPolyphony > voiceCap))) {
     a.needsTrackDownmix = true;
     a.warnings.push_back("Target supports up to " +
                          (trackCap > 0 ? std::to_string(trackCap) : std::string("unlimited")) +
@@ -1436,7 +1502,7 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
   computeEstimatedSamplePlan(a.limits, dryRunOpts, a.samples, loopStarts,
                              a.estimatedTargetSampleBytes);
 
-  if (a.limits.usableSampleRamBytes > 0 &&
+  if (downgrade && a.limits.usableSampleRamBytes > 0 &&
       a.estimatedTargetSampleBytes > a.limits.usableSampleRamBytes) {
     a.needsSampleOptimization = true;
     a.warnings.push_back("Estimated sample footprint (" +
@@ -1445,8 +1511,8 @@ AdaptationAnalysis analyzeAdaptation(const HubScore& score, const play::AkaoBank
                          std::to_string(a.limits.usableSampleRamBytes / 1024u) + " KiB).");
   }
 
-  a.needsAnyAdaptation = a.needsMultisampleBake || a.needsChordAdaptation ||
-                         a.needsTrackDownmix || a.needsSampleOptimization;
+  a.needsAnyAdaptation = downgrade && (a.needsMultisampleBake || a.needsChordAdaptation ||
+                                       a.needsTrackDownmix || a.needsSampleOptimization);
   return a;
 }
 

@@ -147,6 +147,12 @@ struct AdaptationResult {
   std::vector<std::string> report;
 };
 
+/// Returns true when converting from `sourceDriverId` to `targetDriverId` downgrades to a lower-end
+/// hardware tier (e.g. PS1/GC/IT -> SNES, GC -> PS1). Same-tier (e.g. SNES -> SNES) and upgrades
+/// return false; empty/unknown source returns true so synthetic scores still trigger adaptation.
+[[nodiscard]] bool isHardwareDowngrade(std::string_view sourceDriverId,
+                                       std::string_view targetDriverId);
+
 [[nodiscard]] AdaptationTargetLimits targetLimitsForDriver(std::string_view targetDriverId);
 
 [[nodiscard]] AdaptationAnalysis analyzeAdaptation(const HubScore& score,
