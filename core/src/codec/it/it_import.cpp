@@ -1522,6 +1522,17 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     if (state.volumeBaked && state.volumeEnv.enabled) {
       level *= clampDouble(state.volumeEnv.value / 64.0, 0.0, 1.0);
     }
+    // A note starting at volume 0 (00 in the volume column) that fades in via Dxy, volume-column slide, or
+    // volume envelope already carries its ramp in baked 0xA3 Volume events; leaving `record.velocity = 0` in
+    // `out.velocities` would make `Player` multiply the entire note by 0 (silence).
+    if (state.noteRecord >= 0 && state.noteRecord < static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size())) {
+      NoteRecord& activeRecord = sim.notes[static_cast<std::size_t>(channel)][static_cast<std::size_t>(state.noteRecord)];
+      if (activeRecord.velocity == 0 &&
+          (state.noteVolume > 0 || state.volumeSlidePerTick > 0 || state.fineVolume > 0 ||
+           (state.volumeBaked && state.volumeEnv.enabled))) {
+        activeRecord.velocity = -1;
+      }
+    }
     if (state.fadeActive) level *= static_cast<double>(state.fadeLevel) / 1024.0;
     if (state.tremorActive && !state.tremorOn) level = 0.0;
     const int level7 = clampInt(static_cast<int>(std::lround(level * 127.0)), 0, 127);
@@ -1683,11 +1694,17 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         state.adsrKnown = false;
       }
       if (slurredNote) {
-        pushBaked(channel, tick, 0xCC, Category::Control, "SlurOn", {});
         std::vector<NoteRecord>& records = sim.notes[static_cast<std::size_t>(channel)];
+        int slurOnTick = tick;
         if (state.noteRecord >= 0 && state.noteRecord < static_cast<int>(records.size())) {
           NoteRecord& previous = records[static_cast<std::size_t>(state.noteRecord)];
           previous.endTick = std::max(tick, previous.tick + 1);
+          slurOnTick = previous.tick;
+        }
+        // Arm 0xCC SlurOn on the preceding note (Note 1) so the slur span covers [Note 1, Note 2] for
+        // drivers that use the Slur tab, without re-emitting 0xCC inside a continuous GFF chain.
+        if (!state.slurActive) {
+          pushBaked(channel, slurOnTick, 0xCC, Category::Control, "SlurOn", {});
         }
         NoteRecord record;
         record.tick = tick;

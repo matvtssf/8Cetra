@@ -14215,6 +14215,18 @@ void MainWindow::pushOutputTargetToDisplays() {
         !supportsChords && v != akseq::config::AkaoVersion::ImpulseTracker &&
         seq_.driver != akseq::codec::akao::SourceDriver::LufiaSnes;
     roll_->setDriverCapabilities(supportsChords, supportsSlur, driver.legatoMode);
+    if (rack_ != nullptr) rack_->setSupportsSlur(supportsSlur);
+  } else if (rack_ != nullptr) {
+    const auto v = driver.akaoVersion;
+    const bool supportsChords =
+        v == akseq::config::AkaoVersion::V3_1 || v == akseq::config::AkaoVersion::V3_2 ||
+        v == akseq::config::AkaoVersion::SquarePs2 || v == akseq::config::AkaoVersion::ToseSntp ||
+        v == akseq::config::AkaoVersion::N64Mml || v == akseq::config::AkaoVersion::JAudio ||
+        v == akseq::config::AkaoVersion::NdsSdat;
+    const bool supportsSlur =
+        !supportsChords && v != akseq::config::AkaoVersion::ImpulseTracker &&
+        seq_.driver != akseq::codec::akao::SourceDriver::LufiaSnes;
+    rack_->setSupportsSlur(supportsSlur);
   }
   if (transport_ == nullptr) return;
   transport_->setChannelBudget(

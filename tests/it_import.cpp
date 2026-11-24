@@ -1436,20 +1436,23 @@ void testGffSlur() {
   check(slurOn.size() == 1, "GFF: one 0xCC SlurOn is emitted");
   check(slurOff.size() == 1, "GFF: one 0xCD SlurOff is emitted");
   check(countOpcode(track, 0xA4) == 0, "GFF: no 0xA4 tone-portamento glide is emitted for a slur");
-  // The slur pair brackets the E-5 note: SlurOn at its tick, SlurOff where its span ends (the song end here).
+  // The slur pair arms on the preceding note (C-5 at tick 0) and releases where the GFF note (E-5) ends.
   std::size_t slurOnIndex = track.events.size();
+  std::size_t firstNoteIndex = track.events.size();
   std::size_t slurredNoteIndex = track.events.size();
   std::size_t slurOffIndex = track.events.size();
   for (std::size_t i = 0; i < track.events.size(); ++i) {
     const Event& event = track.events[i];
     if (event.opcode == 0xCC) slurOnIndex = i;
     if (event.opcode == 0xCD) slurOffIndex = i;
+    if (event.category == akseq::codec::akao::Category::Note && event.key == 72) firstNoteIndex = i;
     if (event.category == akseq::codec::akao::Category::Note && event.key == 76) slurredNoteIndex = i;
   }
   check(slurredNoteIndex != track.events.size(), "GFF: the slurred note carries the TARGET pitch (E-5)");
-  if (slurOnIndex < track.events.size() && slurredNoteIndex < track.events.size()) {
-    check(slurOnIndex < slurredNoteIndex, "GFF: SlurOn is immediately before the slurred note");
-    check(track.events[slurOnIndex].tick == 12, "GFF: SlurOn lands on the slurred note's tick");
+  if (slurOnIndex < track.events.size() && firstNoteIndex < track.events.size() &&
+      slurredNoteIndex < track.events.size()) {
+    check(slurOnIndex < firstNoteIndex, "GFF: SlurOn is immediately before the preceding note");
+    check(track.events[slurOnIndex].tick == 0, "GFF: SlurOn lands on the preceding note's tick");
     check(track.events[slurredNoteIndex].tick == 12, "GFF: the slurred note lands on its tick");
   }
   if (slurOffIndex < track.events.size() && slurredNoteIndex < track.events.size()) {
@@ -1793,6 +1796,37 @@ int runCorpus(const char* directory) {
 
 }  // namespace
 
+void testVolumeFadeInFromZero() {
+  Module module = baseModule(1, 4);
+  addSample(module);
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+  setVolumeColumn(module, 0, 0, 0);        // starts at volume 0
+  setEffect(module, 0, 0, 4 /*D*/, 0x40);  // slide up 4 per tick on ticks 1..5
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "fade-in: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  std::uint32_t noteOffset = 0;
+  bool foundNote = false;
+  int maxLevel = 0;
+  for (const Event& event : track.events) {
+    if (event.category == akseq::codec::akao::Category::Note) {
+      noteOffset = event.offset;
+      foundNote = true;
+    }
+    if (event.opcode == 0xA3 && event.operandBytes >= 1) {
+      maxLevel = std::max(maxLevel, static_cast<int>(event.raw[0]));
+    }
+  }
+  check(foundNote, "fade-in: note event exists");
+  check(maxLevel > 0, "fade-in: baked 0xA3 Volume rises above 0");
+  check(imported.value.velocities.get(0, noteOffset) == 127,
+        "fade-in: note velocity is unity (127) so Player does not silence the 0xA3 ramp");
+}
+
 int main() {
   const auto run = [](const char* name, void (*test)()) {
     std::cout << "== " << name << std::endl;
@@ -1821,6 +1855,7 @@ int main() {
   run("sample mode", testSampleMode);
   run("empty orders", testEmptyOrderFallback);
   run("GFF slur", testGffSlur);
+  run("volume fade-in from zero", testVolumeFadeInFromZero);
 
   int corpusCode = 0;
 #ifdef AKSEQ_IT_DIR

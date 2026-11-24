@@ -202,6 +202,7 @@ class EffectRackView : public QWidget {
   // semitones). Pushed by the shell from `runningDriver()` beside the name family, which is deliberately
   // NOT enough on its own: both SNES generations share one vocabulary and one family value.
   void setSnesSlideIsV4(bool v4);
+  void setSupportsSlur(bool supportsSlur);
   // THE VOLUME PAGE'S EXPORT TARGET (docs/91 section 4): the running driver's AKAO version picks the
   // per-generation outcome, and its title is the word in the left pane's "export: ..." sentence.
   // Pushed by the shell from `runningDriver()` on load and on a driver change, like the effect name.
@@ -414,6 +415,7 @@ class EffectRackView : public QWidget {
   akseq::edit::EffectNameFamily effectNameFamily_ = akseq::edit::EffectNameFamily::PlayStation;
   // The SNES slide opcode selector: false = V3's $D6 (the historical default), true = V4's $C8.
   bool snesSlideIsV4_ = false;
+  bool supportsSlur_ = true;
   // The output target the Volume page explains its nodes against; default is the model's home format.
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");

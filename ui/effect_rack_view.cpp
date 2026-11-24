@@ -6561,7 +6561,8 @@ class RackTabBar : public QTabBar {
 class AddEffectDialog : public QDialog {
  public:
   AddEffectDialog(const Theme& theme, akseq::edit::EffectNameFamily family,
-                  const std::vector<EffectKind>& existingKinds, QWidget* parent = nullptr)
+                  const std::vector<EffectKind>& existingKinds, QWidget* parent = nullptr,
+                  bool supportsSlur = true)
       : QDialog(parent), theme_(theme) {
     setWindowTitle(QString::fromStdString(akseq::loc::tr("effect.add.dialog.title")));
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -6615,7 +6616,9 @@ class AddEffectDialog : public QDialog {
     // "I created a tab and the effect was not applied"; they are not offered, and their tabs still appear
     // when the song itself carries their commands.
     candidates.push_back(EffectKind::Noise);
-    candidates.push_back(EffectKind::Slur);
+    if (supportsSlur) {
+      candidates.push_back(EffectKind::Slur);
+    }
     candidates.push_back(EffectKind::Legato);
 
     for (EffectKind cand : candidates) {
@@ -7137,12 +7140,18 @@ void EffectRackView::applyTimeline() {
 }
 
 void EffectRackView::setTabs(const std::vector<EffectKind>& kinds) {
+  std::vector<EffectKind> filtered;
+  filtered.reserve(kinds.size());
+  for (const EffectKind kind : kinds) {
+    if (!supportsSlur_ && kind == EffectKind::Slur) continue;
+    filtered.push_back(kind);
+  }
   // A MODEL EDIT CALLS THIS THROUGH `refreshEffectRack` EVERY TIME, with the same list when the set of
   // in-use effects did not change. Rebuilding the pages then would destroy the page whose node is selected
   // while the shell is inside that page's own edit, so a move would always jump the selection back to the
   // first node. An unchanged list is a no-op; `setSequence` is what replays the model into the pages.
-  if (kinds == kinds_) return;
-  kinds_ = kinds;
+  if (filtered == kinds_) return;
+  kinds_ = std::move(filtered);
   rebuildTabs();
 }
 
@@ -7399,6 +7408,22 @@ void EffectRackView::setSnesSlideIsV4(bool v4) {
   for (LaneCanvas* page : pages_) page->setSnesSlideIsV4(v4);
 }
 
+void EffectRackView::setSupportsSlur(bool supportsSlur) {
+  if (supportsSlur_ == supportsSlur) return;
+  supportsSlur_ = supportsSlur;
+  if (!supportsSlur_) {
+    std::vector<EffectKind> filtered;
+    filtered.reserve(kinds_.size());
+    for (const EffectKind kind : kinds_) {
+      if (kind != EffectKind::Slur) filtered.push_back(kind);
+    }
+    if (filtered != kinds_) {
+      kinds_ = std::move(filtered);
+      rebuildTabs();
+    }
+  }
+}
+
 void EffectRackView::rebuildTabs() {
   const int keep = currentTab();
 
@@ -7547,7 +7572,7 @@ void EffectRackView::setGridSnapTicks(int ticks) {
 
 void EffectRackView::openAddEffectDialog() {
   if (track_ < 0) return;
-  AddEffectDialog dlg(theme_, effectNameFamily_, kinds_, this);
+  AddEffectDialog dlg(theme_, effectNameFamily_, kinds_, this, supportsSlur_);
   if (dlg.exec() == QDialog::Accepted) {
     openEffectDirect(dlg.chosenKind());
   }
