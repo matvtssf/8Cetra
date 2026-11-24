@@ -1218,7 +1218,7 @@ class MainWindow : public QMainWindow {
   // playhead resets, the Player rebuild, and the view refresh. One body, so the headless check and the
   // card route cannot drift apart — the defect this fixed was in exactly this half (docs/153 §153.11h).
   void adoptImportedMidi(akseq::edit::NoteVelocities velocities, std::vector<std::string> report,
-                         std::vector<std::string> applied);
+                         std::vector<std::string> applied, bool keepSessionBank = true);
   // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): its editable catalog feeds the
   // MIDI import's GM patch matching, and the full file is kept for the `.8CT` project later.
   void onImportSoundFont();

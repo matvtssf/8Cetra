@@ -7146,13 +7146,29 @@ void MainWindow::importMidiFromOpen(const QString& path) {
   // becomes a session right here: the chosen driver names it the way the New Song dialog's driver
   // choice does, and `adoptImportedMidi` — shared with the headless check — does the rest, including
   // handing the fresh session the target's own sample bank.
-  if (!hasSong()) {
-    driverId_ = chosenTarget;
+  //
+  // CROSS-TARGET GUARD: if the session previously held a song from a DIFFERENT system (e.g. an .IT
+  // module with its own replaced sample bank) and the user targets `ff7`, keeping the previous song's
+  // overridden bank or source `driverId_` would play the imported MIDI through the .IT samples instead
+  // of the target driver's bank. Only keep the session bank when the previous session was already for
+  // `chosenTarget`.
+  const std::string previousSourceDriver = driverId_;
+  const std::string previousTargetDriver = playback_.playbackTargetDriver();
+  const bool crossTarget =
+      (!previousSourceDriver.empty() && previousSourceDriver != chosenTarget) ||
+      (!previousTargetDriver.empty() && previousTargetDriver != chosenTarget);
+  if (crossTarget) {
+    flattened_.clear();
+    loadedSourceBank_.reset();
+    importedInstrumentModel_.reset();
+    targetLibraryCache_.clear();
   }
+  driverId_ = chosenTarget;
   if (chosenTarget != playback_.playbackTargetDriver()) {
     applyOutputTarget(chosenTarget);
   }
-  adoptImportedMidi(std::move(importedVelocities), std::move(midiReport), std::move(midiApplied));
+  adoptImportedMidi(std::move(importedVelocities), std::move(midiReport), std::move(midiApplied),
+                    !crossTarget);
 }
 
 // THE ADOPTION STEP, ONE BODY (docs/153 §153.11h). `ui::importMidi` owns the dialog and the conversion; this
@@ -7166,7 +7182,8 @@ void MainWindow::importMidiFromOpen(const QString& path) {
 // and `importMidiForCheck` assigns it from the conversion result.
 void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
                                    std::vector<std::string> report,
-                                   std::vector<std::string> applied) {
+                                   std::vector<std::string> applied,
+                                   bool keepSessionBank) {
   // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the analysis,
   // the conversion report says what happened, and `applied` says which choices were honoured.
   projectPath_.clear();  // the session is no longer the file an .8ct was opened from
@@ -7207,18 +7224,31 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
   // carried through exactly as before.
   std::shared_ptr<const akseq::play::AkaoBank> keepBank;
   std::string keepBankLabel;
-  if (playback_.bankWasOverridden() || flattened_.empty() ||
-      !akseq::play::AkaoBank::find(flattened_).has_value()) {
+  if (keepSessionBank &&
+      (playback_.bankWasOverridden() || flattened_.empty() ||
+       !akseq::play::AkaoBank::find(flattened_).has_value())) {
     keepBank = playback_.sharedBank();
     keepBankLabel = playback_.bankName();
   }
   // A SESSION WITH NO SAMPLES AT ALL STILL GETS THE TARGET'S OWN BANK, the way every other import family
-  // resolves its host image (FF8/FF9/FFX/NDS: "beside the song, then the project's FF7 fixture set"). A brand
-  // new FF7 session has no bank and no image, and before this a MIDI imported into it was silent for ever -
-  // the same report as the user's, one step earlier. The model has already been converted for the FF7 target,
-  // so the FF7 sample bank is exactly what it must play through. Nothing is claimed about the image: only the
-  // bank is taken, and `flattened_` stays empty (the import has no source bytes of its own).
-  if (keepBank == nullptr && playback_.playbackTargetDriver() == "ff7") {
+  // resolves its host image (cached driver/bank library first, then "beside the song, then the project's FF7
+  // fixture set"). A brand new FF7 session (or a cross-target MIDI import after loading an .IT or another
+  // system's song) has no target bank yet, and before this it either stayed silent or kept the prior song's
+  // incompatible bank. Nothing is claimed about the image: only the bank is taken, and `flattened_` stays
+  // empty (the import has no source bytes of its own).
+  const std::string activeTarget = playback_.playbackTargetDriver();
+  if (keepBank == nullptr && !activeTarget.empty()) {
+    const akseq::ui::TargetLibraryChoice cached = targetBankForMapping(activeTarget);
+    if (cached.built && cached.bank != nullptr && !cached.bank->empty()) {
+      keepBank = cached.bank;
+      keepBankLabel = akseq::loc::tr("bank.name." + activeTarget);
+      if (keepBankLabel == "bank.name." + activeTarget) {
+        keepBankLabel = cached.detail;
+      }
+      lastMidiImportReport_.push_back("samples: " + keepBankLabel + " (" + cached.detail + ")");
+    }
+  }
+  if (keepBank == nullptr && activeTarget == "ff7") {
     std::filesystem::path hostPsf = songFolder_.empty()
                                         ? std::filesystem::path()
                                         : (songFolder_ / "101 The Prelude.minipsf");
