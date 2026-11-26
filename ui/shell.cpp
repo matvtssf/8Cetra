@@ -3207,6 +3207,11 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteDeleteRequested, this,
           [this](int track, std::size_t eventIndex) {
+            if (roll_ != nullptr && roll_->selectedNotes().size() > 1 &&
+                roll_->selectedNotes().count(std::make_pair(track, eventIndex)) > 0) {
+              deleteSelectedNotes();
+              return;
+            }
             if (isSourceByteDocument()) {
               if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
               const std::size_t index = resolveModelEventIndex(track, eventIndex);
@@ -12689,7 +12694,20 @@ std::size_t MainWindow::resolveModelEventIndex(int track, std::size_t rollEventI
       // offset AND the same model tick. There the tick alone cannot tell passes apart and the unique model
       // event is the right answer, so an unmatched exact pair falls back to the offset.
       for (std::size_t i = 0; i < modelEvents.size(); ++i) {
+        if (modelEvents[i].offset == target.offset && modelEvents[i].tick == target.tick &&
+            modelEvents[i].category == target.category &&
+            (target.category != akseq::codec::akao::Category::Note || modelEvents[i].key == target.key)) {
+          return i;
+        }
+      }
+      for (std::size_t i = 0; i < modelEvents.size(); ++i) {
         if (modelEvents[i].offset == target.offset && modelEvents[i].tick == target.tick) return i;
+      }
+      for (std::size_t i = 0; i < modelEvents.size(); ++i) {
+        if (modelEvents[i].offset == target.offset && modelEvents[i].category == target.category &&
+            (target.category != akseq::codec::akao::Category::Note || modelEvents[i].key == target.key)) {
+          return i;
+        }
       }
       for (std::size_t i = 0; i < modelEvents.size(); ++i) {
         if (modelEvents[i].offset == target.offset) return i;
@@ -13058,30 +13076,137 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
 
   const auto isProgChange = [](const akseq::codec::akao::Event& e) {
     if (e.category != akseq::codec::akao::Category::Control) return false;
-    if (e.opcode == 0xA1 || e.opcode == 0xF2) return true;
+    if (e.opcode == 0xA1 || e.opcode == 0xF2 || e.opcode == 0xE0 || e.opcode == 0xDA ||
+        e.opcode == 0xDE || e.opcode == 0xF7) {
+      return true;
+    }
     return e.mnemonic != nullptr &&
-           (std::string_view(e.mnemonic) == "ProgramChange" || std::string_view(e.mnemonic) == "prog");
+           (std::string_view(e.mnemonic) == "ProgramChange" || std::string_view(e.mnemonic) == "prog" ||
+            std::string_view(e.mnemonic) == "program" || std::string_view(e.mnemonic) == "Instrument");
   };
 
   std::vector<akseq::edit::Shift> shifts;
   const bool imageBackedAkao = (seq_.driver == akseq::codec::akao::SourceDriver::Akao && seq_.length > 0);
-  const std::uint8_t progByte = static_cast<std::uint8_t>(program);
+  const bool isLufia = (seq_.driver == akseq::codec::akao::SourceDriver::LufiaSnes);
+
+  // Map a logical/bank program (0..127) to the source driver's raw instrument byte when a bridge map exists.
+  const auto encodeDriverProgramByte = [this](int logicalProgram) -> std::uint8_t {
+    if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes && playback_.ninSpcBridge().has_value()) {
+      const auto& opt = *playback_.ninSpcBridge();
+      if (opt.programMap != nullptr && opt.logicalForByte.size() == 256) {
+        for (int b = 0; b < 256; ++b) {
+          const int logical = opt.logicalForByte[static_cast<std::size_t>(b)];
+          if (logical >= 0 && static_cast<std::size_t>(logical) < opt.programMap->size() &&
+              (*opt.programMap)[static_cast<std::size_t>(logical)] == logicalProgram) {
+            return static_cast<std::uint8_t>(b);
+          }
+        }
+      }
+    } else if (seq_.driver == akseq::codec::akao::SourceDriver::SuzukiSnes &&
+               playback_.suzukiBridge().has_value()) {
+      const auto& opt = *playback_.suzukiBridge();
+      if (opt.programMap != nullptr) {
+        for (std::size_t b = 0; b < opt.programMap->size(); ++b) {
+          if ((*opt.programMap)[b] == logicalProgram) return static_cast<std::uint8_t>(b);
+        }
+      }
+    } else if (seq_.driver == akseq::codec::akao::SourceDriver::LufiaSnes &&
+               playback_.lufiaBridge().has_value()) {
+      const auto& opt = *playback_.lufiaBridge();
+      if (opt.programMap != nullptr) {
+        for (std::size_t b = 0; b < opt.programMap->size(); ++b) {
+          if ((*opt.programMap)[b] == logicalProgram) return static_cast<std::uint8_t>(b & 0x3F);
+        }
+      }
+      return static_cast<std::uint8_t>(logicalProgram & 0x3F);
+    }
+    return static_cast<std::uint8_t>(logicalProgram & 0x7F);
+  };
+
+  const auto decodeDriverProgram = [this, &isProgChange](const akseq::codec::akao::Event& e) -> int {
+    if (!isProgChange(e)) return -1;
+    if (seq_.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+      const int rawProg = (e.operandBytes >= 2 ? e.raw[1] : e.raw[0]) & 0x3F;
+      if (playback_.lufiaBridge().has_value() && playback_.lufiaBridge()->programMap != nullptr) {
+        const auto& map = *playback_.lufiaBridge()->programMap;
+        if (static_cast<std::size_t>(rawProg) < map.size() && map[static_cast<std::size_t>(rawProg)] >= 0) {
+          return map[static_cast<std::size_t>(rawProg)];
+        }
+      }
+      return rawProg;
+    }
+    if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes && playback_.ninSpcBridge().has_value()) {
+      const auto& opt = *playback_.ninSpcBridge();
+      if (opt.programMap != nullptr && opt.logicalForByte.size() == 256) {
+        const int logical = opt.logicalForByte[e.raw[0]];
+        if (logical >= 0 && static_cast<std::size_t>(logical) < opt.programMap->size() &&
+            (*opt.programMap)[static_cast<std::size_t>(logical)] >= 0) {
+          return (*opt.programMap)[static_cast<std::size_t>(logical)];
+        }
+      }
+    }
+    if (seq_.driver == akseq::codec::akao::SourceDriver::SuzukiSnes &&
+        playback_.suzukiBridge().has_value() && playback_.suzukiBridge()->programMap != nullptr) {
+      const auto& map = *playback_.suzukiBridge()->programMap;
+      if (static_cast<std::size_t>(e.raw[0]) < map.size() && map[e.raw[0]] >= 0) {
+        return map[e.raw[0]];
+      }
+    }
+    return e.raw[0] & 0x7F;
+  };
+
+  const std::uint8_t progByte = encodeDriverProgramByte(program);
 
   std::uint8_t progOpcode = 0xA1;
   const char* progMnemonic = "ProgramChange";
-  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao &&
-      seq_.driver != akseq::codec::akao::SourceDriver::Nes) {
-    for (const auto& t : seq_.tracks) {
-      for (const auto& ev : t.events) {
-        if (isProgChange(ev)) {
-          progOpcode = ev.opcode;
-          progMnemonic = ev.mnemonic;
-          break;
-        }
-      }
-      if (progOpcode != 0xA1) break;
-    }
+  if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+    progOpcode = akseq::edit::ninSpcDialectOf(seq_) == akseq::edit::NinSpcDialect::Earlier ? 0xDA : 0xE0;
+    progMnemonic = "ProgramChange";
+  } else if (seq_.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
+    progOpcode = 0xDE;
+    progMnemonic = "ProgramChange";
+  } else if (seq_.driver == akseq::codec::akao::SourceDriver::LufiaSnes) {
+    progOpcode = 0xF7;
+    progMnemonic = "program";
+  } else if (seq_.driver == akseq::codec::akao::SourceDriver::Nes) {
+    progOpcode = 0x00;
+    progMnemonic = "Instrument";
   }
+
+  const auto insertUnbackedEvent = [](std::vector<akseq::codec::akao::Event>& evs, std::size_t pos,
+                                      const akseq::codec::akao::Event& ev) {
+    for (auto& other : evs) {
+      if ((other.category == akseq::codec::akao::Category::Loop ||
+           other.category == akseq::codec::akao::Category::Jump) &&
+          other.target >= pos) {
+        other.target += 1;
+      }
+    }
+    evs.insert(evs.begin() + static_cast<std::ptrdiff_t>(pos), ev);
+  };
+
+  const auto makeProgEvent = [progOpcode, progMnemonic, isLufia](std::uint8_t valByte,
+                                                                 std::int32_t tick) {
+    akseq::codec::akao::Event ev;
+    ev.opcode = progOpcode;
+    ev.category = akseq::codec::akao::Category::Control;
+    ev.mnemonic = progMnemonic;
+    ev.tick = tick;
+    if (isLufia) {
+      ev.operandBytes = 2;
+      ev.raw[0] = 0;
+      ev.raw[1] = static_cast<std::uint8_t>(valByte & 0x3F);
+      const std::uint16_t v = static_cast<std::uint16_t>(ev.raw[0] | (ev.raw[1] << 8));
+      ev.operand = v;
+      ev.signedOperand = static_cast<std::int16_t>(v);
+    } else {
+      ev.operandBytes = 1;
+      ev.raw[0] = valByte;
+      ev.operand = valByte;
+      ev.signedOperand = static_cast<std::int8_t>(valByte);
+    }
+    return ev;
+  };
 
   for (const auto& [track, selectedIndices] : byTrack) {
     auto& events = seq_.tracks[static_cast<std::size_t>(track)].events;
@@ -13112,7 +13237,8 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
       const std::size_t runEnd = runs[r].second;
       int activeProg = 0;
       for (std::size_t k = 0; k <= runEnd && k < events.size(); ++k) {
-        if (isProgChange(events[k])) activeProg = events[k].raw[0] & 0x7F;
+        const int decoded = decodeDriverProgram(events[k]);
+        if (decoded >= 0) activeProg = decoded;
       }
       bool hasLaterNote = false;
       bool hasProgBeforeLaterNote = false;
@@ -13146,22 +13272,13 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
           }
         }
         if (nextNoteIdx < events.size()) {
-          const std::uint8_t restByte = static_cast<std::uint8_t>(restoreProg & 0x7F);
+          const std::uint8_t restByte = encodeDriverProgramByte(restoreProg);
           if (imageBackedAkao) {
             const std::uint8_t ops[1] = {restByte};
             (void)akseq::edit::insertControlEventBytes(
                 seq_, static_cast<std::size_t>(track), nextNoteIdx, 0xA1, ops, "ProgramChange", &shifts);
           } else {
-            akseq::codec::akao::Event ev;
-            ev.opcode = progOpcode;
-            ev.operandBytes = 1;
-            ev.raw[0] = restByte;
-            ev.operand = restByte;
-            ev.signedOperand = static_cast<std::int8_t>(restByte);
-            ev.category = akseq::codec::akao::Category::Control;
-            ev.mnemonic = progMnemonic;
-            ev.tick = events[nextNoteIdx].tick;
-            events.insert(events.begin() + static_cast<std::ptrdiff_t>(nextNoteIdx), ev);
+            insertUnbackedEvent(events, nextNoteIdx, makeProgEvent(restByte, events[nextNoteIdx].tick));
           }
         }
       }
@@ -13182,6 +13299,12 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
         if (imageBackedAkao) {
           (void)akseq::edit::setControlEventOperand(
               seq_, static_cast<std::size_t>(track), events[existingProgIdx].offset, 0, progByte);
+        } else if (isLufia && events[existingProgIdx].operandBytes >= 2) {
+          events[existingProgIdx].raw[1] = static_cast<std::uint8_t>(progByte & 0x3F);
+          const std::uint16_t v = static_cast<std::uint16_t>(
+              events[existingProgIdx].raw[0] | (events[existingProgIdx].raw[1] << 8));
+          events[existingProgIdx].operand = v;
+          events[existingProgIdx].signedOperand = static_cast<std::int16_t>(v);
         } else {
           events[existingProgIdx].raw[0] = progByte;
           events[existingProgIdx].operand = progByte;
@@ -13193,16 +13316,7 @@ void MainWindow::changeSelectedNotesInstrument(int program) {
           (void)akseq::edit::insertControlEventBytes(
               seq_, static_cast<std::size_t>(track), runStart, 0xA1, ops, "ProgramChange", &shifts);
         } else {
-          akseq::codec::akao::Event ev;
-          ev.opcode = progOpcode;
-          ev.operandBytes = 1;
-          ev.raw[0] = progByte;
-          ev.operand = progByte;
-          ev.signedOperand = static_cast<std::int8_t>(progByte);
-          ev.category = akseq::codec::akao::Category::Control;
-          ev.mnemonic = progMnemonic;
-          ev.tick = startTick;
-          events.insert(events.begin() + static_cast<std::ptrdiff_t>(runStart), ev);
+          insertUnbackedEvent(events, runStart, makeProgEvent(progByte, startTick));
         }
       }
     }
@@ -14027,6 +14141,14 @@ void MainWindow::applyMuteSolo() {
   // SOLO AS "MUTE EVERYTHING ELSE". The Player is told one thing — which tracks are muted — so there is
   // no second mode for the two controls to disagree about. With no solo active the user's own mutes
   // stand; with any solo active, only the soloed tracks sound.
+  // Prune any track bits above the active song's track count so a solo/mute on e.g. Track 23 of a PS1 song
+  // never leaves an 8-track SNES song silent.
+  const std::size_t trackCount = seq_.tracks.size();
+  const std::uint64_t validMask =
+      trackCount >= 64 ? ~std::uint64_t{0}
+                       : (trackCount == 0 ? 0ULL : ((std::uint64_t{1} << trackCount) - 1ULL));
+  mutedMask_ &= validMask;
+  soloMask_ &= validMask;
   std::uint64_t effective = mutedMask_;
   if (soloMask_ != 0) effective |= ~soloMask_;
   playback_.setMutedMask(effective);

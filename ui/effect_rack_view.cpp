@@ -2787,6 +2787,15 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
     }
   }
   const std::vector<EffectPoint>* lanePoints = lanes_.empty() ? nullptr : &lanes_.front().points;
+  std::vector<std::int32_t> noteOnTicks;
+  if (track_ >= 0 && static_cast<std::size_t>(track_) < seq_->tracks.size()) {
+    for (const auto& ev : seq_->tracks[static_cast<std::size_t>(track_)].events) {
+      if (ev.category == akseq::codec::akao::Category::Note) {
+        noteOnTicks.push_back(ev.tick);
+      }
+    }
+    std::sort(noteOnTicks.begin(), noteOnTicks.end());
+  }
 
   p.save();
   p.setClipRect(band.adjusted(1, 1, -1, -1));
@@ -2931,6 +2940,12 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
     QPolygonF lower;
     upper.reserve(xEnd - xStart + 2);
     lower.reserve(xEnd - xStart + 2);
+    const bool retriggerOnNote = !isPan && !noteOnTicks.empty();
+    const double delayTicks = node.settings.delay > 0 ? static_cast<double>(node.settings.delay) : 0.0;
+    std::size_t noteIndex = 0;
+    while (noteIndex + 1 < noteOnTicks.size() && noteOnTicks[noteIndex + 1] <= tickStart) {
+      ++noteIndex;
+    }
     for (int x = xStart; x <= xEnd; ++x) {
       const double tick0 = tickAtX(x);
       const double tick1 = tickAtX(x + 1);
@@ -2941,26 +2956,41 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
         stepsPerTick = rateHz * static_cast<double>(loopLength) /
                        std::max(1.0, bpm / 60.0 * static_cast<double>(ppqn));
       }
-      const double step0 = std::max(0.0, (tick0 - static_cast<double>(node.tick)) * stepsPerTick);
-      const double step1 = std::max(0.0, (tick1 - static_cast<double>(node.tick)) * stepsPerTick);
-      // ONE PIXEL MAY COVER MANY FORM ENTRIES when the timeline is zoomed out (a fast LFO in a short
-      // window). Sampling a fixed handful of them would alias into a slower-looking wobble, which is how a
-      // scope lies about a rate; the sparse table answers the exact band of entries the pixel spans.
-      // The clamp keeps the index far from the sparse tables' bounds on a degenerate timeline (the old
-      // painter clamped to the same 4e9 before its sampling loop).
-      const double from = std::clamp(std::min(step0, step1), 0.0, 4.0e9);
-      const double to = std::clamp(std::max(step0, step1), 0.0, 4.0e9);
-      const std::uint64_t first = static_cast<std::uint64_t>(from);
-      const std::uint64_t last = static_cast<std::uint64_t>(to);
       int rawMin = 0;
       int rawMax = 0;
-      if (last - first + 1 >= tables.head + tables.loop) {
-        rawMin = tables.allMin;
-        rawMax = tables.allMax;
-      } else {
-        const auto range = lfoValueRange(tables, first, last);
-        rawMin = range.first;
-        rawMax = range.second;
+      bool active = true;
+      double phaseOriginTick = static_cast<double>(node.tick);
+      if (retriggerOnNote) {
+        while (noteIndex + 1 < noteOnTicks.size() && noteOnTicks[noteIndex + 1] <= tick0) {
+          ++noteIndex;
+        }
+        if (noteOnTicks[noteIndex] > tick0) {
+          active = false;
+        } else {
+          phaseOriginTick = static_cast<double>(noteOnTicks[noteIndex]) + delayTicks;
+          if (tick0 < phaseOriginTick) active = false;
+        }
+      }
+      if (active) {
+        const double step0 = std::max(0.0, (tick0 - phaseOriginTick) * stepsPerTick);
+        const double step1 = std::max(0.0, (tick1 - phaseOriginTick) * stepsPerTick);
+        // ONE PIXEL MAY COVER MANY FORM ENTRIES when the timeline is zoomed out (a fast LFO in a short
+        // window). Sampling a fixed handful of them would alias into a slower-looking wobble, which is how a
+        // scope lies about a rate; the sparse table answers the exact band of entries the pixel spans.
+        // The clamp keeps the index far from the sparse tables' bounds on a degenerate timeline (the old
+        // painter clamped to the same 4e9 before its sampling loop).
+        const double from = std::clamp(std::min(step0, step1), 0.0, 4.0e9);
+        const double to = std::clamp(std::max(step0, step1), 0.0, 4.0e9);
+        const std::uint64_t first = static_cast<std::uint64_t>(from);
+        const std::uint64_t last = static_cast<std::uint64_t>(to);
+        if (last - first + 1 >= tables.head + tables.loop) {
+          rawMin = tables.allMin;
+          rawMax = tables.allMax;
+        } else {
+          const auto range = lfoValueRange(tables, first, last);
+          rawMin = range.first;
+          rawMax = range.second;
+        }
       }
       const double normMin = std::clamp(static_cast<double>(rawMin) / 32767.0, -1.0, 1.0);
       const double normMax = std::clamp(static_cast<double>(rawMax) / 32767.0, -1.0, 1.0);

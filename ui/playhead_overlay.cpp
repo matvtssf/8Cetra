@@ -36,22 +36,19 @@ PlayheadOverlay::PlayheadOverlay(QWidget* parent) : QWidget(parent) {
 }
 
 void PlayheadOverlay::setScale(const TimelineScale* scale) {
-  // THE BAR MOVES ONLY WHERE IT MOVED — same rule as setPlayheadTickF. This is called from
-  // refreshTimelineScale, which the zoom pump drives at 125 Hz during a glide; a full-widget
-  // update() here re-composited the whole editor-wide translucent surface per glide frame. When a
-  // scale already exists, the bar's old and new x are known, so two strips cover it; a FIRST scale
-  // (or a null one) still gets the full update because there is no old position to bridge from.
-  const double oldX = barXF();
+  // `scale` is often mutated in-place before this is called, so `barXF()` before `scale_ = scale`
+  // already reflects the new scale. Use `lastDrawnX_` to invalidate where the bar was actually painted.
+  const double oldX = lastDrawnX_;
   scale_ = scale;
   const double newX = barXF();
-  if (oldX < 0 || newX < 0) {
+  if (oldX < 0 && newX < 0) {
     update();
     return;
   }
   constexpr int kMargin = 8;
   QRegion dirty;
-  dirty += QRect(static_cast<int>(oldX) - kMargin, 0, kMargin * 2 + 1, height());
-  dirty += QRect(static_cast<int>(newX) - kMargin, 0, kMargin * 2 + 1, height());
+  if (oldX >= 0) dirty += QRect(static_cast<int>(oldX) - kMargin, 0, kMargin * 2 + 1, height());
+  if (newX >= 0) dirty += QRect(static_cast<int>(newX) - kMargin, 0, kMargin * 2 + 1, height());
   update(dirty);
 }
 
@@ -114,6 +111,7 @@ void PlayheadOverlay::paintEvent(QPaintEvent* event) {
   ++paintCount_;
   lastPaintSize_ = size();
   if (scale_ == nullptr || tickF_ < 0.0) {
+    lastDrawnX_ = -1.0;
     ++earlyOutNoTick_;
     return;
   }
@@ -183,23 +181,25 @@ void PlayheadOverlay::paintEvent(QPaintEvent* event) {
     if (sharedXi >= scale_->originX() && sharedXi <= width()) {
       spans.push_back({0, height(), sharedXi});
     } else {
+      lastDrawnX_ = -1.0;
       ++earlyOutOffscreen_;
       return;
     }
   }
+  lastDrawnX_ = sharedX;
   ++drawnCount_;
 
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing, true);
 
-  // A SOFT HALO, then the bar — both at the fractional x, so the bar is one continuous sub-pixel line.
+  // A SOFT HALO, then the bar — both at the fractional x, with FlatCap so neither bleeds onto splitter dividers.
   QColor halo = theme_.playhead;
   halo.setAlpha(64);
   for (const auto& s : spans) {
     if (s.bottom <= s.top) continue;
-    p.setPen(QPen(halo, kBarWidth + 4));
+    p.setPen(QPen(halo, kBarWidth + 4, Qt::SolidLine, Qt::FlatCap));
     p.drawLine(QPointF(sharedX, s.top), QPointF(sharedX, s.bottom));
-    p.setPen(QPen(theme_.playhead, kBarWidth));
+    p.setPen(QPen(theme_.playhead, kBarWidth, Qt::SolidLine, Qt::FlatCap));
     p.drawLine(QPointF(sharedX, s.top), QPointF(sharedX, s.bottom));
   }
 

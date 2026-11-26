@@ -92,6 +92,7 @@ class PlayheadOverlay : public QWidget {
   Theme theme_ = Theme::dark();
   std::int32_t tick_ = -1;
   double tickF_ = -1.0;
+  double lastDrawnX_ = -1.0;
   int tickSetCount_ = 0;
   int paintCount_ = 0;
   int earlyOutNoTick_ = 0;

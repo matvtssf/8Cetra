@@ -308,6 +308,9 @@ class Playback {
     ninSpcBridge_ = options;
   }
   void clearNinSpcBridge() { ninSpcBridge_.reset(); }
+  [[nodiscard]] const std::optional<akseq::codec::snes::NinSpcTargetOptions>& ninSpcBridge() const {
+    return ninSpcBridge_;
+  }
   // What the last load's bridge decided, named (the tally channel; empty when none ran).
   [[nodiscard]] const std::vector<std::string>& ninspcBridgeTally() const {
     return ninspcBridgeTally_;
@@ -320,6 +323,9 @@ class Playback {
     suzukiBridge_ = options;
   }
   void clearSuzukiBridge() { suzukiBridge_.reset(); }
+  [[nodiscard]] const std::optional<akseq::codec::snes::SuzukiTargetOptions>& suzukiBridge() const {
+    return suzukiBridge_;
+  }
   [[nodiscard]] const std::vector<std::string>& suzukiBridgeTally() const {
     return suzukiBridgeTally_;
   }
@@ -327,6 +333,9 @@ class Playback {
     lufiaBridge_ = options;
   }
   void clearLufiaBridge() { lufiaBridge_.reset(); }
+  [[nodiscard]] const std::optional<akseq::codec::snes::LufiaTargetOptions>& lufiaBridge() const {
+    return lufiaBridge_;
+  }
   [[nodiscard]] const std::vector<std::string>& lufiaBridgeTally() const {
     return lufiaBridgeTally_;
   }
