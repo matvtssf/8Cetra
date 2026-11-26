@@ -503,3 +503,13 @@ macOS and macOS packages can be produced consistently:
     to confirm the bundle starts and renders with `Fusion` style and CoreAudio labels.
 - **Apple Clang 14 / Qt 6.7 portability:** Avoid MSVC-only `_dupenv_s`, `std::from_chars` on `double`,
   structured-binding lambda captures, and parenthesized aggregate `emplace_back(...)` (`2e3dc62e`, `97a2f303`).
+- **Automated Windows -> macOS VM workflow (`macOS-Ventura` + `mac_bridge`):**
+  1. Resume headless: `"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" startvm "macOS-Ventura" --type headless`.
+  2. Read the gitignored local `scratch/mac.md` for the `mac_bridge` URL (`http://127.0.0.1:9480`), Bearer token,
+     and `/exec` / `/remount` endpoints (never commit `scratch/mac.md` or any token).
+  3. In `/exec` commands, prepend `export PATH="$HOME/tools/bin:$HOME/Qt/6.7.3/macos/bin:$PATH"` so `cmake`,
+     `ninja`, and `macdeployqt` resolve.
+  4. Transfer the resulting `.zip` back to `dist\` over `mac_bridge` HTTP (e.g. chunked `base64` via `/exec`)
+     rather than `cp` over SMB, which can stall on large files.
+  5. Save the VM state when finished:
+     `"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" controlvm "macOS-Ventura" savestate`.
