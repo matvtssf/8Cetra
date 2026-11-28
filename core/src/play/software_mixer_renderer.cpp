@@ -22,7 +22,7 @@ constexpr std::size_t kPsxAdpcmBlockSamples = 28;
 // `setFilterEvents`. The model, the tabs and the exported module are untouched; only the software mixer's own
 // engine gets the ramp. `setFilterEvents` is what the N64 renderer already uses for its filter moves, so this
 // is the same engine seam, not a second filter.
-constexpr std::uint64_t kItFilterRampFrames = 64;
+constexpr std::uint64_t kItFilterRampFrames = 8;
 
 std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
                                                   const SdspEngine& engine) {
@@ -91,6 +91,24 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
   engineConfig.masterVolume = config_.masterVolume;
+  // THE IT FILTER'S HEADROOM (docs/221 §8). The resonant filter's source law carries a fixed-point trim:
+  // at low resonance it is >1 (1.63 at amount 0, ~1.26 at the rocksolid 48), so a filtered IT mix used to
+  // reach full scale and hard-clip at the engine's output stage. Measured on rocksolid: the filtered path
+  // peaked at 1.000 and clipped 34 samples in 2 s (about 17 a second - the audible "click click click"),
+  // while the same song with no filter lane peaked at 0.885 and never clipped. The software mixer therefore
+  // leaves 15% headroom for an IT plan that actually carries filter points, so the filter can be loud without
+  // the output stage saturating; a plan with no filter keeps the caller's volume untouched.
+  bool hasFilterLane = false;
+  for (const ScheduleTrack& track : schedule.tracks) {
+    if (!track.filters.empty()) {
+      hasFilterLane = true;
+      break;
+    }
+  }
+  if (schedule.sourceDriver == "it" && hasFilterLane) {
+    engineConfig.masterVolume *= 0.85;
+  }
+  outputMasterVolume_ = engineConfig.masterVolume;
   engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples = material_.sources;
   const bool configured = engine_.configure(engineConfig, schedule, error);

@@ -436,6 +436,9 @@ int main() {
     check(itRenderer.filterEventCount() > 10,
           "filter ramp: the IT lane is expanded into frame-domain events (got " +
               std::to_string(itRenderer.filterEventCount()) + ")");
+    check(std::abs(itRenderer.appliedMasterVolumeForCheck() - 0.5 * 0.85) < 1e-9,
+          "filter ramp: a filtered IT plan gets 15% headroom (got " +
+              std::to_string(itRenderer.appliedMasterVolumeForCheck()) + ")");
     rampSchedule.sourceDriver = "ff7";
     SoftwareMixerRenderer otherRenderer(mixerConfig, emptyBank);
     check(otherRenderer.configureFromPlan(rampSchedule, &rampError),
@@ -443,6 +446,8 @@ int main() {
     check(otherRenderer.filterEventCount() == 2,
           "filter ramp: a non-IT source keeps one event per lane point (got " +
               std::to_string(otherRenderer.filterEventCount()) + ")");
+    check(std::abs(otherRenderer.appliedMasterVolumeForCheck() - 0.5) < 1e-9,
+          "filter ramp: a non-IT plan keeps the caller's master volume");
   }
 
   std::printf("== psx projection: empty document and missing bank ==\n");

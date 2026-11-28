@@ -78,9 +78,13 @@ class SoftwareMixerRenderer final : public Renderer {
   // The frame-domain filter moves the renderer handed the engine. An IT plan is expanded from the tick-domain
   // lane into a ramp (docs/221 §8); any other source keeps the engine's one-event-per-lane-point set.
   [[nodiscard]] std::size_t filterEventCount() const noexcept { return engine_.filterEventCount(); }
+  // The master gain actually handed to the engine after the IT filter headroom (docs/221 §8). The check seam
+  // pins that a filtered IT plan gets the headroom and a plan without a filter lane does not.
+  [[nodiscard]] double appliedMasterVolumeForCheck() const noexcept { return outputMasterVolume_; }
 
  private:
   SoftwareMixerConfig config_{};
+  double outputMasterVolume_ = 0.5;
   AkaoBank bank_;
   // THE SHARED BANK -> PCM MATERIAL (bank_pcm_material.h): the same decode the SPU2 engine sounds.
   BankPcmMaterial material_;
