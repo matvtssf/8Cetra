@@ -114,6 +114,19 @@ struct N64SfxRow {
   // inside sequence 0. `soundrefBlock`/`soundrefEntry` carry the table index/entry for both models.
   int engineBank = -1;
   std::uint32_t scriptTableOffset = 0;
+
+  // Shape (d) EXTRA FIELDS, when the family's EFFECT ENGINE states its own pitch/mix law rather than reading the
+  // record as a sequence player would. GoldenEye 007's `snd.c` is that case (measured 2026-11-28): its instrument
+  // 0 reuses the `ALKeyMap` bytes as SOUND PARAMETERS - `keyMin & 0x3F` is a slot GROUP, `keyMax & 0x0F` an FX
+  // MIX and `keyMax & 0x20` a pitch flag - and it starts every voice at
+  // `alCents2Ratio(keyBase*100 + detune - 6000)` (`DEFAULT_SETUP_PITCH_SHIFT`), i.e. **keyBase 60 is the recorded
+  // rate**. A sequence-player reading of the same bytes plays 259 of the 261 effects at the wrong rate (measured
+  // -2400..+707 cents), which is the playback defect the user reported. So the enumeration carries the note key
+  // that reproduces the engine's rate, and the effect's own wet fraction:
+  //   * `pitchKey`   the document's note key (-1 = the family has no such law: use the sound's keyBase);
+  //   * `reverbSend` the engine's fxmix as the AL wet fraction 0..127 (-1 = the family states none).
+  int pitchKey = -1;
+  int reverbSend = -1;
 };
 
 // The catalogue and its report. `reportLine` is the ONE explanatory line for the non-enumerable class and the

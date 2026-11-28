@@ -309,6 +309,17 @@ struct ConkerSoundImportOptions {
   N64BankOptions bank{};
   int targetReverbType = 4;
   std::string songLabel;
+  // THE NOTE THE DOCUMENT PLAYS, when the FAMILY states its own pitch law. -1 (the default) keeps the sound's
+  // keyBase, which is the sequence player's law (`cents = (key - keyBase)*100 + detune`, so a note at keyBase
+  // plays the sample detuned by `detune`). GoldenEye 007's EFFECT engine is a different machine (`snd.c`):
+  // `alCents2Ratio(keyBase*100 + detune - 6000)` - keyBase 60 is the recorded rate and the -6000 is the
+  // engine's `DEFAULT_SETUP_PITCH_SHIFT` - so the caller passes the note key that reproduces that rate
+  // (`n64_sfx.h`'s `N64SfxRow::pitchKey`, measured 2026-11-28). This is a CALLER's law, not a default:
+  // Conker's effects keep the sequence-player reading until its own engine is measured the same way.
+  int noteKey = -1;
+  // THE SOUND'S OWN WET FRACTION (0..127), when the family carries it: GoldenEye's `snd.c` sends
+  // `(keyMax & 0x0F) * 8` through the AL aux bus. -1 (the default) writes no reverb event.
+  int reverbSend = -1;
 };
 
 [[nodiscard]] Result<ConkerImport> importConkerSound(const ConkerBank& bank,

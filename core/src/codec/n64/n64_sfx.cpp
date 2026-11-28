@@ -571,6 +571,13 @@ struct BankSfxSource {
   const char* game = "";       // "Conker" / "GoldenEye 007" (the report's first word)
   const char* idPrefix = "";   // the row ids' prefix
   const char* bankName = "";   // how the report names the bank
+  // THE FAMILY'S EFFECT ENGINE READS THE RECORD ITS OWN WAY. False (Conker): the key map is musical, the import's
+  // sequence-player law applies, and the rows state keys/velocities. True (GoldenEye's `snd.c`, measured
+  // 2026-11-28): `keyMin & 0x3F` is a slot group, `keyMax & 0x0F` an FX MIX, `keyMax & 0x20` a pitch flag, and
+  // the voice rate is `alCents2Ratio(keyBase*100 + (flag ? 0 : detune) - 6000)` - so the row states those
+  // parameters and carries the note key that reproduces the rate (`N64SfxRow::pitchKey`) plus the wet fraction
+  // (`reverbSend`). Reading these bytes as keys is what played 259 of 261 effects at the wrong speed.
+  bool engineSfxParameters = false;
 };
 
 Result<N64SfxCatalogue> enumerateBankSoundList(const N64SetImage& set, int bankIndex,
@@ -625,10 +632,27 @@ Result<N64SfxCatalogue> enumerateBankSoundList(const N64SetImage& set, int bankI
     row.sampleIndex = sound.wave;
     if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
       const ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound.keyMap)];
-      row.note = "instrument 0 sound " + std::to_string(soundIndex) + ": keys " +
-                 std::to_string(keyMap.keyMin) + ".." + std::to_string(keyMap.keyMax) + ", velocities " +
-                 std::to_string(keyMap.velocityMin) + ".." + std::to_string(keyMap.velocityMax) +
-                 ", key base " + std::to_string(keyMap.keyBase);
+      if (source.engineSfxParameters) {
+        // THE ENGINE'S OWN PARAMETERS (`snd.c`, quoted in `n64_sfx.h`'s row fields). The note key reproduces the
+        // voice rate the engine computes; for 254 of the 261 sounds the detune cancels exactly, and the 7 that
+        // set `keyMax & 0x20` ignore their detune in the engine, so this key is at most 29 cents off for them.
+        const int group = keyMap.keyMin & 0x3F;
+        const int fxMix = keyMap.keyMax & 0x0F;
+        const bool ignoresDetune = (keyMap.keyMax & 0x20) != 0;
+        row.pitchKey = std::clamp(2 * static_cast<int>(keyMap.keyBase) - 60, 0, 127);
+        row.reverbSend = fxMix * 8;
+        const int gameCents = static_cast<int>(keyMap.keyBase) * 100 - 6000 + (ignoresDetune ? 0 : keyMap.detune);
+        row.note = "sound " + std::to_string(soundIndex) + ": group " + std::to_string(group) + ", fx mix " +
+                   std::to_string(fxMix) + " (send " + std::to_string(fxMix * 8) + "/127), pitch " +
+                   std::to_string(gameCents) + " cents off the recorded rate ("
+                   "key base " + std::to_string(keyMap.keyBase) + ", detune " + std::to_string(keyMap.detune) +
+                   (ignoresDetune ? ", ignored)" : ")");
+      } else {
+        row.note = "instrument 0 sound " + std::to_string(soundIndex) + ": keys " +
+                   std::to_string(keyMap.keyMin) + ".." + std::to_string(keyMap.keyMax) + ", velocities " +
+                   std::to_string(keyMap.velocityMin) + ".." + std::to_string(keyMap.velocityMax) +
+                   ", key base " + std::to_string(keyMap.keyBase);
+      }
     } else {
       row.note = "instrument 0 sound " + std::to_string(soundIndex) + ": no key map";
     }
@@ -660,7 +684,8 @@ Result<N64SfxCatalogue> enumerateConker(const N64SetImage& set, const N64SfxOpti
 Result<N64SfxCatalogue> enumerateGoldenEye(const N64SetImage& set, const N64SfxOptions& options) {
   return enumerateBankSoundList(set, options.goldenEyeSfxBankIndex, ConkerBankPointers::PlainOffsets,
                                 BankSfxSource{"GoldenEye 007", "GOLDENEYE_SFX_",
-                                              "the effect engine's own sfx bank"});
+                                              "the effect engine's own sfx bank",
+                                              /*engineSfxParameters=*/true});
 }
 
 }  // namespace
@@ -2011,9 +2036,14 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
                               "sound " + std::to_string(soundIndex) + " names no readable wave table");
   }
   const ConkerWaveTable& wave = bank->waves[static_cast<std::size_t>(sound.wave)];
-  int key = 60;
+  int key = row.pitchKey >= 0 ? row.pitchKey : 60;
   int velocity = std::max(1, options.defaultVelocity);
-  if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
+  if (row.pitchKey >= 0) {
+    // A FAMILY THAT STATES ITS OWN EFFECT LAW (GoldenEye's `snd.c`; `n64_sfx.h`'s row fields): the note key comes
+    // from the row, and the key map's "velocities" are the engine's slot parameters, NOT a velocity range - the
+    // engine's gain is the envelope times `sampleVolume`, so the document plays at the identity velocity.
+    velocity = 127;
+  } else if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
     const ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound.keyMap)];
     key = std::clamp(keyMap.keyBase, keyMap.keyMin, keyMap.keyMax);
     velocity = std::clamp(options.defaultVelocity, keyMap.velocityMin, keyMap.velocityMax);
@@ -2038,6 +2068,10 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
   soundOptions.sound = soundIndex;
   soundOptions.velocity = velocity;
   soundOptions.gateTicks = gateTicks;
+  // THE ROW'S OWN PITCH/MIX, when its family states them (`n64_sfx.h`): the note key reproduces the effect
+  // engine's rate and the wet fraction is the record's fxmix.
+  soundOptions.noteKey = row.pitchKey;
+  soundOptions.reverbSend = row.reverbSend;
   soundOptions.buildBank = options.buildBank;
   soundOptions.bank = options.bank;
   soundOptions.targetReverbType = options.import.targetReverbType;

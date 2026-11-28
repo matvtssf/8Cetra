@@ -1069,7 +1069,10 @@ Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const s
       sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()
           ? &bank.keyMaps[static_cast<std::size_t>(sound.keyMap)]
           : nullptr;
-  const int key = keyMap != nullptr ? std::clamp(keyMap->keyBase, 0, 127) : 60;
+  // THE NOTE: the caller's family law when it states one (`options.noteKey`, the SFX engine's rate), else the
+  // sequence player's keyBase.
+  const int key = options.noteKey >= 0 ? std::clamp(options.noteKey, 0, 127)
+                                      : (keyMap != nullptr ? std::clamp(keyMap->keyBase, 0, 127) : 60);
   const int velocity = std::clamp(options.velocity, 1, 127);
   // The bank first: the model's 0xA1 operand is the build's own program number.
   std::vector<ConkerUse> uses;
@@ -1138,6 +1141,20 @@ Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const s
     track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", {program}));
     out.stats.programChanges = 1;
   }
+  // THE SOUND'S OWN WET FRACTION, when the family carries one (`snd.c`'s fxmix parameter): the same pair a
+  // song's CC91 becomes, so the effect runs through the game's aux bus exactly as the music does.
+  if (options.reverbSend > 0) {
+    const int send = std::clamp(options.reverbSend, 0, 127);
+    const int depth = static_cast<int>(std::lround(static_cast<double>(send) / 127.0 *
+                                                   static_cast<double>(kPsxReverbDepthFullWet)));
+    track.events.push_back(makeControl(0, 0xC2, Category::Control, "ReverbOn", {}));
+    track.events.push_back(
+        makeControl(0, 0xEA, Category::Control, "ReverbDepth", {depth & 0xFF, (depth >> 8) & 0xFF}));
+    out.stats.reverbSendEvents += 2;
+    out.fx.reverbSites += 1;
+    out.fx.reverbDepthMin = send;
+    out.fx.reverbDepthMax = send;
+  }
   const int gateTicks = std::max(1, options.gateTicks);
   const GatePlan plan = planGate(gateTicks);
   const int pitchClass = ((key % 12) + 12) % 12;
@@ -1176,9 +1193,12 @@ Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const s
   out.stats.tempoEvents = 1;
   out.stats.sequenceSeconds = static_cast<double>(gateTicks) * 500000.0 / 384.0 / 1e6;
   out.stats.note("sound: bank record " + std::to_string(options.sound) + ", wave " +
-                 std::to_string(sound.wave) + ", key " + std::to_string(key) + " (the sound's keyBase: it "
-                 "plays at its recorded rate), velocity " + std::to_string(velocity) + ", gate " +
-                 std::to_string(gateTicks) + " tick(s)");
+                 std::to_string(sound.wave) + ", key " + std::to_string(key) +
+                 (options.noteKey >= 0 ? " (the family's effect-engine pitch: the note that reproduces the"
+                                         " engine's rate)"
+                                       : " (the sound's keyBase: it plays at its recorded rate)") +
+                 ", velocity " + std::to_string(velocity) + ", gate " + std::to_string(gateTicks) + " tick(s)" +
+                 (options.reverbSend > 0 ? ", send " + std::to_string(options.reverbSend) + "/127" : ""));
   out.stats.note("instrument 0 carries no usable key map (the records' key_map is degenerate), which is why "
                  "this route selects the sound by index - the engine's own selection");
   return Result<ConkerImport>{std::move(out), Error{}};

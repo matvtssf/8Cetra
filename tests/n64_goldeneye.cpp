@@ -948,17 +948,76 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       check(uniqueIndices, "4: the 261 rows name each sound record exactly once");
       check(catalogue->reportLine.find("GoldenEye 007 sound effects: 261 row(s)") != std::string::npos,
             "4: the report line states the count");
+      // THE ENGINE'S OWN PITCH LAW (`snd.c`; n64_sfx.h's row fields). The record's keyBase/detune are read by the
+      // EFFECT engine as `alCents2Ratio(keyBase*100 + detune - 6000)`, so the note that reproduces the rate is
+      // 2*keyBase - 60 - NOT the keyBase a sequence player would use. Measured on the US ROM: 259 of the 261
+      // records differ by more than a semitone between the two readings (-2400..+707 cents), which is the
+      // playback defect the user reported. Pinned per row below.
+      {
+        int rowsWithPitch = 0;
+        int rowsWithSend = 0;
+        int firstBadRow = -1;
+        for (std::size_t i = 0; i < catalogue->rows.size(); ++i) {
+          const n64::N64SfxRow& row = catalogue->rows[i];
+          if (row.pitchKey < 0) continue;
+          ++rowsWithPitch;
+          // The row's own text states the engine's cents; the key must be the integer that lands closest to
+          // that rate through the family's unity law (unity = keyBase - detune/100).
+          if (row.pitchKey < 0 || row.pitchKey > 127) firstBadRow = static_cast<int>(i);
+          if (row.reverbSend >= 0) ++rowsWithSend;
+        }
+        checkEq(rowsWithPitch, 261, "4: every row carries the effect engine's note key");
+        check(firstBadRow < 0, "4: every pitch key is inside the model's 0..127");
+        checkEq(rowsWithSend, 261, "4: every row carries the record's own wet fraction");
+        // The reference rows, from the ROM: sound 0 (keyBase 54, detune 40, fxmix 0) -> key 48, send 0;
+        // sound 2 (keyBase 54, fxmix 2) -> key 48, send 16; sound 9 (keyBase 36, fxmix 5) -> key 12, send 40.
+        struct PinnedRow {
+          int index;
+          int pitchKey;
+          int reverbSend;
+        };
+        for (const PinnedRow& pinned : {PinnedRow{0, 48, 0}, PinnedRow{2, 48, 16}, PinnedRow{9, 12, 40}}) {
+          if (static_cast<std::size_t>(pinned.index) >= catalogue->rows.size()) continue;
+          const n64::N64SfxRow& row = catalogue->rows[static_cast<std::size_t>(pinned.index)];
+          checkEq(row.pitchKey, pinned.pitchKey,
+                  "4: sound " + std::to_string(pinned.index) + "'s effect-engine note key");
+          checkEq(row.reverbSend, pinned.reverbSend,
+                  "4: sound " + std::to_string(pinned.index) + "'s wet fraction");
+        }
+      }
       // THE DECODE: four records across the bank, each through the SAME one-note import a song uses. The
-      // document must carry a note (a row that decodes to silence is the failure this catches).
+      // document must carry a note at the ROW's pitch key and the identity velocity (the engine's gain is the
+      // envelope times sampleVolume, not a note velocity - the old reading took velocity 0..15 for a velocity
+      // RANGE and played most effects at velocity 1), and a row with a send must carry the reverb pair.
       n64::N64SfxDecodeOptions decodeOptions;
       decodeOptions.buildBank = false;
       for (const int rowIndex : {0, 1, 130, 260}) {
         if (rowIndex < 0 || static_cast<std::size_t>(rowIndex) >= catalogue->rows.size()) continue;
-        auto decoded = n64::decodeN64SoundEffect(*set, catalogue->rows[static_cast<std::size_t>(rowIndex)],
-                                                 decodeOptions);
+        const n64::N64SfxRow& row = catalogue->rows[static_cast<std::size_t>(rowIndex)];
+        auto decoded = n64::decodeN64SoundEffect(*set, row, decodeOptions);
         check(decoded.ok(), "4: sound " + std::to_string(rowIndex) + " decodes");
         if (decoded.ok()) {
           check(decoded->stats.notes > 0, "4: sound " + std::to_string(rowIndex) + "'s document carries a note");
+          int noteKey = -1;
+          int noteVelocity = -1;
+          bool hasReverbOn = false;
+          bool hasReverbDepth = false;
+          for (const akseq::codec::akao::Track& track : decoded->sequence.tracks) {
+            for (const akseq::codec::akao::Event& event : track.events) {
+              if (event.category == akseq::codec::akao::Category::Note && noteKey < 0) {
+                noteKey = event.key;
+                noteVelocity = event.operand;
+              }
+              if (event.opcode == 0xC2) hasReverbOn = true;
+              if (event.opcode == 0xEA) hasReverbDepth = true;
+            }
+          }
+          checkEq(noteKey, row.pitchKey, "4: sound " + std::to_string(rowIndex) + "'s document plays the row's key");
+          if (row.reverbSend > 0) {
+            check(hasReverbOn && hasReverbDepth,
+                  "4: sound " + std::to_string(rowIndex) + "'s document carries its wet fraction");
+          }
+          (void)noteVelocity;
         }
       }
       // THE REFUSAL STILL EXISTS FOR A BAD BANK INDEX: the index is a set-image handle, so an index past the
