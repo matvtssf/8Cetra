@@ -210,6 +210,19 @@ constexpr TargetEffectCapabilities makeItRow() noexcept {
 // The N-SPC family (ActRaiser 1/2, Super Mario World). Their writers accept same-game sources only
 // (docs/132 §... "the AKAO writers refuse them by name"); a MIDI-derived AKAO model is not a same-game
 // source, so nothing is promised until a bridge lands.
+// THE GAMECUBE DSP TARGET IS PLAYBACK-ONLY IN THIS BUILD (`builtin_outputs.cpp`'s `GcOutput`, 2026-11-14,
+// docs/194; docs/217). The driver exists so a `gc` session routes to the GC engine instead of falling back to the
+// PS1 path, but its export is a named refusal - so its row promises nothing a MIDI import could target, and says
+// why. `tests/target_effects.cpp` requires every registered output driver to have a row; the GC driver landed
+// without one on 2026-11-14 and this test had been red since.
+constexpr TargetEffectCapabilities makeGcRow() noexcept {
+  TargetEffectCapabilities capabilities =
+      baseRow("gc", "docs/194 §194.13; docs/217; builtin_outputs.cpp GcOutput (playback engine)");
+  capabilities.midiImportNote =
+      "the GameCube DSP target is a PLAYBACK engine in this build; writing a GCJ1 set is a separate increment";
+  return capabilities;
+}
+
 constexpr TargetEffectCapabilities makeNSpcRow(std::string_view driverId, const char* citation) noexcept {
   TargetEffectCapabilities capabilities = baseRow(driverId, citation);
   setSupport(capabilities, MidiEffectFamily::Markers, EffectSupport::Native);
@@ -260,8 +273,8 @@ constexpr TargetEffectCapabilities makeN64Row() noexcept {
   return capabilities;
 }
 
-constexpr std::array<TargetEffectCapabilities, 19> makeTargetEffects() noexcept {
-  std::array<TargetEffectCapabilities, 19> table{};
+constexpr std::array<TargetEffectCapabilities, 20> makeTargetEffects() noexcept {
+  std::array<TargetEffectCapabilities, 20> table{};
   std::size_t index = 0;
 
   table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
@@ -294,6 +307,7 @@ constexpr std::array<TargetEffectCapabilities, 19> makeTargetEffects() noexcept 
   table[index++] = makeSnesRow("lufia1", SnesFlavor::V3, "docs/179");
   table[index++] = makeSnesRow("lufia2", SnesFlavor::V3, "docs/179");
   table[index++] = makeNSpcRow("actraiser", "docs/132");
+  table[index++] = makeGcRow();
   table[index++] = makeNSpcRow("actraiser2", "docs/132");
   table[index++] = makeNSpcRow("smw", "docs/132");
   table[index++] = makeFfxRow();
@@ -302,7 +316,7 @@ constexpr std::array<TargetEffectCapabilities, 19> makeTargetEffects() noexcept 
   return table;
 }
 
-constexpr std::array<TargetEffectCapabilities, 19> kTargetEffects = makeTargetEffects();
+constexpr std::array<TargetEffectCapabilities, 20> kTargetEffects = makeTargetEffects();
 
 }  // namespace
 
