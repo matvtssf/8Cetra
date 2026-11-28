@@ -215,8 +215,47 @@ void testSyntheticRoundTrip() {
     return;
   }
   pass("synthetic sequence re-encodes byte-exactly from the model alone (" +
-       std::to_string(image.size()) + " bytes, " + std::to_string(report.events) + " events, " +
        std::to_string(report.ambiguousBytes) + " ambiguous)");
+
+  // THE TRACKER FILTER IS DROPPED BY NAME (2026-11-28). `0xE1`/`0xE2` are the model's tracker-filter commands
+  // (Impulse Tracker's Zxx/IFC-IFR, Conker's CC34/CC33) and AKAO has no per-voice filter, so the encoder must
+  // not write them: a Conker or IT document exported to this format loses its filter and the report counts it.
+  {
+    akao::Sequence withFilter = seq;
+    if (!withFilter.tracks.empty()) {
+      akao::Event cutoff{};
+      cutoff.tick = 0;
+      cutoff.opcode = akao::kFilterCutoffOpcode;
+      cutoff.category = akao::Category::Control;
+      cutoff.operandBytes = 1;
+      cutoff.raw[0] = 40;
+      cutoff.operand = 40;
+      withFilter.tracks[0].events.insert(withFilter.tracks[0].events.begin(), cutoff);
+      akao::Event resonance{};
+      resonance.tick = 0;
+      resonance.opcode = akao::kFilterResonanceOpcode;
+      resonance.category = akao::Category::Control;
+      resonance.operandBytes = 1;
+      resonance.raw[0] = 90;
+      resonance.operand = 90;
+      withFilter.tracks[0].events.insert(withFilter.tracks[0].events.begin(), resonance);
+    }
+    akao::EncodeReport filterReport{};
+    auto withoutFilter = akao::encode(withFilter, &filterReport);
+    if (!withoutFilter.ok()) {
+      fail("a document carrying the tracker filter still encodes",
+           std::string(akseq::base::codeName(withoutFilter.error.code)) + ": " + withoutFilter.error.detail);
+    } else if (withoutFilter.value != image) {
+      fail("and the emitted bytes are the filter-free sequence",
+           std::to_string(withoutFilter.value.size()) + " bytes vs " + std::to_string(image.size()));
+    } else if (filterReport.droppedFilterEvents != 2) {
+      fail("the report counts the dropped commands",
+           std::to_string(filterReport.droppedFilterEvents) + " != 2");
+    } else {
+      pass("the tracker filter is dropped by name (the export equals the filter-free sequence, report " +
+           std::to_string(filterReport.droppedFilterEvents) + " dropped)");
+    }
+  }
 
   if (report.eventBytes + report.headerBytes + report.pointerTableBytes != image.size() ||
       report.preservedBytes != 0 || report.eventCoveragePercent() != 100) {

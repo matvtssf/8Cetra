@@ -100,6 +100,11 @@ struct EncodeReport {
   std::size_t events = 0;
   std::size_t preservedBytes = 0;   // bytes supplied by the SourceOverlay
   std::size_t ambiguousBytes = 0;   // claimed by >1 event, all of which agreed on the value
+  // EVENTS THE FORMAT CANNOT CARRY, DROPPED BY NAME (2026-11-28): the model's tracker-filter commands (`0xE1`
+  // cutoff / `0xE2` resonance) are Impulse Tracker's vocabulary; AKAO has no per-voice filter and a real AKAO
+  // file's `0xE1` is not one, so `encode` drops them instead of writing bytes the format does not define. A
+  // Conker or IT document therefore exports without its filter, and this count says how much was dropped.
+  std::size_t droppedFilterEvents = 0;
 
   // The model-completeness figure: 100 * eventBytes / (eventBytes + preservedBytes). 100 means the
   // decoded model alone determines the whole event region.

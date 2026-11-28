@@ -1567,9 +1567,35 @@ void layoutImageLessSequence(Sequence& seq) {
 
 
 Result<std::vector<std::uint8_t>> encode(const Sequence& seq, EncodeReport* report) {
-  auto g = geometry(seq);
+  // THE TRACKER FILTER IS DROPPED BY NAME (2026-11-28). `akao_seq.h` states the rule and this is where it is
+  // enforced: `0xE1`/`0xE2` are the model's tracker-filter commands - Impulse Tracker's Zxx/IFC-IFR and
+  // Conker's CC34/CC33 - and AKAO has no per-voice filter, so a real AKAO file's `0xE1` is something else.
+  // Writing them would put bytes into an AKAO stream the format does not define, so they are removed from a COPY
+  // of the document (only when one exists; every song that carries none skips the copy) and the number dropped is
+  // reported.
+  std::size_t filterEvents = 0;
+  for (const Track& track : seq.tracks) {
+    for (const Event& event : track.events) {
+      if (isFilterEvent(event)) ++filterEvents;
+    }
+  }
+  Sequence filtered;
+  const Sequence* source = &seq;
+  if (filterEvents > 0) {
+    filtered = seq;
+    for (Track& track : filtered.tracks) {
+      auto& events = track.events;
+      events.erase(std::remove_if(events.begin(), events.end(),
+                                  [](const Event& event) { return isFilterEvent(event); }),
+                   events.end());
+    }
+    source = &filtered;
+  }
+  auto g = geometry(*source);
   if (!g.ok()) return fail<std::vector<std::uint8_t>>(g.error.code, g.error.detail, g.error.offset);
-  return emit(seq, g.value, nullptr, {}, report);
+  auto result = emit(*source, g.value, nullptr, {}, report);
+  if (result.ok() && report != nullptr) report->droppedFilterEvents = filterEvents;
+  return result;
 }
 
 Result<std::vector<ByteRange>> measure(const Sequence& seq) {
