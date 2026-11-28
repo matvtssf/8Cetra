@@ -4850,7 +4850,15 @@ struct ConkerSlot {
     if (looped && wave.loop.end > decodedSamples) slot.loopClamped = true;
   }
   VadpcmDecodeOptions decodeOptions;
-  decodeOptions.useLoopState = true;
+  // THE LOOP-STATE LAW FOLLOWS THE FILE FORM. Conker's bank stores a state that IS this decoder's history, so it
+  // seeds. The SDK's own bank file (the 7-byte-prefix form, `ConkerWaveTable::plainOffsets`) does not: measured
+  // 2026-11-28 on GoldenEye 007's 63 active loops, its stored state matched our decode at the loop start, at the
+  // loop end and at the payload's last frame NOWHERE, before or after removing a least-squares gain (median
+  // residual +2..+5 dB, gain ~0). Seeding then injects a foreign predictor history INSIDE the loop region - a
+  // click on every pass - and the loop it is meant to protect is already seamless without it (its seam is within
+  // a few times the sample's own median step). The caller's `useLoopStates` can still turn seeding off for any
+  // form; it cannot turn it back on for this one.
+  decodeOptions.useLoopState = options.useLoopStates && !wave.plainOffsets;
   decodeOptions.maxSamples = std::max<std::uint32_t>(options.maxSampleBytes / 2u, 1024u);
   // THE SDK'S OWN BANK FILE: a handful of frames name a predictor page past its book (measured < 1% of frames in
   // GoldenEye 007's two files). The hardware indexes the book without a bounds check, so those frames are clamped

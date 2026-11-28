@@ -480,6 +480,14 @@ struct N64BankOptions {
   // the AL family's: Conker's build and the SDK's own bank file (GoldenEye 007) are two encodings of it, so
   // the builder is one code path and this says whose bank it was. Empty keeps "conker".
   std::string bankModelName;
+  // WHETHER A LOOPED WAVE'S STORED LOOP STATE SEEDS THE DECODE (the runtime-detection law of docs/165 §11.4, on
+  // by default because Conker's bank needs it). The SDK's own bank file (GoldenEye 007) stores a state that is
+  // NOT the decoded history our decoder produces - measured 2026-11-28 against all 63 of its active loops, at
+  // the loop start, the loop end and the payload's last frame, before and after removing a least-squares gain:
+  // no window matches at any scale. Seeding with it puts a foreign predictor history INSIDE the loop region,
+  // which is a click on every pass, so the SDK family decodes without it and its loop is the payload's own
+  // smooth continuation (the seam is measured against the sample's median step in tests/n64_goldeneye.cpp).
+  bool useLoopStates = true;
 };
 
 // ===================================================================================================
