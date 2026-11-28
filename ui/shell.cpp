@@ -24071,7 +24071,14 @@ namespace {
                             ? "Drum " + std::to_string(articulation.percussionIndex)
                             : "Drum program " + std::to_string(program);
     } else {
-      instrument.name = "N64 program " + std::to_string(program);
+      // THE BANK'S OWN ROW NAME WHEN IT HAS ONE (Conker fills it from the bank record the row transcodes; the
+      // EAL builders leave it empty), so the Tracks and Instruments panes say which instrument a row is
+      // instead of numbering every row by its program.
+      const std::string rowName =
+          static_cast<std::size_t>(articulationIndex) < bank.articulationNames.size()
+              ? bank.articulationNames[static_cast<std::size_t>(articulationIndex)]
+              : std::string();
+      instrument.name = rowName.empty() ? "N64 program " + std::to_string(program) : rowName;
     }
     instrument.source = "N64 bank articulation " + std::to_string(articulationIndex) + " (SPU 0x" +
                         [](std::uint32_t value) {

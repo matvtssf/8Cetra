@@ -5052,6 +5052,12 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
         art.percussionPan = static_cast<std::int16_t>(std::clamp(sound.samplePan, 0, 127));
       }
       build.bank.articulations.push_back(art);
+      // THE ROW'S OWN NAME, for the Tracks and Instruments panes: the source names nothing, so the honest
+      // label is the bank record the row transcodes - which instrument and which key selected it - never a
+      // game name the file does not carry.
+      build.bank.articulationNames.push_back(
+          "Instrument " + std::to_string(uses[i].instrument) + (kitKey >= 0 ? " kit key " : " key ") +
+          std::to_string(kitKey >= 0 ? kitKey : uses[i].key));
       build.nativeSamples.resize(build.bank.articulations.size());
       artIt = articulationByKey.emplace(artKey, artIndex).first;
       programToArticulation[program] = artIndex;
