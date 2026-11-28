@@ -194,6 +194,14 @@ class SdspEngine {
     for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
   }
   [[nodiscard]] std::size_t filterEventCount() const noexcept { return filterEvents_.size(); }
+  // THE FILTER STATE A SEEK LANDS IN, for the seek regression: -1 when the track has never been filtered,
+  // otherwise the amount in force (0..127). Reading it after reset() must be -1 and after the pre-roll must be
+  // the lane's value again; that is the state the user hears after jumping ahead.
+  [[nodiscard]] int filterAmountForTrackForCheck(int track) const noexcept {
+    if (track < 0 || static_cast<std::size_t>(track) >= trackFilters_.size()) return -1;
+    const TrackFilterState& state = trackFilters_[static_cast<std::size_t>(track)];
+    return state.valid ? state.amount : -1;
+  }
   // KEY-OFF EVERY SOUNDING VOICE (docs/189 P3c-3 part 4): the renderer's ring-out tail. Each voice releases through
   // its own envelope (the hub's release law), so a pause/stop decays the music instead of cutting it dead.
   void releaseAll() noexcept;

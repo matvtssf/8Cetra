@@ -201,6 +201,36 @@ IFC/IFR at each note-on (except portamento), so a track whose only filter settin
 does not sound resonant in this build. That is named in §11; making it audible is a design decision (a
 per-note filter lane or an instrument-level hub field), not a hidden assumption.
 
+### 6.6 A seek replays the filter lane  **[M]**
+
+`Playback::sdspSeekToFrame` seeks by calling the renderer's `reset()` and pre-rolling silence from frame 0
+to the target, which is how every other lane (notes, controls, pitch slides) rebuilds the state a jump lands
+in. `SdspEngine::reset()` reset every cursor **except** `nextFilter_` and `trackFilters_`, so the pre-roll
+started at the old filter cursor with the old state: a jump could skip the `Zxx`/`Z8x` events that switch
+the filter on and set its resonance, leaving the filter disabled or at the previous corner until the next
+event — the owner's "problem with activating states or setting resonance values when someone jumps ahead".
+`reset()` now clears both, and `tests/psx_projection.cpp` configures the real `SdspEngine` with a lane,
+renders one second, checks the amount in force (72), resets (must be -1), pre-rolls one second and checks the
+amount is rebuilt (72).
+
+### 6.7 0xD8 tuning reaches the hub pitch lane  **[M]**
+
+The second report in the same message — "pitch bends from patterns seem to not work right" — had its own
+cause. IT bakes `E`/`F` and volume-column pitch bends as model **`0xD8` tuning** events (the importer's own
+`state.lastTuning`, raw/128 octave), and `hub::projectPsxSequence` ignored `0xD8` entirely: the audio path
+only carried `0xA4` slides, so those bends were visible in the model and the Pitch tab and silent in the
+engine. The projection now keeps the `0xD8` register per track and:
+
+* emits a zero-duration `HubPitchSlide` at a `0xD8` change for the sounding note, ending at
+  `note + slideOffset + tuning`;
+* gives each new note a zero-duration slide when the register is non-zero (the engine zeroes its delta at
+  every note-on, so a note after a bend must re-state it);
+* includes the tuning in an `0xA4` slide's end pitch.
+
+`tests/psx_projection.cpp` pins raw 16 (+1.5 semitones): the sounding note's slide ends at 61.5 and the next
+note (62) at 63.5. This is the shared projection, so it also carries an FF7/FF8 `0xD8` into a software-mixer
+plan; the cross-family fast suite still passes.
+
 ---
 
 ## 7. The Instruments tab  **[M]**
@@ -268,8 +298,10 @@ then need no change when Conker's emission lands.
 * `it_write`: **549+ checks** (the new filter macro, synthetic round trip and rocksolid round trip included),
   0 failed, corpus exit 0. The rocksolid section compares every cutoff/resonance VALUE, not just the count.
 * `psx_projection`: the new filter-lane section (cutoff curve, resonance `72/127`, and the cutoff carried
-  through a resonance-only move) passes; it failed on the old projection with cutoff 0 vs 1,444 Hz.
-* `it_module`, `it_import`, `effect_edit`, `volume_lane`: pass.
+  through a resonance-only move), the seek-rebuild check (real `SdspEngine`: amount 72 before reset, -1
+  after, 72 after the pre-roll), and the `0xD8` tuning section (raw 16 -> 61.5/63.5) all pass.
+* `it_projection`, `it_write`, `it_import`, `it_module`, `effect_edit`, `volume_lane`: pass; `verify_fast`
+  7/7 (one N64 fixture SKIP).
 * `tools/verify_fast.ps1`: 7/7 (one N64 fixture SKIP), 37.6 s.
 * `--ui-strings` in `--locale en` and `--locale ja`: 457/457 resolved, both.
 * `--selftest-ui` with no song: PASS. (Run against rocksolid itself it reports unrelated pre-existing

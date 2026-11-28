@@ -272,6 +272,12 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     lengthTicks = std::max(lengthTicks, source.endTick);
     double lastNotePitch = 60.0;
     double pitchSlideOffset = 0.0;
+    // THE 0xD8 TUNING REGISTER (docs/221 follow-up): IT's E/F and volume-column pitch bends are baked as
+    // 0xD8 events (the model's persistent tuning byte, raw/128 octave), and this walk used to ignore them, so
+    // the hub/engine heard none of those bends while the Player path did. `tuningSemitones` is the value in
+    // force; a note is emitted with a zero-duration pitch slide when it is non-zero because the engine resets
+    // its pitch delta at every note-on, and a 0xD8 change emits one for the sounding note.
+    double tuningSemitones = 0.0;
     std::map<std::int32_t, std::uint8_t> attackRates;
     std::map<std::int32_t, std::uint8_t> decayShifts;
     std::uint8_t sustainLevelNibble = 0x0Fu;
@@ -347,6 +353,18 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           }
           lastNotePitch = note.pitch;
           pitchSlideOffset = 0.0;
+          // THE NOTE INHERITS THE TUNING REGISTER. The engine zeroes its per-track pitch delta at each
+          // note-on, so a non-zero 0xD8 in force needs its own zero-duration slide on this note; otherwise
+          // every note after a bend would key on at the untuned pitch.
+          if (tuningSemitones != 0.0 && (activeKit < 0 || !bankAvailable(bank))) {
+            HubPitchSlide tuned;
+            tuned.tick = note.startTick;
+            tuned.durationTicks = 0;
+            tuned.endPitch = note.pitch + tuningSemitones;
+            track.slides.push_back(tuned);
+            ++projectedSlides;
+            ++projectedTypedPoints;
+          }
           track.notes.push_back(note);
           ++notes;
           break;
@@ -723,10 +741,28 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               slide.tick = event.tick;
               slide.durationTicks = event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]);
               pitchSlideOffset += static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
-              slide.endPitch = lastNotePitch + pitchSlideOffset;
+              // The slide's end is the note's pitch plus the slide offset AND the tuning register in force:
+              // IT's 0xD8 is an absolute register that persists through E/F slides.
+              slide.endPitch = lastNotePitch + pitchSlideOffset + tuningSemitones;
               track.slides.push_back(slide);
               ++projectedSlides;
               ++projectedTypedPoints;
+              break;
+            }
+            case 0xD8: {
+              // 0xD8 TUNING: a SIGNED byte spanning one octave (raw/128 octave; the Player's own unit). It is
+              // ABSOLUTE, so the event states the register's new value. A sounding note is bent to it with a
+              // zero-duration slide; a later note inherits it through the note-start slide above.
+              tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 128.0 * 12.0;
+              if (!track.notes.empty()) {
+                HubPitchSlide slide;
+                slide.tick = event.tick;
+                slide.durationTicks = 0;
+                slide.endPitch = lastNotePitch + pitchSlideOffset + tuningSemitones;
+                track.slides.push_back(slide);
+                ++projectedSlides;
+                ++projectedTypedPoints;
+              }
               break;
             }
             case 0xAD: {

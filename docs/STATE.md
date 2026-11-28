@@ -28,7 +28,12 @@ found and fixed: a resonance-only move (`Z8x`) was projected with `cutoffHz = 0`
 the key-tracked corner on the note, so a resonance change retuned the filter; and a cutoff-only move reset the
 lane's resonance to zero, so on a cutoff sweep the resonance never landed. The projection now carries the other
 field forward on a partial move (`tests/psx_projection.cpp`; rocksolid's lane: 6,314 points, 1,756 with
-resonance, 8 tracks), and the rocksolid round trip compares every cutoff/resonance value, not just counts. Open: the lane draws the
+resonance, 8 tracks), and the rocksolid round trip compares every cutoff/resonance value, not just counts.
+Two further fixes in the same round: `SdspEngine::reset()` now clears the filter cursor and per-track state,
+so a seek's pre-roll replays activation/resonance instead of starting from the old cursor; and
+`projectPsxSequence` now projects the model's `0xD8` tuning (IT's E/F and volume-column pitch bends, previously
+dropped by the hub) into zero-duration pitch slides for the sounding note and each later note, with 0xA4 ends
+including the tuning. Open: the lane draws the
 COMMANDED cutoff, not the cutoff-envelope-modulated value, an edited instrument envelope changes the exported
 module rather than the already-baked per-tick automation until re-import, and the instrument's initial
 IFC/IFR filter is stored/displayed/exported but not applied by playback (the lane starts at the first pattern

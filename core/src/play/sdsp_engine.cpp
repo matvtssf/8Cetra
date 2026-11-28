@@ -728,6 +728,16 @@ void SdspEngine::reset() noexcept {
   nextControl_ = 0;
   nextPitchSlide_ = 0;
   std::fill(trackPitchDelta_.begin(), trackPitchDelta_.end(), 0.0);
+  // THE FILTER LANE IS STATE, AND A SEEK REPLAYS IT FROM ZERO. `sdspSeekToFrame` calls reset() and then
+  // pre-rolls silence up to the target frame, which is how every other lane rebuilds the state a jump lands
+  // in. The filter cursor and the per-track filter state were NOT reset here, so the pre-roll started from
+  // the old cursor with the old state: a jump could skip the Z8x/Zxx events that switch the filter on and
+  // set its resonance, leaving the filter disabled or at the previous corner until the next event - the
+  // user's "problem with activating states or setting resonance values when someone jumps ahead". Reset
+  // them with the other lanes so the pre-roll rebuilds cutoff, resonance and enable exactly as a play from
+  // the start would.
+  nextFilter_ = 0;
+  for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
   muteMaskApplied_ = mutedTracks_.load(std::memory_order_relaxed);
   for (VibratoState& state : vibratoStates_) state = VibratoState{};
   for (std::size_t& cursor : nextVibrato_) cursor = 0;

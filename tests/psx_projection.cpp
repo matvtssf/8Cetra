@@ -9,6 +9,8 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/sdsp_engine.h"
+#include "akseq/play/hub_schedule.h"
 
 #include <cmath>
 #include <cstdint>
@@ -307,6 +309,99 @@ int main() {
         check(lane[2].cutoffHz > lane[1].cutoffHz,
               "filter: the later cutoff moves the corner (got " + std::to_string(lane[2].cutoffHz) + ")");
       }
+    }
+  }
+
+  std::printf("== psx projection: engine seek rebuilds the filter lane ==\n");
+  {
+    using namespace akseq::play;
+    HubSchedule schedule;
+    schedule.ticksPerQuarter = 48;
+    schedule.tempoMap.push_back({0, 120.0});
+    schedule.lengthTicks = 96;
+    ScheduleTrack engineTrack;
+    engineTrack.id = 0;
+    akseq::hub::HubFilterPoint first;
+    first.tick = 0;
+    first.cutoffHz = 1000.0;
+    first.enabled = true;
+    akseq::hub::HubFilterPoint second;
+    second.tick = 24;
+    second.cutoffHz = 1000.0;
+    second.resonance = 72.0 / 127.0;
+    second.enabled = true;
+    engineTrack.filters = {first, second};
+    schedule.tracks.push_back(engineTrack);
+    SdspEngineConfig engineConfig;
+    engineConfig.sampleRate = 44100;
+    engineConfig.maxVoices = 8;
+    SdspEngine engine;
+    std::string engineError;
+    check(engine.configure(engineConfig, schedule, &engineError),
+          "engine: configures the filter lane: " + engineError);
+    std::vector<float> left(44100, 0.0f);
+    std::vector<float> right(44100, 0.0f);
+    engine.render(left.data(), right.data(), 44100);
+    check(engine.filterAmountForTrackForCheck(0) == 72,
+          "engine: one second reaches the resonance point");
+    // A SEEK IS reset() + A PRE-ROLL FROM FRAME 0 (Playback::sdspSeekToFrame). The reset must clear the lane
+    // cursor and the per-track state, or the pre-roll cannot rebuild them.
+    engine.reset();
+    check(engine.filterAmountForTrackForCheck(0) == -1,
+          "engine: reset clears the remembered filter state (the lane must be replayed)");
+    engine.render(left.data(), right.data(), 44100);
+    check(engine.filterAmountForTrackForCheck(0) == 72,
+          "engine: the seek pre-roll rebuilds activation and resonance");
+  }
+
+  std::printf("== psx projection: 0xD8 tuning reaches the pitch lane ==\n");
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Track;
+    Sequence tuningSequence;
+    tuningSequence.ppqn = 48;
+    Track track;
+    track.endTick = 48;
+    Event tempo = makeEvent(0xE8, Category::Tempo, 0);
+    tempo.operandBytes = 2;
+    const std::uint16_t period = periodForBpm(120.0, 48);
+    tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
+                 static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+    tempo.operand = period;
+    track.events.push_back(tempo);
+    Event note1 = makeEvent(0x00, Category::Note, 0);
+    note1.key = 60;
+    note1.duration = 12;
+    note1.deltaTime = 12;
+    track.events.push_back(note1);
+    // raw 16 = +1.5 semitones (raw/128 octave * 12).
+    Event tuning = makeEvent(0xD8, Category::Control, 12);
+    tuning.operandBytes = 1;
+    tuning.raw[0] = 16;
+    tuning.operand = 16;
+    track.events.push_back(tuning);
+    Event note2 = makeEvent(0x00, Category::Note, 24);
+    note2.key = 62;
+    note2.duration = 24;
+    note2.deltaTime = 24;
+    track.events.push_back(note2);
+    tuningSequence.tracks.push_back(std::move(track));
+    const PsxProjectionResult tuningProjection = projectPsxSequence(tuningSequence, nullptr, options);
+    check(tuningProjection.score.tracks.size() == 1, "tuning: the track is projected");
+    if (tuningProjection.score.tracks.size() == 1) {
+      const auto& slides = tuningProjection.score.tracks[0].slides;
+      check(slides.size() == 2, "tuning: the 0xD8 change and the following note each get a slide (got " +
+                                    std::to_string(slides.size()) + ")");
+      if (slides.size() == 2) {
+        check(std::abs(slides[0].endPitch - 61.5) < 1e-9,
+              "tuning: 0xD8 raw 16 bends the sounding note to +1.5 semitones (got " +
+                  std::to_string(slides[0].endPitch) + ")");
+        check(std::abs(slides[1].endPitch - 63.5) < 1e-9,
+              "tuning: the next note inherits the tuning register (got " +
+                  std::to_string(slides[1].endPitch) + ")");
+      }
+      check(tuningProjection.score.tracks[0].notes.size() == 2, "tuning: both notes are projected");
     }
   }
 
