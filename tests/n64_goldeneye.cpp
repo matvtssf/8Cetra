@@ -818,6 +818,55 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
+    // ---- [3] THE LOOP-STATE LAW: the SDK bank file's stored loop state must NOT seed the decode ------------
+    // `docs/222` section 9a: GoldenEye's `ALADPCMloop.state[16]` is not this decoder's history (measured on all
+    // 63 active loops: no window matches at any gain), so seeding it replaced a correct running history with a
+    // foreign one INSIDE the loop region and clicked on every pass. The law now follows the file form
+    // (`N64BankOptions::useLoopStates && !wave.plainOffsets`). This check catches a regression: with the seed in
+    // place, the sample AFTER the seeded frame jumps away from its predecessor, so the step there is many times
+    // the sample's own median step. Dam's bank is built here because the defect lives in the decoded PCM.
+    {
+      n64::ConkerImportOptions loopOptions = options;
+      loopOptions.buildBank = true;
+      loopOptions.sequenceIndex = 9;  // "Dam"
+      auto imported = n64::importConkerSequenceSet(*set, loopOptions);
+      check(imported.ok(), "3: Dam imports with its bank for the loop-state check");
+      if (imported.ok()) {
+        int loopedSamples = 0;
+        int checkedBoundaries = 0;
+        int jumped = 0;
+        double worstRatio = 0.0;
+        for (const n64::N64NativeSample& sample : imported->nativeBank.samples) {
+          if (!sample.looped || sample.pcm.size() < 64) continue;
+          ++loopedSamples;
+          std::vector<double> steps;
+          steps.reserve(sample.pcm.size());
+          for (std::size_t i = 1; i < sample.pcm.size(); ++i) {
+            steps.push_back(std::fabs(static_cast<double>(sample.pcm[i]) -
+                                      static_cast<double>(sample.pcm[i - 1])));
+          }
+          if (steps.empty()) continue;
+          std::sort(steps.begin(), steps.end());
+          const double median = std::max(1.0, steps[steps.size() / 2]);
+          // The frame after the one containing loop.start is where the seeding used to swap the history in.
+          const std::size_t boundary =
+              (static_cast<std::size_t>(sample.loopStartSamples) / 16u + 1u) * 16u;
+          if (boundary == 0 || boundary >= sample.pcm.size()) continue;
+          ++checkedBoundaries;
+          const double step = std::fabs(static_cast<double>(sample.pcm[boundary]) -
+                                        static_cast<double>(sample.pcm[boundary - 1]));
+          const double ratio = step / median;
+          worstRatio = std::max(worstRatio, ratio);
+          if (ratio > 6.0) ++jumped;
+        }
+        check(loopedSamples >= 5, "3: the imported bank has looped samples to check (" +
+                                      std::to_string(loopedSamples) + ")");
+        checkEq(checkedBoundaries, loopedSamples, "3: every looped sample's seed boundary is checked");
+        checkEq(jumped, 0, "3: no looped sample jumps at the frame the old loop-state seeding touched (worst " +
+                               std::to_string(worstRatio) + "x the median step)");
+      }
+    }
+
     // ---- [5] THE COMPACT-SEQUENCE WRITER: the model back to the byte stream -------------------------
     // The contract (conker_import.h's writer block): NOT byte identity - the model has been through the voice
     // split, the expression bake and the tie ladder - but `decode -> model` equivalence: the same notes at the
