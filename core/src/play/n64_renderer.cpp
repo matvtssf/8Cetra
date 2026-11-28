@@ -255,7 +255,13 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
     stereoInterleaved_[frame * 2 + 1] = reverbSolo ? 0.0f : dryRight_[frame];
   }
   if (auxRunning) {
-    reverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
+    // CONKER'S OWN BUS WINS WHEN IT CONFIGURED (2026-11-28): the cartridge's two delay networks replace this
+    // build's EAL preset unit, which describes a machine this music never plays on.
+    if (conkerBus) {
+      auxBus_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
+    } else {
+      reverb_.process(sendInterleaved_.data(), stereoInterleaved_.data(), frames);
+    }
   }
   for (std::size_t frame = 0; frame < frames; ++frame) {
     left[frame] += std::clamp(stereoInterleaved_[frame * 2], -1.0f, 1.0f);

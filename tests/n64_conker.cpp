@@ -1233,6 +1233,14 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           play::N64Renderer renderer(config);
           std::string error;
           if (!renderer.configureFromPlan(plan, &error)) return false;
+          renderer.setReverbBypassed(false);
+          {
+            bool busLine = false;
+            for (const std::string& line : renderer.report()) {
+              if (line.find("conker aux bus") != std::string::npos) busLine = true;
+            }
+            std::printf("  chain: aux bus line in the renderer report = %d\n", busLine ? 1 : 0);
+          }
           const std::size_t frames = 3u * 44100u;
           out->assign(frames * 2u, 0);
           std::vector<float> left(1024, 0.0f);
@@ -1309,6 +1317,14 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           play::N64Renderer renderer(config);
           std::string error;
           if (!renderer.configureFromPlan(plan, &error)) return false;
+          renderer.setReverbBypassed(false);
+          {
+            bool busLine = false;
+            for (const std::string& line : renderer.report()) {
+              if (line.find("conker aux bus") != std::string::npos) busLine = true;
+            }
+            std::printf("  chain: aux bus line in the renderer report = %d\n", busLine ? 1 : 0);
+          }
           const std::size_t frames = 3u * 44100u;
           out->assign(frames * 2u, 0);
           std::vector<float> left(1024, 0.0f);
@@ -1407,6 +1423,83 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           check(rowsForN64 == 2 && rowsForAkao == 0,
                 "5f: only a source that STATES a filter is offered the two rows (the rest are truncated)");
         }
+        // ---- [5g] THE WHOLE CHAIN: filter moves AND the cartridge's own aux bus ------------------------------
+        // The two pieces are measured separately above; this renders the song through BOTH at once - what a Conker
+        // session now does - and checks that the aux bus actually contributes and the result stays in range.
+        auto renderChain = [&](std::vector<std::int16_t>* out) {
+          akseq::hub::PsxProjectionOptions projOpts;
+          projOpts.sourceDriver = "n64";
+          akseq::hub::PsxProjectionResult proj =
+              akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
+          if (proj.score.tracks.empty()) return false;
+          play::HubSchedule plan = play::scheduleFromHub(proj.score);
+          play::N64RendererConfig config;
+          config.sampleRate = 44100;
+          config.maxVoices = 16;
+          config.targetDriver = "n64";
+          auto nativeBank = std::make_shared<n64::N64NativeBank>();
+          nativeBank->samples = model->nativeBank.samples;
+          config.material = nativeBank;
+          for (const n64::ConkerFilterMove& move : model->fx.filterTimeline) {
+            for (std::size_t track = 0; track < model->fx.modelTrackChannel.size(); ++track) {
+              if (model->fx.modelTrackChannel[track] != move.channel) continue;
+              play::N64RendererConfig::FilterMove planned;
+              planned.tick = move.tick;
+              planned.track = static_cast<int>(track);
+              planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
+              planned.amount = move.cc33;
+              planned.enabled = move.cc33 != 0;
+              config.filterMoves.push_back(planned);
+            }
+          }
+          auto bus = std::make_shared<n64::ConkerFxParameters>();
+          bus->bus[0].sectionCount = 8;
+          bus->bus[0].lengthSamples = 6712;
+          const int taps[8][4] = {{0, 192, 9830, 190}, {192, 392, 9830, 0}, {880, 2816, 16384, 0},
+                                  {1056, 2112, 8192, 0}, {3520, 6160, 16384, 0}, {3696, 5280, 8192, 0},
+                                  {5280, 5944, 8192, 0}, {0, 6512, 13000, 0}};
+          for (const auto& tap : taps) {
+            n64::ConkerFxSection section;
+            section.inputSamples = tap[0];
+            section.outputSamples = tap[1];
+            section.feedback = tap[2];
+            section.feedforward = -tap[2];
+            section.gain = tap[3];
+            bus->bus[0].sections.push_back(section);
+          }
+          config.conkerAuxBus = bus;
+          play::N64Renderer renderer(config);
+          std::string error;
+          if (!renderer.configureFromPlan(plan, &error)) return false;
+          renderer.setReverbBypassed(false);
+          {
+            bool busLine = false;
+            for (const std::string& line : renderer.report()) {
+              if (line.find("conker aux bus") != std::string::npos) busLine = true;
+            }
+            std::printf("  chain: aux bus line in the renderer report = %d\n", busLine ? 1 : 0);
+          }
+          const std::size_t frames = 3u * 44100u;
+          out->assign(frames * 2u, 0);
+          std::vector<float> left(1024, 0.0f);
+          std::vector<float> right(1024, 0.0f);
+          std::size_t done = 0;
+          while (done < frames) {
+            const std::size_t count = std::min<std::size_t>(1024u, frames - done);
+            std::fill(left.begin(), left.end(), 0.0f);
+            std::fill(right.begin(), right.end(), 0.0f);
+            renderer.render(left.data(), right.data(), count);
+            for (std::size_t i = 0; i < count; ++i) {
+              const auto clampTo = [](float v) {
+                return static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+              };
+              (*out)[(done + i) * 2u] = clampTo(left[i]);
+              (*out)[(done + i) * 2u + 1u] = clampTo(right[i]);
+            }
+            done += count;
+          }
+          return true;
+        };
         std::vector<std::int16_t> dry;
         std::vector<std::int16_t> filtered;
         const bool dryOk = renderWith(false, &dry);
@@ -1439,6 +1532,23 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                   "5d: a HubFilterPoint reaches the audio WITHOUT any Conker-specific plumbing (" +
                       std::to_string(laneDb) + " dB high band)");
           }
+          // THE WHOLE CHAIN, measured: the song's filter moves plus the cartridge's own aux bus.
+          std::vector<std::int16_t> chained;
+          check(renderChain(&chained), "5g: the renderer takes the filter moves AND the aux bus together");
+          double chainPeak = 0.0;
+          for (const std::int16_t sample : chained) {
+            chainPeak = std::max(chainPeak, static_cast<double>(std::abs(sample)));
+          }
+          double difference = 0.0;
+          for (std::size_t i = 0; i < std::min(chained.size(), filtered.size()); ++i) {
+            difference = std::max(
+                difference, std::fabs(static_cast<double>(chained[i]) - static_cast<double>(filtered[i])));
+          }
+          std::printf("  whole chain song 61: peak %.0f, RMS %.0f, largest difference vs filter-only %.0f\n",
+                      chainPeak, rmsOf(chained), difference);
+          check(chainPeak > 0.0, "5g: the chained render is non-silent (peak " + std::to_string(chainPeak) + ")");
+          check(difference > 1.0, "5g: the aux bus changes the output, so the unit is in the path (largest " +
+                                      std::to_string(difference) + ")");
         }
       }
     }
