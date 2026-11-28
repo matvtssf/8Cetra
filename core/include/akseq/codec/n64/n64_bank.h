@@ -381,6 +381,11 @@ struct N64NativeSample {
 
 struct N64NativeBank {
   std::vector<N64NativeSample> samples;  // parallel to AkaoBank::articulations
+  // THE FAMILY'S MIX HEADROOM (`ConkerFamilyProfile::mixHeadroom`): the renderer multiplies the caller's master
+  // volume by this. GoldenEye's mix sums 24 full-scale voices with no headroom of its own and, at the engine's
+  // default 0.5 master, clipped 31.47% of "Intro Eye"'s samples (measured 2026-11-28, 25 s); at 0.06 it clips
+  // none and its RMS is 0.138 against the USF oracle's 0.137.
+  double mixHeadroom = 1.0;
 };
 
 struct N64BankBuild {

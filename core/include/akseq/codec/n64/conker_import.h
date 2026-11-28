@@ -223,6 +223,11 @@ struct ConkerFamilyProfile {
   const char* sourceName = nullptr;    // the report's source sentence: "GoldenEye 007 compact sequence"
   int notePoolSize = 44;               // the engine's voice ceiling
   int defaultInstrument = 1;           // the instrument a channel plays before its first program change
+  // THE FAMILY'S MIX HEADROOM (2026-11-28): multiplied into the renderer's master volume. GoldenEye's mix
+  // sums 24 full-scale voices with no headroom of its own: at the engine's default 0.5 master, 31.47% of the
+  // samples of "Intro Eye" sat at full scale (measured, 25 s), and a clipped mix has no note tails left. 0.12
+  // brings that song to 0.06 master: 0% clipped, RMS 0.138, which is the USF oracle's own 0.137.
+  double mixHeadroom = 1.0;
 };
 
 struct ConkerImportOptions {

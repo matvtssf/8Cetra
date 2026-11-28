@@ -293,6 +293,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       out.stats.bankFitsAram = built->fitsAram;
       out.bank = std::move(built->bank);
       out.nativeBank.samples = std::move(built->nativeSamples);
+      // THE FAMILY'S MIX HEADROOM travels with the material, so every renderer of this bank is calibrated
+      // (see ConkerFamilyProfile::mixHeadroom: GoldenEye 0.12, measured).
+      out.nativeBank.mixHeadroom = family.mixHeadroom;
       out.samples = std::move(built->samples);
       out.instrumentRows = std::move(built->rows);
       bankBuild = std::move(*built);

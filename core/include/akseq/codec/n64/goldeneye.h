@@ -90,7 +90,9 @@ using Result = base::Result<T>;
 // and then the notes after I just hear truncated shortened cut notes" (2026-11-28). 48 (3 x 16) would exceed the
 // hardware; 24 is the decomp's own ceiling.
 inline constexpr ConkerFamilyProfile kGoldenEyeFamily{
-    "GoldenEye 007", "GoldenEye 007 (N64 compact MIDI)", "GoldenEye", "GoldenEye 007 compact sequence", 24, 0};
+    "GoldenEye 007", "GoldenEye 007 (N64 compact MIDI)", "GoldenEye", "GoldenEye 007 compact sequence", 24, 0,
+    0.12};  // the measured mix headroom: 0.5 default master x 0.12 = 0.06, 0% of samples clipped, RMS 0.138
+           // against the USF oracle's 0.137 (see ConkerFamilyProfile::mixHeadroom)
 
 // =================================================================================================
 // The `1172` container

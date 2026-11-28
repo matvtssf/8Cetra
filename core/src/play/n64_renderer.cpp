@@ -21,7 +21,12 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   SdspEngineConfig engineConfig;
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
-  engineConfig.masterVolume = config_.masterVolume;
+  // THE FAMILY'S MIX HEADROOM (2026-11-28): a family whose mix has no headroom of its own states it on the
+  // material, and the caller's master volume is scaled by it here - so the user's volume control still works and
+  // every path that renders this bank is calibrated. GoldenEye: 0.5 x 0.12 = 0.06, where "Intro Eye" clips 0% of
+  // its samples and its RMS is 0.138 against the USF oracle's 0.137 (at 0.5 it clipped 31.47%).
+  const double familyHeadroom = (config_.material != nullptr) ? config_.material->mixHeadroom : 1.0;
+  engineConfig.masterVolume = config_.masterVolume * familyHeadroom;
   // THE N64 RELEASE-SPEED LAW (docs/199): the plan's lane carries the source's release seconds, and this target
   // plays them at `config_.releaseScale` (0.5 by default - the user's measured-by-ear "2x too long" report). The
   // engine applies the product when it schedules each note, so the measured GAIN rate follows it.

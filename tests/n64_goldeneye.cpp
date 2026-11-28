@@ -823,7 +823,69 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
-    // ---- [3] THE VOICES ARE PANNED WHERE THE SOUND SAYS ------------------------------------------------------
+    // ---- [3] THE MIX DOES NOT CLIP: the family's headroom ----------------------------------------------------
+  // The user's "super short still, like there's no release on them". The bank's release is 2 ms, so the only thing
+  // that gives a note a tail is its sample and the room - and a mix that clips flattens both. Measured on 25 s of
+  // Intro Eye at the renderer's DEFAULT master (0.5) before the headroom: RMS 0.698 and 31.47% of ALL samples at
+  // full scale. With `ConkerFamilyProfile::mixHeadroom = 0.12`: peak 0.835, RMS 0.160, 0.00% clipped, and the USF
+  // oracle's own RMS is 0.137. This check renders the real song through the real material at the default master.
+  {
+    n64::ConkerImportOptions mixOptions = options;
+    mixOptions.buildBank = true;
+    mixOptions.sequenceIndex = 2;  // Intro Eye
+    auto imported = n64::importConkerSequenceSet(*set, mixOptions);
+    check(imported.ok(), "3: Intro Eye imports for the headroom check");
+    if (imported.ok()) {
+      check(std::abs(imported->nativeBank.mixHeadroom - 0.12) < 1e-6,
+            "3: the native material carries the family's measured mix headroom (got " +
+                std::to_string(imported->nativeBank.mixHeadroom) + ")");
+      akseq::play::SessionPlanRequest request;
+      request.document = &imported->sequence;
+      request.bank = imported->bank.empty() ? nullptr : &imported->bank;
+      request.sourceDriverId = "n64";
+      akseq::play::SessionPlan plan = akseq::play::buildSessionPlan(request);
+      if (plan.refusal.empty()) {
+        akseq::play::N64RendererConfig config;
+        config.sampleRate = 22050;
+        config.material = std::make_shared<n64::N64NativeBank>(std::move(imported->nativeBank));
+        // THE DEFAULT MASTER, exactly: no test-only attenuation, because the app does not set one either.
+        config.masterVolume = akseq::play::N64RendererConfig{}.masterVolume;
+        config.maxVoices = 24;
+        config.reverbSendGain = 1.0f;
+        akseq::play::N64Renderer renderer(config);
+        std::string error;
+        if (renderer.configureFromPlan(plan.plan, &error)) {
+          const std::size_t block = 4096;
+          const std::size_t blocks = (22050 * 25) / block;  // 25 s: the span the level was measured over
+          std::vector<float> left(block, 0.0f);
+          std::vector<float> right(block, 0.0f);
+          long long clipped = 0;
+          long long total = 0;
+          double energy = 0.0;
+          for (std::size_t b = 0; b < blocks; ++b) {
+            std::fill(left.begin(), left.end(), 0.0f);
+            std::fill(right.begin(), right.end(), 0.0f);
+            renderer.render(left.data(), right.data(), block);
+            for (std::size_t i = 0; i < block; ++i) {
+              for (const float sample : {left[i], right[i]}) {
+                if (std::abs(sample) >= 0.999f) ++clipped;
+                energy += static_cast<double>(sample) * sample;
+                ++total;
+              }
+            }
+          }
+          const double rms = total > 0 ? std::sqrt(energy / static_cast<double>(total)) : 0.0;
+          std::printf("  mix headroom: rms %.4f, %.2f%% of samples at full scale at the default master\n", rms,
+                      100.0 * static_cast<double>(clipped) / static_cast<double>(std::max<long long>(1, total)));
+          check(clipped == 0, "3: the default master does not clip the mix (" + std::to_string(clipped) +
+                                  " sample(s) at full scale)");
+          check(rms > 0.01, "3: the mix is audible at the default master (rms " + std::to_string(rms) + ")");
+        }
+      }
+    }
+  }
+
+  // ---- [3] THE VOICES ARE PANNED WHERE THE SOUND SAYS ------------------------------------------------------
   // `__vsPan` (seqplayer.c): a voice's pan is `(chanState.pan - AL_PAN_CENTER) + sound->samplePan`, clamped to the
   // 0..127 pan byte. Our model carried only the channel's pan, so every voice of a channel sat at the same place
   // and the bank's own placement was lost - the user's "a lot of the panning effects are missing from ours".
