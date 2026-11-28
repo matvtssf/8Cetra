@@ -1700,8 +1700,21 @@ Sequence expandVelocityForPlayback(const Sequence& sequence, const NoteVelocitie
 // The effect rack
 // ---------------------------------------------------------------------------
 
+const char* filterCapabilityName(FilterCapability capability) noexcept {
+  switch (capability) {
+    case FilterCapability::Tracker:
+      return "tracker";
+    case FilterCapability::N64CompactSequence:
+      return "n64-compact-sequence";
+    case FilterCapability::Unsupported:
+      break;
+  }
+  return "unsupported";
+}
+
 std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
-                                        const NoteVelocities* velocities) {
+                                        const NoteVelocities* velocities,
+                                        FilterCapability filterCapability) {
   // THE DRIVER-AWARE BRANCH, same rule as effectLanes: an N-SPC document gets the six effects its own
   // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
   // be true). Every other driver keeps the AKAO table below byte for byte.
@@ -1751,6 +1764,9 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   }
   // One row per effect, always, so the rack can ADD one as well as switch one off. A rack that listed
   // only what a track already used could never be the place a user reaches to add an effect.
+  // THE CUTOFF/RESONANCE ROWS ARE GATED, not always listed (2026-11-28): AKAO itself has no per-voice filter, so
+  // a song from FF7/FF8/FF9/FFT, the SNES families, the NES or the GameCube must not be offered a tab it cannot
+  // carry. Only a source that STATES a filter gets the two rows - Impulse Tracker and Conker's N64 driver.
   const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,
                               EffectKind::VibratoDepth, EffectKind::TremoloDepth,
                               EffectKind::ReverbDepth,  EffectKind::Adsr,
@@ -1758,8 +1774,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::Slur,         EffectKind::Legato,
                               EffectKind::PitchWheel,   EffectKind::Sustaining,
                               EffectKind::Crossfade,    EffectKind::PitchMod,
-                              EffectKind::Noise,        EffectKind::Sustain,
-                              EffectKind::Cutoff,       EffectKind::Resonance};
+                              EffectKind::Noise,        EffectKind::Sustain};
+  const bool carriesFilter = filterCapability != FilterCapability::Unsupported;
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -2068,6 +2084,19 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         break;
     }
     rows.push_back(row);
+  }
+  // THE TRACKER FILTER, ONLY FOR A SOURCE THAT STATES ONE (2026-11-28): appended after the shared table so the
+  // two rows exist exactly when the driver can carry them. A document imported from Impulse Tracker or Conker
+  // gets them; every other family is truncated, which is the user's ruling ("other music systems ... should
+  // probably be truncated").
+  if (carriesFilter) {
+    for (const EffectKind kind : {EffectKind::Cutoff, EffectKind::Resonance}) {
+      EffectRackEntry row;
+      row.kind = kind;
+      row.inUse = kind == EffectKind::Cutoff ? cutoffSeen : resonanceSeen;
+      row.on = kind == EffectKind::Cutoff ? cutoffOn : resonanceOn;
+      rows.push_back(row);
+    }
   }
   return rows;
 }

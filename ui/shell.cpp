@@ -36671,6 +36671,22 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
     }
     return live;
   }
+  // THE TRACK'S FIRST PROGRAM ANYWHERE, when the playhead is before it (2026-11-28). A track whose first 0xA1
+  // lands at a later tick - every Conker voice, because the driver sends the program with the first note - fell
+  // through to program 0, so a 32-track song listed the SAME instrument on every row ("Instrument 23 kit key
+  // 73" thirty-two times). Naming a row by the first instrument the track ever selects is the honest answer
+  // when the playhead knows nothing better; the playhead's own program still wins above.
+  if (track < seq_.tracks.size()) {
+    for (const auto& e : seq_.tracks[track].events) {
+      if (e.opcode == 0xA1 && e.category == akseq::codec::akao::Category::Control) {
+        if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+          std::fprintf(stderr, "  program: track %zu from its FIRST 0xA1 at tick %d = %d\n", track + 1, e.tick,
+                       e.operand);
+        }
+        return e.operand;
+      }
+    }
+  }
   return 0;
 }
 
@@ -36915,9 +36931,19 @@ void MainWindow::refreshEffectRack() {
     }
   } else {
     const bool isN64 = runningDriver().id == "n64";
+    // WHICH SOURCES MAY SHOW THE TRACKER FILTER (2026-11-28): only the two that state one - Impulse Tracker and
+    // Conker's N64 compact-sequence driver. Every other family TRUNCATES the Cutoff/Resonance rows (the user:
+    // "I don't think any other music systems that we support use cutoff or resonance so they should probably be
+    // truncated"); the PS2 SPU2 has no per-voice filter, so it is not on this list.
+    akseq::edit::FilterCapability filterCapability = akseq::edit::FilterCapability::Unsupported;
+    if (driverId_ == "it") {
+      filterCapability = akseq::edit::FilterCapability::Tracker;
+    } else if (isN64 && n64AbiName_ == "conker") {
+      filterCapability = akseq::edit::FilterCapability::N64CompactSequence;
+    }
     bool foundReverb = false;
     for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
-                                                     noteVelocities())) {
+                                                     noteVelocities(), filterCapability)) {
       if (isN64 && entry.kind == akseq::edit::EffectKind::Crossfade) continue;
       if (entry.inUse) {
         kinds.push_back(entry.kind);

@@ -496,8 +496,23 @@ struct EffectRackEntry {
 // no ADSR row for either: its commands exist in the stream but the playback bridge drops them, and a tab
 // whose value the audio never uses is the fiction this file exists to prevent. Every other driver keeps
 // the AKAO rows byte for byte.
+// WHICH DRIVERS CAN CARRY THE TRACKER FILTER (2026-11-28). This file's own rule is that a row a source cannot
+// express is "a tab that cannot be true", and the user's ruling was: "I don't think any other music systems that
+// we support use cutoff or resonance so they should probably be truncated. ... The PS2 drivers might support it."
+// MEASURED: the PS2 SPU2 has no per-voice filter - this build's SPU2 model has no filter stage and the hardware
+// register set has none either - so the two capable families are Impulse Tracker (Zxx / IFC-IFR) and Conker's N64
+// compact-sequence driver (CC33/CC34, emitted as `0xE1`/`0xE2`). Everything else TRUNCATES the two rows: no tab,
+// nothing offered in the add-effect dialog, and no event for a target writer to emit by accident.
+enum class FilterCapability : std::uint8_t {
+  Unsupported = 0,      // the default: a caller that forgets must NOT advertise a filter
+  Tracker = 1,          // Impulse Tracker: `Zxx` cutoff, the resonance macro, IFC/IFR
+  N64CompactSequence = 2,  // Conker's naudio driver: CC34 cutoff (key-tracked), CC33 amount
+};
+[[nodiscard]] const char* filterCapabilityName(FilterCapability capability) noexcept;
 [[nodiscard]] std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
-                                                      const NoteVelocities* velocities = nullptr);
+                                                      const NoteVelocities* velocities = nullptr,
+                                                      FilterCapability filterCapability =
+                                                          FilterCapability::Unsupported);
 // The same rows from a hub score (see hubEffectLanes above; docs/194 §194.21).
 [[nodiscard]] std::vector<EffectRackEntry> hubEffectRack(const akseq::hub::HubTrack& track);
 

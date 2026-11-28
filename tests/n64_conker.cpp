@@ -1344,7 +1344,8 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             bool cutoffHere = false;
             bool resonanceHere = false;
             for (const akseq::edit::EffectRackEntry& row :
-                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(track), nullptr)) {
+                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(track), nullptr,
+                                               akseq::edit::FilterCapability::N64CompactSequence)) {
               if (!row.inUse) continue;
               if (row.kind == akseq::edit::EffectKind::Cutoff) {
                 cutoffHere = true;
@@ -1365,7 +1366,8 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           std::printf("  effect tabs song 61: 1-based tracks with a CUTOFF tab:");
           for (std::size_t t = 0; t < model->sequence.tracks.size(); ++t) {
             for (const akseq::edit::EffectRackEntry& row :
-                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(t), nullptr)) {
+                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(t), nullptr,
+                                               akseq::edit::FilterCapability::N64CompactSequence)) {
               if (row.inUse && row.kind == akseq::edit::EffectKind::Cutoff) std::printf(" %zu", t + 1);
             }
           }
@@ -1379,7 +1381,31 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           // amount when it changes section, so 78 points over 16 tracks is the lane being real, not sparse.
           check(resonancePoints > 10 && tracksWithResonance > 0,
                 "5e: the model carries a RESONANCE lane, so the Effect Rack creates that tab (" +
-                    std::to_string(resonancePoints) + " point(s))");
+                std::to_string(resonancePoints) + " point(s))");
+          // AND EVERY OTHER FAMILY IS TRUNCATED (the user, 2026-11-28: "I don't think any other music systems
+          // that we support use cutoff or resonance so they should probably be truncated"). The same document asked
+          // for the DEFAULT capability - which is what FF7/FF8/FF9/FFT, the SNES families, the NES and the GameCube
+          // pass - must not list either row, so no tab and nothing in the add-effect dialog can offer one.
+          std::size_t rowsForN64 = 0;
+          std::size_t rowsForAkao = 0;
+          for (const akseq::edit::EffectRackEntry& row :
+               akseq::edit::effectRack(model->sequence, 10, nullptr,
+                                       akseq::edit::FilterCapability::N64CompactSequence)) {
+            if (row.kind == akseq::edit::EffectKind::Cutoff || row.kind == akseq::edit::EffectKind::Resonance) {
+              ++rowsForN64;
+            }
+          }
+          for (const akseq::edit::EffectRackEntry& row :
+               akseq::edit::effectRack(model->sequence, 10, nullptr,
+                                       akseq::edit::FilterCapability::Unsupported)) {
+            if (row.kind == akseq::edit::EffectKind::Cutoff || row.kind == akseq::edit::EffectKind::Resonance) {
+              ++rowsForAkao;
+            }
+          }
+          std::printf("  effect tabs: filter rows offered to N64 = %zu, to every other family = %zu\n", rowsForN64,
+                      rowsForAkao);
+          check(rowsForN64 == 2 && rowsForAkao == 0,
+                "5f: only a source that STATES a filter is offered the two rows (the rest are truncated)");
         }
         std::vector<std::int16_t> dry;
         std::vector<std::int16_t> filtered;
