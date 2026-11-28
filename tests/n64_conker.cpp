@@ -47,6 +47,8 @@
 // nothing is written.
 
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/conker_import.h"
+#include "akseq/play/player.h"
 
 #include <algorithm>
 #include <array>
@@ -57,11 +59,13 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace n64 = akseq::codec::n64;
+namespace play = akseq::play;
 
 namespace {
 
@@ -846,7 +850,128 @@ void runRealRomSection(const std::filesystem::path& romPath) {
   checkEq(divisions384, 117, "sequences: 117 use division 384");
   checkEq(divisions480, 32, "sequences: 32 use division 480");
   checkEq(tempoAtZero, 149, "sequences: every one writes a tempo at tick 0");
+
+  // ---- [5] the canonical import: the MODEL for every sequence, the BANK for two, one rendered --------
+  std::printf("== [5] the import: the model for all 149, the bank for two, one rendered through play::Player ==\n");
+  n64::ConkerImportOptions modelOnly;
+  modelOnly.buildBank = false;
+  long long imported = 0;
+  long long importRefusals = 0;
+  long long modelNotes = 0;
+  long long modelTracks = 0;
+  long long tempoEvents = 0;
+  long long modelLoops = 0;
+  long long velocityZeroNotes = 0;
+  long long unresolvedNotes = 0;
+  long long suppressedNotes = 0;
+  for (std::size_t i = 0; i < sequences->size(); ++i) {
+    const n64::ConkerSequenceEntry& entry = (*sequences)[i];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    if (!sequence.ok()) {
+      ++importRefusals;
+      continue;
+    }
+    auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, modelOnly);
+    if (!model.ok()) {
+      ++importRefusals;
+      std::printf("  sequence %zu refused by the import: %s: %s\n", i,
+                  akseq::base::codeName(model.error.code), model.error.detail.c_str());
+      continue;
+    }
+    ++imported;
+    modelNotes += model->stats.notes;
+    modelTracks += model->stats.tracks;
+    tempoEvents += model->stats.tempoEvents;
+    modelLoops += model->stats.loops > 0 ? 1 : 0;
+    velocityZeroNotes += model->stats.velocityZeroNotes;
+    unresolvedNotes += model->stats.unresolvedNotes;
+    suppressedNotes += model->stats.suppressedNotes;
+    if (i == 61) {
+      std::printf("  sequence 61 (the round note's 'Rock Solid'): %d track(s), %d note(s), %d tie(s), "
+                  "%d tempo point(s), %.1f s\n",
+                  model->stats.tracks, model->stats.notes, model->stats.ties, model->stats.tempoEvents,
+                  model->stats.sequenceSeconds);
+    }
+  }
+  std::printf("  import: %lld of %zu sequence(s) imported (%lld refusal(s)), %lld model track(s), "
+              "%lld note(s), %lld tempo point(s), %lld song(s) with a loop\n",
+              imported, sequences->size(), importRefusals, modelTracks, modelNotes, tempoEvents,
+              modelLoops);
+  checkEq(imported, 149, "import: every sequence becomes a canonical model");
+  checkEq(importRefusals, 0, "import: no sequence is refused");
+  // 108,835 of the corpus's 108,836 note-ons: exactly ONE note matches no sound in the bank (its key or
+  // velocity falls outside every key map of the instrument it selects - the per-song probe
+  // `scratch/conker/tools/probe_sounds.py` finds the same single note), and the engine plays silence for
+  // it too. The import names it rather than inventing a program.
+  checkEq(modelNotes, 108835, "import: the model carries every sounding note");
+  checkEq(unresolvedNotes, 1, "import: one note matched no bank sound (the engine's own silence)");
+  checkEq(velocityZeroNotes, 0, "import: no note-on carries velocity 0");
+
+  // THE FULL PATH for two songs: the bank transcode plus a real `play::Player` render with THAT bank.
+  const int songs[2] = {61, 1};
+  for (const int songId : songs) {
+    const n64::ConkerSequenceEntry& entry = (*sequences)[static_cast<std::size_t>(songId)];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    check(sequence.ok(), "song " + std::to_string(songId) + ": decodes");
+    if (!sequence.ok()) continue;
+    n64::ConkerImportOptions options;
+    auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+    check(model.ok(), "song " + std::to_string(songId) + ": imports with its bank");
+    if (!model.ok()) {
+      std::printf("  detail: %s\n", model.error.detail.c_str());
+      continue;
+    }
+    std::printf("  song %d: %d track(s), %d note(s), hasBank %d, %d program change(s), %d row(s), "
+                "%d sample(s), %d encoded byte(s), ARAM fits %d, %s\n",
+                songId, model->stats.tracks, model->stats.notes, model->hasBank ? 1 : 0,
+                model->stats.programChanges, model->stats.bankArticulations, model->stats.bankSamples,
+                model->stats.bankEncodedSampleBytes, model->stats.bankFitsAram ? 1 : 0,
+                model->bankLabel.c_str());
+    for (const std::string& line : model->stats.diagnostics) std::printf("    %s\n", line.c_str());
+    check(model->hasBank, "song " + std::to_string(songId) + ": the bank built");
+    check(model->stats.notes > 0, "song " + std::to_string(songId) + ": the model carries notes");
+    check(model->stats.programChanges > 0,
+          "song " + std::to_string(songId) + ": notes name their 0xA1 programs");
+    if (!model->hasBank) continue;
+    // THE RENDER: the real Player, the imported bank, three seconds.
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = 44100;
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(std::move(model->bank));
+    const std::size_t frames = 3u * 44100u;
+    std::vector<std::int16_t> pcm(frames * 2u, 0);
+    play::Player player(model->sequence, playerOptions);
+    std::size_t done = 0;
+    while (done < frames) {
+      const std::size_t count = std::min<std::size_t>(512u, frames - done);
+      player.render(pcm.data() + done * 2u, count);
+      done += count;
+    }
+    int peak = 0;
+    std::uint64_t sumSquares = 0;
+    for (const std::int16_t sample : pcm) {
+      const int magnitude = sample < 0 ? -static_cast<int>(sample) : static_cast<int>(sample);
+      if (magnitude > peak) peak = magnitude;
+      const std::int64_t wide = sample;
+      sumSquares += static_cast<std::uint64_t>(wide * wide);
+    }
+    const double peakDbfs =
+        peak > 0 ? 20.0 * std::log10(static_cast<double>(peak) / 32768.0) : -999.0;
+    const double rmsDbfs =
+        sumSquares > 0 ? 20.0 * std::log10(std::sqrt(static_cast<double>(sumSquares) /
+                                                     static_cast<double>(pcm.size())) /
+                                           32768.0)
+                       : -999.0;
+    std::printf("  render song %d: peak %d (%.2f dBFS), RMS %.2f dBFS, %llu note(s) triggered\n", songId,
+                peak, peakDbfs, rmsDbfs,
+                static_cast<unsigned long long>(player.notesTriggered()));
+    check(peakDbfs > -40.0, "song " + std::to_string(songId) + ": the render is non-silent (peak above "
+                                               "-40 dBFS, got " + std::to_string(peakDbfs) + ")");
+    check(rmsDbfs > -60.0, "song " + std::to_string(songId) + ": the render has a real RMS (above -60 "
+                                              "dBFS, got " + std::to_string(rmsDbfs) + ")");
+    check(player.notesTriggered() > 0, "song " + std::to_string(songId) + ": notes reached the Player");
+  }
 }
+
 
 }  // namespace
 

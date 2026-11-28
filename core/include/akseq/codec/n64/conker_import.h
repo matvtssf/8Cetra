@@ -1,0 +1,225 @@
+// Akao Sequencer — Conker's Bad Fur Day (Nintendo 64): the canonical-model import.
+//
+// WHAT THIS IS. The second tier of the Conker round: a decoded compact sequence (`conker.h`) and the
+// game's `B1` bank become the canonical `codec::akao::Sequence` plus a transcoded PS1 bank, exactly the
+// shape `importN64Set` produces for the EAL family, so the Player, the editor, the hub and the N64
+// renderer all work on it with no second path.
+//
+// THE MAPPING IS A TRANSLATION, NOT A RE-LABEL. The source is a compact MIDI dialect and its player's
+// laws are the game's own (`n_csplayer.c` / `n_cspctrl.c` / `n_seqplayer.c`, read as a GUIDELINE):
+//
+//   * TIMING. `uspt = tempo / division` microseconds per tick; a note sounds `uspt * duration`. Every
+//     sequence in the corpus writes its tempo at tick 0, so the player's 488 us/tick default is never
+//     audible. The model's grid is 48 ticks per quarter (`codec::akao::kPpqn`) and the corpus's divisions
+//     are 384 and 480, both exact multiples of 48, so a source tick maps to `round(tick * 48 / division)`
+//     with no drift. Tempo points become the FF7 `0xE8` period `round(BPM * 214.998204)`
+//     (`akao_effect_map.h`), the same conversion the N64 MML and NDS imports use.
+//   * NOTES. A note-on's key and its var-length duration are the note's key and gate; the model's note
+//     byte carries a pitch class and one of eleven durations, so a longer gate is the note plus a chain of
+//     Ties (the shared ladder, `codec::akao::deltaTimeTable`).
+//   * INSTRUMENTS. A program change reloads the channel's instrument: `instIndex = (instmajor << 7) +
+//     programByte` (CC32 is the major), and it also RESETS the channel's pitch and copies the instrument's
+//     volume, pan, priority and bend range into the channel. The engine starts every channel on instrument
+//     1 (`__n_initFromBank`), so a note before any program change uses instrument 1. Every note's
+//     (instrument, key, velocity) resolves to a bank SOUND through the player's own key + velocity search,
+//     and the sound becomes the model's `0xA1` program at that note.
+//   * VELOCITY. The engine's voice gain is linear in velocity (`(tremelo * velocity * envGain) >> 6`), so
+//     the model's `0xA8 Expression` carries `round(127 * v/127)` (linear, NOT the N64 EAL square law) and
+//     is emitted only when it changes.
+//   * PITCH BEND. `cents = bendRange * ((msb << 7 | lsb) - 8192) / 8192`, applied to every sounding voice
+//     and to every later note: the Player's two PERSISTENT registers `0xC0 Transpose` + `0xD8 Tuning` (the
+//     carrier the N64 MML import settled on, 128 tuning units per octave) hold it.
+//   * VOLUME / PAN / REVERB / SURROUND. CC7 -> `0xA3 Volume`; CC10 -> `0xAA Pan` (both 0..127 with 64
+//     centre on both sides); CC91 -> `0xC2 ReverbOn` + `0xEA ReverbDepth` on the Player's 10240 full-wet
+//     scale; CC65's surround bit has no model home and is counted; CC33/34/35 (the per-voice low-pass) are
+//     counted AND carried in the result's effect table, which is the Effects tab's material.
+//   * LOOPS. The track-local `0x2E`/`0x2D` pair becomes the song loop: one `0xC8 LoopStart` + `0xCA
+//     LoopAgain` (or `0xC9 LoopUntil` when the source's pass count is finite) on every kept track.
+//
+// WHAT IS COUNTED AND NAMED, NOT CARRIED (the N64/NDS report contract): priority, sustain pedal, the
+// engine's notify messages, the MP3 trigger pair (the streamed-voice catalogue is a separate feature), the
+// aux-bus select, the channel fades (never used by this corpus) and any controller the dispatch table does
+// not define. Every class appears in `diagnostics` when non-zero and nowhere is a controller silently
+// dropped.
+//
+// This module is a pure function of its inputs: no file I/O, no UI, no globals (docs/83 section 2).
+
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/n64_bank.h"
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::n64 {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+// ONE (instrument, key, velocity) the song sounds, and the bank sound it selects. `sound` is
+// `conkerLookupSound`'s answer (-1: the bank has no sound for it and the engine plays silence).
+struct ConkerImportUse {
+  int instrument = 0;
+  int key = 0;
+  int velocity = 0;
+  int sound = -1;
+};
+
+// One note's site, in the walk's own order: which use it resolved to (or -1).
+struct ConkerNoteSite {
+  int track = 0;       // the model track index
+  int noteOrdinal = 0; // index among that track's notes
+  int useIndex = -1;
+};
+
+// ONE TRACK'S EFFECT STATE as the song leaves it, plus how often each class moved: the Effects tab's
+// per-track material (`conker.h`'s law table). Values are the game's own units (volume/pan 0..127,
+// cutoff 0..127 with 64 centre, smoothing 0..63, send 0..127).
+struct ConkerFxTrack {
+  int track = 0;
+  int volume = 127;
+  int pan = 64;
+  int priority = 5;
+  int reverbSend = 0;
+  bool surround = false;
+  bool filterEnabled = false;
+  int filterCutoff = 64;
+  int filterSmoothing = 0;
+  int instrument = 1;
+  int volumeSites = 0;
+  int panSites = 0;
+  int bendSites = 0;
+  int reverbSites = 0;
+  int filterSites = 0;
+  int surroundSites = 0;
+};
+
+// The song's whole effect usage: the summed counts (the report) and the per-track rows (the tab).
+struct ConkerFxUsage {
+  std::vector<ConkerFxTrack> tracks;
+  int volumeSites = 0;
+  int panSites = 0;
+  int bendSites = 0;
+  int reverbSites = 0;
+  int filterEnableSites = 0;
+  int filterCutoffSites = 0;
+  int filterSmoothingSites = 0;
+  int surroundSites = 0;
+  int sustainSites = 0;
+  int prioritySites = 0;
+  int fxBusSites = 0;
+  int mp3Sites = 0;
+  int notifySites = 0;
+  int fadeSites = 0;
+  int unmappedSites = 0;
+  int reverbDepthMin = 0;
+  int reverbDepthMax = 0;
+  int cutoffMin = 64;
+  int cutoffMax = 64;
+};
+
+struct ConkerImportStats {
+  // ---- the source side ----
+  int sourceTracks = 0;
+  int sourceNotes = 0;
+  int sourceTempos = 0;
+  int sourceLoopPairs = 0;
+  int sourceDivision = 0;
+  // ---- the model side ----
+  int tracks = 0;
+  int notes = 0;
+  int ties = 0;
+  int emittedEvents = 0;
+  int tempoEvents = 0;
+  int volumeEvents = 0;
+  int panEvents = 0;
+  int expressionEvents = 0;
+  int reverbSendEvents = 0;
+  int programChanges = 0;
+  int bendCarryEvents = 0;
+  int velocityZeroNotes = 0;   // a note-on with velocity 0 is a note-off in this dialect
+  int unresolvedNotes = 0;     // no bank sound matched (instrument, key, velocity)
+  int suppressedNotes = 0;     // a final key outside 0..127
+  int loopStartTick = -1;      // the song loop, in model ticks (-1: none)
+  int loopEndTick = -1;
+  int loops = 0;               // tracks carrying the 0xC8/0xCA pair
+  double sequenceSeconds = 0.0;
+  // ---- the bank ----
+  bool bankBuildAttempted = false;
+  bool bankBuilt = false;
+  int bankUses = 0;
+  int bankUsesResolved = 0;
+  int bankUsesUnresolved = 0;
+  int bankArticulations = 0;
+  int bankSamples = 0;
+  int bankSourceSampleBytes = 0;
+  int bankEncodedSampleBytes = 0;
+  int bankLoopedSamples = 0;
+  int bankLoopFitSamples = 0;
+  int bankLoopDropSamples = 0;
+  double bankWorstSnrDb = 0.0;
+  bool bankWorstSnrCappedAt100 = false;
+  bool bankFitsAram = true;
+  // The source's own voice ceiling (`maxVoices = 0x2C`, `n_csplayer.c`): the renderer sizes its pool by
+  // it the way the N64 MML import carries OoT's 24.
+  int notePoolSize = 44;
+
+  std::vector<std::string> diagnostics;
+  void note(std::string text);
+};
+
+struct ConkerImportOptions {
+  bool bakeVelocity = true;
+  bool mergeEmptyTracks = true;
+  // Build the transcode bank. False maps the MODEL only (the corpus census and any caller that wants the
+  // timing without paying 100 sample transcodes per song); the result then has hasBank == false and no
+  // 0xA1 programs are emitted, exactly like a degraded bank build.
+  bool buildBank = true;
+  int targetReverbType = 4;  // the preset a carried send plays through (the N64 MML import's default)
+  N64BankOptions bank{};
+  std::string songLabel;
+};
+
+struct ConkerImport {
+  codec::akao::Sequence sequence;
+  play::AkaoBank bank;
+  N64NativeBank nativeBank;
+  ConkerImportStats stats;
+  ConkerFxUsage fx;
+  std::vector<ConkerImportUse> uses;
+  std::vector<ConkerNoteSite> noteSites;
+  std::vector<N64TranscodedSample> samples;
+  std::vector<codec::akao::SourceInstrument> instrumentRows;
+  std::vector<int> programArtIds;
+  akseq::edit::NoteVelocities velocities;
+  std::string bankLabel;
+  std::string versionText;  // "Conker BFD (N64 compact MIDI)"
+  std::string gameName;
+  bool hasBank = false;
+};
+
+// Import one decoded compact sequence with its bank. Refusals (a named Result error, no half import):
+// a zero division, an empty sequence (no active track). A BANK-BUILD fault is a degraded VALUE with the
+// model intact: `hasBank == false`, `bankLabel` names the reason and the note programs are not emitted.
+[[nodiscard]] Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence,
+                                                        const ConkerBank& bank,
+                                                        std::span<const std::uint8_t> samples,
+                                                        const ConkerImportOptions& options = {});
+
+// The same, from the sequence's own bytes (decodes first; the decoder's refusals pass through).
+[[nodiscard]] Result<ConkerImport> importConkerSequence(std::span<const std::uint8_t> sequenceBytes,
+                                                        const ConkerBank& bank,
+                                                        std::span<const std::uint8_t> samples,
+                                                        const ConkerImportOptions& options = {});
+
+}  // namespace akseq::codec::n64

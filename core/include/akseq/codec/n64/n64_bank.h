@@ -63,6 +63,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_source_instruments.h"
+#include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_soundfont.h"
@@ -616,6 +617,22 @@ struct N64RowEncodeFacts {
 // the per-index rows explicitly instead of hiding it. Uses the same slot/ARAM/report machinery.
 [[nodiscard]] Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set,
                                                     std::span<const N64ProgramUse> uses,
+                                                    const N64BankOptions& options = {});
+
+// BUILD the PS1-ADPCM bank for a parsed CONKER `B1` bank (`conker.h`) — the third bank model. `uses` are
+// the (instrument, key, velocity) sites the song sounds; a use is resolved with the player's own key +
+// velocity search (`conkerLookupSound`), its wave is decoded with the shared VADPCM decoder and transcoded
+// through the SAME encode/ARAM/envelope machinery as the other two models. `samples` is the bank's VADPCM
+// store (bank 0x17 entry 2); it is read, never copied into the bank.
+//
+// The law that is Conker's own: a sound's pitch unity is its `keyBase` (+ `detune` cents), not the EAL
+// machine's fixed unit 39 (`n_csplayer.c`: `cents = (key - keyMap.keyBase) * 100 + keyMap.detune`), and the
+// source rate is the bank header's `sampleRate`. A sound whose key map is a SINGLE key takes a percussion
+// program (`kPercussionProgramBase + key`, the played key selects it and does not transpose it); every other
+// sound takes a melodic program 0..63. A song needing more than 64 melodic rows is a named refusal.
+[[nodiscard]] Result<N64BankBuild> buildConkerBank(const ConkerBank& bank,
+                                                    std::span<const std::uint8_t> samples,
+                                                    std::span<const ConkerUse> uses,
                                                     const N64BankOptions& options = {});
 
 // The SM64 synthetic waves, exposed because the tests pin their shape without a full import

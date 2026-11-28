@@ -4385,7 +4385,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     // lets the N64 target sound the source's own samples instead of the PSX re-encode - the gap named in §200.6.
     if (artIndex >= 0 && static_cast<std::size_t>(artIndex) < build.nativeSamples.size() &&
         build.nativeSamples[static_cast<std::size_t>(artIndex)].pcm.empty()) {
-      N64NativeSample& native = build.nativeSamples[static_cast<std::size_t>(artIndex)];
+      N64NativeSample& native = build.nativeSamples[static_cast<std::size_t>(artIndex)];
       native.pcm = slot.pcm;
       native.sourceRateHz = slot.sourceRateHz;
       const play::AkaoArticulation& articulation = build.bank.articulations[static_cast<std::size_t>(artIndex)];
@@ -4679,6 +4679,551 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       "tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x the "
       "32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds its "
       "storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)");
+  if (build.fitsAram) {
+    build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
+                                std::to_string(options.spuBase) + " = " +
+                                std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
+                                std::to_string(options.aramBudget) + " bytes: fits" +
+                                (aramScale < 0.999
+                                     ? " (fitted at " +
+                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
+                                           " % of each row's source rate)"
+                                     : std::string()));
+  } else {
+    const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
+    const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
+    build.diagnostics.push_back("ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" +
+                                std::to_string(used) + " of " + std::to_string(options.aramBudget) +
+                                ") for song " + songName + (policyExhausted ? " after the downshift ladder" : ""));
+  }
+  for (const auto& [reason, count] : unresolvedReasons) {
+    build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
+  }
+  result.error = Error{};
+  return result;
+}
+
+// ===================================================================================================
+// THE CONKER (B1 / ALBank) BUILDER — the third bank model (conker.h)
+// ===================================================================================================
+//
+// The pipeline is the Zelda64 one (VADPCM decode -> the exact-grid loop solver -> PSX ADPCM -> one
+// articulation per resolved sound), because the two sources are the same AL family: a sound selects a
+// wave table by KEY and VELOCITY, the wave carries the predictor book and the loop, and the envelope is
+// a per-sound record. Three facts are Conker's own and are named here rather than guessed:
+//
+//   * THE SOURCE RATE IS THE BANK'S `sampleRate` (22050 in the corpus). A Conker wave table has no rate
+//     field of its own, so the bank header is the only statement of it (`conker.h`).
+//   * THE PITCH UNITY IS THE SOUND'S `keyBase`, NOT the EAL machine's fixed unit 39: the game's player
+//     computes `cents = (key - keyMap.keyBase) * 100 + keyMap.detune` (`n_csplayer.c`), so a note at
+//     keyBase plays the sample at its own recorded rate. `encodeRow`'s `referenceKey` is exactly that
+//     key, with the record's detune (signed cents) folded in.
+//   * THE ENVELOPE IS ALREADY IN MICROSECONDS (attack/decay/release times plus two 0..127 volumes), so
+//     its measured times come straight from the record: no script, no 240 Hz delay unit. A negative
+//     decay time is the record's "hold" sentinel (the round note measured it as 0xFFFFFFFF) and becomes
+//     "no decay, hold the attack level".
+//
+// PROGRAM SPACE. One articulation per distinct SOUND, because the sound is what carries the sample, the
+// envelope and the pitch unity. A sound whose key map is a SINGLE key is a kit slot (the played key
+// selects it and does not transpose it), so it takes a percussion program (`kPercussionProgramBase +
+// key`) exactly as the Zelda64 builder does for a drum: the articulation's `drumUnityKey` carries the
+// pitch the recorded key would have played. Everything else takes a melodic program 0..63. A song that
+// needs more than 64 melodic rows is refused by name - the model's 0xA1 operand is one byte.
+
+namespace {
+
+// One resolved Conker sound, decoded once per sound index (a song sounds many keys through one sound).
+struct ConkerSlot {
+  bool ok = false;
+  std::string error;
+  std::vector<std::int16_t> pcm;
+  std::int64_t loopStart = -1;
+  double sourceRateHz = 22050.0;
+  double referenceKey = 60.0;
+  std::uint32_t sourceBytes = 0;
+  bool loopClamped = false;  // the record's loop end ran past the payload's whole frames (sound 928)
+  EncodedRow encoded;
+};
+
+[[nodiscard]] ConkerSlot buildConkerSlot(const ConkerBank& bank, std::span<const std::uint8_t> samples,
+                                         int soundIndex, const N64BankOptions& options) {
+  ConkerSlot slot;
+  if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= bank.sounds.size()) {
+    slot.error = "sound index " + std::to_string(soundIndex) + " is outside the parsed bank";
+    return slot;
+  }
+  const ConkerSound& sound = bank.sounds[static_cast<std::size_t>(soundIndex)];
+  slot.sourceRateHz = bank.sampleRate > 0 ? static_cast<double>(bank.sampleRate) : 22050.0;
+  if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()) {
+    const ConkerKeyMap& keyMap = bank.keyMaps[static_cast<std::size_t>(sound.keyMap)];
+    slot.referenceKey = static_cast<double>(keyMap.keyBase) + static_cast<double>(keyMap.detune) / 100.0;
+  }
+  if (sound.wave < 0 || static_cast<std::size_t>(sound.wave) >= bank.waves.size()) {
+    slot.error = "sound " + std::to_string(soundIndex) + " names no readable wave table";
+    return slot;
+  }
+  const ConkerWaveTable& wave = bank.waves[static_cast<std::size_t>(sound.wave)];
+  if (wave.sampleBytes <= 0 || static_cast<std::uint64_t>(wave.sampleOffset) +
+                                       static_cast<std::uint64_t>(wave.sampleBytes) >
+                                   samples.size()) {
+    slot.error = "sound " + std::to_string(soundIndex) + ": wave span leaves the sample blob";
+    return slot;
+  }
+  if (!wave.hasBook) {
+    slot.error = "sound " + std::to_string(soundIndex) + ": the wave has no predictor book";
+    return slot;
+  }
+  VadpcmBook book;
+  book.order = wave.book.order;
+  book.predictors = wave.book.npredictors;
+  book.coefficients = wave.book.coefficients;
+  if (!book.valid()) {
+    slot.error = "sound " + std::to_string(soundIndex) + ": the book is malformed (order " +
+                 std::to_string(book.order) + ", " + std::to_string(book.predictors) + " predictor(s))";
+    return slot;
+  }
+  const std::size_t payloadBytes = static_cast<std::size_t>(wave.vadpcmFrames) * 9u;
+  const auto payload = samples.subspan(wave.sampleOffset, payloadBytes);
+  const std::uint32_t decodedSamples = wave.vadpcmSamples;
+  // THE LOOP, clamped to the payload's whole frames. Every loop in the corpus carries
+  // `count = 0xFFFFFFFF` (infinite); one record (sound 928) names an end past its own payload, which is
+  // the format's one measured anomaly - clamped here and counted, never repaired in the parse.
+  VadpcmLoop loop;
+  bool looped = false;
+  if (wave.hasLoop) {
+    loop.start = wave.loop.start;
+    loop.end = std::min(wave.loop.end, decodedSamples);
+    loop.count = -1;  // infinite: the file's 0xFFFFFFFF
+    loop.state = wave.loop.state;
+    loop.hasState = true;
+    looped = loop.count != 0 && loop.start < loop.end && loop.end <= decodedSamples;
+    if (loop.start >= loop.end) looped = false;
+    if (looped && wave.loop.end > decodedSamples) slot.loopClamped = true;
+  }
+  VadpcmDecodeOptions decodeOptions;
+  decodeOptions.useLoopState = true;
+  decodeOptions.maxSamples = std::max<std::uint32_t>(options.maxSampleBytes / 2u, 1024u);
+  const Result<VadpcmPcm> decoded = decodeVadpcm(payload, book, looped ? &loop : nullptr, decodeOptions);
+  if (!decoded.ok()) {
+    slot.error = "sound " + std::to_string(soundIndex) + " could not be decoded: " +
+                 codeNameText(decoded.error.code) + ": " + decoded.error.detail;
+    return slot;
+  }
+  slot.pcm = decoded->pcm;
+  if (slot.pcm.empty()) {
+    slot.error = "sound " + std::to_string(soundIndex) + ": the decoded sample is empty";
+    return slot;
+  }
+  if (looped) {
+    const std::size_t end = static_cast<std::size_t>(loop.end);
+    if (end < slot.pcm.size()) slot.pcm.resize(end);
+    slot.loopStart = static_cast<std::int64_t>(loop.start);
+  }
+  if (slot.pcm.size() > options.maxSampleBytes / 2u) {
+    slot.pcm.clear();
+    slot.error = "sound " + std::to_string(soundIndex) + ": the decoded sample exceeds maxSampleBytes";
+    return slot;
+  }
+  slot.sourceBytes = static_cast<std::uint32_t>(wave.sampleBytes);
+  slot.ok = true;
+  return slot;
+}
+
+}  // namespace
+
+Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std::uint8_t> samples,
+                                     std::span<const ConkerUse> uses,
+                                     const N64BankOptions& options) {
+  Result<N64BankBuild> result;
+  N64BankBuild& build = result.value;
+  const auto fail = [&result](std::string message) {
+    result.error = Error{Code::UnsupportedValue, std::move(message), 0};
+    return result;
+  };
+  if (options.maxArticulations <= 0) {
+    return fail("N64BankOptions::maxArticulations is zero: no articulation could be built");
+  }
+  build.bank.spuDest = options.spuBase;
+  build.bank.programMapIsPerSong = true;
+  build.bank.id = 0;
+  if (uses.empty()) {
+    build.diagnostics.push_back("no (instrument, key, velocity) uses were requested; the bank is empty");
+    build.fitsAram = true;
+    return result;
+  }
+  // ---- 1. resolve every use to a sound and decode each distinct sound once -----------------------
+  std::vector<int> useSound(uses.size(), -1);
+  std::map<int, ConkerSlot> slots;
+  std::map<std::string, int> unresolvedReasons;
+  int usesResolved = 0;
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    const ConkerUse& use = uses[i];
+    int sound = use.sound;
+    if (sound < 0) sound = conkerLookupSound(bank, use.instrument, use.key, use.velocity);
+    if (sound < 0) {
+      ++build.usesUnresolved;
+      ++unresolvedReasons["instrument " + std::to_string(use.instrument) + " key " +
+                           std::to_string(use.key) + " (velocity " + std::to_string(use.velocity) +
+                           ") matches no sound in the bank"];
+      continue;
+    }
+    useSound[i] = sound;
+    if (slots.find(sound) == slots.end()) {
+      slots.emplace(sound, buildConkerSlot(bank, samples, sound, options));
+    }
+    const ConkerSlot& slot = slots.find(sound)->second;
+    if (!slot.ok) {
+      ++build.usesUnresolved;
+      ++unresolvedReasons[slot.error];
+      useSound[i] = -1;
+      continue;
+    }
+    ++usesResolved;
+  }
+  build.usesResolved = usesResolved;
+  if (usesResolved == 0) {
+    build.diagnostics.push_back("bank model: conker B1 (ALBank)");
+    build.diagnostics.push_back("uses: 0 of " + std::to_string(uses.size()) + " resolved");
+    for (const auto& [reason, count] : unresolvedReasons) {
+      build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
+    }
+    return fail("buildConkerBank: no use resolved, so the song would sound nothing");
+  }
+  // ---- 2. encode + the ARAM ladder (the shared law) ----------------------------------------------
+  const auto encodeAll = [&](double scale) {
+    std::size_t total = 0;
+    for (auto& entry : slots) {
+      ConkerSlot& slot = entry.second;
+      if (!slot.ok) continue;
+      const double target = options.resampleTo44100 ? 44100.0 : slot.sourceRateHz * scale;
+      slot.encoded = encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, slot.referenceKey,
+                               options);
+      if (slot.encoded.ok) total += slot.encoded.blocks.size();
+    }
+    return total;
+  };
+  const std::uint64_t usableAram =
+      options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+  std::size_t encodedTotal = encodeAll(1.0);
+  bool fitted = encodedTotal <= usableAram;
+  bool policyExhausted = false;
+  double aramScale = 1.0;
+  if (!fitted && options.fitAram) {
+    for (const double scale : kAramDownshifts) {
+      if (std::fabs(scale - 1.0) < 1e-9) continue;
+      aramScale = scale;
+      encodedTotal = encodeAll(scale);
+      if (encodedTotal <= usableAram) {
+        fitted = true;
+        break;
+      }
+    }
+    policyExhausted = !fitted;
+  }
+  build.fitsAram = fitted;
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    if (useSound[i] < 0) continue;
+    const ConkerSlot& slot = slots.find(useSound[i])->second;
+    if (slot.encoded.ok) continue;
+    ++build.usesUnresolved;
+    --build.usesResolved;
+    ++unresolvedReasons[slot.encoded.error];
+    useSound[i] = -1;
+  }
+  // ---- 3. bake one articulation per (sound, kit key) --------------------------------------------
+  struct ArtKey {
+    int sound = -1;
+    int drumKey = -1;
+    [[nodiscard]] bool operator<(const ArtKey& other) const noexcept {
+      return std::tie(sound, drumKey) < std::tie(other.sound, other.drumKey);
+    }
+  };
+  struct ArtRow {
+    int slotIndex = 0;
+    int program = 0;
+    int drumKey = -1;
+    EnvelopeChoice envelope;
+  };
+  std::map<int, int> slotIndex;
+  int nextSlot = 0;
+  for (const auto& entry : slots) slotIndex.emplace(entry.first, nextSlot++);
+  std::map<ArtKey, int> articulationByKey;
+  std::map<int, int> programToArticulation;
+  std::map<int, int> articulationToProgram;
+  std::vector<ArtRow> articulationRows;
+  std::map<int, EnvelopeChoice> envelopeCache;  // sound -> choice
+  int nextMelodicProgram = 0;
+  build.modelProgram.assign(uses.size(), -1);
+  build.nativeSamples.assign(0, N64NativeSample{});
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    if (useSound[i] < 0) {
+      build.samples.emplace_back();
+      continue;
+    }
+    const int soundIndex = useSound[i];
+    const ConkerSound& sound = bank.sounds[static_cast<std::size_t>(soundIndex)];
+    const ConkerSlot& slot = slots.find(soundIndex)->second;
+    const ConkerKeyMap* keyMap = sound.keyMap >= 0 &&
+                                         static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()
+                                     ? &bank.keyMaps[static_cast<std::size_t>(sound.keyMap)]
+                                     : nullptr;
+    // A single-key map is a kit slot: its key selects the sound and does not transpose it.
+    const bool kitSlot = keyMap != nullptr && keyMap->keyMin == keyMap->keyMax;
+    const int kitKey = kitSlot ? keyMap->keyMin : -1;
+    auto cached = envelopeCache.find(soundIndex);
+    EnvelopeChoice choice;
+    if (cached != envelopeCache.end()) {
+      choice = cached->second;
+    } else {
+      Sm64EnvelopeTimes times;
+      const ConkerEnvelope* envelope =
+          sound.envelope >= 0 && static_cast<std::size_t>(sound.envelope) < bank.envelopes.size()
+              ? &bank.envelopes[static_cast<std::size_t>(sound.envelope)]
+              : nullptr;
+      if (envelope != nullptr) {
+        times.attackSeconds = std::max(0.0, static_cast<double>(envelope->attackTime) / 1e6);
+        if (envelope->decayTime > 0) {
+          times.decaySeconds = static_cast<double>(envelope->decayTime) / 1e6;
+          times.sustainLevel01 = std::clamp(static_cast<double>(envelope->decayVolume) / 127.0, 0.0, 1.0);
+        } else {
+          // decay < 0 is the "hold" sentinel: no decay, the attack level is the sustain.
+          times.decaySeconds = 0.0;
+          times.sustainLevel01 = std::clamp(static_cast<double>(envelope->attackVolume) / 127.0, 0.0, 1.0);
+        }
+        if (envelope->releaseTime > 0) {
+          times.releaseSeconds = static_cast<double>(envelope->releaseTime) / 1e6;
+        } else {
+          times.releaseHolds = true;
+          times.releaseSeconds = std::numeric_limits<double>::infinity();
+        }
+      } else {
+        times.sustainLevel01 = 1.0;
+      }
+      choice = choosePsxEnvelope(times);
+      envelopeCache.emplace(soundIndex, choice);
+    }
+    const ArtKey artKey{soundIndex, kitKey};
+    auto artIt = articulationByKey.find(artKey);
+    if (artIt == articulationByKey.end()) {
+      if (build.bank.articulations.size() >=
+          static_cast<std::size_t>(std::min<int>(options.maxArticulations, static_cast<int>(kMaxPrograms)))) {
+        return fail("this song resolves to more than " + std::to_string(options.maxArticulations) +
+                    " articulations; the model's 0xA1 program operand is one byte");
+      }
+      // A kit slot takes the percussion program its key names WHEN the key fits the 64..127 band and that
+      // number is still free; otherwise (a key above 63, or another instrument's kit already owns the
+      // number) it takes a melodic program. Either way the played key still drives the pitch, because the
+      // row's unity key is the sound's keyBase - the program number only tells a consumer "this is a drum".
+      int program = 0;
+      bool percussion = false;
+      const int kitProgram = static_cast<int>(play::AkaoBank::kPercussionProgramBase) + kitKey;
+      if (kitKey >= 0 && kitKey < static_cast<int>(kMelodicProgramLimit) &&
+          programToArticulation.count(kitProgram) == 0) {
+        program = kitProgram;
+        percussion = true;
+      } else {
+        if (nextMelodicProgram >= static_cast<int>(kMelodicProgramLimit)) {
+          return fail("this song resolves to more than 64 melodic rows (0..63); " +
+                      std::to_string(build.bank.articulations.size()) + " rows so far");
+        }
+        program = nextMelodicProgram++;
+      }
+      if (programToArticulation.count(program) != 0) {
+        return fail("two different rows claim program " + std::to_string(program));
+      }
+      const int artIndex = static_cast<int>(build.bank.articulations.size());
+      play::AkaoArticulation art;
+      art.adsrFields = choice.fields;
+      art.adsr = play::adsrFromFields(choice.fields.data());
+      art.unityKey = slot.encoded.unityKey;
+      art.fineTuneCents = slot.encoded.fineTuneCents;
+      art.storedRateHz = static_cast<std::uint32_t>(std::max<long long>(
+          1, static_cast<long long>(std::llround(static_cast<double>(slot.encoded.rateHz)))));
+      // THE SOUND'S OWN LEVEL: the engine multiplies the voice by `sampleVolume` (0..127, 127 = unity);
+      // the articulation's `sourceVolume` is that same unity-127 field.
+      art.sourceVolume = static_cast<std::uint8_t>(std::clamp(sound.sampleVolume, 0, 127));
+      if (percussion) {
+        art.drumUnityKey = art.unityKey;
+        art.percussionIndex = static_cast<std::int16_t>(kitKey);
+        art.percussionPan = static_cast<std::int16_t>(std::clamp(sound.samplePan, 0, 127));
+      }
+      build.bank.articulations.push_back(art);
+      build.nativeSamples.resize(build.bank.articulations.size());
+      artIt = articulationByKey.emplace(artKey, artIndex).first;
+      programToArticulation[program] = artIndex;
+      articulationToProgram[artIndex] = program;
+      ArtRow row;
+      row.slotIndex = slotIndex.find(soundIndex)->second;
+      row.program = program;
+      row.drumKey = kitKey;
+      row.envelope = choice;
+      articulationRows.push_back(row);
+    }
+    const int artIndex = artIt->second;
+    build.modelProgram[i] = articulationToProgram[artIndex];
+    N64TranscodedSample row;
+    row.soundfont = 0;
+    row.program = uses[i].instrument;
+    row.key = uses[i].key;
+    row.keyLow = keyMap != nullptr ? keyMap->keyMin : 0;
+    row.keyHigh = keyMap != nullptr ? keyMap->keyMax : 127;
+    row.modelProgram = artIndex;
+    row.sourceCodec = 0;
+    row.sourceKind = kitKey >= 0 ? 1 : (row.keyLow != 0 || row.keyHigh != 127 ? 2 : 0);
+    row.sourceRateHz = slot.sourceRateHz;
+    row.sourceBytes = slot.sourceBytes;
+    row.encodedBytes = slot.encoded.blocks.size();
+    row.pcmSamples = slot.encoded.pcmSamples;
+    row.looped = slot.encoded.looped;
+    row.sourceLoopSample =
+        slot.loopStart < 0 ? 0 : static_cast<std::uint32_t>(slot.loopStart);
+    row.encodedRateHz = slot.encoded.rateHz;
+    row.unityKey = build.bank.articulations[static_cast<std::size_t>(artIndex)].unityKey;
+    row.fineTuneCents = build.bank.articulations[static_cast<std::size_t>(artIndex)].fineTuneCents;
+    row.snrDb = slot.encoded.snrDb;
+    row.label = "instrument " + std::to_string(uses[i].instrument) + " key " +
+                std::to_string(uses[i].key) + " (sound " + std::to_string(soundIndex) + ")";
+    build.samples.push_back(row);
+    // THE NATIVE MATERIAL: the source-rate VADPCM decode, declared at the key where it plays at its own
+    // rate (the PSX row's own pitch declaration, equated to the native speed; docs/200 section 200.6).
+    if (static_cast<std::size_t>(artIndex) < build.nativeSamples.size() &&
+        build.nativeSamples[static_cast<std::size_t>(artIndex)].pcm.empty()) {
+      N64NativeSample& native = build.nativeSamples[static_cast<std::size_t>(artIndex)];
+      native.pcm = slot.pcm;
+      native.sourceRateHz = slot.sourceRateHz;
+      const play::AkaoArticulation& articulation =
+          build.bank.articulations[static_cast<std::size_t>(artIndex)];
+      const double encodedRate =
+          slot.encoded.rateHz > 0 ? static_cast<double>(slot.encoded.rateHz) : 44100.0;
+      native.rootKeyFull = (static_cast<double>(articulation.unityKey) -
+                            static_cast<double>(articulation.fineTuneCents) / 100.0) +
+                           12.0 * std::log2(encodedRate / 44100.0);
+      native.rootKey = static_cast<int>(std::lround(native.rootKeyFull));
+      native.looped = slot.encoded.looped && slot.loopStart >= 0 &&
+                      static_cast<std::size_t>(slot.loopStart) + 1 < native.pcm.size();
+      if (native.looped) {
+        native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
+        native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
+      }
+      const Sm64EnvelopeTimes& envTimes = articulationRows[static_cast<std::size_t>(artIndex)].envelope.nativeTimes;
+      native.hasNativeEnvelope = true;
+      native.attackSeconds = std::max(0.0, envTimes.attackSeconds);
+      native.decaySeconds = std::max(0.0, envTimes.decaySeconds);
+      native.sustainLevel = std::clamp(envTimes.sustainLevel01, 0.0, 1.0);
+      native.releaseHolds = envTimes.releaseHolds || !std::isfinite(envTimes.releaseSeconds);
+      native.releaseSeconds = native.releaseHolds ? 60.0 : std::max(0.0, envTimes.releaseSeconds);
+    }
+    if (slot.encoded.looped) ++build.loopedSamples;
+    if (slot.encoded.loopFitted) ++build.loopFitSamples;
+    if (slot.encoded.loopDropped) ++build.loopDroppedSamples;
+    if (slot.encoded.seamMeasured) {
+      ++build.loopSeamRows;
+      build.worstLoopSeamRatio = std::max(build.worstLoopSeamRatio, slot.encoded.seamStepRatio);
+      build.worstInputSeamRatio = std::max(build.worstInputSeamRatio, slot.encoded.inputSeamStepRatio);
+      build.worstNextFrameSeamRatio =
+          std::max(build.worstNextFrameSeamRatio, slot.encoded.seamNextFrameStepRatio);
+      build.worstRawSeamRatio = std::max(build.worstRawSeamRatio, 0.0);
+      if (slot.encoded.seamStepRatio > 3.0) ++build.loopSeamRowsAbove3x;
+    }
+  }
+  // ---- 4. lay out the sample section + absolute SPU addresses ------------------------------------
+  std::uint32_t offset = 0;
+  std::map<int, std::pair<std::uint32_t, std::uint32_t>> slotLayout;
+  for (const auto& entry : slots) {
+    const ConkerSlot& slot = entry.second;
+    if (!slot.encoded.ok) continue;
+    const std::uint32_t start = options.spuBase + offset;
+    const std::uint32_t loop =
+        slot.encoded.looped ? start + static_cast<std::uint32_t>(slot.encoded.loopBlock * 16u) : start;
+    slotLayout[slotIndex.find(entry.first)->second] = {start, loop};
+    build.bank.samples.insert(build.bank.samples.end(), slot.encoded.blocks.begin(),
+                              slot.encoded.blocks.end());
+    offset += static_cast<std::uint32_t>(slot.encoded.blocks.size());
+  }
+  build.bank.sampleSize = offset;
+  for (std::size_t a = 0; a < build.bank.articulations.size(); ++a) {
+    const auto layout = slotLayout.find(articulationRows[a].slotIndex);
+    if (layout == slotLayout.end()) continue;
+    build.bank.articulations[a].spuStart = layout->second.first;
+    build.bank.articulations[a].spuLoop = layout->second.second;
+  }
+  build.bank.programMap.assign(kMaxPrograms, -1);
+  for (const auto& [program, art] : programToArticulation) {
+    if (program >= 0 && static_cast<std::size_t>(program) < build.bank.programMap.size()) {
+      build.bank.programMap[static_cast<std::size_t>(program)] = art;
+    }
+  }
+  // ---- 5. counts + report -----------------------------------------------------------------------
+  int kitRows = 0;
+  int melodicRows = 0;
+  std::uint32_t sourceBytesTotal = 0;
+  double worstSnr = 1e9;
+  int worstFineTuneCents = 0;
+  int worstLoopResidualCents = 0;
+  int clampedLoops = 0;
+  for (const N64TranscodedSample& sample : build.samples) {
+    if (sample.modelProgram < 0) continue;
+    if (sample.sourceKind == 1) ++kitRows; else ++melodicRows;
+    sourceBytesTotal += sample.sourceBytes;
+    worstSnr = std::min(worstSnr, sample.snrDb);
+    worstFineTuneCents = std::max(worstFineTuneCents, std::abs(sample.fineTuneCents));
+  }
+  for (const auto& entry : slots) {
+    if (!entry.second.encoded.ok) continue;
+    worstLoopResidualCents =
+        std::max(worstLoopResidualCents, std::abs(entry.second.encoded.loopResidualCents));
+  }
+  for (const auto& entry : slots) {
+    if (entry.second.loopClamped) ++clampedLoops;
+  }
+  build.drumInstruments = kitRows > 0 ? 1 : 0;
+  build.sampleInstruments = melodicRows;
+  build.samplesTranscoded = static_cast<int>(slotLayout.size());
+  build.sourceSampleBytes = sourceBytesTotal;
+  build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
+  build.worstSnrCappedAt100 = !build.samples.empty() && worstSnr > 100.0;
+  build.worstSnrDb = build.samples.empty() || build.worstSnrCappedAt100 ? 0.0 : worstSnr;
+  build.worstLoopCents = worstFineTuneCents;
+  build.envelopeRows = static_cast<int>(articulationRows.size());
+  build.rows.clear();
+  for (const ArtRow& row : articulationRows) {
+    codec::akao::SourceInstrument instrument;
+    instrument.row = row.program;
+    instrument.program = row.program;
+    instrument.label = "conker program " + std::to_string(row.program);
+    instrument.drumKit = row.drumKey >= 0;
+    instrument.directArt = row.program;
+    build.rows.push_back(std::move(instrument));
+  }
+  const std::string songName = options.songLabel.empty() ? "this song" : ("'" + options.songLabel + "'");
+  build.diagnostics.push_back("bank model: conker B1 ALBank (one bank, " +
+                              std::to_string(bank.instruments.size()) + " instrument(s), " +
+                              std::to_string(bank.sounds.size()) + " sound(s), " +
+                              std::to_string(bank.sampleRate) + " Hz)");
+  build.diagnostics.push_back("uses: " + std::to_string(build.usesResolved) + " of " +
+                              std::to_string(uses.size()) + " resolved; rows " +
+                              std::to_string(build.bank.articulations.size()) + " (" +
+                              std::to_string(melodicRows) + " melodic, " + std::to_string(kitRows) +
+                              " single-key kit row(s))");
+  build.diagnostics.push_back("samples: " + std::to_string(build.samplesTranscoded) +
+                              " distinct payload(s), " + std::to_string(build.loopedSamples) +
+                              " looped; " + std::to_string(build.sourceSampleBytes) + " source bytes -> " +
+                              std::to_string(build.encodedSampleBytes) + " encoded bytes" +
+                              (clampedLoops > 0 ? "; " + std::to_string(clampedLoops) +
+                                                      " loop end(s) clamped to the payload's whole frames"
+                                                : std::string()));
+  build.diagnostics.push_back(
+      "pitch: unity key = the sound's keyBase + detune/100 (the game's own law), the source rate is the "
+      "bank's " + std::to_string(bank.sampleRate) + " Hz");
+  build.diagnostics.push_back("encoder: worst SNR " +
+                              n64SnrReportText(build.worstSnrDb, !build.samples.empty(),
+                                               build.worstSnrCappedAt100) +
+                              "; worst tuning residual " + std::to_string(worstFineTuneCents) + " cents");
+  if (build.loopFitSamples > 0 || build.loopDroppedSamples > 0) {
+    build.diagnostics.push_back("loop fallback: " + std::to_string(build.loopFitSamples) +
+                                " snapped to the block grid, " + std::to_string(build.loopDroppedSamples) +
+                                " encoded one-shot (the loop is not in the model)");
+  }
   if (build.fitsAram) {
     build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
                                 std::to_string(options.spuBase) + " = " +
