@@ -451,7 +451,8 @@ Result<GoldenEyeBanks> locateGoldenEyeBanks(std::span<const std::uint8_t> rom) {
                ", " + std::to_string(banks.music.sampleBytes) + " byte(s))";
   if (found.size() > 1) {
     banks.note += "; sound bank at " + hex(banks.sfx.controlOffset) + " (" + std::to_string(banks.sfx.instruments) +
-                  " instrument(s), " + std::to_string(banks.sfx.sounds) + " sound(s); the effect engine's own list, not read)";
+                  " instrument(s), " + std::to_string(banks.sfx.sounds) +
+                  " sound(s); the effect engine's own list, carried as set blob pair 1)";
   }
   return Result<GoldenEyeBanks>{std::move(banks), Error{}};
 }
@@ -541,6 +542,23 @@ Result<N64SetImage> buildGoldenEyeSet(std::span<const std::uint8_t> rom, std::st
   add(N64BlobKind::ConkerControl, "instruments.ctl (B1 ALBankFile)",
       rom.subspan(music.controlOffset, music.controlBytes));
   add(N64BlobKind::SampleBank, "instruments.tbl", rom.subspan(music.sampleOffset, music.sampleBytes));
+  // THE EFFECT ENGINE'S BANK IS PART OF THE SET (`n64_sfx.h`'s `goldenEyeSfxBankIndex`): `snd.c`'s own
+  // 261-record `B1` file and its sample table ride as blob pair 1, so the Sound Effects tab enumerates and plays
+  // them through the same row/decode path Conker's effects use - the user's condition was that the effects are
+  // there when the ROM is loaded, and leaving them out of the container is exactly how they would not be.
+  if (banks->sfx.sounds > 0 && banks->sfx.controlBytes > 0) {
+    if (static_cast<std::uint64_t>(banks->sfx.sampleOffset) + banks->sfx.sampleBytes > rom.size()) {
+      Result<N64SetImage> refused;
+      refused.error = Error{Code::CorruptHeader,
+                            "the sound bank's sample table at " + hex(banks->sfx.sampleOffset) +
+                                " leaves the image",
+                            0};
+      return refused;
+    }
+    add(N64BlobKind::ConkerControl, "sfx.ctl (B1 ALBankFile, the effect engine's list)",
+        rom.subspan(banks->sfx.controlOffset, banks->sfx.controlBytes));
+    add(N64BlobKind::SampleBank, "sfx.tbl", rom.subspan(banks->sfx.sampleOffset, banks->sfx.sampleBytes));
+  }
   for (const GoldenEyeMusicEntry& entry : table->entries) {
     if (entry.compressedBytes == 0) continue;
     auto inflated = inflateGoldenEye1172(rom.subspan(entry.romOffset, entry.compressedBytes),
@@ -559,11 +577,11 @@ Result<N64SetImage> buildGoldenEyeSet(std::span<const std::uint8_t> rom, std::st
   if (detail != nullptr) *detail = note;
   auto image = buildSetImage(inputs, MmlAbiId::GoldenEye, "GoldenEye 007 (N64)", note);
   if (!image.ok()) return image;
-  // The blob NAMES are out-of-band metadata; `buildSetImage` keeps them on the image so the Song List can
-  // show "Dam" before any byte route is used.
-  for (std::size_t i = 0; i < image->blobs.size() && i < inputs.size(); ++i) {
-    image->blobs[i].name = inputs[i].name;
-  }
+  // The blob NAMES are out-of-band metadata; `buildSetImage` keeps them on the image (it stores each input's
+  // name with its record, in ITS canonical order - kind first, caller order inside a kind) so the Song List can
+  // show "Dam" before any byte route is used. Re-assigning them here by INPUT order would scramble them the
+  // moment the canonical order differs from the caller's (it does: Sequence blobs sort before SampleBank and
+  // ConkerControl), which is why the names are never touched again.
   return image;
 }
 

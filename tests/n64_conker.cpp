@@ -1042,7 +1042,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                 "SFX: one row per instrument-0 sound (1,762)");
         if (!catalogue->rows.empty()) {
           const n64::N64SfxRow& sfxRow = catalogue->rows.front();
-          check(sfxRow.kind == n64::N64SfxKind::ConkerSfxRecord, "SFX: the row kind is the Conker record");
+          check(sfxRow.kind == n64::N64SfxKind::BankSfxRecord, "SFX: the row kind is a B1 sound-bank record");
           check(!sfxRow.note.empty(), "SFX: the row names its key/velocity map");
           // THE DECODE: one row becomes a one-note document through the SAME import a song uses.
           n64::N64SfxDecodeOptions decodeOptions;

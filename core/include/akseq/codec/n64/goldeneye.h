@@ -25,7 +25,9 @@
 // boundary (`music.c` DMAs `_instrumentsctlSegmentRomStart .. _instrumentstblSegmentRomStart`):
 //   * the MUSIC bank (75 instruments, 138 sounds, 22050 Hz) - every pointer a plain file-relative offset, every
 //     wave `base` an offset into the sample table, `len` in bytes; 136 ADPCM waves and 2 raw16 waves;
-//   * the SOUND bank (1 instrument, 261 sounds) - the effect engine's own list (`snd.c`), not read here.
+//   * the SOUND bank (1 instrument, 261 sounds) - the effect engine's own list (`snd.c`). Both are validated by
+//     the same parser; the set image carries the second as blob pair 1 so the Sound Effects tab can enumerate
+//     and play it (`n64_sfx.h`).
 // `locateGoldenEyeBanks` finds both by the `B1` revision and validates each with the plain-offset parser, and
 // the one with the most instruments is the music bank.
 //
@@ -148,7 +150,7 @@ struct GoldenEyeBank {
 
 struct GoldenEyeBanks {
   GoldenEyeBank music;   // the bank with the most instruments: what the sequences' program changes name
-  GoldenEyeBank sfx;     // the effect engine's list; reported, not read
+  GoldenEyeBank sfx;     // the effect engine's list (blob pair 1 of the set image)
   int candidates = 0;
   std::string note;
 };

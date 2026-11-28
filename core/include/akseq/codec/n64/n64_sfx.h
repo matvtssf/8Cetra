@@ -65,11 +65,13 @@ enum class N64SfxKind : std::uint8_t {
   FontSfxList = 0,         // (a) one soundfont SFX-list entry (TunedSample)
   EngineScript = 1,        // (b) one dispatch-table script entry: SM64 seq-0 soundref block, OoT seq-0 bank
   EngineIoUnenumerable = 2, // (c) the non-enumerable class: one summary row, no invented ids
-  // (d) CONKER (2026-11-28): one record of the B1 bank's instrument 0, which IS the game's 1,762-record
-  // sound-effect list. sfxListIndex is the sound record's index in the bank's flat sound list and
-  // sampleIndex its wave record; ontId is 0 (the bank is one file). NOT named ConkerSound: that is the
-  // parsed record type in conker.h.
-  ConkerSfxRecord = 3,
+  // (d) A RECORD OF A B1 BANK's instrument 0, which IS the game's sound-effect list: Conker's 1,762 records
+  // and GoldenEye 007's 261 (2026-11-28; `goldeneye.h` says how the second bank rides in the set image).
+  // sfxListIndex is the sound record's index in the bank's flat sound list and sampleIndex its wave record;
+  // `blobIndex` is WHICH ConkerControl/SampleBank blob pair the bank is (0 for Conker's single bank, 1 for
+  // GoldenEye's effects bank), and fontId is 0. NOT named for a record type: `ConkerSound` is conker.h's
+  // parsed record, while these rows exist so both games' sound banks reach the SFX tab the same way.
+  BankSfxRecord = 3,
 };
 
 [[nodiscard]] const char* n64SfxKindName(N64SfxKind kind) noexcept;
@@ -146,6 +148,12 @@ struct N64SfxOptions {
   // the first Sequence blob whose documented seven-table layout validates (every table in the blob, every
   // entry a plausible script offset). Out of range is a named refusal.
   int zeldaSfxSequenceBlobIndex = -1;
+
+  // GoldenEye 007: which ConkerControl/SampleBank blob PAIR is the game's effects bank (`goldeneye.h`: the set
+  // carries the music bank as pair 0 and the effect engine's own 261-record bank as pair 1). The pair is read
+  // with `ConkerBankPointers::PlainOffsets`, because it is the SDK's bank file untouched. Out of range is a
+  // named refusal rather than an empty catalogue.
+  int goldenEyeSfxBankIndex = 1;
 };
 
 // Enumerate the set's sound effects. Total, pure, deterministic. Refusals by name:

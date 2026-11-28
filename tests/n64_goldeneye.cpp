@@ -761,20 +761,34 @@ void runRealRomSection(const std::filesystem::path& romPath) {
   check(set.ok(), "3: the ROM builds its audio set");
   if (set.ok()) {
     check(set->abiHint == n64::MmlAbiId::GoldenEye, "3: the set's ABI hint");
-    checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::ConkerControl)), 1,
-            "3: one ConkerControl blob (the music bank's B1 file)");
-    if (set->blobCount(n64::N64BlobKind::ConkerControl) == 1) {
+    checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::ConkerControl)), 2,
+            "4: two ConkerControl blobs (the music bank's B1 file and the effects bank's)");
+    if (set->blobCount(n64::N64BlobKind::ConkerControl) == 2) {
       const auto control = set->blob(n64::N64BlobKind::ConkerControl, 0);
       // The graph ends at the BANK record's own instrument pointer array (0x3B86A8 + 12 + 4*75 = 0x3B87E0),
       // which is 16,984 bytes past ctl only up to the bank record's header - the array is part of the graph.
       checkEq(static_cast<long long>(control.size()), 0x3B87E0LL - 0x3B4450LL,
-              "3: the control blob is the whole B1 graph, sample table at 0x3B87E0");
+              "4: the music control blob is the whole B1 graph, sample table at 0x3B87E0");
+      const auto effects = set->blob(n64::N64BlobKind::ConkerControl, 1);
+      checkEq(static_cast<long long>(effects.size()), 0x2F1990LL - 0x2EBDE0LL,
+              "4: the effects control blob is the second B1 graph");
     }
-    checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::SampleBank)), 1,
-            "3: one SampleBank blob (the music sample table)");
+    checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::SampleBank)), 2,
+            "4: two SampleBank blobs (each bank owns its sample table)");
     checkEq(static_cast<long long>(set->blobCount(n64::N64BlobKind::Sequence)), 63, "3: 63 Sequence blobs");
     if (set->blobCount(n64::N64BlobKind::Sequence) == 63) {
-      check(set->blobs.size() > 11 && set->blobs[11].name == "Dam", "3: the blobs carry the decomp's names");
+      int firstSequence = -1;
+      for (std::size_t b = 0; b < set->blobs.size(); ++b) {
+        if (set->blobs[b].kind == n64::N64BlobKind::Sequence) {
+          firstSequence = static_cast<int>(b);
+          break;
+        }
+      }
+      check(firstSequence >= 0 && set->blobs[static_cast<std::size_t>(firstSequence)].name == "No Music",
+            "3: the Sequence blobs carry the decomp's names (the first is 'No Music')");
+      check(firstSequence >= 0 &&
+                set->blobs[static_cast<std::size_t>(firstSequence) + 9].name == "Dam",
+            "3: blob ordinal 9 is 'Dam'");
     }
 
     // ---- the playback census: the ordinary import, model only --------------------------------------
@@ -803,6 +817,61 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(unresolved, 5, "3: the bank resolves every played note but 5");
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
+
+    // ---- [4] THE SOUND EFFECTS: the ROM's second bank reaches the effects tab ----------------------
+    // The user's condition for the round: the effects must be THERE when the ROM is loaded. The set carries
+    // `snd.c`'s 261-record bank as blob pair 1, so `enumerateN64SoundEffects` must produce one row per record
+    // and every row must decode to a real one-note document through the ordinary sound-effect import.
+    n64::N64SfxOptions sfxOptions;
+    auto catalogue = n64::enumerateN64SoundEffects(*set, sfxOptions);
+    check(catalogue.ok(), "4: the effect engine's bank enumerates");
+    if (!catalogue.ok()) {
+      std::printf("  detail: %s\n", catalogue.error.detail.c_str());
+    } else {
+      checkEq(static_cast<long long>(catalogue->rows.size()), 261,
+              "4: 261 rows, one per sound record of the effect engine's bank");
+      bool idsOk = true;
+      bool kindsOk = true;
+      bool uniqueIndices = true;
+      std::vector<int> seen(261, 0);
+      for (const n64::N64SfxRow& row : catalogue->rows) {
+        if (row.id != "GOLDENEYE_SFX_" + std::to_string(row.sfxListIndex)) idsOk = false;
+        if (row.kind != n64::N64SfxKind::BankSfxRecord || row.blobIndex != 1 ||
+            row.sourceKind != n64::N64BlobKind::ConkerControl) {
+          kindsOk = false;
+        }
+        if (row.sfxListIndex < 0 || row.sfxListIndex >= 261 || seen[static_cast<std::size_t>(row.sfxListIndex)] != 0) {
+          uniqueIndices = false;
+        } else {
+          ++seen[static_cast<std::size_t>(row.sfxListIndex)];
+        }
+      }
+      check(idsOk, "4: every row's id names its own bank sound index");
+      check(kindsOk, "4: every row is a B1 sound-bank record read from blob pair 1");
+      check(uniqueIndices, "4: the 261 rows name each sound record exactly once");
+      check(catalogue->reportLine.find("GoldenEye 007 sound effects: 261 row(s)") != std::string::npos,
+            "4: the report line states the count");
+      // THE DECODE: four records across the bank, each through the SAME one-note import a song uses. The
+      // document must carry a note (a row that decodes to silence is the failure this catches).
+      n64::N64SfxDecodeOptions decodeOptions;
+      decodeOptions.buildBank = false;
+      for (const int rowIndex : {0, 1, 130, 260}) {
+        if (rowIndex < 0 || static_cast<std::size_t>(rowIndex) >= catalogue->rows.size()) continue;
+        auto decoded = n64::decodeN64SoundEffect(*set, catalogue->rows[static_cast<std::size_t>(rowIndex)],
+                                                 decodeOptions);
+        check(decoded.ok(), "4: sound " + std::to_string(rowIndex) + " decodes");
+        if (decoded.ok()) {
+          check(decoded->stats.notes > 0, "4: sound " + std::to_string(rowIndex) + "'s document carries a note");
+        }
+      }
+      // THE REFUSAL STILL EXISTS FOR A BAD BANK INDEX: the index is a set-image handle, so an index past the
+      // blob pairs is a named refusal, never an empty catalogue.
+      n64::N64SfxOptions badOptions;
+      badOptions.goldenEyeSfxBankIndex = 2;
+      auto refused = n64::enumerateN64SoundEffects(*set, badOptions);
+      check(!refused.ok() && refused.error.code == akseq::base::Code::CorruptHeader,
+            "4: a bank index outside the set's blob pairs is a named refusal");
+    }
   }
 }
 
