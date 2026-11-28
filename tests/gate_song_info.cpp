@@ -140,16 +140,21 @@ int main(int argc, char** argv) {
     // build has no N64 renderer yet, so the session runs the PS1 SPU fallback and the pane must say BOTH. The
     // falsifier is exactly the defect docs/188 M4 measured: "N64 SAMPLE MEMORY (ARAM)" over the PS1's 512 KiB
     // with nothing saying the number was the PlayStation's.
-    check(contains(n64Info, "playbackEngine=\"PS1 SPU\"") &&
+    // UPDATED 2026-11-28 (the N64 RSP renderer landed in 3761315d): the target's DECLARED engine is now the
+    // engine that RUNS, so there is no PS1 fallback to name and the memory card is the N64 engine's own. The law
+    // these checks exist for is unchanged - the pane must say WHICH engine is sounding the song and the memory
+    // figure must belong to that engine - so they pin the no-fallback state the build ships. The falsifier is
+    // the old state they used to pin (engine "PS1 SPU", fallback 1, over an "N64 RSP SAMPLE MEMORY" card: the
+    // docs/188 M4 defect) and it fails them as loudly as before.
+    check(contains(n64Info, "playbackEngine=\"N64 RSP audio engine\"") &&
               contains(n64Info, "playbackDeclaredEngine=\"N64 RSP audio engine\"") &&
-              contains(n64Info, "playbackFallback=1"),
-          "A: an N64 target names its declared engine AND the PS1 SPU fallback that is running (docs/189 D189-6)",
+              contains(n64Info, "playbackFallback=0"),
+          "A: an N64 target runs its DECLARED engine with no fallback (docs/189 D189-6, 3761315d)",
           n64Info.toStdString());
-    check(contains(n64Info, "memoryTitle=\"PS1 SPU SAMPLE MEMORY (ARAM)\"") &&
-              contains(n64Info, "memoryOwner=\"(PS1 SPU ") &&
-              contains(n64Info, "fallback for N64 RSP audio engine"),
-          "A: the memory card's number belongs to the RUNNING engine, not to the N64 badge (docs/188 M4)",
-          n64Info.toStdString());
+    check(contains(n64Info, "memoryTitle=\"N64 RSP audio engine SAMPLE MEMORY (ARAM)\"") &&
+              contains(n64Info, "memoryOwner=\"(N64 RSP audio engine)\"") &&
+              !contains(n64Info, "fallback for"),
+          "A: the memory card's number belongs to the RUNNING engine (docs/188 M4)", n64Info.toStdString());
     check(!contains(n64Info, "memoryTitle=\"N64 RSP SAMPLE MEMORY"),
           "A: no N64-labelled sample-memory total is rendered for a machine that is not sounding the song",
           n64Info.toStdString());
@@ -883,10 +888,15 @@ int main(int argc, char** argv) {
       if (n64Opened) {
         const QString n64Default = window.n64EngineReportForCheck();
         std::printf("  P5 n64 engine (shipped default): %s\n", qPrintable(n64Default));
+        // UPDATED 2026-11-28: `3761315d` made the N64 RSP engine the SHIPPED default (it began as an opt-in
+        // experiment behind AKSEQ_N64_ENGINE), so a real import now runs it and the report says so. The check's
+        // law - the report names what is declared AND what runs, and a built engine is the one running - is
+        // what it still pins; the forced-engine block below proves the opt-in path cannot disagree.
         check(contains(n64Default, "declared=\"N64 RSP audio engine\"") &&
-                  contains(n64Default, "running=\"PS1 SPU\"") && contains(n64Default, "fallback=1") &&
-                  contains(n64Default, "built=1") && contains(n64Default, "active=0"),
-              "P5: the shipped default for a real N64 import is the NAMED PS1 SPU fallback (docs/200 §200.16)",
+                  contains(n64Default, "running=\"N64 RSP audio engine\"") &&
+                  contains(n64Default, "fallback=0") && contains(n64Default, "built=1") &&
+                  contains(n64Default, "active=1"),
+              "P5: the shipped default for a real N64 import RUNS the N64 RSP engine (docs/200 §200.16)",
               n64Default.toStdString());
       }
       // THE FORCED ENGINE, in its own window so the open is a real load.
