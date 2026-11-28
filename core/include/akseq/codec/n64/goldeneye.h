@@ -81,10 +81,16 @@ using Result = base::Result<T>;
 // =================================================================================================
 
 // The SDK player starts every channel on the FIRST NON-NULL instrument (`__initFromBank`), which is
-// instrument 0 in this bank, and each of the game's three music players holds `MUSIC_SEQ_CONFIG_MAX_VOICES`
-// = 0x10 voices (`music.c`). The bank label's prefix is "GoldenEye".
+// instrument 0 in this bank. The bank label's prefix is "GoldenEye".
+//
+// THE VOICE POOL IS THE SYNTH'S 24, NOT ONE PLAYER'S 16. `music.c` builds THREE `ALCSPlayer`s, each with
+// `MUSIC_SEQ_CONFIG_MAX_VOICES = 0x10` voice STATES - but all three feed ONE synth whose
+// `MUSIC_SYN_CONFIG_MAX_P_VOICES = 0x18` = **24 physical voices**, and 24 is what can actually sound. A 16-voice
+// engine steals eight notes the game keeps sounding, which is the user's "the first note or two I can hear release
+// and then the notes after I just hear truncated shortened cut notes" (2026-11-28). 48 (3 x 16) would exceed the
+// hardware; 24 is the decomp's own ceiling.
 inline constexpr ConkerFamilyProfile kGoldenEyeFamily{
-    "GoldenEye 007", "GoldenEye 007 (N64 compact MIDI)", "GoldenEye", "GoldenEye 007 compact sequence", 16, 0};
+    "GoldenEye 007", "GoldenEye 007 (N64 compact MIDI)", "GoldenEye", "GoldenEye 007 compact sequence", 24, 0};
 
 // =================================================================================================
 // The `1172` container

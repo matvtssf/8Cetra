@@ -819,6 +819,22 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
+    // ---- [3] THE VOICE POOL IS THE MUSIC SYNTH'S 24 ------------------------------------------------------
+    // `music.c`: three `ALCSPlayer`s of `MUSIC_SEQ_CONFIG_MAX_VOICES = 0x10` voice STATES over ONE synth with
+    // `MUSIC_SYN_CONFIG_MAX_P_VOICES = 0x18` = 24 PHYSICAL voices. 24 is what can sound; the family used to say 16
+    // (one player's state count), and a 16-voice engine steals eight notes the game keeps sounding - the user's
+    // "the notes after I just hear truncated shortened cut notes" (2026-11-28).
+    {
+      n64::ConkerImportOptions poolOptions = options;
+      poolOptions.sequenceIndex = 9;  // "Dam"
+      auto imported = n64::importConkerSequenceSet(*set, poolOptions);
+      check(imported.ok(), "3: Dam imports for the voice-pool check");
+      if (imported.ok()) {
+        checkEq(imported->stats.notePoolSize, 24,
+                "3: the GoldenEye family's voice pool is the synth's 24 physical voices (music.c)");
+      }
+    }
+
     // ---- [3] THE STATED LENGTH IS THE MODEL'S OWN GRID ---------------------------------------------------
     // `stats.sequenceSeconds` divided MODEL ticks by the COMPACT stream's division (384 instead of 48), so every
     // song's stated length was eight times too short: Intro Eye printed "10.869 s" for a song the plan measures at
