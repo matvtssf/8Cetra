@@ -47,6 +47,7 @@
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/play/conker_aux_bus.h"
 
 #include <algorithm>
 #include <array>
@@ -867,7 +868,43 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       }
     }
 
-    // ---- [5] THE COMPACT-SEQUENCE WRITER: the model back to the byte stream -------------------------
+    // ---- [6] THE AUX BUS (the game's own reverb) --------------------------------------------------
+  // The user's 2026-11-28 report: "reverb just doesn't sound correct. It sounds more like an echo than reverb".
+  // The bus is the ROM's `AL_FX_CUSTOM` network (`audi.c`'s 6 sections, one 6400-sample line, `reverb.c`'s per
+  // section tap-feed-forward-feedback-store law). The defect was that the feedback writes had been dropped, which
+  // makes a multi-tap DELAY with no tail - an echo. These checks are the impulse response a real reverb has:
+  // a direct hit, a tail that keeps sounding after it, and a tail that dies.
+  {
+    akseq::play::ConkerAuxBus bus;
+    check(bus.configure(n64::goldenEyeFxParameters(), 22050.0), "6: the aux bus configures from the ROM's block");
+    check(bus.sectionCount() == 6, "6: six sections, the block's own count");
+    const std::size_t frames = 22050 * 4;
+    std::vector<float> send(frames * 2, 0.0f);
+    std::vector<float> out(frames * 2, 0.0f);
+    send[0] = 0.5f;
+    send[1] = 0.5f;
+    bus.process(send.data(), out.data(), frames);
+    const auto windowRms = [&out](std::size_t from, std::size_t to) {
+      double energy = 0.0;
+      for (std::size_t i = from; i < to; ++i) energy += static_cast<double>(out[i * 2]) * out[i * 2];
+      return std::sqrt(energy / static_cast<double>(std::max<std::size_t>(1, to - from)));
+    };
+    const std::size_t w = 220;  // 10 ms
+    const double first = windowRms(0, w);
+    // THE TAIL: 10..40 ms after the impulse the line is still sounding. With the feedback writes dropped this is
+    // exactly zero, which is what an echo with no reverb looks like.
+    const double tail = windowRms(w, w * 4);
+    check(tail > 1e-3, "6: the bus keeps sounding after the impulse (tail " + std::to_string(tail) + ")");
+    check(tail < first, "6: the tail is quieter than the hit");
+    // AND IT DIES: the last 200 ms of a 4 s span must be silent (the old float topology rang for ever).
+    const double late = windowRms(frames - static_cast<std::size_t>(22050 * 0.2), frames);
+    check(late < 1e-5, "6: the tail dies inside 4 s (late " + std::to_string(late) + ")");
+    check(first > 0.001, "6: the impulse itself comes through");
+    check(bus.report().find("recirculating") != std::string::npos,
+          "6: the report states the network is recirculating, not a delay");
+  }
+
+  // ---- [5] THE COMPACT-SEQUENCE WRITER: the model back to the byte stream -------------------------
     // The contract (conker_import.h's writer block): NOT byte identity - the model has been through the voice
     // split, the expression bake and the tie ladder - but `decode -> model` equivalence: the same notes at the
     // same ticks, the same song loop, and every class the dialect cannot carry counted in the report. This walks

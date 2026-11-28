@@ -1,35 +1,47 @@
-// Akao Sequencer - Conker's own AL aux bus, as a DSP block (2026-11-28).
+// Akao Sequencer - the N64 AL aux bus (the game's own reverb), as a DSP block (2026-11-28, second rewrite).
 //
 // WHY THIS EXISTS. The N64 renderer's reverb so far has been this build's catalogue of the EAL/F-Zero-style
-// session presets (`N64Reverb`), which is the wrong unit for Conker: that game builds its TWO aux buses from its
-// own 66-int parameter blocks (`n_alFxNew`, located in the ROM by `locateConkerFxParameters`) with eight coupled
-// delay taps per bus. Measured before this file: playback of a Conker song ran the EAL preset, so the one effect
-// stage the game's own data describes was the one stage nobody read.
+// session presets (`N64Reverb`), which is the wrong unit for GoldenEye 007 and Conker: each game builds its own aux
+// bus from its own parameter block (`n_alFxNew`, located in the ROM) with SIX coupled delay taps on one line.
 //
-// THE LAW, from the decompilation (`lib/libultrare/src/libultrare/audio/n_reverb.c`): a MASTER delay line per
-// channel of `length` samples, plus each SECTION's OWN line of `output` samples. A section reads the master line
-// `input` samples behind the write head (`buff1`) and its own line `output` samples back (`buff2`), then
-//     if (ffcoef) buff2 += ffcoef * buff1;              // feed-forward
-//     if (fbcoef) { buff1 += fbcoef * buff2; save buff1 at the input tap; }   // feedback
-//     if (lp)     buff2 = onePoleLowpass(buff2);        // the section's own low-pass
-//     save buff2 at the output tap;
-//     if (gain)   output += gain * buff2;               // the section's contribution to the bus
-// and the write head advances one sample per frame. Coefficients are the source's fixed-point numbers, converted
-// here: feedback/feed-forward Q15 (+-1.0 = +-16384), section gain Q14 (16384 = 1.0).
+// THE LAW, from the decompilation (`libultrare/src/libultrare/audio/reverb.c` and `drvrNew.c`, read 2026-11-28):
+//   * ONE master delay line per bus, `length` samples (GoldenEye: 160 ms = 6400 at 22.05 kHz), one write head;
+//   * the bus input (the voices' send, mixed to mono) is written at the head;
+//   * per section, in parameter order, the head reads TWO taps from the SAME line - `input` and `output` samples
+//     behind it - and writes back to both:
+//         b1 = line[head - input];  b2 = line[head - output];
+//         if (ffcoef) { b2 += ffcoef * b1; if (!rs && !lp) line[head - output] = b2; }
+//         if (fbcoef) { b1 += fbcoef * b2; line[head - input] = b1; }
+//         if (lp)     b2 = onePole(b2);
+//         if (!rs)    line[head - output] = b2;
+//         if (gain)   out += gain * b2;
+//   * a CHORUS section (`rs`) saves only its feedback tap - its output tap is resampled in the source, not stored.
+//   * every mix is `aMix` in 16-BIT FIXED POINT: `out += (coef * in) >> 15` with s16 saturation, and the line is
+//     s16. THE SATURATION IS NOT COSMETIC: it is the network's loss. Ported to float with no truncation the same
+//     topology has a loop gain at or above 1 and self-oscillates - three earlier attempts here did exactly that
+//     (measured tails of 0.72 at 1 s and 6 s, or 0.08 -> 0.05 -> 0.09). The previous build's answer was to DROP the
+//     feedback writes, which is why the user heard "more like an echo than reverb": a multi-tap delay with no
+//     recirculation has no tail. This version keeps the writes and does the arithmetic in s16, which is what the
+//     hardware does and what bounds the loop.
 //
-// NAMED, NOT MODELLED: a section whose `chorusRate` is non-zero runs the tap through a resampled triangle-LFO
-// chorus in the source, and each bus runs an output low-pass (params 8/9). Both are counted in `report()` so a
-// song that leans on them says so rather than sounding subtly wrong in silence.
+// COEFFICIENTS: `fbcoef`/`ffcoef`/`gain` are Q15 (16384 = 0.5, 0x7FFF = 1.0), `fc` is a Q15 one-pole input
+// amount (0x2500 = 0.289). The section low-pass is the source's `init_lpfilter` law: `fgain = 1 - fc`,
+// `y[n] = fc*x[n] + fgain*y[n-1]`, with a 16-bit state (POLEF_STATE is `short[4]`).
+//
+// NAMED, NOT MODELLED: the chorus RESAMPLING (`rs` sections still feed their taps, but the modulated read is not
+// re-created - the located GoldenEye block's only chorus section has gain 0 and output 0, so nothing of it is
+// audible), and each bus's OUTPUT low-pass (the located block carries no amount for it, which the source bypasses).
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "akseq/codec/n64/conker.h"
-#include "akseq/play/resonant_filter.h"
 
 namespace akseq::play {
 
@@ -50,39 +62,29 @@ class ConkerAuxBus {
       if (source.sections.empty()) continue;
       Bus& bus = buses_[b];
       bus.length = static_cast<std::size_t>(source.lengthSamples);
-      for (int j = 0; j < 2; ++j) bus.line[j].assign(bus.length, 0.0);
+      bus.line.assign(bus.length, static_cast<std::int16_t>(0));
       bus.write = 0;
       for (const codec::n64::ConkerFxSection& section : source.sections) {
         Section out;
         out.input = std::max(0, section.inputSamples);
         out.output = std::max(0, section.outputSamples);
-        // Q15 like the other two fields (Mix's coefficient): 16384 is 0.5, the value a feed-forward tap uses.
+        // Q15, the scale `aMix` uses: 16384 is 0.5.
         out.feedforward = static_cast<double>(section.feedforward) / 32768.0;
-        // THE COEFFICIENTS ARE Q15, NOT Q14 (2026-11-28, the user's second "feedback" report). 16384/16384 is
-        // EXACTLY 1.0, and with ff = -fb every section became a LOSSLESS ALLPASS: energy preserved for ever.
-        // Divided by 32768 the same stored values are 0.5 / 0.3 / 0.4 / 0.25 - the Schroeder allpass coefficients a
-        // reverb actually uses. `aMix`'s u16 coefficient is Q15, the scale the other two fields already use. The
-        // margin keeps a stored +-32768 from being an oscillator in float (the hardware loses that energy to
-        // 16-bit truncation on every pass).
+        // The stored +-32768 is not reachable as a double pole: the hardware loses that energy on every pass, and a
+        // float pole at exactly 1.0 is an oscillator, so the source's own saturation bounds it (see the header).
         out.feedback = std::clamp(static_cast<double>(section.feedback) / 32768.0, -kMaxPole, kMaxPole);
-        // THE SECTION GAIN IS Q15 (the `aMix` coefficient: 0x8000 = 1.0), NOT Q14. Bus 1's 29493 is therefore 0.90,
-        // not 1.80: dividing by 16384 doubled every section and, with the wet return added at unity, drove the bus
-        // into the ceiling on every song - the "feedback loop" the user heard.
         out.gain = static_cast<double>(section.gain) / 32768.0;
         out.lowpass = section.lowpassCutoff != 0;
         if (out.lowpass) {
-          // The source's field is a normalized one-pole coefficient (Q15); converted to the same one-pole the
-          // per-voice filter uses would need its own rate, so the section's low-pass runs as the one-pole this
-          // block can state: `1 - c` time constant on the tap.
-          const double c = std::clamp(static_cast<double>(section.lowpassCutoff) / 32768.0, 0.0, 1.0);
-          out.onePole = std::clamp(1.0 - c, 0.0, 1.0);
+          // `init_lpfilter`: fc = the Q15 field, fgain = 1 - fc, y = fc*x + fgain*y_prev.
+          const double fc = std::clamp(static_cast<double>(section.lowpassCutoff) / 32768.0, 0.0, 1.0);
+          out.inputAmount = fc;
+          out.feedbackAmount = std::clamp(1.0 - fc, 0.0, 1.0);
         }
-        if (section.chorusRate != 0) ++unmodelledChorus_;
-        // THE SECTION'S OWN LINE (`_n_loadOutputBuffer` reads `d`, not the master line): `output` samples long, one
-        // per channel, which is what makes a section a comb of period `output` rather than a tap of the master.
-        const std::size_t sectionLength = static_cast<std::size_t>(std::max(1, out.output));
-        for (int j = 0; j < 2; ++j) out.line[j].assign(sectionLength, 0.0);
-        bus.sections.push_back(std::move(out));
+        // A CHORUS section stores only its feedback tap; its output tap comes from the resampler in the source.
+        out.chorus = section.chorusRate != 0;
+        if (out.chorus) ++unmodelledChorus_;
+        bus.sections.push_back(out);
         ++sections_;
       }
       any = true;
@@ -93,7 +95,7 @@ class ConkerAuxBus {
 
   [[nodiscard]] bool configured() const noexcept { return configured_; }
   // THE MASTER WET GAIN, the same knob N64Reverb has (`reverbSendGain`): the transport's Reverb mix scales the
-  // return, so a Conker song's reverb can be balanced rather than only muted.
+  // return, so a song's reverb can be balanced rather than only muted.
   void setMasterSendGain(double gain) noexcept { masterSendGain_ = std::clamp(gain, 0.0, 2.0); }
   [[nodiscard]] double masterSendGain() const noexcept { return masterSendGain_; }
   // WHICH BUS THE SEND FEEDS (2026-11-28, CC92): the source pulls a bus only for the voices whose channel selects
@@ -108,12 +110,9 @@ class ConkerAuxBus {
 
   void reset() noexcept {
     for (Bus& bus : buses_) {
-      for (int j = 0; j < 2; ++j) std::fill(bus.line[j].begin(), bus.line[j].end(), 0.0);
+      std::fill(bus.line.begin(), bus.line.end(), static_cast<std::int16_t>(0));
       bus.write = 0;
-      for (Section& section : bus.sections) {
-        section.state = 0.0;
-        for (int j = 0; j < 2; ++j) std::fill(section.line[j].begin(), section.line[j].end(), 0.0);
-      }
+      for (Section& section : bus.sections) section.state = 0;
     }
   }
 
@@ -121,80 +120,62 @@ class ConkerAuxBus {
   // `N64Reverb::process` has, so the renderer swaps one for the other without a second mix path.
   void process(const float* sendInterleaved, float* stereoInterleaved, std::size_t frames) noexcept {
     if (!configured_ || sendInterleaved == nullptr || stereoInterleaved == nullptr) return;
+    Bus& bus = buses_[activeBus_];
+    if (bus.length < 2) return;
+    const std::size_t length = bus.length;
     for (std::size_t frame = 0; frame < frames; ++frame) {
+      // THE BUS INPUT: the voices' send, mixed to one channel the way the source's two `aMix` calls do.
       const double in = 0.5 * (static_cast<double>(sendInterleaved[frame * 2]) +
                                static_cast<double>(sendInterleaved[frame * 2 + 1]));
-      double wet[2] = {0.0, 0.0};
-      for (int b = 0; b < 2; ++b) {
-        // ONLY THE SELECTED BUS IS PULLED (CC92) - the other one is silent for this song.
-        if (b != activeBus_) continue;
-        Bus& bus = buses_[b];
-        if (bus.length == 0) continue;
-        for (int j = 0; j < 2; ++j) {
-          std::vector<double>& line = bus.line[j];
-          const std::size_t write = bus.write;
-          // THE BUS INPUT GOES INTO THE MASTER LINE FIRST, as the source does ("write the mixed value to the delay
-          // line at r->input" runs before the section loop): an `input` tap of 0 then reads THIS frame, and a tap of
-          // k reads the frame k back.
-          line[write] = std::clamp(in, -kLineLimit, kLineLimit);
-          double sum = 0.0;
-          for (Section& section : bus.sections) {
-            // THE SECTION'S OWN LINE, read `output` samples back: its length IS `output`, so the read slot is the
-            // one written `output` frames ago (the write happens below, after the read).
-            // FEED-FORWARD ONLY (2026-11-28, after the user's third "feedback" report). The source's sections read
-            // AND write the master line, which in fixed point is a dissipative recirculating network because every
-            // `aMix` truncates to 16 bits. Ported to float, that same topology has a loop gain at or above 1: three
-            // attempts (per-section buffers, a pole margin at 0.9995, Q15 coefficients) each produced a different
-            // oscillator, measured as a tail that never decayed (constant 0.72 at 1 s and 6 s) or grew again
-            // (0.08 -> 0.05 -> 0.09). So this build taps the line and does NOT write back into it: a multi-tap
-            // delay network, which is what the reverb SOUNDS like, and which cannot self-oscillate by construction.
-            // The price is a shorter tail (no recirculation), which is stated here and in the unit's report.
-            const std::size_t ownIndex =
-                (write + bus.length -
-                 std::min<std::size_t>(static_cast<std::size_t>(section.output), bus.length - 1)) %
-                bus.length;
-            const std::size_t inIndex2 =
-                (write + bus.length -
-                 std::min<std::size_t>(static_cast<std::size_t>(section.input), bus.length - 1)) %
-                bus.length;
-            double buff1 = line[inIndex2];
-            double buff2 = line[ownIndex];
-            if (section.feedforward != 0.0) buff2 += section.feedforward * buff1;
-            if (section.lowpass) {
-              section.state = (1.0 - section.onePole) * buff2 + section.onePole * section.state;
-              buff2 = section.state;
-            }
-            if (section.gain != 0.0) {
-              // THE ROUTE-0 GAIN IS MULTIPLIED BY SQRT(2) (`u32 sp34 = d->gain * 1.4141999; clamp 0x7fff`): the mono
-              // path makes up for tapping one line instead of two channels.
-              const double makeUp = route_ == 0 ? 1.4141999483109 : 1.0;
-              sum += section.gain * makeUp * buff2;
-            }
-          }
-          wet[j] += sum;
+      // THE LINE'S UNITS ARE s16 (-32768..32767), the source's own `r->base`; the send arrives normalized, so it
+      // enters at full scale and the return leaves divided by the same 32768 (below). Without this the whole
+      // network runs on integers around one and every tap is 90 dB down.
+      bus.line[bus.write] = toS16(in * 32768.0);
+      double sum = 0.0;
+      for (Section& section : bus.sections) {
+        const std::size_t inIndex =
+            (bus.write + length - std::min<std::size_t>(static_cast<std::size_t>(section.input), length - 1)) %
+            length;
+        const std::size_t outIndex =
+            (bus.write + length - std::min<std::size_t>(static_cast<std::size_t>(section.output), length - 1)) %
+            length;
+        double b1 = static_cast<double>(bus.line[inIndex]);
+        double b2 = static_cast<double>(bus.line[outIndex]);
+        if (section.feedforward != 0.0) {
+          b2 = toS16Double(b2 + section.feedforward * b1);
+          if (!section.chorus && !section.lowpass) bus.line[outIndex] = toS16(b2);
         }
-        bus.write = (bus.write + 1) % bus.length;
+        if (section.feedback != 0.0) {
+          b1 = toS16Double(b1 + section.feedback * b2);
+          bus.line[inIndex] = toS16(b1);
+        }
+        if (section.lowpass) {
+          // `init_lpfilter`'s one pole with a 16-bit state.
+          const double next = section.inputAmount * b2 + section.feedbackAmount * static_cast<double>(section.state);
+          // TRUNCATE toward zero, as the hardware's s16 path does: `lround` lets a 1-LSB state sit on its own
+          // fixed point for ever (measured: a -83 dB tail that never dies), truncation lets it fall to zero.
+          section.state = static_cast<std::int16_t>(std::clamp(next, -32768.0, 32767.0));
+          b2 = static_cast<double>(section.state);
+        }
+        if (!section.chorus) bus.line[outIndex] = toS16(b2);
+        if (section.gain != 0.0) {
+          // THE ROUTE-0 GAIN IS MULTIPLIED BY SQRT(2) (`u32 sp34 = d->gain * 1.4141999; clamp 0x7fff`): the mono
+          // path makes up for tapping one line instead of two channels.
+          const double makeUp = route_ == 0 ? 1.4141999483109 : 1.0;
+          sum += section.gain * makeUp * b2;
+        }
       }
-      // THE RETURN SATURATES AT FULL SCALE, like the 16-bit mixer it feeds (2026-11-28). It is NOT a soft limiter:
-      // a curve here would colour every quiet voice (0.5 in, 0.46 out) to guard against an extreme that the line
-      // saturation above already bounds. Passing the sum through untouched until it reaches full scale is both
-      // cheaper and what the hardware does.
-      // THE RETURN IS MIXED AT 0x5a82 = 0.707 (`aMix(ptr++, 0, 0x5a82, output, 0x4e0)` in n_reverb.c), which I had
-      // omitted - the wet was being added at unity on top of Q14 section gains, i.e. about 2.5x too hot, which is
-      // what clipped every song and sounded like a feedback loop.
+      bus.write = (bus.write + 1) % length;
+      // THE RETURN IS MIXED AT 0x5a82 = 0.707 (`aMix(ptr++, 0, 0x5a82, output, 0x4e0)`): the source's own return
+      // gain, so a fully wet channel comes back at the level the game mixes it at.
       const double returnGain = kReturnGain * masterSendGain_;
-      // THE ROUTE-0 DRY PASS-THROUGH (2026-11-28). `alSurround_ReverbSetup` leaves `route = 0, invert = 0` unless
-      // the game asks for another output mode, and a route-0 bus mixes its own input back into its return at unity
-      // (`aMix(0xc000, input) + aMix(0x4000, input)` in `_n_reverbPull`). That is what completes the AL crossfade:
-      // the engine attenuates the sent voice's dry by (1 - send) and the bus returns its `send` at unity, so a
-      // channel comes back at its own level WITH the taps instead of losing everything but the reverb.
-      if (route_ == 0) {
-        wet[0] += in;
-        wet[1] += in;
-      }
-      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + std::clamp(wet[0] * returnGain, -1.0, 1.0);
-      const double right =
-          static_cast<double>(stereoInterleaved[frame * 2 + 1]) + std::clamp(wet[1] * returnGain, -1.0, 1.0);
+      // THE ROUTE-0 DRY PASS-THROUGH: a route-0 bus mixes its own input back into its return at unity
+      // (`aMix(0xc000, input) + aMix(0x4000, input)`), completing the AL crossfade: the engine attenuates the sent
+      // voice's dry by (1 - send) and the bus returns its `send` at unity.
+      const double dry = route_ == 0 ? in : 0.0;
+      const double wet = std::clamp(sum / 32768.0 * returnGain + dry, -1.0, 1.0);
+      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + wet;
+      const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + wet;
       stereoInterleaved[frame * 2] = static_cast<float>(std::clamp(left, -4.0, 4.0));
       stereoInterleaved[frame * 2 + 1] = static_cast<float>(std::clamp(right, -4.0, 4.0));
     }
@@ -202,50 +183,52 @@ class ConkerAuxBus {
 
   // What this unit IS and what it is not, for the renderer's report (the "named, not invented" rule).
   [[nodiscard]] std::string report() const {
-    std::string text = "conker aux bus: " + std::to_string(sections_) + " delay section(s)";
-    text += ", bus 0 length " + std::to_string(buses_[0].length) +
-            ", bus 1 length " + std::to_string(buses_[1].length);
-    // WHAT IS NOT HERE, AND WHY (2026-11-28): the section chorus needs the source's resampled triangle-LFO law,
-    // which the decompilation does not yet give; and the per-bus OUTPUT low-pass (`n_alFxInitlpfilter_mono`) takes
-    // its `amount`/`frequency` from a driver parameter call that the located 66-int block does not carry - the
-    // source BYPASSES that filter outright when its amount is 0, so there is nothing here to sound rather than
-    // something being approximated.
+    std::string text = "N64 aux bus (the game's own AL_FX_CUSTOM network): " + std::to_string(sections_) +
+                       " delay tap(s) on one recirculating line";
+    text += ", bus 0 length " + std::to_string(buses_[0].length) + ", bus 1 length " +
+            std::to_string(buses_[1].length);
+    text += "; s16 line, s16 aMix arithmetic (the hardware's own loss, which is what bounds the loop)";
     if (unmodelledChorus_ > 0) {
-      text += "; the resampled chorus on " + std::to_string(unmodelledChorus_) +
-              " section(s) is not modelled; each bus's output low-pass has no amount in the located block, which "
-              "the source bypasses";
-    } else {
-      text += "; each bus's output low-pass has no amount in the located block, which the source bypasses";
+      text += "; the chorus RESAMPLING on " + std::to_string(unmodelledChorus_) +
+              " section(s) is not modelled (its taps still feed the line; the located GoldenEye block's only "
+              "chorus section has gain 0)";
     }
+    text += "; each bus's output low-pass has no amount in the located block, which the source bypasses";
     return text;
   }
 
  private:
   struct Section {
-    int input = 0;             // tap distance behind the write head
+    int input = 0;              // tap distance behind the write head
     int output = 0;
-    double feedforward = 0.0;  // Q15 -> double
+    double feedforward = 0.0;   // Q15 -> double
     double feedback = 0.0;
-    double gain = 0.0;         // Q14 -> double
+    double gain = 0.0;
     bool lowpass = false;
-    double onePole = 0.0;
-    double state = 0.0;
-    std::vector<double> line[2];  // the section's OWN delay line, `output` samples long
+    bool chorus = false;
+    double inputAmount = 0.0;    // fc
+    double feedbackAmount = 0.0; // 1 - fc
+    std::int16_t state = 0;      // POLEF_STATE is `short[4]`
   };
   struct Bus {
     std::size_t length = 0;
     std::size_t write = 0;
-    std::vector<double> line[2];
+    std::vector<std::int16_t> line;  // ONE line per bus, s16 like the source's `r->base`
     std::vector<Section> sections;
   };
 
+  static std::int16_t toS16(double value) noexcept {
+    return static_cast<std::int16_t>(std::clamp(std::lround(value), -32768L, 32767L));
+  }
+  static double toS16Double(double value) noexcept {
+    return static_cast<double>(std::clamp(std::lround(value), -32768L, 32767L));
+  }
+
   Bus buses_[2];
-  // THE UCODE'S 16-BIT LINE RANGE, normalized: the feedback path saturates there, which is what bounds a unit pole.
-  static constexpr double kLineLimit = 1.0;
-  // A POLE AT EXACTLY 1.0 IS AN OSCILLATOR IN FLOAT; the hardware gets its loss from 16-bit truncation.
+  // The stored coefficients can name a pole at exactly 1.0; the hardware's s16 truncation is the loss, and this
+  // clamp keeps a float pole from oscillating even if a block stores 0x8000.
   static constexpr double kMaxPole = 0.9995;
-  // A POLE AT EXACTLY 1.0 IS AN OSCILLATOR IN FLOAT; the hardware gets its loss from 16-bit truncation.
-  // Mix(ptr++, 0, 0x5a82, output, 0x4e0): the source mixes the bus's return into the main output at 0x5a82/0x8000.
+  // `aMix(0, 0x5a82, output, 0x4e0)`: the source mixes the bus's return into the main output at 0x5a82/0x8000.
   static constexpr double kReturnGain = 0.7071067811865476;
   double masterSendGain_ = 1.0;
   int activeBus_ = 0;
