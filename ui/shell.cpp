@@ -8029,7 +8029,8 @@ QString MainWindow::nesApuEngineReportForCheck() {
       .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
       .arg(playback_.sdspRendererActive() ? 1 : 0)
       .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
-      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()))
+      .arg(static_cast<qulonglong>(playback_.n64FilterMoves().size()));
 }
 
 QString MainWindow::softwareMixerEngineReportForCheck() {
@@ -8050,7 +8051,8 @@ QString MainWindow::softwareMixerEngineReportForCheck() {
       .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
       .arg(playback_.sdspRendererActive() ? 1 : 0)
       .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
-      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()))
+      .arg(static_cast<qulonglong>(playback_.n64FilterMoves().size()));
 }
 
 QString MainWindow::n64EngineReportForCheck() {
@@ -8063,7 +8065,7 @@ QString MainWindow::n64EngineReportForCheck() {
         .arg(QString::fromStdString(targetId));
   }
   const akseq::config::RunningPlayback running = runningPlaybackForSession(declared);
-  return QStringLiteral("n64-engine: declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
+  return QStringLiteral("n64-engine: moves=%8 declared=\"%1\" running=\"%2\" fallback=%3 built=%4 active=%5 "
                         "summary=\"%6\" refusal=\"%7\"")
       .arg(QString::fromLatin1(running.declared.engineLabel))
       .arg(QString::fromLatin1(running.running.engineLabel))
@@ -8071,7 +8073,8 @@ QString MainWindow::n64EngineReportForCheck() {
       .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
       .arg(playback_.sdspRendererActive() ? 1 : 0)
       .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
-      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()))
+      .arg(static_cast<qulonglong>(playback_.n64FilterMoves().size()));
 }
 
 QString MainWindow::sdspTimingReportForCheck() {
@@ -8123,7 +8126,8 @@ QString MainWindow::spu2EngineReportForCheck() {
       .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
       .arg(playback_.sdspRendererActive() ? 1 : 0)
       .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
-      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()))
+      .arg(static_cast<qulonglong>(playback_.n64FilterMoves().size()));
 }
 
 QString MainWindow::gcEngineReportForCheck() const {
@@ -8144,7 +8148,8 @@ QString MainWindow::gcEngineReportForCheck() const {
       .arg(playback_.hasSdspEngineForCheck() ? 1 : 0)
       .arg(playback_.sdspRendererActive() ? 1 : 0)
       .arg(QString::fromStdString(playback_.sdspEngineBuildSummary()))
-      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()));
+      .arg(QString::fromStdString(playback_.sdspEngineRefusalReason()))
+      .arg(static_cast<qulonglong>(playback_.n64FilterMoves().size()));
 }
 
 QString MainWindow::sdspMaterialReportForCheck() { return QString::fromStdString(playback_.sdspMaterialReportForCheck()); }
@@ -22612,6 +22617,16 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return dlg;
   }
   return nullptr;
+}
+
+void MainWindow::selectInstrumentForCheck(int instrumentRow) {
+  if (instruments_ == nullptr) return;
+  selectRailForCheck(2);  // rail 3 = Instruments
+  instruments_->selectInstrumentForCheck(instrumentRow);
+}
+
+void MainWindow::selectEnvelopeKindForCheck(int kind) {
+  if (instruments_ != nullptr) instruments_->selectEnvelopeKindForCheck(kind);
 }
 
 void MainWindow::selectTrackForCheck(int track) {

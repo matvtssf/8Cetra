@@ -1020,7 +1020,9 @@ int main(int argc, char** argv) {
       akseq::ui::MainWindow window;
       window.setSuppressModals(true);
       QString openError;
-      const bool opened = window.openN64FileForCheck(conkerRom, 1, &openError);
+      // MEMBER 61 IS A MUSICAL SONG WITH FILTER AUTOMATION (Rock Solid); member 1 carries none, so the audio
+      // handoff check below needs this one to be looking at a song whose filter actually moves.
+      const bool opened = window.openN64FileForCheck(conkerRom, 61, &openError);
       check(opened, "C: the Conker cartridge opens and imports its first musical song",
             openError.toStdString());
       if (opened) {
@@ -1034,6 +1036,21 @@ int main(int argc, char** argv) {
               "C: the mode row carries the filter's CUTOFF and RESONANCE", info.toStdString());
         check(contains(info, "smoothing"), "C: the mode row carries the filter's smoothing (CC35)",
               info.toStdString());
+        // THE AUDIO HANDOFF, through the SHIPPED path (load -> Playback -> N64 renderer -> engine): the renderer's
+        // own report names the filter moves it received and the engine created events for, so this check fails if
+        // the shell ever stops handing the song's automation over. It is the wiring proof the audio test cannot
+        // give, because that test builds the renderer config itself.
+        // THE AUDIO HANDOFF through the SHIPPED path. `moves=` is what Playback holds and hands to the renderer
+        // config, so a shell that stopped building the list fails here by name and number.
+        const QString engineReport = window.n64EngineReportForCheck();
+        const int movesAt = engineReport.indexOf(QStringLiteral("moves="));
+        const QString movesText =
+            movesAt >= 0 ? engineReport.mid(movesAt + 6, engineReport.indexOf(QLatin1Char(' '), movesAt) - movesAt - 6)
+                         : QStringLiteral("?");
+        const long long moves = movesText.toLongLong();
+        std::printf("  C audio: the session handed %s filter move(s) to the N64 renderer\n", qPrintable(movesText));
+        check(moves > 1000, "C audio: the loaded song's filter automation reaches the N64 renderer (" +
+                                movesText.toStdString() + " moves)", engineReport.toStdString());
       }
     } else {
       std::printf("SKIP gate_song_info [C]: no Conker cartridge under AKSEQ_N64_DIR/conkerN64\n");
