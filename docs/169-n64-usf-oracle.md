@@ -600,6 +600,46 @@ oracle supplies the numbers that can falsify them.
 
 ---
 
+## 10a. The window (2026-11-28, the user: "I know we have the USF oracle source and you DID make a GUI for it")
+
+There was **no GUI in this tree and none in git history** (`git log --diff-filter=D -- '*oracle*' '*usf*'` finds only
+an unrelated Lufia JSON), and the docs/169 build's "RDRAM window" was a memory range, not a window. The MCP tool
+surface was the only UI the oracle ever had here — and six of its nine tools (§7: `usf.state`, `usf.channels`,
+`usf.players`, `usf.notes`, `usf.commands`, `usf.mem`) went away with the instrumented fork: `tools/make_oracle_fork.ps1`,
+`tools/compare_pcm.py`, the `patchset/` and the patched sources are not on disk, and nothing under `scratch/` defines
+`oracle_write_json`/`oracle_write_rdram`. What survived is the audio-only rebuild: `usf.load`, `usf.run`, `usf.render`.
+
+So the window was written, as the thin client §7 describes ("the MCP path is a thin, transparent wrapper over the
+measured artifact - not a second implementation"):
+
+    scratch/n64/oracle/usf_oracle_gui.py     the window (tkinter; calls usf_oracle.read_psf()/render())
+    tools/usf_oracle_gui.ps1                 the launcher (`pwsh -File tools/usf_oracle_gui.ps1`)
+
+    pwsh -File tools/usf_oracle_gui.ps1                                   # opens on 101 Dam, GoldenEye
+    pwsh -File tools/usf_oracle_gui.ps1 "goldeneye64\302 James Bond Theme.miniusf"
+    pwsh -File tools/usf_oracle_gui.ps1 -Selftest                         # headless PASS/FAIL
+    pwsh -File tools/usf_oracle_gui.ps1 -AutoRender -ExitAfter 4000       # scripted screenshot
+
+What it shows: the rip's tags, the render summary (rate/frames/peak/RMS/DC/FNV-1a and the harness log), and the
+waveform drawn from the rendered WAV; Play/Stop/Save WAV audition and keep the take. A silent render says so by name
+(a Conker rip's save state holds the player stopped - docs/220 §6b), so an empty waveform is never mistaken for a
+broken tool.
+
+**Two measured defects found while building it, both fixed in the window:**
+  * **DPI.** This desktop is 3840x2160 at 200%, and a DPI-UNAWARE Tk process is bitmap-stretched by the DWM: a
+    window asked for 960x700 was shown 1920x1400 with the Browse buttons past the right edge. `enable_dpi_awareness()`
+    (per-monitor v2) makes `winfo_screenwidth()` report the real 3840 and `tk scaling` the real 2.667, and the window
+    is then sized as 58% x 80% of the true screen and centred. Screenshot: `scratch/n64/oracle/out/gui-shot5.png`.
+  * **The `seconds` line.** `usf_oracle.render()` overwrites `stats["seconds"]` with the ASKED duration, so the window
+    computes the audio length from `frames / rate` instead (4.000 s of audio for a 4.000 s ask, verified).
+
+**The GoldenEye fixtures were here all along**: `goldeneye64/NUS-NGEE-USA.usflib` (608,828 bytes) plus **58**
+`*.miniusf` rips (`101 Dam` ... `319 Frigate (beta)`), each a 290-byte pointer whose `_lib` tag names the library
+beside it. Rendered on this machine: `101 Dam` -> 22047 Hz, peak 13008, RMS 3440.1 over 6 s. The
+`scratch/n64/oracle/scratch/goldeneye/out` directory is an EMPTY leftover, which is why the set looked missing.
+
+---
+
 ## 11. Reproduction of every number in this document
 
 | claim | command | artifact |
