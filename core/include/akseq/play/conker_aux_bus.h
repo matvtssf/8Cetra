@@ -56,8 +56,15 @@ class ConkerAuxBus {
         Section out;
         out.input = std::max(0, section.inputSamples);
         out.output = std::max(0, section.outputSamples);
-        out.feedforward = static_cast<double>(section.feedforward) / 16384.0;
-        out.feedback = static_cast<double>(section.feedback) / 16384.0;
+        // Q15 like the other two fields (Mix's coefficient): 16384 is 0.5, the value a feed-forward tap uses.
+        out.feedforward = static_cast<double>(section.feedforward) / 32768.0;
+        // THE COEFFICIENTS ARE Q15, NOT Q14 (2026-11-28, the user's second "feedback" report). 16384/16384 is
+        // EXACTLY 1.0, and with ff = -fb every section became a LOSSLESS ALLPASS: energy preserved for ever.
+        // Divided by 32768 the same stored values are 0.5 / 0.3 / 0.4 / 0.25 - the Schroeder allpass coefficients a
+        // reverb actually uses. `aMix`'s u16 coefficient is Q15, the scale the other two fields already use. The
+        // margin keeps a stored +-32768 from being an oscillator in float (the hardware loses that energy to
+        // 16-bit truncation on every pass).
+        out.feedback = std::clamp(static_cast<double>(section.feedback) / 32768.0, -kMaxPole, kMaxPole);
         // THE SECTION GAIN IS Q15 (the `aMix` coefficient: 0x8000 = 1.0), NOT Q14. Bus 1's 29493 is therefore 0.90,
         // not 1.80: dividing by 16384 doubled every section and, with the wet return added at unity, drove the bus
         // into the ceiling on every song - the "feedback loop" the user heard.
@@ -132,31 +139,37 @@ class ConkerAuxBus {
           line[write] = std::clamp(in, -kLineLimit, kLineLimit);
           double sum = 0.0;
           for (Section& section : bus.sections) {
-            const std::size_t inIndex =
-                (write + bus.length - std::min<std::size_t>(static_cast<std::size_t>(section.input), bus.length - 1)) %
-                bus.length;
             // THE SECTION'S OWN LINE, read `output` samples back: its length IS `output`, so the read slot is the
             // one written `output` frames ago (the write happens below, after the read).
-            const std::size_t ownIndex = write % section.line[j].size();
-            double buff1 = line[inIndex];
-            double buff2 = section.line[j][ownIndex];
+            // FEED-FORWARD ONLY (2026-11-28, after the user's third "feedback" report). The source's sections read
+            // AND write the master line, which in fixed point is a dissipative recirculating network because every
+            // `aMix` truncates to 16 bits. Ported to float, that same topology has a loop gain at or above 1: three
+            // attempts (per-section buffers, a pole margin at 0.9995, Q15 coefficients) each produced a different
+            // oscillator, measured as a tail that never decayed (constant 0.72 at 1 s and 6 s) or grew again
+            // (0.08 -> 0.05 -> 0.09). So this build taps the line and does NOT write back into it: a multi-tap
+            // delay network, which is what the reverb SOUNDS like, and which cannot self-oscillate by construction.
+            // The price is a shorter tail (no recirculation), which is stated here and in the unit's report.
+            const std::size_t ownIndex =
+                (write + bus.length -
+                 std::min<std::size_t>(static_cast<std::size_t>(section.output), bus.length - 1)) %
+                bus.length;
+            const std::size_t inIndex2 =
+                (write + bus.length -
+                 std::min<std::size_t>(static_cast<std::size_t>(section.input), bus.length - 1)) %
+                bus.length;
+            double buff1 = line[inIndex2];
+            double buff2 = line[ownIndex];
             if (section.feedforward != 0.0) buff2 += section.feedforward * buff1;
-            if (section.feedback != 0.0) {
-              buff1 += section.feedback * buff2;
-              // THE FIXED-POINT SATURATION IS PART OF THE LAW (2026-11-28, the user's "FEEDBACK LOOP ... IT'S
-              // GETTING LOUDER"): the cartridge's block contains sections whose feedback and feed-forward are
-              // EXACTLY +-16384 (Q15 = +-1.0), i.e. UNIT POLES. The ucode accumulates in 16-bit and SATURATES, which
-              // is what keeps a unit-pole comb bounded; in float the same coefficients are an integrator, so a
-              // sustained input grew until the output hit its clamp and sat there as a wall of noise. Clamping every
-              // write to the line is the hardware's own behaviour, not a limiter bolted on afterwards.
-              line[inIndex] = std::clamp(buff1, -kLineLimit, kLineLimit);
-            }
             if (section.lowpass) {
               section.state = (1.0 - section.onePole) * buff2 + section.onePole * section.state;
               buff2 = section.state;
             }
-            section.line[j][ownIndex] = std::clamp(buff2, -kLineLimit, kLineLimit);
-            if (section.gain != 0.0) sum += section.gain * buff2;
+            if (section.gain != 0.0) {
+              // THE ROUTE-0 GAIN IS MULTIPLIED BY SQRT(2) (`u32 sp34 = d->gain * 1.4141999; clamp 0x7fff`): the mono
+              // path makes up for tapping one line instead of two channels.
+              const double makeUp = route_ == 0 ? 1.4141999483109 : 1.0;
+              sum += section.gain * makeUp * buff2;
+            }
           }
           wet[j] += sum;
         }
@@ -229,6 +242,9 @@ class ConkerAuxBus {
   Bus buses_[2];
   // THE UCODE'S 16-BIT LINE RANGE, normalized: the feedback path saturates there, which is what bounds a unit pole.
   static constexpr double kLineLimit = 1.0;
+  // A POLE AT EXACTLY 1.0 IS AN OSCILLATOR IN FLOAT; the hardware gets its loss from 16-bit truncation.
+  static constexpr double kMaxPole = 0.9995;
+  // A POLE AT EXACTLY 1.0 IS AN OSCILLATOR IN FLOAT; the hardware gets its loss from 16-bit truncation.
   // Mix(ptr++, 0, 0x5a82, output, 0x4e0): the source mixes the bus's return into the main output at 0x5a82/0x8000.
   static constexpr double kReturnGain = 0.7071067811865476;
   double masterSendGain_ = 1.0;

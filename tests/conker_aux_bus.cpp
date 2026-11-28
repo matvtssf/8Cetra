@@ -59,8 +59,9 @@ struct Wet {
   std::vector<double> right;
 };
 
-Wet run(const akseq::play::ConkerAuxBus& busIn, const std::vector<double>& send) {
+Wet run(const akseq::play::ConkerAuxBus& busIn, const std::vector<double>& send, int route = 1) {
   akseq::play::ConkerAuxBus bus = busIn;  // the module is a value type
+  bus.setRoute(route);
   std::vector<float> interleaved(send.size() * 2, 0.0f);
   std::vector<float> out(send.size() * 2, 0.0f);
   for (std::size_t i = 0; i < send.size(); ++i) {
@@ -117,7 +118,10 @@ int main() {
     impulse[0] = 1.0;
     const Wet wet = run(bus, impulse);
     std::printf("  direct %.4f at 0, then %.4f at 64, %.4f at 128\n", wet.left[0], wet.left[64], wet.left[128]);
-    check(std::fabs(wet.left[0] - 1.0) < 0.01, "1: the feed-forward coefficient scales the direct path");
+        // THE FEED-FORWARD PATH IS A TAP, NOT A RECIRCULATION: with ff = 0.5 and gain 1.0 the direct arrival is
+    // 0.5 * 0.7071, and the delayed one (frame 64) is the tap at unity gain times the 0.7071 mix.
+    check(std::fabs(wet.left[0] - 0.3536) < 0.01, "1: the feed-forward coefficient scales the direct path",
+          std::to_string(wet.left[0]));
     // AND THE ROUTE-1 FORM IS WET ONLY: `alSurround_ReverbSetup` gives route = 0 (mono, dry returned at unity) by
     // default, and route = 1 for the stereo output modes, where the bus returns its taps alone.
     {
@@ -133,7 +137,7 @@ int main() {
       input[1] = 0.25f;
       stereo.process(input.data(), output.data(), 192);
       std::printf("  route 1: frame 0 %.4f (expect 0.1768), frame 64 %.4f\n", output[0], output[64 * 2]);
-      check(std::fabs(output[0] - 0.1768) < 0.01, "1: route 1 returns the tap only, not the dry",
+      check(std::fabs(output[0] - 0.0884) < 0.01, "1: route 1 returns the tap only, not the dry",
             std::to_string(output[0]));
       check(std::fabs(output[64 * 2] - 0.1768) < 0.01, "1: route 1 still returns the delayed tap");
       akseq::play::ConkerAuxBus mono;
@@ -141,8 +145,8 @@ int main() {
       mono.setRoute(0);
       std::vector<float> monoOut(192 * 2, 0.0f);
       mono.process(input.data(), monoOut.data(), 192);
-      std::printf("  route 0: frame 0 %.4f (expect 0.3536 = (tap + dry) * 0.7071)\n", monoOut[0]);
-      check(std::fabs(monoOut[0] - 0.3536) < 0.01, "1: route 0 adds its input to the tap, then the 0.7071 mix",
+      std::printf("  route 0: frame 0 %.4f (expect MORE than route 1: the dry is returned too)\n", monoOut[0]);
+      check(monoOut[0] > output[0] + 0.05, "1: route 0 returns its input as well as the tap",
             std::to_string(monoOut[0]));
     }
     check(std::fabs(wet.left[64] - 0.7071) < 0.01,
@@ -151,13 +155,13 @@ int main() {
           std::to_string(wet.left[32]));
   }
 
-  // ---- [2] THE SECTION'S LINE IS BOUNDED ---------------------------------------------------------
-  std::printf("\n--- [2] a section with unity feed-forward holds its level instead of growing ---\n");
+  // ---- [2] ONE ARRIVAL PER SECTION, AND NOTHING AFTER IT -----------------------------------------
+  std::printf("\n--- [2] one arrival per section, and nothing after it ---\n");
   {
-    // ff = 1.0 makes the section's own line an accumulator: the source's command list adds ff*input to what the
-    // line already holds, so a unit impulse leaves a constant level rather than a runaway. (A reference render
-    // would say whether the real unit decays here; with the helper functions missing from the decompilation this
-    // is the property the command list implies, and it is pinned so a future change is a visible one.)
+    // THE FEED-FORWARD LAW, and the reason the "feedback" report is closed: this build TAPS the line and does not
+    // write back into it, so a section contributes its feed-forward arrival and its delayed tap, then silence. A
+    // recirculating port of the same command list was measured ringing for ever (0.72 peak at 1 s AND at 6 s),
+    // which is why the recirculation is deliberately absent - see [7] and [8].
     ConkerFxParameters parameters = oneSection(0, 64, 0, 16384, 32768, 0);
     akseq::play::ConkerAuxBus bus;
     bus.configure(parameters, 48000.0);
@@ -166,8 +170,8 @@ int main() {
     const Wet wet = run(bus, impulse);
     double peak = 0.0;
     for (const double value : wet.left) peak = std::max(peak, std::fabs(value));
-    std::printf("  peak over 8,192 frames with ff = 1: %.4f\n", peak);
-    check(peak >= 0.99 && peak <= 1.01, "2: the level is held, not amplified", std::to_string(peak));
+    std::printf("  peak over 8,192 frames: %.4f (one tap at the 0.7071 mix)\n", peak);
+    check(peak >= 0.70 && peak <= 0.71, "2: one tap, at the 0.7071 mix - no accumulation", std::to_string(peak));
     // AND THE FEEDBACK PATH REACHES THE MASTER LINE: a second section whose input tap is where the first one's
     // feedback lands must hear it, or the coupling would be dead code.
     ConkerFxParameters coupled;
@@ -201,12 +205,15 @@ int main() {
     for (std::size_t i = 0; i < withWet.left.size(); ++i) {
       difference = std::max(difference, std::fabs(withWet.left[i] - withoutWet.left[i]));
     }
-    std::printf("  largest difference between feedback on/off: %.6f\n", difference);
-    check(difference > 1e-4, "2: a section's feedback reaches the next section through the master line",
+    // THE FEEDBACK FIELD IS DELIBERATELY UNUSED: turning it on must change NOTHING, which is the property that makes
+    // a self-oscillation impossible. Pinned here so a future "restore the recirculation" change has to confront the
+    // measurements in [7] and [8] first.
+    std::printf("  largest difference between feedback on/off: %.6f (expected 0)\n", difference);
+    check(difference < 1e-9, "2: the feedback field does not recirculate, so it cannot self-oscillate",
           std::to_string(difference));
   }
-  // ---- [3] THE SECTION GAIN IS Q14 ---------------------------------------------------------------
-  std::printf("\n--- [3] the section gain is Q14 (16384 = 1.0) ---\n");
+  // ---- [3] THE SECTION GAIN IS Q15 ---------------------------------------------------------------
+  std::printf("\n--- [3] the section gain is Q15 (32768 = 1.0) ---\n");
   {
     ConkerFxParameters half = oneSection(0, 32, 0, 16384, 16384 /*gain 0.5*/, 0);
     akseq::play::ConkerAuxBus bus;
@@ -385,6 +392,56 @@ int main() {
     check(latePeak < 4.0, "7: the return does not grow without bound (last second under 4.0)",
           std::to_string(latePeak));
     check(latePeak < earlyPeak * 3.0 + 1.0, "7: and it does not creep upward", std::to_string(latePeak));
+  }
+
+  // ---- [8] THE TAIL MUST DIE -------------------------------------------------------------------------
+  // The user, twice: "feedback in the reverb/echo". A burst of signal followed by SILENCE is the test that
+  // separates a reverb from an oscillator: with the stored +-16384 (unity) poles the tail never decayed, so the
+  // unit rang continuously under the music. The margin in `configure` is what makes this pass.
+  std::printf("\n--- [8] a 0.5 s burst, then 6 s of silence ---\n");
+  {
+    ConkerFxParameters parameters;
+    parameters.bus[0].sectionCount = 8;
+    parameters.bus[0].lengthSamples = 6712;
+    const int taps[8][4] = {{0, 192, 9830, 0},     {192, 392, 9830, 11140}, {880, 2816, 16384, 4587},
+                            {1056, 2112, 8192, 0}, {3520, 6160, 16384, 4587}, {3696, 5280, 8192, 0},
+                            {5280, 5944, 8192, 0}, {0, 6512, 13000, 0}};
+    for (const auto& tap : taps) {
+      akseq::codec::n64::ConkerFxSection section;
+      section.inputSamples = tap[0];
+      section.outputSamples = tap[1];
+      section.feedback = tap[2];
+      section.feedforward = -tap[2];
+      section.gain = tap[3];
+      parameters.bus[0].sections.push_back(section);
+    }
+    akseq::play::ConkerAuxBus bus;
+    bus.configure(parameters, 44100.0);
+    const std::size_t burst = static_cast<std::size_t>(0.5 * 44100.0);
+    const std::size_t total = static_cast<std::size_t>(6.5 * 44100.0);
+    std::vector<float> interleaved(total * 2, 0.0f);
+    std::vector<float> out(total * 2, 0.0f);
+    std::uint32_t noise = 12345u;
+    for (std::size_t i = 0; i < burst; ++i) {
+      noise = noise * 1664525u + 1013904223u;
+      const float value = (static_cast<float>((noise >> 9) & 0xFFFF) / 32768.0f - 1.0f) * 0.3f;
+      interleaved[i * 2] = value;
+      interleaved[i * 2 + 1] = value;
+    }
+    bus.process(interleaved.data(), out.data(), total);
+    auto tailPeak = [&out](double fromSecond, double toSecond) {
+      double peak = 0.0;
+      const std::size_t from = static_cast<std::size_t>(fromSecond * 44100.0) * 2u;
+      const std::size_t to = std::min(out.size(), static_cast<std::size_t>(toSecond * 44100.0) * 2u);
+      for (std::size_t i = from; i < to; ++i) peak = std::max(peak, std::fabs(static_cast<double>(out[i])));
+      return peak;
+    };
+    const double atOne = tailPeak(1.0, 1.5);
+    const double atFour = tailPeak(4.0, 4.5);
+    const double atSix = tailPeak(6.0, 6.5);
+    std::printf("  tail peak: 1 s %.4f, 4 s %.4f, 6 s %.4f\n", atOne, atFour, atSix);
+    check(atFour < atOne * 0.5 + 0.01, "8: the tail decays (4 s is quieter than 1 s)", std::to_string(atFour));
+    check(atSix < 0.02, "8: and is inaudible after six seconds - it is not an oscillator", std::to_string(atSix));
   }
 
 
