@@ -50,6 +50,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/n64_bank.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 
@@ -234,5 +235,31 @@ struct ConkerImport {
                                                           const ConkerImportOptions& options = {});
 [[nodiscard]] Result<ConkerImport> importConkerSequenceSet(std::span<const std::uint8_t> setImageBytes,
                                                           const ConkerImportOptions& options = {});
+
+// A SOUND FROM THE BANK'S INSTRUMENT 0 (the game's sound-effect list) as a one-note document.
+//
+// THE KEY-MAP SEARCH DOES NOT APPLY HERE, and that is measured, not assumed: instrument 0's 1,762 records
+// carry degenerate key maps (`velocityMin 0, velocityMax 0, keyMin 1, keyMax 0`), so NO (key, velocity) pair
+// matches any of them - the game's effect engine selects a sound by INDEX (`alSndpPlay`), not by note. The
+// row therefore states the sound index directly, and the document's note is `keyBase` (the sound's own unity
+// key, so it plays at its recorded rate).
+struct ConkerSoundImportOptions {
+  int sound = 0;         // the bank's flat sound index (instrument 0's list is its first 1,762 records)
+  int velocity = 127;
+  int gateTicks = 48;
+  bool buildBank = true;
+  N64BankOptions bank{};
+  int targetReverbType = 4;
+  std::string songLabel;
+};
+
+[[nodiscard]] Result<ConkerImport> importConkerSound(const ConkerBank& bank,
+                                                     std::span<const std::uint8_t> samples,
+                                                     const ConkerSoundImportOptions& options);
+
+// CONVERT a Conker import into the family-wide `N64Import` every consumer reads (the `n64` driver, the hub
+// adoption funnel, the Sound Effects tab). One implementation, used by BOTH the set-image route and the SFX
+// route, so the two cannot produce different shapes.
+void fillN64ImportFromConker(N64Import& out, ConkerImport&& in);
 
 }  // namespace akseq::codec::n64

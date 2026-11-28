@@ -64,7 +64,12 @@ using Result = base::Result<T>;
 enum class N64SfxKind : std::uint8_t {
   FontSfxList = 0,         // (a) one soundfont SFX-list entry (TunedSample)
   EngineScript = 1,        // (b) one dispatch-table script entry: SM64 seq-0 soundref block, OoT seq-0 bank
-  EngineIoUnenumerable = 2 // (c) the non-enumerable class: one summary row, no invented ids
+  EngineIoUnenumerable = 2, // (c) the non-enumerable class: one summary row, no invented ids
+  // (d) CONKER (2026-11-28): one record of the B1 bank's instrument 0, which IS the game's 1,762-record
+  // sound-effect list. sfxListIndex is the sound record's index in the bank's flat sound list and
+  // sampleIndex its wave record; ontId is 0 (the bank is one file). NOT named ConkerSound: that is the
+  // parsed record type in conker.h.
+  ConkerSfxRecord = 3,
 };
 
 [[nodiscard]] const char* n64SfxKindName(N64SfxKind kind) noexcept;

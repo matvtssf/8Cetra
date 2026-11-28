@@ -4756,7 +4756,11 @@ struct ConkerSlot {
   slot.sourceRateHz = bank.sampleRate > 0 ? static_cast<double>(bank.sampleRate) : 22050.0;
   if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()) {
     const ConkerKeyMap& keyMap = bank.keyMaps[static_cast<std::size_t>(sound.keyMap)];
-    slot.referenceKey = static_cast<double>(keyMap.keyBase) + static_cast<double>(keyMap.detune) / 100.0;
+    // THE UNITY KEY IS `keyBase - detune/100`, NOT keyBase + detune/100. The engine's pitch is
+    // `2^(((key - keyBase)*100 + detune)/1200)` (n_csplayer.c), and the model's is `2^((key - unityKey)/12)`;
+    // equating them gives `unityKey = keyBase - detune/100`. The sign matters: sound 0 of the SFX list carries
+    // detune 40, so the other sign would play every such sound 80 cents out.
+    slot.referenceKey = static_cast<double>(keyMap.keyBase) - static_cast<double>(keyMap.detune) / 100.0;
   }
   if (sound.wave < 0 || static_cast<std::size_t>(sound.wave) >= bank.waves.size()) {
     slot.error = "sound " + std::to_string(soundIndex) + " names no readable wave table";

@@ -7,6 +7,7 @@
 //   u16 entries), docs/170 §8.2/§9 (the measured retail inventories). Pure bytes in, rows out.
 
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/codec/n64/conker_import.h"
 
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_bank.h"
@@ -554,6 +555,69 @@ struct ZeldaEngineEnumeration {
   return Result<N64SfxCatalogue>{std::move(catalogue), {}};
 }
 
+// ---- CONKER (2026-11-28): instrument 0's sound list IS the game's sound-effect bank -----------------------
+//
+// The `B1` bank's instrument 0 is not a playable instrument in the music sense: it is the 1,762-record sound
+// list the game's effect engine selects from (`conker.h`, measured). Every record carries its own wave,
+// envelope and key/velocity map, so one row per SOUND is the honest catalogue - no engine script, no
+// fabricated ids. The decode (below) plays one row as a one-note document through the SAME import a song uses.
+Result<N64SfxCatalogue> enumerateConker(const N64SetImage& set, const N64SfxOptions& options) {
+  (void)options;
+  N64SfxCatalogue catalogue;
+  const auto control = set.blob(N64BlobKind::ConkerControl, 0);
+  const auto external = set.blob(N64BlobKind::Soundfont, 0);
+  const auto samples = set.blob(N64BlobKind::SampleBank, 0);
+  if (control.empty() || external.empty() || samples.empty()) {
+    return failure<N64SfxCatalogue>(
+        Code::UnsupportedValue,
+        "the set image is not a Conker set: it needs a ConkerControl blob, a Soundfont blob and a SampleBank "
+        "blob");
+  }
+  auto bank = parseConkerBank(control, external, samples);
+  if (!bank.ok()) {
+    return failure<N64SfxCatalogue>(bank.error.code, "Conker sound effects: " + bank.error.detail);
+  }
+  if (bank->instruments.empty() || !bank->instruments.front().present) {
+    return failure<N64SfxCatalogue>(Code::NoSequence,
+                                    "the B1 bank's instrument 0 (the game's sound-effect list) is absent");
+  }
+  const ConkerInstrument& list = bank->instruments.front();
+  catalogue.rows.reserve(list.sounds.size());
+  int withoutWave = 0;
+  for (const int soundIndex : list.sounds) {
+    if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= bank->sounds.size()) continue;
+    const ConkerSound& sound = bank->sounds[static_cast<std::size_t>(soundIndex)];
+    N64SfxRow row;
+    row.kind = N64SfxKind::ConkerSfxRecord;
+    row.sourceKind = N64BlobKind::ConkerControl;
+    row.blobIndex = 0;
+    row.id = "CONKER_SFX_" + std::to_string(soundIndex);
+    row.fontId = 0;
+    row.sfxListIndex = soundIndex;
+    row.sampleIndex = sound.wave;
+    if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
+      const ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound.keyMap)];
+      row.note = "instrument 0 sound " + std::to_string(soundIndex) + ": keys " +
+                 std::to_string(keyMap.keyMin) + ".." + std::to_string(keyMap.keyMax) + ", velocities " +
+                 std::to_string(keyMap.velocityMin) + ".." + std::to_string(keyMap.velocityMax) +
+                 ", key base " + std::to_string(keyMap.keyBase);
+    } else {
+      row.note = "instrument 0 sound " + std::to_string(soundIndex) + ": no key map";
+    }
+    if (sound.wave < 0) ++withoutWave;
+    catalogue.rows.push_back(std::move(row));
+  }
+  catalogue.reportLine =
+      "Conker sound effects: " + std::to_string(catalogue.rows.size()) +
+      " row(s), one per instrument-0 sound record of the game's B1 bank (" + std::to_string(withoutWave) +
+      " record(s) without a readable wave); every row decodes as a one-note document through the same import "
+      "a song uses, and the names are the bank's own indices (the game's sound-id table is game-header data)";
+  if (catalogue.rows.empty()) {
+    catalogue.diagnostics.push_back("the B1 bank's instrument 0 lists no readable sound record");
+  }
+  return Result<N64SfxCatalogue>{std::move(catalogue), {}};
+}
+
 }  // namespace
 
 const char* n64SfxKindName(N64SfxKind kind) noexcept {
@@ -561,6 +625,7 @@ const char* n64SfxKindName(N64SfxKind kind) noexcept {
     case N64SfxKind::FontSfxList: return "FontSfxList";
     case N64SfxKind::EngineScript: return "EngineScript";
     case N64SfxKind::EngineIoUnenumerable: return "EngineIoUnenumerable";
+    case N64SfxKind::ConkerSfxRecord: return "ConkerSfxRecord";
   }
   return "Unknown";
 }
@@ -589,7 +654,8 @@ Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N
     case MmlAbiId::Oot:
     case MmlAbiId::Mm:
       return enumerateZelda(set, options);
-    case MmlAbiId::Conker:  // the SFX list is instrument 0's sound list: a separate increment
+    case MmlAbiId::Conker:
+      return enumerateConker(set, options);
     case MmlAbiId::Unknown:
       break;
   }
@@ -1854,10 +1920,104 @@ struct ZeldaEngineBankPrep {
 
 }  // namespace
 
+// ---- CONKER: one bank sound as a one-note document -------------------------------------------------------
+//
+// A Conker sound record states its wave, envelope and key/velocity map but no timing (the game's effect engine
+// picks a sound and plays it once), so the row becomes a minimal COMPACT SEQUENCE - the source format's own
+// container - and goes through the SAME import a song uses. The gate is derived from the sound's own decoded
+// length, which is what makes the effect audible for its whole sample instead of a fixed fraction of a second.
+Result<N64Import> decodeConkerSfxRow(const N64SetImage& set, const N64SfxRow& row,
+                                     const N64SfxDecodeOptions& options) {
+  const auto control = set.blob(N64BlobKind::ConkerControl, 0);
+  const auto external = set.blob(N64BlobKind::Soundfont, 0);
+  const auto samples = set.blob(N64BlobKind::SampleBank, 0);
+  if (control.empty() || external.empty() || samples.empty()) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the set image is not a Conker set: it needs a ConkerControl blob, a Soundfont "
+                              "blob and a SampleBank blob");
+  }
+  auto bank = parseConkerBank(control, external, samples);
+  if (!bank.ok()) {
+    return failure<N64Import>(bank.error.code, "Conker sound effect: " + bank.error.detail);
+  }
+  const int soundIndex = row.sfxListIndex;
+  if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= bank->sounds.size()) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the row names sound " + std::to_string(soundIndex) +
+                                  ", which the B1 bank does not carry");
+  }
+  const ConkerSound& sound = bank->sounds[static_cast<std::size_t>(soundIndex)];
+  if (sound.wave < 0) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sound " + std::to_string(soundIndex) + " names no readable wave table");
+  }
+  const ConkerWaveTable& wave = bank->waves[static_cast<std::size_t>(sound.wave)];
+  int key = 60;
+  int velocity = std::max(1, options.defaultVelocity);
+  if (sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank->keyMaps.size()) {
+    const ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound.keyMap)];
+    key = std::clamp(keyMap.keyBase, keyMap.keyMin, keyMap.keyMax);
+    velocity = std::clamp(options.defaultVelocity, keyMap.velocityMin, keyMap.velocityMax);
+    if (velocity <= 0) velocity = std::max(1, keyMap.velocityMin);
+  }
+  // THE GATE: the sound's own decoded length at the bank's rate, in model ticks (48 per quarter at the
+  // document's tempo), plus the caller's margin, clamped the way the font-SFX path clamps its own.
+  const int tempoBpm = std::max(1, options.defaultTempoBpm);
+  const double ticksPerSecond = static_cast<double>(tempoBpm) * 48.0 / 60.0;
+  const double rateHz = bank->sampleRate > 0 ? static_cast<double>(bank->sampleRate) : 22050.0;
+  int gateTicks = std::max(1, options.defaultGateTicks);
+  if (options.gateFontSfxToSampleLength && wave.vadpcmSamples > 0 && rateHz > 0.0) {
+    const double seconds = static_cast<double>(wave.vadpcmSamples) / rateHz;
+    gateTicks = static_cast<int>(std::ceil(seconds * ticksPerSecond)) + options.gateMarginTicks;
+    gateTicks = std::clamp(gateTicks, options.defaultGateTicks, options.maxGateTicks);
+  }
+  // THE DOCUMENT comes from `importConkerSound`: instrument 0's records carry DEGENERATE key maps (measured:
+  // velocityMin 0, velocityMax 0, keyMin 1, keyMax 0 - no key can match), so the engine selects an effect by
+  // INDEX and the note is the sound's own keyBase. Building a compact sequence here and feeding it to the
+  // ordinary importer would be the wrong shape: the importer's key search can never find these sounds.
+  ConkerSoundImportOptions soundOptions;
+  soundOptions.sound = soundIndex;
+  soundOptions.velocity = velocity;
+  soundOptions.gateTicks = gateTicks;
+  soundOptions.buildBank = options.buildBank;
+  soundOptions.bank = options.bank;
+  soundOptions.targetReverbType = options.import.targetReverbType;
+  if (!options.import.bank.songLabel.empty()) soundOptions.songLabel = options.import.bank.songLabel;
+  auto imported = importConkerSound(*bank, samples, soundOptions);
+  if (!imported.ok()) {
+    Result<N64Import> refused;
+    refused.error = Error{imported.error.code,
+                          "Conker sound effect " + std::to_string(soundIndex) + ": " + imported.error.detail,
+                          imported.error.offset};
+    return refused;
+  }
+  N64Import out;
+  fillN64ImportFromConker(out, std::move(*imported));
+  if (out.stats.notes == 0) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the row decoded but its document carries no note (sound " +
+                                  std::to_string(soundIndex) + ")");
+  }
+  if (options.requireBank && !out.hasBank) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the row's bank did not build and the caller requires one: " + out.bankLabel);
+  }
+  return Result<N64Import>{std::move(out), {}};
+}
+
 Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& row,
                                        const N64SfxDecodeOptions& options) {
   if (set.bytes.empty() || set.blobs.empty()) {
     return failure<N64Import>(Code::TooSmall, "the set image has no bytes/blobs to decode a sound effect from");
+  }
+  if (set.abiHint == MmlAbiId::Conker) {
+    // CONKER is not an MML machine: its rows are bank SOUNDS and its document is a compact sequence.
+    if (row.kind != N64SfxKind::ConkerSfxRecord) {
+      return failure<N64Import>(Code::UnsupportedValue,
+                                "the row '" + row.id + "' is not a Conker sound record (" +
+                                    n64SfxKindName(row.kind) + ")");
+    }
+    return decodeConkerSfxRow(set, row, options);
   }
   const MmlAbi* abi = mmlAbi(set.abiHint);
   if (abi == nullptr) {
@@ -1881,6 +2041,11 @@ Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& 
           "the row '" + row.id +
               "' is the EngineIoUnenumerable class marker, not an effect: it has no document to decode, and "
               "fabricating one is the defect docs/167 §167.7 forbids");
+    case N64SfxKind::ConkerSfxRecord:
+      // Handled above (before the MML table lookup); reaching here means the set is not a Conker set.
+      return failure<N64Import>(Code::UnsupportedValue,
+                                "the row '" + row.id +
+                                    "' is a Conker sound record but the set does not claim the Conker ABI");
   }
   return failure<N64Import>(Code::UnsupportedValue, "the row's kind is outside the three documented shapes");
 }

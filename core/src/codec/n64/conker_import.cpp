@@ -770,4 +770,193 @@ Result<ConkerImport> importConkerSequenceSet(std::span<const std::uint8_t> setIm
   return importConkerSequenceSet(*parsed, options);
 }
 
+Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const std::uint8_t> samples,
+                                       const ConkerSoundImportOptions& options) {
+  const auto failSound = [](Code code, std::string message) {
+    Result<ConkerImport> result;
+    result.error = Error{code, std::move(message), 0};
+    return result;
+  };
+  if (options.sound < 0 || static_cast<std::size_t>(options.sound) >= bank.sounds.size()) {
+    return failSound(Code::UnsupportedValue,
+                     "sound index " + std::to_string(options.sound) + " is outside the bank's " +
+                         std::to_string(bank.sounds.size()) + " sound(s)");
+  }
+  const ConkerSound& sound = bank.sounds[static_cast<std::size_t>(options.sound)];
+  const ConkerKeyMap* keyMap =
+      sound.keyMap >= 0 && static_cast<std::size_t>(sound.keyMap) < bank.keyMaps.size()
+          ? &bank.keyMaps[static_cast<std::size_t>(sound.keyMap)]
+          : nullptr;
+  const int key = keyMap != nullptr ? std::clamp(keyMap->keyBase, 0, 127) : 60;
+  const int velocity = std::clamp(options.velocity, 1, 127);
+  // The bank first: the model's 0xA1 operand is the build's own program number.
+  std::vector<ConkerUse> uses;
+  ConkerUse use;
+  use.instrument = 0;
+  use.key = key;
+  use.velocity = velocity;
+  use.sound = options.sound;
+  uses.push_back(use);
+  N64BankBuild build;
+  if (options.buildBank) {
+    N64BankOptions bankOptions = options.bank;
+    if (bankOptions.songLabel.empty()) bankOptions.songLabel = "Conker sound " + std::to_string(options.sound);
+    auto built = buildConkerBank(bank, samples, uses, bankOptions);
+    if (!built.ok()) {
+      return failSound(built.error.code, "Conker sound " + std::to_string(options.sound) + ": " +
+                                             built.error.detail);
+    }
+    build = std::move(*built);
+  }
+  // The document: one track - tempo, the sound's 0xA1 program, the note, the end.
+  ConkerImport out;
+  out.gameName = "Conker's Bad Fur Day";
+  out.versionText = "Conker BFD (N64 compact MIDI)";
+  out.stats.sourceTracks = 1;
+  out.stats.sourceNotes = 1;
+  out.stats.sourceTempos = 1;
+  out.stats.sourceDivision = 384;
+  out.stats.notePoolSize = 44;
+  out.stats.bankUses = 1;
+  out.stats.bankBuildAttempted = options.buildBank;
+  out.stats.bankBuilt = options.buildBank && build.usesResolved > 0;
+  out.hasBank = out.stats.bankBuilt;
+  if (out.hasBank) {
+    for (const std::string& line : build.diagnostics) out.stats.note("bank: " + line);
+    out.stats.bankUsesResolved = build.usesResolved;
+    out.stats.bankUsesUnresolved = build.usesUnresolved;
+    out.stats.bankArticulations = static_cast<int>(build.bank.articulations.size());
+    out.stats.bankSamples = build.samplesTranscoded;
+    out.stats.bankSourceSampleBytes = static_cast<int>(build.sourceSampleBytes);
+    out.stats.bankEncodedSampleBytes = static_cast<int>(build.encodedSampleBytes);
+    out.stats.bankLoopedSamples = build.loopedSamples;
+    out.stats.bankFitsAram = build.fitsAram;
+    out.bank = std::move(build.bank);
+    out.nativeBank.samples = std::move(build.nativeSamples);
+    out.samples = std::move(build.samples);
+    out.instrumentRows = std::move(build.rows);
+    out.bankLabel = "Conker B1 bank: 1 row, " + std::to_string(out.stats.bankEncodedSampleBytes) +
+                    " encoded bytes";
+  } else {
+    out.stats.note("bank: not built for this sound");
+    out.bankLabel = "Conker B1 bank (not built)";
+  }
+  const int program = out.stats.bankBuilt ? build.modelProgram.empty() ? -1 : build.modelProgram.front() : -1;
+  Sequence& model = out.sequence;
+  model.ppqn = codec::akao::kPpqn;
+  model.driver = SourceDriver::Akao;
+  model.reverbType = 0;
+  Track track;
+  const long long period =
+      std::llround((60000000.0 / 500000.0) * kFf7TempoDivisor);  // 120 BPM, the documented default
+  track.events.push_back(makeControl(0, 0xE8, Category::Tempo, "Tempo",
+                                     {static_cast<int>(period & 0xFF),
+                                      static_cast<int>((period >> 8) & 0xFF)}));
+  if (program >= 0) {
+    track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", {program}));
+    out.stats.programChanges = 1;
+  }
+  const int gateTicks = std::max(1, options.gateTicks);
+  const GatePlan plan = planGate(gateTicks);
+  const int pitchClass = ((key % 12) + 12) % 12;
+  Event note;
+  note.tick = 0;
+  note.opcode = static_cast<std::uint8_t>(pitchClass * 11 + clampInt(plan.noteIndex, 0, 10));
+  note.category = Category::Note;
+  note.mnemonic = "Note";
+  note.key = key;
+  note.duration = std::max(plan.noteTicks, 1);
+  note.deltaTime = note.duration;
+  track.events.push_back(note);
+  ++out.stats.notes;
+  int tieTick = note.tick + note.duration;
+  for (const int tieIndex : plan.tieIndexes) {
+    Event tie;
+    tie.tick = tieTick;
+    tie.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
+    tie.category = Category::Tie;
+    tie.mnemonic = "Tie";
+    tie.key = key;
+    tie.duration = ladderValue(tieIndex);
+    tie.deltaTime = tie.duration;
+    track.events.push_back(tie);
+    ++out.stats.ties;
+    tieTick += tie.duration;
+  }
+  track.events.push_back(makeControl(gateTicks, 0xA0, Category::End, "End", {}));
+  track.endTick = gateTicks;
+  track.reachedEnd = true;
+  out.stats.emittedEvents = static_cast<int>(track.events.size());
+  out.stats.tracks = 1;
+  model.tracks.push_back(std::move(track));
+  model.trackBits = 1ull;
+  model.noteCount = 1;
+  out.stats.tempoEvents = 1;
+  out.stats.sequenceSeconds = static_cast<double>(gateTicks) * 500000.0 / 384.0 / 1e6;
+  out.stats.note("sound: bank record " + std::to_string(options.sound) + ", wave " +
+                 std::to_string(sound.wave) + ", key " + std::to_string(key) + " (the sound's keyBase: it "
+                 "plays at its recorded rate), velocity " + std::to_string(velocity) + ", gate " +
+                 std::to_string(gateTicks) + " tick(s)");
+  out.stats.note("instrument 0 carries no usable key map (the records' key_map is degenerate), which is why "
+                 "this route selects the sound by index - the engine's own selection");
+  return Result<ConkerImport>{std::move(out), Error{}};
+}
+
+void fillN64ImportFromConker(N64Import& out, ConkerImport&& in) {
+  out.sequence = std::move(in.sequence);
+  out.bank = std::move(in.bank);
+  out.nativeBank = std::move(in.nativeBank);
+  out.samples = std::move(in.samples);
+  out.instrumentRows = std::move(in.instrumentRows);
+  out.velocities = std::move(in.velocities);
+  out.abi = MmlAbiId::Conker;
+  out.bankLabel = std::move(in.bankLabel);
+  out.versionText = std::move(in.versionText);
+  out.gameName = std::move(in.gameName);
+  out.hasBank = in.hasBank;
+  out.notePoolSize = in.stats.notePoolSize;
+  out.programArtIds.assign(out.bank.articulations.size(), -1);
+  for (std::size_t i = 0; i < in.samples.size(); ++i) {
+    const int art = in.samples[i].modelProgram;
+    if (art >= 0 && static_cast<std::size_t>(art) < out.programArtIds.size()) {
+      out.programArtIds[static_cast<std::size_t>(art)] = static_cast<int>(i);
+    }
+  }
+  out.stats.keptTracks = in.stats.tracks;
+  out.stats.notes = in.stats.notes;
+  out.stats.ties = in.stats.ties;
+  out.stats.emittedEvents = in.stats.emittedEvents;
+  out.stats.tempoEvents = in.stats.tempoEvents;
+  out.stats.volumeEvents = in.stats.volumeEvents;
+  out.stats.expressionEvents = in.stats.expressionEvents;
+  out.stats.panEvents = in.stats.panEvents;
+  out.stats.reverbSendEvents = in.stats.reverbSendEvents;
+  out.stats.programChanges = in.stats.programChanges;
+  out.stats.pitchBendEvents = in.fx.bendSites;
+  out.stats.bendCarryEvents = in.stats.bendCarryEvents;
+  out.stats.priorityEvents = in.fx.prioritySites;
+  out.stats.filterEvents =
+      in.fx.filterEnableSites + in.fx.filterCutoffSites + in.fx.filterSmoothingSites;
+  out.stats.unmappedEvents = in.fx.unmappedSites;
+  out.stats.loops = in.stats.loops;
+  out.stats.sequenceSeconds = in.stats.sequenceSeconds;
+  out.stats.bankBuildAttempted = in.stats.bankBuildAttempted;
+  out.stats.bankBuilt = in.hasBank;
+  out.stats.bankRecords = 1;  // one B1 bank file
+  out.stats.bankUses = in.stats.bankUses;
+  out.stats.bankUsesResolved = in.stats.bankUsesResolved;
+  out.stats.bankUsesUnresolved = in.stats.bankUsesUnresolved;
+  out.stats.bankArticulations = in.stats.bankArticulations;
+  out.stats.bankSamples = in.stats.bankSamples;
+  out.stats.bankSourceSampleBytes = in.stats.bankSourceSampleBytes;
+  out.stats.bankEncodedSampleBytes = in.stats.bankEncodedSampleBytes;
+  out.stats.bankLoopedSamples = in.stats.bankLoopedSamples;
+  out.stats.bankLoopFitSamples = in.stats.bankLoopFitSamples;
+  out.stats.bankLoopDroppedSamples = in.stats.bankLoopDropSamples;
+  out.stats.bankWorstSnrDb = in.stats.bankWorstSnrDb;
+  out.stats.bankWorstSnrCappedAt100 = in.stats.bankWorstSnrCappedAt100;
+  out.stats.bankFitsAram = in.stats.bankFitsAram;
+  for (const std::string& line : in.stats.diagnostics) out.stats.note(line);
+}
+
 }  // namespace akseq::codec::n64

@@ -2769,60 +2769,7 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
       return refused;
     }
     N64Import out;
-    out.sequence = std::move(conker->sequence);
-    out.bank = std::move(conker->bank);
-    out.nativeBank = std::move(conker->nativeBank);
-    out.samples = std::move(conker->samples);
-    out.instrumentRows = std::move(conker->instrumentRows);
-    out.velocities = std::move(conker->velocities);
-    out.abi = MmlAbiId::Conker;
-    out.bankLabel = conker->bankLabel;
-    out.versionText = conker->versionText;
-    out.gameName = conker->gameName;
-    out.hasBank = conker->hasBank;
-    out.notePoolSize = conker->stats.notePoolSize;
-    out.programArtIds.assign(out.bank.articulations.size(), -1);
-    for (std::size_t i = 0; i < conker->samples.size(); ++i) {
-      const int art = conker->samples[i].modelProgram;
-      if (art >= 0 && static_cast<std::size_t>(art) < out.programArtIds.size()) {
-        out.programArtIds[static_cast<std::size_t>(art)] = static_cast<int>(i);
-      }
-    }
-    out.stats.keptTracks = conker->stats.tracks;
-    out.stats.notes = conker->stats.notes;
-    out.stats.ties = conker->stats.ties;
-    out.stats.emittedEvents = conker->stats.emittedEvents;
-    out.stats.tempoEvents = conker->stats.tempoEvents;
-    out.stats.volumeEvents = conker->stats.volumeEvents;
-    out.stats.expressionEvents = conker->stats.expressionEvents;
-    out.stats.panEvents = conker->stats.panEvents;
-    out.stats.reverbSendEvents = conker->stats.reverbSendEvents;
-    out.stats.programChanges = conker->stats.programChanges;
-    out.stats.pitchBendEvents = conker->fx.bendSites;
-    out.stats.bendCarryEvents = conker->stats.bendCarryEvents;
-    out.stats.priorityEvents = conker->fx.prioritySites;
-    out.stats.filterEvents = conker->fx.filterEnableSites + conker->fx.filterCutoffSites +
-                             conker->fx.filterSmoothingSites;
-    out.stats.unmappedEvents = conker->fx.unmappedSites;
-    out.stats.loops = conker->stats.loops;
-    out.stats.sequenceSeconds = conker->stats.sequenceSeconds;
-    out.stats.bankBuildAttempted = conker->stats.bankBuildAttempted;
-    out.stats.bankBuilt = conker->hasBank;
-    out.stats.bankRecords = 1;  // one B1 bank file
-    out.stats.bankUses = conker->stats.bankUses;
-    out.stats.bankUsesResolved = conker->stats.bankUsesResolved;
-    out.stats.bankUsesUnresolved = conker->stats.bankUsesUnresolved;
-    out.stats.bankArticulations = conker->stats.bankArticulations;
-    out.stats.bankSamples = conker->stats.bankSamples;
-    out.stats.bankSourceSampleBytes = conker->stats.bankSourceSampleBytes;
-    out.stats.bankEncodedSampleBytes = conker->stats.bankEncodedSampleBytes;
-    out.stats.bankLoopedSamples = conker->stats.bankLoopedSamples;
-    out.stats.bankLoopFitSamples = conker->stats.bankLoopFitSamples;
-    out.stats.bankLoopDroppedSamples = conker->stats.bankLoopDropSamples;
-    out.stats.bankWorstSnrDb = conker->stats.bankWorstSnrDb;
-    out.stats.bankWorstSnrCappedAt100 = conker->stats.bankWorstSnrCappedAt100;
-    out.stats.bankFitsAram = conker->stats.bankFitsAram;
-    for (const std::string& line : conker->stats.diagnostics) out.stats.note(line);
+    fillN64ImportFromConker(out, std::move(*conker));
     Result<N64Import> conkerResult;
     conkerResult.value = std::move(out);
     return conkerResult;

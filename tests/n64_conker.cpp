@@ -48,6 +48,7 @@
 
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
+#include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -882,6 +883,43 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     auto wrong = n64::locateConkerFxParameters(rom, 0x1000, 0x2000);
     check(!wrong.ok() && wrong.error.code == akseq::base::Code::NoSequence,
           "FX: a scan range without the block reports NoSequence, not a guess");
+  }
+
+  // ---- [6] the Sound Effects tab's offer: the bank's instrument-0 sound list --------------------------
+  {
+    auto set = n64::buildConkerSet(rom, n64::MmlAbiId::Conker);
+    check(set.ok(), "SFX: the ROM's set image is built");
+    if (set.ok()) {
+      n64::N64SfxOptions sfxOptions;
+      auto catalogue = n64::enumerateN64SoundEffects(*set, sfxOptions);
+      check(catalogue.ok(), "SFX: the catalogue enumerates");
+      if (catalogue.ok()) {
+        std::printf("  %s\n", catalogue->reportLine.c_str());
+        checkEq(static_cast<long long>(catalogue->rows.size()), 1762,
+                "SFX: one row per instrument-0 sound (1,762)");
+        if (!catalogue->rows.empty()) {
+          const n64::N64SfxRow& sfxRow = catalogue->rows.front();
+          check(sfxRow.kind == n64::N64SfxKind::ConkerSfxRecord, "SFX: the row kind is the Conker record");
+          check(!sfxRow.note.empty(), "SFX: the row names its key/velocity map");
+          // THE DECODE: one row becomes a one-note document through the SAME import a song uses.
+          n64::N64SfxDecodeOptions decodeOptions;
+          auto sfxDocument = n64::decodeN64SoundEffect(*set, sfxRow, decodeOptions);
+          check(sfxDocument.ok(), "SFX: row 0 decodes as a one-note document" +
+                                  (sfxDocument.ok() ? std::string() : " (" + sfxDocument.error.detail + ")"));
+          if (sfxDocument.ok()) {
+            std::printf("  SFX row 0: '%s' -> %d track(s), %d note(s), hasBank %d, %d row(s)\n",
+                        sfxRow.id.c_str(), sfxDocument->stats.keptTracks, sfxDocument->stats.notes,
+                        sfxDocument->hasBank ? 1 : 0, sfxDocument->stats.bankArticulations);
+            check(sfxDocument->stats.notes > 0, "SFX: the decoded document carries its note");
+            check(sfxDocument->hasBank, "SFX: the decoded document carries its bank row");
+          }
+        }
+        // The catalogue conversion the tab consumes.
+        auto tabCatalogue = n64::catalogueFromN64SoundEffects(*catalogue, "Conker", "n64");
+        checkEq(static_cast<long long>(tabCatalogue.soundEffects.size()), 1762,
+                "SFX: the tab's catalogue carries every row");
+      }
+    }
   }
 
   // ---- [5] the canonical import: the MODEL for every sequence, the BANK for two, one rendered --------
