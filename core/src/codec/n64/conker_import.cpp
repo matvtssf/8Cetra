@@ -384,6 +384,10 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     std::vector<int> tieIndexes;
     int noteIndex = 0;   // the ladder index of the note byte
     int noteTicks = 1;
+    // THE CHANNEL PAN AT THIS NOTE'S TICK (0..127, 64 = centre). `__vsPan` (seqplayer.c) adds the SOUND's own
+    // `samplePan` to it, so a note's pan is `clamp((channelPan - 64) + samplePan, 0, 127)` - which is why a bank
+    // full of panned sounds must not play every voice centred.
+    int channelPan = 64;
   };
   // One channel control event, already built, with its place in the source order.
   struct PlannedControl {
@@ -671,6 +675,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           note.key = key.key;
           note.velocity = key.velocity;
           note.useIndex = useIndex;
+          note.channelPan = state.channelPan;
           if (note.shortGate) ++out.stats.shortGates;
           notes.push_back(note);
           ++out.stats.notes;
@@ -734,6 +739,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       TrackState voiceState;
       int lastExpression = -1;
       int lastProgram = -1;
+      // The voice pan last written on this track: the game's `__vsPan` is per VOICE, so a note whose sound states
+      // its own `samplePan` can differ from its neighbour and needs its own Pan event.
+      int lastVoicePan = -1;
       std::uint32_t nextNoteOffset = 0;
       std::vector<std::pair<std::uint32_t, int>> velocityByNoteOffset;
       // The events to order: every channel control (with its source order) plus this voice's notes.
@@ -779,6 +787,28 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           items.push_back(std::move(item));
           lastProgram = program;
           ++out.stats.programChanges;
+        }
+        // THE VOICE'S PAN (the game's `__vsPan`): the channel's pan plus the SOUND's own `samplePan`, clamped to
+        // the 0..127 pan byte. Emitted as a Pan control at the note's own tick, so the projection's "last point at
+        // or before the note" rule gives that note its own value; only a change is written, so a bank whose sounds
+        // are all centred costs nothing.
+        int voicePan = note.channelPan;
+        if (note.useIndex >= 0 && static_cast<std::size_t>(note.useIndex) < out.uses.size()) {
+          const int soundIndex = out.uses[static_cast<std::size_t>(note.useIndex)].sound;
+          if (soundIndex >= 0 && static_cast<std::size_t>(soundIndex) < bank.sounds.size()) {
+            voicePan = clampInt(
+                (note.channelPan - 64) + bank.sounds[static_cast<std::size_t>(soundIndex)].samplePan, 0, 127);
+          }
+        }
+        if (voicePan != lastVoicePan) {
+          Item item;
+          item.tick = note.tick;
+          item.order = note.order;
+          item.sub = sub++;
+          item.event = makeControl(note.tick, 0xAA, Category::Control, "Pan", {voicePan});
+          items.push_back(std::move(item));
+          lastVoicePan = voicePan;
+          ++out.stats.voicePanEvents;
         }
         const int pitchClass = ((note.key % 12) + 12) % 12;
         Item noteItem;
@@ -904,6 +934,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
                  std::to_string(out.stats.expressionEvents) + " site(s)), " +
                  std::to_string(out.stats.volumeEvents) + " volume and " +
                  std::to_string(out.stats.panEvents) + " pan event(s), " +
+                 std::to_string(out.stats.voicePanEvents) + " voice pan(s) from the sounds' own samplePan, " +
                  std::to_string(out.stats.bendCarryEvents) + " pitch-register write(s) from " +
                  std::to_string(out.fx.bendSites) + " bend site(s)");
   if (out.fx.reverbSites > 0) {

@@ -171,6 +171,9 @@ struct ConkerImportStats {
   int panEvents = 0;
   int expressionEvents = 0;
   int reverbSendEvents = 0;
+  // VOICE pans written per note: the game's `__vsPan` (seqplayer.c) adds the SOUND's own `samplePan` to the
+  // channel's pan, so a voice's pan byte is not its channel's and each differing note needs its own point.
+  int voicePanEvents = 0;
   int programChanges = 0;
   int bendCarryEvents = 0;
   int velocityZeroNotes = 0;   // a note-on with velocity 0 is a note-off in this dialect
@@ -373,6 +376,9 @@ struct ConkerWriteReport {
   int programChanges = 0;
   int volumeEvents = 0;     // 0xA3 -> CC7
   int panEvents = 0;        // 0xAA -> CC10
+  // VOICE pans written per note: the game's `__vsPan` adds the SOUND's `samplePan` to the channel's pan
+  // (`seqplayer.c`), so a bank whose sounds state their own placement needs one Pan point per differing note.
+  int voicePanEvents = 0;
   int reverbEvents = 0;     // 0xEA -> CC91
   int derivedEvents = 0;    // 0xC2 (implied by its 0xEA) and other events that need no byte
   int tempoEvents = 0;

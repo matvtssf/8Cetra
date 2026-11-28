@@ -48,6 +48,10 @@
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/play/conker_aux_bus.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/n64_renderer.h"
+#include "akseq/play/renderer.h"
+#include "akseq/play/session_build.h"
 
 #include <algorithm>
 #include <array>
@@ -819,7 +823,64 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
-    // ---- [3] THE SOUND LOOKUP IS THE GAME'S OWN SEARCH ------------------------------------------------------
+    // ---- [3] THE VOICES ARE PANNED WHERE THE SOUND SAYS ------------------------------------------------------
+  // `__vsPan` (seqplayer.c): a voice's pan is `(chanState.pan - AL_PAN_CENTER) + sound->samplePan`, clamped to the
+  // 0..127 pan byte. Our model carried only the channel's pan, so every voice of a channel sat at the same place
+  // and the bank's own placement was lost - the user's "a lot of the panning effects are missing from ours".
+  // The check renders 'Intro Eye' and measures side energy over the mid: a centred mix lands near 0.15, the game's
+  // music measures 0.41.
+  {
+    n64::ConkerImportOptions panOptions = options;
+    panOptions.buildBank = true;   // the render needs the native samples
+    panOptions.sequenceIndex = 2;  // Intro Eye
+    auto imported = n64::importConkerSequenceSet(*set, panOptions);
+    check(imported.ok(), "3: Intro Eye imports for the voice-pan check");
+    if (imported.ok()) {
+      check(imported->stats.voicePanEvents > 0,
+            "3: the import writes per-note voice pans (got " + std::to_string(imported->stats.voicePanEvents) + ")");
+      akseq::play::SessionPlanRequest request;
+      request.document = &imported->sequence;
+      request.bank = imported->bank.empty() ? nullptr : &imported->bank;
+      request.sourceDriverId = "n64";
+      akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(request);
+      check(planned.refusal.empty(), "3: the voice-pan plan builds (" + planned.refusal + ")");
+      if (planned.refusal.empty()) {
+        akseq::play::N64RendererConfig config;
+        config.sampleRate = 22050;
+        config.material = std::make_shared<n64::N64NativeBank>(std::move(imported->nativeBank));
+        config.masterVolume = 0.03;  // the level the pan measurement was taken at (no clipping)
+        config.maxVoices = imported->stats.notePoolSize > 0 ? imported->stats.notePoolSize : 24;
+        config.reverbSendGain = 0.0f;  // DRY: the mix's own pan, not the room's spread
+        config.reverbSystem = akseq::play::N64ReverbSystem::Sm64;
+        config.reverbPreset = -1;
+        akseq::play::N64Renderer renderer(config);
+        std::string error;
+        check(renderer.configureFromPlan(planned.plan, &error), "3: the voice-pan renderer configures (" + error + ")");
+        const std::size_t block = 4096;
+        const std::size_t blocks = (22050 * 12) / block;  // 12 s: the arrangement is wide by then
+        std::vector<float> left(block, 0.0f);
+        std::vector<float> right(block, 0.0f);
+        double midEnergy = 0.0;
+        double sideEnergy = 0.0;
+        for (std::size_t b = 0; b < blocks; ++b) {
+          std::fill(left.begin(), left.end(), 0.0f);
+          std::fill(right.begin(), right.end(), 0.0f);
+          renderer.render(left.data(), right.data(), block);
+          for (std::size_t i = 0; i < block; ++i) {
+            const double mid = 0.5 * (left[i] + right[i]);
+            const double side = 0.5 * (left[i] - right[i]);
+            midEnergy += mid * mid;
+            sideEnergy += side * side;
+          }
+        }
+        const double width = midEnergy > 0.0 ? std::sqrt(sideEnergy / midEnergy) : 0.0;
+        std::printf("  voice pan: side/mid %.3f (the game's own music measures 0.41; a centred mix ~0.15)\n", width);
+        check(width > 0.25, "3: the song renders wider than a centred mix (side/mid " + std::to_string(width) + ")");
+      }
+    }
+  }
+
+  // ---- [3] THE SOUND LOOKUP IS THE GAME'S OWN SEARCH ------------------------------------------------------
   // The compact player selects a note's sound with `__lookupSoundQuick` (`seqplayer.c`), a BINARY search over the
   // instrument's sound array that assumes the key ranges ascend. `conkerLookupSound` is a linear first-match, which
   // agrees only while the arrays are sorted. A wrong sound means the wrong wave - a one-shot where the game loops,
