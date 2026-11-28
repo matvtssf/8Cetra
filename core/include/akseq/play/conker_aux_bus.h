@@ -151,11 +151,17 @@ class ConkerAuxBus {
     std::string text = "conker aux bus: " + std::to_string(sections_) + " delay section(s)";
     text += ", bus 0 length " + std::to_string(buses_[0].length) +
             ", bus 1 length " + std::to_string(buses_[1].length);
+    // WHAT IS NOT HERE, AND WHY (2026-11-28): the section chorus needs the source's resampled triangle-LFO law,
+    // which the decompilation does not yet give; and the per-bus OUTPUT low-pass (`n_alFxInitlpfilter_mono`) takes
+    // its `amount`/`frequency` from a driver parameter call that the located 66-int block does not carry - the
+    // source BYPASSES that filter outright when its amount is 0, so there is nothing here to sound rather than
+    // something being approximated.
     if (unmodelledChorus_ > 0) {
-      text += "; named: " + std::to_string(unmodelledChorus_) +
-              " section(s) use the resampled chorus, and each bus's output low-pass (params 8/9) is not modelled";
+      text += "; the resampled chorus on " + std::to_string(unmodelledChorus_) +
+              " section(s) is not modelled; each bus's output low-pass has no amount in the located block, which "
+              "the source bypasses";
     } else {
-      text += "; named: each bus's output low-pass (params 8/9) is not modelled";
+      text += "; each bus's output low-pass has no amount in the located block, which the source bypasses";
     }
     return text;
   }
