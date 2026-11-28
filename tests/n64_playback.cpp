@@ -893,6 +893,164 @@ void runN64ReleaseSection() {
         "release: the pre-change release (1.0x) is measurably longer than the shipping one, so the check can fail");
 }
 
+void runN64PitchAndReverbSection() {
+  std::printf("== [9] fixture-free: N64 pitch accuracy, high-key headroom, and reverb sends ==\n");
+  constexpr double kPi = 3.14159265358979323846;
+  auto makeSineBank = [&](double rootKeyFull) {
+    auto bank = std::make_shared<n64::N64NativeBank>();
+    n64::N64NativeSample sample;
+    sample.pcm.resize(100);
+    for (std::size_t i = 0; i < sample.pcm.size(); ++i) {
+      sample.pcm[i] = static_cast<std::int16_t>(
+          std::sin(2.0 * kPi * static_cast<double>(i) / 100.0) * 16000.0);
+    }
+    sample.looped = true;
+    sample.loopStartSamples = 0;
+    sample.loopEndSamples = 100;
+    sample.sourceRateHz = 44100.0;  // 441.0 Hz fundamental at rootKeyFull
+    sample.rootKey = static_cast<int>(std::lround(rootKeyFull));
+    sample.rootKeyFull = rootKeyFull;
+    bank->samples.push_back(std::move(sample));
+    return bank;
+  };
+  auto estimateZeroCrossingHz = [](const std::vector<float>& mono, unsigned rate) {
+    std::size_t crossings = 0;
+    const std::size_t start = std::min<std::size_t>(mono.size() / 10, 512);
+    for (std::size_t i = start + 1; i < mono.size(); ++i) {
+      if (mono[i - 1] <= 0.0f && mono[i] > 0.0f) ++crossings;
+    }
+    const double durSec = static_cast<double>(mono.size() - start) / static_cast<double>(rate);
+    return durSec > 0.0 ? static_cast<double>(crossings) / durSec : 0.0;
+  };
+  auto makeEvent = [](Category cat, std::uint8_t op, std::int32_t tick, std::int32_t dur,
+                      std::int32_t key, std::int32_t operand) {
+    Event ev;
+    ev.category = cat;
+    ev.opcode = op;
+    ev.tick = tick;
+    ev.duration = dur;
+    ev.key = key;
+    ev.operand = operand;
+    return ev;
+  };
+  auto renderSingleKey = [&](const std::shared_ptr<const n64::N64NativeBank>& bank, int key) {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track tr;
+    tr.events.push_back(makeEvent(Category::Control, 0xA1, 0, 0, -1, 0));
+    tr.events.push_back(makeEvent(Category::Note, 0x00, 0, 96, key, 0));
+    tr.endTick = 96;
+    seq.tracks.push_back(std::move(tr));
+    play::AkaoBank akaoBank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    art.fineTuneCents = 0;
+    akaoBank.articulations.push_back(art);
+    hub::PsxProjectionOptions projOpts;
+    projOpts.sourceDriver = "n64";
+    const auto proj = hub::projectPsxSequence(seq, &akaoBank, projOpts);
+    const play::HubSchedule plan = play::scheduleFromHub(proj.score);
+    play::N64RendererConfig cfg;
+    cfg.sampleRate = 48000;
+    cfg.targetDriver = "n64";
+    cfg.maxVoices = 8;
+    cfg.reverbSendGain = 0.0f;
+    cfg.material = bank;
+    play::N64Renderer renderer(cfg);
+    std::string err;
+    check(renderer.configureFromPlan(plan, &err), "pitch: N64Renderer configures cleanly: " + err);
+    const std::size_t frames = 9600;  // 0.2 s
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    renderer.render(left.data(), right.data(), frames);
+    return estimateZeroCrossingHz(left, cfg.sampleRate);
+  };
+
+  // 1) Fractional rootKeyFull tuneCents sign check: playing MIDI 69 when sample rootKeyFull = 69.25
+  // must transpose DOWN (-25 cents from 441.0 Hz => ~434.7 Hz), never UP (+25 cents => ~447.4 Hz).
+  const auto tunedBank = makeSineBank(69.25);
+  const double tunedHz = renderSingleKey(tunedBank, 69);
+  std::printf("  pitch: MIDI 69 against rootKeyFull=69.25 measured %.2f Hz (expected ~434.7 Hz)\n", tunedHz);
+  check(tunedHz > 425.0 && tunedHz < 440.0,
+        "pitch: rootKeyFull fractional offset transposes in the right direction (-25 ct)");
+
+  // 2) High-key range (> +24 st above unity): PS1 SPU pitch registers cap at +24 st (4.0x); N64 must scale past.
+  const auto c4Bank = makeSineBank(60.0);
+  const double hz60 = renderSingleKey(c4Bank, 60);
+  const double hz84 = renderSingleKey(c4Bank, 84);
+  const double hz96 = renderSingleKey(c4Bank, 96);
+  const double hz108 = renderSingleKey(c4Bank, 108);
+  std::printf("  pitch ladder (root 60 @ 441 Hz): k60=%.1f Hz, k84=%.1f Hz, k96=%.1f Hz, k108=%.1f Hz\n",
+              hz60, hz84, hz96, hz108);
+  check(hz84 > hz60 * 3.8 && hz84 < hz60 * 4.2, "pitch: key 84 is +24 st (~4x key 60)");
+  check(hz96 > hz84 * 1.8 && hz96 < hz84 * 2.2, "pitch: key 96 (+36 st) keeps scaling (~2x key 84, no PS1 cap)");
+  check(hz108 > hz96 * 1.8 && hz108 < hz96 * 2.2, "pitch: key 108 (+48 st) keeps scaling (~2x key 96)");
+
+  // 3) Per-channel reverb send & custom parameters: dry track must not leak into aux wet bus, while 0xC2+0xEA track does.
+  auto makeReverbSeq = [&](bool sendOn) {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track tr;
+    tr.events.push_back(makeEvent(Category::Control, 0xA1, 0, 0, -1, 0));
+    if (sendOn) {
+      tr.events.push_back(makeEvent(Category::Control, 0xC2, 0, 0, -1, 0));
+      tr.events.push_back(makeEvent(Category::Control, 0xEA, 0, 0, -1, 0x60));
+    } else {
+      tr.events.push_back(makeEvent(Category::Control, 0xC3, 0, 0, -1, 0));
+    }
+    tr.events.push_back(makeEvent(Category::Note, 0x00, 0, 12, 60, 0));
+    tr.endTick = 12;
+    seq.tracks.push_back(std::move(tr));
+    return seq;
+  };
+  auto tailDiffWithBypass = [&](bool sendOn) {
+    const Sequence seq = makeReverbSeq(sendOn);
+    play::AkaoBank akaoBank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    akaoBank.articulations.push_back(art);
+    hub::PsxProjectionOptions projOpts;
+    projOpts.sourceDriver = "n64";
+    const auto proj = hub::projectPsxSequence(seq, &akaoBank, projOpts);
+    const play::HubSchedule plan = play::scheduleFromHub(proj.score);
+    play::N64ReverbParameters custom;
+    custom.system = play::N64ReverbSystem::Zelda64;
+    custom.nativeSampleRate = 32000;
+    custom.windowSamples = 256;
+    custom.feedbackGain = 0.65f;
+    custom.outputGain = 0.85f;
+    auto runOnce = [&](bool bypassed) {
+      play::N64RendererConfig cfg;
+      cfg.sampleRate = 44100;
+      cfg.targetDriver = "n64";
+      cfg.maxVoices = 8;
+      cfg.customReverbParameters = custom;
+      cfg.reverbSendGain = 1.0f;
+      cfg.material = c4Bank;
+      play::N64Renderer r(cfg);
+      std::string err;
+      (void)r.configureFromPlan(plan, &err);
+      r.setReverbBypassed(bypassed);
+      std::vector<float> l(22050, 0.0f), ri(22050, 0.0f);
+      r.render(l.data(), ri.data(), l.size());
+      return l;
+    };
+    const auto wet = runOnce(false);
+    const auto dry = runOnce(true);
+    double maxDiff = 0.0;
+    for (std::size_t i = 0; i < wet.size(); ++i) {
+      maxDiff = std::max(maxDiff, std::abs(static_cast<double>(wet[i] - dry[i])));
+    }
+    return maxDiff;
+  };
+  const double dryTrackWetDiff = tailDiffWithBypass(false);
+  const double sendTrackWetDiff = tailDiffWithBypass(true);
+  std::printf("  reverb send isolation: zero-send diff=%.6f, 0xC2+0xEA(0x60) diff=%.6f\n",
+              dryTrackWetDiff, sendTrackWetDiff);
+  check(dryTrackWetDiff < 1e-6, "reverb: track with 0xC3 (no send) stays strictly dry");
+  check(sendTrackWetDiff > 0.01, "reverb: track with 0xC2+0xEA routes wet signal into custom N64 reverb");
+}
+
 // ---- [4] the real SM64 fixture --------------------------------------------------------------------
 // PINNED REGRESSION VALUES. Fixture identity: `Mario64N64/Super Mario 64 (USA).z64`, game code NSME,
 // 8,388,608 bytes (the US retail build docs/165 section 2.2 measures). Measured 2026-11-09 by this gate:
@@ -1443,6 +1601,7 @@ int main() {
   runSyntheticPlaybackSection();
   runN64ReverbSection();
   runN64ReleaseSection();
+  runN64PitchAndReverbSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);

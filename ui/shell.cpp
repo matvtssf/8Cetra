@@ -2782,9 +2782,12 @@ void MainWindow::buildUi() {
     if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
       playback_.setHubOverrideForNextLoad(sessionHubScore_);
     }
+    const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
+                                                     : (n64AbiName_ == "sm64" ? 0 : 1);
+    playback_.setN64ReverbParameters(std::nullopt);
     std::string ignored;
     playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
-                   playback_.n64ReverbSystem(), preset, playback_.n64NativeBank(),
+                   sys, preset, playback_.n64NativeBank(),
                    playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
     applyMixer();
     applyMuteSolo();
@@ -2792,8 +2795,42 @@ void MainWindow::buildUi() {
     playback_.setReverbSoloed(reverbSoloed_);
     if (resumeTick > 0) playback_.holdAtTick(resumeTick);
     if (wasPlaying) playback_.play();
-    rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
+    const int resolvedSys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem() : sys;
+    rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(resolvedSys),
+                             playback_.n64ReverbPreset(), playback_.effectiveN64ReverbParameters());
+    refreshSongPanel();
+    refreshAramPane();
   });
+  connect(rack_, &EffectRackView::n64ReverbParametersChanged, this,
+          [this](const akseq::play::N64ReverbParameters& params) {
+            if (!hasSong()) return;
+            const bool wasPlaying = playback_.isPlaying();
+            const std::int32_t resumeTick = playback_.displayTick();
+            const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                                : std::shared_ptr<const akseq::play::AkaoBank>();
+            if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty()) {
+              playback_.setHubOverrideForNextLoad(sessionHubScore_);
+            }
+            const int nextSys = static_cast<int>(params.system);
+            const int nextPreset = (nextSys != playback_.n64ReverbSystem())
+                                       ? akseq::play::n64ReverbDefaultPresetIndex(params.system)
+                                       : playback_.n64ReverbPreset();
+            playback_.setN64ReverbParameters(params);
+            std::string ignored;
+            playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), false, false,
+                           nextSys, nextPreset, playback_.n64NativeBank(),
+                           playback_.gcNativeMaterial(), playback_.n64NotePoolSize());
+            applyMixer();
+            applyMuteSolo();
+            playback_.setReverbBypassed(reverbBypassed_);
+            playback_.setReverbSoloed(reverbSoloed_);
+            if (resumeTick > 0) playback_.holdAtTick(resumeTick);
+            if (wasPlaying) playback_.play();
+            rack_->setN64ReverbState(params.system, playback_.n64ReverbPreset(),
+                                     playback_.effectiveN64ReverbParameters());
+            refreshSongPanel();
+            refreshAramPane();
+          });
   connect(rack_, &EffectRackView::snesEchoChanged, this,
           [this](const akseq::codec::akao::SnesEchoState& echo) {
             if (!hasSong()) return;
@@ -6364,23 +6401,34 @@ void MainWindow::refreshSongPanel() {
   // So the card shows the preset the Player is ACTUALLY running (the default row: which scene preset a game
   // chooses is game state, not sequence data) with its real delay line, buffer, feedback/leak/low-pass, and
   // then what the loaded song's stream itself asks for.
-  if (driverId_ == "n64") {
-    const akseq::play::N64ReverbSystem system = n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64
-                                                                     : akseq::play::N64ReverbSystem::Zelda64;
-    // THE PRESET THE PLAYER RUNS: `loadN64ImportedSong` passes -1, which the Player resolves with this same
-    // catalogue call, so the pane cannot name a different row from the one making the sound.
-    const int presetIndex = akseq::play::n64ReverbDefaultPresetIndex(system);
-    const akseq::play::N64ReverbPreset* preset = akseq::play::n64ReverbPreset(system, presetIndex);
-    const char* systemName = akseq::play::n64ReverbSystemName(system);
-    if (preset != nullptr) {
-      const akseq::play::N64ReverbParameters& p = preset->parameters;
-      facts.n64ReverbText = QString::fromStdString(preset->name);
-      facts.n64ReverbCitation = QString::fromStdString(preset->citation);
+  if (driverId_ == "n64" || currentDriverId_ == "n64") {
+    const akseq::play::N64ReverbSystem system =
+        playback_.n64ReverbSystem() >= 0
+            ? static_cast<akseq::play::N64ReverbSystem>(playback_.n64ReverbSystem())
+            : (n64AbiName_ == "sm64" ? akseq::play::N64ReverbSystem::Sm64
+                                     : akseq::play::N64ReverbSystem::Zelda64);
+    const bool hasCustom = playback_.n64ReverbParameters().has_value();
+    const int presetIndex = playback_.n64ReverbPreset() >= 0
+                                ? playback_.n64ReverbPreset()
+                                : akseq::play::n64ReverbDefaultPresetIndex(system);
+    const akseq::play::N64ReverbPreset* preset =
+        hasCustom ? nullptr : akseq::play::n64ReverbPreset(system, presetIndex);
+    const akseq::play::N64ReverbParameters p = playback_.effectiveN64ReverbParameters();
+    const char* systemName = akseq::play::n64ReverbSystemName(p.system);
+    if (p.windowSamples > 0) {
+      facts.n64ReverbText =
+          preset != nullptr
+              ? QString::fromStdString(preset->name)
+              : QStringLiteral("Custom %1 AL aux").arg(QString::fromLatin1(systemName));
+      facts.n64ReverbCitation =
+          preset != nullptr
+              ? QString::fromStdString(preset->citation)
+              : QStringLiteral("Custom N64 AL aux parameters (Effect Rack)");
       // THE DELAY LINE: the engine ring length converted to time at the engine's native rate. The
       // downsample rate is the engine's reverb-tick divisor and is shown beside it, because "3060 samples"
       // alone does not say 95.6 ms.
       const double delayMs = 1000.0 * static_cast<double>(p.windowSamples) /
-                             static_cast<double>(p.nativeSampleRate);
+                             static_cast<double>(std::max(1, p.nativeSampleRate));
       facts.n64ReverbDelayText =
           QStringLiteral("%1 ms (%2 samples @ %3 Hz%4)")
               .arg(QString::number(delayMs, 'f', 1))
@@ -24966,6 +25014,7 @@ bool MainWindow::loadGcImportedSong(akseq::driver::ImportedSong&& imported, std:
   std::vector<std::uint8_t> noImage;
   std::string loadError;
   const bool hasGcNativeMaterial = imported.gcNativeMaterial != nullptr;
+  playback_.setN64ReverbParameters(std::nullopt);
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/-1, /*n64ReverbPreset=*/-1, /*n64NativeBank=*/nullptr,
@@ -25186,6 +25235,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // soundfont transcode refuses still imports a complete canonical model, so the session must accept it as a
   // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
   // opens with a stated caveat is more useful than one that is withheld" rule.
+  playback_.setN64ReverbParameters(std::nullopt);
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
                       /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
                       /*n64ReverbSystem=*/n64AbiName_ == "sm64" ? 0 : 1,
@@ -29948,6 +29998,138 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
     return found;
   };
 
+  const auto verifyN64DriverUi = [&](const char* label) {
+    const AramFigures figs = aramFigures();
+    const QString aramText = transport_ != nullptr ? transport_->aramPaneReadout() : QString();
+    const bool engineOk = figs.outputDriverId == "n64" &&
+                          figs.playbackEngine == "N64 RSP audio engine" &&
+                          !figs.playbackFallback && figs.limit == 0 &&
+                          !aramText.contains(QStringLiteral("PS1 SPU")) &&
+                          !aramText.contains(QStringLiteral("/ 512K")) &&
+                          !aramText.contains(QStringLiteral("/ 0 B"));
+    out.push_back(std::string(label) + " aram: engine=\"" + figs.playbackEngine + "\" readout=\"" +
+                  aramText.toStdString() + "\" [" + (engineOk ? "PASS" : "FAIL") + "]");
+
+    std::unique_ptr<QDialog> addDlg(
+        akseq::ui::makeAddEffectDialogForCheck(theme_, this, QStringLiteral("n64")));
+    bool hasCrossfadeOption = false;
+    bool hasReverbOption = false;
+    if (QListWidget* list = addDlg ? addDlg->findChild<QListWidget*>() : nullptr) {
+      for (int r = 0; r < list->count(); ++r) {
+        const QString itemText = list->item(r)->text();
+        if (itemText.contains(QStringLiteral("Crossfade"))) hasCrossfadeOption = true;
+        if (itemText.contains(QStringLiteral("Reverb"))) hasReverbOption = true;
+      }
+    }
+    out.push_back(std::string(label) + " add-effect: omits Crossfade and offers Reverb [" +
+                  (!hasCrossfadeOption && hasReverbOption ? "PASS" : "FAIL") + "]");
+
+    bool rackHasCrossfadeTab = false;
+    bool rackReverbParamsOk = false;
+    QString reverbReport;
+    if (rack_ != nullptr) {
+      const int origTrack = selectedTrack();
+      int checkTrack = origTrack;
+      auto hasReverbTabOnTrack = [this, &rackHasCrossfadeTab](int* reverbTabOut) {
+        *reverbTabOut = -1;
+        for (int i = 0; i < rack_->tabCount(); ++i) {
+          const QString t = rack_->tabText(i);
+          if (t == QStringLiteral("Crossfade")) rackHasCrossfadeTab = true;
+          if (t == QStringLiteral("Reverb")) *reverbTabOut = i;
+        }
+        return *reverbTabOut >= 0;
+      };
+      int reverbTab = -1;
+      if (!hasReverbTabOnTrack(&reverbTab)) {
+        for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+          for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(t),
+                                                           noteVelocities())) {
+            if (entry.kind == akseq::edit::EffectKind::ReverbDepth && entry.inUse) {
+              checkTrack = static_cast<int>(t);
+              break;
+            }
+          }
+          if (checkTrack != origTrack) break;
+        }
+        if (checkTrack >= 0 && checkTrack != origTrack) {
+          rack_->setTrack(checkTrack);
+          (void)hasReverbTabOnTrack(&reverbTab);
+        }
+      }
+      if (reverbTab >= 0) {
+        rack_->selectTab(reverbTab);
+        reverbReport = rack_->selectedNodeEditorReport(reverbTab);
+        rackReverbParamsOk = reverbReport.contains(QStringLiteral("n64ReverbSystem=")) &&
+                             reverbReport.contains(QStringLiteral("n64ReverbPreset=")) &&
+                             reverbReport.contains(QStringLiteral("n64ReverbWindow=")) &&
+                             !reverbReport.contains(QStringLiteral("reverbPreset="));
+      }
+      if (checkTrack != origTrack && origTrack >= 0) {
+        rack_->setTrack(origTrack);
+      }
+    }
+    out.push_back(std::string(label) + " rack reverb: fields=\"" + reverbReport.toStdString() +
+                  "\" noCrossfade=" + (!rackHasCrossfadeTab ? "1" : "0") + " [" +
+                  (!rackHasCrossfadeTab && rackReverbParamsOk ? "PASS" : "FAIL") + "]");
+
+    auto measureZeroCrossHz = [](const std::vector<std::int16_t>& pcm, unsigned rate) {
+      if (pcm.size() < 200 || rate == 0) return 0.0;
+      const std::size_t totalFrames = pcm.size() / 2;
+      const std::size_t start = std::min<std::size_t>(totalFrames / 8, 512);
+      const std::size_t end = std::min<std::size_t>(totalFrames, start + rate / 4);
+      std::size_t crossings = 0;
+      for (std::size_t f = start + 1; f < end; ++f) {
+        if (pcm[(f - 1) * 2] <= 0 && pcm[f * 2] > 0) ++crossings;
+      }
+      const double sec = static_cast<double>(end - start) / static_cast<double>(rate);
+      return sec > 0.0 ? static_cast<double>(crossings) / sec : 0.0;
+    };
+    bool pitchRangeOk = false;
+    int testProg = 0;
+    int lowKey = 84;
+    int highKey = 96;
+    if (const auto& nat = playback_.n64NativeBank()) {
+      const auto bank = playback_.sharedBank();
+      const std::size_t limit = bank != nullptr ? std::min(nat->samples.size(), bank->articulations.size())
+                                                : nat->samples.size();
+      double bestUnityHz = 1e9;
+      for (std::size_t i = 0; i < limit; ++i) {
+        const auto& ns = nat->samples[i];
+        if (ns.pcm.empty()) continue;
+        const int u = bank != nullptr ? static_cast<int>(bank->articulations[i].unityKey) : ns.rootKey;
+        if (u < 36 || u > 72) continue;
+        playback_.playAudition(static_cast<int>(i), u, 100);
+        if (playback_.auditionPeak() <= 500) continue;
+        const double hzU =
+            measureZeroCrossHz(playback_.debugAuditionPcmForCheck(), playback_.audioSampleRate());
+        if (hzU > 40.0 && hzU < bestUnityHz) {
+          bestUnityHz = hzU;
+          testProg = static_cast<int>(i);
+          lowKey = u + 24;
+          highKey = lowKey + 12;
+          if (hzU <= 800.0) break;
+        }
+      }
+    }
+    playback_.playAudition(testProg, lowKey, 100);
+    const int peakLow = playback_.auditionPeak();
+    const auto pcmLow = playback_.debugAuditionPcmForCheck();
+    playback_.playAudition(testProg, highKey, 100);
+    const int peakHigh = playback_.auditionPeak();
+    const auto pcmHigh = playback_.debugAuditionPcmForCheck();
+    playback_.stopAudition();
+    const double hzLow = measureZeroCrossHz(pcmLow, playback_.audioSampleRate());
+    const double hzHigh = measureZeroCrossHz(pcmHigh, playback_.audioSampleRate());
+    pitchRangeOk = peakLow > 0 && peakHigh > 0 && pcmLow != pcmHigh && hzLow > 0.0 && hzHigh > hzLow * 1.4;
+    out.push_back(std::string(label) + " audition high-pitch (prog=" + std::to_string(testProg) +
+                  " keys " + std::to_string(lowKey) + " vs " + std::to_string(highKey) +
+                  "): peakLow=" + std::to_string(peakLow) +
+                  " peakHigh=" + std::to_string(peakHigh) +
+                  " hzLow=" + std::to_string(static_cast<int>(std::lround(hzLow))) +
+                  " hzHigh=" + std::to_string(static_cast<int>(std::lround(hzHigh))) +
+                  " [" + (pitchRangeOk ? "PASS" : "FAIL") + "]");
+  };
+
   // 1. THE SM64 ROM: the measured, wired locator route.
   const std::filesystem::path sm64 = findFirst(rootPath / "Mario64N64", akseq::ui::hasN64RomExtension);
   if (sm64.empty()) {
@@ -29970,6 +30152,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       }
       out.push_back(cacheLine("SM64"));
       for (const std::string& line : n64ImportReport_) out.push_back("SM64 " + line);
+      verifyN64DriverUi("SM64");
       // THE SONG LIST'S OWN ROWS, from the same catalogue the pane renders: the row count must equal the
       // located members or the list would hide songs the importer can open.
       const akseq::collection::SongCatalog catalog = n64CollectionCatalog();
@@ -30140,6 +30323,7 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     std::to_string(n64ActiveSongIndex()));
       out.push_back(modelLine("Zelda64 model"));
       out.push_back(cacheLine("Zelda64 ROM"));
+      verifyN64DriverUi("Zelda64");
       for (const std::string& line : n64ImportReport_) out.push_back("Zelda64 " + line);
     } else if (error.contains(QStringLiteral("not wired yet"))) {
       out.push_back("Zelda64 ROM: refused by name (this build has no OoT/MM locator yet): " +
@@ -36253,7 +36437,14 @@ void MainWindow::refreshExpandedForViews() {
       rackRegions.push_back(std::move(rr));
     }
     rack_->setLoopRegions(rackRegions);
-    rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
+    if (runningDriver().id == "n64") {
+      const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
+                                                       : (n64AbiName_ == "sm64" ? 0 : 1);
+      rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
+                               playback_.effectiveN64ReverbParameters());
+    } else {
+      rack_->setN64ReverbPreset(playback_.n64ReverbPreset());
+    }
     rack_->setTrack(selectedTrack());
   }
   // THE VELOCITY EXTENSION GOES INTO BOTH LANE VIEWS AFTER THE MODEL, because a lane is rebuilt from the
@@ -36563,9 +36754,18 @@ void MainWindow::refreshEffectRack() {
       if (entry.inUse) kinds.push_back(entry.kind);
     }
   } else {
+    const bool isN64 = runningDriver().id == "n64";
+    bool foundReverb = false;
     for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
                                                      noteVelocities())) {
-      if (entry.inUse) kinds.push_back(entry.kind);
+      if (isN64 && entry.kind == akseq::edit::EffectKind::Crossfade) continue;
+      if (entry.inUse) {
+        kinds.push_back(entry.kind);
+        if (entry.kind == akseq::edit::EffectKind::ReverbDepth) foundReverb = true;
+      }
+    }
+    if (isN64 && !foundReverb) {
+      kinds.push_back(akseq::edit::EffectKind::ReverbDepth);
     }
   }
   rack_->setTabs(kinds);
@@ -36685,8 +36885,15 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
     aramFillSamples(figures);
     // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.
     figures.opcodes = static_cast<long long>(seq_.size);
-    figures.echo = static_cast<long long>(
-        akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
+    const akseq::config::RunningPlayback runningForEcho =
+        runningPlaybackForSession(akseq::config::playbackProfileForDriver(targetId));
+    if (runningForEcho.running.engine == akseq::config::PlaybackEngine::N64Audio) {
+      const akseq::play::N64ReverbParameters n64Params = playback_.effectiveN64ReverbParameters();
+      figures.echo = static_cast<long long>(std::max(0, n64Params.windowSamples)) * 2 * 2;
+    } else {
+      figures.echo = static_cast<long long>(
+          akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
+    }
     // THE ENGINE'S OWN ARAM WHEN IT IS THE RUNNING UNIT (docs/189 P3c-3 part 3): the parts are the BRR bytes of the
     // snapshot's resolved DIR rows and the S-DSP echo delay line the plan asked for - the numbers the engine actually
     // occupies, not a PS1 SPU reverb buffer's. The driver-runtime row stays 0 (nothing has measured it).
@@ -36895,6 +37102,13 @@ void MainWindow::applyEffectNamesToUi() {
     // node pane explains. `driver.title` is a catalogue key, so the sentence is localized without a second
     // word list.
     const akseq::config::MusicSystemDriver& driver = runningDriver();
+    rack_->setTargetDriverId(QString::fromStdString(std::string(driver.id)));
+    if (driver.id == "n64") {
+      const int sys = playback_.n64ReverbSystem() >= 0 ? playback_.n64ReverbSystem()
+                                                       : (n64AbiName_ == "sm64" ? 0 : 1);
+      rack_->setN64ReverbState(static_cast<akseq::play::N64ReverbSystem>(sys), playback_.n64ReverbPreset(),
+                               playback_.effectiveN64ReverbParameters());
+    }
     // AND THE SLIDE OPCODE: V3 (FF5) slides with $D6; a V4 driver (FF6/CT) decodes $D6 as an absolute
     // octave and slides with $C8, so the lane insert must follow the running driver, not the family.
     rack_->setSnesSlideIsV4(driver.akaoVersion == akseq::config::AkaoVersion::SnesV4);
@@ -38006,6 +38220,10 @@ void MainWindow::onReverbPresetChange() {
     }
     songPanel_->refreshGcAuxEffect();
     statusBar()->showMessage(uiText("status.gc.auxEffect", {{"effect", next.toStdString()}}), 8000);
+    return;
+  }
+  if (currentDriverId_ == "n64") {
+    statusBar()->showMessage(uiText("status.reverb.n64RackHint"), 8000);
     return;
   }
   if (!hasSong()) {

@@ -720,15 +720,9 @@ int main() {
             gcRun.running.engine == PlaybackEngine::GcDsp,
         "the GC DSP engine runs as declared (the PS1 SPU is no longer the fallback for a GC session)");
   const RunningPlayback n64Run = runningPlaybackFor(playbackProfileForDriver("n64"));
-  // BACK ON THE FALLBACK (2026-11-15, after the user's report on 1e045ef0: "output is horribly regressed, lots of
-  // echo. some notes and pitches are all wrong"). The switch was landed before the engine's output had been compared
-  // with the reference, and it is not ready: the echo is the aux send feeding the whole mix, and the wrong pitches
-  // point at per-row source rates in the native material (the ARAM ladder resamples rows while
-  // N64NativeSample::sourceRateHz is the base for every row). The flag is false until both are measured; the engine,
-  // the pool wiring and the monotonic send stay in the tree, unreachable.
-  Check(n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
-            n64Run.running.engine == PlaybackEngine::PsxSpu && n64Run.running.sampleBytes == 512u * 1024u,
-        "the N64 engine is DECLARED but the PS1 SPU is what runs until its output is verified against the reference");
+  Check(!n64Run.fallback && n64Run.declared.engine == PlaybackEngine::N64Audio &&
+            n64Run.running.engine == PlaybackEngine::N64Audio && n64Run.running.sampleBytes == 0,
+        "the N64 RSP audio engine runs as declared with no PS1 SPU fallback and no fixed ARAM ceiling");
   const RunningPlayback ff7Run = runningPlaybackFor(playbackProfileForDriver("ff7"));
   Check(!ff7Run.fallback && ff7Run.running.engine == PlaybackEngine::PsxSpu,
         "a built engine (PS1 SPU) runs as declared with no fallback");

@@ -26,6 +26,8 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // plays them at `config_.releaseScale` (0.5 by default - the user's measured-by-ear "2x too long" report). The
   // engine applies the product when it schedules each note, so the measured GAIN rate follows it.
   engineConfig.releaseScale = config_.releaseScale;
+  engineConfig.weightedAuxSend = true;
+  engineConfig.auxStandInSend = 0.0;
   engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples.resize(material_->samples.size());
   nativeSamples_ = 0;
@@ -64,8 +66,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     }
     if (!digits || ordinal < 0 || static_cast<std::size_t>(ordinal) >= material_->samples.size()) continue;
     const codec::n64::N64NativeSample& native = material_->samples[static_cast<std::size_t>(ordinal)];
-    if (native.pcm.empty() || !std::isfinite(native.rootKeyFull) || native.rootKeyFull < 1.0 ||
-        native.rootKeyFull > 126.0) {
+    if (native.pcm.empty() || !std::isfinite(native.rootKeyFull) || !(native.sourceRateHz > 0.0)) {
       // A ROW THE MATERIAL CANNOT SOUND KEEPS THE PSX DECLARATION (docs/200 §200.11). That is a WRONG-PITCH row, not a
       // silent one: it plays at 2^((pitch-unity)/12) over the source-rate PCM instead of at the native root. Counted
       // and named, so it can never hide behind "N row(s) declared" again - one such row put a whole song 23.47
@@ -78,11 +79,11 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     // single-note probe, docs/200 §200.11). `rootKeyFull` is 38.999999 in floating point for a row whose true root is
     // 39: flooring it to 38 and pairing it with +100 cents means, in the engine's law
     // (`2^((pitch-root)/12) * 2^(cents/1200)`), an effective root of 37 - TWO SEMITONES SHARP, which is exactly the
-    // +224 cents the probe measured between the engine's note and the material's own fundamental. The signed residual
-    // fixes it: root 39, cents 0.
+    // +224 cents the probe measured between the engine's note and the material's own fundamental. Note the sign:
+    // `step ∝ 2^((pitch - rootKey)/12) * 2^(tuneCents/1200)`, so `tuneCents = round((rootKey - rootKeyFull) * 100)`.
     const int rootKey = static_cast<int>(std::lround(native.rootKeyFull));
     sample.rootKey = rootKey;
-    sample.tuneCents = static_cast<int>(std::lround((native.rootKeyFull - static_cast<double>(rootKey)) * 100.0));
+    sample.tuneCents = static_cast<int>(std::lround((static_cast<double>(rootKey) - native.rootKeyFull) * 100.0));
     ++declaredSamples;
   }
   if (!engine_.configure(engineConfig, nativePlan, &engineError)) {
@@ -96,7 +97,9 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   const int reverbPreset =
       config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
   const bool reverbConfigured =
-      reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+      config_.customReverbParameters.has_value()
+          ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
+          : reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
   if (reverbConfigured) {
     reverb_.setMasterSendGain(config_.reverbSendGain);
   }
@@ -121,19 +124,25 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   report_.push_back("native material: " + std::to_string(nativeSamples_) +
                     " VADPCM-decoded sample(s), parallel to the bank rows (no PSX re-encode in this audio path)");
   if (reverbConfigured) {
-    const int presetIndex =
-        config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
-    const N64ReverbPreset* preset = n64ReverbPreset(config_.reverbSystem, presetIndex);
-    report_.push_back("reverb: " + std::string(preset != nullptr ? preset->name : "unnamed preset") +
+    const std::string presetName = config_.customReverbParameters.has_value()
+                                       ? std::string("custom AL aux parameters")
+                                       : [&]() {
+                                           const int presetIndex = config_.reverbPreset >= 0
+                                                                       ? config_.reverbPreset
+                                                                       : n64ReverbDefaultPresetIndex(config_.reverbSystem);
+                                           const N64ReverbPreset* preset =
+                                               n64ReverbPreset(config_.reverbSystem, presetIndex);
+                                           return preset != nullptr ? preset->name : std::string("unnamed preset");
+                                         }();
+    report_.push_back("reverb: " + presetName +
                       " on the AL aux bus, " + std::to_string(reverb_.delaySamples()) +
                       " sample(s) of delay");
   } else {
     report_.push_back("reverb: REFUSED by the AL aux bus model (dry voice mix)");
   }
-  report_.push_back("reverb send: " + std::to_string(config_.reverbSendGain) +
-                    " of the voice sum (the game's own wet fraction, wet 20480 / dry 32767 = 0.625; docs/200 §200.12)");
-  report_.push_back("named: no per-voice send amount in the plan (the bus send is the unit's gain); the N64 envelope "
-                    "tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
+  report_.push_back("reverb send: per-voice hub ReverbSend * " + std::to_string(config_.reverbSendGain) +
+                    " master bus gain (docs/200 §200.12)");
+  report_.push_back("named: the N64 envelope tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
   // THE RELEASE LAW, STATED (docs/199): the one place this target deviates from the lane's own seconds. The number
   // is a whole percent so the line is stable for a check to read; 50 % is the shipping default.
   {
@@ -154,7 +163,9 @@ void N64Renderer::reset() noexcept {
   const int reverbPreset =
       config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
   const bool reverbConfigured =
-      reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+      config_.customReverbParameters.has_value()
+          ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
+          : reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
   if (reverbConfigured) reverb_.setMasterSendGain(config_.reverbSendGain);
 }
 
@@ -184,7 +195,7 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
     // the left tank: 36 Dodongo's Cavern rendered with a COMPLETELY SILENT right channel (R -200 dB) on this path,
     // and 42 Jabu-Jabu sat 15.6 dB left-heavy. The source engine sums the channels into one aux bus and drives both
     // tanks, which is what spreads a hard-panned dry voice - the same fix the Player's N64 branch needed.
-    const float aux = 0.5f * (sendLeft_[frame] + sendRight_[frame]);
+    const float aux = 0.5f * (sendLeft_[frame] + sendRight_[frame]) * static_cast<float>(config_.masterVolume);
     sendInterleaved_[frame * 2] = aux;
     sendInterleaved_[frame * 2 + 1] = aux;
     // SOLO SOUNDS THE WET ONLY (the Player's `mix = soloed ? 0 : dry` before the unit adds its return).

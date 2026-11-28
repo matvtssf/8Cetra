@@ -500,6 +500,13 @@ class Playback {
   }
   [[nodiscard]] int n64ReverbSystem() const noexcept { return n64ReverbSystem_; }
   [[nodiscard]] int n64ReverbPreset() const noexcept { return n64ReverbPreset_; }
+  void setN64ReverbParameters(std::optional<akseq::play::N64ReverbParameters> params) {
+    n64ReverbParams_ = std::move(params);
+  }
+  [[nodiscard]] const std::optional<akseq::play::N64ReverbParameters>& n64ReverbParameters() const noexcept {
+    return n64ReverbParams_;
+  }
+  [[nodiscard]] akseq::play::N64ReverbParameters effectiveN64ReverbParameters() const noexcept;
   [[nodiscard]] int n64NotePoolSize() const noexcept { return n64NotePoolSize_; }
   // WHETHER `sharedBank()` CAME FROM AN OVERRIDE OR WAS FOUND IN THE IMAGE. A caller that re-loads the same
   // song (an edit rebuilds the Player) must hand the override back or `AkaoBank::find` takes over and the
@@ -912,6 +919,10 @@ void triggerMetronomeClick(int sound);
   // would leave every other check green and the key silent, which is the exact shape of defect the user
   // reported about the piano roll. The peak is taken while the slot is built, on the UI thread.
   [[nodiscard]] int auditionPeak() const { return auditionPeak_; }
+  [[nodiscard]] std::vector<std::int16_t> debugAuditionPcmForCheck() {
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    return auditionPcm_;
+  }
   // HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR, and how many stops handed over to a reverb tail. Read by the
   // mapping modal's gated check so "it rings out on stop" is a number rather than a claim about a speaker; public
   // for the same reason `auditionPeak` is.
@@ -1085,6 +1096,7 @@ void triggerMetronomeClick(int sound);
   // an OoT song keeps the eight notes the game's spec gives it instead of stealing them.
   int n64NotePoolSize_ = 16;
   int n64ReverbPreset_ = -1;
+  std::optional<akseq::play::N64ReverbParameters> n64ReverbParams_;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.
   bool bankOverridden_ = false;
@@ -1167,6 +1179,13 @@ void triggerMetronomeClick(int sound);
   std::shared_ptr<const akseq::play::AkaoBank> auditionBank_;
   std::vector<std::uint8_t> auditionImage_;
   int auditionSampleRate_ = 44100;
+  bool auditionUsedN64_ = false;
+  int auditionDirectArticulation_ = -1;
+  std::shared_ptr<const akseq::codec::n64::N64NativeBank> auditionN64Bank_;
+  int auditionN64System_ = 0;
+  int auditionN64Preset_ = -1;
+  std::optional<akseq::play::N64ReverbParameters> auditionN64Params_;
+  float auditionN64SendGain_ = 1.0f;
   // HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR, for the gated check that a stop with a reverb rings out instead
   // of going silent: a number, rather than a claim about a speaker.
   //

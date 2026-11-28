@@ -153,20 +153,24 @@ void AramPane::setUsage(long long usedBytes, long long limitBytes, long long sam
   // never changes colour, which is why this is rich text inside one label instead of a stylesheet on the
   // whole label. `readoutPlain_` is what the report prints, so the markup never leaks into a check.
   budgetState_ = aramBudgetState(usedBytes_, limitBytes_);
-  const int pct = limitBytes_ > 0
-                      ? static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0))
-                      : 0;
-  readoutPlain_ = QStringLiteral("%1 / %2 (%3%)").arg(asK(usedBytes_)).arg(asK(limitBytes_)).arg(pct);
-  if (readout_ != nullptr) {
-    if (budgetState_ == AramBudgetState::Normal) {
-      readout_->setText(readoutPlain_);
-    } else {
-      const QColor colour = budgetState_ == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
-      // ONE place the state becomes a colour, so the ribbon and the Songs card cannot pick different ones.
-      readout_->setText(QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span "
-                                       "style=\"color:%1;\">%4%</span>)")
-                            .arg(colour.name(), asK(usedBytes_), asK(limitBytes_))
-                            .arg(pct));
+  if (limitBytes_ <= 0) {
+    readoutPlain_ = asK(usedBytes_);
+    if (readout_ != nullptr) readout_->setText(readoutPlain_);
+  } else {
+    const int pct =
+        static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0));
+    readoutPlain_ = QStringLiteral("%1 / %2 (%3%)").arg(asK(usedBytes_)).arg(asK(limitBytes_)).arg(pct);
+    if (readout_ != nullptr) {
+      if (budgetState_ == AramBudgetState::Normal) {
+        readout_->setText(readoutPlain_);
+      } else {
+        const QColor colour = budgetState_ == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
+        // ONE place the state becomes a colour, so the ribbon and the Songs card cannot pick different ones.
+        readout_->setText(QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span "
+                                         "style=\"color:%1;\">%4%</span>)")
+                              .arg(colour.name(), asK(usedBytes_), asK(limitBytes_))
+                              .arg(pct));
+      }
     }
   }
   applyBreakdown();
@@ -223,17 +227,17 @@ void AramPane::applyBreakdown() {
     // The tooltip exists whichever arrangement is drawn, so a hidden cell's number is still reachable.
     driverCol_->setToolTip(text("aram.driver.hint", {{"driver", asK(driverRuntimeBytes_).toStdString()}}));
   }
-  // WHICH MACHINE'S EFFECT THIS IS. The pane is the only surface that already knew its chip (`driverName_`
-  // is "PSX" or "SNES/SFC"), so the word in the sum's sentence comes from here rather than from a second
-  // derivation. The user's rule (2026-10-19): Reverb in PSX mode, Echo in SNES mode.
-  const bool isPsx = driverName_ == QLatin1String("PSX");
-  const QString effectWord = text(isPsx ? "effect.name.psx" : "effect.name.snes");
+  // WHICH MACHINE'S EFFECT THIS IS. Only SNES/SFC engines call this unit "Echo"; PSX/PS2/N64/GC call it "Reverb".
+  const bool isSnes = driverName_.contains(QLatin1String("SNES")) ||
+                      driverName_.contains(QLatin1String("SFC")) ||
+                      driverName_.contains(QLatin1String("S-DSP"));
+  const QString effectWord = text(isSnes ? "effect.name.snes" : "effect.name.psx");
   if (meter_ != nullptr) {
     // THE READOUT'S OWN HINT: every part of the sum is named, so a reader who adds the four columns up and
     // finds them short of the total knows which part to blame rather than assuming the arithmetic is wrong.
     const QString hint = text("aram.used.hint",
                               {{"used", asK(usedBytes_).toStdString()},
-                               {"limit", asK(limitBytes_).toStdString()},
+                               {"limit", limitBytes_ > 0 ? asK(limitBytes_).toStdString() : std::string("unbounded")},
                                {"effect", effectWord.toStdString()}});
     meter_->setToolTip(hint);
     // THE TITLE CARRIES IT TOO, because the pane is 208 px and the title is what a reader hovers first. It is
@@ -241,8 +245,8 @@ void AramPane::applyBreakdown() {
     if (title_ != nullptr) title_->setToolTip(hint);
   }
   if (echoCol_ != nullptr) {
-    echoCol_->setToolTip(text(isPsx ? "aram.reverb.hint" : "aram.echo.hint",
-                              {{isPsx ? "reverb" : "echo", asK(echoBytes_).toStdString()}}));
+    echoCol_->setToolTip(text(isSnes ? "aram.echo.hint" : "aram.reverb.hint",
+                              {{isSnes ? "echo" : "reverb", asK(echoBytes_).toStdString()}}));
   }
 }
 

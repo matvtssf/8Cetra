@@ -10,6 +10,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/hub/document.h"  // the ONE document dispatch (docs/189 P3c-3)
+#include "akseq/hub/psx_projection.h"
 #include <tuple>  // the plan-equivalence audit's per-note triples
 #include "akseq/play/hub_schedule.h"  // the target-neutral plan
 #include "akseq/play/gc_engine.h"  // the GameCube DSP engine (docs/194/195)
@@ -104,6 +105,64 @@ synthesizeGcNativeMaterialFromAkaoBank(const akseq::play::AkaoBank& bank) {
   material->report.push_back("synthesized " + std::to_string(nonEmpty) +
                              " GC sample(s) from session PSX bank");
   return material;
+}
+
+[[nodiscard]] bool renderN64AuditionPcm(
+    const akseq::codec::akao::Sequence& seq, const akseq::play::AkaoBank& bank,
+    const std::shared_ptr<const akseq::codec::n64::N64NativeBank>& nativeBank, int directArticulation,
+    unsigned sampleRate, int reverbSystem, int reverbPreset,
+    const std::optional<akseq::play::N64ReverbParameters>& customParams, float reverbSendGain,
+    bool reverbBypassed, std::size_t frames, std::vector<std::int16_t>& outPcm) {
+  if (nativeBank == nullptr || nativeBank->samples.empty()) return false;
+  akseq::hub::PsxProjectionOptions projOpts;
+  projOpts.sourceDriver = "n64";
+  akseq::hub::PsxProjectionResult proj = akseq::hub::projectPsxSequence(seq, &bank, projOpts);
+  if (directArticulation >= 0) {
+    const std::string smpId = "psx:smp:" + std::to_string(directArticulation);
+    const std::string artId = "psx:art:direct:" + std::to_string(directArticulation);
+    akseq::hub::HubInstrument inst;
+    inst.id = artId;
+    inst.name = artId;
+    akseq::hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = smpId;
+    inst.regions.push_back(std::move(region));
+    proj.score.instruments.push_back(std::move(inst));
+    if (!proj.score.tracks.empty()) {
+      for (auto& prog : proj.score.tracks[0].programs) prog.instrumentId = artId;
+      if (proj.score.tracks[0].programs.empty()) {
+        akseq::hub::HubProgramChange pc;
+        pc.tick = 0;
+        pc.program = 0;
+        pc.instrumentId = artId;
+        proj.score.tracks[0].programs.push_back(std::move(pc));
+      }
+    }
+  }
+  akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(proj.score);
+  akseq::play::N64RendererConfig cfg;
+  cfg.sampleRate = sampleRate > 0 ? sampleRate : 44100u;
+  cfg.material = nativeBank;
+  cfg.targetDriver = "n64";
+  cfg.maxVoices = 8;
+  cfg.reverbSystem = reverbSystem >= 0 ? static_cast<akseq::play::N64ReverbSystem>(reverbSystem)
+                                       : akseq::play::N64ReverbSystem::Sm64;
+  cfg.reverbPreset = reverbPreset;
+  cfg.customReverbParameters = customParams;
+  cfg.reverbSendGain = reverbSendGain;
+  akseq::play::N64Renderer renderer(cfg);
+  std::string err;
+  if (!renderer.configureFromPlan(plan, &err)) return false;
+  renderer.setReverbBypassed(reverbBypassed);
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  renderer.render(left.data(), right.data(), frames);
+  for (std::size_t i = 0; i < frames; ++i) {
+    outPcm[i * 2] = static_cast<std::int16_t>(std::lround(std::clamp(left[i], -1.0f, 1.0f) * 32767.0f));
+    outPcm[i * 2 + 1] = static_cast<std::int16_t>(std::lround(std::clamp(right[i], -1.0f, 1.0f) * 32767.0f));
+  }
+  return true;
 }
 
 }  // namespace
@@ -732,9 +791,39 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   // gets the same image the song's own Player did.
   options.image = image;
   options.loop = false;
+  applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
+  const bool n64Target = playbackTargetDriverId_ == "n64";
+  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64") {
+    options.unboundedPitch = true;
+  }
+  if (auditionReverb > 0 && (n64ReverbSystem_ >= 0 || n64Target)) {
+    options.useN64Reverb = true;
+    options.n64ReverbSystem = n64ReverbSystem_ >= 0 ? n64ReverbSystem_ : 0;
+    options.n64ReverbPreset = n64ReverbPreset_;
+    options.n64ReverbParams = n64ReverbParams_;
+  }
 
   // Render 1.5 seconds upfront for instant response; stopAudition handles key-off release tail asynchronously.
   const std::size_t auditionFrames = std::min<std::size_t>(static_cast<std::size_t>(audioRate_) * 3 / 2, kMaxAuditionFrames);
+
+  std::shared_ptr<const akseq::codec::n64::N64NativeBank> effectiveN64Bank;
+  if (n64Target && bank != nullptr && !bank->empty()) {
+    effectiveN64Bank = (bank == bank_ && n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty())
+                           ? n64NativeBank_
+                           : synthesizeN64NativeBankFromAkaoBank(*bank);
+  }
+  std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
+  bool usedN64 = false;
+  if (effectiveN64Bank != nullptr && !effectiveN64Bank->samples.empty()) {
+    usedN64 = renderN64AuditionPcm(
+        toPlay, *bank, effectiveN64Bank, /*directArticulation=*/-1, audioRate_,
+        n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_,
+        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm);
+  }
+  if (!usedN64) {
+    akseq::play::Player auditioner(toPlay, options);
+    auditioner.render(pcm.data(), auditionFrames);
+  }
 
   if (auditionReverb > 0) {
     std::lock_guard<std::mutex> lock(auditionMutex_);
@@ -746,6 +835,13 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     auditionBank_ = bank;
     auditionImage_ = image;
     auditionSampleRate_ = audioRate_;
+    auditionUsedN64_ = usedN64;
+    auditionDirectArticulation_ = -1;
+    auditionN64Bank_ = effectiveN64Bank;
+    auditionN64System_ = n64ReverbSystem_ >= 0 ? n64ReverbSystem_ : 0;
+    auditionN64Preset_ = n64ReverbPreset_;
+    auditionN64Params_ = n64ReverbParams_;
+    auditionN64SendGain_ = static_cast<float>(reverbWet_) / 100.0f;
   } else {
     // A DRY AUDITION HAS NO TAIL. Clearing both here is what stops a later dry stop from ringing out on a
     // previous note's buffer, which would sound like a ghost.
@@ -754,11 +850,10 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     auditionReverb_ = -1;
     hasAuditionSource_ = false;
     auditionSource_.tracks.clear();
+    auditionUsedN64_ = false;
+    auditionDirectArticulation_ = -1;
+    auditionN64Bank_.reset();
   }
-
-  akseq::play::Player auditioner(toPlay, options);
-  std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
-  auditioner.render(pcm.data(), auditionFrames);
 
   // THE PEAK, taken here because this is the only moment the whole slot is known and this thread owns it.
   // A peak of 0 means the note resolved to nothing — the bank has no sample for this key and program, or the
@@ -930,11 +1025,37 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   options.image = image;
   options.loop = false;
   options.directArticulation = static_cast<std::size_t>(sampleId);
+  applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
+  const bool n64Target = playbackTargetDriverId_ == "n64";
+  if (n64ReverbSystem_ >= 0 || n64Target || playbackSourceDriverId_ == "n64") {
+    options.unboundedPitch = true;
+  }
+  if (auditionReverb > 0 && (n64ReverbSystem_ >= 0 || n64Target)) {
+    options.useN64Reverb = true;
+    options.n64ReverbSystem = n64ReverbSystem_ >= 0 ? n64ReverbSystem_ : 0;
+    options.n64ReverbPreset = n64ReverbPreset_;
+    options.n64ReverbParams = n64ReverbParams_;
+  }
 
-  akseq::play::Player auditioner(toPlay, options);
   const std::size_t auditionFrames = std::min<std::size_t>(static_cast<std::size_t>(audioRate_) * 3 / 2, kMaxAuditionFrames);
   std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
-  auditioner.render(pcm.data(), auditionFrames);
+  std::shared_ptr<const akseq::codec::n64::N64NativeBank> effectiveN64Bank;
+  if (n64Target && bank != nullptr && !bank->empty()) {
+    effectiveN64Bank = (bank == bank_ && n64NativeBank_ != nullptr && !n64NativeBank_->samples.empty())
+                           ? n64NativeBank_
+                           : synthesizeN64NativeBankFromAkaoBank(*bank);
+  }
+  bool usedN64 = false;
+  if (effectiveN64Bank != nullptr && !effectiveN64Bank->samples.empty()) {
+    usedN64 = renderN64AuditionPcm(
+        toPlay, *bank, effectiveN64Bank, sampleId, audioRate_,
+        n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_,
+        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm);
+  }
+  if (!usedN64) {
+    akseq::play::Player auditioner(toPlay, options);
+    auditioner.render(pcm.data(), auditionFrames);
+  }
 
   int peak = 0;
   for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
@@ -952,6 +1073,31 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
     lastAuditionAdsr_ = adsr;
     hasAuditionAdsr_ = true;
     auditionPeak_ = peak;
+    if (auditionReverb > 0) {
+      auditionRingOutPcm_.clear();
+      auditionRingOutStart_ = static_cast<std::size_t>(audioRate_);
+      auditionReverb_ = auditionReverb;
+      auditionSource_ = toPlay;
+      hasAuditionSource_ = true;
+      auditionBank_ = bank;
+      auditionImage_ = image;
+      auditionSampleRate_ = audioRate_;
+      auditionUsedN64_ = usedN64;
+      auditionDirectArticulation_ = sampleId;
+      auditionN64Bank_ = effectiveN64Bank;
+      auditionN64System_ = n64ReverbSystem_ >= 0 ? n64ReverbSystem_ : 0;
+      auditionN64Preset_ = n64ReverbPreset_;
+      auditionN64Params_ = n64ReverbParams_;
+      auditionN64SendGain_ = static_cast<float>(reverbWet_) / 100.0f;
+    } else {
+      auditionRingOutPcm_.clear();
+      auditionReverb_ = -1;
+      hasAuditionSource_ = false;
+      auditionSource_.tracks.clear();
+      auditionUsedN64_ = false;
+      auditionDirectArticulation_ = -1;
+      auditionN64Bank_.reset();
+    }
     auditionActive_.store(true, std::memory_order_relaxed);
   }
 
@@ -1023,6 +1169,25 @@ void Playback::stopAudition() {
     options.bank = auditionBank_;
     options.image = auditionImage_;
     options.loop = false;
+    options.directArticulation =
+        auditionDirectArticulation_ >= 0 ? static_cast<std::size_t>(auditionDirectArticulation_) : SIZE_MAX;
+    applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
+    if (n64ReverbSystem_ >= 0 || playbackTargetDriverId_ == "n64" || playbackSourceDriverId_ == "n64") {
+      options.unboundedPitch = true;
+    }
+    if (n64ReverbSystem_ >= 0 || playbackTargetDriverId_ == "n64") {
+      options.useN64Reverb = true;
+      options.n64ReverbSystem = auditionN64System_;
+      options.n64ReverbPreset = auditionN64Preset_;
+      options.n64ReverbParams = auditionN64Params_;
+    }
+    const bool useN64Worker = auditionUsedN64_ && auditionBank_ != nullptr && auditionN64Bank_ != nullptr;
+    const int directArt = auditionDirectArticulation_;
+    const auto n64BankCopy = auditionN64Bank_;
+    const int n64Sys = auditionN64System_;
+    const int n64Pre = auditionN64Preset_;
+    const auto n64Par = auditionN64Params_;
+    const float n64Send = auditionN64SendGain_;
     // AUDIT UI-04, OFF-THREAD. The render used to run here on the GUI thread (first with the audio mutex
     // held, then with it released). Both halves were real: the mutex stalled the device, and the work still
     // froze the window. The render is now launched on a worker and adopted by the DEVICE thread in
@@ -1034,10 +1199,20 @@ void Playback::stopAudition() {
     lock.unlock();
     staleKeyOff = {};  // never block auditionMutex_ waiting for an old std::async future
     auto future = std::async(std::launch::async,
-                             [released = std::move(released), options, pos, auditionFrames]() {
-                               akseq::play::Player player(released, options);
+                             [released = std::move(released), options, pos, auditionFrames, useN64Worker,
+                              directArt, n64BankCopy, n64Sys, n64Pre, n64Par, n64Send]() {
                                std::vector<std::int16_t> full(kMaxAuditionFrames * 2, 0);
-                               player.render(full.data(), auditionFrames);
+                               bool renderedN64 = false;
+                               if (useN64Worker && options.bank != nullptr) {
+                                 renderedN64 = renderN64AuditionPcm(
+                                     released, *options.bank, n64BankCopy, directArt,
+                                     static_cast<unsigned>(options.sampleRate), n64Sys, n64Pre, n64Par,
+                                     n64Send, /*reverbBypassed=*/false, auditionFrames, full);
+                               }
+                               if (!renderedN64) {
+                                 akseq::play::Player player(released, options);
+                                 player.render(full.data(), auditionFrames);
+                               }
                                if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
                                  long long tail = 0;
                                  for (std::size_t i = pos; i < full.size() / 2; ++i) {
@@ -1511,6 +1686,20 @@ std::size_t Playback::bakedBankArticulations() const {
 void Playback::setPlaybackTarget(std::string targetDriverId, std::string sourceDriverId) {
   playbackTargetDriverId_ = std::move(targetDriverId);
   playbackSourceDriverId_ = std::move(sourceDriverId);
+}
+
+akseq::play::N64ReverbParameters Playback::effectiveN64ReverbParameters() const noexcept {
+  if (n64ReverbParams_.has_value()) return *n64ReverbParams_;
+  const auto sys = n64ReverbSystem_ >= 0
+                       ? static_cast<akseq::play::N64ReverbSystem>(n64ReverbSystem_)
+                       : akseq::play::N64ReverbSystem::Sm64;
+  const int presetIdx = n64ReverbPreset_ >= 0 ? n64ReverbPreset_
+                                              : akseq::play::n64ReverbDefaultPresetIndex(sys);
+  const auto* preset = akseq::play::n64ReverbPreset(sys, presetIdx);
+  if (preset != nullptr) return preset->parameters;
+  akseq::play::N64ReverbParameters fallback;
+  fallback.system = sys;
+  return fallback;
 }
 
 std::string Playback::debugLiveEffectsSummary() const {
@@ -2021,6 +2210,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   n64ReverbSystem_ = n64ReverbSystem;
   n64NotePoolSize_ = n64NotePoolSize > 0 ? n64NotePoolSize : 16;
   n64ReverbPreset_ = n64ReverbPreset;
+  if (n64ReverbSystem < 0) n64ReverbParams_.reset();
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
   // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
@@ -2234,6 +2424,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // choice, so the range follows the source.
   if (n64ReverbSystem >= 0 || declaredPlayback.reverb == akseq::config::PlaybackReverb::N64AlAuxBus) {
     options.unboundedPitch = true;
+  }
+  if (n64ReverbSystem >= 0) {
+    options.useN64Reverb = true;
+    options.n64ReverbSystem = n64ReverbSystem;
+    options.n64ReverbPreset = n64ReverbPreset;
+    options.n64ReverbParams = n64ReverbParams_;
   }
   // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
   // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is
@@ -3410,6 +3606,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
                                  ? static_cast<akseq::play::N64ReverbSystem>(n64ReverbSystem_)
                                  : akseq::play::N64ReverbSystem::Sm64;
     n64Config.reverbPreset = n64ReverbPreset_;
+    n64Config.customReverbParameters = n64ReverbParams_;
+    n64Config.reverbSendGain = static_cast<float>(reverbWet_) / 100.0f;
     auto engine = std::make_unique<akseq::play::N64Renderer>(n64Config);
     std::string engineError;
     if (!engine->configureFromPlan(plan, &engineError)) {

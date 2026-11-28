@@ -1105,22 +1105,26 @@ void SongPanel::refresh() {
                           : (budgetState == AramBudgetState::NearLimit ? theme_.caution.name()
                                                                        : positive(theme_).name())));
 
-  const long long cap = facts_.aramTotalBytes > 0 ? facts_.aramTotalBytes : 1;
-  const int pct = static_cast<int>((static_cast<double>(facts_.aramUsedBytes) / static_cast<double>(cap)) * 100.0);
   const QString usedText = QStringLiteral("%1 KiB").arg(kib(facts_.aramUsedBytes));
-  const QString limitText = QStringLiteral("%1 KiB").arg(kib(facts_.aramTotalBytes));
-  if (budgetState == AramBudgetState::Normal) {
-    aramBudgetVal_->setText(
-        QStringLiteral("%1 / %2 (%3%)").arg(usedText, limitText).arg(pct));
+  if (facts_.aramTotalBytes <= 0) {
+    aramBudgetVal_->setText(usedText);
   } else {
-    // RICH TEXT so the limit keeps its normal colour: colouring the whole label would make the TARGET look
-    // wrong, when it is the song that exceeds it.
-    const QColor colour =
-        budgetState == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
-    aramBudgetVal_->setText(
-        QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span style=\"color:%1;\">%4%</span>)")
-            .arg(colour.name(), usedText, limitText)
-            .arg(pct));
+    const long long cap = facts_.aramTotalBytes;
+    const int pct = static_cast<int>((static_cast<double>(facts_.aramUsedBytes) / static_cast<double>(cap)) * 100.0);
+    const QString limitText = QStringLiteral("%1 KiB").arg(kib(facts_.aramTotalBytes));
+    if (budgetState == AramBudgetState::Normal) {
+      aramBudgetVal_->setText(
+          QStringLiteral("%1 / %2 (%3%)").arg(usedText, limitText).arg(pct));
+    } else {
+      // RICH TEXT so the limit keeps its normal colour: colouring the whole label would make the TARGET look
+      // wrong, when it is the song that exceeds it.
+      const QColor colour =
+          budgetState == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
+      aramBudgetVal_->setText(
+          QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span style=\"color:%1;\">%4%</span>)")
+              .arg(colour.name(), usedText, limitText)
+              .arg(pct));
+    }
   }
   // THE CARD'S TITLE NAMES THE CHIP THE BUDGET BELONGS TO. It used to say SPU for every session, so a Super
   // Famicom target's 64 KiB read as a PlayStation total that had somehow shrunk. The chip word comes from the

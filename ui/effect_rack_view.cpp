@@ -899,6 +899,14 @@ class LaneCanvas : public QWidget {
     n64ReverbPreset_ = preset;
     updateEditor();
   }
+  void setN64ReverbState(akseq::play::N64ReverbSystem system, int preset,
+                         const akseq::play::N64ReverbParameters& params) {
+    n64ReverbSystem_ = system;
+    n64ReverbPreset_ = preset;
+    n64ReverbParams_ = params;
+    hasN64ReverbParams_ = true;
+    updateEditor();
+  }
   void setLoopRegions(const std::vector<RackLoopRegion>& regions) {
     loopRegions_ = regions;
     if (selectedLoopRegion_ >= static_cast<int>(loopRegions_.size())) {
@@ -1050,6 +1058,11 @@ class LaneCanvas : public QWidget {
   void setLevelTarget(akseq::edit::LevelTargetFamily family, const QString& driverLabel) {
     levelTargetFamily_ = family;
     levelTargetDriver_ = driverLabel;
+    update();
+  }
+  void setTargetDriverId(const QString& driverId) {
+    targetDriverId_ = driverId;
+    updateEditor();
     update();
   }
   // THE VOLUME PAGE'S TYPED NODES AS TEXT, for the headless check. Empty for every other page. The report is a
@@ -1482,6 +1495,7 @@ class LaneCanvas : public QWidget {
   int selectedEffectNode_ = -1;
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");
+  QString targetDriverId_ = QStringLiteral("ff7");
   // THE EDIT HANDLER, pushed in by EffectRackView; null means the pages are read-only (no shell edit path).
   RackNodeEditHandler editHandler_;
   // The left-pane editor. Owned by this page; shown only when a per-effect node is selected.
@@ -1529,6 +1543,9 @@ class LaneCanvas : public QWidget {
   bool snapToNote_ = false;
   int gridSnapTicks_ = 0;
   int n64ReverbPreset_ = -1;
+  akseq::play::N64ReverbSystem n64ReverbSystem_ = akseq::play::N64ReverbSystem::Zelda64;
+  akseq::play::N64ReverbParameters n64ReverbParams_{};
+  bool hasN64ReverbParams_ = false;
   bool pencilDrawing_ = false;
   bool lineDrawing_ = false;
   int lineStartTick_ = 0;
@@ -3842,6 +3859,9 @@ QString LaneCanvas::editorTitleForSelection() const {
     return name;
   }
   if (kind_ == EffectKind::ReverbDepth) {
+    if (targetDriverId_ == QStringLiteral("n64")) {
+      return QString::fromStdString(akseq::loc::tr("effect.page.n64ReverbSettings"));
+    }
     // WHICH HARDWARE'S WORD: the page is the running driver's effect (Echo on SNES, Reverb on PS1), and the
     // tab and the View menu use the same word; only the "settings" half is a catalog string.
     return QString::fromStdString(akseq::loc::tr(
@@ -4033,39 +4053,56 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
         }
       }
     }
-    if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
-      if (levelTargetDriver_ == QStringLiteral("sm64") || levelTargetDriver_ == QStringLiteral("zelda64")) {
-        const auto sys = levelTargetDriver_ == QStringLiteral("zelda64")
-                             ? akseq::play::N64ReverbSystem::Zelda64
-                             : akseq::play::N64ReverbSystem::Sm64;
-        const int count = akseq::play::n64ReverbPresetCount(sys);
-        QStringList presetNames;
-        std::vector<int> presetValues;
-        for (int i = 0; i < count; ++i) {
-          const auto* p = akseq::play::n64ReverbPreset(sys, i);
-          if (p == nullptr) continue;
-          presetValues.push_back(i);
-          presetNames << QStringLiteral("%1: %2").arg(i).arg(QString::fromStdString(p->name));
-        }
-        if (!presetValues.empty()) {
-          const int cur = n64ReverbPreset_ >= 0 ? n64ReverbPreset_
-                                                : akseq::play::n64ReverbDefaultPresetIndex(sys);
-          addCombo("n64ReverbPreset", "reverb.col.preset", cur, std::move(presetValues), std::move(presetNames));
-        }
-      } else {
-        const int currentReverbType = (seq_ != nullptr) ? static_cast<int>(seq_->reverbType) : 0;
-        QStringList presetNames = {
-            QStringLiteral("0: None / Off"),
-            QStringLiteral("1: Studio Small"),
-            QStringLiteral("2: Studio Medium"),
-            QStringLiteral("3: Studio Large"),
-            QStringLiteral("4: Hall"),
-            QStringLiteral("5: Space Echo"),
-            QStringLiteral("6: Half Echo")};
-        std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6};
-        addCombo("reverbPreset", "reverb.col.preset", currentReverbType, std::move(presetValues),
-                 std::move(presetNames));
+    if (targetDriverId_ == QStringLiteral("n64")) {
+      const auto sys = hasN64ReverbParams_ ? n64ReverbParams_.system : n64ReverbSystem_;
+      akseq::play::N64ReverbParameters p = hasN64ReverbParams_ ? n64ReverbParams_ : [&]() {
+        const int defIdx = akseq::play::n64ReverbDefaultPresetIndex(sys);
+        const auto* preset = akseq::play::n64ReverbPreset(sys, defIdx);
+        return preset != nullptr ? preset->parameters : akseq::play::N64ReverbParameters{};
+      }();
+      addCombo("n64ReverbSystem", "effect.edit.n64System",
+               p.system == akseq::play::N64ReverbSystem::Zelda64 ? 1 : 0, {0, 1},
+               QStringList{QStringLiteral("SM64"), QStringLiteral("Zelda64")});
+      const int count = akseq::play::n64ReverbPresetCount(p.system);
+      QStringList presetNames;
+      std::vector<int> presetValues;
+      for (int i = 0; i < count; ++i) {
+        const auto* preset = akseq::play::n64ReverbPreset(p.system, i);
+        if (preset == nullptr) continue;
+        presetValues.push_back(i);
+        presetNames << QStringLiteral("%1: %2").arg(i).arg(QString::fromStdString(preset->name));
       }
+      if (!presetValues.empty()) {
+        const int cur = n64ReverbPreset_ >= 0 ? n64ReverbPreset_
+                                              : akseq::play::n64ReverbDefaultPresetIndex(p.system);
+        addCombo("n64ReverbPreset", "reverb.col.preset", cur, std::move(presetValues), std::move(presetNames));
+      }
+      addInt("n64ReverbWindow", "effect.edit.n64Window", p.windowSamples, 64, 16384);
+      addInt("n64ReverbRate", "effect.edit.n64Rate", p.nativeSampleRate, 8000, 48000);
+      addCombo("n64ReverbDownsample", "effect.edit.n64Downsample", std::clamp(p.downsampleRate, 1, 2),
+               {1, 2}, QStringList{QStringLiteral("1x"), QStringLiteral("2x")});
+      addInt("n64ReverbFeedback", "effect.edit.n64Feedback",
+             static_cast<int>(std::lround(p.feedbackGain * 100.0f)), 0, 100);
+      addInt("n64ReverbOutputGain", "effect.edit.n64OutputGain",
+             static_cast<int>(std::lround(p.outputGain * 100.0f)), 0, 100);
+      addInt("n64ReverbLeakLtr", "effect.edit.n64LeakLtr",
+             static_cast<int>(std::lround(p.leakLeftToRight * 100.0f)), -100, 100);
+      addInt("n64ReverbLeakRtl", "effect.edit.n64LeakRtl",
+             static_cast<int>(std::lround(p.leakRightToLeft * 100.0f)), -100, 100);
+      addInt("n64ReverbLowpass", "effect.edit.n64Lowpass", std::clamp(p.lowpassCutoff, 0, 15), 0, 15);
+    } else if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
+      const int currentReverbType = (seq_ != nullptr) ? static_cast<int>(seq_->reverbType) : 0;
+      QStringList presetNames = {
+          QStringLiteral("0: None / Off"),
+          QStringLiteral("1: Studio Small"),
+          QStringLiteral("2: Studio Medium"),
+          QStringLiteral("3: Studio Large"),
+          QStringLiteral("4: Hall"),
+          QStringLiteral("5: Space Echo"),
+          QStringLiteral("6: Half Echo")};
+      std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6};
+      addCombo("reverbPreset", "reverb.col.preset", currentReverbType, std::move(presetValues),
+               std::move(presetNames));
     } else {
       const bool echoOn = (seq_ != nullptr) ? seq_->snesEcho.enabled : false;
       const int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
@@ -4318,7 +4355,54 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
     }
     if (fieldId == "n64ReverbPreset") {
       n64ReverbPreset_ = value;
+      hasN64ReverbParams_ = false;
       rackView_->setN64ReverbPresetRequested(value);
+      return true;
+    }
+    if (fieldId == "n64ReverbSystem") {
+      const auto newSys = value == 1 ? akseq::play::N64ReverbSystem::Zelda64
+                                     : akseq::play::N64ReverbSystem::Sm64;
+      const int defIdx = akseq::play::n64ReverbDefaultPresetIndex(newSys);
+      const auto* defPreset = akseq::play::n64ReverbPreset(newSys, defIdx);
+      akseq::play::N64ReverbParameters next =
+          defPreset != nullptr ? defPreset->parameters : akseq::play::N64ReverbParameters{};
+      next.system = newSys;
+      n64ReverbSystem_ = newSys;
+      n64ReverbPreset_ = defIdx;
+      n64ReverbParams_ = next;
+      hasN64ReverbParams_ = true;
+      rackView_->setN64ReverbParametersRequested(next);
+      return true;
+    }
+    if (fieldId == "n64ReverbWindow" || fieldId == "n64ReverbRate" || fieldId == "n64ReverbDownsample" ||
+        fieldId == "n64ReverbFeedback" || fieldId == "n64ReverbOutputGain" ||
+        fieldId == "n64ReverbLeakLtr" || fieldId == "n64ReverbLeakRtl" || fieldId == "n64ReverbLowpass") {
+      akseq::play::N64ReverbParameters next = hasN64ReverbParams_ ? n64ReverbParams_ : [&]() {
+        const int defIdx = akseq::play::n64ReverbDefaultPresetIndex(n64ReverbSystem_);
+        const auto* defPreset = akseq::play::n64ReverbPreset(n64ReverbSystem_, defIdx);
+        return defPreset != nullptr ? defPreset->parameters : akseq::play::N64ReverbParameters{};
+      }();
+      if (fieldId == "n64ReverbWindow") {
+        next.windowSamples = std::clamp(value, 64, 16384);
+      } else if (fieldId == "n64ReverbRate") {
+        next.nativeSampleRate = std::clamp(value, 8000, 48000);
+      } else if (fieldId == "n64ReverbDownsample") {
+        next.downsampleRate = std::clamp(value, 1, 2);
+      } else if (fieldId == "n64ReverbFeedback") {
+        next.feedbackGain = static_cast<float>(std::clamp(value, 0, 100)) / 100.0f;
+      } else if (fieldId == "n64ReverbOutputGain") {
+        next.outputGain = static_cast<float>(std::clamp(value, 0, 100)) / 100.0f;
+      } else if (fieldId == "n64ReverbLeakLtr") {
+        next.leakLeftToRight = static_cast<float>(std::clamp(value, -100, 100)) / 100.0f;
+      } else if (fieldId == "n64ReverbLeakRtl") {
+        next.leakRightToLeft = static_cast<float>(std::clamp(value, -100, 100)) / 100.0f;
+      } else if (fieldId == "n64ReverbLowpass") {
+        next.lowpassCutoff = std::clamp(value, 0, 15);
+      }
+      n64ReverbParams_ = next;
+      n64ReverbSystem_ = next.system;
+      hasN64ReverbParams_ = true;
+      rackView_->setN64ReverbParametersRequested(next);
       return true;
     }
     if (fieldId == "echoTemplate") {
@@ -6592,7 +6676,7 @@ class AddEffectDialog : public QDialog {
  public:
   AddEffectDialog(const Theme& theme, akseq::edit::EffectNameFamily family,
                   const std::vector<EffectKind>& existingKinds, QWidget* parent = nullptr,
-                  bool supportsSlur = true)
+                  bool supportsSlur = true, const QString& driverId = QStringLiteral("ff7"))
       : QDialog(parent), theme_(theme) {
     setWindowTitle(QString::fromStdString(akseq::loc::tr("effect.add.dialog.title")));
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -6627,29 +6711,40 @@ class AddEffectDialog : public QDialog {
     // apart. Removed rather than recoloured, which also keeps this file free of colour decisions.
 
     std::vector<EffectKind> candidates;
-    candidates.push_back(EffectKind::Volume);
-    candidates.push_back(EffectKind::Pan);
-    candidates.push_back(EffectKind::PitchWheel);
-    candidates.push_back(EffectKind::ReverbDepth);
-    candidates.push_back(EffectKind::VibratoDepth);
-    candidates.push_back(EffectKind::TremoloDepth);
-    if (family == akseq::edit::EffectNameFamily::PlayStation) {
-      candidates.push_back(EffectKind::Crossfade);
+    if (driverId == QStringLiteral("n64")) {
+      candidates.push_back(EffectKind::Volume);
+      candidates.push_back(EffectKind::Pan);
+      candidates.push_back(EffectKind::PitchWheel);
+      candidates.push_back(EffectKind::ReverbDepth);
+      candidates.push_back(EffectKind::VibratoDepth);
+      candidates.push_back(EffectKind::Legato);
+    } else {
+      candidates.push_back(EffectKind::Volume);
+      candidates.push_back(EffectKind::Pan);
+      candidates.push_back(EffectKind::PitchWheel);
+      candidates.push_back(EffectKind::ReverbDepth);
+      candidates.push_back(EffectKind::VibratoDepth);
+      candidates.push_back(EffectKind::TremoloDepth);
+      if (family == akseq::edit::EffectNameFamily::PlayStation &&
+          (driverId == QStringLiteral("ff7") || driverId == QStringLiteral("ff8") ||
+           driverId == QStringLiteral("ff9"))) {
+        candidates.push_back(EffectKind::Crossfade);
+      }
+      if (family == akseq::edit::EffectNameFamily::SuperFamicom) {
+        candidates.push_back(EffectKind::PitchMod);
+      }
+      // THE LIST IS WHAT CAN ACTUALLY BE INSERTED (2026-11-06 note-tools audit). `effectInsertEvents` returns
+      // no events for the ADSR envelope (eight independent absolute fields - there is no "switch the envelope
+      // on" command) and for the sustain pedal (the model's 0xFB event is not an AKAO VERSION_1_0 byte, so
+      // writing one into this document would desync the stream). Offering them here is how a user reached
+      // "I created a tab and the effect was not applied"; they are not offered, and their tabs still appear
+      // when the song itself carries their commands.
+      candidates.push_back(EffectKind::Noise);
+      if (supportsSlur) {
+        candidates.push_back(EffectKind::Slur);
+      }
+      candidates.push_back(EffectKind::Legato);
     }
-    if (family == akseq::edit::EffectNameFamily::SuperFamicom) {
-      candidates.push_back(EffectKind::PitchMod);
-    }
-    // THE LIST IS WHAT CAN ACTUALLY BE INSERTED (2026-11-06 note-tools audit). `effectInsertEvents` returns
-    // no events for the ADSR envelope (eight independent absolute fields - there is no "switch the envelope
-    // on" command) and for the sustain pedal (the model's 0xFB event is not an AKAO VERSION_1_0 byte, so
-    // writing one into this document would desync the stream). Offering them here is how a user reached
-    // "I created a tab and the effect was not applied"; they are not offered, and their tabs still appear
-    // when the song itself carries their commands.
-    candidates.push_back(EffectKind::Noise);
-    if (supportsSlur) {
-      candidates.push_back(EffectKind::Slur);
-    }
-    candidates.push_back(EffectKind::Legato);
 
     for (EffectKind cand : candidates) {
       bool already = false;
@@ -7523,6 +7618,12 @@ void EffectRackView::rebuildTabs() {
     page->setEffectNameFamily(effectNameFamily_);
     page->setSnesSlideIsV4(snesSlideIsV4_);
     page->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
+    page->setTargetDriverId(targetDriverId_);
+    if (hasN64ReverbParams_) {
+      page->setN64ReverbState(n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_);
+    } else {
+      page->setN64ReverbPreset(n64ReverbPreset_);
+    }
     page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
     // THE MODEL FIRST. `setKind` rebuilds the page's lanes immediately; doing that before the new track's
     // model is attached meant a PitchWheel page could rebuild against the previous track/sequence (the MM9
@@ -7545,7 +7646,12 @@ void EffectRackView::rebuildTabs() {
       page->setSnapToNote(snapToNote_);
       page->setGridSnapTicks(gridSnapTicks_);
       page->setLoopRegions(loopRegions_);
-      page->setN64ReverbPreset(n64ReverbPreset_);
+      page->setTargetDriverId(targetDriverId_);
+      if (hasN64ReverbParams_) {
+        page->setN64ReverbState(n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_);
+      } else {
+        page->setN64ReverbPreset(n64ReverbPreset_);
+      }
     }
   }
 
@@ -7602,7 +7708,7 @@ void EffectRackView::setGridSnapTicks(int ticks) {
 
 void EffectRackView::openAddEffectDialog() {
   if (track_ < 0) return;
-  AddEffectDialog dlg(theme_, effectNameFamily_, kinds_, this, supportsSlur_);
+  AddEffectDialog dlg(theme_, effectNameFamily_, kinds_, this, supportsSlur_, targetDriverId_);
   if (dlg.exec() == QDialog::Accepted) {
     openEffectDirect(dlg.chosenKind());
   }
@@ -7649,6 +7755,13 @@ void EffectRackView::setReverbTypeRequested(int type) {
   emit reverbTypeChanged(type);
 }
 
+void EffectRackView::setTargetDriverId(const QString& driverId) {
+  targetDriverId_ = driverId;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setTargetDriverId(driverId);
+  }
+}
+
 void EffectRackView::setN64ReverbPreset(int preset) {
   n64ReverbPreset_ = preset;
   for (LaneCanvas* page : pages_) {
@@ -7656,9 +7769,28 @@ void EffectRackView::setN64ReverbPreset(int preset) {
   }
 }
 
+void EffectRackView::setN64ReverbState(akseq::play::N64ReverbSystem system, int preset,
+                                       const akseq::play::N64ReverbParameters& params) {
+  n64ReverbSystem_ = system;
+  n64ReverbPreset_ = preset;
+  n64ReverbParams_ = params;
+  hasN64ReverbParams_ = true;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setN64ReverbState(system, preset, params);
+  }
+}
+
 void EffectRackView::setN64ReverbPresetRequested(int preset) {
   n64ReverbPreset_ = preset;
+  hasN64ReverbParams_ = false;
   emit n64ReverbPresetChanged(preset);
+}
+
+void EffectRackView::setN64ReverbParametersRequested(const akseq::play::N64ReverbParameters& params) {
+  n64ReverbSystem_ = params.system;
+  n64ReverbParams_ = params;
+  hasN64ReverbParams_ = true;
+  emit n64ReverbParametersChanged(params);
 }
 
 void EffectRackView::setSnesEchoRequested(const akseq::codec::akao::SnesEchoState& echo) {
@@ -7751,10 +7883,10 @@ double EffectRackView::lastPaintMs() const {
   return worst;
 }
 
-QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent) {
+QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent, const QString& driverId) {
   // The capture has no session track, so the Photoshop vocabulary and no existing kinds: the dialog's LIST is
   // what the photograph is for, and it is the same widget `openAddEffectDialog` builds.
-  return new AddEffectDialog(theme, akseq::edit::EffectNameFamily::PlayStation, {}, parent);
+  return new AddEffectDialog(theme, akseq::edit::EffectNameFamily::PlayStation, {}, parent, true, driverId);
 }
 
 QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent) {

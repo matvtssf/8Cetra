@@ -581,7 +581,7 @@ inline constexpr PlaybackProfile kNesApuPlayback{PlaybackEngine::NesApu, Playbac
 // same machine, which is what this row's own assertion has claimed since the engine landed.
   inline constexpr PlaybackProfile kN64Playback{PlaybackEngine::N64Audio, PlaybackSampleFormat::Vadpcm,
                                                 PlaybackReverb::N64AlAuxBus, 0, 0, "N64 RSP audio engine",
-                                                "N64 AL aux bus", false};
+                                                "N64 AL aux bus", true};
 // GAMECUBE / WII DSP (docs/189 D189-6, docs/194/195). THE ENGINE IS BUILT (2026-11-14, the user: "if the
 // gamecube output driver does not exist, create it"): `play::GcDspRenderer` sounds the hub plan with the
 // source's own ADPCM4-decoded samples. It is a SIMULATOR (the user's word: "not creating an emulator ... just

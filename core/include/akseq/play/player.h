@@ -380,6 +380,7 @@ struct PlayerOptions {
   bool useN64Reverb = false;
   int n64ReverbSystem = 0;
   int n64ReverbPreset = -1;
+  std::optional<N64ReverbParameters> n64ReverbParams;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.

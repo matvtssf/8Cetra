@@ -39,6 +39,7 @@
 #include "akseq/hub/hub_score.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/level_nodes.h"
+#include "akseq/play/n64_reverb.h"
 
 #include <QString>
 #include <QStringList>
@@ -207,6 +208,7 @@ class EffectRackView : public QWidget {
   // per-generation outcome, and its title is the word in the left pane's "export: ..." sentence.
   // Pushed by the shell from `runningDriver()` on load and on a driver change, like the effect name.
   void setLevelTarget(akseq::edit::LevelTargetFamily family, const QString& driverLabel);
+  void setTargetDriverId(const QString& driverId);
   // THE VOLUME PAGE'S TYPED NODES, as a machine-readable readback for the UI self-test (empty on other
   // pages): a widget readback, so a page that lost its nodes cannot pass by recomputing them elsewhere.
   [[nodiscard]] QString pageLevelNodeReport(int index) const;
@@ -335,7 +337,10 @@ class EffectRackView : public QWidget {
   void openEffectDirect(akseq::edit::EffectKind kind);
   void setReverbTypeRequested(int type);
   void setN64ReverbPreset(int preset);
+  void setN64ReverbState(akseq::play::N64ReverbSystem system, int preset,
+                         const akseq::play::N64ReverbParameters& params);
   void setN64ReverbPresetRequested(int preset);
+  void setN64ReverbParametersRequested(const akseq::play::N64ReverbParameters& params);
   void setSnesEchoRequested(const akseq::codec::akao::SnesEchoState& echo);
   void setLoopRegions(std::vector<RackLoopRegion> regions);
   void requestRegionRepeat(std::size_t track, std::int32_t modelStartTick,
@@ -359,6 +364,7 @@ class EffectRackView : public QWidget {
   void effectDeleteRequested(akseq::edit::EffectKind kind);
   void reverbTypeChanged(int type);
   void n64ReverbPresetChanged(int preset);
+  void n64ReverbParametersChanged(const akseq::play::N64ReverbParameters& params);
   void snesEchoChanged(const akseq::codec::akao::SnesEchoState& echo);
   void regionRepeatRequested(std::size_t track, std::int32_t modelStartTick,
                              std::int32_t modelEndTick, int nextCount);
@@ -419,6 +425,7 @@ class EffectRackView : public QWidget {
   // The output target the Volume page explains its nodes against; default is the model's home format.
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");
+  QString targetDriverId_ = QStringLiteral("ff7");
   // The Tempo page's driver range (docs/92); ff7's range until the shell pushes the running driver's.
   double driverTempoMin_ = 20.0;
   double driverTempoMax_ = 304.82;
@@ -449,6 +456,9 @@ class EffectRackView : public QWidget {
   bool snapToNote_ = false;
   int gridSnapTicks_ = 0;
   int n64ReverbPreset_ = -1;
+  akseq::play::N64ReverbSystem n64ReverbSystem_ = akseq::play::N64ReverbSystem::Zelda64;
+  akseq::play::N64ReverbParameters n64ReverbParams_{};
+  bool hasN64ReverbParams_ = false;
   std::vector<RackLoopRegion> loopRegions_;
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
@@ -460,7 +470,8 @@ class EffectRackView : public QWidget {
 // are defined in the .cpp, so the shell cannot name them; these factories hand back the same dialogs the + and
 // trash buttons open, which is the only honest subject for a photograph of those modals. See `dialogForCheck`
 // in shell.cpp.
-[[nodiscard]] QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent);
+[[nodiscard]] QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent,
+                                                   const QString& driverId = QStringLiteral("ff7"));
 [[nodiscard]] QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent);
 
 }  // namespace akseq::ui

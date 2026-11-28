@@ -294,6 +294,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // fraction is Lufia's sixteenth-of-a-semitone second operand; every AKAO source states whole semitones.
     int transposeSemitones = 0;
     int transposeSixteenths = 0;
+    bool reverbOn = false;
+    double reverbDepth = 1.0;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
     // (0xAD attack rate, 0xAE decay, 0xAF sustain level, 0xB2 release), so a point must start as the envelope
     // already in force - not as a default-constructed lane, whose `sustainLevel = 0` made every one of those
@@ -519,8 +521,29 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 pushLevel(HubLevelParam::Pan, panUnit(event.raw[1]),
                           event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]));
                 break;
-              case 0xC2: pushLevel(HubLevelParam::ReverbSend, 1.0, 0); break;
-              case 0xC3: pushLevel(HubLevelParam::ReverbSend, 0.0, 0); break;
+              case 0xC2:
+                reverbOn = true;
+                pushLevel(HubLevelParam::ReverbSend, reverbDepth, 0);
+                break;
+              case 0xC3:
+                reverbOn = false;
+                pushLevel(HubLevelParam::ReverbSend, 0.0, 0);
+                break;
+              case 0xEA:
+                if (event.operandBytes >= 2) {
+                  const int depth = static_cast<int>(event.raw[0]) | (static_cast<int>(event.raw[1]) << 8);
+                  reverbDepth = std::clamp(static_cast<double>(depth) / 10240.0, 0.0, 1.0);
+                  if (reverbOn) {
+                    if (!track.controls.empty() &&
+                        track.controls.back().param == HubLevelParam::ReverbSend &&
+                        track.controls.back().tick == event.tick) {
+                      track.controls.back().value = reverbDepth;
+                    } else {
+                      pushLevel(HubLevelParam::ReverbSend, reverbDepth, 0);
+                    }
+                  }
+                }
+                break;
               default: break;
             }
           }
