@@ -342,11 +342,11 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-f611b107-win64.zip` (SHA256 `A106D55E…CD4B680`) verified in isolation:
+* **Packaged** `dist/8Cetra-733f80b8-win64.zip` (SHA256 `EBEC56D1…FAC814EE91`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
   instrument catalogue loads. It contains the two resonance-lane fixes (§6.5), the seek-rebuild fix (§6.6),
   the `0xD8` pitch-lane fix (§6.7) and the NNA/DCT/DCA work (§7). The packaging script pruned the older
-  `8Cetra-b349ed7d` zip; the two macOS release zips were copied out first and restored afterwards.
+  `8Cetra-f611b107` zip; the two macOS release zips were copied out first and restored afterwards.
 
 ---
 
