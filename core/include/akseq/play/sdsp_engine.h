@@ -270,6 +270,12 @@ class SdspEngine {
     int sampleIndex = -1;
     int track = -1;  // the plan track this voice is sounding (for the VU strip)
     double position = 0.0;  // in decoded samples
+    // WHETHER THE VOICE HAS WRAPPED AT THE LOOP END AT LEAST ONCE. Before the first wrap the resampler's
+    // look-behind taps at the loop start are the ATTACK PREFIX's last samples (correct: the hardware plays them);
+    // after a wrap they must be the LOOP REGION's last samples (the hardware decoded them immediately before the
+    // jump). Reading the prefix there is a step in the interpolation kernel at every pass - a click per loop,
+    // the 2026-11-28 "still hearing clicks in sample loops" report.
+    bool loopWrapped = false;
     double step = 1.0;
     double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
     int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)

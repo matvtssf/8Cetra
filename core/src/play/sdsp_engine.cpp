@@ -864,6 +864,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->startFrame = renderedFrames_;
   target->envelope = 0.0;
   target->position = 0.0;
+  target->loopWrapped = false;
   // PITCH = the source-rate ratio x the key ratio x the row's own fine tuning (the Player's pitchFor parity: the tuning
   // was previously dropped, so a detuned row sounded wrong on the native engine even after the rate fix).
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
@@ -1120,6 +1121,7 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     // looping voice stuck at the seam and fell silent while staying active — the looped-source assertion caught it.
     voice.position = start + std::fmod(voice.position - start, length);
     if (voice.position < start) voice.position = start;
+    voice.loopWrapped = true;
   }
   const std::size_t index = static_cast<std::size_t>(voice.position);
   const double fraction = voice.position - static_cast<double>(index);
@@ -1128,7 +1130,8 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   // sample it is about to leave and the one arriving, with a one-sample group delay - read through the loop wrap
   // (or clamped at the ends of a one-shot / the sample's start). The phase is the fractional position;
   // SdspGaussian performs the hardware's exact per-term shifted arithmetic.
-  const auto sampleAt = [&sample](std::ptrdiff_t at) -> double {
+  const bool afterWrap = sample.looping && voice.loopWrapped;
+  const auto sampleAt = [&sample, afterWrap](std::ptrdiff_t at) -> double {
     if (sample.pcm.empty()) return 0.0;
     std::ptrdiff_t indexAt = at;
     if (sample.looping) {
@@ -1140,6 +1143,10 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
         indexAt = regionStart + (offset < 0 ? offset + regionLength : offset);
       } else if (indexAt < 0) {
         indexAt = 0;  // the resampler's two look-behind taps at the very start
+      } else if (afterWrap && indexAt < regionStart) {
+        // AFTER A WRAP the taps before the loop start are the loop region's END samples: the hardware jumps to
+        // the loop start with the interpolator's history holding the samples it just decoded.
+        indexAt += regionLength;
       }
     } else {
       indexAt = std::clamp<std::ptrdiff_t>(indexAt, 0, static_cast<std::ptrdiff_t>(sample.pcm.size()) - 1);
