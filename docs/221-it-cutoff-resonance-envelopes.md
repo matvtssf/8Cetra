@@ -299,8 +299,11 @@ source-sample click from a mixer click. The model, the tabs and the exported mod
   stored only the PSX 4-bit ADPCM the Player needs, and the software mixer decoded that row back; quiet
   material is where that quantisation is audible. `AkaoBank` now carries the exact source PCM `encodePcm`
   fed the encoder (parallel to articulations), `it_bank` fills it for base rows and `buildBankPcmMaterial`
-  prefers it, so the software mixer voices the module's own PCM. Octave copies keep their ADPCM fallback and
-  image banks are unchanged. `it_bank` pins the non-empty source PCM and the material's span.
+  prefers it for **non-looped** rows; a looped row keeps its ADPCM decode because the encoder's 28-sample
+  grid, repeated body and padding are what make its loop seamless. Non-looped rows also get a 128-frame
+  (~2.9 ms) **fade-in** next to the end fade, because several rocksolid samples start at full amplitude.
+  Octave copies keep their ADPCM fallback and image banks are unchanged. `it_bank` pins the non-empty source
+  PCM and the material's span.
 * **Deleting a tab failed** with `deleteControlEvent: size underflow`: an IT sequence is a model-only AKAO
   document (`size == 0`, no byte stream), and the delete path's 16-bit size arithmetic underflowed at zero.
   The model-only branch now erases the tick-authoritative event with no byte shift; `effect_edit` pins a
@@ -386,11 +389,12 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-46d6e863-win64.zip` (SHA256 `657BBDE8…AC53353`) verified in isolation:
+* **Packaged** `dist/8Cetra-df3c9354-win64.zip` (SHA256 `FBD81B8C…2C4F834A`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
   instrument catalogue loads. It contains the resonance-lane, seek/`0xD8`, NNA/DCT/DCA and click work,
-  including the model-only tab delete, the 5 ms IT release floor and the software mixer's source-PCM path.
-  The packaging script pruned the older zip; the two macOS release zips were copied out first and restored.
+  including the model-only tab delete, the 5 ms IT release floor, the source-PCM path for non-looped rows
+  and the sample onset/end fades. The packaging script pruned the older zip; the two macOS release zips
+  were copied out first and restored.
 
 ---
 
