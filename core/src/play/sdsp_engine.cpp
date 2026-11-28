@@ -292,6 +292,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   samples_.reserve(config_.samples.size());
   for (const SdspSampleSource& source : config_.samples) {
     DecodedSample decoded;
+    decoded.nativeEnvelope = source.nativeEnvelope;
     if (!source.pcm.empty()) {
       // SOFTWARE-MIXER MATERIAL (docs/189 P5): the caller's already-decoded PCM, with sample-domain loop points. No
       // format conversion happens here - the caller's decoder owns that - and the same pitch/envelope/mix code runs.
@@ -582,10 +583,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         on.decaySeconds = std::max(0.0, lane.decaySeconds);
         on.sustainLevel = std::clamp(lane.sustainLevel, 0.0, 1.0);
         on.sustainDecaySeconds = std::max(0.0, lane.sustainDecaySeconds);
-        // THE RELEASE-TIME SCALE (docs/199): the lane states the SOURCE's release seconds, and the target may play
-        // it at a multiple of that - the N64 target halves it (config_.releaseScale), every other caller keeps 1.0
-        // and therefore the lane's own value. Applied HERE, at scheduling, so the voice's `releaseFactor` (the
-        // measured GAIN rate chosen in startNote from this same number) is the one the scale chose.
+        on.linearRelease = lane.linearRelease;
         on.releaseSeconds = std::max(0.0, lane.releaseSeconds * config_.releaseScale);
       }
       on.sampleIndex = -1;
@@ -662,6 +660,20 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       if (on.sampleIndex < 0 && note.instrumentId.empty() && note.program < 0 && !config_.samples.empty()) {
         on.sampleIndex = 0;
         on.defaultInstrument = true;
+      }
+      if (on.sampleIndex >= 0 &&
+          samples_[static_cast<std::size_t>(on.sampleIndex)].nativeEnvelope.has_value()) {
+        hub::HubAdsrLane eff = *samples_[static_cast<std::size_t>(on.sampleIndex)].nativeEnvelope;
+        if (quantizeTarget) {
+          eff = hub::quantizeHubEnvelopeForTarget(eff, config_.targetDriver);
+        }
+        on.attackSeconds = std::max(0.0, eff.attackSeconds);
+        on.exponentialAttack = eff.exponentialAttack;
+        on.decaySeconds = std::max(0.0, eff.decaySeconds);
+        on.sustainLevel = std::clamp(eff.sustainLevel, 0.0, 1.0);
+        on.sustainDecaySeconds = std::max(0.0, eff.sustainDecaySeconds);
+        on.linearRelease = eff.linearRelease;
+        on.releaseSeconds = std::max(0.0, eff.releaseSeconds * config_.releaseScale);
       }
       // (a note that DOES name an instrument whose sample the caller did not supply stays missing and counted)
       ++plannedNotes_;
@@ -780,7 +792,19 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
           ? releaseFactorFor(note.sustainDecaySeconds, static_cast<double>(config_.sampleRate))
           : 1.0;
   target->releaseSeconds = note.releaseSeconds;
-  target->releaseFactor = releaseFactorFor(note.releaseSeconds, static_cast<double>(config_.sampleRate));
+  target->linearRelease = note.linearRelease;
+  if (target->linearRelease) {
+    // N64 linear release: constant-slope decrement from `effectiveBase` down to 0 over `releaseSeconds`.
+    // Matches `adsr->current -= fadeOutVel` at 60 Hz (OoT) and `24 * releaseRate` at 240 Hz (SM64).
+    const double effectiveBase = target->sustainLevel > 0.05 ? target->sustainLevel : 1.0;
+    target->releaseStep = target->releaseSeconds > 1e-6
+                              ? (effectiveBase / target->releaseSeconds) / static_cast<double>(config_.sampleRate)
+                              : 2.0;
+    target->releaseFactor = 0.0;
+  } else {
+    target->releaseStep = 0.0;
+    target->releaseFactor = releaseFactorFor(note.releaseSeconds, static_cast<double>(config_.sampleRate));
+  }
   target->stage = Voice::Stage::Attack;
   target->stageSeconds = 0.0;
   target->startFrame = renderedFrames_;
@@ -964,9 +988,13 @@ void SdspEngine::updateEnvelope(Voice& voice) noexcept {
       }
       break;
     case Voice::Stage::Release:
-      // THE MEASURED GAIN EXPONENTIAL-DECREASE LAW: one multiplier per host sample, chosen from docs/45's
-      // measured rate table (not a free-form seconds formula).
-      voice.envelope *= voice.releaseFactor;
+      if (voice.linearRelease) {
+        voice.envelope = std::max(0.0, voice.envelope - voice.releaseStep);
+      } else {
+        // THE MEASURED GAIN EXPONENTIAL-DECREASE LAW: one multiplier per host sample, chosen from docs/45's
+        // measured rate table (not a free-form seconds formula).
+        voice.envelope *= voice.releaseFactor;
+      }
       if (voice.envelope <= 0.001) {
         voice.active = false;
         ++status_.notesEnded;

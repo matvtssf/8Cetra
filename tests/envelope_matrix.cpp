@@ -125,8 +125,74 @@ int main() {
           "Wii RBNK non-127 tuple falls back through Nitro-lineage matrix with approx flag");
 
     const std::string summary = projectEnvelopeMatrixSummary(exactWii);
-    check(summary.find("FF4[") != std::string::npos && summary.find("WII[") != std::string::npos,
+    check(summary.find("FF4[") != std::string::npos && summary.find("WII[") != std::string::npos &&
+              summary.find("N64[") != std::string::npos,
           "projectEnvelopeMatrixSummary emits complete multi-system row");
+  }
+
+  // 7. N64 (Zelda64/OoT RDRAM 0x1A7940 & SM64 240 Hz) release table, linear law, and round-trip.
+  {
+    check(!std::isfinite(n64OotDecayIndexReleaseSeconds(0)), "OoT decayIndex 0 holds indefinitely");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(1) - 22.0) < 1e-6, "OoT decayIndex 1 = 22.0 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(15) - 8.0) < 1e-6, "OoT decayIndex 15 = 8.0 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(16) - (508.0 / 60.0)) < 1e-6,
+          "OoT decayIndex 16 = 8.4667 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(127) - (64.0 / 60.0)) < 1e-6,
+          "OoT decayIndex 127 = 1.0667 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(128) - 2.05) < 1e-6, "OoT decayIndex 128 = 2.05 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(211) - (40.0 / 60.0)) < 1e-6,
+          "OoT decayIndex 211 = 0.6667 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(235) - (16.0 / 60.0)) < 1e-6,
+          "OoT decayIndex 235 = 0.2667 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(239) - 0.20) < 1e-6, "OoT decayIndex 239 = 0.20 s");
+    check(std::abs(n64OotDecayIndexReleaseSeconds(250) - (1.0 / 60.0)) < 1e-6,
+          "OoT decayIndex 250 = 16.67 ms");
+    // Pin RDRAM 0x1A7940 tail 251..255 ordering (regression guard against inverted kTail[255 - idx]).
+    const double t251 = n64OotDecayIndexReleaseSeconds(251);
+    const double t252 = n64OotDecayIndexReleaseSeconds(252);
+    const double t253 = n64OotDecayIndexReleaseSeconds(253);
+    const double t254 = n64OotDecayIndexReleaseSeconds(254);
+    const double t255 = n64OotDecayIndexReleaseSeconds(255);
+    check(std::abs(t251 - (0.75 / 60.0)) < 1e-6, "OoT decayIndex 251 = 12.50 ms");
+    check(std::abs(t252 - (0.66 / 60.0)) < 1e-6, "OoT decayIndex 252 = 11.00 ms");
+    check(std::abs(t253 - (0.50 / 60.0)) < 1e-6, "OoT decayIndex 253 = 8.33 ms");
+    check(std::abs(t254 - (0.33 / 60.0)) < 1e-6, "OoT decayIndex 254 = 5.50 ms");
+    check(std::abs(t255 - (0.25 / 60.0)) < 1e-6, "OoT decayIndex 255 = 4.17 ms");
+    check(t251 > t252 && t252 > t253 && t253 > t254 && t254 > t255,
+          "OoT tail 251..255 decreases monotonically (251 slowest, 255 fastest)");
+
+    // SM64 releaseRate * 24 @ 240 Hz
+    check(!std::isfinite(n64Sm64ReleaseRateSeconds(0)), "SM64 releaseRate 0 holds indefinitely");
+    check(std::abs(n64Sm64ReleaseRateSeconds(255) - (6.0 / 240.0)) < 1e-6,
+          "SM64 releaseRate 255 = 6 ticks (25.0 ms)");
+
+    const N64AdsrParams ootIn{N64EnvelopeAbi::Zelda64, 12, 48, 16384, 235};
+    const HubAdsrLane ootLane = hubEnvelopeFromN64Adsr(ootIn);
+    check(ootLane.linearRelease, "hubEnvelopeFromN64Adsr sets linearRelease = true");
+    check(std::abs(ootLane.releaseSeconds - n64OotDecayIndexReleaseSeconds(235, ootLane.sustainLevel)) < 1e-6,
+          "OoT linear release preserves sustain-scaled duration");
+    const N64AdsrParams ootOut = n64AdsrFromHubEnvelope(ootLane, N64EnvelopeAbi::Zelda64);
+    check(ootOut.attackTicks240 == ootIn.attackTicks240 && ootOut.decayTicks240 == ootIn.decayTicks240 &&
+              ootOut.sustainLevel15 == ootIn.sustainLevel15 && ootOut.releaseParam == ootIn.releaseParam,
+          "Zelda64 N64AdsrParams round-trips identically through HubAdsrLane");
+
+    const N64AdsrParams smIn{N64EnvelopeAbi::Sm64, 4, 240, 24000, 20};
+    const HubAdsrLane smLane = hubEnvelopeFromN64Adsr(smIn);
+    const N64AdsrParams smOut = n64AdsrFromHubEnvelope(smLane, N64EnvelopeAbi::Sm64);
+    check(smOut.attackTicks240 == smIn.attackTicks240 && smOut.decayTicks240 == smIn.decayTicks240 &&
+              smOut.sustainLevel15 == smIn.sustainLevel15 && smOut.releaseParam == smIn.releaseParam,
+          "SM64 N64AdsrParams round-trips identically through HubAdsrLane");
+    // Coarse fast SM64 rates share a 240 Hz ceiling tick bucket; verify physical duration matches identically.
+    const HubAdsrLane smFastLane = hubEnvelopeFromN64Adsr({N64EnvelopeAbi::Sm64, 4, 240, 24000, 180});
+    const N64AdsrParams smFastOut = n64AdsrFromHubEnvelope(smFastLane, N64EnvelopeAbi::Sm64);
+    check(std::abs(n64Sm64ReleaseRateSeconds(smFastOut.releaseParam, smFastLane.sustainLevel) -
+                   smFastLane.releaseSeconds) < 1e-6,
+          "SM64 coarse fast releaseRate preserves exact 240 Hz release duration on round-trip");
+
+    const HubAdsrLane qOot = quantizeHubEnvelopeForTarget(ootLane, "oot");
+    check(qOot.linearRelease, "quantizeHubEnvelopeForTarget for oot sets linearRelease = true");
+    check(std::abs(qOot.releaseSeconds - ootLane.releaseSeconds) < 1e-6,
+          "quantizeHubEnvelopeForTarget for oot preserves exact quantized release time");
   }
 
   std::printf("envelope_matrix checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

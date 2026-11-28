@@ -66,6 +66,7 @@ struct SdspSampleSource {
   std::span<const std::int16_t> pcm{};
   std::size_t loopStartSamples = 0;
   std::size_t loopEndSamples = 0;
+  std::optional<hub::HubAdsrLane> nativeEnvelope;
 };
 
 // READ ONE S-DSP DIR ENTRY OUT OF A SAMPLE-MEMORY IMAGE (docs/189 P3c-2). The S-DSP's DIR register points at a
@@ -208,6 +209,7 @@ class SdspEngine {
     double sourceRate = 32000.0;
     int rootKey = 60;
     int tuneCents = 0;  // the row's fine tuning, applied to the pitch alongside the key (Player::pitchFor parity)
+    std::optional<hub::HubAdsrLane> nativeEnvelope;
   };
   struct Voice {
     bool active = false;
@@ -239,6 +241,8 @@ class SdspEngine {
     double sustainDecaySeconds = 0.0;
     double sustainFactor = 1.0;
     double releaseSeconds = 0.1;
+    bool linearRelease = false;
+    double releaseStep = 0.0;      // per-host-sample linear decrement when linearRelease is true
     double releaseFactor = 0.995;  // the measured GAIN exponential-decay law, per host sample
     double stageSeconds = 0.0;
     std::uint64_t startFrame = 0;
@@ -287,6 +291,7 @@ class SdspEngine {
     double sustainLevel = 0.8;
     double sustainDecaySeconds = 0.0;
     double releaseSeconds = 0.1;
+    bool linearRelease = false;
     double pan = 0.0;
     double panLeft = 1.0;
     double panRight = 1.0;

@@ -188,14 +188,19 @@ Json writeTrack(const HubTrack& track) {
   }
   std::vector<Json> envelopes;
   for (const HubAdsrLane& envelope : track.envelopes) {
-    envelopes.push_back(Json::objectValue({{"tick", integer(envelope.tick)},
-                                           {"attack_seconds", number(envelope.attackSeconds)},
-                                           {"decay_seconds", number(envelope.decaySeconds)},
-                                           {"sustain_level", number(envelope.sustainLevel)},
-                                           {"sustain_decay_seconds", number(envelope.sustainDecaySeconds)},
-                                           {"release_seconds", number(envelope.releaseSeconds)},
-                                           {"exponential_attack",
-                                            Json::booleanValue(envelope.exponentialAttack)}}));
+    std::vector<std::pair<std::string, Json>> fields{
+        {"tick", integer(envelope.tick)},
+        {"attack_seconds", number(envelope.attackSeconds)},
+        {"decay_seconds", number(envelope.decaySeconds)},
+        {"sustain_level", number(envelope.sustainLevel)},
+        {"sustain_decay_seconds", number(envelope.sustainDecaySeconds)},
+        {"release_seconds", number(envelope.releaseSeconds)},
+        {"exponential_attack", Json::booleanValue(envelope.exponentialAttack)},
+    };
+    if (envelope.linearRelease) {
+      fields.emplace_back("linear_release", Json::booleanValue(true));
+    }
+    envelopes.push_back(Json::objectValue(std::move(fields)));
   }
   // THE PAN LFO (HubPanLfo): a lane the engine already sounded but no stored hub carried, so a `.8ct` project
   // - and an export reading one - lost it.
@@ -621,6 +626,11 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
     }
     if (const Json* sustainDecay = envelopes->array[i].find("sustain_decay_seconds"); sustainDecay != nullptr) {
       if (!readDouble(sustainDecay, itemPath + ".sustain_decay_seconds", &envelope.sustainDecaySeconds, error)) {
+        return false;
+      }
+    }
+    if (const Json* linearRelease = envelopes->array[i].find("linear_release"); linearRelease != nullptr) {
+      if (!readBool(linearRelease, itemPath + ".linear_release", &envelope.linearRelease, error)) {
         return false;
       }
     }

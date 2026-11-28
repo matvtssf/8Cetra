@@ -27,6 +27,11 @@ constexpr std::array<double, 8> kWiiMeasuredReleaseSeconds = {
     0.0453, 0.0369, 0.0301, 0.0226, 0.0151, 0.00748, 0.00377, 0.00131,
 };
 
+constexpr double kN64EngineTickHz = 240.0;
+constexpr double kN64AudioFrameHz = 60.0;
+constexpr double kN64EnvelopeMax = 32767.0;
+constexpr double kN64ReleaseHoldSeconds = 60.0;  // finite HUB0 representation for releaseParam == 0 hold
+
 [[nodiscard]] std::string toLowerAscii(std::string_view input) {
   std::string out;
   out.reserve(input.size());
@@ -418,6 +423,105 @@ WiiRbnkAdsrParams wiiRbnkAdsrFromHubEnvelope(const HubAdsrLane& lane) {
   return WiiRbnkAdsrParams{nds.attack, nds.decay, nds.sustain, nds.release, 0};
 }
 
+double n64OotDecayIndexScaleInv(int decayIndex) noexcept {
+  if (decayIndex <= 0) return std::numeric_limits<double>::infinity();
+  if (decayIndex >= 251) {
+    // Verified directly from NUS-CZLE-USA.usflib RDRAM 0x1A7940 (adsrDecayTable[251..255]):
+    // 251 -> 0.75, 252 -> 0.66, 253 -> 0.50, 254 -> 0.33, 255 -> 0.25.
+    static constexpr double kTail[5] = {0.75, 0.66, 0.5, 0.33, 0.25};
+    return kTail[std::clamp(decayIndex, 251, 255) - 251];
+  }
+  if (decayIndex >= 128) return 251.0 - static_cast<double>(decayIndex);
+  if (decayIndex >= 16) return 4.0 * (143.0 - static_cast<double>(decayIndex));
+  return 60.0 * (23.0 - static_cast<double>(decayIndex));
+}
+
+double n64OotDecayIndexReleaseSeconds(int decayIndex, double level01) noexcept {
+  if (decayIndex <= 0) return std::numeric_limits<double>::infinity();
+  if (level01 <= 0.0) return 0.0;
+  return std::max(level01, 0.0) * n64OotDecayIndexScaleInv(decayIndex) / kN64AudioFrameHz;
+}
+
+double n64Sm64ReleaseRateSeconds(int releaseRate, double level01) noexcept {
+  if (releaseRate <= 0) return std::numeric_limits<double>::infinity();
+  if (level01 <= 0.0) return 0.0;
+  const double level = std::clamp(level01, 0.0, 1.0) * kN64EnvelopeMax;
+  const double ticks = std::ceil(level / (24.0 * static_cast<double>(releaseRate)));
+  return ticks / kN64EngineTickHz;
+}
+
+std::uint8_t n64OotDecayIndexFromReleaseSeconds(double releaseSeconds, double level01) noexcept {
+  if (!std::isfinite(releaseSeconds) || releaseSeconds >= 30.0) return 0;
+  if (releaseSeconds <= 1e-6) return 255;
+  const double effectiveLevel01 = level01 > 0.05 ? std::min(level01, 1.0) : 1.0;
+  std::uint8_t bestIndex = 235;
+  double bestErr = std::numeric_limits<double>::infinity();
+  for (int idx = 1; idx <= 255; ++idx) {
+    const double sec = n64OotDecayIndexReleaseSeconds(idx, effectiveLevel01);
+    if (!std::isfinite(sec) || sec <= 0.0) continue;
+    const double err = std::abs(std::log(sec / releaseSeconds));
+    if (err < bestErr) {
+      bestErr = err;
+      bestIndex = static_cast<std::uint8_t>(idx);
+    }
+  }
+  return bestIndex;
+}
+
+std::uint8_t n64Sm64ReleaseRateFromSeconds(double releaseSeconds, double level01) noexcept {
+  if (!std::isfinite(releaseSeconds) || releaseSeconds >= 30.0) return 0;
+  if (releaseSeconds <= 1e-6) return 255;
+  const double effectiveLevel01 = level01 > 0.05 ? std::min(level01, 1.0) : 1.0;
+  std::uint8_t bestRate = 1;
+  double bestErr = std::numeric_limits<double>::infinity();
+  for (int rate = 1; rate <= 255; ++rate) {
+    const double sec = n64Sm64ReleaseRateSeconds(rate, effectiveLevel01);
+    if (!std::isfinite(sec) || sec <= 0.0) continue;
+    const double err = std::abs(std::log(sec / releaseSeconds));
+    if (err < bestErr) {
+      bestErr = err;
+      bestRate = static_cast<std::uint8_t>(rate);
+    }
+  }
+  return bestRate;
+}
+
+HubAdsrLane hubEnvelopeFromN64Adsr(N64AdsrParams params, std::int32_t tick) noexcept {
+  HubAdsrLane lane;
+  lane.tick = tick;
+  lane.attackSeconds = static_cast<double>(params.attackTicks240) / kN64EngineTickHz;
+  lane.exponentialAttack = false;
+  lane.decaySeconds = static_cast<double>(params.decayTicks240) / kN64EngineTickHz;
+  lane.sustainLevel =
+      std::clamp(static_cast<double>(params.sustainLevel15) / kN64EnvelopeMax, 0.0, 1.0);
+  lane.sustainDecaySeconds = 0.0;
+  lane.linearRelease = true;
+  const double effectiveLevel01 = lane.sustainLevel > 0.05 ? lane.sustainLevel : 1.0;
+  const double sec =
+      params.abi == N64EnvelopeAbi::Sm64
+          ? n64Sm64ReleaseRateSeconds(params.releaseParam, effectiveLevel01)
+          : n64OotDecayIndexReleaseSeconds(params.releaseParam, effectiveLevel01);
+  lane.releaseSeconds = std::isfinite(sec) ? sec : kN64ReleaseHoldSeconds;
+  return lane;
+}
+
+N64AdsrParams n64AdsrFromHubEnvelope(const HubAdsrLane& lane, N64EnvelopeAbi abi) noexcept {
+  N64AdsrParams params;
+  params.abi = abi;
+  params.attackTicks240 = static_cast<std::uint16_t>(
+      std::clamp<long long>(std::llround(std::max(0.0, lane.attackSeconds) * kN64EngineTickHz), 0, 65535));
+  params.decayTicks240 = static_cast<std::uint16_t>(
+      std::clamp<long long>(std::llround(std::max(0.0, lane.decaySeconds) * kN64EngineTickHz), 0, 65535));
+  const double sustain01 = std::clamp(lane.sustainLevel, 0.0, 1.0);
+  params.sustainLevel15 = static_cast<std::uint16_t>(
+      std::clamp<long long>(std::llround(sustain01 * kN64EnvelopeMax), 0, 32767));
+  const double effectiveLevel01 = sustain01 > 0.05 ? sustain01 : 1.0;
+  params.releaseParam = abi == N64EnvelopeAbi::Sm64
+                            ? n64Sm64ReleaseRateFromSeconds(lane.releaseSeconds, effectiveLevel01)
+                            : n64OotDecayIndexFromReleaseSeconds(lane.releaseSeconds, effectiveLevel01);
+  return params;
+}
+
 HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_view targetDriverId,
                                          std::string* note) {
   if (note != nullptr) note->clear();
@@ -453,8 +557,11 @@ HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane, std::string_vi
       return hubEnvelopeFromWiiRbnkAdsr(wii, &approx, lane.tick);
     }
     case EnvelopeHardwareSystem::N64Adsr: {
-      // N64 JFG/Z64 ADPCM envelopes support continuous millisecond ADSR segments in physical units.
-      return lane;
+      const N64AdsrParams n64 = n64AdsrFromHubEnvelope(lane, N64EnvelopeAbi::Zelda64);
+      if (note != nullptr && n64.releaseParam == 0) {
+        *note = "N64 decay index 0 holds release indefinitely (clamped to 60 s finite hub floor)";
+      }
+      return hubEnvelopeFromN64Adsr(n64, lane.tick);
     }
   }
   return lane;
@@ -469,6 +576,7 @@ EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane) {
   row.psx = psxAdsrFromHubEnvelope(lane);
   row.nds = ndsAdsrFromHubEnvelope(lane);
   row.wii = wiiRbnkAdsrFromHubEnvelope(lane);
+  row.n64 = n64AdsrFromHubEnvelope(lane, N64EnvelopeAbi::Zelda64);
   return row;
 }
 
@@ -479,7 +587,8 @@ std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane) {
                 "Hub[A=%.4fs D=%.4fs SL=%.3f SD=%.4fs R=%.4fs] -> "
                 "FF4[GAIN=%u] SNES[AR=%d DR=%d SL=%d SR=%d] "
                 "PSX[AR=%u DR=%u SL=%u SR=%u RR=%u] "
-                "NDS[A=%u D=%u S=%u R=%u] WII[A=%u D=%u S=%u R=%u]",
+                "NDS[A=%u D=%u S=%u R=%u] WII[A=%u D=%u S=%u R=%u] "
+                "N64[A=%u D=%u S=%u R=%u]",
                 lane.attackSeconds, lane.decaySeconds, lane.sustainLevel, lane.sustainDecaySeconds,
                 lane.releaseSeconds, static_cast<unsigned>(row.ff4.gainRate), row.snes.ar,
                 row.snes.dr, row.snes.sl, row.snes.sr, static_cast<unsigned>(row.psx[0]),
@@ -488,7 +597,9 @@ std::string projectEnvelopeMatrixSummary(const HubAdsrLane& lane) {
                 static_cast<unsigned>(row.nds.attack), static_cast<unsigned>(row.nds.decay),
                 static_cast<unsigned>(row.nds.sustain), static_cast<unsigned>(row.nds.release),
                 static_cast<unsigned>(row.wii.attack), static_cast<unsigned>(row.wii.decay),
-                static_cast<unsigned>(row.wii.sustain), static_cast<unsigned>(row.wii.release));
+                static_cast<unsigned>(row.wii.sustain), static_cast<unsigned>(row.wii.release),
+                static_cast<unsigned>(row.n64.attackTicks240), static_cast<unsigned>(row.n64.decayTicks240),
+                static_cast<unsigned>(row.n64.sustainLevel15), static_cast<unsigned>(row.n64.releaseParam));
   return std::string(buf);
 }
 

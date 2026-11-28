@@ -31,6 +31,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples.resize(material_->samples.size());
   nativeSamples_ = 0;
+  std::size_t nativeEnvelopeSamples = 0;
   for (std::size_t index = 0; index < material_->samples.size(); ++index) {
     const codec::n64::N64NativeSample& native = material_->samples[index];
     if (native.pcm.empty()) continue;
@@ -41,6 +42,18 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
       source.loopStartSamples = native.loopStartSamples;
       source.loopEndSamples = std::min<std::size_t>(native.loopEndSamples, native.pcm.size());
       if (source.loopEndSamples <= source.loopStartSamples + 1) source.looped = false;
+    }
+    if (native.hasNativeEnvelope) {
+      hub::HubAdsrLane nativeEnv;
+      nativeEnv.attackSeconds = native.attackSeconds;
+      nativeEnv.decaySeconds = native.decaySeconds;
+      nativeEnv.sustainLevel = native.sustainLevel;
+      nativeEnv.releaseSeconds = native.releaseSeconds;
+      nativeEnv.exponentialAttack = false;
+      nativeEnv.sustainDecaySeconds = 0.0;
+      nativeEnv.linearRelease = true;
+      source.nativeEnvelope = nativeEnv;
+      ++nativeEnvelopeSamples;
     }
     ++nativeSamples_;
   }
@@ -85,6 +98,11 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
     sample.rootKey = rootKey;
     sample.tuneCents = static_cast<int>(std::lround((static_cast<double>(rootKey) - native.rootKeyFull) * 100.0));
     ++declaredSamples;
+  }
+  for (ScheduleTrack& track : nativePlan.tracks) {
+    for (hub::HubAdsrLane& lane : track.envelopes) {
+      lane.linearRelease = true;
+    }
   }
   if (!engine_.configure(engineConfig, nativePlan, &engineError)) {
     return fail("the N64 engine refused the plan: " + engineError);
@@ -142,15 +160,17 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   }
   report_.push_back("reverb send: per-voice hub ReverbSend * " + std::to_string(config_.reverbSendGain) +
                     " master bus gain (docs/200 §200.12)");
-  report_.push_back("named: the N64 envelope tables are not re-derived (the hub's seconds-based ADSR lane is the envelope)");
-  // THE RELEASE LAW, STATED (docs/199): the one place this target deviates from the lane's own seconds. The number
-  // is a whole percent so the line is stable for a check to read; 50 % is the shipping default.
+  if (nativeEnvelopeSamples > 0) {
+    report_.push_back("envelope native: " + std::to_string(nativeEnvelopeSamples) +
+                      " sample(s) use exact N64 envelope segments with linear key-off release");
+  } else {
+    report_.push_back("envelope source: hub seconds-based ADSR lane with linear key-off release");
+  }
   {
     const int percent =
         static_cast<int>(std::lround(std::max(0.0, config_.releaseScale) * 100.0));
-    report_.push_back("envelope: release played at " + std::to_string(percent) +
-                      "% of the hub lane's stated seconds (the N64 release-speed law, docs/199; the lane keeps "
-                      "the source's value for export and for the PSX path)");
+    report_.push_back("envelope: linear release played at " + std::to_string(percent) +
+                      "% of N64 release time");
   }
   return true;
 }

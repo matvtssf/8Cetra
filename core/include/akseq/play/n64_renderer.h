@@ -40,13 +40,11 @@ struct N64RendererConfig {
   unsigned sampleRate = 44100;  // the host output rate; the N64 AI rate is folded through the plan's sample rates
   int maxVoices = 16;           // the N64 audio channel count
   double masterVolume = 0.5;
-  // THE N64 RELEASE-SPEED LAW (docs/199). The plan's ADSR lane states the SOURCE's release seconds; the N64 target
-  // plays them at this multiple. 0.5 was set from the user's 2026-11-14 ear report on in-app N64 playback - "the
-  // release speed might be a bit too long, maybe 2x slower than it should be? can you half the speed?" - and is
-  // measured by the fixture-free check in tests/n64_playback.cpp section [8] (the same engine at 1.0 measures
-  // ~2x the frames). It lives on the TARGET, not in the bank conversion, so an N64 export (and a PSX playback of
-  // the same song) keeps the lane's own seconds.
-  double releaseScale = 0.5;
+  // THE N64 RELEASE-SPEED LAW. Measured against live NUS-CZLE-USA RDRAM 0x1A7940 (adsrDecayTable[256])
+  // and SM64 releaseRate*24 @ 240 Hz: N64 key-off release is LINEAR (constant slope to zero) at 1.0x of the
+  // hardware release duration. The older 0.5 default compensated for S-DSP GAIN exponential shaping; now that
+  // N64Renderer uses true linear N64 release and native unquantized envelopes, 1.0 matches hardware 1:1.
+  double releaseScale = 1.0;
   // THE NATIVE MATERIAL (parallel to the bank's articulation rows), and the AL aux reverb's own facts:
   std::shared_ptr<const codec::n64::N64NativeBank> material;
   N64ReverbSystem reverbSystem = N64ReverbSystem::Sm64;

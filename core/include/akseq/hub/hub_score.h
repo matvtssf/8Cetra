@@ -131,6 +131,7 @@ struct HubAdsrLane {
   double releaseSeconds = 0.0;
   bool exponentialAttack = false;
   double sustainDecaySeconds = 0.0;  // >0: S-DSP SR/PSX sustain-decrease exponential decay from sustainLevel to silence
+  bool linearRelease = false;  // true for N64 constant-slope linear key-off release (default false = exponential GAIN/SPU)
 };
 
 struct HubTrack {

@@ -828,7 +828,8 @@ std::shared_ptr<const n64::N64NativeBank> buildReleaseMaterial() {
 // THE MEASUREMENT: frames from the note-off to the frame the engine's voice goes inactive (its release reaches its
 // own 0.001 floor), divided by the output rate. Polled every 16 frames, so the answer is within 0.4 ms of the
 // engine's own frame. The note-off instant comes from the renderer's `frameAtTick`, not from arithmetic here.
-double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, std::string* reportOut) {
+double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, std::string* reportOut,
+                                double* midpointEnvelopeOut = nullptr) {
   const play::HubSchedule schedule = buildReleaseFixture(laneReleaseSeconds);
   play::N64RendererConfig config;
   config.sampleRate = 44100;
@@ -849,16 +850,24 @@ double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, 
   constexpr std::size_t kMaxFrames = 44100 * 4;
   const double noteOffSeconds =
       static_cast<double>(renderer.frameAtTick(kReleaseFixtureNoteTicks)) / 44100.0;
+  const std::size_t midpointFrame =
+      renderer.frameAtTick(kReleaseFixtureNoteTicks) +
+      static_cast<std::size_t>(std::llround(0.5 * laneReleaseSeconds * releaseScale * 44100.0));
   std::vector<float> left(kBlockFrames, 0.0f);
   std::vector<float> right(kBlockFrames, 0.0f);
   std::size_t rendered = 0;
   bool sawVoice = false;
+  bool capturedMidpoint = false;
   while (rendered < kMaxFrames) {
     std::fill(left.begin(), left.end(), 0.0f);  // the renderer ADDS; the audio is not the measurement here
     std::fill(right.begin(), right.end(), 0.0f);
     renderer.render(left.data(), right.data(), kBlockFrames);
     rendered += kBlockFrames;
     const play::SdspVoiceView voice = renderer.voiceView(0);
+    if (!capturedMidpoint && rendered >= midpointFrame) {
+      capturedMidpoint = true;
+      if (midpointEnvelopeOut != nullptr) *midpointEnvelopeOut = voice.envelope;
+    }
     if (voice.active) {
       sawVoice = true;
     } else if (sawVoice) {
@@ -870,27 +879,26 @@ double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, 
 }
 
 void runN64ReleaseSection() {
-  std::printf("== [8] fixture-free: the N64 target's release-speed law (docs/199) ==\n");
-  // THE SHIPPING DEFAULT IS THE LAW UNDER TEST, not a number the check passes to itself.
-  checkNear(play::N64RendererConfig{}.releaseScale, 0.5, 1e-9,
-            "release: the N64 target ships the 0.5x release law (the user's 2x-too-long report)");
-  std::string halfReport;
-  const double full = measureN64ReleaseSeconds(1.0, 1.0, nullptr);
-  const double half = measureN64ReleaseSeconds(1.0, 0.5, &halfReport);
-  std::printf("  release: lane 1.000 s -> scale 1.0 measures %.4f s, scale 0.5 measures %.4f s (ratio %.3f)\n",
-              full, half, half > 0.0 ? full / half : 0.0);
-  // The S-DSP ladder's own numbers for a 1.0 s lane: rate 21 = 1.105 s. Pinned, so a change to the ladder or to
-  // the scheduling shows up here rather than passing as "roughly half".
-  checkNear(full, 1.105, 0.02, "release: the un-scaled lane measures the GAIN ladder's own 1.105 s (rate 21)");
-  check(half > 0.0 && std::fabs(full / half - 2.0) <= 0.1,
-        "release: the N64 target's 0.5x law HALVES the audible release (got ratio " +
-            std::to_string(half > 0.0 ? full / half : 0.0) + ", want 2.0 +/- 0.1)");
-  check(halfReport.find("50%") != std::string::npos && halfReport.find("release") != std::string::npos,
-        "release: the engine report names the 50% release law (got \"" + halfReport + "\")");
-  // THE FALSIFICATION HALF, measured rather than argued: the SAME plan at scale 1.0 is the pre-change sound, and
-  // it must be the longer one. Without the scale the two renders would be identical and this fails.
-  check(full > half * 1.5,
-        "release: the pre-change release (1.0x) is measurably longer than the shipping one, so the check can fail");
+  std::printf("== [8] fixture-free: the N64 target's linear release-speed law ==\n");
+  // THE SHIPPING DEFAULT IS 1.0x LINEAR N64 RELEASE (replaces old docs/199 0.5x GAIN-exponential workaround).
+  checkNear(play::N64RendererConfig{}.releaseScale, 1.0, 1e-9,
+            "release: the N64 target ships 1.0x releaseScale with true linear N64 release");
+  std::string defaultReport;
+  double midpointEnv = -1.0;
+  const double full = measureN64ReleaseSeconds(1.0, 1.0, &defaultReport, &midpointEnv);
+  const double half = measureN64ReleaseSeconds(1.0, 0.5, nullptr);
+  const double fastDrum = measureN64ReleaseSeconds(0.25 / 60.0, 1.0, nullptr);  // OoT decayIndex 255 = 4.17 ms
+  std::printf("  release: linear 1.000 s -> scale 1.0 measures %.4f s (mid %.3f), scale 0.5 measures %.4f s, fast drum %.4f s\n",
+              full, midpointEnv, half, fastDrum);
+  checkNear(full, 1.000, 0.005, "release: 1.0 s linear N64 lane finishes in 1.000 s (+/- 5 ms, not GAIN 1.105 s)");
+  checkNear(midpointEnv, 0.500, 0.02, "release: envelope at 0.5*T is ~0.50 (linear -6 dB, not GAIN exponential ~0.03)");
+  check(half > 0.0 && std::fabs(full / half - 2.0) <= 0.05,
+        "release: releaseScale 0.5 still halves linear duration cleanly (got ratio " +
+            std::to_string(half > 0.0 ? full / half : 0.0) + ", want 2.0 +/- 0.05)");
+  check(fastDrum > 0.0 && fastDrum < 0.008,
+        "release: fast OoT decayIndex 255 (4.17 ms) finishes under 8 ms (not stalled on GAIN 55.3 ms floor)");
+  check(defaultReport.find("100%") != std::string::npos && defaultReport.find("linear") != std::string::npos,
+        "release: the engine report names 100% linear release (got \"" + defaultReport + "\")");
 }
 
 void runN64PitchAndReverbSection() {

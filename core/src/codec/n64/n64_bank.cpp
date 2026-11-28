@@ -17,6 +17,7 @@
 #include "akseq/codec/n64/n64_bank.h"
 
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/hub/envelope_matrix.h"
 #include "akseq/play/loop_alignment.h"
 #include "akseq/play/psx_envelope_law.h"
 
@@ -1010,9 +1011,7 @@ struct Sm64EnvelopeTimes {
     // For percussive instruments or zero/low-sustain envelopes, release is evaluated from the
     // nominal envelope ceiling so the release tail does not cut off instantly.
     const double effectiveLevel01 = times.sustainLevel01 > 0.05 ? times.sustainLevel01 : 1.0;
-    const double level = effectiveLevel01 * static_cast<double>(kEnvelopeMax);
-    const double ticks = level / (24.0 * static_cast<double>(releaseRate));
-    times.releaseSeconds = toSeconds(static_cast<std::int32_t>(std::ceil(ticks)));
+    times.releaseSeconds = hub::n64Sm64ReleaseRateSeconds(releaseRate, effectiveLevel01);
   }
   return times;
 }
@@ -1097,10 +1096,12 @@ struct EnvelopeChoice {
   double worstChosenSeconds = 0.0;  // what the chosen field delivers
   bool silentSustain = false;  // the script's sustain level is 0: the model holds the 0x800 nibble floor
   bool faded = false;          // the long fade mapped to a decreasing-sustain ramp
+  Sm64EnvelopeTimes nativeTimes{};
 };
 
 [[nodiscard]] EnvelopeChoice choosePsxEnvelope(const Sm64EnvelopeTimes& times) {
   EnvelopeChoice choice;
+  choice.nativeTimes = times;
   // Sustain: the level nibble is N => level = (N+1) * 0x800, and the sustain RATE is the all-bits-set
   // "never ticks" rate 0x7F, i.e. a HOLD at that level (chip/spu_adsr.h U-4; the NDS round's held-decay
   // approximation, docs/121 §5.6). Nibble 0xF means 0x8000 > the level ceiling, so the model skips the
@@ -2648,6 +2649,15 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
       native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
     }
+    if (a < articulationRows.size()) {
+      const Sm64EnvelopeTimes& envTimes = articulationRows[a].envelope.nativeTimes;
+      native.hasNativeEnvelope = true;
+      native.attackSeconds = std::max(0.0, envTimes.attackSeconds);
+      native.decaySeconds = std::max(0.0, envTimes.decaySeconds);
+      native.sustainLevel = std::clamp(envTimes.sustainLevel01, 0.0, 1.0);
+      native.releaseHolds = envTimes.releaseHolds || !std::isfinite(envTimes.releaseSeconds);
+      native.releaseSeconds = native.releaseHolds ? 60.0 : std::max(0.0, envTimes.releaseSeconds);
+    }
   }
   build.bank.programMap.assign(kMaxPrograms, -1);
   for (const auto& [program, art] : programToArticulation) {
@@ -3740,24 +3750,10 @@ struct OotResolved {
 constexpr double kOotSampleBaseRate = 32000.0;  // docs/166 §4.3 audio spec 0
 constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit derivation, see cpp comment below
 
-// The key-off release law. docs/166 does NOT state the per-decay-index rate table (docs/167 F13 calls it
-// [?]); the decomp does, so the bank uses the decomp's own law and the report names that origin instead of
-// inventing a curve: `fadeOutVel = 256 * ticksPerUpdateInvScaled / scaleInv` (decomp heap.c:25-56), i.e.
-// seconds = level01 * scaleInv / 60 for the 3-ticks-per-frame / 60 Hz audio buffer of the measured spec.
+// The key-off release law. Verified directly against live NUS-CZLE-USA.usflib RDRAM 0x1A7940
+// (`adsrDecayTable[256]`) and shared via `hub::n64OotDecayIndexReleaseSeconds`.
 [[nodiscard]] double ootDecayIndexReleaseSeconds(int decayIndex, double level01) {
-  if (decayIndex <= 0) return std::numeric_limits<double>::infinity();  // table[0] = 0: no fade at all
-  double scaleInv = 0.0;
-  if (decayIndex >= 251) {
-    static constexpr double kTail[5] = {0.75, 0.66, 0.5, 0.33, 0.25};
-    scaleInv = kTail[255 - decayIndex];
-  } else if (decayIndex >= 128) {
-    scaleInv = 251.0 - static_cast<double>(decayIndex);
-  } else if (decayIndex >= 16) {
-    scaleInv = 4.0 * (143.0 - static_cast<double>(decayIndex));
-  } else {
-    scaleInv = 60.0 * (23.0 - static_cast<double>(decayIndex));
-  }
-  return std::max(level01, 0.0) * scaleInv / 60.0;
+  return hub::n64OotDecayIndexReleaseSeconds(decayIndex, level01);
 }
 
 // The OoT envelope script is linear fades of `delay` ticks to `target` levels (decomp effects.c:260-305).
@@ -4403,6 +4399,15 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       if (native.looped) {
         native.loopStartSamples = static_cast<std::uint32_t>(slot.loopStart);
         native.loopEndSamples = static_cast<std::uint32_t>(native.pcm.size());
+      }
+      if (static_cast<std::size_t>(artIndex) < articulationRows.size()) {
+        const Sm64EnvelopeTimes& envTimes = articulationRows[static_cast<std::size_t>(artIndex)].envelope.nativeTimes;
+        native.hasNativeEnvelope = true;
+        native.attackSeconds = std::max(0.0, envTimes.attackSeconds);
+        native.decaySeconds = std::max(0.0, envTimes.decaySeconds);
+        native.sustainLevel = std::clamp(envTimes.sustainLevel01, 0.0, 1.0);
+        native.releaseHolds = envTimes.releaseHolds || !std::isfinite(envTimes.releaseSeconds);
+        native.releaseSeconds = native.releaseHolds ? 60.0 : std::max(0.0, envTimes.releaseSeconds);
       }
     }
     build.samples.push_back(std::move(sample));

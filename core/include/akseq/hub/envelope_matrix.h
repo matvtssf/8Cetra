@@ -50,6 +50,19 @@ struct WiiRbnkAdsrParams {
   std::uint8_t hold = 0;
 };
 
+enum class N64EnvelopeAbi : std::uint8_t {
+  Zelda64 = 0,
+  Sm64 = 1,
+};
+
+struct N64AdsrParams {
+  N64EnvelopeAbi abi = N64EnvelopeAbi::Zelda64;
+  std::uint16_t attackTicks240 = 0;    // 240 Hz engine ticks; 0 = instant
+  std::uint16_t decayTicks240 = 0;     // 240 Hz engine ticks; 0 = instant
+  std::uint16_t sustainLevel15 = 32767;  // 0..32767 linear level
+  std::uint8_t releaseParam = 235;     // Zelda64 adsrDecayIndex (0..255 @ 60 Hz) or SM64 releaseRate (0..255 @ 240 Hz)
+};
+
 // Pivot conversions through neutral physical HubAdsrLane values (seconds and linear sustain).
 [[nodiscard]] HubAdsrLane hubEnvelopeFromFf4Gain(std::uint8_t gainRate, std::int32_t tick = 0);
 [[nodiscard]] Ff4GainResult ff4GainFromHubEnvelope(const HubAdsrLane& lane);
@@ -69,6 +82,18 @@ struct WiiRbnkAdsrParams {
                                                      std::int32_t tick = 0);
 [[nodiscard]] WiiRbnkAdsrParams wiiRbnkAdsrFromHubEnvelope(const HubAdsrLane& lane);
 
+// N64 (SM64 / Zelda64 OoT/MM) linear envelope laws, measured against live NUS-CZLE-USA RDRAM 0x1A7940.
+[[nodiscard]] double n64OotDecayIndexScaleInv(int decayIndex) noexcept;
+[[nodiscard]] double n64OotDecayIndexReleaseSeconds(int decayIndex, double level01 = 1.0) noexcept;
+[[nodiscard]] double n64Sm64ReleaseRateSeconds(int releaseRate, double level01 = 1.0) noexcept;
+[[nodiscard]] std::uint8_t n64OotDecayIndexFromReleaseSeconds(double releaseSeconds,
+                                                              double level01 = 1.0) noexcept;
+[[nodiscard]] std::uint8_t n64Sm64ReleaseRateFromSeconds(double releaseSeconds,
+                                                         double level01 = 1.0) noexcept;
+[[nodiscard]] HubAdsrLane hubEnvelopeFromN64Adsr(N64AdsrParams params, std::int32_t tick = 0) noexcept;
+[[nodiscard]] N64AdsrParams n64AdsrFromHubEnvelope(const HubAdsrLane& lane,
+                                                   N64EnvelopeAbi abi = N64EnvelopeAbi::Zelda64) noexcept;
+
 // Quantizes a neutral HubAdsrLane to the hardware envelope law of targetDriverId by
 // round-tripping through that target system's register parameter space.
 [[nodiscard]] HubAdsrLane quantizeHubEnvelopeForTarget(const HubAdsrLane& lane,
@@ -83,6 +108,7 @@ struct EnvelopeMatrixRow {
   std::array<std::uint8_t, 8> psx{};
   NdsAdsrParams nds;
   WiiRbnkAdsrParams wii;
+  N64AdsrParams n64;
 };
 
 [[nodiscard]] EnvelopeMatrixRow projectEnvelopeAcrossSystems(const HubAdsrLane& lane);

@@ -833,7 +833,6 @@ void runPerPitchLevel(const Fixture& fixture) {
     nativeConfig.sampleRate = 44100;
     // THE SOURCE'S POOL, exactly as the app now passes it (docs/200 §200.9): OoT's spec is 24 notes.
     nativeConfig.maxVoices = result.notePoolSize;
-    nativeConfig.releaseScale = 0.5;
     nativeConfig.material = std::make_shared<const n64::N64NativeBank>(result.nativeBank);
     play::N64Renderer nativeRenderer(nativeConfig);
     std::string nativeError;

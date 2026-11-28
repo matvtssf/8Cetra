@@ -1,5 +1,7 @@
 # 199 — The N64 release plays at half the lane's seconds (2026-11-14)
 
+> **Superseded (2026-11-27):** Remeasurement against live `Zelda64N64/NUS-CZLE-USA.usflib` RDRAM (`0x1A7940`) and SM64 (`24 * releaseRate @ 240 Hz`) established that N64 key-off release is a **linear** constant-slope ramp to zero, not S-DSP GAIN exponential decay. The `0.5x` GAIN-tail workaround (`N64RendererConfig::releaseScale = 0.5`) and inverted `251..255` tail lookup in `n64_bank.cpp` have been replaced with `HubAdsrLane::linearRelease = true`, exact native N64 envelopes on `N64NativeSample`, and `N64RendererConfig::releaseScale = 1.0`. See [docs/214-cross-system-adsr-matrix.md](214-cross-system-adsr-matrix.md).
+
 **Status: landed and measured on the N64 target's own engine.** One deliberate product deviation from the hub
 lane's stated release time, set from the user's ear and pinned by a fixture-free check that measures the release
 through the shipped engine.

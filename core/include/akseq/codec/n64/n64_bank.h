@@ -368,6 +368,14 @@ struct N64NativeSample {
   // The first attempt used the SLOT's encoded rate instead of the ARTICULATION's stored rate; the two differ by the
   // row's tuning (up to 5.7 semitones), which is exactly the transposition the oracle measured.
   double rootKeyFull = 60.0;
+  // Measured native N64 ADSR envelope in physical seconds (before PSX 2x-shift quantization).
+  // When true, N64Renderer sounds these exact segments with N64's linear release law.
+  bool hasNativeEnvelope = false;
+  double attackSeconds = 0.0;
+  double decaySeconds = 0.0;
+  double sustainLevel = 1.0;
+  double releaseSeconds = 0.0;
+  bool releaseHolds = false;
 };
 
 struct N64NativeBank {

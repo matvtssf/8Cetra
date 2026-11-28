@@ -1522,6 +1522,15 @@ int main() {
           checkNear(instrumentEnvelope.sustainLevel, 0.5, 0.06,
                     "the sustain level is the script's half-level hold");
           const double scriptRelease = 0.5 * (4.0 * (143.0 - 16.0)) / 60.0;  // decay-index law, heap.c:25-56
+          check(build.nativeSamples[0].hasNativeEnvelope,
+                "native bank sample preserves exact N64 envelope without PSX quantization");
+          checkNear(build.nativeSamples[0].attackSeconds, scriptAttack, 1e-6,
+                    "native bank attack matches the script's 2-tick attack");
+          checkNear(build.nativeSamples[0].sustainLevel, 0.5, 1e-4,
+                    "native bank sustain matches the script's half-level hold");
+          checkNear(build.nativeSamples[0].releaseSeconds,
+                    build.nativeSamples[0].sustainLevel * (4.0 * (143.0 - 16.0)) / 60.0, 1e-6,
+                    "native bank release matches the exact decayIndex 16 release time");
           // THE LEVEL THE WANTED TIME USES IS THE LEVEL THE FIELD MUST USE (2026-11-12). The decay-index law
           // is level-scaled, so a full-scale candidate ladder matches the wanted time with a field that the
           // chip then plays at HALF that time from the 0.5 hold (the reported too-short releases). The chosen
