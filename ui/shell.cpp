@@ -36706,19 +36706,12 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
       return program;
     }
   }
-  if (const akseq::play::Player* player = playback_.player(); player != nullptr) {
-    const int live = player->soundingProgramOfTrack(track);
-    if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
-      std::fprintf(stderr, "  program: track %zu from the PLAYER = %d (the score has no 0xA1 yet)\n",
-                   track + 1, live);
-    }
-    return live;
-  }
   // THE TRACK'S FIRST PROGRAM ANYWHERE, when the playhead is before it (2026-11-28). A track whose first 0xA1
   // lands at a later tick - every Conker voice, because the driver sends the program with the first note - fell
   // through to program 0, so a 32-track song listed the SAME instrument on every row ("Instrument 23 kit key
-  // 73" thirty-two times). Naming a row by the first instrument the track ever selects is the honest answer
-  // when the playhead knows nothing better; the playhead's own program still wins above.
+  // 73" thirty-two times). This has to be asked BEFORE the Player: `soundingProgramOfTrack` answers 0 for a track
+  // that is not sounding yet, and 0 is indistinguishable from "the track really uses program 0", so the live
+  // query would shadow this answer whenever a transport existed.
   if (track < seq_.tracks.size()) {
     for (const auto& e : seq_.tracks[track].events) {
       if (e.opcode == 0xA1 && e.category == akseq::codec::akao::Category::Control) {
@@ -36729,6 +36722,14 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
         return e.operand;
       }
     }
+  }
+  if (const akseq::play::Player* player = playback_.player(); player != nullptr) {
+    const int live = player->soundingProgramOfTrack(track);
+    if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+      std::fprintf(stderr, "  program: track %zu from the PLAYER = %d (the score has no 0xA1 yet)\n",
+                   track + 1, live);
+    }
+    return live;
   }
   return 0;
 }
