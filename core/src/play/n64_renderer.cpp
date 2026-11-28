@@ -160,7 +160,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
       // the only way to change it was muting. The base 0.5 is deliberate: the two buses' returns are SUMMED where
       // the source mixes each at 0.707, and at unity every song in the catalogue measured at the ceiling (song 61:
       // 32767 with the bus against 15398 without it).
-      auxBus_.setMasterSendGain(0.5 * static_cast<double>(config_.reverbSendGain));
+      auxBus_.setMasterSendGain(static_cast<double>(config_.reverbSendGain));
       // AND THE BUS THE SONG'S CHANNELS NAME (CC92), not both: the source pulls a bus only for the voices that
       // select it, so mixing both is what made every song carry an echo under its reverb.
       auxBus_.setActiveBus(config_.conkerAuxBus->activeBus);
