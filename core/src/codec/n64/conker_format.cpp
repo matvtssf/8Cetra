@@ -1112,6 +1112,135 @@ int conkerLookupSound(const ConkerBank& bank, int instrument, int key, int veloc
 }
 
 // =================================================================================================
+// The game's default aux-bus FX parameters
+// =================================================================================================
+
+namespace {
+
+constexpr int kFxBlockInts = 66;  // 2 + 8 sections * 8 parameters
+
+// One block's grammar, as the driver reads it (`n_alFxNew`): section count, delay length, then 8 ints per
+// section. Returns the index of the first section that fails, or -1.
+[[nodiscard]] int fxBlockFault(std::span<const std::uint8_t> rom, std::uint64_t base, ConkerFxBus* out) {
+  int sections = 0;
+  int length = 0;
+  if (base + 8 > rom.size()) return 0;
+  (void)readI32(rom, base, &sections);
+  (void)readI32(rom, base + 4, &length);
+  if (sections < 1 || sections > 16) return 0;
+  if (length < 64 || length > 65536) return 0;
+  if (base + 8 + 32ull * static_cast<std::uint64_t>(sections) > rom.size()) return 0;
+  if (out != nullptr) {
+    out->sectionCount = sections;
+    out->lengthSamples = length;
+    out->sections.clear();
+  }
+  for (int s = 0; s < sections; ++s) {
+    const std::uint64_t at = base + 8 + 32ull * static_cast<std::uint64_t>(s);
+    int values[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < 8; ++k) {
+      if (!readI32(rom, at + 4ull * static_cast<std::uint64_t>(k), &values[k])) return s + 1;
+    }
+    const int input = values[0];
+    const int output = values[1];
+    const int feedback = values[2];
+    const int feedforward = values[3];
+    const int gain = values[4];
+    const int chorusRate = values[5];
+    const int chorusGain = values[6];
+    const int lowpass = values[7];
+    if (input < 0 || output <= 0 || output > length || input >= output) return s + 1;
+    if (feedback < -16384 || feedback > 16384) return s + 1;
+    if (feedforward < -16384 || feedforward > 16384) return s + 1;
+    if (gain < 0 || gain > 32767) return s + 1;
+    if (chorusRate < 0 || chorusRate > 100000) return s + 1;
+    if (chorusGain < 0 || chorusGain > 100000) return s + 1;
+    if (lowpass < 0 || lowpass > 32767) return s + 1;
+    if (out != nullptr) {
+      ConkerFxSection section;
+      section.inputSamples = input;
+      section.outputSamples = output;
+      section.feedback = feedback;
+      section.feedforward = feedforward;
+      section.gain = gain;
+      section.chorusRate = chorusRate;
+      section.chorusGain = chorusGain;
+      section.lowpassCutoff = lowpass;
+      out->sections.push_back(section);
+    }
+  }
+  return -1;
+}
+
+}  // namespace
+
+Result<ConkerFxParameters> parseConkerFxParameters(std::span<const std::uint8_t> rom,
+                                                   std::uint32_t romOffset) {
+  ConkerFxParameters parameters;
+  for (int bus = 0; bus < 2; ++bus) {
+    const std::uint64_t base = static_cast<std::uint64_t>(romOffset) +
+                               static_cast<std::uint64_t>(bus) * 4ull * kFxBlockInts;
+    if (base + 8 > rom.size()) {
+      return fail<ConkerFxParameters>(Code::TooSmall,
+                                      "the aux-bus parameter block leaves the image at bus " +
+                                          std::to_string(bus));
+    }
+    const int fault = fxBlockFault(rom, base, &parameters.bus[bus]);
+    if (fault == 0) {
+      return fail<ConkerFxParameters>(Code::TooSmall,
+                                      "bus " + std::to_string(bus) + " is truncated at its header");
+    }
+    if (fault > 0) {
+      return fail<ConkerFxParameters>(Code::CorruptHeader,
+                                      "bus " + std::to_string(bus) + " section " +
+                                          std::to_string(fault - 1) + " does not parse as an aux-bus "
+                                          "section (n_alFxNew's grammar)",
+                                      romOffset);
+    }
+  }
+  parameters.note = "aux-bus parameters at " + hex(romOffset) + " (bus 0 " +
+                    std::to_string(parameters.bus[0].sectionCount) + " section(s), delay " +
+                    std::to_string(parameters.bus[0].lengthSamples) + "; bus 1 " +
+                    std::to_string(parameters.bus[1].sectionCount) + " section(s), delay " +
+                    std::to_string(parameters.bus[1].lengthSamples) + ")";
+  return Result<ConkerFxParameters>{std::move(parameters), Error{}};
+}
+
+Result<ConkerFxParameters> locateConkerFxParameters(std::span<const std::uint8_t> rom,
+                                                    std::uint32_t scanFrom, std::uint32_t scanTo) {
+  if (rom.size() < 0x200) {
+    return fail<ConkerFxParameters>(Code::TooSmall, "the image is too small to hold an N64 data segment");
+  }
+  const std::uint64_t begin = (scanFrom / 4u) * 4u;
+  const std::uint64_t end = std::min<std::uint64_t>(rom.size(), scanTo);
+  int candidates = 0;
+  std::vector<std::uint32_t> hits;
+  for (std::uint64_t at = begin; at + 8 + 4ull * kFxBlockInts <= end; at += 4) {
+    if (fxBlockFault(rom, at, nullptr) != -1) continue;
+    // The second bus's block must parse too: one block alone is a coincidence, a dependent pair is the
+    // driver's own `config.params[2]` shape.
+    if (fxBlockFault(rom, at + 4ull * kFxBlockInts, nullptr) != -1) continue;
+    ++candidates;
+    hits.push_back(static_cast<std::uint32_t>(at));
+    if (hits.size() > 2) break;
+  }
+  if (hits.empty()) {
+    return fail<ConkerFxParameters>(
+        Code::NoSequence,
+        "no aux-bus parameter block in this image: " + std::to_string(candidates) +
+            " candidate(s) - a block must parse as n_alFxNew's grammar AND the block 66 ints later must "
+            "parse too");
+  }
+  if (hits.size() > 1) {
+    return fail<ConkerFxParameters>(
+        Code::CorruptHeader,
+        "more than one aux-bus parameter block parses (" + std::to_string(hits.size()) +
+            "); refusing to pick one");
+  }
+  return parseConkerFxParameters(rom, hits.front());
+}
+
+// =================================================================================================
 // The audio set of a Conker ROM
 // =================================================================================================
 
@@ -1183,12 +1312,21 @@ Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const Conk
     add(N64BlobKind::Sequence, "Sequence " + std::to_string(i),
         s1.subspan(entry.offset, entry.size));
   }
+  // THE REVERB THE SONGS PLAY THROUGH (see `ConkerFxParameters`): located structurally and named in the
+  // set's own note, so the open route can show the real unit instead of only "reverb: CC91 carried".
+  std::string fxNote;
+  if (auto fx = locateConkerFxParameters(rom); fx.ok()) {
+    fxNote = "; reverb unit: bus 0 " + std::to_string(fx->bus[0].sectionCount) + " section(s) / " +
+             std::to_string(fx->bus[0].lengthSamples) + " samples, bus 1 " +
+             std::to_string(fx->bus[1].sectionCount) + " section(s) / " +
+             std::to_string(fx->bus[1].lengthSamples) + " samples (the game's own aux-bus parameters)";
+  }
   const std::string sourceName = "Conker's Bad Fur Day (N64)";
   std::string note = "bank 0x" + hex(bank.index) + " at " + hex(bank.offset) + ": B1 control " +
                      std::to_string(control.size()) + " byte(s), external " +
                      std::to_string(bank.records[1].size) + ", samples " +
                      std::to_string(bank.records[2].size) + ", " +
-                     std::to_string(sequences->size()) + " sequence(s)";
+                     std::to_string(sequences->size()) + " sequence(s)" + fxNote;
   if (detail != nullptr) *detail = note;
   auto image = buildSetImage(inputs, MmlAbiId::Conker, sourceName, note);
   if (!image.ok()) return image;

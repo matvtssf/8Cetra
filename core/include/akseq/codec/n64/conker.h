@@ -367,6 +367,66 @@ struct ConkerUse {
 };
 
 // =================================================================================================
+// The game's default aux-bus FX parameters (the reverb the songs actually play through)
+// =================================================================================================
+//
+// WHAT THIS IS. The driver builds its two aux buses from ONE parameter block per bus (`n_alFxNew`,
+// `config.params[2]`, `fxTypes = {6,6}` = AL_FX_CUSTOM): `{ sectionCount, length, then per section
+// input, output, feedback, feedforward, gain, chorusRate, chorusGain, lowpassCutoff }` - 2 + 8*8 = 66
+// ints. The block lives in the game's data segment; `config/profiles/us.yaml` maps the main segment as
+// RAM = ROM + 0x80000000, so the decomp's `D_8002AE54` is ROM `0x2AE54`, and the MEASURED block there
+// (2026-11-28, `scratch/conker/tools/probe_fx_dump.py`) is:
+//
+//   bus 0: 8 sections, delay line 6,712 samples (0.30 s at 22,050 Hz) - a parallel delay network whose
+//          sections tap 192/392, 880/2816, 1056/2112, 3520/6160, 3696/5280 and 5280/5944 samples, plus a
+//          chorus section (chorusRate 380, chorusGain 10) and a low-pass on every voiced tap;
+//   bus 1: 1 section, 1,760 samples, feedback 13,108/16,384 (0.80), gain 29,493/16,384 (1.80) - a simple
+//          echo.
+//
+// THE LOCATOR IS STRUCTURAL, NOT AN ADDRESS: a candidate block must parse as the whole parameter grammar
+// (1..16 sections, a delay length, and per section input < output <= length, coefficients within +-1.0, a
+// Q14 gain, a chorus pair and an LPF cutoff) AND the block exactly 66 ints later must parse too. On the
+// retail ROM that predicate has EXACTLY ONE hit, and it is the address the decomp names.
+//
+// WHAT IT IS FOR. The Effects tab's reverb page: these are the values the songs play through, so a page
+// that showed anything else would be a second opinion. The unit is the driver's, not the Player's PSX
+// preset model; carrying it into PLAYBACK is a separate increment, so nothing here claims the current
+// render sounds these.
+struct ConkerFxSection {
+  int inputSamples = 0;   // tap point, in samples of the delay line
+  int outputSamples = 0;
+  int feedback = 0;       // Q15 (+-1.0 = +-16384)
+  int feedforward = 0;    // Q15
+  int gain = 0;           // Q14 (16384 = 1.0)
+  int chorusRate = 0;     // 0 = no chorus; else the resample increment's numerator
+  int chorusGain = 0;
+  int lowpassCutoff = 0;  // 0 = no low-pass; else the normalized coefficient (Q15)
+};
+
+struct ConkerFxBus {
+  int sectionCount = 0;
+  int lengthSamples = 0;
+  std::vector<ConkerFxSection> sections;
+};
+
+struct ConkerFxParameters {
+  ConkerFxBus bus[2];
+  std::string note;  // where they were found
+};
+
+// Parse a parameter block pair at `romOffset` (bus 0, then bus 1 exactly 66 ints later). Refusals:
+// TooSmall / CorruptHeader naming the bus and the section that failed.
+[[nodiscard]] Result<ConkerFxParameters> parseConkerFxParameters(std::span<const std::uint8_t> rom,
+                                                                 std::uint32_t romOffset);
+
+// The structural finder described above. Refusals: NoSequence ("no aux-bus parameter block") with the
+// candidate count named, or CorruptHeader when more than one block passes (ambiguous - refuse rather than
+// pick one).
+[[nodiscard]] Result<ConkerFxParameters> locateConkerFxParameters(std::span<const std::uint8_t> rom,
+                                                                 std::uint32_t scanFrom = 0x1000u,
+                                                                 std::uint32_t scanTo = 0x40000u);
+
+// =================================================================================================
 // The audio set of a Conker ROM (the one in-memory container the driver contract reads)
 // =================================================================================================
 //

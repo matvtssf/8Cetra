@@ -851,6 +851,39 @@ void runRealRomSection(const std::filesystem::path& romPath) {
   checkEq(divisions480, 32, "sequences: 32 use division 480");
   checkEq(tempoAtZero, 149, "sequences: every one writes a tempo at tick 0");
 
+  // ---- [4b] the game's own aux-bus FX parameters (the reverb the songs play through) ---------------
+  {
+    auto fx = n64::locateConkerFxParameters(rom);
+    check(fx.ok(), "FX: the aux-bus parameter block is found STRUCTURALLY");
+    if (fx.ok()) {
+      std::printf("  %s\n", fx->note.c_str());
+      checkEq(fx->bus[0].sectionCount, 8, "FX: bus 0 has 8 sections");
+      checkEq(fx->bus[0].lengthSamples, 6712, "FX: bus 0 delay line 6,712 samples");
+      checkEq(fx->bus[1].sectionCount, 1, "FX: bus 1 has 1 section");
+      checkEq(fx->bus[1].lengthSamples, 1760, "FX: bus 1 delay line 1,760 samples");
+      if (fx->bus[0].sections.size() == 8) {
+        checkEq(fx->bus[0].sections[0].inputSamples, 0, "FX: bus 0 section 0 input tap");
+        checkEq(fx->bus[0].sections[0].outputSamples, 192, "FX: bus 0 section 0 output tap");
+        checkEq(fx->bus[0].sections[0].feedback, 9830, "FX: bus 0 section 0 feedback");
+        checkEq(fx->bus[0].sections[1].gain, 11140, "FX: bus 0 section 1 gain");
+        checkEq(fx->bus[0].sections[7].chorusRate, 380, "FX: bus 0 section 7 is the chorus (rate)");
+        checkEq(fx->bus[0].sections[7].chorusGain, 10, "FX: bus 0 section 7 is the chorus (gain)");
+        checkEq(fx->bus[0].sections[7].lowpassCutoff, 17664, "FX: bus 0 section 7 low-pass");
+      }
+      if (fx->bus[1].sections.size() == 1) {
+        checkEq(fx->bus[1].sections[0].feedback, 13108, "FX: bus 1 feedback (0.80 in Q15)");
+        checkEq(fx->bus[1].sections[0].gain, 29493, "FX: bus 1 gain (1.80 in Q14)");
+        checkEq(fx->bus[1].sections[0].feedforward, 0, "FX: bus 1 has no feed-forward tap");
+      }
+    }
+    // The structural predicate is unique on the retail ROM, and the address the decomp names is the hit.
+    auto atDecompAddress = n64::parseConkerFxParameters(rom, 0x2AE54);
+    check(atDecompAddress.ok(), "FX: the block the decomp calls D_8002AE54 (RAM = ROM + 0x80000000) parses");
+    auto wrong = n64::locateConkerFxParameters(rom, 0x1000, 0x2000);
+    check(!wrong.ok() && wrong.error.code == akseq::base::Code::NoSequence,
+          "FX: a scan range without the block reports NoSequence, not a guess");
+  }
+
   // ---- [5] the canonical import: the MODEL for every sequence, the BANK for two, one rendered --------
   std::printf("== [5] the import: the model for all 149, the bank for two, one rendered through play::Player ==\n");
   n64::ConkerImportOptions modelOnly;
