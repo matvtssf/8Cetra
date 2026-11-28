@@ -1111,4 +1111,115 @@ int conkerLookupSound(const ConkerBank& bank, int instrument, int key, int veloc
   return -1;
 }
 
+// =================================================================================================
+// The audio set of a Conker ROM
+// =================================================================================================
+
+namespace {
+
+// The audio bank of a Conker directory: the bank whose FIRST record is an RZIP chunk inflating to a `B1`
+// header and which carries an `S1` sequence bank (the same signature the locator validates).
+Result<const ConkerAssetBank*> findConkerAudioBank(std::span<const std::uint8_t> rom,
+                                                   const ConkerAssetDirectory& directory,
+                                                   std::vector<std::uint8_t>* control) {
+  for (const ConkerAssetBank& bank : directory.banks) {
+    if (bank.flags != 0 || bank.records.size() < 4) continue;
+    if (bank.records[0].empty || bank.records[1].empty || bank.records[2].empty ||
+        bank.records[3].empty) {
+      continue;
+    }
+    const auto chunk = rom.subspan(bank.records[0].offset, bank.records[0].size);
+    auto inflated = inflateRzip(chunk);
+    if (!inflated.ok() || inflated->size() < 2) continue;
+    const int magic = (static_cast<int>((*inflated)[0]) << 8) | static_cast<int>((*inflated)[1]);
+    if (magic != static_cast<int>(kConkerBankMagic)) continue;
+    const auto sequences = rom.subspan(bank.records[3].offset, bank.records[3].size);
+    auto parsed = parseConkerSequenceBank(sequences);
+    if (!parsed.ok()) continue;
+    *control = std::move(*inflated);
+    return Result<const ConkerAssetBank*>{&bank, Error{}};
+  }
+  return fail<const ConkerAssetBank*>(
+      Code::NoSequence,
+      "no bank of this directory holds the RZIP B1 control graph and an S1 sequence bank");
+}
+
+}  // namespace
+
+Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, const ConkerAssetDirectory& directory,
+                                   std::string* detail) {
+  std::vector<std::uint8_t> control;
+  auto audioBank = findConkerAudioBank(rom, directory, &control);
+  if (!audioBank.ok()) {
+    Result<N64SetImage> refused;
+    refused.error = audioBank.error;
+    return refused;
+  }
+  const ConkerAssetBank& bank = **audioBank;
+  auto sequences =
+      parseConkerSequenceBank(rom.subspan(bank.records[3].offset, bank.records[3].size));
+  if (!sequences.ok()) {
+    Result<N64SetImage> refused;
+    refused.error = sequences.error;
+    return refused;
+  }
+  std::vector<N64SetInput> inputs;
+  inputs.reserve(3 + sequences->size());
+  auto add = [&inputs](N64BlobKind kind, std::string name, std::span<const std::uint8_t> bytes) {
+    N64SetInput input;
+    input.kind = kind;
+    input.name = std::move(name);
+    input.bytes = bytes;
+    inputs.push_back(std::move(input));
+  };
+  add(N64BlobKind::ConkerControl, "B1 control (RZIP entry 0)", control);
+  add(N64BlobKind::Soundfont, "external bank data (entry 1)",
+      rom.subspan(bank.records[1].offset, bank.records[1].size));
+  add(N64BlobKind::SampleBank, "VADPCM store (entry 2)",
+      rom.subspan(bank.records[2].offset, bank.records[2].size));
+  const std::span<const std::uint8_t> s1 = rom.subspan(bank.records[3].offset, bank.records[3].size);
+  for (std::size_t i = 0; i < sequences->size(); ++i) {
+    const ConkerSequenceEntry& entry = (*sequences)[i];
+    add(N64BlobKind::Sequence, "Sequence " + std::to_string(i),
+        s1.subspan(entry.offset, entry.size));
+  }
+  const std::string sourceName = "Conker's Bad Fur Day (N64)";
+  std::string note = "bank 0x" + hex(bank.index) + " at " + hex(bank.offset) + ": B1 control " +
+                     std::to_string(control.size()) + " byte(s), external " +
+                     std::to_string(bank.records[1].size) + ", samples " +
+                     std::to_string(bank.records[2].size) + ", " +
+                     std::to_string(sequences->size()) + " sequence(s)";
+  if (detail != nullptr) *detail = note;
+  auto image = buildSetImage(inputs, MmlAbiId::Conker, sourceName, note);
+  if (!image.ok()) return image;
+  // The blob NAMES are out-of-band metadata; `buildSetImage` keeps them on the image so the Song List can
+  // show "Sequence 61" before any byte route is used.
+  for (std::size_t i = 0; i < image->blobs.size() && i < inputs.size(); ++i) {
+    image->blobs[i].name = inputs[i].name;
+  }
+  return image;
+}
+
+Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, MmlAbiId abiHint,
+                                   std::string* detail) {
+  if (abiHint != MmlAbiId::Unknown && abiHint != MmlAbiId::Conker) {
+    Result<N64SetImage> refused;
+    refused.error = Error{Code::UnsupportedValue,
+                          "buildConkerSet: the caller claims the " + std::to_string(static_cast<int>(abiHint)) +
+                              " ABI, but this image is the Conker family",
+                          0};
+    return refused;
+  }
+  auto directory = locateConkerDirectory(rom);
+  if (!directory.ok()) {
+    Result<N64SetImage> refused;
+    refused.error = directory.error;
+    return refused;
+  }
+  std::string local;
+  auto image = buildConkerSet(rom, *directory, &local);
+  if (image.ok() && detail != nullptr) *detail = directory->note + "; " + local;
+  return image;
+}
+
 }  // namespace akseq::codec::n64

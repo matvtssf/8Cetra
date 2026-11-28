@@ -36,6 +36,7 @@
 #include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/n64_usf.h"
 #include "akseq/driver/driver.h"
 #include "akseq/driver/registry.h"
@@ -100,6 +101,7 @@ struct N64LoadedSet {
     case MmlAbiId::Sm64: return "sm64";
     case MmlAbiId::Oot: return "oot";
     case MmlAbiId::Mm: return "mm";
+    case MmlAbiId::Conker: return "conker";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -225,16 +227,29 @@ struct N64RomLocation {
   const bool zeldaNamed = probe.gameCode == "CZLE" || probe.gameCode == "NZLE" ||
                           probe.gameCode == "CZME" || probe.gameCode == "NZME" ||
                           probe.title.find("ZELDA") != std::string::npos;
+  // CONKER'S BAD FUR DAY (2026-11-28): the third N64 audio family. Its system is structural too - an asset
+  // directory whose audio bank carries an `S1` compact-sequence bank and an RZIP `B1` control graph - so the
+  // same "identity is a hint, not a gate" law applies: a named title is tried first, and any other cartridge
+  // falls back to it after the two EAL systems.
+  const bool conkerNamed = probe.gameCode == "NFUE" || probe.gameCode == "NFUP" ||
+                           probe.title.find("CONKER") != std::string::npos;
   struct SystemAttempt {
-    const char* system;  // "sm64" / "zelda64"
+    const char* system;  // "sm64" / "zelda64" / "conker"
     akseq::base::Result<N64SetImage> result;
     std::string detail;
   };
   std::vector<SystemAttempt> attempts;
   const auto attempt = [&](const char* system) -> bool {
     std::string detail;
-    auto result = std::string_view(system) == "sm64" ? locateSm64Set(normalised, {}, &detail)
-                                                     : locateOotSet(normalised, {}, &detail);
+    akseq::base::Result<N64SetImage> result;
+    const std::string_view name(system);
+    if (name == "sm64") {
+      result = locateSm64Set(normalised, {}, &detail);
+    } else if (name == "zelda64") {
+      result = locateOotSet(normalised, {}, &detail);
+    } else {
+      result = buildConkerSet(normalised, MmlAbiId::Conker, &detail);
+    }
     if (!result.ok()) {
       attempts.push_back({system, std::move(result), std::move(detail)});
       return false;
@@ -243,13 +258,23 @@ struct N64RomLocation {
     located.detail = std::move(detail);
     return true;
   };
-  const bool firstSm64 = sm64Named || !zeldaNamed;  // unknown title: SM64's chain is the cheaper probe
-  bool recognised = attempt(firstSm64 ? "sm64" : "zelda64");
-  if (recognised) {
-    located.abiName = firstSm64 ? "sm64" : "oot";
+  // The order: the named system first (cheapest, least ambiguous), then the others.
+  std::vector<const char*> order;
+  if (conkerNamed) {
+    order = {"conker", "sm64", "zelda64"};
+  } else if (sm64Named) {
+    order = {"sm64", "zelda64", "conker"};
+  } else if (zeldaNamed) {
+    order = {"zelda64", "sm64", "conker"};
   } else {
-    recognised = attempt(firstSm64 ? "zelda64" : "sm64");
-    if (recognised) located.abiName = firstSm64 ? "oot" : "sm64";
+    order = {"sm64", "zelda64", "conker"};
+  }
+  bool recognised = false;
+  for (const char* system : order) {
+    if (attempt(system)) {
+      recognised = true;
+      break;
+    }
   }
   if (!recognised) {
     std::string reasons;
@@ -259,13 +284,14 @@ struct N64RomLocation {
                  std::string(akseq::base::codeName(failed.result.error.code)) + ": " +
                  failed.result.error.detail;
     }
-    const char* order = probe.order == N64RomOrder::Z64   ? "z64"
-                        : probe.order == N64RomOrder::V64 ? "v64"
-                                                          : "n64";
+    const char* romOrderText = probe.order == N64RomOrder::Z64   ? "z64"
+                               : probe.order == N64RomOrder::V64 ? "v64"
+                                                                 : "n64";
     answer.error = {Code::UnsupportedValue,
                     "N64 ROM recognised (game code '" + probe.gameCode + "', title '" + located.title +
-                        "', order " + order +
-                        ") but neither known N64 audio system was found in it, so no half set was built (" +
+                        "', order " + romOrderText +
+                        ") but none of the three known N64 audio systems was found in it, so no half set "
+                        "was built (" +
                         reasons + ")"};
     return answer;
   }
@@ -273,7 +299,7 @@ struct N64RomLocation {
   located.abiName = std::string(n64AbiName(located.set.abiHint));
   // SAY WHICH SYSTEM ANSWERED, AND WHETHER THE TITLE NAMED IT - the honesty line a later reader needs when a
   // game we have never catalogued opens.
-  const bool named = sm64Named || zeldaNamed;
+  const bool named = sm64Named || zeldaNamed || conkerNamed;
   std::string head = named ? "audio system: " + located.abiName + " (named by the cartridge header)"
                            : "audio system: " + located.abiName +
                                  " (NOT named by this build - recognised structurally from the ROM's own "
@@ -830,9 +856,22 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
 // -1 when none does (the caller then falls back to `defaultN64Member`/member 0).
 [[nodiscard]] inline int firstN64MemberWithNotes(const akseq::codec::n64::N64SetImage& set,
                                                  akseq::codec::n64::MmlAbiId abi, int maxProbes = 16) {
+  const int count = static_cast<int>(set.blobCount(akseq::codec::n64::N64BlobKind::Sequence));
+  // CONKER has no MML opcode table: its compact sequences are decoded by its own decoder, which reports the
+  // note count itself. Member 0 of the corpus's S1 bank carries no note at all, so this probe is what keeps
+  // the first open on a real song instead of the silent member.
+  if (abi == akseq::codec::n64::MmlAbiId::Conker) {
+    for (int i = 0; i < count && i < maxProbes; ++i) {
+      const std::span<const std::uint8_t> bytes =
+          set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);
+      if (bytes.empty()) continue;
+      const auto decoded = akseq::codec::n64::decodeConkerSequence(bytes);
+      if (decoded.ok() && decoded->notes > 0) return i;
+    }
+    return -1;
+  }
   const akseq::codec::n64::MmlAbi* row = akseq::codec::n64::mmlAbi(abi);
   if (row == nullptr) return -1;
-  const int count = static_cast<int>(set.blobCount(akseq::codec::n64::N64BlobKind::Sequence));
   for (int i = 0; i < count && i < maxProbes; ++i) {
     const std::span<const std::uint8_t> bytes =
         set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);

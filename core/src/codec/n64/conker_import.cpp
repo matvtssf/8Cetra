@@ -688,4 +688,86 @@ Result<ConkerImport> importConkerSequence(std::span<const std::uint8_t> sequence
   return importConkerSequence(*decoded, bank, samples, options);
 }
 
+Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const ConkerImportOptions& options) {
+  const auto failSet = [](Code code, std::string message) {
+    Result<ConkerImport> result;
+    result.error = Error{code, std::move(message), 0};
+    return result;
+  };
+  const auto control = set.blob(N64BlobKind::ConkerControl, 0);
+  const auto external = set.blob(N64BlobKind::Soundfont, 0);
+  const auto samples = set.blob(N64BlobKind::SampleBank, 0);
+  if (control.empty() || external.empty() || samples.empty()) {
+    return failSet(Code::UnsupportedValue,
+                   "the set image is not a Conker set: it needs a ConkerControl blob, a Soundfont blob and a "
+                   "SampleBank blob (it carries " + std::to_string(set.blobCount(N64BlobKind::ConkerControl)) +
+                       "/" + std::to_string(set.blobCount(N64BlobKind::Soundfont)) + "/" +
+                       std::to_string(set.blobCount(N64BlobKind::SampleBank)) + ")");
+  }
+  const int sequenceCount = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
+  if (sequenceCount <= 0) {
+    return failSet(Code::NoSequence, "the set image carries no Sequence blob");
+  }
+  if (options.sequenceIndex < 0 || options.sequenceIndex >= sequenceCount) {
+    return failSet(Code::UnsupportedValue,
+                   "sequence index " + std::to_string(options.sequenceIndex) + " is outside the set's " +
+                       std::to_string(sequenceCount) + " Sequence blob(s)");
+  }
+  const auto sequenceBytes = set.blob(N64BlobKind::Sequence, options.sequenceIndex);
+  if (sequenceBytes.empty()) {
+    return failSet(Code::TooSmall,
+                   "Sequence blob " + std::to_string(options.sequenceIndex) + " is empty");
+  }
+  auto bank = parseConkerBank(control, external, samples);
+  if (!bank.ok()) {
+    Result<ConkerImport> refused;
+    refused.error = Error{bank.error.code,
+                          "the set's B1 bank could not be parsed: " + bank.error.detail,
+                          bank.error.offset};
+    return refused;
+  }
+  auto sequence = decodeConkerSequence(sequenceBytes);
+  if (!sequence.ok()) {
+    Result<ConkerImport> refused;
+    refused.error = Error{
+        sequence.error.code,
+        "Sequence blob " + std::to_string(options.sequenceIndex) + ": " + sequence.error.detail,
+        sequence.error.offset};
+    return refused;
+  }
+  auto imported = importConkerSequence(*sequence, *bank, samples, options);
+  if (!imported.ok()) return imported;
+  imported->gameName = set.sourceName.empty() ? "Conker's Bad Fur Day" : set.sourceName;
+  std::string sequenceName;
+  for (const N64SetBlob& blob : set.blobs) {
+    if (blob.kind == N64BlobKind::Sequence && blob.name.size() > 0) {
+      // blobs are in table order; find the index-th Sequence blob's name
+    }
+  }
+  std::size_t seen = 0;
+  for (const N64SetBlob& blob : set.blobs) {
+    if (blob.kind != N64BlobKind::Sequence) continue;
+    if (seen++ != static_cast<std::size_t>(options.sequenceIndex)) continue;
+    sequenceName = blob.name;
+    break;
+  }
+  if (!sequenceName.empty()) {
+    imported->stats.note("sequence: blob " + std::to_string(options.sequenceIndex) + " '" + sequenceName + "' (" +
+                         std::to_string(sequenceBytes.size()) + " byte(s))");
+  }
+  imported->stats.bankUses = imported->stats.bankUses;  // kept for the report
+  return imported;
+}
+
+Result<ConkerImport> importConkerSequenceSet(std::span<const std::uint8_t> setImageBytes,
+                                             const ConkerImportOptions& options) {
+  auto parsed = parseSetImage(setImageBytes);
+  if (!parsed.ok()) {
+    Result<ConkerImport> refused;
+    refused.error = parsed.error;
+    return refused;
+  }
+  return importConkerSequenceSet(*parsed, options);
+}
+
 }  // namespace akseq::codec::n64

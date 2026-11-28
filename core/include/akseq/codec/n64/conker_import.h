@@ -188,6 +188,9 @@ struct ConkerImportOptions {
   int targetReverbType = 4;  // the preset a carried send plays through (the N64 MML import's default)
   N64BankOptions bank{};
   std::string songLabel;
+  // WHICH Sequence blob of the set image to import (`importConkerSequenceSet`): the S1 order, so 0 is the
+  // first compact sequence. Out of range is a named refusal.
+  int sequenceIndex = 0;
 };
 
 struct ConkerImport {
@@ -221,5 +224,15 @@ struct ConkerImport {
                                                         const ConkerBank& bank,
                                                         std::span<const std::uint8_t> samples,
                                                         const ConkerImportOptions& options = {});
+
+// THE SET-IMAGE IMPORT: the route the `n64` driver and the UI open route both use. It reads the set's
+// `ConkerControl` (the inflated `B1` graph), `Soundfont` (external bank data) and `SampleBank` (VADPCM store)
+// blobs, decodes the chosen Sequence blob and runs the same mapper as the single-sequence entry points.
+// Refusals: no such blobs (the set is not a Conker set - named), an out-of-range `sequenceIndex`, the
+// bank parser's or the decoder's own named codes.
+[[nodiscard]] Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set,
+                                                          const ConkerImportOptions& options = {});
+[[nodiscard]] Result<ConkerImport> importConkerSequenceSet(std::span<const std::uint8_t> setImageBytes,
+                                                          const ConkerImportOptions& options = {});
 
 }  // namespace akseq::codec::n64

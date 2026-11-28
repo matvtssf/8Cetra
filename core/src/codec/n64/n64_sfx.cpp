@@ -589,6 +589,7 @@ Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N
     case MmlAbiId::Oot:
     case MmlAbiId::Mm:
       return enumerateZelda(set, options);
+    case MmlAbiId::Conker:  // the SFX list is instrument 0's sound list: a separate increment
     case MmlAbiId::Unknown:
       break;
   }

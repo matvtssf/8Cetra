@@ -265,6 +265,65 @@ int main() {
     }
   }
 
+  // ---- 3b. CONKER'S BAD FUR DAY OPENS THROUGH THE SAME SHIPPING ROUTE -----------------------------
+  // The third N64 audio family (2026-11-28): a cartridge whose system is an asset directory carrying an S1
+  // compact-sequence bank and an RZIP B1 control graph. The open must list its 149 sequences, name the ABI
+  // "conker", pick a member that actually carries notes (member 0 is silent in the corpus) and import that
+  // member with its bank through the registered `n64` driver.
+  {
+    std::error_code ec;
+    std::filesystem::path conkerRom;
+    const std::filesystem::path folder = root / "conkerN64";
+    if (std::filesystem::is_directory(folder, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string name = entry.path().filename().string();
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (entry.path().extension() == ".z64" || entry.path().extension() == ".n64") {
+          conkerRom = entry.path();
+          break;
+        }
+      }
+    }
+    if (!conkerRom.empty()) {
+      auto loaded = akseq::ui::loadN64SetFromPath(conkerRom);
+      check(loaded.ok() && loaded.value.abiName == "conker" && loaded.value.songs.size() == 149,
+            "the Conker ROM opens through the shipping route (abi " +
+                std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        const int member = akseq::ui::firstN64MemberWithNotes(loaded.value.set, loaded.value.set.abiHint);
+        check(member > 0, "the first open skips the corpus's silent member 0 and names member " +
+                              std::to_string(member));
+        if (member > 0) {
+          auto imported = akseq::ui::importN64SetSong(loaded.value.set, member, conkerRom.string());
+          check(imported.ok(), "member " + std::to_string(member) +
+                                   " imports through the registered n64 driver" +
+                                   (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+          if (imported.ok()) {
+            check(!imported.value.bank.articulations.empty(),
+                  "the imported Conker song carries its transcoded bank (" +
+                      std::to_string(imported.value.bank.articulations.size()) + " row(s))");
+            check(!imported.value.sequence.tracks.empty(),
+                  "the imported Conker song has model tracks (" +
+                      std::to_string(imported.value.sequence.tracks.size()) + ")");
+            long long notes = 0;
+            for (const auto& track : imported.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+              }
+            }
+            check(notes > 0, "the imported Conker song carries notes (" + std::to_string(notes) + ")");
+          }
+        }
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: Conker section (no ROM under conkerN64)\n");
+    }
+  }
+
   std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
   return gFailures == 0 ? 0 : 1;
 }

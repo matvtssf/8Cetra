@@ -105,7 +105,8 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case MmlAbiId::Unknown:
     case MmlAbiId::Sm64:
     case MmlAbiId::Oot:
-    case MmlAbiId::Mm: return true;
+    case MmlAbiId::Mm:
+    case MmlAbiId::Conker: return true;
   }
   return false;
 }
@@ -116,6 +117,7 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case 1: return MmlAbiId::Sm64;
     case 2: return MmlAbiId::Oot;
     case 3: return MmlAbiId::Mm;
+    case 4: return MmlAbiId::Conker;
     default: return std::nullopt;
   }
 }
@@ -125,6 +127,7 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case MmlAbiId::Sm64: return "sm64";
     case MmlAbiId::Oot: return "oot";
     case MmlAbiId::Mm: return "mm";
+    case MmlAbiId::Conker: return "conker";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -285,6 +288,7 @@ const char* n64BlobKindName(N64BlobKind kind) noexcept {
     case N64BlobKind::SampleBank: return "SampleBank";
     case N64BlobKind::SfxTable: return "SfxTable";
     case N64BlobKind::EngineTable: return "EngineTable";
+    case N64BlobKind::ConkerControl: return "ConkerControl";
   }
   return "Unknown";
 }

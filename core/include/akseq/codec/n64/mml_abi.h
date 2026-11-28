@@ -33,7 +33,7 @@ namespace akseq::codec::n64 {
 
 // WHICH GAME ABI AN MML STREAM IS WRITTEN FOR. Detected structurally when the container/table can say so
 // (a ROM's audio table, a set's descriptor); a mismatch is refused by name, never guessed.
-enum class MmlAbiId : std::uint8_t { Unknown = 0, Sm64 = 1, Oot = 2, Mm = 3 };
+enum class MmlAbiId : std::uint8_t { Unknown = 0, Sm64 = 1, Oot = 2, Mm = 3, Conker = 4 };
 
 // WHAT A COMMAND DOES, not what it is called. The walker switches on these; the per-ABI tables map opcode
 // bytes onto them. This is the design's firewall against an invented opcode value, and the import mapper

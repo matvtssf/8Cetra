@@ -140,9 +140,13 @@ enum class N64BlobKind : std::uint32_t {
   SampleBank = 3,   // sample data (Zelda64: one Audiotable; SM64: sound_data.tbl)
   SfxTable = 4,     // a separate SFX table; empty/absent on the Zelda64 ABI (SFX lives in the soundfonts)
   EngineTable = 5,  // provenance text; never parsed for music
+  // CONKER's inflated `B1` control graph (bank 0x17 entry 0 after its RZIP step). It rides as a blob of its
+  // own because it is the bank's pointer vocabulary: the external bank data travels in `Soundfont` and the
+  // VADPCM store in `SampleBank`, exactly as the other two models carry theirs.
+  ConkerControl = 6,
 };
 
-inline constexpr std::uint32_t kN64BlobKindCount = 6u;
+inline constexpr std::uint32_t kN64BlobKindCount = 7u;
 
 // The kind's wire name ("AudioTables", "Sequence", ...), or "Unknown".
 [[nodiscard]] const char* n64BlobKindName(N64BlobKind kind) noexcept;

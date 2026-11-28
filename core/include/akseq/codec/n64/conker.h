@@ -88,6 +88,7 @@
 #pragma once
 
 #include "akseq/base/error.h"
+#include "akseq/codec/n64/n64_set.h"
 
 #include <array>
 #include <cstdint>
@@ -364,5 +365,25 @@ struct ConkerUse {
   int velocity = 0;
   int sound = -1;  // -1: the bank has no sound for this pair (the engine plays silence)
 };
+
+// =================================================================================================
+// The audio set of a Conker ROM (the one in-memory container the driver contract reads)
+// =================================================================================================
+//
+// WHAT IT CARRIES. The set image is `n64_set.h`'s `N64S` container with `abiHint == MmlAbiId::Conker`:
+//   * one `ConkerControl` blob - bank 0x17 entry 0 after its RZIP step (the `B1` ALBankFile);
+//   * one `Soundfont` blob    - entry 1, the external bank data (1,762 SFX + 1,024 music sound records);
+//   * one `SampleBank` blob   - entry 2, the 21.7 MB VADPCM store (a copy: the set must not alias the
+//                               user's ROM buffer, which the driver contract does not keep alive);
+//   * one `Sequence` blob per compact sequence, in S1 order, named "Sequence <n>" - so the Song List, the
+//                               `sequenceIndex` selection and `importN64Set` all work as they do for the
+//                               extracted-set and USF routes.
+// The directory is located structurally (`locateConkerDirectory`); the options' `directory` overload lets a
+// caller that already located it (the UI open route) reuse the walk instead of scanning twice.
+[[nodiscard]] Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom, MmlAbiId abiHint,
+                                                 std::string* detail = nullptr);
+[[nodiscard]] Result<N64SetImage> buildConkerSet(std::span<const std::uint8_t> rom,
+                                                 const ConkerAssetDirectory& directory,
+                                                 std::string* detail = nullptr);
 
 }  // namespace akseq::codec::n64
