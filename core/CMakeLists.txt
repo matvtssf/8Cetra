@@ -362,6 +362,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/n64_sfx.cpp
   src/codec/n64/n64_output.cpp
   src/codec/n64/conker_format.cpp
+  src/codec/n64/conker_write.cpp
   src/codec/n64/conker_import.cpp
   src/codec/n64/goldeneye_format.cpp
   # GAMECUBE / WII JSYSTEM "JAudio" (2026-11-14). The measured formats and driver plan are docs/194/195; the

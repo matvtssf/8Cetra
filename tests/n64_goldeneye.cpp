@@ -818,6 +818,103 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
+    // ---- [5] THE COMPACT-SEQUENCE WRITER: the model back to the byte stream -------------------------
+    // The contract (conker_import.h's writer block): NOT byte identity - the model has been through the voice
+    // split, the expression bake and the tie ladder - but `decode -> model` equivalence: the same notes at the
+    // same ticks, the same song loop, and every class the dialect cannot carry counted in the report. This walks
+    // the WHOLE corpus, so a writer that loses a note anywhere fails here.
+    n64::ConkerWriteOptions writeOptions;
+    long long writtenNotes = 0;
+    long long modelNotes = 0;
+    long long writeTracks = 0;
+    long long writeLoops = 0;
+    long long writeTempos = 0;
+    long long writeDropped = 0;
+    long long writerDiverged = 0;
+    int loopMismatchReported = 0;
+    for (int i = 0; i < 63; ++i) {
+      options.sequenceIndex = i;
+      auto imported = n64::importConkerSequenceSet(*set, options);
+      if (!imported.ok()) continue;  // the census above already reported this
+      const n64::ConkerFxUsage* channelMap =
+          imported->fx.modelTrackChannel.empty() ? nullptr : &imported->fx;
+      long long expectedNotes = 0;
+      for (const akseq::codec::akao::Track& track : imported->sequence.tracks) {
+        for (const akseq::codec::akao::Event& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Note) ++expectedNotes;
+        }
+      }
+      n64::ConkerWriteReport writeReport;
+      auto bytes = n64::writeConkerSequence(imported->sequence,
+                                            channelMap == nullptr ? nullptr : &channelMap->modelTrackChannel,
+                                            writeOptions, &writeReport);
+      if (!bytes.ok()) {
+        check(false, "5: song " + std::to_string(i) + " writes (" + bytes.error.detail + ")");
+        ++writerDiverged;
+        continue;
+      }
+      const std::string writerDump = environmentText("AKSEQ_GE_WRITER_DUMP");
+      if (!writerDump.empty() && writerDump == std::to_string(i)) {
+        std::ofstream dump("scratch/goldeneye/out/writer-song" + std::to_string(i) + ".bin", std::ios::binary);
+        dump.write(reinterpret_cast<const char*>(bytes.value.data()),
+                   static_cast<std::streamsize>(bytes.value.size()));
+        std::printf("  writer dump: song %d, %zu byte(s), %d track(s), %d note(s)\n", i, bytes.value.size(),
+                    writeReport.tracks, writeReport.notes);
+      }
+      auto roundTrip = n64::decodeConkerSequence(bytes.value);
+      if (!roundTrip.ok()) {
+        check(false, "5: song " + std::to_string(i) + " decodes back (" + roundTrip.error.detail + ")");
+        ++writerDiverged;
+        continue;
+      }
+      long long decodedNotes = 0;
+      for (const n64::ConkerTrack& track : roundTrip->tracks) {
+        for (const n64::ConkerEvent& event : track.events) {
+          if (event.kind == n64::ConkerEventKind::NoteOn) ++decodedNotes;
+        }
+      }
+      if (roundTrip->division != 384 || decodedNotes != expectedNotes ||
+          writeReport.notes != static_cast<int>(expectedNotes)) {
+        ++writerDiverged;
+        std::printf("  writer song %2d: division %d, decoded notes %lld, report notes %d, model notes %lld\n", i,
+                    roundTrip->division, decodedNotes, writeReport.notes, expectedNotes);
+      }
+      writtenNotes += decodedNotes;
+      modelNotes += expectedNotes;
+      writeTracks += writeReport.tracks;
+      writeLoops += writeReport.loopTracks;
+      writeTempos += writeReport.tempoEvents;
+      writeDropped += writeReport.droppedEvents;
+      // THE SONG LOOP, decoded back: each looping channel's pair must name the model's own S/H (in compact ticks)
+      // and its section must be the pattern the model plays.
+      if (imported->loopFacts.hasSongLoop) {
+        const int compactStart = imported->loopFacts.loopStartTick * writeOptions.tickScale;
+        const int compactEnd = imported->loopFacts.loopEndTick * writeOptions.tickScale;
+        int checkedChannels = 0;
+        for (int channel = 0; channel < 16 && checkedChannels < 3; ++channel) {
+          auto walk = n64::playConkerTrack(bytes.value, channel);
+          if (!walk.ok() || !walk->loops) continue;
+          ++checkedChannels;
+          if (walk->loop.startTick != compactStart || walk->loop.endTick != compactEnd) {
+            if (loopMismatchReported < 3) {
+              std::printf("  writer song %2d channel %d: loop %d..%d, model says %d..%d\n", i, channel,
+                          walk->loop.startTick, walk->loop.endTick, compactStart, compactEnd);
+              ++loopMismatchReported;
+            }
+            ++writerDiverged;
+          }
+        }
+      }
+    }
+    checkEq(writerDiverged, 0, "5: every song writes, decodes back and states the model's song loop");
+    checkEq(writtenNotes, modelNotes, "5: the written streams carry every model note");
+    check(writeTracks > 0 && writeLoops > 0 && writeTempos > 0,
+          "5: the writer produced tracks (" + std::to_string(writeTracks) + "), loop pairs (" +
+              std::to_string(writeLoops) + ") and tempo metas (" + std::to_string(writeTempos) + ")");
+    std::printf("  writer: %lld note(s) over %lld channel(s), %lld loop pair(s), %lld tempo meta(s), "
+                "%lld counted drop(s)\n",
+                writtenNotes, writeTracks, writeLoops, writeTempos, writeDropped);
+
     // ---- [4] THE SOUND EFFECTS: the ROM's second bank reaches the effects tab ----------------------
     // The user's condition for the round: the effects must be THERE when the ROM is loaded. The set carries
     // `snd.c`'s 261-record bank as blob pair 1, so `enumerateN64SoundEffects` must produce one row per record

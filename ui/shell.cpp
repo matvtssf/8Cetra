@@ -11249,12 +11249,79 @@ bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
                                8000);
       return true;
     }
-    if (error != nullptr) {
-      *error = QStringLiteral(
-          "%1 uses the compact-sequence player, not the MML family: this document has edits, and this build has "
-          "no writer for that byte stream yet - an MML sequence would be a file the game cannot play. Export an "
-          "unedited copy of the song to get its own bytes back")
-                   .arg(QString::fromStdString(game));
+    // THE EDITED DOCUMENT: the compact-sequence WRITER (`writeConkerSequence`, docs/222 §7). Its contract is
+    // `decode -> model` equivalence, not byte identity, so the bytes are VERIFIED before they are written: the
+    // written stream is decoded again and must carry exactly the document's note count, or nothing is written.
+    {
+      std::vector<int> channelMap;
+      if (conkerFx_ != nullptr) channelMap = conkerFx_->modelTrackChannel;
+      akseq::codec::n64::ConkerWriteReport writeReport;
+      auto written = akseq::codec::n64::writeConkerSequence(
+          *exportModel, channelMap.empty() ? nullptr : &channelMap, akseq::codec::n64::ConkerWriteOptions{},
+          &writeReport);
+      if (written.ok()) {
+        auto roundTrip = akseq::codec::n64::decodeConkerSequence(written.value);
+        long long decodedNotes = 0;
+        if (roundTrip.ok()) {
+          for (const akseq::codec::n64::ConkerTrack& track : roundTrip->tracks) {
+            for (const akseq::codec::n64::ConkerEvent& event : track.events) {
+              if (event.kind == akseq::codec::n64::ConkerEventKind::NoteOn) ++decodedNotes;
+            }
+          }
+        }
+        long long modelNotes = 0;
+        for (const akseq::codec::akao::Track& track : exportModel->tracks) {
+          for (const akseq::codec::akao::Event& event : track.events) {
+            if (event.category == akseq::codec::akao::Category::Note) ++modelNotes;
+          }
+        }
+        if (roundTrip.ok() && decodedNotes == modelNotes && writeReport.notes == static_cast<int>(modelNotes)) {
+          QFile out(outPath);
+          if (!out.open(QIODevice::WriteOnly)) {
+            if (error != nullptr) *error = QStringLiteral("cannot write %1").arg(outPath);
+            return false;
+          }
+          const qint64 bytesWritten =
+              out.write(reinterpret_cast<const char*>(written.value.data()),
+                        static_cast<qint64>(written.value.size()));
+          out.close();
+          if (bytesWritten != static_cast<qint64>(written.value.size())) {
+            if (error != nullptr) *error = QStringLiteral("short write to %1").arg(outPath);
+            return false;
+          }
+          psfExportDetail_.clear();
+          psfExportDetail_.push_back("driver=n64 form=compact-sequence written=" +
+                                     std::to_string(written.value.size()) + " bytes, " +
+                                     std::to_string(writeReport.notes) + " note(s) over " +
+                                     std::to_string(writeReport.tracks) + " channel(s), " +
+                                     std::to_string(writeReport.loopTracks) + " loop pair(s)");
+          psfExportDetail_.push_back("identity=0 (the document was edited: the model was re-encoded, and the "
+                                     "decoded round trip carries exactly its " +
+                                     std::to_string(modelNotes) + " note(s))");
+          for (const std::string& line : writeReport.diagnostics) psfExportDetail_.push_back(line);
+          psfExportDetail_.push_back("note: this file is the " + game +
+                                     " sequence program only; it plays with your original N64 sound bank/set");
+          statusBar()->showMessage(uiText("status.export.wrote",
+                                          {{"file", outPath.toStdString()},
+                                           {"bytes", std::to_string(written.value.size())}}),
+                                   8000);
+          return true;
+        }
+        if (error != nullptr) {
+          *error = QStringLiteral(
+              "%1: the re-encoded sequence did not reproduce this document (%2 note(s) written, %3 in the "
+              "document), so it was NOT written")
+                       .arg(QString::fromStdString(game))
+                       .arg(decodedNotes)
+                       .arg(modelNotes);
+        }
+        return false;
+      }
+      if (error != nullptr) {
+        *error = QStringLiteral("%1: the compact-sequence writer refused this document (%2)")
+                     .arg(QString::fromStdString(game))
+                     .arg(QString::fromStdString(written.error.detail));
+      }
     }
     return false;
   }

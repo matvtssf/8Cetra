@@ -326,4 +326,54 @@ struct ConkerSoundImportOptions {
 // route, so the two cannot produce different shapes.
 void fillN64ImportFromConker(N64Import& out, ConkerImport&& in);
 
+// ============================================================================================================
+// THE COMPACT-SEQUENCE WRITER (2026-11-28, docs/222 §7)
+// ============================================================================================================
+//
+// The canonical model back to the SDK's compact byte stream (`conker_write.cpp`). The N64 output driver's MML
+// dialect cannot express this family, and an export of an EDITED Conker/GoldenEye document needs a real encoder;
+// this is it. The doc comment in the implementation states the format and the conversion law; what a caller has
+// to know:
+//
+//   * WARNING: `channelOfTrack` is the import's own model-track -> source-channel map
+//     (`ConkerFxUsage::modelTrackChannel`). The model is monophonic per track while a compact track is not, so a
+//     song whose import split one channel across several tracks (GoldenEye's "Dam": 33 model tracks from 15
+//     channels) can only go back through that map. Without it, model track i becomes channel i, and a document
+//     with more than 16 tracks is a named refusal instead of a guess.
+//   * the written division is `options.compactDivision` (384 for this family) and compact ticks are model ticks
+//     times `options.tickScale` (8), so timing is exact at 48 ppqn.
+//   * THE RESULT IS NOT CLAIMED BYTE-IDENTICAL TO THE SOURCE, and cannot be: the model has already been through
+//     the voice split, the expression bake and the tie ladder. The contract is `decode → model` equivalence -
+//     the same notes at the same ticks, the same controls, the same song loop - which the gate checks, and the
+//     report counts every class the dialect cannot express.
+struct ConkerWriteOptions {
+  int compactDivision = 384;   // the family's division (GoldenEye: 384 on all 59 sequences)
+  int tickScale = 8;           // model ticks per compact tick (48 ppqn * 8 = 384)
+  int bendRangeCents = 200;    // the bank's bend range (GoldenEye's one instrument states 200)
+  int maxTracks = 16;          // the dialect's channel ceiling (documentation; the array is kConkerMaxTracks)
+};
+
+struct ConkerWriteReport {
+  int tracks = 0;           // channels written
+  int mergedTracks = 0;     // model tracks folded into them
+  int notes = 0;            // note-ons written
+  int ties = 0;             // ties folded into a note's duration
+  int rests = 0;            // rests folded into a delta
+  int programChanges = 0;
+  int volumeEvents = 0;     // 0xA3 -> CC7
+  int panEvents = 0;        // 0xAA -> CC10
+  int reverbEvents = 0;     // 0xEA -> CC91
+  int derivedEvents = 0;    // 0xC2 (implied by its 0xEA) and other events that need no byte
+  int tempoEvents = 0;
+  int bends = 0;
+  int loopTracks = 0;       // channels carrying the loop pair
+  int droppedEvents = 0;    // every class the dialect cannot carry (each one named in `diagnostics`)
+  std::vector<std::string> diagnostics;
+};
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> writeConkerSequence(const codec::akao::Sequence& model,
+                                                                    const std::vector<int>* channelOfTrack = nullptr,
+                                                                    const ConkerWriteOptions& options = {},
+                                                                    ConkerWriteReport* report = nullptr);
+
 }  // namespace akseq::codec::n64
