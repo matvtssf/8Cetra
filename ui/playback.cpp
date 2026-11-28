@@ -3962,8 +3962,14 @@ bool Playback::renderSdspBlockForCheck(std::int16_t* interleaved, std::size_t fr
   return renderSdspBlock(interleaved, frames, /*allowLoop=*/true);
 }
 
-bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {
-  if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
+void Playback::resetSdspEngineForCheck() {
+  if (sdspEngine_ == nullptr) return;
+  sdspEngine_->reset();
+  sdspEngineFrames_ = 0;
+  sdspFrames_.store(0, std::memory_order_relaxed);
+}
+
+bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {  if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
   std::vector<float> left(frames, 0.0f);
   std::vector<float> right(frames, 0.0f);
   sdspEngine_->render(left.data(), right.data(), frames);

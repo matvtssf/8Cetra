@@ -667,6 +667,16 @@ const ToolDef kTools[] = {
 
 // ---- P2 and P3: LISTED, and refused by name until implemented (docs/47 §6) ----
 const ToolDef kToolsP2[] = {
+    {"akseq_mixer_render",
+     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\","
+     "\"description\":\"capture length, default 5, max 60\"},\"mute_mask\":{\"type\":\"number\","
+     "\"description\":\"bit N mutes track N (all others muted = solo one track)\"}},\"required\":[\"path\"],"
+     "\"additionalProperties\":false}",
+     "Render the LIVE software-mixer engine (the IT target's actual voices, filters and sample rows) from "
+     "tick 0 to a WAV and return peak/RMS/max sample step/click counts plus the engine's build summary. "
+     "CANNOT run while the transport is playing, and CANNOT capture the Player path: this is the engine the "
+     "MCP snapshot cannot see.",
+     true},
     {"akseq_render",
      "{\"type\":\"object\",\"properties\":{\"from_seconds\":{\"type\":\"number\"},\"to_seconds\":{"
      "\"type\":\"number\"},\"path\":{\"type\":\"string\"},\"mute_mask\":{\"type\":\"number\"},"

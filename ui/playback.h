@@ -418,6 +418,7 @@ class Playback {
   [[nodiscard]] std::int32_t loopEndTick() const { return loopEndTick_; }
 
   void setMutedMask(std::uint64_t mask);
+  [[nodiscard]] std::uint64_t mutedMask() const noexcept { return mutedMask_; }
   void setTrackGain(int track, int gain);
   void setTrackPan(int track, int pan);
   void setReverbBypassed(bool bypassed);
@@ -726,6 +727,9 @@ void triggerMetronomeClick(int sound);
   // snapshot's own ARAM/DIR. `renderSdspForCheck` renders through the SAME engine the live callback will use, so
   // the route is verified on the real song before it is made audible.
   [[nodiscard]] bool hasSdspEngineForCheck() const noexcept { return sdspEngine_ != nullptr; }
+  // Rewind the LIVE engine for an offline capture (the MCP mixer render): reset() clears every voice and
+  // lane cursor, and the frame counter follows. The transport itself is not moved.
+  void resetSdspEngineForCheck();
   bool renderSdspForCheck(std::int16_t* interleaved, std::size_t frames);
   // RENDER THROUGH Playback::renderSdspBlock (the live callback's own function, INCLUDING its loop brackets and seek
   // handling) for a check: the loop-wrap behaviour lives there, so a loop assertion that drove only the engine would

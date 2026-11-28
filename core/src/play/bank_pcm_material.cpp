@@ -21,19 +21,17 @@ BankPcmMaterial buildBankPcmMaterial(const AkaoBank& bank) {
   material.sources.resize(bank.articulations.size());
   for (std::size_t index = 0; index < bank.articulations.size(); ++index) {
     const AkaoArticulation& articulation = bank.articulations[index];
-    // AN IMPORTER'S SOURCE PCM WINS FOR A ONE-SHOT. The IT bank carries the exact frames it encoded; decoding
-    // the 4-bit ADPCM back is lossy and quiet samples are where that quantisation is audible (docs/221 §8). A
-    // LOOPED row keeps the ADPCM decode: the encoder's loop grid, repeated body and block padding are what
-    // make its loop seamless, while the source frame's loop end is on the source grid. The PCM is already at
-    // the articulation's storage rate, so the same unity key/tune describe its pitch.
-    if (index < bank.sourcePcm.size() && !bank.sourcePcm[index].pcm.empty() &&
-        !bank.sourcePcm[index].looped) {
+    // AN IMPORTER'S SOURCE PCM WINS, including a looped row: the bank carries the exact frames it encoded and
+    // the source loop point, so the software mixer does not hear the 4-bit ADPCM decode or its block-grid loop
+    // seam. The renderer crossfades the tail into the loop start (docs/221 §8). The PCM is already at the
+    // articulation's storage rate, so the same unity key/tune describe its pitch.
+    if (index < bank.sourcePcm.size() && !bank.sourcePcm[index].pcm.empty()) {
       const AkaoBank::SourcePcm& sourcePcm = bank.sourcePcm[index];
       material.pcm[index] = sourcePcm.pcm;
       SdspSampleSource& source = material.sources[index];
       source.pcm = material.pcm[index];
-      source.looped = false;
-      source.loopStartSamples = 0;
+      source.looped = sourcePcm.looped && sourcePcm.loopStart < material.pcm[index].size();
+      source.loopStartSamples = source.looped ? sourcePcm.loopStart : 0;
       source.loopEndSamples = material.pcm[index].size();
       ++material.decodedSamples;
       continue;

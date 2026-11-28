@@ -42194,6 +42194,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     if (name == "akseq_ui_key") return invokeUiKey(args, out, error);
     if (name == "akseq_ui_drag") return invokeUiDrag(args, out, error);
     if (name == "akseq_ui_wheel") return invokeUiWheel(args, out, error);
+    if (name == "akseq_mixer_render") return invokeMixerRender(args, out, error);
     if (name == "akseq_render") return invokeRender(args, out, error);
     if (name == "akseq_ab_render") return invokeAbRender(args, out, error);
     if (name == "akseq_analyze") return invokeAnalyze(args, out, error);
@@ -42589,6 +42590,88 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     o += "\"delta\":" + std::to_string(static_cast<int>(delta)) + ",";
     o += "\"changed\":" + std::string(before != stateDigest() ? "true" : "false");
     o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_mixer_render -------------------------------------------------------------------------------
+  //
+  // THE SOFTWARE-MIXER ENGINE'S OWN OUTPUT. `akseq_render` builds a fresh Player; for an Impulse Tracker
+  // session the audible engine is `Playback::sdspEngine_` (the SoftwareMixerRenderer), which the Player-side
+  // snapshot cannot see. This tool rewinds that LIVE engine, renders a window, writes the WAV and reports the
+  // waveform evidence the click investigation needs.
+  bool invokeMixerRender(const std::string& args, std::string* out, std::string* error) {
+    if (w_ == nullptr) {
+      *error = "the window is not available";
+      return false;
+    }
+    if (!w_->playback_.hasSdspEngineForCheck()) {
+      *error = "no live software-mixer engine is loaded (this tool applies to the engine path)";
+      return false;
+    }
+    if (w_->playback_.isPlaying()) {
+      *error = "stop the transport before a mixer render: the render rewinds the live engine";
+      return false;
+    }
+    std::string path;
+    if (!argStr2(args, "path", &path) || path.empty()) {
+      *error = "give a WAV 'path'";
+      return false;
+    }
+    double seconds = 5.0;
+    (void)argNum2(args, "seconds", &seconds);
+    seconds = std::clamp(seconds, 0.1, 60.0);
+    double maskValue = 0.0;
+    (void)argNum2(args, "mute_mask", &maskValue);
+    const std::uint64_t requestedMask = static_cast<std::uint64_t>(maskValue);
+    const std::uint64_t previousMask = w_->playback_.mutedMask();
+    if (requestedMask != 0) w_->playback_.setMutedMask(requestedMask);
+    const std::size_t frames =
+        static_cast<std::size_t>(seconds * static_cast<double>(Playback::kSampleRate));
+    RenderedAudio audio;
+    audio.sampleRate = Playback::kSampleRate;
+    audio.frames = frames;
+    audio.interleaved.assign(frames * 2, 0);
+    w_->playback_.resetSdspEngineForCheck();
+    const bool rendered = w_->playback_.renderSdspForCheck(audio.interleaved.data(), frames);
+    w_->playback_.resetSdspEngineForCheck();
+    if (requestedMask != 0) w_->playback_.setMutedMask(previousMask);
+    if (!rendered) {
+      *error = "the live engine refused the render";
+      return false;
+    }
+    writeWav(path, audio, error);
+    if (!error->empty()) return false;
+    double peak = 0.0;
+    double sumSquares = 0.0;
+    double maxStep = 0.0;
+    std::size_t clicks = 0;
+    std::int16_t previous = 0;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+      const double left = static_cast<double>(audio.interleaved[frame * 2]) / 32768.0;
+      const double right = static_cast<double>(audio.interleaved[frame * 2 + 1]) / 32768.0;
+      peak = std::max({peak, std::abs(left), std::abs(right)});
+      sumSquares += left * left + right * right;
+      const std::int16_t mono =
+          static_cast<std::int16_t>((static_cast<int>(audio.interleaved[frame * 2]) +
+                                     static_cast<int>(audio.interleaved[frame * 2 + 1])) /
+                                    2);
+      const double step = std::abs(static_cast<double>(mono) - static_cast<double>(previous)) / 32768.0;
+      if (frame > 0) {
+        maxStep = std::max(maxStep, step);
+        if (step > 0.10) ++clicks;
+      }
+      previous = mono;
+    }
+    const double rms = frames > 0 ? std::sqrt(sumSquares / static_cast<double>(frames * 2)) : 0.0;
+    std::string o = "{\"path\":\"" + jsonEscapeLocal(path) + "\",";
+    o += "\"frames\":" + std::to_string(frames) + ",";
+    o += "\"sample_rate\":" + std::to_string(audio.sampleRate) + ",";
+    o += "\"engine\":\"" + jsonEscapeLocal(w_->playback_.sdspEngineBuildSummary()) + "\",";
+    o += "\"peak\":" + std::to_string(peak) + ",";
+    o += "\"rms\":" + std::to_string(rms) + ",";
+    o += "\"max_step\":" + std::to_string(maxStep) + ",";
+    o += "\"clicks_over_010\":" + std::to_string(clicks) + "}";
     *out = o;
     return true;
   }
