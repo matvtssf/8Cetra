@@ -97,15 +97,19 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   // the last sample is a step to silence. A short ramp on the last 128 frames (~2.9 ms at 44.1 kHz) of each
   // NON-LOOPED row removes that step without touching a looped row (whose end is followed by its loop start)
   // or the sample's body. This is the software mixer's decoded copy only; the bank and the .it file are not
-  // changed.
+  // changed. The same length is faded IN at the sample start: a sample whose first frame is already at full
+  // amplitude (several of rocksolid's drum hits) is a step from silence at every note-on, which is the
+  // owner's "all channels and notes are clicking".
   for (std::size_t row = 0; row < material_.sources.size() && row < material_.pcm.size(); ++row) {
     if (material_.sources[row].looped) continue;
     std::vector<std::int16_t>& pcm = material_.pcm[row];
     const std::size_t fade = std::min<std::size_t>(pcm.size(), 128);
     for (std::size_t i = 0; i < fade; ++i) {
-      const std::size_t index = pcm.size() - fade + i;
-      const double gain = static_cast<double>(i) / static_cast<double>(fade);
-      pcm[index] = static_cast<std::int16_t>(static_cast<double>(pcm[index]) * gain);
+      const std::size_t tail = pcm.size() - fade + i;
+      const double tailGain = static_cast<double>(i) / static_cast<double>(fade);
+      pcm[tail] = static_cast<std::int16_t>(static_cast<double>(pcm[tail]) * tailGain);
+      const double headGain = static_cast<double>(i) / static_cast<double>(fade);
+      pcm[i] = static_cast<std::int16_t>(static_cast<double>(pcm[i]) * headGain);
     }
   }
   SdspEngineConfig engineConfig;
