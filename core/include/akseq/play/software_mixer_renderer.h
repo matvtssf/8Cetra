@@ -75,6 +75,9 @@ class SoftwareMixerRenderer final : public Renderer {
   [[nodiscard]] std::size_t plannedNotesWithSample() const noexcept;
   // How many of the bank's articulation rows became a playable sample (the rest are named by the engine as missing).
   [[nodiscard]] std::size_t decodedSamples() const noexcept { return material_.decodedSamples; }
+  // The frame-domain filter moves the renderer handed the engine. An IT plan is expanded from the tick-domain
+  // lane into a ramp (docs/221 §8); any other source keeps the engine's one-event-per-lane-point set.
+  [[nodiscard]] std::size_t filterEventCount() const noexcept { return engine_.filterEventCount(); }
 
  private:
   SoftwareMixerConfig config_{};

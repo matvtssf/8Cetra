@@ -283,8 +283,15 @@ the clipped samples (20 in 20 s) are the engine's intentional full-scale saturat
 is the direct-form `ResonantFilter` receiving a new coefficient set at each IT cutoff event (tick rate),
 with no sample-rate parameter ramp. The honest fix is a one-pole smoothing of cutoff/Q inside
 `play::ResonantFilter` (or an engine-side ramp) - the file is `core/include/akseq/play/resonant_filter.h`,
-currently checked out by another agent for the N64 work, so this round left it untouched rather than
-editing a claimed file. The measurement above is the baseline the fix must improve.
+currently checked out by another agent for the N64 work. This round therefore put the ramp on the
+software-mixer side, where no claimed file is touched: `SoftwareMixerRenderer::configureFromPlan` expands an
+**IT** plan's tick-domain lane into frame-domain `SdspEngine::FilterEvent`s every 64 frames (~1.5 ms at
+44.1 kHz) and hands them to the engine with its public `setFilterEvents`; the engine sees many small cutoff
+changes instead of one coefficient jump per IT tick. Only `sourceDriver == "it"` gets the ramp; every other
+source keeps one event per lane point. `tests/psx_projection.cpp` pins the wiring: two tick-domain points
+become >10 frame events for IT, and exactly 2 for an `ff7` plan. The model, the tabs and the exported module
+are untouched. What remains unmeasured is the listening test: the ramp subdivides the coefficient jump, and
+the user's ear is the judge of whether the paper is gone.
 
 ---
 

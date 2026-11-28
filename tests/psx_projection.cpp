@@ -11,6 +11,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/sdsp_engine.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/software_mixer_renderer.h"
 
 #include <cmath>
 #include <cstdint>
@@ -403,6 +404,45 @@ int main() {
       }
       check(tuningProjection.score.tracks[0].notes.size() == 2, "tuning: both notes are projected");
     }
+  }
+
+  std::printf("== psx projection: the IT filter ramp in the software mixer ==\n");
+  {
+    using namespace akseq::play;
+    HubSchedule rampSchedule;
+    rampSchedule.sourceDriver = "it";
+    rampSchedule.ticksPerQuarter = 48;
+    rampSchedule.tempoMap.push_back({0, 120.0});
+    rampSchedule.lengthTicks = 48;
+    ScheduleTrack rampTrack;
+    rampTrack.id = 0;
+    akseq::hub::HubFilterPoint first;
+    first.tick = 0;
+    first.cutoffHz = 500.0;
+    first.enabled = true;
+    akseq::hub::HubFilterPoint second;
+    second.tick = 24;
+    second.cutoffHz = 8000.0;
+    second.enabled = true;
+    rampTrack.filters = {first, second};
+    rampSchedule.tracks.push_back(rampTrack);
+    const SoftwareMixerConfig mixerConfig;
+    const AkaoBank emptyBank;
+    SoftwareMixerRenderer itRenderer(mixerConfig, emptyBank);
+    std::string rampError;
+    check(itRenderer.configureFromPlan(rampSchedule, &rampError),
+          "filter ramp: the IT software mixer configures: " + rampError);
+    // Two tick-domain lane points become many frame-domain events: the coefficient change is subdivided.
+    check(itRenderer.filterEventCount() > 10,
+          "filter ramp: the IT lane is expanded into frame-domain events (got " +
+              std::to_string(itRenderer.filterEventCount()) + ")");
+    rampSchedule.sourceDriver = "ff7";
+    SoftwareMixerRenderer otherRenderer(mixerConfig, emptyBank);
+    check(otherRenderer.configureFromPlan(rampSchedule, &rampError),
+          "filter ramp: a non-IT software mixer configures");
+    check(otherRenderer.filterEventCount() == 2,
+          "filter ramp: a non-IT source keeps one event per lane point (got " +
+              std::to_string(otherRenderer.filterEventCount()) + ")");
   }
 
   std::printf("== psx projection: empty document and missing bank ==\n");
