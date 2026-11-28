@@ -131,6 +131,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   // THE N64 AL AUX BUS (docs/167 §167.5.9, docs/171): the measured unit for the set's own system/preset. A refusal
   // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
   reverb_.reset();
+  auxBus_.reset();
   // THE ENGINE DEFAULT PRESET when the caller passed -1 (the Player resolves the same way): n64ReverbPreset refuses a
   // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
   const int reverbPreset =
@@ -207,17 +208,14 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
 }
 
 void N64Renderer::reset() noexcept {
+  // CLEARING THE TAILS ONLY (2026-11-28): `reset()` used to carry a copy of `configureFromPlan`'s preset resolution
+  // and re-run `reverb_.configure(...)` - an allocation inside a `noexcept` function, and a second place that could
+  // disagree with the configured unit. Resetting is what it says: the engine, the preset unit and now Conker's own
+  // bus (which without this kept its delay lines across a transport seek, so a seek could sound the previous
+  // position's tail).
   engine_.reset();
   reverb_.reset();
-  // THE ENGINE DEFAULT PRESET when the caller passed -1 (the Player resolves the same way): n64ReverbPreset refuses a
-  // negative index, so resolving it here is what makes the AL aux bus actually configure instead of falling back to dry.
-  const int reverbPreset =
-      config_.reverbPreset >= 0 ? config_.reverbPreset : n64ReverbDefaultPresetIndex(config_.reverbSystem);
-  const bool reverbConfigured =
-      config_.customReverbParameters.has_value()
-          ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
-          : reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
-  if (reverbConfigured) reverb_.setMasterSendGain(config_.reverbSendGain);
+  auxBus_.reset();
 }
 
 void N64Renderer::releaseAll() noexcept { engine_.releaseAll(); }
