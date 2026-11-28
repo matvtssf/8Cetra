@@ -288,6 +288,10 @@ class SdspEngine {
     // none renders bit-identically to before this member existed.
     ResonantFilter filter;
     double noteHz = 440.0;  // the note's frequency, for a KEY-TRACKED cutoff (Conker: CC34 = 64 is the note)
+    // THE CUTOFF AT THE NOTE'S OWN PITCH, and the modulation factor the engine's law folds into it: the source
+    // states `... * pitchBend * vibrato`, so a bend must move the corner with the note rather than leaving it
+    // behind (2026-11-28 tuning).
+    double filterBaseHz = 0.0;
   };
   // A TIME-VARYING CONTROL MOVE (the level lanes' points, as events). The engine used to sample a track's
   // volume/pan once at each note's start, so a mid-note fade or pan move never sounded; these events apply to
