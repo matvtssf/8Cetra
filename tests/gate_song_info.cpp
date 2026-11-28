@@ -1061,6 +1061,12 @@ int main(int argc, char** argv) {
         check(busReported && !engineReport.contains(QStringLiteral("conker aux bus: REFUSED")),
               "C audio: the loaded session runs the game's OWN aux bus, not the preset unit",
               engineReport.toStdString());
+        // AND THE SOUND-EFFECTS TAB'S OWN LIST, through the shipped session: the N64 enumeration dispatches on the
+        // set's ABI, so a Conker cartridge must show the game's 1,762-record catalogue, not the MML families'.
+        const int sfxRows = window.n64SfxRowCountForCheck();
+        std::printf("  C sfx: the session enumerated %d sound-effect row(s)\n", sfxRows);
+        check(sfxRows > 1000, "C sfx: the Conker cartridge's own sound-effect list is in the tab (" +
+                                  std::to_string(sfxRows) + " rows)");
       }
     } else {
       std::printf("SKIP gate_song_info [C]: no Conker cartridge under AKSEQ_N64_DIR/conkerN64\n");

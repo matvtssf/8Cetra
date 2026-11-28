@@ -7418,6 +7418,14 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
 // THE SONG INFO PANE'S RENDERED READBACK (gate_song_info). Both halves are read off the RENDERED
 // labels, so a setFacts path that never reached refresh() shows up here as a stale word rather than
 // as a passing check.
+// THE SOUND-EFFECTS TAB'S ROW COUNT (2026-11-28). The N64 sound-effect enumeration dispatches on the set's ABI,
+// so a Conker session must show the game's own 1,762-record catalogue rather than the MML families' lists. This
+// exposes the count the tab is built from, so a gate can assert the shipped session rather than the enumeration
+// in isolation (which `n64_conker` already pins).
+int MainWindow::n64SfxRowCountForCheck() const noexcept {
+  return static_cast<int>(n64SfxCatalogue_.rows.size());
+}
+
 QString MainWindow::songInfoForCheck() const {
   if (songPanel_ == nullptr) return {};
   return songPanel_->summary() + QStringLiteral("\n") + songPanel_->effectCardReport();

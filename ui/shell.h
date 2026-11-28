@@ -1486,6 +1486,9 @@ class MainWindow : public QMainWindow {
   // The N64 target's own engine: declared vs running, built/active, the plan source, native material count and the AL aux
   // bus facts. Gate-asserted on a real N64 fixture; the SAME session-profile answer the Playback funnel reads (189.18).
   QString n64EngineReportForCheck();
+  // THE SOUND-EFFECTS TAB'S ROW COUNT (2026-11-28): the enumeration is dispatched by the set's ABI, so a Conker
+  // session must show the game's own 1,762-record list. A number rather than a claim, for the gate.
+  [[nodiscard]] int n64SfxRowCountForCheck() const noexcept;
   // The PS2 SPU2 target's own engine: declared vs running, built/active, plan source, bank material and the measured
   // SPU2 reverb preset. Gate-asserted on a real FFX fixture (docs/189 P5, docs/122).
   QString spu2EngineReportForCheck();
