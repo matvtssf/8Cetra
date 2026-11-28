@@ -612,8 +612,14 @@ surface was the only UI the oracle ever had here — and six of its nine tools (
 So the window was written, as the thin client §7 describes ("the MCP path is a thin, transparent wrapper over the
 measured artifact - not a second implementation"):
 
-    scratch/n64/oracle/usf_oracle_gui.py     the window (tkinter; calls usf_oracle.read_psf()/render())
+    tools/usf_oracle_gui.py                  the window (tkinter; calls usf_oracle.read_psf()/render())
     tools/usf_oracle_gui.ps1                 the launcher (`pwsh -File tools/usf_oracle_gui.ps1`)
+
+The window is COMMITTED (`tools/`) because it is this project's own code and the user runs the tree from GitHub;
+only the oracle it drives stays under gitignored `scratch/`. The window imports `usf_oracle` from
+`scratch/n64/oracle`, writes its renders beside the harness (`scratch/n64/oracle/out`), and names that path when
+the oracle is not built on the machine it runs on. A copy also sits beside the harness for a machine-local run;
+the two are the same file.
 
     pwsh -File tools/usf_oracle_gui.ps1                                   # opens on 101 Dam, GoldenEye
     pwsh -File tools/usf_oracle_gui.ps1 "goldeneye64\302 James Bond Theme.miniusf"

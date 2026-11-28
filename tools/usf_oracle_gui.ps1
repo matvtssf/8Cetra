@@ -22,7 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-$gui = Join-Path $repo "scratch\n64\oracle\usf_oracle_gui.py"
+$gui = Join-Path $repo "tools\usf_oracle_gui.py"
 $oracleDir = Join-Path $repo "scratch\n64\oracle"
 
 if (-not (Test-Path $gui)) {
