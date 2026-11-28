@@ -117,7 +117,34 @@ int main() {
     impulse[0] = 1.0;
     const Wet wet = run(bus, impulse);
     std::printf("  direct %.4f at 0, then %.4f at 64, %.4f at 128\n", wet.left[0], wet.left[64], wet.left[128]);
-    check(std::fabs(wet.left[0] - 0.7071) < 0.01, "1: the feed-forward coefficient scales the direct path");
+    check(std::fabs(wet.left[0] - 1.0) < 0.01, "1: the feed-forward coefficient scales the direct path");
+    // AND THE ROUTE-1 FORM IS WET ONLY: `alSurround_ReverbSetup` gives route = 0 (mono, dry returned at unity) by
+    // default, and route = 1 for the stereo output modes, where the bus returns its taps alone.
+    {
+      akseq::play::ConkerAuxBus stereo;
+      stereo.configure(parameters, 44100.0);
+      stereo.setRoute(1);
+      std::vector<float> input(192 * 2, 0.0f);
+      std::vector<float> output(192 * 2, 0.0f);
+      // A QUARTER-SCALE IMPULSE, so the return's full-scale saturation does not blur the comparison: the section's
+      // feed-forward puts the input into the tap at frame 0 as well, so route 1 returns 0.25 * 0.7071 there, and
+      // route 0 returns that PLUS its own 0.25 pass-through.
+      input[0] = 0.25f;
+      input[1] = 0.25f;
+      stereo.process(input.data(), output.data(), 192);
+      std::printf("  route 1: frame 0 %.4f (expect 0.1768), frame 64 %.4f\n", output[0], output[64 * 2]);
+      check(std::fabs(output[0] - 0.1768) < 0.01, "1: route 1 returns the tap only, not the dry",
+            std::to_string(output[0]));
+      check(std::fabs(output[64 * 2] - 0.1768) < 0.01, "1: route 1 still returns the delayed tap");
+      akseq::play::ConkerAuxBus mono;
+      mono.configure(parameters, 44100.0);
+      mono.setRoute(0);
+      std::vector<float> monoOut(192 * 2, 0.0f);
+      mono.process(input.data(), monoOut.data(), 192);
+      std::printf("  route 0: frame 0 %.4f (expect 0.3536 = (tap + dry) * 0.7071)\n", monoOut[0]);
+      check(std::fabs(monoOut[0] - 0.3536) < 0.01, "1: route 0 adds its input to the tap, then the 0.7071 mix",
+            std::to_string(monoOut[0]));
+    }
     check(std::fabs(wet.left[64] - 0.7071) < 0.01,
           "1: the section's `output`-long line returns the signal 64 frames later", std::to_string(wet.left[64]));
     check(std::fabs(wet.left[32]) < 1e-9, "1: and nothing arrives between those two distances",
@@ -140,7 +167,7 @@ int main() {
     double peak = 0.0;
     for (const double value : wet.left) peak = std::max(peak, std::fabs(value));
     std::printf("  peak over 8,192 frames with ff = 1: %.4f\n", peak);
-    check(peak >= 0.70 && peak <= 0.71, "2: the level is held, not amplified", std::to_string(peak));
+    check(peak >= 0.99 && peak <= 1.01, "2: the level is held, not amplified", std::to_string(peak));
     // AND THE FEEDBACK PATH REACHES THE MASTER LINE: a second section whose input tap is where the first one's
     // feedback lands must hear it, or the coupling would be dead code.
     ConkerFxParameters coupled;

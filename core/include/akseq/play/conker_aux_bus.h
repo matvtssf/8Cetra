@@ -92,6 +92,10 @@ class ConkerAuxBus {
   // WHICH BUS THE SEND FEEDS (2026-11-28, CC92): the source pulls a bus only for the voices whose channel selects
   // it (n_auxbus.c pulls the ones with flags99 >= 64), so a song naming bus 0 must not also hear bus 1's echo.
   void setActiveBus(int bus) noexcept { activeBus_ = (bus == 1) ? 1 : 0; }
+  // THE BUS'S ROUTE FIELD (alSurround_ReverbSetup): 0 = mono, whose return carries the dry at unity; 1 = stereo,
+  // wet only. The decompilation's default is 0 until the game selects an output mode.
+  void setRoute(int route) noexcept { route_ = (route == 1) ? 1 : 0; }
+  [[nodiscard]] int route() const noexcept { return route_; }
   [[nodiscard]] int activeBus() const noexcept { return activeBus_; }
   [[nodiscard]] std::size_t sectionCount() const noexcept { return sections_; }
 
@@ -166,6 +170,15 @@ class ConkerAuxBus {
       // omitted - the wet was being added at unity on top of Q14 section gains, i.e. about 2.5x too hot, which is
       // what clipped every song and sounded like a feedback loop.
       const double returnGain = kReturnGain * masterSendGain_;
+      // THE ROUTE-0 DRY PASS-THROUGH (2026-11-28). `alSurround_ReverbSetup` leaves `route = 0, invert = 0` unless
+      // the game asks for another output mode, and a route-0 bus mixes its own input back into its return at unity
+      // (`aMix(0xc000, input) + aMix(0x4000, input)` in `_n_reverbPull`). That is what completes the AL crossfade:
+      // the engine attenuates the sent voice's dry by (1 - send) and the bus returns its `send` at unity, so a
+      // channel comes back at its own level WITH the taps instead of losing everything but the reverb.
+      if (route_ == 0) {
+        wet[0] += in;
+        wet[1] += in;
+      }
       const double left = static_cast<double>(stereoInterleaved[frame * 2]) + std::clamp(wet[0] * returnGain, -1.0, 1.0);
       const double right =
           static_cast<double>(stereoInterleaved[frame * 2 + 1]) + std::clamp(wet[1] * returnGain, -1.0, 1.0);
@@ -220,6 +233,7 @@ class ConkerAuxBus {
   static constexpr double kReturnGain = 0.7071067811865476;
   double masterSendGain_ = 1.0;
   int activeBus_ = 0;
+  int route_ = 0;
   double sampleRate_ = 48000.0;
   std::size_t sections_ = 0;
   std::size_t unmodelledChorus_ = 0;
