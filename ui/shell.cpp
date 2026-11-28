@@ -25346,6 +25346,9 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
           planned.tick = move.tick;
           planned.track = static_cast<int>(track);
           planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
+          // THE ENGINE'S OWN Q, not a normalized stand-in: `n_alFxInitlpfilter` takes `amount/10` directly, and a
+          // normalized knob would fold every amount below 5 onto the same damping.
+          planned.q = akseq::play::ResonantFilter::qForAmount(move.cc33);
           planned.resonance = resonance;
           planned.enabled = move.cc33 != 0;
           moves.push_back(planned);

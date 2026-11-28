@@ -160,12 +160,26 @@ int main() {
     check(db(peak / 0.25) > 3.0, "5: full resonance is a real peak (more than +3 dB at the corner)",
           std::to_string(db(peak / 0.25)));
     // AND THE SOURCE-STATES-ITS-OWN-Q BRIDGE (Conker's amount/10).
-    // The mapping is geometric, so the MIDPOINT is sqrt(kMinQ*kMaxQ) = sqrt(6) = 2.449 - not Q = 6.
-    check(ResonantFilter::resonanceForQ(0.5) < 0.001 &&
-              ResonantFilter::resonanceForQ(12.0) > 0.999 &&
-              std::fabs(ResonantFilter::resonanceForQ(std::sqrt(6.0)) - 0.5) < 0.01 &&
-              ResonantFilter::resonanceForQ(2.0) > ResonantFilter::resonanceForQ(1.0),
-          "5: a source's own Q converts into the normalized knob (Conker's Q = CC33/10)");
+    // THE ENGINE'S OWN Q (Conker's CC33/10) is used DIRECTLY, so a one-step amount (Q = 0.1) stays a real, heavily
+    // damped filter instead of collapsing onto a 0.5 floor, and the top of the range is the engine's 12.7.
+    check(std::fabs(ResonantFilter::qForAmount(1) - 0.1) < 1e-9 &&
+              std::fabs(ResonantFilter::qForAmount(127) - 12.7) < 1e-9 &&
+              std::fabs(ResonantFilter::qForAmount(5) - 0.5) < 1e-9,
+          "5: the engine's Q = amount/10 is taken directly (0.1 .. 12.7, no floor)");
+    ResonantFilter damped;
+    damped.configure(kSampleRate);
+    damped.setParameters(1000.0, 0.0);
+    damped.setQ(ResonantFilter::qForAmount(1));  // the dampest state the source can ask for
+    damped.setEnabled(true);
+    const double amountOne = runSine(damped, 1000.0);
+    std::printf("  CC33 amount 1 (Q 0.10) at its corner: %.4f (%.1f dB)\n", amountOne, db(amountOne / 0.25));
+    check(db(amountOne / 0.25) < -15.0, "5: amount 1 is deeply damped at the corner, not clamped to 0.5",
+          std::to_string(db(amountOne / 0.25)));
+    // The normalized form is a DIFFERENT axis: 0 is Butterworth (no peak), which is what "no resonance" means.
+    check(std::fabs(ResonantFilter::resonanceForQ(ResonantFilter::kButterworthQ)) < 1e-6 &&
+              ResonantFilter::resonanceForQ(2.0) > ResonantFilter::resonanceForQ(1.0) &&
+              ResonantFilter::resonanceForQ(0.2) < 0.0,
+          "5: the normalized resonance is 0 at Butterworth and negative below it");
   }
 
   // ---- [6] CONKER'S KEY-TRACKED LAW --------------------------------------------------------------
@@ -200,6 +214,57 @@ int main() {
           "6: a note's own pitch sits at the -3 dB corner with CC34 64", std::to_string(db(atNote / 0.25)));
     check(db(aboveCorner / 0.25) < -10.0, "6: lowering CC34 by an octave removes the octave above",
           std::to_string(db(aboveCorner / 0.25)));
+  }
+
+  // ---- [6b] MEASURED AGAINST THE ANALYTIC RESPONSE ------------------------------------------------
+  // The strongest tuning check available without the reference emulator: sweep sines through the filter and
+  // compare each measured amplitude with the closed-form RBJ magnitude that `magnitudeAt()` evaluates. If the
+  // coefficients, the state update and the stated formula ever disagree, these two numbers separate.
+  std::printf("\n--- [6b] measured amplitude vs the analytic magnitude ---\n");
+  {
+    bool agrees = true;
+    double worstDb = 0.0;
+    for (const double corner : {200.0, 1000.0, 5000.0}) {
+      for (const double q : {0.5, 0.7071067811865476, 2.0, 8.0}) {
+        for (const double testHz : {corner * 0.25, corner, corner * 2.0, corner * 4.0}) {
+          if (testHz > kSampleRate * 0.45) continue;
+          ResonantFilter filter;
+          filter.configure(kSampleRate);
+          filter.setCutoffHz(corner);
+          filter.setQ(q);
+          filter.setEnabled(true);
+          const double measured = runSine(filter, testHz);
+          const double expected = 0.25 * filter.magnitudeAt(testHz);
+          const double delta = db(measured / std::max(1e-12, expected));
+          if (std::fabs(delta) > std::fabs(worstDb)) worstDb = delta;
+          if (std::fabs(delta) > 0.5) agrees = false;
+        }
+      }
+    }
+    std::printf("  worst deviation over 3 corners x 4 Qs x 4 frequencies: %.3f dB\n", worstDb);
+    check(agrees, "6b: the rendered filter matches its own analytic low-pass to within 0.5 dB (" +
+                      std::to_string(worstDb) + " dB worst)");
+  }
+
+  // ---- [6c] THE CUTOFF'S REFERENCE POINT ---------------------------------------------------------
+  // THE TUNING BUG THE FIRST VERSION HAD: Conker's law is `440 * 2^((key - keyBase + CC34 - 64)/12)`, so 440 Hz
+  // is the frequency for a note AT ITS SAMPLE'S BASE KEY - not for A4. A sample based at C4 played at C4 with
+  // CC34 = 64 must therefore put the corner at 440 Hz, and playing it an octave up must double the corner. The
+  // old law resolved the corner from the note's absolute pitch and was (69 - keyBase) semitones sharp.
+  std::printf("\n--- [6c] the key-tracked cutoff is relative to the sample's base key ---\n");
+  {
+    const double atBase = ResonantFilter::keyTrackedCutoffHz(60.0, 60.0, 0);
+    const double octaveUp = ResonantFilter::keyTrackedCutoffHz(72.0, 60.0, 0);
+    const double otherBase = ResonantFilter::keyTrackedCutoffHz(48.0, 48.0, 0);
+    const double cc12 = ResonantFilter::keyTrackedCutoffHz(60.0, 60.0, 12);
+    std::printf("  C4 on a C4-based sample: %.1f Hz; an octave up: %.1f Hz; a C3 sample at C3: %.1f Hz; CC34 +12: "
+                "%.1f Hz\n",
+                atBase, octaveUp, otherBase, cc12);
+    check(std::fabs(atBase - 440.0) < 0.5, "6c: a note at its sample's base key reads 440 Hz at CC34 64");
+    check(std::fabs(otherBase - 440.0) < 0.5,
+          "6c: and a DIFFERENT base key at its own base key also reads 440 Hz (the old law read 261.6)");
+    check(std::fabs(octaveUp - 880.0) < 1.0, "6c: one octave above the base key doubles the corner");
+    check(std::fabs(cc12 - 880.0) < 1.0, "6c: and CC34 +12 is the same octave");
   }
 
   // ---- [7] STABILITY UNDER A FAST SWEEP ----------------------------------------------------------

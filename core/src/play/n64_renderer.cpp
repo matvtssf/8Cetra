@@ -120,6 +120,7 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
       event.cutoffSemitones = move.cutoffSemitones;
       event.cutoffHz = move.cutoffHz;
       event.resonance = move.resonance;
+      event.q = move.q;
       event.enabled = move.enabled;
       filterEvents.push_back(event);
     }

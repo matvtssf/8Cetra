@@ -160,7 +160,8 @@ class SdspEngine {
     int track = -1;
     double cutoffSemitones = 0.0;
     double cutoffHz = 0.0;
-    double resonance = 0.0;  // 0..1 (ResonantFilter's normalized knob)
+    double resonance = 0.0;  // 0..1 (ResonantFilter's normalized knob; 0 = Butterworth)
+    double q = 0.0;          // > 0: the source's OWN Q (Conker's CC33/10), which wins over `resonance`
     bool enabled = false;
   };
   // The track's CURRENT filter state, as last stated by the source (applied to notes that start later).
