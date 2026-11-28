@@ -264,6 +264,28 @@ DCA are carried in the instrument but the importer does not yet apply the duplic
 source's `dct`/`dca` values are 0/1 in rocksolid's cymbals and are stored for the UI/export). NNA 1 on a
 looped sample is the named cut above.
 
+## 8. The remaining cutoff roughness  **[M]**
+
+A read-only diagnostic (`scratch/it-nna/itmix_main.cpp`) rendered rocksolid through the same
+`SoftwareMixerRenderer`/`SdspEngine` plan the app plays and compared filter and NNA switches over 20 s and
+60 s:
+
+```
+nna+filters        peak 1.000 rms 0.2308 maxstep 0.178 clicks 0 clipped 20
+nna, no filters    peak 0.907 rms 0.2255 maxstep 0.194 clicks 0 clipped 0
+no nna+filters     peak 1.000 rms 0.2308 maxstep 0.178 clicks 0 clipped 20
+no nna, no filters peak 0.908 rms 0.2255 maxstep 0.194 clicks 0 clipped 0
+```
+
+There are no sample-to-sample discontinuities above the click threshold, and NNA on/off is identical in the
+measured window, so the “crumpled paper” is not a note-cut click there. The filter path adds ~1 dB RMS and
+the clipped samples (20 in 20 s) are the engine's intentional full-scale saturation. The remaining roughness
+is the direct-form `ResonantFilter` receiving a new coefficient set at each IT cutoff event (tick rate),
+with no sample-rate parameter ramp. The honest fix is a one-pole smoothing of cutoff/Q inside
+`play::ResonantFilter` (or an engine-side ramp) - the file is `core/include/akseq/play/resonant_filter.h`,
+currently checked out by another agent for the N64 work, so this round left it untouched rather than
+editing a claimed file. The measurement above is the baseline the fix must improve.
+
 ---
 
 ## 7. The Instruments tab  **[M]**

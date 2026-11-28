@@ -36,7 +36,10 @@ dropped by the hub) into zero-duration pitch slides for the sounding note and ea
 including the tuning. NNA work (docs/221 §7): `config::Instrument` carries NNA/DCT/DCA/fade-out, the
 Instruments tab edits them for an IT model, the writer restores them, and the importer lets NNA 1 one-shot
 notes (3,199 on rocksolid, including the 909 Crash) ring for their natural sample length instead of cutting
-them at the next note; looped samples under NNA 1 stay cut and are named in the diagnostics. Open: the lane draws the
+them at the next note; looped samples under NNA 1 stay cut and are named in the diagnostics. The cutoff
+"crumpled paper" remains open: the software-mixer baseline (docs/221 §8) shows no sample-to-sample clicks
+and NNA on/off identical; the roughness is the `ResonantFilter` receiving a coefficient set per IT cutoff
+event with no sample-rate ramp, and that header is checked out by another agent's N64 claim. Open: the lane draws the
 COMMANDED cutoff, not the cutoff-envelope-modulated value, an edited instrument envelope changes the exported
 module rather than the already-baked per-tick automation until re-import, and the instrument's initial
 IFC/IFR filter is stored/displayed/exported but not applied by playback (the lane starts at the first pattern
