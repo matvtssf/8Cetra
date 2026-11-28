@@ -1039,6 +1039,14 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     };
     const std::size_t w = 220;  // 10 ms
     const double first = windowRms(0, w);
+    // THE BUS'S OWN TRANSFER LEVEL, printed because the wet's level in the mix is what the "no release" report is
+    // about: an impulse of 0.5 in, and what comes out. A reverb returns a comparable level, not -26 dB.
+    {
+      float peak = 0.0f;
+      for (std::size_t i = 0; i < frames * 2; ++i) peak = std::max(peak, std::abs(out[i]));
+      std::printf("  aux bus: impulse 0.500 in, peak %.4f out, first 10 ms rms %.4f\n",
+                  static_cast<double>(peak), first);
+    }
     // THE TAIL: 10..40 ms after the impulse the line is still sounding. With the feedback writes dropped this is
     // exactly zero, which is what an echo with no reverb looks like.
     const double tail = windowRms(w, w * 4);

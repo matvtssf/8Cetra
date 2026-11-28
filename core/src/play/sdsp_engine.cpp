@@ -1296,17 +1296,25 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       }
       const float leftValue = value * level * static_cast<float>(panLeft);
       const float rightValue = value * level * static_cast<float>(panRight);
-      // THE CROSSFADE HALF OF AN AL AUX SEND (2026-11-28): with `auxSendCrossfade` the channel's dry is scaled by
-      // (1 - send) while the send carries `send`, so dry + wet is the channel's level instead of twice it. Without
-      // this a Conker song played dry at full level AND drove the bus at full level: measured +6.4 dB RMS and
-      // clipping at 32767 on song 61, which is what the user heard as a feedback loop.
+      // THE GAME'S EQUAL-POWER SEND (`libultrare/audio/env.c`): the envmixer does NOT crossfade linearly -
+      //     e->dryamt = eqpower[fxMix];
+      //     e->wetamt = eqpower[EQPOWER_LENGTH - fxMix - 1];      // = eqpower[127 - fxMix]
+      // with `eqpower[i] = round(32767 * cos(i * pi / 254))` (the table's own first entries are 32767, 32764,
+      // 32757, 32744, 32727, 32704, which is that curve exactly). Our `dry = 1 - send, wet = send` was both too
+      // quiet and the wrong shape: at fx = 70 the game sends 0.71 dry and 0.87 wet, where we sent 0.45 and 0.55 -
+      // measured, our full mix came out BELOW the dry-only mix (RMS 1854 vs 1861) and the wet alone was -24 dB
+      // under the dry, which is the user's "there's no release on them" (2026-11-28).
       float dryLeftValue = leftValue;
       float dryRightValue = rightValue;
+      double sendGain = 1.0;
       if (config_.auxSendCrossfade && config_.weightedAuxSend) {
-        const double wet = voice.reverbSend > 0.0 ? std::clamp(voice.reverbSend, 0.0, 1.0)
-                                                  : std::clamp(config_.auxStandInSend, 0.0, 1.0);
-        dryLeftValue = static_cast<float>(leftValue * (1.0 - wet));
-        dryRightValue = static_cast<float>(rightValue * (1.0 - wet));
+        const double fxValue = voice.reverbSend > 0.0 ? std::clamp(voice.reverbSend, 0.0, 1.0)
+                                                      : std::clamp(config_.auxStandInSend, 0.0, 1.0);
+        const int fx = std::clamp(static_cast<int>(std::lround(fxValue * 127.0)), 0, 127);
+        const double dryGain = std::cos(static_cast<double>(fx) * 3.14159265358979323846 / 254.0);
+        sendGain = std::cos(static_cast<double>(127 - fx) * 3.14159265358979323846 / 254.0);
+        dryLeftValue = static_cast<float>(leftValue * dryGain);
+        dryRightValue = static_cast<float>(rightValue * dryGain);
       }
       dryLeft += dryLeftValue;
       dryRight += dryRightValue;
@@ -1320,8 +1328,12 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
                 ? (voice.reverbSend > 0.0 ? std::clamp(voice.reverbSend, 0.0, 1.0)
                                           : std::clamp(config_.auxStandInSend, 0.0, 1.0))
                 : 1.0;
-        sendLeft += leftValue * static_cast<float>(sendWeight);
-        sendRight += rightValue * static_cast<float>(sendWeight);
+        // THE SEND CARRIES THE GAME'S `wetamt` when the bus is the crossfading AL aux bus (Conker/GoldenEye); the
+        // plain weighted send keeps its own weight for the families that describe a send depth instead.
+        const double tapWeight =
+            (config_.auxSendCrossfade && config_.weightedAuxSend) ? sendGain : sendWeight;
+        sendLeft += leftValue * static_cast<float>(tapWeight);
+        sendRight += rightValue * static_cast<float>(tapWeight);
       }
       voice.position += step;
     }
