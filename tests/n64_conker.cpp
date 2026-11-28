@@ -1212,14 +1212,13 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           config.material = nativeBank;
           if (withFilter) {
             for (const n64::ConkerFilterMove& move : model->fx.filterTimeline) {
-              const double resonance = play::ResonantFilter::resonanceForQ(static_cast<double>(move.cc33) / 10.0);
               for (std::size_t track = 0; track < model->fx.modelTrackChannel.size(); ++track) {
                 if (model->fx.modelTrackChannel[track] != move.channel) continue;
                 play::N64RendererConfig::FilterMove planned;
                 planned.tick = move.tick;
                 planned.track = static_cast<int>(track);
                 planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
-                planned.resonance = resonance;
+                planned.amount = move.cc33;
                 planned.enabled = move.cc33 != 0;
                 config.filterMoves.push_back(planned);
               }
@@ -1286,7 +1285,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             akseq::hub::HubFilterPoint point;
             point.tick = 0;
             point.cutoffHz = 400.0;  // a fixed corner well below the music's treble
-            point.resonance = akseq::play::ResonantFilter::resonanceForQ(4.0);
+            point.resonance = 0.75;  // the hub lane's 0..1 form; the engine turns it into an amount
             point.enabled = true;
             hubTrack.filters.push_back(point);
           }

@@ -25338,18 +25338,16 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     std::vector<akseq::play::N64RendererConfig::FilterMove> moves;
     if (conkerFx_ != nullptr) {
       for (const auto& move : conkerFx_->filterTimeline) {
-        const double resonance = akseq::play::ResonantFilter::resonanceForQ(
-            static_cast<double>(move.cc33) / 10.0);
         for (std::size_t track = 0; track < conkerFx_->modelTrackChannel.size(); ++track) {
           if (conkerFx_->modelTrackChannel[track] != move.channel) continue;
           akseq::play::N64RendererConfig::FilterMove planned;
           planned.tick = move.tick;
           planned.track = static_cast<int>(track);
           planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
-          // THE ENGINE'S OWN Q, not a normalized stand-in: `n_alFxInitlpfilter` takes `amount/10` directly, and a
-          // normalized knob would fold every amount below 5 onto the same damping.
-          planned.q = akseq::play::ResonantFilter::qForAmount(move.cc33);
-          planned.resonance = resonance;
+          // THE ENGINE'S OWN AMOUNT (CC33) travels raw: the decompiled driver (`n_alFxInitlpfilter_mono`)
+          // derives Q = max(amount, 10)/10 and the coefficient trim (26768 - amount*128)/16384 from it, so a
+          // normalized stand-in would lose both laws.
+          planned.amount = move.cc33;
           planned.enabled = move.cc33 != 0;
           moves.push_back(planned);
         }

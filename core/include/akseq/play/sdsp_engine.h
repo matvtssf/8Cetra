@@ -160,8 +160,10 @@ class SdspEngine {
     int track = -1;
     double cutoffSemitones = 0.0;
     double cutoffHz = 0.0;
-    double resonance = 0.0;  // 0..1 (ResonantFilter's normalized knob; 0 = Butterworth)
-    double q = 0.0;          // > 0: the source's OWN Q (Conker's CC33/10), which wins over `resonance`
+    // THE SOURCE'S OWN RESONANCE AMOUNT (Conker's CC33, 0..127). The engine's law is `max(amount,10)/10` for Q
+    // and `(26768 - amount*128)/16384` for the coefficient trim, both reproduced from the game's driver source
+    // (`n_alFxInitlpfilter_mono`), so the raw amount is what travels - not a normalized stand-in.
+    int amount = 0;
     bool enabled = false;
   };
   // The track's CURRENT filter state, as last stated by the source (applied to notes that start later).
@@ -170,7 +172,7 @@ class SdspEngine {
     bool enabled = false;
     double cutoffSemitones = 0.0;
     double cutoffHz = 0.0;
-    double resonance = 0.0;
+    int amount = 0;
   };
 
   void reset() noexcept;

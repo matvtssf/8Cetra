@@ -1,27 +1,37 @@
-// Akao Sequencer - the resonant low-pass both of this project's filtered sources need (2026-11-28).
+// Akao Sequencer - the resonant low-pass, implemented from the game's own driver source (2026-11-28).
 //
-// WHY THIS EXISTS. Two sources drive a per-voice resonant low-pass and neither had one to drive: Conker's
-// compact-sequence engine (CC33 amount = the resonance AND the enable, CC34 = the cutoff, CC35 = the smoothing;
-// `n_drvrNew.c`'s `n_alFxInitlpfilter`) and Impulse Tracker (Zxx cutoff + resonance, IFC/IFR). Measured before
-// the first version: `core/src/play/` contained no biquad, no state-variable filter and no resonance at all.
+// THE LAW IS NO LONGER DERIVED OR GUESSED. The Conker's Bad Fur Day decompilation
+// (https://github.com/DevOldSchool/conkers-bfd-decomp, `lib/libultrare/src/libultrare/audio/`) contains the
+// driver this project reads: `n_resample2.c`'s `n_alLPFilterPull` runs a `CONKER_AUDIO_POLE_FILTER` per voice,
+// fed by `n_alFxInitlpfilter_mono(&e->fx, 22050)` (`n_drvrNew.c`), and `n_cspctrl.c`'s `__n_cspRefreshFilter`
+// sets the cutoff as `alSemitones2Ratio(key - keyBase + (CC34 - 64)) * 440 * pitchBend`. Reproduced verbatim:
 //
-// THE LAW IS THE ENGINE'S OWN, and the first version of this file got it wrong in three measurable ways:
+//   __conker_audio_coefficients(rate=22050, f = cutoffHz + 10, Q = amount/10):
+//     if (f >= rate - 200) f = rate - 200;
+//     w    = atan2(f * PI, rate);          <-- atan, NOT tan: this is the engine's own warp
+//     w2   = w * w;
+//     k    = w * sqrt(2) / Q;
+//     d    = 1 + w2 + k;
+//     b0 = b2 = w2 / d;  b1 = 2 * b0;                  (feed-forward)
+//     a1 = 2 * (w2 - 1) / d;  a2 = ((1 + w2) - k) / d; (feedback, subtracted)
+//   and the coefficient table's fixed-point trim:  gain = (26768 - amount * 128) / 16384.
 //
-//   1. THE REFERENCE. Conker's cutoff is `440 * 2^((key - keyBase + CC34 - 64)/12) * pitchBend * vibrato` Hz
-//      (docs/220's law table, from `__n_cspFilterPitch`). The 440 Hz reference belongs to **key == keyBase**
-//      - the sample's own base key - NOT to the note's absolute pitch. The first version resolved it from the
-//      played note's frequency (440 Hz at A4), which detunes the corner by (69 - keyBase) semitones: up to two
-//      octaves on a sample based at C4. The cutoff is resolved by the caller and stated in Hz here.
-//   2. THE Q. The engine's Q is `amount/10`, i.e. 0.1 .. 12.7, and a Q BELOW 0.5 is a real, very damped
-//      filter. The first version mapped a source's Q through a normalized 0.5..12 knob, so every amount below
-//      5 collapsed to the same damping. `setQ()` takes the engine's number directly.
-//   3. THE PEAK. The reference filter is the standard RBJ cookbook 2-pole low-pass (the SDK's `alFxFilter`:
-//      `b0 = (1-cos w0)/2, b1 = 1-cos w0, b2 = b0, a0 = 1+alpha, a1 = -2 cos w0, a2 = 1-alpha`), whose peak at
-//      the corner is about Q dB and whose passband is unity. The first version multiplied the output by an
-//      invented `sqrt(minQ/Q)` makeup, which turned a Q = 12 peak from +21.6 dB into +7.8 dB.
+// Four things the first two versions of this file had wrong, all now taken from that source rather than inferred:
 //
-// So: a direct-form biquad with the RBJ coefficients, unity passband, no makeup, `setQ()` in the engine's own
-// units, and a BYPASS that is bit-identical for every family that drives no filter.
+//   1. THE WARP. The corner is placed by `atan(pi f / rate)`, not by `tan(pi f / fs)` (TPT SVF) or by the RBJ
+//      cookbook's `alpha = sin(w0)/2Q`. Those are close at low frequencies and diverge near Nyquist; the engine's
+//      own curve is what a Conker song sounds like.
+//   2. THE Q FLOOR. `n_alFxInitlpfilter_mono` does `if (amount < 10) amount = 10;` BEFORE dividing, so the
+//      smallest Q the hardware can filter with is 1.0, not 0.1 and not 0.5 - an amount of 1 and an amount of 10
+//      are the same filter.
+//   3. THE CUTOFF OFFSET. The frequency handed to the coefficient routine is `filterPitch + 10.0f` Hz.
+//   4. THE TRIM. The feed-forward coefficients are scaled by `(26768 - amount * 128)`, i.e. the passband is
+//      +3.8 dB at amount 10 and -3.9 dB at 127. That is the engine's own headroom law for its resonant peak, not
+//      an invented makeup gain: at 127 the peak is +22 dB and the broadband gain is cut to keep it in range.
+//
+// Designed at 22,050 Hz (the rate the engine computes coefficients for) and evaluated at the host rate: the
+// normalized frequency is scaled by designRate/hostRate so the physical corner is preserved. BYPASS is
+// bit-identical, so every family that drives no filter renders exactly as before.
 
 #pragma once
 
@@ -32,18 +42,23 @@ namespace akseq::play {
 
 class ResonantFilter {
  public:
-  // The Q range accepted. The engine's own maximum is 12.7 (CC33 127 / 10); a source whose Q is stated directly
-  // uses `setQ`, which accepts down to 0.05 - a one-step amount is a real, heavily damped filter and the first
-  // version's 0.5 floor erased it. The NORMALIZED 0..1 form is a different axis: 0 is the Butterworth response
-  // (Q = 0.7071, no peak, which is what "no resonance" means to a tracker) and 1 is the maximum peak.
-  static constexpr double kMinQ = 0.05;
-  static constexpr double kButterworthQ = 0.7071067811865476;
-  static constexpr double kMaxQ = 20.0;
+  // `n_alFxInitlpfilter_mono`'s own rate. The engine computes the coefficients for 22,050 Hz whatever the AI rate.
+  static constexpr double kDesignRate = 22050.0;
+  static constexpr double kPi = 3.14159265358979323846;
 
-  // THE CUTOFF THE ENGINE'S LAW RESOLVES, in Hz: `440 * 2^((key - keyBase + cc - 64 + cents)/12)`. A caller with a
-  // key-tracked source computes it per voice and hands it here; a caller with an absolute source (a tracker's
-  // Zxx) passes the frequency it projects. Kept as a static so both the engine and the hub projection agree on
-  // the reference point, which is the mistake the first version made.
+  // THE ENGINE'S TWO DERIVED QUANTITIES from a CC33 amount (0..127):
+  //   Q     = max(amount, 10) / 10          (the source clamps the amount to 10 before dividing)
+  //   trim  = (26768 - amount * 128) / 16384 (the coefficient table's fixed-point scaling)
+  [[nodiscard]] static double qForAmount(int amount) noexcept {
+    return std::max(amount, 10) / 10.0;
+  }
+  // NOTE the clamp is applied to the AMOUNT ITSELF by the source (`if (fx->amount < 10) fx->amount = 10;`), so the
+  // coefficient trim uses the CLAMPED value too: amount 1 and amount 10 are the same filter in both terms.
+  [[nodiscard]] static double trimForAmount(int amount) noexcept {
+    return (26768.0 - static_cast<double>(std::max(amount, 10)) * 128.0) / 16384.0;
+  }
+  // THE CUTOFF THE DRIVER STATES, from `__n_cspRefreshFilter`:
+  //   alSemitones2Ratio(key - keyBase + (CC34 - 64)) * 440 * pitchBend,  then + 10 Hz for the coefficients.
   [[nodiscard]] static double keyTrackedCutoffHz(double key, double keyBase, int cutoffSemitones,
                                                 double cents = 0.0) noexcept {
     return 440.0 * std::pow(2.0, (key - keyBase + static_cast<double>(cutoffSemitones) + cents / 100.0) / 12.0);
@@ -56,46 +71,44 @@ class ResonantFilter {
   }
 
   [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
+  [[nodiscard]] double cutoffHz() const noexcept { return cutoffHz_; }
+  [[nodiscard]] double q() const noexcept { return q_; }
+  [[nodiscard]] double trim() const noexcept { return trim_; }
 
-  // `resonance01` is the 0..1 form (a source that has no Q of its own); `setQ` is the engine's own units.
-  void setParameters(double cutoffHz, double resonance01) noexcept {
-    setCutoffHz(cutoffHz);
-    setQ(kButterworthQ * std::pow(kMaxQ / kButterworthQ, std::clamp(resonance01, 0.0, 1.0)));
-  }
-
+  // The cutoff as the driver states it, BEFORE its own +10 Hz coefficient offset (applied here so every caller
+  // gets the engine's corner without repeating the constant).
   void setCutoffHz(double cutoffHz) noexcept {
-    const double clamped = std::clamp(cutoffHz, 1.0, sampleRate_ * 0.5 - 1.0);
+    const double clamped = std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
     if (clamped == cutoffHz_) return;
     cutoffHz_ = clamped;
     update();
   }
 
   void setQ(double q) noexcept {
-    const double clamped = std::clamp(q, kMinQ, kMaxQ);
+    const double clamped = std::clamp(q, 0.05, 40.0);
     if (clamped == q_) return;
     q_ = clamped;
     update();
   }
 
-  [[nodiscard]] double cutoffHz() const noexcept { return cutoffHz_; }
-  [[nodiscard]] double q() const noexcept { return q_; }
-  [[nodiscard]] double resonance() const noexcept {
-    return std::log(q_ / kButterworthQ) / std::log(kMaxQ / kButterworthQ);
+  // The fixed-point trim from the coefficient table. A source with no amount leaves it at unity.
+  void setTrim(double trim) noexcept {
+    const double clamped = std::clamp(trim, 0.0, 4.0);
+    if (clamped == trim_) return;
+    trim_ = clamped;
   }
-  // The engine's own Q for an amount (CC33): `amount/10`.
-  static double qForAmount(int amount) noexcept {
-    return std::clamp(static_cast<double>(amount) / 10.0, kMinQ, kMaxQ);
-  }
-  // A source that states its own Q in the normalized form.
-  static double resonanceForQ(double q) noexcept {
-    const double clamped = std::clamp(q, kMinQ, kMaxQ);
-    return std::log(clamped / kButterworthQ) / std::log(kMaxQ / kButterworthQ);
+
+  // The whole engine law in one call: Q and trim from the CC33 amount, the corner from the driver's formula.
+  void setFromEngineAmount(double cutoffHz, int amount) noexcept {
+    setCutoffHz(cutoffHz);
+    setQ(qForAmount(amount));
+    setTrim(trimForAmount(amount));
   }
 
   void setEnabled(bool on) noexcept {
     if (on == enabled_) return;
     enabled_ = on;
-    if (on) reset();  // a re-enabled filter must not remember the previous note's state
+    if (on) reset();  // a re-enabled filter must not remember another note's state
   }
   [[nodiscard]] bool enabled() const noexcept { return enabled_; }
 
@@ -106,37 +119,27 @@ class ResonantFilter {
     y2_ = 0.0;
   }
 
-  // The magnitude response this filter implements, as an independent analytic check for the tests: the RBJ
-  // low-pass evaluated at `frequency` Hz. Nothing in the audio path calls it.
+  // The magnitude response this filter implements, evaluated from the same coefficients it runs with - an
+  // independent check for the tests (nothing in the audio path calls it).
   [[nodiscard]] double magnitudeAt(double frequency) const noexcept {
-    const double w0 = 2.0 * kPi * cutoffHz_ / sampleRate_;
-    const double alpha = std::sin(w0) / (2.0 * q_);
-    const double b0 = (1.0 - std::cos(w0)) / 2.0;
-    const double b1 = 1.0 - std::cos(w0);
-    const double b2 = b0;
-    const double a0 = 1.0 + alpha;
-    const double a1 = -2.0 * std::cos(w0);
-    const double a2 = 1.0 - alpha;
     const double w = 2.0 * kPi * frequency / sampleRate_;
     const double cw = std::cos(w);
     const double c2w = std::cos(2.0 * w);
     const double sw = std::sin(w);
     const double s2w = std::sin(2.0 * w);
-    const double numRe = b0 + b1 * cw + b2 * c2w;
-    const double numIm = -(b1 * sw + b2 * s2w);
-    const double denRe = a0 + a1 * cw + a2 * c2w;
-    const double denIm = -(a1 * sw + a2 * s2w);
+    const double numRe = trim_ * (b0_ + b1_ * cw + b2_ * c2w);
+    const double numIm = trim_ * -(b1_ * sw + b2_ * s2w);
+    const double denRe = 1.0 + a1_ * cw + a2_ * c2w;
+    const double denIm = -(a1_ * sw + a2_ * s2w);
     const double num = std::sqrt(numRe * numRe + numIm * numIm);
     const double den = std::sqrt(denRe * denRe + denIm * denIm);
     return den > 0.0 ? num / den : 0.0;
   }
 
-  // One sample, one channel. The state is per channel, so a stereo voice needs two instances (the engine keeps
-  // one per voice because a voice's filter runs before panning).
   [[nodiscard]] float process(float input) noexcept {
     if (!enabled_) return input;
     const double x = static_cast<double>(input);
-    const double y = b0_ * x + b1_ * x1_ + b2_ * x2_ - a1_ * y1_ - a2_ * y2_;
+    const double y = trim_ * (b0_ * x + b1_ * x1_ + b2_ * x2_) - a1_ * y1_ - a2_ * y2_;
     x2_ = x1_;
     x1_ = x;
     y2_ = y1_;
@@ -145,23 +148,25 @@ class ResonantFilter {
   }
 
  private:
-  static constexpr double kPi = 3.14159265358979323846;
-
   void update() noexcept {
-    const double w0 = 2.0 * kPi * cutoffHz_ / sampleRate_;
-    const double cosW0 = std::cos(w0);
-    const double alpha = std::sin(w0) / (2.0 * q_);
-    const double a0 = 1.0 + alpha;
-    b0_ = ((1.0 - cosW0) / 2.0) / a0;
-    b1_ = (1.0 - cosW0) / a0;
+    // THE ENGINE'S OWN WARP, at its own design rate, mapped onto the host rate so the corner is preserved.
+    const double designHz = std::min(cutoffHz_ + 10.0, kDesignRate - 200.0);  // `frequency + 10.0f`
+    const double wDesign = std::atan(kPi * designHz / kDesignRate);          // atan2f(f * PI, rate)
+    const double w = wDesign * (kDesignRate / sampleRate_);
+    const double w2 = w * w;
+    const double k = w * 1.4142136573792 / q_;
+    const double d = 1.0 + w2 + k;
+    b0_ = w2 / d;
+    b1_ = 2.0 * b0_;
     b2_ = b0_;
-    a1_ = (-2.0 * cosW0) / a0;
-    a2_ = (1.0 - alpha) / a0;
+    a1_ = 2.0 * (w2 - 1.0) / d;
+    a2_ = ((1.0 + w2) - k) / d;
   }
 
   double sampleRate_ = 48000.0;
   double cutoffHz_ = 20000.0;
-  double q_ = 0.7071067811865476;
+  double q_ = 1.0;
+  double trim_ = 1.0;
   double b0_ = 1.0;
   double b1_ = 0.0;
   double b2_ = 0.0;

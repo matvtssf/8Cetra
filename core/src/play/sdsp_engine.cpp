@@ -378,7 +378,7 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
         event.track = track.id;
         event.cutoffHz = point.cutoffHz;
         event.cutoffSemitones = point.cutoffSemitones;
-        event.resonance = point.resonance;
+        event.amount = static_cast<int>(std::lround(point.resonance * 127.0));
         event.enabled = point.enabled;
         laneEvents.push_back(event);
       }
@@ -822,7 +822,7 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
       const double cutoff = filterState.cutoffHz > 0.0
                                 ? filterState.cutoffHz
                                 : target->noteHz * std::pow(2.0, filterState.cutoffSemitones / 12.0);
-      target->filter.setParameters(cutoff, filterState.resonance);
+      target->filter.setFromEngineAmount(cutoff, filterState.amount);
       target->filter.setEnabled(filterState.enabled);
     }
   }
@@ -914,14 +914,15 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
       state.enabled = event.enabled;
       state.cutoffSemitones = event.cutoffSemitones;
       state.cutoffHz = event.cutoffHz;
-      state.resonance = event.resonance;
+      state.amount = event.amount;
     }
     for (Voice& voice : voices_) {
       if (!voice.active || voice.track != event.track) continue;
       const double cutoff = event.cutoffHz > 0.0
                                 ? event.cutoffHz
                                 : voice.noteHz * std::pow(2.0, event.cutoffSemitones / 12.0);
-      voice.filter.setParameters(cutoff, event.resonance);
+      voice.filter.setFromEngineAmount(cutoff, event.amount);
+      voice.filterBaseHz = cutoff;
       voice.filter.setEnabled(event.enabled);
     }
     ++nextFilter_;

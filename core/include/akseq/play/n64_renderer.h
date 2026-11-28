@@ -65,8 +65,7 @@ struct N64RendererConfig {
     int track = 0;                 // the PLAN track
     double cutoffSemitones = 0.0;  // key-tracked offset (Conker)
     double cutoffHz = 0.0;         // absolute corner (Impulse Tracker), used when > 0
-    double resonance = 0.0;        // 0..1, ResonantFilter's normalized knob (0 = Butterworth)
-    double q = 0.0;                // > 0: the source's OWN Q - Conker's CC33/10, the engine's own number
+    int amount = 0;                // the source's own resonance AMOUNT (Conker's CC33): Q = max(amount,10)/10
     bool enabled = false;
   };
   std::vector<FilterMove> filterMoves;
