@@ -1271,8 +1271,20 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       }
       const float leftValue = value * level * static_cast<float>(panLeft);
       const float rightValue = value * level * static_cast<float>(panRight);
-      dryLeft += leftValue;
-      dryRight += rightValue;
+      // THE CROSSFADE HALF OF AN AL AUX SEND (2026-11-28): with `auxSendCrossfade` the channel's dry is scaled by
+      // (1 - send) while the send carries `send`, so dry + wet is the channel's level instead of twice it. Without
+      // this a Conker song played dry at full level AND drove the bus at full level: measured +6.4 dB RMS and
+      // clipping at 32767 on song 61, which is what the user heard as a feedback loop.
+      float dryLeftValue = leftValue;
+      float dryRightValue = rightValue;
+      if (config_.auxSendCrossfade && config_.weightedAuxSend) {
+        const double wet = voice.reverbSend > 0.0 ? std::clamp(voice.reverbSend, 0.0, 1.0)
+                                                  : std::clamp(config_.auxStandInSend, 0.0, 1.0);
+        dryLeftValue = static_cast<float>(leftValue * (1.0 - wet));
+        dryRightValue = static_cast<float>(rightValue * (1.0 - wet));
+      }
+      dryLeft += dryLeftValue;
+      dryRight += dryRightValue;
       const int echoChannel = voice.track >= 0 ? voice.track : static_cast<int>(slot);
       if (tapSend || (echoConfigured_ && echoChannel >= 0 && echoChannel < 8 &&
                       ((routing >> static_cast<unsigned>(echoChannel)) & 1u) != 0u)) {

@@ -564,7 +564,13 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               fx.priority = clampInt(event.data2, 0, 255);
               ++out.fx.prioritySites;
               break;
-            case kCcFxBus: ++out.fx.fxBusSites; break;
+            case kCcFxBus:
+              ++out.fx.fxBusSites;
+              // THE SONG'S BUS SELECTION (CC92): recorded so the renderer can feed the bus the music actually
+              // names instead of both.
+              out.fx.fxBusValue = clampInt(event.data2, 0, 1);
+              if (out.fx.fxBusValue == 1) ++out.fx.fxBusOnes;
+              break;
             case kCcMp3Major:
             case kCcMp3Trigger: ++out.fx.mp3Sites; break;
             case kCcNotify: ++out.fx.notifySites; break;

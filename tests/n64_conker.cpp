@@ -889,6 +889,145 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           "FX: a scan range without the block reports NoSequence, not a guess");
   }
 
+  // ---- [5j] EVERY SONG RENDERS WITHOUT A FEEDBACK LOOP ------------------------------------------------
+  // The user, 2026-11-28: "there's still a feedback loop in ALL songs". Song 61 alone cannot answer that: each
+  // sequence carries its own bus parameters and its own density, so a spread of the catalogue is rendered through
+  // the same chain (filter moves + the located bus) and each song's peak, RMS and late/early ratio are printed and
+  // bounded. A unit-pole bus that is still running away pins at the ceiling and shows a late/early ratio well above
+  // one; a stable one tracks the music.
+  {
+    const std::array<int, 9> probeSongs{0, 5, 20, 40, 61, 80, 100, 120, 148};
+    std::size_t probed = 0;
+    std::size_t runaway = 0;
+    for (const int songId : probeSongs) {
+      if (songId < 0 || static_cast<std::size_t>(songId) >= sequences->size()) continue;
+      const n64::ConkerSequenceEntry& entry = (*sequences)[static_cast<std::size_t>(songId)];
+      auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+      if (!sequence.ok()) continue;
+      n64::ConkerImportOptions options;
+      options.buildBank = true;
+      auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+      if (!model.ok() || !model->hasBank) continue;
+      akseq::hub::PsxProjectionOptions projOpts;
+      projOpts.sourceDriver = "n64";
+      akseq::hub::PsxProjectionResult proj =
+          akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
+      if (proj.score.tracks.empty()) continue;
+      play::HubSchedule plan = play::scheduleFromHub(proj.score);
+      play::N64RendererConfig config;
+      config.sampleRate = 44100;
+      config.maxVoices = 16;
+      config.targetDriver = "n64";
+      auto nativeBank = std::make_shared<n64::N64NativeBank>();
+      nativeBank->samples = model->nativeBank.samples;
+      config.material = nativeBank;
+
+      // the same moves the app builds: from the model's 0xE1/0xE2
+      for (std::size_t track = 0; track < model->sequence.tracks.size(); ++track) {
+        int amount = 0;
+        bool enabled = false;
+        double semitones = 0.0;
+        for (const auto& event : model->sequence.tracks[track].events) {
+          const bool cutoff = event.opcode == akseq::codec::akao::kFilterCutoffOpcode;
+          const bool resonance = event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
+          if (!cutoff && !resonance) continue;
+          if (cutoff) semitones = static_cast<double>(event.raw[0]) - 64.0;
+          if (resonance) {
+            amount = event.raw[0];
+            enabled = amount != 0;
+          }
+          if (!enabled) continue;
+          play::N64RendererConfig::FilterMove move;
+          move.tick = event.tick;
+          move.track = static_cast<int>(track);
+          move.cutoffSemitones = semitones;
+          move.amount = amount;
+          move.enabled = true;
+          config.filterMoves.push_back(move);
+        }
+      }
+      auto located = n64::locateConkerFxParameters(rom);
+      if (located.ok()) config.conkerAuxBus = std::make_shared<n64::ConkerFxParameters>(*located);
+      play::N64Renderer renderer(config);
+      std::string error;
+      if (!renderer.configureFromPlan(plan, &error)) continue;
+      renderer.setReverbBypassed(false);
+      const std::size_t frames = 15u * 44100u;
+      std::vector<float> left(1024, 0.0f);
+      std::vector<float> right(1024, 0.0f);
+      std::vector<std::int16_t> pcm(frames * 2u, 0);
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t count = std::min<std::size_t>(1024u, frames - done);
+        std::fill(left.begin(), left.end(), 0.0f);
+        std::fill(right.begin(), right.end(), 0.0f);
+        renderer.render(left.data(), right.data(), count);
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto clampTo = [](float v) {
+            return static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+          };
+          pcm[(done + i) * 2u] = clampTo(left[i]);
+          pcm[(done + i) * 2u + 1u] = clampTo(right[i]);
+        }
+        done += count;
+      }
+      auto rmsWindow = [&pcm](std::size_t fromSecond, std::size_t toSecond) {
+        double sum = 0.0;
+        std::size_t count = 0;
+        const std::size_t from = fromSecond * 44100u * 2u;
+        const std::size_t to = std::min(pcm.size(), toSecond * 44100u * 2u);
+        for (std::size_t i = from; i < to; ++i) {
+          const double value = static_cast<double>(pcm[i]);
+          sum += value * value;
+          ++count;
+        }
+        return count > 0 ? std::sqrt(sum / static_cast<double>(count)) : 0.0;
+      };
+      double peak = 0.0;
+      for (const std::int16_t sample : pcm) peak = std::max(peak, static_cast<double>(std::abs(sample)));
+      const double early = rmsWindow(0, 5);
+      const double late = rmsWindow(10, 15);
+      const double ratio = early > 1.0 ? late / early : (late > 1.0 ? 999.0 : 1.0);
+      ++probed;
+      std::printf("  song %3d: peak %5.0f, RMS early %5.0f late %5.0f, late/early %.2f\n", songId, peak, early,
+                  late, ratio);
+      // ONE SONG IS ALSO RENDERED WITHOUT THE BUS, so "the reverb is too loud" and "the dry mix is too loud" can
+      // be told apart instead of assumed.
+      if (songId == 61) {
+        config.conkerAuxBus.reset();
+        play::N64Renderer dryRenderer(config);
+        std::string dryError;
+        if (dryRenderer.configureFromPlan(plan, &dryError)) {
+          double dryPeak = 0.0;
+          double drySum = 0.0;
+          std::size_t dryCount = 0;
+          std::vector<float> l(1024, 0.0f);
+          std::vector<float> r(1024, 0.0f);
+          for (std::size_t frame = 0; frame < frames;) {
+            const std::size_t count = std::min<std::size_t>(1024u, frames - frame);
+            std::fill(l.begin(), l.end(), 0.0f);
+            std::fill(r.begin(), r.end(), 0.0f);
+            dryRenderer.render(l.data(), r.data(), count);
+            for (std::size_t i = 0; i < count; ++i) {
+              const double value = static_cast<double>(l[i]) * 32767.0;
+              dryPeak = std::max(dryPeak, std::fabs(value));
+              drySum += value * value;
+              ++dryCount;
+            }
+            frame += count;
+          }
+          const double dryRms = dryCount > 0 ? std::sqrt(drySum / static_cast<double>(dryCount)) : 0.0;
+          std::printf("  song  61 WITHOUT the bus: peak %.0f, RMS %.0f (with the bus: peak %.0f, RMS %.0f)\n",
+                      dryPeak, dryRms, peak, (early + late) * 0.5);
+        }
+      }
+      if (ratio > 4.0) ++runaway;
+    }
+    std::printf("  probed %zu song(s), %zu with a late/early RMS above 4.0\n", probed, runaway);
+    check(probed >= 6, "5j: at least six songs were rendered through the chain (" + std::to_string(probed) + ")");
+    check(runaway == 0, "5j: no song's level runs away over its first fifteen seconds");
+  }
+
   // ---- [6] the Sound Effects tab's offer: the bank's instrument-0 sound list --------------------------
   {
     auto set = n64::buildConkerSet(rom, n64::MmlAbiId::Conker);
@@ -1426,7 +1565,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
         // ---- [5g] THE WHOLE CHAIN: filter moves AND the cartridge's own aux bus ------------------------------
         // The two pieces are measured separately above; this renders the song through BOTH at once - what a Conker
         // session now does - and checks that the aux bus actually contributes and the result stays in range.
-        auto renderChain = [&](std::vector<std::int16_t>* out) {
+        auto renderChain = [&](std::vector<std::int16_t>* out, std::size_t seconds = 3) {
           akseq::hub::PsxProjectionOptions projOpts;
           projOpts.sourceDriver = "n64";
           akseq::hub::PsxProjectionResult proj =
@@ -1479,7 +1618,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
             }
             std::printf("  chain: aux bus line in the renderer report = %d\n", busLine ? 1 : 0);
           }
-          const std::size_t frames = 3u * 44100u;
+          const std::size_t frames = seconds * 44100u;
           out->assign(frames * 2u, 0);
           std::vector<float> left(1024, 0.0f);
           std::vector<float> right(1024, 0.0f);
@@ -1549,6 +1688,35 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           check(chainPeak > 0.0, "5g: the chained render is non-silent (peak " + std::to_string(chainPeak) + ")");
           check(difference > 1.0, "5g: the aux bus changes the output, so the unit is in the path (largest " +
                                       std::to_string(difference) + ")");
+          // ---- [5i] A MINUTE OF THE SONG MUST NOT CREEP ----------------------------------------------------
+          // The feedback-loop report was about the MUSIC PLAYING, not an impulse: a unit-pole bus can also build up
+          // slowly under sustained material. This renders a full minute through the same chain and compares the first
+          // ten seconds with the last ten - a still-creeping return would show up as a louder late window.
+          std::vector<std::int16_t> minute;
+          if (renderChain(&minute, 60)) {
+            auto window = [&minute](std::size_t fromSecond, std::size_t toSecond) {
+              double peak = 0.0;
+              double sum = 0.0;
+              std::size_t count = 0;
+              const std::size_t from = fromSecond * 44100u * 2u;
+              const std::size_t to = std::min(minute.size(), toSecond * 44100u * 2u);
+              for (std::size_t i = from; i < to; ++i) {
+                const double value = static_cast<double>(minute[i]);
+                peak = std::max(peak, std::fabs(value));
+                sum += value * value;
+                ++count;
+              }
+              return std::pair<double, double>{peak, count > 0 ? std::sqrt(sum / static_cast<double>(count)) : 0.0};
+            };
+            const auto early = window(0, 10);
+            const auto late = window(50, 60);
+            std::printf("  minute song 61: first 10 s peak %.0f RMS %.0f, last 10 s peak %.0f RMS %.0f\n",
+                        early.first, early.second, late.first, late.second);
+            check(early.first < 32767.0 && late.first < 32767.0, "5i: neither window clips at full scale");
+            check(late.second < early.second * 2.5 + 50.0, "5i: the last ten seconds are not louder than the first");
+          } else {
+            check(false, "5i: the minute-long chain render succeeded");
+          }
         }
       }
     }

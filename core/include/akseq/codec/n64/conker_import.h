@@ -139,6 +139,11 @@ struct ConkerFxUsage {
   int sustainSites = 0;
   int prioritySites = 0;
   int fxBusSites = 0;
+  // WHICH AUX BUS THE SONG SELECTS (CC92): the driver's channels name the bus their send feeds (xBusValue),
+  // so a song that only ever names bus 0 must NOT be given bus 1's echo - the modelling error that made every
+  // song sound like an echo sitting on the mix. -1 = the song never selects one (use bus 0).
+  int fxBusValue = -1;
+  int fxBusOnes = 0;
   int mp3Sites = 0;
   int notifySites = 0;
   int fadeSites = 0;

@@ -58,7 +58,10 @@ class ConkerAuxBus {
         out.output = std::max(0, section.outputSamples);
         out.feedforward = static_cast<double>(section.feedforward) / 16384.0;
         out.feedback = static_cast<double>(section.feedback) / 16384.0;
-        out.gain = static_cast<double>(section.gain) / 16384.0;
+        // THE SECTION GAIN IS Q15 (the `aMix` coefficient: 0x8000 = 1.0), NOT Q14. Bus 1's 29493 is therefore 0.90,
+        // not 1.80: dividing by 16384 doubled every section and, with the wet return added at unity, drove the bus
+        // into the ceiling on every song - the "feedback loop" the user heard.
+        out.gain = static_cast<double>(section.gain) / 32768.0;
         out.lowpass = section.lowpassCutoff != 0;
         if (out.lowpass) {
           // The source's field is a normalized one-pole coefficient (Q15); converted to the same one-pole the
@@ -82,6 +85,14 @@ class ConkerAuxBus {
   }
 
   [[nodiscard]] bool configured() const noexcept { return configured_; }
+  // THE MASTER WET GAIN, the same knob N64Reverb has (`reverbSendGain`): the transport's Reverb mix scales the
+  // return, so a Conker song's reverb can be balanced rather than only muted.
+  void setMasterSendGain(double gain) noexcept { masterSendGain_ = std::clamp(gain, 0.0, 2.0); }
+  [[nodiscard]] double masterSendGain() const noexcept { return masterSendGain_; }
+  // WHICH BUS THE SEND FEEDS (2026-11-28, CC92): the source pulls a bus only for the voices whose channel selects
+  // it (n_auxbus.c pulls the ones with flags99 >= 64), so a song naming bus 0 must not also hear bus 1's echo.
+  void setActiveBus(int bus) noexcept { activeBus_ = (bus == 1) ? 1 : 0; }
+  [[nodiscard]] int activeBus() const noexcept { return activeBus_; }
   [[nodiscard]] std::size_t sectionCount() const noexcept { return sections_; }
 
   void reset() noexcept {
@@ -104,6 +115,8 @@ class ConkerAuxBus {
                                static_cast<double>(sendInterleaved[frame * 2 + 1]));
       double wet[2] = {0.0, 0.0};
       for (int b = 0; b < 2; ++b) {
+        // ONLY THE SELECTED BUS IS PULLED (CC92) - the other one is silent for this song.
+        if (b != activeBus_) continue;
         Bus& bus = buses_[b];
         if (bus.length == 0) continue;
         for (int j = 0; j < 2; ++j) {
@@ -149,8 +162,13 @@ class ConkerAuxBus {
       // a curve here would colour every quiet voice (0.5 in, 0.46 out) to guard against an extreme that the line
       // saturation above already bounds. Passing the sum through untouched until it reaches full scale is both
       // cheaper and what the hardware does.
-      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + std::clamp(wet[0], -1.0, 1.0);
-      const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + std::clamp(wet[1], -1.0, 1.0);
+      // THE RETURN IS MIXED AT 0x5a82 = 0.707 (`aMix(ptr++, 0, 0x5a82, output, 0x4e0)` in n_reverb.c), which I had
+      // omitted - the wet was being added at unity on top of Q14 section gains, i.e. about 2.5x too hot, which is
+      // what clipped every song and sounded like a feedback loop.
+      const double returnGain = kReturnGain * masterSendGain_;
+      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + std::clamp(wet[0] * returnGain, -1.0, 1.0);
+      const double right =
+          static_cast<double>(stereoInterleaved[frame * 2 + 1]) + std::clamp(wet[1] * returnGain, -1.0, 1.0);
       stereoInterleaved[frame * 2] = static_cast<float>(std::clamp(left, -4.0, 4.0));
       stereoInterleaved[frame * 2 + 1] = static_cast<float>(std::clamp(right, -4.0, 4.0));
     }
@@ -198,6 +216,10 @@ class ConkerAuxBus {
   Bus buses_[2];
   // THE UCODE'S 16-BIT LINE RANGE, normalized: the feedback path saturates there, which is what bounds a unit pole.
   static constexpr double kLineLimit = 1.0;
+  // Mix(ptr++, 0, 0x5a82, output, 0x4e0): the source mixes the bus's return into the main output at 0x5a82/0x8000.
+  static constexpr double kReturnGain = 0.7071067811865476;
+  double masterSendGain_ = 1.0;
+  int activeBus_ = 0;
   double sampleRate_ = 48000.0;
   std::size_t sections_ = 0;
   std::size_t unmodelledChorus_ = 0;

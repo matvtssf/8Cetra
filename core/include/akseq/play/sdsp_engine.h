@@ -109,6 +109,12 @@ struct SdspEngineConfig {
   // whose AUX bus sends every voice; on for the GameCube/Wii engine, where the source states per-track sends
   // (shop04 sends on three of its twelve tracks; kakariko states none and keeps the uniform send).
   bool weightedAuxSend = false;
+  // THE AUX SEND IS A CROSSFADE (2026-11-28): the N64 AL's `fxmix` is a wet/dry SPLIT - `n_alSynSetFXMix` sets
+  // "the wet fraction", so a channel at full send is FULLY WET and its dry is attenuated. Every other family's aux
+  // send is additive (an effect depth), which is why this is a flag and not the default: turning it on for a song
+  // whose send is additive would silence its dry mix.
+  // whose send is additive would silence its dry mix.
+  bool auxSendCrossfade = false;
   // Used only with weightedAuxSend: voices whose source send is zero use this stand-in (0 = dry).
   double auxStandInSend = 0.0;
   // PMON (S-DSP register $2D): bit v (1..7) modulates voice v's pitch by voice v-1's output, using the hardware's

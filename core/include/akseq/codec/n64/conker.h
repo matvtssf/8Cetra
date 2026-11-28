@@ -411,6 +411,9 @@ struct ConkerFxBus {
 
 struct ConkerFxParameters {
   ConkerFxBus bus[2];
+  // WHICH BUS THE SONG'S CHANNELS SELECT (CC92, filled from the import): the source pulls a bus only for the
+  // voices that name it, so a song on bus 0 must not hear bus 1's single-tap echo. 0 when never selected.
+  int activeBus = 0;
   std::string note;  // where they were found
 };
 

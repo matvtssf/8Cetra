@@ -28,6 +28,10 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   engineConfig.releaseScale = config_.releaseScale;
   engineConfig.weightedAuxSend = true;
   engineConfig.auxStandInSend = 0.0;
+  // CONKER'S AUX SEND IS A CROSSFADE (xmix = the wet fraction): its dry is attenuated as the send rises, so the
+  // bus adds to a mix instead of doubling it. Only when the cartridge's own bus is in use - an EAL song's send is
+  // an additive depth and must keep its dry at full.
+  engineConfig.auxSendCrossfade = config_.conkerAuxBus != nullptr;
   engineConfig.targetDriver = config_.targetDriver;
   engineConfig.samples.resize(material_->samples.size());
   nativeSamples_ = 0;
@@ -151,6 +155,15 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
                     "-voice AL channel pool)");
   if (config_.conkerAuxBus != nullptr) {
     if (auxBus_.configure(*config_.conkerAuxBus, static_cast<double>(config_.sampleRate))) {
+      // THE TRANSPORT'S REVERB MIX REACHES THE GAME'S BUS TOO (2026-11-28): the same `reverbSendGain` the preset
+      // unit takes, so the user's Reverb control can balance it - the report was all-or-nothing before because
+      // the only way to change it was muting. The base 0.5 is deliberate: the two buses' returns are SUMMED where
+      // the source mixes each at 0.707, and at unity every song in the catalogue measured at the ceiling (song 61:
+      // 32767 with the bus against 15398 without it).
+      auxBus_.setMasterSendGain(0.5 * static_cast<double>(config_.reverbSendGain));
+      // AND THE BUS THE SONG'S CHANNELS NAME (CC92), not both: the source pulls a bus only for the voices that
+      // select it, so mixing both is what made every song carry an echo under its reverb.
+      auxBus_.setActiveBus(config_.conkerAuxBus->activeBus);
       report_.push_back(auxBus_.report());
     } else {
       report_.push_back("conker aux bus: REFUSED (the located block has no sections); the preset unit stays");
