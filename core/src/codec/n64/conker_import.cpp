@@ -515,25 +515,45 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               ++fx.surroundSites;
               ++out.fx.surroundSites;
               break;
-            case kCcFilterEnable:
-              // CC33's VALUE IS THE RESONANCE AMOUNT (the engine derives the 2-pole Q from amount/10,
-              // `n_drvrNew.c`'s n_alFxInitlpfilter): 0 switches the filter off, anything else both enables it
-              // and sets its resonance.
+            case kCcFilterEnable: {
+              // CC33's VALUE IS THE RESONANCE AMOUNT (the decompiled `n_drvrNew.c`'s n_alFxInitlpfilter_mono
+              // derives Q = max(amount,10)/10 and the coefficient trim from it): 0 switches the filter off,
+              // anything else both enables it and sets its resonance.
+              const int previousResonance = fx.filterResonance;
               fx.filterResonance = clampInt(event.data2, 0, 127);
               fx.filterEnabled = fx.filterResonance != 0;
               ++out.fx.filterEnableSites;
               ++fx.filterSites;
+              // THE EFFECT RACK'S RESONANCE TAB (2026-11-28): the model carries the command as a `0xE2` control
+              // event - the vocabulary the tracker filter introduced - so the lane, its editing and its undo are
+              // the same machinery IT uses. One point per CHANGE, not per repeat, so the lane stays readable on a
+              // song that sweeps it hundreds of times.
+              if (fx.filterResonance != previousResonance) {
+                pushControl(akseq::codec::akao::kFilterResonanceOpcode, Category::Control, "FilterResonance",
+                            {fx.filterResonance});
+              if (filterMoveOpen) filterMoveOpen->cc33 = fx.filterResonance;
+              }
+              break;
+            }
               // THE AUDIO'S TIMELINE, not just the final state: `Rock Solid` sweeps the filter through the song,
               // so the moves are recorded at their own tick and the renderer replays them.
               if (filterMoveOpen) filterMoveOpen->cc33 = fx.filterResonance;
               break;
-            case kCcFilterPitch:
+            case kCcFilterPitch: {
+              const int previousCutoff = fx.filterCutoff;
               fx.filterCutoff = clampInt(event.data2, 0, 127);
               ++out.fx.filterCutoffSites;
               out.fx.cutoffMin = std::min(out.fx.cutoffMin, fx.filterCutoff);
               out.fx.cutoffMax = std::max(out.fx.cutoffMax, fx.filterCutoff);
               if (filterMoveOpen) filterMoveOpen->cc34 = fx.filterCutoff;
+              // THE EFFECT RACK'S CUTOFF TAB: a `0xE1` control event per change. Conker's operand is the engine's
+              // own KEY-TRACKED offset (CC34 64 = the sounding note), which is what the lane shows and edits.
+              if (fx.filterCutoff != previousCutoff) {
+                pushControl(akseq::codec::akao::kFilterCutoffOpcode, Category::Control, "FilterCutoff",
+                            {fx.filterCutoff});
+              }
               break;
+            }
             case kCcFilter11:
               fx.filterSmoothing = clampInt(event.data2, 0, 63);
               ++out.fx.filterSmoothingSites;

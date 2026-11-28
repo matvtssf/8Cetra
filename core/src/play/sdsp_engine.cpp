@@ -1237,15 +1237,11 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if (slot < 32 && (config_.noiseMask & (1u << slot)) != 0u) {
         value = static_cast<float>(noise_.level() / 16384.0);
       }
-      // THE CUTOFF FOLLOWS THE NOTE'S PITCH MODULATION (2026-11-28): the engine's law ends in `* pitchBend *
-      // vibrato`, so the corner moves with a bend. `baseStep32k` is the unmodulated step, so the ratio is the
-      // source's own bend/vibrato/pmod factor whatever the note started at. Updated every 16 frames: a biquad
-      // recompute per frame per voice is not affordable, and 16 frames is 0.36 ms.
-      if (voice.filter.enabled() && voice.filterBaseHz > 0.0 && voice.baseStep32k > 0.0 &&
-          (renderedFrames_ & 15u) == 0u) {
-        const double unmodulated = voice.baseStep32k * (32000.0 / config_.sampleRate);
-        if (unmodulated > 0.0) voice.filter.setCutoffHz(voice.filterBaseHz * (step / unmodulated));
-      }
+      // THE CUTOFF IS NOT RE-DERIVED PER SAMPLE, because the driver does not: `__n_cspRefreshFilter` recomputes
+      // `filterPitch` only when a CC33/CC34/CC35 or bend arrives (the decomp's `n_cspctrl.c`), and the RSP holds
+      // that coefficient table until the next one. A per-frame multiply here was MY invention and it also fought
+      // the reference: `step / baseStep32k` is not a pure bend factor, so it drifted the corner and made the
+      // filter nearly inaudible (measured -1.8 dB where the event-driven law gives -11 dB).
       // THE VOICE'S RESONANT LOW-PASS (2026-11-28): applied to the voice's own signal, BEFORE the envelope and
       // pan - where a source's per-voice filter sits (Conker's AL filter runs on the voice's mixer input). A
       // bypassed filter returns its input unchanged, so a family that drives none stays bit-identical.

@@ -1201,6 +1201,12 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           akseq::hub::PsxProjectionResult proj =
               akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
           if (proj.score.tracks.empty()) return false;
+          // THE DOCUMENT NOW CARRIES THE FILTER ITSELF (0xE1/0xE2 events), so the projection produces a hub lane.
+          // The DRY pass must have none, or 'unfiltered' would mean 'filtered by the song's own lane' and the
+          // comparison would measure the wrong difference.
+          if (!withFilter) {
+            for (auto& hubTrack : proj.score.tracks) hubTrack.filters.clear();
+          }
           play::HubSchedule plan = play::scheduleFromHub(proj.score);
           play::N64RendererConfig config;
           config.sampleRate = 44100;
@@ -1282,6 +1288,9 @@ void runRealRomSection(const std::filesystem::path& romPath) {
               akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
           if (proj.score.tracks.empty()) return false;
           for (auto& hubTrack : proj.score.tracks) {
+            // CLEAR FIRST: the song's own 0xE1/0xE2 now project a lane, and this check is about the LANE reaching
+            // the audio, so the injected point must be the only filter on the plan.
+            hubTrack.filters.clear();
             akseq::hub::HubFilterPoint point;
             point.tick = 0;
             point.cutoffHz = 400.0;  // a fixed corner well below the music's treble
@@ -1321,6 +1330,57 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           }
           return true;
         };
+        // THE EFFECT RACK TABS (the user's ask): the model now carries the driver's CC34/CC33 as the tracker
+        // filter commands, so the rack's own lane extractor must report the Cutoff and Resonance lanes IN USE -
+        // which is exactly what makes EffectRackView create those two tabs. Read headlessly from the same
+        // function the shell calls in its rack refresh, over every track, and counted.
+        // (written without backslash escapes so the file stays readable)
+        {
+          std::size_t cutoffPoints = 0;
+          std::size_t resonancePoints = 0;
+          std::size_t tracksWithCutoff = 0;
+          std::size_t tracksWithResonance = 0;
+          for (std::size_t track = 0; track < model->sequence.tracks.size(); ++track) {
+            bool cutoffHere = false;
+            bool resonanceHere = false;
+            for (const akseq::edit::EffectRackEntry& row :
+                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(track), nullptr)) {
+              if (!row.inUse) continue;
+              if (row.kind == akseq::edit::EffectKind::Cutoff) {
+                cutoffHere = true;
+                cutoffPoints += akseq::edit::effectEventOffsets(model->sequence,
+                                                                static_cast<std::uint8_t>(track), row.kind)
+                                    .size();
+              }
+              if (row.kind == akseq::edit::EffectKind::Resonance) {
+                resonanceHere = true;
+                resonancePoints += akseq::edit::effectEventOffsets(model->sequence,
+                                                                   static_cast<std::uint8_t>(track), row.kind)
+                                       .size();
+              }
+            }
+            if (cutoffHere) ++tracksWithCutoff;
+            if (resonanceHere) ++tracksWithResonance;
+          }
+          std::printf("  effect tabs song 61: 1-based tracks with a CUTOFF tab:");
+          for (std::size_t t = 0; t < model->sequence.tracks.size(); ++t) {
+            for (const akseq::edit::EffectRackEntry& row :
+                 akseq::edit::effectRack(model->sequence, static_cast<std::uint8_t>(t), nullptr)) {
+              if (row.inUse && row.kind == akseq::edit::EffectKind::Cutoff) std::printf(" %zu", t + 1);
+            }
+          }
+          std::printf("\n");
+          std::printf("  effect tabs song 61: Cutoff %zu point(s) on %zu track(s), Resonance %zu point(s) on %zu track(s)\n",
+                      cutoffPoints, tracksWithCutoff, resonancePoints, tracksWithResonance);
+          check(cutoffPoints > 100 && tracksWithCutoff > 0,
+                "5e: the model carries a CUTOFF lane, so the Effect Rack creates that tab (" +
+                    std::to_string(cutoffPoints) + " point(s))");
+          // RESONANCE IS SET FAR LESS OFTEN THAN CUTOFF: the game sweeps the cutoff continuously but only sets the
+          // amount when it changes section, so 78 points over 16 tracks is the lane being real, not sparse.
+          check(resonancePoints > 10 && tracksWithResonance > 0,
+                "5e: the model carries a RESONANCE lane, so the Effect Rack creates that tab (" +
+                    std::to_string(resonancePoints) + " point(s))");
+        }
         std::vector<std::int16_t> dry;
         std::vector<std::int16_t> filtered;
         const bool dryOk = renderWith(false, &dry);

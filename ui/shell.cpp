@@ -25334,23 +25334,33 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // note itself) and CC33 is both the enable and the resonance amount (the engine's Q is amount/10), so the move
   // list carries the offset and a normalized resonance; one channel's move is repeated on every model track that
   // channel became (the import splits a channel across voices).
+  // BUILT FROM THE DOCUMENT, not from the import's private array: the automation now lives in the model as the
+  // tracker-filter commands (`0xE1` cutoff / `0xE2` resonance), which is exactly what the Effect Rack's Cutoff
+  // and Resonance tabs edit - so a change a user makes on either tab is what the engine plays, through the same
+  // undo. The import's own `filterTimeline` still feeds the Song Info card.
   {
     std::vector<akseq::play::N64RendererConfig::FilterMove> moves;
-    if (conkerFx_ != nullptr) {
-      for (const auto& move : conkerFx_->filterTimeline) {
-        for (std::size_t track = 0; track < conkerFx_->modelTrackChannel.size(); ++track) {
-          if (conkerFx_->modelTrackChannel[track] != move.channel) continue;
-          akseq::play::N64RendererConfig::FilterMove planned;
-          planned.tick = move.tick;
-          planned.track = static_cast<int>(track);
-          planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
-          // THE ENGINE'S OWN AMOUNT (CC33) travels raw: the decompiled driver (`n_alFxInitlpfilter_mono`)
-          // derives Q = max(amount, 10)/10 and the coefficient trim (26768 - amount*128)/16384 from it, so a
-          // normalized stand-in would lose both laws.
-          planned.amount = move.cc33;
-          planned.enabled = move.cc33 != 0;
-          moves.push_back(planned);
+    for (std::size_t track = 0; track < seq_.tracks.size(); ++track) {
+      int amount = 0;
+      bool enabled = false;
+      double cutoffSemitones = 0.0;
+      for (const akseq::codec::akao::Event& event : seq_.tracks[track].events) {
+        const bool isCutoff = event.opcode == akseq::codec::akao::kFilterCutoffOpcode;
+        const bool isResonance = event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
+        if (!isCutoff && !isResonance) continue;
+        if (isCutoff) cutoffSemitones = static_cast<double>(event.raw[0]) - 64.0;
+        if (isResonance) {
+          amount = event.raw[0];
+          enabled = amount != 0;
         }
+        if (!enabled) continue;
+        akseq::play::N64RendererConfig::FilterMove planned;
+        planned.tick = event.tick;
+        planned.track = static_cast<int>(track);
+        planned.cutoffSemitones = cutoffSemitones;
+        planned.amount = amount;
+        planned.enabled = true;
+        moves.push_back(planned);
       }
     }
     playback_.setN64FilterMoves(std::move(moves));
