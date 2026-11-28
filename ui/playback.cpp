@@ -112,7 +112,8 @@ synthesizeGcNativeMaterialFromAkaoBank(const akseq::play::AkaoBank& bank) {
     const std::shared_ptr<const akseq::codec::n64::N64NativeBank>& nativeBank, int directArticulation,
     unsigned sampleRate, int reverbSystem, int reverbPreset,
     const std::optional<akseq::play::N64ReverbParameters>& customParams, float reverbSendGain,
-    bool reverbBypassed, std::size_t frames, std::vector<std::int16_t>& outPcm) {
+    bool reverbBypassed, std::size_t frames, std::vector<std::int16_t>& outPcm,
+    const std::shared_ptr<const akseq::codec::n64::ConkerFxParameters>& conkerBus = nullptr) {
   if (nativeBank == nullptr || nativeBank->samples.empty()) return false;
   akseq::hub::PsxProjectionOptions projOpts;
   projOpts.sourceDriver = "n64";
@@ -151,6 +152,9 @@ synthesizeGcNativeMaterialFromAkaoBank(const akseq::play::AkaoBank& bank) {
   cfg.reverbPreset = reverbPreset;
   cfg.customReverbParameters = customParams;
   cfg.reverbSendGain = reverbSendGain;
+  // THE SAME UNIT THE SESSION RUNS (2026-11-28): a Conker sound effect is auditioned through the game's own aux
+  // bus, not this build's EAL preset, so the preview, the session and the audition cannot describe three rooms.
+  cfg.conkerAuxBus = conkerBus;
   akseq::play::N64Renderer renderer(cfg);
   std::string err;
   if (!renderer.configureFromPlan(plan, &err)) return false;
@@ -818,7 +822,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     usedN64 = renderN64AuditionPcm(
         toPlay, *bank, effectiveN64Bank, /*directArticulation=*/-1, audioRate_,
         n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_,
-        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm);
+        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm, conkerAuxBus_);
   }
   if (!usedN64) {
     akseq::play::Player auditioner(toPlay, options);
@@ -1050,7 +1054,7 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
     usedN64 = renderN64AuditionPcm(
         toPlay, *bank, effectiveN64Bank, sampleId, audioRate_,
         n64ReverbSystem_, n64ReverbPreset_, n64ReverbParams_,
-        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm);
+        static_cast<float>(reverbWet_) / 100.0f, auditionReverb <= 0, auditionFrames, pcm, conkerAuxBus_);
   }
   if (!usedN64) {
     akseq::play::Player auditioner(toPlay, options);
@@ -1200,14 +1204,14 @@ void Playback::stopAudition() {
     staleKeyOff = {};  // never block auditionMutex_ waiting for an old std::async future
     auto future = std::async(std::launch::async,
                              [released = std::move(released), options, pos, auditionFrames, useN64Worker,
-                              directArt, n64BankCopy, n64Sys, n64Pre, n64Par, n64Send]() {
+                              directArt, n64BankCopy, n64Sys, n64Pre, n64Par, n64Send, bus = conkerAuxBus_]() {
                                std::vector<std::int16_t> full(kMaxAuditionFrames * 2, 0);
                                bool renderedN64 = false;
                                if (useN64Worker && options.bank != nullptr) {
                                  renderedN64 = renderN64AuditionPcm(
                                      released, *options.bank, n64BankCopy, directArt,
                                      static_cast<unsigned>(options.sampleRate), n64Sys, n64Pre, n64Par,
-                                     n64Send, /*reverbBypassed=*/false, auditionFrames, full);
+                                     n64Send, /*reverbBypassed=*/false, auditionFrames, full, bus);
                                }
                                if (!renderedN64) {
                                  akseq::play::Player player(released, options);
