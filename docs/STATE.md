@@ -20,9 +20,11 @@ bit-7 "use this value" plus the three envelopes (pitch = cutoff mode), and the w
 `Z80-ZFF` 1:1 macro block and the IMPI envelopes/filter back. Round-trip measured: counts identical,
 `"Syn long Res"`'s 11-point filter envelope and its IFC/IFR survive. New **Cutoff** and **Resonance** effect
 tabs (lanes in the tracker's 0..127 units), and an Instruments-tab Volume/Pan/Pitch node editor with CUTOFF
-MODE and INITIAL FILTER. Open: the AUDIO half (a resonant low-pass in the engines) and Conker's CC33/CC34
-emission into the same commands are the other agent's task; docs/221 §9 is the shared contract. The lane draws
-the COMMANDED cutoff, not the cutoff-envelope-modulated value, and an edited instrument envelope changes the
+MODE and INITIAL FILTER. The AUDIO half landed concurrently in the other task's `98cf603f`/`d2e1915e`
+(`play::ResonantFilter`, `SdspEngine` per-voice filter events, the central `hub::HubFilterPoint` lane, and
+`projectPsxSequence` mapping these commands), so the model now feeds a filter that sounds; this round did not
+re-render an IT module through the software mixer to measure that end of the chain. Open: the lane draws the
+COMMANDED cutoff, not the cutoff-envelope-modulated value, and an edited instrument envelope changes the
 exported module rather than the already-baked per-tick automation until re-import.
 
 **2026-11-21 (A TWILIGHT PRINCESS SONG CONVERTED TO IMPULSE TRACKER - user: "all the instrument names are using

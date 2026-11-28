@@ -28,7 +28,7 @@ count below is that file unless another is named.
 | export: `Zxx` cells + the macro configuration that runs them + IMPI envelopes/filter | `it_write.cpp` | **done**, 6,314 Z cells written, values round-trip |
 | effect tabs: **Cutoff** and **Resonance** | `edit/effect_lanes.*`, `ui/effect_names.h`, locales | **done**, both appear on a track that carries commands |
 | Instruments tab: Volume/Pan/Pitch node editor, CUTOFF MODE, INITIAL FILTER | `ui/instrument_envelope_curve.*`, `ui/instrument_panel.*` | **done**, screenshots §7 |
-| audible filter for IT playback | `play/software_mixer_renderer` | **not this half** — the audio task (see §9) |
+| audible filter for IT playback | `play/software_mixer_renderer` | **landed by the audio task** (`98cf603f` + `d2e1915e`: `ResonantFilter`, `SdspEngine` per-voice events, the hub lane; `hub/it_projection.cpp` maps the IT commands in). Not re-measured by this round |
 
 ---
 
@@ -221,7 +221,7 @@ tabs, and they must sound. Division recorded in `docs/220` §6c:
 | part | owner |
 |---|---|
 | the model's `0xE1`/`0xE2` commands, IT's instrument filter, the lane kinds, the tabs | **this round, now landed** |
-| the AUDIO (a resonant low-pass in the engines) | the audio task (`play/resonant_filter.h`, `sdsp_engine`) |
+| the AUDIO (a resonant low-pass in the engines) | **landed concurrently** in `98cf603f` (`play/resonant_filter.h`, `SdspEngine` per-voice events) and `d2e1915e` (the central `hub::HubFilterPoint` lane, `projectPsxSequence` mapping these commands, `scheduleFromHub`) |
 | Conker CC33/CC34/CC35 → the same model commands | the other task, on top of these opcodes |
 
 So the contract is: **cutoff and resonance are 0..127 in the tracker's own units**, cutoff 127 = open and
@@ -252,9 +252,12 @@ then need no change when Conker's emission lands.
 
 ## 11. Limits and open items
 
-1. **The IT filter is not audible yet.** The software-mixer renderer has no low-pass and does not read
-   `0xE1`/`0xE2`. The audio task's `ResonantFilter` is the intended consumer; wiring it to the software
-   mixer is a separate edit and was not taken here (it is that task's file).
+1. **IT's audible filter is the other task's measurement, not this round's.** The audio landed
+   concurrently (`98cf603f`, `d2e1915e`): `play::ResonantFilter`, `SdspEngine`'s per-voice filter events,
+   the `hub::HubFilterPoint` lane and `projectPsxSequence`'s conversion of these `0xE1`/`0xE2` commands.
+   Their measured evidence is Conker's Rock Solid through the N64 renderer and the hub lane (17–18 dB of
+   treble removed); this round did not re-render an IT module through the software mixer to confirm the
+   whole chain, so that is named as unmeasured rather than claimed.
 2. **The cutoff envelope does not modulate the lane.** The lane draws the COMMANDED cutoff (the Zxx value),
    not `cutoff` after the instrument's filter-envelope modifier. Baking the envelope into per-tick cutoff
    would be a faithful second implementation of IT's filter law and belongs with the audio work.
