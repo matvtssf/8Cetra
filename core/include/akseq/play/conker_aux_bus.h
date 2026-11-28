@@ -169,10 +169,12 @@ class ConkerAuxBus {
       // THE RETURN IS MIXED AT 0x5a82 = 0.707 (`aMix(ptr++, 0, 0x5a82, output, 0x4e0)`): the source's own return
       // gain, so a fully wet channel comes back at the level the game mixes it at.
       const double returnGain = kReturnGain * masterSendGain_;
-      // THE ROUTE-0 DRY PASS-THROUGH: a route-0 bus mixes its own input back into its return at unity
-      // (`aMix(0xc000, input) + aMix(0x4000, input)`), completing the AL crossfade: the engine attenuates the sent
-      // voice's dry by (1 - send) and the bus returns its `send` at unity.
-      const double dry = route_ == 0 ? in : 0.0;
+      // THE RETURN IS WET ONLY (2026-11-28, the user's "reverb sounds like it has too much dry mixed into its
+      // channel"). The AL crossfade - dry x (1 - send), send x fxmix, wet added back - is the ENGINE's
+      // (`SdspEngine::renderWithSend`'s `auxSendCrossfade`), so a bus that also re-added its input at unity put the
+      // sent voices' DRY into the wet channel a second time. The source's route-0 `aMix(0xc000/0x4000, input)` is
+      // the surround output-mode path, not this one; `route()` stays readable for the report.
+      const double dry = 0.0;
       const double wet = std::clamp(sum / 32768.0 * returnGain + dry, -1.0, 1.0);
       const double left = static_cast<double>(stereoInterleaved[frame * 2]) + wet;
       const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + wet;

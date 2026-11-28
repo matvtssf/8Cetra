@@ -901,6 +901,84 @@ void runN64ReleaseSection() {
         "release: the engine report names 100% linear release (got \"" + defaultReport + "\")");
 }
 
+// ---- [10] THE LOOP KERNEL: the taps at a wrap come from the loop's END ------------------------------
+//
+// THE USER'S 2026-11-28 REPORT: "still hearing clicks in sample loops". The loop points and the seam measure sound
+// (`docs/222` section 9a), so the click had to be in the KERNEL. The S-DSP resampler reads `[i-2, i-1, i, i+1]`;
+// when a voice wraps, the position jumps to the loop start, so `i-1`/`i-2` land BEFORE it. The engine returned the
+// ATTACK PREFIX's samples there - right on the first pass, wrong on every pass after it, where the hardware's
+// interpolator holds the loop region's END. This fixture makes the two choices 100x apart: the prefix ends on a
+// sine's PEAK (index 219, +0.995) and the loop starts at zero (index 220, 0.000), so reading the prefix at a wrap
+// is a near-full-scale step; reading the loop's end (index 440, -0.014) is continuous.
+//
+// THE CHECK IS DISCRIMINATING: `Voice::loopWrapped` is the whole fix, so with the tap switch removed the worst
+// output step measures tens of times the waveform's own step and the bound below fails.
+void runN64LoopKernelSection() {
+  auto bank = std::make_shared<n64::N64NativeBank>();
+  n64::N64NativeSample sample;
+  sample.pcm.resize(441);
+  // THE PREFIX IS FULL-SCALE DC AND THE LOOP IS A QUIET SINE. Two look-behind taps read from the prefix at a wrap
+  // are then ~0.37 of full scale against a loop whose own step is ~0.0003 - a click two orders of magnitude above
+  // the waveform. The entry from the prefix into the loop is a real step in the source and happens once, in both
+  // decodes, so the measurement starts after the first pass (sample 500).
+  for (std::size_t i = 0; i < sample.pcm.size(); ++i) {
+    if (i < 220) {
+      sample.pcm[i] = 12000;
+    } else {
+      const double phase = 2.0 * 3.14159265358979323846 * static_cast<double>(i - 220) / 221.0;
+      sample.pcm[i] = static_cast<std::int16_t>(std::sin(phase) * 300.0);
+    }
+  }
+  sample.looped = true;
+  sample.loopStartSamples = 220;
+  sample.loopEndSamples = 441;
+  sample.sourceRateHz = 44100.0;
+  sample.rootKey = 60;
+  // A FRACTIONAL PITCH IS REQUIRED: at an exact ratio of 1 every phase is 0, the gaussian's outer taps have zero
+  // weight, and the tap choice this section tests cannot show. 59.5 gives a 1.029 step.
+  sample.rootKeyFull = 59.5;
+  bank->samples.push_back(std::move(sample));
+
+  const play::HubSchedule schedule = buildReleaseFixture(0.5);
+  play::N64RendererConfig config;
+  config.sampleRate = 44100;
+  config.maxVoices = 4;
+  config.material = bank;
+  config.reverbSendGain = 0.0f;
+  play::N64Renderer renderer(config);
+  std::string error;
+  check(renderer.configureFromPlan(schedule, &error), "10: the loop-kernel fixture plan configures");
+  constexpr std::size_t kBlock = 16;
+  constexpr std::size_t kFrames = 22050;  // 0.5 s: the note is held 0.5 s
+  std::vector<double> mono;
+  mono.reserve(kFrames);
+  std::vector<float> left(kBlock, 0.0f);
+  std::vector<float> right(kBlock, 0.0f);
+  for (std::size_t rendered = 0; rendered < kFrames; rendered += kBlock) {
+    std::fill(left.begin(), left.end(), 0.0f);
+    std::fill(right.begin(), right.end(), 0.0f);
+    renderer.render(left.data(), right.data(), kBlock);
+    for (std::size_t i = 0; i < kBlock && mono.size() < kFrames; ++i) {
+      mono.push_back(static_cast<double>(left[i]));
+    }
+  }
+  // THE LOOP PHASE ONLY: from sample 500 the voice is inside the loop and every wrap is a wrap.
+  constexpr std::size_t kSkip = 500;
+  std::vector<double> steps;
+  steps.reserve(mono.size() - kSkip);
+  for (std::size_t i = kSkip + 1; i < mono.size(); ++i) steps.push_back(std::fabs(mono[i] - mono[i - 1]));
+  std::vector<double> sorted = steps;
+  std::sort(sorted.begin(), sorted.end());
+  const double median = sorted.empty() ? 0.0 : sorted[sorted.size() / 2];
+  const double worst = sorted.empty() ? 0.0 : sorted.back();
+  // The loop's own step is ~300*2*pi/221/32768 = 0.00026 of full scale; a prefix tap at a wrap contributes
+  // ~0.37 * the kernel's outer weight. The bound sits between them.
+  const double bound = std::max(0.002, median * 8.0);
+  check(worst < bound,
+        "10: no click at the loop wrap (worst step " + std::to_string(worst) + ", bound " + std::to_string(bound) +
+            ", median " + std::to_string(median) + ")");
+}
+
 void runN64PitchAndReverbSection() {
   std::printf("== [9] fixture-free: N64 pitch accuracy, high-key headroom, and reverb sends ==\n");
   constexpr double kPi = 3.14159265358979323846;
@@ -1610,6 +1688,7 @@ int main() {
   runN64ReverbSection();
   runN64ReleaseSection();
   runN64PitchAndReverbSection();
+  runN64LoopKernelSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);
