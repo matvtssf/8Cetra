@@ -7422,6 +7422,52 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
 // so a Conker session must show the game's own 1,762-record catalogue rather than the MML families' lists. This
 // exposes the count the tab is built from, so a gate can assert the shipped session rather than the enumeration
 // in isolation (which `n64_conker` already pins).
+// THE FILTER AUTOMATION FROM A DOCUMENT (2026-11-28). One builder, called by the session load AND by the song-list
+// preview: the model carries the tracker-filter commands (`0xE1` cutoff / `0xE2` resonance), so walking them is the
+// same work in either path - and having one implementation is what stops the two auditions from drifting.
+std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilterMovesFor(
+    const akseq::codec::akao::Sequence& sequence) const {
+  std::vector<akseq::play::N64RendererConfig::FilterMove> moves;
+  for (std::size_t track = 0; track < sequence.tracks.size(); ++track) {
+    int amount = 0;
+    bool enabled = false;
+    double cutoffSemitones = 0.0;
+    for (const akseq::codec::akao::Event& event : sequence.tracks[track].events) {
+      const bool isCutoff = event.opcode == akseq::codec::akao::kFilterCutoffOpcode;
+      const bool isResonance = event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
+      if (!isCutoff && !isResonance) continue;
+      if (isCutoff) cutoffSemitones = static_cast<double>(event.raw[0]) - 64.0;
+      if (isResonance) {
+        amount = event.raw[0];
+        enabled = amount != 0;
+      }
+      if (!enabled) continue;
+      akseq::play::N64RendererConfig::FilterMove planned;
+      planned.tick = event.tick;
+      planned.track = static_cast<int>(track);
+      planned.cutoffSemitones = cutoffSemitones;
+      planned.amount = amount;
+      planned.enabled = true;
+      moves.push_back(planned);
+    }
+  }
+  return moves;
+}
+
+// THE CARTRIDGE'S OWN AUX-BUS PARAMETERS, located once and cached (`conkerFxParams_`): the session load already
+// caches them, and the preview asks the same question, so the lookup is shared rather than repeated per click.
+std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> MainWindow::conkerAuxBusParameters() {
+  if (!conkerFxParams_.has_value() && !n64SourcePath_.empty()) {
+    std::vector<std::uint8_t> romBytes;
+    if (akseq::play::readFileBytes(n64SourcePath_, romBytes) && !romBytes.empty()) {
+      auto located = akseq::codec::n64::locateConkerFxParameters(romBytes);
+      if (located.ok()) conkerFxParams_ = std::move(*located);
+    }
+  }
+  if (!conkerFxParams_.has_value()) return nullptr;
+  return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
+}
+
 int MainWindow::n64SfxRowCountForCheck() const noexcept {
   return static_cast<int>(n64SfxCatalogue_.rows.size());
 }
@@ -17775,11 +17821,20 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
                             " native sample(s), AL aux bus)";
   return startPreviewPlanRenderer(
       imported.sequence, bank, imported.sourceDriverId, label,
-      [&imported, sampleRate, system](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
+      [this, &imported, sampleRate, system](std::string*) -> std::unique_ptr<akseq::play::Renderer> {
         akseq::play::N64RendererConfig config;
         config.sampleRate = sampleRate;
         config.material = imported.n64NativeBank;
         config.reverbSystem = system;
+        // THE PREVIEW AUDITIONS THE SAME EFFECTS THE SESSION PLAYS (2026-11-28, the rule the comment above the
+        // aux-bus selection states for the room): a Conker song drives a per-voice low-pass and runs the game's own
+        // two buses, and the preview used to have neither - clicking the row played a different, drier instrument
+        // than opening it. The moves come from the imported document (which the driver already filled) and the bus
+        // parameters from the cartridge, cached when it was opened.
+        if (n64AbiName_ == "conker") {
+          config.filterMoves = conkerFilterMovesFor(imported.sequence);
+          config.conkerAuxBus = conkerAuxBusParameters();
+        }
         // THE SOURCE'S POOL, THE SESSION'S OWN NUMBER (2026-11-15 parity; docs/200 §200.9): the loaded song's
         // engine sizes the pool from the import (`imported.n64NotePoolSize` — OoT/MM say 24), and the preview's
         // default 16 stole voices the session did not, so the audition sounded thinner than the sequencer.
@@ -25345,34 +25400,9 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // BUILT FROM THE DOCUMENT, not from the import's private array: the automation now lives in the model as the
   // tracker-filter commands (`0xE1` cutoff / `0xE2` resonance), which is exactly what the Effect Rack's Cutoff
   // and Resonance tabs edit - so a change a user makes on either tab is what the engine plays, through the same
-  // undo. The import's own `filterTimeline` still feeds the Song Info card.
-  {
-    std::vector<akseq::play::N64RendererConfig::FilterMove> moves;
-    for (std::size_t track = 0; track < seq_.tracks.size(); ++track) {
-      int amount = 0;
-      bool enabled = false;
-      double cutoffSemitones = 0.0;
-      for (const akseq::codec::akao::Event& event : seq_.tracks[track].events) {
-        const bool isCutoff = event.opcode == akseq::codec::akao::kFilterCutoffOpcode;
-        const bool isResonance = event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
-        if (!isCutoff && !isResonance) continue;
-        if (isCutoff) cutoffSemitones = static_cast<double>(event.raw[0]) - 64.0;
-        if (isResonance) {
-          amount = event.raw[0];
-          enabled = amount != 0;
-        }
-        if (!enabled) continue;
-        akseq::play::N64RendererConfig::FilterMove planned;
-        planned.tick = event.tick;
-        planned.track = static_cast<int>(track);
-        planned.cutoffSemitones = cutoffSemitones;
-        planned.amount = amount;
-        planned.enabled = true;
-        moves.push_back(planned);
-      }
-    }
-    playback_.setN64FilterMoves(std::move(moves));
-  }
+  // undo. The import's own `filterTimeline` still feeds the Song Info card. THE BUILDER IS SHARED with the
+  // song-list preview (`conkerFilterMovesFor`), because the preview must audition what the session plays.
+  playback_.setN64FilterMoves(conkerFilterMovesFor(seq_));
   conkerFxParams_.reset();
   if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
     std::vector<std::uint8_t> romBytes;
