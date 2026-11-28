@@ -205,6 +205,7 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/mml_abi.h"
+#include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_bank.h"
 #include "akseq/codec/n64/n64_set.h"
@@ -213,6 +214,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -403,6 +405,11 @@ struct N64Import {
   // cut off instead of using virtual channels". This carries the source's number so the renderer can be sized by it;
   // 16 stays for a source whose spec is not cited here (SM64).
   int notePoolSize = 16;
+  // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
+  // tab's Conker page shows, and the site counts the report prints. Null for every other family (the EAL
+  // imports carry their effect state INSIDE the model as AKAO events). Shared because the shell hands it on
+  // while the imported value is moved through the adoption funnel.
+  std::shared_ptr<const ConkerFxUsage> conkerFx;
 };
 
 // THE SEQUENCE-ONLY IMPORT (docs/168 N1's acceptance path).

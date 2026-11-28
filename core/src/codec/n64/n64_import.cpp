@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <span>
 #include <string>
@@ -2769,7 +2770,9 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
       return refused;
     }
     N64Import out;
+    auto conkerFx = std::make_shared<const ConkerFxUsage>(std::move(conker->fx));
     fillN64ImportFromConker(out, std::move(*conker));
+    out.conkerFx = std::move(conkerFx);
     Result<N64Import> conkerResult;
     conkerResult.value = std::move(out);
     return conkerResult;

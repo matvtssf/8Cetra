@@ -50,7 +50,6 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/n64_bank.h"
-#include "akseq/codec/n64/n64_import.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 
@@ -60,6 +59,10 @@
 #include <vector>
 
 namespace akseq::codec::n64 {
+
+// `n64_import.h` includes THIS header (it carries `ConkerFxUsage` as a member), so the conversion at the end is
+// declared against a forward declaration rather than including it back.
+struct N64Import;
 
 using base::Code;
 using base::Error;
@@ -151,6 +154,9 @@ struct ConkerImportStats {
   int velocityZeroNotes = 0;   // a note-on with velocity 0 is a note-off in this dialect
   int unresolvedNotes = 0;     // no bank sound matched (instrument, key, velocity)
   int suppressedNotes = 0;     // a final key outside 0..127
+  int shortGates = 0;          // notes whose wanted gate is below the model ladder's 4-tick floor
+  int voicesCreated = 0;       // model tracks the voice split produced (one per simultaneous voice)
+  int clippedForTrackCap = 0;  // notes a voice had to shorten because the model ran out of tracks
   int loopStartTick = -1;      // the song loop, in model ticks (-1: none)
   int loopEndTick = -1;
   int loops = 0;               // tracks carrying the 0xC8/0xCA pair
@@ -192,6 +198,10 @@ struct ConkerImportOptions {
   // WHICH Sequence blob of the set image to import (`importConkerSequenceSet`): the S1 order, so 0 is the
   // first compact sequence. Out of range is a named refusal.
   int sequenceIndex = 0;
+  // THE MODEL'S TRACK CEILING for the voice split: the canonical model has `kMaxModelTracks` (64) tracks, and
+  // a channel whose notes overlap needs one track per simultaneous voice. A song that would need more has the
+  // overflowing voices' previous notes CLIPPED (counted, `clippedForTrackCap`) rather than dropped.
+  int maxTracks = codec::akao::kMaxModelTracks;
 };
 
 struct ConkerImport {
@@ -256,6 +266,12 @@ struct ConkerSoundImportOptions {
 [[nodiscard]] Result<ConkerImport> importConkerSound(const ConkerBank& bank,
                                                      std::span<const std::uint8_t> samples,
                                                      const ConkerSoundImportOptions& options);
+
+// THE EFFECTS TAB'S TEXT, from the same data the tab draws: the song's measured effect usage (per track, with
+// the site counts) and, when the caller has the ROM, the game's own aux-bus parameters. Deterministic English
+// lines, one per fact - the report convention every other module uses, so a headless check can pin what the tab
+// is supposed to show before any widget exists.
+[[nodiscard]] std::string conkerFxReport(const ConkerFxUsage& usage, const ConkerFxParameters* reverb);
 
 // CONVERT a Conker import into the family-wide `N64Import` every consumer reads (the `n64` driver, the hub
 // adoption funnel, the Sound Effects tab). One implementation, used by BOTH the set-image route and the SFX

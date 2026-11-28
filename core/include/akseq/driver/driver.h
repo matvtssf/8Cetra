@@ -24,6 +24,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_bank.h"
 #include "akseq/play/gc_material.h"
 #include "akseq/collection/song_catalog.h"
@@ -121,6 +122,10 @@ struct ImportedSong {
   // renderer's 16. `Playback::load` sizes the N64 renderer from it instead of from the renderer's own default,
   // because a 16-voice engine steals the notes the game would have released into a free one (measured: 16 of 20).
   int n64NotePoolSize = 16;
+  // CONKER'S EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state the Effects
+  // tab's Conker page shows (`conkerFxReport` renders the same data as text). Null for every other family,
+  // whose effect state rides INSIDE the model as AKAO events.
+  std::shared_ptr<const codec::n64::ConkerFxUsage> conkerFx;
   // THE GAMECUBE DSP RENDERER'S OWN MATERIAL (2026-11-14): the import's GC ADPCM4 frames decoded to PCM, one
   // entry per hub sample identity. The GC engine sounds these directly (no PSX bake), exactly as the N64 renderer
   // sounds its VADPCM-decoded PCM above. nullptr for every other family and for a GC import whose decode failed

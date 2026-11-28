@@ -2,11 +2,14 @@
 // See `conker_import.h` for the mapping and the laws it translates.
 
 #include "akseq/codec/n64/conker_import.h"
+#include "akseq/codec/n64/n64_import.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -297,7 +300,25 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   out.hasBank = bankBuilt;
   out.stats.bankBuilt = bankBuilt;
 
-  // ---- 3. PASS TWO: the canonical tracks --------------------------------------------------------------
+  // ---- 3. PASS TWO: the canonical tracks, with OVERLAPPING NOTES SPLIT INTO VOICES --------------------
+  //
+  // THE USER'S MEASURED COMPLAINT (2026-11-28, on Rock Solid): "some notes seem to be going quiet when they
+  // shouldn't, or notes that should overlap are not (some notes in rock solid sound like they play at the
+  // same time) ... we need the notes to play at the same time". The source engine is NOT monophonic per
+  // channel: every note-on allocates a voice, and note-off matches (key, channel) among voices that are not
+  // already releasing (n_seqplayer.c), so two notes of one channel really do sound together. The canonical
+  // model is monophonic PER TRACK, so a channel whose notes overlap must become SEVERAL model tracks - one
+  // per voice - exactly as the EAL imports flatten layers (n64_import.h's LayerPolicy).
+  //
+  // THE SPLIT IS GREEDY, EXACT AND MIDI-SAFE. A note goes on the first voice of its channel whose previous
+  // note has finished by this note's tick, so a chord's second note opens a second voice. Nothing is moved or
+  // shortened, and every voice is monophonic BY CONSTRUCTION - which is also what keeps a MIDI export of the
+  // song correct for players that end an overlapped note early (they never overlap inside one track). Only a
+  // song that needs more simultaneous voices than the model has tracks has notes clipped, and that is counted
+  // and named (`clippedForTrackCap`) rather than dropped.
+  //
+  // CHANNEL CONTROL EVENTS GO TO EVERY VOICE of their channel: volume, pan, bend, reverb send and the program
+  // are CHANNEL state in the source, so every voice of that channel must carry them or the voices drift apart.
   Sequence& model = out.sequence;
   model.ppqn = codec::akao::kPpqn;
   model.driver = SourceDriver::Akao;
@@ -324,28 +345,62 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     if (loopStartTick >= 0) break;
   }
 
+  // One note to place: its model tick, its audible end (the gate), and what it plays.
+  //
+  // THE LADDER FLOOR IS PART OF THE SPAN. The model's shortest note byte is 4 ticks
+  // (`akao::deltaTimeTable()` = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4}), so a source gate shorter than
+  // 4 model ticks (common: a 16-tick gate at division 384 is 2 model ticks) CANNOT be shortened to fit - the
+  // note sounds 4 ticks whatever the source said. The split therefore assigns voices by the length the note
+  // will ACTUALLY sound (`plan.noteTicks + its ties`), not by the wanted gate, or a fast run would put two
+  // overlapping notes on one track. The overshoot is counted (`shortGates`) and named.
+  struct VoiceNote {
+    int tick = 0;
+    int endTick = 0;
+    int order = 0;       // the source event index, so same-tick ordering survives
+    int key = 0;
+    int velocity = 0;
+    int useIndex = -1;
+    int gateTicks = 1;   // the wanted gate, in model ticks
+    int sounding = 1;    // what the model will actually sound (>= the ladder floor)
+    bool shortGate = false;
+    std::vector<int> tieIndexes;
+    int noteIndex = 0;   // the ladder index of the note byte
+    int noteTicks = 1;
+  };
+  // One channel control event, already built, with its place in the source order.
+  struct PlannedControl {
+    int tick = 0;
+    int order = 0;
+    Event event;
+  };
+  const int maxTracks = std::max(1, options.maxTracks);
+  int clippedForTrackCap = 0;
+  int voicesCreated = 0;
+
   for (const ConkerTrack& source : sequence.tracks) {
     if (source.events.empty()) continue;
-    Track track;
-    track.offset = source.startOffset;
+    std::vector<PlannedControl> controls;
+    std::vector<VoiceNote> notes;
     TrackState state;
-    int noteOrdinal = 0;
-    std::uint32_t nextNoteOffset = 0;
-    std::vector<std::pair<std::uint32_t, int>> velocityByNoteOffset;
-    bool anyNote = false;
+    int sourceOrder = 0;
+    int gateEndOfLastNote = -1;
+    (void)gateEndOfLastNote;
     for (const ConkerEvent& event : source.events) {
       const int tick = toTicks(event.tick);
+      ++sourceOrder;
       switch (event.kind) {
         case ConkerEventKind::Tempo: {
           const long long period = std::llround(
               (60000000.0 / static_cast<double>(std::max(1, event.tempoMicrosPerQuarter))) *
               kFf7TempoDivisor);
-          Event tempo = makeControl(tick, 0xE8, Category::Tempo, "Tempo",
-                                    {static_cast<int>(period & 0xFF),
-                                     static_cast<int>((period >> 8) & 0xFF)});
-          track.events.push_back(tempo);
+          PlannedControl planned;
+          planned.tick = tick;
+          planned.order = sourceOrder;
+          planned.event = makeControl(tick, 0xE8, Category::Tempo, "Tempo",
+                                      {static_cast<int>(period & 0xFF),
+                                       static_cast<int>((period >> 8) & 0xFF)});
+          controls.push_back(std::move(planned));
           ++out.stats.tempoEvents;
-
           break;
         }
         case ConkerEventKind::LoopStart:
@@ -363,15 +418,21 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
             // The engine copies the instrument's volume/pan into the channel at the load.
             if (record.volume != state.channelVolume) {
               state.channelVolume = clampInt(record.volume, 0, 127);
-              track.events.push_back(makeControl(tick, 0xA3, Category::Control, "Volume",
-                                                 {state.channelVolume}));
+              PlannedControl planned;
+              planned.tick = tick;
+              planned.order = sourceOrder;
+              planned.event = makeControl(tick, 0xA3, Category::Control, "Volume", {state.channelVolume});
+              controls.push_back(std::move(planned));
               ++out.stats.volumeEvents;
               ++fxTracks[static_cast<std::size_t>(source.index)].volumeSites;
             }
             if (record.pan != state.channelPan) {
               state.channelPan = clampInt(record.pan, 0, 127);
-              track.events.push_back(
-                  makeControl(tick, 0xAA, Category::Control, "Pan", {state.channelPan}));
+              PlannedControl planned;
+              planned.tick = tick;
+              planned.order = sourceOrder;
+              planned.event = makeControl(tick, 0xAA, Category::Control, "Pan", {state.channelPan});
+              controls.push_back(std::move(planned));
               ++out.stats.panEvents;
               ++fxTracks[static_cast<std::size_t>(source.index)].panSites;
             }
@@ -380,18 +441,25 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
         }
         case ConkerEventKind::ControlChange: {
           ConkerFxTrack& fx = fxTracks[static_cast<std::size_t>(source.index)];
+          const auto pushControl = [&](std::uint8_t opcode, Category category, const char* mnemonic,
+                                       std::initializer_list<int> operands) {
+            PlannedControl planned;
+            planned.tick = tick;
+            planned.order = sourceOrder;
+            planned.event = makeControl(tick, opcode, category, mnemonic, operands);
+            controls.push_back(std::move(planned));
+          };
           switch (event.data1) {
             case kCcVolume:
               state.channelVolume = clampInt(event.data2, 0, 127);
-              track.events.push_back(
-                  makeControl(tick, 0xA3, Category::Control, "Volume", {state.channelVolume}));
+              pushControl(0xA3, Category::Control, "Volume", {state.channelVolume});
               ++out.stats.volumeEvents;
               ++fx.volumeSites;
               ++out.fx.volumeSites;
               break;
             case kCcPan:
               state.channelPan = clampInt(event.data2, 0, 127);
-              track.events.push_back(makeControl(tick, 0xAA, Category::Control, "Pan", {state.channelPan}));
+              pushControl(0xAA, Category::Control, "Pan", {state.channelPan});
               ++out.stats.panEvents;
               ++fx.panSites;
               ++out.fx.panSites;
@@ -402,14 +470,14 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
             case kCcFxMix: {
               const int send = clampInt(event.data2, 0, 127);
               if (!state.reverbOn && send > 0) {
-                track.events.push_back(makeControl(tick, 0xC2, Category::Control, "ReverbOn", {}));
+                pushControl(0xC2, Category::Control, "ReverbOn", {});
                 state.reverbOn = true;
                 ++out.stats.reverbSendEvents;
               }
               const int depth = static_cast<int>(std::lround(
                   static_cast<double>(send) / 127.0 * static_cast<double>(kPsxReverbDepthFullWet)));
-              track.events.push_back(
-                  makeControl(tick, 0xEA, Category::Control, "ReverbDepth", {depth & 0xFF, (depth >> 8) & 0xFF}));
+              pushControl(0xEA, Category::Control, "ReverbDepth",
+                          {depth & 0xFF, (depth >> 8) & 0xFF});
               ++out.stats.reverbSendEvents;
               ++fx.reverbSites;
               ++out.fx.reverbSites;
@@ -442,13 +510,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               fx.priority = clampInt(event.data2, 0, 255);
               ++out.fx.prioritySites;
               break;
-            case kCcFxBus:
-              ++out.fx.fxBusSites;
-              break;
+            case kCcFxBus: ++out.fx.fxBusSites; break;
             case kCcMp3Major:
-            case kCcMp3Trigger:
-              ++out.fx.mp3Sites;
-              break;
+            case kCcMp3Trigger: ++out.fx.mp3Sites; break;
             case kCcNotify: ++out.fx.notifySites; break;
             default:
               if (event.data1 >= 252) {
@@ -469,14 +533,20 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           const double residual = semitones - static_cast<double>(whole);
           const int rawTuning = clampInt(static_cast<int>(std::lround(residual * 128.0 / 12.0)), -128, 127);
           if (whole != state.bendWhole) {
-            track.events.push_back(
-                makeControl(tick, 0xC0, Category::Control, "Transpose", {whole & 0xFF}));
+            PlannedControl planned;
+            planned.tick = tick;
+            planned.order = sourceOrder;
+            planned.event = makeControl(tick, 0xC0, Category::Control, "Transpose", {whole & 0xFF});
+            controls.push_back(std::move(planned));
             state.bendWhole = whole;
             ++out.stats.bendCarryEvents;
           }
           if (rawTuning != state.bendRaw) {
-            track.events.push_back(
-                makeControl(tick, 0xD8, Category::Control, "Tuning", {rawTuning & 0xFF}));
+            PlannedControl planned;
+            planned.tick = tick;
+            planned.order = sourceOrder;
+            planned.event = makeControl(tick, 0xD8, Category::Control, "Tuning", {rawTuning & 0xFF});
+            controls.push_back(std::move(planned));
             state.bendRaw = rawTuning;
             ++out.stats.bendCarryEvents;
           }
@@ -493,8 +563,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           const auto found = useIndexByKey.find(key);
           const int useIndex = found == useIndexByKey.end() ? -1 : found->second;
           ConkerNoteSite site;
-          site.track = static_cast<int>(model.tracks.size());
-          site.noteOrdinal = noteOrdinal++;
+          site.track = source.index;
+          site.noteOrdinal = static_cast<int>(notes.size());
           site.useIndex = useIndex;
           out.noteSites.push_back(site);
           if (useIndex < 0 || out.uses[static_cast<std::size_t>(useIndex)].sound < 0) {
@@ -505,82 +575,201 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
             ++out.stats.suppressedNotes;
             break;
           }
-          if (options.bakeVelocity && event.data2 != state.lastExpression) {
-            const int expression = bakedExpression(event.data2);
-            if (expression != state.lastExpression) {
-              track.events.push_back(
-                  makeControl(tick, 0xA8, Category::Control, "Expression", {expression}));
-              state.lastExpression = expression;
-              ++out.stats.expressionEvents;
-            }
-          }
-          const int program = modelProgramFor(bankBuilt ? &bankBuild : nullptr, useIndex);
-          if (program >= 0 && program != state.lastProgram) {
-            track.events.push_back(
-                makeControl(tick, 0xA1, Category::Control, "ProgramChange", {program}));
-            state.lastProgram = program;
-            ++out.stats.programChanges;
-          }
-          const int gateTicks = std::max(1, toTicks(event.durationTicks));
-          const GatePlan plan = planGate(gateTicks);
-          const int pitchClass = ((key.key % 12) + 12) % 12;
-          Event note;
+          VoiceNote note;
           note.tick = tick;
-          note.opcode = static_cast<std::uint8_t>(pitchClass * 11 + clampInt(plan.noteIndex, 0, 10));
-          note.category = Category::Note;
-          note.mnemonic = "Note";
+          note.gateTicks = std::max(1, toTicks(event.durationTicks));
+          // The gate plan is computed HERE, once: the split must know the sounding length the model will
+          // really have, and the build below uses the same plan.
+          const GatePlan plan = planGate(note.gateTicks);
+          note.noteIndex = plan.noteIndex;
+          note.noteTicks = std::max(1, plan.noteTicks);
+          note.tieIndexes = plan.tieIndexes;
+          note.shortGate = plan.shortFall;
+          int sounding = note.noteTicks;
+          for (const int tieIndex : plan.tieIndexes) sounding += ladderValue(tieIndex);
+          note.sounding = std::max(1, sounding);
+          note.endTick = tick + note.sounding;
+          note.order = sourceOrder;
           note.key = key.key;
-          note.duration = std::max(plan.noteTicks, 1);
-          note.deltaTime = note.duration;
-          track.events.push_back(note);
-          note.offset = nextNoteOffset++;
-          if (!options.bakeVelocity) velocityByNoteOffset.emplace_back(note.offset, key.velocity);
+          note.velocity = key.velocity;
+          note.useIndex = useIndex;
+          if (note.shortGate) ++out.stats.shortGates;
+          notes.push_back(note);
           ++out.stats.notes;
-          anyNote = true;
-          int tieTick = note.tick + note.duration;
-          for (const int tieIndex : plan.tieIndexes) {
-            Event tie;
-            tie.tick = tieTick;
-            tie.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
-            tie.category = Category::Tie;
-            tie.mnemonic = "Tie";
-            tie.key = key.key;
-            tie.duration = ladderValue(tieIndex);
-            tie.deltaTime = tie.duration;
-            track.events.push_back(tie);
-            ++out.stats.ties;
-            tieTick += tie.duration;
-          }
           break;
         }
         default:
           break;
       }
     }
-    // An empty track is dropped unless the caller keeps it; a kept one still gets its End.
-    if (!anyNote && options.mergeEmptyTracks) continue;
-    const int endTick = std::max(toTicks(source.endTick), 0);
-    track.events.push_back(makeControl(endTick, 0xA0, Category::End, "End", {}));
-    track.endTick = endTick;
-    track.reachedEnd = true;
-    if (loopStartTick >= 0 && loopEndTick > loopStartTick && loopEndTick <= endTick + 1) {
-      track.events.push_back(makeControl(loopStartTick, 0xC8, Category::Loop, "LoopStart", {}));
-      track.events.push_back(makeControl(loopEndTick, 0xCA, Category::Loop, "LoopAgain", {}));
-      track.loops = true;
-      ++out.stats.loops;
+    if (notes.empty() && options.mergeEmptyTracks) continue;
+    // THE VOICE ASSIGNMENT (the split): first voice of this channel whose previous note has finished.
+    struct Voice {
+      int endTick = -1;
+      std::size_t lastNote = 0;
+      bool hasNote = false;
+      std::vector<std::size_t> notes;
+    };
+    std::vector<Voice> voices;
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      const VoiceNote& note = notes[i];
+      int chosen = -1;
+      for (std::size_t v = 0; v < voices.size(); ++v) {
+        if (voices[v].endTick <= note.tick) {
+          chosen = static_cast<int>(v);
+          break;
+        }
+      }
+      if (chosen < 0) {
+        if (static_cast<int>(model.tracks.size()) + static_cast<int>(voices.size()) + 1 <= maxTracks) {
+          chosen = static_cast<int>(voices.size());
+          voices.push_back(Voice{});
+        } else {
+          // OUT OF TRACKS: reuse this channel's voice that frees earliest and clip ITS previous note's
+          // sounding end to this note's start, so the voice stays monophonic (a MIDI export must never carry
+          // two overlapping notes in one track). Counted, never silent.
+          std::size_t best = 0;
+          for (std::size_t v = 1; v < voices.size(); ++v) {
+            if (voices[v].endTick < voices[best].endTick) best = v;
+          }
+          if (voices.empty()) break;
+          if (voices[best].hasNote && voices[best].endTick > note.tick) {
+            VoiceNote& previous = notes[voices[best].lastNote];
+            if (previous.endTick > note.tick) {
+              previous.endTick = std::max(previous.tick + 1, note.tick);
+              ++clippedForTrackCap;
+            }
+          }
+          chosen = static_cast<int>(best);
+        }
+      }
+      voices[static_cast<std::size_t>(chosen)].endTick = note.endTick;
+      voices[static_cast<std::size_t>(chosen)].lastNote = i;
+      voices[static_cast<std::size_t>(chosen)].hasNote = true;
+      voices[static_cast<std::size_t>(chosen)].notes.push_back(i);
     }
-    std::stable_sort(track.events.begin(), track.events.end(),
-                     [](const Event& a, const Event& b) { return a.tick < b.tick; });
-    out.stats.emittedEvents += static_cast<int>(track.events.size());
-    if (track.endTick > 0) {
-      if (model.tracks.size() < 64) trackBits |= 1ull << model.tracks.size();
+    const int channelEndTick = std::max(toTicks(source.endTick), 0);
+    for (Voice& voice : voices) {
+      ++voicesCreated;
+      Track track;
+      track.offset = source.startOffset;
+      TrackState voiceState;
+      int lastExpression = -1;
+      int lastProgram = -1;
+      std::uint32_t nextNoteOffset = 0;
+      std::vector<std::pair<std::uint32_t, int>> velocityByNoteOffset;
+      // The events to order: every channel control (with its source order) plus this voice's notes.
+      struct Item {
+        int tick = 0;
+        int order = 0;
+        int sub = 0;  // keeps a note's own Expression/ProgramChange before the note at the same order
+        Event event;
+      };
+      std::vector<Item> items;
+      items.reserve(controls.size() + voice.notes.size() * 3);
+      for (const PlannedControl& control : controls) {
+        Item item;
+        item.tick = control.tick;
+        item.order = control.order;
+        item.sub = 0;
+        item.event = control.event;
+        items.push_back(std::move(item));
+      }
+      for (const std::size_t noteIndex : voice.notes) {
+        const VoiceNote& note = notes[noteIndex];
+        int sub = 0;
+        if (options.bakeVelocity && note.velocity != lastExpression) {
+          const int expression = bakedExpression(note.velocity);
+          if (expression != lastExpression) {
+            Item item;
+            item.tick = note.tick;
+            item.order = note.order;
+            item.sub = sub++;
+            item.event = makeControl(note.tick, 0xA8, Category::Control, "Expression", {expression});
+            items.push_back(std::move(item));
+            lastExpression = expression;
+            ++out.stats.expressionEvents;
+          }
+        }
+        const int program = modelProgramFor(bankBuilt ? &bankBuild : nullptr, note.useIndex);
+        if (program >= 0 && program != lastProgram) {
+          Item item;
+          item.tick = note.tick;
+          item.order = note.order;
+          item.sub = sub++;
+          item.event = makeControl(note.tick, 0xA1, Category::Control, "ProgramChange", {program});
+          items.push_back(std::move(item));
+          lastProgram = program;
+          ++out.stats.programChanges;
+        }
+        const int pitchClass = ((note.key % 12) + 12) % 12;
+        Item noteItem;
+        noteItem.tick = note.tick;
+        noteItem.order = note.order;
+        noteItem.sub = sub++;
+        noteItem.event.opcode = static_cast<std::uint8_t>(pitchClass * 11 + clampInt(note.noteIndex, 0, 10));
+        noteItem.event.category = Category::Note;
+        noteItem.event.mnemonic = "Note";
+        noteItem.event.tick = note.tick;
+        noteItem.event.key = note.key;
+        noteItem.event.duration = std::max(1, note.noteTicks);
+        noteItem.event.deltaTime = noteItem.event.duration;
+        noteItem.event.offset = nextNoteOffset;
+        items.push_back(std::move(noteItem));
+        if (!options.bakeVelocity) velocityByNoteOffset.emplace_back(nextNoteOffset, note.velocity);
+        ++nextNoteOffset;
+        int tieTick = note.tick + note.noteTicks;
+        for (const int tieIndex : note.tieIndexes) {
+          Item tie;
+          tie.tick = tieTick;
+          tie.order = note.order;
+          tie.sub = sub++;
+          tie.event.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
+          tie.event.category = Category::Tie;
+          tie.event.mnemonic = "Tie";
+          tie.event.tick = tieTick;
+          tie.event.key = note.key;
+          tie.event.duration = ladderValue(tieIndex);
+          tie.event.deltaTime = tie.event.duration;
+          items.push_back(std::move(tie));
+          ++out.stats.ties;
+          tieTick += tie.event.duration;
+        }
+      }
+      std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.tick != b.tick) return a.tick < b.tick;
+        if (a.order != b.order) return a.order < b.order;
+        return a.sub < b.sub;
+      });
+      // The track's own end: after the last event it carries.
+      int endTick = channelEndTick;
+      for (const Item& item : items) {
+        int span = item.tick + std::max(0, item.event.duration);
+        if (item.event.category == Category::Tie) span = item.tick + item.event.duration;
+        endTick = std::max(endTick, span);
+      }
+      track.events.reserve(items.size() + 3);
+      for (Item& item : items) track.events.push_back(std::move(item.event));
+      track.events.push_back(makeControl(endTick, 0xA0, Category::End, "End", {}));
+      track.endTick = endTick;
+      track.reachedEnd = true;
+      if (loopStartTick >= 0 && loopEndTick > loopStartTick && loopEndTick <= endTick + 1) {
+        track.events.push_back(makeControl(loopStartTick, 0xC8, Category::Loop, "LoopStart", {}));
+        track.events.push_back(makeControl(loopEndTick, 0xCA, Category::Loop, "LoopAgain", {}));
+        track.loops = true;
+        ++out.stats.loops;
+      }
+      std::stable_sort(track.events.begin(), track.events.end(),
+                       [](const Event& a, const Event& b) { return a.tick < b.tick; });
+      out.stats.emittedEvents += static_cast<int>(track.events.size());
+      if (endTick > 0 && model.tracks.size() < 64) trackBits |= 1ull << model.tracks.size();
+      const int modelTrackIndex = static_cast<int>(model.tracks.size());
+      for (const auto& entry : velocityByNoteOffset) {
+        out.velocities.set(static_cast<std::uint8_t>(modelTrackIndex), entry.first,
+                           clampInt(entry.second, edit::NoteVelocities::kMin, edit::NoteVelocities::kMax));
+      }
+      model.tracks.push_back(std::move(track));
     }
-    const int modelTrackIndex = static_cast<int>(model.tracks.size());
-    for (const auto& entry : velocityByNoteOffset) {
-      out.velocities.set(static_cast<std::uint8_t>(modelTrackIndex), entry.first,
-                         clampInt(entry.second, edit::NoteVelocities::kMin, edit::NoteVelocities::kMax));
-    }
-    model.tracks.push_back(std::move(track));
   }
   if (model.tracks.empty()) {
     // A sequence can hold a track with no notes at all (a jingle that only fires an engine message). The
@@ -598,6 +787,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   model.trackBits = trackBits;
   model.noteCount = static_cast<std::size_t>(out.stats.notes);
   out.stats.tracks = static_cast<int>(model.tracks.size());
+  out.stats.voicesCreated = voicesCreated;
+  out.stats.clippedForTrackCap = clippedForTrackCap;
   out.stats.loopStartTick = loopStartTick;
   out.stats.loopEndTick = loopEndTick;
   // The length at the source's tempo map, from the tempo that is in force at the song's start.
@@ -616,7 +807,6 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   out.stats.sequenceSeconds = static_cast<double>(longestTicks) * static_cast<double>(tempoMicros) /
                               static_cast<double>(sequence.division) / 1e6;
   model.reverbType = static_cast<std::uint16_t>(out.fx.reverbSites > 0 ? options.targetReverbType : 0);
-
   // ---- 4. the report ------------------------------------------------------------------------------
   out.fx.tracks = std::move(fxTracks);
   out.stats.note("source: Conker BFD compact sequence, division " + std::to_string(sequence.division) +
@@ -900,6 +1090,53 @@ Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const s
   out.stats.note("instrument 0 carries no usable key map (the records' key_map is degenerate), which is why "
                  "this route selects the sound by index - the engine's own selection");
   return Result<ConkerImport>{std::move(out), Error{}};
+}
+
+std::string conkerFxReport(const ConkerFxUsage& usage, const ConkerFxParameters* reverb) {
+  std::ostringstream out;
+  out << "Conker effects: " << usage.tracks.size() << " track(s)\n";
+  out << "  carried: volume " << usage.volumeSites << " site(s), pan " << usage.panSites
+      << ", pitch bend " << usage.bendSites << ", reverb send " << usage.reverbSites << " (CC91 "
+      << usage.reverbDepthMin << ".." << usage.reverbDepthMax << " of 127)\n";
+  out << "  per-voice low-pass: enable " << usage.filterEnableSites << " site(s) (CC33), cutoff "
+      << usage.filterCutoffSites << " (CC34 " << usage.cutoffMin << ".." << usage.cutoffMax
+      << " of 127, 64 = centre), smoothing " << usage.filterSmoothingSites << " (CC35)\n";
+  out << "  routing: surround " << usage.surroundSites << " site(s) (CC65), aux bus " << usage.fxBusSites
+      << " (CC92)\n";
+  out << "  counted only: sustain " << usage.sustainSites << ", priority " << usage.prioritySites
+      << ", MP3 trigger " << usage.mp3Sites << ", engine notify " << usage.notifySites << ", fades "
+      << usage.fadeSites << ", unmapped CC " << usage.unmappedSites << "\n";
+  if (reverb != nullptr) {
+    for (int bus = 0; bus < 2; ++bus) {
+      const ConkerFxBus& channels = reverb->bus[bus];
+      out << "  reverb bus " << bus << ": " << channels.sectionCount << " section(s) on a "
+          << channels.lengthSamples << "-sample delay line\n";
+      for (std::size_t i = 0; i < channels.sections.size(); ++i) {
+        const ConkerFxSection& section = channels.sections[i];
+        out << "    section " << i << ": " << section.inputSamples << " -> " << section.outputSamples
+            << ", feedback " << section.feedback << "/16384, feed-forward " << section.feedforward
+            << "/16384, gain " << section.gain << "/16384";
+        if (section.chorusRate != 0) {
+          out << ", chorus rate " << section.chorusRate << " depth " << section.chorusGain;
+        }
+        if (section.lowpassCutoff != 0) out << ", low-pass " << section.lowpassCutoff << "/32768";
+        out << "\n";
+      }
+    }
+  } else {
+    out << "  reverb unit: not supplied (the caller has no ROM to read the game's parameters from)\n";
+  }
+  for (const ConkerFxTrack& track : usage.tracks) {
+    if (track.volumeSites == 0 && track.panSites == 0 && track.bendSites == 0 &&
+        track.reverbSites == 0 && track.filterSites == 0 && track.surroundSites == 0) {
+      continue;
+    }
+    out << "  track " << track.track << " (instrument " << track.instrument << "): volume "
+        << track.volume << ", pan " << track.pan << ", reverb send " << track.reverbSend << ", filter "
+        << (track.filterEnabled ? "on" : "off") << " at cutoff " << track.filterCutoff << ", smoothing "
+        << track.filterSmoothing << (track.surround ? ", surround" : "") << "\n";
+  }
+  return out.str();
 }
 
 void fillN64ImportFromConker(N64Import& out, ConkerImport&& in) {

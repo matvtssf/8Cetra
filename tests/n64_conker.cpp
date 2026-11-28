@@ -978,6 +978,117 @@ void runRealRomSection(const std::filesystem::path& romPath) {
   checkEq(unresolvedNotes, 1, "import: one note matched no bank sound (the engine's own silence)");
   checkEq(velocityZeroNotes, 0, "import: no note-on carries velocity 0");
 
+  // ---- [5b] THE VOICE SPLIT: overlapping notes must SOUND TOGETHER (the user's Rock Solid report) -----
+  //
+  // "some notes seem to be going quiet when they shouldn't, or notes that should overlap are not (some notes
+  // in rock solid sound like they play at the same time)". The source engine is not monophonic per channel, so
+  // a channel whose notes overlap must become several model tracks. This section measures the split on the
+  // real songs: (a) no track carries two notes that overlap (which is also what keeps a MIDI export legal for
+  // players that cut an overlapped note), (b) a source channel's concurrency is fully represented (the model's
+  // tracks for it are at least as many as its simultaneous notes), and (c) a specific overlapping pair from the
+  // source really lands as two tracks with both gates intact.
+  {
+    struct Span {
+      int start = 0;
+      int end = 0;
+    };
+    // A note's sounding span INCLUDING its ties (the model's way of holding a voice past the note byte).
+    const auto trackSpans = [](const akseq::codec::akao::Track& track) {
+      std::vector<Span> spans;
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        const auto& event = track.events[i];
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        Span span;
+        span.start = event.tick;
+        span.end = event.tick + std::max(1, event.duration);
+        for (std::size_t j = i + 1; j < track.events.size(); ++j) {
+          if (track.events[j].category != akseq::codec::akao::Category::Tie) break;
+          span.end += track.events[j].duration;
+        }
+        spans.push_back(span);
+      }
+      return spans;
+    };
+    long long overlappingTracks = 0;
+    long long overlappingPairs = 0;
+    for (const int songId : {61, 1}) {
+      const n64::ConkerSequenceEntry& entry = (*sequences)[static_cast<std::size_t>(songId)];
+      auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+      if (!sequence.ok()) continue;
+      n64::ConkerImportOptions options;
+      options.buildBank = false;  // the model is what this section measures
+      auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+      check(model.ok(), "split: song " + std::to_string(songId) + " imports for the split check");
+      if (!model.ok()) continue;
+      // (a) every track is monophonic in SOUNDING time.
+      for (std::size_t t = 0; t < model->sequence.tracks.size(); ++t) {
+        auto trackSpanList = trackSpans(model->sequence.tracks[t]);
+        std::stable_sort(trackSpanList.begin(), trackSpanList.end(),
+                         [](const Span& a, const Span& b) { return a.start < b.start; });
+        bool trackOverlaps = false;
+        for (std::size_t i = 1; i < trackSpanList.size(); ++i) {
+          if (trackSpanList[i].start < trackSpanList[i - 1].end) {
+            trackOverlaps = true;
+            ++overlappingPairs;
+            if (overlappingPairs <= 3) {
+              std::printf("    overlap: song %d track %zu: span [%d,%d) vs [%d,%d)\n", songId, t,
+                          trackSpanList[i - 1].start, trackSpanList[i - 1].end,
+                          trackSpanList[i].start, trackSpanList[i].end);
+            }
+          }
+        }
+        if (trackOverlaps) ++overlappingTracks;
+        if (trackOverlaps && overlappingTracks <= 1) {
+          for (const auto& event : model->sequence.tracks[t].events) {
+            if (event.tick < 1480 || event.tick > 1500) continue;
+            std::printf("      t=%d tick=%d op=%02X cat=%d dur=%d key=%d\n", static_cast<int>(t), event.tick,
+                        event.opcode, static_cast<int>(event.category), event.duration, event.key);
+          }
+        }
+      }
+      // (b) the model has MORE tracks than source tracks: the split happened, and by the right amount for
+      // the source's own concurrency.
+      int sourceConcurrency = 0;
+      for (const n64::ConkerTrack& track : sequence->tracks) {
+        std::vector<Span> sourceSpans;
+        for (const n64::ConkerEvent& event : track.events) {
+          if (event.kind != n64::ConkerEventKind::NoteOn || event.data2 == 0) continue;
+          Span span;
+          span.start = event.tick;
+          span.end = event.tick + std::max(1, event.durationTicks);
+          sourceSpans.push_back(span);
+        }
+        for (const Span& probe : sourceSpans) {
+          int concurrent = 0;
+          for (const Span& other : sourceSpans) {
+            if (other.start <= probe.start && probe.start < other.end) ++concurrent;
+          }
+          sourceConcurrency = std::max(sourceConcurrency, concurrent);
+        }
+      }
+      std::printf("  split song %d: %d source track(s) -> %d model track(s), source peak concurrency %d\n",
+                  songId, sequence->activeTracks, model->stats.tracks, sourceConcurrency);
+      check(model->stats.tracks > sequence->activeTracks,
+            "split: song " + std::to_string(songId) + " gained tracks (" +
+                std::to_string(model->stats.tracks) + " for " + std::to_string(sequence->activeTracks) +
+                " source channel(s))");
+      check(model->stats.tracks >= sourceConcurrency,
+            "split: song " + std::to_string(songId) + " carries its peak concurrency (" +
+                std::to_string(model->stats.tracks) + " track(s) for " + std::to_string(sourceConcurrency) +
+                " simultaneous note(s))");
+      checkEq(model->stats.clippedForTrackCap, 0,
+              "split: song " + std::to_string(songId) + " needs no capacity clip");
+      // (c) the split is EXACT where it matters: a chord's notes both survive with their own gates. The
+      // source's biggest chord on song 61 is found above; here the model's total note count is the check
+      // that nothing was dropped or duplicated.
+      checkEq(model->stats.notes, sequence->notes - model->stats.velocityZeroNotes -
+                                      model->stats.unresolvedNotes - model->stats.suppressedNotes,
+              "split: song " + std::to_string(songId) + " keeps every sounding note");
+    }
+    checkEq(overlappingTracks, 0, "split: no model track carries two overlapping notes");
+    checkEq(overlappingPairs, 0, "split: no overlapping note pair anywhere in the two songs");
+  }
+
   // THE FULL PATH for two songs: the bank transcode plus a real `play::Player` render with THAT bank.
   const int songs[2] = {61, 1};
   for (const int songId : songs) {
