@@ -2613,3 +2613,11 @@ driver.cap.multisample.yes = ネイティブ・マルチサンプル（キー分
 driver.cap.multisample.no = 単一サンプル楽器（マルチサンプルはシーケンスに展開）
 driver.cap.ff9Note = FF9 (V3_2): 明示長ノート・FE 14 キースプリット楽器・予約ボイスカーソル (FE 10/11/1D/1E) 対応。トラック自体は単音で和音/アルペジオ命令はありません。
 driver.cap.ramLine = サンプルメモリ: 利用可能 {usable} / 総量 {total}（{encoding}・{block}サンプル単位ループ）
+
+song.value.reverb.conkerName = Conker の AL 補助バス（ゲーム本体のもの）
+song.value.reverb.conkerCitation = Conker のドライバ: n_alFxNew の 66 整数パラメータ・ブロック（ROM 内を構造的に探索）
+song.value.reverb.conkerDelay = バス 0: {bus0} サンプル / {sections0} セクション; バス 1: {bus1} サンプル / {sections1} セクション
+song.value.reverb.conkerBuffer = {ms0} ms + {ms1} ms（22,050 Hz、リング＝ディレイライン）
+song.value.reverb.conkerMode = 声ごとのローパス: カットオフ {cutMin}..{cutMax}（{cutSites} 箇所）、レゾナンス {resSites} 箇所、スムージング {smoothSites} 箇所、サラウンド {surroundSites} 箇所、センド {sendSites} 箇所
+song.value.reverb.conkerTrack = トラック {track}（インストゥルメント {instrument}): 音量 {volume}、パン {pan}、センド {send}、フィルタ {filter}、カットオフ {cutoff}、レゾナンス {resonance}、スムージング {smoothing}
+song.value.reverb.conkerTrackSurround = 、サラウンド

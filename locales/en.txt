@@ -2849,3 +2849,11 @@ driver.cap.multisample.yes = Native multi-sample key-split instruments
 driver.cap.multisample.no = Single-sample programs (multi-sample key splits baked into sequence)
 driver.cap.ff9Note = FF9 (V3_2): explicit note lengths, native FE 14 key-split instruments, and reserved voice cursor (FE 10/11/1D/1E); still monophonic per track with no chord/arpeggio opcode.
 driver.cap.ramLine = Sample memory: {usable} usable / {total} total ({encoding}, {block}-sample loop block)
+
+song.value.reverb.conkerName = Conker AL aux buses (the game's own)
+song.value.reverb.conkerCitation = Conker's driver: n_alFxNew's 66-int parameter block, located structurally in the ROM
+song.value.reverb.conkerDelay = bus 0: {bus0} smp / {sections0} section(s); bus 1: {bus1} smp / {sections1} section(s)
+song.value.reverb.conkerBuffer = {ms0} ms + {ms1} ms at 22,050 Hz (ring = the delay line)
+song.value.reverb.conkerMode = per-voice low-pass: cutoff {cutMin}..{cutMax} ({cutSites} site(s)), resonance {resSites} site(s), smoothing {smoothSites}; surround {surroundSites} site(s); send {sendSites} site(s)
+song.value.reverb.conkerTrack = track {track} (instrument {instrument}): volume {volume}, pan {pan}, send {send}, filter {filter} at cutoff {cutoff}, resonance {resonance}, smoothing {smoothing}
+song.value.reverb.conkerTrackSurround = , surround

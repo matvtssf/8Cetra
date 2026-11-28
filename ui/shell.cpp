@@ -6423,54 +6423,60 @@ void MainWindow::refreshSongPanel() {
     // music does not use. The per-track breakdown goes in the tooltip.
     if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
       const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
-      facts.n64ReverbText = QStringLiteral("Conker AL aux buses (the game's own)");
-      facts.n64ReverbCitation = QStringLiteral("Conker's driver: n_alFxNew's 66-int parameter block, located "
-                                               "structurally in the ROM");
+      facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerName"));
+      facts.n64ReverbCitation = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerCitation"));
       if (conkerFxParams_.has_value()) {
         const auto& buses = *conkerFxParams_;
-        facts.n64ReverbDelayText =
-            QStringLiteral("bus 0: %1 smp / %2 section(s); bus 1: %3 smp / %4 section(s)")
-                .arg(buses.bus[0].lengthSamples)
-                .arg(buses.bus[0].sectionCount)
-                .arg(buses.bus[1].lengthSamples)
-                .arg(buses.bus[1].sectionCount);
-        const double bus0Seconds = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22050.0;
-        const double bus1Seconds = 1000.0 * static_cast<double>(buses.bus[1].lengthSamples) / 22050.0;
-        facts.n64ReverbBufferText = QStringLiteral("%1 ms + %2 ms at 22,050 Hz (ring = the delay line)")
-                                        .arg(QString::number(bus0Seconds, 'f', 1))
-                                        .arg(QString::number(bus1Seconds, 'f', 1));
+        facts.n64ReverbDelayText = QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.conkerDelay",
+            {{"bus0", std::to_string(buses.bus[0].lengthSamples)},
+             {"sections0", std::to_string(buses.bus[0].sectionCount)},
+             {"bus1", std::to_string(buses.bus[1].lengthSamples)},
+             {"sections1", std::to_string(buses.bus[1].sectionCount)}}));
+        const double bus0Ms = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22050.0;
+        const double bus1Ms = 1000.0 * static_cast<double>(buses.bus[1].lengthSamples) / 22050.0;
+        char ms0[16];
+        char ms1[16];
+        std::snprintf(ms0, sizeof(ms0), "%.1f", bus0Ms);
+        std::snprintf(ms1, sizeof(ms1), "%.1f", bus1Ms);
+        facts.n64ReverbBufferText = QString::fromStdString(
+            akseq::loc::tr("song.value.reverb.conkerBuffer", {{"ms0", ms0}, {"ms1", ms1}}));
       } else {
         facts.n64ReverbDelayText = QStringLiteral("-");
         facts.n64ReverbBufferText = QStringLiteral("-");
       }
-      facts.n64ReverbModeText =
-          QStringLiteral("per-voice low-pass: cutoff %1..%2 (%3 site(s)), resonance %4 site(s), smoothing %5; "
-                         "surround %6 site(s); send %7 site(s)")
-              .arg(fx.cutoffMin)
-              .arg(fx.cutoffMax)
-              .arg(fx.filterCutoffSites)
-              .arg(fx.filterEnableSites)
-              .arg(fx.filterSmoothingSites)
-              .arg(fx.surroundSites)
-              .arg(fx.reverbSites);
+      facts.n64ReverbModeText = QString::fromStdString(akseq::loc::tr(
+          "song.value.reverb.conkerMode",
+          {{"cutMin", std::to_string(fx.cutoffMin)},
+           {"cutMax", std::to_string(fx.cutoffMax)},
+           {"cutSites", std::to_string(fx.filterCutoffSites)},
+           {"resSites", std::to_string(fx.filterEnableSites)},
+           {"smoothSites", std::to_string(fx.filterSmoothingSites)},
+           {"surroundSites", std::to_string(fx.surroundSites)},
+           {"sendSites", std::to_string(fx.reverbSites)}}));
       QStringList perTrack;
       for (const auto& track : fx.tracks) {
         if (track.filterSites == 0 && track.reverbSites == 0 && track.surroundSites == 0 &&
             track.bendSites == 0 && track.volumeSites == 0 && track.panSites == 0) {
           continue;
         }
-        perTrack << QStringLiteral("track %1 (instrument %2): volume %3, pan %4, send %5, filter %6 at cutoff "
-                                   "%7, resonance %8, smoothing %9%10")
-                        .arg(track.track)
-                        .arg(track.instrument)
-                        .arg(track.volume)
-                        .arg(track.pan)
-                        .arg(track.reverbSend)
-                        .arg(track.filterEnabled ? QStringLiteral("on") : QStringLiteral("off"))
-                        .arg(track.filterCutoff)
-                        .arg(track.filterResonance)
-                        .arg(track.filterSmoothing)
-                        .arg(track.surround ? QStringLiteral(", surround") : QString());
+        const std::string surroundText =
+            track.surround ? akseq::loc::tr("song.value.reverb.conkerTrackSurround") : std::string();
+        std::string filterText = track.filterEnabled
+                                     ? akseq::loc::tr("effect.switch.on")
+                                     : akseq::loc::tr("effect.switch.off");
+        perTrack << QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.conkerTrack",
+            {{"track", std::to_string(track.track)},
+             {"instrument", std::to_string(track.instrument)},
+             {"volume", std::to_string(track.volume)},
+             {"pan", std::to_string(track.pan)},
+             {"send", std::to_string(track.reverbSend)},
+             {"filter", filterText},
+             {"cutoff", std::to_string(track.filterCutoff)},
+             {"resonance", std::to_string(track.filterResonance)},
+             {"smoothing", std::to_string(track.filterSmoothing)},
+             {"surround", surroundText}}));
       }
       if (!perTrack.isEmpty()) facts.n64ReverbCitation += QStringLiteral("\n") + perTrack.join(QChar('\n'));
     } else if (p.windowSamples > 0) {
