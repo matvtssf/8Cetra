@@ -295,13 +295,18 @@ source-sample click from a mixer click. The model, the tabs and the exported mod
 `tests/psx_projection.cpp` pins the bounded ramp, the headroom and the IT release floor;
 `tests/resonant_filter.cpp` passes with the new ramp. Two more owner reports landed in the same fix:
 
+* **Channel 13, no cutoff, still clicked**: the owner's clue separated this from the filter. The IT bank
+  stored only the PSX 4-bit ADPCM the Player needs, and the software mixer decoded that row back; quiet
+  material is where that quantisation is audible. `AkaoBank` now carries the exact source PCM `encodePcm`
+  fed the encoder (parallel to articulations), `it_bank` fills it for base rows and `buildBankPcmMaterial`
+  prefers it, so the software mixer voices the module's own PCM. Octave copies keep their ADPCM fallback and
+  image banks are unchanged. `it_bank` pins the non-empty source PCM and the material's span.
 * **Deleting a tab failed** with `deleteControlEvent: size underflow`: an IT sequence is a model-only AKAO
   document (`size == 0`, no byte stream), and the delete path's 16-bit size arithmetic underflowed at zero.
   The model-only branch now erases the tick-authoritative event with no byte shift; `effect_edit` pins a
   filter-tab delete.
-* **Channel 13, no cutoff, still clicked**: a zero IT release ends the voice on the note-off sample. Every IT
-  ADSR lane now has a **5 ms release floor** (staccato preserved, the step to silence removed);
-  `psx_projection` pins a zero `0xB2` release becoming >= 5 ms.
+* **Channel 13's zero release**: a zero IT release ends the voice on the note-off sample. Every IT ADSR lane
+  now has a **5 ms release floor**; `psx_projection` pins a zero `0xB2` release becoming >= 5 ms.
 
 ---
 
@@ -381,11 +386,11 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-0a3bd999-win64.zip` (SHA256 `AD659DD3…9381D950`) verified in isolation:
+* **Packaged** `dist/8Cetra-46d6e863-win64.zip` (SHA256 `657BBDE8…AC53353`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
   instrument catalogue loads. It contains the resonance-lane, seek/`0xD8`, NNA/DCT/DCA and click work,
-  including the model-only tab delete and the 5 ms IT release floor. The packaging script pruned the older
-  `8Cetra-2cc1e181` zip; the two macOS release zips were copied out first and restored afterwards.
+  including the model-only tab delete, the 5 ms IT release floor and the software mixer's source-PCM path.
+  The packaging script pruned the older zip; the two macOS release zips were copied out first and restored.
 
 ---
 
