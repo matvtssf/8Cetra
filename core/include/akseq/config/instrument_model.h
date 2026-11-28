@@ -21,6 +21,7 @@
 #ifndef AKSEQ_CONFIG_INSTRUMENT_MODEL_H
 #define AKSEQ_CONFIG_INSTRUMENT_MODEL_H
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -78,6 +79,87 @@ struct Sample {
   int fineTuneCents = 0;
 };
 
+// ==========================================================================================
+// TRACKER INSTRUMENT ENVELOPES (Impulse Tracker; docs/221)
+// ==========================================================================================
+//
+// An IT instrument carries THREE 25-point envelopes - volume, panning and pitch - and the pitch
+// envelope can instead be a FILTER (cutoff) envelope, declared by bit 7 of its flags byte. They are
+// instrument data, not sequence data: a note sounds through whichever envelope its instrument names,
+// and no sequence command is needed to arm one.
+//
+// WHY THIS LIVES ON THE INSTRUMENT MODEL. The Instruments tab is the surface that shows and edits an
+// instrument's own settings, and an envelope is exactly that. The model already keeps each format's
+// own instrument facts (FF8/FF9 regions and their four ADSR bytes); this is the tracker format's
+// equivalent, and `present` is false for every instrument whose source has no such envelopes, so no
+// other format is affected.
+//
+// THE UNITS ARE THE TRACKER'S OWN, deliberately: volume 0..64, panning -32..+32 (centre 0), pitch
+// -32..+32 half-semitones, filter envelope -32..+32 cutoff modifiers. Converting them to the PSX
+// ADSR here would lose the shape this model exists to carry; the IT importer still bakes the audible
+// per-tick automation separately, and the IT writer reads these points straight back out.
+struct TrackerEnvelopePoint {
+  int tick = 0;   // node time, IT ticks (the envelope's own clock)
+  int value = 0;  // the kind's own unit
+};
+
+enum class TrackerEnvelopeKind : std::uint8_t {
+  Volume = 0,
+  Panning = 1,
+  Pitch = 2,
+  Count = 3,
+};
+
+struct TrackerEnvelope {
+  bool enabled = false;
+  bool loop = false;
+  bool sustain = false;
+  // IT 2.14+ stores node values as signed differences. The importer normalises them, so this is
+  // carried for a writer that wants to reproduce the original encoding, never applied to the values.
+  bool carry = false;
+  // PITCH ENVELOPE ONLY: use it as the cutoff (filter) envelope instead of a pitch envelope.
+  bool cutoffMode = false;
+  int loopBegin = 0;
+  int loopEnd = 0;
+  int sustainBegin = 0;
+  int sustainEnd = 0;
+  std::vector<TrackerEnvelopePoint> points;
+
+  [[nodiscard]] bool empty() const noexcept { return points.empty(); }
+};
+
+struct TrackerEnvelopeSet {
+  // False for an instrument that came from a source with no tracker envelopes (every non-IT family).
+  bool present = false;
+  std::array<TrackerEnvelope, static_cast<std::size_t>(TrackerEnvelopeKind::Count)> envelopes{};
+
+  [[nodiscard]] const TrackerEnvelope& get(TrackerEnvelopeKind kind) const noexcept {
+    return envelopes[static_cast<std::size_t>(kind)];
+  }
+  [[nodiscard]] TrackerEnvelope& get(TrackerEnvelopeKind kind) noexcept {
+    return envelopes[static_cast<std::size_t>(kind)];
+  }
+};
+
+// THE VALUE RANGES the three envelopes use, for a UI that has to draw them. Exposed here so the
+// editor and the codec cannot disagree about what "full" means for a panning node.
+struct TrackerEnvelopeRange {
+  int minimum = 0;
+  int maximum = 64;
+};
+[[nodiscard]] inline TrackerEnvelopeRange trackerEnvelopeRange(TrackerEnvelopeKind kind) noexcept {
+  switch (kind) {
+    case TrackerEnvelopeKind::Volume:
+      return {0, 64};
+    case TrackerEnvelopeKind::Panning:
+    case TrackerEnvelopeKind::Pitch:
+      return {-32, 32};
+    case TrackerEnvelopeKind::Count:
+      break;
+  }
+  return {0, 64};
+}
+
 // One instrument: the thing a ProgramChange selects.
 struct Instrument {
   int program = 0;                     // the Akao program number, 0..127
@@ -116,6 +198,19 @@ struct Instrument {
   std::vector<InstrumentDrumRecord> drumRecords;
   int coarseTune = 0;                  // -60..+60 semitones (instrument-level offset)
   int fineTune = 0;                    // -99..+99 cents (instrument-level offset)
+
+  // ==========================================================================================
+  // THE TRACKER INSTRUMENT FACTS (Impulse Tracker; docs/221). `envelopes.present` is false for every
+  // other family, so an FF7 bank's instruments read exactly as they did before.
+  // ==========================================================================================
+  TrackerEnvelopeSet envelopes;
+  // The instrument's INITIAL FILTER (IT IFC/IFR, 0..127 each). -1 is "the file did not set it",
+  // which is a different state from 0 and is what the writer needs to reproduce the file: IT's bit 7
+  // of the byte is "use this value", so a parsed 0x7F without the bit is not a setting.
+  int filterCutoff = -1;
+  int filterResonance = -1;
+  bool filterCutoffSet = false;     // bit 7 of IFC
+  bool filterResonanceSet = false;  // bit 7 of IFR
 
   // The region the driver would select for `key`, or nullptr when the instrument has no region map. One
   // implementation (`firstRegionForKey`) shared with the bake, so the pane and the stream cannot pick

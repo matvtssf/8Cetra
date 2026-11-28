@@ -194,6 +194,11 @@ class InstrumentPanel : public QWidget {
   // docs/175 WP-I headless seam: open the Samples tab on sample `id` through the pane's own path (the same
   // one a list click takes), so a screenshot can show the PWM Pulse group, which exists only for that row.
   void selectSampleForCheck(int id);
+  // THE INSTRUMENTS TAB'S HEADLESS SELECTION (docs/221): select a 0-based instrument row through the same
+  // path a list click takes, so a screenshot can show that instrument's tracker envelopes.
+  void selectInstrumentForCheck(int row);
+  // Which tracker envelope the section shows (0 volume, 1 panning, 2 pitch/filter), for a headless check.
+  void selectEnvelopeKindForCheck(int kind);
   // The PWM pulse row is a BANK articulation with no model sample of its own, so it is selected by its
   // measured start address through the same `setArticulation` a list click reaches; the group exists only
   // while that row is showing.
@@ -310,6 +315,23 @@ class InstrumentPanel : public QWidget {
   [[nodiscard]] std::array<std::uint8_t, 8> sampleAdsrFields(int sampleId) const;
   // The instrument the list selection points at, or nullptr.
   [[nodiscard]] const akseq::config::Instrument* selectedInstrument() const;
+  // The same instrument, writable: the tracker envelope editor edits the model in place (the pane owns its
+  // copy; the shell reads it back for the .it export path).
+  [[nodiscard]] akseq::config::Instrument* selectedInstrumentMutable();
+
+  // ---- THE TRACKER INSTRUMENT (Impulse Tracker; docs/221) --------------------------------------
+  //
+  // The three 25-point envelopes (volume, panning, pitch - the pitch one can instead drive the filter) and
+  // the instrument's initial cutoff/resonance (IFC/IFR). Built only for a model that carries them
+  // (`Instrument::envelopes.present`), so no other format grows a section with nothing behind it.
+  void buildEnvelopeSection(QWidget* details);
+  void refreshEnvelopeSection();
+  void onEnvelopePointAdded(int tick, int value);
+  void onEnvelopePointMoved(int index, int tick, int value);
+  void onEnvelopePointRemoved(int index);
+  [[nodiscard]] akseq::config::TrackerEnvelope* currentTrackerEnvelope();
+  void markEnvelopeEdited();
+  [[nodiscard]] QString trackerEnvelopeSummary() const;
   [[nodiscard]] akseq::config::InstrumentKind currentKind() const;
   // THE SEQUENCER'S SAMPLE COLOURS, indexed exactly like the piano roll's note colours
   // (`Theme::instrumentColour` = the core's own `trackColour` table): a key's sample number and its colour
@@ -375,6 +397,26 @@ class InstrumentPanel : public QWidget {
   EnvelopePreview* envelopePreview_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;
   SampleViewPane* sampleView_ = nullptr;
+
+  // ---- THE TRACKER INSTRUMENT SECTION (docs/221) ------------------------------------------------
+  QWidget* envelopeSection_ = nullptr;
+  QLabel* trackerEnvelopeHeading_ = nullptr;
+  QLabel* trackerEnvelopeHint_ = nullptr;
+  class InstrumentEnvelopeCurve* trackerCurve_ = nullptr;
+  QToolButton* trackerVolumeButton_ = nullptr;
+  QToolButton* trackerPanButton_ = nullptr;
+  QToolButton* trackerPitchButton_ = nullptr;
+  QToolButton* trackerEnabledButton_ = nullptr;
+  QToolButton* trackerLoopButton_ = nullptr;
+  QToolButton* trackerSustainButton_ = nullptr;
+  QToolButton* trackerCutoffModeButton_ = nullptr;
+  QLabel* trackerFilterHeading_ = nullptr;
+  ValueSpin* trackerCutoffField_ = nullptr;
+  ValueSpin* trackerResonanceField_ = nullptr;
+  QToolButton* trackerCutoffUseButton_ = nullptr;
+  QToolButton* trackerResonanceUseButton_ = nullptr;
+  QLabel* trackerFilterHint_ = nullptr;
+  int trackerEnvelopeKind_ = 0;  // 0 = volume, 1 = panning, 2 = pitch/filter
 
   // ---- THE KEY MAP SECTION (FF8/FF9 regions or drum records) ------------------------------------
   QWidget* keyMapSection_ = nullptr;

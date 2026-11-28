@@ -333,6 +333,14 @@ int main() {
           check(!info.known,
                 "the sustain pedal is the model's own event, not an AKAO byte - a caller writing an "
                 "AKAO document must refuse it");
+        } else if (ev.opcode == akseq::codec::akao::kFilterCutoffOpcode ||
+                   ev.opcode == akseq::codec::akao::kFilterResonanceOpcode) {
+          // THE TRACKER FILTER (docs/221) is also the model's own event: IT's `Zxx` is the file's form,
+          // and 0xE1/0xE2 are how the model carries it. The IT writer reads them; every AKAO writer refuses
+          // them, and the shell only allows them on an IT target.
+          check(!info.known,
+                "the tracker filter is the model's own event, not an AKAO byte - only the IT writer reads it");
+          check(ev.count == 1, "the tracker filter carries the tracker's one-byte value");
         } else {
           check(info.known, "an inserted effect event is an AKAO opcode the decoder knows");
           check(info.operands == ev.count, "and its operand width is the table's, so the stream cannot desync");

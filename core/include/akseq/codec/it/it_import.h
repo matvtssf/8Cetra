@@ -231,6 +231,17 @@ struct ItImportStats {
   int globalVolumeEvents = 0;   // Vxx/Wxy global-volume changes applied
   int programSwitches = 0;      // 0xA1 events emitted
   int programNotes = 0;         // notes that emitted a program change
+  // THE TRACKER FILTER (docs/221). `Zxx`/`SFx` are resolved through the module's own MIDI macro
+  // configuration; these are the sites and the model events that came out of it.
+  int filterZCommands = 0;      // Z cells seen
+  int filterCutoffEvents = 0;   // 0xE1 model events emitted
+  int filterResonanceEvents = 0;  // 0xE2 model events emitted
+  int filterResets = 0;         // FA/FC/FF internal reset messages executed
+  int filterNonFilterZ = 0;     // Z cells whose macro carries no filter message (MIDI/plugin only)
+  int filterMacroUnresolved = 0;  // Z cells whose macro used a variable this program cannot resolve
+  int filterInstrumentDefaults = 0;  // instruments whose IFC/IFR set bit was decoded into the model
+  int filterEnvelopeInstruments = 0; // instruments whose pitch envelope is a filter envelope
+  int instrumentEnvelopes = 0;  // instruments whose 25-point envelopes reached the model
   // GFF SLURS (the user's "if a note uses the GFF (full speed G) command that should be a note slur"): a note
   // cell with effect G + param 0xFF retunes the sounding voice with the canonical 0xCC SlurOn / 0xCD SlurOff
   // pair INSTEAD of a tone-portamento glide. `slurFallbacks` counts a GFF cell with no sounding note on its

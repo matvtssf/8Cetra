@@ -7873,6 +7873,11 @@ LaneCanvas* EffectRackView::pageAt(int index) const {
 void EffectRackView::selectTab(int index) {
   if (tabs_ == nullptr || index < 0 || index >= tabs_->count()) return;
   tabs_->setCurrentIndex(index);
+  // THE STACK FOLLOWS EXPLICITLY. A user's click reaches the page through the tab bar's signal, but a
+  // programmatic `setCurrentIndex` (the `--rack-tab` screenshot seam) left the tab strip on the new tab
+  // while the page below still showed the old one - measured: `--rack-tab 8` logged current=8 and the
+  // image still showed the Markers page.
+  if (stack_ != nullptr) stack_->setCurrentIndex(index);
 }
 
 double EffectRackView::lastPaintMs() const {

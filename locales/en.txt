@@ -378,6 +378,23 @@ instrument.preview.none = select a row to see its envelope
 instrument.preview.sample = SAMPLE {sample}
 instrument.preview.region = R{row}  SAMPLE {sample}  KEYS {low}-{high}
 instrument.preview.record = R{row}  SAMPLE {sample}  KEY {key}
+#. THE TRACKER INSTRUMENT (Impulse Tracker; docs/221): the three 25-point envelopes and the initial
+#. filter. These are instrument data the module carries, not sequence automation.
+instrument.envelope.heading = TRACKER ENVELOPES
+instrument.envelope.volume = VOLUME
+instrument.envelope.pan = PAN
+instrument.envelope.pitch = PITCH
+instrument.envelope.type.tip = which of the instrument's three envelopes to show
+instrument.envelope.enabled = ENABLE
+instrument.envelope.loop = LOOP
+instrument.envelope.sustain = SUSTAIN
+instrument.envelope.cutoffMode = CUTOFF MODE
+instrument.envelope.cutoffMode.tip = use the pitch envelope as the filter (cutoff) envelope instead
+instrument.envelope.hint = Drag a node to move it, click empty space to add one, right-click to remove. The values are the tracker's own: volume 0-64, pan/pitch -32..+32.
+instrument.filter.heading = INITIAL FILTER
+instrument.filter.use = SET
+instrument.filter.use.tip = the module's IFC/IFR "use this value" bit for this instrument
+instrument.filter.hint = The instrument's own cutoff and resonance (0-127); the exported module carries them in the instrument header.
 #. The button beside the TYPE switch that opens the effect-destinations modal ({driver} is the running one).
 instrument.dest.open = EFFECT DESTINATIONS...
 instrument.dest.open.tip = where each effect is stored for {driver}; pick another target driver inside to compare
@@ -2603,6 +2620,8 @@ effect.kind.tremolo = Tremolo
 effect.kind.velocity = Velocity
 effect.kind.vibrato = Vibrato
 effect.kind.volume = Volume
+effect.kind.cutoff = Cutoff
+effect.kind.resonance = Resonance
 
 # --- the Score tab (docs/149) -------------------------------------------------------------
 app.tab.score = SCORE

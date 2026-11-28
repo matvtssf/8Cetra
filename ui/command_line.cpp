@@ -438,6 +438,20 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "Pulse group exists only while the PWM row itself is selected)."),
       QStringLiteral("n"));
   parser.addOption(opts.sampleOption);
+  // THE INSTRUMENTS PAGE'S ROW (docs/221): the tracker envelope section follows the selected instrument,
+  // so a screenshot of a filter-envelope instrument needs a way to select it without a mouse.
+  opts.instrumentOption = QCommandLineOption(
+      QStringLiteral("instrument"),
+      QStringLiteral("Select a 1-based instrument row on the Instruments page, for a headless check."),
+      QStringLiteral("n"));
+  parser.addOption(opts.instrumentOption);
+  // docs/221: which of the instrument's three tracker envelopes the section shows (0 volume, 1 panning,
+  // 2 pitch/filter), for a screenshot of the cutoff-envelope mode.
+  opts.envelopeOption = QCommandLineOption(
+      QStringLiteral("envelope"),
+      QStringLiteral("Select the tracker envelope shown on the Instruments page (0 volume, 1 pan, 2 pitch)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.envelopeOption);
   opts.scoreReportOption = QCommandLineOption(
       QStringLiteral("score-report"),
       QStringLiteral("Print the Score tab's layout facts for the loaded song and exit."));

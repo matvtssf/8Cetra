@@ -345,6 +345,22 @@ instrument.preview.none = 行を選ぶとエンベロープが表示されます
 instrument.preview.sample = サンプル {sample}
 instrument.preview.region = R{row}  サンプル {sample}  キー {low}-{high}
 instrument.preview.record = R{row}  サンプル {sample}  キー {key}
+#. トラッカー音源 (Impulse Tracker; docs/221) の音色データ: 25 点の 3 エンベロープと初期フィルター。
+instrument.envelope.heading = トラッカーエンベロープ
+instrument.envelope.volume = 音量
+instrument.envelope.pan = パン
+instrument.envelope.pitch = ピッチ
+instrument.envelope.type.tip = 音色が持つ 3 つのエンベロープから表示するものを選びます
+instrument.envelope.enabled = 有効
+instrument.envelope.loop = ループ
+instrument.envelope.sustain = サスティン
+instrument.envelope.cutoffMode = カットオフモード
+instrument.envelope.cutoffMode.tip = ピッチエンベロープをフィルター (カットオフ) エンベロープとして使います
+instrument.envelope.hint = ノードをドラッグして移動、空白をクリックして追加、右クリックで削除します。値はトラッカーの単位です: 音量 0-64、パン/ピッチ -32..+32。
+instrument.filter.heading = 初期フィルター
+instrument.filter.use = 設定
+instrument.filter.use.tip = この音色の IFC/IFR「この値を使う」ビット
+instrument.filter.hint = 音色自身のカットオフとレゾナンス (0-127)。書き出したモジュールでは音色ヘッダーに入ります。
 #. TYPE スイッチの横にある、エフェクトの格納先モーダルを開くボタン ({driver} は実行中のドライバー)。
 instrument.dest.open = エフェクトの格納先...
 instrument.dest.open.tip = {driver} の各エフェクトの格納先。内部でターゲットドライバーを切り替えて比較できます
@@ -2368,6 +2384,8 @@ effect.kind.tremolo = トレモロ
 effect.kind.velocity = ベロシティ
 effect.kind.vibrato = ビブラート
 effect.kind.volume = 音量
+effect.kind.cutoff = カットオフ
+effect.kind.resonance = レゾナンス
 
 # --- スコアタブ (docs/149) -----------------------------------------------------------------
 app.tab.score = スコア

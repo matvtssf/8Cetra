@@ -827,6 +827,17 @@ int main(int argc, char** argv) {
       if (ok) QTimer::singleShot(950, [&window, n]() { window.selectSampleForCheck(n - 1); });
     }
   }
+  // docs/221: select a 1-based instrument row on the Instruments page, through the pane's own path.
+  if (parser.isSet(opts.instrumentOption)) {
+    bool ok = false;
+    const int n = parser.value(opts.instrumentOption).toInt(&ok);
+    if (ok) QTimer::singleShot(950, [&window, n]() { window.selectInstrumentForCheck(n - 1); });
+  }
+  if (parser.isSet(opts.envelopeOption)) {
+    bool ok = false;
+    const int kind = parser.value(opts.envelopeOption).toInt(&ok);
+    if (ok) QTimer::singleShot(1100, [&window, kind]() { window.selectEnvelopeKindForCheck(kind); });
+  }
   // THE SCORE HEADER BAR'S TWO CHOICES, before the screenshot timer fires. Grouping first (it rebuilds the
   // part list), then the part, so the second selection is not wiped by the first.
   if (parser.isSet(opts.scoreGroupOption)) {
@@ -857,7 +868,14 @@ int main(int argc, char** argv) {
   if (parser.isSet(opts.rackTabOption)) {
     bool ok = false;
     const int n = parser.value(opts.rackTabOption).toInt(&ok);
-    if (ok) QTimer::singleShot(800, [&window, n]() { window.selectRackTabForCheck(n); });
+    // LATE ENOUGH TO OUTLIVE THE LOAD'S RACK REBUILD. At 800 ms the rack still had only Main/Tempo/Markers
+    // for this fixture, so index 8 was refused and the image showed the Markers page; the load's refresh
+    // lands after the track selection. The second shot is the belt-and-braces for a rebuild that lands
+    // between the two (the tab strip and the stack both follow now).
+    if (ok) {
+      QTimer::singleShot(1800, [&window, n]() { window.selectRackTabForCheck(n); });
+      QTimer::singleShot(6000, [&window, n]() { window.selectRackTabForCheck(n); });
+    }
   }
   // THE TRACKER'S CHORD EXPANSION, turned on before the screenshot fires. `--rail 5` selects the tab; this
   // only asks the pane for the deeper view, so the two images differ by exactly the option under test.

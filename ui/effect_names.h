@@ -56,6 +56,12 @@ namespace akseq::ui {
       return QString::fromStdString(akseq::loc::tr("effect.switch.noise.name"));
     case akseq::edit::EffectKind::Sustain:
       return QString::fromStdString(akseq::loc::tr("effect.switch.sustain.name"));
+    // THE TRACKER FILTER (docs/221): two continuous parameters, two tabs, named with the tracker's own
+    // words so the IT module and the rack agree about what is being edited.
+    case akseq::edit::EffectKind::Cutoff:
+      return QString::fromStdString(akseq::loc::tr("effect.kind.cutoff"));
+    case akseq::edit::EffectKind::Resonance:
+      return QString::fromStdString(akseq::loc::tr("effect.kind.resonance"));
     case akseq::edit::EffectKind::Count:
       break;
   }

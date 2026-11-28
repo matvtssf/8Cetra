@@ -391,6 +391,11 @@ struct ItBankStats {
   // THE ENVELOPES THE IMPORTER BAKES.
   int envelopesApproximated = 0;   // articulations whose ADSR came from a volume envelope
   int envelopeReleasesHeld = 0;    // envelopes that hold after the sustain point: a long release was chosen
+  // THE TRACKER INSTRUMENT FACTS (docs/221): what reached `config::Instrument` for the Instruments tab and
+  // the IT writer, counted so the report and the corpus test can quote them.
+  int instrumentEnvelopes = 0;         // instruments whose 25-point envelopes were copied to the model
+  int filterInstrumentDefaults = 0;    // instruments whose IFC/IFR set bit named an initial filter
+  int filterEnvelopeInstruments = 0;   // instruments whose pitch envelope is a filter (cutoff) envelope
 };
 
 // -----------------------------------------------------------------------------------------------------------------

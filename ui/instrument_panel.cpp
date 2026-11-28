@@ -4,6 +4,7 @@
 #include "knob.h"
 
 #include "envelope_preview.h"
+#include "instrument_envelope_curve.h"
 #include "instrument_destinations_dialog.h"
 #include "value_spin.h"
 
@@ -617,6 +618,14 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   keyMapColumn->addWidget(keyMapHint_);
   detailColumn->addWidget(keyMapSection_);
 
+  // ---- 3b. THE TRACKER INSTRUMENT: ENVELOPES + INITIAL FILTER (docs/221) ---------------------------
+  //
+  // Only an instrument whose source carries tracker envelopes (an Impulse Tracker import) shows anything
+  // here; `refreshEnvelopeSection` hides the whole section otherwise. The three envelopes are the
+  // instrument's own data and are written back into the exported module, so the tab edits the file, and
+  // the initial cutoff/resonance are the instrument's IFC/IFR switch + values.
+  buildEnvelopeSection(details);
+
   // ---- 4. THE SAMPLE VIEW, below the map. It owns the sample list in its own right-hand column and the
   // waveform under it; the old EnvelopePane that stood between them is gone (its eight read-only knobs are
   // now the strips' editable knobs, and its curve is the preview above).
@@ -699,6 +708,9 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   if (gmDrumNote_ != nullptr) gmDrumNote_->setTheme(theme);
   if (coarseKnob_ != nullptr) coarseKnob_->setTheme(theme);
   if (fineKnob_ != nullptr) fineKnob_->setTheme(theme);
+  if (trackerCurve_ != nullptr) trackerCurve_->setTheme(theme);
+  if (trackerCutoffField_ != nullptr) trackerCutoffField_->setTheme(theme);
+  if (trackerResonanceField_ != nullptr) trackerResonanceField_->setTheme(theme);
   // THE TENTH-ARGUMENT LIMIT, measured 2026-10-25: this toolchain's Qt-6.12 variadic QString::arg does
   // not compile an 11-argument call (C2143 at the closing paren, even though the same expression is
   // error-free in an isolated TU). Ten arguments are fine, so the sheet is built with the ten the rules
@@ -759,6 +771,7 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   // change rebuilds them; the preview and the panes above are re-themed directly.
   rebuildKeyMapStrips();
   updateEnvelopePreview();
+  refreshEnvelopeSection();
   updateSummary();
 }
 
@@ -903,6 +916,7 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
   }
   rebuildKeyMapStrips();
   updateEnvelopePreview();
+  refreshEnvelopeSection();
   updateSummary();
 }
 
@@ -1128,6 +1142,23 @@ void InstrumentPanel::selectSampleForCheck(int id) {
   showSample(id);
 }
 
+void InstrumentPanel::selectInstrumentForCheck(int row) {
+  // THE SAME PATH AN INSTRUMENT-LIST CLICK TAKES: the Instruments tab, then the list's own current row (its
+  // signal calls `showInstrument`). A row outside the list falls back to the direct path so a check on an
+  // unbuilt list still reaches the model.
+  setTab(0);
+  if (list_ != nullptr && row >= 0 && row < list_->count()) {
+    list_->setCurrentRow(row);
+  } else {
+    showInstrument(row);
+  }
+}
+
+void InstrumentPanel::selectEnvelopeKindForCheck(int kind) {
+  trackerEnvelopeKind_ = std::clamp(kind, 0, 2);
+  refreshEnvelopeSection();
+}
+
 void InstrumentPanel::selectPwmSampleForCheck() {
   if (sampleView_ == nullptr || bank_ == nullptr || !bank_->pwmPulse.has_value()) return;
   // THE ROW'S IDENTITY IS ITS MEASURED SPU START (`AkaoBank::PwmPulse::startAddress`), not an index
@@ -1171,6 +1202,8 @@ void InstrumentPanel::setTab(int tab) {
   // THE GAIN READOUT IS AN INSTRUMENTS-TAB FACT, so a tab change shows or hides it with the rest of that
   // tab's block (the Samples tab has no instrument GAIN to state).
   updateGainReadout();
+  // The tracker envelope section is an Instruments-tab fact too (docs/221).
+  refreshEnvelopeSection();
 }
 
 void InstrumentPanel::setLoadedState(bool loaded) {
@@ -1188,6 +1221,7 @@ void InstrumentPanel::setLoadedState(bool loaded) {
   // ADD is a model edit, and there is no model of a song to edit while none is loaded. The two standard
   // sections themselves are inside `body_`, so hiding the body hides them as it does every other section.
   updateMapButtons();
+  refreshEnvelopeSection();
 }
 
 void InstrumentPanel::applyColumnVisibility() {
@@ -1354,6 +1388,7 @@ void InstrumentPanel::showInstrument(int row) {
     // that was selected before (a stale map under an empty selection reads as a different instrument).
     rebuildKeyMapStrips();
     updateEnvelopePreview();
+    refreshEnvelopeSection();
     updateSummary();
     return;
   }
@@ -1443,6 +1478,7 @@ void InstrumentPanel::showInstrument(int row) {
   // cell's own edit, which would delete the QSpinBox that emitted it.
   rebuildKeyMapStrips();
   updateEnvelopePreview();
+  refreshEnvelopeSection();
   updateSummary();
 }
 
@@ -1885,6 +1921,237 @@ const akseq::config::Instrument* InstrumentPanel::selectedInstrument() const {
     return &model_.instruments[static_cast<std::size_t>(instrumentRow_)];
   }
   return nullptr;
+}
+
+akseq::config::Instrument* InstrumentPanel::selectedInstrumentMutable() {
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    return &model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  }
+  return nullptr;
+}
+
+// =============================================================================================
+// THE TRACKER INSTRUMENT: ENVELOPES AND INITIAL FILTER (docs/221)
+// =============================================================================================
+
+void InstrumentPanel::buildEnvelopeSection(QWidget* details) {
+  envelopeSection_ = new QWidget(details);
+  auto* column = new QVBoxLayout(envelopeSection_);
+  column->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPad);
+  column->setSpacing(metrics::kPadSmall);
+
+  auto* headerRow = new QHBoxLayout();
+  headerRow->setContentsMargins(0, 0, 0, 0);
+  headerRow->setSpacing(metrics::kPadSmall);
+  trackerEnvelopeHeading_ = new QLabel(envelopeSection_);
+  trackerEnvelopeHeading_->setObjectName(QStringLiteral("panelHeader"));
+  trackerEnvelopeHeading_->setText(
+      QString::fromStdString(akseq::loc::tr("instrument.envelope.heading")));
+  headerRow->addWidget(trackerEnvelopeHeading_, 0, Qt::AlignVCenter);
+
+  const auto makeTypeButton = [this](const char* textKey, int kind) {
+    auto* button = new QToolButton(envelopeSection_);
+    button->setText(QString::fromStdString(akseq::loc::tr(textKey)));
+    button->setCheckable(true);
+    button->setChecked(kind == 0);
+    button->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.envelope.type.tip")));
+    connect(button, &QToolButton::clicked, this, [this, kind] {
+      trackerEnvelopeKind_ = kind;
+      refreshEnvelopeSection();
+    });
+    return button;
+  };
+  trackerVolumeButton_ = makeTypeButton("instrument.envelope.volume", 0);
+  trackerPanButton_ = makeTypeButton("instrument.envelope.pan", 1);
+  trackerPitchButton_ = makeTypeButton("instrument.envelope.pitch", 2);
+  headerRow->addSpacing(metrics::kPad);
+  headerRow->addWidget(trackerVolumeButton_, 0, Qt::AlignVCenter);
+  headerRow->addWidget(trackerPanButton_, 0, Qt::AlignVCenter);
+  headerRow->addWidget(trackerPitchButton_, 0, Qt::AlignVCenter);
+  headerRow->addStretch(1);
+
+  const auto makeToggle = [this](const char* textKey) {
+    auto* button = new QToolButton(envelopeSection_);
+    button->setText(QString::fromStdString(akseq::loc::tr(textKey)));
+    button->setCheckable(true);
+    return button;
+  };
+  trackerCutoffModeButton_ = makeToggle("instrument.envelope.cutoffMode");
+  trackerCutoffModeButton_->setToolTip(
+      QString::fromStdString(akseq::loc::tr("instrument.envelope.cutoffMode.tip")));
+  trackerEnabledButton_ = makeToggle("instrument.envelope.enabled");
+  trackerLoopButton_ = makeToggle("instrument.envelope.loop");
+  trackerSustainButton_ = makeToggle("instrument.envelope.sustain");
+  headerRow->addWidget(trackerCutoffModeButton_, 0, Qt::AlignVCenter);
+  headerRow->addWidget(trackerEnabledButton_, 0, Qt::AlignVCenter);
+  headerRow->addWidget(trackerLoopButton_, 0, Qt::AlignVCenter);
+  headerRow->addWidget(trackerSustainButton_, 0, Qt::AlignVCenter);
+  column->addLayout(headerRow);
+
+  trackerCurve_ = new InstrumentEnvelopeCurve(theme_, envelopeSection_);
+  column->addWidget(trackerCurve_);
+  connect(trackerCurve_, &InstrumentEnvelopeCurve::pointAdded, this,
+          &InstrumentPanel::onEnvelopePointAdded);
+  connect(trackerCurve_, &InstrumentEnvelopeCurve::pointMoved, this,
+          &InstrumentPanel::onEnvelopePointMoved);
+  connect(trackerCurve_, &InstrumentEnvelopeCurve::pointRemoved, this,
+          &InstrumentPanel::onEnvelopePointRemoved);
+
+  trackerEnvelopeHint_ = new QLabel(envelopeSection_);
+  trackerEnvelopeHint_->setObjectName(QStringLiteral("previewCaption"));
+  trackerEnvelopeHint_->setWordWrap(true);
+  trackerEnvelopeHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.hint")));
+  column->addWidget(trackerEnvelopeHint_);
+
+  // THE INITIAL FILTER (IFC/IFR): two values and the file's own "use this value" bit per value.
+  auto* filterRow = new QHBoxLayout();
+  filterRow->setContentsMargins(0, metrics::kPadSmall, 0, 0);
+  filterRow->setSpacing(metrics::kPadSmall);
+  trackerFilterHeading_ = new QLabel(envelopeSection_);
+  trackerFilterHeading_->setObjectName(QStringLiteral("panelHeader"));
+  trackerFilterHeading_->setText(
+      QString::fromStdString(akseq::loc::tr("instrument.filter.heading")));
+  filterRow->addWidget(trackerFilterHeading_, 0, Qt::AlignVCenter);
+  trackerCutoffField_ = new ValueSpin(theme_, envelopeSection_);
+  trackerCutoffField_->configure(0, 127, 127, -1);
+  trackerResonanceField_ = new ValueSpin(theme_, envelopeSection_);
+  trackerResonanceField_->configure(0, 127, 0, -1);
+  trackerCutoffUseButton_ = new QToolButton(envelopeSection_);
+  trackerCutoffUseButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.use")));
+  trackerCutoffUseButton_->setCheckable(true);
+  trackerResonanceUseButton_ = new QToolButton(envelopeSection_);
+  trackerResonanceUseButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.use")));
+  trackerResonanceUseButton_->setCheckable(true);
+  filterRow->addWidget(trackerCutoffUseButton_, 0, Qt::AlignVCenter);
+  filterRow->addWidget(trackerCutoffField_, 0, Qt::AlignVCenter);
+  filterRow->addSpacing(metrics::kPad);
+  filterRow->addWidget(trackerResonanceUseButton_, 0, Qt::AlignVCenter);
+  filterRow->addWidget(trackerResonanceField_, 0, Qt::AlignVCenter);
+  filterRow->addStretch(1);
+  column->addLayout(filterRow);
+  trackerFilterHint_ = new QLabel(envelopeSection_);
+  trackerFilterHint_->setObjectName(QStringLiteral("previewCaption"));
+  trackerFilterHint_->setWordWrap(true);
+  trackerFilterHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.hint")));
+  column->addWidget(trackerFilterHint_);
+
+  const auto envelopeEdited = [this] { markEnvelopeEdited(); };
+  connect(trackerEnabledButton_, &QToolButton::clicked, this, envelopeEdited);
+  connect(trackerLoopButton_, &QToolButton::clicked, this, envelopeEdited);
+  connect(trackerSustainButton_, &QToolButton::clicked, this, envelopeEdited);
+  connect(trackerCutoffModeButton_, &QToolButton::clicked, this, envelopeEdited);
+  connect(trackerCutoffField_, &QLineEdit::editingFinished, this, envelopeEdited);
+  connect(trackerResonanceField_, &QLineEdit::editingFinished, this, envelopeEdited);
+  connect(trackerCutoffUseButton_, &QToolButton::clicked, this, envelopeEdited);
+  connect(trackerResonanceUseButton_, &QToolButton::clicked, this, envelopeEdited);
+
+  if (auto* layout = qobject_cast<QVBoxLayout*>(details->layout())) layout->addWidget(envelopeSection_);
+}
+
+akseq::config::TrackerEnvelope* InstrumentPanel::currentTrackerEnvelope() {
+  akseq::config::Instrument* instrument = selectedInstrumentMutable();
+  if (instrument == nullptr || !instrument->envelopes.present) return nullptr;
+  const auto kind = static_cast<akseq::config::TrackerEnvelopeKind>(
+      std::clamp(trackerEnvelopeKind_, 0, 2));
+  return &instrument->envelopes.get(kind);
+}
+
+void InstrumentPanel::refreshEnvelopeSection() {
+  if (envelopeSection_ == nullptr) return;
+  akseq::config::Instrument* instrument = selectedInstrumentMutable();
+  const bool show = loaded_ && tab_ == 0 && instrument != nullptr && instrument->envelopes.present;
+  envelopeSection_->setVisible(show);
+  if (!show) return;
+
+  const bool wasLoading = loading_;
+  loading_ = true;
+  const auto kind = static_cast<akseq::config::TrackerEnvelopeKind>(
+      std::clamp(trackerEnvelopeKind_, 0, 2));
+  akseq::config::TrackerEnvelope& envelope = instrument->envelopes.get(kind);
+  trackerVolumeButton_->setChecked(kind == akseq::config::TrackerEnvelopeKind::Volume);
+  trackerPanButton_->setChecked(kind == akseq::config::TrackerEnvelopeKind::Panning);
+  trackerPitchButton_->setChecked(kind == akseq::config::TrackerEnvelopeKind::Pitch);
+  trackerEnabledButton_->setChecked(envelope.enabled);
+  trackerLoopButton_->setChecked(envelope.loop);
+  trackerSustainButton_->setChecked(envelope.sustain);
+  trackerCutoffModeButton_->setVisible(kind == akseq::config::TrackerEnvelopeKind::Pitch);
+  trackerCutoffModeButton_->setChecked(envelope.cutoffMode);
+  trackerCurve_->setEnvelope(&envelope, kind);
+  trackerCutoffField_->setValue(instrument->filterCutoff >= 0 ? instrument->filterCutoff : 127);
+  trackerResonanceField_->setValue(instrument->filterResonance >= 0 ? instrument->filterResonance : 0);
+  trackerCutoffUseButton_->setChecked(instrument->filterCutoffSet);
+  trackerResonanceUseButton_->setChecked(instrument->filterResonanceSet);
+  loading_ = wasLoading;
+}
+
+void InstrumentPanel::markEnvelopeEdited() {
+  if (loading_) return;
+  akseq::config::Instrument* instrument = selectedInstrumentMutable();
+  akseq::config::TrackerEnvelope* envelope = currentTrackerEnvelope();
+  if (instrument == nullptr || envelope == nullptr) return;
+  envelope->enabled = trackerEnabledButton_->isChecked();
+  envelope->loop = trackerLoopButton_->isChecked();
+  envelope->sustain = trackerSustainButton_->isChecked();
+  if (trackerEnvelopeKind_ == 2) envelope->cutoffMode = trackerCutoffModeButton_->isChecked();
+  // The loop/sustain indices are node positions; a removed node can leave them past the end. Clamp them
+  // here, at the one place every gesture passes through, so the writer never emits an impossible range.
+  const int last = std::max(0, static_cast<int>(envelope->points.size()) - 1);
+  envelope->loopBegin = std::clamp(envelope->loopBegin, 0, last);
+  envelope->loopEnd = std::clamp(envelope->loopEnd, 0, last);
+  envelope->sustainBegin = std::clamp(envelope->sustainBegin, 0, last);
+  envelope->sustainEnd = std::clamp(envelope->sustainEnd, 0, last);
+
+  instrument->filterCutoff = trackerCutoffField_->value();
+  instrument->filterResonance = trackerResonanceField_->value();
+  instrument->filterCutoffSet = trackerCutoffUseButton_->isChecked();
+  instrument->filterResonanceSet = trackerResonanceUseButton_->isChecked();
+
+  dirty_ = true;
+  refreshEnvelopeSection();
+  updateSummary();
+}
+
+void InstrumentPanel::onEnvelopePointAdded(int tick, int value) {
+  akseq::config::TrackerEnvelope* envelope = currentTrackerEnvelope();
+  if (envelope == nullptr) return;
+  const akseq::config::TrackerEnvelopeRange range = akseq::config::trackerEnvelopeRange(
+      static_cast<akseq::config::TrackerEnvelopeKind>(std::clamp(trackerEnvelopeKind_, 0, 2)));
+  envelope->points.push_back({std::clamp(tick, 0, 9999), std::clamp(value, range.minimum, range.maximum)});
+  std::stable_sort(envelope->points.begin(), envelope->points.end(),
+                   [](const akseq::config::TrackerEnvelopePoint& a,
+                      const akseq::config::TrackerEnvelopePoint& b) { return a.tick < b.tick; });
+  markEnvelopeEdited();
+}
+
+void InstrumentPanel::onEnvelopePointMoved(int index, int tick, int value) {
+  akseq::config::TrackerEnvelope* envelope = currentTrackerEnvelope();
+  if (envelope == nullptr || index < 0 || index >= static_cast<int>(envelope->points.size())) return;
+  const akseq::config::TrackerEnvelopeRange range = akseq::config::trackerEnvelopeRange(
+      static_cast<akseq::config::TrackerEnvelopeKind>(std::clamp(trackerEnvelopeKind_, 0, 2)));
+  envelope->points[static_cast<std::size_t>(index)] = {
+      std::clamp(tick, 0, 9999), std::clamp(value, range.minimum, range.maximum)};
+  std::stable_sort(envelope->points.begin(), envelope->points.end(),
+                   [](const akseq::config::TrackerEnvelopePoint& a,
+                      const akseq::config::TrackerEnvelopePoint& b) { return a.tick < b.tick; });
+  markEnvelopeEdited();
+}
+
+void InstrumentPanel::onEnvelopePointRemoved(int index) {
+  akseq::config::TrackerEnvelope* envelope = currentTrackerEnvelope();
+  if (envelope == nullptr || index < 0 || index >= static_cast<int>(envelope->points.size())) return;
+  envelope->points.erase(envelope->points.begin() + index);
+  markEnvelopeEdited();
+}
+
+QString InstrumentPanel::trackerEnvelopeSummary() const {
+  const akseq::config::Instrument* instrument = selectedInstrument();
+  if (instrument == nullptr || !instrument->envelopes.present) return QStringLiteral("<none>");
+  return QStringLiteral("tracker envelopes: %1 filterCutoff=%2/%3 filterResonance=%4/%5")
+      .arg(trackerCurve_ != nullptr ? trackerCurve_->summary() : QStringLiteral("<no curve>"))
+      .arg(instrument->filterCutoff)
+      .arg(instrument->filterCutoffSet ? 1 : 0)
+      .arg(instrument->filterResonance)
+      .arg(instrument->filterResonanceSet ? 1 : 0);
 }
 
 QColor InstrumentPanel::sampleColourForId(int sampleId) const {
@@ -2817,7 +3084,55 @@ void InstrumentPanel::retranslate() {
   if (previewHeading_ != nullptr) {
     previewHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.preview.heading")));
   }
+  // THE TRACKER ENVELOPE SECTION (docs/221), re-worded from the keys it was built with.
+  if (trackerEnvelopeHeading_ != nullptr) {
+    trackerEnvelopeHeading_->setText(
+        QString::fromStdString(akseq::loc::tr("instrument.envelope.heading")));
+  }
+  if (trackerVolumeButton_ != nullptr) {
+    trackerVolumeButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.volume")));
+  }
+  if (trackerPanButton_ != nullptr) {
+    trackerPanButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.pan")));
+  }
+  if (trackerPitchButton_ != nullptr) {
+    trackerPitchButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.pitch")));
+  }
+  if (trackerEnabledButton_ != nullptr) {
+    trackerEnabledButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.enabled")));
+  }
+  if (trackerLoopButton_ != nullptr) {
+    trackerLoopButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.loop")));
+  }
+  if (trackerSustainButton_ != nullptr) {
+    trackerSustainButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.sustain")));
+  }
+  if (trackerCutoffModeButton_ != nullptr) {
+    trackerCutoffModeButton_->setText(
+        QString::fromStdString(akseq::loc::tr("instrument.envelope.cutoffMode")));
+    trackerCutoffModeButton_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("instrument.envelope.cutoffMode.tip")));
+  }
+  if (trackerEnvelopeHint_ != nullptr) {
+    trackerEnvelopeHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.hint")));
+  }
+  if (trackerFilterHeading_ != nullptr) {
+    trackerFilterHeading_->setText(
+        QString::fromStdString(akseq::loc::tr("instrument.filter.heading")));
+  }
+  if (trackerCutoffUseButton_ != nullptr) {
+    trackerCutoffUseButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.use")));
+    trackerCutoffUseButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.filter.use.tip")));
+  }
+  if (trackerResonanceUseButton_ != nullptr) {
+    trackerResonanceUseButton_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.use")));
+    trackerResonanceUseButton_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.filter.use.tip")));
+  }
+  if (trackerFilterHint_ != nullptr) {
+    trackerFilterHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.hint")));
+  }
   updateEnvelopePreview();
+  refreshEnvelopeSection();
   // The panes' own words, then this pane's heading through the one function that sets it.
   if (sampleView_ != nullptr) sampleView_->retranslate();
   // The list rows carry names from the MODEL and the unit words in their tooltips, so they are rebuilt rather

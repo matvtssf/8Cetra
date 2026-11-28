@@ -63,6 +63,11 @@ const char* effectNameKeyFor(edit::EffectKind kind, bool echoFamily) {
       return "effect.switch.slur.name";
     case edit::EffectKind::Legato:
       return "effect.switch.legato.name";
+    // THE TRACKER FILTER (docs/221): its own two names, not the generic "other".
+    case edit::EffectKind::Cutoff:
+      return "effect.kind.cutoff";
+    case edit::EffectKind::Resonance:
+      return "effect.kind.resonance";
     case edit::EffectKind::Count:
       break;
   }
@@ -96,6 +101,10 @@ ScoreSymbol glyphForKind(edit::EffectKind kind, bool echoFamily) {
     case edit::EffectKind::Sustain:
     case edit::EffectKind::Volume:
       return ScoreSymbol::GlyphSwitch;
+    // The tracker filter's two continuous parameters have no dedicated score glyph yet; they are not a
+    // switch, so they take no chip rather than the wrong one.
+    case edit::EffectKind::Cutoff:
+    case edit::EffectKind::Resonance:
     case edit::EffectKind::Velocity:
     case edit::EffectKind::Count:
       break;
@@ -371,7 +380,10 @@ std::vector<ScoreAnnotation> scoreAnnotations(const Sequence& sequence, std::uin
       case edit::EffectKind::Slur:
       case edit::EffectKind::Legato:
       case edit::EffectKind::Velocity:
-        // The note itself carries the slide and the slur; a per-track chip would duplicate it.
+      case edit::EffectKind::Cutoff:
+      case edit::EffectKind::Resonance:
+        // The note itself carries the slide and the slur; a per-track chip would duplicate it. The
+        // tracker filter is a continuous parameter with no glyph, so it adds no chip either.
         break;
       case edit::EffectKind::Count:
         break;

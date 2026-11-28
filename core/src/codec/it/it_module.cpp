@@ -134,7 +134,24 @@ constexpr std::uint8_t kFlagLinkGxx = 0x20;
 constexpr std::uint8_t kFlagMidiPitch = 0x40;
 
 constexpr std::uint16_t kSpecialMessage = 0x0001;
+constexpr std::uint16_t kSpecialEditHistory = 0x0002;
 constexpr std::uint16_t kSpecialMidiConfig = 0x0008;
+// The embedded MIDI macro block: 9 global + 16 parametered + 128 fixed fields x 32 bytes (SwiftIT §3.4;
+// ITTECH "MIDI Macro Configuration"). IT writes this only when Special bit 3 is set.
+constexpr int kMidiMacroGlobalCount = 9;
+constexpr int kMidiMacroParameteredCount = 16;
+constexpr int kMidiMacroFixedCount = 128;
+constexpr int kMidiMacroFieldBytes = 32;
+constexpr int kMidiMacroFieldCount =
+    kMidiMacroGlobalCount + kMidiMacroParameteredCount + kMidiMacroFixedCount;
+constexpr std::size_t kMidiMacroBlockBytes =
+    static_cast<std::size_t>(kMidiMacroFieldCount) * kMidiMacroFieldBytes;  // 4896
+
+// IT'S DEFAULT CONFIGURATION (SwiftIT §3.4): SF0 sets the resonant filter's cutoff from the Zxx parameter;
+// Z80-Z8F set resonance in 16 steps from the fixed macro's own number; every other field is empty.
+// (Defined after the anonymous namespace: a member function cannot be defined inside it.)
+
+
 
 constexpr std::uint8_t kEnvelopeEnabled = 0x01;
 constexpr std::uint8_t kEnvelopeLoop = 0x02;
@@ -926,6 +943,11 @@ void parseModernInstrument(std::span<const std::uint8_t> bytes, std::size_t offs
   instrument.name = readFixedString(bytes, offset + 0x20, 26);
   instrument.filterCutoff = readU8(bytes, offset + 0x3A) & 0x7F;
   instrument.filterResonance = readU8(bytes, offset + 0x3B) & 0x7F;
+  // BIT 7 IS "USE THIS VALUE" (SwiftIT §3.6/§3.8 errata; OpenMPT stores the enable flag there). Keeping it
+  // apart from the value is what lets the writer put the file back as it was: 0x7F with the bit clear is
+  // "no initial filter", not "cutoff 127".
+  instrument.filterCutoffSet = (readU8(bytes, offset + 0x3A) & 0x80) != 0;
+  instrument.filterResonanceSet = (readU8(bytes, offset + 0x3B) & 0x80) != 0;
   instrument.midiChannel = readU8(bytes, offset + 0x3C);
   instrument.midiProgram = readU8(bytes, offset + 0x3D);
   instrument.midiBank = static_cast<int>(readU16(bytes, offset + 0x3E));
@@ -1295,6 +1317,87 @@ void parseSample(Module& module, std::span<const std::uint8_t> bytes, int sample
     patternOffsets[i] = readU32(bytes, patternTableOffset + i * kTableWordCount);
   }
 
+  // --- embedded MIDI macro configuration (docs/221) -----------------------------------------
+  //
+  // It follows the offset tables (or the edit history, when Special bit 1 is set): 4896 bytes = 153
+  // fields of 32, in the order global (9), parametered SF0-SFF (16), fixed Z80-ZFF (128). ITTECH calls
+  // this the "MIDI configuration"; a Zxx command means nothing without it, because the strings define
+  // which commands a Zxx runs. `module.midiMacros` already holds IT's defaults, so a file with no block
+  // (or an unreadable one) still answers every command the way IT itself would.
+  if (header.hasMidiConfig) {
+    std::size_t macroOffset =
+        patternTableOffset + kTableWordCount * static_cast<std::size_t>(patternCount);
+    bool historyRead = false;
+    if ((header.special & kSpecialEditHistory) != 0) {
+      if (rangeOk(bytes, macroOffset, 2)) {
+        const int historyCount = readU16(bytes, macroOffset);
+        const std::size_t historyBytes = 2 + static_cast<std::size_t>(historyCount) * 8;
+        if (historyBytes <= bytes.size() - macroOffset) {
+          macroOffset += historyBytes;
+          historyRead = true;
+        }
+      }
+      if (!historyRead) {
+        diagnose(module, "module: the edit-history flag is set but its entries do not fit the file; the "
+                         "MIDI macro configuration was read from the end of the offset tables");
+      }
+    }
+    if (!rangeOk(bytes, macroOffset, kMidiMacroBlockBytes)) {
+      diagnose(module, "module: the MIDI macro configuration flag is set but its 4896-byte block at " +
+                            hexDword(static_cast<std::uint32_t>(macroOffset)) +
+                            " is outside the file; IT's default macros are used");
+    } else {
+      const auto fieldAt = [&bytes, macroOffset](int index) {
+        const std::size_t start = macroOffset + static_cast<std::size_t>(index) * kMidiMacroFieldBytes;
+        std::size_t length = 0;
+        while (length < static_cast<std::size_t>(kMidiMacroFieldBytes) &&
+               readU8(bytes, start + length) != 0) {
+          ++length;
+        }
+        while (length > 0 && readU8(bytes, start + length - 1) == ' ') --length;
+        std::string text;
+        text.reserve(length);
+        for (std::size_t i = 0; i < length; ++i) {
+          const std::uint8_t value = readU8(bytes, start + i);
+          text.push_back(value >= 0x20 && value < 0x7F ? static_cast<char>(value) : '?');
+        }
+        return text;
+      };
+      for (int i = 0; i < kMidiMacroGlobalCount; ++i) {
+        module.midiMacros.global[static_cast<std::size_t>(i)] = fieldAt(i);
+      }
+      for (int i = 0; i < kMidiMacroParameteredCount; ++i) {
+        module.midiMacros.parametered[static_cast<std::size_t>(i)] =
+            fieldAt(kMidiMacroGlobalCount + i);
+      }
+      for (int i = 0; i < kMidiMacroFixedCount; ++i) {
+        module.midiMacros.fixed[static_cast<std::size_t>(i)] =
+            fieldAt(kMidiMacroGlobalCount + kMidiMacroParameteredCount + i);
+      }
+      module.midiMacros.embedded = true;
+      int customFixed = 0;
+      for (int i = 0; i < kMidiMacroFixedCount; ++i) {
+        const std::string expected = [&] {
+          if (i >= 16) return std::string();
+          char text[9];
+          std::snprintf(text, sizeof(text), "F0F001%02X", i * 8);
+          return std::string(text);
+        }();
+        if (module.midiMacros.fixed[static_cast<std::size_t>(i)] != expected) ++customFixed;
+      }
+      const bool defaultParametered =
+          module.midiMacros.parametered[0] == "F0F000z" &&
+          std::all_of(module.midiMacros.parametered.begin() + 1, module.midiMacros.parametered.end(),
+                      [](const std::string& text) { return text.empty(); });
+      diagnose(module, "module: embedded MIDI macro configuration decoded (" +
+                            std::to_string(module.midiMacros.parametered[0].empty() ? 0 : 1) +
+                            " SF0 cutoff macro, " + std::to_string(customFixed) +
+                            " non-default fixed macro(s)" +
+                            (defaultParametered ? ", IT default parametered set" : ", custom parametered set") +
+                            "); Zxx/SFx resolve through it");
+    }
+  }
+
   // --- patterns, instruments, samples (each block located by its own offset) ---
   module.patterns.resize(static_cast<std::size_t>(patternCount));
   for (std::size_t i = 0; i < module.patterns.size(); ++i) {
@@ -1330,6 +1433,21 @@ void parseSample(Module& module, std::span<const std::uint8_t> bytes, int sample
 }
 
 }  // namespace
+
+MidiMacroConfig::MidiMacroConfig() {
+  global[0] = "FF";       // start
+  global[1] = "FC";       // stop
+  global[3] = "9cnv";     // note on
+  global[4] = "9cn0";     // note off
+  global[7] = "Bc0a20b";  // bank select
+  global[8] = "Ccp";      // program change
+  parametered[0] = "F0F000z";
+  for (int i = 0; i < 16; ++i) {
+    char text[9];
+    std::snprintf(text, sizeof(text), "F0F001%02X", i * 8);
+    fixed[static_cast<std::size_t>(i)] = text;
+  }
+}
 
 // =============================================================================
 // API
@@ -1431,6 +1549,11 @@ std::string toText(const Module& module) {
     text += " none";
   }
   text += "\n";
+
+  text += "  midi macros: ";
+  text += module.midiMacros.embedded ? "embedded" : "IT default";
+  text += " (SF0 \"" + module.midiMacros.parametered[0] + "\", Z80 \"" +
+          module.midiMacros.fixed[0] + "\")\n";
 
   text += "  orders(" + std::to_string(module.orders.size()) + "):";
   for (const std::uint8_t order : module.orders) text += " " + std::to_string(order);

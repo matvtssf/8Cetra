@@ -207,6 +207,10 @@ set(AKSEQ_UI_SOURCES
   # EnvelopePane above: that pane is the full articulation editor and is no longer in the instrument tab).
   envelope_preview.h
   envelope_preview.cpp
+  # THE TRACKER INSTRUMENT'S ENVELOPE EDITOR (docs/221): the Instruments tab's Volume/Pan/Pitch (and
+  # cutoff-mode) node editor, for an instrument that came from an Impulse Tracker module.
+  instrument_envelope_curve.h
+  instrument_envelope_curve.cpp
   instrument_panel.h
   instrument_panel.cpp
   # THE EFFECT DESTINATIONS MODAL. Moved out of the instrument pane's body at the user's request ("it's

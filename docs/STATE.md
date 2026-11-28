@@ -8,6 +8,23 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+**2026-11-28 (IMPULSE TRACKER CUTOFF/RESONANCE - the format/model half of the owner's "utilize those tabs for
+importing/exporting cutoff/resonance"):** docs/221. `Zxx` is IT's MIDI-macro command, so the container now
+decodes the 4,896-byte embedded macro block (153 x 32 fields) or constructs IT's default configuration
+(`SF0 = F0F000z` cutoff, `Z80`-`Z8F` resonance in 16 steps), and the new evaluator resolves `SFx` selection,
+`Z00`-`Z7F` parametered macros and `Z80`-`ZFF` fixed macros into cutoff/resonance/reset commands, including the
+internal `F0F000xx`/`F0F001xx` messages and `FA`/`FC`/`FF`. The importer emits the model's `0xE1`/`0xE2`
+events (owner's tester `rocksolid.it`: 15,977 Z sites -> 6,292 cutoff + 22 resonance; 11 IFC/IFR instruments,
+2 filter envelopes, 36 instruments with their 25-point envelopes), `config::Instrument` carries IFC/IFR with
+bit-7 "use this value" plus the three envelopes (pitch = cutoff mode), and the writer puts the Zxx cells, the
+`Z80-ZFF` 1:1 macro block and the IMPI envelopes/filter back. Round-trip measured: counts identical,
+`"Syn long Res"`'s 11-point filter envelope and its IFC/IFR survive. New **Cutoff** and **Resonance** effect
+tabs (lanes in the tracker's 0..127 units), and an Instruments-tab Volume/Pan/Pitch node editor with CUTOFF
+MODE and INITIAL FILTER. Open: the AUDIO half (a resonant low-pass in the engines) and Conker's CC33/CC34
+emission into the same commands are the other agent's task; docs/221 §9 is the shared contract. The lane draws
+the COMMANDED cutoff, not the cutoff-envelope-modulated value, and an edited instrument envelope changes the
+exported module rather than the already-baked per-tick automation until re-import.
+
 **2026-11-21 (A TWILIGHT PRINCESS SONG CONVERTED TO IMPULSE TRACKER - user: "all the instrument names are using
 FF7 instruments?? I thought we stopped making FF7 Akao the basis of the hub format? I also thought we fixed cross
 platform conversions? The tempo for the music is slower etc too"):** docs/219. Two measured, unrelated faults,

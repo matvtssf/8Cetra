@@ -107,6 +107,32 @@ inline constexpr std::uint8_t kOrderEnd = 255;   // the song ends here
 inline constexpr std::uint8_t kOrderSkip = 254;  // skip this order position (an unplayed slot)
 
 // =============================================================================
+// THE MIDI MACRO CONFIGURATION (docs/221)
+// =============================================================================
+//
+// IT's pattern `Zxx` / `SFx` commands are not fixed effects: they execute strings from the module's own
+// MIDI macro configuration, which the file may embed (Special bit 3, 4896 bytes = 153 fields x 32: nine
+// global macros, sixteen parametered macros SF0-SFF, then 128 fixed macros Z80-ZFF). When nothing is
+// embedded IT's DEFAULT configuration applies: SF0 is `F0F000z` (set the resonant filter's cutoff) and
+// Z80-Z8F are `F0F001xx` with xx stepping 00,08,..78 (resonance in 16 steps); everything else is empty.
+//
+// The default is applied at construction, so a module with no embedded block still answers every Zxx with
+// the command IT itself would run. `embedded` records which of the two states the file was in.
+struct MidiMacroConfig {
+  static constexpr int kGlobalCount = 9;
+  static constexpr int kParameteredCount = 16;
+  static constexpr int kFixedCount = 128;
+  static constexpr int kFieldBytes = 32;
+
+  std::array<std::string, kGlobalCount> global;
+  std::array<std::string, kParameteredCount> parametered;
+  std::array<std::string, kFixedCount> fixed;
+  bool embedded = false;
+
+  MidiMacroConfig();  // IT's default configuration (see the comment above)
+};
+
+// =============================================================================
 // PATTERNS
 // =============================================================================
 
@@ -219,9 +245,13 @@ struct Instrument {
   int defaultPan = 128;        // 0..64 with 128 = "off/derive", or 0..64 from bit 7 of the flags
   int randomVolume = 0;
   int randomPanning = 0;
-  // Initial filter state.
+  // Initial filter state. `filterCutoffSet`/`filterResonanceSet` are bit 7 of the file's IFC/IFR byte:
+  // IT's "use this value" bit (the value itself is 0..127). They are kept separate from the value so a
+  // writer can reproduce the byte: a parsed 0x7F without the bit is "no setting", not "cutoff 127".
   int filterCutoff = 0;        // IFC, 0..127
   int filterResonance = 0;     // IFR, 0..127
+  bool filterCutoffSet = false;
+  bool filterResonanceSet = false;
   int midiChannel = 0;
   int midiProgram = 0;
   int midiBank = 0;
@@ -347,6 +377,9 @@ struct Module {
   std::vector<Pattern> patterns;
   std::vector<Instrument> instruments;
   std::vector<Sample> samples;
+  // The embedded (or default) MIDI macro configuration: what `Zxx`/`SFx` actually execute in this
+  // module. Never empty: construction fills IT's defaults, and a parsed block replaces them.
+  MidiMacroConfig midiMacros;
   // Everything the parser wants the user to know: a sample whose compression it had to approximate, an
   // order entry past the pattern list, an instrument in the pre-2.04 format. Deterministic order, English
   // (the shell localises presentation; drivers emit diagnostics).

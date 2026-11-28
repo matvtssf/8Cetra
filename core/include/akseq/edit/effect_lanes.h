@@ -128,6 +128,26 @@ enum class EffectKind : std::uint8_t {
   // Noise is rare in music and common in sound effects; the rack lists it for the same reason every other
   // effect is listed, so an imported or authored sound effect can show and toggle it.
   Noise,
+  // ==========================================================================================
+  // THE TRACKER FILTER (Impulse Tracker; docs/221)
+  // ==========================================================================================
+  //
+  // IT's resonant low-pass is not an AKAO effect: it is driven by each module's own pattern commands -
+  // `Z00`-`Z7F` (the active parametered macro, cutoff by default), `Z80`-`ZFF` (the 128 fixed macros,
+  // resonance `Z80`-`Z8F` by default) and `SF0`-`SFF` (which parametered macro is active) - and by each
+  // instrument's `IFC`/`IFR` initial cutoff/resonance plus its optional cutoff envelope. The importer
+  // resolves those commands through the module's OWN embedded MIDI macro configuration (or IT's default
+  // one) and carries the results as the model's `0xE1`/`0xE2` control events (see `akao_seq.h`):
+  //
+  //   Cutoff     = the filter's cutoff, 0 (lowest) .. 127 (open)
+  //   Resonance  = the filter's resonance, 0 (none) .. 127 (full)
+  //
+  // TWO TABS, because they are two parameters a tracker edits separately. The IT writer reads the events
+  // back and writes the module's macro configuration itself, so the values round-trip without a unit
+  // conversion. These lanes appear only on a document that carries the commands; no other engine is
+  // shown a filter it does not have.
+  Cutoff,
+  Resonance,
   Count
 };
 

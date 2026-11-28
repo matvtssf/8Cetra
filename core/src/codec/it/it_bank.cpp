@@ -1206,6 +1206,47 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
     instrument.source = "IT instrument " + std::to_string(i + 1);
     if (maps[i].drumKit) instrument.source += " (key-mapped percussion kit)";
     instrument.kind = info.kind;
+    // THE TRACKER INSTRUMENT'S OWN ENVELOPES AND INITIAL FILTER (docs/221). These are what the Instruments
+    // tab edits and the IT writer puts back into the IMPI header; the audible per-tick bake is separate and
+    // unchanged. `present` is set for every modern instrument because IT gives each one three envelopes, even
+    // when they are disabled.
+    {
+      const auto copyEnvelope = [](const Envelope& source, config::TrackerEnvelope& target) {
+        target.enabled = source.enabled;
+        target.loop = source.loopEnabled;
+        target.sustain = source.sustainEnabled;
+        target.carry = source.carry;
+        target.cutoffMode = source.filter;
+        target.loopBegin = source.loopBegin;
+        target.loopEnd = source.loopEnd;
+        target.sustainBegin = source.sustainBegin;
+        target.sustainEnd = source.sustainEnd;
+        const int count = std::clamp(source.pointCount, 0, kEnvelopePoints);
+        target.points.clear();
+        target.points.reserve(static_cast<std::size_t>(count));
+        for (int p = 0; p < count; ++p) {
+          target.points.push_back({source.points[static_cast<std::size_t>(p)].tick,
+                                   source.points[static_cast<std::size_t>(p)].value});
+        }
+      };
+      copyEnvelope(source.volumeEnvelope, instrument.envelopes.get(config::TrackerEnvelopeKind::Volume));
+      copyEnvelope(source.panEnvelope, instrument.envelopes.get(config::TrackerEnvelopeKind::Panning));
+      copyEnvelope(source.pitchEnvelope, instrument.envelopes.get(config::TrackerEnvelopeKind::Pitch));
+      instrument.envelopes.present = !instrument.envelopes.get(config::TrackerEnvelopeKind::Volume).points.empty() ||
+                                     !instrument.envelopes.get(config::TrackerEnvelopeKind::Panning).points.empty() ||
+                                     !instrument.envelopes.get(config::TrackerEnvelopeKind::Pitch).points.empty();
+      if (instrument.envelopes.present) ++out.stats.instrumentEnvelopes;
+      if (source.filterCutoffSet || source.filterResonanceSet) {
+        instrument.filterCutoffSet = source.filterCutoffSet;
+        instrument.filterResonanceSet = source.filterResonanceSet;
+        instrument.filterCutoff = source.filterCutoff;
+        instrument.filterResonance = source.filterResonance;
+        ++out.stats.filterInstrumentDefaults;
+      }
+      if (source.pitchEnvelope.enabled && source.pitchEnvelope.filter) {
+        ++out.stats.filterEnvelopeInstruments;
+      }
+    }
     instrument.drumNote = maps[i].drumKit ? config::kDrumNoteAny : config::kDrumNoteUnassigned;
     // THE HOME PROGRAM: the sample the C-5 written key (IT note 60) maps to, else the first mapped key's. It
     // is a display/search anchor; the stream's program comes from `programFor()` per key.

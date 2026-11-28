@@ -543,6 +543,7 @@ endif()
 target_sources(akseq_core PRIVATE
   src/codec/it/it_module.cpp
   src/codec/it/it_bank.cpp
+  src/codec/it/it_filter.cpp
   src/codec/it/it_import.cpp
   src/codec/it/it_write.cpp
   src/driver/it_drivers.cpp

@@ -94,6 +94,29 @@ enum class Category : std::uint8_t {
 // the same timing the import used to bake into note durations - now a per-song switch instead.
 inline constexpr std::uint8_t kSustainPedalOpcode = 0xFB;
 
+// ---- THE TRACKER FILTER AS MODEL EVENTS (Impulse Tracker; docs/221) -------------------------------
+//
+// AKAO has no per-voice filter, but an imported Impulse Tracker module does: IT's resonant low-pass is
+// driven by the pattern's Zxx / SFx commands (cutoff, resonance, reset) and by each instrument's IFC/IFR
+// defaults and cutoff envelope. The model therefore carries the two per-track COMMANDS as its own
+// control events, exactly as the sustain pedal above:
+//
+//   * `kFilterCutoffOpcode` = 0xE1, operand = cutoff 0..127, mnemonic "FilterCutoff";
+//   * `kFilterResonanceOpcode` = 0xE2, operand = resonance 0..127, mnemonic "FilterResonance".
+//
+// 0xE1/0xE2 are VGMTrans-unimplemented bytes in VERSION_1_0 (the decoder gives them Category::Unknown and
+// no operand); 0xE0 is deliberately not used (the shell's old add-effect table wrote it for Volume), and
+// 0xFB is the pedal. Only the MODEL and the IT importer/writer use these bytes: an AKAO encoder must drop
+// them by name rather than write them, because a real AKAO file's 0xE1 is not a filter command.
+//
+// THE VALUES ARE THE TRACKER'S OWN, because that is what the effect rack edits and what the writer
+// needs: cutoff 0 (lowest) .. 127 (open), resonance 0 (none) .. 127 (full). The IT writer maps them to
+// `Zxx` (cutoff) and `Z(0x80+resonance)` (resonance) under a MIDI macro configuration it writes into
+// the module, so the numbers round-trip without a unit conversion.
+inline constexpr std::uint8_t kFilterCutoffOpcode = 0xE1;
+inline constexpr std::uint8_t kFilterResonanceOpcode = 0xE2;
+
+
 // THE SOURCE TARGET'S PITCH-MODULATION ENVELOPE, ON THE EVENT THAT ARMED IT.
 //
 // The AKAO vocabulary has vibrato opcodes (0xB4/0xB5/0xB6) and this model has always been able to
@@ -156,6 +179,13 @@ struct Event {
 // Whether an event is the model's sustain-pedal event.
 [[nodiscard]] inline bool isSustainPedalEvent(const Event& event) noexcept {
   return event.opcode == kSustainPedalOpcode && event.category == Category::Control;
+}
+// Whether an event is one of the model's tracker-filter commands (`isFilterEvent`). DECLARED HERE, after
+// `Event`, because the two constants above sit with the other opcode constants and a helper cannot take an
+// (Event&) before the type exists.
+[[nodiscard]] inline bool isFilterEvent(const Event& event) noexcept {
+  return event.category == Category::Control &&
+         (event.opcode == kFilterCutoffOpcode || event.opcode == kFilterResonanceOpcode);
 }
 
 

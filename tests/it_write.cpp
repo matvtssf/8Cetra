@@ -30,6 +30,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/it/it_bank.h"  // the shared IT-note <-> model-key law the writer's mapping uses
+#include "akseq/codec/it/it_filter.h"
 #include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/codec/it/it_write.h"
@@ -2272,6 +2273,274 @@ void testBombingMissionItAudit() {
 #endif
 }
 
+// THE MACRO EVALUATOR (docs/221): the default configuration is the one IT itself uses, and a custom
+// configuration's internal messages are followed instead of a fixed table.
+void testFilterMacroEvaluator() {
+  akseq::codec::it::MidiMacroConfig defaults;
+  auto run = [](const akseq::codec::it::MidiMacroConfig& config, int active, int param) {
+    return akseq::codec::it::resolveZCommand(config, active, param);
+  };
+  akseq::codec::it::FilterMacroResult result = run(defaults, 0, 0x40);
+  check(result.filterMessage, "macro: the default SF0 macro is a filter command");
+  check(result.commands.size() == 1 && result.commands[0].kind == akseq::codec::it::FilterCommandKind::Cutoff &&
+            result.commands[0].value == 0x40,
+        "macro: Z40 with SF0 sets cutoff 0x40");
+  result = run(defaults, 0, 0x88);
+  check(result.commands.size() == 1 &&
+            result.commands[0].kind == akseq::codec::it::FilterCommandKind::Resonance &&
+            result.commands[0].value == 0x40,
+        "macro: Z88 with the default fixed macros sets resonance 0x40 (the 8-step table)");
+  result = run(defaults, 0, 0x90);
+  check(result.commands.empty(), "macro: Z90 is unused in IT's default configuration");
+
+  akseq::codec::it::MidiMacroConfig custom = defaults;
+  custom.parametered[3] = "F0F001z";  // SF3 = set resonance from the Zxx parameter
+  result = run(custom, 3, 0x25);
+  check(result.commands.size() == 1 &&
+            result.commands[0].kind == akseq::codec::it::FilterCommandKind::Resonance &&
+            result.commands[0].value == 0x25,
+        "macro: a custom parametered macro is executed instead of the cutoff default");
+  custom.fixed[0x40] = "FA";  // ZC0 resets the filter
+  result = run(custom, 0, 0xC0);
+  check(result.commands.size() == 1 && result.commands[0].kind == akseq::codec::it::FilterCommandKind::Reset,
+        "macro: a fixed macro carrying FA resets the filter");
+  custom.parametered[4] = "F0F000z F0F001z";  // several internal messages in one macro
+  result = run(custom, 4, 0x30);
+  check(result.commands.size() == 2 && result.commands[0].kind == akseq::codec::it::FilterCommandKind::Cutoff &&
+            result.commands[1].kind == akseq::codec::it::FilterCommandKind::Resonance,
+        "macro: a macro may set cutoff and resonance together");
+}
+
+// =============================================================================
+// THE TRACKER FILTER AND TRACKER INSTRUMENT ENVELOPES (docs/221)
+// =============================================================================
+//
+// A model that carries the two filter commands and an instrument with the three tracker envelopes + the
+// initial filter must write: the Zxx cells, the MIDI macro configuration that gives them their meaning, and
+// the IMPI filter/envelope fields. Then the module must re-parse to the same values. This is the deterministic
+// half of the rocksolid.it measurement (the corpus run covers the real sweeps).
+void testFilterCommandsAndTrackerEnvelopes() {
+  using akseq::codec::it::Cell;
+  using akseq::codec::it::Instrument;
+  using akseq::codec::it::Pattern;
+  using akseq::codec::it::Row;
+  Sequence sequence = makeFixtureSong(48);
+  Track& track = sequence.tracks[1];
+  track.events.push_back(
+      makeControl(5, akseq::codec::akao::kFilterCutoffOpcode, Category::Control, "FilterCutoff", 40, 40));
+  track.events.push_back(makeControl(7, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                                     "FilterResonance", 77, 41));
+  track.events.push_back(
+      makeControl(30, akseq::codec::akao::kFilterCutoffOpcode, Category::Control, "FilterCutoff", 100, 42));
+  std::stable_sort(track.events.begin(), track.events.end(),
+                   [](const Event& a, const Event& b) { return a.tick < b.tick; });
+  for (std::size_t i = 0; i < track.events.size(); ++i) track.events[i].offset = static_cast<std::uint32_t>(i);
+
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::config::InstrumentModel model = makeFixtureModel();
+  akseq::config::Instrument& instrument = model.instruments.front();
+  instrument.envelopes.present = true;
+  auto& volume = instrument.envelopes.get(akseq::config::TrackerEnvelopeKind::Volume);
+  volume.enabled = true;
+  volume.points = {{0, 64}, {10, 40}, {20, 0}};
+  auto& pitch = instrument.envelopes.get(akseq::config::TrackerEnvelopeKind::Pitch);
+  pitch.enabled = true;
+  pitch.cutoffMode = true;
+  pitch.points = {{0, -16}, {12, 16}};
+  instrument.filterCutoff = 42;
+  instrument.filterCutoffSet = true;
+  instrument.filterResonance = 77;
+  instrument.filterResonanceSet = true;
+
+  akseq::codec::it::WriteOptions options;
+  options.songName = "Filter fixture";
+  ExportResult out = runExport(sequence, bank, &model, nullptr, options);
+  check(!out.bytes.empty(), "filter fixture: export produced bytes");
+
+  const akseq::base::Result<Module> parsed = akseq::codec::it::readItFile(out.bytes);
+  check(parsed.ok(), "filter fixture: the module re-parses");
+  if (!parsed.ok()) return;
+  const Module& module = parsed.value;
+  check(module.header.hasMidiConfig, "filter fixture: the header declares the MIDI macro configuration");
+  check((module.header.special & 0x08) != 0, "filter fixture: special bit 3 is set");
+  check(module.midiMacros.embedded, "filter fixture: the macro configuration is embedded");
+  check(module.midiMacros.parametered[0] == "F0F000z",
+        "filter fixture: SF0 runs the cutoff from the Zxx parameter");
+  check(module.midiMacros.fixed[0] == "F0F00100", "filter fixture: Z80 sets resonance 0");
+  check(module.midiMacros.fixed[77] == "F0F0014D", "filter fixture: ZCD sets resonance 77");
+  check(module.midiMacros.fixed[127] == "F0F0017F", "filter fixture: ZFF sets resonance 127");
+
+  // The pattern cells: cutoff 40 -> Z28; resonance 77 -> ZCD; the later cutoff 100 -> Z64.
+  std::map<int, int> zParams;
+  for (const Pattern& pattern : module.patterns) {
+    for (const Row& row : pattern.rowsData) {
+      for (const Cell& cell : row.cells) {
+        if (cell.effect == 26) ++zParams[cell.param];
+      }
+    }
+  }
+  check(zParams.count(0x28) == 1, "filter fixture: cutoff 40 was written as Z28");
+  check(zParams.count(0xCD) == 1, "filter fixture: resonance 77 was written as ZCD");
+  check(zParams.count(0x64) == 1, "filter fixture: cutoff 100 was written as Z64");
+
+  check(!module.instruments.empty(), "filter fixture: the instrument was written");
+  if (!module.instruments.empty()) {
+    const Instrument& written = module.instruments.front();
+    checkEq(written.filterCutoff, 42, "filter fixture: IFC value");
+    check(written.filterCutoffSet, "filter fixture: IFC use bit");
+    checkEq(written.filterResonance, 77, "filter fixture: IFR value");
+    check(written.filterResonanceSet, "filter fixture: IFR use bit");
+    checkEq(written.volumeEnvelope.pointCount, 3, "filter fixture: volume envelope node count");
+    check(written.volumeEnvelope.points[1].tick == 10 && written.volumeEnvelope.points[1].value == 40,
+          "filter fixture: volume envelope node tick/value");
+    check(written.pitchEnvelope.filter, "filter fixture: the pitch envelope is a filter envelope");
+  }
+
+  // AND THE IMPORT SIDE: the same module carries the two model commands and the instrument's data back.
+  const akseq::base::Result<akseq::codec::it::ItImport> imported =
+      akseq::codec::it::importIt(module);
+  check(imported.ok(), "filter fixture: the module imports");
+  if (!imported.ok()) return;
+  int cutoffEvents = 0;
+  int resonanceEvents = 0;
+  for (const Track& importedTrack : imported.value.sequence.tracks) {
+    for (const Event& event : importedTrack.events) {
+      if (event.opcode == akseq::codec::akao::kFilterCutoffOpcode && event.operand == 40) ++cutoffEvents;
+      if (event.opcode == akseq::codec::akao::kFilterResonanceOpcode && event.operand == 77) ++resonanceEvents;
+    }
+  }
+  checkEq(cutoffEvents, 1, "filter fixture: cutoff 40 came back as one model event");
+  checkEq(resonanceEvents, 1, "filter fixture: resonance 77 came back as one model event");
+  check(!imported.value.instrumentModel.instruments.empty(),
+        "filter fixture: the import carries the instrument model");
+  if (!imported.value.instrumentModel.instruments.empty()) {
+    const akseq::config::Instrument& reimported = imported.value.instrumentModel.instruments.front();
+    checkEq(reimported.filterCutoff, 42, "filter fixture: re-imported IFC");
+    check(reimported.filterCutoffSet, "filter fixture: re-imported IFC use bit");
+    checkEq(reimported.filterResonance, 77, "filter fixture: re-imported IFR");
+    check(reimported.envelopes.present, "filter fixture: re-imported tracker envelopes");
+    check(reimported.envelopes.get(akseq::config::TrackerEnvelopeKind::Pitch).cutoffMode,
+          "filter fixture: re-imported filter envelope mode");
+  }
+}
+
+// THE USER'S OWN TESTER (docs/221): `I:\music work\rocksolid.it` is the real module whose 15,977 Z cells
+// sweep the cutoff and whose instruments carry IFC/IFR and an 11-point filter envelope. The synthetic fixture
+// above pins the mechanics; this pins the actual file, including the envelope values the raw bytes store as
+// carry deltas. Skips (never passes) without the corpus.
+void testRockSolidFilterRoundTrip() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(AKSEQ_IT_DIR) / "rocksolid.it";
+  std::error_code error;
+  if (!fs::exists(path, error)) {
+    std::printf("it_write: rocksolid filter round trip SKIP (no %s)\n", path.string().c_str());
+    return;
+  }
+  std::ifstream input(path, std::ios::binary);
+  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                        std::istreambuf_iterator<char>());
+  const akseq::base::Result<Module> module = akseq::codec::it::readItFile(bytes);
+  check(module.ok(), "rocksolid: parses");
+  if (!module.ok()) return;
+  check(!module.value.midiMacros.embedded,
+        "rocksolid: the module has no embedded macro block, so IT's defaults must be in force");
+  check(module.value.midiMacros.parametered[0] == "F0F000z", "rocksolid: the default SF0 macro is cutoff");
+  const akseq::base::Result<akseq::codec::it::ItImport> source =
+      akseq::codec::it::importIt(module.value);
+  check(source.ok(), "rocksolid: imports");
+  if (!source.ok()) return;
+  check(source.value.stats.filterZCommands > 5000, "rocksolid: the Z-cell census is in the thousands");
+  check(source.value.stats.filterCutoffEvents > 5000, "rocksolid: most Z cells resolve to cutoff events");
+  check(source.value.stats.filterResonanceEvents > 0, "rocksolid: the fixed macros also set resonance");
+
+  auto countFilterEvents = [](const Sequence& sequence, int* cutoff, int* resonance) {
+    *cutoff = 0;
+    *resonance = 0;
+    for (const Track& track : sequence.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == akseq::codec::akao::kFilterCutoffOpcode) ++*cutoff;
+        if (event.opcode == akseq::codec::akao::kFilterResonanceOpcode) ++*resonance;
+      }
+    }
+  };
+  int sourceCutoff = 0;
+  int sourceResonance = 0;
+  countFilterEvents(source.value.sequence, &sourceCutoff, &sourceResonance);
+
+  akseq::codec::it::WriteOptions options;
+  options.songName = "rocksolid filter round trip";
+  akseq::codec::it::ExportReport report;
+  const akseq::base::Result<std::vector<std::uint8_t>> exported = akseq::codec::it::exportItFile(
+      source.value.sequence, source.value.bank, &source.value.instrumentModel, &source.value.velocities,
+      options, &report);
+  check(exported.ok(), "rocksolid: exports");
+  if (!exported.ok()) return;
+  bool namesFilterCells = false;
+  for (const std::string& line : report.diagnostics) {
+    if (line.find("tracker-filter command(s) written as Zxx") != std::string::npos) namesFilterCells = true;
+  }
+  check(namesFilterCells, "rocksolid: the export report counts the Z cells it wrote");
+
+  const akseq::base::Result<Module> parsed = akseq::codec::it::readItFile(exported.value);
+  check(parsed.ok(), "rocksolid: the exported module re-parses");
+  if (!parsed.ok()) return;
+  check(parsed.value.midiMacros.embedded, "rocksolid: the export embeds the macro configuration that runs its Z cells");
+  check(parsed.value.midiMacros.fixed[77] == "F0F0014D", "rocksolid: ZCD sets resonance 77 in the written block");
+  const akseq::base::Result<akseq::codec::it::ItImport> reimported =
+      akseq::codec::it::importIt(parsed.value);
+  check(reimported.ok(), "rocksolid: the exported module re-imports");
+  if (!reimported.ok()) return;
+  int writtenCutoff = 0;
+  int writtenResonance = 0;
+  countFilterEvents(reimported.value.sequence, &writtenCutoff, &writtenResonance);
+  checkEq(writtenCutoff, sourceCutoff, "rocksolid: every cutoff command survives the round trip");
+  checkEq(writtenResonance, sourceResonance, "rocksolid: every resonance command survives the round trip");
+
+  // THE FILTER ENVELOPE, BY NAME (the writer preserves instrument names). "Syn long Res" is instrument 28
+  // in the source, with an 11-point pitch envelope used as the cutoff envelope (flags 0x8B: on, loop,
+  // carry, filter). Its node values are stored as carry deltas; the parser normalises them, and the writer
+  // must put the absolute values back, not the deltas.
+  const auto findByName = [](const akseq::config::InstrumentModel& model,
+                             const std::string& name) -> const akseq::config::Instrument* {
+    for (const akseq::config::Instrument& instrument : model.instruments) {
+      if (instrument.name == name) return &instrument;
+    }
+    return nullptr;
+  };
+  const akseq::config::Instrument* sourceEnvelopeInstrument =
+      findByName(source.value.instrumentModel, "Syn long Res");
+  const akseq::config::Instrument* writtenEnvelopeInstrument =
+      findByName(reimported.value.instrumentModel, "Syn long Res");
+  check(sourceEnvelopeInstrument != nullptr, "rocksolid: the source instrument 'Syn long Res' exists");
+  check(writtenEnvelopeInstrument != nullptr, "rocksolid: the exported instrument 'Syn long Res' exists");
+  if (sourceEnvelopeInstrument != nullptr && writtenEnvelopeInstrument != nullptr) {
+    const auto& before =
+        sourceEnvelopeInstrument->envelopes.get(akseq::config::TrackerEnvelopeKind::Pitch);
+    const auto& after =
+        writtenEnvelopeInstrument->envelopes.get(akseq::config::TrackerEnvelopeKind::Pitch);
+    checkEq(after.points.size(), before.points.size(), "rocksolid: the filter envelope keeps its node count");
+    check(after.cutoffMode, "rocksolid: the filter envelope keeps its cutoff mode");
+    checkEq(static_cast<int>(after.enabled), static_cast<int>(before.enabled),
+            "rocksolid: the filter envelope keeps its enabled flag");
+    checkEq(static_cast<int>(after.loop), static_cast<int>(before.loop),
+            "rocksolid: the filter envelope keeps its loop flag");
+    std::size_t mismatches = 0;
+    for (std::size_t i = 0; i < std::min(after.points.size(), before.points.size()); ++i) {
+      if (after.points[i].tick != before.points[i].tick || after.points[i].value != before.points[i].value) {
+        ++mismatches;
+      }
+    }
+    checkEq(static_cast<int>(mismatches), 0, "rocksolid: every filter-envelope node round-trips");
+    checkEq(writtenEnvelopeInstrument->filterCutoff, sourceEnvelopeInstrument->filterCutoff,
+            "rocksolid: the instrument's IFC value round-trips");
+    checkEq(writtenEnvelopeInstrument->filterResonance, sourceEnvelopeInstrument->filterResonance,
+            "rocksolid: the instrument's IFR value round-trips");
+    checkEq(static_cast<int>(writtenEnvelopeInstrument->filterResonanceSet),
+            static_cast<int>(sourceEnvelopeInstrument->filterResonanceSet),
+            "rocksolid: the instrument's IFR use bit round-trips");
+  }
+}
+
 int main() {
   checkTuningLaws();
   testStereoPlanarSampleRoundTrip();
@@ -2299,6 +2568,9 @@ int main() {
   testLoopJump();
   testVelocityFold();
   testSlurGlide();
+  testFilterMacroEvaluator();
+  testFilterCommandsAndTrackerEnvelopes();
+  testRockSolidFilterRoundTrip();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();

@@ -119,6 +119,14 @@ const char* effectKindName(EffectKind kind, EffectNameFamily family) {
       return "Noise";
     case EffectKind::Sustain:
       return "Sustain";
+    // THE TRACKER FILTER (docs/221). Impulse Tracker's resonant low-pass is commanded by the module's
+    // pattern Zxx/SFx bytes and by each instrument's IFC/IFR; the two lanes are separate because they are
+    // separate parameters with separate ranges. The words are the tracker's own - a Cutoff tab and a
+    // Resonance tab - so the tab strip says what the module says.
+    case EffectKind::Cutoff:
+      return "Cutoff";
+    case EffectKind::Resonance:
+      return "Resonance";
     case EffectKind::Count:
       break;
   }
@@ -1088,6 +1096,11 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   noise.kind = EffectKind::Noise;
   EffectLane sustain;
   sustain.kind = EffectKind::Sustain;
+  // THE TRACKER FILTER (docs/221): one lane per parameter, fed by the model's 0xE1/0xE2 events.
+  EffectLane cutoff;
+  cutoff.kind = EffectKind::Cutoff;
+  EffectLane resonance;
+  resonance.kind = EffectKind::Resonance;
 
   bool havePan = false;
   bool haveVibrato = false;
@@ -1103,6 +1116,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool havePitchMod = false;
   bool haveNoise = false;
   bool haveSustain = false;
+  bool haveCutoff = false;
+  bool haveResonance = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -1273,6 +1288,21 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         const int pedal = e.operand != 0 ? 1 : 0;
         addPoint(sustain.points, e, e.tick, pedal, pedal);
         haveSustain = true;
+        break;
+      }
+      // THE TRACKER FILTER (docs/221). The importer resolved the module's Zxx/SFx commands through its own
+      // MIDI macro configuration into these two model events; the lane draws the values the file commands,
+      // in the tracker's own 0..127 units, so the IT writer can put the same numbers back.
+      case akseq::codec::akao::kFilterCutoffOpcode: {
+        const int value = static_cast<int>(e.operand) & 0x7F;
+        addPoint(cutoff.points, e, e.tick, value, value);
+        haveCutoff = true;
+        break;
+      }
+      case akseq::codec::akao::kFilterResonanceOpcode: {
+        const int value = static_cast<int>(e.operand) & 0x7F;
+        addPoint(resonance.points, e, e.tick, value, value);
+        haveResonance = true;
         break;
       }
       case 0xC2:  // Per-track send ON / echo-on (EON set)
@@ -1579,6 +1609,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (havePitchMod) lanes.push_back(std::move(pitchMod));
   if (haveNoise) lanes.push_back(std::move(noise));
   if (haveSustain) lanes.push_back(std::move(sustain));
+  if (haveCutoff) lanes.push_back(std::move(cutoff));
+  if (haveResonance) lanes.push_back(std::move(resonance));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -1726,7 +1758,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::Slur,         EffectKind::Legato,
                               EffectKind::PitchWheel,   EffectKind::Sustaining,
                               EffectKind::Crossfade,    EffectKind::PitchMod,
-                              EffectKind::Noise,        EffectKind::Sustain};
+                              EffectKind::Noise,        EffectKind::Sustain,
+                              EffectKind::Cutoff,       EffectKind::Resonance};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -1757,6 +1790,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool noiseOn = false;
   bool sustainSeen = false;
   bool sustainOn = false;
+  bool cutoffSeen = false;
+  bool cutoffOn = false;
+  bool resonanceSeen = false;
+  bool resonanceOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -1791,6 +1828,17 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case akseq::codec::akao::kSustainPedalOpcode:
           sustainSeen = true;
           sustainOn = e.operand != 0;
+          break;
+        // THE TRACKER FILTER (docs/221). The two parameters are continuous, so `on` is simply "the track
+        // commands it": there is no off command in IT - a cutoff of 127 and a resonance of 0 are the
+        // bypass values, but an explicit 127 still means the track touched the filter.
+        case akseq::codec::akao::kFilterCutoffOpcode:
+          cutoffSeen = true;
+          cutoffOn = true;
+          break;
+        case akseq::codec::akao::kFilterResonanceOpcode:
+          resonanceSeen = true;
+          resonanceOn = true;
           break;
         case 0xC2:
           reverbOn = true;
@@ -2008,6 +2056,14 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.inUse = sustainSeen;
         row.on = sustainOn;
         break;
+      case EffectKind::Cutoff:
+        row.inUse = cutoffSeen;
+        row.on = cutoffOn;
+        break;
+      case EffectKind::Resonance:
+        row.inUse = resonanceSeen;
+        row.on = resonanceOn;
+        break;
       case EffectKind::Count:
         break;
     }
@@ -2123,6 +2179,16 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       events.push_back(EffectEvent{0xC4, {0, 0, 0}, 0, "NoiseOn"});
       events.push_back(EffectEvent{0xAC, {50, 0, 0}, 1, "NoiseClock"});
       break;
+    // THE TRACKER FILTER (docs/221). A cutoff/resonance value is the parameter itself; "on" is the value
+    // that makes the filter audible without closing it completely (cutoff mid-range, resonance off).
+    case EffectKind::Cutoff:
+      events.push_back(EffectEvent{akseq::codec::akao::kFilterCutoffOpcode, {64, 0, 0}, 1,
+                                   "FilterCutoff"});
+      break;
+    case EffectKind::Resonance:
+      events.push_back(EffectEvent{akseq::codec::akao::kFilterResonanceOpcode, {0, 0, 0}, 1,
+                                   "FilterResonance"});
+      break;
     case EffectKind::Count:
       break;
   }
@@ -2173,6 +2239,17 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       // The clock register is left alone: it is chip-wide and switching one voice out of noise has no
       // business changing the rate every other noise voice is running at.
       events.push_back(EffectEvent{0xC5, {0, 0, 0}, 0, "NoiseOff"});
+      break;
+    // THE TRACKER FILTER (docs/221). "Off" means the bypass values the IT documentation names: cutoff
+    // fully open (127) and no resonance (0). These are values, not a switch, which is why the rack's
+    // Cutoff/Resonance pages are continuous pages and never show a switch.
+    case EffectKind::Cutoff:
+      events.push_back(EffectEvent{akseq::codec::akao::kFilterCutoffOpcode, {127, 0, 0}, 1,
+                                   "FilterCutoff"});
+      break;
+    case EffectKind::Resonance:
+      events.push_back(EffectEvent{akseq::codec::akao::kFilterResonanceOpcode, {0, 0, 0}, 1,
+                                   "FilterResonance"});
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:
@@ -2238,6 +2315,15 @@ bool effectValueEvent(EffectKind kind, int value, int slideTicks, EffectEvent* o
     case EffectKind::TremoloDepth:
       *out = EffectEvent{0xB9, {static_cast<std::uint8_t>(v), 0, 0}, 1, "TremoloDepth"};
       return true;
+    // THE TRACKER FILTER (docs/221): one operand, the tracker's own 0..127 value.
+    case EffectKind::Cutoff:
+      *out = EffectEvent{akseq::codec::akao::kFilterCutoffOpcode, {static_cast<std::uint8_t>(v), 0, 0}, 1,
+                         "FilterCutoff"};
+      return true;
+    case EffectKind::Resonance:
+      *out = EffectEvent{akseq::codec::akao::kFilterResonanceOpcode,
+                         {static_cast<std::uint8_t>(v), 0, 0}, 1, "FilterResonance"};
+      return true;
     default:
       return false;
   }
@@ -2278,6 +2364,10 @@ bool effectOpcodeMatches(EffectKind kind, std::uint8_t opcode) noexcept {
              opcode == 0xCF;
     case EffectKind::Sustain:
       return opcode == akseq::codec::akao::kSustainPedalOpcode;
+    case EffectKind::Cutoff:
+      return opcode == akseq::codec::akao::kFilterCutoffOpcode;
+    case EffectKind::Resonance:
+      return opcode == akseq::codec::akao::kFilterResonanceOpcode;
     case EffectKind::Velocity:
     case EffectKind::Count:
       return false;

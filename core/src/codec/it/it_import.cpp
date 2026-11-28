@@ -24,6 +24,7 @@
 // direction (it_write.cpp). This file is the only one that knows the canonical model.
 
 #include "akseq/codec/it/it_import.h"
+#include "akseq/codec/it/it_filter.h"
 #include "akseq/codec/it/it_lfo_map.h"
 
 #include "akseq/codec/akao/akao_seq.h"
@@ -424,6 +425,13 @@ struct ChannelState {
   int rowTicks = 0;
   int rowEffect = 0;
   int rowParam = 0;
+  // THE MIDI MACRO SELECTOR AND THE FILTER STATE (docs/221). `SFx` selects which parametered macro the
+  // channel's `Z00`-`Z7F` commands run (SF0 by default). The two values are IT's per-channel filter state:
+  // a Zxx that sets the same value again emits no new model event, so a static filter does not bloat the
+  // lane. IT starts with the filter open (cutoff 127, no resonance) - the bypass values it documents.
+  int activeParameteredMacro = 0;
+  int filterCutoff = 127;
+  int filterResonance = 0;
   int dataTick = 0;
   bool dataPending = false;
   int pendingNote = kNone;
@@ -1268,6 +1276,7 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
   std::array<ChannelState, kMaxChannels> states{};
   bool reportedFilterEnvelope = false;
   bool reportedSlurFallback = false;
+  bool reportedUnresolvedFilterMacro = false;
 
   for (int channel = 0; channel < kMaxChannels; ++channel) {
     ChannelState& state = states[static_cast<std::size_t>(channel)];
@@ -2222,7 +2231,11 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
             finish(Disposition::Carried);
             break;
           case kSubSF:
-            finish(Disposition::Dropped);
+            // SFx SELECTS THE PARAMETERED MACRO Z00-Z7F RUN from now on (docs/221). The selection has no
+            // canonical event of its own: its effect is visible in what the following Z commands do, which
+            // is exactly what the import resolves. A module without any SFx cell stays on SF0, IT's default.
+            state.activeParameteredMacro = value & 0x0F;
+            finish(Disposition::Carried);
             break;
           default:  // S0x/S1x/S2x: IT itself no-ops these (CommandSTable)
             finish(Disposition::Dropped);
@@ -2257,10 +2270,78 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         countEffect(stats.effects[static_cast<std::size_t>(kFxY - 1)], Disposition::Carried);
         break;
       }
-      case kFxZ:
-        countEffect(stats.effects[static_cast<std::size_t>(kFxZ - 1)], Disposition::Dropped);
-        ++stats.droppedEvents;
+      case kFxZ: {
+        // THE TRACKER FILTER (docs/221). `Zxx` is the MIDI-macro command, not a fixed filter command: what
+        // it does is defined by the module's own MIDI macro configuration (or IT's default one), and the
+        // internal messages `F0F000xx` / `F0F001xx` / `FA`/`FC`/`FF` are the only ones this program can
+        // execute. Each resolved filter message becomes a model event at this cell's tick, so the effect
+        // rack's Cutoff/Resonance lanes and the IT writer read the VALUES THE FILE COMMANDS.
+        ItEffectStat& stat = stats.effects[static_cast<std::size_t>(kFxZ - 1)];
+        ++stats.filterZCommands;
+        const FilterMacroResult resolved =
+            resolveZCommand(module.midiMacros, state.activeParameteredMacro, param);
+        if (resolved.unresolved) {
+          ++stats.filterMacroUnresolved;
+          if (!reportedUnresolvedFilterMacro) {
+            reportedUnresolvedFilterMacro = true;
+            diagnostics.push_back("filter: a Zxx macro could not be fully resolved (" +
+                                  resolved.reason +
+                                  "); every filter message that WAS resolved is carried, the rest is "
+                                  "counted in stats.filterMacroUnresolved");
+          }
+        }
+        if (!resolved.filterMessage) {
+          // A Zxx that runs only MIDI/plugin messages has no canonical sink. IT's own Zxx defaults are
+          // filter commands, so this is a module with a custom macro configuration; named, not guessed.
+          countEffect(stat, Disposition::Dropped);
+          ++stats.droppedEvents;
+          ++stats.filterNonFilterZ;
+          break;
+        }
+        for (const FilterCommand& command : resolved.commands) {
+          switch (command.kind) {
+            case FilterCommandKind::Cutoff: {
+              const int value = clampInt(command.value, 0, 127);
+              if (value != state.filterCutoff) {
+                pushBaked(channel, tick, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                          "FilterCutoff", {static_cast<std::uint8_t>(value)});
+                state.filterCutoff = value;
+                ++stats.filterCutoffEvents;
+              }
+              break;
+            }
+            case FilterCommandKind::Resonance: {
+              const int value = clampInt(command.value, 0, 127);
+              if (value != state.filterResonance) {
+                pushBaked(channel, tick, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                          "FilterResonance", {static_cast<std::uint8_t>(value)});
+                state.filterResonance = value;
+                ++stats.filterResonanceEvents;
+              }
+              break;
+            }
+            case FilterCommandKind::Reset:
+              // FA/FC/FF: cutoff open, resonance none. Only the halves that actually CHANGE are written,
+              // so a reset after a filter-off state does not add two points that say nothing.
+              if (state.filterCutoff != 127) {
+                pushBaked(channel, tick, akseq::codec::akao::kFilterCutoffOpcode, Category::Control,
+                          "FilterCutoff", {127});
+                state.filterCutoff = 127;
+                ++stats.filterCutoffEvents;
+              }
+              if (state.filterResonance != 0) {
+                pushBaked(channel, tick, akseq::codec::akao::kFilterResonanceOpcode, Category::Control,
+                          "FilterResonance", {0});
+                state.filterResonance = 0;
+                ++stats.filterResonanceEvents;
+              }
+              ++stats.filterResets;
+              break;
+          }
+        }
+        countEffect(stat, Disposition::Carried);
         break;
+      }
       default:
         break;
     }
@@ -2630,6 +2711,11 @@ Result<ItImport> importIt(const Module& module, const ItImportOptions& options) 
     stats.bankSamples = bankBuild.stats.samplesConverted;
     stats.bankEncodedBytes = static_cast<int>(bankBuild.stats.encodedBytes);
     stats.bankOctaveCopies = bankBuild.stats.octaveCopies;
+    // The Instruments tab's tracker envelopes / initial filters come from the bank build (docs/221); the
+    // import's own counters mirror them so the report has one sentence with all three facts.
+    stats.instrumentEnvelopes = bankBuild.stats.instrumentEnvelopes;
+    stats.filterInstrumentDefaults = bankBuild.stats.filterInstrumentDefaults;
+    stats.filterEnvelopeInstruments = bankBuild.stats.filterEnvelopeInstruments;
     out.bankLabel = "Impulse Tracker sample bank (" + std::to_string(bankBuild.stats.programs) +
                     " program(s), " + std::to_string(bankBuild.stats.samplesConverted) + " sample(s), " +
                     std::to_string(bankBuild.stats.octaveCopies) + " octave copy(ies), " +
@@ -2920,6 +3006,25 @@ Result<ItImport> importIt(const Module& module, const ItImportOptions& options) 
     if (stat.approximated > 0) line += ", " + std::to_string(stat.approximated) + " approximated";
     if (stat.dropped > 0) line += ", " + std::to_string(stat.dropped) + " dropped";
     diagnostics.push_back(std::move(line));
+  }
+  if (stats.filterZCommands > 0) {
+    diagnostics.push_back(
+        "filter: " + std::to_string(stats.filterZCommands) + " Z site(s) resolved through " +
+        (module.midiMacros.embedded ? "the module's embedded MIDI macro configuration"
+                                    : "IT's default macro configuration (SF0 = cutoff, Z80-Z8F = resonance)") +
+        "; " + std::to_string(stats.filterCutoffEvents) + " cutoff / " +
+        std::to_string(stats.filterResonanceEvents) + " resonance model event(s), " +
+        std::to_string(stats.filterResets) + " reset(s), " + std::to_string(stats.filterNonFilterZ) +
+        " Z site(s) with no filter message, " + std::to_string(stats.filterMacroUnresolved) +
+        " unresolved macro(s); the Cutoff and Resonance racks show them");
+  }
+  if (stats.instrumentEnvelopes > 0 || stats.filterInstrumentDefaults > 0) {
+    diagnostics.push_back(
+        "instrument filter: " + std::to_string(stats.filterInstrumentDefaults) +
+        " instrument(s) set an initial cutoff/resonance (IFC/IFR), " +
+        std::to_string(stats.filterEnvelopeInstruments) +
+        " use a filter envelope; " + std::to_string(stats.instrumentEnvelopes) +
+        " instrument(s) carry their 25-point volume/pan/pitch envelopes in the Instruments tab");
   }
   for (std::size_t i = 0; i < stats.volumeColumn.size(); ++i) {
     const ItEffectStat& stat = stats.volumeColumn[i];

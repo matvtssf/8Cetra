@@ -1,0 +1,276 @@
+# 221 — Impulse Tracker cutoff/resonance: pattern macros, instrument filter and envelopes
+
+**Round: 2026-11-28.** Owner: `deepseek-flash:lead`. This is the model/format half of the cutoff and
+resonance feature the owner commissioned on 2026-11-28 ("You're implementing cutoff/resonance tabs via
+N64 Conker's Bad Fur Day in another chat. Could you please utilize those tabs for importing/exporting
+Impulse Tracker cutoff/resonance?"). The AUDIO (a resonant low-pass in the engines) and Conker's emission
+into the same model commands are the OTHER agent's half; §9 states the shared contract so the two cannot
+grow two opinions about one feature.
+
+Evidence tags follow `docs/README.md`: **[M]** measured here, **[C]** from a reference document/implementation,
+**[?]** open.
+
+The owner's tester is `I:\music work\rocksolid.it` ("Rock Solid IT style", 36 instruments): **15,977 Z cells**
+across the played timeline, 11 instruments with IFC/IFR and two with an 11-point filter envelope. Every
+count below is that file unless another is named.
+
+---
+
+## 1. What the product now does
+
+| piece | where | state |
+|---|---|---|
+| IT MIDI macro configuration: the embedded 4,896-byte block, or IT's default macros | `it_module.h/.cpp` (`MidiMacroConfig`) | **done**, 153 fields |
+| IFC/IFR: value 0..127 **and** bit 7 "use this value" | `it_module.h` (`Instrument::filterCutoff*`) | **done** |
+| macro evaluator: `SFx` selection, `Zxx` parametered/fixed, `F0F000xx`, `F0F001xx`, `FA`/`FC`/`FF` reset | `it_filter.h/.cpp` | **done** |
+| import: filter commands → the model's `0xE1`/`0xE2` events | `it_import.cpp` | **done**, 6,292 cutoff + 22 resonance events on rocksolid |
+| instrument model: three 25-point envelopes, cutoff mode, initial filter | `config/instrument_model.h`, `it_bank.cpp` | **done**, 36/36 instruments carry envelopes |
+| export: `Zxx` cells + the macro configuration that runs them + IMPI envelopes/filter | `it_write.cpp` | **done**, 6,314 Z cells written, values round-trip |
+| effect tabs: **Cutoff** and **Resonance** | `edit/effect_lanes.*`, `ui/effect_names.h`, locales | **done**, both appear on a track that carries commands |
+| Instruments tab: Volume/Pan/Pitch node editor, CUTOFF MODE, INITIAL FILTER | `ui/instrument_envelope_curve.*`, `ui/instrument_panel.*` | **done**, screenshots §7 |
+| audible filter for IT playback | `play/software_mixer_renderer` | **not this half** — the audio task (see §9) |
+
+---
+
+## 2. The IT laws this implements  **[C]**
+
+`Zxx` is not a filter command in Impulse Tracker. It is the **MIDI macro** command, and what it executes is
+defined by the module's own macro configuration:
+
+* `Z00`–`Z7F` run the **parametered** macro selected on that channel by `SFx` (SF0 by default), with the
+  macro's `z` variable set to the operand;
+* `Z80`–`ZFF` run **fixed** macro `xx-0x80` (128 of them);
+* `SF0`–`SFF` select which parametered macro `Z00`–`Z7F` will run.
+
+The internal messages that matter to a filter are `F0 F0 00 xx` (cutoff), `F0 F0 01 xx` (resonance) and
+`FA`/`FC`/`FF` (reset to cutoff 127, resonance 0). Everything else a macro can carry is MIDI/plugin traffic
+and has no canonical sink. Sources: the OpenMPT wiki's *Zxx Macros* and *Macro Configuration* pages, and
+the SwiftIT format reference's §3.4 (the block layout and IT's default strings) and §6.11–6.12. **[C]**
+
+**IT's default configuration** (what a module without an embedded block uses, and therefore what rocksolid
+uses):
+
+| field | default |
+|---|---|
+| SF0 | `F0F000z` — set **cutoff** from the Zxx parameter |
+| SF1–SFF | empty |
+| Z80–Z8F | `F0F001xx` with xx = `00, 08, 10, … 78` — **resonance** in 16 steps |
+| Z90–ZFF | empty |
+
+That is why an ordinary module's cutoff sweeps are plain `Z00`–`Z7F` cells with no `SFx` anywhere, and
+why its resonance only reaches 120 rather than 127: measured on rocksolid, **Z cells 5,569 stored / 15,977
+during the played timeline**, `SFx` cells **0**, and the only resonance params present are `80`–`8F` **[M]**.
+
+A corpus census of **554 modules** found **37 with an embedded configuration**; all 37 are byte-for-byte
+IT's default, so the evaluator's generic path is exercised by tests rather than by the corpus **[M]**. The
+implementation still parses and executes custom strings because the owner's point is that a module MAY
+define them.
+
+---
+
+## 3. The container  **[M]**
+
+`MidiMacroConfig` holds 9 global, 16 parametered (`SF0`–`SFF`) and 128 fixed (`Z80`–`ZFF`) strings, each a
+32-byte NUL-padded ASCII field. The block sits after the pattern parapointer table, or after the edit
+history when Special bit 1 is set; Special bit 3 declares it. A module without one is constructed with
+IT's defaults, so a consumer never sees an empty configuration. The parser diagnoses a truncated/lying
+block and falls back to the defaults by name.
+
+`Instrument::filterCutoff` / `filterResonance` keep the 7-bit value and
+`filterCutoffSet` / `filterResonanceSet` keep bit 7 ("use this value"). Before this round the reader
+masked bit 7 into the value, which made 0x7F-with-the-bit and 0x7F-without-the-bit the same thing; rocksolid
+has both (instruments 2/3 `IFC=0x00`, instruments 21/22 `IFC=0xFF`, instrument 18 `IFR=0xC8`) and the writer
+now reproduces the original byte **[M]**.
+
+The pitch envelope's flag bit 7 was already decoded as `Envelope::filter`; it is now also copied to the
+model as `TrackerEnvelope::cutoffMode`. **Carry (bit 3)** is still normalised on read: the model holds
+absolute node values, and the writer emits absolute values with carry clear (semantically identical, not
+byte-identical, which the tests pin by comparing the imported model, not the raw bytes).
+
+---
+
+## 4. The evaluator  **[M]**  **[C]**
+
+`executeFilterMacro(text, zValue)` expands a macro string (hex nibbles; `z` as one full byte; every other
+lowercase variable is reported unresolved because the sequencer does not know the note/channel/velocity) and
+scans the bytes for the internal messages. `F0 F0` cannot occur in valid SysEx, so the scan cannot mistake
+MIDI payload for a command. `resolveZCommand(config, activeMacro, operand)` applies the `Z00`–`Z7F` /
+`Z80`–`ZFF` split and substitutes `z` (the raw operand for a fixed macro, the 0..127 operand for a
+parametered one — SwiftIT's de-facto rule).
+
+The synthetic test pins: default SF0 → cutoff, default Z88 → resonance 0x40, Z90 → nothing, a custom SF3
+`F0F001z` → resonance, a fixed macro containing `FA` → reset, and a macro carrying two internal messages →
+both commands.
+
+---
+
+## 5. The import  **[M]**
+
+Every `SFx` updates the channel's active parametered macro. Every `Zxx` is resolved through the module's
+configuration and each filter command becomes a model event at that cell's tick:
+
+* `0xE1` **FilterCutoff**, one operand 0..127;
+* `0xE2` **FilterResonance**, one operand 0..127.
+
+The importer keeps the channel's last cutoff/resonance and emits an event only when the value changes, so a
+static filter does not bloat the lane. A reset emits only the halves that change. A Z cell whose macro has
+no filter message is counted as dropped (it is MIDI/plugin traffic), and a macro with an unknown variable is
+counted and named once.
+
+**Measured on rocksolid** **[M]**: 15,977 Z sites, **6,292** cutoff events, **22** resonance events, 0
+non-filter Z, 0 unresolved macros, 11 instruments with an initial filter, 2 filter-envelope instruments, 36
+instruments with their envelope sets in the model. The exact numbers are also in the module's import
+diagnostics, so the shell's report states them.
+
+`ItImportStats` gained `filterZCommands`, `filterCutoffEvents`, `filterResonanceEvents`, `filterResets`,
+`filterNonFilterZ`, `filterMacroUnresolved`, `filterInstrumentDefaults`, `filterEnvelopeInstruments` and
+`instrumentEnvelopes`; `ItBankStats` carries the last three from the bank build.
+
+---
+
+## 6. The export  **[M]**
+
+### 6.1 Pattern cells
+
+The writer reads the two model events and places `Zxx` cells: cutoff as `Z00`–`Z7F`, resonance as
+`Z80`+resonance (the fixed macro number is the value itself). The effect column is shared with every other
+command: the cell prefers its own row, then the next three rows, and a run with no free column is counted
+and named (rocksolid: 6,314 cells, 9 ordinary effect-column conflicts, no filter loss).
+
+### 6.2 The macro configuration
+
+A module whose cells use `Zxx` must carry the configuration that gives them meaning, so the writer embeds
+one whenever it wrote a filter cell: SF0 = `F0F000z`, and all 128 fixed macros = `F0F001xx` with xx = 0..127.
+That last part is OpenMPT's documented "Z80-ZFF controls Resonance" preset and is what makes resonance
+lossless instead of quantised to 16 steps. Special bit 3 is set exactly when the block is written. A module
+with no filter cells writes no block (so ordinary exports are unchanged in size and bytes).
+
+### 6.3 Instruments
+
+`instrumentFromModel` writes the model's three envelopes and IFC/IFR when `envelopes.present` is true (an IT
+import), and falls back to the old SPU-ADSR synthesis for every other family. The instrument dedupe now
+compares the filter fields and all three envelopes, so two instruments that differ only in a filter envelope
+are no longer merged.
+
+### 6.4 Round-trip on the owner's tester
+
+`tests/it_write.cpp::testRockSolidFilterRoundTrip` (fixture-gated on `I:\music work\rocksolid.it`) asserts,
+through the shipping codec:
+
+* every cutoff command and every resonance command survives import → export → parse → import with the same
+  count (6,292 / 22);
+* the exported module embeds the macro block and `fixed[77] == "F0F0014D"`;
+* the instrument `"Syn long Res"` keeps its 11-point **filter** envelope — node ticks and absolute values —
+  plus its IFC/IFR values and use bits. Its source bytes store the nodes as carry deltas (flags 0x8B); the
+  test compares the normalised MODEL, which is the semantic truth, so a writer that re-emitted deltas as
+  absolutes would fail.
+
+Measured with the shipped `ittool`: `--export rocksolid.it` reports "6,314 tracker-filter command(s)
+written as Zxx", the output carries a 4,896-byte block at `0x472`, and a re-import reports both rack rows
+and the same counts **[M]**.
+
+---
+
+## 7. The Instruments tab  **[M]**
+
+A new section under the key map, shown only when the selected instrument carries tracker envelopes:
+
+* **VOLUME / PAN / PITCH** choose the envelope; **CUTOFF MODE** appears on PITCH and is checked when the
+  pitch envelope is the filter envelope;
+* **ENABLE / LOOP / SUSTAIN** mirror the IT flags; the loop/sustain ranges are drawn as translucent bands;
+* the curve is an editable node graph: drag a node, click empty space to add one, right-click to remove;
+  one drag commits one edit;
+* **INITIAL FILTER** exposes cutoff and resonance 0..127 with the module's own per-value `SET` bit.
+
+The widget and the codec share `trackerEnvelopeRange`, so the graph cannot claim a different range from the
+file. Edits write the Instruments tab's own model; the `.it` export now passes THAT model (not the const
+import-time copy) to the writer, so an edit reaches the module. `--instrument <n>` and `--envelope <k>` are
+new headless seams for the screenshots.
+
+Screenshots: `shots/it-filter/instruments-envelopes.png` (volume), `.../instruments-filter-envelope-pitch.png`
+(the 11-point filter envelope with CUTOFF MODE checked and resonance SET at 72).
+
+**Limit, stated:** an envelope edit changes the EXPORTED module, not the already-baked per-tick automation
+the session is playing. The importer bakes the envelopes into 0xA3/0xAA/0xD8 events at load; re-baking on
+every node drag is a different feature (and would need the note spans and the channel state the import
+computed). The tab therefore edits instrument DATA, which is what the file carries.
+
+---
+
+## 8. The Effect Rack tabs  **[M]**
+
+`EffectKind` gained **Cutoff** and **Resonance**. Their lanes come from the `0xE1`/`0xE2` events in
+tracker units; `effectRack` lists them only for a track that carries commands; `effectValueEvent` inserts
+or edits one `0xE1`/`0xE2` event; `effectOpcodeMatches` makes the tab's delete remove exactly those events.
+A screenshot of rocksolid track 4 shows the strip `… Pitch Wheel | Cutoff | Resonance` with ten tabs.
+
+The shell's Add Effect path allows the two model-only opcodes **only on an IT target** (the IT writer is the
+one writer that reads them); every other target refuses them, and the AKAO writers never see them because
+an IT document's export is not re-projected through the hub (a new condition in `exportItModule`).
+
+The tab strip and the page stack are now both set by the programmatic `selectTab` (the `--rack-tab` seam
+previously changed the tab bar and left the old page showing).
+
+---
+
+## 9. The shared contract with the Conker/audio task
+
+The owner's ruling is that cutoff/resonance are per-channel real-time automation in the CENTRAL format, with
+tabs, and they must sound. Division recorded in `docs/220` §6c:
+
+| part | owner |
+|---|---|
+| the model's `0xE1`/`0xE2` commands, IT's instrument filter, the lane kinds, the tabs | **this round, now landed** |
+| the AUDIO (a resonant low-pass in the engines) | the audio task (`play/resonant_filter.h`, `sdsp_engine`) |
+| Conker CC33/CC34/CC35 → the same model commands | the other task, on top of these opcodes |
+
+So the contract is: **cutoff and resonance are 0..127 in the tracker's own units**, cutoff 127 = open and
+resonance 0 = none; a source whose units differ (Conker's CC34 is a key-tracked offset with 64 at the
+note, CC33 is a Q amount) converts at its own edge and emits these two values. The lane and the IT writer
+then need no change when Conker's emission lands.
+
+---
+
+## 10. Verification  **[M]**
+
+* `it_write`: **549+ checks** (the new filter macro, synthetic round trip and rocksolid round trip included),
+  0 failed, corpus exit 0.
+* `it_module`, `it_import`, `effect_edit`, `volume_lane`: pass.
+* `tools/verify_fast.ps1`: 7/7 (one N64 fixture SKIP), 37.6 s.
+* `--ui-strings` in `--locale en` and `--locale ja`: 457/457 resolved, both.
+* `--selftest-ui` with no song: PASS. (Run against rocksolid itself it reports unrelated pre-existing
+  document-edit failures — note drag/group drag and the generic add/delete round trip on a 24-track module —
+  which are outside this feature; the no-song run is the documented gate.)
+* `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
+  cutoff/resonance counts.
+
+---
+
+## 11. Limits and open items
+
+1. **The IT filter is not audible yet.** The software-mixer renderer has no low-pass and does not read
+   `0xE1`/`0xE2`. The audio task's `ResonantFilter` is the intended consumer; wiring it to the software
+   mixer is a separate edit and was not taken here (it is that task's file).
+2. **The cutoff envelope does not modulate the lane.** The lane draws the COMMANDED cutoff (the Zxx value),
+   not `cutoff` after the instrument's filter-envelope modifier. Baking the envelope into per-tick cutoff
+   would be a faithful second implementation of IT's filter law and belongs with the audio work.
+3. **The export's macro configuration is the writer's, not the source's.** A module with custom macros is
+   resolved to VALUES on import and re-exported under the standard SF0/Z80-ZFF configuration. That is a
+   conversion (semantically equivalent, not byte-identical); it is what makes the values lossless.
+4. **Resonance above 127 or a filter MODE message** (`F0 F0 02 xx`, an OpenMPT extension) is counted, not
+   carried: IT itself has no mode command.
+5. **An import's baked envelope events and an edited instrument envelope can disagree in the session** (§7);
+   the file always carries the model, the playback still the baked shape until a re-import.
+
+---
+
+## 12. Files
+
+`core/include/akseq/codec/it/{it_module,it_filter,it_import,it_bank}.h`,
+`core/src/codec/it/{it_module,it_filter,it_import,it_bank}.cpp`,
+`core/include/akseq/config/instrument_model.h`, `core/include/akseq/codec/akao/akao_seq.h`,
+`core/include/akseq/edit/effect_lanes.h`, `core/src/edit/effect_lanes.cpp`,
+`core/src/view/score_effects.cpp`, `core/src/codec/it/it_write.cpp`, `core/CMakeLists.txt`,
+`ui/{instrument_envelope_curve.*,instrument_panel.*,effect_names.h,effect_rack_view.cpp,shell.cpp,shell.h,main.cpp,command_line.*}`,
+`CMakeLists.txt`, `locales/{en,ja}.txt`, `tests/{it_write,effect_edit}.cpp`,
+`shots/it-filter/*`.

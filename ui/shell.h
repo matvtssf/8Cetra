@@ -676,6 +676,10 @@ class MainWindow : public QMainWindow {
   // group exists only while the PWM row itself is selected, and a still image of it needs that selection.
   void selectSampleForCheck(int sampleId);
   void selectPwmSampleForCheck();
+  // Select a 1-based instrument row on the Instruments page, for a headless check (docs/221): the tracker
+  // envelope section follows the selected instrument, so a still of a filter-envelope instrument needs it.
+  void selectInstrumentForCheck(int instrumentRow);
+  void selectEnvelopeKindForCheck(int kind);
   // Select an effect rack tab by index, for a headless check.
   void selectRackTabForCheck(int tabIndex);
   // THE TRACKER'S CHORD EXPANSION, drivable without a mouse. The user asked for "an option to go one level

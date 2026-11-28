@@ -513,6 +513,11 @@ struct BuildTally {
   int glideCells = 0;           // `G FF` target-note cells written for a slur run
   int glideApproximations = 0;  // a glide target that had to re-attack (program changed) or lost its column
   int glideVolumeDisplaced = 0; // glides that took the volume column from the row's level byte
+  // THE TRACKER FILTER (docs/221): Zxx cells written for the model's 0xE1/0xE2 commands, and cells that
+  // had to move to a later row because the effect column was already taken.
+  int filterCells = 0;
+  int filterCellsMoved = 0;
+  int filterColumnConflicts = 0;
   std::map<std::string, int> droppedControl;
 };
 
@@ -1137,21 +1142,29 @@ class SongBuilder {
       // the pattern columns follow `modelIndexToWritten`. Names are not compared (a per-program
       // export's names are its own labels, not sound data).
       const auto sameInstrument = [](const Instrument& a, const Instrument& b) {
+        const auto sameEnvelope = [](const Envelope& x, const Envelope& y, bool isPitch) {
+          if (x.enabled != y.enabled || x.loopEnabled != y.loopEnabled ||
+              x.sustainEnabled != y.sustainEnabled || x.pointCount != y.pointCount ||
+              x.loopBegin != y.loopBegin || x.loopEnd != y.loopEnd ||
+              x.sustainBegin != y.sustainBegin || x.sustainEnd != y.sustainEnd) {
+            return false;
+          }
+          if (isPitch && x.filter != y.filter) return false;
+          for (int k = 0; k < x.pointCount; ++k) {
+            const auto& px = x.points[static_cast<std::size_t>(k)];
+            const auto& py = y.points[static_cast<std::size_t>(k)];
+            if (px.tick != py.tick || px.value != py.value) return false;
+          }
+          return true;
+        };
         return a.keyboardNote == b.keyboardNote && a.keyboardSample == b.keyboardSample &&
                a.nna == b.nna && a.dct == b.dct && a.dca == b.dca && a.fadeOut == b.fadeOut &&
                a.globalVolume == b.globalVolume && a.defaultPan == b.defaultPan &&
-               a.volumeEnvelope.enabled == b.volumeEnvelope.enabled &&
-               a.volumeEnvelope.pointCount == b.volumeEnvelope.pointCount &&
-               a.volumeEnvelope.sustainBegin == b.volumeEnvelope.sustainBegin &&
-               a.volumeEnvelope.sustainEnd == b.volumeEnvelope.sustainEnd &&
-               [&] {
-                 for (int k = 0; k < a.volumeEnvelope.pointCount; ++k) {
-                   const auto& pa = a.volumeEnvelope.points[static_cast<std::size_t>(k)];
-                   const auto& pb = b.volumeEnvelope.points[static_cast<std::size_t>(k)];
-                   if (pa.tick != pb.tick || pa.value != pb.value) return false;
-                 }
-                 return true;
-               }();
+               a.filterCutoff == b.filterCutoff && a.filterResonance == b.filterResonance &&
+               a.filterCutoffSet == b.filterCutoffSet && a.filterResonanceSet == b.filterResonanceSet &&
+               sameEnvelope(a.volumeEnvelope, b.volumeEnvelope, false) &&
+               sameEnvelope(a.panEnvelope, b.panEnvelope, false) &&
+               sameEnvelope(a.pitchEnvelope, b.pitchEnvelope, true);
       };
       std::vector<int> modelIndexToWritten(count, 0);
       instruments_.reserve(count);
@@ -1273,20 +1286,58 @@ class SongBuilder {
     instrument.fadeOut = 0;
     instrument.globalVolume = 128;
     instrument.defaultPan = 128;
-    instrument.filterCutoff = 0;
-    instrument.filterResonance = 0;
+    // THE TRACKER INSTRUMENT'S OWN FILTER AND ENVELOPES (docs/221). When the model carries them (an IT
+    // import does; every other family leaves `envelopes.present` false), they ARE the instrument's data and
+    // are written back verbatim, so an Instruments-tab edit reaches the module. Otherwise the bank
+    // articulation's ADSR is synthesised as before.
+    instrument.filterCutoff = source.filterCutoff >= 0 ? clampInt(source.filterCutoff, 0, 127) : 0;
+    instrument.filterResonance =
+        source.filterResonance >= 0 ? clampInt(source.filterResonance, 0, 127) : 0;
+    instrument.filterCutoffSet = source.filterCutoffSet;
+    instrument.filterResonanceSet = source.filterResonanceSet;
     instrument.midiChannel = clampInt(source.program / 16, 0, 15);
     instrument.midiProgram = clampInt(source.program, 0, 127);
     instrument.midiBank = source.generalMidiBank >= 0 ? source.generalMidiBank : 0;
-    instrument.panEnvelope.enabled = false;
-    instrument.pitchEnvelope.enabled = false;
-    // The volume envelope is the bank articulation's ADSR: the Player sounds this program through it, so
-    // the written module's note-offs must release through it too.
-    const std::size_t articulation = bank_.articulationForProgram(source.program);
-    applyAdsrEnvelope(instrument,
-                      articulation < bank_.articulations.size()
-                          ? &bank_.articulations[articulation]
-                          : nullptr);
+    const auto copyModelEnvelope = [](const config::TrackerEnvelope& sourceEnvelope,
+                                      Envelope& target, EnvelopeKind kind) {
+      target = Envelope{};
+      target.kind = kind;
+      target.enabled = sourceEnvelope.enabled;
+      target.loopEnabled = sourceEnvelope.loop;
+      target.sustainEnabled = sourceEnvelope.sustain;
+      target.carry = false;  // the model's values are absolute; the parser normalises carry on read
+      target.filter = kind == EnvelopeKind::Pitch && sourceEnvelope.cutoffMode;
+      target.loopBegin = clampInt(sourceEnvelope.loopBegin, 0, kEnvelopePoints - 1);
+      target.loopEnd = clampInt(sourceEnvelope.loopEnd, 0, kEnvelopePoints - 1);
+      target.sustainBegin = clampInt(sourceEnvelope.sustainBegin, 0, kEnvelopePoints - 1);
+      target.sustainEnd = clampInt(sourceEnvelope.sustainEnd, 0, kEnvelopePoints - 1);
+      const int count = std::min<int>(static_cast<int>(sourceEnvelope.points.size()), kEnvelopePoints);
+      target.pointCount = count;
+      for (int p = 0; p < count; ++p) {
+        target.points[static_cast<std::size_t>(p)].tick =
+            clampInt(sourceEnvelope.points[static_cast<std::size_t>(p)].tick, 0, 9999);
+        target.points[static_cast<std::size_t>(p)].value =
+            sourceEnvelope.points[static_cast<std::size_t>(p)].value;
+      }
+    };
+    if (source.envelopes.present) {
+      copyModelEnvelope(source.envelopes.get(config::TrackerEnvelopeKind::Volume),
+                        instrument.volumeEnvelope, EnvelopeKind::Volume);
+      copyModelEnvelope(source.envelopes.get(config::TrackerEnvelopeKind::Panning),
+                        instrument.panEnvelope, EnvelopeKind::Panning);
+      copyModelEnvelope(source.envelopes.get(config::TrackerEnvelopeKind::Pitch),
+                        instrument.pitchEnvelope, EnvelopeKind::Pitch);
+    } else {
+      // The volume envelope is the bank articulation's ADSR: the Player sounds this program through it, so
+      // the written module's note-offs must release through it too.
+      instrument.panEnvelope.enabled = false;
+      instrument.pitchEnvelope.enabled = false;
+      const std::size_t articulation = bank_.articulationForProgram(source.program);
+      applyAdsrEnvelope(instrument,
+                        articulation < bank_.articulations.size()
+                            ? &bank_.articulations[articulation]
+                            : nullptr);
+    }
 
     const bool hasKit = !source.drumRecords.empty();
     const bool hasRegions = !source.regions.empty();
@@ -1775,6 +1826,17 @@ class SongBuilder {
           case 0xAA:  // Pan
             track.pan = event.operand & 0x7F;
             placePanCell(t, track.pan, event.tick);
+            break;
+          // THE TRACKER FILTER (docs/221). The import resolved the module's Zxx/SFx through the module's
+          // MIDI macro configuration into these two model commands; the writer puts them back as Zxx under
+          // the configuration it writes itself (SF0 = cutoff, Z80-ZFF = 1:1 resonance), so the numbers
+          // round-trip without a unit conversion. The effect column is shared with every other command, so
+          // a taken row moves the filter cell forward and says so in the tally.
+          case akseq::codec::akao::kFilterCutoffOpcode:
+            placeFilterCell(t, /*cutoff=*/true, clampInt(event.operand, 0, 127), event.tick);
+            break;
+          case akseq::codec::akao::kFilterResonanceOpcode:
+            placeFilterCell(t, /*cutoff=*/false, clampInt(event.operand, 0, 127), event.tick);
             break;
           case 0xAB: {  // PanFade
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
@@ -2735,6 +2797,34 @@ class SongBuilder {
     return true;
   }
 
+  // THE TRACKER FILTER (docs/221): one `Zxx` cell. Cutoff is `Z00`-`Z7F`; resonance is `Z80`-`ZFF`
+  // because the writer's own macro configuration maps each fixed macro to the same resonance value, so
+  // `Z(0x80 + r)` sets resonance r exactly. The effect column is shared with every other command: the
+  // cell prefers its own row, then the next three rows (a tracker keeps the command in force), and only a
+  // genuinely occupied run is counted as a conflict.
+  void placeFilterCell(std::size_t track, bool cutoff, int value, std::int32_t tick) {
+    const int firstRow = rowForPlacement(tick);
+    if (firstRow < 0 || firstRow >= timing_.totalRows) return;
+    const std::uint8_t letter = effectByte('Z');
+    const std::uint8_t param =
+        static_cast<std::uint8_t>(cutoff ? clampInt(value, 0, 127) : (0x80 | clampInt(value, 0, 127)));
+    const int limit = std::min(timing_.totalRows, firstRow + 4);
+    for (int row = firstRow; row < limit; ++row) {
+      Cell& cell = grid_[cellIndex(track, row)];
+      if (cell.effect == kNone) {
+        cell.effect = static_cast<std::int16_t>(letter);
+        cell.param = param;
+        ++tally_.filterCells;
+        if (row != firstRow) ++tally_.filterCellsMoved;
+        return;
+      }
+      if (cell.effect == static_cast<std::int16_t>(letter) && cell.param == param) {
+        return;  // the row already carries this exact filter command
+      }
+    }
+    ++tally_.filterColumnConflicts;
+  }
+
   // ---- names and mappings ------------------------------------------------------------------------
 
   [[nodiscard]] std::string sampleNameFor(std::size_t articulation) const {
@@ -2910,6 +3000,24 @@ class SongBuilder {
         (header.linearSlides ? 0x08u : 0u) | (header.oldEffects ? 0x10u : 0u) |
         (header.linkEffectMemory ? 0x20u : 0u) | (header.midiPitchControllers ? 0x40u : 0u));
     header.special = static_cast<std::uint16_t>(header.hasMessage ? 0x01u : 0u);
+    // THE TRACKER FILTER'S MACRO CONFIGURATION (docs/221). Zxx is defined by the module's own MIDI macro
+    // strings, so a module that carries filter commands must carry the configuration that makes them mean
+    // what this writer intends: SF0 = cutoff from the Zxx parameter, and fixed macro Z(0x80+r) = resonance r
+    // for all 128 values (the OpenMPT "Z80-ZFF controls Resonance" preset). Without this block a reader
+    // would fall back to IT's defaults, where Z80-Z8F quantise resonance to 16 steps; with it the values
+    // round-trip exactly. The block is only written when a filter cell actually exists.
+    header.hasMidiConfig = tally_.filterCells > 0;
+    if (header.hasMidiConfig) {
+      module_.midiMacros = MidiMacroConfig{};
+      module_.midiMacros.parametered[0] = "F0F000z";
+      for (int i = 0; i < MidiMacroConfig::kFixedCount; ++i) {
+        char text[9];
+        std::snprintf(text, sizeof(text), "F0F001%02X", i);
+        module_.midiMacros.fixed[static_cast<std::size_t>(i)] = text;
+      }
+      module_.midiMacros.embedded = true;
+      header.special = static_cast<std::uint16_t>(header.special | 0x08u);
+    }
     // THE CHANNEL PAN TABLE WAS FOLDED IN buildPatterns (constant-pan channels moved to the header
     // default, their Xxx cells removed); untouched channels are already the 32 centre default.
     header.channelPan = module_.header.channelPan;
@@ -2996,6 +3104,20 @@ class SongBuilder {
     if (tally_.effectColumnConflicts > 0) {
       add(std::to_string(tally_.effectColumnConflicts) +
           " effect cell(s) shared a row with another effect; one was dropped or moved to the volume column");
+    }
+    if (tally_.filterCells > 0) {
+      std::string line = std::to_string(tally_.filterCells) +
+                         " tracker-filter command(s) written as Zxx (cutoff Z00-Z7F, resonance Z80-ZFF); "
+                         "the module carries the MIDI macro configuration those commands run through";
+      if (tally_.filterCellsMoved > 0) {
+        line += "; " + std::to_string(tally_.filterCellsMoved) +
+                " moved to a later row because the effect column was taken";
+      }
+      add(std::move(line));
+    }
+    if (tally_.filterColumnConflicts > 0) {
+      add(std::to_string(tally_.filterColumnConflicts) +
+          " filter command(s) found no free effect column within four rows and were not written");
     }
     if (tally_.tempoPlacementFailures > 0) {
       add(std::to_string(tally_.tempoPlacementFailures) +
@@ -3315,8 +3437,13 @@ void writeInstrumentHeader(ByteWriter& out, const Instrument& instrument, int sa
   out.u8(0);         // NoS: informational
   out.u8(0);         // reserved
   writeNameField(out, instrument.name, 26);
-  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterCutoff, 0, 127)));
-  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterResonance, 0, 127)));
+  // IFC/IFR: bit 7 is the "use this value" bit (SwiftIT §3.6 errata; the reader keeps it in the separate
+  // `filterCutoffSet`/`filterResonanceSet`). Writing only the 7-bit value would silently turn every initial
+  // filter off, which is exactly what the round-trip test caught.
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterCutoff, 0, 127) |
+                                    (instrument.filterCutoffSet ? 0x80 : 0)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterResonance, 0, 127) |
+                                    (instrument.filterResonanceSet ? 0x80 : 0)));
   out.u8(static_cast<std::uint32_t>(clampInt(instrument.midiChannel, 0, 15)));
   out.u8(static_cast<std::uint32_t>(clampInt(instrument.midiProgram, 0, 127)));
   out.u16(static_cast<std::uint32_t>(clampInt(instrument.midiBank, 0, 65535)));
@@ -3681,7 +3808,14 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
     messageBytes.push_back(0);  // ITTECH.TXT: "EndOfMsg = 0", and MsgLgth counts it (pyIT does the same)
   }
   const std::size_t messagePos = patternOffsetsPos + patternCount * 4;
-  const std::size_t patternsPos = messagePos + messageBytes.size();
+  // THE MIDI MACRO BLOCK (docs/221): it follows the offset tables (this writer never emits an edit
+  // history), and when it exists the message comes after it.
+  const std::size_t macroPos = messagePos;
+  const std::size_t macroBytes = module.midiMacros.embedded
+                                     ? static_cast<std::size_t>(MidiMacroConfig::kFieldBytes) * 153u
+                                     : 0u;
+  const std::size_t messageStart = macroPos + macroBytes;
+  const std::size_t patternsPos = messageStart + messageBytes.size();
   const std::size_t sampleHeadersPos = patternsPos + patternsBytes;
   const std::size_t instrumentHeadersPos = sampleHeadersPos + sampleCount * 80;
   const std::size_t sampleDataPos = instrumentHeadersPos + instrumentCount * 554;
@@ -3708,7 +3842,12 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
   if (instrumentCount > 0) flags |= 0x04u;  // "use instruments"
   out.u16(flags);
   std::uint16_t special = module.header.special;
-  special = static_cast<std::uint16_t>(special & ~0x08u);  // no MIDI configuration is written
+  // THE MIDI MACRO BLOCK IS PART OF THE FILE, NOT A FLAG: write the bit exactly when the block is written.
+  if (module.midiMacros.embedded) {
+    special = static_cast<std::uint16_t>(special | 0x08u);
+  } else {
+    special = static_cast<std::uint16_t>(special & ~0x08u);
+  }
   if (messageBytes.empty()) {
     special = static_cast<std::uint16_t>(special & ~0x01u);
   } else {
@@ -3725,7 +3864,7 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
   // ITTECH.TXT: the offset is only meaningful when the special bit says a message is attached. Writing 0
   // for "no message" is the value every tracker's writer uses and keeps the header free of a dangling
   // offset (some 1990s readers treat a non-zero offset as "a message might live there").
-  out.u32(static_cast<std::uint32_t>(messageBytes.empty() ? 0 : messagePos));
+  out.u32(static_cast<std::uint32_t>(messageBytes.empty() ? 0 : messageStart));
   out.u32(0);  // reserved (IT's encrypted edit timer; "OMPT" for OpenMPT - no marker is written)
   for (int channel = 0; channel < kMaxChannels; ++channel) {
     int pan = clampInt(module.header.channelPan[static_cast<std::size_t>(channel)], 0, 255);
@@ -3758,6 +3897,22 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
       out.u32(static_cast<std::uint32_t>(patternCursor));
       patternCursor += packedPatterns[i].size();
     }
+  }
+
+  // ---- MIDI macro configuration (before the message, after the offset tables) ----
+  if (module.midiMacros.embedded) {
+    const auto writeField = [&out](const std::string& text) {
+      const std::size_t limit = std::min<std::size_t>(text.size(), 31);
+      for (std::size_t i = 0; i < limit; ++i) {
+        out.u8(static_cast<std::uint32_t>(static_cast<unsigned char>(text[i])));
+      }
+      for (std::size_t i = limit; i < static_cast<std::size_t>(MidiMacroConfig::kFieldBytes); ++i) {
+        out.u8(0);
+      }
+    };
+    for (const std::string& text : module.midiMacros.global) writeField(text);
+    for (const std::string& text : module.midiMacros.parametered) writeField(text);
+    for (const std::string& text : module.midiMacros.fixed) writeField(text);
   }
 
   // ---- message, patterns ----

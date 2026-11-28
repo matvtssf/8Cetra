@@ -122,6 +122,10 @@ struct CommandLineOptions {
   // docs/175 WP-I: select a 1-based sample row on the Samples page, so the PWM Pulse group can be
   // photographed for a headless check (it exists only while the PWM row itself is selected).
   QCommandLineOption sampleOption{QStringLiteral("uninitialised")};
+  // docs/221: select a 1-based instrument row on the Instruments page for a headless check, so a
+  // screenshot can show that instrument's tracker envelopes.
+  QCommandLineOption instrumentOption{QStringLiteral("uninitialised")};
+  QCommandLineOption envelopeOption{QStringLiteral("uninitialised")};
   // THE SCORE TAB'S HEADLESS REPORT (docs/149): prints the page's own layout facts (systems, staves, notes,
   // rests, annotations, meter state) for the loaded song and exits. A page can look plausible in a screenshot
   // and still have dropped a note; this is the number side of that check.
