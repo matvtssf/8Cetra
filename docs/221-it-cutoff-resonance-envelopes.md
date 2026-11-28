@@ -389,11 +389,12 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-0470e417-win64.zip` (SHA256 `DC9B3145…156DBD7F`) verified in isolation:
+* **Packaged** `dist/8Cetra-c47933c3-win64.zip` (SHA256 `2D0E2705…C97D4A`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
-  instrument catalogue loads. It contains the live `akseq_mixer_render` MCP tool (with `mute_mask`), the
-  2 ms live volume/expression ramp, source loop points/crossfade and the earlier resonance/NNA work. The
-  packaging script pruned the older zip; the two macOS release zips were copied out first and restored.
+  instrument catalogue loads. It contains the live `akseq_mixer_render` MCP tool with `mute_mask` and
+  `dropout_repairs`, the 2 ms volume/expression ramp, source loop points/crossfade, and the IT mixer's
+  one-sample-dropout and note-end-step repair. The packaging script pruned the older zip; the two macOS
+  release zips were copied out first and restored.
 
 ---
 
