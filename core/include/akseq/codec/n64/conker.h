@@ -369,7 +369,26 @@ struct ConkerWaveTable {
   ConkerLoop loop;
   bool hasBook = false;
   ConkerBook book;
-  // The whole-frame count the ADPCM decoder can read: sampleBytes / 9 frames of 16 samples.
+  // WHERE THE SAMPLE'S OWN BYTES START, AND HOW THE SDK'S BANK FILE PHRASES THEM.
+  //
+  // MEASURED (2026-11-28, GoldenEye 007's two bank files): in the SDK's OWN `ALBankFile` - the layout that
+  // `ConkerBankPointers::PlainOffsets` reads, which is the only place this applies - every wave's frame stream
+  // begins SEVEN bytes after the offset its `base` field states. The phase is not a guess: at exactly +7,
+  // 136/136 of the music bank's waves and 261/261 of the effects bank's carry a 9-byte frame header whose
+  // predictor page is inside the book for >= 99% of their frames (all of them for 131 and 256 respectively),
+  // while every other phase in 0..15 scores about 1/16 - random data. The seven bytes are the tail of the
+  // preceding asset (the sample segment's real origin sits 7 bytes past the 16-byte boundary this reader derives
+  // from the control graph's extent); they are carried, never decoded. Conker's Rare-encoded bank has no such
+  // prefix, so `payloadOffset == sampleOffset` there.
+  //
+  // `plainOffsets` also tells the transcode that a handful of frames may name a predictor page past its book
+  // (measured: < 1% of frames). The hardware indexes the book without a bounds check, so those frames are
+  // CLAMPED into the last predictor rather than refused - refusing the sample would cost the song its bank over
+  // a handful of frames, which is the wrong trade for audio.
+  std::uint32_t payloadOffset = 0;
+  std::int32_t payloadBytes = 0;
+  bool plainOffsets = false;
+  // The whole-frame count the ADPCM decoder can read: payloadBytes / 9 frames of 16 samples.
   std::uint32_t vadpcmFrames = 0;
   std::uint32_t vadpcmSamples = 0;
 };
@@ -428,6 +447,10 @@ enum class ConkerBankPointers : std::uint8_t {
   RareEncoded = 0,  // Conker's own three bases (`control` and `external` are different blobs)
   PlainOffsets = 1, // every pointer is file-relative; pass the ONE control blob as both `control` and `external`
 };
+
+// The 7-byte prefix the SDK's OWN bank file puts between a wave's `base` and its frame stream
+// (`ConkerWaveTable::payloadOffset` carries the measurement). Applies to `PlainOffsets` only.
+inline constexpr std::uint32_t kPlainBankWavePrefixBytes = 7u;
 
 // Parse the three bank blobs: `control` (the inflated RZIP entry 0, a `B1` ALBankFile), `external`
 // (bank 0x17 entry 1) and `samples` (entry 2, the VADPCM store). The sample bytes are NOT copied into the

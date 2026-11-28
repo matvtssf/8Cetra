@@ -2454,6 +2454,11 @@ class MainWindow : public QMainWindow {
   // `std::move` into `n64Set_` had emptied it, so the question was never reached on ANY N64 open, and no test
   // could see it because the check-run path is silent by design.
   std::string n64CacheReport_;
+  // THE LOADED SONG'S OWN BYTES when the family has no writer this build can emit (Conker, GoldenEye 007: the
+  // compact-sequence dialect). Export uses them as a BYTE-EXACT native anchor for an UNEDITED document - the
+  // bytes the cartridge itself plays - and refuses with a reason once the document has edits, because a
+  // re-encode would need the compact-sequence writer this build does not have (docs/222).
+  std::vector<std::uint8_t> n64NativeSequenceBytes_;
   // THE SET'S SOUND-EFFECT CATALOGUE (N7b): enumerated once when the set is installed, so the tab, the row
   // handling and the open path all take the same index space (`decodeN64SoundEffect` takes a position in
   // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).

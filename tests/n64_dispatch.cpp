@@ -29,6 +29,7 @@
 //   * a structural trial that returns a set from the wrong system -> the ABI assertions fail (sm64 vs oot).
 
 #include "akseq/codec/n64/n64_rom.h"
+#include "akseq/codec/n64/n64_sfx.h"  // enumerateN64SoundEffects: the open must carry the effects bank
 #include "akseq/play/akao_bank.h"
 #include "n64_preview.h"
 
@@ -321,6 +322,72 @@ int main() {
       }
     } else {
       std::printf("SKIP n64_dispatch: Conker section (no ROM under conkerN64)\n");
+    }
+  }
+
+  // ---- 3c. GOLDENEYE 007 OPENS THROUGH THE SAME SHIPPING ROUTE ------------------------------------
+  // The fourth N64 audio family (2026-11-28): the STOCK SDK player. Its cartridge carries a music table of
+  // `1172` compact sequences plus two `B1` bank files, so the open must recognise it STRUCTURALLY, list its 63
+  // songs (all 63 entries carry data), pick a member that carries notes (entry 0 is "No Music", a silent
+  // control track), and import that member with its bank and its song loop through the registered `n64` driver.
+  {
+    std::error_code ec;
+    std::filesystem::path goldenEyeRom;
+    const std::filesystem::path folder = root / "goldeneye64";
+    if (std::filesystem::is_directory(folder, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string extension = entry.path().extension().string();
+        if (extension == ".z64" || extension == ".n64") {
+          goldenEyeRom = entry.path();
+          break;
+        }
+      }
+    }
+    if (!goldenEyeRom.empty()) {
+      auto loaded = akseq::ui::loadN64SetFromPath(goldenEyeRom);
+      check(loaded.ok() && loaded.value.abiName == "goldeneye" && loaded.value.songs.size() == 63,
+            "the GoldenEye ROM opens through the shipping route (abi " +
+                std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        const int member = akseq::ui::firstN64MemberWithNotes(loaded.value.set, loaded.value.set.abiHint);
+        check(member > 0, "the first open skips 'No Music' (member 0) and names member " +
+                              std::to_string(member));
+        if (member > 0) {
+          auto imported = akseq::ui::importN64SetSong(loaded.value.set, member, goldenEyeRom.string());
+          check(imported.ok(), "member " + std::to_string(member) +
+                                   " imports through the registered n64 driver" +
+                                   (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+          if (imported.ok()) {
+            check(!imported.value.bank.articulations.empty(),
+                  "the imported GoldenEye song carries its transcoded bank (" +
+                      std::to_string(imported.value.bank.articulations.size()) + " row(s))");
+            long long notes = 0;
+            for (const auto& track : imported.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+              }
+            }
+            check(notes > 0, "the imported GoldenEye song carries notes (" + std::to_string(notes) + ")");
+            check(imported.value.compactLoops.hasSongLoop,
+                  "the track-local loops reached the model as one song loop (" +
+                      std::to_string(imported.value.compactLoops.loopStartTick) + ".." +
+                      std::to_string(imported.value.compactLoops.loopEndTick) + ", " +
+                      std::to_string(imported.value.compactLoops.patternTracks) + " pattern track(s))");
+          }
+        }
+        // THE EFFECTS ARE PART OF THE OPEN (the user's condition for the round): the set the route built carries
+        // the ROM's second bank, so the effects catalogue is non-empty before any extra work.
+        akseq::codec::n64::N64SfxOptions sfxOptions;
+        auto effects = akseq::codec::n64::enumerateN64SoundEffects(loaded.value.set, sfxOptions);
+        check(effects.ok() && effects.value.rows.size() == 261,
+              "the opened set enumerates the game's 261 sound effects" +
+                  (effects.ok() ? std::string() : " (" + effects.error.detail + ")"));
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: GoldenEye section (no ROM under goldeneye64)\n");
     }
   }
 

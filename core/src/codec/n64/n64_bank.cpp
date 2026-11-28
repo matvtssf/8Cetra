@@ -4780,20 +4780,29 @@ struct ConkerSlot {
     slot.error = "sound " + std::to_string(soundIndex) + ": wave span leaves the sample blob";
     return slot;
   }
+  // WHERE THE SAMPLE'S BYTES ACTUALLY START: the SDK's own bank file states a wave's data 7 bytes before its
+  // frame stream (`ConkerWaveTable::payloadOffset` carries the measurement); Conker's Rare-encoded file does not.
+  const std::int32_t payloadBytes = wave.payloadBytes > 0 ? wave.payloadBytes : wave.sampleBytes;
+  const std::size_t payloadOffset = wave.payloadBytes > 0 ? wave.payloadOffset
+                                                          : static_cast<std::size_t>(wave.sampleOffset);
+  if (payloadBytes <= 0 || payloadOffset + static_cast<std::uint64_t>(payloadBytes) > samples.size()) {
+    slot.error = "sound " + std::to_string(soundIndex) + ": the sample's payload leaves the sample blob";
+    return slot;
+  }
   // A RAW16 WAVE (`AL_RAW16_WAVE`, type 1) IS ALREADY PCM: big-endian signed 16-bit samples, no book, and
   // `len` counts bytes (`alLoadPull` clips at `len`). GoldenEye 007 ships two (instruments 2 and 51).
   if (wave.type == 1) {
-    if ((wave.sampleBytes & 1) != 0) {
+    if ((payloadBytes & 1) != 0) {
       slot.error = "sound " + std::to_string(soundIndex) + ": a raw16 wave has an odd byte length";
       return slot;
     }
-    const std::size_t count = static_cast<std::size_t>(wave.sampleBytes) / 2u;
+    const std::size_t count = static_cast<std::size_t>(payloadBytes) / 2u;
     if (count > options.maxSampleBytes / 2u) {
       slot.error = "sound " + std::to_string(soundIndex) + ": the raw16 sample exceeds maxSampleBytes";
       return slot;
     }
     slot.pcm.resize(count);
-    const std::uint8_t* raw = samples.data() + wave.sampleOffset;
+    const std::uint8_t* raw = samples.data() + payloadOffset;
     for (std::size_t i = 0; i < count; ++i) {
       slot.pcm[i] = static_cast<std::int16_t>(static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[2 * i]) << 8) |
                                                                          static_cast<std::uint16_t>(raw[2 * i + 1])));
@@ -4821,8 +4830,9 @@ struct ConkerSlot {
                  std::to_string(book.order) + ", " + std::to_string(book.predictors) + " predictor(s))";
     return slot;
   }
-  const std::size_t payloadBytes = static_cast<std::size_t>(wave.vadpcmFrames) * 9u;
-  const auto payload = samples.subspan(wave.sampleOffset, payloadBytes);
+  const std::size_t frameBytes = static_cast<std::size_t>(wave.vadpcmFrames) * 9u;
+  const auto payload = samples.subspan(payloadOffset, std::min<std::size_t>(frameBytes,
+                                                                           static_cast<std::size_t>(payloadBytes)));
   const std::uint32_t decodedSamples = wave.vadpcmSamples;
   // THE LOOP, clamped to the payload's whole frames. Every loop in the corpus carries
   // `count = 0xFFFFFFFF` (infinite); one record (sound 928) names an end past its own payload, which is
@@ -4842,6 +4852,10 @@ struct ConkerSlot {
   VadpcmDecodeOptions decodeOptions;
   decodeOptions.useLoopState = true;
   decodeOptions.maxSamples = std::max<std::uint32_t>(options.maxSampleBytes / 2u, 1024u);
+  // THE SDK'S OWN BANK FILE: a handful of frames name a predictor page past its book (measured < 1% of frames in
+  // GoldenEye 007's two files). The hardware indexes the book without a bounds check, so those frames are clamped
+  // into the last predictor (`conker.h`'s `payloadOffset` note) rather than costing the song its whole bank.
+  decodeOptions.clampPredictorPage = wave.plainOffsets;
   const Result<VadpcmPcm> decoded = decodeVadpcm(payload, book, looped ? &loop : nullptr, decodeOptions);
   if (!decoded.ok()) {
     slot.error = "sound " + std::to_string(soundIndex) + " could not be decoded: " +
@@ -4921,12 +4935,15 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
   }
   build.usesResolved = usesResolved;
   if (usesResolved == 0) {
-    build.diagnostics.push_back("bank model: " + bankModelLabel(options) + " B1 (ALBank)");
-    build.diagnostics.push_back("uses: 0 of " + std::to_string(uses.size()) + " resolved");
-    for (const auto& [reason, count] : unresolvedReasons) {
-      build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
+    // A FAILED BUILD MUST NAME WHY (the diagnostics used to be discarded with the local build value, so a caller
+    // saw only "no use resolved" and could not tell a malformed book from a key map that matched nothing).
+    std::string reason;
+    for (const auto& [text, count] : unresolvedReasons) {
+      if (!reason.empty()) reason += "; ";
+      reason += text + " (" + std::to_string(count) + " use(s))";
     }
-    return fail("buildConkerBank: no use resolved, so the song would sound nothing");
+    return fail("buildConkerBank: no use resolved, so the song would sound nothing" +
+                (reason.empty() ? std::string() : ": " + reason));
   }
   // ---- 2. encode + the ARAM ladder (the shared law) ----------------------------------------------
   const auto encodeAll = [&](double scale) {

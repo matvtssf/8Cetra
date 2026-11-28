@@ -1548,6 +1548,16 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
           wave.flags = waveFlags;
           wave.useFlag = useFlag;
           wave.field14 = field14;
+          // THE SDK'S BANK FILE PHRASES AN ADPCM WAVE'S FRAME STREAM 7 BYTES LATE (`conker.h`'s `payloadOffset`
+          // says how that was measured). A RAW16 WAVE IS NOT SHIFTED - its data starts exactly at `base`, and
+          // that is visible in the bytes: GoldenEye's raw16 wave is a clean attack and a ramp at +0 and noise at
+          // +7. Conker's Rare-encoded file shifts neither.
+          wave.plainOffsets = pointers == ConkerBankPointers::PlainOffsets;
+          const std::uint32_t prefix =
+              (wave.plainOffsets && type == 0) ? kPlainBankWavePrefixBytes : 0u;
+          wave.payloadOffset = sampleOffset + prefix;
+          wave.payloadBytes = static_cast<std::int32_t>(std::max<std::int64_t>(
+              0, static_cast<std::int64_t>(sampleBytes) - static_cast<std::int64_t>(prefix)));
           const bool spanOk = sampleBytes > 0 && static_cast<std::uint64_t>(sampleOffset) +
                                                      static_cast<std::uint64_t>(sampleBytes) <=
                                                  samples.size();
@@ -1557,7 +1567,7 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
                  std::to_string(sampleBytes) + " outside the " + std::to_string(samples.size()) +
                  "-byte sample blob");
           } else {
-            wave.vadpcmFrames = static_cast<std::uint32_t>(sampleBytes) / 9u;
+            wave.vadpcmFrames = static_cast<std::uint32_t>(wave.payloadBytes) / 9u;
             wave.vadpcmSamples = wave.vadpcmFrames * 16u;
           }
           if (bookOffset != 0) {

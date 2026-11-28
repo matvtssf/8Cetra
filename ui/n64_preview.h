@@ -37,6 +37,7 @@
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/goldeneye.h"  // buildGoldenEyeSet: the ROM's music table + both bank files
 #include "akseq/codec/n64/n64_usf.h"
 #include "akseq/driver/driver.h"
 #include "akseq/driver/registry.h"
@@ -102,6 +103,7 @@ struct N64LoadedSet {
     case MmlAbiId::Oot: return "oot";
     case MmlAbiId::Mm: return "mm";
     case MmlAbiId::Conker: return "conker";
+  case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -233,8 +235,14 @@ struct N64RomLocation {
   // falls back to it after the two EAL systems.
   const bool conkerNamed = probe.gameCode == "NFUE" || probe.gameCode == "NFUP" ||
                            probe.title.find("CONKER") != std::string::npos;
+  // GOLDENEYE 007 (2026-11-28): the fourth family, and the STOCK SDK player - its ROM carries a music table of
+  // `1172` compact sequences and two `B1` bank files, so `buildGoldenEyeSet` recognises it structurally (it
+  // needs no title). NGEE/NGEP are the US/European game codes; the title check covers a re-dump.
+  const bool goldenEyeNamed = probe.gameCode == "NGEE" || probe.gameCode == "NGEP" ||
+                              probe.title.find("GOLDENEYE") != std::string::npos ||
+                              probe.title.find("GOLDEN EYE") != std::string::npos;
   struct SystemAttempt {
-    const char* system;  // "sm64" / "zelda64" / "conker"
+    const char* system;  // "sm64" / "zelda64" / "conker" / "goldeneye"
     akseq::base::Result<N64SetImage> result;
     std::string detail;
   };
@@ -247,6 +255,8 @@ struct N64RomLocation {
       result = locateSm64Set(normalised, {}, &detail);
     } else if (name == "zelda64") {
       result = locateOotSet(normalised, {}, &detail);
+    } else if (name == "goldeneye") {
+      result = buildGoldenEyeSet(normalised, &detail);
     } else {
       result = buildConkerSet(normalised, MmlAbiId::Conker, &detail);
     }
@@ -258,16 +268,21 @@ struct N64RomLocation {
     located.detail = std::move(detail);
     return true;
   };
-  // The order: the named system first (cheapest, least ambiguous), then the others.
+  // The order: the named system first (cheapest, least ambiguous), then the others. The structural locators are
+  // disjoint enough that a wrong first guess only costs a scan: SM64 walks a gMusicData ALSeqFile chain, the
+  // Zelda64 one walks dmadata -> Yaz0 -> AudioTable, Conker's an asset directory with an `S1` + RZIP `B1`
+  // signature, and GoldenEye's a music table of `1172` chunks whose first entries inflate to compact sequences.
   std::vector<const char*> order;
-  if (conkerNamed) {
-    order = {"conker", "sm64", "zelda64"};
+  if (goldenEyeNamed) {
+    order = {"goldeneye", "conker", "sm64", "zelda64"};
+  } else if (conkerNamed) {
+    order = {"conker", "goldeneye", "sm64", "zelda64"};
   } else if (sm64Named) {
-    order = {"sm64", "zelda64", "conker"};
+    order = {"sm64", "zelda64", "conker", "goldeneye"};
   } else if (zeldaNamed) {
-    order = {"zelda64", "sm64", "conker"};
+    order = {"zelda64", "sm64", "conker", "goldeneye"};
   } else {
-    order = {"sm64", "zelda64", "conker"};
+    order = {"sm64", "zelda64", "conker", "goldeneye"};
   }
   bool recognised = false;
   for (const char* system : order) {
@@ -290,7 +305,7 @@ struct N64RomLocation {
     answer.error = {Code::UnsupportedValue,
                     "N64 ROM recognised (game code '" + probe.gameCode + "', title '" + located.title +
                         "', order " + romOrderText +
-                        ") but none of the three known N64 audio systems was found in it, so no half set "
+                        ") but none of the four known N64 audio systems was found in it, so no half set "
                         "was built (" +
                         reasons + ")"};
     return answer;
@@ -299,7 +314,7 @@ struct N64RomLocation {
   located.abiName = std::string(n64AbiName(located.set.abiHint));
   // SAY WHICH SYSTEM ANSWERED, AND WHETHER THE TITLE NAMED IT - the honesty line a later reader needs when a
   // game we have never catalogued opens.
-  const bool named = sm64Named || zeldaNamed || conkerNamed;
+  const bool named = sm64Named || zeldaNamed || conkerNamed || goldenEyeNamed;
   std::string head = named ? "audio system: " + located.abiName + " (named by the cartridge header)"
                            : "audio system: " + located.abiName +
                                  " (NOT named by this build - recognised structurally from the ROM's own "
@@ -857,10 +872,10 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
 [[nodiscard]] inline int firstN64MemberWithNotes(const akseq::codec::n64::N64SetImage& set,
                                                  akseq::codec::n64::MmlAbiId abi, int maxProbes = 16) {
   const int count = static_cast<int>(set.blobCount(akseq::codec::n64::N64BlobKind::Sequence));
-  // CONKER has no MML opcode table: its compact sequences are decoded by its own decoder, which reports the
-  // note count itself. Member 0 of the corpus's S1 bank carries no note at all, so this probe is what keeps
-  // the first open on a real song instead of the silent member.
-  if (abi == akseq::codec::n64::MmlAbiId::Conker) {
+  // THE COMPACT-SEQUENCE FAMILIES have no MML opcode table: their sequences are decoded by Conker's own decoder,
+  // which reports the note count itself. GoldenEye 007's table starts with "No Music" (a lone control track, no
+  // notes) and ends with the Nulls, so the probe is what keeps the first open on a real song.
+  if (abi == akseq::codec::n64::MmlAbiId::Conker || abi == akseq::codec::n64::MmlAbiId::GoldenEye) {
     for (int i = 0; i < count && i < maxProbes; ++i) {
       const std::span<const std::uint8_t> bytes =
           set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);

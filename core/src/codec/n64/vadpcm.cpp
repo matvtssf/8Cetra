@@ -160,12 +160,12 @@ std::int16_t clampToInt16(std::int32_t value) noexcept {
 }
 
 // One frame, in place on the 16-sample s32 state (docs/166 §8.4 `vdecodeframe`). `frame` is exactly
-// vadpcmFrameBytes(format) bytes and its predictor page is already known to be < book.predictors.
-void decodeFrameInto(std::span<const std::uint8_t> frame, const ExpandedBook& book,
+// vadpcmFrameBytes(format) bytes and `pageIndex` is the frame's predictor page, already validated (or clamped by
+// the caller when it asked for `clampPredictorPage`).
+void decodeFrameInto(std::span<const std::uint8_t> frame, const ExpandedBook& book, std::size_t pageIndex,
                      std::int32_t state[kVadpcmFrameSamples]) noexcept {
   const std::uint8_t header = frame[0];
   const std::int32_t scale = 1 << ((header >> 4) & 0xF);
-  const std::size_t pageIndex = static_cast<std::size_t>(header & 0xF);
 
   // Unpack, sign-extend and scale the 16 codes (docs/166 §8.2). The header lives in byte 0 and the codes
   // start at byte 1; the frame's own size (9 vs 5) selects the packing.
@@ -320,19 +320,22 @@ Result<VadpcmPcm> decodeVadpcm(std::span<const std::uint8_t> bytes, const Vadpcm
   std::int32_t state[kVadpcmFrameSamples] = {};
   for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
     const std::span<const std::uint8_t> frame = bytes.subspan(frameIndex * frameBytes, frameBytes);
-    const std::size_t pageIndex = static_cast<std::size_t>(frame[0] & 0xF);
+    std::size_t pageIndex = static_cast<std::size_t>(frame[0] & 0xF);
     if (pageIndex >= static_cast<std::size_t>(book.predictors)) {
-      return makeError<VadpcmPcm>(
-          Code::CorruptHeader,
-          "vadpcm: frame " + std::to_string(frameIndex) + " predictor page " +
-              std::to_string(pageIndex) + " is not below npredictors " +
-              std::to_string(book.predictors),
-          static_cast<std::uint64_t>(frameIndex) * frameBytes);
+      if (!options.clampPredictorPage) {
+        return makeError<VadpcmPcm>(
+            Code::CorruptHeader,
+            "vadpcm: frame " + std::to_string(frameIndex) + " predictor page " +
+                std::to_string(pageIndex) + " is not below npredictors " +
+                std::to_string(book.predictors),
+            static_cast<std::uint64_t>(frameIndex) * frameBytes);
+      }
+      pageIndex = static_cast<std::size_t>(book.predictors) - 1u;
     }
     if (frameIndex == seedFrame) {
       for (std::size_t i = 0; i < kVadpcmFrameSamples; ++i) state[i] = seededState[i];
     }
-    decodeFrameInto(frame, expanded, state);
+    decodeFrameInto(frame, expanded, pageIndex, state);
     for (std::size_t i = 0; i < kVadpcmFrameSamples; ++i) {
       result.value.pcm.push_back(clampToInt16(state[i]));
     }
@@ -380,7 +383,7 @@ Result<std::array<std::int16_t, kVadpcmFrameSamples>> decodeVadpcmFrame(
   const ExpandedBook expanded = expandBook(book);
   std::int32_t state[kVadpcmFrameSamples];
   for (std::size_t i = 0; i < kVadpcmFrameSamples; ++i) state[i] = history[i];
-  decodeFrameInto(frame, expanded, state);
+  decodeFrameInto(frame, expanded, static_cast<std::size_t>(frame[0] & 0xF), state);
 
   Result<Output> result;
   for (std::size_t i = 0; i < kVadpcmFrameSamples; ++i) {

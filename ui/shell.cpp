@@ -6421,7 +6421,40 @@ void MainWindow::refreshSongPanel() {
     // rows are filled from the import's measured usage and the located parameters, so the filter's cutoff and
     // resonance are visible for a Conker song instead of the EAL preset text, which would name a unit this
     // music does not use. The per-track breakdown goes in the tooltip.
-    if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
+    // GOLDENEYE 007 (2026-11-28): the SAME AL aux-bus machinery, with the game's own AL_FX_CUSTOM block and NO
+    // per-voice filter. The corpus states CC7/CC10/CC91 only - no CC33/34/35 - which was the user's condition for
+    // adding the filter at all, so the card names the crossfade and says the filter is absent rather than
+    // borrowing Conker's filter sentences.
+    if (n64AbiName_ == "goldeneye" && conkerFx_ != nullptr) {
+      const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
+      facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.goldeneyeName"));
+      facts.n64ReverbCitation = QString::fromStdString(akseq::loc::tr("song.value.reverb.goldeneyeCitation"));
+      if (conkerFxParams_.has_value()) {
+        const auto& buses = *conkerFxParams_;
+        facts.n64ReverbDelayText = QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.conkerDelay",
+            {{"bus0", std::to_string(buses.bus[0].lengthSamples)},
+             {"sections0", std::to_string(buses.bus[0].sectionCount)},
+             {"bus1", std::to_string(buses.bus[1].lengthSamples)},
+             {"sections1", std::to_string(buses.bus[1].sectionCount)}}));
+        const double bus0Ms = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22050.0;
+        const double bus1Ms = 1000.0 * static_cast<double>(buses.bus[1].lengthSamples) / 22050.0;
+        char ms0[16];
+        char ms1[16];
+        std::snprintf(ms0, sizeof(ms0), "%.1f", bus0Ms);
+        std::snprintf(ms1, sizeof(ms1), "%.1f", bus1Ms);
+        facts.n64ReverbBufferText = QString::fromStdString(
+            akseq::loc::tr("song.value.reverb.conkerBuffer", {{"ms0", ms0}, {"ms1", ms1}}));
+      } else {
+        facts.n64ReverbDelayText = QStringLiteral("-");
+        facts.n64ReverbBufferText = QStringLiteral("-");
+      }
+      facts.n64ReverbModeText = QString::fromStdString(akseq::loc::tr(
+          "song.value.reverb.goldeneyeMode",
+          {{"sendSites", std::to_string(fx.reverbSites)},
+           {"volumeSites", std::to_string(fx.volumeSites)},
+           {"panSites", std::to_string(fx.panSites)}}));
+    } else if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
       const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
       facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerName"));
       facts.n64ReverbCitation = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerCitation"));
@@ -7456,7 +7489,16 @@ std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilter
 
 // THE CARTRIDGE'S OWN AUX-BUS PARAMETERS, located once and cached (`conkerFxParams_`): the session load already
 // caches them, and the preview asks the same question, so the lookup is shared rather than repeated per click.
+//
+// GOLDENEYE 007 (2026-11-28) needs NO lookup: its block is a documented constant (`goldenEyeFxParameters`), because
+// the cartridge stores it inside one compressed `.data` chunk rather than as bytes (`goldeneye.h` says why
+// scanning for it at open time is not an option). The same `ConkerFxParameters` shape feeds the same aux-bus
+// engine, so everything downstream is one path.
 std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> MainWindow::conkerAuxBusParameters() {
+  if (n64AbiName_ == "goldeneye") {
+    conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
+    return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
+  }
   if (!conkerFxParams_.has_value() && !n64SourcePath_.empty()) {
     std::vector<std::uint8_t> romBytes;
     if (akseq::play::readFileBytes(n64SourcePath_, romBytes) && !romBytes.empty()) {
@@ -11160,6 +11202,62 @@ bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
   // written as the `0xA8` expression events its import's bake law reads back — the AKAO-shaped "merge" half.
   const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
       exportSequenceForOutputTarget("n64");
+  // THE COMPACT-SEQUENCE FAMILIES (Conker, GoldenEye 007) ARE NOT MML MACHINES. Their songs are decoded by
+  // `conker.h`'s decoder and mapped into the canonical model, but the N64 writer emits the MML dialect of
+  // SM64/OoT/MM whose opcode tables these families do not have - so a "re-encode" here would silently write a
+  // sequence the game's player cannot read.
+  //
+  // WHAT THIS ROUTE CAN DO HONESTLY: an UNEDITED document is the cartridge's own sequence, and its bytes ARE a
+  // file this family plays - so they are written VERBATIM as the native anchor (checked with the compact
+  // decoder first: a blob that does not decode to a sequence is refused, never written). A document with edits
+  // is refused BY NAME: writing an MML sequence would produce a file the game cannot play, and a
+  // compact-sequence writer is the remaining work (docs/222).
+  if (n64AbiName_ == "conker" || n64AbiName_ == "goldeneye") {
+    const std::string game =
+        n64AbiName_ == "goldeneye" ? "GoldenEye 007" : "Conker's Bad Fur Day";
+    if (!n64NativeSequenceBytes_.empty() && !undo_.canUndo()) {
+      const auto decoded = akseq::codec::n64::decodeConkerSequence(n64NativeSequenceBytes_);
+      if (!decoded.ok()) {
+        if (error != nullptr) {
+          *error = QStringLiteral("%1: the anchored sequence does not decode, so it was not written (%2)")
+                       .arg(QString::fromStdString(game))
+                       .arg(QString::fromStdString(decoded.error.detail));
+        }
+        return false;
+      }
+      QFile out(outPath);
+      if (!out.open(QIODevice::WriteOnly)) {
+        if (error != nullptr) *error = QStringLiteral("cannot write %1").arg(outPath);
+        return false;
+      }
+      const qint64 written = out.write(reinterpret_cast<const char*>(n64NativeSequenceBytes_.data()),
+                                       static_cast<qint64>(n64NativeSequenceBytes_.size()));
+      out.close();
+      if (written != static_cast<qint64>(n64NativeSequenceBytes_.size())) {
+        if (error != nullptr) *error = QStringLiteral("short write to %1").arg(outPath);
+        return false;
+      }
+      psfExportDetail_.clear();
+      psfExportDetail_.push_back("driver=n64 form=compact-sequence-anchor written=" +
+                                 std::to_string(n64NativeSequenceBytes_.size()) + " bytes identity=1");
+      psfExportDetail_.push_back("note: this file is the " + game +
+                                 " sequence's own cartridge bytes, unchanged; it plays with your original N64 "
+                                 "sound bank/set");
+      statusBar()->showMessage(uiText("status.export.wrote",
+                                      {{"file", outPath.toStdString()},
+                                       {"bytes", std::to_string(n64NativeSequenceBytes_.size())}}),
+                               8000);
+      return true;
+    }
+    if (error != nullptr) {
+      *error = QStringLiteral(
+          "%1 uses the compact-sequence player, not the MML family: this document has edits, and this build has "
+          "no writer for that byte stream yet - an MML sequence would be a file the game cannot play. Export an "
+          "unedited copy of the song to get its own bytes back")
+                   .arg(QString::fromStdString(game));
+    }
+    return false;
+  }
   request.sequence = exportModel.get();
   request.sourceDriverId = currentDriverId_;
   request.title = exportTitleFallback().toStdString();
@@ -17831,8 +17929,12 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
         // two buses, and the preview used to have neither - clicking the row played a different, drier instrument
         // than opening it. The moves come from the imported document (which the driver already filled) and the bus
         // parameters from the cartridge, cached when it was opened.
+        // GOLDENEYE 007 (2026-11-28) is the same bus with no filter: the game's own AL_FX_CUSTOM block (CC91 is
+        // the engine's equal-power wet fraction), and the corpus states no CC33/34/35 at all.
         if (n64AbiName_ == "conker") {
           config.filterMoves = conkerFilterMovesFor(imported.sequence);
+          config.conkerAuxBus = conkerAuxBusParameters();
+        } else if (n64AbiName_ == "goldeneye") {
           config.conkerAuxBus = conkerAuxBusParameters();
         }
         // THE SOURCE'S POOL, THE SESSION'S OWN NUMBER (2026-11-15 parity; docs/200 §200.9): the loaded song's
@@ -25402,9 +25504,15 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // and Resonance tabs edit - so a change a user makes on either tab is what the engine plays, through the same
   // undo. The import's own `filterTimeline` still feeds the Song Info card. THE BUILDER IS SHARED with the
   // song-list preview (`conkerFilterMovesFor`), because the preview must audition what the session plays.
-  playback_.setN64FilterMoves(conkerFilterMovesFor(seq_));
+  playback_.setN64FilterMoves(n64AbiName_ == "goldeneye" ? std::vector<akseq::play::N64RendererConfig::FilterMove>{}
+                                                        : conkerFilterMovesFor(seq_));
   conkerFxParams_.reset();
-  if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
+  // GOLDENEYE 007's REVERB IS THE GAME'S OWN BLOCK, carried as a documented constant (`goldeneye.h`: the block
+  // lives inside one compressed `.data` chunk, so it cannot be scanned for at open time). NO per-voice filter:
+  // the corpus states CC7/CC10/CC91 only - no CC33/34/35 - which was the user's explicit condition.
+  if (n64AbiName_ == "goldeneye") {
+    conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
+  } else if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
     std::vector<std::uint8_t> romBytes;
     if (akseq::play::readFileBytes(n64SourcePath_, romBytes) && !romBytes.empty()) {
       auto located = akseq::codec::n64::locateConkerFxParameters(romBytes);
@@ -25463,6 +25571,17 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   replaceSnesBank_ = false;
   activeN64SongIndex_ = songIndex;
   activeN64SfxRow_ = sfxRow;
+
+  // THE SONG'S OWN BYTES, KEPT FOR EXPORT (the compact-sequence family has no writer in this build): an
+  // unedited document exports them byte-for-byte, which is the cartridge's own playback. Any other family clears
+  // this, so a later GoldenEye/Conker export can never attach a foreign anchor.
+  n64NativeSequenceBytes_.clear();
+  if ((n64AbiName_ == "conker" || n64AbiName_ == "goldeneye") && songIndex >= 0 &&
+      static_cast<std::size_t>(songIndex) < n64Set_.blobCount(akseq::codec::n64::N64BlobKind::Sequence)) {
+    const std::span<const std::uint8_t> native =
+        n64Set_.blob(akseq::codec::n64::N64BlobKind::Sequence, static_cast<std::size_t>(songIndex));
+    n64NativeSequenceBytes_.assign(native.begin(), native.end());
+  }
 
   // THE PRINTABLE REPORT. The driver's own lines are the import contract (every dropped/tallied fact); the
   // provenance and bank lines are what the Song Info and `--report` surfaces need to say what this IS.

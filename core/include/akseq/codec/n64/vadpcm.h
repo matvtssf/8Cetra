@@ -84,6 +84,12 @@ struct VadpcmDecodeOptions {
   // start is still the linear decode of the sample's first play-through. See the [?] note on decodeVadpcm.
   bool useLoopState = true;
   std::uint32_t maxSamples = 4u * 1024u * 1024u;  // a malformed book/length cannot exhaust memory
+  // A FRAME'S PREDICTOR PAGE PAST THE BOOK. The hardware indexes the book without a bounds check, so a page that
+  // is not < `book.predictors` reads whatever follows the coefficients. MEASURED: GoldenEye 007's two SDK bank
+  // files carry < 1% such frames, and refusing them costs the song its whole bank - so the SDK family asks for
+  // the page to be CLAMPED into the last predictor (what an in-range index at the same scale sounds like) and the
+  // count is reported. Every other family keeps the refusal, which is what found real corpus anomalies.
+  bool clampPredictorPage = false;
 };
 
 // A decoded sample: PCM16 at the sample's own rate, with the loop point in output samples (-1 one-shot).
