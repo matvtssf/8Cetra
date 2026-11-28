@@ -112,7 +112,7 @@ class ConkerAuxBus {
           // THE BUS INPUT GOES INTO THE MASTER LINE FIRST, as the source does ("write the mixed value to the delay
           // line at r->input" runs before the section loop): an `input` tap of 0 then reads THIS frame, and a tap of
           // k reads the frame k back.
-          line[write] = in;
+          line[write] = std::clamp(in, -kLineLimit, kLineLimit);
           double sum = 0.0;
           for (Section& section : bus.sections) {
             const std::size_t inIndex =
@@ -126,21 +126,31 @@ class ConkerAuxBus {
             if (section.feedforward != 0.0) buff2 += section.feedforward * buff1;
             if (section.feedback != 0.0) {
               buff1 += section.feedback * buff2;
-              line[inIndex] = buff1;
+              // THE FIXED-POINT SATURATION IS PART OF THE LAW (2026-11-28, the user's "FEEDBACK LOOP ... IT'S
+              // GETTING LOUDER"): the cartridge's block contains sections whose feedback and feed-forward are
+              // EXACTLY +-16384 (Q15 = +-1.0), i.e. UNIT POLES. The ucode accumulates in 16-bit and SATURATES, which
+              // is what keeps a unit-pole comb bounded; in float the same coefficients are an integrator, so a
+              // sustained input grew until the output hit its clamp and sat there as a wall of noise. Clamping every
+              // write to the line is the hardware's own behaviour, not a limiter bolted on afterwards.
+              line[inIndex] = std::clamp(buff1, -kLineLimit, kLineLimit);
             }
             if (section.lowpass) {
               section.state = (1.0 - section.onePole) * buff2 + section.onePole * section.state;
               buff2 = section.state;
             }
-            section.line[j][ownIndex] = buff2;
+            section.line[j][ownIndex] = std::clamp(buff2, -kLineLimit, kLineLimit);
             if (section.gain != 0.0) sum += section.gain * buff2;
           }
           wet[j] += sum;
         }
         bus.write = (bus.write + 1) % bus.length;
       }
-      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + wet[0];
-      const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + wet[1];
+      // THE RETURN SATURATES AT FULL SCALE, like the 16-bit mixer it feeds (2026-11-28). It is NOT a soft limiter:
+      // a curve here would colour every quiet voice (0.5 in, 0.46 out) to guard against an extreme that the line
+      // saturation above already bounds. Passing the sum through untouched until it reaches full scale is both
+      // cheaper and what the hardware does.
+      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + std::clamp(wet[0], -1.0, 1.0);
+      const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + std::clamp(wet[1], -1.0, 1.0);
       stereoInterleaved[frame * 2] = static_cast<float>(std::clamp(left, -4.0, 4.0));
       stereoInterleaved[frame * 2 + 1] = static_cast<float>(std::clamp(right, -4.0, 4.0));
     }
@@ -186,6 +196,8 @@ class ConkerAuxBus {
   };
 
   Bus buses_[2];
+  // THE UCODE'S 16-BIT LINE RANGE, normalized: the feedback path saturates there, which is what bounds a unit pole.
+  static constexpr double kLineLimit = 1.0;
   double sampleRate_ = 48000.0;
   std::size_t sections_ = 0;
   std::size_t unmodelledChorus_ = 0;

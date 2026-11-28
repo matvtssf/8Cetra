@@ -294,6 +294,72 @@ int main() {
     std::printf("  after reset, the tail is %.6f\n", peak);
     check(peak == 0.0, "6: reset() clears the delay lines", std::to_string(peak));
   }
+  // ---- [7] A SUSTAINED INPUT MUST NOT RUNAWAY -----------------------------------------------------
+  // THE USER'S REPORT (2026-11-28): "FEEDBACK LOOP! ... THE RESONANCE IS COMING ... IT'S GETTING LOUDER".
+  // The cartridge's block contains sections with feedback = +16384 and feed-forward = -16384, i.e. coefficients of
+  // EXACTLY +-1.0. In the fixed-point ucode those are unity-gain poles; in float a unit pole with no damping is an
+  // integrator, so a LOUD CONTINUOUS input (a real song, not the impulse and 2 s of quiet noise used before)
+  // accumulates without bound. This drives the real block with 20 seconds of six simultaneous tones and requires
+  // the return to stay bounded.
+  std::printf("\n--- [7] 20 s of sustained input on the real block ---\n");
+  {
+    ConkerFxParameters parameters;
+    parameters.bus[0].sectionCount = 8;
+    parameters.bus[0].lengthSamples = 6712;
+    const int taps[8][4] = {{0, 192, 9830, 0},     {192, 392, 9830, 11140}, {880, 2816, 16384, 4587},
+                            {1056, 2112, 8192, 0}, {3520, 6160, 16384, 4587}, {3696, 5280, 8192, 0},
+                            {5280, 5944, 8192, 0}, {0, 6512, 13000, 0}};
+    for (const auto& tap : taps) {
+      akseq::codec::n64::ConkerFxSection section;
+      section.inputSamples = tap[0];
+      section.outputSamples = tap[1];
+      section.feedback = tap[2];
+      section.feedforward = -tap[2];
+      section.gain = tap[3];
+      parameters.bus[0].sections.push_back(section);
+    }
+    akseq::play::ConkerAuxBus bus;
+    bus.configure(parameters, 44100.0);
+    const std::size_t frames = 20u * 44100u;
+    std::vector<float> interleaved(frames * 2, 0.0f);
+    std::vector<float> out(frames * 2, 0.0f);
+    for (std::size_t i = 0; i < frames; ++i) {
+      const double t = static_cast<double>(i) / 44100.0;
+      double value = 0.0;
+      for (const double hz : {55.0, 110.0, 220.0, 440.0, 880.0, 1760.0}) {
+        value += 0.12 * std::sin(2.0 * 3.14159265358979323846 * hz * t);
+      }
+      interleaved[i * 2] = static_cast<float>(value);
+      interleaved[i * 2 + 1] = static_cast<float>(value);
+    }
+    bus.process(interleaved.data(), out.data(), frames);
+    double earlyPeak = 0.0;
+    double latePeak = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < frames; ++i) {
+      const double value = std::fabs(static_cast<double>(out[i * 2]));
+      if (!std::isfinite(value)) finite = false;
+      if (i < 44100) earlyPeak = std::max(earlyPeak, value);
+      if (i > frames - 44100) latePeak = std::max(latePeak, value);
+    }
+    // A UNIT POLE CAN ALSO PARK AT A DC OFFSET rather than oscillating; a rail-sitting bus would sound like a
+    // constant rumble. The late-window mean says which it is.
+    double lateMean = 0.0;
+    std::size_t lateCount = 0;
+    for (std::size_t i = frames - 44100; i < frames; ++i) {
+      lateMean += static_cast<double>(out[i * 2]);
+      ++lateCount;
+    }
+    lateMean = lateCount > 0 ? lateMean / static_cast<double>(lateCount) : 0.0;
+    std::printf("  first second peak %.3f, last second peak %.3f, late mean %.4f\n", earlyPeak, latePeak,
+                lateMean);
+    check(std::fabs(lateMean) < 0.25, "7: and it is not parked at a DC rail", std::to_string(lateMean));
+    check(finite, "7: every sample stays finite over 20 s of sustained input");
+    check(latePeak < 4.0, "7: the return does not grow without bound (last second under 4.0)",
+          std::to_string(latePeak));
+    check(latePeak < earlyPeak * 3.0 + 1.0, "7: and it does not creep upward", std::to_string(latePeak));
+  }
+
 
   std::printf("\nconker_aux_bus: %s (%d check(s), %d failure(s))\n", g_failures == 0 ? "PASS" : "FAIL",
               g_checks, g_failures);
