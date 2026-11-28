@@ -167,7 +167,28 @@ through the shipping codec:
 
 Measured with the shipped `ittool`: `--export rocksolid.it` reports "6,314 tracker-filter command(s)
 written as Zxx", the output carries a 4,896-byte block at `0x472`, and a re-import reports both rack rows
-and the same counts **[M]**.
+and the same counts **[M]**. The rocksolid test now compares every cutoff and resonance **value**, not only
+the count: an exporter that mapped every resonance to 0 would pass a count check and fail this one.
+
+### 6.5 A resonance move keeps the cutoff in force  **[M]**
+
+The lane hand-off had one real defect, found by the question "you sure you're using the resonance?".
+`hub::projectPsxSequence` gave a **resonance-only** point (`Z8x` with no cutoff event at that tick) a zero
+`cutoffHz`/`cutoffSemitones`. The engine reads zero as the key-tracked form, i.e. the corner lands on the
+note's own pitch, so every resonance change **retuned** the filter instead of adding resonance to the
+current corner. Repro (new `tests/psx_projection.cpp` section): cutoff 64 at tick 0 then resonance 72 at
+tick 12 produced a second point with cutoff 0 instead of 1,444 Hz, and the test failed on the old code.
+The projection now copies the previous point's cutoff fields (and enabled state) forward; with no previous
+point it states IT's open 20 kHz corner and enables only when the resonance is non-zero. The same section
+checks that resonance 72 becomes `72/127` in the hub lane and that the cutoff curve is the documented
+100 Hz..20 kHz geometric one.
+
+**What is still not applied:** the instrument's **initial filter** (`IFC`/`IFR`) is carried in the model,
+edited/displayed in the Instruments tab and written back to the module, but the playback path has no
+per-instrument filter default: the hub lane starts from the pattern's first filter command. IT applies
+IFC/IFR at each note-on (except portamento), so a track whose only filter setting is an instrument's IFR
+does not sound resonant in this build. That is named in §11; making it audible is a design decision (a
+per-note filter lane or an instrument-level hub field), not a hidden assumption.
 
 ---
 
@@ -234,7 +255,9 @@ then need no change when Conker's emission lands.
 ## 10. Verification  **[M]**
 
 * `it_write`: **549+ checks** (the new filter macro, synthetic round trip and rocksolid round trip included),
-  0 failed, corpus exit 0.
+  0 failed, corpus exit 0. The rocksolid section compares every cutoff/resonance VALUE, not just the count.
+* `psx_projection`: the new filter-lane section (cutoff curve, resonance `72/127`, and the cutoff carried
+  through a resonance-only move) passes; it failed on the old projection with cutoff 0 vs 1,444 Hz.
 * `it_module`, `it_import`, `effect_edit`, `volume_lane`: pass.
 * `tools/verify_fast.ps1`: 7/7 (one N64 fixture SKIP), 37.6 s.
 * `--ui-strings` in `--locale en` and `--locale ja`: 457/457 resolved, both.
@@ -261,6 +284,10 @@ then need no change when Conker's emission lands.
 2. **The cutoff envelope does not modulate the lane.** The lane draws the COMMANDED cutoff (the Zxx value),
    not `cutoff` after the instrument's filter-envelope modifier. Baking the envelope into per-tick cutoff
    would be a faithful second implementation of IT's filter law and belongs with the audio work.
+3. **The instrument's initial filter is not applied by playback.** `IFC`/`IFR` are stored, shown and
+   exported (§6), but the audio lane begins with the first pattern command; a track whose only filter
+   setting is an instrument default does not sound filtered. This is the one part of the owner's
+   "default instrument settings" request that is data-only today.
 3. **The export's macro configuration is the writer's, not the source's.** A module with custom macros is
    resolved to VALUES on import and re-exported under the standard SF0/Z80-ZFF configuration. That is a
    conversion (semantically equivalent, not byte-identical); it is what makes the values lossless.

@@ -592,7 +592,23 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
                 HubFilterPoint point;
                 point.tick = event.tick;
                 point.resonance = resonance;
-                point.enabled = true;
+                // A RESONANCE MOVE STATES ONLY THE RESONANCE. The cutoff it applies to is the one already in
+                // force, so the point must carry that cutoff forward. Leaving `cutoffHz`/`cutoffSemitones` at
+                // zero made the engine read the key-tracked form (0 semitones = the note's own pitch), i.e. a
+                // Z8x resonance change RETUNED the filter to the note instead of adding resonance to the
+                // current corner. Measured before this fix: a cutoff at 1,444 Hz followed by a resonance move
+                // produced a second point with cutoff 0.
+                if (!track.filters.empty()) {
+                  point.cutoffHz = track.filters.back().cutoffHz;
+                  point.cutoffSemitones = track.filters.back().cutoffSemitones;
+                  point.enabled = track.filters.back().enabled;
+                } else {
+                  // IT's filter starts fully open (Z79 = cutoff 127, the bypass value); a resonance command
+                  // with no cutoff yet states the open corner, and only a non-zero resonance switches it on.
+                  point.cutoffHz = 20000.0;
+                  point.enabled = false;
+                }
+                if (resonance > 0.0) point.enabled = true;
                 track.filters.push_back(point);
                 ++projectedTypedPoints;
               }

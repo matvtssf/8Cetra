@@ -23,9 +23,15 @@ tabs (lanes in the tracker's 0..127 units), and an Instruments-tab Volume/Pan/Pi
 MODE and INITIAL FILTER. The AUDIO half landed concurrently in the other task's `98cf603f`/`d2e1915e`
 (`play::ResonantFilter`, `SdspEngine` per-voice filter events, the central `hub::HubFilterPoint` lane, and
 `projectPsxSequence` mapping these commands), so the model now feeds a filter that sounds; this round did not
-re-render an IT module through the software mixer to measure that end of the chain. Open: the lane draws the
-COMMANDED cutoff, not the cutoff-envelope-modulated value, and an edited instrument envelope changes the
-exported module rather than the already-baked per-tick automation until re-import.
+re-render an IT module through the software mixer to measure that end of the chain. One real lane defect was
+found and fixed: a resonance-only move (`Z8x`) was projected with `cutoffHz = 0`, which the engine reads as
+the key-tracked corner on the note, so a resonance change retuned the filter; the projection now carries the
+cutoff in force forward (`tests/psx_projection.cpp`, cutoff 64 then resonance 72 -> 1,444 Hz retained), and
+the rocksolid round trip now compares every cutoff/resonance value, not just counts. Open: the lane draws the
+COMMANDED cutoff, not the cutoff-envelope-modulated value, an edited instrument envelope changes the exported
+module rather than the already-baked per-tick automation until re-import, and the instrument's initial
+IFC/IFR filter is stored/displayed/exported but not applied by playback (the lane starts at the first pattern
+command).
 
 **2026-11-21 (A TWILIGHT PRINCESS SONG CONVERTED TO IMPULSE TRACKER - user: "all the instrument names are using
 FF7 instruments?? I thought we stopped making FF7 Akao the basis of the hub format? I also thought we fixed cross

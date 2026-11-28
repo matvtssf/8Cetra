@@ -2453,19 +2453,27 @@ void testRockSolidFilterRoundTrip() {
   check(source.value.stats.filterCutoffEvents > 5000, "rocksolid: most Z cells resolve to cutoff events");
   check(source.value.stats.filterResonanceEvents > 0, "rocksolid: the fixed macros also set resonance");
 
-  auto countFilterEvents = [](const Sequence& sequence, int* cutoff, int* resonance) {
-    *cutoff = 0;
-    *resonance = 0;
+  auto collectFilterEvents = [](const Sequence& sequence, std::vector<int>* cutoff,
+                                std::vector<int>* resonance) {
+    cutoff->clear();
+    resonance->clear();
     for (const Track& track : sequence.tracks) {
       for (const Event& event : track.events) {
-        if (event.opcode == akseq::codec::akao::kFilterCutoffOpcode) ++*cutoff;
-        if (event.opcode == akseq::codec::akao::kFilterResonanceOpcode) ++*resonance;
+        if (event.opcode == akseq::codec::akao::kFilterCutoffOpcode) {
+          cutoff->push_back(static_cast<int>(event.operand) & 0x7F);
+        }
+        if (event.opcode == akseq::codec::akao::kFilterResonanceOpcode) {
+          resonance->push_back(static_cast<int>(event.operand) & 0x7F);
+        }
       }
     }
+    // Ticks may move by a row on export (one effect per cell), but the commanded VALUES must not.
+    std::sort(cutoff->begin(), cutoff->end());
+    std::sort(resonance->begin(), resonance->end());
   };
-  int sourceCutoff = 0;
-  int sourceResonance = 0;
-  countFilterEvents(source.value.sequence, &sourceCutoff, &sourceResonance);
+  std::vector<int> sourceCutoffValues;
+  std::vector<int> sourceResonanceValues;
+  collectFilterEvents(source.value.sequence, &sourceCutoffValues, &sourceResonanceValues);
 
   akseq::codec::it::WriteOptions options;
   options.songName = "rocksolid filter round trip";
@@ -2492,9 +2500,22 @@ void testRockSolidFilterRoundTrip() {
   if (!reimported.ok()) return;
   int writtenCutoff = 0;
   int writtenResonance = 0;
-  countFilterEvents(reimported.value.sequence, &writtenCutoff, &writtenResonance);
-  checkEq(writtenCutoff, sourceCutoff, "rocksolid: every cutoff command survives the round trip");
-  checkEq(writtenResonance, sourceResonance, "rocksolid: every resonance command survives the round trip");
+  {
+    std::vector<int> writtenCutoffValues;
+    std::vector<int> writtenResonanceValues;
+    collectFilterEvents(reimported.value.sequence, &writtenCutoffValues, &writtenResonanceValues);
+    writtenCutoff = static_cast<int>(writtenCutoffValues.size());
+    writtenResonance = static_cast<int>(writtenResonanceValues.size());
+    // THE VALUES, NOT JUST THE COUNT: a writer that mapped every resonance to 0 would pass a count check.
+    check(writtenCutoffValues == sourceCutoffValues,
+          "rocksolid: every cutoff VALUE survives the round trip (not just the count)");
+    check(writtenResonanceValues == sourceResonanceValues,
+          "rocksolid: every resonance VALUE survives the round trip (not just the count)");
+  }
+  checkEq(writtenCutoff, static_cast<int>(sourceCutoffValues.size()),
+          "rocksolid: every cutoff command survives the round trip");
+  checkEq(writtenResonance, static_cast<int>(sourceResonanceValues.size()),
+          "rocksolid: every resonance command survives the round trip");
 
   // THE FILTER ENVELOPE, BY NAME (the writer preserves instrument names). "Syn long Res" is instrument 28
   // in the source, with an 11-point pitch envelope used as the cutoff envelope (flags 0x8B: on, loop,

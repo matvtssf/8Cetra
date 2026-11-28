@@ -239,6 +239,61 @@ int main() {
     }
   }
 
+  std::printf("== psx projection: the tracker filter lane ==\n");
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Track;
+    Sequence filterSequence;
+    filterSequence.ppqn = 48;
+    Track track;
+    track.endTick = 48;
+    Event tempo = makeEvent(0xE8, Category::Tempo, 0);
+    tempo.operandBytes = 2;
+    const std::uint16_t period = periodForBpm(120.0, 48);
+    tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
+                 static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+    tempo.operand = period;
+    track.events.push_back(tempo);
+    Event note = makeEvent(0x00, Category::Note, 0);
+    note.key = 60;
+    note.duration = 48;
+    note.deltaTime = 48;
+    track.events.push_back(note);
+    Event cutoff = makeEvent(akseq::codec::akao::kFilterCutoffOpcode, Category::Control, 0);
+    cutoff.operandBytes = 1;
+    cutoff.raw[0] = 64;
+    cutoff.operand = 64;
+    track.events.push_back(cutoff);
+    Event resonance = makeEvent(akseq::codec::akao::kFilterResonanceOpcode, Category::Control, 12);
+    resonance.operandBytes = 1;
+    resonance.raw[0] = 72;
+    resonance.operand = 72;
+    track.events.push_back(resonance);
+    filterSequence.tracks.push_back(std::move(track));
+    const PsxProjectionResult filterProjection = projectPsxSequence(filterSequence, nullptr, options);
+    check(filterProjection.score.tracks.size() == 1, "filter: the track is projected");
+    if (filterProjection.score.tracks.size() == 1) {
+      const auto& lane = filterProjection.score.tracks[0].filters;
+      check(lane.size() == 2, "filter: cutoff and resonance make two hub points (got " +
+                                  std::to_string(lane.size()) + ")");
+      if (lane.size() == 2) {
+        const double expectedCutoff = 100.0 * std::pow(2.0, 64.0 / 127.0 * 7.6438561897747247);
+        check(std::abs(lane[0].cutoffHz - expectedCutoff) < 2.0,
+              "filter: cutoff 64 on the documented 100 Hz..20 kHz curve (got " +
+                  std::to_string(lane[0].cutoffHz) + ")");
+        check(lane[0].enabled && lane[0].resonance == 0.0, "filter: the first point is enabled, no resonance");
+        check(std::abs(lane[1].resonance - 72.0 / 127.0) < 1e-9,
+              "filter: resonance 72 is normalized to 72/127 (got " + std::to_string(lane[1].resonance) + ")");
+        // A RESONANCE MOVE STATES ONLY THE RESONANCE. The cutoff it applies to is the one already in force,
+        // so the point must carry that cutoff forward; a zero/note-pitch cutoff here retunes the filter.
+        check(std::abs(lane[1].cutoffHz - lane[0].cutoffHz) < 1e-9,
+              "filter: a resonance-only point keeps the cutoff in force (got " +
+                  std::to_string(lane[1].cutoffHz) + ", expected " + std::to_string(lane[0].cutoffHz) + ")");
+      }
+    }
+  }
+
   std::printf("== psx projection: empty document and missing bank ==\n");
   {
     const Sequence empty;
