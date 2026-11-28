@@ -141,7 +141,13 @@ bool addRackEvents(Sequence& seq, std::size_t track,
 }
 
 bool rackInUse(const Sequence& seq, std::uint8_t track, akseq::edit::EffectKind kind) {
-  for (const auto& row : akseq::edit::effectRack(seq, track, nullptr)) {
+  // The rack now gates the two filter rows on the source's capability (docs/221); this test asks about every
+  // insertable kind, so it passes the tracker capability that advertises them.
+  const akseq::edit::FilterCapability capability =
+      kind == akseq::edit::EffectKind::Cutoff || kind == akseq::edit::EffectKind::Resonance
+          ? akseq::edit::FilterCapability::Tracker
+          : akseq::edit::FilterCapability::Unsupported;
+  for (const auto& row : akseq::edit::effectRack(seq, track, nullptr, capability)) {
     if (row.kind == kind) return row.inUse;
   }
   return false;
@@ -213,8 +219,33 @@ int main() {
   {
     Sequence seq = withControl();
     std::vector<Shift> shifts;
-    auto r = akseq::edit::deleteControlEvent(seq, 0, 0x11, &shifts);
-    check(r.ok() && r.value.deleted && r.value.bytes == 3, "the 3-byte control is deleted and its width reported");
+    // A MODEL-ONLY AKAO DOCUMENT (the IT import): no source byte stream (`size == 0`), so a control event is
+  // erased from the tick-authoritative list without any byte shift. This is the owner's "cannot delete:
+  // deleteControlEvent: size underflow".
+  {
+    akseq::codec::akao::Sequence modelOnly;
+    modelOnly.driver = akseq::codec::akao::SourceDriver::Akao;
+    modelOnly.size = 0;
+    modelOnly.length = 0;
+    akseq::codec::akao::Track track;
+    akseq::codec::akao::Event filter;
+    filter.tick = 12;
+    filter.offset = 0x20;
+    filter.opcode = akseq::codec::akao::kFilterCutoffOpcode;
+    filter.category = akseq::codec::akao::Category::Control;
+    filter.operandBytes = 1;
+    filter.operand = 40;
+    track.events.push_back(filter);
+    modelOnly.tracks.push_back(track);
+    std::vector<akseq::edit::Shift> modelOnlyShifts;
+    const auto removed = akseq::edit::deleteControlEvent(modelOnly, 0, 0x20, &modelOnlyShifts);
+    check(removed.ok() && removed.value.deleted,
+          "model-only document: deleting a filter tab event succeeds (was size underflow)");
+    check(modelOnly.tracks[0].events.empty(), "model-only document: the event is gone");
+  }
+
+  auto r = akseq::edit::deleteControlEvent(seq, 0, 0x11, &shifts);
+  check(r.ok() && r.value.deleted && r.value.bytes == 3, "the 3-byte control is deleted and its width reported");
     check(shifts.size() == 1 && shifts[0].at == 0x11 && shifts[0].delta == -3,
           "the shift is reported for undo and for the export (the preserved bytes must follow the model)");
     check(seq.size == 0x200 - 3, "the sequence's own size field follows the deletion");

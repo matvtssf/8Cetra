@@ -450,6 +450,44 @@ int main() {
           "filter ramp: a non-IT plan keeps the caller's master volume");
   }
 
+  std::printf("== psx projection: IT note-off release floor ==\n");
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Track;
+    Sequence releaseSequence;
+    releaseSequence.ppqn = 48;
+    Track track;
+    track.endTick = 48;
+    Event tempo = makeEvent(0xE8, Category::Tempo, 0);
+    tempo.operandBytes = 2;
+    const std::uint16_t period = periodForBpm(120.0, 48);
+    tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
+                 static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+    tempo.operand = period;
+    track.events.push_back(tempo);
+    Event note = makeEvent(0x00, Category::Note, 0);
+    note.key = 60;
+    note.duration = 24;
+    note.deltaTime = 24;
+    track.events.push_back(note);
+    Event release = makeEvent(0xB2, Category::Control, 0);
+    release.operandBytes = 1;
+    release.raw[0] = 0;  // a zero-release note-off is a hard cut
+    release.operand = 0;
+    track.events.push_back(release);
+    releaseSequence.tracks.push_back(std::move(track));
+    PsxProjectionOptions itOptions;
+    itOptions.sourceDriver = "it";
+    const PsxProjectionResult projected = projectPsxSequence(releaseSequence, nullptr, itOptions);
+    check(projected.score.tracks.size() == 1, "release floor: the track is projected");
+    if (projected.score.tracks.size() == 1) {
+      const auto& lanes = projected.score.tracks[0].envelopes;
+      check(!lanes.empty() && lanes.front().releaseSeconds >= 0.005,
+            "release floor: an IT zero release becomes at least 5 ms");
+    }
+  }
+
   std::printf("== psx projection: empty document and missing bank ==\n");
   {
     const Sequence empty;

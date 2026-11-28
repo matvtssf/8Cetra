@@ -2056,6 +2056,23 @@ Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, st
     return controlEditError(Code::UnsupportedValue,
                             "deleteControlEvent: only a control event can be removed this way");
   }
+  // A MODEL-ONLY AKAO DOCUMENT (the IT import: canonical AKAO opcodes, no source byte stream, `size == 0`).
+  // There are no byte offsets to shift: the event list is tick-authoritative and the shell rebuilds its
+  // selection after the edit. The old path fell through to `shiftFrom`, whose 16-bit size arithmetic
+  // underflowed at size 0 and produced the owner's "cannot delete: deleteControlEvent: size underflow".
+  if (seq.driver == codec::akao::SourceDriver::Akao && seq.size == 0 && seq.length == 0) {
+    ControlEventEdit edit;
+    edit.track = track;
+    edit.offset = offset;
+    edit.tickBefore = victim.tick;
+    edit.tickAfter = victim.tick;
+    edit.requestedTick = victim.tick;
+    edit.deleted = true;
+    edit.bytes = 1 + victim.operandBytes;
+    t.events.erase(t.events.begin() + static_cast<std::ptrdiff_t>(index));
+    (void)shifts;  // no byte stream: nothing moves
+    return Result<ControlEventEdit>{edit, Error{}};
+  }
   const int width = 1 + victim.operandBytes;
 
   // A BRANCH THAT TARGETS THE REMOVED BYTES would point at whatever slid into their place. Refuse and name

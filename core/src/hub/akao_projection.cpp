@@ -878,6 +878,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // seeding pass and a command can arrive in either order across a stream.
     std::stable_sort(track.envelopes.begin(), track.envelopes.end(),
                      [](const HubAdsrLane& a, const HubAdsrLane& b) { return a.tick < b.tick; });
+    // IT'S NOTE-OFFS ARE CUTS UNLESS THE INSTRUMENT'S ENVELOPE RELEASES. A zero release ends the voice at the
+    // note-off sample, which is a step to silence for a soft sample and was audible as a click with no filter
+    // on the channel. Five milliseconds is short enough to keep staccato and long enough to remove the step.
+    if (sourceDriver == "it") {
+      for (HubAdsrLane& lane : track.envelopes) {
+        lane.releaseSeconds = std::max(lane.releaseSeconds, 0.005);
+      }
+    }
     if (sawDrumNote) track.voiceKind = "percussion";
     score.tracks.push_back(std::move(track));
   }
