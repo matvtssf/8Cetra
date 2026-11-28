@@ -385,9 +385,32 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     int sourceOrder = 0;
     int gateEndOfLastNote = -1;
     (void)gateEndOfLastNote;
+    // THE FILTER'S OWN MOVE for the current tick (one per channel per tick): opened by the first CC33/CC34/CC35 at
+    // that tick and pushed in tick order, which is what the audio replays. The final state alone is not the lane:
+    // `Rock Solid` sweeps the cutoff through the song.
+    ConkerFilterMove* filterMoveOpen = nullptr;
+    int filterMoveTick = -1;
     for (const ConkerEvent& event : source.events) {
       const int tick = toTicks(event.tick);
       ++sourceOrder;
+      filterMoveOpen = nullptr;
+      if (event.kind == ConkerEventKind::ControlChange) {
+        const int cc = event.data1;
+        if (cc == kCcFilterEnable || cc == kCcFilterPitch || cc == kCcFilter11) {
+          if (tick != filterMoveTick) {
+            ConkerFilterMove move;
+            move.tick = tick;
+            move.channel = source.index;
+            const ConkerFxTrack& channelFx = fxTracks[static_cast<std::size_t>(source.index)];
+            move.cc33 = channelFx.filterResonance;
+            move.cc34 = channelFx.filterCutoff;
+            move.cc35 = channelFx.filterSmoothing;
+            out.fx.filterTimeline.push_back(move);
+            filterMoveTick = tick;
+          }
+          filterMoveOpen = &out.fx.filterTimeline.back();
+        }
+      }
       switch (event.kind) {
         case ConkerEventKind::Tempo: {
           const long long period = std::llround(
@@ -500,16 +523,21 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               fx.filterEnabled = fx.filterResonance != 0;
               ++out.fx.filterEnableSites;
               ++fx.filterSites;
+              // THE AUDIO'S TIMELINE, not just the final state: `Rock Solid` sweeps the filter through the song,
+              // so the moves are recorded at their own tick and the renderer replays them.
+              if (filterMoveOpen) filterMoveOpen->cc33 = fx.filterResonance;
               break;
             case kCcFilterPitch:
               fx.filterCutoff = clampInt(event.data2, 0, 127);
               ++out.fx.filterCutoffSites;
               out.fx.cutoffMin = std::min(out.fx.cutoffMin, fx.filterCutoff);
               out.fx.cutoffMax = std::max(out.fx.cutoffMax, fx.filterCutoff);
+              if (filterMoveOpen) filterMoveOpen->cc34 = fx.filterCutoff;
               break;
             case kCcFilter11:
               fx.filterSmoothing = clampInt(event.data2, 0, 63);
               ++out.fx.filterSmoothingSites;
+              if (filterMoveOpen) filterMoveOpen->cc35 = fx.filterSmoothing;
               break;
             case kCcSustain: ++out.fx.sustainSites; break;
             case kCcPriority:
@@ -775,6 +803,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
                            clampInt(entry.second, edit::NoteVelocities::kMin, edit::NoteVelocities::kMax));
       }
       model.tracks.push_back(std::move(track));
+      out.fx.modelTrackChannel.push_back(source.index);
     }
   }
   if (model.tracks.empty()) {

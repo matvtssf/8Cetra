@@ -89,6 +89,16 @@ struct ConkerNoteSite {
 // ONE TRACK'S EFFECT STATE as the song leaves it, plus how often each class moved: the Effects tab's
 // per-track material (`conker.h`'s law table). Values are the game's own units (volume/pan 0..127,
 // cutoff 0..127 with 64 centre, smoothing 0..63, send 0..127).
+// ONE FILTER MOVE, at the tick the song states it (CC33/CC34). The AUDIO needs the timeline, not just the final
+// state: `Rock Solid` sweeps the cutoff through the sequence, which is the whole point of the lane.
+struct ConkerFilterMove {
+  std::int32_t tick = 0;
+  int channel = 0;   // the source channel the move belongs to
+  int cc33 = 0;      // the resonance amount (0 = the filter is switched OFF; Q = amount/10 in the engine's law)
+  int cc34 = 64;     // the cutoff, KEY-TRACKED: 64 puts the corner on the sounding note
+  int cc35 = 0;      // the smoothing (time constant), counted for now
+};
+
 struct ConkerFxTrack {
   int track = 0;
   int volume = 127;
@@ -112,6 +122,12 @@ struct ConkerFxTrack {
 // The song's whole effect usage: the summed counts (the report) and the per-track rows (the tab).
 struct ConkerFxUsage {
   std::vector<ConkerFxTrack> tracks;
+  // WHICH SOURCE CHANNEL EACH MODEL TRACK CAME FROM. The import SPLITS a channel across several model tracks
+  // when its notes overlap, so anything that maps a model track back to its channel state (the audio's filter
+  // events, the Effects tab) must use this rather than the track's own index.
+  std::vector<int> modelTrackChannel;
+  // THE FILTER AUTOMATION, in tick order, per channel: what makes the filter AUDIBLE.
+  std::vector<ConkerFilterMove> filterTimeline;
   int volumeSites = 0;
   int panSites = 0;
   int bendSites = 0;

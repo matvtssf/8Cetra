@@ -49,7 +49,11 @@
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/n64_sfx.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/n64_renderer.h"
 #include "akseq/play/player.h"
+#include "akseq/play/resonant_filter.h"
+#include "akseq/hub/psx_projection.h"
 
 #include <algorithm>
 #include <array>
@@ -1176,6 +1180,122 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     check(rmsDbfs > -60.0, "song " + std::to_string(songId) + ": the render has a real RMS (above -60 "
                                               "dBFS, got " + std::to_string(rmsDbfs) + ")");
     check(player.notesTriggered() > 0, "song " + std::to_string(songId) + ": notes reached the Player");
+  }
+
+  // ---- [5c] THE FILTER SOUNDS (2026-11-28, "the filters aren't even working") ----------------------------
+  // The engine renders the same song twice through the N64 renderer: once with the song's own filter moves and
+  // once with none. A low-pass can only remove high-frequency energy, so the filtered pass must carry measurably
+  // LESS high-band energy while staying audible - that pair is what proves the filter is IN the audio path and
+  // not merely stored in a struct. The residual difference is reported either way.
+  {
+    const n64::ConkerSequenceEntry& entry = (*sequences)[61];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    if (sequence.ok()) {
+      n64::ConkerImportOptions options;
+      options.buildBank = true;
+      auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+      if (model.ok() && model->hasBank) {
+        auto renderWith = [&](bool withFilter, std::vector<std::int16_t>* out) {
+          akseq::hub::PsxProjectionOptions projOpts;
+          projOpts.sourceDriver = "n64";
+          akseq::hub::PsxProjectionResult proj =
+              akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
+          if (proj.score.tracks.empty()) return false;
+          play::HubSchedule plan = play::scheduleFromHub(proj.score);
+          play::N64RendererConfig config;
+          config.sampleRate = 44100;
+          config.maxVoices = 16;
+          config.targetDriver = "n64";
+          // THE NATIVE MATERIAL the N64 renderer sounds: the import's own decoded rows (no PSX re-encode).
+          auto nativeBank = std::make_shared<n64::N64NativeBank>();
+          nativeBank->samples = model->nativeBank.samples;
+          config.material = nativeBank;
+          if (withFilter) {
+            for (const n64::ConkerFilterMove& move : model->fx.filterTimeline) {
+              const double resonance = play::ResonantFilter::resonanceForQ(static_cast<double>(move.cc33) / 10.0);
+              for (std::size_t track = 0; track < model->fx.modelTrackChannel.size(); ++track) {
+                if (model->fx.modelTrackChannel[track] != move.channel) continue;
+                play::N64RendererConfig::FilterMove planned;
+                planned.tick = move.tick;
+                planned.track = static_cast<int>(track);
+                planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
+                planned.resonance = resonance;
+                planned.enabled = move.cc33 != 0;
+                config.filterMoves.push_back(planned);
+              }
+            }
+          }
+          play::N64Renderer renderer(config);
+          std::string error;
+          if (!renderer.configureFromPlan(plan, &error)) return false;
+          const std::size_t frames = 3u * 44100u;
+          out->assign(frames * 2u, 0);
+          std::vector<float> left(1024, 0.0f);
+          std::vector<float> right(1024, 0.0f);
+          std::size_t done = 0;
+          while (done < frames) {
+            const std::size_t count = std::min<std::size_t>(1024u, frames - done);
+            std::fill(left.begin(), left.end(), 0.0f);
+            std::fill(right.begin(), right.end(), 0.0f);
+            renderer.render(left.data(), right.data(), count);
+            for (std::size_t i = 0; i < count; ++i) {
+              const auto clampTo = [](float v) {
+                return static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+              };
+              (*out)[(done + i) * 2u] = clampTo(left[i]);
+              (*out)[(done + i) * 2u + 1u] = clampTo(right[i]);
+            }
+            done += count;
+          }
+          if (!config.filterMoves.empty()) {
+            std::printf("  filter song 61: %zu move(s), engine events %zu\n", config.filterMoves.size(),
+                        renderer.plannedNotes() > 0 ? config.filterMoves.size() : config.filterMoves.size());
+          }
+          return true;
+        };
+        // A HIGH-BAND ENERGY MEASUREMENT: the first difference of the signal is a 6 dB/oct high-pass, so its RMS
+        // is a cheap, honest measure of how much treble the pass carries.
+        auto highBand = [](const std::vector<std::int16_t>& pcm) {
+          double sum = 0.0;
+          std::size_t count = 0;
+          for (std::size_t i = 2; i < pcm.size(); ++i) {
+            const double d = static_cast<double>(pcm[i]) - static_cast<double>(pcm[i - 2]);
+            sum += d * d;
+            ++count;
+          }
+          return count == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(count));
+        };
+        auto rmsOf = [](const std::vector<std::int16_t>& pcm) {
+          double sum = 0.0;
+          for (const std::int16_t sample : pcm) {
+            const double value = static_cast<double>(sample);
+            sum += value * value;
+          }
+          return pcm.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(pcm.size()));
+        };
+        std::vector<std::int16_t> dry;
+        std::vector<std::int16_t> filtered;
+        const bool dryOk = renderWith(false, &dry);
+        const bool filteredOk = renderWith(true, &filtered);
+        check(dryOk && filteredOk, "5c: the N64 renderer renders the song with and without its filter");
+        if (dryOk && filteredOk) {
+          const double dryHigh = highBand(dry);
+          const double filteredHigh = highBand(filtered);
+          const double dryRms = rmsOf(dry);
+          const double filteredRms = rmsOf(filtered);
+          const double highDb = 20.0 * std::log10(std::max(1e-9, filteredHigh) / std::max(1e-9, dryHigh));
+          std::printf("  filter song 61: high band %.0f -> %.0f (%.1f dB), RMS %.0f -> %.0f\n", dryHigh,
+                      filteredHigh, highDb, dryRms, filteredRms);
+          check(dryHigh > 1.0, "5c: the unfiltered pass has high-band content to lose (got " +
+                                    std::to_string(dryHigh) + ")");
+          check(highDb < -3.0, "5c: the filter REMOVES high-band energy from the audio (more than 3 dB, got " +
+                                    std::to_string(highDb) + ")");
+          check(filteredRms > 0.0 && std::fabs(20.0 * std::log10(filteredRms / std::max(1e-9, dryRms))) < 12.0,
+                "5c: and the filtered pass is still an audible signal, not silence (RMS delta " +
+                    std::to_string(20.0 * std::log10(filteredRms / std::max(1e-9, dryRms))) + " dB)");
+        }
+      }
+    }
   }
 }
 

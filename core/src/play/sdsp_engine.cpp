@@ -782,6 +782,21 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
   target->reverbSend = note.reverbSend;
+  // THE NOTE'S OWN FREQUENCY, for a KEY-TRACKED filter cutoff (Conker: CC34 = 64 puts the corner on the note).
+  // MIDI 69 = A4 = 440 Hz, and the plan's pitch already carries the source's cents.
+  target->noteHz = 440.0 * std::pow(2.0, (note.pitch - 69.0) / 12.0);
+  // AND THE TRACK'S CURRENT FILTER STATE, so a note that starts after a filter move begins filtered instead of
+  // waiting for the next move (a source's filter is channel state, not note state).
+  if (note.track >= 0 && note.track < 64) {
+    const TrackFilterState& filterState = trackFilters_[static_cast<std::size_t>(note.track)];
+    if (filterState.valid) {
+      const double cutoff = filterState.cutoffHz > 0.0
+                                ? filterState.cutoffHz
+                                : target->noteHz * std::pow(2.0, filterState.cutoffSemitones / 12.0);
+      target->filter.setParameters(cutoff, filterState.resonance);
+      target->filter.setEnabled(filterState.enabled);
+    }
+  }
   target->attackSeconds = note.attackSeconds;
   target->exponentialAttack = note.exponentialAttack;
   target->decaySeconds = note.decaySeconds;
@@ -857,6 +872,30 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
     }
     startNote(noteOns_[nextNoteOn_]);
     ++nextNoteOn_;
+  }
+  // THE FILTER LANE, LIVE (2026-11-28): a filter move re-tunes every sounding voice of its track AND is
+  // remembered, so a note that starts afterwards begins with its channel's current state (a source's filter is
+  // channel state, not note state). The cutoff is KEY-TRACKED per voice when the event states semitones -
+  // Conker's law, `n_csplayer.c` - which is why it is resolved here, per voice, not once per event.
+  while (nextFilter_ < filterEvents_.size() && filterEvents_[nextFilter_].frame <= frameLimit) {
+    const FilterEvent& event = filterEvents_[nextFilter_];
+    if (event.track >= 0 && event.track < 64) {
+      TrackFilterState& state = trackFilters_[static_cast<std::size_t>(event.track)];
+      state.valid = true;
+      state.enabled = event.enabled;
+      state.cutoffSemitones = event.cutoffSemitones;
+      state.cutoffHz = event.cutoffHz;
+      state.resonance = event.resonance;
+    }
+    for (Voice& voice : voices_) {
+      if (!voice.active || voice.track != event.track) continue;
+      const double cutoff = event.cutoffHz > 0.0
+                                ? event.cutoffHz
+                                : voice.noteHz * std::pow(2.0, event.cutoffSemitones / 12.0);
+      voice.filter.setParameters(cutoff, event.resonance);
+      voice.filter.setEnabled(event.enabled);
+    }
+    ++nextFilter_;
   }
   // THE LEVEL LANES, LIVE: a Volume/Expression/Pan point re-levels every sounding voice of its track (the
   // pre-note values each note started with are replaced from here on - the lane is the authority).
@@ -1168,6 +1207,10 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       if (slot < 32 && (config_.noiseMask & (1u << slot)) != 0u) {
         value = static_cast<float>(noise_.level() / 16384.0);
       }
+      // THE VOICE'S RESONANT LOW-PASS (2026-11-28): applied to the voice's own signal, BEFORE the envelope and
+      // pan - where a source's per-voice filter sits (Conker's AL filter runs on the voice's mixer input). A
+      // bypassed filter returns its input unchanged, so a family that drives none stays bit-identical.
+      if (voice.filter.enabled()) value = voice.filter.process(value);
       const double chanGain = voice.gain * voice.volume * voice.expression;
       const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
       const float level = static_cast<float>(voice.envelope * shapedGain * bsGameSongGain);

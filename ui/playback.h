@@ -26,6 +26,7 @@
 #include "akseq/edit/effect_lanes.h"  // NoteVelocities / expandVelocityForPlayback (docs/138 §4.6)
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/n64_renderer.h"  // N64RendererConfig::FilterMove: the N64 filter automation (2026-11-28)
 #include "akseq/play/renderer.h"  // the renderer boundary Playback relays the plan through (docs/189 P1)
 #include "akseq/play/sdsp_engine.h"  // the native S-DSP renderer (docs/189 P3c-3)
 #include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
@@ -507,6 +508,15 @@ class Playback {
     return n64ReverbParams_;
   }
   [[nodiscard]] akseq::play::N64ReverbParameters effectiveN64ReverbParameters() const noexcept;
+  // THE SONG'S PER-VOICE FILTER AUTOMATION (2026-11-28): Conker's CC33/CC34 timeline, in plan ticks, handed to
+  // whichever N64 renderer a load builds. Empty for every other family, which is why a session that drives no
+  // filter sounds exactly as it did before this member existed.
+  void setN64FilterMoves(std::vector<akseq::play::N64RendererConfig::FilterMove> moves) {
+    n64FilterMoves_ = std::move(moves);
+  }
+  [[nodiscard]] const std::vector<akseq::play::N64RendererConfig::FilterMove>& n64FilterMoves() const noexcept {
+    return n64FilterMoves_;
+  }
   [[nodiscard]] int n64NotePoolSize() const noexcept { return n64NotePoolSize_; }
   // WHETHER `sharedBank()` CAME FROM AN OVERRIDE OR WAS FOUND IN THE IMAGE. A caller that re-loads the same
   // song (an edit rebuilds the Player) must hand the override back or `AkaoBank::find` takes over and the
@@ -1097,6 +1107,7 @@ void triggerMetronomeClick(int sound);
   int n64NotePoolSize_ = 16;
   int n64ReverbPreset_ = -1;
   std::optional<akseq::play::N64ReverbParameters> n64ReverbParams_;
+  std::vector<akseq::play::N64RendererConfig::FilterMove> n64FilterMoves_;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.
   bool bankOverridden_ = false;

@@ -6953,7 +6953,15 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
     // An AKAO VERSION_1_0 document can only carry the bytes that format defines. The sustain pedal is the
     // model's own 0xFB event (the FFX writer maps it), so it is refused here rather than written into the
     // stream as an opcode the decoder does not implement.
-    if (!akseq::codec::akao::opcodeInfo(event.opcode).known) {
+    //
+    // THE TRACKER FILTER IS THE SAME KIND OF MODEL-ONLY EVENT, and it is allowed for an Impulse Tracker
+    // session (docs/221): 0xE1/0xE2 are not AKAO bytes either, but the `.it` writer is the one writer that
+    // reads them, and the IT document's model is exactly where they belong. Every other target still
+    // refuses them.
+    const bool trackerFilterEvent = event.opcode == akseq::codec::akao::kFilterCutoffOpcode ||
+                                    event.opcode == akseq::codec::akao::kFilterResonanceOpcode;
+    const bool trackerTarget = driverId_ == "it" || currentDriverId_ == "it";
+    if (!akseq::codec::akao::opcodeInfo(event.opcode).known && !(trackerFilterEvent && trackerTarget)) {
       statusBar()->showMessage(uiText("effect.add.noCommand", {{"effect", effectName.toStdString()}}));
       return;
     }
@@ -10932,7 +10940,11 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   // trusted and the hub's map is the authority.
   std::vector<std::string> realizationDetail;
   if (sessionHubAttempted_ && !sessionHubScore_.tracks.empty() && exportModel != nullptr &&
-      !exportModel->tracks.empty() && exportModel->ppqn != akseq::codec::akao::kPpqn) {
+      !exportModel->tracks.empty() && exportModel->ppqn != akseq::codec::akao::kPpqn &&
+      // AN IT DOCUMENT IS NOT RE-PROJECTED (docs/221). Its model already runs at IT's own 24-ppqn tick
+      // base and the writer's tempo law states that exactly; a hub realization would rebuild the events
+      // and DROP the tracker-filter commands (0xE1/0xE2), which are model events with no hub lane.
+      driverId_ != "it") {
     const int documentPpqn = exportModel->ppqn;
     akseq::hub::PsxRealizeOptions realizeOpts;
     realizeOpts.sourceDriverId = driverId_;
@@ -11004,6 +11016,19 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   // is the numbering the writer documents.
   const bool hubKeyedModel = playback_.gcNativeMaterial() != nullptr;
   request.instrumentModel = hubKeyedModel ? nullptr : importedInstrumentModel_.get();
+  // THE INSTRUMENTS TAB'S COPY WINS FOR AN IT SESSION (docs/221). `importedInstrumentModel_` is the
+  // IMPORT-TIME model and is const; the Instruments tab owns the live copy the user edits (the three
+  // tracker envelopes and the initial filter). An `.it` export from an IT document must write THAT copy or
+  // the edits would look applied and then vanish from the file.
+  if (!hubKeyedModel && driverId_ == "it" && instruments_ != nullptr &&
+      !instruments_->model().empty()) {
+    request.instrumentModel = &instruments_->model();
+    if (instruments_->dirty()) {
+      realizationDetail.push_back(
+          "export: the Instruments tab's edited model was written (it carries the session's tracker "
+          "envelopes and initial filter, docs/221)");
+    }
+  }
   if (hubKeyedModel && importedInstrumentModel_ != nullptr) {
     realizationDetail.push_back(
         "export: the module's instruments are built 1:1 from the bank's program map, not from the session's "
@@ -11055,6 +11080,8 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
                                   {{"file", outPath.toStdString()},
                                    {"bytes", std::to_string(encoded.value.bytes.size())}}),
                            8000);
+  // The Instruments tab's model has now reached the file, so its "unsaved" marker clears (docs/221).
+  if (driverId_ == "it" && instruments_ != nullptr) instruments_->markSaved();
   return true;
 }
 
@@ -25288,6 +25315,30 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // own aux-bus parameters are located in the ROM the session was opened from (one 256 KiB scan, cached here
   // because the Song Info pane is rebuilt on every refresh).
   conkerFx_ = imported.conkerFx;
+  // THE FILTER AUTOMATION THE AUDIO PLAYS (2026-11-28): Conker's CC34 is a KEY-TRACKED cutoff offset (64 = the
+  // note itself) and CC33 is both the enable and the resonance amount (the engine's Q is amount/10), so the move
+  // list carries the offset and a normalized resonance; one channel's move is repeated on every model track that
+  // channel became (the import splits a channel across voices).
+  {
+    std::vector<akseq::play::N64RendererConfig::FilterMove> moves;
+    if (conkerFx_ != nullptr) {
+      for (const auto& move : conkerFx_->filterTimeline) {
+        const double resonance = akseq::play::ResonantFilter::resonanceForQ(
+            static_cast<double>(move.cc33) / 10.0);
+        for (std::size_t track = 0; track < conkerFx_->modelTrackChannel.size(); ++track) {
+          if (conkerFx_->modelTrackChannel[track] != move.channel) continue;
+          akseq::play::N64RendererConfig::FilterMove planned;
+          planned.tick = move.tick;
+          planned.track = static_cast<int>(track);
+          planned.cutoffSemitones = static_cast<double>(move.cc34 - 64);
+          planned.resonance = resonance;
+          planned.enabled = move.cc33 != 0;
+          moves.push_back(planned);
+        }
+      }
+    }
+    playback_.setN64FilterMoves(std::move(moves));
+  }
   conkerFxParams_.reset();
   if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
     std::vector<std::uint8_t> romBytes;

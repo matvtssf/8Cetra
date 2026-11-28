@@ -3599,6 +3599,7 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     n64Config.sampleRate = audioRate_ > 0.0 ? static_cast<unsigned>(audioRate_) : 44100u;
     n64Config.material = effectiveN64Bank;
     n64Config.targetDriver = playbackTargetDriverId_;
+    n64Config.filterMoves = n64FilterMoves_;
   // THE SOURCE'S POOL, not the renderer's default (docs/200 §200.9): OoT/MM say 24 notes in their audio spec, and
   // a 16-voice engine steals/mutes the difference (measured: 16 of 20 notes on a synthetic chord vs 20 of 20).
   n64Config.maxVoices = n64NotePoolSize_;

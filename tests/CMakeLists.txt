@@ -2581,6 +2581,13 @@ foreach(n64_target n64_abi n64_seq n64_vadpcm n64_import n64_rom n64_set n64_sou
   set_tests_properties(${n64_target} PROPERTIES SKIP_RETURN_CODE 3)
 endforeach()
 
+# THE RESONANT LOW-PASS LAW (2026-11-28, the user's "the filters aren't even working"): measured as a filter,
+# by its frequency response, not by asserting its own coefficients back. Fixture-free (header-only module).
+add_executable(resonant_filter resonant_filter.cpp)
+target_link_libraries(resonant_filter PRIVATE akseq_core)
+target_compile_options(resonant_filter PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME resonant_filter COMMAND resonant_filter)
+
 # THE N64 ROM OPEN ROUTE'S STRUCTURAL DISPATCH (2026-11-12, docs/178). This one test compiles the header-only
 # `ui/n64_preview.h` (the route the shell itself calls), because the claim under test is a UI-route law: a
 # cartridge whose header names a game this build has never seen must still open when its ROM carries one of the

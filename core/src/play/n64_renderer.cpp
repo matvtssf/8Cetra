@@ -107,6 +107,27 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
   if (!engine_.configure(engineConfig, nativePlan, &engineError)) {
     return fail("the N64 engine refused the plan: " + engineError);
   }
+  // THE SONG'S FILTER AUTOMATION (2026-11-28): the tick-domain moves become the engine's frame-domain events,
+  // resolved through the plan's own tempo map (the same `frameAtTick` the notes use, so a filter move and a note
+  // at the same tick land on the same frame). An empty list is the ordinary case and leaves the engine unfiltered.
+  if (!config_.filterMoves.empty()) {
+    std::vector<SdspEngine::FilterEvent> filterEvents;
+    filterEvents.reserve(config_.filterMoves.size());
+    for (const N64RendererConfig::FilterMove& move : config_.filterMoves) {
+      SdspEngine::FilterEvent event;
+      event.frame = engine_.frameAtTick(move.tick);
+      event.track = move.track;
+      event.cutoffSemitones = move.cutoffSemitones;
+      event.cutoffHz = move.cutoffHz;
+      event.resonance = move.resonance;
+      event.enabled = move.enabled;
+      filterEvents.push_back(event);
+    }
+    engine_.setFilterEvents(std::move(filterEvents));
+    report_.push_back("filter: " + std::to_string(config_.filterMoves.size()) +
+                      " move(s) of the source's per-voice low-pass (key-tracked cutoff, resonance from the "
+                      "source's own amount)");
+  }
   // THE N64 AL AUX BUS (docs/167 §167.5.9, docs/171): the measured unit for the set's own system/preset. A refusal
   // leaves the dry voice mix (the report says so) rather than pretending a bus exists.
   reverb_.reset();

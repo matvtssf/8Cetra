@@ -55,6 +55,20 @@ struct N64RendererConfig {
   // from 0xC2/0xEA), so `reverbSendGain = 1.0` preserves the song's exact per-channel wet levels.
   float reverbSendGain = 1.0f;
   std::string targetDriver;
+  // THE SONG'S PER-VOICE FILTER AUTOMATION, in the PLAN's ticks (2026-11-28). Conker's music drives a resonant
+  // low-pass per channel (CC33 = the resonance amount and the enable, CC34 = the KEY-TRACKED cutoff, whose law
+  // is `filterPitch = 440 * 2^((cents/100 + CC34 - 64)/12)`) and this is how it reaches the engine, which has
+  // no lane for it otherwise. `configureFromPlan` converts the ticks to frames once the plan's tempo map is
+  // known; an empty vector leaves the engine with no filter events, which is every other family's state.
+  struct FilterMove {
+    std::int32_t tick = 0;
+    int track = 0;                 // the PLAN track
+    double cutoffSemitones = 0.0;  // key-tracked offset (Conker)
+    double cutoffHz = 0.0;         // absolute corner (Impulse Tracker), used when > 0
+    double resonance = 0.0;        // 0..1, ResonantFilter's normalized knob
+    bool enabled = false;
+  };
+  std::vector<FilterMove> filterMoves;
 };
 
 class N64Renderer final : public Renderer {

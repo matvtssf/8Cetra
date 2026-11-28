@@ -33,7 +33,9 @@
 #include "akseq/chip/snes_dsp_noise.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/play/hub_schedule.h"
+#include "akseq/play/resonant_filter.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -148,7 +150,41 @@ class SdspEngine {
                                std::string* error = nullptr);
 
   // Rewind to tick 0 with every voice released. The schedule/sample references stay.
+  // A FILTER MOVE (2026-11-28): the source's per-voice resonant low-pass, as a track event. The cutoff is stated
+  // EITHER absolutely (`cutoffHz > 0`, Impulse Tracker's Zxx) OR as a KEY-TRACKED offset in semitones from the
+  // sounding note - Conker's law, `n_csplayer.c`: `filterPitch = 440 * 2^((cents/100 + CC34 - 64)/12)`, so
+  // CC34 = 64 puts the corner on the note. The event applies to every sounding voice of its track AND is
+  // remembered, so a note that starts later begins with its channel's current filter state.
+  struct FilterEvent {
+    std::uint64_t frame = 0;
+    int track = -1;
+    double cutoffSemitones = 0.0;
+    double cutoffHz = 0.0;
+    double resonance = 0.0;  // 0..1 (ResonantFilter's normalized knob)
+    bool enabled = false;
+  };
+  // The track's CURRENT filter state, as last stated by the source (applied to notes that start later).
+  struct TrackFilterState {
+    bool valid = false;
+    bool enabled = false;
+    double cutoffSemitones = 0.0;
+    double cutoffHz = 0.0;
+    double resonance = 0.0;
+  };
+
   void reset() noexcept;
+  // A FILTER MOVE, in frame order (2026-11-28). `cutoffSemitones` is the KEY-TRACKED form (Conker: cutoff =
+  // note x 2^(semitones/12)); `cutoffHz > 0` states an absolute corner instead (Impulse Tracker). The state is
+  // remembered per track, so a note that starts after the event begins with its channel's current filter.
+  // Call before the first render()/renderWithSend(); the vector is sorted here, not by the caller.
+  void setFilterEvents(std::vector<FilterEvent> events) noexcept {
+    filterEvents_ = std::move(events);
+    std::stable_sort(filterEvents_.begin(), filterEvents_.end(),
+                     [](const FilterEvent& a, const FilterEvent& b) { return a.frame < b.frame; });
+    nextFilter_ = 0;
+    for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
+  }
+  [[nodiscard]] std::size_t filterEventCount() const noexcept { return filterEvents_.size(); }
   // KEY-OFF EVERY SOUNDING VOICE (docs/189 P3c-3 part 4): the renderer's ring-out tail. Each voice releases through
   // its own envelope (the hub's release law), so a pause/stop decays the music instead of cutting it dead.
   void releaseAll() noexcept;
@@ -246,6 +282,11 @@ class SdspEngine {
     double releaseFactor = 0.995;  // the measured GAIN exponential-decay law, per host sample
     double stageSeconds = 0.0;
     std::uint64_t startFrame = 0;
+    // THE VOICE'S RESONANT LOW-PASS (2026-11-28): a source's per-voice filter - Conker's CC33/CC34, Impulse
+    // Tracker's Zxx - is bypassed unless a filter event enabled it for this track, so every family that drives
+    // none renders bit-identically to before this member existed.
+    ResonantFilter filter;
+    double noteHz = 440.0;  // the note's frequency, for a KEY-TRACKED cutoff (Conker: CC34 = 64 is the note)
   };
   // A TIME-VARYING CONTROL MOVE (the level lanes' points, as events). The engine used to sample a track's
   // volume/pan once at each note's start, so a mid-note fade or pan move never sounded; these events apply to
@@ -323,6 +364,9 @@ class SdspEngine {
   std::vector<NoteOn> noteOns_;
   std::vector<NoteOff> noteOffs_;
   std::vector<ControlEvent> controlEvents_;
+  std::vector<FilterEvent> filterEvents_;
+  std::size_t nextFilter_ = 0;
+  std::array<TrackFilterState, 64> trackFilters_{};
   std::vector<PitchSlideEvent> pitchSlideEvents_;
   std::vector<double> trackPitchDelta_;  // semitones currently in force per plan track
   std::vector<VibratoState> vibratoStates_;  // indexed by plan track id
