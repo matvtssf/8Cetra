@@ -813,7 +813,9 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->track = note.track;
   target->gain = note.gain;
   target->volume = note.volume;
+  target->targetVolume = note.volume;
   target->expression = note.expression;
+  target->targetExpression = note.expression;
   target->pan = note.pan;
   target->panLeft = note.panLeft;
   target->panRight = note.panRight;
@@ -945,9 +947,9 @@ void SdspEngine::applyEvents(std::uint64_t frameLimit) noexcept {
     for (Voice& voice : voices_) {
       if (!voice.active || voice.track != event.track) continue;
       if (event.param == hub::HubLevelParam::Volume) {
-        voice.volume = std::clamp(event.value, 0.0, 1.0);
+        voice.targetVolume = std::clamp(event.value, 0.0, 1.0);
       } else if (event.param == hub::HubLevelParam::Expression) {
-        voice.expression = std::clamp(event.value, 0.0, 1.0);
+        voice.targetExpression = std::clamp(event.value, 0.0, 1.0);
       } else if (event.param == hub::HubLevelParam::Pan) {
         voice.pan = std::clamp(event.value, -1.0, 1.0);
         sdspPanGains(voice.pan, schedule_.sourceDriver, &voice.panLeft, &voice.panRight);
@@ -1187,6 +1189,11 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
   const bool isBsGameGlobal =
       schedule_.sourceDriver == "rd" || schedule_.sourceDriver == "ct";
   const double bsGameSongGain = isBsGameGlobal ? config_.songMasterGain : 1.0;
+  // A LANE STEP IS NOT A GAIN STEP. The IT import bakes its volume envelope into a 0xA3 event on almost
+  // every tick; assigning `voice.volume` directly made every one of those a discontinuity in the waveform,
+  // which is the owner's "every note is clicky" on all channels. The live level now ramps to the lane's
+  // target over about 2 ms, while a note's start value is already the target (no fade on attack).
+  const double gainRampAlpha = 1.0 - std::exp(-1.0 / (0.002 * config_.sampleRate));
 
   for (std::size_t frame = 0; frame < frames; ++frame) {
     applyEvents(renderedFrames_);
@@ -1263,8 +1270,9 @@ void SdspEngine::renderWithSend(float* left, float* right, float* sendLeftOut, f
       // pan - where a source's per-voice filter sits (Conker's AL filter runs on the voice's mixer input). A
       // bypassed filter returns its input unchanged, so a family that drives none stays bit-identical.
       if (voice.filter.enabled()) value = voice.filter.process(value);
-      const double chanGain = voice.gain * voice.volume * voice.expression;
-      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
+      voice.volume += (voice.targetVolume - voice.volume) * gainRampAlpha;
+      voice.expression += (voice.targetExpression - voice.expression) * gainRampAlpha;
+      const double chanGain = voice.gain * voice.volume * voice.expression;      const double shapedGain = isNinSpc ? (chanGain * chanGain) : chanGain;
       const float level = static_cast<float>(voice.envelope * shapedGain * bsGameSongGain);
       if (slot < outx.size()) outx[slot] = level;
       double panLeft = voice.panLeft;

@@ -282,7 +282,10 @@ class SdspEngine {
     double envelope = 0.0;  // 0..1
     double gain = 1.0;      // velocity x the track's volume/expression controls at note start
     double volume = 1.0;    // the track's Volume lane level, LIVE (control events update it mid-note)
+    double targetVolume = 1.0;  // the lane's latest command; `volume` ramps to it (2 ms) so per-tick IT
+                                // envelope updates do not step the gain (the every-note click report)
     double expression = 1.0;  // the track's Expression lane level, LIVE (the Lufia $F1 lane - was dropped)
+    double targetExpression = 1.0;
     double pan = 0.0;       // normalized -1..1 track pan (for live PanLfo modulation)
     double panLeft = 1.0;   // 0..2 linear balance; the centre is 1/1 (the pre-pan level on both sides)
     double panRight = 1.0;

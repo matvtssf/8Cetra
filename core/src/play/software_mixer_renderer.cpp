@@ -104,20 +104,33 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
     std::vector<std::int16_t>& pcm = material_.pcm[row];
     const SdspSampleSource& source = material_.sources[row];
     if (source.looped) {
+      // A loop that starts at frame 0 has no pre-loop material to crossfade into; when its head is zero and its
+      // tail is not, every wrap is a hard step (the measured track-12 click train). A one-shot row is the
+      // honest render of that loop, and it is what a tracker's own player does when the loop point is the
+      // sample start. A loop with a real pre-head region is crossfaded below.
+      if (source.loopStartSamples == 0) {
+        material_.sources[row].looped = false;
+        continue;
+      }
       // A LOOP'S SEAM IS A HARD JUMP. The source loop point is a sample index, not a zero crossing; the tail
       // frame therefore steps to the head frame at every wrap, which is the periodic click measured on
-      // track 12. Fade the last 64 frames into the head value so the last tail frame EQUALS `pcm[loopStart]`
-      // and the wrap is continuous. The body and the loop length are untouched.
+      // track 12. Crossfade the last N frames of the loop body into the N frames immediately BEFORE the loop
+      // start: the last tail frame then equals the frame that precedes the head, so the jump head-1 -> head
+      // is continuous. (Fading to the head VALUE instead put a one-sample zero in the output when the head
+      // frame itself was zero.) The body and the loop length are untouched.
       const std::size_t start = std::min(source.loopStartSamples, pcm.size() - 1);
       const std::size_t end = std::min(source.loopEndSamples, pcm.size());
       const std::size_t length = end > start + 2 ? end - start : 0;
-      const std::size_t fade = std::min<std::size_t>(64, length / 4);
-      if (length > 2 && fade > 0) {
-        const double head = static_cast<double>(pcm[start]);
+      const std::size_t fade =
+          std::min<std::size_t>({64, length / 4, start});
+      if (length > 2 && fade > 1) {
         for (std::size_t i = 0; i < fade; ++i) {
           const std::size_t tail = end - fade + i;
+          const std::size_t beforeHead = start - fade + i;
           const double gain = static_cast<double>(i + 1) / static_cast<double>(fade);
-          pcm[tail] = static_cast<std::int16_t>(static_cast<double>(pcm[tail]) * (1.0 - gain) + head * gain);
+          pcm[tail] = static_cast<std::int16_t>(
+              static_cast<double>(pcm[tail]) * (1.0 - gain) +
+              static_cast<double>(pcm[beforeHead]) * gain);
         }
       }
       continue;
