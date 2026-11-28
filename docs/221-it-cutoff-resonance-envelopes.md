@@ -292,8 +292,16 @@ filter-only signal, so the next diagnostic is to isolate it: deleting the Cutoff
 removes that track's filter commands, and a short recording (or the exact time and track) would separate a
 source-sample click from a mixer click. The model, the tabs and the exported module are untouched.
 
-`tests/psx_projection.cpp` pins the bounded ramp and the headroom; `tests/resonant_filter.cpp` passes with
-the new ramp.
+`tests/psx_projection.cpp` pins the bounded ramp, the headroom and the IT release floor;
+`tests/resonant_filter.cpp` passes with the new ramp. Two more owner reports landed in the same fix:
+
+* **Deleting a tab failed** with `deleteControlEvent: size underflow`: an IT sequence is a model-only AKAO
+  document (`size == 0`, no byte stream), and the delete path's 16-bit size arithmetic underflowed at zero.
+  The model-only branch now erases the tick-authoritative event with no byte shift; `effect_edit` pins a
+  filter-tab delete.
+* **Channel 13, no cutoff, still clicked**: a zero IT release ends the voice on the note-off sample. Every IT
+  ADSR lane now has a **5 ms release floor** (staccato preserved, the step to silence removed);
+  `psx_projection` pins a zero `0xB2` release becoming >= 5 ms.
 
 ---
 
@@ -373,12 +381,11 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-a72f995b-win64.zip` (SHA256 `BF8EBC4B…F448CA7D47`) verified in isolation:
+* **Packaged** `dist/8Cetra-0a3bd999-win64.zip` (SHA256 `AD659DD3…9381D950`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
-  instrument catalogue loads. It contains the two resonance-lane fixes, the seek/`0xD8` fixes, the
-  NNA/DCT/DCA work and the click work (§8: headroom, bounded ramp, sample-end fades, filter parameter ramp).
-  The packaging script pruned the older `8Cetra-50d18772` zip; the two macOS release zips were copied out
-  first and restored afterwards.
+  instrument catalogue loads. It contains the resonance-lane, seek/`0xD8`, NNA/DCT/DCA and click work,
+  including the model-only tab delete and the 5 ms IT release floor. The packaging script pruned the older
+  `8Cetra-2cc1e181` zip; the two macOS release zips were copied out first and restored afterwards.
 
 ---
 
