@@ -202,6 +202,21 @@ Json writeTrack(const HubTrack& track) {
     }
     envelopes.push_back(Json::objectValue(std::move(fields)));
   }
+  // THE RESONANT LOW-PASS (HubFilterPoint, 2026-11-28): the central lane both of this project's filtered sources
+  // state. Only the fields the point can mean are written (`cutoff_hz` only when it is absolute, `fade_ticks` only
+  // when a ramp exists), so a key-tracked filter round-trips without a fabricated frequency.
+  std::vector<Json> filters;
+  for (const HubFilterPoint& filter : track.filters) {
+    std::vector<std::pair<std::string, Json>> fields{
+        {"tick", integer(filter.tick)},
+        {"cutoff_semitones", number(filter.cutoffSemitones)},
+        {"resonance", number(filter.resonance)},
+        {"enabled", Json::booleanValue(filter.enabled)},
+    };
+    if (filter.cutoffHz > 0.0) fields.emplace_back("cutoff_hz", number(filter.cutoffHz));
+    if (filter.fadeTicks != 0) fields.emplace_back("fade_ticks", integer(filter.fadeTicks));
+    filters.push_back(Json::objectValue(std::move(fields)));
+  }
   // THE PAN LFO (HubPanLfo): a lane the engine already sounded but no stored hub carried, so a `.8ct` project
   // - and an export reading one - lost it.
   std::vector<Json> panLfos;
@@ -216,6 +231,7 @@ Json writeTrack(const HubTrack& track) {
       {"pitch_slide", Json::arrayValue(std::move(slides))},
       {"adsr", Json::arrayValue(std::move(envelopes))},
       {"pan_lfo", Json::arrayValue(std::move(panLfos))},
+      {"filter", Json::arrayValue(std::move(filters))},
   });
   return Json::objectValue({
       {"id", integer(track.id)},
@@ -659,6 +675,36 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
         lfo.shape = static_cast<int>(integerValue);
       }
       out->panLfos.push_back(lfo);
+    }
+  }
+  // `filter` IS OPTIONAL ON READ (it reached the schema after the first written hubs): absence means the source
+  // drove no filter, never a parse failure. `cutoff_hz` and `fade_ticks` are optional the same way.
+  if (const Json* filters = effects->find("filter"); filters != nullptr) {
+    if (!readArray(filters, effectsPath + ".filter", error)) return false;
+    for (std::size_t i = 0; i < filters->array.size(); ++i) {
+      const std::string itemPath = effectsPath + ".filter[" + std::to_string(i) + "]";
+      HubFilterPoint filter;
+      if (!readInt(member(filters->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                   error, 0, (1ll << 40))) {
+        return false;
+      }
+      filter.tick = static_cast<std::int32_t>(integerValue);
+      if (!readDouble(member(filters->array[i], "cutoff_semitones", itemPath, error),
+                      itemPath + ".cutoff_semitones", &filter.cutoffSemitones, error) ||
+          !readDouble(member(filters->array[i], "resonance", itemPath, error), itemPath + ".resonance",
+                      &filter.resonance, error) ||
+          !readBool(member(filters->array[i], "enabled", itemPath, error), itemPath + ".enabled",
+                    &filter.enabled, error)) {
+        return false;
+      }
+      if (const Json* hz = filters->array[i].find("cutoff_hz"); hz != nullptr) {
+        if (!readDouble(hz, itemPath + ".cutoff_hz", &filter.cutoffHz, error)) return false;
+      }
+      if (const Json* fade = filters->array[i].find("fade_ticks"); fade != nullptr) {
+        if (!readInt(fade, itemPath + ".fade_ticks", &integerValue, error, 0, (1ll << 20))) return false;
+        filter.fadeTicks = static_cast<int>(integerValue);
+      }
+      out->filters.push_back(filter);
     }
   }
   return true;

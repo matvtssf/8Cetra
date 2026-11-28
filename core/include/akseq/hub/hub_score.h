@@ -134,6 +134,25 @@ struct HubAdsrLane {
   bool linearRelease = false;  // true for N64 constant-slope linear key-off release (default false = exponential GAIN/SPU)
 };
 
+// THE TRACK'S RESONANT LOW-PASS (2026-11-28). Every source in this project that has a filter states these two
+// quantities and a target must apply both, so this is the CENTRAL statement of the lane - Impulse Tracker's Zxx
+// cutoff and resonance, and Conker's CC34/CC33 per-voice low-pass:
+//
+//   * the CUTOFF is `cutoffHz` when the source states a frequency (a tracker's Zxx), and `cutoffSemitones` when it
+//     is KEY-TRACKED - Conker's law, `n_csplayer.c`: `filterPitch = 440 * 2^((cents/100 + CC34 - 64)/12)`, where
+//     64 puts the corner exactly on the sounding note. A consumer resolves the key-tracked form per voice.
+//   * the RESONANCE is normalized 0..1 (`play::ResonantFilter::resonanceForQ` converts a source's own Q).
+//   * `enabled` is false when the source SWITCHES THE FILTER OFF, which is not the same statement as "cutoff
+//     fully open" - Conker's CC33 = 0 disables it, and a bypassed filter must be bit-transparent.
+struct HubFilterPoint {
+  std::int32_t tick = 0;
+  double cutoffHz = 0.0;
+  double cutoffSemitones = 0.0;
+  double resonance = 0.0;
+  bool enabled = false;
+  int fadeTicks = 0;
+};
+
 struct HubTrack {
   int id = 0;
   std::string name;  // empty when the source has none; never invented
@@ -150,6 +169,8 @@ struct HubTrack {
   std::vector<HubPanLfo> panLfos;
   std::vector<HubPitchSlide> slides;
   std::vector<HubAdsrLane> envelopes;
+  // THE RESONANT LOW-PASS lane (HubFilterPoint below).
+  std::vector<HubFilterPoint> filters;
   std::int32_t endTick = 0;
 };
 

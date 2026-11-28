@@ -188,6 +188,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
   int noAttackProgramChanges = 0;
   int projectedLevelPoints = 0;
   int projectedVibratos = 0;
+  int filterCutoffPoints = 0;
+  int filterResonancePoints = 0;
   int projectedSlides = 0;
   int projectedEnvelopes = 0;
   int projectedTypedPoints = 0;
@@ -553,6 +555,50 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           // rate fields map to seconds through `adsr_time_law` (the chip Ramp simulation). Tremolo has no hub lane in
           // schema v1 and the mode commands are not carried - both stay NAMED in the report.
           switch (event.opcode) {
+            // THE RESONANT LOW-PASS (2026-11-28): the model's tracker-filter commands become the hub's filter
+            // lane, which is what makes the lane CENTRAL - an Impulse Tracker module and Conker's own driver reach
+            // the same statement, and the engine that sounds it needs to know nothing about either format.
+            //
+            // 0xE1 carries the tracker's cutoff 0..127 (0 = lowest, 127 = fully open). The tracker's own table is
+            // not linear in Hz, so the projection states a documented geometric curve (100 Hz .. ~20 kHz over
+            // 0..127, i.e. 7.64 octaves) and the hub point keeps `cutoffHz`, never the raw byte: a target that
+            // states its own curve converts from Hz, not from another format's numbering.
+            case akseq::codec::akao::kFilterCutoffOpcode: {
+              HubFilterPoint point;
+              point.tick = event.tick;
+              const double value = std::clamp(static_cast<double>(event.raw[0]), 0.0, 127.0);
+              point.cutoffHz = 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247);  // log2(20000/100)
+              point.enabled = true;
+              // A resonance move at the same tick has already pushed its point: carry the value over.
+              if (!track.filters.empty() && track.filters.back().tick == point.tick) {
+                point.resonance = track.filters.back().resonance;
+              }
+              if (!track.filters.empty() && track.filters.back().tick == point.tick) {
+                track.filters.back() = point;
+              } else {
+                track.filters.push_back(point);
+                ++projectedTypedPoints;
+              }
+              ++filterCutoffPoints;
+              break;
+            }
+            case akseq::codec::akao::kFilterResonanceOpcode: {
+              const double resonance =
+                  std::clamp(static_cast<double>(event.raw[0]) / 127.0, 0.0, 1.0);
+              if (!track.filters.empty() && track.filters.back().tick == event.tick) {
+                track.filters.back().resonance = resonance;
+                track.filters.back().enabled = true;
+              } else {
+                HubFilterPoint point;
+                point.tick = event.tick;
+                point.resonance = resonance;
+                point.enabled = true;
+                track.filters.push_back(point);
+                ++projectedTypedPoints;
+              }
+              ++filterResonancePoints;
+              break;
+            }
             case 0xB4: {
               if (!track.vibratos.empty() && track.vibratos.back().tick == event.tick) {
                 HubVibrato& existing = track.vibratos.back();

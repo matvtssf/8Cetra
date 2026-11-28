@@ -1273,6 +1273,55 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           }
           return pcm.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(pcm.size()));
         };
+        // AND THE CENTRAL PATH: the same song with a HUB FILTER LANE and NO Conker config moves at all, so the
+        // sound can only come from `HubFilterPoint` -> schedule -> engine. That is the lane Impulse Tracker's Zxx
+        // projects into, and it must work without any of Conker's own plumbing.
+        auto renderWithHubLane = [&](std::vector<std::int16_t>* out) {
+          akseq::hub::PsxProjectionOptions projOpts;
+          projOpts.sourceDriver = "n64";
+          akseq::hub::PsxProjectionResult proj =
+              akseq::hub::projectPsxSequence(model->sequence, &model->bank, projOpts);
+          if (proj.score.tracks.empty()) return false;
+          for (auto& hubTrack : proj.score.tracks) {
+            akseq::hub::HubFilterPoint point;
+            point.tick = 0;
+            point.cutoffHz = 400.0;  // a fixed corner well below the music's treble
+            point.resonance = akseq::play::ResonantFilter::resonanceForQ(4.0);
+            point.enabled = true;
+            hubTrack.filters.push_back(point);
+          }
+          play::HubSchedule plan = play::scheduleFromHub(proj.score);
+          play::N64RendererConfig config;
+          config.sampleRate = 44100;
+          config.maxVoices = 16;
+          config.targetDriver = "n64";
+          auto nativeBank = std::make_shared<n64::N64NativeBank>();
+          nativeBank->samples = model->nativeBank.samples;
+          config.material = nativeBank;
+          play::N64Renderer renderer(config);
+          std::string error;
+          if (!renderer.configureFromPlan(plan, &error)) return false;
+          const std::size_t frames = 3u * 44100u;
+          out->assign(frames * 2u, 0);
+          std::vector<float> left(1024, 0.0f);
+          std::vector<float> right(1024, 0.0f);
+          std::size_t done = 0;
+          while (done < frames) {
+            const std::size_t count = std::min<std::size_t>(1024u, frames - done);
+            std::fill(left.begin(), left.end(), 0.0f);
+            std::fill(right.begin(), right.end(), 0.0f);
+            renderer.render(left.data(), right.data(), count);
+            for (std::size_t i = 0; i < count; ++i) {
+              const auto clampTo = [](float v) {
+                return static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+              };
+              (*out)[(done + i) * 2u] = clampTo(left[i]);
+              (*out)[(done + i) * 2u + 1u] = clampTo(right[i]);
+            }
+            done += count;
+          }
+          return true;
+        };
         std::vector<std::int16_t> dry;
         std::vector<std::int16_t> filtered;
         const bool dryOk = renderWith(false, &dry);
@@ -1293,6 +1342,18 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           check(filteredRms > 0.0 && std::fabs(20.0 * std::log10(filteredRms / std::max(1e-9, dryRms))) < 12.0,
                 "5c: and the filtered pass is still an audible signal, not silence (RMS delta " +
                     std::to_string(20.0 * std::log10(filteredRms / std::max(1e-9, dryRms))) + " dB)");
+          // THE CENTRAL LANE, measured the same way.
+          std::vector<std::int16_t> laneRendered;
+          const bool laneOk = renderWithHubLane(&laneRendered);
+          check(laneOk, "5d: the renderer renders a plan carrying a HUB filter lane");
+          if (laneOk) {
+            const double laneHigh = highBand(laneRendered);
+            const double laneDb = 20.0 * std::log10(std::max(1e-9, laneHigh) / std::max(1e-9, dryHigh));
+            std::printf("  hub lane song 61: high band %.0f -> %.0f (%.1f dB)\n", dryHigh, laneHigh, laneDb);
+            check(laneDb < -3.0,
+                  "5d: a HubFilterPoint reaches the audio WITHOUT any Conker-specific plumbing (" +
+                      std::to_string(laneDb) + " dB high band)");
+          }
         }
       }
     }

@@ -61,6 +61,9 @@ struct ScheduleTrack {
   std::vector<hub::HubPanLfo> panLfos;
   std::vector<hub::HubPitchSlide> slides;
   std::vector<hub::HubAdsrLane> envelopes;
+  // THE RESONANT LOW-PASS LANE (2026-11-28): carried straight from the hub, so a source that states a filter
+  // sounds without any per-format code in the engine.
+  std::vector<hub::HubFilterPoint> filters;
 };
 
 struct HubSchedule {

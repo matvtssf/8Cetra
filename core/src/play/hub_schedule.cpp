@@ -66,6 +66,9 @@ HubSchedule scheduleFromHub(const akseq::hub::HubScore& score) {
     track.panLfos = source.panLfos;
     track.slides = source.slides;
     track.envelopes = source.envelopes;
+    // THE RESONANT LOW-PASS LANE (2026-11-28): carried through like every other typed lane, so a hub that states
+    // a filter (Impulse Tracker's Zxx, any future source) reaches the engine with no per-format code.
+    track.filters = source.filters;
 
     const std::vector<hub::HubProgramChange> programs = sortedPrograms(source.programs);
     std::size_t nextProgram = 0;

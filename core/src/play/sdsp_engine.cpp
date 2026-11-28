@@ -365,6 +365,32 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
   // The engine sampled a track's volume/pan once at each note's start and ignored the Expression lane
   // entirely, so the Lufia $F1 volume contour and every mid-note fade/pan move never sounded. Each lane
   // point becomes an event that updates every sounding voice of its track as it comes due.
+  // THE HUB'S FILTER LANE BECOMES THE ENGINE'S EVENTS (2026-11-28): whatever carried a `HubFilterPoint` - a
+  // tracker's Zxx through the projection, or any future source - is sounded by the same per-voice filter, which is
+  // what makes the lane CENTRAL rather than per-format. A caller whose data is not in the hub (Conker's driver: its
+  // model states no filter command) replaces this set with `setFilterEvents` after configure().
+  {
+    std::vector<FilterEvent> laneEvents;
+    for (const ScheduleTrack& track : schedule_.tracks) {
+      for (const hub::HubFilterPoint& point : track.filters) {
+        FilterEvent event;
+        event.frame = frameAtTick(point.tick);
+        event.track = track.id;
+        event.cutoffHz = point.cutoffHz;
+        event.cutoffSemitones = point.cutoffSemitones;
+        event.resonance = point.resonance;
+        event.enabled = point.enabled;
+        laneEvents.push_back(event);
+      }
+    }
+    if (!laneEvents.empty()) {
+      std::stable_sort(laneEvents.begin(), laneEvents.end(),
+                       [](const FilterEvent& a, const FilterEvent& b) { return a.frame < b.frame; });
+      filterEvents_ = std::move(laneEvents);
+      nextFilter_ = 0;
+      for (TrackFilterState& state : trackFilters_) state = TrackFilterState{};
+    }
+  }
   int maxTrackId = -1;
   for (const ScheduleTrack& track : schedule_.tracks) {
     maxTrackId = std::max(maxTrackId, track.id);
