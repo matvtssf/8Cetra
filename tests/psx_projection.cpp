@@ -270,14 +270,21 @@ int main() {
     resonance.raw[0] = 72;
     resonance.operand = 72;
     track.events.push_back(resonance);
+    // A LATER CUTOFF MUST NOT THROW THE RESONANCE AWAY. IT's resonance is channel state: a cutoff sweep
+    // that follows a Z8x resonance command keeps that resonance until another resonance command changes it.
+    Event cutoff2 = makeEvent(akseq::codec::akao::kFilterCutoffOpcode, Category::Control, 24);
+    cutoff2.operandBytes = 1;
+    cutoff2.raw[0] = 100;
+    cutoff2.operand = 100;
+    track.events.push_back(cutoff2);
     filterSequence.tracks.push_back(std::move(track));
     const PsxProjectionResult filterProjection = projectPsxSequence(filterSequence, nullptr, options);
     check(filterProjection.score.tracks.size() == 1, "filter: the track is projected");
     if (filterProjection.score.tracks.size() == 1) {
       const auto& lane = filterProjection.score.tracks[0].filters;
-      check(lane.size() == 2, "filter: cutoff and resonance make two hub points (got " +
+      check(lane.size() == 3, "filter: cutoff, resonance then cutoff make three hub points (got " +
                                   std::to_string(lane.size()) + ")");
-      if (lane.size() == 2) {
+      if (lane.size() == 3) {
         const double expectedCutoff = 100.0 * std::pow(2.0, 64.0 / 127.0 * 7.6438561897747247);
         check(std::abs(lane[0].cutoffHz - expectedCutoff) < 2.0,
               "filter: cutoff 64 on the documented 100 Hz..20 kHz curve (got " +
@@ -290,6 +297,15 @@ int main() {
         check(std::abs(lane[1].cutoffHz - lane[0].cutoffHz) < 1e-9,
               "filter: a resonance-only point keeps the cutoff in force (got " +
                   std::to_string(lane[1].cutoffHz) + ", expected " + std::to_string(lane[0].cutoffHz) + ")");
+        // AND THE MIRROR: a cutoff move states only the cutoff, so the resonance already in force must stay.
+        // Without this, every Zxx cell after a Z8x command resets the resonance to zero and the resonance
+        // never lands on an ordinary module (the owner's report: "it still sounds like the resonance isn't
+        // landing"; cutoff works).
+        check(std::abs(lane[2].resonance - 72.0 / 127.0) < 1e-9,
+              "filter: a cutoff-only move keeps the resonance in force (got " +
+                  std::to_string(lane[2].resonance) + ", expected " + std::to_string(72.0 / 127.0) + ")");
+        check(lane[2].cutoffHz > lane[1].cutoffHz,
+              "filter: the later cutoff moves the corner (got " + std::to_string(lane[2].cutoffHz) + ")");
       }
     }
   }

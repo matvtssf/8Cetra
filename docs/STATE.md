@@ -25,9 +25,10 @@ MODE and INITIAL FILTER. The AUDIO half landed concurrently in the other task's 
 `projectPsxSequence` mapping these commands), so the model now feeds a filter that sounds; this round did not
 re-render an IT module through the software mixer to measure that end of the chain. One real lane defect was
 found and fixed: a resonance-only move (`Z8x`) was projected with `cutoffHz = 0`, which the engine reads as
-the key-tracked corner on the note, so a resonance change retuned the filter; the projection now carries the
-cutoff in force forward (`tests/psx_projection.cpp`, cutoff 64 then resonance 72 -> 1,444 Hz retained), and
-the rocksolid round trip now compares every cutoff/resonance value, not just counts. Open: the lane draws the
+the key-tracked corner on the note, so a resonance change retuned the filter; and a cutoff-only move reset the
+lane's resonance to zero, so on a cutoff sweep the resonance never landed. The projection now carries the other
+field forward on a partial move (`tests/psx_projection.cpp`; rocksolid's lane: 6,314 points, 1,756 with
+resonance, 8 tracks), and the rocksolid round trip compares every cutoff/resonance value, not just counts. Open: the lane draws the
 COMMANDED cutoff, not the cutoff-envelope-modulated value, an edited instrument envelope changes the exported
 module rather than the already-baked per-tick automation until re-import, and the instrument's initial
 IFC/IFR filter is stored/displayed/exported but not applied by playback (the lane starts at the first pattern

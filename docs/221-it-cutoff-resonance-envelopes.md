@@ -170,18 +170,29 @@ written as Zxx", the output carries a 4,896-byte block at `0x472`, and a re-impo
 and the same counts **[M]**. The rocksolid test now compares every cutoff and resonance **value**, not only
 the count: an exporter that mapped every resonance to 0 would pass a count check and fail this one.
 
-### 6.5 A resonance move keeps the cutoff in force  **[M]**
+### 6.5 A partial filter move keeps the other field in force  **[M]**
 
-The lane hand-off had one real defect, found by the question "you sure you're using the resonance?".
-`hub::projectPsxSequence` gave a **resonance-only** point (`Z8x` with no cutoff event at that tick) a zero
-`cutoffHz`/`cutoffSemitones`. The engine reads zero as the key-tracked form, i.e. the corner lands on the
-note's own pitch, so every resonance change **retuned** the filter instead of adding resonance to the
-current corner. Repro (new `tests/psx_projection.cpp` section): cutoff 64 at tick 0 then resonance 72 at
-tick 12 produced a second point with cutoff 0 instead of 1,444 Hz, and the test failed on the old code.
-The projection now copies the previous point's cutoff fields (and enabled state) forward; with no previous
-point it states IT's open 20 kHz corner and enables only when the resonance is non-zero. The same section
-checks that resonance 72 becomes `72/127` in the hub lane and that the cutoff curve is the documented
-100 Hz..20 kHz geometric one.
+The lane hand-off had two real defects, both found by the question "you sure you're using the resonance?".
+They are mirror images, and the second is the one that made resonance inaudible on an ordinary module.
+
+1. A **resonance-only** point (`Z8x` with no cutoff event at that tick) was given a zero
+   `cutoffHz`/`cutoffSemitones`. The engine reads zero as the key-tracked form, i.e. the corner lands on the
+   note's own pitch, so every resonance change **retuned** the filter instead of adding resonance to the
+   current corner. Repro: cutoff 64 at tick 0 then resonance 72 at tick 12 produced a second point with
+   cutoff 0 instead of 1,444 Hz. The projection now copies the previous point's cutoff fields (and enabled
+   state) forward; with no previous point it states IT's open 20 kHz corner and enables only when the
+   resonance is non-zero.
+2. A **cutoff-only** point did not carry the resonance already in force. Every `Zxx` cutoff cell after a
+   `Z8x` command therefore reset the lane's resonance to zero. On a module that sweeps the cutoff through
+   the whole song — rocksolid — the resonance only survived cells that happened to share a tick with a
+   cutoff, so it did not land audibly even though the model and the file had it. The projection now carries
+   `track.filters.back().resonance` forward on a cutoff point too, unless a same-tick resonance overrides it.
+
+`tests/psx_projection.cpp` pins both directions: cutoff 64 → resonance 72 (cutoff retained) → cutoff 100
+(resonance retained). The second assertion failed on the code before fix 2 (`expected 0.566929, got 0`).
+The rocksolid round-trip test now measures the lane the engine is configured from: **6,314 filter points,
+1,756 of them with resonance, across 8 tracks** (before fix 2 the resonant count was only the handful of
+same-tick points). The one remaining data-only item is the instrument's initial `IFC`/`IFR`, below.
 
 **What is still not applied:** the instrument's **initial filter** (`IFC`/`IFR`) is carried in the model,
 edited/displayed in the Instruments tab and written back to the module, but the playback path has no

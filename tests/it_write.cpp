@@ -32,6 +32,7 @@
 #include "akseq/codec/it/it_bank.h"  // the shared IT-note <-> model-key law the writer's mapping uses
 #include "akseq/codec/it/it_filter.h"
 #include "akseq/codec/it/it_import.h"
+#include "akseq/hub/psx_projection.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/config/instrument_model.h"
@@ -2516,6 +2517,36 @@ void testRockSolidFilterRoundTrip() {
           "rocksolid: every cutoff command survives the round trip");
   checkEq(writtenResonance, static_cast<int>(sourceResonanceValues.size()),
           "rocksolid: every resonance command survives the round trip");
+
+  // AND THE LANE THE AUDIO ACTUALLY READS. A resonance command is channel state: after it, every cutoff move
+  // must carry it until another resonance command. The projection used to reset resonance to zero on every
+  // cutoff point, so a module whose cutoff sweeps through the song - exactly rocksolid - had resonance only
+  // at the few cells with a same-tick cutoff. Measure the hub lane the engine is configured from.
+  {
+    akseq::hub::PsxProjectionOptions projectionOptions;
+    projectionOptions.sourceDriver = "it";
+    const akseq::hub::PsxProjectionResult projection =
+        akseq::hub::projectPsxSequence(source.value.sequence, nullptr, projectionOptions);
+    std::size_t filterPoints = 0;
+    std::size_t resonantPoints = 0;
+    std::size_t tracksWithResonance = 0;
+    for (const akseq::hub::HubTrack& hubTrack : projection.score.tracks) {
+      bool trackHasResonance = false;
+      for (const akseq::hub::HubFilterPoint& point : hubTrack.filters) {
+        ++filterPoints;
+        if (point.resonance > 0.0) {
+          ++resonantPoints;
+          trackHasResonance = true;
+        }
+      }
+      if (trackHasResonance) ++tracksWithResonance;
+    }
+    std::printf("it_write: rocksolid hub filter lane: %zu point(s), %zu with resonance, %zu track(s)\n",
+                filterPoints, resonantPoints, tracksWithResonance);
+    check(filterPoints > 1000, "rocksolid: the hub lane carries the cutoff sweeps");
+    check(resonantPoints > 100, "rocksolid: resonance is carried across the cutoff moves, not reset by them");
+    check(tracksWithResonance > 1, "rocksolid: more than one track's lane carries resonance");
+  }
 
   // THE FILTER ENVELOPE, BY NAME (the writer preserves instrument names). "Syn long Res" is instrument 28
   // in the source, with an 11-point pitch envelope used as the cutoff envelope (flags 0x8B: on, loop,

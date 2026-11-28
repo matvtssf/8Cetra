@@ -569,8 +569,16 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               const double value = std::clamp(static_cast<double>(event.raw[0]), 0.0, 127.0);
               point.cutoffHz = 100.0 * std::pow(2.0, value / 127.0 * 7.6438561897747247);  // log2(20000/100)
               point.enabled = true;
-              // A resonance move at the same tick has already pushed its point: carry the value over.
+              // A RESONANCE MOVE AT THE SAME TICK has already pushed its point: carry the value over.
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
+                point.resonance = track.filters.back().resonance;
+              } else if (!track.filters.empty()) {
+                // AND A CUTOFF MOVE STATES ONLY THE CUTOFF. Resonance is channel state in IT: a Zxx sweep that
+                // follows a Z8x command keeps that resonance until another resonance command changes it. Left
+                // at zero, every cutoff cell reset the resonance and the resonance never landed on an ordinary
+                // module (the owner's report: "the cutoff is working" but "it still sounds like the resonance
+                // isn't landing"). The mirror of the resonance branch's cutoff carry, and the reason both
+                // fields are carried forward on a partial move.
                 point.resonance = track.filters.back().resonance;
               }
               if (!track.filters.empty() && track.filters.back().tick == point.tick) {
