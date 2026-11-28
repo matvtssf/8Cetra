@@ -2003,6 +2003,54 @@ void InstrumentPanel::buildEnvelopeSection(QWidget* details) {
   trackerEnvelopeHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.envelope.hint")));
   column->addWidget(trackerEnvelopeHint_);
 
+  // NEW NOTE ACTION (IT only, like the rest of this section). The instrument header's NNA decides what a
+  // new note does to the one already sounding; DCT/DCA are its duplicate-check pair. The writer restores
+  // them and the importer uses the module's own values, so this is the editable form of the file's bytes.
+  auto* nnaRow = new QHBoxLayout();
+  nnaRow->setContentsMargins(0, metrics::kPadSmall, 0, 0);
+  nnaRow->setSpacing(metrics::kPadSmall);
+  trackerNnaHeading_ = new QLabel(envelopeSection_);
+  trackerNnaHeading_->setObjectName(QStringLiteral("panelHeader"));
+  trackerNnaHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.nna.heading")));
+  nnaRow->addWidget(trackerNnaHeading_, 0, Qt::AlignVCenter);
+  const auto makeLabel = [this](const char* key) {
+    auto* label = new QLabel(QString::fromStdString(akseq::loc::tr(key)), envelopeSection_);
+    label->setObjectName(QStringLiteral("formLabel"));
+    return label;
+  };
+  trackerNnaCombo_ = new QComboBox(envelopeSection_);
+  trackerNnaCombo_->setMinimumWidth(110);
+  trackerNnaCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.nna.tip")));
+  for (int i = 0; i < 4; ++i) trackerNnaCombo_->addItem(QString(), i);
+  trackerDctCombo_ = new QComboBox(envelopeSection_);
+  trackerDctCombo_->setMinimumWidth(100);
+  trackerDctCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.dct.tip")));
+  for (int i = 0; i < 4; ++i) trackerDctCombo_->addItem(QString(), i);
+  trackerDcaCombo_ = new QComboBox(envelopeSection_);
+  trackerDcaCombo_->setMinimumWidth(100);
+  trackerDcaCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.dca.tip")));
+  for (int i = 0; i < 3; ++i) trackerDcaCombo_->addItem(QString(), i);
+  nnaRow->addSpacing(metrics::kPad);
+  nnaRow->addWidget(makeLabel("instrument.nna.label"), 0, Qt::AlignVCenter);
+  nnaRow->addWidget(trackerNnaCombo_, 0, Qt::AlignVCenter);
+  nnaRow->addSpacing(metrics::kPad);
+  nnaRow->addWidget(makeLabel("instrument.dct.label"), 0, Qt::AlignVCenter);
+  nnaRow->addWidget(trackerDctCombo_, 0, Qt::AlignVCenter);
+  nnaRow->addSpacing(metrics::kPad);
+  nnaRow->addWidget(makeLabel("instrument.dca.label"), 0, Qt::AlignVCenter);
+  nnaRow->addWidget(trackerDcaCombo_, 0, Qt::AlignVCenter);
+  nnaRow->addStretch(1);
+  column->addLayout(nnaRow);
+  trackerNnaHint_ = new QLabel(envelopeSection_);
+  trackerNnaHint_->setObjectName(QStringLiteral("previewCaption"));
+  trackerNnaHint_->setWordWrap(true);
+  trackerNnaHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.nna.hint")));
+  column->addWidget(trackerNnaHint_);
+  retranslateNnaCombos();
+  connect(trackerNnaCombo_, &QComboBox::currentIndexChanged, this, [this](int) { markNnaEdited(); });
+  connect(trackerDctCombo_, &QComboBox::currentIndexChanged, this, [this](int) { markNnaEdited(); });
+  connect(trackerDcaCombo_, &QComboBox::currentIndexChanged, this, [this](int) { markNnaEdited(); });
+
   // THE INITIAL FILTER (IFC/IFR): two values and the file's own "use this value" bit per value.
   auto* filterRow = new QHBoxLayout();
   filterRow->setContentsMargins(0, metrics::kPadSmall, 0, 0);
@@ -2081,6 +2129,11 @@ void InstrumentPanel::refreshEnvelopeSection() {
   trackerResonanceField_->setValue(instrument->filterResonance >= 0 ? instrument->filterResonance : 0);
   trackerCutoffUseButton_->setChecked(instrument->filterCutoffSet);
   trackerResonanceUseButton_->setChecked(instrument->filterResonanceSet);
+  if (trackerNnaCombo_ != nullptr) {
+    trackerNnaCombo_->setCurrentIndex(std::clamp(instrument->nna, 0, 3));
+    trackerDctCombo_->setCurrentIndex(std::clamp(instrument->dct, 0, 3));
+    trackerDcaCombo_->setCurrentIndex(std::clamp(instrument->dca, 0, 2));
+  }
   loading_ = wasLoading;
 }
 
@@ -2109,6 +2162,42 @@ void InstrumentPanel::markEnvelopeEdited() {
   dirty_ = true;
   refreshEnvelopeSection();
   updateSummary();
+}
+
+void InstrumentPanel::markNnaEdited() {
+  if (loading_) return;
+  akseq::config::Instrument* instrument = selectedInstrumentMutable();
+  if (instrument == nullptr || !instrument->envelopes.present) return;
+  if (trackerNnaCombo_ == nullptr) return;
+  instrument->nna = std::clamp(trackerNnaCombo_->currentIndex(), 0, 3);
+  instrument->dct = std::clamp(trackerDctCombo_->currentIndex(), 0, 3);
+  instrument->dca = std::clamp(trackerDcaCombo_->currentIndex(), 0, 2);
+  dirty_ = true;
+  updateSummary();
+}
+
+void InstrumentPanel::retranslateNnaCombos() {
+  static constexpr std::array<const char*, 4> kNnaKeys = {
+      "instrument.nna.cut", "instrument.nna.continue", "instrument.nna.noteOff", "instrument.nna.fade"};
+  static constexpr std::array<const char*, 4> kDctKeys = {
+      "instrument.dct.off", "instrument.dct.note", "instrument.dct.sample", "instrument.dct.instrument"};
+  static constexpr std::array<const char*, 3> kDcaKeys = {
+      "instrument.dca.cut", "instrument.dca.noteOff", "instrument.dca.fade"};
+  if (trackerNnaCombo_ != nullptr) {
+    for (int i = 0; i < 4; ++i) {
+      trackerNnaCombo_->setItemText(i, QString::fromStdString(akseq::loc::tr(kNnaKeys[static_cast<std::size_t>(i)])));
+    }
+  }
+  if (trackerDctCombo_ != nullptr) {
+    for (int i = 0; i < 4; ++i) {
+      trackerDctCombo_->setItemText(i, QString::fromStdString(akseq::loc::tr(kDctKeys[static_cast<std::size_t>(i)])));
+    }
+  }
+  if (trackerDcaCombo_ != nullptr) {
+    for (int i = 0; i < 3; ++i) {
+      trackerDcaCombo_->setItemText(i, QString::fromStdString(akseq::loc::tr(kDcaKeys[static_cast<std::size_t>(i)])));
+    }
+  }
 }
 
 void InstrumentPanel::onEnvelopePointAdded(int tick, int value) {
@@ -2146,12 +2235,15 @@ void InstrumentPanel::onEnvelopePointRemoved(int index) {
 QString InstrumentPanel::trackerEnvelopeSummary() const {
   const akseq::config::Instrument* instrument = selectedInstrument();
   if (instrument == nullptr || !instrument->envelopes.present) return QStringLiteral("<none>");
-  return QStringLiteral("tracker envelopes: %1 filterCutoff=%2/%3 filterResonance=%4/%5")
+  return QStringLiteral("tracker envelopes: %1 filterCutoff=%2/%3 filterResonance=%4/%5 nna=%6 dct=%7 dca=%8")
       .arg(trackerCurve_ != nullptr ? trackerCurve_->summary() : QStringLiteral("<no curve>"))
       .arg(instrument->filterCutoff)
       .arg(instrument->filterCutoffSet ? 1 : 0)
       .arg(instrument->filterResonance)
-      .arg(instrument->filterResonanceSet ? 1 : 0);
+      .arg(instrument->filterResonanceSet ? 1 : 0)
+      .arg(instrument->nna)
+      .arg(instrument->dct)
+      .arg(instrument->dca);
 }
 
 QColor InstrumentPanel::sampleColourForId(int sampleId) const {
@@ -3131,6 +3223,18 @@ void InstrumentPanel::retranslate() {
   if (trackerFilterHint_ != nullptr) {
     trackerFilterHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.filter.hint")));
   }
+  if (trackerNnaHeading_ != nullptr) {
+    trackerNnaHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.nna.heading")));
+  }
+  if (trackerNnaHint_ != nullptr) {
+    trackerNnaHint_->setText(QString::fromStdString(akseq::loc::tr("instrument.nna.hint")));
+  }
+  if (trackerNnaCombo_ != nullptr) {
+    trackerNnaCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.nna.tip")));
+    trackerDctCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.dct.tip")));
+    trackerDcaCombo_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.dca.tip")));
+  }
+  retranslateNnaCombos();
   updateEnvelopePreview();
   refreshEnvelopeSection();
   // The panes' own words, then this pane's heading through the one function that sets it.

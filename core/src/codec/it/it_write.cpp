@@ -1280,10 +1280,12 @@ class SongBuilder {
     Instrument instrument;
     instrument.present = true;
     instrument.name = source.name.empty() ? modelLabelForProgram(source.program) : source.name;
-    instrument.nna = 0;  // IT's default; the model has no new-note-action concept of its own
-    instrument.dct = 0;
-    instrument.dca = 0;
-    instrument.fadeOut = 0;
+    // THE MODEL'S NNA / DCT / DCA (docs/221): an IT import carries the source values, so an Instruments-tab
+    // edit is written back; a non-IT model leaves the defaults, which are IT's own.
+    instrument.nna = clampInt(source.nna, 0, 3);
+    instrument.dct = clampInt(source.dct, 0, 3);
+    instrument.dca = clampInt(source.dca, 0, 2);
+    instrument.fadeOut = clampInt(source.fadeOut, 0, 65535);
     instrument.globalVolume = 128;
     instrument.defaultPan = 128;
     // THE TRACKER INSTRUMENT'S OWN FILTER AND ENVELOPES (docs/221). When the model carries them (an IT

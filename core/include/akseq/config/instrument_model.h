@@ -211,6 +211,16 @@ struct Instrument {
   int filterResonance = -1;
   bool filterCutoffSet = false;     // bit 7 of IFC
   bool filterResonanceSet = false;  // bit 7 of IFR
+  // NEW NOTE ACTION and the duplicate check (IT instrument header +0x11..+0x14). NNA is what a new note on
+  // the same channel does to the note already sounding: 0 = cut, 1 = continue, 2 = note off, 3 = note fade.
+  // DCT selects what "duplicate" means (0 off, 1 note, 2 sample, 3 instrument) and DCA is the action taken
+  // on a duplicate (0 cut, 1 note off, 2 fade). `fadeOut` is IT's volume fade-out in ticks (0..65535).
+  // These belong to the instrument, and an IT import is the only family that sets them; 0/0/0 back is IT's
+  // default and also what every other family writes.
+  int nna = 0;
+  int dct = 0;
+  int dca = 0;
+  int fadeOut = 0;
 
   // The region the driver would select for `key`, or nullptr when the instrument has no region map. One
   // implementation (`firstRegionForKey`) shared with the bake, so the pane and the stream cannot pick

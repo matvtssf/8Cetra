@@ -1796,6 +1796,67 @@ int runCorpus(const char* directory) {
 
 }  // namespace
 
+void testNnaContinue() {
+  // NNA 1 = CONTINUE: a new note must not cut a ONE-SHOT note. The 909 Crash in rocksolid is NNA 1 with a
+  // non-looping sample, and the old one-note-per-track end at the next note cut its tail. The model leaves
+  // the old record open (bounded to the song end), which for a one-shot is its natural end.
+  const auto firstNoteTicks = [](const akseq::codec::it::ItImport& imported) -> int {
+    if (imported.sequence.tracks.empty()) return -1;
+    const Track& track = imported.sequence.tracks[0];
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      if (track.events[i].category == akseq::codec::akao::Category::Note) {
+        return akseq::codec::akao::audibleTicksOfNote(track, i);
+      }
+    }
+    return -1;
+  };
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+
+  Module continued = baseModule(1, 4);
+  addTone(continued);
+  continued.samples[0].lengthFrames = 44100;
+  continued.samples[0].c5Speed = 44100;  // 1 s = 50 ticks at 125 bpm, so the tail passes the next note
+  continued.instruments[0].nna = 1;
+  setNote(continued, 0, 0, 60);
+  setNote(continued, 1, 0, 62);
+  const auto continuedImport = akseq::codec::it::importIt(continued, options);
+  check(continuedImport.ok(), "NNA continue: import succeeds");
+  if (continuedImport.ok()) {
+    check(continuedImport.value.stats.nnaContinuedNotes == 1,
+          "NNA continue: the one-shot note is left open instead of cut");
+    check(firstNoteTicks(continuedImport.value) > 6,
+          "NNA continue: the first note's audible span passes the second note's tick");
+  }
+
+  Module cut = baseModule(1, 4);
+  addTone(cut);
+  cut.instruments[0].nna = 0;
+  setNote(cut, 0, 0, 60);
+  setNote(cut, 1, 0, 62);
+  const auto cutImport = akseq::codec::it::importIt(cut, options);
+  check(cutImport.ok(), "NNA cut: import succeeds");
+  if (cutImport.ok()) {
+    check(cutImport.value.stats.nnaContinuedNotes == 0, "NNA cut: NNA 0 still cuts the old note");
+    check(firstNoteTicks(cutImport.value) == 6, "NNA cut: the first note stops at the second note's tick");
+  }
+
+  Module looped = baseModule(1, 4);
+  addTone(looped);
+  looped.samples[0].looped = true;
+  looped.instruments[0].nna = 1;
+  setNote(looped, 0, 0, 60);
+  setNote(looped, 1, 0, 62);
+  const auto loopedImport = akseq::codec::it::importIt(looped, options);
+  check(loopedImport.ok(), "NNA continue, looped: import succeeds");
+  if (loopedImport.ok()) {
+    check(loopedImport.value.stats.nnaContinuedNotes == 0,
+          "NNA continue: a LOOPED sample is not held to the song end (named limit)");
+    check(firstNoteTicks(loopedImport.value) == 6,
+          "NNA continue, looped: the first note is still cut at the next note");
+  }
+}
+
 void testVolumeFadeInFromZero() {
   Module module = baseModule(1, 4);
   addSample(module);
@@ -1855,6 +1916,7 @@ int main() {
   run("sample mode", testSampleMode);
   run("empty orders", testEmptyOrderFallback);
   run("GFF slur", testGffSlur);
+  run("NNA continue", testNnaContinue);
   run("volume fade-in from zero", testVolumeFadeInFromZero);
 
   int corpusCode = 0;

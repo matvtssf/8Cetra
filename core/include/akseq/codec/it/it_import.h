@@ -223,6 +223,7 @@ struct ItImportStats {
   int keyOffs = 0;              // note-off (255) cells
   int noteFades = 0;            // note-fade (253) cells
   int noteCutsColumn = 0;       // cut (254) cells
+  int nnaContinuedNotes = 0;   // NNA 1 notes left to ring instead of cut (one-shot samples only)
   int invalidNotes = 0;          // note bytes outside 0..119 (diagnosed, ignored)
   int retriggersBaked = 0;      // Qxy retriggers written as repeated note events
   int arpeggioTicks = 0;        // Jxy ticks baked into pitch events

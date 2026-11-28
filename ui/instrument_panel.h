@@ -44,6 +44,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <QWidget>
+#include <QComboBox>
 
 #include <array>
 #include <cstdint>
@@ -331,6 +332,9 @@ class InstrumentPanel : public QWidget {
   void onEnvelopePointRemoved(int index);
   [[nodiscard]] akseq::config::TrackerEnvelope* currentTrackerEnvelope();
   void markEnvelopeEdited();
+  // NEW NOTE ACTION / DCT / DCA, written to the selected instrument and exported with it (IT only).
+  void markNnaEdited();
+  void retranslateNnaCombos();
   [[nodiscard]] QString trackerEnvelopeSummary() const;
   [[nodiscard]] akseq::config::InstrumentKind currentKind() const;
   // THE SEQUENCER'S SAMPLE COLOURS, indexed exactly like the piano roll's note colours
@@ -416,6 +420,12 @@ class InstrumentPanel : public QWidget {
   QToolButton* trackerCutoffUseButton_ = nullptr;
   QToolButton* trackerResonanceUseButton_ = nullptr;
   QLabel* trackerFilterHint_ = nullptr;
+  // NEW NOTE ACTION and the duplicate check (IT only; the whole section is shown only for a tracker model).
+  QLabel* trackerNnaHeading_ = nullptr;
+  QComboBox* trackerNnaCombo_ = nullptr;
+  QComboBox* trackerDctCombo_ = nullptr;
+  QComboBox* trackerDcaCombo_ = nullptr;
+  QLabel* trackerNnaHint_ = nullptr;
   int trackerEnvelopeKind_ = 0;  // 0 = volume, 1 = panning, 2 = pitch/filter
 
   // ---- THE KEY MAP SECTION (FF8/FF9 regions or drum records) ------------------------------------

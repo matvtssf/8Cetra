@@ -2352,6 +2352,10 @@ void testFilterCommandsAndTrackerEnvelopes() {
   instrument.filterCutoffSet = true;
   instrument.filterResonance = 77;
   instrument.filterResonanceSet = true;
+  instrument.nna = 2;   // Note Off
+  instrument.dct = 1;   // Note
+  instrument.dca = 1;   // Note Off
+  instrument.fadeOut = 300;
 
   akseq::codec::it::WriteOptions options;
   options.songName = "Filter fixture";
@@ -2391,6 +2395,10 @@ void testFilterCommandsAndTrackerEnvelopes() {
     check(written.filterCutoffSet, "filter fixture: IFC use bit");
     checkEq(written.filterResonance, 77, "filter fixture: IFR value");
     check(written.filterResonanceSet, "filter fixture: IFR use bit");
+    checkEq(written.nna, 2, "filter fixture: NNA value");
+    checkEq(written.dct, 1, "filter fixture: DCT value");
+    checkEq(written.dca, 1, "filter fixture: DCA value");
+    checkEq(static_cast<int>(written.fadeOut), 300, "filter fixture: fade-out value");
     checkEq(written.volumeEnvelope.pointCount, 3, "filter fixture: volume envelope node count");
     check(written.volumeEnvelope.points[1].tick == 10 && written.volumeEnvelope.points[1].value == 40,
           "filter fixture: volume envelope node tick/value");
@@ -2419,6 +2427,10 @@ void testFilterCommandsAndTrackerEnvelopes() {
     checkEq(reimported.filterCutoff, 42, "filter fixture: re-imported IFC");
     check(reimported.filterCutoffSet, "filter fixture: re-imported IFC use bit");
     checkEq(reimported.filterResonance, 77, "filter fixture: re-imported IFR");
+    checkEq(reimported.nna, 2, "filter fixture: re-imported NNA");
+    checkEq(reimported.dct, 1, "filter fixture: re-imported DCT");
+    checkEq(reimported.dca, 1, "filter fixture: re-imported DCA");
+    checkEq(reimported.fadeOut, 300, "filter fixture: re-imported fade-out");
     check(reimported.envelopes.present, "filter fixture: re-imported tracker envelopes");
     check(reimported.envelopes.get(akseq::config::TrackerEnvelopeKind::Pitch).cutoffMode,
           "filter fixture: re-imported filter envelope mode");

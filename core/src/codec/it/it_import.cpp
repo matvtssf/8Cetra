@@ -409,6 +409,12 @@ struct NoteRecord {
   int endTick = -1;
   int velocity = 127;
   int program = -1;
+  // THE SOURCE IDENTITY (for NNA): the module instrument and sample this note was played with. The sound's
+  // end is decided later by the new note's New Note Action, which needs to know whether the old sample is a
+  // one-shot (continue can let it ring) or a loop (continue would ring forever in this one-note-per-track
+  // model).
+  int instrumentNumber = 0;
+  int sampleNumber = 0;
 };
 
 struct Lfo {
@@ -1432,12 +1438,60 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
   const auto startNote = [&](int channel, int tick, int writtenKey, const CellResolution& resolution,
                              int velocity) {
     ChannelState& state = states[static_cast<std::size_t>(channel)];
-    if (state.noteActive) endCurrentNote(channel, tick);
+    if (state.noteActive) {
+      // NEW NOTE ACTION (IT instrument header +0x11). NNA 1 = CONTINUE: the sounding note is not stopped.
+      // The model is one note per track, so a continued note can only be left to its natural end; that is
+      // exact for a ONE-SHOT sample (the 909 Crash, clap and open hat in rocksolid are all NNA 1 and
+      // non-looping, and used to be cut at the next note). A looping sample is still cut, because holding it
+      // to the song end would be worse than the cut; that limit is reported in the diagnostics.
+      int nna = 0;
+      if (resolution.instrumentNumber > 0 &&
+          resolution.instrumentNumber <= static_cast<int>(module.instruments.size())) {
+        nna = module.instruments[static_cast<std::size_t>(resolution.instrumentNumber - 1)].nna;
+      }
+      bool oldIsOneShot = false;
+      int oldNaturalTicks = 1;
+      if (state.noteRecord >= 0 &&
+          state.noteRecord < static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size())) {
+        const NoteRecord& old =
+            sim.notes[static_cast<std::size_t>(channel)][static_cast<std::size_t>(state.noteRecord)];
+        if (old.sampleNumber > 0 && old.sampleNumber <= static_cast<int>(module.samples.size())) {
+          const Sample& oldSample = module.samples[static_cast<std::size_t>(old.sampleNumber - 1)];
+          oldIsOneShot = !oldSample.looped;
+          // THE ONE-SHOT'S OWN LENGTH, not the song end: leaving every continued hit open to the end of
+          // the song piles up overlapping voices until the engine steals them (which is the crash being cut
+          // again, just later). IT ticks are 2.5 / tempo seconds; the C-5 rate is the sample's own rate, so
+          // this is the sample's natural tail.
+          const double seconds = static_cast<double>(oldSample.lengthFrames) /
+                                 std::max(1u, oldSample.c5Speed);
+          const double tickSeconds =
+              2.5 / static_cast<double>(module.header.initialTempo > 0 ? module.header.initialTempo : 125);
+          oldNaturalTicks = std::max(1, static_cast<int>(std::ceil(seconds / tickSeconds)));
+        }
+      }
+      if (nna == 1 && oldIsOneShot) {
+        // NNA 1: let the old one-shot finish. Its record gets its natural end, then the new note becomes the
+        // channel's active record; the sample's own tail is what was being cut at the next note.
+        if (state.noteRecord >= 0 &&
+            state.noteRecord < static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size())) {
+          NoteRecord& old =
+              sim.notes[static_cast<std::size_t>(channel)][static_cast<std::size_t>(state.noteRecord)];
+          old.endTick = old.tick + oldNaturalTicks;
+        }
+        ++stats.nnaContinuedNotes;
+        state.noteActive = false;  // the new note becomes the channel's active record
+        state.noteRecord = -1;
+      } else {
+        endCurrentNote(channel, tick);
+      }
+    }
     NoteRecord record;
     record.tick = tick;
     record.modelKey = resolution.modelKey;
     record.velocity = velocity;
     record.program = resolution.program >= 0 ? resolution.program : state.program;
+    record.instrumentNumber = resolution.instrumentNumber;
+    record.sampleNumber = resolution.sampleNumber;
     sim.notes[static_cast<std::size_t>(channel)].push_back(record);
     state.noteRecord = static_cast<int>(sim.notes[static_cast<std::size_t>(channel)].size()) - 1;
     state.noteActive = true;
@@ -1720,6 +1774,8 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         record.modelKey = resolution.modelKey;  // THE TARGET pitch: the slur retunes to it
         record.velocity = velocity;
         record.program = resolution.program >= 0 ? resolution.program : state.program;
+        record.instrumentNumber = resolution.instrumentNumber;
+        record.sampleNumber = resolution.sampleNumber;
         records.push_back(record);
         state.noteRecord = static_cast<int>(records.size()) - 1;
         state.noteActive = true;
@@ -3061,6 +3117,12 @@ Result<ItImport> importIt(const Module& module, const ItImportOptions& options) 
   if (sim.noteShortfalls > 0) {
     diagnostics.push_back("approximation: " + std::to_string(sim.noteShortfalls) +
                           " note span(s) had no exact delta-time ladder value and were rounded");
+  }
+  if (stats.nnaContinuedNotes > 0) {
+    diagnostics.push_back("NNA continue: " + std::to_string(stats.nnaContinuedNotes) +
+                          " one-shot note(s) are left to ring instead of being cut by the next note "
+                          "(NNA 1); the model is one note per track, so a looped sample under NNA 1 is "
+                          "still cut");
   }
   if (stats.invalidNotes > 0) {
     diagnostics.push_back("ignored: " + std::to_string(stats.invalidNotes) +

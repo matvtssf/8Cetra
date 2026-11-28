@@ -231,6 +231,39 @@ engine. The projection now keeps the `0xD8` register per track and:
 note (62) at 63.5. This is the shared projection, so it also carries an FF7/FF8 `0xD8` into a software-mixer
 plan; the cross-family fast suite still passes.
 
+## 7. New Note Action and the crash cymbal  **[M]**
+
+The owner, 2026-11-28: "the crash cymbal was getting cut off prematurely, I'm wondering if we have NNA
+release supported? we should probably add NNA support in the instrument menu for IT import only."
+
+The cymbal's own instrument is the evidence: in `rocksolid.it`, instrument 9 (`909 Crash`) has **NNA 1
+(CONTINUE)** and sample 4, a **97,491-frame one-shot at 46,722 Hz (~2.09 s)**. The importer ended every note
+at the next note on its channel, so the crash was cut at the next hit no matter what the instrument asked
+for.
+
+What is now carried and applied:
+
+* `config::Instrument` has `nna`, `dct`, `dca`, `fadeOut` (IT instrument header +0x11..+0x14). `it_bank.cpp`
+  copies them from the module and `it_write.cpp` writes them back, so an Instruments-tab edit reaches the
+  exported module. The synthetic export fixture pins NNA 2 / DCT 1 / DCA 1 / fade-out 300 through write and
+  re-import.
+* The Instruments tab shows a **NEW NOTE ACTION** row (NNA, DCT, DCA) inside the tracker section, which is
+  built only for a model carrying IT instrument data. The screenshot at `shots/it-nna/instruments-nna.png`
+  shows the 909 Crash selected with `NNA CONTINUE`, `DCT OFF`, `DCA CUT`.
+* The importer reads the new note's NNA. For **NNA 1 (continue)** on a **one-shot** sample it ends the old
+  record at the sample's own natural length (`lengthFrames / c5Speed`, converted through the IT tick
+  `2.5 / tempo`) instead of at the next note. On rocksolid this applies to **3,199** one-shot notes, mostly
+  drums; the 909 Crash now rings for its measured ~2.1 s rather than being cut at the next hit. A **looped**
+  sample under NNA 1 is still cut, because the model is one note per track and holding a loop to the song
+  end would be worse; the import diagnostics names that limit.
+* NNA 0 (cut) keeps the old behaviour and is pinned by the same test.
+
+What is not yet implemented, named: NNA 2 (note off) and 3 (note fade) still end the old note at the new
+note; the engine's release envelope plays for NNA 2 only where the instrument's ADSR supplies one, and DCT/
+DCA are carried in the instrument but the importer does not yet apply the duplicate-check action (the
+source's `dct`/`dca` values are 0/1 in rocksolid's cymbals and are stored for the UI/export). NNA 1 on a
+looped sample is the named cut above.
+
 ---
 
 ## 7. The Instruments tab  **[M]**

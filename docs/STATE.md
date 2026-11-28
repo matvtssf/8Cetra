@@ -33,7 +33,10 @@ Two further fixes in the same round: `SdspEngine::reset()` now clears the filter
 so a seek's pre-roll replays activation/resonance instead of starting from the old cursor; and
 `projectPsxSequence` now projects the model's `0xD8` tuning (IT's E/F and volume-column pitch bends, previously
 dropped by the hub) into zero-duration pitch slides for the sounding note and each later note, with 0xA4 ends
-including the tuning. Open: the lane draws the
+including the tuning. NNA work (docs/221 §7): `config::Instrument` carries NNA/DCT/DCA/fade-out, the
+Instruments tab edits them for an IT model, the writer restores them, and the importer lets NNA 1 one-shot
+notes (3,199 on rocksolid, including the 909 Crash) ring for their natural sample length instead of cutting
+them at the next note; looped samples under NNA 1 stay cut and are named in the diagnostics. Open: the lane draws the
 COMMANDED cutoff, not the cutoff-envelope-modulated value, an edited instrument envelope changes the exported
 module rather than the already-baked per-tick automation until re-import, and the instrument's initial
 IFC/IFR filter is stored/displayed/exported but not applied by playback (the lane starts at the first pattern

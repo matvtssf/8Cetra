@@ -1246,6 +1246,12 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
       if (source.pitchEnvelope.enabled && source.pitchEnvelope.filter) {
         ++out.stats.filterEnvelopeInstruments;
       }
+      // NEW NOTE ACTION / DUPLICATE CHECK (IT instrument header). The importer uses the module's own values
+      // while it walks the patterns; these copies are what the Instruments tab edits and the writer restores.
+      instrument.nna = clampInt(source.nna, 0, 3);
+      instrument.dct = clampInt(source.dct, 0, 3);
+      instrument.dca = clampInt(source.dca, 0, 2);
+      instrument.fadeOut = std::min<int>(source.fadeOut, 65535);
     }
     instrument.drumNote = maps[i].drumKit ? config::kDrumNoteAny : config::kDrumNoteUnassigned;
     // THE HOME PROGRAM: the sample the C-5 written key (IT note 60) maps to, else the first mapped key's. It
