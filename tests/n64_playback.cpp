@@ -878,6 +878,39 @@ double measureN64ReleaseSeconds(double laneReleaseSeconds, double releaseScale, 
   return -1.0;
 }
 
+// THE NOTE'S OWN LENGTH, measured the same way: the voice must stay active for the note's whole gate and go
+// inactive right after it. `buildReleaseFixture` holds the note 48 ticks (0.5 s at 120 BPM / 48 PPQN) and the
+// envelope's release is 1.0 s, so the voice lives from 0 to 0.5 s and then fades - the gate, not the envelope,
+// decides when the note starts ending.
+double measureN64HoldSeconds() {
+  const play::HubSchedule schedule = buildReleaseFixture(1.0);
+  play::N64RendererConfig config;
+  config.sampleRate = 44100;
+  config.maxVoices = 8;
+  config.material = buildReleaseMaterial();
+  config.reverbSendGain = 0.0f;
+  play::N64Renderer renderer(config);
+  std::string error;
+  if (!renderer.configureFromPlan(schedule, &error)) return -1.0;
+  constexpr std::size_t kBlock = 16;
+  constexpr std::size_t kMaxFrames = 44100 * 2;
+  std::vector<float> left(kBlock, 0.0f);
+  std::vector<float> right(kBlock, 0.0f);
+  std::size_t rendered = 0;
+  // THE GATE IS THE LAST FRAME AT FULL ENVELOPE: the release then adds its own seconds to the voice's LIFE
+  // (0.5 s gate + 1.0 s release = 1.5 s active, which is a different number and not the one the report is about).
+  std::size_t lastFull = 0;
+  while (rendered < kMaxFrames) {
+    std::fill(left.begin(), left.end(), 0.0f);
+    std::fill(right.begin(), right.end(), 0.0f);
+    renderer.render(left.data(), right.data(), kBlock);
+    rendered += kBlock;
+    const play::SdspVoiceView view = renderer.voiceView(0);
+    if (view.active && view.envelope > 0.99) lastFull = rendered;
+  }
+  return static_cast<double>(lastFull) / 44100.0;
+}
+
 void runN64ReleaseSection() {
   std::printf("== [8] fixture-free: the N64 target's linear release-speed law ==\n");
   // THE SHIPPING DEFAULT IS 1.0x LINEAR N64 RELEASE (replaces old docs/199 0.5x GAIN-exponential workaround).
@@ -899,6 +932,12 @@ void runN64ReleaseSection() {
         "release: fast OoT decayIndex 255 (4.17 ms) finishes under 8 ms (not stalled on GAIN 55.3 ms floor)");
   check(defaultReport.find("100%") != std::string::npos && defaultReport.find("linear") != std::string::npos,
         "release: the engine report names 100% linear release (got \"" + defaultReport + "\")");
+  // THE GATE IS THE AUTHORITY ON THE NOTE'S LENGTH (2026-11-28, the user's note-length report). A 0.5 s gate must
+  // hold the voice for 0.5 s whatever the envelope's release does; a note that ends earlier is the defect the
+  // report names, and a note that ends later is a gate that never fired.
+  const double hold = measureN64HoldSeconds();
+  std::printf("  hold: a 0.5 s gate keeps the voice active %.4f s\n", hold);
+  checkNear(hold, 0.500, 0.02, "gate: a 0.5 s note is held 0.500 s (+/- 20 ms) and then released");
 }
 
 // ---- [10] THE LOOP KERNEL: the taps at a wrap come from the loop's END ------------------------------
