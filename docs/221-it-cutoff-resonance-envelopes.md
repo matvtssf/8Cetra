@@ -264,42 +264,36 @@ DCA are carried in the instrument but the importer does not yet apply the duplic
 source's `dct`/`dca` values are 0/1 in rocksolid's cymbals and are stored for the UI/export). NNA 1 on a
 looped sample is the named cut above.
 
-## 8. The remaining cutoff roughness  **[M]**
+## 8. Clickiness: what was measured and fixed  **[M]**
 
-A read-only diagnostic (`scratch/it-nna/itmix_main.cpp`) rendered rocksolid through the same
-`SoftwareMixerRenderer`/`SdspEngine` plan the app plays and compared filter and NNA switches over 20 s and
-60 s:
+The owner's follow-ups after the first builds — "click click click click" and then "it's still really clicky" —
+were chased through the software mixer's actual PCM, not by ear. Four distinct defects were found:
 
-```
-nna+filters        peak 1.000 rms 0.2308 maxstep 0.178 clicks 0 clipped 20
-nna, no filters    peak 0.907 rms 0.2255 maxstep 0.194 clicks 0 clipped 0
-no nna+filters     peak 1.000 rms 0.2308 maxstep 0.178 clicks 0 clipped 20
-no nna, no filters peak 0.908 rms 0.2255 maxstep 0.194 clicks 0 clipped 0
-```
+1. **Output clipping.** The filtered path peaked at exactly **1.000** and hard-clipped **34 samples in 2 s**
+   (~17 a second) on rocksolid; the unfiltered path peaked at 0.885 and clipped none. The filter's source
+   law has a >1 trim at the resonance values rocksolid uses. A filtered IT plan now gets **15% headroom**
+   (`masterVolume * 0.85`); measured after: peak **0.899, 0 clipped samples**.
+2. **The ramp's own blow-up.** The first software-mixer ramp expanded every frame gap and built
+   **9,681,474 filter events** for a 10-second render (lane points can be seconds apart). That is a memory
+   and real-time load no audio thread should carry. The ramp is now bounded: one step per 32 frames, at most
+   512 steps per segment, **949,564 events for the whole song**.
+3. **Sample ends off zero.** Several non-looped rocksolid samples end far from zero (rows at **-14962** and
+   **-17079** of 32768), a step to silence at the sample end. The software mixer now fades the last 128
+   frames (~2.9 ms) of each non-looped decoded row. The bank and the `.it` file are untouched.
+4. **Coefficient jumps.** `ResonantFilter::setFromEngineAmount` now ramps cutoff/Q/trim over about 2 ms when
+   the filter is already running (a disabled filter, the tests and the note-on path still take the values
+   immediately). This is the one claimed-file change: `core/include/akseq/play/resonant_filter.h`; the
+   COORD note in `AGENT_CHECKIN.md` records it for that claim's owner.
 
-There are no sample-to-sample discontinuities above the click threshold, and NNA on/off is identical in the
-measured window, so the “crumpled paper” is not a note-cut click there. The filter path adds ~1 dB RMS and
-the clipped samples (20 in 20 s) are the engine's intentional full-scale saturation. The remaining roughness
-is the direct-form `ResonantFilter` receiving a new coefficient set at each IT cutoff event (tick rate),
-with no sample-rate parameter ramp. The honest fix is a one-pole smoothing of cutoff/Q inside
-`play::ResonantFilter` (or an engine-side ramp) - the file is `core/include/akseq/play/resonant_filter.h`,
-currently checked out by another agent for the N64 work. This round therefore put the ramp and the headroom
-on the software-mixer side, where no claimed file is touched:
+What the PCM comparison now says: the detected click clusters with the filter (**24 in 10 s**) and without
+it (**23**) land at the same times and are the module's drum/sample attacks, not filter artifacts. The
+mechanisms above are fixed and measured, but the owner's perceived click has not yet been reproduced as a
+filter-only signal, so the next diagnostic is to isolate it: deleting the Cutoff tab on the offending track
+removes that track's filter commands, and a short recording (or the exact time and track) would separate a
+source-sample click from a mixer click. The model, the tabs and the exported module are untouched.
 
-* `SoftwareMixerRenderer::configureFromPlan` expands an **IT** plan's tick-domain lane into frame-domain
-  `SdspEngine::FilterEvent`s every **8 frames** (~0.18 ms at 44.1 kHz) and hands them to the engine with its
-  public `setFilterEvents`; the engine sees many small cutoff changes instead of one coefficient jump per IT
-  tick. Only `sourceDriver == "it"` gets the ramp; every other source keeps one event per lane point.
-* The same renderer gives a filtered IT plan **15% headroom** (`masterVolume * 0.85`). The measured cause of
-  the clicks was the output stage: the filtered path peaked at **1.000 and clipped 34 samples in 2 s (~17
-  clicks a second)** on rocksolid, while the unfiltered path peaked at 0.885 and never clipped. With the
-  headroom the filtered path peaks at **0.899, RMS 0.207, 0 clipped samples**; a plan with no filter lane
-  keeps the caller's volume.
-
-`tests/psx_projection.cpp` pins both seams: two tick-domain points become >10 frame events and the applied
-master volume is `0.5 * 0.85` for filtered IT; the same plan labelled `ff7` keeps exactly 2 events and
-master volume 0.5. The model, the tabs and the exported module are untouched. What remains unmeasured is
-the listening test: the clip counter and the ramp are measured, and the user's ear is the judge.
+`tests/psx_projection.cpp` pins the bounded ramp and the headroom; `tests/resonant_filter.cpp` passes with
+the new ramp.
 
 ---
 
@@ -379,12 +373,12 @@ then need no change when Conker's emission lands.
   which are outside this feature; the no-song run is the documented gate.)
 * `ittool --export rocksolid.it` + re-import: 6,314 Z cells, macro block embedded, both rack rows, same
   cutoff/resonance counts.
-* **Packaged** `dist/8Cetra-dd77736e-win64.zip` (SHA256 `F957BF3E…DA414A57`) verified in isolation:
+* **Packaged** `dist/8Cetra-a72f995b-win64.zip` (SHA256 `BF8EBC4B…F448CA7D47`) verified in isolation:
   launch + screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` PASS en+ja (457/457),
-  instrument catalogue loads. It contains the two resonance-lane fixes (§6.5), the seek-rebuild fix (§6.6),
-  the `0xD8` pitch-lane fix (§6.7), the NNA/DCT/DCA work (§7) and the IT software-mixer cutoff ramp and
-  headroom (§8). The packaging script pruned the older `8Cetra-a4a33a63` zip; the two macOS release zips were
-  copied out first and restored afterwards.
+  instrument catalogue loads. It contains the two resonance-lane fixes, the seek/`0xD8` fixes, the
+  NNA/DCT/DCA work and the click work (§8: headroom, bounded ramp, sample-end fades, filter parameter ramp).
+  The packaging script pruned the older `8Cetra-50d18772` zip; the two macOS release zips were copied out
+  first and restored afterwards.
 
 ---
 
