@@ -20,7 +20,7 @@ same change that creates it — an index that lags is worse than no index, becau
   document wins.**
 - **[driver-status.md](driver-status.md)** — the bilingual driver-status list the app shows in
   Help ▸ Driver Status. Editable data, not code: edit and restart, no rebuild.
-- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.13).
+- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.14).
 - **[158-hub-is-the-editor-decision.md](158-hub-is-the-editor-decision.md)**,
   **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** and
   **[189-central-format-playback-design-2026-11-13.md](189-central-format-playback-design-2026-11-13.md)** — the

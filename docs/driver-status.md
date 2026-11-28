@@ -14,8 +14,10 @@ How to edit:
   other language is then used for both.
 * Keep one `en:`/`ja:` line per entry. Long sentences wrap fine in the app.
 
-Updated 2026-11-21: the GameCube/Wii entries now cover the JAS/JAI/JAudio2 work (Luigi's Mansion, Super
-Mario Sunshine, Mega Man 9/Wii Shop, Twilight Princess); every other entry is the 2026-11-12 summary.
+Updated 2026-11-28 (0.8.14): the Nintendo 64 group gains Conker's Bad Fur Day and GoldenEye 007 — both
+of Rare's SDK-player cartridges, now imported from their own ROMs and played through the N64 RSP audio engine. The
+GoldenEye entry is the state after the first listening round with the USF oracle: per-voice panning, the game's own
+aux-bus room, an equal-power send and a measured mix headroom are in, and the open items are named.
 
 ## Nintendo GameCube / Wii
 
@@ -118,6 +120,14 @@ ja: 対応済み。曲 108 行と効果音 1,437 行を取り込み・再生し�
 ### The Legend of Zelda: Majora's Mask — ゼルダの伝説 ムジュラの仮面
 en: supported, lightly measured. Shares Ocarina of Time's engine and import path with the MM MML deltas read from the decompilation, and the same voice-length gate fix landed (FONT_SFX_1_023 restored to its true 1.30 s, docs/181). Open: a full song census and pitch/level A/B against a cartridge or extracted set.
 ja: 対応済み（実測は部分的）。時のオカリナと同じエンジン・取り込み経路で、MM の MML 差分は逆コンパイル資料から反映し、声長ゲート修正も適用済み（FONT_SFX_1_023 が本来の 1.30 秒に復帰、docs/181）。残項目: 全曲調査と実機との音程/音量 A/B
+
+### Conker's Bad Fur Day — Conker's Bad Fur Day
+en: supported. The cartridge opens directly: 149 sequences and 2,786 bank sounds import (all 149 decoded, 0 parse errors), the compact-sequence loops expand into the model, and playback runs on the N64 RSP engine with the game's own two aux-bus FX blocks located structurally — the resonant filter across its tabs and one set of effects on every path. Open: the effects pages in the UI, the MP3 stream catalogue (453 streams), and the SFX catalogue's remaining edges.
+ja: 対応済み。カートリッジを直接開けます。149 シーケンスとバンク音 2,786 件を取り込み（全 149 曲デコード、解析エラー 0）、コンパクトシーケンスのループをモデルに展開し、ゲーム自身の 2 つの補助バス FX ブロックを構造的に特定して N64 RSP エンジンで再生します（共鳴フィルターは全タブ、全経路で同一のエフェクト）。残項目: UI のエフェクトページ、MP3 ストリーム 453 件、効果音カタログの残る境界。
+
+### GoldenEye 007 — ゴールデンアイ 007
+en: supported. The ROM imports 63 songs and 261 sound-effect rows through the game's two `B1` banks and its compact-sequence player (division 384), with the track loops and tie ladders expanded into the model and every event's tick law checked against the decompilation. Playback runs on the N64 RSP engine at the synth's real 24-voice ceiling, through the game's own `AL_FX_CUSTOM` room, the equal-power CC91 send, the per-voice pan law (channel pan plus each sound's own `samplePan`), and a measured per-family mix headroom so the mix no longer clips. Open: the aux bus's return level (measured ~28 dB under the dry), notes on one-shot samples ending at the sample, and a full listening audit against the oracle.
+ja: 対応済み。ROM から 63 曲と効果音 261 行を、ゲーム自身の 2 つの `B1` バンクとコンパクトシーケンスプレイヤー（division 384）経由で取り込みます。トラックループとタイ・ラダーをモデルに展開し、各イベントの tick 法則は逆コンパイル資料と照合済み。再生は N64 RSP エンジンで、シンセ本来の 24 ボイス上限、ゲーム自身の `AL_FX_CUSTOM` ルーム、等パワーの CC91 センド、ボイスごとのパン法則（チャンネルパン + 各サウンドの `samplePan`）、実測したファミリー別ミックスヘッドルーム（クリップ解消）を使用します。残項目: 補助バスのリターン音量（実測でドライより約 28 dB 小さい）、ワンショットサンプルの終端で切れるノート、オラクルとの全曲聴き比べ。
 
 ## NES 2A03
 
