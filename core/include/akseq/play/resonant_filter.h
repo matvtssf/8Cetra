@@ -68,6 +68,10 @@ class ResonantFilter {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     update();
     reset();
+    targetCutoff_ = cutoffHz_;
+    targetQ_ = q_;
+    targetTrim_ = trim_;
+    smoothing_ = false;
   }
 
   [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
@@ -78,31 +82,54 @@ class ResonantFilter {
   // The cutoff as the driver states it, BEFORE its own +10 Hz coefficient offset (applied here so every caller
   // gets the engine's corner without repeating the constant).
   void setCutoffHz(double cutoffHz) noexcept {
+    smoothing_ = false;
     const double clamped = std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
     if (clamped == cutoffHz_) return;
     cutoffHz_ = clamped;
+    targetCutoff_ = clamped;
     update();
   }
 
   void setQ(double q) noexcept {
+    smoothing_ = false;
     const double clamped = std::clamp(q, 0.05, 40.0);
     if (clamped == q_) return;
     q_ = clamped;
+    targetQ_ = clamped;
     update();
   }
 
   // The fixed-point trim from the coefficient table. A source with no amount leaves it at unity.
   void setTrim(double trim) noexcept {
+    smoothing_ = false;
     const double clamped = std::clamp(trim, 0.0, 4.0);
     if (clamped == trim_) return;
     trim_ = clamped;
+    targetTrim_ = clamped;
   }
 
   // The whole engine law in one call: Q and trim from the CC33 amount, the corner from the driver's formula.
+  //
+  // A CHANGE WHILE THE FILTER IS RUNNING IS RAMPED, NOT JUMPED. The direct-form biquad's state belongs to the
+  // old coefficients; replacing them in one sample makes the filter ring at the new corner, heard as a click or
+  // "crumpled paper" during a cutoff sweep. A disabled filter (a note that has not started) still takes the
+  // values immediately, which is what the tests and the note-on path want; an enabled one stores the target and
+  // `process` moves cutoff/Q/trim toward it over about 2 ms (updating coefficients every 8 samples).
   void setFromEngineAmount(double cutoffHz, int amount) noexcept {
-    setCutoffHz(cutoffHz);
-    setQ(qForAmount(amount));
-    setTrim(trimForAmount(amount));
+    const double targetCutoff = std::clamp(cutoffHz, 1.0, kDesignRate - 200.0);
+    const double targetQ = qForAmount(amount);
+    const double targetTrim = trimForAmount(amount);
+    if (enabled_ && (targetCutoff != cutoffHz_ || targetQ != q_ || targetTrim != trim_)) {
+      targetCutoff_ = targetCutoff;
+      targetQ_ = targetQ;
+      targetTrim_ = targetTrim;
+      smoothing_ = true;
+      smoothCounter_ = 0;
+      return;
+    }
+    setCutoffHz(targetCutoff);
+    setQ(targetQ);
+    setTrim(targetTrim);
   }
 
   void setEnabled(bool on) noexcept {
@@ -138,6 +165,25 @@ class ResonantFilter {
 
   [[nodiscard]] float process(float input) noexcept {
     if (!enabled_) return input;
+    if (smoothing_) {
+      // ABOUT 2 ms: one step every 8 samples, with a per-step coefficient chosen for an exponential approach.
+      if (++smoothCounter_ >= 8) {
+        smoothCounter_ = 0;
+        const double stepSeconds = 8.0 / sampleRate_;
+        const double alpha = 1.0 - std::exp(-stepSeconds / 0.002);
+        cutoffHz_ += (targetCutoff_ - cutoffHz_) * alpha;
+        q_ += (targetQ_ - q_) * alpha;
+        trim_ += (targetTrim_ - trim_) * alpha;
+        if (std::abs(targetCutoff_ - cutoffHz_) < 0.01 && std::abs(targetQ_ - q_) < 1e-4 &&
+            std::abs(targetTrim_ - trim_) < 1e-5) {
+          cutoffHz_ = targetCutoff_;
+          q_ = targetQ_;
+          trim_ = targetTrim_;
+          smoothing_ = false;
+        }
+        update();
+      }
+    }
     const double x = static_cast<double>(input);
     const double y = trim_ * (b0_ * x + b1_ * x1_ + b2_ * x2_) - a1_ * y1_ - a2_ * y2_;
     x2_ = x1_;
@@ -167,6 +213,11 @@ class ResonantFilter {
   double cutoffHz_ = 20000.0;
   double q_ = 1.0;
   double trim_ = 1.0;
+  double targetCutoff_ = 20000.0;
+  double targetQ_ = 1.0;
+  double targetTrim_ = 1.0;
+  bool smoothing_ = false;
+  int smoothCounter_ = 0;
   double b0_ = 1.0;
   double b1_ = 0.0;
   double b2_ = 0.0;

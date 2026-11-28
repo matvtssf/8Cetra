@@ -15,14 +15,13 @@ namespace {
 constexpr std::size_t kPsxAdpcmBlockBytes = 16;
 constexpr std::size_t kPsxAdpcmBlockSamples = 28;
 
-// THE IT FILTER RAMP (docs/221 §8). IT bakes a cutoff/resonance step per tick, and the direct-form
-// `ResonantFilter` receives each step as one coefficient jump - the "crumpled paper" heard during a sweep. The
-// hub lane is tick-domain, but the engine's filter events are frame-domain, so this expands each IT lane
-// segment into small frame steps (about 1.5 ms at 44.1 kHz) and hands the result to the engine's public
-// `setFilterEvents`. The model, the tabs and the exported module are untouched; only the software mixer's own
-// engine gets the ramp. `setFilterEvents` is what the N64 renderer already uses for its filter moves, so this
-// is the same engine seam, not a second filter.
-constexpr std::uint64_t kItFilterRampFrames = 8;
+// THE IT FILTER RAMP (docs/221 §8), BOUNDED. Subdividing every frame gap produced millions of events for a
+// song whose lane points are seconds apart (measured 9.68 million for a 10 s window), which is a real-time
+// load no audio thread should carry. Each segment now gets one step per 32 frames, capped at 512 steps, so the
+// event count is bounded and the coefficient change is still subdivided (~90 us at 44.1 kHz); a segment that
+// states no material cutoff/resonance change gets no steps at all.
+constexpr std::uint64_t kItFilterRampFrames = 32;
+constexpr std::uint64_t kItFilterRampMaxSteps = 512;
 
 std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
                                                   const SdspEngine& engine) {
@@ -40,13 +39,19 @@ std::vector<SdspEngine::FilterEvent> itFilterRamp(const HubSchedule& schedule,
       if (i > 0) {
         const hub::HubFilterPoint& previous = points[i - 1];
         const std::uint64_t previousFrame = engine.frameAtTick(previous.tick);
-        if (frame > previousFrame) {
-          const int previousAmount = static_cast<int>(std::lround(previous.resonance * 127.0));
-          const int targetAmount = static_cast<int>(std::lround(point.resonance * 127.0));
-          for (std::uint64_t at = previousFrame + kItFilterRampFrames; at < frame;
-               at += kItFilterRampFrames) {
+        const std::uint64_t gap = frame > previousFrame ? frame - previousFrame : 0;
+        const int previousAmount = static_cast<int>(std::lround(previous.resonance * 127.0));
+        const int targetAmount = static_cast<int>(std::lround(point.resonance * 127.0));
+        const bool changes = std::abs(point.cutoffHz - previous.cutoffHz) > 0.5 ||
+                             std::abs(point.cutoffSemitones - previous.cutoffSemitones) > 1e-6 ||
+                             previousAmount != targetAmount;
+        if (gap > kItFilterRampFrames && changes) {
+          const std::uint64_t steps =
+              std::min<std::uint64_t>(gap / kItFilterRampFrames, kItFilterRampMaxSteps);
+          for (std::uint64_t s = 1; s <= steps; ++s) {
+            const std::uint64_t at = previousFrame + gap * s / (steps + 1);
             const double fraction = static_cast<double>(at - previousFrame) /
-                                    static_cast<double>(frame - previousFrame);
+                                    static_cast<double>(gap);
             SdspEngine::FilterEvent between;
             between.frame = at;
             between.track = track.id;
@@ -87,6 +92,22 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   // THE MATERIAL: the shared bank -> PCM builder decodes every merged articulation row once (same decode the SPU2 engine
   // sounds); a row that cannot be located is left empty and the engine counts its notes as missing.
   material_ = buildBankPcmMaterial(bank_);
+  // A ONE-SHOT SAMPLE THAT ENDS OFF ZERO CLICKS. rocksolid's decoded samples include rows ending at
+  // -14962 and -17079 of 32768 (the speech/drum tails), and the engine stops exactly at the sample end, so
+  // the last sample is a step to silence. A short ramp on the last 128 frames (~2.9 ms at 44.1 kHz) of each
+  // NON-LOOPED row removes that step without touching a looped row (whose end is followed by its loop start)
+  // or the sample's body. This is the software mixer's decoded copy only; the bank and the .it file are not
+  // changed.
+  for (std::size_t row = 0; row < material_.sources.size() && row < material_.pcm.size(); ++row) {
+    if (material_.sources[row].looped) continue;
+    std::vector<std::int16_t>& pcm = material_.pcm[row];
+    const std::size_t fade = std::min<std::size_t>(pcm.size(), 128);
+    for (std::size_t i = 0; i < fade; ++i) {
+      const std::size_t index = pcm.size() - fade + i;
+      const double gain = static_cast<double>(i) / static_cast<double>(fade);
+      pcm[index] = static_cast<std::int16_t>(static_cast<double>(pcm[index]) * gain);
+    }
+  }
   SdspEngineConfig engineConfig;
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
