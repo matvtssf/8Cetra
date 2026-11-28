@@ -207,6 +207,21 @@ struct ConkerImportStats {
   void note(std::string text);
 };
 
+// THE COMPACT-SEQUENCE FAMILY'S OWN WORDS AND DEFAULTS. The mapping below is the SDK compact-sequence player's
+// (`csplayer.c`), and Conker's `n_csplayer.c` is that player with Rare's additions - so a game that ships the
+// SDK player untouched reads through the SAME import with its own names and its own two defaults. GoldenEye 007
+// (`goldeneye.h`) is that game: its engine starts every channel on the FIRST NON-NULL instrument
+// (`__initFromBank`), not on instrument 1, and its three music players hold 0x10 voices each. Null keeps
+// Conker's values.
+struct ConkerFamilyProfile {
+  const char* gameName = nullptr;      // "GoldenEye 007"
+  const char* versionText = nullptr;   // "GoldenEye 007 (N64 compact MIDI)"
+  const char* bankName = nullptr;      // the bank label's prefix: "GoldenEye B1 bank"
+  const char* sourceName = nullptr;    // the report's source sentence: "GoldenEye 007 compact sequence"
+  int notePoolSize = 44;               // the engine's voice ceiling
+  int defaultInstrument = 1;           // the instrument a channel plays before its first program change
+};
+
 struct ConkerImportOptions {
   bool bakeVelocity = true;
   bool mergeEmptyTracks = true;
@@ -224,6 +239,15 @@ struct ConkerImportOptions {
   // a channel whose notes overlap needs one track per simultaneous voice. A song that would need more has the
   // overflowing voices' previous notes CLIPPED (counted, `clippedForTrackCap`) rather than dropped.
   int maxTracks = codec::akao::kMaxModelTracks;
+  // Null: Conker's own words and defaults. A sibling game that ships the SDK player states its own.
+  const ConkerFamilyProfile* family = nullptr;
+  // How the set's B1 bank file writes its pointers (`conker.h`). Conker's is the Rare encoding; the SDK's own
+  // bank file is plain, and its ONE control blob is then read as the external blob too.
+  ConkerBankPointers bankPointers = ConkerBankPointers::RareEncoded;
+  // FOLLOW THE TRACK-LOCAL LOOPS (`expandConkerLoops`, `conker.h`) before mapping: the song the engine PLAYS,
+  // with every counted loop expanded and every pattern loop unrolled to the song loop, instead of the linear
+  // stream. False keeps Conker's own route, which reads the stream linearly.
+  bool expandLoops = false;
 };
 
 struct ConkerImport {
@@ -232,6 +256,8 @@ struct ConkerImport {
   N64NativeBank nativeBank;
   ConkerImportStats stats;
   ConkerFxUsage fx;
+  // THE LOOPS THE EXPANSION FOLLOWED (`options.expandLoops`); its defaults when it did not run.
+  ConkerLoopFacts loopFacts;
   std::vector<ConkerImportUse> uses;
   std::vector<ConkerNoteSite> noteSites;
   std::vector<N64TranscodedSample> samples;

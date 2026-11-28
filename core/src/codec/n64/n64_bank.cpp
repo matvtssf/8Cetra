@@ -4732,6 +4732,13 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
 
 namespace {
 
+// THE MODEL'S NAME IN ITS OWN REPORTS. The record graph is the AL family's; Conker's build and the SDK's own
+// bank file (GoldenEye 007, `ConkerBankPointers::PlainOffsets`) are two encodings of it, so the builder is one
+// and the name is the caller's to state. Empty keeps the Conker wording every earlier report line carries.
+std::string bankModelLabel(const N64BankOptions& options) {
+  return options.bankModelName.empty() ? std::string("conker") : options.bankModelName;
+}
+
 // One resolved Conker sound, decoded once per sound index (a song sounds many keys through one sound).
 struct ConkerSlot {
   bool ok = false;
@@ -4771,6 +4778,34 @@ struct ConkerSlot {
                                        static_cast<std::uint64_t>(wave.sampleBytes) >
                                    samples.size()) {
     slot.error = "sound " + std::to_string(soundIndex) + ": wave span leaves the sample blob";
+    return slot;
+  }
+  // A RAW16 WAVE (`AL_RAW16_WAVE`, type 1) IS ALREADY PCM: big-endian signed 16-bit samples, no book, and
+  // `len` counts bytes (`alLoadPull` clips at `len`). GoldenEye 007 ships two (instruments 2 and 51).
+  if (wave.type == 1) {
+    if ((wave.sampleBytes & 1) != 0) {
+      slot.error = "sound " + std::to_string(soundIndex) + ": a raw16 wave has an odd byte length";
+      return slot;
+    }
+    const std::size_t count = static_cast<std::size_t>(wave.sampleBytes) / 2u;
+    if (count > options.maxSampleBytes / 2u) {
+      slot.error = "sound " + std::to_string(soundIndex) + ": the raw16 sample exceeds maxSampleBytes";
+      return slot;
+    }
+    slot.pcm.resize(count);
+    const std::uint8_t* raw = samples.data() + wave.sampleOffset;
+    for (std::size_t i = 0; i < count; ++i) {
+      slot.pcm[i] = static_cast<std::int16_t>(static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[2 * i]) << 8) |
+                                                                         static_cast<std::uint16_t>(raw[2 * i + 1])));
+    }
+    // The loop record means the same here as below (sample indices, the file's infinite count).
+    if (wave.hasLoop && wave.loop.start < wave.loop.end && wave.loop.end <= count) {
+      slot.pcm.resize(static_cast<std::size_t>(wave.loop.end));
+      slot.loopStart = static_cast<std::int64_t>(wave.loop.start);
+    }
+    slot.sourceBytes = static_cast<std::uint32_t>(wave.sampleBytes);
+    slot.ok = !slot.pcm.empty();
+    if (!slot.ok) slot.error = "sound " + std::to_string(soundIndex) + ": the raw16 sample is empty";
     return slot;
   }
   if (!wave.hasBook) {
@@ -4886,7 +4921,7 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
   }
   build.usesResolved = usesResolved;
   if (usesResolved == 0) {
-    build.diagnostics.push_back("bank model: conker B1 (ALBank)");
+    build.diagnostics.push_back("bank model: " + bankModelLabel(options) + " B1 (ALBank)");
     build.diagnostics.push_back("uses: 0 of " + std::to_string(uses.size()) + " resolved");
     for (const auto& [reason, count] : unresolvedReasons) {
       build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
@@ -5200,13 +5235,13 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     codec::akao::SourceInstrument instrument;
     instrument.row = row.program;
     instrument.program = row.program;
-    instrument.label = "conker program " + std::to_string(row.program);
+    instrument.label = bankModelLabel(options) + " program " + std::to_string(row.program);
     instrument.drumKit = row.drumKey >= 0;
     instrument.directArt = row.program;
     build.rows.push_back(std::move(instrument));
   }
   const std::string songName = options.songLabel.empty() ? "this song" : ("'" + options.songLabel + "'");
-  build.diagnostics.push_back("bank model: conker B1 ALBank (one bank, " +
+  build.diagnostics.push_back("bank model: " + bankModelLabel(options) + " B1 ALBank (one bank, " +
                               std::to_string(bank.instruments.size()) + " instrument(s), " +
                               std::to_string(bank.sounds.size()) + " sound(s), " +
                               std::to_string(bank.sampleRate) + " Hz)");

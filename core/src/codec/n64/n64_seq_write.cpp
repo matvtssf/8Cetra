@@ -374,7 +374,8 @@ struct NoteFormChoice {
     case MmlAbiId::Oot:
     case MmlAbiId::Mm:
       return {MmlNoteForm::OotNotedv, MmlNoteForm::OotNotedvg};
-    case MmlAbiId::Conker:  // no MML writer exists for the compact-sequence family
+    case MmlAbiId::Conker:     // no MML writer exists for the compact-sequence family
+    case MmlAbiId::GoldenEye:  // (goldeneye.h owns its byte stream)
     case MmlAbiId::Unknown:
       break;
   }

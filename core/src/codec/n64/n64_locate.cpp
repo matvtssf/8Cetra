@@ -788,6 +788,7 @@ const char* ootAbiName(MmlAbiId abi) noexcept {
     case MmlAbiId::Oot: return "oot";
     case MmlAbiId::Mm: return "mm";
     case MmlAbiId::Conker: return "conker";
+    case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";

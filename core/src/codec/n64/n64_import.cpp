@@ -25,6 +25,7 @@
 
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/conker_import.h"
+#include "akseq/codec/n64/goldeneye.h"
 
 #include <algorithm>
 #include <array>
@@ -321,6 +322,7 @@ const char* abiIdName(MmlAbiId id) noexcept {
     case MmlAbiId::Oot: return "oot";
     case MmlAbiId::Mm: return "mm";
     case MmlAbiId::Conker: return "conker";
+    case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -2751,18 +2753,31 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   if (!abiChoice.ok()) {
     return fail(abiChoice.error.code, abiChoice.error.detail);
   }
-  // ---- 4a. THE CONKER FAMILY: it is not an MML machine, so it has its own decoder and import ------------
+  // ---- 4a. THE COMPACT-SEQUENCE FAMILY (Conker, GoldenEye 007): not an MML machine, so it has its own ------
+  // decoder and import
   //
-  // The set's `ConkerControl`/`Soundfont`/`SampleBank` blobs and its per-sequence Sequence blobs are
-  // `conker.h`'s container; `conker_import.h` maps them into the same canonical model and PS1 bank the MML
+  // The set's `ConkerControl`/`SampleBank` blobs (and Conker's `Soundfont`) and its per-sequence Sequence blobs
+  // are `conker.h`'s container; `conker_import.h` maps them into the same canonical model and PS1 bank the MML
   // path produces, so every consumer downstream (Player, hub, N64 renderer) is unchanged.
-  if (abiChoice.value.abi == MmlAbiId::Conker) {
+  //
+  // GOLDENEYE 007 IS THE SDK PLAYER (`goldeneye.h`): the same import with the family's own words and defaults,
+  // its bank file read as the plain-offset `ALBankFile` it is, and its track-local pattern loops expanded to
+  // the timeline the engine plays (`expandConkerLoops`). Conker's own route is unchanged: Rare's pointer
+  // encoding and the linear stream.
+  const bool goldenEye = abiChoice.value.abi == MmlAbiId::GoldenEye;
+  if (abiChoice.value.abi == MmlAbiId::Conker || goldenEye) {
     ConkerImportOptions conkerOptions;
     conkerOptions.sequenceIndex = options.sequenceIndex;
     conkerOptions.songLabel = sequenceName;
     conkerOptions.bakeVelocity = options.bakeVelocity;
     conkerOptions.targetReverbType = options.targetReverbType;
     conkerOptions.bank = options.bank;
+    if (goldenEye) {
+      conkerOptions.family = &kGoldenEyeFamily;
+      conkerOptions.bankPointers = ConkerBankPointers::PlainOffsets;
+      conkerOptions.expandLoops = true;
+      conkerOptions.bank.bankModelName = "goldeneye";
+    }
     auto conker = importConkerSequenceSet(set, conkerOptions);
     if (!conker.ok()) {
       Result<N64Import> refused;
@@ -2771,8 +2786,12 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
     }
     N64Import out;
     auto conkerFx = std::make_shared<const ConkerFxUsage>(std::move(conker->fx));
+    ConkerLoopFacts loopFacts = conker->loopFacts;
     fillN64ImportFromConker(out, std::move(*conker));
+    // THE MAPPER NAMES CONKER; the set's own ABI is the family the song came from.
+    out.abi = abiChoice.value.abi;
     out.conkerFx = std::move(conkerFx);
+    out.compactLoops = std::move(loopFacts);
     Result<N64Import> conkerResult;
     conkerResult.value = std::move(out);
     return conkerResult;

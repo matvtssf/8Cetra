@@ -410,6 +410,9 @@ struct N64Import {
   // imports carry their effect state INSIDE the model as AKAO events). Shared because the shell hands it on
   // while the imported value is moved through the adoption funnel.
   std::shared_ptr<const ConkerFxUsage> conkerFx;
+  // THE COMPACT SEQUENCE'S LOOPS (GoldenEye 007): the song loop `expandConkerLoops` found and what it unrolled
+  // or replaced to get there. Default-constructed for every import that does not run the expansion.
+  ConkerLoopFacts compactLoops;
 };
 
 // THE SEQUENCE-ONLY IMPORT (docs/168 N1's acceptance path).

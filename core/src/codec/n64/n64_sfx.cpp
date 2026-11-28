@@ -656,6 +656,13 @@ Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N
       return enumerateZelda(set, options);
     case MmlAbiId::Conker:
       return enumerateConker(set, options);
+    case MmlAbiId::GoldenEye:
+      // THE EFFECTS ARE ANOTHER ENGINE (`snd.c`): its 261-record bank is the effect player's own list, selected
+      // by index with its own parameters, and this build reads none of it. Named, so the tab says why it is empty.
+      return failure<N64SfxCatalogue>(
+          Code::UnsupportedValue,
+          "GoldenEye 007's sound effects are the effect engine's own list (snd.c), which this build does not "
+          "read; the Songs tab carries its music");
     case MmlAbiId::Unknown:
       break;
   }

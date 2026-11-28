@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -44,6 +45,15 @@ constexpr int kCcFxMix = 91;
 constexpr int kCcFxBus = 92;
 
 int clampInt(int value, int lo, int hi) { return std::clamp(value, lo, hi); }
+
+// CONKER'S OWN WORDS AND DEFAULTS (`ConkerFamilyProfile`): what every report line said before a sibling game
+// read through this import, kept as the profile a null `options.family` means.
+const ConkerFamilyProfile kConkerProfile{"Conker's Bad Fur Day", "Conker BFD (N64 compact MIDI)", "Conker",
+                                         "Conker BFD compact sequence", 44, 1};
+
+[[nodiscard]] const ConkerFamilyProfile& familyOf(const ConkerImportOptions& options) noexcept {
+  return options.family != nullptr ? *options.family : kConkerProfile;
+}
 
 // The model's note-length ladder: the AKAO note byte's own duration table. A gate longer than the note's
 // byte is the note plus a chain of Ties (the NDS/N64-MML fold, `codec::akao::deltaTimeTable`).
@@ -126,8 +136,13 @@ Event makeControl(int tick, std::uint8_t opcode, Category category, const char* 
 
 // One track's mapping state. The engine keeps exactly these per channel (`n_seqplayer.c`'s reset).
 struct TrackState {
+  // The instrument a channel plays before its first program change is the ENGINE's start (`__initFromBank`):
+  // instrument 1 on Conker, the first non-null one on the SDK player.
+  TrackState() = default;
+  explicit TrackState(const ConkerFamilyProfile& family)
+      : programByte(family.defaultInstrument), instrument(family.defaultInstrument) {}
   int instrumentMajor = 0;
-  int programByte = 1;   // every channel starts on instrument 1 (`__n_initFromBank`)
+  int programByte = 1;
   int instrument = 1;
   int bendRange = 200;   // cents
   int channelVolume = 127;
@@ -172,9 +187,10 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   out.stats.sourceTracks = sequence.activeTracks;
   out.stats.sourceDivision = sequence.division;
-  out.stats.notePoolSize = 44;  // `maxVoices = 0x2C` (`n_csplayer.c`)
-  out.gameName = "Conker's Bad Fur Day";
-  out.versionText = "Conker BFD (N64 compact MIDI)";
+  const ConkerFamilyProfile& family = familyOf(options);
+  out.stats.notePoolSize = family.notePoolSize;  // Conker: `maxVoices = 0x2C` (`n_csplayer.c`)
+  out.gameName = family.gameName;
+  out.versionText = family.versionText;
 
   // ---- 0. the tick conversion: the corpus's divisions are exact multiples of the model's 48 ----------
   const double tickScale = 48.0 / static_cast<double>(sequence.division);
@@ -200,7 +216,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   for (const ConkerTrack& track : sequence.tracks) {
     if (track.events.empty()) continue;
-    TrackState state;
+    TrackState state(family);
     for (const ConkerEvent& event : track.events) {
       switch (event.kind) {
         case ConkerEventKind::ProgramChange: {
@@ -280,22 +296,24 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       out.samples = std::move(built->samples);
       out.instrumentRows = std::move(built->rows);
       bankBuild = std::move(*built);
-      out.bankLabel = "Conker B1 bank: " + std::to_string(out.stats.bankArticulations) +
+      out.bankLabel = std::string(family.bankName) + " B1 bank: " +
+                      std::to_string(out.stats.bankArticulations) +
                       " row(s), " + std::to_string(out.stats.bankSamples) + " sample(s), " +
                       std::to_string(out.stats.bankEncodedSampleBytes) + " encoded bytes";
     } else if (built.ok()) {
       out.stats.note("bank: built but resolved no use; the song will play with no bank");
-      out.bankLabel = "Conker B1 bank (EMPTY: the bank build resolved no use)";
+      out.bankLabel = std::string(family.bankName) + " B1 bank (EMPTY: the bank build resolved no use)";
     } else {
       out.stats.note("bank: " + std::string(base::codeName(built.error.code)) + ": " + built.error.detail);
-      out.bankLabel = "Conker B1 bank (not built: " + built.error.detail + ")";
+      out.bankLabel =
+          std::string(family.bankName) + " B1 bank (not built: " + built.error.detail + ")";
     }
   } else if (!options.buildBank) {
     out.stats.note("bank: not built (the caller asked for the model only)");
-    out.bankLabel = "Conker B1 bank (not built: model-only import)";
+    out.bankLabel = std::string(family.bankName) + " B1 bank (not built: model-only import)";
   } else {
     out.stats.note("bank: the song sounds no note, so no bank was built");
-    out.bankLabel = "Conker B1 bank (not built: the song sounds no note)";
+    out.bankLabel = std::string(family.bankName) + " B1 bank (not built: the song sounds no note)";
   }
   out.hasBank = bankBuilt;
   out.stats.bankBuilt = bankBuilt;
@@ -381,7 +399,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     if (source.events.empty()) continue;
     std::vector<PlannedControl> controls;
     std::vector<VoiceNote> notes;
-    TrackState state;
+    TrackState state(family);
     int sourceOrder = 0;
     int gateEndOfLastNote = -1;
     (void)gateEndOfLastNote;
@@ -870,7 +888,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   model.reverbType = static_cast<std::uint16_t>(out.fx.reverbSites > 0 ? options.targetReverbType : 0);
   // ---- 4. the report ------------------------------------------------------------------------------
   out.fx.tracks = std::move(fxTracks);
-  out.stats.note("source: Conker BFD compact sequence, division " + std::to_string(sequence.division) +
+  out.stats.note(std::string("source: ") + family.sourceName + ", division " +
+                 std::to_string(sequence.division) +
                  " ticks/quarter, " + std::to_string(sequence.activeTracks) + " active track(s), " +
                  std::to_string(out.stats.sourceNotes) + " note-on");
   out.stats.note("timing: " + std::to_string(out.stats.tempoEvents) + " tempo point(s) on the model's 48 "
@@ -946,13 +965,17 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
     return result;
   };
   const auto control = set.blob(N64BlobKind::ConkerControl, 0);
-  const auto external = set.blob(N64BlobKind::Soundfont, 0);
+  // A PLAIN bank file is ONE blob (the SDK's own `instruments.ctl`): it is its own external data.
+  const bool plain = options.bankPointers == ConkerBankPointers::PlainOffsets;
+  const auto external = plain ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, 0);
   if (control.empty() || external.empty() || samples.empty()) {
     return failSet(Code::UnsupportedValue,
-                   "the set image is not a Conker set: it needs a ConkerControl blob, a Soundfont blob and a "
-                   "SampleBank blob (it carries " + std::to_string(set.blobCount(N64BlobKind::ConkerControl)) +
-                       "/" + std::to_string(set.blobCount(N64BlobKind::Soundfont)) + "/" +
+                   std::string("the set image is not a ") + familyOf(options).gameName +
+                       " set: it needs a ConkerControl blob" + (plain ? "" : ", a Soundfont blob") +
+                       " and a SampleBank blob (it carries " +
+                       std::to_string(set.blobCount(N64BlobKind::ConkerControl)) + "/" +
+                       std::to_string(set.blobCount(N64BlobKind::Soundfont)) + "/" +
                        std::to_string(set.blobCount(N64BlobKind::SampleBank)) + ")");
   }
   const int sequenceCount = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
@@ -969,7 +992,7 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
     return failSet(Code::TooSmall,
                    "Sequence blob " + std::to_string(options.sequenceIndex) + " is empty");
   }
-  auto bank = parseConkerBank(control, external, samples);
+  auto bank = parseConkerBank(control, external, samples, options.bankPointers);
   if (!bank.ok()) {
     Result<ConkerImport> refused;
     refused.error = Error{bank.error.code,
@@ -977,7 +1000,13 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
                           bank.error.offset};
     return refused;
   }
-  auto sequence = decodeConkerSequence(sequenceBytes);
+  // THE SONG THE ENGINE PLAYS (`options.expandLoops`): every counted loop expanded and every pattern loop
+  // unrolled to the song loop, with the facts kept for the report.
+  ConkerLoopFacts loopFacts;
+  Result<ConkerSequence> sequence = decodeConkerSequence(sequenceBytes);
+  if (options.expandLoops) {
+    sequence = expandConkerLoops(sequenceBytes, &loopFacts);
+  }
   if (!sequence.ok()) {
     Result<ConkerImport> refused;
     refused.error = Error{
@@ -988,7 +1017,9 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
   }
   auto imported = importConkerSequence(*sequence, *bank, samples, options);
   if (!imported.ok()) return imported;
-  imported->gameName = set.sourceName.empty() ? "Conker's Bad Fur Day" : set.sourceName;
+  imported->loopFacts = std::move(loopFacts);
+  for (const std::string& line : imported->loopFacts.diagnostics) imported->stats.note(line);
+  imported->gameName = set.sourceName.empty() ? familyOf(options).gameName : set.sourceName;
   std::string sequenceName;
   for (const N64SetBlob& blob : set.blobs) {
     if (blob.kind == N64BlobKind::Sequence && blob.name.size() > 0) {

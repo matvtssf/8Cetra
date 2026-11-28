@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include <zlib.h>
@@ -502,6 +504,13 @@ class TrackReader {
   }
 
   [[nodiscard]] std::size_t pos() const noexcept { return pos_; }
+  // THE LOOP JUMP (`cseq.c`: `seq->curLoc[track] = tmpPtr - offset`): the cursor lands on the jump target and
+  // the back-reference window is whatever it was, which in practice is closed (a loop end is read physically).
+  void jumpTo(std::size_t position) noexcept {
+    pos_ = position;
+    buPtr_ = 0;
+    buLen_ = 0;
+  }
   [[nodiscard]] bool insideWindow() const noexcept { return buLen_ != 0; }
   [[nodiscard]] int backReferences() const noexcept { return backReferences_; }
   [[nodiscard]] int physicalReads() const noexcept { return physicalReads_; }
@@ -763,7 +772,524 @@ Result<ConkerSequence> decodeConkerSequence(std::span<const std::uint8_t> sequen
 }
 
 // =================================================================================================
+// The player's own walk of one track (the loops followed)
+// =================================================================================================
+
+Result<ConkerPlayedTrack> playConkerTrack(std::span<const std::uint8_t> sequence, int trackIndex,
+                                          int maxEvents) {
+  if (sequence.size() < kConkerSequenceHeaderBytes) {
+    return fail<ConkerPlayedTrack>(Code::TooSmall,
+                                   "the sequence is shorter than its 68-byte header (" +
+                                       std::to_string(sequence.size()) + " bytes)");
+  }
+  if (trackIndex < 0 || trackIndex >= kConkerMaxTracks) {
+    return fail<ConkerPlayedTrack>(Code::TrackOutOfRange, "track index " + std::to_string(trackIndex) +
+                                                               " is outside 0..15");
+  }
+  std::array<std::uint32_t, kConkerMaxTracks> offsets{};
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    if (!readU32(sequence, 4ull * static_cast<std::uint64_t>(i), &offsets[static_cast<std::size_t>(i)])) {
+      return fail<ConkerPlayedTrack>(Code::TooSmall, "the track offset table is truncated");
+    }
+  }
+  const std::uint32_t start = offsets[static_cast<std::size_t>(trackIndex)];
+  if (start == 0) {
+    return fail<ConkerPlayedTrack>(Code::NoSequence,
+                                   "track " + std::to_string(trackIndex) + " is not active (offset 0)");
+  }
+  if (start < kConkerSequenceHeaderBytes || start >= sequence.size()) {
+    return fail<ConkerPlayedTrack>(
+        Code::CorruptHeader,
+        "track " + std::to_string(trackIndex) + " offset " + hex(start) + " is outside the sequence (" +
+            std::to_string(sequence.size()) + " bytes)",
+        start);
+  }
+  // A track's span ends where the NEXT active track begins (the decoder's own rule).
+  std::size_t end = sequence.size();
+  for (int other = 0; other < kConkerMaxTracks; ++other) {
+    const std::uint32_t candidate = offsets[static_cast<std::size_t>(other)];
+    if (candidate > start && candidate < end) end = candidate;
+  }
+
+  ConkerPlayedTrack played;
+  TrackReader reader(sequence, start, end);
+  // WHERE THE CURSOR HAS STOOD, and the FIRST time it stood there: position -> the clock and the output
+  // length at that first visit. A loop end's target is one of these, and the section is the traversal that
+  // BEGINS at the first visit - not the last one. That matters whenever the section contains a COUNTED loop
+  // (GoldenEye's "Silo"): the counted loop jumps back over the section's own start, so the target is visited
+  // again mid-pass, and the LAST visit would name a partial traversal as the section. The player replays the
+  // whole traversal (its counted loop's count was reset by the final fall-through), so the first visit's
+  // clock and length are the section's own - the same law `ge_expand.py` (the round's reference) applies.
+  std::unordered_map<std::uint32_t, std::pair<std::int32_t, std::size_t>> visits;
+  // The passes a COUNTED loop still owes (`cseq.c` keeps `curLpCt` in the stream itself; the walk keeps it
+  // here so the bytes are never written).
+  std::unordered_map<std::uint32_t, int> remaining;
+  std::int32_t tick = 0;
+  int lastStatus = 0;
+  for (;;) {
+    const std::uint32_t cursor = static_cast<std::uint32_t>(reader.pos());
+    if (visits.find(cursor) == visits.end()) visits[cursor] = {tick, played.events.size()};
+    std::uint32_t delta = 0;
+    if (!reader.varLen(&delta)) {
+      return fail<ConkerPlayedTrack>(reader.code(),
+                                     "track " + std::to_string(trackIndex) + ": " + reader.error(), reader.pos());
+    }
+    tick += static_cast<std::int32_t>(delta);
+    if (played.events.size() + 1 > static_cast<std::size_t>(maxEvents)) {
+      return fail<ConkerPlayedTrack>(Code::EventLimit,
+                                     "track " + std::to_string(trackIndex) + " exceeds " +
+                                         std::to_string(maxEvents) + " played events (a byte-stream loop)",
+                                     reader.pos());
+    }
+    ConkerEvent event;
+    event.tick = tick;
+    event.byteOffset = static_cast<std::uint32_t>(reader.pos());
+    int status = 0;
+    if (!reader.get(&status)) {
+      return fail<ConkerPlayedTrack>(reader.code(),
+                                     "track " + std::to_string(trackIndex) + ": " + reader.error(), reader.pos());
+    }
+    if (status == 0xFF) {
+      int type = 0;
+      if (!reader.get(&type)) {
+        return fail<ConkerPlayedTrack>(reader.code(),
+                                       "track " + std::to_string(trackIndex) + ": " + reader.error(), reader.pos());
+      }
+      switch (type) {
+        case kMetaTempo: {
+          std::uint8_t raw[3] = {0, 0, 0};
+          for (int b = 0; b < 3; ++b) {
+            int byte = 0;
+            if (!reader.get(&byte)) {
+              return fail<ConkerPlayedTrack>(reader.code(),
+                                             "track " + std::to_string(trackIndex) + ": " + reader.error(),
+                                             reader.pos());
+            }
+            raw[b] = static_cast<std::uint8_t>(byte);
+          }
+          event.kind = ConkerEventKind::Tempo;
+          event.tempoMicrosPerQuarter = (static_cast<std::int32_t>(raw[0]) << 16) |
+                                        (static_cast<std::int32_t>(raw[1]) << 8) |
+                                        static_cast<std::int32_t>(raw[2]);
+          lastStatus = 0;
+          played.events.push_back(event);
+          break;
+        }
+        case kMetaEndOfTrack:
+          played.reachedEnd = true;
+          played.endTick = tick;
+          played.backReferences = reader.backReferences();
+          return Result<ConkerPlayedTrack>{std::move(played), Error{}};
+        case kMetaLoopStart: {
+          int hi = 0;
+          int lo = 0;
+          if (!reader.get(&hi) || !reader.get(&lo)) {
+            return fail<ConkerPlayedTrack>(reader.code(),
+                                           "track " + std::to_string(trackIndex) + ": " + reader.error(),
+                                           reader.pos());
+          }
+          // The marker is documentation for the tools (`status = __getTrackByte(); /* ignore them */`): the
+          // engine records nothing, and the loop END's own distance does the jumping.
+          lastStatus = 0;
+          break;
+        }
+        case kMetaLoopEnd: {
+          std::uint8_t raw[6] = {0, 0, 0, 0, 0, 0};
+          if (!reader.physical(raw, 6)) {
+            return fail<ConkerPlayedTrack>(reader.code(),
+                                           "track " + std::to_string(trackIndex) + ": " + reader.error(),
+                                           reader.pos());
+          }
+          event.kind = ConkerEventKind::LoopEnd;
+          event.loopCount = raw[0];
+          event.loopCurrent = raw[1];
+          event.loopBackDistance = (static_cast<std::uint32_t>(raw[2]) << 24) |
+                                   (static_cast<std::uint32_t>(raw[3]) << 16) |
+                                   (static_cast<std::uint32_t>(raw[4]) << 8) |
+                                   static_cast<std::uint32_t>(raw[5]);
+          const std::uint32_t here = static_cast<std::uint32_t>(reader.pos() - 6u);
+          const int current = event.loopCurrent;
+          if (current == 0) {
+            // Done looping: reset the count in the stream and continue past the event.
+            remaining[here] = event.loopCount;
+            lastStatus = 0;
+            break;
+          }
+          const std::size_t target = reader.pos() - event.loopBackDistance;
+          if (event.loopBackDistance == 0 || target >= reader.pos() || target < start) {
+            return fail<ConkerPlayedTrack>(Code::CorruptHeader,
+                                           "track " + std::to_string(trackIndex) + ": a loop end jumps to " +
+                                               hex(static_cast<std::uint64_t>(target)) + ", outside the track",
+                                           reader.pos());
+          }
+          if (current == 0xFF) {
+            // FOREVER. This is where the track stops being linear: record the section it replays.
+            const auto found = visits.find(static_cast<std::uint32_t>(target));
+            if (found == visits.end()) {
+              return fail<ConkerPlayedTrack>(Code::CorruptHeader,
+                                             "track " + std::to_string(trackIndex) +
+                                                 ": a loop end jumps to a position the cursor never stood on",
+                                             reader.pos());
+            }
+            played.loops = true;
+            played.loop.startTick = found->second.first;
+            played.loop.endTick = tick;
+            // THE PATTERN IS THE SECTION ITSELF: copy it OUT of `events` before truncating them to the intro
+            // (copy first, then shrink - the shrink invalidates the iterators the copy would need).
+            played.loop.pattern.assign(played.events.begin() + static_cast<std::ptrdiff_t>(found->second.second),
+                                       played.events.end());
+            played.events.resize(found->second.second);
+            for (ConkerEvent& patternEvent : played.loop.pattern) {
+              patternEvent.tick -= played.loop.startTick;
+            }
+            played.backReferences = reader.backReferences();
+            return Result<ConkerPlayedTrack>{std::move(played), Error{}};
+          }
+          // A COUNTED loop: one pass fewer is owed, then the jump. When the last pass ends the count resets.
+          int owed = remaining.count(here) != 0 ? remaining[here] : current;
+          --owed;
+          remaining[here] = owed == 0 ? event.loopCount : owed;
+          lastStatus = 0;
+          if (owed == 0) break;
+          ++played.finitePasses;
+          reader.jumpTo(target);
+          break;
+        }
+        default:
+          return fail<ConkerPlayedTrack>(
+              Code::CorruptHeader,
+              "track " + std::to_string(trackIndex) + ": undefined meta type " +
+                  hex(static_cast<std::uint32_t>(type)) + " at " + hex(static_cast<std::uint64_t>(reader.pos())),
+              reader.pos());
+      }
+      continue;
+    }
+    int byte1 = 0;
+    if ((status & 0x80) != 0) {
+      lastStatus = status & 0xF0;
+      event.status = lastStatus;
+      if (!reader.get(&byte1)) {
+        return fail<ConkerPlayedTrack>(reader.code(),
+                                       "track " + std::to_string(trackIndex) + ": " + reader.error(), reader.pos());
+      }
+    } else {
+      if (lastStatus == 0) {
+        return fail<ConkerPlayedTrack>(
+            Code::UnknownOpcode,
+            "track " + std::to_string(trackIndex) + ": running status with no preceding status byte at " +
+                hex(static_cast<std::uint64_t>(reader.pos())),
+            reader.pos());
+      }
+      event.status = lastStatus;
+      byte1 = status;
+    }
+    const int nibble = event.status & 0xF0;
+    if (nibble < 0x80 || nibble > 0xE0) {
+      return fail<ConkerPlayedTrack>(
+          Code::UnknownOpcode,
+          "track " + std::to_string(trackIndex) + ": status byte " +
+              hex(static_cast<std::uint64_t>(event.status)) + " is not a MIDI channel status at " +
+              hex(static_cast<std::uint64_t>(reader.pos())),
+          reader.pos());
+    }
+    event.data1 = byte1;
+    if (nibble != 0xC0 && nibble != 0xD0) {
+      int byte2 = 0;
+      if (!reader.get(&byte2)) {
+        return fail<ConkerPlayedTrack>(reader.code(),
+                                       "track " + std::to_string(trackIndex) + ": " + reader.error(), reader.pos());
+      }
+      event.data2 = byte2;
+    }
+    switch (nibble) {
+      case 0x90: {
+        std::uint32_t duration = 0;
+        if (!reader.varLen(&duration)) {
+          return fail<ConkerPlayedTrack>(reader.code(),
+                                         "track " + std::to_string(trackIndex) + ": " + reader.error(),
+                                         reader.pos());
+        }
+        event.kind = ConkerEventKind::NoteOn;
+        event.durationTicks = static_cast<std::int32_t>(duration);
+        break;
+      }
+      case 0x80: event.kind = ConkerEventKind::NoteOff; break;
+      case 0xA0: event.kind = ConkerEventKind::PolyPressure; break;
+      case 0xB0: event.kind = ConkerEventKind::ControlChange; break;
+      case 0xC0: event.kind = ConkerEventKind::ProgramChange; break;
+      case 0xD0: event.kind = ConkerEventKind::ChannelPressure; break;
+      case 0xE0: event.kind = ConkerEventKind::PitchBend; break;
+      default: break;
+    }
+    played.events.push_back(event);
+    if (reader.pos() >= end && !reader.insideWindow()) {
+      return fail<ConkerPlayedTrack>(
+          Code::TrackOutOfRange,
+          "track " + std::to_string(trackIndex) + " ended without an end-of-track event at " +
+              hex(static_cast<std::uint64_t>(reader.pos())),
+          reader.pos());
+    }
+  }
+}
+
+// =================================================================================================
+// The song the engine plays: the track-local loops expanded
+// =================================================================================================
+
+namespace {
+
+// A period divides the song loop when a cycle boundary falls on the horizon - within two ticks, because
+// tracks disagree by a tick about where the same bar ends (measured: 104447 against 104448 in "Control").
+constexpr std::int32_t kLoopAlignmentTicks = 2;
+
+[[nodiscard]] bool loopAligned(const ConkerPatternLoop& loop, std::int32_t start, std::int32_t horizon) {
+  const std::int32_t period = loop.period();
+  if (period <= 0) return false;
+  const std::int32_t remainder = (horizon - start) % period;
+  return remainder <= kLoopAlignmentTicks || period - remainder <= kLoopAlignmentTicks;
+}
+
+}  // namespace
+
+Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence, ConkerLoopFacts* factsOut) {
+  ConkerLoopFacts facts;
+  const auto finish = [&facts, factsOut]() {
+    if (factsOut != nullptr) *factsOut = facts;
+  };
+  if (sequence.size() < kConkerSequenceHeaderBytes) {
+    return fail<ConkerSequence>(Code::TooSmall,
+                                "the sequence is shorter than its 68-byte header (" +
+                                    std::to_string(sequence.size()) + " bytes)");
+  }
+  std::array<std::uint32_t, kConkerMaxTracks> offsets{};
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    if (!readU32(sequence, 4ull * static_cast<std::uint64_t>(i), &offsets[static_cast<std::size_t>(i)])) {
+      return fail<ConkerSequence>(Code::TooSmall, "the track offset table is truncated");
+    }
+  }
+  std::uint32_t division = 0;
+  if (!readU32(sequence, 64, &division) || division == 0) {
+    return fail<ConkerSequence>(Code::CorruptHeader, "the sequence declares a zero tick division");
+  }
+
+  // ---- 1. every track's first pass ---------------------------------------------------------------------
+  std::array<ConkerPlayedTrack, kConkerMaxTracks> played{};
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    if (offsets[static_cast<std::size_t>(i)] == 0) continue;
+    auto walk = playConkerTrack(sequence, i);
+    if (!walk.ok()) {
+      finish();
+      Result<ConkerSequence> refused;
+      refused.error = walk.error;
+      return refused;
+    }
+    played[static_cast<std::size_t>(i)] = std::move(walk.value);
+  }
+
+  // ---- 2. the horizon and the loop start ----------------------------------------------------------------
+  std::int32_t horizon = -1;
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    const ConkerPlayedTrack& track = played[static_cast<std::size_t>(i)];
+    if (offsets[static_cast<std::size_t>(i)] != 0 && track.loops) {
+      horizon = std::max(horizon, track.loop.endTick);
+    }
+  }
+  facts.hasSongLoop = horizon >= 0;
+  std::int32_t loopStart = 0;
+  if (facts.hasSongLoop) {
+    // The candidates are the outermost tracks' section starts; the one that aligns the most periods wins,
+    // and the earliest wins a tie (the shorter the intro, the more of the song is its loop).
+    std::vector<std::int32_t> candidates;
+    for (int i = 0; i < kConkerMaxTracks; ++i) {
+      const ConkerPlayedTrack& track = played[static_cast<std::size_t>(i)];
+      if (track.loops && track.loop.endTick == horizon && track.loop.period() > 0 &&
+          std::find(candidates.begin(), candidates.end(), track.loop.startTick) == candidates.end()) {
+        candidates.push_back(track.loop.startTick);
+      }
+    }
+    std::sort(candidates.begin(), candidates.end());
+    int best = -1;
+    for (const std::int32_t candidate : candidates) {
+      int score = 0;
+      for (int i = 0; i < kConkerMaxTracks; ++i) {
+        const ConkerPlayedTrack& track = played[static_cast<std::size_t>(i)];
+        if (track.loops && loopAligned(track.loop, candidate, horizon)) ++score;
+      }
+      if (score > best) {
+        best = score;
+        loopStart = candidate;
+      }
+    }
+  }
+  facts.loopStartTick = facts.hasSongLoop ? loopStart : -1;
+  facts.loopEndTick = horizon;
+  const std::int32_t introEnd = facts.hasSongLoop ? loopStart : std::numeric_limits<std::int32_t>::max();
+
+  // ---- 3. the timeline ----------------------------------------------------------------------------------
+  ConkerSequence expanded;
+  expanded.division = static_cast<std::int32_t>(division);
+  expanded.tracks.resize(kConkerMaxTracks);
+  int degenerateLoops = 0;
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    if (offsets[static_cast<std::size_t>(i)] == 0) continue;
+    const ConkerPlayedTrack& first = played[static_cast<std::size_t>(i)];
+    ConkerTrack& track = expanded.tracks[static_cast<std::size_t>(i)];
+    track.index = i;
+    track.startOffset = offsets[static_cast<std::size_t>(i)];
+    track.backReferences = first.backReferences;
+    ++expanded.activeTracks;
+    facts.finitePasses += first.finitePasses;
+    std::int32_t endTick = 0;
+    const auto push = [&track, &endTick](ConkerEvent event) {
+      if (track.events.empty()) track.startTick = event.tick;
+      endTick = std::max(endTick, event.tick);
+      track.events.push_back(event);
+    };
+    // THE FIRST PASS is every event the engine plays before the song loop starts: the walk's events (up to
+    // the section's own start, `s`) and the section's FIRST play (`s..e`, kept as `loop.pattern` with
+    // section-relative ticks). A linear decode reads both in place, so both are the count `linearNotes` means.
+    // Everything at/after the song loop start (`S`) plays once in the engine and is replaced by the steady
+    // state, so it is COUNTED in the facts and never pushed.
+    const auto pushFirstPass = [&](const ConkerEvent& event, std::int32_t tick) {
+      if (event.kind == ConkerEventKind::NoteOn) ++facts.linearNotes;
+      if (tick < introEnd) {
+        ConkerEvent copy = event;
+        copy.tick = tick;
+        push(copy);
+      } else if (first.loops) {
+        // A LOOPING TRACK's first-pass event inside [S,H): the steady state's cycle reproduces that tick.
+        // (A one-shot track's tail is NOT this: it is counted by the else branch below, which owns the whole
+        // class and would otherwise count the same events twice.)
+        ++facts.onceOnlyEvents;
+        if (event.kind == ConkerEventKind::NoteOn) ++facts.onceOnlyNotes;
+      }
+    };
+    for (const ConkerEvent& event : first.events) pushFirstPass(event, event.tick);
+    if (first.loops) {
+      for (const ConkerEvent& patternEvent : first.loop.pattern) {
+        pushFirstPass(patternEvent, first.loop.startTick + patternEvent.tick);
+      }
+    }
+    if (first.loops) {
+      ++facts.patternTracks;
+      const ConkerPatternLoop& loop = first.loop;
+      const std::int32_t period = loop.period();
+      if (period <= 0) {
+        ++degenerateLoops;
+      } else {
+        if (!loopAligned(loop, loopStart, horizon)) ++facts.misalignedTracks;
+        // THE CYCLES are anchored at the engine's own section start, from the first cycle boundary AT/after
+        // the song loop start to the one before the horizon: the model's loop begins on a cycle boundary, so
+        // a cycle that straddles `S` belongs to the first pass (its events < S are pushed above, its events
+        // >= S are the ones the steady state would have to start mid-cycle - the reference implementation's
+        // own law, `ge_expand.py`'s `k0`). `k0` is ceil((S - s) / period) for either sign of S - s.
+        std::int32_t k = loopStart >= loop.startTick
+                             ? (loopStart - loop.startTick) / period
+                             : -((loop.startTick - loopStart + period - 1) / period);
+        std::int32_t cycles = 0;
+        for (;; ++k) {
+          const std::int64_t base = static_cast<std::int64_t>(loop.startTick) +
+                                    static_cast<std::int64_t>(k) * static_cast<std::int64_t>(period);
+          if (base >= horizon) break;
+          for (const ConkerEvent& patternEvent : loop.pattern) {
+            const std::int64_t at = base + static_cast<std::int64_t>(patternEvent.tick);
+            if (at < loopStart || at >= horizon) continue;
+            ConkerEvent event = patternEvent;
+            event.tick = static_cast<std::int32_t>(at);
+            push(event);
+          }
+          ++cycles;
+        }
+        facts.patternCycles += cycles;
+      }
+      track.endTick = horizon;
+      track.reachedEnd = true;
+      // THE SONG LOOP is stated on every track that keeps playing through it, IN TICK ORDER: the mapper reads
+      // the first LoopStart/LoopEnd pair as the song loop, and a model track whose events are out of tick
+      // order would put the marker at the wrong place in the stream. The intro events are all < S, so the
+      // start marker goes before the first event at/after S; the end marker goes last (H is the horizon).
+      ConkerEvent start;
+      start.kind = ConkerEventKind::LoopStart;
+      start.tick = loopStart;
+      const auto at = std::find_if(track.events.begin(), track.events.end(), [loopStart](const ConkerEvent& event) {
+        return event.tick >= loopStart;
+      });
+      track.events.insert(at, start);
+      ConkerEvent end;
+      end.kind = ConkerEventKind::LoopEnd;
+      end.tick = horizon;
+      push(end);
+      ++expanded.loopStarts;
+      ++expanded.loopEnds;
+    } else {
+      // A track that ends stays silent for the rest of the loop; its tail past the loop start is COUNTED, never
+      // silently dropped: the engine plays it once and the steady state replaces it.
+      int droppedNotes = 0;
+      int droppedEvents = 0;
+      for (const ConkerEvent& event : first.events) {
+        if (event.tick < introEnd) continue;
+        ++droppedEvents;
+        if (event.kind == ConkerEventKind::NoteOn) ++droppedNotes;
+      }
+      if (droppedEvents > 0) {
+        ++facts.oneShotTailTracks;
+        facts.oneShotTailNotes += droppedNotes;
+      }
+      track.endTick = std::max(endTick, std::min(first.endTick, introEnd));
+      track.reachedEnd = first.reachedEnd;
+    }
+    const auto noteCount = static_cast<int>(std::count_if(track.events.begin(), track.events.end(),
+                                                          [](const ConkerEvent& event) {
+                                                            return event.kind == ConkerEventKind::NoteOn;
+                                                          }));
+    expanded.notes += noteCount;
+    facts.playedNotes += noteCount;
+    expanded.tempos += static_cast<int>(std::count_if(track.events.begin(), track.events.end(),
+                                                      [](const ConkerEvent& event) {
+                                                        return event.kind == ConkerEventKind::Tempo;
+                                                      }));
+    expanded.lengthTicks = std::max(expanded.lengthTicks, track.endTick);
+  }
+  if (expanded.activeTracks == 0) {
+    finish();
+    return fail<ConkerSequence>(Code::NoSequence, "every track offset is zero: the sequence is empty");
+  }
+  if (facts.finitePasses > 0) {
+    facts.diagnostics.push_back("loops: " + std::to_string(facts.finitePasses) +
+                                " counted-loop pass(es) expanded (the linear stream lacks them)");
+  }
+  if (facts.hasSongLoop) {
+    std::string line = "loops: " + std::to_string(facts.patternTracks) + " track(s) loop forever; song loop " +
+                       std::to_string(loopStart) + ".." + std::to_string(horizon) + " with " +
+                       std::to_string(facts.patternCycles) + " pattern cycle(s) unrolled";
+    if (facts.misalignedTracks > 0) {
+      line += "; " + std::to_string(facts.misalignedTracks) +
+              " pattern period(s) do not divide it, so those tracks restart at the loop point";
+    }
+    if (degenerateLoops > 0) line += "; " + std::to_string(degenerateLoops) + " zero-length loop(s) ignored";
+    facts.diagnostics.push_back(std::move(line));
+  } else {
+    facts.diagnostics.push_back("loops: no track loops; the song plays once");
+  }
+  if (facts.onceOnlyEvents > 0) {
+    facts.diagnostics.push_back("loops: " + std::to_string(facts.onceOnlyEvents) + " event(s) (" +
+                                std::to_string(facts.onceOnlyNotes) +
+                                " note(s)) play once inside the song loop in the engine and are replaced by "
+                                "the loop's steady state");
+  }
+  if (facts.oneShotTailTracks > 0) {
+    facts.diagnostics.push_back("loops: " + std::to_string(facts.oneShotTailTracks) +
+                                " one-shot track(s) run past the song loop start; " +
+                                std::to_string(facts.oneShotTailNotes) +
+                                " note(s) of their tail play once in the engine and go silent at the loop");
+  }
+  finish();
+  return Result<ConkerSequence>{std::move(expanded), Error{}};
+}
+
+// =================================================================================================
 // The B1 sound bank
+// =================================================================================================
 // =================================================================================================
 
 namespace {
@@ -774,7 +1300,15 @@ constexpr std::size_t kMaxDiagnostics = 40;
 
 Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
                                    std::span<const std::uint8_t> external,
-                                   std::span<const std::uint8_t> samples) {
+                                   std::span<const std::uint8_t> samples,
+                                   ConkerBankPointers pointers) {
+  // THE POINTER LAW. `PlainOffsets` reads the SDK's own bank file: every pointer is file-relative, so the
+  // one control blob is the external blob too and every record base is zero.
+  const bool plain = pointers == ConkerBankPointers::PlainOffsets;
+  if (plain && external.data() != control.data()) {
+    return fail<ConkerBank>(Code::UnsupportedValue,
+                            "a plain-offset bank file is one blob: pass the same control span as the external one");
+  }
   if (control.size() < 8) {
     return fail<ConkerBank>(Code::TooSmall, "the bank control blob is shorter than its header");
   }
@@ -835,7 +1369,16 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
       }
       ConkerInstrument instrument;
       instrument.index = i;
-      if (i == 0) {
+      if (plain) {
+        // The SDK's file: a plain offset for EVERY instrument, 0 = a null instrument the engine mutes.
+        if (raw == 0) {
+          ++bank.nullInstruments;
+          bank.instruments.push_back(std::move(instrument));
+          continue;
+        }
+        instrument.inControl = true;
+        instrument.offset = raw;
+      } else if (i == 0) {
         // Instrument 0 lives in the CONTROL blob at a plain file offset.
         instrument.inControl = true;
         instrument.offset = raw;
@@ -898,9 +1441,11 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
         sound.soundInInstrument = s;
         // The inner pointer base: instrument 0's sounds are ENCODED into the external blob and their own
         // records are SOUND-relative; every other instrument's sounds and their records are
-        // INSTRUMENT-relative (`conker.h`, measured corpus).
+        // INSTRUMENT-relative (`conker.h`, measured corpus). A plain file has ONE base: the file's start.
         std::uint32_t ownBase = 0;
-        if (i == 0) {
+        if (plain) {
+          sound.soundOffset = static_cast<int>(soundRaw);
+        } else if (i == 0) {
           sound.tag = static_cast<int>(soundRaw & 0x1Fu);
           sound.soundOffset = static_cast<int>((soundRaw >> 5) & ~7u);
           ownBase = static_cast<std::uint32_t>(sound.soundOffset);

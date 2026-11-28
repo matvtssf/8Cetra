@@ -476,6 +476,10 @@ struct N64BankOptions {
   std::string songLabel;
   // The loop solver's copy bound (docs/167 §167.5.5: whole-body copies that put the loop on the PSX grid).
   int maxLoopCopies = 8;
+  // THE B1 BUILDER'S FAMILY NAME, for its report lines and its row labels. The record graph it transcodes is
+  // the AL family's: Conker's build and the SDK's own bank file (GoldenEye 007) are two encodings of it, so
+  // the builder is one code path and this says whose bank it was. Empty keeps "conker".
+  std::string bankModelName;
 };
 
 // ===================================================================================================

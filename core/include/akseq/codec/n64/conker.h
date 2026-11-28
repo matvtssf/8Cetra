@@ -244,6 +244,85 @@ struct ConkerSequence {
                                                         int maxEventsPerTrack = 100000);
 
 // =================================================================================================
+// The player's own walk of ONE track: the loops followed
+// =================================================================================================
+//
+// `decodeConkerSequence` reads each track LINEARLY, which is what a census wants but not what the engine
+// plays. A loop end (`meta 0x2D`) is TRACK-LOCAL: `current == 0` falls through, `0xFF` jumps that track's
+// cursor back FOREVER, and any other value decrements and jumps, so the section plays `count` times. A song
+// whose drum track repeats a two-bar pattern while the lead plays through (GoldenEye 007's whole corpus,
+// `goldeneye.h`) therefore decodes to a timeline nothing like what sounds. This is the compact-sequence
+// machine's own law (`cseq.c`'s `__alCSeqGetTrackEvent`, the same code Conker's `n_csq.c` derives from):
+// the walk follows every jump and stamps each event with the tick it PLAYS at.
+
+// The section a track repeats forever, as the walk first met it.
+struct ConkerPatternLoop {
+  std::int32_t startTick = 0;  // the track's clock when the cursor stands at the jump target
+  std::int32_t endTick = 0;    // the clock at the loop end (one period later on every later pass)
+  // The section's events on their LAST first-pass play, ticks RELATIVE to `startTick` (0 <= tick <=
+  // period). Inner finite loops are already expanded in it.
+  std::vector<ConkerEvent> pattern;
+  [[nodiscard]] std::int32_t period() const noexcept { return endTick - startTick; }
+};
+
+struct ConkerPlayedTrack {
+  std::vector<ConkerEvent> events;  // played ticks, up to the stop; loop metas are consumed, not listed
+  bool reachedEnd = false;          // an end-of-track stopped the walk
+  std::int32_t endTick = 0;         // the end-of-track's played tick (`reachedEnd`)
+  bool loops = false;               // an infinite loop stopped the walk
+  ConkerPatternLoop loop;           // valid when `loops`
+  int finitePasses = 0;             // jumps made by counted loops (each one is a pass the linear decode lacks)
+  int backReferences = 0;
+};
+
+// Walk track `trackIndex` (0..15) the way the player does. The walk stops at the track's end-of-track or at
+// the FIRST infinite loop end - the point from which the track repeats `loop` forever - so the result is the
+// track's first pass and nothing speculative. Refusals are the decoder's own, by name.
+[[nodiscard]] Result<ConkerPlayedTrack> playConkerTrack(std::span<const std::uint8_t> sequence, int trackIndex,
+                                                        int maxEvents = 2000000);
+
+// =================================================================================================
+// The song the engine PLAYS: the track-local loops expanded to one linear timeline
+// =================================================================================================
+//
+// THE MODEL HAS ONE SONG LOOP; the compact sequence has one PER TRACK. This is the honest translation, and it
+// is a STEADY-STATE one (measured on GoldenEye 007's 63 songs: 693 tracks loop forever, 54 of them on a period
+// that does not divide the song loop - a drum pattern against a longer lead):
+//   * the HORIZON `H` is the latest point any track loops back from (the outermost loop), and the LOOP START
+//     `S` is an outermost track's own section start - the candidate that aligns the most periods;
+//   * the INTRO `[0, S)` is every track's first pass, counted loops expanded;
+//   * the LOOP `[S, H)` is the steady state: each looping track repeats its section anchored where the
+//     engine anchors it, a track that ended is silent, and a pattern whose period divides `H - S` is exactly
+//     what the engine keeps playing there;
+//   * what the engine plays ONCE inside `[S, H)` - a track's own intro before its pattern starts, a one-shot
+//     track's tail - cannot live in a loop that repeats forever: the steady state replaces it, and every such
+//     event is COUNTED in the facts, never silently kept or dropped.
+// The result is a `ConkerSequence` whose tracks carry the played ticks and, on every looping track, exactly
+// one `LoopStart`/`LoopEnd` pair at `S`/`H` - the shape the Conker mapper reads as the song loop.
+
+struct ConkerLoopFacts {
+  bool hasSongLoop = false;
+  std::int32_t loopStartTick = -1;  // S, source ticks
+  std::int32_t loopEndTick = -1;    // H
+  int patternTracks = 0;        // tracks that repeat a section forever
+  int finitePasses = 0;         // counted-loop passes the linear decode does not have
+  int patternCycles = 0;        // pattern cycles unrolled into `[S, H)`
+  int misalignedTracks = 0;     // patterns whose period does not divide the song loop (a seam at `H`)
+  int onceOnlyEvents = 0;       // first-pass events inside `[S, H)` the steady state replaces
+  int onceOnlyNotes = 0;        //   ... of which note-ons
+  int oneShotTailTracks = 0;    // one-shot tracks whose first pass runs past `S` (they go silent at the loop)
+  int oneShotTailNotes = 0;     //   ... note-ons lost with their tails
+  int linearNotes = 0;          // the first passes' note-ons (what a linear decode counts)
+  int playedNotes = 0;          // the expanded timeline's note-ons
+  std::vector<std::string> diagnostics;
+};
+
+// `expandConkerLoops`: walk every track (`playConkerTrack`), then build the timeline above. The refusal is the
+// walk's own, by name.
+[[nodiscard]] Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence,
+                                                       ConkerLoopFacts* facts = nullptr);
+
+// =================================================================================================
 // The B1 sound bank
 // =================================================================================================
 
@@ -341,15 +420,25 @@ struct ConkerBank {
   std::vector<std::string> diagnostics;
 };
 
+// HOW THE BANK FILE'S POINTERS ARE WRITTEN. The record layouts above are the AL family's, but Conker's
+// build RE-ENCODES its pointers (the three bases listed above). A game that ships the SDK's own bank file
+// untouched (GoldenEye 007's `instruments.ctl`, `goldeneye.h`) has every pointer be a PLAIN offset from the
+// file's start, so the same record graph is read through this switch rather than a second parser.
+enum class ConkerBankPointers : std::uint8_t {
+  RareEncoded = 0,  // Conker's own three bases (`control` and `external` are different blobs)
+  PlainOffsets = 1, // every pointer is file-relative; pass the ONE control blob as both `control` and `external`
+};
+
 // Parse the three bank blobs: `control` (the inflated RZIP entry 0, a `B1` ALBankFile), `external`
-// (bank 0x17 entry 1) and `samples` (entry 2, the VADPCM store). The sample bytes are NOT copied into
-// the bank: a wave names its span, and the caller keeps the sample blob (the set image carries it).
+// (bank 0x17 entry 1) and `samples` (entry 2, the VADPCM store). The sample bytes are NOT copied into the
+// bank: a wave names its span, and the caller keeps the sample blob (the set image carries it).
 // Refusals: TooSmall, BadSignature (not 'B1'), CorruptHeader (an instrument/sound/record pointer
 // outside its blob, a negative count). A malformed SOUND is not a refusal: it is counted, named in
 // `diagnostics`, and left out of `sounds` (one bad record must not make a 2,786-sound bank unreadable).
 [[nodiscard]] Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
                                                  std::span<const std::uint8_t> external,
-                                                 std::span<const std::uint8_t> samples);
+                                                 std::span<const std::uint8_t> samples,
+                                                 ConkerBankPointers pointers = ConkerBankPointers::RareEncoded);
 
 // The bank's own key/velocity search, as the player performs it (`__n_lookupSoundQuick`): the sound
 // whose keymap covers BOTH the key and the velocity, or -1. A linear scan so a bank whose sounds are

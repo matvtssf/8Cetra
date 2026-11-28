@@ -126,6 +126,10 @@ struct ImportedSong {
   // tab's Conker page shows (`conkerFxReport` renders the same data as text). Null for every other family,
   // whose effect state rides INSIDE the model as AKAO events.
   std::shared_ptr<const codec::n64::ConkerFxUsage> conkerFx;
+  // THE COMPACT SEQUENCE'S LOOPS (GoldenEye 007, 2026-11-28): the song loop the expansion found and what it
+  // unrolled or replaced to get there (`ConkerLoopFacts`, conker.h). Default-constructed for every family that
+  // does not run the expansion, whose report then says so by its zeros.
+  codec::n64::ConkerLoopFacts compactLoops;
   // THE GAMECUBE DSP RENDERER'S OWN MATERIAL (2026-11-14): the import's GC ADPCM4 frames decoded to PCM, one
   // entry per hub sample identity. The GC engine sounds these directly (no PSX bake), exactly as the N64 renderer
   // sounds its VADPCM-decoded PCM above. nullptr for every other family and for a GC import whose decode failed
