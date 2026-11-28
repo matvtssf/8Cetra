@@ -20,6 +20,7 @@
 #include "hex_view.h"  // `HexPane`: the hex viewer that shares the MML tab (docs/89)
 #include "n64_preview.h"  // the N64 loader-built set image + driver import (docs/165-170)
 #include "target_library.h"  // one target sound library per registered output driver (the 2026-11-12 rule)
+#include "akseq/codec/n64/conker_import.h"  // Conker's per-track effect usage + the game's aux-bus parameters
 #include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
 #include "akseq/codec/gc/gc_set.h"  // the GameCube set catalogue + open-route state (docs/194)
 #include "akseq/play/gc_engine.h"  // the GC DSP preview engine (docs/195)
@@ -1876,6 +1877,11 @@ class MainWindow : public QMainWindow {
   // document cannot inherit it. Null for every non-N64 document and for a degraded set whose bank did not
   // build (the report names that state; a fabricated list would not).
   std::shared_ptr<const akseq::config::InstrumentModel> n64InstrumentModel_;
+  // CONKER'S OWN EFFECT USAGE (2026-11-28): the per-track volume/pan/reverb-send/surround/filter state and the
+  // game's own aux-bus parameters. The Song Info pane's N64 rows show them instead of the EAL preset text, so
+  // the filter's cutoff and resonance are visible for a Conker song. Null for every other family.
+  std::shared_ptr<const akseq::codec::n64::ConkerFxUsage> conkerFx_;
+  std::optional<akseq::codec::n64::ConkerFxParameters> conkerFxParams_;
   // THE SOUND LIBRARY the MIDI import patch-matches against, when one was imported (docs/153 §153.7). It
   // holds the parsed file (PCM kept) plus the editable catalog; empty until `Import SoundFont` succeeds.
   std::shared_ptr<const akseq::sf2::Sf2ImportResult> sf2Library_;

@@ -978,6 +978,31 @@ void runRealRomSection(const std::filesystem::path& romPath) {
   checkEq(unresolvedNotes, 1, "import: one note matched no bank sound (the engine's own silence)");
   checkEq(velocityZeroNotes, 0, "import: no note-on carries velocity 0");
 
+  // ---- [6b] THE EFFECTS TEXT the Song Info / Effects surface shows (cutoff and resonance included) --------
+  {
+    n64::ConkerImportOptions options;
+    options.buildBank = false;
+    const n64::ConkerSequenceEntry& entry = (*sequences)[61];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    check(sequence.ok(), "fx text: sequence 61 decodes");
+    if (sequence.ok()) {
+      auto model = n64::importConkerSequence(*sequence, *bank, samplesBlob, options);
+      check(model.ok(), "fx text: sequence 61 imports");
+      if (model.ok()) {
+        auto reverb = n64::locateConkerFxParameters(rom);
+        const std::string text = n64::conkerFxReport(model->fx, reverb.ok() ? &*reverb : nullptr);
+        std::printf("  --- effects text (song 61) ---\n%s", text.c_str());
+        check(text.find("cutoff") != std::string::npos, "fx text: names the filter cutoff");
+        check(text.find("resonance") != std::string::npos ||
+                  text.find("CC33") != std::string::npos,
+              "fx text: names the filter resonance (CC33)");
+        check(text.find("reverb bus 0") != std::string::npos, "fx text: names the game's own aux bus 0");
+        check(text.find("reverb bus 1") != std::string::npos, "fx text: names the game's own aux bus 1");
+        check(text.find("section 7") != std::string::npos, "fx text: names the chorus section");
+      }
+    }
+  }
+
   // ---- [5b] THE VOICE SPLIT: overlapping notes must SOUND TOGETHER (the user's Rock Solid report) -----
   //
   // "some notes seem to be going quiet when they shouldn't, or notes that should overlap are not (some notes

@@ -993,6 +993,43 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- [C] CONKER (2026-11-28): the card names the game's OWN aux unit and the per-voice FILTER ----------
+  // The user's report: "Can you ensure the effect tabs for cutoff and resonance don't get missed?" Conker's
+  // music drives a per-voice low-pass (CC33's value IS the resonance amount, CC34 the cutoff, CC35 the
+  // smoothing) that the EAL preset sentence never described. This section opens the real cartridge and reads
+  // the RENDERED card back: the reverb rows must name the game's own two AL_FX_CUSTOM buses, and the mode row
+  // must carry the cutoff, the resonance and the smoothing. Before the fill that row said the SM64/Zelda64
+  // preset sentence, which names a unit this music does not use.
+  {
+    const std::filesystem::path conkerRom = [&]() {
+      const QByteArray root = qgetenv("AKSEQ_N64_DIR");
+      if (root.isEmpty()) return std::filesystem::path();
+      return std::filesystem::path(root.constData()) / "conkerN64" / "Conker's Bad Fur Day (USA).z64";
+    }();
+    if (!conkerRom.empty() && std::filesystem::exists(conkerRom, ec)) {
+      akseq::ui::MainWindow window;
+      window.setSuppressModals(true);
+      QString openError;
+      const bool opened = window.openN64FileForCheck(conkerRom, 1, &openError);
+      check(opened, "C: the Conker cartridge opens and imports its first musical song",
+            openError.toStdString());
+      if (opened) {
+        const QString info = window.songInfoForCheck();
+        std::printf("  C: %s\n", info.toStdString().c_str());
+        check(contains(info, "Conker AL aux buses"), "C: the card names the game's own two aux buses",
+              info.toStdString());
+        check(contains(info, "section(s)") && contains(info, "smp"),
+              "C: the delay row carries the located bus lengths", info.toStdString());
+        check(contains(info, "cutoff") && contains(info, "resonance"),
+              "C: the mode row carries the filter's CUTOFF and RESONANCE", info.toStdString());
+        check(contains(info, "smoothing"), "C: the mode row carries the filter's smoothing (CC35)",
+              info.toStdString());
+      }
+    } else {
+      std::printf("SKIP gate_song_info [C]: no Conker cartridge under AKSEQ_N64_DIR/conkerN64\n");
+    }
+  }
+
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_song_info: PASS (%d checks)\n", g_checks);

@@ -6415,7 +6415,65 @@ void MainWindow::refreshSongPanel() {
         hasCustom ? nullptr : akseq::play::n64ReverbPreset(system, presetIndex);
     const akseq::play::N64ReverbParameters p = playback_.effectiveN64ReverbParameters();
     const char* systemName = akseq::play::n64ReverbSystemName(p.system);
-    if (p.windowSamples > 0) {
+    // CONKER (2026-11-28): its reverb is NOT this build's preset unit - the game builds two AL_FX_CUSTOM aux
+    // buses from its own 66-int parameter block (located in the ROM), and its music additionally drives a
+    // PER-VOICE low-pass (CC33 amount = resonance, CC34 = cutoff, CC35 = smoothing) plus CC65 surround. The
+    // rows are filled from the import's measured usage and the located parameters, so the filter's cutoff and
+    // resonance are visible for a Conker song instead of the EAL preset text, which would name a unit this
+    // music does not use. The per-track breakdown goes in the tooltip.
+    if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
+      const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
+      facts.n64ReverbText = QStringLiteral("Conker AL aux buses (the game's own)");
+      facts.n64ReverbCitation = QStringLiteral("Conker's driver: n_alFxNew's 66-int parameter block, located "
+                                               "structurally in the ROM");
+      if (conkerFxParams_.has_value()) {
+        const auto& buses = *conkerFxParams_;
+        facts.n64ReverbDelayText =
+            QStringLiteral("bus 0: %1 smp / %2 section(s); bus 1: %3 smp / %4 section(s)")
+                .arg(buses.bus[0].lengthSamples)
+                .arg(buses.bus[0].sectionCount)
+                .arg(buses.bus[1].lengthSamples)
+                .arg(buses.bus[1].sectionCount);
+        const double bus0Seconds = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22050.0;
+        const double bus1Seconds = 1000.0 * static_cast<double>(buses.bus[1].lengthSamples) / 22050.0;
+        facts.n64ReverbBufferText = QStringLiteral("%1 ms + %2 ms at 22,050 Hz (ring = the delay line)")
+                                        .arg(QString::number(bus0Seconds, 'f', 1))
+                                        .arg(QString::number(bus1Seconds, 'f', 1));
+      } else {
+        facts.n64ReverbDelayText = QStringLiteral("-");
+        facts.n64ReverbBufferText = QStringLiteral("-");
+      }
+      facts.n64ReverbModeText =
+          QStringLiteral("per-voice low-pass: cutoff %1..%2 (%3 site(s)), resonance %4 site(s), smoothing %5; "
+                         "surround %6 site(s); send %7 site(s)")
+              .arg(fx.cutoffMin)
+              .arg(fx.cutoffMax)
+              .arg(fx.filterCutoffSites)
+              .arg(fx.filterEnableSites)
+              .arg(fx.filterSmoothingSites)
+              .arg(fx.surroundSites)
+              .arg(fx.reverbSites);
+      QStringList perTrack;
+      for (const auto& track : fx.tracks) {
+        if (track.filterSites == 0 && track.reverbSites == 0 && track.surroundSites == 0 &&
+            track.bendSites == 0 && track.volumeSites == 0 && track.panSites == 0) {
+          continue;
+        }
+        perTrack << QStringLiteral("track %1 (instrument %2): volume %3, pan %4, send %5, filter %6 at cutoff "
+                                   "%7, resonance %8, smoothing %9%10")
+                        .arg(track.track)
+                        .arg(track.instrument)
+                        .arg(track.volume)
+                        .arg(track.pan)
+                        .arg(track.reverbSend)
+                        .arg(track.filterEnabled ? QStringLiteral("on") : QStringLiteral("off"))
+                        .arg(track.filterCutoff)
+                        .arg(track.filterResonance)
+                        .arg(track.filterSmoothing)
+                        .arg(track.surround ? QStringLiteral(", surround") : QString());
+      }
+      if (!perTrack.isEmpty()) facts.n64ReverbCitation += QStringLiteral("\n") + perTrack.join(QChar('\n'));
+    } else if (p.windowSamples > 0) {
       facts.n64ReverbText =
           preset != nullptr
               ? QString::fromStdString(preset->name)
@@ -25213,6 +25271,18 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   n64InstrumentModel_ = builtBank ? std::make_shared<const akseq::config::InstrumentModel>(
                                         n64InstrumentModelFromBank(imported.bank))
                                   : nullptr;
+  // CONKER'S EFFECT DATA (2026-11-28): the import's per-track usage rides the `ImportedSong`, and the game's
+  // own aux-bus parameters are located in the ROM the session was opened from (one 256 KiB scan, cached here
+  // because the Song Info pane is rebuilt on every refresh).
+  conkerFx_ = imported.conkerFx;
+  conkerFxParams_.reset();
+  if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
+    std::vector<std::uint8_t> romBytes;
+    if (akseq::play::readFileBytes(n64SourcePath_, romBytes) && !romBytes.empty()) {
+      auto located = akseq::codec::n64::locateConkerFxParameters(romBytes);
+      if (located.ok()) conkerFxParams_ = std::move(*located);
+    }
+  }
   if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
   const std::string bankLabel = imported.bankLabel;
   std::vector<std::uint8_t> noImage;

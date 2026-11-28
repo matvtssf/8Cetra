@@ -97,6 +97,7 @@ struct ConkerFxTrack {
   int reverbSend = 0;
   bool surround = false;
   bool filterEnabled = false;
+  int filterResonance = 0;   // the CC33 amount: the engine derives the 2-pole Q from it (amount/10)
   int filterCutoff = 64;
   int filterSmoothing = 0;
   int instrument = 1;

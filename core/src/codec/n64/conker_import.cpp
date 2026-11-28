@@ -415,6 +415,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
             const ConkerInstrument& record = bank.instruments[static_cast<std::size_t>(instrument)];
             state.instrument = instrument;
             state.bendRange = record.bendRange;
+            fxTracks[static_cast<std::size_t>(source.index)].instrument = instrument;
             // The engine copies the instrument's volume/pan into the channel at the load.
             if (record.volume != state.channelVolume) {
               state.channelVolume = clampInt(record.volume, 0, 127);
@@ -479,6 +480,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               pushControl(0xEA, Category::Control, "ReverbDepth",
                           {depth & 0xFF, (depth >> 8) & 0xFF});
               ++out.stats.reverbSendEvents;
+              fx.reverbSend = send;
               ++fx.reverbSites;
               ++out.fx.reverbSites;
               out.fx.reverbDepthMin = std::min(out.fx.reverbDepthMin, send);
@@ -491,7 +493,11 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
               ++out.fx.surroundSites;
               break;
             case kCcFilterEnable:
-              fx.filterEnabled = clampInt(event.data2, 0, 127) != 0;
+              // CC33's VALUE IS THE RESONANCE AMOUNT (the engine derives the 2-pole Q from amount/10,
+              // `n_drvrNew.c`'s n_alFxInitlpfilter): 0 switches the filter off, anything else both enables it
+              // and sets its resonance.
+              fx.filterResonance = clampInt(event.data2, 0, 127);
+              fx.filterEnabled = fx.filterResonance != 0;
               ++out.fx.filterEnableSites;
               ++fx.filterSites;
               break;
@@ -1133,8 +1139,10 @@ std::string conkerFxReport(const ConkerFxUsage& usage, const ConkerFxParameters*
     }
     out << "  track " << track.track << " (instrument " << track.instrument << "): volume "
         << track.volume << ", pan " << track.pan << ", reverb send " << track.reverbSend << ", filter "
-        << (track.filterEnabled ? "on" : "off") << " at cutoff " << track.filterCutoff << ", smoothing "
-        << track.filterSmoothing << (track.surround ? ", surround" : "") << "\n";
+        << (track.filterEnabled ? "on" : "off") << " at cutoff " << track.filterCutoff;
+    if (track.filterEnabled) out << " (resonance " << track.filterResonance << ", smoothing " << track.filterSmoothing << ")";
+    if (track.surround) out << ", surround";
+    out << "\n";
   }
   return out.str();
 }
