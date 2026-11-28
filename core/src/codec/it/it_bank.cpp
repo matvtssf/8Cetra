@@ -163,6 +163,11 @@ struct EncodedRow {
   int encodedRateHz = static_cast<int>(kSpuRateDouble);
   int unityKey = 72;
   int fineTuneCents = 0;
+  // THE EXACT PCM FED TO THE ENCODER, kept for the software mixer (which should not hear PSX ADPCM's 4-bit
+  // quantisation on quiet samples). It is at the storage rate the encoder used; `sourceLoopStart` is in
+  // frames, 0 for a one-shot.
+  std::vector<std::int16_t> sourcePcm;
+  std::uint32_t sourceLoopStart = 0;
 };
 
 // `pcm` is the playable source-domain PCM (for a looped sample it is already truncated at the loop end, and
@@ -281,6 +286,8 @@ EncodedRow encodePcm(const std::vector<std::int16_t>& pcm, std::size_t loopBegin
   out.ok = true;
   out.blocks = encoded.blocks;
   out.loopBlock = loopBlock;
+  out.sourcePcm = encodedInput;
+  out.sourceLoopStart = looped ? static_cast<std::uint32_t>(loopBlock * kBlockSamples) : 0;
 
   // 6. The measured round trip (the input zero-padded exactly as the encoder pads its target).
   std::vector<std::int16_t> reference(encodedInput.begin(), encodedInput.end());
@@ -906,6 +913,11 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
     build.articulation = static_cast<int>(out.bank.articulations.size());
     build.program = build.articulation;
     out.bank.articulations.push_back(articulation);
+    play::AkaoBank::SourcePcm source;
+    source.pcm = build.row.sourcePcm;
+    source.loopStart = build.row.sourceLoopStart;
+    source.looped = build.effective.looped;
+    out.bank.sourcePcm.push_back(std::move(source));
     out.bank.articulationNames.push_back(info.name.empty() ? ("Sample " + std::to_string(s + 1))
                                                            : info.name);
     out.programArtIds.push_back(static_cast<int>(s));
@@ -1055,6 +1067,7 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
     const int copyArticulation = static_cast<int>(out.bank.articulations.size());
     const int copyProgram = copyArticulation;
     out.bank.articulations.push_back(copy);
+    out.bank.sourcePcm.push_back(play::AkaoBank::SourcePcm{});  // an octave copy keeps its ADPCM row
     out.bank.articulationNames.push_back(
         (info.name.empty() ? ("Sample " + std::to_string(s + 1)) : info.name) + " (+" +
         std::to_string(shift) + " octave" + (shift > 1 ? "s" : "") + ")");

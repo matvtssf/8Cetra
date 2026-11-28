@@ -37,6 +37,7 @@
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/codec/it/it_bank.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/bank_pcm_material.h"
 
 #include <array>
 #include <cmath>
@@ -270,6 +271,13 @@ void testOneShotTranscode() {
   check(!build.programArtIds.empty() && build.programArtIds[0] == 0,
         "programArtIds names the source sample");
   checkEqual(build.bank.articulationNames[0].compare("lead"), 0, "articulation carries the sample name");
+  check(build.bank.sourcePcm.size() == 1 && !build.bank.sourcePcm[0].pcm.empty(),
+        "the bank carries the exact source PCM the encoder heard (the software mixer prefers it)");
+  if (build.bank.sourcePcm.size() == 1) {
+    const akseq::play::BankPcmMaterial material = akseq::play::buildBankPcmMaterial(build.bank);
+    check(material.sources.size() == 1 && material.sources[0].pcm.size() == build.bank.sourcePcm[0].pcm.size(),
+          "the software-mixer material uses the source PCM, not the 4-bit ADPCM decode");
+  }
 
   // THE C5 TUNING. 22050 Hz is exactly one octave below the SPU's 44100, so the rate fold lands unity key 84
   // with zero cents: at key 72 (C-5) the register asks for half speed and the sample sounds at its own rate.

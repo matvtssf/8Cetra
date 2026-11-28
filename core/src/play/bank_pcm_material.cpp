@@ -21,6 +21,20 @@ BankPcmMaterial buildBankPcmMaterial(const AkaoBank& bank) {
   material.sources.resize(bank.articulations.size());
   for (std::size_t index = 0; index < bank.articulations.size(); ++index) {
     const AkaoArticulation& articulation = bank.articulations[index];
+    // AN IMPORTER'S SOURCE PCM WINS. The IT bank carries the exact frames it encoded; decoding the 4-bit
+    // ADPCM back is lossy and quiet samples are where that quantisation is audible (docs/221 §8). The PCM is
+    // already at the articulation's storage rate, so the same unity key/tune describe its pitch.
+    if (index < bank.sourcePcm.size() && !bank.sourcePcm[index].pcm.empty()) {
+      const AkaoBank::SourcePcm& sourcePcm = bank.sourcePcm[index];
+      material.pcm[index] = sourcePcm.pcm;
+      SdspSampleSource& source = material.sources[index];
+      source.pcm = material.pcm[index];
+      source.looped = sourcePcm.looped && sourcePcm.loopStart < material.pcm[index].size();
+      source.loopStartSamples = source.looped ? sourcePcm.loopStart : 0;
+      source.loopEndSamples = material.pcm[index].size();
+      ++material.decodedSamples;
+      continue;
+    }
     // A BANK BUILT BY AN IMPORTER (IT/NDS/FFX) HAS NO `collections[]`: its primary section IS the bank's own
     // `spuDest`/`samples`, mirrored from collection 0 for exactly this reason. A bank found from an image uses
     // `collectionForArticulation` so an articulation reads the collection that actually uploaded its bytes.

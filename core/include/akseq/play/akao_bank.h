@@ -289,6 +289,18 @@ struct AkaoBank {
   // collection overrides an earlier one for the ids it actually defines.
   std::vector<AkaoArticulation> articulations;
 
+  // THE SOURCE PCM AN IMPORTER ENCODED, parallel to `articulations`. The software mixer sounds a tracker
+  // module's own decoded samples, not the 4-bit PSX ADPCM the Player needs: quiet material is exactly where
+  // the ADPCM quantisation is audible (the owner's "soft samples click"). Empty for an image bank, and empty
+  // for an octave copy (its ADPCM row is the fallback). The PCM is at the articulation's `storedRateHz`, the
+  // same rate the encoder used, so `unityKey`/`fineTuneCents` still describe its pitch.
+  struct SourcePcm {
+    std::vector<std::int16_t> pcm;
+    std::uint32_t loopStart = 0;
+    bool looped = false;
+  };
+  std::vector<SourcePcm> sourcePcm;
+
   // WHICH ARTICULATION A `ProgramChange` SELECTS, when the FF7 rule (`program % articulationCount()`)
   // is not the right one. Empty for every bank read out of a PSF image: the FF7 driver's own table IS
   // the modulo, so `Player::resolveProgram` keeps that rule untouched.
