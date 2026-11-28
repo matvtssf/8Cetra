@@ -3969,6 +3969,11 @@ void Playback::resetSdspEngineForCheck() {
   sdspFrames_.store(0, std::memory_order_relaxed);
 }
 
+std::size_t Playback::dropoutRepairsForCheck() const {
+  const auto* mixer = dynamic_cast<const akseq::play::SoftwareMixerRenderer*>(sdspEngine_.get());
+  return mixer != nullptr ? mixer->dropoutRepairsForCheck() : 0;
+}
+
 bool Playback::renderSdspForCheck(std::int16_t* interleaved, std::size_t frames) {  if (sdspEngine_ == nullptr || interleaved == nullptr || frames == 0) return false;
   std::vector<float> left(frames, 0.0f);
   std::vector<float> right(frames, 0.0f);

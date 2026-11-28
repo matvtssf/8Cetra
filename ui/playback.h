@@ -730,6 +730,7 @@ void triggerMetronomeClick(int sound);
   // Rewind the LIVE engine for an offline capture (the MCP mixer render): reset() clears every voice and
   // lane cursor, and the frame counter follows. The transport itself is not moved.
   void resetSdspEngineForCheck();
+  [[nodiscard]] std::size_t dropoutRepairsForCheck() const;
   bool renderSdspForCheck(std::int16_t* interleaved, std::size_t frames);
   // RENDER THROUGH Playback::renderSdspBlock (the live callback's own function, INCLUDING its loop brackets and seek
   // handling) for a check: the loop-wrap behaviour lives there, so a loop assertion that drove only the engine would

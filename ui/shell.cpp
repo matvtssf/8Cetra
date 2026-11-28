@@ -42671,7 +42671,8 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     o += "\"peak\":" + std::to_string(peak) + ",";
     o += "\"rms\":" + std::to_string(rms) + ",";
     o += "\"max_step\":" + std::to_string(maxStep) + ",";
-    o += "\"clicks_over_010\":" + std::to_string(clicks) + "}";
+    o += "\"clicks_over_010\":" + std::to_string(clicks) + ",";
+    o += "\"dropout_repairs\":" + std::to_string(w_->playback_.dropoutRepairsForCheck()) + "}";
     *out = o;
     return true;
   }

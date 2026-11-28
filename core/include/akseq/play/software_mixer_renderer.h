@@ -81,10 +81,14 @@ class SoftwareMixerRenderer final : public Renderer {
   // The master gain actually handed to the engine after the IT filter headroom (docs/221 §8). The check seam
   // pins that a filtered IT plan gets the headroom and a plan without a filter lane does not.
   [[nodiscard]] double appliedMasterVolumeForCheck() const noexcept { return outputMasterVolume_; }
+  // The MCP mixer capture's proof that the dropout pass ran: a stale binary or a Player-only path reports 0.
+  [[nodiscard]] std::size_t dropoutRepairsForCheck() const noexcept { return dropoutRepairs_; }
 
  private:
   SoftwareMixerConfig config_{};
   double outputMasterVolume_ = 0.5;
+  bool itSession_ = false;
+  std::size_t dropoutRepairs_ = 0;
   AkaoBank bank_;
   // THE SHARED BANK -> PCM MATERIAL (bank_pcm_material.h): the same decode the SPU2 engine sounds.
   BankPcmMaterial material_;

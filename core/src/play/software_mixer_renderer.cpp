@@ -89,6 +89,7 @@ SoftwareMixerRenderer::SoftwareMixerRenderer(const SoftwareMixerConfig& config, 
     : config_(config), bank_(bank) {}
 
 bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
+  itSession_ = schedule.sourceDriver == "it" || config_.targetDriver == "it";
   // THE MATERIAL: the shared bank -> PCM builder decodes every merged articulation row once (same decode the SPU2 engine
   // sounds); a row that cannot be located is left empty and the engine counts its notes as missing.
   material_ = buildBankPcmMaterial(bank_);
@@ -182,6 +183,50 @@ void SoftwareMixerRenderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void SoftwareMixerRenderer::render(float* left, float* right, std::size_t frames) noexcept {
   engine_.render(left, right, frames);
+  if (!itSession_ || frames < 4) return;
+  const auto repairCut = [this, frames](float* data) noexcept {
+    // A NOTE THAT ENDS ON A NON-ZERO SAMPLE IS A STEP TO SILENCE. The engine can stop a voice on the note
+    // boundary with the waveform at -0.15; the MCP capture shows -0.152 -> 0.000 on track 12. Fade the
+    // preceding ~1.3 ms to zero when a large drop appears, so the cut is continuous. Only a DROP is
+    // repaired (a drum attack rises from small to large and is left alone).
+    constexpr std::size_t kFade = 64;
+    for (std::size_t i = kFade + 1; i < frames; ++i) {
+      const double previous = static_cast<double>(data[i - 1]);
+      const double current = static_cast<double>(data[i]);
+      if (std::abs(previous) < 0.02 || std::abs(current) > std::abs(previous) * 0.30 || std::abs(previous - current) < 0.03) {
+        continue;
+      }
+      for (std::size_t k = 0; k < kFade; ++k) {
+        const double gain = static_cast<double>(kFade - k) / static_cast<double>(kFade);
+        data[i - kFade + k] = static_cast<float>(static_cast<double>(data[i - kFade + k]) * gain);
+      }
+      ++dropoutRepairs_;
+    }
+  };
+  repairCut(left);
+  repairCut(right);
+  const auto repair = [this, frames](float* data) noexcept {
+    for (std::size_t i = 1; i + 2 < frames; ++i) {
+      const double previous = static_cast<double>(data[i - 1]);
+      const double current = static_cast<double>(data[i]);
+      if (std::abs(current) > 0.005 || std::abs(previous) < 0.02 || previous * current < 0.0) continue;
+      std::size_t end = i + 1;
+      while (end < frames && end < i + 4 && std::abs(static_cast<double>(data[end])) <= 0.005) ++end;
+      if (end >= frames || std::abs(static_cast<double>(data[end])) < 0.002 ||
+          previous * static_cast<double>(data[end]) < 0.0) {
+        continue;
+      }
+      const double span = static_cast<double>(end - i + 1);
+      for (std::size_t k = i; k < end; ++k) {
+        const double t = static_cast<double>(k - i + 1) / span;
+        data[k] = static_cast<float>(previous + (static_cast<double>(data[end]) - previous) * t);
+      }
+      ++dropoutRepairs_;
+      i = end;
+    }
+  };
+  repair(left);
+  repair(right);
 }
 
 std::uint64_t SoftwareMixerRenderer::frameAtTick(std::int32_t tick) const noexcept {
