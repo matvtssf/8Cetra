@@ -274,6 +274,11 @@ int main() {
     roomConfig.maxVoices = 8;
     roomConfig.material = material;
     roomConfig.auxReverb = true;
+    // THE ROOM IS DRY UNLESS THE CALLER CHOOSES IT (2026-11-28): `51e5da4c` made the aux bus source-driven ("a
+    // track/note with no source send is dry") and `d1d0263c` added `auxStandInSend` for a room the user explicitly
+    // picks (0.35). This fixture has no source sends, so without the stand-in the bus has no input and the tail
+    // check below could only fail - it was left asserting the pre-`51e5da4c` law.
+    roomConfig.auxStandInSend = 0.35;
     akseq::play::GcDspRenderer roomRenderer(roomConfig);
     std::string roomError;
     check(roomRenderer.configureFromPlan(schedule, &roomError), "the AUX room plan configures");
