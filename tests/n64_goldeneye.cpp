@@ -819,6 +819,22 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
+    // ---- [3] THE STATED LENGTH IS THE MODEL'S OWN GRID ---------------------------------------------------
+    // `stats.sequenceSeconds` divided MODEL ticks by the COMPACT stream's division (384 instead of 48), so every
+    // song's stated length was eight times too short: Intro Eye printed "10.869 s" for a song the plan measures at
+    // 86.956 s. This pins the corrected figure - a regression to the compact division would read 10.87 s.
+    {
+      n64::ConkerImportOptions lengthOptions = options;
+      lengthOptions.sequenceIndex = 2;  // "Intro Eye"
+      auto imported = n64::importConkerSequenceSet(*set, lengthOptions);
+      check(imported.ok(), "3: Intro Eye imports for the length check");
+      if (imported.ok()) {
+        check(std::fabs(imported->stats.sequenceSeconds - 86.956) < 0.5,
+              "3: Intro Eye's stated length is 86.956 s on the model's 48-tick grid (got " +
+                  std::to_string(imported->stats.sequenceSeconds) + ")");
+      }
+    }
+
     // ---- [3] THE LOOP-STATE LAW: the SDK bank file's stored loop state must NOT seed the decode ------------
     // `docs/222` section 9a: GoldenEye's `ALADPCMloop.state[16]` is not this decoder's history (measured on all
     // 63 active loops: no window matches at any gain), so seeding it replaced a correct running history with a

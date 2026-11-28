@@ -883,8 +883,12 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   }
   int longestTicks = 0;
   for (const Track& track : model.tracks) longestTicks = std::max(longestTicks, track.endTick);
-  out.stats.sequenceSeconds = static_cast<double>(longestTicks) * static_cast<double>(tempoMicros) /
-                              static_cast<double>(sequence.division) / 1e6;
+  // THE LENGTH AT THE OPENING TEMPO. `longestTicks` is in the MODEL's grid (48 ticks per quarter, `model.ppqn`);
+  // `sequence.division` is the COMPACT stream's own division (384 = 48 x 8). Dividing model ticks by the compact
+  // division made every song's stated length EIGHT TIMES TOO SHORT - Intro Eye printed "10.869 s" for a song the
+  // plan measures at 86.96 s (the user's "the notation ... is getting cut short" figure when read off this line).
+  const double modelPpqn = static_cast<double>(model.ppqn > 0 ? model.ppqn : codec::akao::kPpqn);
+  out.stats.sequenceSeconds = static_cast<double>(longestTicks) * static_cast<double>(tempoMicros) / modelPpqn / 1e6;
   model.reverbType = static_cast<std::uint16_t>(out.fx.reverbSites > 0 ? options.targetReverbType : 0);
   // ---- 4. the report ------------------------------------------------------------------------------
   out.fx.tracks = std::move(fxTracks);
@@ -1191,7 +1195,9 @@ Result<ConkerImport> importConkerSound(const ConkerBank& bank, std::span<const s
   model.trackBits = 1ull;
   model.noteCount = 1;
   out.stats.tempoEvents = 1;
-  out.stats.sequenceSeconds = static_cast<double>(gateTicks) * 500000.0 / 384.0 / 1e6;
+  // The same grid law as a song's length: model ticks over the MODEL's ticks per quarter.
+  out.stats.sequenceSeconds = static_cast<double>(gateTicks) * 500000.0 /
+                              static_cast<double>(model.ppqn > 0 ? model.ppqn : codec::akao::kPpqn) / 1e6;
   out.stats.note("sound: bank record " + std::to_string(options.sound) + ", wave " +
                  std::to_string(sound.wave) + ", key " + std::to_string(key) +
                  (options.noteKey >= 0 ? " (the family's effect-engine pitch: the note that reproduces the"
