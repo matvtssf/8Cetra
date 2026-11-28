@@ -22,6 +22,7 @@
 #define AKSEQ_PLAY_N64_RENDERER_H
 
 #include "akseq/codec/n64/n64_bank.h"
+#include "akseq/play/conker_aux_bus.h"  // Conker's own two AL aux buses (2026-11-28)
 #include "akseq/play/n64_reverb.h"
 #include "akseq/play/renderer.h"
 
@@ -69,6 +70,10 @@ struct N64RendererConfig {
     bool enabled = false;
   };
   std::vector<FilterMove> filterMoves;
+  // CONKER'S OWN AUX BUS (2026-11-28): the two delay networks `n_alFxNew` builds from the ROM's 66-int blocks.
+  // When this is set the renderer runs THEM instead of this build's EAL session presets, because a Conker song's
+  // reverb is the game's own unit - the preset catalogue describes a machine this music never plays on.
+  std::shared_ptr<const codec::n64::ConkerFxParameters> conkerAuxBus;
 };
 
 class N64Renderer final : public Renderer {
@@ -106,6 +111,7 @@ class N64Renderer final : public Renderer {
  private:
   N64RendererConfig config_{};
   std::shared_ptr<const codec::n64::N64NativeBank> material_;
+  ConkerAuxBus auxBus_;            // Conker's own two buses, when the config names them
   SdspEngine engine_{};
   N64Reverb reverb_{};
   std::atomic<bool> reverbBypassed_{false};

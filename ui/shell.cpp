@@ -25373,6 +25373,11 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
       if (located.ok()) conkerFxParams_ = std::move(*located);
     }
   }
+  // CONKER'S OWN AUX BUS, once the cartridge's parameter block has been located (it is the unit the game's
+  // music plays through; the preset catalogue describes a different machine).
+  playback_.setConkerAuxBus(conkerFxParams_.has_value()
+                                ? std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_)
+                                : nullptr);
   if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
   const std::string bankLabel = imported.bankLabel;
   std::vector<std::uint8_t> noImage;

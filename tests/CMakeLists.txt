@@ -2581,6 +2581,13 @@ foreach(n64_target n64_abi n64_seq n64_vadpcm n64_import n64_rom n64_set n64_sou
   set_tests_properties(${n64_target} PROPERTIES SKIP_RETURN_CODE 3)
 endforeach()
 
+# CONKER'S OWN AL AUX BUS (2026-11-28): the two delay networks `n_alFxNew` builds from the ROM's 66-int blocks,
+# from the decompiled `n_reverb.c`. Fixture-free.
+add_executable(conker_aux_bus conker_aux_bus.cpp)
+target_link_libraries(conker_aux_bus PRIVATE akseq_core)
+target_compile_options(conker_aux_bus PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME conker_aux_bus COMMAND conker_aux_bus)
+
 # THE RESONANT LOW-PASS LAW (2026-11-28, the user's "the filters aren't even working"): measured as a filter,
 # by its frequency response, not by asserting its own coefficients back. Fixture-free (header-only module).
 add_executable(resonant_filter resonant_filter.cpp)

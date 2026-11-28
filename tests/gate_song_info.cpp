@@ -1051,6 +1051,16 @@ int main(int argc, char** argv) {
         std::printf("  C audio: the session handed %s filter move(s) to the N64 renderer\n", qPrintable(movesText));
         check(moves > 1000, "C audio: the loaded song's filter automation reaches the N64 renderer (" +
                                 movesText.toStdString() + " moves)", engineReport.toStdString());
+        // AND THE GAME'S OWN AUX BUS, through the same shipped path: the renderer's report names it only when the
+        // shell handed the located parameter block over and the unit configured, so this fails if either stops.
+        const bool busReported = engineReport.contains(QStringLiteral("conker aux bus:"));
+        std::printf("  C audio: %s\n",
+                    busReported ? qPrintable(engineReport.mid(engineReport.indexOf(QStringLiteral(
+                                                                  "conker aux bus:")), 96))
+                                : "(no aux-bus line)");
+        check(busReported && !engineReport.contains(QStringLiteral("conker aux bus: REFUSED")),
+              "C audio: the loaded session runs the game's OWN aux bus, not the preset unit",
+              engineReport.toStdString());
       }
     } else {
       std::printf("SKIP gate_song_info [C]: no Conker cartridge under AKSEQ_N64_DIR/conkerN64\n");

@@ -1,0 +1,189 @@
+// Akao Sequencer - Conker's own AL aux bus, as a DSP block (2026-11-28).
+//
+// WHY THIS EXISTS. The N64 renderer's reverb so far has been this build's catalogue of the EAL/F-Zero-style
+// session presets (`N64Reverb`), which is the wrong unit for Conker: that game builds its TWO aux buses from its
+// own 66-int parameter blocks (`n_alFxNew`, located in the ROM by `locateConkerFxParameters`) with eight coupled
+// delay taps per bus. Measured before this file: playback of a Conker song ran the EAL preset, so the one effect
+// stage the game's own data describes was the one stage nobody read.
+//
+// THE LAW, from the decompilation (`lib/libultrare/src/libultrare/audio/n_reverb.c`): a MASTER delay line per
+// channel of `length` samples, plus each SECTION's OWN line of `output` samples. A section reads the master line
+// `input` samples behind the write head (`buff1`) and its own line `output` samples back (`buff2`), then
+//     if (ffcoef) buff2 += ffcoef * buff1;              // feed-forward
+//     if (fbcoef) { buff1 += fbcoef * buff2; save buff1 at the input tap; }   // feedback
+//     if (lp)     buff2 = onePoleLowpass(buff2);        // the section's own low-pass
+//     save buff2 at the output tap;
+//     if (gain)   output += gain * buff2;               // the section's contribution to the bus
+// and the write head advances one sample per frame. Coefficients are the source's fixed-point numbers, converted
+// here: feedback/feed-forward Q15 (+-1.0 = +-16384), section gain Q14 (16384 = 1.0).
+//
+// NAMED, NOT MODELLED: a section whose `chorusRate` is non-zero runs the tap through a resampled triangle-LFO
+// chorus in the source, and each bus runs an output low-pass (params 8/9). Both are counted in `report()` so a
+// song that leans on them says so rather than sounding subtly wrong in silence.
+
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/n64/conker.h"
+#include "akseq/play/resonant_filter.h"
+
+namespace akseq::play {
+
+class ConkerAuxBus {
+ public:
+  // Configure from the ROM's located parameter blocks. Refuses (returns false) when a bus has no sections or a
+  // nonsensical line length, so a bad block leaves the caller's previous unit in place instead of silence.
+  bool configure(const codec::n64::ConkerFxParameters& parameters, double sampleRate) noexcept {
+    buses_[0] = Bus{};
+    buses_[1] = Bus{};
+    sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
+    unmodelledChorus_ = 0;
+    sections_ = 0;
+    bool any = false;
+    for (int b = 0; b < 2; ++b) {
+      const codec::n64::ConkerFxBus& source = parameters.bus[b];
+      if (source.sectionCount <= 0 || source.lengthSamples <= 0) continue;
+      if (source.sections.empty()) continue;
+      Bus& bus = buses_[b];
+      bus.length = static_cast<std::size_t>(source.lengthSamples);
+      for (int j = 0; j < 2; ++j) bus.line[j].assign(bus.length, 0.0);
+      bus.write = 0;
+      for (const codec::n64::ConkerFxSection& section : source.sections) {
+        Section out;
+        out.input = std::max(0, section.inputSamples);
+        out.output = std::max(0, section.outputSamples);
+        out.feedforward = static_cast<double>(section.feedforward) / 16384.0;
+        out.feedback = static_cast<double>(section.feedback) / 16384.0;
+        out.gain = static_cast<double>(section.gain) / 16384.0;
+        out.lowpass = section.lowpassCutoff != 0;
+        if (out.lowpass) {
+          // The source's field is a normalized one-pole coefficient (Q15); converted to the same one-pole the
+          // per-voice filter uses would need its own rate, so the section's low-pass runs as the one-pole this
+          // block can state: `1 - c` time constant on the tap.
+          const double c = std::clamp(static_cast<double>(section.lowpassCutoff) / 32768.0, 0.0, 1.0);
+          out.onePole = std::clamp(1.0 - c, 0.0, 1.0);
+        }
+        if (section.chorusRate != 0) ++unmodelledChorus_;
+        // THE SECTION'S OWN LINE (`_n_loadOutputBuffer` reads `d`, not the master line): `output` samples long, one
+        // per channel, which is what makes a section a comb of period `output` rather than a tap of the master.
+        const std::size_t sectionLength = static_cast<std::size_t>(std::max(1, out.output));
+        for (int j = 0; j < 2; ++j) out.line[j].assign(sectionLength, 0.0);
+        bus.sections.push_back(std::move(out));
+        ++sections_;
+      }
+      any = true;
+    }
+    configured_ = any;
+    return configured_;
+  }
+
+  [[nodiscard]] bool configured() const noexcept { return configured_; }
+  [[nodiscard]] std::size_t sectionCount() const noexcept { return sections_; }
+
+  void reset() noexcept {
+    for (Bus& bus : buses_) {
+      for (int j = 0; j < 2; ++j) std::fill(bus.line[j].begin(), bus.line[j].end(), 0.0);
+      bus.write = 0;
+      for (Section& section : bus.sections) {
+        section.state = 0.0;
+        for (int j = 0; j < 2; ++j) std::fill(section.line[j].begin(), section.line[j].end(), 0.0);
+      }
+    }
+  }
+
+  // One interleaved stereo block in, the same block's WET return added to `stereoInterleaved`. The same shape
+  // `N64Reverb::process` has, so the renderer swaps one for the other without a second mix path.
+  void process(const float* sendInterleaved, float* stereoInterleaved, std::size_t frames) noexcept {
+    if (!configured_ || sendInterleaved == nullptr || stereoInterleaved == nullptr) return;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+      const double in = 0.5 * (static_cast<double>(sendInterleaved[frame * 2]) +
+                               static_cast<double>(sendInterleaved[frame * 2 + 1]));
+      double wet[2] = {0.0, 0.0};
+      for (int b = 0; b < 2; ++b) {
+        Bus& bus = buses_[b];
+        if (bus.length == 0) continue;
+        for (int j = 0; j < 2; ++j) {
+          std::vector<double>& line = bus.line[j];
+          const std::size_t write = bus.write;
+          // THE BUS INPUT GOES INTO THE MASTER LINE FIRST, as the source does ("write the mixed value to the delay
+          // line at r->input" runs before the section loop): an `input` tap of 0 then reads THIS frame, and a tap of
+          // k reads the frame k back.
+          line[write] = in;
+          double sum = 0.0;
+          for (Section& section : bus.sections) {
+            const std::size_t inIndex =
+                (write + bus.length - std::min<std::size_t>(static_cast<std::size_t>(section.input), bus.length - 1)) %
+                bus.length;
+            // THE SECTION'S OWN LINE, read `output` samples back: its length IS `output`, so the read slot is the
+            // one written `output` frames ago (the write happens below, after the read).
+            const std::size_t ownIndex = write % section.line[j].size();
+            double buff1 = line[inIndex];
+            double buff2 = section.line[j][ownIndex];
+            if (section.feedforward != 0.0) buff2 += section.feedforward * buff1;
+            if (section.feedback != 0.0) {
+              buff1 += section.feedback * buff2;
+              line[inIndex] = buff1;
+            }
+            if (section.lowpass) {
+              section.state = (1.0 - section.onePole) * buff2 + section.onePole * section.state;
+              buff2 = section.state;
+            }
+            section.line[j][ownIndex] = buff2;
+            if (section.gain != 0.0) sum += section.gain * buff2;
+          }
+          wet[j] += sum;
+        }
+        bus.write = (bus.write + 1) % bus.length;
+      }
+      const double left = static_cast<double>(stereoInterleaved[frame * 2]) + wet[0];
+      const double right = static_cast<double>(stereoInterleaved[frame * 2 + 1]) + wet[1];
+      stereoInterleaved[frame * 2] = static_cast<float>(std::clamp(left, -4.0, 4.0));
+      stereoInterleaved[frame * 2 + 1] = static_cast<float>(std::clamp(right, -4.0, 4.0));
+    }
+  }
+
+  // What this unit IS and what it is not, for the renderer's report (the "named, not invented" rule).
+  [[nodiscard]] std::string report() const {
+    std::string text = "conker aux bus: " + std::to_string(sections_) + " delay section(s)";
+    text += ", bus 0 length " + std::to_string(buses_[0].length) +
+            ", bus 1 length " + std::to_string(buses_[1].length);
+    if (unmodelledChorus_ > 0) {
+      text += "; named: " + std::to_string(unmodelledChorus_) +
+              " section(s) use the resampled chorus, and each bus's output low-pass (params 8/9) is not modelled";
+    } else {
+      text += "; named: each bus's output low-pass (params 8/9) is not modelled";
+    }
+    return text;
+  }
+
+ private:
+  struct Section {
+    int input = 0;             // tap distance behind the write head
+    int output = 0;
+    double feedforward = 0.0;  // Q15 -> double
+    double feedback = 0.0;
+    double gain = 0.0;         // Q14 -> double
+    bool lowpass = false;
+    double onePole = 0.0;
+    double state = 0.0;
+    std::vector<double> line[2];  // the section's OWN delay line, `output` samples long
+  };
+  struct Bus {
+    std::size_t length = 0;
+    std::size_t write = 0;
+    std::vector<double> line[2];
+    std::vector<Section> sections;
+  };
+
+  Bus buses_[2];
+  double sampleRate_ = 48000.0;
+  std::size_t sections_ = 0;
+  std::size_t unmodelledChorus_ = 0;
+  bool configured_ = false;
+};
+
+}  // namespace akseq::play

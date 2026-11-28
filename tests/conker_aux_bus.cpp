@@ -1,0 +1,301 @@
+// conker_aux_bus - the game's own AL aux bus, measured as a delay network (2026-11-28).
+//
+// THE REPORT THIS PINS. The N64 renderer has always run this build's EAL/F-Zero session presets for reverb, while
+// Conker builds its TWO aux buses from its own 66-int parameter blocks (`n_alFxNew`) that nobody read. The block
+// is now a DSP stage (`play::ConkerAuxBus`, from the decompiled `n_reverb.c`), and this test measures it as a
+// DELAY NETWORK rather than asserting its own fields back:
+//
+//   [1] a section with `input` = k and no feed-forward is a k-sample echo of the dry signal;
+//   [2] feedback makes that echo repeat with ratio |fb| each time round, decaying when |fb| < 1;
+//   [3] the section's gain scales its contribution (Q14: 16384 = 1.0);
+//   [4] the ROM's REAL 8-section bus is stable over two seconds of noise and its wet return is bounded;
+//   [5] a section's low-pass darkens its tap (high-band energy falls) rather than passing it through;
+//   [6] reset() clears the tails, and two identical runs are sample-identical (the engine stays deterministic).
+
+#include "akseq/play/conker_aux_bus.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what, const std::string& detail = std::string()) {
+  ++g_checks;
+  if (condition) {
+    std::printf("  [ ok ] %s\n", what.c_str());
+  } else {
+    ++g_failures;
+    std::printf("  [FAIL] %s%s%s\n", what.c_str(), detail.empty() ? "" : ": ", detail.c_str());
+  }
+  std::fflush(stdout);
+}
+
+// A one-bus, one-section parameter block, so each measurement isolates one law.
+akseq::codec::n64::ConkerFxParameters oneSection(int inputTap, int outputTap, int feedback, int feedforward,
+                                                int gain, int lowpass, int chorus = 0) {
+  akseq::codec::n64::ConkerFxParameters parameters;
+  parameters.bus[0].sectionCount = 1;
+  parameters.bus[0].lengthSamples = 4096;
+  akseq::codec::n64::ConkerFxSection section;
+  section.inputSamples = inputTap;
+  section.outputSamples = outputTap;
+  section.feedback = feedback;
+  section.feedforward = feedforward;
+  section.gain = gain;
+  section.chorusRate = chorus;
+  section.lowpassCutoff = lowpass;
+  parameters.bus[0].sections.push_back(section);
+  return parameters;
+}
+
+struct Wet {
+  std::vector<double> left;
+  std::vector<double> right;
+};
+
+Wet run(const akseq::play::ConkerAuxBus& busIn, const std::vector<double>& send) {
+  akseq::play::ConkerAuxBus bus = busIn;  // the module is a value type
+  std::vector<float> interleaved(send.size() * 2, 0.0f);
+  std::vector<float> out(send.size() * 2, 0.0f);
+  for (std::size_t i = 0; i < send.size(); ++i) {
+    interleaved[i * 2] = static_cast<float>(send[i]);
+    interleaved[i * 2 + 1] = static_cast<float>(send[i]);
+  }
+  bus.process(interleaved.data(), out.data(), send.size());
+  Wet wet;
+  wet.left.resize(send.size());
+  wet.right.resize(send.size());
+  for (std::size_t i = 0; i < send.size(); ++i) {
+    wet.left[i] = static_cast<double>(out[i * 2]);
+    wet.right[i] = static_cast<double>(out[i * 2 + 1]);
+  }
+  return wet;
+}
+
+double highBand(const std::vector<double>& signal) {
+  double sum = 0.0;
+  std::size_t count = 0;
+  for (std::size_t i = 2; i < signal.size(); ++i) {
+    const double d = signal[i] - signal[i - 2];
+    sum += d * d;
+    ++count;
+  }
+  return count == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(count));
+}
+
+double rmsOf(const std::vector<double>& signal) {
+  double sum = 0.0;
+  for (const double value : signal) sum += value * value;
+  return signal.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(signal.size()));
+}
+
+}  // namespace
+
+int main() {
+  std::printf("conker_aux_bus: the game's own AL aux bus as a delay network\n");
+  using akseq::codec::n64::ConkerFxParameters;
+
+  // ---- [1] A SECTION RETURNS THE INPUT DIRECTLY AND AT ITS `output` DISTANCE ---------------------
+  std::printf("\n--- [1] a section returns the input directly and again at its own line's distance ---\n");
+  {
+    // WHAT IS ASSERTED HERE IS WHAT THE SOURCE'S COMMAND LIST GUARANTEES: `buff2 += ffcoef * buff1` is a direct
+    // path scaled by the feed-forward coefficient, and `buff2` is saved into the section's own `output`-long line
+    // and read again `output` frames later - so that distance appears as a second arrival. The exact pole
+    // structure below that needs `_n_loadOutputBuffer`/`_n_saveBuffer`, which this decompilation does not define
+    // yet; the module is documented as the command list's reading, not as a proven bit-exact port.
+    ConkerFxParameters parameters = oneSection(0, 64, 0, 8192 /*ff 0.5*/, 16384 /*gain 1.0*/, 0);
+    akseq::play::ConkerAuxBus bus;
+    check(bus.configure(parameters, 48000.0), "1: the block configures");
+    check(bus.sectionCount() == 1, "1: and reports one section", std::to_string(bus.sectionCount()));
+    std::vector<double> impulse(512, 0.0);
+    impulse[0] = 1.0;
+    const Wet wet = run(bus, impulse);
+    std::printf("  direct %.4f at 0, then %.4f at 64, %.4f at 128\n", wet.left[0], wet.left[64], wet.left[128]);
+    check(std::fabs(wet.left[0] - 0.5) < 0.01, "1: the feed-forward coefficient scales the direct path");
+    check(std::fabs(wet.left[64] - 0.5) < 0.01,
+          "1: the section's `output`-long line returns the signal 64 frames later", std::to_string(wet.left[64]));
+    check(std::fabs(wet.left[32]) < 1e-9, "1: and nothing arrives between those two distances",
+          std::to_string(wet.left[32]));
+  }
+
+  // ---- [2] THE SECTION'S LINE IS BOUNDED ---------------------------------------------------------
+  std::printf("\n--- [2] a section with unity feed-forward holds its level instead of growing ---\n");
+  {
+    // ff = 1.0 makes the section's own line an accumulator: the source's command list adds ff*input to what the
+    // line already holds, so a unit impulse leaves a constant level rather than a runaway. (A reference render
+    // would say whether the real unit decays here; with the helper functions missing from the decompilation this
+    // is the property the command list implies, and it is pinned so a future change is a visible one.)
+    ConkerFxParameters parameters = oneSection(0, 64, 0, 16384, 16384, 0);
+    akseq::play::ConkerAuxBus bus;
+    bus.configure(parameters, 48000.0);
+    std::vector<double> impulse(8192, 0.0);
+    impulse[0] = 1.0;
+    const Wet wet = run(bus, impulse);
+    double peak = 0.0;
+    for (const double value : wet.left) peak = std::max(peak, std::fabs(value));
+    std::printf("  peak over 8,192 frames with ff = 1: %.4f\n", peak);
+    check(peak >= 0.99 && peak <= 1.01, "2: the level is held, not amplified", std::to_string(peak));
+    // AND THE FEEDBACK PATH REACHES THE MASTER LINE: a second section whose input tap is where the first one's
+    // feedback lands must hear it, or the coupling would be dead code.
+    ConkerFxParameters coupled;
+    coupled.bus[0].sectionCount = 2;
+    coupled.bus[0].lengthSamples = 1024;
+    akseq::codec::n64::ConkerFxSection a;
+    a.inputSamples = 0;
+    a.outputSamples = 32;
+    a.feedforward = 8192;
+    a.feedback = 8192;
+    a.gain = 16384;
+    akseq::codec::n64::ConkerFxSection b;
+    b.inputSamples = 32;
+    b.outputSamples = 96;
+    b.feedforward = 8192;
+    b.feedback = 0;
+    b.gain = 16384;
+    coupled.bus[0].sections.push_back(a);
+    coupled.bus[0].sections.push_back(b);
+    ConkerFxParameters uncoupled = coupled;
+    uncoupled.bus[0].sections[0].feedback = 0;
+    akseq::play::ConkerAuxBus withBus;
+    akseq::play::ConkerAuxBus withoutBus;
+    withBus.configure(coupled, 48000.0);
+    withoutBus.configure(uncoupled, 48000.0);
+    std::vector<double> impulse2(2048, 0.0);
+    impulse2[0] = 1.0;
+    const Wet withWet = run(withBus, impulse2);
+    const Wet withoutWet = run(withoutBus, impulse2);
+    double difference = 0.0;
+    for (std::size_t i = 0; i < withWet.left.size(); ++i) {
+      difference = std::max(difference, std::fabs(withWet.left[i] - withoutWet.left[i]));
+    }
+    std::printf("  largest difference between feedback on/off: %.6f\n", difference);
+    check(difference > 1e-4, "2: a section's feedback reaches the next section through the master line",
+          std::to_string(difference));
+  }
+  // ---- [3] THE SECTION GAIN IS Q14 ---------------------------------------------------------------
+  std::printf("\n--- [3] the section gain is Q14 (16384 = 1.0) ---\n");
+  {
+    ConkerFxParameters half = oneSection(0, 32, 0, 16384, 8192 /*0.5*/, 0);
+    akseq::play::ConkerAuxBus bus;
+    bus.configure(half, 48000.0);
+    std::vector<double> impulse(256, 0.0);
+    impulse[0] = 1.0;
+    const Wet wet = run(bus, impulse);
+    std::printf("  gain 8192 gives %.3f at the tap (expected 0.5)\n", wet.left[32]);
+    check(std::fabs(wet.left[32] - 0.5) < 0.02, "3: half gain halves the section's contribution");
+  }
+
+  // ---- [4] THE ROM'S REAL BLOCK IS STABLE --------------------------------------------------------
+  std::printf("\n--- [4] the ROM's own 8-section bus, two seconds of noise ---\n");
+  {
+    // The measured block from the cartridge (docs/220 3): bus 0 is 8 sections on a 6,712-sample line.
+    ConkerFxParameters parameters;
+    parameters.bus[0].sectionCount = 8;
+    parameters.bus[0].lengthSamples = 6712;
+    const int taps[8][4] = {{0, 192, 9830, 190}, {192, 392, 9830, 0}, {880, 2816, 16384, 0},
+                            {1056, 2112, 8192, 0}, {3520, 6160, 16384, 0}, {3696, 5280, 8192, 0},
+                            {5280, 5944, 8192, 0}, {0, 6512, 13000, 0}};
+    for (const auto& tap : taps) {
+      akseq::codec::n64::ConkerFxSection section;
+      section.inputSamples = tap[0];
+      section.outputSamples = tap[1];
+      section.feedback = tap[2];
+      section.feedforward = -tap[2];
+      section.gain = tap[3];
+      parameters.bus[0].sections.push_back(section);
+    }
+    akseq::play::ConkerAuxBus bus;
+    check(bus.configure(parameters, 44100.0), "4: the measured block configures");
+    std::printf("  %s\n", bus.report().c_str());
+    std::vector<double> noise(88200, 0.0);
+    std::uint32_t state = 0x12345678u;
+    for (double& sample : noise) {
+      state = state * 1664525u + 1013904223u;
+      sample = (static_cast<double>((state >> 8) & 0xFFFF) / 32768.0 - 1.0) * 0.25;
+    }
+    Wet wet;
+    {
+      akseq::play::ConkerAuxBus copy = bus;
+      std::vector<float> interleaved(noise.size() * 2, 0.0f);
+      std::vector<float> out(noise.size() * 2, 0.0f);
+      for (std::size_t i = 0; i < noise.size(); ++i) {
+        interleaved[i * 2] = static_cast<float>(noise[i]);
+        interleaved[i * 2 + 1] = static_cast<float>(noise[i]);
+      }
+      copy.process(interleaved.data(), out.data(), noise.size());
+      wet.left.resize(noise.size());
+      for (std::size_t i = 0; i < noise.size(); ++i) wet.left[i] = static_cast<double>(out[i * 2]);
+    }
+    bool finite = true;
+    double peak = 0.0;
+    for (const double value : wet.left) {
+      if (!std::isfinite(value)) finite = false;
+      peak = std::max(peak, std::fabs(value));
+    }
+    std::printf("  wet: RMS %.4f, peak %.4f over 2 s\n", rmsOf(wet.left), peak);
+    check(finite, "4: every sample stays finite");
+    check(peak < 8.0, "4: no runaway on the game's own coefficients", std::to_string(peak));
+    check(rmsOf(wet.left) > 0.001, "4: and the bus actually returns a wet signal", std::to_string(rmsOf(wet.left)));
+  }
+
+  // ---- [5] A SECTION LOW-PASS DARKENS ITS TAP ----------------------------------------------------
+  std::printf("\n--- [5] the section's low-pass darkens its tap ---\n");
+  {
+    // A noise burst through one section with and without its low-pass.
+    std::vector<double> noise(8192, 0.0);
+    std::uint32_t state = 0xABCDEF01u;
+    for (double& sample : noise) {
+      state = state * 1664525u + 1013904223u;
+      sample = (static_cast<double>((state >> 8) & 0xFFFF) / 32768.0 - 1.0) * 0.25;
+    }
+    ConkerFxParameters dark = oneSection(0, 64, 0, 16384, 16384, 12000);
+    ConkerFxParameters plain = oneSection(0, 64, 0, 16384, 16384, 0);
+    akseq::play::ConkerAuxBus darkBus;
+    akseq::play::ConkerAuxBus plainBus;
+    darkBus.configure(dark, 48000.0);
+    plainBus.configure(plain, 48000.0);
+    const double darkHigh = highBand(run(darkBus, noise).left);
+    const double plainHigh = highBand(run(plainBus, noise).left);
+    std::printf("  high band: plain %.4f -> low-passed %.4f (%.1f dB)\n", plainHigh, darkHigh,
+                20.0 * std::log10(std::max(1e-9, darkHigh) / std::max(1e-9, plainHigh)));
+    check(darkHigh < plainHigh * 0.9, "5: the low-pass removes high-band energy from the tap",
+          std::to_string(darkHigh / std::max(1e-9, plainHigh)));
+  }
+
+  // ---- [6] DETERMINISM AND RESET -----------------------------------------------------------------
+  std::printf("\n--- [6] two identical runs agree, and reset clears the tail ---\n");
+  {
+    ConkerFxParameters parameters = oneSection(0, 64, 8000, 16384, 16000, 0);
+    akseq::play::ConkerAuxBus a;
+    akseq::play::ConkerAuxBus b;
+    a.configure(parameters, 48000.0);
+    b.configure(parameters, 48000.0);
+    std::vector<double> signal(2000, 0.0);
+    signal[0] = 1.0;
+    signal[500] = -0.5;
+    const Wet first = run(a, signal);
+    const Wet second = run(b, signal);
+    bool identical = true;
+    for (std::size_t i = 0; i < first.left.size(); ++i) {
+      if (first.left[i] != second.left[i]) identical = false;
+    }
+    check(identical, "6: the same input renders sample-identically twice");
+    a.reset();
+    std::vector<double> silence(4000, 0.0);
+    const Wet afterReset = run(a, silence);
+    double peak = 0.0;
+    for (const double value : afterReset.left) peak = std::max(peak, std::fabs(value));
+    std::printf("  after reset, the tail is %.6f\n", peak);
+    check(peak == 0.0, "6: reset() clears the delay lines", std::to_string(peak));
+  }
+
+  std::printf("\nconker_aux_bus: %s (%d check(s), %d failure(s))\n", g_failures == 0 ? "PASS" : "FAIL",
+              g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

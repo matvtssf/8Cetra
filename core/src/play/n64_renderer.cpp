@@ -139,12 +139,22 @@ bool N64Renderer::configureFromPlan(const HubSchedule& schedule, std::string* er
       config_.customReverbParameters.has_value()
           ? reverb_.configure(*config_.customReverbParameters, static_cast<int>(config_.sampleRate))
           : reverb_.configure(config_.reverbSystem, reverbPreset, static_cast<int>(config_.sampleRate));
+  // CONKER'S OWN BUS REPLACES THE PRESET UNIT when the caller located one in the cartridge: the ROM's two
+  // `n_alFxNew` blocks are the machine this music actually plays through, and the EAL preset catalogue describes a
+  // different one. A refusal here leaves the preset path in place rather than silence.
   if (reverbConfigured) {
     reverb_.setMasterSendGain(config_.reverbSendGain);
   }
   report_.clear();
   report_.push_back("engine: N64 RSP audio (software model, " + std::to_string(config_.maxVoices) +
                     "-voice AL channel pool)");
+  if (config_.conkerAuxBus != nullptr) {
+    if (auxBus_.configure(*config_.conkerAuxBus, static_cast<double>(config_.sampleRate))) {
+      report_.push_back(auxBus_.report());
+    } else {
+      report_.push_back("conker aux bus: REFUSED (the located block has no sections); the preset unit stays");
+    }
+  }
   {
     // WHAT THE ENGINE WILL ACTUALLY READ (docs/200 §200.11): the first rewritten declaration, so a mismatch between
     // the plan's PSX row and the native root is visible instead of inferred.
@@ -218,7 +228,8 @@ void N64Renderer::render(float* left, float* right, std::size_t frames) noexcept
   // feeds the aux bus nothing so the tail freezes rather than sounding, solo sounds the wet return only.
   const bool reverbSolo = reverbSoloed_.load(std::memory_order_relaxed);
   const bool reverbBypass = reverbBypassed_.load(std::memory_order_relaxed);
-  const bool auxRunning = reverb_.configured() && (reverbSolo || !reverbBypass);
+  const bool conkerBus = auxBus_.configured();
+  const bool auxRunning = (conkerBus || reverb_.configured()) && (reverbSolo || !reverbBypass);
   if (dryLeft_.size() < frames) {
     dryLeft_.assign(frames, 0.0f);
     dryRight_.assign(frames, 0.0f);

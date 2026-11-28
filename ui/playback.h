@@ -517,6 +517,14 @@ class Playback {
   [[nodiscard]] const std::vector<akseq::play::N64RendererConfig::FilterMove>& n64FilterMoves() const noexcept {
     return n64FilterMoves_;
   }
+  // CONKER'S OWN AUX BUS (2026-11-28): the two delay networks the cartridge's 66-int blocks describe, handed to
+  // whichever N64 renderer a load builds. Null for every other family, so their preset unit is unchanged.
+  void setConkerAuxBus(std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> bus) {
+    conkerAuxBus_ = std::move(bus);
+  }
+  [[nodiscard]] const std::shared_ptr<const akseq::codec::n64::ConkerFxParameters>& conkerAuxBus() const noexcept {
+    return conkerAuxBus_;
+  }
   [[nodiscard]] int n64NotePoolSize() const noexcept { return n64NotePoolSize_; }
   // WHETHER `sharedBank()` CAME FROM AN OVERRIDE OR WAS FOUND IN THE IMAGE. A caller that re-loads the same
   // song (an edit rebuilds the Player) must hand the override back or `AkaoBank::find` takes over and the
@@ -1108,6 +1116,7 @@ void triggerMetronomeClick(int sound);
   int n64ReverbPreset_ = -1;
   std::optional<akseq::play::N64ReverbParameters> n64ReverbParams_;
   std::vector<akseq::play::N64RendererConfig::FilterMove> n64FilterMoves_;
+  std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> conkerAuxBus_;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.
   bool bankOverridden_ = false;
