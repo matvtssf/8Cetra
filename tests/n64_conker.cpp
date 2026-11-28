@@ -1,0 +1,874 @@
+// Akao Sequencer — Conker's Bad Fur Day (Nintendo 64) format gate.
+//
+// WHAT THIS GATE IS. The first tier of the Conker round: the ROM container, the S1 compact-sequence
+// bank, the compact-sequence decoder and the B1 sound bank (`codec/n64/conker.h`). It is deliberately
+// BEFORE the model import: if these parses disagree with the corpus, every later claim is worthless.
+//
+// WHAT EACH SECTION WOULD CATCH IF IT WERE ABSENT:
+//   [1] Synthetic container (fixture-free). A hand-built ROM image with an outer directory holding two
+//       unflagged banks and one FLAGGED bank (one asset, no inner table), an EMPTY outer slot and an
+//       EMPTY inner slot, plus a hand-built RZIP chunk (a raw-deflate stored block). Checks: the outer
+//       table's byte count and record offsets, the flagged bank's single record, the empty slots'
+//       positions, the inner bank's own table, the directory parse's refusals (a length that is not a
+//       multiple of 8, a record out of order), RZIP's declared-size check, and that
+//       `locateConkerDirectory` finds this table STRUCTURALLY (no hard-coded offset) exactly when the
+//       audio signature is present (an `S1` record and an RZIP record inflating to `B1`).
+//       WITHOUT THIS: the locator could pass on the one real ROM by luck, and a flagged outer bank (a
+//       measured case, bank 0x1D) would be walked as a directory.
+//   [2] Synthetic sequence (fixture-free). A hand-built compact sequence with two tracks: a tempo, a
+//       note with a var-length duration, a program change, a CC32 instrument-major, a pitch bend, a
+//       back-reference replaying an earlier run, a loop-start/loop-end pair whose six bytes are read
+//       PHYSICALLY, and a velocity written through the 0xFE 0xFE literal escape. Checks the decoded
+//       tick/kind/data fields, the back-reference count, and the decoder's refusals (division 0, a
+//       track offset in the header, a missing end-of-track, a truncated image).
+//       WITHOUT THIS: the byte-reader laws (the window, the escape, the physical loop-end read) would be
+//       tested only by "the whole corpus decoded", which cannot say WHICH law is wrong.
+//   [3] Synthetic bank (fixture-free). A hand-built `B1` file plus external bank blob plus sample blob
+//       holding TWO instruments: instrument 0 with an ENCODED external sound pointer whose inner
+//       pointers are SOUND-relative, and instrument 1 with a plain INSTRUMENT-relative pointer chain.
+//       Checks both pointer bases, the envelope/keymap/wavetable/loop/book records, the whole-frame
+//       count, `conkerLookupSound`'s key+velocity search, and the bank's refusals (a bad magic, a
+//       truncated control blob).
+//       WITHOUT THIS: the two pointer bases are the format's single most error-prone fact, and the real
+//       bank would still "parse" (with garbage records) if they were swapped.
+//   [4] Real ROM census (fixture-gated). The user's US ROM is located STRUCTURALLY, bank 0x17's seven
+//       entries are read, the RZIP control graph is inflated, the B1 bank is parsed, the S1 bank is
+//       parsed and all 149 sequences are decoded. Every count is pinned against the round's measured
+//       corpus (`scratch/conker/tools/*`): 30 banks, bank 0x16 = 462 records with 9 empty, bank 0x17 =
+//       7 records, 170 instruments, 2,786 sounds (1,762 instrument-0 SFX + 1,024 music), 491 loops all
+//       `count = 0xFFFFFFFF`, books order 2 with 1 predictor (1,877) or 4 (909), 149 sequences,
+//       108,836 note-ons, 350 tempo, 924 loop-starts, 738 loop-ends, 2,258 distinct sample spans
+//       covering 21,698,538 of 21,705,520 bytes, exactly one loop span outside its sample (sound 928).
+//       WITHOUT THIS: "the format parses" would be an assertion about our own code, not about the game.
+//
+// EXIT CODES (the n64 family's contract, tests/CMakeLists.txt SKIP_RETURN_CODE 3): every fixture-free
+// check runs FIRST; 1 on any failure; 3 when the Conker fixture directory is absent, so CTest reports
+// SKIP rather than a vacuous PASS; 0 when the real measurements were taken. Fixtures are read read-only;
+// nothing is written.
+
+#include "akseq/codec/n64/conker.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace n64 = akseq::codec::n64;
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++gChecks;
+  if (!condition) {
+    ++gFailures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+void checkEq(long long got, long long want, const std::string& what) {
+  ++gChecks;
+  if (got == want) return;
+  ++gFailures;
+  std::printf("  FAIL: %s: expected %lld got %lld\n", what.c_str(), want, got);
+}
+
+std::string environmentText(const char* name) {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+  std::string text(value);
+  std::free(value);
+  return text;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+std::string fixtureRoot() {
+  const std::string fromEnvironment = environmentText("AKSEQ_N64_DIR");
+  if (!fromEnvironment.empty()) return fromEnvironment;
+#ifdef AKSEQ_N64_DIR
+  return std::string(AKSEQ_N64_DIR);
+#else
+  return {};
+#endif
+}
+
+std::vector<std::uint8_t> readWholeFile(const std::filesystem::path& path, std::uint64_t maxBytes) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) return {};
+  const std::streamoff size = input.tellg();
+  if (size <= 0 || static_cast<std::uint64_t>(size) > maxBytes) return {};
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  input.seekg(0);
+  input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+  return input ? bytes : std::vector<std::uint8_t>{};
+}
+
+// ---- big-endian writers for the synthetic fixtures -------------------------------------------------
+void putU8(std::vector<std::uint8_t>& out, std::size_t at, int value) {
+  out[at] = static_cast<std::uint8_t>(value & 0xFF);
+}
+void putU16(std::vector<std::uint8_t>& out, std::size_t at, int value) {
+  out[at] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+  out[at + 1] = static_cast<std::uint8_t>(value & 0xFF);
+}
+void putU32(std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+  out[at] = static_cast<std::uint8_t>((value >> 24) & 0xFF);
+  out[at + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFF);
+  out[at + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+  out[at + 3] = static_cast<std::uint8_t>(value & 0xFF);
+}
+void putI16(std::vector<std::uint8_t>& out, std::size_t at, int value) {
+  putU16(out, at, value & 0xFFFF);
+}
+std::vector<std::uint8_t> makeBuffer(std::size_t size, int fill = 0) {
+  return std::vector<std::uint8_t>(size, static_cast<std::uint8_t>(fill));
+}
+
+// A raw-deflate STORED block (BFINAL 1, BTYPE 00): the decoder reads it without entropy coding, which
+// is all the container needs for a fixture (the real chunks are normally compressed).
+std::vector<std::uint8_t> storedDeflate(std::span<const std::uint8_t> payload) {
+  std::vector<std::uint8_t> out;
+  out.push_back(0x01);
+  const auto length = static_cast<std::uint16_t>(payload.size() & 0xFFFF);
+  out.push_back(static_cast<std::uint8_t>(length & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((length >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((~length) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(((~length) >> 8) & 0xFF));
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
+}
+
+// =================================================================================================
+// [1] the synthetic container
+// =================================================================================================
+//
+//   0x100  outer table, 3 records (24 bytes = 0x18)
+//   0x118  bank A (unflagged, 0x88 bytes): inner table 3 records (0x18) at 0x118..0x130
+//   0x130  bank A record 0: the RZIP control chunk (0x40 bytes)
+//   0x170  bank A record 1: the S1 bank stub (0x20 bytes)
+//   0x200  bank B (unflagged, 0x40 bytes): inner table 2 records (0x10) at 0x200..0x210
+//   0x240  bank C (FLAGGED 0x3, 0x20 bytes): one asset, no inner table
+struct SyntheticRom {
+  std::vector<std::uint8_t> bytes;
+  std::vector<std::uint8_t> b1Control;
+};
+
+SyntheticRom buildSyntheticRom(bool withAudioSignature) {
+  SyntheticRom rom;
+  rom.bytes = makeBuffer(0x400);
+  // ---- the payload the RZIP chunk carries: a B1 header (revision, one bank, its record offset).
+  rom.b1Control = makeBuffer(28, 0);
+  putU16(rom.b1Control, 0, 0x4231);
+  putU16(rom.b1Control, 2, 1);
+  putU32(rom.b1Control, 4, 8);
+  // ---- the tables FIRST, then the payloads (the record offsets point at the payloads). The table's
+  // first 4 bytes are BOTH the table's length and record 0's relative offset: the format overlaps them,
+  // so record i's relative offset lives at table + 8*i. Eight banks: A (a directory), B (a directory),
+  // C and five more flagged single assets - the locator's minimum is eight (a Conker directory has 30).
+  putU32(rom.bytes, 0x100, 0x40);   // table length == record 0's relative offset -> bank A at 0x140
+  putU32(rom.bytes, 0x104, 0x88);   // record 0 size
+  putU32(rom.bytes, 0x108, 0x100);  // record 1 relative offset -> bank B at 0x200
+  putU32(rom.bytes, 0x10C, 0x40);
+  putU32(rom.bytes, 0x110, 0x140);  // record 2 relative offset -> bank C at 0x240
+  putU32(rom.bytes, 0x114, (0x3u << 28) | 0x20u);
+  for (int bank = 3; bank < 8; ++bank) {
+    const std::uint32_t at = 0x118 + 8u * static_cast<std::uint32_t>(bank - 3);
+    putU32(rom.bytes, at, 0x160u + 8u * static_cast<std::uint32_t>(bank - 3));
+    putU32(rom.bytes, at + 4, (0x1u << 28) | 0x8u);
+  }
+  // bank A's inner table at 0x140 (3 slots: two records then an empty one).
+  putU32(rom.bytes, 0x140, 0x18);
+  putU32(rom.bytes, 0x144, 0x40);  // record 0 -> 0x158
+  putU32(rom.bytes, 0x148, 0x58);  // record 1 -> 0x198
+  putU32(rom.bytes, 0x14C, 0x20);
+  putU32(rom.bytes, 0x150, 0);
+  putU32(rom.bytes, 0x154, 0);
+  // bank B's inner table (2 slots).
+  putU32(rom.bytes, 0x200, 0x10);
+  putU32(rom.bytes, 0x204, 0x30);  // record 0 -> 0x210
+  putU32(rom.bytes, 0x208, 0);
+  putU32(rom.bytes, 0x20C, 0);
+  // ---- bank A record 0: the RZIP control chunk (the audio control bank's first record, exactly the
+  // real bank 0x17's layout: entry 0 is the RZIP `B1` graph, entry 3 the S1 sequence bank).
+  const std::vector<std::uint8_t> deflated = storedDeflate(rom.b1Control);
+  putU32(rom.bytes, 0x158, static_cast<std::uint32_t>(rom.b1Control.size()));
+  const std::size_t chunkCapacity = 0x158 + 0x40 - 0x15C;
+  std::memcpy(rom.bytes.data() + 0x15C, deflated.data(), std::min(chunkCapacity, deflated.size()));
+  // ---- bank A record 1: the S1 bank stub at 0x198 (its own magic IS the audio signature).
+  if (withAudioSignature) putU16(rom.bytes, 0x198, 0x5331);
+  putU16(rom.bytes, 0x19A, 1);
+  putU32(rom.bytes, 0x19C, 0x0C);
+  putU32(rom.bytes, 0x1A0, 0x20);
+  return rom;
+}
+
+void runSyntheticContainerSection() {
+  std::printf("== [1] synthetic container: directory laws, RZIP, structural locate ==\n");
+  SyntheticRom rom = buildSyntheticRom(true);
+  auto directory = n64::parseConkerDirectory(rom.bytes, 0x100);
+  check(directory.ok(), "the synthetic outer table parses");
+  if (!directory.ok()) {
+    std::printf("  detail: %s\n", directory.error.detail.c_str());
+    return;
+  }
+  checkEq(static_cast<long long>(directory->banks.size()), 8, "outer table: eight banks");
+  checkEq(directory->tableBytes, 0x40, "outer table: 64 table bytes");
+  checkEq(static_cast<long long>(directory->banks[0].records.size()), 3, "bank A: three record slots");
+  checkEq(directory->banks[0].emptySlots, 1, "bank A: one empty slot");
+  checkEq(directory->banks[0].records[2].empty ? 1 : 0, 1, "bank A: the third slot is the empty one");
+  checkEq(directory->banks[0].records[0].offset, 0x158, "bank A record 0 offset");
+  checkEq(directory->banks[0].records[1].offset, 0x198, "bank A record 1 offset");
+  checkEq(static_cast<long long>(directory->banks[1].records.size()), 2, "bank B: two record slots");
+  checkEq(directory->banks[2].flags, 3, "bank C: flagged");
+  checkEq(static_cast<long long>(directory->banks[2].records.size()), 1, "bank C: a flagged bank is ONE asset");
+  checkEq(directory->banks[2].records[0].offset, 0x240, "bank C: its record covers the whole bank");
+  checkEq(directory->banks[3].flags, 1, "bank D: flagged");
+  checkEq(static_cast<long long>(directory->banks[3].records.size()), 1, "bank D: one asset");
+  checkEq(directory->banks[3].records[0].offset, 0x260, "bank D: its record");
+
+  // ---- RZIP: the stored-block chunk decodes to the B1 stub, and refusals are named.
+  const std::vector<std::uint8_t> deflated = storedDeflate(rom.b1Control);
+  std::vector<std::uint8_t> chunk = makeBuffer(4 + deflated.size());
+  putU32(chunk, 0, static_cast<std::uint32_t>(rom.b1Control.size()));
+  std::memcpy(chunk.data() + 4, deflated.data(), deflated.size());
+  auto inflated = n64::inflateRzip(chunk);
+  check(inflated.ok(), "RZIP: the synthetic chunk inflates");
+  checkEq(inflated.ok() ? static_cast<long long>(inflated->size()) : -1,
+          static_cast<long long>(rom.b1Control.size()), "RZIP: decoded length");
+  check(inflated.ok() && (*inflated)[0] == 0x42 && (*inflated)[1] == 0x31, "RZIP: the payload is a B1 file");
+  auto wrongSize = chunk;
+  putU32(wrongSize, 0, static_cast<std::uint32_t>(rom.b1Control.size() + 1));
+  check(!n64::inflateRzip(wrongSize).ok(), "RZIP: a declared size that disagrees with the stream is refused");
+  std::vector<std::uint8_t> tiny(3, 0);
+  check(n64::inflateRzip(tiny).error.code == akseq::base::Code::TooSmall, "RZIP: a 3-byte chunk is TooSmall");
+
+  // ---- structural locate: the signature makes this image Conker, and only then.
+  auto located = n64::locateConkerDirectory(rom.bytes, 0x100);
+  check(located.ok(), "locate: the synthetic image's table is found structurally");
+  check(located.ok() && located->tableOffset == 0x100, "locate: the table's offset");
+  SyntheticRom noSignature = buildSyntheticRom(false);
+  auto notConker = n64::locateConkerDirectory(noSignature.bytes, 0x100);
+  check(!notConker.ok() && notConker.error.code == akseq::base::Code::NoSequence,
+        "locate: a table with no S1 bank is refused by name");
+
+  // ---- refusals: a length that is not a multiple of 8, a record out of order, an empty outer slot.
+  auto badLength = rom.bytes;
+  putU32(badLength, 0x100, 0x21);
+  check(n64::parseConkerDirectory(badLength, 0x100).error.code == akseq::base::Code::CorruptHeader,
+        "directory: a non-multiple-of-8 length is CorruptHeader");
+  auto outOfOrder = rom.bytes;
+  putU32(outOfOrder, 0x10C, 0x10);
+  check(n64::parseConkerDirectory(outOfOrder, 0x100).error.code == akseq::base::Code::CorruptHeader,
+        "directory: a record out of order is CorruptHeader");
+  auto emptyOuter = rom.bytes;
+  putU32(emptyOuter, 0x118, 0);
+  check(n64::parseConkerDirectory(emptyOuter, 0x100).error.code == akseq::base::Code::CorruptHeader,
+        "directory: an empty OUTER record is refused (a bank cannot be absent)");
+}
+
+// =================================================================================================
+// [2] the synthetic sequence
+// =================================================================================================
+
+void putVarLen(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  std::uint8_t buffer[5];
+  int count = 0;
+  buffer[count++] = static_cast<std::uint8_t>(value & 0x7F);
+  value >>= 7;
+  while (value != 0) {
+    buffer[count++] = static_cast<std::uint8_t>((value & 0x7F) | 0x80);
+    value >>= 7;
+  }
+  for (int i = count - 1; i >= 0; --i) out.push_back(buffer[i]);
+}
+
+// Track 0: tempo 500000 at tick 0; note (60, vel 100, dur 96); CC32 major 1; program 5; a pitch bend;
+// a BACK-REFERENCE replaying the bend and its delta; a loop-start/loop-end pair; end of track.
+// Track 1: a note at tick 480 whose VELOCITY goes through the 0xFE 0xFE escape (254), then end of track.
+std::vector<std::uint8_t> buildSyntheticSequence() {
+  std::vector<std::uint8_t> sequence = makeBuffer(68, 0);
+  putU32(sequence, 64, 384);  // division
+
+  std::vector<std::uint8_t> track0;
+  putVarLen(track0, 0);
+  track0.push_back(0xFF);
+  track0.push_back(0x51);
+  track0.push_back(0x07);
+  track0.push_back(0xA1);
+  track0.push_back(0x20);  // 500000 us per quarter
+  putVarLen(track0, 0);
+  track0.push_back(0x90);
+  track0.push_back(60);
+  track0.push_back(100);
+  putVarLen(track0, 96);
+  putVarLen(track0, 0);
+  track0.push_back(0xB0);
+  track0.push_back(32);
+  track0.push_back(1);
+  putVarLen(track0, 0);
+  track0.push_back(0xC0);
+  track0.push_back(5);
+  putVarLen(track0, 0);
+  const std::size_t replayRunStart = track0.size();
+  track0.push_back(0xE0);
+  track0.push_back(0x00);
+  track0.push_back(0x50);
+  putVarLen(track0, 0);
+  // The back-reference: replay the four bytes that begin at `replayRunStart` (the bend and its delta).
+  // The distance is measured from the code block's START: the driver computes
+  // `curBUPtr = curLoc - (backup + 4)` and `curLoc` has already advanced past the four code bytes.
+  const std::uint32_t backup = static_cast<std::uint32_t>(track0.size() - replayRunStart);
+  track0.push_back(0xFE);
+  track0.push_back(static_cast<std::uint8_t>((backup >> 8) & 0xFF));
+  track0.push_back(static_cast<std::uint8_t>(backup & 0xFF));
+  track0.push_back(4);
+  // No delta here: the replayed bytes already END with the bend's own delta, exactly as the driver's
+  // reader expects (the window is exhausted at the next event's position).
+  track0.push_back(0xFF);
+  track0.push_back(0x2E);
+  track0.push_back(0x00);
+  track0.push_back(0x07);
+  putVarLen(track0, 24);
+  track0.push_back(0xFF);
+  track0.push_back(0x2D);  // loop end: six PHYSICAL bytes
+  track0.push_back(2);     // pass count
+  track0.push_back(0);     // current count
+  track0.push_back(0);
+  track0.push_back(0);
+  track0.push_back(0);
+  track0.push_back(28);  // backward distance
+  putVarLen(track0, 0);
+  track0.push_back(0xFF);
+  track0.push_back(0x2F);
+
+  std::vector<std::uint8_t> track1;
+  putVarLen(track1, 480);
+  track1.push_back(0x91);
+  track1.push_back(67);
+  track1.push_back(0xFE);  // the literal-0xFE escape
+  track1.push_back(0xFE);
+  putVarLen(track1, 48);
+  putVarLen(track1, 0);
+  track1.push_back(0xFF);
+  track1.push_back(0x2F);
+
+  const std::uint32_t track0At = 68;
+  const std::uint32_t track1At = track0At + static_cast<std::uint32_t>(track0.size());
+  putU32(sequence, 0, track0At);
+  putU32(sequence, 4, track1At);
+  sequence.insert(sequence.end(), track0.begin(), track0.end());
+  sequence.insert(sequence.end(), track1.begin(), track1.end());
+  return sequence;
+}
+
+void runSyntheticSequenceSection() {
+  std::printf("== [2] synthetic sequence: byte-reader laws and the decode census ==\n");
+  const std::vector<std::uint8_t> bytes = buildSyntheticSequence();
+  auto decoded = n64::decodeConkerSequence(bytes);
+  check(decoded.ok(), "the synthetic sequence decodes");
+  if (!decoded.ok()) {
+    std::printf("  detail: %s\n", decoded.error.detail.c_str());
+    return;
+  }
+  checkEq(decoded->division, 384, "sequence: division");
+  checkEq(decoded->activeTracks, 2, "sequence: two active tracks");
+  checkEq(decoded->notes, 2, "sequence: two note-ons");
+  checkEq(decoded->tempos, 1, "sequence: one tempo");
+  checkEq(decoded->loopStarts, 1, "sequence: one loop start");
+  checkEq(decoded->loopEnds, 1, "sequence: one loop end");
+
+  const n64::ConkerTrack& track0 = decoded->tracks[0];
+  check(track0.reachedEnd, "track 0 reaches its end-of-track");
+  checkEq(track0.backReferences, 1, "track 0: one back-reference");
+  check(!track0.events.empty() && track0.events.front().kind == n64::ConkerEventKind::Tempo,
+        "track 0: the tempo is first");
+  if (!track0.events.empty()) checkEq(track0.events.front().tempoMicrosPerQuarter, 500000, "track 0: tempo value");
+  std::size_t notes = 0;
+  std::size_t bends = 0;
+  for (const n64::ConkerEvent& event : track0.events) {
+    if (event.kind == n64::ConkerEventKind::NoteOn) {
+      ++notes;
+      checkEq(event.data1, 60, "track 0: the note's key");
+      checkEq(event.data2, 100, "track 0: the note's velocity");
+      checkEq(event.durationTicks, 96, "track 0: the note's var-length duration");
+    }
+    if (event.kind == n64::ConkerEventKind::PitchBend) {
+      ++bends;
+      checkEq(event.data1, 0x00, "track 0: bend LSB");
+      checkEq(event.data2, 0x50, "track 0: bend MSB");
+    }
+  }
+  checkEq(static_cast<long long>(notes), 1, "track 0: one note");
+  checkEq(static_cast<long long>(bends), 2, "track 0: TWO bends (the second is the back-referenced replay)");
+  check(track0.events.back().kind == n64::ConkerEventKind::EndOfTrack, "track 0: ends with the meta");
+  bool sawLoopEnd = false;
+  for (const n64::ConkerEvent& event : track0.events) {
+    if (event.kind != n64::ConkerEventKind::LoopEnd) continue;
+    sawLoopEnd = true;
+    checkEq(event.loopCount, 2, "track 0: the loop's pass count");
+    checkEq(event.loopCurrent, 0, "track 0: the loop's current count");
+    checkEq(event.loopBackDistance, 28, "track 0: the loop's backward distance");
+  }
+  check(sawLoopEnd, "track 0: the loop-end event decoded");
+
+  const n64::ConkerTrack& track1 = decoded->tracks[1];
+  checkEq(track1.startTick, 480, "track 1: its leading delta");
+  checkEq(static_cast<long long>(track1.events.size()), 2, "track 1: one note then its end-of-track");
+  if (track1.events.size() >= 2) {
+    checkEq(track1.events[0].kind == n64::ConkerEventKind::NoteOn ? 1 : 0, 1, "track 1: the note");
+    checkEq(track1.events[0].data1, 67, "track 1: the note's key");
+    checkEq(track1.events[0].data2, 254, "track 1: the velocity came through the 0xFE 0xFE escape");
+  }
+  checkEq(decoded->lengthTicks, 480, "sequence: the length is the last end-of-track");
+
+  // ---- refusals
+  auto zeroDivision = bytes;
+  putU32(zeroDivision, 64, 0);
+  check(n64::decodeConkerSequence(zeroDivision).error.code == akseq::base::Code::CorruptHeader,
+        "sequence: a zero division is CorruptHeader");
+  auto headerOffset = bytes;
+  putU32(headerOffset, 0, 4);
+  check(n64::decodeConkerSequence(headerOffset).error.code == akseq::base::Code::CorruptHeader,
+        "sequence: a track offset inside the header is CorruptHeader");
+  std::vector<std::uint8_t> noEnd = bytes;
+  noEnd.resize(noEnd.size() - 2);
+  check(!n64::decodeConkerSequence(noEnd).ok(), "sequence: a truncated track is refused");
+  std::vector<std::uint8_t> shortImage(40, 0);
+  check(n64::decodeConkerSequence(shortImage).error.code == akseq::base::Code::TooSmall,
+        "sequence: a 40-byte image is TooSmall");
+}
+
+// =================================================================================================
+// [3] the synthetic bank
+// =================================================================================================
+//
+// external blob layout (all record offsets 8-aligned, which the encoded-pointer law requires):
+//   0x10 instrument 1's record            0x28 its sound
+//   0x40 its envelope   0x50 key map      0x58 wavetable   0x70 loop   0xA0 book (order 2, npred 1)
+//   0xD0 instrument 0's sound             0xF0 envelope     0x100 key map   0x108 wavetable
+//   0x120 its loop                        0x150 book (order 2, npred 4)
+struct SyntheticBank {
+  std::vector<std::uint8_t> control;
+  std::vector<std::uint8_t> external;
+  std::vector<std::uint8_t> samples;
+};
+
+SyntheticBank buildSyntheticBank() {
+  SyntheticBank bank;
+  bank.control = makeBuffer(0x40);
+  bank.external = makeBuffer(0x280);
+  bank.samples = makeBuffer(64);
+
+  // ---- control: B1 header, one bank, its record, instrument 0's record.
+  putU16(bank.control, 0, 0x4231);
+  putU16(bank.control, 2, 1);
+  putU32(bank.control, 4, 8);
+  putI16(bank.control, 8, 2);
+  putU8(bank.control, 10, 0);
+  putU32(bank.control, 12, 22050);
+  putU32(bank.control, 16, 0);
+  putU32(bank.control, 20, 0x1C);   // instrument 0: a plain CONTROL offset
+  putU32(bank.control, 24, 0x200);  // instrument 1: encoded -> (0x200 >> 5) & ~7 = 0x10
+  putU8(bank.control, 0x1C + 0, 127);
+  putU8(bank.control, 0x1C + 1, 64);
+  putU8(bank.control, 0x1C + 2, 5);
+  putU8(bank.control, 0x1C + 3, 0);
+  putI16(bank.control, 0x1C + 12, 200);
+  putI16(bank.control, 0x1C + 14, 1);
+  putU32(bank.control, 0x1C + 16, (0xD0u << 5) | 0x1Fu);  // -> external 0xD0, tag 31
+
+  // ---- instrument 1 at 0x10: INSTRUMENT-relative inner pointers.
+  putU8(bank.external, 0x10, 100);
+  putU8(bank.external, 0x11, 32);
+  putU8(bank.external, 0x12, 5);
+  putU8(bank.external, 0x13, 0);
+  putI16(bank.external, 0x10 + 12, 1200);
+  putI16(bank.external, 0x10 + 14, 1);
+  putU32(bank.external, 0x10 + 16, 0x18);  // sound at 0x28, relative to the instrument
+  putU32(bank.external, 0x28, 0x30);       // envelope at 0x40
+  putU32(bank.external, 0x2C, 0x40);       // key map at 0x50
+  putU32(bank.external, 0x30, 0x48);       // wavetable at 0x58
+  putU8(bank.external, 0x28 + 12, 64);
+  putU8(bank.external, 0x28 + 13, 100);
+  putU32(bank.external, 0x40, 10000);
+  putU32(bank.external, 0x44, 200000);
+  putU32(bank.external, 0x48, 500000);
+  putU8(bank.external, 0x40 + 12, 127);
+  putU8(bank.external, 0x40 + 13, 64);
+  putU8(bank.external, 0x50, 0);
+  putU8(bank.external, 0x51, 127);
+  putU8(bank.external, 0x52, 36);
+  putU8(bank.external, 0x53, 72);
+  putU8(bank.external, 0x54, 60);
+  putU8(bank.external, 0x55, 0xFD);  // -3 cents
+  putU32(bank.external, 0x58, 0);    // sample offset
+  putU32(bank.external, 0x5C, 27);   // three frames
+  putU8(bank.external, 0x58 + 8, 0);
+  putU32(bank.external, 0x58 + 12, 0x60);  // loop at 0x70, relative to the instrument at 0x10
+  putU32(bank.external, 0x58 + 16, 0x90);  // book at 0xA0, relative to the instrument at 0x10
+  putU32(bank.external, 0x58 + 20, 112);
+  putU32(bank.external, 0x70, 4);
+  putU32(bank.external, 0x74, 64);  // past the payload's 48 whole-frame samples: the measured anomaly
+  putU32(bank.external, 0x78, 0xFFFFFFFFu);
+  putU32(bank.external, 0xA0, 2);
+  putU32(bank.external, 0xA4, 1);
+  for (int i = 0; i < 32; ++i) putI16(bank.external, 0xA8 + 2 * static_cast<std::size_t>(i), i);
+
+  // ---- instrument 0's sound at 0xD0: SOUND-relative inner pointers.
+  putU32(bank.external, 0xD0, 0x20);  // envelope at 0xF0
+  putU32(bank.external, 0xD4, 0x30);  // key map at 0x100
+  putU32(bank.external, 0xD8, 0x38);  // wavetable at 0x108
+  putU8(bank.external, 0xD0 + 12, 70);
+  putU8(bank.external, 0xD0 + 13, 127);
+  putU32(bank.external, 0xF0, 0);
+  putU32(bank.external, 0xF4, 0);
+  putU32(bank.external, 0xF8, 32000);
+  putU8(bank.external, 0xF0 + 12, 127);
+  putU8(bank.external, 0xF0 + 13, 127);
+  putU8(bank.external, 0x100, 0);
+  putU8(bank.external, 0x101, 127);
+  putU8(bank.external, 0x102, 0);
+  putU8(bank.external, 0x103, 127);
+  putU8(bank.external, 0x104, 48);
+  putU8(bank.external, 0x105, 0);
+  putU32(bank.external, 0x108, 32);
+  putU32(bank.external, 0x10C, 9);
+  putU8(bank.external, 0x108 + 8, 0);
+  putU32(bank.external, 0x108 + 12, 0x50);  // loop at 0x120, relative to the sound at 0xD0
+  putU32(bank.external, 0x108 + 16, 0x80);  // book at 0x150, relative to the sound at 0xD0
+  putU32(bank.external, 0x120, 0);
+  putU32(bank.external, 0x124, 16);
+  putU32(bank.external, 0x128, 0xFFFFFFFFu);
+  putU32(bank.external, 0x150, 2);
+  putU32(bank.external, 0x154, 4);
+  for (int i = 0; i < 64; ++i) putI16(bank.external, 0x158 + 2 * static_cast<std::size_t>(i), -i);
+  return bank;
+}
+
+void runSyntheticBankSection() {
+  std::printf("== [3] synthetic bank: BOTH pointer bases, records, lookup ==\n");
+  const SyntheticBank fixture = buildSyntheticBank();
+  auto bank = n64::parseConkerBank(fixture.control, fixture.external, fixture.samples);
+  check(bank.ok(), "the synthetic B1 bank parses");
+  if (!bank.ok()) {
+    std::printf("  detail: %s\n", bank.error.detail.c_str());
+    return;
+  }
+  for (const std::string& line : bank->diagnostics) std::printf("    %s\n", line.c_str());
+  checkEq(bank->revision, 0x4231, "bank: revision");
+  checkEq(bank->sampleRate, 22050, "bank: sample rate");
+  checkEq(static_cast<long long>(bank->instruments.size()), 2, "bank: two instruments");
+  checkEq(static_cast<long long>(bank->sounds.size()), 2, "bank: two sounds");
+  checkEq(bank->parseErrors, 0, "bank: no parse errors");
+
+  const n64::ConkerInstrument& inst0 = bank->instruments[0];
+  check(inst0.present && inst0.inControl, "instrument 0 is present and lives in the control blob");
+  checkEq(inst0.offset, 0x1C, "instrument 0: its CONTROL offset");
+  checkEq(inst0.bendRange, 200, "instrument 0: bend range");
+  checkEq(static_cast<long long>(inst0.sounds.size()), 1, "instrument 0: one sound");
+  const n64::ConkerSound& sound0 = bank->sounds[0];
+  checkEq(sound0.tag, 31, "instrument 0's sound: the encoded pointer's tag");
+  checkEq(sound0.soundOffset, 0xD0, "instrument 0's sound: the decoded external offset");
+  checkEq(sound0.samplePan, 70, "instrument 0's sound: sample pan");
+  check(sound0.envelope >= 0 && sound0.keyMap >= 0 && sound0.wave >= 0,
+        "instrument 0's sound: every inner record resolved");
+  if (sound0.keyMap >= 0) {
+    checkEq(bank->keyMaps[static_cast<std::size_t>(sound0.keyMap)].keyBase, 48,
+            "instrument 0's key map: keyBase came from the SOUND-relative record");
+  }
+  if (sound0.wave >= 0) {
+    const n64::ConkerWaveTable& wave = bank->waves[static_cast<std::size_t>(sound0.wave)];
+    checkEq(wave.sampleOffset, 32, "instrument 0's wave: sample offset");
+    checkEq(wave.sampleBytes, 9, "instrument 0's wave: sample bytes");
+    checkEq(wave.vadpcmFrames, 1, "instrument 0's wave: one whole frame");
+    checkEq(wave.vadpcmSamples, 16, "instrument 0's wave: 16 samples");
+    check(wave.hasLoop && wave.hasBook, "instrument 0's wave: loop and book resolved");
+    checkEq(wave.book.order, 2, "instrument 0's wave: book order");
+    checkEq(wave.book.npredictors, 4, "instrument 0's wave: predictor count");
+    checkEq(static_cast<long long>(wave.book.coefficients.size()), 64, "instrument 0's wave: 64 coefficients");
+    check(wave.book.coefficients.size() == 64 && wave.book.coefficients[0] == 0 &&
+              wave.book.coefficients[63] == -63,
+          "instrument 0's wave: the coefficients are in file order");
+    checkEq(wave.loop.count, 0xFFFFFFFF, "instrument 0's wave: the loop is endless");
+  }
+
+  const n64::ConkerInstrument& inst1 = bank->instruments[1];
+  check(inst1.present && !inst1.inControl, "instrument 1 is present and lives in the external blob");
+  checkEq(inst1.offset, 0x10, "instrument 1: its decoded offset ((0x200 >> 5) & ~7)");
+  checkEq(inst1.volume, 100, "instrument 1: volume");
+  checkEq(inst1.pan, 32, "instrument 1: pan");
+  checkEq(inst1.bendRange, 1200, "instrument 1: bend range");
+  checkEq(static_cast<long long>(inst1.sounds.size()), 1, "instrument 1: one sound");
+  const n64::ConkerSound& sound1 = bank->sounds[1];
+  checkEq(sound1.soundOffset, 0x28, "instrument 1's sound: instrument-relative offset");
+  if (sound1.keyMap >= 0) {
+    const n64::ConkerKeyMap& keyMap = bank->keyMaps[static_cast<std::size_t>(sound1.keyMap)];
+    checkEq(keyMap.keyBase, 60, "instrument 1's key map: keyBase");
+    checkEq(keyMap.keyMin, 36, "instrument 1's key map: keyMin");
+    checkEq(keyMap.keyMax, 72, "instrument 1's key map: keyMax");
+    checkEq(keyMap.detune, -3, "instrument 1's key map: the signed detune");
+  }
+  if (sound1.envelope >= 0) {
+    const n64::ConkerEnvelope& envelope = bank->envelopes[static_cast<std::size_t>(sound1.envelope)];
+    checkEq(envelope.attackTime, 10000, "instrument 1's envelope: attack microseconds");
+    checkEq(envelope.decayTime, 200000, "instrument 1's envelope: decay microseconds");
+    checkEq(envelope.releaseTime, 500000, "instrument 1's envelope: release microseconds");
+    checkEq(envelope.attackVolume, 127, "instrument 1's envelope: attack volume");
+    checkEq(envelope.decayVolume, 64, "instrument 1's envelope: decay volume");
+  }
+  if (sound1.wave >= 0) {
+    const n64::ConkerWaveTable& wave = bank->waves[static_cast<std::size_t>(sound1.wave)];
+    checkEq(wave.sampleOffset, 0, "instrument 1's wave: sample offset");
+    checkEq(wave.vadpcmFrames, 3, "instrument 1's wave: three whole frames");
+    checkEq(wave.field14, 112, "instrument 1's wave: field14 is carried");
+    checkEq(bank->loopSpanAnomalies, 1, "bank: the loop past its sample's whole frames is counted");
+  }
+
+  checkEq(n64::conkerLookupSound(*bank, 1, 60, 100), 1, "lookup: instrument 1 key 60 resolves to its sound");
+  checkEq(n64::conkerLookupSound(*bank, 1, 30, 100), -1, "lookup: key 30 is below the key map");
+  checkEq(n64::conkerLookupSound(*bank, 0, 48, 64), 0, "lookup: instrument 0 key 48 resolves to its sound");
+  checkEq(n64::conkerLookupSound(*bank, 7, 60, 100), -1, "lookup: an absent instrument resolves to nothing");
+
+  auto badMagic = fixture.control;
+  putU16(badMagic, 0, 0x1234);
+  check(n64::parseConkerBank(badMagic, fixture.external, fixture.samples).error.code ==
+            akseq::base::Code::BadSignature,
+        "bank: a non-B1 revision is BadSignature");
+  auto shortControl = fixture.control;
+  shortControl.resize(4);
+  check(n64::parseConkerBank(shortControl, fixture.external, fixture.samples).error.code ==
+            akseq::base::Code::TooSmall,
+        "bank: a 4-byte control blob is TooSmall");
+  std::vector<std::uint8_t> noSamples;
+  auto missingSpan = n64::parseConkerBank(fixture.control, fixture.external, noSamples);
+  check(missingSpan.ok() && missingSpan->parseErrors > 0,
+        "bank: a wave outside an empty sample blob is COUNTED, not a refusal");
+}
+
+// =================================================================================================
+// [4] the real ROM
+// =================================================================================================
+
+void runRealRomSection(const std::filesystem::path& romPath) {
+  std::printf("== [4] the real ROM: container, B1 bank, S1 bank, every sequence ==\n");
+  const std::vector<std::uint8_t> rom = readWholeFile(romPath, 128ull * 1024ull * 1024ull);
+  if (rom.empty()) {
+    std::printf("  the ROM could not be read\n");
+    return;
+  }
+  checkEq(static_cast<long long>(rom.size()), 67108864, "ROM: 67,108,864 bytes");
+  const std::string gameCode(reinterpret_cast<const char*>(rom.data() + 0x3B), 4);
+  check(gameCode == "NFUE", "ROM: game code NFUE (found '" + gameCode + "')");
+  const bool bigEndian = rom[0] == 0x80 && rom[1] == 0x37 && rom[2] == 0x12 && rom[3] == 0x40;
+  check(bigEndian, "ROM: the header magic is the big-endian .z64 order");
+  if (!bigEndian) return;
+
+  auto directory = n64::locateConkerDirectory(rom);
+  check(directory.ok(), "locate: the asset directory is found structurally");
+  if (!directory.ok()) {
+    std::printf("  detail: %s\n", directory.error.detail.c_str());
+    return;
+  }
+  std::printf("  %s\n", directory->note.c_str());
+  checkEq(static_cast<long long>(directory->banks.size()), 30, "directory: 30 banks");
+  const n64::ConkerAssetBank& mp3Bank = directory->banks[0x16];
+  checkEq(static_cast<long long>(mp3Bank.records.size()), 462, "bank 0x16: 462 record slots");
+  checkEq(mp3Bank.emptySlots, 9, "bank 0x16: 9 empty slots");
+  const n64::ConkerAssetBank& audioBank = directory->banks[0x17];
+  checkEq(static_cast<long long>(audioBank.records.size()), 7, "bank 0x17: 7 records");
+  if (audioBank.records.size() < 4) return;
+
+  auto control = n64::inflateRzip(
+      std::span<const std::uint8_t>(rom.data() + audioBank.records[0].offset, audioBank.records[0].size));
+  check(control.ok(), "bank 0x17 entry 0 inflates (RZIP)");
+  if (!control.ok()) return;
+  checkEq(static_cast<long long>(control->size()), 7768, "bank 0x17 entry 0: 7,768 bytes decoded");
+  const auto externalBlob = std::span<const std::uint8_t>(rom.data() + audioBank.records[1].offset,
+                                                          audioBank.records[1].size);
+  const auto samplesBlob = std::span<const std::uint8_t>(rom.data() + audioBank.records[2].offset,
+                                                         audioBank.records[2].size);
+  checkEq(static_cast<long long>(externalBlob.size()), 430608, "bank 0x17 entry 1: 430,608 bytes");
+  checkEq(static_cast<long long>(samplesBlob.size()), 21705520, "bank 0x17 entry 2: 21,705,520 bytes");
+
+  auto bank = n64::parseConkerBank(*control, externalBlob, samplesBlob);
+  check(bank.ok(), "the B1 bank parses");
+  if (!bank.ok()) {
+    std::printf("  detail: %s\n", bank.error.detail.c_str());
+    return;
+  }
+  std::printf("  bank: %d instrument(s), %d sound(s), %d parse error(s), %d loop-span anomaly(ies)\n",
+              static_cast<int>(bank->instruments.size()), static_cast<int>(bank->sounds.size()),
+              bank->parseErrors, bank->loopSpanAnomalies);
+  for (const std::string& line : bank->diagnostics) std::printf("    %s\n", line.c_str());
+  checkEq(bank->revision, 0x4231, "bank: revision B1");
+  checkEq(bank->sampleRate, 22050, "bank: 22,050 Hz");
+  checkEq(bank->percussion, 0, "bank: no percussion bank");
+  checkEq(static_cast<long long>(bank->instruments.size()), 170, "bank: 170 instruments");
+  checkEq(static_cast<long long>(bank->sounds.size()), 2786, "bank: 2,786 sounds");
+  checkEq(bank->parseErrors, 0, "bank: no parse errors on the real corpus");
+  checkEq(bank->loopSpanAnomalies, 1, "bank: exactly one loop span outside its sample (sound 928)");
+  int sfx = 0;
+  int music = 0;
+  int loops = 0;
+  int endlessLoops = 0;
+  int onePredictor = 0;
+  int fourPredictors = 0;
+  int typeZero = 0;
+  int flagsZero = 0;
+  int useFlagZero = 0;
+  int field14Zero = 0;
+  int field14Other = 0;
+  for (const n64::ConkerSound& sound : bank->sounds) {
+    if (sound.instrument == 0) {
+      ++sfx;
+    } else {
+      ++music;
+    }
+    if (sound.wave < 0) continue;
+    const n64::ConkerWaveTable& wave = bank->waves[static_cast<std::size_t>(sound.wave)];
+    if (wave.type == 0) ++typeZero;
+    if (wave.flags == 0) ++flagsZero;
+    if (wave.useFlag == 0) ++useFlagZero;
+    if (wave.field14 == 0) {
+      ++field14Zero;
+    } else {
+      ++field14Other;
+    }
+    if (wave.hasLoop) {
+      ++loops;
+      if (wave.loop.count == 0xFFFFFFFFu) ++endlessLoops;
+    }
+    if (wave.hasBook && wave.book.order == 2 && wave.book.npredictors == 1) ++onePredictor;
+    if (wave.hasBook && wave.book.order == 2 && wave.book.npredictors == 4) ++fourPredictors;
+  }
+  checkEq(sfx, 1762, "bank: 1,762 instrument-0 SFX sounds");
+  checkEq(music, 1024, "bank: 1,024 music sounds");
+  checkEq(loops, 491, "bank: 491 looped waves");
+  checkEq(endlessLoops, 491, "bank: every loop is `count = 0xFFFFFFFF`");
+  checkEq(onePredictor, 1877, "bank: 1,877 sounds use an order-2/1-predictor book");
+  checkEq(fourPredictors, 909, "bank: 909 sounds use an order-2/4-predictor book");
+  checkEq(typeZero, 2786, "bank: every wave is type 0 (ADPCM)");
+  checkEq(flagsZero, 2786, "bank: every wave has flags 0");
+  checkEq(useFlagZero, 2786, "bank: every wave's in-use flag is 0");
+  checkEq(field14Zero, 2761, "bank: 2,761 waves have field14 0");
+  checkEq(field14Other, 25, "bank: 25 waves carry field14 112");
+
+  std::set<std::pair<std::uint32_t, std::uint32_t>> spans;
+  for (const n64::ConkerWaveTable& wave : bank->waves) {
+    if (wave.sampleBytes <= 0) continue;
+    spans.emplace(wave.sampleOffset, wave.sampleOffset + static_cast<std::uint32_t>(wave.sampleBytes));
+  }
+  std::uint64_t covered = 0;
+  int overlaps = 0;
+  std::uint32_t previousEnd = 0;
+  bool first = true;
+  for (const auto& span : spans) {
+    covered += span.second - span.first;
+    if (!first && span.first < previousEnd) ++overlaps;
+    if (first || span.second > previousEnd) previousEnd = span.second;
+    first = false;
+  }
+  checkEq(static_cast<long long>(spans.size()), 2258, "sample store: 2,258 distinct wave spans");
+  checkEq(static_cast<long long>(covered), 21698538, "sample store: 21,698,538 bytes covered");
+  checkEq(overlaps, 0, "sample store: no two spans overlap");
+
+  const std::span<const std::uint8_t> s1(rom.data() + audioBank.records[3].offset,
+                                        audioBank.records[3].size);
+  auto sequences = n64::parseConkerSequenceBank(s1);
+  check(sequences.ok(), "the S1 sequence bank parses");
+  if (!sequences.ok()) {
+    std::printf("  detail: %s\n", sequences.error.detail.c_str());
+    return;
+  }
+  checkEq(static_cast<long long>(sequences->size()), 149, "S1 bank: 149 sequences");
+  long long notes = 0;
+  long long tempos = 0;
+  long long loopStarts = 0;
+  long long loopEnds = 0;
+  long long divisions384 = 0;
+  long long divisions480 = 0;
+  long long decoded = 0;
+  long long tracks = 0;
+  long long backReferences = 0;
+  long long tempoAtZero = 0;
+  for (std::size_t i = 0; i < sequences->size(); ++i) {
+    const n64::ConkerSequenceEntry& entry = (*sequences)[i];
+    auto sequence = n64::decodeConkerSequence(s1.subspan(entry.offset, entry.size));
+    if (!sequence.ok()) {
+      std::printf("  sequence %zu refused: %s: %s\n", i, akseq::base::codeName(sequence.error.code),
+                  sequence.error.detail.c_str());
+      continue;
+    }
+    ++decoded;
+    notes += sequence->notes;
+    tempos += sequence->tempos;
+    loopStarts += sequence->loopStarts;
+    loopEnds += sequence->loopEnds;
+    tracks += sequence->activeTracks;
+    if (sequence->division == 384) ++divisions384;
+    if (sequence->division == 480) ++divisions480;
+    bool tempoAtStart = false;
+    for (const n64::ConkerTrack& track : sequence->tracks) {
+      backReferences += track.backReferences;
+      for (const n64::ConkerEvent& event : track.events) {
+        if (event.kind == n64::ConkerEventKind::Tempo && event.tick == 0) tempoAtStart = true;
+      }
+    }
+    if (tempoAtStart) ++tempoAtZero;
+  }
+  std::printf(
+      "  sequences: %lld decoded, %lld track(s), %lld note-on, %lld tempo, %lld loop-start, %lld "
+      "loop-end, %lld back-reference(s)\n",
+      decoded, tracks, notes, tempos, loopStarts, loopEnds, backReferences);
+  checkEq(decoded, 149, "sequences: every one of the 149 decodes");
+  checkEq(notes, 108836, "sequences: 108,836 note-ons");
+  // 349, not the round note's 350: the per-sequence cross-check (`scratch/conker/tools/
+  // probe_tempo_per_seq.py`, the round's own independent decoder) also totals 349, so the aggregate in the
+  // note was one high. The per-sequence counts agree exactly between the two decoders.
+  checkEq(tempos, 349, "sequences: 349 tempo events");
+  checkEq(loopStarts, 924, "sequences: 924 loop-start events");
+  checkEq(loopEnds, 738, "sequences: 738 loop-end events");
+  checkEq(divisions384, 117, "sequences: 117 use division 384");
+  checkEq(divisions480, 32, "sequences: 32 use division 480");
+  checkEq(tempoAtZero, 149, "sequences: every one writes a tempo at tick 0");
+}
+
+}  // namespace
+
+int main() {
+  std::printf("n64_conker: Conker's Bad Fur Day format gate\n");
+  runSyntheticContainerSection();
+  runSyntheticSequenceSection();
+  runSyntheticBankSection();
+
+  const std::string root = fixtureRoot();
+  const std::filesystem::path romPath =
+      root.empty() ? std::filesystem::path()
+                   : std::filesystem::path(root) / "conkerN64" / "Conker's Bad Fur Day (USA).z64";
+  const bool fixturePresent = !root.empty() && std::filesystem::exists(romPath);
+  if (fixturePresent) {
+    runRealRomSection(romPath);
+  } else {
+    std::printf("== [4] the real ROM: SKIPPED (no fixture at %s)\n", romPath.string().c_str());
+  }
+
+  std::printf("\n%d check(s), %d failure(s)\n", gChecks, gFailures);
+  if (gFailures != 0) return 1;
+  if (!fixturePresent) return 3;
+  return 0;
+}

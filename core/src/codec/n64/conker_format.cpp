@@ -1,0 +1,1114 @@
+// Akao Sequencer — Conker's Bad Fur Day (Nintendo 64): the container, the sequence bank and the B1 bank.
+// See `conker.h` for the measured layouts, the pointer bases and the laws these parses serve.
+
+#include "akseq/codec/n64/conker.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <utility>
+
+#include <zlib.h>
+
+namespace akseq::codec::n64 {
+namespace {
+
+template <class T>
+Result<T> fail(Code code, std::string detail, std::uint64_t offset = 0) {
+  Result<T> result;
+  result.error = Error{code, std::move(detail), offset};
+  return result;
+}
+
+std::string hex(std::uint64_t value) {
+  std::string text = "0x";
+  const char* digits = "0123456789ABCDEF";
+  bool started = false;
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    const int digit = static_cast<int>((value >> shift) & 0xF);
+    if (digit != 0 || started || shift == 0) {
+      text.push_back(digits[digit]);
+      started = true;
+    }
+  }
+  return text;
+}
+
+[[nodiscard]] bool readU8(std::span<const std::uint8_t> bytes, std::uint64_t at, int* out) noexcept {
+  if (at + 1 > bytes.size()) return false;
+  *out = static_cast<int>(bytes[static_cast<std::size_t>(at)]);
+  return true;
+}
+
+[[nodiscard]] bool readU16(std::span<const std::uint8_t> bytes, std::uint64_t at,
+                           int* out) noexcept {
+  if (at + 2 > bytes.size()) return false;
+  const auto* p = bytes.data() + at;
+  *out = (static_cast<int>(p[0]) << 8) | static_cast<int>(p[1]);
+  return true;
+}
+
+[[nodiscard]] bool readI16(std::span<const std::uint8_t> bytes, std::uint64_t at,
+                           int* out) noexcept {
+  int raw = 0;
+  if (!readU16(bytes, at, &raw)) return false;
+  *out = raw >= 0x8000 ? raw - 0x10000 : raw;
+  return true;
+}
+
+[[nodiscard]] bool readU32(std::span<const std::uint8_t> bytes, std::uint64_t at,
+                           std::uint32_t* out) noexcept {
+  if (at + 4 > bytes.size()) return false;
+  const auto* p = bytes.data() + at;
+  *out = (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
+         (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+  return true;
+}
+
+[[nodiscard]] bool readI32(std::span<const std::uint8_t> bytes, std::uint64_t at,
+                           std::int32_t* out) noexcept {
+  std::uint32_t raw = 0;
+  if (!readU32(bytes, at, &raw)) return false;
+  *out = static_cast<std::int32_t>(raw);
+  return true;
+}
+
+// ---- the directory ------------------------------------------------------------------------------
+
+// Parse one directory table at `base` that owns [base, limitEnd). Returns the records; an EMPTY record
+// (size 0) keeps its position with `empty` set, so the caller's index space is the file's own.
+Result<std::vector<ConkerAssetRecord>> parseTable(std::span<const std::uint8_t> rom, std::uint32_t base,
+                                                  std::uint64_t limitEnd,
+                                                  std::uint32_t* tableBytesOut) {
+  std::uint32_t tableBytes = 0;
+  if (!readU32(rom, base, &tableBytes)) {
+    return fail<std::vector<ConkerAssetRecord>>(Code::TooSmall,
+                                                "asset table: no room for the length word", base);
+  }
+  if (tableBytes == 0 || (tableBytes % 8) != 0) {
+    return fail<std::vector<ConkerAssetRecord>>(
+        Code::CorruptHeader,
+        "asset table at " + hex(base) + ": length " + hex(tableBytes) + " is not a nonzero multiple of 8",
+        base);
+  }
+  if (static_cast<std::uint64_t>(base) + tableBytes > limitEnd) {
+    return fail<std::vector<ConkerAssetRecord>>(
+        Code::CorruptHeader,
+        "asset table at " + hex(base) + ": " + std::to_string(tableBytes) + " bytes run past the owner",
+        base);
+  }
+  if (tableBytesOut != nullptr) *tableBytesOut = tableBytes;
+  std::vector<ConkerAssetRecord> records;
+  records.reserve(tableBytes / 8);
+  std::uint64_t previousEnd = static_cast<std::uint64_t>(base) + tableBytes;
+  for (std::uint32_t i = 0; i < tableBytes / 8; ++i) {
+    std::uint32_t rel = 0;
+    std::uint32_t sizeAndFlags = 0;
+    if (!readU32(rom, base + 8 * static_cast<std::uint64_t>(i), &rel) ||
+        !readU32(rom, base + 8 * static_cast<std::uint64_t>(i) + 4, &sizeAndFlags)) {
+      return fail<std::vector<ConkerAssetRecord>>(Code::CorruptHeader,
+                                                  "asset table record is truncated", base);
+    }
+    ConkerAssetRecord record;
+    record.flags = static_cast<std::uint8_t>(sizeAndFlags >> 28);
+    record.size = sizeAndFlags & 0x0FFFFFFFu;
+    if (record.size == 0) {
+      record.empty = true;
+      records.push_back(record);
+      continue;
+    }
+    const std::uint64_t start = static_cast<std::uint64_t>(base) + rel;
+    if (start < previousEnd) {
+      return fail<std::vector<ConkerAssetRecord>>(
+          Code::CorruptHeader,
+          "asset table record " + std::to_string(i) + " at " + hex(start) +
+              " is out of order (it must begin at/after " + hex(previousEnd) + ")",
+          base);
+    }
+    if (start + record.size > limitEnd) {
+      return fail<std::vector<ConkerAssetRecord>>(
+          Code::CorruptHeader,
+          "asset table record " + std::to_string(i) + " span " + hex(start) + "+" +
+              hex(record.size) + " leaves its owner",
+          base);
+    }
+    record.offset = static_cast<std::uint32_t>(start);
+    previousEnd = start + record.size;
+    records.push_back(record);
+  }
+  return Result<std::vector<ConkerAssetRecord>>{std::move(records), Error{}};
+}
+
+// The audio signature that makes a directory hit CONKER: one bank holds an `S1` sequence bank and one
+// bank's first record is an RZIP chunk inflating to a `B1` bank file.
+[[nodiscard]] bool hasConkerAudioSignature(std::span<const std::uint8_t> rom,
+                                           const ConkerAssetDirectory& directory) {
+  bool sawSequenceBank = false;
+  bool sawControl = false;
+  for (const ConkerAssetBank& bank : directory.banks) {
+    if (bank.flags != 0) continue;
+    for (const ConkerAssetRecord& record : bank.records) {
+      if (record.empty || record.size < 2) continue;
+      int magic = 0;
+      if (!readU16(rom, record.offset, &magic)) continue;
+      if (magic == static_cast<int>(kConkerSequenceBankMagic)) sawSequenceBank = true;
+    }
+    if (!bank.records.empty() && !bank.records.front().empty && bank.records.front().size >= 8) {
+      std::uint32_t declared = 0;
+      if (!readU32(rom, bank.records.front().offset, &declared)) continue;
+      if (declared == 0 || declared > 1024u * 1024u) continue;
+      const auto chunk = rom.subspan(bank.records.front().offset, bank.records.front().size);
+      const auto inflated = inflateRzip(chunk, declared + 1u);
+      if (inflated.ok() && inflated->size() >= 2) {
+        const int bankMagic = (static_cast<int>((*inflated)[0]) << 8) | static_cast<int>((*inflated)[1]);
+        if (bankMagic == static_cast<int>(kConkerBankMagic)) sawControl = true;
+      }
+    }
+    if (sawSequenceBank && sawControl) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// =================================================================================================
+// The container
+// =================================================================================================
+
+Result<std::vector<std::uint8_t>> inflateRzip(std::span<const std::uint8_t> chunk,
+                                             std::uint32_t maxBytes) {
+  if (chunk.size() < 5) {
+    return fail<std::vector<std::uint8_t>>(Code::TooSmall, "RZIP chunk is shorter than its 5-byte header");
+  }
+  std::uint32_t declared = 0;
+  if (!readU32(chunk, 0, &declared)) {
+    return fail<std::vector<std::uint8_t>>(Code::TooSmall, "RZIP chunk has no declared size");
+  }
+  if (declared == 0) {
+    return fail<std::vector<std::uint8_t>>(Code::CorruptHeader, "RZIP chunk declares a zero-byte payload", 0);
+  }
+  if (declared > maxBytes) {
+    return fail<std::vector<std::uint8_t>>(
+        Code::UnsupportedValue,
+        "RZIP chunk declares " + std::to_string(declared) + " bytes, above the " +
+            std::to_string(maxBytes) + "-byte bound",
+        0);
+  }
+
+  std::vector<std::uint8_t> out;
+  out.reserve(declared);
+  z_stream stream{};
+  if (inflateInit2(&stream, -15) != Z_OK) {
+    return fail<std::vector<std::uint8_t>>(Code::Inflate, "RZIP: inflateInit2(-15) failed");
+  }
+  stream.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(chunk.data() + 4));
+  stream.avail_in = static_cast<uInt>(chunk.size() - 4);
+  std::uint8_t buffer[16 * 1024];
+  for (;;) {
+    stream.next_out = buffer;
+    stream.avail_out = sizeof(buffer);
+    const int rc = inflate(&stream, Z_NO_FLUSH);
+    const std::size_t produced = sizeof(buffer) - stream.avail_out;
+    out.insert(out.end(), buffer, buffer + produced);
+    if (out.size() > declared) {
+      inflateEnd(&stream);
+      return fail<std::vector<std::uint8_t>>(
+          Code::Inflate,
+          "RZIP: the stream decodes past its declared " + std::to_string(declared) + " bytes");
+    }
+    if (rc == Z_STREAM_END) break;
+    if (rc != Z_OK) {
+      inflateEnd(&stream);
+      return fail<std::vector<std::uint8_t>>(
+          Code::Inflate,
+          std::string("RZIP: ") + (stream.msg != nullptr ? stream.msg : "corrupt or truncated deflate stream"));
+    }
+    if (stream.avail_in == 0 && produced == 0) {
+      inflateEnd(&stream);
+      return fail<std::vector<std::uint8_t>>(Code::Inflate, "RZIP: the deflate stream is truncated");
+    }
+  }
+  inflateEnd(&stream);
+  if (out.size() != declared) {
+    return fail<std::vector<std::uint8_t>>(
+        Code::Inflate,
+        "RZIP: declared " + std::to_string(declared) + " bytes, decoded " + std::to_string(out.size()));
+  }
+  return Result<std::vector<std::uint8_t>>{std::move(out), Error{}};
+}
+
+Result<ConkerAssetDirectory> parseConkerDirectory(std::span<const std::uint8_t> rom,
+                                                  std::uint32_t tableOffset) {
+  if (rom.size() < 8) return fail<ConkerAssetDirectory>(Code::TooSmall, "the image holds no table");
+  std::uint32_t tableBytes = 0;
+  auto outer = parseTable(rom, tableOffset, rom.size(), &tableBytes);
+  if (!outer.ok()) return fail<ConkerAssetDirectory>(outer.error.code, outer.error.detail, outer.error.offset);
+  if (outer->empty()) {
+    return fail<ConkerAssetDirectory>(Code::CorruptHeader, "the outer asset table has no records", tableOffset);
+  }
+  ConkerAssetDirectory directory;
+  directory.tableOffset = tableOffset;
+  directory.tableBytes = tableBytes;
+  directory.banks.reserve(outer->size());
+  for (std::size_t i = 0; i < outer->size(); ++i) {
+    const ConkerAssetRecord& record = (*outer)[i];
+    ConkerAssetBank bank;
+    bank.index = static_cast<int>(i);
+    if (record.empty) {
+      return fail<ConkerAssetDirectory>(
+          Code::CorruptHeader,
+          "outer asset record " + std::to_string(i) + " is empty; a bank cannot be absent", tableOffset);
+    }
+    bank.offset = record.offset;
+    bank.size = record.size;
+    bank.flags = record.flags;
+    if (record.flags != 0) {
+      // A flagged outer bank is ONE asset, not a directory (measured: bank 0x1D).
+      ConkerAssetRecord whole;
+      whole.offset = record.offset;
+      whole.size = record.size;
+      whole.flags = record.flags;
+      bank.records.push_back(whole);
+      directory.banks.push_back(std::move(bank));
+      continue;
+    }
+    std::uint32_t innerBytes = 0;
+    auto inner = parseTable(rom, record.offset, static_cast<std::uint64_t>(record.offset) + record.size,
+                            &innerBytes);
+    if (!inner.ok()) {
+      return fail<ConkerAssetDirectory>(
+          Code::CorruptHeader,
+          "bank " + hex(static_cast<std::uint32_t>(i)) + " at " + hex(record.offset) + ": " +
+              inner.error.detail,
+          record.offset);
+    }
+    bank.records = std::move(*inner);
+    for (const ConkerAssetRecord& entry : bank.records) {
+      if (entry.empty) ++bank.emptySlots;
+    }
+    directory.banks.push_back(std::move(bank));
+  }
+  directory.note = "asset table at " + hex(tableOffset) + ": " + std::to_string(directory.banks.size()) +
+                   " bank(s), " + std::to_string(tableBytes) + " table bytes";
+  return Result<ConkerAssetDirectory>{std::move(directory), Error{}};
+}
+
+Result<ConkerAssetDirectory> locateConkerDirectory(std::span<const std::uint8_t> rom,
+                                                   std::uint32_t scanFrom, int maxBanks) {
+  if (rom.size() < 0x200) {
+    return fail<ConkerAssetDirectory>(Code::TooSmall, "the image is too small to hold an N64 asset table");
+  }
+  if (maxBanks < 8) maxBanks = 8;
+  const std::uint64_t limit = std::min<std::uint64_t>(rom.size(), 0xFFFFFFFFull);
+  int candidates = 0;
+  int parsed = 0;
+  std::vector<std::uint32_t> audioHits;
+  for (std::uint64_t at = (scanFrom / 8) * 8; at + 8 <= limit; at += 8) {
+    std::uint32_t tableBytes = 0;
+    if (!readU32(rom, at, &tableBytes)) break;
+    if (tableBytes == 0 || (tableBytes % 8) != 0) continue;
+    if (tableBytes > static_cast<std::uint32_t>(maxBanks) * 8u) continue;
+    if (tableBytes / 8u < 8u) continue;
+    if (at + tableBytes > limit) continue;
+    ++candidates;
+    // Cheap structural filter before the (allocation-heavy) full parse.
+    std::uint64_t previousEnd = at + tableBytes;
+    bool plausible = true;
+    for (std::uint32_t i = 0; i < tableBytes / 8u && plausible; ++i) {
+      std::uint32_t rel = 0;
+      std::uint32_t sizeAndFlags = 0;
+      if (!readU32(rom, at + 8ull * i, &rel) || !readU32(rom, at + 8ull * i + 4, &sizeAndFlags)) {
+        plausible = false;
+        break;
+      }
+      const std::uint32_t size = sizeAndFlags & 0x0FFFFFFFu;
+      if (size == 0) continue;  // an empty slot is legal
+      const std::uint64_t start = at + rel;
+      if (start < previousEnd || start + size > limit) {
+        plausible = false;
+        break;
+      }
+      previousEnd = start + size;
+    }
+    if (!plausible) continue;
+    auto directory = parseConkerDirectory(rom, static_cast<std::uint32_t>(at));
+    if (!directory.ok()) continue;
+    ++parsed;
+    if (!hasConkerAudioSignature(rom, *directory)) continue;
+    audioHits.push_back(static_cast<std::uint32_t>(at));
+    if (audioHits.size() >= 2) break;
+  }
+  if (audioHits.empty()) {
+    return fail<ConkerAssetDirectory>(
+        Code::NoSequence,
+        "no Conker asset table in this image: " + std::to_string(candidates) + " length candidate(s), " +
+            std::to_string(parsed) + " parsed as a directory, none carrying the S1 sequence bank and the "
+            "RZIP B1 control bank");
+  }
+  auto directory = parseConkerDirectory(rom, audioHits.front());
+  if (!directory.ok()) return directory;
+  directory->note += audioHits.size() > 1
+                         ? "; " + std::to_string(audioHits.size()) +
+                               " structurally valid Conker tables, the lowest offset is used"
+                         : "; validated by the S1 sequence bank and the RZIP B1 control bank";
+  return directory;
+}
+
+// =================================================================================================
+// The S1 sequence bank
+// =================================================================================================
+
+Result<std::vector<ConkerSequenceEntry>> parseConkerSequenceBank(std::span<const std::uint8_t> s1) {
+  if (s1.size() < 4) {
+    return fail<std::vector<ConkerSequenceEntry>>(Code::TooSmall, "the sequence bank is shorter than its header");
+  }
+  int magic = 0;
+  int count = 0;
+  if (!readI16(s1, 0, &magic) || !readI16(s1, 2, &count)) {
+    return fail<std::vector<ConkerSequenceEntry>>(Code::TooSmall, "the sequence bank header is truncated");
+  }
+  if (magic != static_cast<int>(kConkerSequenceBankMagic)) {
+    return fail<std::vector<ConkerSequenceEntry>>(
+        Code::BadSignature, "not an S1 compact-sequence bank (magic " + hex(static_cast<std::uint32_t>(magic & 0xFFFF)) + ")");
+  }
+  if (count <= 0) {
+    return fail<std::vector<ConkerSequenceEntry>>(Code::CorruptHeader,
+                                                 "the sequence bank declares " + std::to_string(count) + " sequence(s)");
+  }
+  const std::uint64_t tableBytes = 4ull + 8ull * static_cast<std::uint64_t>(count);
+  if (tableBytes > s1.size()) {
+    return fail<std::vector<ConkerSequenceEntry>>(
+        Code::CorruptHeader,
+        "the sequence bank's " + std::to_string(count) + "-entry table does not fit in " +
+            std::to_string(s1.size()) + " bytes");
+  }
+  std::vector<ConkerSequenceEntry> entries;
+  entries.reserve(static_cast<std::size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+    if (!readU32(s1, 4ull + 8ull * static_cast<std::uint64_t>(i), &offset) ||
+        !readU32(s1, 8ull + 8ull * static_cast<std::uint64_t>(i), &size)) {
+      return fail<std::vector<ConkerSequenceEntry>>(Code::CorruptHeader,
+                                                   "sequence descriptor " + std::to_string(i) + " is truncated");
+    }
+    if (offset < tableBytes || static_cast<std::uint64_t>(offset) + size > s1.size()) {
+      return fail<std::vector<ConkerSequenceEntry>>(
+          Code::CorruptHeader,
+          "sequence " + std::to_string(i) + " span " + hex(offset) + "+" + hex(size) +
+              " leaves the bank (table is " + hex(static_cast<std::uint32_t>(tableBytes)) + " bytes)",
+          offset);
+    }
+    entries.push_back(ConkerSequenceEntry{offset, size});
+  }
+  return Result<std::vector<ConkerSequenceEntry>>{std::move(entries), Error{}};
+}
+
+// =================================================================================================
+// The compact sequence
+// =================================================================================================
+
+namespace {
+
+// One track's byte reader: the back-reference window and the physical loop-end read, exactly as the
+// game's `__getTrackByte` behaves (including the loop-end read bypassing the window, `n_csq.c`).
+class TrackReader {
+ public:
+  TrackReader(std::span<const std::uint8_t> sequence, std::size_t start, std::size_t end)
+      : sequence_(sequence), pos_(start), end_(end) {}
+
+  [[nodiscard]] bool get(int* out) {
+    if (buLen_ != 0) {
+      *out = static_cast<int>(sequence_[buPtr_]);
+      ++buPtr_;
+      --buLen_;
+      return true;
+    }
+    if (pos_ >= end_) {
+      failNow(Code::TrackOutOfRange, "the track reads past its own end");
+      return false;
+    }
+    int byte = static_cast<int>(sequence_[pos_]);
+    ++pos_;
+    if (byte == kBlockCode) {
+      if (pos_ >= end_) {
+        failNow(Code::TrackOutOfRange, "a back-reference code ends the track");
+        return false;
+      }
+      const int next = static_cast<int>(sequence_[pos_++]);
+      if (next != kBlockCode) {
+        if (pos_ + 2 > end_) {
+          failNow(Code::TrackOutOfRange, "a back-reference header is truncated");
+          return false;
+        }
+        const int lo = static_cast<int>(sequence_[pos_++]);
+        const int len = static_cast<int>(sequence_[pos_++]);
+        const std::size_t backup = (static_cast<std::size_t>(next) << 8) | static_cast<std::size_t>(lo);
+        if (len == 0) {
+          failNow(Code::CorruptHeader, "a zero-length back-reference");
+          return false;
+        }
+        if (backup + 4 > pos_) {
+          failNow(Code::CorruptHeader, "a back-reference reaches before the sequence start");
+          return false;
+        }
+        buPtr_ = pos_ - (backup + 4);
+        buLen_ = static_cast<std::size_t>(len);
+        if (buPtr_ + buLen_ > sequence_.size()) {
+          failNow(Code::CorruptHeader, "a back-reference reaches past the sequence end");
+          return false;
+        }
+        ++backReferences_;
+        *out = static_cast<int>(sequence_[buPtr_]);
+        ++buPtr_;
+        --buLen_;
+        return true;
+      }
+      *out = kBlockCode;  // the escape for a literal 0xFE
+      return true;
+    }
+    *out = byte;
+    return true;
+  }
+
+  [[nodiscard]] bool varLen(std::uint32_t* out) {
+    int byte = 0;
+    if (!get(&byte)) return false;
+    std::uint32_t value = static_cast<std::uint32_t>(byte);
+    if ((byte & 0x80) != 0) {
+      value = static_cast<std::uint32_t>(byte & 0x7F);
+      for (;;) {
+        if (!get(&byte)) return false;
+        value = (value << 7) + static_cast<std::uint32_t>(byte & 0x7F);
+        if ((byte & 0x80) == 0) break;
+      }
+    }
+    *out = value;
+    return true;
+  }
+
+  // The six PHYSICAL bytes of a loop-end: the game reads them straight from the cursor, so a loop-end
+  // that sits inside a back-referenced block reads the bytes that FOLLOW the block (a measured quirk of
+  // the driver, not a guess). `physicalReads_` counts those reads for the report.
+  [[nodiscard]] bool physical(std::uint8_t* out, int count) {
+    if (static_cast<std::size_t>(count) > end_ - pos_) {
+      failNow(Code::TrackOutOfRange, "a loop-end event is truncated");
+      return false;
+    }
+    for (int i = 0; i < count; ++i) out[i] = sequence_[pos_ + static_cast<std::size_t>(i)];
+    pos_ += static_cast<std::size_t>(count);
+    ++physicalReads_;
+    return true;
+  }
+
+  [[nodiscard]] std::size_t pos() const noexcept { return pos_; }
+  [[nodiscard]] bool insideWindow() const noexcept { return buLen_ != 0; }
+  [[nodiscard]] int backReferences() const noexcept { return backReferences_; }
+  [[nodiscard]] int physicalReads() const noexcept { return physicalReads_; }
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
+  [[nodiscard]] Code code() const noexcept { return code_; }
+  [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+ private:
+  static constexpr int kBlockCode = 0xFE;
+
+  void failNow(Code code, std::string detail) {
+    if (failed_) return;
+    failed_ = true;
+    code_ = code;
+    error_ = std::move(detail);
+  }
+
+  std::span<const std::uint8_t> sequence_;
+  std::size_t pos_ = 0;
+  std::size_t end_ = 0;
+  std::size_t buPtr_ = 0;
+  std::size_t buLen_ = 0;
+  int backReferences_ = 0;
+  int physicalReads_ = 0;
+  bool failed_ = false;
+  Code code_ = Code::Ok;
+  std::string error_;
+};
+
+constexpr int kMetaTempo = 0x51;
+constexpr int kMetaEndOfTrack = 0x2F;
+constexpr int kMetaLoopStart = 0x2E;
+constexpr int kMetaLoopEnd = 0x2D;
+
+}  // namespace
+
+Result<ConkerSequence> decodeConkerSequence(std::span<const std::uint8_t> sequence,
+                                            int maxEventsPerTrack) {
+  if (sequence.size() < kConkerSequenceHeaderBytes) {
+    return fail<ConkerSequence>(Code::TooSmall,
+                                "the sequence is shorter than its 68-byte header (" +
+                                    std::to_string(sequence.size()) + " bytes)");
+  }
+  ConkerSequence decoded;
+  std::array<std::uint32_t, kConkerMaxTracks> offsets{};
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    if (!readU32(sequence, 4ull * static_cast<std::uint64_t>(i), &offsets[static_cast<std::size_t>(i)])) {
+      return fail<ConkerSequence>(Code::TooSmall, "the track offset table is truncated");
+    }
+  }
+  std::uint32_t division = 0;
+  if (!readU32(sequence, 64, &division) || division == 0) {
+    return fail<ConkerSequence>(Code::CorruptHeader, "the sequence declares a zero tick division");
+  }
+  decoded.division = static_cast<std::int32_t>(division);
+  decoded.tracks.resize(kConkerMaxTracks);
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    ConkerTrack& track = decoded.tracks[static_cast<std::size_t>(i)];
+    track.index = i;
+    const std::uint32_t start = offsets[static_cast<std::size_t>(i)];
+    if (start == 0) continue;
+    if (start < kConkerSequenceHeaderBytes || start >= sequence.size()) {
+      return fail<ConkerSequence>(
+          Code::CorruptHeader,
+          "track " + std::to_string(i) + " offset " + hex(start) + " is outside the sequence (" +
+              std::to_string(sequence.size()) + " bytes)",
+          start);
+    }
+    ++decoded.activeTracks;
+  }
+  for (int i = 0; i < kConkerMaxTracks; ++i) {
+    ConkerTrack& track = decoded.tracks[static_cast<std::size_t>(i)];
+    if (offsets[static_cast<std::size_t>(i)] == 0) continue;
+    track.startOffset = offsets[static_cast<std::size_t>(i)];
+    // A track's span ends where the NEXT active track begins: the payloads are laid out in offset order.
+    std::size_t end = sequence.size();
+    for (int other = 0; other < kConkerMaxTracks; ++other) {
+      const std::uint32_t candidate = offsets[static_cast<std::size_t>(other)];
+      if (candidate > track.startOffset && candidate < end) end = candidate;
+    }
+    TrackReader reader(sequence, track.startOffset, end);
+    std::uint32_t firstDelta = 0;
+    if (!reader.varLen(&firstDelta)) {
+      return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                  track.startOffset);
+    }
+    track.startTick = static_cast<std::int32_t>(firstDelta);
+    std::int32_t tick = track.startTick;
+    std::int32_t lastStatus = 0;
+    int events = 0;
+    bool ended = false;
+    while (!ended) {
+      if (++events > maxEventsPerTrack) {
+        return fail<ConkerSequence>(
+            Code::EventLimit,
+            "track " + std::to_string(i) + " exceeds " + std::to_string(maxEventsPerTrack) +
+                " events (a byte-stream loop)",
+            reader.pos());
+      }
+      ConkerEvent event;
+      event.tick = tick;
+      event.byteOffset = static_cast<std::uint32_t>(reader.pos());
+      int status = 0;
+      if (!reader.get(&status)) {
+        return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                    reader.pos());
+      }
+      if (status == 0xFF) {
+        int type = 0;
+        if (!reader.get(&type)) {
+          return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                      reader.pos());
+        }
+        switch (type) {
+          case kMetaTempo: {
+            std::uint8_t raw[3] = {0, 0, 0};
+            for (int b = 0; b < 3; ++b) {
+              int byte = 0;
+              if (!reader.get(&byte)) {
+                return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                            reader.pos());
+              }
+              raw[b] = static_cast<std::uint8_t>(byte);
+            }
+            event.kind = ConkerEventKind::Tempo;
+            event.tempoMicrosPerQuarter = (static_cast<std::int32_t>(raw[0]) << 16) |
+                                          (static_cast<std::int32_t>(raw[1]) << 8) |
+                                          static_cast<std::int32_t>(raw[2]);
+            lastStatus = 0;  // `lastStatus not supported after meta`
+            ++decoded.tempos;
+            break;
+          }
+          case kMetaEndOfTrack:
+            event.kind = ConkerEventKind::EndOfTrack;
+            ended = true;
+            break;
+          case kMetaLoopStart: {
+            int hi = 0;
+            int lo = 0;
+            if (!reader.get(&hi) || !reader.get(&lo)) {
+              return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                          reader.pos());
+            }
+            event.kind = ConkerEventKind::LoopStart;
+            event.loopMarker = (hi << 8) | lo;
+            lastStatus = 0;
+            ++decoded.loopStarts;
+            break;
+          }
+          case kMetaLoopEnd: {
+            std::uint8_t raw[6] = {0, 0, 0, 0, 0, 0};
+            if (!reader.physical(raw, 6)) {
+              return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                          reader.pos());
+            }
+            event.kind = ConkerEventKind::LoopEnd;
+            event.loopCount = raw[0];
+            event.loopCurrent = raw[1];
+            event.loopBackDistance = (static_cast<std::uint32_t>(raw[2]) << 24) |
+                                     (static_cast<std::uint32_t>(raw[3]) << 16) |
+                                     (static_cast<std::uint32_t>(raw[4]) << 8) |
+                                     static_cast<std::uint32_t>(raw[5]);
+            lastStatus = 0;
+            ++decoded.loopEnds;
+            break;
+          }
+          default:
+            return fail<ConkerSequence>(
+                Code::CorruptHeader,
+                "track " + std::to_string(i) + ": undefined meta type " + hex(static_cast<std::uint32_t>(type)) +
+                    " at " + hex(static_cast<std::uint32_t>(reader.pos())),
+                reader.pos());
+        }
+        track.events.push_back(event);
+        if (ended) break;
+      } else {
+        int byte1 = 0;
+        if ((status & 0x80) != 0) {
+          lastStatus = status & 0xF0;
+          event.status = lastStatus;
+          if (!reader.get(&byte1)) {
+            return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                        reader.pos());
+          }
+        } else {
+          if (lastStatus == 0) {
+            return fail<ConkerSequence>(
+                Code::UnknownOpcode,
+                "track " + std::to_string(i) + ": running status with no preceding status byte at " +
+                    hex(static_cast<std::uint32_t>(reader.pos())),
+                reader.pos());
+          }
+          event.status = lastStatus;
+          byte1 = status;
+        }
+        const int nibble = event.status & 0xF0;
+        if (nibble < 0x80 || nibble > 0xE0) {
+          return fail<ConkerSequence>(
+              Code::UnknownOpcode,
+              "track " + std::to_string(i) + ": status byte " + hex(static_cast<std::uint32_t>(event.status)) +
+                  " is not a MIDI channel status at " + hex(static_cast<std::uint32_t>(reader.pos())),
+              reader.pos());
+        }
+        event.data1 = byte1;
+        if (nibble != 0xC0 && nibble != 0xD0) {
+          int byte2 = 0;
+          if (!reader.get(&byte2)) {
+            return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                        reader.pos());
+          }
+          event.data2 = byte2;
+        }
+        switch (nibble) {
+          case 0x90: {
+            std::uint32_t duration = 0;
+            if (!reader.varLen(&duration)) {
+              return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                          reader.pos());
+            }
+            event.kind = ConkerEventKind::NoteOn;
+            event.durationTicks = static_cast<std::int32_t>(duration);
+            ++decoded.notes;
+            break;
+          }
+          case 0x80: event.kind = ConkerEventKind::NoteOff; break;
+          case 0xA0: event.kind = ConkerEventKind::PolyPressure; break;
+          case 0xB0: event.kind = ConkerEventKind::ControlChange; break;
+          case 0xC0: event.kind = ConkerEventKind::ProgramChange; break;
+          case 0xD0: event.kind = ConkerEventKind::ChannelPressure; break;
+          case 0xE0: event.kind = ConkerEventKind::PitchBend; break;
+          default: break;
+        }
+        track.events.push_back(event);
+      }
+      if (ended) break;
+      if (reader.pos() >= end && !reader.insideWindow()) {
+        return fail<ConkerSequence>(
+            Code::TrackOutOfRange,
+            "track " + std::to_string(i) + " ended without an end-of-track event at " +
+                hex(static_cast<std::uint32_t>(reader.pos())),
+            reader.pos());
+      }
+      std::uint32_t delta = 0;
+      if (!reader.varLen(&delta)) {
+        return fail<ConkerSequence>(reader.code(), "track " + std::to_string(i) + ": " + reader.error(),
+                                    reader.pos());
+      }
+      tick += static_cast<std::int32_t>(delta);
+    }
+    track.endTick = tick;
+    track.reachedEnd = true;
+    track.backReferences = reader.backReferences();
+    decoded.lengthTicks = std::max(decoded.lengthTicks, tick);
+  }
+  if (decoded.activeTracks == 0) {
+    return fail<ConkerSequence>(Code::NoSequence, "every track offset is zero: the sequence is empty");
+  }
+  return Result<ConkerSequence>{std::move(decoded), Error{}};
+}
+
+// =================================================================================================
+// The B1 sound bank
+// =================================================================================================
+
+namespace {
+
+constexpr std::size_t kMaxDiagnostics = 40;
+
+}  // namespace
+
+Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
+                                   std::span<const std::uint8_t> external,
+                                   std::span<const std::uint8_t> samples) {
+  if (control.size() < 8) {
+    return fail<ConkerBank>(Code::TooSmall, "the bank control blob is shorter than its header");
+  }
+  int revision = 0;
+  int bankCount = 0;
+  if (!readI16(control, 0, &revision) || !readI16(control, 2, &bankCount)) {
+    return fail<ConkerBank>(Code::TooSmall, "the bank control header is truncated");
+  }
+  if (revision != static_cast<int>(kConkerBankMagic)) {
+    return fail<ConkerBank>(
+        Code::BadSignature,
+        "not a B1 bank file (revision " + hex(static_cast<std::uint32_t>(revision & 0xFFFF)) + ")");
+  }
+  if (bankCount <= 0) {
+    return fail<ConkerBank>(Code::CorruptHeader,
+                            "the bank file declares " + std::to_string(bankCount) + " bank(s)");
+  }
+  if (4ull + 4ull * static_cast<std::uint64_t>(bankCount) > control.size()) {
+    return fail<ConkerBank>(Code::CorruptHeader, "the bank offset table does not fit in the control blob");
+  }
+
+  ConkerBank bank;
+  bank.revision = revision;
+  const auto note = [&bank](std::string text) {
+    if (bank.diagnostics.size() < kMaxDiagnostics) bank.diagnostics.push_back(std::move(text));
+  };
+
+  for (int b = 0; b < bankCount; ++b) {
+    std::uint32_t bankOffset = 0;
+    if (!readU32(control, 4ull + 4ull * static_cast<std::uint64_t>(b), &bankOffset)) {
+      return fail<ConkerBank>(Code::CorruptHeader, "bank record " + std::to_string(b) + " is truncated");
+    }
+    int instCount = 0;
+    int flags = 0;
+    std::int32_t sampleRate = 0;
+    std::uint32_t percussion = 0;
+    if (!readI16(control, bankOffset, &instCount) || !readU8(control, bankOffset + 2, &flags) ||
+        !readI32(control, bankOffset + 4, &sampleRate) || !readU32(control, bankOffset + 8, &percussion)) {
+      return fail<ConkerBank>(Code::CorruptHeader,
+                              "bank record " + std::to_string(b) + " at " + hex(bankOffset) +
+                                  " leaves the control blob");
+    }
+    if (instCount < 0) {
+      return fail<ConkerBank>(Code::CorruptHeader,
+                              "bank " + std::to_string(b) + " declares " + std::to_string(instCount) +
+                                  " instruments");
+    }
+    bank.sampleRate = sampleRate;
+    bank.percussion = static_cast<int>(percussion);
+    if (4ull * static_cast<std::uint64_t>(instCount) + bankOffset + 12ull > control.size()) {
+      return fail<ConkerBank>(Code::CorruptHeader,
+                              "bank " + std::to_string(b) + "'s instrument pointer table leaves the control blob");
+    }
+    for (int i = 0; i < instCount; ++i) {
+      std::uint32_t raw = 0;
+      if (!readU32(control, bankOffset + 12ull + 4ull * static_cast<std::uint64_t>(i), &raw)) {
+        return fail<ConkerBank>(Code::CorruptHeader, "instrument pointer " + std::to_string(i) + " is truncated");
+      }
+      ConkerInstrument instrument;
+      instrument.index = i;
+      if (i == 0) {
+        // Instrument 0 lives in the CONTROL blob at a plain file offset.
+        instrument.inControl = true;
+        instrument.offset = raw;
+      } else if (raw == 0) {
+        ++bank.nullInstruments;
+        bank.instruments.push_back(std::move(instrument));
+        continue;
+      } else {
+        instrument.offset = (raw >> 5) & ~7u;
+        instrument.tag = static_cast<int>(raw & 0x1Fu);
+      }
+      const std::span<const std::uint8_t> source = instrument.inControl ? control : external;
+      if (instrument.offset + 16 > source.size()) {
+        ++bank.parseErrors;
+        note("instrument " + std::to_string(i) + ": record offset " + hex(instrument.offset) +
+             " leaves the " + (instrument.inControl ? "control" : "external") + " blob");
+        bank.instruments.push_back(std::move(instrument));
+        continue;
+      }
+      int volume = 0;
+      int pan = 0;
+      int priority = 0;
+      int instFlags = 0;
+      (void)readU8(source, instrument.offset, &volume);
+      (void)readU8(source, instrument.offset + 1, &pan);
+      (void)readU8(source, instrument.offset + 2, &priority);
+      (void)readU8(source, instrument.offset + 3, &instFlags);
+      for (int k = 0; k < 4; ++k) {
+        (void)readU8(source, instrument.offset + 4 + static_cast<std::uint64_t>(k),
+                     &instrument.tremolo[static_cast<std::size_t>(k)]);
+        (void)readU8(source, instrument.offset + 8 + static_cast<std::uint64_t>(k),
+                     &instrument.vibrato[static_cast<std::size_t>(k)]);
+      }
+      int bendRange = 200;
+      int soundCount = 0;
+      (void)readI16(source, instrument.offset + 12, &bendRange);
+      (void)readI16(source, instrument.offset + 14, &soundCount);
+      instrument.present = true;
+      instrument.volume = volume;
+      instrument.pan = pan;
+      instrument.priority = priority;
+      instrument.flags = instFlags;
+      instrument.bendRange = bendRange;
+      if (soundCount < 0 || instrument.offset + 16 + 4ull * static_cast<std::uint64_t>(soundCount) >
+                                source.size()) {
+        ++bank.parseErrors;
+        note("instrument " + std::to_string(i) + ": sound count " + std::to_string(soundCount) +
+             " does not fit its blob");
+        bank.instruments.push_back(std::move(instrument));
+        continue;
+      }
+      for (int s = 0; s < soundCount; ++s) {
+        std::uint32_t soundRaw = 0;
+        if (!readU32(source, instrument.offset + 16ull + 4ull * static_cast<std::uint64_t>(s), &soundRaw)) {
+          ++bank.parseErrors;
+          break;
+        }
+        ConkerSound sound;
+        sound.instrument = i;
+        sound.soundInInstrument = s;
+        // The inner pointer base: instrument 0's sounds are ENCODED into the external blob and their own
+        // records are SOUND-relative; every other instrument's sounds and their records are
+        // INSTRUMENT-relative (`conker.h`, measured corpus).
+        std::uint32_t ownBase = 0;
+        if (i == 0) {
+          sound.tag = static_cast<int>(soundRaw & 0x1Fu);
+          sound.soundOffset = static_cast<int>((soundRaw >> 5) & ~7u);
+          ownBase = static_cast<std::uint32_t>(sound.soundOffset);
+        } else {
+          sound.soundOffset = static_cast<int>(instrument.offset + soundRaw);
+          ownBase = instrument.offset;
+        }
+        const std::uint64_t soundAt = static_cast<std::uint64_t>(sound.soundOffset);
+        if (soundAt + 16 > external.size()) {
+          ++bank.parseErrors;
+          note("instrument " + std::to_string(i) + " sound " + std::to_string(s) + ": record offset " +
+               hex(soundAt) + " leaves the external blob");
+          continue;
+        }
+        std::uint32_t envelopeOffset = 0;
+        std::uint32_t keyMapOffset = 0;
+        std::uint32_t waveOffset = 0;
+        (void)readU32(external, soundAt, &envelopeOffset);
+        (void)readU32(external, soundAt + 4, &keyMapOffset);
+        (void)readU32(external, soundAt + 8, &waveOffset);
+        int samplePan = 0;
+        int sampleVolume = 0;
+        int soundFlags = 0;
+        (void)readU8(external, soundAt + 12, &samplePan);
+        (void)readU8(external, soundAt + 13, &sampleVolume);
+        (void)readU8(external, soundAt + 14, &soundFlags);
+        sound.samplePan = samplePan;
+        sound.sampleVolume = sampleVolume;
+        sound.flags = soundFlags;
+        sound.index = static_cast<int>(bank.sounds.size());
+
+        // Envelope: 16 bytes of microseconds + two 0..127 volumes.
+        const std::uint64_t envelopeAt = static_cast<std::uint64_t>(ownBase) + envelopeOffset;
+        if (envelopeAt + 16 <= external.size()) {
+          ConkerEnvelope envelope;
+          (void)readI32(external, envelopeAt, &envelope.attackTime);
+          (void)readI32(external, envelopeAt + 4, &envelope.decayTime);
+          (void)readI32(external, envelopeAt + 8, &envelope.releaseTime);
+          (void)readU8(external, envelopeAt + 12, &envelope.attackVolume);
+          (void)readU8(external, envelopeAt + 13, &envelope.decayVolume);
+          sound.envelope = static_cast<int>(bank.envelopes.size());
+          bank.envelopes.push_back(envelope);
+        } else {
+          ++bank.parseErrors;
+          note("sound " + std::to_string(sound.index) + ": envelope leaves the external blob");
+        }
+
+        // Key map: 8 bytes.
+        const std::uint64_t keyMapAt = static_cast<std::uint64_t>(ownBase) + keyMapOffset;
+        if (keyMapAt + 8 <= external.size()) {
+          ConkerKeyMap keyMap;
+          int velocityMin = 0;
+          int velocityMax = 0;
+          int keyMin = 0;
+          int keyMax = 0;
+          int keyBase = 0;
+          int detune = 0;
+          (void)readU8(external, keyMapAt, &velocityMin);
+          (void)readU8(external, keyMapAt + 1, &velocityMax);
+          (void)readU8(external, keyMapAt + 2, &keyMin);
+          (void)readU8(external, keyMapAt + 3, &keyMax);
+          (void)readU8(external, keyMapAt + 4, &keyBase);
+          (void)readU8(external, keyMapAt + 5, &detune);
+          keyMap.velocityMin = velocityMin;
+          keyMap.velocityMax = velocityMax;
+          keyMap.keyMin = keyMin;
+          keyMap.keyMax = keyMax;
+          keyMap.keyBase = keyBase;
+          keyMap.detune = detune >= 0x80 ? detune - 0x100 : detune;
+          sound.keyMap = static_cast<int>(bank.keyMaps.size());
+          bank.keyMaps.push_back(keyMap);
+        } else {
+          ++bank.parseErrors;
+          note("sound " + std::to_string(sound.index) + ": key map leaves the external blob");
+        }
+
+        // Wavetable: 24 bytes, plus the loop and book records it names.
+        const std::uint64_t waveAt = static_cast<std::uint64_t>(ownBase) + waveOffset;
+        if (waveAt + 24 <= external.size()) {
+          ConkerWaveTable wave;
+          std::uint32_t sampleOffset = 0;
+          std::int32_t sampleBytes = 0;
+          int type = 0;
+          int waveFlags = 0;
+          int useFlag = 0;
+          std::uint32_t loopOffset = 0;
+          std::uint32_t bookOffset = 0;
+          std::uint32_t field14 = 0;
+          (void)readU32(external, waveAt, &sampleOffset);
+          (void)readI32(external, waveAt + 4, &sampleBytes);
+          (void)readU8(external, waveAt + 8, &type);
+          (void)readU8(external, waveAt + 9, &waveFlags);
+          (void)readU8(external, waveAt + 10, &useFlag);
+          (void)readU32(external, waveAt + 12, &loopOffset);
+          (void)readU32(external, waveAt + 16, &bookOffset);
+          (void)readU32(external, waveAt + 20, &field14);
+          wave.sampleOffset = sampleOffset;
+          wave.sampleBytes = sampleBytes;
+          wave.type = type;
+          wave.flags = waveFlags;
+          wave.useFlag = useFlag;
+          wave.field14 = field14;
+          const bool spanOk = sampleBytes > 0 && static_cast<std::uint64_t>(sampleOffset) +
+                                                     static_cast<std::uint64_t>(sampleBytes) <=
+                                                 samples.size();
+          if (!spanOk) {
+            ++bank.parseErrors;
+            note("sound " + std::to_string(sound.index) + ": wave span " + hex(sampleOffset) + "+" +
+                 std::to_string(sampleBytes) + " outside the " + std::to_string(samples.size()) +
+                 "-byte sample blob");
+          } else {
+            wave.vadpcmFrames = static_cast<std::uint32_t>(sampleBytes) / 9u;
+            wave.vadpcmSamples = wave.vadpcmFrames * 16u;
+          }
+          if (bookOffset != 0) {
+            const std::uint64_t bookAt = static_cast<std::uint64_t>(ownBase) + bookOffset;
+            int order = 0;
+            int npredictors = 0;
+            if (bookAt + 8 <= external.size() && readI32(external, bookAt, &order) &&
+                readI32(external, bookAt + 4, &npredictors) && order >= 1 && order <= 8 &&
+                npredictors >= 1 && npredictors <= 8 &&
+                bookAt + 8 + 2ull * static_cast<std::uint64_t>(order) *
+                                   static_cast<std::uint64_t>(npredictors) * 8ull <=
+                    external.size()) {
+              ConkerBook book;
+              book.order = order;
+              book.npredictors = npredictors;
+              const std::size_t count = static_cast<std::size_t>(order) * 8u *
+                                        static_cast<std::size_t>(npredictors);
+              book.coefficients.reserve(count);
+              for (std::size_t c = 0; c < count; ++c) {
+                int coefficient = 0;
+                (void)readI16(external, bookAt + 8 + 2ull * c, &coefficient);
+                book.coefficients.push_back(static_cast<std::int16_t>(coefficient));
+              }
+              wave.hasBook = true;
+              wave.book = std::move(book);
+            } else {
+              ++bank.parseErrors;
+              note("sound " + std::to_string(sound.index) + ": book at " + hex(bookAt) +
+                   " is unreadable (order/npredictors outside 1..8)");
+            }
+          }
+          if (loopOffset != 0) {
+            const std::uint64_t loopAt = static_cast<std::uint64_t>(ownBase) + loopOffset;
+            if (loopAt + 44 <= external.size()) {
+              ConkerLoop loop;
+              (void)readU32(external, loopAt, &loop.start);
+              (void)readU32(external, loopAt + 4, &loop.end);
+              (void)readU32(external, loopAt + 8, &loop.count);
+              for (std::size_t st = 0; st < loop.state.size(); ++st) {
+                int value = 0;
+                (void)readI16(external, loopAt + 12 + 2ull * st, &value);
+                loop.state[st] = static_cast<std::int16_t>(value);
+              }
+              wave.hasLoop = true;
+              wave.loop = loop;
+              // THE ONE MEASURED ANOMALY (`conker.h`): sound 928's loop end is past the payload's
+              // whole-frame length. Reported, not repaired - the builder clamps at use time.
+              if (spanOk && (loop.end > wave.vadpcmSamples || loop.start > loop.end)) {
+                ++bank.loopSpanAnomalies;
+                if (bank.loopSpanAnomalies <= 4) {
+                  note("sound " + std::to_string(sound.index) + ": loop [" + std::to_string(loop.start) +
+                       "," + std::to_string(loop.end) + ") is outside the decoded " +
+                       std::to_string(wave.vadpcmSamples) + " samples");
+                }
+              }
+            } else {
+              ++bank.parseErrors;
+              note("sound " + std::to_string(sound.index) + ": loop record leaves the external blob");
+            }
+          }
+          sound.wave = static_cast<int>(bank.waves.size());
+          bank.waves.push_back(std::move(wave));
+        } else {
+          ++bank.parseErrors;
+          note("sound " + std::to_string(sound.index) + ": wavetable leaves the external blob");
+        }
+
+        const int soundIndex = sound.index;
+        bank.sounds.push_back(std::move(sound));
+        instrument.sounds.push_back(soundIndex);
+      }
+      bank.instruments.push_back(std::move(instrument));
+    }
+    break;  // one bank file per control blob in this corpus; a second record would be a different bank
+  }
+  if (bank.diagnostics.size() == kMaxDiagnostics) {
+    bank.diagnostics.push_back("... further bank parse diagnostics were truncated");
+  }
+  return Result<ConkerBank>{std::move(bank), Error{}};
+}
+
+int conkerLookupSound(const ConkerBank& bank, int instrument, int key, int velocity) {
+  if (instrument < 0 || static_cast<std::size_t>(instrument) >= bank.instruments.size()) return -1;
+  const ConkerInstrument& record = bank.instruments[static_cast<std::size_t>(instrument)];
+  if (!record.present) return -1;
+  for (const int soundIndex : record.sounds) {
+    if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= bank.sounds.size()) continue;
+    const ConkerSound& sound = bank.sounds[static_cast<std::size_t>(soundIndex)];
+    if (sound.keyMap < 0 || static_cast<std::size_t>(sound.keyMap) >= bank.keyMaps.size()) continue;
+    const ConkerKeyMap& keyMap = bank.keyMaps[static_cast<std::size_t>(sound.keyMap)];
+    if (key >= keyMap.keyMin && key <= keyMap.keyMax && velocity >= keyMap.velocityMin &&
+        velocity <= keyMap.velocityMax) {
+      return soundIndex;
+    }
+  }
+  return -1;
+}
+
+}  // namespace akseq::codec::n64
