@@ -819,7 +819,62 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     checkEq(mappedNotes, 101602 - 5, "3: the model carries exactly the resolved notes");
     checkEq(loopTicks, 59, "3: every song that has a song loop (59) reaches the model with it");
 
-    // ---- [3] THE VOICE POOL IS THE MUSIC SYNTH'S 24 ------------------------------------------------------
+    // ---- [3] THE SOUND LOOKUP IS THE GAME'S OWN SEARCH ------------------------------------------------------
+  // The compact player selects a note's sound with `__lookupSoundQuick` (`seqplayer.c`), a BINARY search over the
+  // instrument's sound array that assumes the key ranges ascend. `conkerLookupSound` is a linear first-match, which
+  // agrees only while the arrays are sorted. A wrong sound means the wrong wave - a one-shot where the game loops,
+  // i.e. a note that stops dead - so the parity is worth pinning. Measured on the US ROM: 0 of 38,400
+  // (instrument, key, velocity) points differ.
+  {
+    auto control = set->blob(n64::N64BlobKind::ConkerControl, 0);
+    auto samples = set->blob(n64::N64BlobKind::SampleBank, 0);
+    auto bank = n64::parseConkerBank(control, control, samples, n64::ConkerBankPointers::PlainOffsets);
+    check(bank.ok(), "3: the music bank parses for the lookup check");
+    if (bank.ok()) {
+      const auto binaryLookup = [](const n64::ConkerBank& parsed, int instrument, int key, int velocity) {
+        if (instrument < 0 || static_cast<std::size_t>(instrument) >= parsed.instruments.size()) return -1;
+        const n64::ConkerInstrument& record = parsed.instruments[static_cast<std::size_t>(instrument)];
+        if (!record.present) return -1;
+        int l = 1;
+        int r = static_cast<int>(record.sounds.size());
+        while (r >= l) {
+          const int i = (l + r) / 2;
+          const int soundIndex = record.sounds[static_cast<std::size_t>(i - 1)];
+          if (soundIndex < 0 || static_cast<std::size_t>(soundIndex) >= parsed.sounds.size()) return -1;
+          const n64::ConkerSound& sound = parsed.sounds[static_cast<std::size_t>(soundIndex)];
+          if (sound.keyMap < 0 || static_cast<std::size_t>(sound.keyMap) >= parsed.keyMaps.size()) return -1;
+          const n64::ConkerKeyMap& keyMap = parsed.keyMaps[static_cast<std::size_t>(sound.keyMap)];
+          if (key >= keyMap.keyMin && key <= keyMap.keyMax && velocity >= keyMap.velocityMin &&
+              velocity <= keyMap.velocityMax) {
+            return soundIndex;
+          } else if (key < keyMap.keyMin || (velocity < keyMap.velocityMin && key <= keyMap.keyMax)) {
+            r = i - 1;
+          } else {
+            l = i + 1;
+          }
+        }
+        return -1;
+      };
+      long long compared = 0;
+      long long differing = 0;
+      for (int instrument = 0; instrument < static_cast<int>(bank->instruments.size()); ++instrument) {
+        for (int key = 0; key < 128; ++key) {
+          for (const int velocity : {1, 64, 100, 127}) {
+            ++compared;
+            if (n64::conkerLookupSound(*bank, instrument, key, velocity) !=
+                binaryLookup(*bank, instrument, key, velocity)) {
+              ++differing;
+            }
+          }
+        }
+      }
+      checkEq(differing, 0LL,
+              "3: our sound lookup agrees with the game's binary search on all " + std::to_string(compared) +
+                  " (instrument, key, velocity) point(s)");
+    }
+  }
+
+  // ---- [3] THE VOICE POOL IS THE MUSIC SYNTH'S 24 ------------------------------------------------------
     // `music.c`: three `ALCSPlayer`s of `MUSIC_SEQ_CONFIG_MAX_VOICES = 0x10` voice STATES over ONE synth with
     // `MUSIC_SYN_CONFIG_MAX_P_VOICES = 0x18` = 24 PHYSICAL voices. 24 is what can sound; the family used to say 16
     // (one player's state count), and a 16-voice engine steals eight notes the game keeps sounding - the user's
