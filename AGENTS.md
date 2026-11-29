@@ -513,3 +513,77 @@ macOS and macOS packages can be produced consistently:
      rather than `cp` over SMB, which can stall on large files.
   5. Save the VM state when finished:
      `"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" controlvm "macOS-Ventura" savestate`.
+# =====================================================================================================
+
+## 15. AUDIO / REFERENCE DEBUGGING DISCIPLINE — read this before investigating a "sounds wrong" report
+
+**The user, 2026-11-28:** *"I just need to know that you've learned from this and won't make this mistake again
+... we need to make sure you don't fall into bad habits."* This section exists because a GoldenEye note-length
+report took a dozen rounds and a release to settle, and the answer was one line of raw evidence that an aggregate
+number had been hiding. The rules below are cheap; skipping them is what cost the rounds.
+
+### 15.1 The failing window comes first — never a song-wide aggregate
+
+Open with the **3–5 seconds where the bug is audible**: the decoded events (tick, channel, program, key, velocity,
+raw duration, sample, loop flag, envelope) for that span, side by side with a **20–50 ms RMS envelope of our render
+and the aligned reference WAV**. Only then, if needed, look at corpus totals.
+
+Totals, medians and averages hide swapped, mis-paired or dropped events, and they hide *small* windows entirely —
+a mix that is 10 dB wrong for four seconds and right for three minutes has a healthy median. A number over a whole
+song is a **smoke alarm**, never a diagnosis.
+
+### 15.2 Prove the measurement tool before believing any number it produces
+
+Before trusting an A/B — or reporting a "fix" — do all three:
+
+1. **One note, solo, dry:** render a single note, and check with `--voice-timeline` (or the equivalent) that the
+   WAV is **exactly silent** after the voice reports inactive. Non-zero after the last voice ends means the render
+   loop or a tail is adding to the buffer: inspect for `+=` into **unzeroed** buffers, a stale voice, a reverb path
+   that still runs with its send at zero, or an output device feeding back.
+2. **Alignment:** state the offset and how it was measured (`ge_onset_match.py`, an onset cross-match), not "roughly
+   the same part". A 10-second misalignment turns every later comparison into noise.
+3. **Calibration:** compare at the same master/gain, and say what it is. A mix measured at a gain chosen to avoid
+   clipping is not a measurement of the song's level.
+
+**A measurement that contradicts the model is the message, not the anomaly.** When a signal disagrees with what the
+code should do, chase it *in that round*. Explaining it away twice is how two days were lost.
+
+### 15.3 Read the target's RUNTIME state machine, not only its static tables
+
+Bank tables (envelopes, key maps, samples, loop flags) tell you what the data *is*. They do not tell you what the
+driver *does*. Before claiming a discrepancy is in the data, read the driver's event path in the decomp and ask:
+
+* **What does a queued event carry?** A note-off carrying only `(channel, key)` cannot identify a voice, so the
+  engine *searches* — and the search order is the behaviour.
+* **In what order are voices searched, and where are new ones inserted?** `__mapVoice` appends to the tail and
+  `__lookupVoice` (`seqplayer.c:844`) scans head-first, which makes note-off matching **FIFO per (channel, key)**;
+  a retriggered key's release lands on the oldest voice, not its own.
+* **What happens at boundaries?** `tick < loopStart` vs `<=` for pre-loop setup events (tempo, program, CC), the
+  first and last tick of a loop, a note that ends exactly on a loop point.
+* **What ends a note in practice?** The envelope release, the sample end, a voice steal, or a sustain-pedal state —
+  these produce four different audible lengths from identical data.
+
+For any "the game sounds different" report, the questions in this list are where the answer usually is.
+
+### 15.4 Pin the counterexample in a gate before touching the corpus
+
+Write the **minimal synthetic case** — the exact two-note overlap, the exact loop boundary, the exact byte pattern —
+and assert the corrected timing/duration. It must **fail on the old behaviour**. Only then run the whole corpus, and
+report the corpus count as corroboration, not as the proof.
+
+### 15.5 The instruments this repository already has (use them, don't rebuild them)
+
+| what | where |
+|---|---|
+| render a GoldenEye song / note / track, or dump the plan | `scratch/goldeneye/out/ge_render.exe` (`--note`, `--song`, `--solo-track`, `--voice-timeline`, `--overlaps`, `--wet-only`, `--dry-only`, `--levels`, `--dump-notes`, `--pool`, `--tempo-scale`) |
+| ours beside the reference, 20 ms envelopes | `scratch/goldeneye/tools/ge_env_side_by_side.py` |
+| note decay times, ours vs the reference | `scratch/goldeneye/tools/ge_decay_compare.py` |
+| release at matched onsets | `scratch/goldeneye/tools/ge_release_compare.py` |
+| alignment (offset + correlation) | `scratch/goldeneye/tools/ge_onset_match.py`, `ge_align3.py` |
+| level and clipping, dry vs wet vs full | `scratch/goldeneye/tools/ge_level_compare.py`, the probe's `--wet-only` / `--dry-only` |
+| which rip is this song | `scratch/goldeneye/tools/ge_find_rip2.py`, `ge_find_rip_chroma.py` |
+| the reference itself (USF oracle) | `scratch/n64/oracle/usf_oracle.py` + `tools/usf_oracle_gui.ps1` (docs/169) |
+
+A habit worth keeping: when a report says "quiet", "short", "clipped" or "no release", the first two questions are
+**what is the peak and the full-scale sample count** and **what does the envelope do after the note's own end** —
+both answer in one command, and both were the actual answer the last time this section was needed.
