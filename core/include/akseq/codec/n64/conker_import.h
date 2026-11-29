@@ -262,6 +262,8 @@ struct ConkerImportOptions {
   // with every counted loop expanded and every pattern loop unrolled to the song loop, instead of the linear
   // stream. False keeps Conker's own route, which reads the stream linearly.
   bool expandLoops = false;
+  // Compact sequence header layout (`Standard16` vs Banjo-Tooie's `BanjoTooie32` up to 32 tracks).
+  ConkerSequenceLayout sequenceLayout = ConkerSequenceLayout::Standard16;
 };
 
 struct ConkerImport {

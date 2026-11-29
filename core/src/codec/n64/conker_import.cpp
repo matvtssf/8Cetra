@@ -1060,7 +1060,8 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
   // A PLAIN bank file is ONE blob (the SDK's own `instruments.ctl`): it is its own external data.
   const bool plain = options.bankPointers == ConkerBankPointers::PlainOffsets ||
                      options.bankPointers == ConkerBankPointers::PlainOffsetsDirect ||
-                     options.bankPointers == ConkerBankPointers::PlainOffsetsAtBase;
+                     options.bankPointers == ConkerBankPointers::PlainOffsetsAtBase ||
+                     options.bankPointers == ConkerBankPointers::BanjoTooieFlat;
   const auto external = plain ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, 0);
   if (control.empty() || external.empty() || samples.empty()) {
@@ -1097,9 +1098,9 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
   // THE SONG THE ENGINE PLAYS (`options.expandLoops`): every counted loop expanded and every pattern loop
   // unrolled to the song loop, with the facts kept for the report.
   ConkerLoopFacts loopFacts;
-  Result<ConkerSequence> sequence = decodeConkerSequence(sequenceBytes);
+  Result<ConkerSequence> sequence = decodeConkerSequence(sequenceBytes, 100000, options.sequenceLayout);
   if (options.expandLoops) {
-    sequence = expandConkerLoops(sequenceBytes, &loopFacts);
+    sequence = expandConkerLoops(sequenceBytes, &loopFacts, options.sequenceLayout);
   }
   if (!sequence.ok()) {
     Result<ConkerImport> refused;

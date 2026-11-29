@@ -25,6 +25,7 @@
 
 #include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/banjo.h"
+#include "akseq/codec/n64/banjo_tooie.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/dk64.h"
 #include "akseq/codec/n64/goldeneye.h"
@@ -327,6 +328,7 @@ const char* abiIdName(MmlAbiId id) noexcept {
     case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
     case MmlAbiId::Dk64: return "dk64";
+    case MmlAbiId::BanjoTooie: return "banjo-tooie";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -2775,22 +2777,28 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   const bool goldenEye = abiChoice.value.abi == MmlAbiId::GoldenEye;
   const bool banjoKazooie = abiChoice.value.abi == MmlAbiId::BanjoKazooie;
   const bool dk64 = abiChoice.value.abi == MmlAbiId::Dk64;
-  if (abiChoice.value.abi == MmlAbiId::Conker || goldenEye || banjoKazooie || dk64) {
+  const bool banjoTooie = abiChoice.value.abi == MmlAbiId::BanjoTooie;
+  if (abiChoice.value.abi == MmlAbiId::Conker || goldenEye || banjoKazooie || dk64 || banjoTooie) {
     ConkerImportOptions conkerOptions;
     conkerOptions.sequenceIndex = options.sequenceIndex;
     conkerOptions.songLabel = sequenceName;
     conkerOptions.bakeVelocity = options.bakeVelocity;
     conkerOptions.targetReverbType = options.targetReverbType;
     conkerOptions.bank = options.bank;
-    if (goldenEye || banjoKazooie || dk64) {
+    if (goldenEye || banjoKazooie || dk64 || banjoTooie) {
       conkerOptions.family = dk64           ? &kDk64Family
+                             : banjoTooie   ? &kBanjoTooieFamily
                              : banjoKazooie ? &kBanjoKazooieFamily
                                             : &kGoldenEyeFamily;
       conkerOptions.bankPointers = dk64           ? ConkerBankPointers::PlainOffsetsDirect
+                                   : banjoTooie   ? ConkerBankPointers::BanjoTooieFlat
                                    : banjoKazooie ? ConkerBankPointers::PlainOffsetsAtBase
                                                   : ConkerBankPointers::PlainOffsets;
+      conkerOptions.sequenceLayout = banjoTooie ? ConkerSequenceLayout::BanjoTooie32
+                                                : ConkerSequenceLayout::Standard16;
       conkerOptions.expandLoops = true;
       conkerOptions.bank.bankModelName = dk64           ? "dk64"
+                                         : banjoTooie   ? "banjo-tooie"
                                          : banjoKazooie ? "banjo-kazooie"
                                                         : "goldeneye";
     }

@@ -2671,3 +2671,8 @@ song.value.reverb.dk64Citation = ドンキーコング 64 のドライバ: n_csp
 song.value.reverb.dk64Delay = バス 0: {bus0} サンプル、{sections0} セクション
 song.value.reverb.dk64Buffer = 22,050 Hz で {ms0} ms（リング = 遅延線）
 song.value.reverb.dk64Mode = 乾湿は等パワークロスフェード: CC91 がエンジンのウェット比率（{sendSites} 箇所）; 声ごとのフィルタは無し（174 トラックに CC33/CC34/CC35 は無い）; 音量 {volumeSites} 箇所、パン {panSites} 箇所
+song.value.reverb.banjoTooieName = バンジョーとカズーイの大冒険2 の AL 補助バス（ゲーム本体のもの）
+song.value.reverb.banjoTooieCitation = バンジョーとカズーイの大冒険2 のドライバ: sEffectsChain (0x8003CA44) AL_FX_CUSTOM チェーン - 22,050 Hz の 6,720 サンプル線に 8 セクション
+song.value.reverb.banjoTooieDelay = バス 0: {bus0} サンプル、{sections0} セクション
+song.value.reverb.banjoTooieBuffer = 22,050 Hz で {ms0} ms（リング = 遅延線）
+song.value.reverb.banjoTooieMode = 乾湿は等パワークロスフェード: CC91 がエンジンのウェット比率（{sendSites} 箇所）; 声ごとのフィルタは無し; 音量 {volumeSites} 箇所、パン {panSites} 箇所

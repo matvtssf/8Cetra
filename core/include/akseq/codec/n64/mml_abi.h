@@ -42,6 +42,7 @@ enum class MmlAbiId : std::uint8_t {
   GoldenEye = 5,
   BanjoKazooie = 6,
   Dk64 = 7,
+  BanjoTooie = 8,
 };
 
 // WHAT A COMMAND DOES, not what it is called. The walker switches on these; the per-ABI tables map opcode

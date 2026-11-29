@@ -605,7 +605,8 @@ Result<N64SfxCatalogue> enumerateBankSoundList(const N64SetImage& set, int bankI
   // bank file is SELF-CONTAINED - every pointer is file-relative, so the control blob is its own external data.
   const bool plainPointers = pointers == ConkerBankPointers::PlainOffsets ||
                              pointers == ConkerBankPointers::PlainOffsetsDirect ||
-                             pointers == ConkerBankPointers::PlainOffsetsAtBase;
+                             pointers == ConkerBankPointers::PlainOffsetsAtBase ||
+                             pointers == ConkerBankPointers::BanjoTooieFlat;
   const auto external = plainPointers ? control : set.blob(N64BlobKind::Soundfont, 0);
   if (control.empty() || external.empty() || samples.empty()) {
     return failure<N64SfxCatalogue>(
@@ -725,6 +726,16 @@ Result<N64SfxCatalogue> enumerateDk64(const N64SetImage& set, const N64SfxOption
                                               /*engineSfxParameters=*/true});
 }
 
+// BANJO-TOOIE (`banjo_tooie.h`): pair 0 is the flat sound bank whose instrument 0 lists the 695 SFX,
+// played with the SDK sound player's -6000 setup shift (`pitchShift6000 = true`).
+Result<N64SfxCatalogue> enumerateBanjoTooie(const N64SetImage& set, const N64SfxOptions& options) {
+  return enumerateBankSoundList(set, options.banjoTooieSfxBankIndex, ConkerBankPointers::BanjoTooieFlat,
+                                BankSfxSource{"Banjo-Tooie", "BANJO2_SFX_",
+                                              "the game's flat sound bank (instrument 0)",
+                                              /*engineSfxParameters=*/false,
+                                              /*pitchShift6000=*/true});
+}
+
 }  // namespace
 
 const char* n64SfxKindName(N64SfxKind kind) noexcept {
@@ -774,6 +785,8 @@ Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N
       return enumerateBanjo(set, options);
     case MmlAbiId::Dk64:
       return enumerateDk64(set, options);
+    case MmlAbiId::BanjoTooie:
+      return enumerateBanjoTooie(set, options);
     case MmlAbiId::Unknown:
       break;
   }
@@ -2053,12 +2066,14 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
   const bool goldenEye = set.abiHint == MmlAbiId::GoldenEye;
   const bool banjoKazooie = set.abiHint == MmlAbiId::BanjoKazooie;
   const bool dk64 = set.abiHint == MmlAbiId::Dk64;
-  const bool plain = goldenEye || banjoKazooie || dk64;
+  const bool banjoTooie = set.abiHint == MmlAbiId::BanjoTooie;
+  const bool plain = goldenEye || banjoKazooie || dk64 || banjoTooie;
   const int bankIndex = row.blobIndex >= 0 ? row.blobIndex : 0;
   const auto control = set.blob(N64BlobKind::ConkerControl, bankIndex);
   const auto external = plain ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, bankIndex);
   const char* game = dk64           ? "Donkey Kong 64"
+                     : banjoTooie   ? "Banjo-Tooie"
                      : banjoKazooie ? "Banjo-Kazooie"
                      : goldenEye    ? "GoldenEye 007"
                                     : "Conker";
@@ -2071,6 +2086,7 @@ Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
   }
   auto bank = parseConkerBank(control, external, samples,
                               dk64           ? ConkerBankPointers::PlainOffsetsDirect
+                              : banjoTooie   ? ConkerBankPointers::BanjoTooieFlat
                               : banjoKazooie ? ConkerBankPointers::PlainOffsetsAtBase
                               : goldenEye    ? ConkerBankPointers::PlainOffsets
                                              : ConkerBankPointers::RareEncoded);
@@ -2157,7 +2173,8 @@ Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& 
     return failure<N64Import>(Code::TooSmall, "the set image has no bytes/blobs to decode a sound effect from");
   }
   if (set.abiHint == MmlAbiId::Conker || set.abiHint == MmlAbiId::GoldenEye ||
-      set.abiHint == MmlAbiId::BanjoKazooie || set.abiHint == MmlAbiId::Dk64) {
+      set.abiHint == MmlAbiId::BanjoKazooie || set.abiHint == MmlAbiId::Dk64 ||
+      set.abiHint == MmlAbiId::BanjoTooie) {
     // NONE IS AN MML MACHINE: their rows are bank SOUNDS and their document is a compact sequence.
     if (row.kind != N64SfxKind::BankSfxRecord) {
       return failure<N64Import>(Code::UnsupportedValue,

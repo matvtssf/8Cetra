@@ -6505,6 +6505,30 @@ void MainWindow::refreshSongPanel() {
           {{"sendSites", std::to_string(fx.reverbSites)},
            {"volumeSites", std::to_string(fx.volumeSites)},
            {"panSites", std::to_string(fx.panSites)}}));
+    } else if (n64AbiName_ == "banjo-tooie" && conkerFx_ != nullptr) {
+      const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
+      facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.banjoTooieName"));
+      facts.n64ReverbCitation = QString::fromStdString(akseq::loc::tr("song.value.reverb.banjoTooieCitation"));
+      if (conkerFxParams_.has_value()) {
+        const auto& buses = *conkerFxParams_;
+        facts.n64ReverbDelayText = QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.banjoTooieDelay",
+            {{"bus0", std::to_string(buses.bus[0].lengthSamples)},
+             {"sections0", std::to_string(buses.bus[0].sectionCount)}}));
+        const double bus0Ms = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22050.0;
+        char ms0[16];
+        std::snprintf(ms0, sizeof(ms0), "%.1f", bus0Ms);
+        facts.n64ReverbBufferText = QString::fromStdString(
+            akseq::loc::tr("song.value.reverb.banjoTooieBuffer", {{"ms0", ms0}}));
+      } else {
+        facts.n64ReverbDelayText = QStringLiteral("-");
+        facts.n64ReverbBufferText = QStringLiteral("-");
+      }
+      facts.n64ReverbModeText = QString::fromStdString(akseq::loc::tr(
+          "song.value.reverb.banjoTooieMode",
+          {{"sendSites", std::to_string(fx.reverbSites)},
+           {"volumeSites", std::to_string(fx.volumeSites)},
+           {"panSites", std::to_string(fx.panSites)}}));
     } else if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
       const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
       facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerName"));
@@ -7557,6 +7581,10 @@ std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> MainWindow::conkerA
   }
   if (n64AbiName_ == "dk64") {
     conkerFxParams_ = akseq::codec::n64::dk64FxParameters();
+    return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
+  }
+  if (n64AbiName_ == "banjo-tooie") {
+    conkerFxParams_ = akseq::codec::n64::banjoTooieFxParameters();
     return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
   }
   if (!conkerFxParams_.has_value() && !n64SourcePath_.empty()) {
@@ -11273,13 +11301,17 @@ bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
   // is refused BY NAME: writing an MML sequence would produce a file the game cannot play, and a
   // compact-sequence writer is the remaining work (docs/222).
   if (n64AbiName_ == "conker" || n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" ||
-      n64AbiName_ == "dk64") {
+      n64AbiName_ == "dk64" || n64AbiName_ == "banjo-tooie") {
     const std::string game = n64AbiName_ == "goldeneye"       ? "GoldenEye 007"
                              : n64AbiName_ == "banjo-kazooie" ? "Banjo-Kazooie"
+                             : n64AbiName_ == "banjo-tooie"   ? "Banjo-Tooie"
                              : n64AbiName_ == "dk64"          ? "Donkey Kong 64"
                                                               : "Conker's Bad Fur Day";
     if (!n64NativeSequenceBytes_.empty() && !undo_.canUndo()) {
-      const auto decoded = akseq::codec::n64::decodeConkerSequence(n64NativeSequenceBytes_);
+      const auto layout = n64AbiName_ == "banjo-tooie"
+                              ? akseq::codec::n64::ConkerSequenceLayout::BanjoTooie32
+                              : akseq::codec::n64::ConkerSequenceLayout::Standard16;
+      const auto decoded = akseq::codec::n64::decodeConkerSequence(n64NativeSequenceBytes_, 100000, layout);
       if (!decoded.ok()) {
         if (error != nullptr) {
           *error = QStringLiteral("%1: the anchored sequence does not decode, so it was not written (%2)")
@@ -18065,7 +18097,7 @@ bool MainWindow::startN64PreviewEngine(const akseq::driver::ImportedSong& import
           config.filterMoves = conkerFilterMovesFor(imported.sequence);
           config.conkerAuxBus = conkerAuxBusParameters();
         } else if (n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" ||
-                   n64AbiName_ == "dk64") {
+                   n64AbiName_ == "dk64" || n64AbiName_ == "banjo-tooie") {
           config.conkerAuxBus = conkerAuxBusParameters();
         }
         // THE SOURCE'S POOL, THE SESSION'S OWN NUMBER (2026-11-15 parity; docs/200 §200.9): the loaded song's
@@ -25636,15 +25668,18 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // undo. The import's own `filterTimeline` still feeds the Song Info card. THE BUILDER IS SHARED with the
   // song-list preview (`conkerFilterMovesFor`), because the preview must audition what the session plays.
   playback_.setN64FilterMoves(
-      (n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" || n64AbiName_ == "dk64")
+      (n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" || n64AbiName_ == "dk64" ||
+       n64AbiName_ == "banjo-tooie")
           ? std::vector<akseq::play::N64RendererConfig::FilterMove>{}
           : conkerFilterMovesFor(seq_));
   conkerFxParams_.reset();
-  // GOLDENEYE 007 / BANJO-KAZOOIE / DK64: documented constant AL_FX_CUSTOM blocks.
+  // GOLDENEYE 007 / BANJO-KAZOOIE / BANJO-TOOIE / DK64: documented constant AL_FX_CUSTOM blocks.
   if (n64AbiName_ == "goldeneye") {
     conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
   } else if (n64AbiName_ == "banjo-kazooie") {
     conkerFxParams_ = akseq::codec::n64::banjoFxParameters();
+  } else if (n64AbiName_ == "banjo-tooie") {
+    conkerFxParams_ = akseq::codec::n64::banjoTooieFxParameters();
   } else if (n64AbiName_ == "dk64") {
     conkerFxParams_ = akseq::codec::n64::dk64FxParameters();
   } else if (conkerFx_ != nullptr && !n64SourcePath_.empty()) {
@@ -25712,7 +25747,7 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // this, so a later GoldenEye/Conker export can never attach a foreign anchor.
   n64NativeSequenceBytes_.clear();
   if ((n64AbiName_ == "conker" || n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie" ||
-       n64AbiName_ == "dk64") &&
+       n64AbiName_ == "dk64" || n64AbiName_ == "banjo-tooie") &&
       songIndex >= 0 &&
       static_cast<std::size_t>(songIndex) < n64Set_.blobCount(akseq::codec::n64::N64BlobKind::Sequence)) {
     const std::span<const std::uint8_t> native =

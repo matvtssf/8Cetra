@@ -175,6 +175,9 @@ struct N64SfxOptions {
   // Donkey Kong 64 (`dk64.h`): pair 1 is the LZB-inflated `B1` SFX bank (1,126 sounds), read with
   // `ConkerBankPointers::PlainOffsetsDirect` (+0 ADPCM frame stream, seeded loop states).
   int dk64SfxBankIndex = 1;
+
+  // Banjo-Tooie (`banjo_tooie.h`): pair 0 is the flat sound bank whose instrument 0 lists the 695 SFX.
+  int banjoTooieSfxBankIndex = 0;
 };
 
 // Enumerate the set's sound effects. Total, pure, deterministic. Refusals by name:

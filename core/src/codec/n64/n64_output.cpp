@@ -31,6 +31,7 @@ std::string_view abiName(MmlAbiId id) noexcept {
     case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
     case MmlAbiId::Dk64: return "dk64";
+    case MmlAbiId::BanjoTooie: return "banjo-tooie";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";

@@ -166,6 +166,12 @@ inline constexpr std::uint16_t kConkerSequenceBankMagic = 0x5331u;  // 'S1'
 inline constexpr std::uint16_t kConkerBankMagic = 0x4231u;          // 'B1'
 inline constexpr std::uint32_t kConkerSequenceHeaderBytes = 68u;    // 16 offsets + division
 inline constexpr int kConkerMaxTracks = 16;
+inline constexpr int kBanjoTooieMaxTracks = 32;
+
+enum class ConkerSequenceLayout : std::uint8_t {
+  Standard16 = 0,     // 16 x u32 track offsets, u32 division (68-byte header)
+  BanjoTooie32 = 1,   // u32 division, u32 trackCount (1..32), trackCount x u32 offsets
+};
 
 // One sequence's span inside the S1 bank.
 struct ConkerSequenceEntry {
@@ -240,8 +246,9 @@ struct ConkerSequence {
 // back-reference leaves the sequence, a meta type the format does not define), TrackOutOfRange (a
 // track that reads past its own span), EventLimit (more than `maxEventsPerTrack` events, i.e. a loop
 // in the byte stream), UnknownOpcode (a status byte outside 0x8n..0xEn).
-[[nodiscard]] Result<ConkerSequence> decodeConkerSequence(std::span<const std::uint8_t> sequence,
-                                                        int maxEventsPerTrack = 100000);
+[[nodiscard]] Result<ConkerSequence> decodeConkerSequence(
+    std::span<const std::uint8_t> sequence, int maxEventsPerTrack = 100000,
+    ConkerSequenceLayout layout = ConkerSequenceLayout::Standard16);
 
 // =================================================================================================
 // The player's own walk of ONE track: the loops followed
@@ -278,8 +285,9 @@ struct ConkerPlayedTrack {
 // Walk track `trackIndex` (0..15) the way the player does. The walk stops at the track's end-of-track or at
 // the FIRST infinite loop end - the point from which the track repeats `loop` forever - so the result is the
 // track's first pass and nothing speculative. Refusals are the decoder's own, by name.
-[[nodiscard]] Result<ConkerPlayedTrack> playConkerTrack(std::span<const std::uint8_t> sequence, int trackIndex,
-                                                        int maxEvents = 2000000);
+[[nodiscard]] Result<ConkerPlayedTrack> playConkerTrack(
+    std::span<const std::uint8_t> sequence, int trackIndex, int maxEvents = 2000000,
+    ConkerSequenceLayout layout = ConkerSequenceLayout::Standard16);
 
 // =================================================================================================
 // The song the engine PLAYS: the track-local loops expanded to one linear timeline
@@ -319,8 +327,9 @@ struct ConkerLoopFacts {
 
 // `expandConkerLoops`: walk every track (`playConkerTrack`), then build the timeline above. The refusal is the
 // walk's own, by name.
-[[nodiscard]] Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence,
-                                                       ConkerLoopFacts* facts = nullptr);
+[[nodiscard]] Result<ConkerSequence> expandConkerLoops(
+    std::span<const std::uint8_t> sequence, ConkerLoopFacts* facts = nullptr,
+    ConkerSequenceLayout layout = ConkerSequenceLayout::Standard16);
 
 // =================================================================================================
 // The B1 sound bank
@@ -455,6 +464,10 @@ enum class ConkerBankPointers : std::uint8_t {
   // file's ALADPCMloop states do not fit its decode (the audit's least-squares gain ~0, GoldenEye's
   // finding too), so no loop-state seeding either.
   PlainOffsetsAtBase = 3,
+  // Banjo-Tooie (2026-11-29): flat bank table (u16 instCount, u16 pad, s32 sampleRate, instCount x 18B
+  // instruments, aligned 216-byte sound+envelope+keymap+wave+book+loop records) with +0 ADPCM frame
+  // streams, verified loop-state seeding (99/99 exact), and predictor clamping.
+  BanjoTooieFlat = 4,
 };
 
 // The 7-byte prefix the SDK's OWN bank file puts between a wave's `base` and its frame stream

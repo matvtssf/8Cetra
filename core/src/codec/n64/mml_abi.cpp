@@ -530,6 +530,7 @@ const MmlAbi* mmlAbi(MmlAbiId id) noexcept {
     case MmlAbiId::GoldenEye:    // (goldeneye.h)
     case MmlAbiId::BanjoKazooie: // (banjo.h)
     case MmlAbiId::Dk64:         // (dk64.h)
+    case MmlAbiId::BanjoTooie:   // (banjo_tooie.h)
     case MmlAbiId::Unknown: break;
   }
   return nullptr;
