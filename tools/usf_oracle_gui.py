@@ -359,7 +359,9 @@ class OracleWindow:
             for line in result.get("log", []):
                 lines.append(line)
             self.lo, self.hi = [], []
-            self.status.configure(text="The harness did not render this rip.")
+            reason = str(result.get("log", ["the harness did not render this rip"])[0]) if result.get("log") else ""
+            reason = reason.replace("oracle: render failed: ", "")
+            self.status.configure(text="Did not render: %s" % (reason or "the harness refused without a reason"))
         if self.libraryWarning:
             lines.insert(0, "LIBRARY MISMATCH: " + self.libraryWarning)
             lines.insert(1, "")
@@ -372,6 +374,11 @@ class OracleWindow:
     # -- playback -----------------------------------------------------------------------------------
     def play(self) -> None:
         if not self.last_wav or not os.path.exists(self.last_wav):
+            # NOTHING HAS RENDERED: say why rather than letting the button look dead. A rip whose engine never
+            # starts (every Banjo-Tooie and Conker rip here) produces no WAV at all, and that is the common case.
+            self.status.configure(
+                text="Nothing to play yet: render a rip first. A rip whose save state does not start the audio "
+                     "engine (Banjo-Tooie, Conker) never produces a WAV - its reason is in the summary.")
             return
         try:
             import winsound  # noqa: PLC0415  (Windows-only, and only when Play is pressed)
