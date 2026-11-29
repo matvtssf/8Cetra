@@ -1221,9 +1221,9 @@ MmlAbiId resolveAbi(const Container& mini, const LibraryContext& library, MmlAbi
     return abi;
   };
   if (claim != MmlAbiId::Unknown) return pick(claim);
-  if (tagSm64) return pick(MmlAbiId::Sm64);
-  if (tagMm) return pick(MmlAbiId::Mm);
-  if (tagOot) return pick(MmlAbiId::Oot);
+  if (tagSm64 && library.sm64Ready) return MmlAbiId::Sm64;
+  if (tagMm && library.ootReady) return MmlAbiId::Mm;
+  if (tagOot && library.ootReady) return MmlAbiId::Oot;
   if (library.sm64Ready && !library.ootReady) return MmlAbiId::Sm64;
   if (library.ootReady && !library.sm64Ready) return MmlAbiId::Oot;
   if (library.sm64Ready && library.ootReady) {

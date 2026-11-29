@@ -325,6 +325,7 @@ n64::N64Sm64LocateOptions syntheticOptions() {
   options.bankTableEntries = static_cast<int>(kBankCount);
   options.sequenceTableEntries = static_cast<int>(kSequenceCount);
   options.bankSetAssignments = kBankSetAssignments;
+  options.allowVariableCounts = false;
   return options;
 }
 
@@ -677,6 +678,74 @@ void testRefusals() {
     const auto result = n64::locateSm64Set(truncated, options, nullptr, nullptr);
     expectRefusal("refusal: gMusicData cut inside its header -> CorruptHeader named",
                                     result, base::Code::CorruptHeader, "no SM64 audio set located");
+  }
+}
+
+void testVariableCountFallback() {
+  // Structural variable-count fallback: default options (38/35/46) locate an unknown-title cartridge
+  // carrying non-SM64 counts (4 banks, 3 sequences, 4 assignments) without hardcoded count gatekeeping.
+  constexpr std::uint16_t banks = 4;
+  constexpr std::uint16_t seqs = 3;
+  const std::uint32_t bankHeaderBytes = align16(4u + 8u * banks);  // 4 + 32 = 36 -> 48
+  const std::uint32_t seqHeaderBytes = align16(4u + 8u * seqs);    // 4 + 24 = 28 -> 32
+
+  std::vector<std::uint8_t> ctl(bankHeaderBytes, 0);
+  putU16(ctl, 0, 1);
+  putU16(ctl, 2, banks);
+  for (std::uint32_t i = 0; i < banks; ++i) {
+    putU32(ctl, 4 + 8 * i, bankHeaderBytes + 32 * i);
+    putU32(ctl, 8 + 8 * i, 32);
+    const std::vector<std::uint8_t> rec = makeBankRecord(i + 1, 0, 0x19970301u + i);
+    ctl.insert(ctl.end(), rec.begin(), rec.end());
+  }
+
+  std::vector<std::uint8_t> tbl(bankHeaderBytes + banks * 16, 0);
+  putU16(tbl, 0, 2);
+  putU16(tbl, 2, banks);
+  for (std::uint32_t i = 0; i < banks; ++i) {
+    putU32(tbl, 4 + 8 * i, bankHeaderBytes + 16 * i);
+    putU32(tbl, 8 + 8 * i, 16);
+  }
+
+  std::vector<std::uint8_t> sequences(seqHeaderBytes + seqs * 16, 0);
+  putU16(sequences, 0, 3);
+  putU16(sequences, 2, seqs);
+  for (std::uint32_t i = 0; i < seqs; ++i) {
+    putU32(sequences, 4 + 8 * i, seqHeaderBytes + 16 * i);
+    putU32(sequences, 8 + 8 * i, 16);
+    const std::vector<std::uint8_t> stream = makeSequenceStream(StreamKind::Good, static_cast<std::uint8_t>(0x60 + i));
+    std::copy(stream.begin(), stream.end(), sequences.begin() + seqHeaderBytes + 16 * i);
+  }
+
+  const std::uint32_t tblBytes = 2u * seqs;
+  const std::uint32_t r0 = tblBytes;
+  const std::uint32_t r1 = r0 + 3;  // count 2 + 2 ids
+  const std::uint32_t r2 = r1 + 2;  // count 1 + 1 id
+  const std::uint32_t bsSize = align16(r2 + 2);
+  std::vector<std::uint8_t> bankSets(bsSize, 0);
+  putU16(bankSets, 0, static_cast<std::uint16_t>(r0));
+  putU16(bankSets, 2, static_cast<std::uint16_t>(r1));
+  putU16(bankSets, 4, static_cast<std::uint16_t>(r2));
+  bankSets[r0] = 2; bankSets[r0 + 1] = 0; bankSets[r0 + 2] = 1;
+  bankSets[r1] = 1; bankSets[r1 + 1] = 2;
+  bankSets[r2] = 1; bankSets[r2 + 1] = 3;
+
+  const PlacedSet placed = placeSet(0x400, Blocks{ctl, tbl, sequences, bankSets}, 0, 0);
+  std::vector<std::uint8_t> rom = placed.rom;
+  std::fill(rom.begin() + 0x20, rom.begin() + 0x34, ' ');
+  const std::string customTitle = "JOEBLOW 64";
+  std::memcpy(rom.data() + 0x20, customTitle.data(), customTitle.size());
+  rom[0x3B] = 'N'; rom[0x3C] = 'J'; rom[0x3D] = 'B'; rom[0x3E] = 'E';
+
+  std::string detail;
+  n64::N64Sm64LocatedBlobs located;
+  const auto result = n64::locateSm64Set(rom, n64::N64Sm64LocateOptions{}, &detail, &located);
+  check(result.ok(), "variable-count fallback: default options locate a 4-bank / 3-sequence EAD ROM");
+  if (result.ok()) {
+    check(located.bankCount == 4 && located.sequenceCount == 3 && located.bankSetAssignments == 4,
+          "variable-count fallback: located counts match 4 banks / 3 sequences / 4 assignments");
+    check(detail.find("table_counts=structural_variable_fallback") != std::string::npos,
+          "variable-count fallback: provenance reports structural_variable_fallback");
   }
 }
 
@@ -2136,6 +2205,7 @@ int main() {
   testDecoys();
   testChainPreference();
   testRefusals();
+  testVariableCountFallback();
   testOotHappyPath();
   testOotExtractedEquivalence();
   testOotRefusals();

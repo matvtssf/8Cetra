@@ -86,6 +86,9 @@ struct N64Sm64LocateOptions {
   int maxCandidatesPerKind = 16;
   // Upper bound on the gBankSetsData blob considered valid (its own records decide the real size).
   std::uint32_t maxBankSetsBytes = 0x1000;
+  // When exact SM64 counts (38/35/46) find no complete chain, fall back to structural ALSeqFile +
+  // gBankSetsData discovery across arbitrary table counts (supports SM64 ROM hacks and other EAD games).
+  bool allowVariableCounts = true;
 };
 
 // Where the winning candidate's blobs sit in the IMAGE (absolute bytes), plus the counts a report prints.

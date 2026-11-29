@@ -272,7 +272,8 @@ struct BankSetsInfo {
 };
 
 bool parseBankSets(std::span<const std::uint8_t> rom, std::uint32_t at, int sequenceCount, int bankCount,
-                   const N64Sm64LocateOptions& options, BankSetsInfo* out, std::string* why) {
+                   const N64Sm64LocateOptions& options, bool enforceAssignmentCount, BankSetsInfo* out,
+                   std::string* why) {
   if (sequenceCount <= 0 || bankCount <= 0) {
     *why = "no bank/sequence count to validate the bank sets against";
     return false;
@@ -331,7 +332,7 @@ bool parseBankSets(std::span<const std::uint8_t> rom, std::uint32_t at, int sequ
     assignments += static_cast<int>(count);
     maxEnd = std::max(maxEnd, recordEnd);
   }
-  if (assignments != options.bankSetAssignments) {
+  if (enforceAssignmentCount && assignments != options.bankSetAssignments) {
     *why = "bank-sets total " + std::to_string(assignments) + " bank assignment(s), expected " +
            std::to_string(options.bankSetAssignments);
     return false;
@@ -412,8 +413,9 @@ struct ScanOutcome {
   int rawHits[3] = {0, 0, 0};
 };
 
-ScanOutcome scanAlSeqFiles(std::span<const std::uint8_t> rom, const N64Sm64LocateOptions& options) {
-  constexpr std::size_t kHardCandidateCap = 64;
+ScanOutcome scanAlSeqFiles(std::span<const std::uint8_t> rom, const N64Sm64LocateOptions& options,
+                           bool strictCounts) {
+  const std::size_t hardCap = strictCounts ? 64 : 256;
   ScanOutcome outcome;
   std::string ignored;
   for (std::uint64_t at = 0; at + 4 <= rom.size(); at += 16) {
@@ -422,27 +424,45 @@ ScanOutcome scanAlSeqFiles(std::span<const std::uint8_t> rom, const N64Sm64Locat
     TableKind kind = TableKind::Ctl;
     int expected = 0;
     std::size_t kindIndex = 0;
-    if (magic == kMagicCtl && count == static_cast<std::uint16_t>(options.bankTableEntries)) {
-      kind = TableKind::Ctl;
-      expected = options.bankTableEntries;
-      kindIndex = 0;
-    } else if (magic == kMagicTbl && count == static_cast<std::uint16_t>(options.bankTableEntries)) {
-      kind = TableKind::Tbl;
-      expected = options.bankTableEntries;
-      kindIndex = 1;
-    } else if (magic == kMagicSequences &&
-               count == static_cast<std::uint16_t>(options.sequenceTableEntries)) {
-      kind = TableKind::Sequences;
-      expected = options.sequenceTableEntries;
-      kindIndex = 2;
+    if (strictCounts) {
+      if (magic == kMagicCtl && count == static_cast<std::uint16_t>(options.bankTableEntries)) {
+        kind = TableKind::Ctl;
+        expected = options.bankTableEntries;
+        kindIndex = 0;
+      } else if (magic == kMagicTbl && count == static_cast<std::uint16_t>(options.bankTableEntries)) {
+        kind = TableKind::Tbl;
+        expected = options.bankTableEntries;
+        kindIndex = 1;
+      } else if (magic == kMagicSequences &&
+                 count == static_cast<std::uint16_t>(options.sequenceTableEntries)) {
+        kind = TableKind::Sequences;
+        expected = options.sequenceTableEntries;
+        kindIndex = 2;
+      } else {
+        continue;
+      }
     } else {
-      continue;
+      if (magic == kMagicCtl && count >= 1 && count <= kMaxBankCount) {
+        kind = TableKind::Ctl;
+        expected = static_cast<int>(count);
+        kindIndex = 0;
+      } else if (magic == kMagicTbl && count >= 1 && count <= kMaxBankCount) {
+        kind = TableKind::Tbl;
+        expected = static_cast<int>(count);
+        kindIndex = 1;
+      } else if (magic == kMagicSequences && count >= 1 && count <= kMaxTableEntries) {
+        kind = TableKind::Sequences;
+        expected = static_cast<int>(count);
+        kindIndex = 2;
+      } else {
+        continue;
+      }
     }
     ++outcome.rawHits[kindIndex];
     std::vector<Candidate>& target = kind == TableKind::Ctl   ? outcome.ctl
                                      : kind == TableKind::Tbl ? outcome.tbl
                                                               : outcome.sequences;
-    if (target.size() >= kHardCandidateCap) continue;
+    if (target.size() >= hardCap) continue;
     Candidate candidate;
     if (parseAlSeqCandidate(rom, static_cast<std::uint32_t>(at), kind, expected, options, &candidate,
                             &ignored)) {
@@ -456,8 +476,8 @@ ScanOutcome scanAlSeqFiles(std::span<const std::uint8_t> rom, const N64Sm64Locat
   std::sort(outcome.ctl.begin(), outcome.ctl.end(), rank);
   std::sort(outcome.tbl.begin(), outcome.tbl.end(), rank);
   std::sort(outcome.sequences.begin(), outcome.sequences.end(), rank);
-  const std::size_t cap =
-      static_cast<std::size_t>(std::max(options.maxCandidatesPerKind, 1));
+  const std::size_t cap = static_cast<std::size_t>(
+      std::max<int>(options.maxCandidatesPerKind, strictCounts ? 1 : 64));
   if (outcome.ctl.size() > cap) outcome.ctl.resize(cap);
   if (outcome.tbl.size() > cap) outcome.tbl.resize(cap);
   if (outcome.sequences.size() > cap) outcome.sequences.resize(cap);
@@ -491,10 +511,12 @@ int scoreSet(const Candidate& ctl, const Candidate& tbl, const Candidate& sequen
 // together. `bestFailure` keeps the closest bank-sets failure for the refusal detail; the sequences candidate
 // carries its decode result (validated once, above).
 bool findBestSet(std::span<const std::uint8_t> rom, const N64Sm64LocateOptions& options,
-                 const ScanOutcome& scan, LocatedSet* best, std::string* bestFailure) {
+                 const ScanOutcome& scan, bool strictCounts, LocatedSet* best,
+                 std::string* bestFailure) {
   bool found = false;
   for (const Candidate& ctl : scan.ctl) {
     for (const Candidate& tbl : scan.tbl) {
+      if (tbl.entries.size() != ctl.entries.size()) continue;
       if (tbl.offset <= ctl.offset) continue;
       const std::uint32_t ctlSize = tbl.offset - ctl.offset;
       if (ctlSize < ctl.neededEnd) continue;
@@ -513,7 +535,8 @@ bool findBestSet(std::span<const std::uint8_t> rom, const N64Sm64LocateOptions& 
         std::string why;
         const std::uint32_t bankSetsOffset = sequences.offset + sequences.neededEnd;
         if (!parseBankSets(rom, bankSetsOffset, static_cast<int>(sequences.entries.size()),
-                           static_cast<int>(ctl.entries.size()), options, &bankSets, &why)) {
+                           static_cast<int>(ctl.entries.size()), options, strictCounts, &bankSets,
+                           &why)) {
           if (bestFailure->empty()) *bestFailure = "bank sets at " + hexText(bankSetsOffset) + ": " + why;
           continue;
         }
@@ -605,21 +628,40 @@ Result<N64SetImage> locateSm64Set(std::span<const std::uint8_t> normalisedRom,
                           "); normalise the user's dump with normaliseN64Rom first");
   }
 
-  ScanOutcome scan = scanAlSeqFiles(normalisedRom, options);
-  // Validate each sequence-table candidate by decoding it (once; the result is cached on the candidate).
-  std::string decodeFailure;
-  if (options.validateByDecode) {
-    for (Candidate& candidate : scan.sequences) {
+  const auto validateScanSequences = [&](ScanOutcome* targetScan, std::string* failureOut) {
+    if (!options.validateByDecode) return;
+    for (Candidate& candidate : targetScan->sequences) {
       const bool decodable = decodeLocatedSequences(normalisedRom, &candidate);
-      if (!decodable && decodeFailure.empty()) decodeFailure = candidate.decodeDetail;
+      if (!decodable && failureOut->empty()) *failureOut = candidate.decodeDetail;
       // A set that decodes all sequences is the most likely real one; a set with per-sequence refusals is
       // still accepted (sequence 0 decoded) but ranked below a clean one.
       candidate.score -= std::min(candidate.decodeFailedCount, 5);
     }
-  }
+  };
+
+  ScanOutcome scan = scanAlSeqFiles(normalisedRom, options, /*strictCounts=*/true);
+  std::string decodeFailure;
+  validateScanSequences(&scan, &decodeFailure);
   LocatedSet best;
   std::string scanFailure;
-  const bool found = findBestSet(normalisedRom, options, scan, &best, &scanFailure);
+  bool usedFallbackCounts = false;
+  bool found = findBestSet(normalisedRom, options, scan, /*strictCounts=*/true, &best, &scanFailure);
+  if (!found && options.allowVariableCounts) {
+    ScanOutcome fallbackScan = scanAlSeqFiles(normalisedRom, options, /*strictCounts=*/false);
+    std::string fallbackDecodeFailure;
+    std::string fallbackScanFailure;
+    validateScanSequences(&fallbackScan, &fallbackDecodeFailure);
+    LocatedSet fallbackBest;
+    if (findBestSet(normalisedRom, options, fallbackScan, /*strictCounts=*/false, &fallbackBest,
+                    &fallbackScanFailure)) {
+      scan = std::move(fallbackScan);
+      found = findBestSet(normalisedRom, options, scan, /*strictCounts=*/false, &best, &fallbackScanFailure);
+      usedFallbackCounts = found;
+    } else {
+      if (decodeFailure.empty()) decodeFailure = std::move(fallbackDecodeFailure);
+      if (scanFailure.empty()) scanFailure = std::move(fallbackScanFailure);
+    }
+  }
   if (!found) {
     std::string text = "no SM64 audio set located: " + std::to_string(scan.ctl.size()) +
                        " .ctl candidate(s), " + std::to_string(scan.tbl.size()) + " .tbl candidate(s), " +
@@ -679,6 +721,8 @@ Result<N64SetImage> locateSm64Set(std::span<const std::uint8_t> normalisedRom,
   }
 
   std::string provenance = provenanceText(probe, normalisedRom, options, scan, best);
+  provenance += std::string("table_counts=") +
+                (usedFallbackCounts ? "structural_variable_fallback\n" : "exact_configured\n");
 
   std::vector<N64SetInput> inputs;
   inputs.reserve(best.sequences->entries.size() + 4);
