@@ -1150,9 +1150,11 @@ Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence,
     // section-relative ticks). A linear decode reads both in place, so both are the count `linearNotes` means.
     // Everything at/after the song loop start (`S`) plays once in the engine and is replaced by the steady
     // state, so it is COUNTED in the facts and never pushed.
-    const auto pushFirstPass = [&](const ConkerEvent& event, std::int32_t tick) {
+    const auto pushFirstPass = [&](const ConkerEvent& event, std::int32_t tick, bool fromPreLoop) {
       if (event.kind == ConkerEventKind::NoteOn) ++facts.linearNotes;
-      if (tick < introEnd) {
+      // Non-note setup events (such as Ch 0's opening Tempo at tick 0 before `FF 2E LoopStart`) sit outside
+      // the loop pattern and must survive into the expanded timeline when `tick == introEnd`.
+      if (tick < introEnd || (fromPreLoop && tick == introEnd && event.kind != ConkerEventKind::NoteOn)) {
         ConkerEvent copy = event;
         copy.tick = tick;
         push(copy);
@@ -1164,10 +1166,10 @@ Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence,
         if (event.kind == ConkerEventKind::NoteOn) ++facts.onceOnlyNotes;
       }
     };
-    for (const ConkerEvent& event : first.events) pushFirstPass(event, event.tick);
+    for (const ConkerEvent& event : first.events) pushFirstPass(event, event.tick, true);
     if (first.loops) {
       for (const ConkerEvent& patternEvent : first.loop.pattern) {
-        pushFirstPass(patternEvent, first.loop.startTick + patternEvent.tick);
+        pushFirstPass(patternEvent, first.loop.startTick + patternEvent.tick, false);
       }
     }
     if (first.loops) {

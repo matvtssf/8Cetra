@@ -5,11 +5,15 @@
 #include "akseq/codec/n64/n64_import.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -377,7 +381,9 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   struct VoiceNote {
     int tick = 0;
     int endTick = 0;
-    int order = 0;       // the source event index, so same-tick ordering survives
+    int rawTick = 0;      // source start tick before model-grid quantization
+    int rawDuration = 0;  // source duration before/after FIFO (channel, key) resolution
+    int order = 0;        // the source event index, so same-tick ordering survives
     int key = 0;
     int velocity = 0;
     int useIndex = -1;
@@ -662,24 +668,13 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           }
           VoiceNote note;
           note.tick = tick;
-          note.gateTicks = std::max(1, toTicks(event.durationTicks));
-          // The gate plan is computed HERE, once: the split must know the sounding length the model will
-          // really have, and the build below uses the same plan.
-          const GatePlan plan = planGate(note.gateTicks);
-          note.noteIndex = plan.noteIndex;
-          note.noteTicks = std::max(1, plan.noteTicks);
-          note.tieIndexes = plan.tieIndexes;
-          note.shortGate = plan.shortFall;
-          int sounding = note.noteTicks;
-          for (const int tieIndex : plan.tieIndexes) sounding += ladderValue(tieIndex);
-          note.sounding = std::max(1, sounding);
-          note.endTick = tick + note.sounding;
+          note.rawTick = event.tick;
+          note.rawDuration = event.durationTicks;
           note.order = sourceOrder;
           note.key = key.key;
           note.velocity = key.velocity;
           note.useIndex = useIndex;
           note.channelPan = state.channelPan;
-          if (note.shortGate) ++out.stats.shortGates;
           notes.push_back(note);
           ++out.stats.notes;
           break;
@@ -689,6 +684,61 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
       }
     }
     if (notes.empty() && options.mergeEmptyTracks) continue;
+    // FIFO (channel, key) NOTE-OFF RESOLUTION (`libultra` `csplayer.c` / `seqplayer.c`):
+    // `ALCSPlayer` schedules an `AL_CSP_NOTEOFF_EVT` carrying only `(channel, key)` for each note's duration.
+    // `__mapVoice` appends new voices to the tail of `vAllocHead` and `__lookupVoice` matches the oldest
+    // non-releasing voice from the head (FIFO). When `midicvt` emits overlapping same-key notes paired LIFO
+    // (long outer note followed by short inner notes), hardware releases the oldest voice first so every hit
+    // keeps its intended length instead of being cut after 10..114 ticks.
+    if (notes.size() > 1) {
+      std::array<std::vector<std::size_t>, 128> byKey;
+      for (std::size_t i = 0; i < notes.size(); ++i) {
+        byKey[static_cast<std::size_t>(notes[i].key)].push_back(i);
+      }
+      for (const std::vector<std::size_t>& indices : byKey) {
+        if (indices.size() <= 1) continue;
+        std::deque<std::size_t> active;
+        std::priority_queue<std::int64_t, std::vector<std::int64_t>, std::greater<std::int64_t>> pendingOffs;
+        for (const std::size_t ni : indices) {
+          const std::int64_t start = notes[ni].rawTick;
+          while (!pendingOffs.empty() && pendingOffs.top() <= start && !active.empty()) {
+            const std::int64_t offTick = pendingOffs.top();
+            pendingOffs.pop();
+            const std::size_t oldest = active.front();
+            active.pop_front();
+            notes[oldest].rawDuration =
+                static_cast<int>(std::max<std::int64_t>(1, offTick - notes[oldest].rawTick));
+          }
+          active.push_back(ni);
+          if (notes[ni].rawDuration > 0) {
+            pendingOffs.push(start + static_cast<std::int64_t>(notes[ni].rawDuration));
+          }
+        }
+        while (!pendingOffs.empty() && !active.empty()) {
+          const std::int64_t offTick = pendingOffs.top();
+          pendingOffs.pop();
+          const std::size_t oldest = active.front();
+          active.pop_front();
+          notes[oldest].rawDuration =
+              static_cast<int>(std::max<std::int64_t>(1, offTick - notes[oldest].rawTick));
+        }
+      }
+    }
+    for (VoiceNote& note : notes) {
+      note.gateTicks = std::max(1, toTicks(note.rawDuration));
+      // The gate plan is computed HERE, once: the split must know the sounding length the model will
+      // really have, and the build below uses the same plan.
+      const GatePlan plan = planGate(note.gateTicks);
+      note.noteIndex = plan.noteIndex;
+      note.noteTicks = std::max(1, plan.noteTicks);
+      note.tieIndexes = plan.tieIndexes;
+      note.shortGate = plan.shortFall;
+      int sounding = note.noteTicks;
+      for (const int tieIndex : plan.tieIndexes) sounding += ladderValue(tieIndex);
+      note.sounding = std::max(1, sounding);
+      note.endTick = note.tick + note.sounding;
+      if (note.shortGate) ++out.stats.shortGates;
+    }
     // THE VOICE ASSIGNMENT (the split): first voice of this channel whose previous note has finished.
     struct Voice {
       int endTick = -1;

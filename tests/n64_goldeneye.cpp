@@ -55,6 +55,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -208,6 +209,14 @@ struct TrackBuilder {
   std::vector<std::uint8_t> bytes;
 
   void delta(int value) { bytes.push_back(static_cast<std::uint8_t>(value & 0x7F)); }
+  void tempo(int deltaTicks, int microsPerQuarter) {
+    delta(deltaTicks);
+    bytes.push_back(0xFF);
+    bytes.push_back(0x51);
+    bytes.push_back(static_cast<std::uint8_t>((microsPerQuarter >> 16) & 0xFF));
+    bytes.push_back(static_cast<std::uint8_t>((microsPerQuarter >> 8) & 0xFF));
+    bytes.push_back(static_cast<std::uint8_t>(microsPerQuarter & 0xFF));
+  }
   void note(int deltaTicks, int key, int velocity, int duration) {
     delta(deltaTicks);
     bytes.push_back(0x90);
@@ -435,6 +444,98 @@ void runSyntheticSequenceSection() {
       if (event.kind == n64::ConkerEventKind::NoteOn) ++track2Notes;
     }
     checkEq(track2Notes, 7, "2: track 2's three counted passes are all in the intro (7 notes before S)");
+  }
+
+  // ---- pre-loopstart tick-0 tempo preservation -------------------------------------------------------
+  {
+    TrackBuilder tempoTrack;
+    tempoTrack.tempo(0, 444440);  // sits at tick 0 BEFORE FF 2E LoopStart(0), like 28 GoldenEye songs
+    tempoTrack.loopStart(0);
+    tempoTrack.note(0, 60, 100, 16);
+    tempoTrack.loopEnd(16, 0, 0xFF, 14);
+    tempoTrack.endOfTrack(0);
+    std::vector<std::uint8_t> seqBytes(68, 0);
+    putU32(seqBytes, 0, 68);
+    putU32(seqBytes, 64, 384);
+    seqBytes.insert(seqBytes.end(), tempoTrack.bytes.begin(), tempoTrack.bytes.end());
+    auto preLoopExpanded = n64::expandConkerLoops(seqBytes);
+    check(preLoopExpanded.ok(), "2: pre-loopstart tempo sequence expands");
+    if (preLoopExpanded.ok()) {
+      checkEq(preLoopExpanded->tempos, 1, "2: tick-0 Tempo before LoopStart(0) is preserved");
+      bool foundTempo = false;
+      for (const n64::ConkerEvent& ev : preLoopExpanded->tracks[0].events) {
+        if (ev.kind == n64::ConkerEventKind::Tempo && ev.tick == 0 && ev.tempoMicrosPerQuarter == 444440) {
+          foundTempo = true;
+        }
+      }
+      check(foundTempo, "2: preserved tick-0 Tempo keeps 444440 us/quarter");
+    }
+  }
+
+  // ---- FIFO (channel, key) note-off resolution (libultra csplayer.c __lookupVoice) ------------------
+  {
+    n64::ConkerSequence fifoSeq;
+    fifoSeq.division = 384;
+    fifoSeq.activeTracks = 1;
+    fifoSeq.tracks.resize(1);
+    fifoSeq.tracks[0].index = 0;
+    const auto pushNote = [&](int tick, int key, int vel, int dur) {
+      n64::ConkerEvent ev;
+      ev.tick = tick;
+      ev.kind = n64::ConkerEventKind::NoteOn;
+      ev.data1 = static_cast<std::uint8_t>(key);
+      ev.data2 = static_cast<std::uint8_t>(vel);
+      ev.durationTicks = dur;
+      fifoSeq.tracks[0].events.push_back(ev);
+    };
+    // Overlapping LIFO-paired same-key notes (as midicvt emits in Intro Eye Ch 15):
+    // tick 0 ends at 3692, tick 240 ends at 352, tick 1140 ends at 1200.
+    // Hardware FIFO __lookupVoice gives durations: 352, 960, 2552 raw ticks (44, 120, 319 model ticks).
+    pushNote(0, 60, 127, 3692);
+    pushNote(240, 60, 127, 112);
+    pushNote(1140, 60, 127, 60);
+    fifoSeq.tracks[0].endTick = 3692;
+    fifoSeq.tracks[0].reachedEnd = true;
+
+    n64::ConkerBank bank;
+    bank.sampleRate = 22050;
+    bank.keyMaps.push_back(n64::ConkerKeyMap{0, 127, 0, 127, 60, 0});
+    bank.sounds.push_back(n64::ConkerSound{0, 0, 0, 64, 127, 0});
+    n64::ConkerInstrument inst;
+    inst.present = true;
+    inst.sounds.push_back(0);
+    bank.instruments.push_back(inst);
+
+    n64::ConkerImportOptions opts;
+    opts.buildBank = false;
+    opts.family = &n64::kGoldenEyeFamily;
+    auto imported = n64::importConkerSequence(fifoSeq, bank, {}, opts);
+    check(imported.ok(), "2: FIFO synthetic sequence imports");
+    if (imported.ok()) {
+      std::vector<std::pair<int, int>> tickAndAudible;
+      for (const auto& track : imported->sequence.tracks) {
+        for (std::size_t i = 0; i < track.events.size(); ++i) {
+          const auto& ev = track.events[i];
+          if (ev.category != akseq::codec::akao::Category::Note) continue;
+          int audible = ev.duration;
+          for (std::size_t j = i + 1; j < track.events.size(); ++j) {
+            if (track.events[j].category != akseq::codec::akao::Category::Tie) break;
+            audible += track.events[j].duration;
+          }
+          tickAndAudible.emplace_back(ev.tick, audible);
+        }
+      }
+      std::sort(tickAndAudible.begin(), tickAndAudible.end());
+      checkEq(static_cast<long long>(tickAndAudible.size()), 3, "2: FIFO synthetic sequence keeps all 3 notes");
+      if (tickAndAudible.size() == 3) {
+        checkEq(tickAndAudible[0].first, 0, "2: FIFO note 0 tick");
+        checkEq(tickAndAudible[0].second, 44, "2: FIFO note 0 audible ticks (was 462)");
+        checkEq(tickAndAudible[1].first, 30, "2: FIFO note 1 tick");
+        checkEq(tickAndAudible[1].second, 120, "2: FIFO note 1 audible ticks (was 14)");
+        checkEq(tickAndAudible[2].first, 143, "2: FIFO note 2 tick");
+        checkEq(tickAndAudible[2].second, 318, "2: FIFO note 2 audible ticks (was 7)");
+      }
+    }
   }
 }
 
@@ -1013,19 +1114,52 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       }
     }
 
-    // ---- [3] THE STATED LENGTH IS THE MODEL'S OWN GRID ---------------------------------------------------
-    // `stats.sequenceSeconds` divided MODEL ticks by the COMPACT stream's division (384 instead of 48), so every
-    // song's stated length was eight times too short: Intro Eye printed "10.869 s" for a song the plan measures at
-    // 86.956 s. This pins the corrected figure - a regression to the compact division would read 10.87 s.
+    // ---- [3] THE STATED LENGTH IS THE MODEL'S OWN GRID AND OPENING TEMPO ----------------------------------
+    // `stats.sequenceSeconds` divided MODEL ticks by the COMPACT stream's division (384 instead of 48), and
+    // `expandConkerLoops` dropped Ch 0's tick-0 Tempo (444440 us = 135 BPM) because it precedes `LoopStart(0)`.
+    // On the 48-tick grid at 444440 us/quarter, 9600 ticks = 88.888 s.
     {
       n64::ConkerImportOptions lengthOptions = options;
       lengthOptions.sequenceIndex = 2;  // "Intro Eye"
       auto imported = n64::importConkerSequenceSet(*set, lengthOptions);
-      check(imported.ok(), "3: Intro Eye imports for the length check");
+      check(imported.ok(), "3: Intro Eye imports for the length and FIFO note-length check");
       if (imported.ok()) {
-        check(std::fabs(imported->stats.sequenceSeconds - 86.956) < 0.5,
-              "3: Intro Eye's stated length is 86.956 s on the model's 48-tick grid (got " +
+        check(std::fabs(imported->stats.sequenceSeconds - 88.888) < 0.5,
+              "3: Intro Eye's stated length is 88.888 s at its tick-0 135 BPM tempo (got " +
                   std::to_string(imported->stats.sequenceSeconds) + ")");
+        checkEq(imported->stats.tempoEvents, 4,
+                "3: Intro Eye keeps all 4 tempo points including tick 0 before LoopStart");
+        const auto maxAudibleAt = [&](int tick, int key) {
+          int best = -1;
+          for (const auto& track : imported->sequence.tracks) {
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+              const auto& ev = track.events[i];
+              if (ev.category != akseq::codec::akao::Category::Note || ev.tick != tick || ev.key != key) continue;
+              int audible = ev.duration;
+              for (std::size_t j = i + 1; j < track.events.size(); ++j) {
+                if (track.events[j].category != akseq::codec::akao::Category::Tie) break;
+                audible += track.events[j].duration;
+              }
+              best = std::max(best, audible);
+            }
+          }
+          return best;
+        };
+        check(maxAudibleAt(30, 60) >= 115,
+              "3: Intro Eye Ch15 hit #2 (tick 30, key 60) sustains under FIFO (got " +
+                  std::to_string(maxAudibleAt(30, 60)) + " ticks, was 14)");
+        check(maxAudibleAt(287, 60) >= 16,
+              "3: Intro Eye Ch15 hit #5 (tick 287, key 60) sustains under FIFO (got " +
+                  std::to_string(maxAudibleAt(287, 60)) + " ticks, was 4)");
+        check(maxAudibleAt(368, 60) >= 90,
+              "3: Intro Eye Ch15 hit #9 (tick 368, key 60) sustains under FIFO (got " +
+                  std::to_string(maxAudibleAt(368, 60)) + " ticks, was 8)");
+        check(maxAudibleAt(384, 88) >= 176,
+              "3: Intro Eye Ch3 cymbal crash (tick 384, key 88) sustains under FIFO (got " +
+                  std::to_string(maxAudibleAt(384, 88)) + " ticks, was 4)");
+        check(maxAudibleAt(456, 28) >= 26,
+              "3: Intro Eye Ch7 bass (tick 456, key 28) sustains under FIFO (got " +
+                  std::to_string(maxAudibleAt(456, 28)) + " ticks, was 4)");
       }
     }
 
