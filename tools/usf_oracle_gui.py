@@ -82,6 +82,28 @@ def enable_dpi_awareness() -> str:
         return "unaware"
 
 
+def mismatched_library(oracle, rip, library):
+    """Empty when the pair is coherent; otherwise the sentence to show.
+
+    THE HARNESS TAKES THE SONG FOR STATE AND THE LIBRARY FOR CONTENT: a rip's `_lib` tag names the set it was
+    ripped against, and a different library means the emulator resumes the LIBRARY's ROM - so a Banjo-rip +
+    GoldenEye-library pair renders GoldenEye's music and looks like a successful render (measured: peak 9044,
+    GoldenEye Dam's own peak). That is not a failure of the harness; it is a mis-typed pair, and the window must
+    say so instead of playing it.
+    """
+    try:
+        tags = oracle.read_psf(rip).get("tags", {})
+    except Exception:  # noqa: BLE001  (a broken rip has already failed the metadata read)
+        return ""
+    wanted = str(tags.get("_lib", "")).strip()
+    if not wanted:
+        return ""
+    if os.path.basename(library) == wanted:
+        return ""
+    return ("this rip's _lib is %s, but the Library row says %s - the harness would render the LIBRARY's own "
+            "content, not this song's" % (wanted, os.path.basename(library) or "(empty)"))
+
+
 def wav_peaks(path, columns):
     """Min/max per column for the waveform, from a 16-bit PCM WAV. Returns (lo, hi) or (None, None)."""
     try:
@@ -216,9 +238,10 @@ class OracleWindow:
         if not path:
             return
         self.rip_var.set(path)
-        guess = self.guess_library(path)
-        if guess and not self.lib_var.get():
-            self.lib_var.set(guess)
+        # THE LIBRARY BELONGS TO THE RIP, NOT TO THE WINDOW. A rip's `_lib` tag names the set it was ripped
+        # against; keeping the PREVIOUS set here (the old code only filled an empty field) made a Banjo rip play
+        # GoldenEye's music, because the harness takes the song's state and the library's content independently.
+        self.lib_var.set(self.guess_library(path))
         self.read_metadata()
 
     def browse_library(self) -> None:
@@ -276,13 +299,19 @@ class OracleWindow:
             messagebox.showerror("USF oracle", "Seconds must be positive.")
             return
         library = self.lib_var.get().strip()
+        # A MISMATCHED PAIR IS NOT A RENDER OF THIS SONG: the harness plays the LIBRARY's content with the rip's
+        # save state, so a GoldenEye library beside a Banjo rip renders GoldenEye. Say it instead of showing audio.
+        self.libraryWarning = mismatched_library(self.oracle, rip, library)
         out_path = os.path.join(OUT_DIR, "gui-%s.wav" % os.path.splitext(os.path.basename(rip))[0])
         self.render_button.configure(state="disabled")
         self.play_button.configure(state="disabled")
         self.save_button.configure(state="disabled")
         self.stop()
         self.set_text(self.summary, "rendering %.1f s ..." % seconds)
-        self.status.configure(text="Rendering %s ..." % os.path.basename(rip))
+        if self.libraryWarning:
+            self.status.configure(text="Rendering %s ... (%s)" % (os.path.basename(rip), self.libraryWarning))
+        else:
+            self.status.configure(text="Rendering %s ..." % os.path.basename(rip))
 
         def work() -> None:
             started = time.time()
@@ -331,6 +360,9 @@ class OracleWindow:
                 lines.append(line)
             self.lo, self.hi = [], []
             self.status.configure(text="The harness did not render this rip.")
+        if self.libraryWarning:
+            lines.insert(0, "LIBRARY MISMATCH: " + self.libraryWarning)
+            lines.insert(1, "")
         if result.get("log") and result.get("ok"):
             lines.append("")
             lines.extend(result["log"])
@@ -406,6 +438,14 @@ class OracleWindow:
         check(os.path.exists(self.oracle.ORACLE_EXE), "the harness exists: %s" % self.oracle.ORACLE_EXE)
         info = self.oracle.read_psf(rip)
         check(bool(info.get("tags")), "read_psf returns the rip's tags (%s)" % ", ".join(sorted(info["tags"]))[:80])
+        # THE PAIR RULE: with its own library the pair is coherent; a foreign one is named, never rendered blind.
+        rip_library = os.path.join(os.path.dirname(rip), str(info.get("tags", {}).get("_lib", "")))
+        check(mismatched_library(self.oracle, rip, rip_library) == "",
+              "a rip with its own _lib is a coherent pair")
+        foreign = os.path.join(os.path.dirname(os.path.dirname(rip)), "goldeneye64", "NUS-NGEE-USA.usflib")
+        if os.path.exists(foreign) and os.path.basename(rip_library) != os.path.basename(foreign):
+            message = mismatched_library(self.oracle, rip, foreign)
+            check(bool(message), "a foreign library is named as a mismatch (%s)" % message[:70])
         check(int(info.get("bytes", 0)) > 0, "the rip has bytes (%s)" % info.get("bytes"))
         out_path = os.path.join(OUT_DIR, "selftest.wav")
         os.makedirs(OUT_DIR, exist_ok=True)
