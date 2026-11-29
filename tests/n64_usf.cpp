@@ -602,6 +602,72 @@ void testSyntheticOot(const std::filesystem::path& root) {
   }
 }
 
+void testSyntheticUnknownCompactUsf(const std::filesystem::path& root) {
+  std::printf("-- synthetic: unknown-game compact-MIDI ALCSeq USF (no SM64/OoT tables) --\n");
+  const std::filesystem::path dir = root / "joeblowusf";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  const std::filesystem::path libPath = dir / "JOEBLOW.usflib";
+  const std::filesystem::path miniPath = dir / "01 Unknown Track.miniusf";
+
+  constexpr std::uint32_t kRdramSize = 0x200000u;
+  constexpr std::uint32_t kStructOff = 0x40000u;
+  constexpr std::uint32_t kSeqOff = 0x80000u;
+  constexpr std::uint32_t kBaseVa = 0x80000000u | kSeqOff;
+  Bytes rdram(kRdramSize, 0);
+
+  // Valid 2-track Standard16 compact sequence at kSeqOff (div = 384).
+  const Bytes trk0{0x00, 0xFF, 0x51, 0x07, 0xA1, 0x20, 0x00, 0xFF, 0x2F};
+  const Bytes trk1{0x00, 0xC1, 0x00, 0x00, 0x91, 0x3C, 0x40, 0x40, 0x00, 0xFF, 0x2F};
+  const std::uint32_t t0Off = 68u;
+  const std::uint32_t t1Off = t0Off + static_cast<std::uint32_t>(trk0.size());
+  putBe32(rdram, kSeqOff + 0u, t0Off);
+  putBe32(rdram, kSeqOff + 4u, t1Off);
+  putBe32(rdram, kSeqOff + 64u, 384u);
+  std::copy(trk0.begin(), trk0.end(), rdram.begin() + kSeqOff + t0Off);
+  std::copy(trk1.begin(), trk1.end(), rdram.begin() + kSeqOff + t1Off);
+
+  // Live ALCSeq struct at kStructOff: base, validTracks=0x3, qnpt=1/384 (0x3B2AAAAB), curLocs.
+  putBe32(rdram, kStructOff + 0x00u, kBaseVa);
+  putBe32(rdram, kStructOff + 0x04u, 0x3u);
+  putBe32(rdram, kStructOff + 0x08u, 0x3B2AAAABu);
+  putBe32(rdram, kStructOff + 0x18u, kBaseVa + t0Off + 1u);
+  putBe32(rdram, kStructOff + 0x1Cu, kBaseVa + t1Off + 1u);
+
+  Bytes libReserved = absentSection();
+  const Bytes stateChunks = stateSection(saveStateImage(rdram, kRdramSize));
+  libReserved.insert(libReserved.end(), stateChunks.begin(), stateChunks.end());
+  writeFile(libPath, usfFile(libReserved, {}));
+
+  Bytes miniReserved = absentSection();
+  const Bytes emptyState = sr64Section({});
+  miniReserved.insert(miniReserved.end(), emptyState.begin(), emptyState.end());
+  writeFile(miniPath, usfFile(miniReserved, {{"_lib", "JOEBLOW.usflib"},
+                                             {"game", "JoeBlow 64"},
+                                             {"title", "Unknown Track"}}));
+
+  UsfLoadOptions options;
+  std::string detail;
+  const auto catalogue = akseq::codec::n64::scanUsfFolder(dir, options, &detail);
+  check(catalogue.ok(), "unknown synthetic: folder scan succeeds without SM64/OoT gates");
+  if (catalogue.ok() && !catalogue.value.songs.empty()) {
+    check(catalogue.value.songs[0].sequenceExtractable,
+          "unknown synthetic: RDRAM ALCSeq song is extractable");
+    check(!catalogue.value.songs[0].sequenceFingerprint.empty(),
+          "unknown synthetic: RDRAM ALCSeq fingerprint populated");
+  }
+  const auto image = akseq::codec::n64::buildUsfSet(miniPath, options, &detail);
+  check(image.ok(), "unknown synthetic: buildUsfSet succeeds");
+  if (image.ok()) {
+    const auto imported = akseq::codec::n64::importN64Set(image.value);
+    check(imported.ok(), "unknown synthetic: importN64Set succeeds even without a bank");
+    if (imported.ok()) {
+      check(!imported.value.hasBank, "unknown synthetic: bank is honestly absent");
+      check(imported.value.stats.notes > 0, "unknown synthetic: sequence decodes with notes");
+    }
+  }
+}
+
 // ---- fixture-gated real sections --------------------------------------------------------------
 
 std::string environmentText(const char* name) {
@@ -961,6 +1027,127 @@ void testRealFixtures(const std::filesystem::path& root) {
       std::printf("  scan detail: %s\n", mmCatalogue.error.detail.c_str());
     }
   }
+
+  const auto findFile = [](const UsfCatalogue& cat, std::string_view filename) -> const UsfSongInfo* {
+    for (const UsfSongInfo& song : cat.songs) {
+      if (song.path.filename().string() == filename) return &song;
+    }
+    return nullptr;
+  };
+
+  // ---- Donkey Kong 64 ----
+  const std::filesystem::path dkDir = root / "DonkeyKong64";
+  if (std::filesystem::is_directory(dkDir, mmEc)) {
+    const auto dkCat = akseq::codec::n64::scanUsfFolder(dkDir, options, &detail);
+    check(dkCat.ok(), "dk64 fixtures: folder scan succeeds");
+    if (dkCat.ok()) {
+      check(dkCat.value.abi == MmlAbiId::Dk64, "dk64 fixtures: ABI dk64");
+      check(dkCat.value.songs.size() == 178, "dk64 fixtures: 178 miniUSFs parsed");
+      const UsfSongInfo* rap = findFile(dkCat.value, "002 DK Rap.miniusf");
+      check(rap != nullptr && rap->sequenceId == 75 && rap->sequenceTableIndex == 74 &&
+                rap->sequenceExtractable,
+            "dk64 fixtures: 002 DK Rap resolves id 75 / blob 74 and is standalone extractable");
+      if (rap != nullptr) {
+        const auto img = akseq::codec::n64::buildUsfSet(rap->path, options, &detail);
+        check(img.ok(), "dk64 fixtures: 002 DK Rap buildUsfSet succeeds");
+        if (img.ok()) {
+          const auto imp = akseq::codec::n64::importN64Set(img.value);
+          check(imp.ok() && imp.value.stats.notes > 0 && !imp.value.hasBank,
+                "dk64 fixtures: 002 DK Rap imports standalone with notes and absent bank");
+        }
+      }
+      const UsfSongInfo* ff = findFile(dkCat.value, "043 Frantic Factory.miniusf");
+      check(ff != nullptr && ff->sequenceExtractable && !ff->sequenceFingerprint.empty(),
+            "dk64 fixtures: 043 Frantic Factory (no ST[0x70]) extracts RDRAM ALCSeq + fingerprint");
+    }
+  }
+
+  // ---- GoldenEye 007 ----
+  const std::filesystem::path geDir = root / "goldeneye64";
+  if (std::filesystem::is_directory(geDir, mmEc)) {
+    const auto geCat = akseq::codec::n64::scanUsfFolder(geDir, options, &detail);
+    check(geCat.ok(), "goldeneye fixtures: folder scan succeeds");
+    if (geCat.ok()) {
+      check(geCat.value.abi == MmlAbiId::GoldenEye, "goldeneye fixtures: ABI goldeneye");
+      check(geCat.value.songs.size() == 58, "goldeneye fixtures: 58 miniUSFs parsed");
+      const UsfSongInfo* dam = findFile(geCat.value, "101 Dam.miniusf");
+      check(dam != nullptr && dam->sequenceId == 9 && dam->sequenceTableIndex == 9 &&
+                dam->sequenceExtractable,
+            "goldeneye fixtures: 101 Dam resolves id/blob 9 and extracts 1172 standalone");
+      const UsfSongInfo* bunker = findFile(geCat.value, "105 Bunker 1.miniusf");
+      check(bunker != nullptr && bunker->sequenceId == 15 && bunker->sequenceTableIndex == 15,
+            "goldeneye fixtures: 105 Bunker 1 resolves base-state id 15");
+      if (dam != nullptr) {
+        const auto img = akseq::codec::n64::buildUsfSet(dam->path, options, &detail);
+        check(img.ok(), "goldeneye fixtures: 101 Dam buildUsfSet succeeds");
+        if (img.ok()) {
+          const auto imp = akseq::codec::n64::importN64Set(img.value);
+          check(imp.ok() && imp.value.stats.notes > 0,
+                "goldeneye fixtures: 101 Dam imports standalone with notes");
+        }
+      }
+    }
+  }
+
+  // ---- Banjo-Kazooie ----
+  const std::filesystem::path bkDir = root / "banjon64";
+  if (std::filesystem::is_directory(bkDir, mmEc)) {
+    const auto bkCat = akseq::codec::n64::scanUsfFolder(bkDir, options, &detail);
+    check(bkCat.ok(), "bk fixtures: folder scan succeeds");
+    if (bkCat.ok()) {
+      check(bkCat.value.abi == MmlAbiId::BanjoKazooie, "bk fixtures: ABI banjo-kazooie");
+      check(bkCat.value.songs.size() == 258, "bk fixtures: 258 miniUSFs parsed");
+      const UsfSongInfo* title = findFile(bkCat.value, "002 Main Title.miniusf");
+      check(title != nullptr && title->sequenceId == 8 && title->sequenceTableIndex == 8,
+            "bk fixtures: 002 Main Title resolves addiu selector id 8");
+      const UsfSongInfo* spiral = findFile(bkCat.value, "006a Spiral Mountain (All-In-One).miniusf");
+      check(spiral != nullptr && spiral->sequenceId == 16 && spiral->sequenceTableIndex == 16,
+            "bk fixtures: 006a Spiral Mountain resolves addiu selector id 16");
+    }
+  }
+
+  // ---- Banjo-Tooie ----
+  const std::filesystem::path btDir = root / "banjo2n64";
+  if (std::filesystem::is_directory(btDir, mmEc)) {
+    const auto btCat = akseq::codec::n64::scanUsfFolder(btDir, options, &detail);
+    check(btCat.ok(), "bt fixtures: folder scan succeeds");
+    if (btCat.ok()) {
+      check(btCat.value.abi == MmlAbiId::BanjoTooie, "bt fixtures: ABI banjo-tooie");
+      check(btCat.value.songs.size() == 199, "bt fixtures: 199 miniUSFs parsed");
+      const UsfSongInfo* evil = findFile(btCat.value, "an evil plan.miniusf");
+      check(evil != nullptr && !evil->sequenceFingerprint.empty(),
+            "bt fixtures: an evil plan recovers RDRAM ALCSeq fingerprint");
+      const UsfSongInfo* mayahem = findFile(btCat.value, "isle o' hags - mayahem temple.miniusf");
+      const UsfSongInfo* witchy = findFile(btCat.value, "isle o' hags - witchyworld.miniusf");
+      check(mayahem != nullptr && mayahem->channelMask == 0x1F00u,
+            "bt fixtures: Isle O' Hags Mayahem recovers channelMask 0x1F00");
+      check(witchy != nullptr && witchy->channelMask == 0x70000u,
+            "bt fixtures: Isle O' Hags Witchyworld recovers channelMask 0x70000");
+    }
+  }
+
+  // ---- Conker's Bad Fur Day ----
+  const std::filesystem::path ckDir = root / "conkerN64";
+  if (std::filesystem::is_directory(ckDir, mmEc)) {
+    const auto ckCat = akseq::codec::n64::scanUsfFolder(ckDir, options, &detail);
+    check(ckCat.ok(), "conker fixtures: folder scan succeeds");
+    if (ckCat.ok()) {
+      check(ckCat.value.abi == MmlAbiId::Conker, "conker fixtures: ABI conker");
+      check(ckCat.value.songs.size() == 173, "conker fixtures: 173 miniUSFs parsed");
+      const UsfSongInfo* s01 = findFile(ckCat.value, "sparse01.miniusf");
+      check(s01 != nullptr && s01->sequenceExtractable && !s01->sequenceFingerprint.empty(),
+            "conker fixtures: sparse01 extracts standalone ALCSeq + fingerprint");
+      if (s01 != nullptr) {
+        const auto img = akseq::codec::n64::buildUsfSet(s01->path, options, &detail);
+        check(img.ok(), "conker fixtures: sparse01 buildUsfSet succeeds");
+        if (img.ok()) {
+          const auto imp = akseq::codec::n64::importN64Set(img.value);
+          check(imp.ok() && imp.value.stats.notes > 0,
+                "conker fixtures: sparse01 imports standalone with notes");
+        }
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -970,6 +1157,7 @@ int main() {
   TempRoot temp("akseq_n64_usf_tests");
   testSyntheticSm64(temp.path);
   testSyntheticOot(temp.path);
+  testSyntheticUnknownCompactUsf(temp.path);
 
   const std::filesystem::path root = fixtureRoot();
   if (root.empty()) {

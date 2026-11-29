@@ -562,6 +562,65 @@ int main() {
     }
   }
 
+  // ---- 4b. ALL RAREWARE .miniusf SETS OPEN & IMPORT THROUGH THE SHIPPING ROUTE -------------------
+  {
+    std::error_code ec;
+    const auto checkUsfSingle = [&](const std::filesystem::path& path, const char* expectedAbi,
+                                    int expectedIndex, const char* label) {
+      if (!std::filesystem::is_regular_file(path, ec)) {
+        std::printf("SKIP n64_dispatch: %s (missing %s)\n", label, path.string().c_str());
+        return;
+      }
+      auto loaded = akseq::ui::loadN64SetFromPath(path);
+      check(loaded.ok() && loaded.value.singleSong && loaded.value.songs.size() == 1,
+            std::string(label) + ": picked .miniusf opens as 1 song" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (!loaded.ok()) return;
+      check(loaded.value.abiName == expectedAbi,
+            std::string(label) + ": ABI is " + expectedAbi + " (got " + loaded.value.abiName + ")");
+      if (expectedIndex >= 0) {
+        check(loaded.value.songs.front().sequenceIndex == expectedIndex,
+              std::string(label) + ": mapped sequenceIndex == " + std::to_string(expectedIndex) +
+                  " (got " + std::to_string(loaded.value.songs.front().sequenceIndex) + ")");
+      }
+      auto imported = akseq::ui::importN64SetSong(
+          loaded.value.set, loaded.value.songs.front().sequenceIndex, path.string());
+      check(imported.ok(), std::string(label) + ": imports via registered n64 driver" +
+                               (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+      if (imported.ok()) {
+        check(!imported.value.bank.articulations.empty(),
+              std::string(label) + ": imported song carries transcoded bank (" +
+                  std::to_string(imported.value.bank.articulations.size()) + " rows)");
+        long long notes = 0;
+        for (const auto& track : imported.value.sequence.tracks) {
+          for (const auto& event : track.events) {
+            if (event.category == akseq::codec::akao::Category::Note) ++notes;
+          }
+        }
+        check(notes > 0, std::string(label) + ": imported song has notes (" + std::to_string(notes) + ")");
+      }
+    };
+
+    checkUsfSingle(root / "DonkeyKong64" / "002 DK Rap.miniusf", "dk64", 74, "DK64 USF 002 DK Rap");
+    checkUsfSingle(root / "DonkeyKong64" / "043 Frantic Factory.miniusf", "dk64", -1,
+                   "DK64 USF 043 Frantic Factory");
+    checkUsfSingle(root / "goldeneye64" / "101 Dam.miniusf", "goldeneye", 9, "GoldenEye USF 101 Dam");
+    checkUsfSingle(root / "banjon64" / "002 Main Title.miniusf", "banjo-kazooie", 8,
+                   "Banjo-Kazooie USF 002 Main Title");
+    checkUsfSingle(root / "banjo2n64" / "an evil plan.miniusf", "banjo-tooie", -1,
+                   "Banjo-Tooie USF an evil plan");
+    checkUsfSingle(root / "conkerN64" / "sparse01.miniusf", "conker", -1, "Conker USF sparse01");
+
+    const std::filesystem::path dkDir = root / "DonkeyKong64";
+    if (std::filesystem::is_directory(dkDir, ec)) {
+      auto loaded = akseq::ui::loadN64SetFromPath(dkDir);
+      check(loaded.ok() && loaded.value.songs.size() > 140,
+            "DK64 USF folder opens with >140 songs (got " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + ")" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+    }
+  }
+
   std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
   return gFailures == 0 ? 0 : 1;
 }

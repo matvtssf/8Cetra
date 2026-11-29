@@ -13,6 +13,8 @@
 
 #include "akseq/codec/n64/n64_usf.h"
 
+#include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/goldeneye.h"
 #include "akseq/codec/n64/mml_seq.h"
 
 #include <algorithm>
@@ -105,6 +107,12 @@ std::uint32_t readLe32(std::span<const std::uint8_t> bytes, std::size_t at) {
          (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
          (static_cast<std::uint32_t>(bytes[at + 2]) << 16) |
          (static_cast<std::uint32_t>(bytes[at + 3]) << 24);
+}
+void writeBe32(Bytes& out, std::size_t at, std::uint32_t value) {
+  out[at] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+  out[at + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+  out[at + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+  out[at + 3] = static_cast<std::uint8_t>(value & 0xFFu);
 }
 std::uint32_t align16(std::uint32_t value) { return (value + 15u) & ~15u; }
 
@@ -447,13 +455,11 @@ Bytes stateRdram(std::span<const std::uint8_t> state, std::string* why) {
     *why = "save state RDRAM size " + hexText(rdramSize) + " is not 2/4/8 MiB";
     return {};
   }
-  if (static_cast<std::uint64_t>(kSaveStateRdramOffset) + rdramSize > state.size()) {
-    *why = "save state is " + std::to_string(state.size()) + " bytes but declares " + hexText(rdramSize) +
-           " of RDRAM at " + hexText(kSaveStateRdramOffset);
-    return {};
-  }
-  const std::span<const std::uint8_t> raw =
-      state.subspan(kSaveStateRdramOffset, static_cast<std::size_t>(rdramSize));
+  const std::size_t available = state.size() - kSaveStateRdramOffset;
+  const std::size_t copyBytes = std::min<std::size_t>(rdramSize, available);
+  Bytes raw(rdramSize, 0);
+  std::copy(state.begin() + static_cast<std::ptrdiff_t>(kSaveStateRdramOffset),
+            state.begin() + static_cast<std::ptrdiff_t>(kSaveStateRdramOffset + copyBytes), raw.begin());
   return swapDwords(raw);
 }
 
@@ -1104,6 +1110,567 @@ bool findMmSelector(const Payload& payload, int sequenceCount, Selector* selecto
 }
 
 
+// ---- 5b. compact-MIDI / generic N64 USF selectors and live RDRAM ALCSeq reconstruction ---------
+
+constexpr std::uint32_t kDk64SelectorStateOffset = 0x70u;
+constexpr int kDk64MusicSlots = 175;  // Table 0: 0=Silence, 1..174 real songs
+constexpr int kMaxCompactSequenceId = 2048;
+
+bool isCompactMidiAbi(MmlAbiId abi) noexcept {
+  return abi == MmlAbiId::Conker || abi == MmlAbiId::GoldenEye || abi == MmlAbiId::BanjoKazooie ||
+         abi == MmlAbiId::Dk64 || abi == MmlAbiId::BanjoTooie;
+}
+
+const char* abiLabel(MmlAbiId abi) noexcept {
+  switch (abi) {
+    case MmlAbiId::Sm64: return "sm64";
+    case MmlAbiId::Oot: return "oot";
+    case MmlAbiId::Mm: return "mm";
+    case MmlAbiId::Conker: return "conker";
+    case MmlAbiId::GoldenEye: return "goldeneye";
+    case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
+    case MmlAbiId::Dk64: return "dk64";
+    case MmlAbiId::BanjoTooie: return "banjo-tooie";
+    case MmlAbiId::Unknown: break;
+  }
+  return "unknown";
+}
+
+std::string lowerAscii(std::string_view text) {
+  std::string out(text);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+// Read a little-endian dword at `offset` in the merged state image (mini chunks override base state).
+bool readStateLe32WithOverlay(std::span<const std::uint8_t> baseState, std::span<const Chunk> miniChunks,
+                              std::uint32_t offset, std::uint32_t* outWord) {
+  std::array<std::uint8_t, 4> bytes{};
+  std::array<bool, 4> have{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    const std::uint32_t target = offset + static_cast<std::uint32_t>(i);
+    if (target < baseState.size()) {
+      bytes[i] = baseState[target];
+      have[i] = true;
+    }
+  }
+  for (const Chunk& chunk : miniChunks) {
+    const std::uint64_t end = static_cast<std::uint64_t>(chunk.offset) + chunk.bytes.size();
+    for (std::size_t i = 0; i < 4; ++i) {
+      const std::uint32_t target = offset + static_cast<std::uint32_t>(i);
+      if (target >= chunk.offset && target < end) {
+        bytes[i] = chunk.bytes[target - chunk.offset];
+        have[i] = true;
+      }
+    }
+  }
+  if (!have[0] || !have[1] || !have[2] || !have[3]) return false;
+  *outWord = static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8) |
+             (static_cast<std::uint32_t>(bytes[2]) << 16) | (static_cast<std::uint32_t>(bytes[3]) << 24);
+  return true;
+}
+
+struct RdramUndoGuard {
+  Bytes* rdram = nullptr;
+  std::vector<std::pair<std::uint32_t, Bytes>> undo;
+
+  ~RdramUndoGuard() {
+    if (rdram == nullptr) return;
+    for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+      std::copy(it->second.begin(), it->second.end(), rdram->begin() + it->first);
+    }
+  }
+};
+
+void patchMiniStateToRdram(Bytes* rdram, std::span<const Chunk> miniStateChunks,
+                           std::vector<std::pair<std::uint32_t, std::uint32_t>>* touchedRanges,
+                           RdramUndoGuard* undoGuard) {
+  if (rdram == nullptr || rdram->empty() || miniStateChunks.empty()) return;
+  if (undoGuard != nullptr) undoGuard->rdram = rdram;
+  const std::uint32_t rdramSize = static_cast<std::uint32_t>(rdram->size());
+  for (const Chunk& chunk : miniStateChunks) {
+    const std::uint64_t end = static_cast<std::uint64_t>(chunk.offset) + chunk.bytes.size();
+    if (end <= kSaveStateRdramOffset || chunk.offset >= static_cast<std::uint64_t>(kSaveStateRdramOffset) + rdramSize)
+      continue;
+    const std::uint32_t rLo = chunk.offset > kSaveStateRdramOffset ? chunk.offset - kSaveStateRdramOffset : 0u;
+    const std::uint32_t rHi =
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(end - kSaveStateRdramOffset, rdramSize));
+    if (rLo >= rHi) continue;
+    if (undoGuard != nullptr) {
+      const std::uint32_t aLo = rLo & ~3u;
+      const std::uint32_t aHi = std::min<std::uint32_t>(rdramSize, (rHi + 3u) & ~3u);
+      undoGuard->undo.emplace_back(aLo, Bytes(rdram->begin() + aLo, rdram->begin() + aHi));
+    }
+    for (std::uint32_t r = rLo; r < rHi; ++r) {
+      (*rdram)[r ^ 3u] = chunk.bytes[(kSaveStateRdramOffset + r) - chunk.offset];
+    }
+    if (touchedRanges != nullptr) touchedRanges->emplace_back(rLo, rHi);
+  }
+}
+
+struct AlcSeqCandidate {
+  std::uint32_t structOffset = 0;
+  std::uint32_t baseOffset = 0;
+  std::uint32_t validTracks = 0;
+  std::uint32_t division = 0;
+  bool isBanjoTooie32 = false;
+  std::uint32_t trackCount = 16;
+  std::array<std::uint32_t, 32> curLocs{};
+  std::uint32_t channelMask = 0xFFFFFFFFu;
+  int touchedBytes = 0;
+};
+
+int rangeOverlap(std::span<const std::pair<std::uint32_t, std::uint32_t>> ranges, std::uint32_t lo,
+                 std::uint32_t hi) {
+  int sum = 0;
+  for (const auto& [rLo, rHi] : ranges) {
+    if (rHi <= lo || rLo >= hi) continue;
+    sum += static_cast<int>(std::min(hi, rHi) - std::max(lo, rLo));
+  }
+  return sum;
+}
+
+bool tryParseAlcSeqAt(std::span<const std::uint8_t> rdram, std::uint32_t qnptOff,
+                      std::span<const std::pair<std::uint32_t, std::uint32_t>> touched, AlcSeqCandidate* out) {
+  static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 10> kQnptTable{{
+      {24u, 0x3D2AAAABu},
+      {48u, 0x3CAAAAABu},
+      {96u, 0x3C2AAAABu},
+      {120u, 0x3C088889u},
+      {192u, 0x3BAAAAABu},
+      {240u, 0x3B888889u},
+      {384u, 0x3B2AAAABu},
+      {480u, 0x3B088889u},
+      {768u, 0x3AAAAAAAu},
+      {960u, 0x3A888889u},
+  }};
+  if (qnptOff < 8u || (qnptOff & 3u) != 0u || static_cast<std::uint64_t>(qnptOff) + 0x50u > rdram.size())
+    return false;
+  const std::uint32_t qnptWord = readBe32(rdram, qnptOff);
+  std::uint32_t division = 0;
+  for (const auto& [div, bits] : kQnptTable) {
+    if (qnptWord == bits) {
+      division = div;
+      break;
+    }
+  }
+  if (division == 0) return false;
+
+  const std::uint32_t structOffset = qnptOff - 8u;
+  const std::uint32_t baseVA = readBe32(rdram, structOffset);
+  const std::uint32_t validTracks = readBe32(rdram, structOffset + 4u);
+  if (validTracks == 0u || baseVA < 0x80000000u) return false;
+  const std::uint32_t baseOffset = baseVA - 0x80000000u;
+  if (static_cast<std::uint64_t>(baseOffset) + 68u > rdram.size()) return false;
+
+  bool isBt32 = (validTracks > 0xFFFFu);
+  std::uint32_t tc = 16u;
+  if (static_cast<std::uint64_t>(baseOffset) + 16u <= rdram.size() && readBe32(rdram, baseOffset) == division) {
+    const std::uint32_t candidateTc = readBe32(rdram, baseOffset + 4u);
+    if (candidateTc >= 1u && candidateTc <= 32u &&
+        static_cast<std::uint64_t>(baseOffset) + 8u + 4u * candidateTc <= rdram.size() &&
+        readBe32(rdram, baseOffset + 8u) == 8u + 4u * candidateTc) {
+      isBt32 = true;
+      tc = candidateTc;
+    }
+  } else if (isBt32) {
+    tc = 32u;
+  }
+
+  const std::uint32_t maxPtr = static_cast<std::uint32_t>(std::min<std::uint64_t>(0x80000000ull + rdram.size(),
+                                                                                   baseVA + 0x80000ull));
+  int validPtrs = 0;
+  std::array<std::uint32_t, 32> curLocs{};
+  const std::uint32_t maxCheckTracks = isBt32 ? 32u : 16u;
+  for (std::uint32_t t = 0; t < maxCheckTracks; ++t) {
+    if (((validTracks >> t) & 1u) == 0u) continue;
+    const std::uint64_t fieldOff = static_cast<std::uint64_t>(structOffset) + 0x18u + 4u * t;
+    if (fieldOff + 4u > rdram.size()) break;
+    const std::uint32_t ptr = readBe32(rdram, static_cast<std::size_t>(fieldOff));
+    if (ptr == 0u) continue;
+    if (ptr < baseVA + 16u || ptr >= maxPtr) return false;
+    curLocs[t] = ptr;
+    ++validPtrs;
+  }
+  if (validPtrs == 0) return false;
+
+  out->structOffset = structOffset;
+  out->baseOffset = baseOffset;
+  out->validTracks = validTracks;
+  out->division = division;
+  out->isBanjoTooie32 = isBt32;
+  out->trackCount = tc;
+  out->curLocs = curLocs;
+  out->channelMask = 0xFFFFFFFFu;
+  if (isBt32 && static_cast<std::uint64_t>(structOffset) + 0x20Cu <= rdram.size()) {
+    const std::uint32_t mask = readBe32(rdram, structOffset + 0x208u);
+    if (mask != 0u && mask != 0xFFFFFFFFu && (mask & validTracks) != 0u) {
+      out->channelMask = mask;
+    }
+  }
+  out->touchedBytes = rangeOverlap(touched, baseOffset, baseOffset + 0x20000u) +
+                      rangeOverlap(touched, structOffset, structOffset + 0x100u);
+  return true;
+}
+
+std::vector<AlcSeqCandidate> findAlcSeqCandidates(
+    std::span<const std::uint8_t> rdram, std::span<const AlcSeqCandidate> seeds,
+    std::span<const std::pair<std::uint32_t, std::uint32_t>> touched, bool allowFullScan) {
+  std::vector<AlcSeqCandidate> found;
+  if (rdram.size() < 0x60u) return found;
+
+  const auto addIfValid = [&](std::uint32_t qnptOff) {
+    for (const AlcSeqCandidate& existing : found) {
+      if (existing.structOffset + 8u == qnptOff) return;
+    }
+    AlcSeqCandidate cand;
+    if (tryParseAlcSeqAt(rdram, qnptOff, touched, &cand)) found.push_back(std::move(cand));
+  };
+
+  for (const AlcSeqCandidate& seed : seeds) addIfValid(seed.structOffset + 8u);
+
+  for (const auto& [rLo, rHi] : touched) {
+    const std::uint32_t scanLo = (rLo >= 0x60u ? rLo - 0x60u : 8u) & ~3u;
+    const std::uint32_t scanHi =
+        std::min<std::uint32_t>(static_cast<std::uint32_t>(rdram.size() - 0x50u), (rHi + 0x60u) & ~3u);
+    for (std::uint32_t off = std::max(8u, scanLo); off <= scanHi; off += 4u) {
+      const std::uint8_t top = rdram[off];
+      if (top < 0x3Au || top > 0x3Du) continue;
+      addIfValid(off);
+    }
+  }
+
+  if (found.empty() && allowFullScan) {
+    const std::uint32_t limit = static_cast<std::uint32_t>(rdram.size() - 0x50u);
+    for (std::uint32_t off = 8u; off <= limit; off += 4u) {
+      const std::uint8_t top = rdram[off];
+      if (top < 0x3Au || top > 0x3Du) continue;
+      addIfValid(off);
+    }
+  }
+
+  std::stable_sort(found.begin(), found.end(), [](const AlcSeqCandidate& a, const AlcSeqCandidate& b) {
+    if ((a.touchedBytes > 0) != (b.touchedBytes > 0)) return a.touchedBytes > b.touchedBytes;
+    if (a.touchedBytes != b.touchedBytes) return a.touchedBytes > b.touchedBytes;
+    return a.structOffset < b.structOffset;
+  });
+  return found;
+}
+
+// Advance from the start of the last track to its EndOfTrack (0xFF 0x2F), skipping `FE` back-references
+// and `FF` meta operands so random operand bytes cannot trigger an early stop.
+std::uint32_t scanCompactSeqEnd(std::span<const std::uint8_t> rdram, std::uint32_t baseOffset,
+                                std::uint32_t lastTrackStart) {
+  const std::uint32_t cap =
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(rdram.size() - baseOffset, 0x40000u));
+  std::uint32_t p = lastTrackStart;
+  while (p < cap) {
+    const std::uint8_t b = rdram[baseOffset + p];
+    if (b == 0xFEu) {
+      if (p + 1u < cap && rdram[baseOffset + p + 1u] == 0xFEu) {
+        p += 2u;
+      } else {
+        p += 4u;
+      }
+      continue;
+    }
+    if (b == 0xFFu && p + 1u < cap) {
+      const std::uint8_t meta = rdram[baseOffset + p + 1u];
+      if (meta == 0x2Fu) return p + 2u;
+      if (meta == 0x51u) {
+        p += 5u;
+        continue;
+      }
+      if (meta == 0x2Eu) {
+        p += 4u;
+        continue;
+      }
+      if (meta == 0x2Du) {
+        p += 8u;
+        continue;
+      }
+    }
+    ++p;
+  }
+  return 0u;
+}
+
+bool extractNonZeroSlice(std::span<const std::uint8_t> rdram, std::uint32_t offset, std::size_t length,
+                         Bytes* out) {
+  if (static_cast<std::uint64_t>(offset) + length > rdram.size()) return false;
+  int nonZero = 0;
+  for (std::size_t i = 0; i < length; ++i) {
+    if (rdram[offset + i] != 0) ++nonZero;
+  }
+  if (nonZero < 6) return false;
+  out->assign(rdram.begin() + static_cast<std::ptrdiff_t>(offset),
+              rdram.begin() + static_cast<std::ptrdiff_t>(offset + length));
+  return true;
+}
+
+void extractAlcSeqFromRdram(std::span<const std::uint8_t> rdram, const AlcSeqCandidate& cand,
+                            bool reconstructSequence, Bytes* outSequence, Bytes* outFingerprint) {
+  outSequence->clear();
+  outFingerprint->clear();
+  const std::uint32_t hdrSize = cand.isBanjoTooie32 ? (8u + 4u * cand.trackCount) : 68u;
+  const std::uint32_t baseVA = 0x80000000u | cand.baseOffset;
+
+  // 1. Fingerprint from track body at header end, else from the earliest active `curLoc`.
+  if (!extractNonZeroSlice(rdram, cand.baseOffset + hdrSize, 24u, outFingerprint)) {
+    for (std::uint32_t t = 0; t < (cand.isBanjoTooie32 ? 32u : 16u); ++t) {
+      if (cand.curLocs[t] <= baseVA) continue;
+      const std::uint32_t rel = cand.curLocs[t] - baseVA;
+      if (extractNonZeroSlice(rdram, cand.baseOffset + rel, 24u, outFingerprint)) break;
+    }
+  }
+  if (!reconstructSequence) return;
+
+  if (cand.isBanjoTooie32) {
+    if (static_cast<std::uint64_t>(cand.baseOffset) + hdrSize >= rdram.size()) return;
+    if (readBe32(rdram, cand.baseOffset) != cand.division) return;
+    const std::uint32_t tc = readBe32(rdram, cand.baseOffset + 4u);
+    if (tc == 0 || tc > 32u) return;
+    const std::uint32_t realHdr = 8u + 4u * tc;
+    std::uint32_t maxOff = 0u;
+    for (std::uint32_t t = 0; t < tc; ++t) {
+      const std::uint32_t o = readBe32(rdram, cand.baseOffset + 8u + 4u * t);
+      if (o == 0u) continue;
+      if (o < realHdr || o >= 0x40000u || static_cast<std::uint64_t>(cand.baseOffset) + o >= rdram.size())
+        return;
+      maxOff = std::max(maxOff, o);
+    }
+    if (maxOff == 0u) return;
+    const std::uint32_t seqEnd = scanCompactSeqEnd(rdram, cand.baseOffset, maxOff);
+    if (seqEnd <= realHdr) return;
+    Bytes seq(rdram.begin() + static_cast<std::ptrdiff_t>(cand.baseOffset),
+              rdram.begin() + static_cast<std::ptrdiff_t>(cand.baseOffset + seqEnd));
+    if (decodeConkerSequence(seq, 100000, ConkerSequenceLayout::BanjoTooie32).ok()) {
+      *outSequence = std::move(seq);
+    }
+    return;
+  }
+
+  // Standard16 (`ALCMidiHdr`): rebuild header offsets from `curLoc` + `FF 2F` track terminators so stale
+  // header bytes left by previously loaded songs in shared RAM buffers never corrupt the sequence.
+  std::array<std::uint32_t, 16> trackOff{};
+  std::uint32_t maxOff = 0u;
+  int activeCount = 0;
+  for (std::uint32_t t = 0; t < 16u; ++t) {
+    if (((cand.validTracks >> t) & 1u) == 0u || cand.curLocs[t] < baseVA) continue;
+    const std::uint32_t curRel = cand.curLocs[t] - baseVA;
+    if (curRel >= 0x40000u || static_cast<std::uint64_t>(cand.baseOffset) + curRel >= rdram.size()) continue;
+    std::uint32_t start = 0u;
+    if (t == 0u && curRel >= 68u && curRel <= 128u) {
+      start = 68u;
+    } else {
+      for (std::uint32_t back = 2u; back <= 6u && curRel >= back + 2u; ++back) {
+        if (rdram[cand.baseOffset + curRel - back] == 0x2Fu &&
+            rdram[cand.baseOffset + curRel - back - 1u] == 0xFFu) {
+          start = curRel - back + 1u;
+          break;
+        }
+      }
+      if (start == 0u && curRel > 68u && rdram[cand.baseOffset + curRel - 1u] < 0x80u) {
+        start = curRel - 1u;
+      }
+      if (start == 0u) {
+        const std::uint32_t hdrOff = readBe32(rdram, cand.baseOffset + 4u * t);
+        if (hdrOff >= 68u && hdrOff <= curRel && hdrOff > maxOff) start = hdrOff;
+      }
+    }
+    if (start >= 68u) {
+      trackOff[t] = start;
+      maxOff = std::max(maxOff, start);
+      ++activeCount;
+    }
+  }
+  if (activeCount == 0 || maxOff < 68u) return;
+
+  const std::uint32_t seqEnd = scanCompactSeqEnd(rdram, cand.baseOffset, maxOff);
+  if (seqEnd <= 68u) return;
+  Bytes seq(rdram.begin() + static_cast<std::ptrdiff_t>(cand.baseOffset),
+            rdram.begin() + static_cast<std::ptrdiff_t>(cand.baseOffset + seqEnd));
+  for (std::uint32_t t = 0; t < 16u; ++t) writeBe32(seq, 4u * t, trackOff[t]);
+  writeBe32(seq, 64u, cand.division);
+  if (decodeConkerSequence(seq, 100000, ConkerSequenceLayout::Standard16).ok()) {
+    *outSequence = std::move(seq);
+  }
+}
+
+bool findDataSelectorInMini(const Container& mini, int sequenceCount, Selector* selector, std::string* why) {
+  Result<Sections> sections = parseSections(mini.reserved);
+  if (!sections.ok()) {
+    *why = sections.error.detail;
+    return false;
+  }
+  for (const Chunk& chunk : sections.value.state) {
+    if (chunk.bytes.size() != 4 || chunk.offset < kSaveStateRdramOffset) continue;
+    const std::uint32_t word = readLe32(chunk.bytes, 0);
+    if ((word & 0xFFFFFF00u) == kSelectorWordHigh) continue;
+    if (word > 0 && word < static_cast<std::uint32_t>(sequenceCount)) {
+      selector->sequenceId = static_cast<int>(word);
+      selector->stateOffset = chunk.offset;
+      std::copy(chunk.bytes.begin(), chunk.bytes.end(), selector->raw.begin());
+      selector->fromBaseState = false;
+      selector->evidence = "save-state data dword at offset " + hexText(chunk.offset) + " = " +
+                           hexText(word) + " -> sequence id " + std::to_string(selector->sequenceId);
+      return true;
+    }
+  }
+  *why = "no 4-byte RDRAM selector override found";
+  return false;
+}
+
+bool readBaseDataSelector(const Payload& payload, int sequenceCount, Selector* selector, std::string* why) {
+  if (payload.libraryPath.empty() || payload.libraryPath == payload.miniPath) {
+    *why = "no _lib library to read a base data selector from";
+    return false;
+  }
+  std::error_code ec;
+  const std::filesystem::path dir = payload.miniPath.parent_path();
+  const std::string libName = payload.libraryPath.filename().string();
+  std::vector<std::uint32_t> offsets;
+  int scanned = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec || scanned >= 64) break;
+    if (!entry.is_regular_file()) continue;
+    const std::string name = lowerAscii(entry.path().filename().string());
+    if ((name.size() < 8 || name.compare(name.size() - 8, 8, ".miniusf") != 0) &&
+        (name.size() < 4 || name.compare(name.size() - 4, 4, ".usf") != 0))
+      continue;
+    Result<Container> sibling = readContainer(entry.path());
+    if (!sibling.ok()) continue;
+    const std::string* lib = sibling.value.tags.find("_lib");
+    if (lib == nullptr || *lib != libName) continue;
+    ++scanned;
+    Result<Sections> sections = parseSections(sibling.value.reserved);
+    if (!sections.ok()) continue;
+    for (const Chunk& chunk : sections.value.state) {
+      if (chunk.bytes.size() != 4 || chunk.offset < kSaveStateRdramOffset) continue;
+      const std::uint32_t word = readLe32(chunk.bytes, 0);
+      if ((word & 0xFFFFFF00u) == kSelectorWordHigh) continue;
+      if (word > 0 && word < static_cast<std::uint32_t>(sequenceCount)) offsets.push_back(chunk.offset);
+    }
+  }
+  if (offsets.empty()) {
+    *why = "no sibling songs with a 4-byte data selector override";
+    return false;
+  }
+  std::sort(offsets.begin(), offsets.end());
+  std::uint32_t bestOffset = offsets.front();
+  std::size_t bestCount = 0;
+  for (std::size_t i = 0; i < offsets.size();) {
+    std::size_t j = i;
+    while (j < offsets.size() && offsets[j] == offsets[i]) ++j;
+    if (j - i > bestCount) {
+      bestCount = j - i;
+      bestOffset = offsets[i];
+    }
+    i = j;
+  }
+  Result<Payload> libraryPayload = loadPayload(payload.libraryPath, kUsfMaxLibDepth);
+  if (!libraryPayload.ok()) {
+    *why = libraryPayload.error.detail;
+    return false;
+  }
+  const Bytes state = reconstructState(libraryPayload.value.stateChunks);
+  if (static_cast<std::uint64_t>(bestOffset) + 4u > state.size()) {
+    *why = "base save state is too short to hold selector offset " + hexText(bestOffset);
+    return false;
+  }
+  const std::uint32_t word = readLe32(state, bestOffset);
+  if (word >= static_cast<std::uint32_t>(sequenceCount)) {
+    *why = "base data selector value " + std::to_string(word) + " exceeds " + std::to_string(sequenceCount);
+    return false;
+  }
+  selector->sequenceId = static_cast<int>(word);
+  selector->stateOffset = bestOffset;
+  selector->fromBaseState = true;
+  std::copy_n(state.begin() + static_cast<std::ptrdiff_t>(bestOffset), 4, selector->raw.begin());
+  selector->evidence = "no override in this miniUSF; base save state data dword at offset " +
+                       hexText(bestOffset) + " = " + hexText(word) + " -> sequence id " +
+                       std::to_string(selector->sequenceId) + " (majority of " +
+                       std::to_string(bestCount) + " sibling(s))";
+  return true;
+}
+
+// Sparse-ROM GoldenEye music table locator: unlike full-ROM `locateGoldenEyeMusicTable`, accepts
+// zeroed/unripped table rows and marks only the entries whose `1172` payload was actually carried by the USF.
+bool findSparseGoldenEyeMusicTable(std::span<const std::uint8_t> rom, GoldenEyeMusicTable* out) {
+  if (rom.size() < 0x1010u) return false;
+  for (std::size_t at = 0x1000u; at + 12u <= rom.size(); at += 2u) {
+    const std::uint16_t count = readBe16(rom, at);
+    const std::uint16_t pad = readBe16(rom, at + 2u);
+    if (count < 4u || count > 1024u || pad != 0u) continue;
+    const std::uint32_t tableBytes = readBe32(rom, at + 4u);
+    if (tableBytes != 4u + 8u * static_cast<std::uint32_t>(count)) continue;
+    if (static_cast<std::uint64_t>(at) + tableBytes > rom.size()) continue;
+
+    std::vector<GoldenEyeMusicEntry> entries(count);
+    bool valid = true;
+    int carried1172 = 0;
+    std::uint64_t prevEnd = tableBytes;
+    for (std::uint16_t i = 0; i < count; ++i) {
+      const std::size_t rec = at + 4u + 8u * static_cast<std::size_t>(i);
+      const std::uint32_t rel = readBe32(rom, rec);
+      const std::uint16_t dec = readBe16(rom, rec + 4u);
+      const std::uint16_t comp = readBe16(rom, rec + 6u);
+      GoldenEyeMusicEntry entry;
+      const std::string listed = goldenEyeMusicName(i);
+      entry.name = listed.empty() ? "Music " + std::to_string(i) : listed;
+      if (dec == 0u && comp == 0u) {
+        entries[i] = std::move(entry);
+        continue;
+      }
+      if (comp == 0u || dec < 68u || rel < prevEnd ||
+          static_cast<std::uint64_t>(at) + rel + comp > rom.size()) {
+        valid = false;
+        break;
+      }
+      const std::uint32_t absOff = static_cast<std::uint32_t>(at + rel);
+      const std::uint16_t magic = readBe16(rom, absOff);
+      if (magic == kGoldenEye1172Magic) {
+        entry.romOffset = absOff;
+        entry.decompressedBytes = dec;
+        entry.compressedBytes = comp;
+        ++carried1172;
+      } else if (magic != 0u) {
+        valid = false;
+        break;
+      }
+      prevEnd = static_cast<std::uint64_t>(rel) + comp;
+      entries[i] = std::move(entry);
+    }
+    if (!valid || carried1172 < 4) continue;
+
+    int inflatedOk = 0;
+    for (const GoldenEyeMusicEntry& entry : entries) {
+      if (entry.compressedBytes == 0u) continue;
+      const auto chunk = rom.subspan(entry.romOffset, entry.compressedBytes);
+      const Result<Bytes> dec = inflateGoldenEye1172(chunk, entry.decompressedBytes);
+      if (!dec.ok() || dec.value.size() < 68u) {
+        inflatedOk = -1;
+        break;
+      }
+      const std::uint32_t div = readBe32(dec.value, 64u);
+      if (div == 0u || div > 0x10000u) {
+        inflatedOk = -1;
+        break;
+      }
+      if (++inflatedOk >= 3) break;
+    }
+    if (inflatedOk >= 3) {
+      out->tableOffset = static_cast<std::uint32_t>(at);
+      out->entries = std::move(entries);
+      out->note = "sparse GoldenEye music table at " + hexText(at) + " (" +
+                  std::to_string(carried1172) + "/" + std::to_string(count) + " 1172 entries carried)";
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---- library context ---------------------------------------------------------------------------
 
 struct LibraryContext {
@@ -1119,6 +1686,11 @@ struct LibraryContext {
   BankSets bankSets;
   bool ootReady = false;
   OotTables oot;
+  bool goldenEyeReady = false;
+  GoldenEyeMusicTable goldenEye;
+  bool hasAlcSeq = false;
+  bool alcSeqIsBt32 = false;
+  std::vector<AlcSeqCandidate> alcSeqCandidates;
   std::string detail;
 };
 
@@ -1140,9 +1712,16 @@ Result<LibraryContext> loadLibraryContext(const std::filesystem::path& libraryPa
     romChunks.insert(romChunks.end(), sections.value.rom.begin(), sections.value.rom.end());
     stateChunks.insert(stateChunks.end(), sections.value.state.begin(), sections.value.state.end());
   }
-  Result<SparseImage> rom = reconstructRom(romChunks);
-  if (!rom.ok()) return fail<LibraryContext>(rom.error.code, rom.error.detail, rom.error.offset);
-  context.rom = std::move(rom.value);
+  if (romChunks.empty() && stateChunks.empty()) {
+    return fail<LibraryContext>(
+        Code::BadSignature,
+        "USF: the resolved library carries neither ROM chunks nor save-state chunks");
+  }
+  if (!romChunks.empty()) {
+    Result<SparseImage> rom = reconstructRom(romChunks);
+    if (!rom.ok()) return fail<LibraryContext>(rom.error.code, rom.error.detail, rom.error.offset);
+    context.rom = std::move(rom.value);
+  }
   context.stateImage = reconstructState(stateChunks);
   std::string stateWhy;
   context.rdram = stateRdram(context.stateImage, &stateWhy);
@@ -1191,6 +1770,30 @@ Result<LibraryContext> loadLibraryContext(const std::filesystem::path& libraryPa
       detail += "; OoT AudioTables not located (" + context.oot.why + ")";
     }
   }
+  if (!context.sm64Ready && !context.ootReady && !context.rom.bytes.empty()) {
+    const Result<GoldenEyeMusicTable> geTable = locateGoldenEyeMusicTable(context.rom.bytes);
+    if (geTable.ok()) {
+      context.goldenEyeReady = true;
+      context.goldenEye = std::move(geTable.value);
+      detail += "; GoldenEye music table at ROM " + hexText(context.goldenEye.tableOffset) + " (" +
+                std::to_string(context.goldenEye.entries.size()) + " entries)";
+    } else if (findSparseGoldenEyeMusicTable(context.rom.bytes, &context.goldenEye)) {
+      context.goldenEyeReady = true;
+      detail += "; " + context.goldenEye.note;
+    }
+  }
+  if (!context.sm64Ready && !context.ootReady && !context.rdram.empty()) {
+    context.alcSeqCandidates = findAlcSeqCandidates(context.rdram, {}, {}, true);
+    if (!context.alcSeqCandidates.empty()) {
+      context.hasAlcSeq = true;
+      for (const AlcSeqCandidate& c : context.alcSeqCandidates) {
+        if (c.isBanjoTooie32) context.alcSeqIsBt32 = true;
+      }
+      detail += "; compact-MIDI ALCSeq in RDRAM (" + std::to_string(context.alcSeqCandidates.size()) +
+                " candidate(s), first struct " + hexText(context.alcSeqCandidates.front().structOffset) +
+                ", division " + std::to_string(context.alcSeqCandidates.front().division) + ")";
+    }
+  }
   context.detail = std::move(detail);
   return ok(std::move(context));
 }
@@ -1200,12 +1803,15 @@ Result<LibraryContext> loadLibraryContext(const std::filesystem::path& libraryPa
 MmlAbiId resolveAbi(const Container& mini, const LibraryContext& library, MmlAbiId claim, std::string* why) {
   std::string sink;
   const std::string* game = mini.tags.find("game");
-  std::string gameText = game != nullptr ? *game : std::string();
-  std::transform(gameText.begin(), gameText.end(), gameText.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const std::string gameText = game != nullptr ? lowerAscii(*game) : std::string();
   const bool tagSm64 = gameText.find("mario") != std::string::npos;
   const bool tagMm = gameText.find("majora") != std::string::npos;
   const bool tagOot = gameText.find("zelda") != std::string::npos || gameText.find("ocarina") != std::string::npos;
+  const bool tagDk64 = gameText.find("donkey kong") != std::string::npos || gameText == "dk64";
+  const bool tagGoldenEye = gameText.find("goldeneye") != std::string::npos || gameText.find("golden eye") != std::string::npos;
+  const bool tagBanjoTooie = gameText.find("banjo-tooie") != std::string::npos || gameText.find("banjo tooie") != std::string::npos;
+  const bool tagBanjoKazooie = gameText.find("banjo-kazooie") != std::string::npos || gameText.find("banjo kazooie") != std::string::npos;
+  const bool tagConker = gameText.find("conker") != std::string::npos;
 
   std::string* const message = why != nullptr ? why : &sink;
   const auto pick = [&](MmlAbiId abi) {
@@ -1231,7 +1837,15 @@ MmlAbiId resolveAbi(const Container& mini, const LibraryContext& library, MmlAbi
                "name the game; refusing to guess the ABI";
     return MmlAbiId::Unknown;
   }
-  *message = "no SM64 gMusicData ALSeqFile and no Zelda64 AudioTables could be located; not a recognised USF set";
+  if (!library.rdram.empty() || library.goldenEyeReady || !library.rom.ranges.empty()) {
+    if (tagDk64) return MmlAbiId::Dk64;
+    if (tagGoldenEye || library.goldenEyeReady) return MmlAbiId::GoldenEye;
+    if (tagBanjoTooie || library.alcSeqIsBt32) return MmlAbiId::BanjoTooie;
+    if (tagBanjoKazooie) return MmlAbiId::BanjoKazooie;
+    if (tagConker || library.hasAlcSeq) return MmlAbiId::Conker;
+    if (!library.rdram.empty()) return MmlAbiId::Conker;
+  }
+  *message = "no recognised N64 sequence table, live ALCSeq in RDRAM, or sparse ROM audio payload could be located";
   return MmlAbiId::Unknown;
 }
 
@@ -1241,6 +1855,9 @@ struct SongPlan {
   int tableIndex = -1;   // ordinal among the set's Sequence blobs (SM64/import order == its table index)
   int sourceIndex = -1;  // the game table entry the ordinal comes from (Zelda64 aliases already followed)
   Bytes sequenceBytes;
+  Bytes sequenceFingerprint;
+  std::uint32_t channelMask = 0xFFFFFFFFu;
+  bool sequenceFromRdram = false;
   bool sequencePresent = false;
   bool decoded = false;
   int decodeCommands = 0;
@@ -1254,32 +1871,136 @@ struct SongPlan {
   std::string failureDetail;
 };
 
-// WHAT THE USF NAMES, BEFORE ANY BYTES ARE READ. A miniUSF's selector resolves to a sequence id, and the
-// game's own tables turn that id into the set's Sequence-blob ordinal (the ordinal `locateOotSet` /
-// `locateSm64Set` produce) and the ROM span. This is a measured fact even when the SPARSE ROM does not carry
-// the song's bytes: "06 Kokiri Forest" names sequence 60 (measured) while its bytes are absent from the
-// user's rip. It is a separate step from `planSong` because a failed Result carries no value, and the
-// catalogue/app used to lose exactly this fact - the picked `.miniusf` loaded as "names sequence -1" (user
-// report 2026-11-12: "why are the USFs relying on the N64 rom to play?"). Both callers now share ONE resolver,
-// so the identity and the extractor cannot drift apart.
 struct SongSelection {
   MmlAbiId abi = MmlAbiId::Unknown;
   Selector selector;
-  int sequenceId = -1;   // the id the save-state selector names
-  int tableIndex = -1;   // ordinal among the set's Sequence blobs
+  int sequenceId = -1;   // the id the save-state selector names (-1 if RDRAM-only song)
+  int tableIndex = -1;   // ordinal among the set's Sequence blobs (-1 if RDRAM-only)
   int sourceIndex = -1;  // the game table entry (Zelda64 pointer aliases already followed)
   std::uint32_t sequenceOffset = 0;
   std::uint32_t expectedSize = 0;
+  Bytes rdramSequence;
+  Bytes sequenceFingerprint;
+  std::uint32_t channelMask = 0xFFFFFFFFu;
+  std::uint32_t alcSeqStructOffset = 0;
+  bool fromGoldenEyeTable = false;
 };
 
-Result<SongSelection> resolveSongSelection(const Payload& payload, const LibraryContext& library,
-                                           const UsfLoadOptions& options) {
+Result<SongSelection> resolveCompactOrGenericSelection(const Payload& payload, const LibraryContext& library,
+                                                     MmlAbiId abi, Bytes* workRdram) {
+  SongSelection selection;
+  selection.abi = abi;
+  Result<Sections> miniSections = parseSections(payload.mini.reserved);
+  const std::vector<Chunk> emptyChunks;
+  const std::span<const Chunk> miniState = miniSections.ok()
+                                               ? std::span<const Chunk>(miniSections.value.state)
+                                               : std::span<const Chunk>(emptyChunks);
+
+  // 1. Live RDRAM ALCSeq inspection (captures sequence + fingerprint + Banjo-Tooie chanMask when present).
+  if (!library.rdram.empty()) {
+    Bytes localRdram;
+    Bytes* rdramPtr = workRdram;
+    if (rdramPtr == nullptr) {
+      localRdram = library.rdram;
+      rdramPtr = &localRdram;
+    }
+    RdramUndoGuard undoGuard;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> touched;
+    patchMiniStateToRdram(rdramPtr, miniState, &touched, workRdram != nullptr ? &undoGuard : nullptr);
+    const bool allowFull = (rdramPtr == &localRdram) && library.alcSeqCandidates.empty();
+    const std::vector<AlcSeqCandidate> cands =
+        findAlcSeqCandidates(*rdramPtr, library.alcSeqCandidates, touched, allowFull);
+    if (!cands.empty()) {
+      const AlcSeqCandidate& best = cands.front();
+      selection.alcSeqStructOffset = best.structOffset;
+      selection.channelMask = best.channelMask;
+      const bool wantSeq = (abi != MmlAbiId::BanjoTooie && !best.isBanjoTooie32) || best.touchedBytes > 0 ||
+                           miniState.empty() || abi == MmlAbiId::Conker || abi == MmlAbiId::Dk64;
+      extractAlcSeqFromRdram(*rdramPtr, best, wantSeq, &selection.rdramSequence, &selection.sequenceFingerprint);
+      selection.selector.evidence = "live RDRAM ALCSeq at " + hexText(best.structOffset) + " (data " +
+                                    hexText(best.baseOffset) + ", div " + std::to_string(best.division) +
+                                    (selection.rdramSequence.empty()
+                                         ? ")"
+                                         : ", " + std::to_string(selection.rdramSequence.size()) + " B)");
+    }
+  }
+
+  // 2. Selector recovery when the family / container carries a known selector or ROM music table.
+  std::string why;
+  if (abi == MmlAbiId::GoldenEye && library.goldenEyeReady) {
+    const int geCount = static_cast<int>(library.goldenEye.entries.size());
+    if (findDataSelectorInMini(payload.mini, geCount, &selection.selector, &why) ||
+        readBaseDataSelector(payload, geCount, &selection.selector, &why)) {
+      selection.sequenceId = selection.selector.sequenceId;
+      selection.sourceIndex = selection.sequenceId;
+      selection.tableIndex = selection.sequenceId;
+      const GoldenEyeMusicEntry& entry =
+          library.goldenEye.entries[static_cast<std::size_t>(selection.sourceIndex)];
+      selection.sequenceOffset = entry.romOffset;
+      selection.expectedSize = entry.decompressedBytes;
+      selection.fromGoldenEyeTable = true;
+      return ok(std::move(selection));
+    }
+  }
+
+  if (abi == MmlAbiId::Dk64) {
+    std::uint32_t songWord = 0xFFFFFFFFu;
+    if (readStateLe32WithOverlay(library.stateImage, miniState, kDk64SelectorStateOffset, &songWord) &&
+        songWord >= 1u && songWord < static_cast<std::uint32_t>(kDk64MusicSlots)) {
+      selection.sequenceId = static_cast<int>(songWord);
+      selection.sourceIndex = selection.sequenceId;
+      // buildDk64Set skips empty slot 0 (Silence).
+      selection.tableIndex = selection.sequenceId - 1;
+      selection.selector.sequenceId = selection.sequenceId;
+      selection.selector.stateOffset = kDk64SelectorStateOffset;
+      selection.selector.evidence = "DK64 state dword ST[0x70] = " + std::to_string(selection.sequenceId) +
+                                    " -> blob ordinal " + std::to_string(selection.tableIndex);
+      return ok(std::move(selection));
+    }
+  }
+
+  // Banjo-Kazooie / MIPS addiu selector (or any data selector in a selector-only USF set).
+  Selector addiu = findSelectorInMini(payload.mini, kMaxCompactSequenceId, &why);
+  if (addiu.sequenceId < 0) readBaseStateSelector(payload, kMaxCompactSequenceId, &addiu, &why);
+  if (addiu.sequenceId >= 0) {
+    selection.selector = std::move(addiu);
+    selection.sequenceId = selection.selector.sequenceId;
+    selection.sourceIndex = selection.sequenceId;
+    selection.tableIndex = selection.sequenceId;
+    return ok(std::move(selection));
+  }
+
+  if (abi == MmlAbiId::GoldenEye) {
+    if (findDataSelectorInMini(payload.mini, kMaxCompactSequenceId, &selection.selector, &why) ||
+        readBaseDataSelector(payload, kMaxCompactSequenceId, &selection.selector, &why)) {
+      selection.sequenceId = selection.selector.sequenceId;
+      selection.sourceIndex = selection.sequenceId;
+      selection.tableIndex = selection.sequenceId;
+      return ok(std::move(selection));
+    }
+  }
+
+  if (!selection.rdramSequence.empty() || !selection.sequenceFingerprint.empty()) {
+    return ok(std::move(selection));
+  }
+
+  return fail<SongSelection>(Code::NoSequence,
+                             "USF: " + payload.miniPath.string() +
+                                 ": no ROM sequence table, selector override, or live RDRAM ALCSeq found");
+}
+
+Result<SongSelection> resolveSongSelectionImpl(const Payload& payload, const LibraryContext& library,
+                                               const UsfLoadOptions& options, Bytes* workRdram) {
   SongSelection selection;
   std::string why;
   selection.abi = resolveAbi(payload.mini, library, options.abi, &why);
   if (selection.abi == MmlAbiId::Unknown)
     return fail<SongSelection>(options.abi != MmlAbiId::Unknown ? Code::UnsupportedValue : Code::BadSignature,
                                "USF: " + payload.miniPath.string() + ": " + why);
+
+  if (isCompactMidiAbi(selection.abi)) {
+    return resolveCompactOrGenericSelection(payload, library, selection.abi, workRdram);
+  }
 
   const int sequenceCount =
       selection.abi == MmlAbiId::Sm64 ? library.sm64.count : library.oot.sequences.count;
@@ -1360,9 +2081,14 @@ Result<SongSelection> resolveSongSelection(const Payload& payload, const Library
   return ok(std::move(selection));
 }
 
-Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library, const UsfLoadOptions& options,
-                          std::span<const Chunk> miniRomChunks) {
-  const Result<SongSelection> resolved = resolveSongSelection(payload, library, options);
+Result<SongSelection> resolveSongSelection(const Payload& payload, const LibraryContext& library,
+                                           const UsfLoadOptions& options) {
+  return resolveSongSelectionImpl(payload, library, options, nullptr);
+}
+
+Result<SongPlan> planSongImpl(const Payload& payload, const LibraryContext& library, const UsfLoadOptions& options,
+                              std::span<const Chunk> miniRomChunks, Bytes* workRdram) {
+  const Result<SongSelection> resolved = resolveSongSelectionImpl(payload, library, options, workRdram);
   if (!resolved.ok()) return fail<SongPlan>(resolved.error.code, resolved.error.detail);
   SongPlan plan;
   plan.abi = resolved.value.abi;
@@ -1371,6 +2097,8 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
   plan.tableIndex = resolved.value.tableIndex;
   plan.sourceIndex = resolved.value.sourceIndex;
   plan.sequenceOffset = resolved.value.sequenceOffset;
+  plan.sequenceFingerprint = resolved.value.sequenceFingerprint;
+  plan.channelMask = resolved.value.channelMask;
   const std::uint32_t expectedSize = resolved.value.expectedSize;
 
   // Apply the miniUSF's own ROM overrides (some members of a set carry a per-song ROM delta) on top of the
@@ -1386,6 +2114,56 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
     }
     effective.bytes = std::move(rom);
   }
+
+  if (isCompactMidiAbi(plan.abi)) {
+    if (resolved.value.fromGoldenEyeTable && plan.sourceIndex >= 0 &&
+        static_cast<std::size_t>(plan.sourceIndex) < library.goldenEye.entries.size()) {
+      const GoldenEyeMusicEntry& entry =
+          library.goldenEye.entries[static_cast<std::size_t>(plan.sourceIndex)];
+      if (entry.compressedBytes == 0) {
+        return fail<SongPlan>(Code::NoSequence,
+                              "USF: GoldenEye music entry " + std::to_string(plan.sourceIndex) +
+                                  " has empty compressed size");
+      }
+      if (static_cast<std::uint64_t>(entry.romOffset) + entry.compressedBytes <= effective.bytes.size()) {
+        const auto chunk = std::span<const std::uint8_t>(effective.bytes)
+                               .subspan(entry.romOffset, entry.compressedBytes);
+        const Result<Bytes> inflated = inflateGoldenEye1172(chunk, entry.decompressedBytes);
+        if (inflated.ok()) {
+          plan.sequenceBytes = std::move(inflated.value);
+          plan.sequencePresent = !plan.sequenceBytes.empty();
+          plan.note = "GoldenEye sequence id " + std::to_string(plan.sequenceId) + " (1172 at ROM " +
+                      hexText(entry.romOffset) + ", " + std::to_string(plan.sequenceBytes.size()) + " B)";
+          return ok(std::move(plan));
+        }
+      }
+    }
+    if (!resolved.value.rdramSequence.empty()) {
+      plan.sequenceBytes = resolved.value.rdramSequence;
+      plan.sequenceFromRdram = true;
+      plan.sequencePresent = true;
+      if (options.validateByDecode) {
+        const auto layout = plan.abi == MmlAbiId::BanjoTooie ? ConkerSequenceLayout::BanjoTooie32
+                                                             : ConkerSequenceLayout::Standard16;
+        const auto decoded = decodeConkerSequence(plan.sequenceBytes, 100000, layout);
+        if (decoded.ok()) {
+          plan.decoded = true;
+          plan.decodeNotes = decoded->notes;
+          plan.decodeCommands = decoded->activeTracks;
+        }
+      }
+      plan.note = "live RDRAM ALCSeq at " + hexText(resolved.value.alcSeqStructOffset) + ", " +
+                  std::to_string(plan.sequenceBytes.size()) + " B" +
+                  (plan.decoded ? ", decoded " + std::to_string(plan.decodeNotes) + " note(s)" : "");
+      return ok(std::move(plan));
+    }
+    return fail<SongPlan>(
+        Code::NoSequence,
+        "USF: compact-MIDI rip names sequence id " + std::to_string(plan.sequenceId) +
+            " (blob ordinal " + std::to_string(plan.tableIndex) +
+            "), without a standalone extractable sequence in sparse ROM/RDRAM");
+  }
+
   if (static_cast<std::uint64_t>(plan.sequenceOffset) + expectedSize <= effective.bytes.size())
     plan.sequenceBytes.assign(effective.bytes.begin() + plan.sequenceOffset,
                               effective.bytes.begin() + plan.sequenceOffset + expectedSize);
@@ -1420,7 +2198,7 @@ Result<SongPlan> planSong(const Payload& payload, const LibraryContext& library,
       plan.failureCode = decoded.error.code;
       plan.failureDetail = "USF: sequence " + std::to_string(plan.sequenceId) +
                            " bytes were carried but do not decode with the " +
-                           std::string(plan.abi == MmlAbiId::Sm64 ? "sm64" : plan.abi == MmlAbiId::Mm ? "mm" : "oot") +
+                           std::string(abiLabel(plan.abi)) +
                            " ABI: " + decoded.error.detail;
       plan.note = plan.failureDetail;
       return fail<SongPlan>(plan.failureCode, plan.failureDetail);
@@ -1547,9 +2325,7 @@ std::string songDetail(const Payload& payload, const LibraryContext& library, co
   }
   text += "\n";
   text += "library facts: " + library.detail + "\n";
-  text += "abi: " + std::string(plan.abi == MmlAbiId::Sm64 ? "sm64"
-                                                            : plan.abi == MmlAbiId::Mm ? "mm" : "oot") +
-          " (structural)\n";
+  text += "abi: " + std::string(abiLabel(plan.abi)) + " (structural)\n";
   text += "selector: " + plan.selector.evidence + "\n";
   text += "sequence: " + plan.note + "\n";
   text += "audio tables: " + descriptorNote + "\n";
@@ -1560,6 +2336,8 @@ std::string songDetail(const Payload& payload, const LibraryContext& library, co
     text += ".ctl/.tbl payload spans are only partly carried by the USF ROM (sparse ranges), so no "
             "Soundfont/SampleBank blob is attached; the importer will report the bank path degraded by name"
             " (ctl span " + std::to_string(ctlBytes) + " B, tbl span " + std::to_string(tblBytes) + " B)";
+  } else if (isCompactMidiAbi(plan.abi)) {
+    text += "compact-MIDI B1/flat bank payloads are not packaged inside the standalone USF container";
   } else {
     text += "Audiobank/Audiotable payloads are only partly carried by the USF ROM, so no "
             "Soundfont/SampleBank blob is attached (Audiobank " +
@@ -1568,16 +2346,16 @@ std::string songDetail(const Payload& payload, const LibraryContext& library, co
             "will report the Zelda64 bank path degraded by name";
   }
   text += "\n";
-  (void)descriptorNote;
   return text;
 }
 
 Result<N64SetImage> buildImageFromPlan(const Payload& payload, const LibraryContext& library, const SongPlan& plan,
                                        const UsfLoadOptions& options) {
-  std::string descriptorNote = "not attached (no complete AudioTables)";
+  std::string descriptorNote = isCompactMidiAbi(plan.abi) ? "not applicable (compact-MIDI format)"
+                                                          : "not attached (no complete AudioTables)";
   std::vector<N64SetInput> inputs;
   Bytes descriptor;
-  if (options.includeAudioTables) {
+  if (options.includeAudioTables && !isCompactMidiAbi(plan.abi)) {
     std::string why;
     Result<Bytes> built = plan.abi == MmlAbiId::Sm64 ? buildSm64Descriptor(library, &why)
                                                      : buildOotDescriptor(library, plan.abi, &why);
@@ -1594,7 +2372,8 @@ Result<N64SetImage> buildImageFromPlan(const Payload& payload, const LibraryCont
   }
   const std::string sequenceName =
       plan.abi == MmlAbiId::Sm64 ? "sequence_" + hexByte(static_cast<std::uint8_t>(plan.tableIndex)).substr(2)
-                                 : "seq_" + std::to_string(plan.tableIndex) + ".aseq";
+      : isCompactMidiAbi(plan.abi) ? payload.miniPath.stem().string()
+                                   : "seq_" + std::to_string(plan.tableIndex) + ".aseq";
   inputs.push_back(N64SetInput{N64BlobKind::Sequence, sequenceName, plan.sequenceBytes});
   const std::string detail = songDetail(payload, library, plan, descriptorNote);
   const Bytes provenance(detail.begin(), detail.end());
@@ -1614,11 +2393,10 @@ std::vector<std::filesystem::path> listSongFiles(const std::filesystem::path& fo
   for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
     if (ec) break;
     if (!entry.is_regular_file()) continue;
-    std::string name = entry.path().filename().string();
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower.size() >= 8 && lower.compare(lower.size() - 8, 8, ".miniusf") == 0) songs.push_back(entry.path());
+    const std::string lower = lowerAscii(entry.path().filename().string());
+    if ((lower.size() >= 8 && lower.compare(lower.size() - 8, 8, ".miniusf") == 0) ||
+        (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".usf") == 0))
+      songs.push_back(entry.path());
   }
   std::sort(songs.begin(), songs.end());
   return songs;
@@ -1640,6 +2418,18 @@ void fillSongTags(const Container& mini, UsfSongInfo* info) {
   setTag("artist", &info->artist);
   setTag("track", &info->track);
   setTag("length", &info->lengthText);
+}
+
+void applySelectionToInfo(const Result<SongSelection>& selection, UsfSongInfo* info) {
+  if (!selection.ok()) {
+    info->sequenceId = -1;
+    return;
+  }
+  info->abi = selection.value.abi;
+  info->sequenceId = selection.value.sequenceId;
+  info->sequenceTableIndex = selection.value.tableIndex;
+  info->sequenceFingerprint = selection.value.sequenceFingerprint;
+  info->channelMask = selection.value.channelMask;
 }
 
 }  // namespace
@@ -1684,21 +2474,23 @@ Result<UsfCatalogue> scanUsfFolder(const std::filesystem::path& folder, const Us
   catalogue.directory = folder;
   std::vector<LibraryContext> contexts;
   contexts.reserve(libraries.size());
-  for (const std::filesystem::path& libraryPath : libraries) {
-    Result<LibraryContext> context = loadLibraryContext(libraryPath, options);
+  std::vector<Bytes> workRdrams(libraries.size());
+  for (std::size_t i = 0; i < libraries.size(); ++i) {
+    Result<LibraryContext> context = loadLibraryContext(libraries[i], options);
     if (!context.ok())
       return fail<UsfCatalogue>(context.error.code, context.error.detail, context.error.offset);
-    report += (contexts.empty() ? "" : "\n") + std::string("library ") + libraryPath.string() + ": " +
+    report += (contexts.empty() ? "" : "\n") + std::string("library ") + libraries[i].string() + ": " +
               context.value.detail;
+    workRdrams[i] = context.value.rdram;
     contexts.push_back(std::move(context.value));
   }
 
   int mixed = 0;
   for (Entry& entry : entries) {
     const auto it = std::find(libraries.begin(), libraries.end(), entry.libraryPath);
-    const LibraryContext& context = contexts[static_cast<std::size_t>(std::distance(libraries.begin(), it))];
-    // Split this song's own sparse sections from the shared chain: the song-specific overrides are the
-    // miniUSF's own SR64 chunks.
+    const std::size_t ctxIdx = static_cast<std::size_t>(std::distance(libraries.begin(), it));
+    const LibraryContext& context = contexts[ctxIdx];
+    Bytes* workRdramPtr = workRdrams[ctxIdx].empty() ? nullptr : &workRdrams[ctxIdx];
     Result<Sections> miniSections = parseSections(entry.mini.reserved);
     if (!miniSections.ok())
       return fail<UsfCatalogue>(miniSections.error.code, miniSections.error.detail, miniSections.error.offset);
@@ -1708,57 +2500,44 @@ Result<UsfCatalogue> scanUsfFolder(const std::filesystem::path& folder, const Us
     info.libraryPath = entry.libraryPath;
     fillSongTags(entry.mini, &info);
     if (entry.libraryPath == entry.payload.miniPath) {
-      // A self-contained USF: the song IS its own library; plan from a context loaded from the same file.
       Result<LibraryContext> self = loadLibraryContext(entry.payload.miniPath, options);
       if (!self.ok()) return fail<UsfCatalogue>(self.error.code, self.error.detail, self.error.offset);
-      Result<SongPlan> plan = planSong(entry.payload, self.value, options, miniSections.value.rom);
+      Bytes selfRdram = self.value.rdram;
+      Bytes* selfPtr = selfRdram.empty() ? nullptr : &selfRdram;
+      Result<SongPlan> plan = planSongImpl(entry.payload, self.value, options, miniSections.value.rom, selfPtr);
       if (!plan.ok()) {
         std::string ignored;
         info.abi = resolveAbi(entry.mini, self.value, options.abi, &ignored);
         info.sequenceExtractable = false;
         info.note = plan.error.detail;
-        // THE SONG'S IDENTITY SURVIVES A MISSING-BYTES REFUSAL (user report 2026-11-12): the selector
-        // resolution is measured before the sparse-ROM carry check, and the app's companion-ROM route picks
-        // the song by this ordinal. Reporting -1 made a picked `.miniusf` fail as "names sequence -1".
-        const Result<SongSelection> selection = resolveSongSelection(entry.payload, self.value, options);
-        if (selection.ok()) {
-          info.abi = selection.value.abi;
-          info.sequenceId = selection.value.sequenceId;
-          info.sequenceTableIndex = selection.value.tableIndex;
-        } else {
-          info.sequenceId = -1;
-        }
+        applySelectionToInfo(resolveSongSelectionImpl(entry.payload, self.value, options, selfPtr), &info);
       } else {
         info.abi = plan.value.abi;
         info.sequenceId = plan.value.sequenceId;
         info.sequenceTableIndex = plan.value.tableIndex;
         info.sequenceExtractable = plan.value.sequencePresent;
+        info.sequenceFingerprint = std::move(plan.value.sequenceFingerprint);
+        info.channelMask = plan.value.channelMask;
         info.note = plan.value.note;
       }
-      catalogue.songs.push_back(std::move(info));
-      continue;
-    }
-    Result<SongPlan> plan = planSong(entry.payload, context, options, miniSections.value.rom);
-    if (!plan.ok()) {
-      std::string ignored;
-      info.abi = resolveAbi(entry.mini, context, options.abi, &ignored);
-      info.sequenceExtractable = false;
-      info.note = plan.error.detail;
-      // THE IDENTITY SURVIVES THE MISSING-BYTES REFUSAL - see the self-contained branch above.
-      const Result<SongSelection> selection = resolveSongSelection(entry.payload, context, options);
-      if (selection.ok()) {
-        info.abi = selection.value.abi;
-        info.sequenceId = selection.value.sequenceId;
-        info.sequenceTableIndex = selection.value.tableIndex;
-      } else {
-        info.sequenceId = -1;
-      }
     } else {
-      info.abi = plan.value.abi;
-      info.sequenceId = plan.value.sequenceId;
-      info.sequenceTableIndex = plan.value.tableIndex;
-      info.sequenceExtractable = plan.value.sequencePresent;
-      info.note = plan.value.note;
+      Result<SongPlan> plan =
+          planSongImpl(entry.payload, context, options, miniSections.value.rom, workRdramPtr);
+      if (!plan.ok()) {
+        std::string ignored;
+        info.abi = resolveAbi(entry.mini, context, options.abi, &ignored);
+        info.sequenceExtractable = false;
+        info.note = plan.error.detail;
+        applySelectionToInfo(resolveSongSelectionImpl(entry.payload, context, options, workRdramPtr), &info);
+      } else {
+        info.abi = plan.value.abi;
+        info.sequenceId = plan.value.sequenceId;
+        info.sequenceTableIndex = plan.value.tableIndex;
+        info.sequenceExtractable = plan.value.sequencePresent;
+        info.sequenceFingerprint = std::move(plan.value.sequenceFingerprint);
+        info.channelMask = plan.value.channelMask;
+        info.note = plan.value.note;
+      }
     }
     if (catalogue.songs.empty()) {
       catalogue.abi = info.abi;
@@ -1794,26 +2573,22 @@ Result<UsfSongInfo> inspectUsfSong(const std::filesystem::path& miniUsf, const U
   info.path = payload.value.miniPath;
   info.libraryPath = libraryPath;
   fillSongTags(payload.value.mini, &info);
-  Result<SongPlan> plan = planSong(payload.value, library.value, options, miniSections.value.rom);
+  Bytes workRdram = library.value.rdram;
+  Bytes* workPtr = workRdram.empty() ? nullptr : &workRdram;
+  Result<SongPlan> plan = planSongImpl(payload.value, library.value, options, miniSections.value.rom, workPtr);
   if (plan.ok()) {
     info.abi = plan.value.abi;
     info.sequenceId = plan.value.sequenceId;
     info.sequenceTableIndex = plan.value.tableIndex;
     info.sequenceExtractable = plan.value.sequencePresent;
+    info.sequenceFingerprint = std::move(plan.value.sequenceFingerprint);
+    info.channelMask = plan.value.channelMask;
     info.note = plan.value.note;
   } else {
     std::string ignored;
     info.abi = resolveAbi(payload.value.mini, library.value, options.abi, &ignored);
     info.note = plan.error.detail;
-    // THE PICKED FILE KNOWS WHICH SEQUENCE IT NAMES EVEN WHEN ITS SPARSE BYTES ARE MISSING (user report
-    // 2026-11-12): keep the resolved id/ordinal so the app's companion-ROM route can play the song instead of
-    // failing with "names sequence -1".
-    const Result<SongSelection> selection = resolveSongSelection(payload.value, library.value, options);
-    if (selection.ok()) {
-      info.abi = selection.value.abi;
-      info.sequenceId = selection.value.sequenceId;
-      info.sequenceTableIndex = selection.value.tableIndex;
-    }
+    applySelectionToInfo(resolveSongSelectionImpl(payload.value, library.value, options, workPtr), &info);
   }
   if (detail != nullptr) *detail = library.value.detail + "\n" + info.note;
   return ok(info);
@@ -1829,7 +2604,9 @@ Result<N64SetImage> buildUsfSet(const std::filesystem::path& miniUsf, const UsfL
   Result<Sections> miniSections = parseSections(payload.value.mini.reserved);
   if (!miniSections.ok())
     return fail<N64SetImage>(miniSections.error.code, miniSections.error.detail, miniSections.error.offset);
-  Result<SongPlan> plan = planSong(payload.value, library.value, options, miniSections.value.rom);
+  Bytes workRdram = library.value.rdram;
+  Bytes* workPtr = workRdram.empty() ? nullptr : &workRdram;
+  Result<SongPlan> plan = planSongImpl(payload.value, library.value, options, miniSections.value.rom, workPtr);
   std::string report = library.value.detail;
   if (!plan.ok()) {
     if (detail != nullptr) *detail = "USF: " + miniUsf.string() + "\n" + report + "\nfailure: " + plan.error.detail;

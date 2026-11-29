@@ -118,6 +118,11 @@ struct UsfSongInfo {
   int sequenceTableIndex = -1;
   bool sequenceExtractable = false;   // see above
   std::string note;                   // one-line extraction outcome for the report
+  // Non-zero track-body slice recovered from live RDRAM `ALCSeq` when present, so a companion ROM can
+  // match the exact song even without a known selector table.
+  std::vector<std::uint8_t> sequenceFingerprint;
+  // Active 32-bit channel mask recovered from RDRAM for multi-variation rips (e.g. Banjo-Tooie).
+  std::uint32_t channelMask = 0xFFFFFFFFu;
 };
 
 // A folder of miniUSFs that share a library (or several libraries: each song carries its own resolved

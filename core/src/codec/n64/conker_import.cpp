@@ -661,7 +661,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           site.noteOrdinal = static_cast<int>(notes.size());
           site.useIndex = useIndex;
           out.noteSites.push_back(site);
-          if (useIndex < 0 || out.uses[static_cast<std::size_t>(useIndex)].sound < 0) {
+          if (!bank.instruments.empty() &&
+              (useIndex < 0 || out.uses[static_cast<std::size_t>(useIndex)].sound < 0)) {
             ++out.stats.unresolvedNotes;
             break;
           }
@@ -1096,15 +1097,7 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
                      options.bankPointers == ConkerBankPointers::BanjoTooieFlat;
   const auto external = plain ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, 0);
-  if (control.empty() || external.empty() || samples.empty()) {
-    return failSet(Code::UnsupportedValue,
-                   std::string("the set image is not a ") + familyOf(options).gameName +
-                       " set: it needs a ConkerControl blob" + (plain ? "" : ", a Soundfont blob") +
-                       " and a SampleBank blob (it carries " +
-                       std::to_string(set.blobCount(N64BlobKind::ConkerControl)) + "/" +
-                       std::to_string(set.blobCount(N64BlobKind::Soundfont)) + "/" +
-                       std::to_string(set.blobCount(N64BlobKind::SampleBank)) + ")");
-  }
+  const bool hasBankBlobs = !control.empty() && !external.empty() && !samples.empty();
   const int sequenceCount = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
   if (sequenceCount <= 0) {
     return failSet(Code::NoSequence, "the set image carries no Sequence blob");
@@ -1118,14 +1111,6 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
   if (sequenceBytes.empty()) {
     return failSet(Code::TooSmall,
                    "Sequence blob " + std::to_string(options.sequenceIndex) + " is empty");
-  }
-  auto bank = parseConkerBank(control, external, samples, options.bankPointers);
-  if (!bank.ok()) {
-    Result<ConkerImport> refused;
-    refused.error = Error{bank.error.code,
-                          "the set's B1 bank could not be parsed: " + bank.error.detail,
-                          bank.error.offset};
-    return refused;
   }
   // THE SONG THE ENGINE PLAYS (`options.expandLoops`): every counted loop expanded and every pattern loop
   // unrolled to the song loop, with the facts kept for the report.
@@ -1142,8 +1127,29 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
         sequence.error.offset};
     return refused;
   }
-  auto imported = importConkerSequence(*sequence, *bank, samples, options);
+  ConkerBank emptyBank;
+  std::optional<ConkerBank> parsedBank;
+  if (hasBankBlobs) {
+    auto bank = parseConkerBank(control, external, samples, options.bankPointers);
+    if (!bank.ok()) {
+      Result<ConkerImport> refused;
+      refused.error = Error{bank.error.code,
+                            "the set's B1 bank could not be parsed: " + bank.error.detail,
+                            bank.error.offset};
+      return refused;
+    }
+    parsedBank = std::move(*bank);
+  }
+  ConkerImportOptions importOptions = options;
+  if (!hasBankBlobs) importOptions.buildBank = false;
+  auto imported = importConkerSequence(
+      *sequence, hasBankBlobs ? *parsedBank : emptyBank,
+      hasBankBlobs ? samples : std::span<const std::uint8_t>{}, importOptions);
   if (!imported.ok()) return imported;
+  if (!hasBankBlobs) {
+    imported->stats.note("bank: not built (standalone USF/set carries no ConkerControl/SampleBank payload)");
+    imported->bankLabel = std::string(familyOf(options).bankName) + " bank (absent in standalone USF)";
+  }
   imported->loopFacts = std::move(loopFacts);
   for (const std::string& line : imported->loopFacts.diagnostics) imported->stats.note(line);
   imported->gameName = set.sourceName.empty() ? familyOf(options).gameName : set.sourceName;
