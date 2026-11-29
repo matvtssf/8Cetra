@@ -410,6 +410,147 @@ the exact snippet. Registration is a five-line change when the Lead wants the or
 
 ---
 
+## 7a. Wiring the server into another harness
+
+The server is **one Python file with no dependencies beyond the standard library**, and it finds the harness by
+its own path (`sys.path.insert(0, dirname(HERE))`), so a client can spawn it from **any working directory**. No key,
+no network, no install step — the only prerequisite is the built harness (`build/oracle.exe`, §4).
+
+### 7a.1 The one invariant
+
+Every client below is just a different way of saying:
+
+```
+spawn:   python  <abs>/scratch/n64/oracle/mcp/usf_oracle_mcp.py
+stdio:   newline-delimited JSON-RPC 2.0, one object per line, no Content-Length framing
+stdout:  protocol only (the server writes nothing else there)
+stderr:  free for diagnostics
+lifetime: the server reads stdin until EOF and exits cleanly (a startup probe is harmless)
+```
+
+Use an **absolute path** to the script and to Python (`python` must resolve on the client's PATH; on Windows the
+launcher is `python.exe`, on macOS/Linux `python3`). Because `cwd` is not required, a client whose config only
+accepts `command`/`args` still works — the `cwd` line in the DSH snippet below is belt-and-braces.
+
+### 7a.2 What the server answers
+
+`initialize` → `protocolVersion "2024-11-05"`, `capabilities: {tools: {}}`, `serverInfo "usf-oracle" 2.0.0`.
+Also implemented: `ping`, `tools/list`, `tools/call`, `resources/list` (empty), `prompts/list` (empty);
+`notifications/*` are consumed and produce no reply.
+
+Three tools (the audio-only rebuild; §7 lists the nine the instrumented build had):
+
+| tool | arguments | returns |
+|---|---|---|
+| `usf.load` | `path` | the rip's tags (`title`, `game`, `_lib`, `length`, …), `variant`, `bytes`, `sections` |
+| `usf.run` | `path`, `library?`, `seconds?` (5), `full_rom?` | the audio summary: `rate`, `channels`, `frames`, `peak`, `rms`, `dc`, `fnv1a`, `ok`, `log`; a silent render adds `note` |
+| `usf.render` | the same, plus `out?` | as `run`, and keeps the WAV (`out`, default `out/mcp-<song>.wav`) |
+
+A successful call returns one `content` block of `type: "text"` whose **text is a JSON string** — a client that
+shows raw text will show JSON, not a table. A refused call returns `isError: true` with the reason in the same
+shape (e.g. a missing harness, an unreadable rip, or lazyusf's "not generating any samples" for a Conker rip).
+
+### 7a.3 A transcript to test any client with
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"usf.run","arguments":{"path":"C:/AI_Work/Akao_Sequencer/goldeneye64/101 Dam.miniusf","library":"C:/AI_Work/Akao_Sequencer/goldeneye64/NUS-NGEE-USA.usflib","seconds":3}}}
+```
+
+```powershell
+cd C:\AI_Work\Akao_Sequencer\scratch\n64\oracle
+Get-Content probe.jsonl | python mcp/usf_oracle_mcp.py    # one JSON line out per reply
+python mcp/test_mcp_stdio.py                              # its own 4-check self-test
+```
+
+### 7a.4 Ready-to-paste configs
+
+**DSH** (`~/.dsh/profiles/<profile>/cordis.patch.yml`) — this repository's own client:
+
+```yaml
+- insert:
+    - id: mcp-usf-oracle
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: usf-oracle
+        transport: stdio
+        command: python
+        args: ['C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py']
+        cwd: 'C:/AI_Work/Akao_Sequencer/scratch/n64/oracle'
+        toolCallTimeoutMs: 300000
+```
+
+**Claude Code** — project-scoped `.mcp.json` in the repository root, or the CLI:
+
+```json
+{"mcpServers": {"usf-oracle": {"command": "python",
+  "args": ["C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py"]}}}
+```
+
+```bash
+claude mcp add usf-oracle -- python "C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py"
+```
+
+**Claude Desktop** (`claude_desktop_config.json`, `mcpServers` object) — same `command`/`args` pair as above.
+
+**Cursor** (`.cursor/mcp.json`) and **Windsurf** — the same `mcpServers` object with `command`/`args`.
+
+**VS Code / Copilot** (`.vscode/mcp.json`) — note the key is `servers`, and the entry states its transport:
+
+```json
+{"servers": {"usf-oracle": {"type": "stdio", "command": "python",
+  "args": ["C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py"]}}}
+```
+
+**Codex CLI** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.usf-oracle]
+command = "python"
+args = ["C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py"]
+```
+
+**Gemini CLI** (`~/.gemini/settings.json`):
+
+```json
+{"mcpServers": {"usf-oracle": {"command": "python",
+  "args": ["C:/AI_Work/Akao_Sequencer/scratch/n64/oracle/mcp/usf_oracle_mcp.py"]}}}
+```
+
+**Continue** (`config.json`, a list under `mcpServers`) and **Cline** (`cline_mcp_settings.json`) — the same
+`command`/`args` pair, as a named entry.
+
+macOS or Linux: substitute `/Volumes/Akao_Sequencer/...` (or wherever the checkout lives) and `python3`. Keep the
+JSON escaping in mind: a Windows path needs **forward slashes or doubled backslashes** inside JSON.
+
+### 7a.5 Gotchas that cost a debugging session
+
+* **`python` must exist on the client's PATH.** A GUI client launched from Finder/Explorer often has a shorter
+  PATH than a shell; give its config the absolute interpreter path if the server "cannot start".
+* **stdout is the protocol.** Anything the harness prints goes to the same pipe: `oracle.exe`'s chatter is
+  captured by the CLI and returned inside the tool's `log` field, so it never corrupts the stream — but a
+  `print()` added to `usf_oracle_mcp.py` would.
+* **The harness is a separate artifact.** `usf.run` returns `ok:false` with a sentence naming
+  `build/oracle.exe` when the §4 build has not been done on that machine. It does not need rebuilding per session.
+* **Conker rips render silent** (their save states stop the compact-sequence player — docs/220 §6b). The server
+  reports that by name instead of returning zeros silently.
+* **Renders are fast** (six seconds of GoldenEye audio in ~0.15 s), so a 5–10 s default `seconds` is cheap; a
+  `toolCallTimeoutMs` of five minutes is generous, not necessary.
+* **The six state/RDRAM tools are absent** (`usf.state`, `usf.channels`, `usf.players`, `usf.notes`,
+  `usf.commands`, `usf.mem`): they need the instrumented lazyusf fork, which is not on disk (§10a). A client that
+  lists the tools will see three.
+
+### 7a.6 Adding a tool
+
+Three edits in `mcp/usf_oracle_mcp.py` — no build, no protocol code: an entry in `tool_defs()` (name, description,
+`inputSchema`), a branch in `call_tool()` returning a JSON-serializable dict, and — if it is a new capability —
+the measurement behind it in `usf_oracle.py` so the CLI and the window can use it too. The framing, error
+wrapping and `content` shape are handled once, by `main()`.
+
+---
+
 ## 8. Validated runs [M]
 
 All commands below were run from `scratch/n64/oracle` against the user's read-only fixtures
