@@ -2898,3 +2898,8 @@ song.value.reverb.conkerTrackSurround = , surround
 song.value.reverb.goldeneyeName = GoldenEye 007 AL aux bus (the game's own)
 song.value.reverb.goldeneyeCitation = GoldenEye's driver: audi.c's AL_FX_CUSTOM block - six sections on a 6,400-sample line at 22,050 Hz
 song.value.reverb.goldeneyeMode = dry/wet is an equal-power crossfade: CC91 is the engine's wet fraction ({sendSites} site(s)); no per-voice filter (no CC33/CC34/CC35 in 738 tracks); volume {volumeSites} site(s), pan {panSites} site(s)
+song.value.reverb.banjoName = Banjo-Kazooie AL aux bus (the game's own)
+song.value.reverb.banjoCitation = Banjo-Kazooie's driver: code_1D00.c's sEffectsChain AL_FX_CUSTOM chain - six sections on a 6,400-sample line at 22 kHz
+song.value.reverb.banjoDelay = bus 0: {bus0} samples, {sections0} section(s)
+song.value.reverb.banjoBuffer = {ms0} ms at 22,000 Hz (ring = the delay line)
+song.value.reverb.banjoMode = dry/wet is an equal-power crossfade: CC91 is the engine's wet fraction ({sendSites} site(s)); no per-voice filter; volume {volumeSites} site(s), pan {panSites} site(s)

@@ -391,6 +391,67 @@ int main() {
     }
   }
 
+  // ---- 3d. BANJO-KAZOOIE OPENS THROUGH THE SAME SHIPPING ROUTE -------------------------------------
+  // The fifth N64 audio family (2026-11-28, docs/223): an asset table whose 173 music entries inflate from
+  // `1172` chunks to compact sequences, over two `B1` bank files. The open must recognise it structurally,
+  // list its 173 songs, pick a member that carries notes (track 0 is "Blank", track 1 "Scrap"), and import
+  // that member with its bank and its song loop through the registered `n64` driver.
+  {
+    std::error_code ec;
+    std::filesystem::path banjoRom;
+    const std::filesystem::path folder = root / "banjon64";
+    if (std::filesystem::is_directory(folder, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string extension = entry.path().extension().string();
+        if (extension == ".z64" || extension == ".n64") {
+          banjoRom = entry.path();
+          break;
+        }
+      }
+    }
+    if (!banjoRom.empty()) {
+      auto loaded = akseq::ui::loadN64SetFromPath(banjoRom);
+      check(loaded.ok() && loaded.value.abiName == "banjo-kazooie" && loaded.value.songs.size() == 173,
+            "the Banjo-Kazooie ROM opens through the shipping route (abi " +
+                std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        const int member = akseq::ui::firstN64MemberWithNotes(loaded.value.set, loaded.value.set.abiHint);
+        check(member >= 0, "the first open lands on a track that decodes to notes (track " +
+                               std::to_string(member) + ")");
+        if (member >= 0) {
+          auto imported = akseq::ui::importN64SetSong(loaded.value.set, member, banjoRom.string());
+          check(imported.ok(), "track " + std::to_string(member) +
+                                   " imports through the registered n64 driver" +
+                                   (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+          if (imported.ok()) {
+            check(!imported.value.bank.articulations.empty(),
+                  "the imported song carries its transcoded bank (" +
+                      std::to_string(imported.value.bank.articulations.size()) + " row(s))");
+            long long notes = 0;
+            for (const auto& track : imported.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+              }
+            }
+            check(notes > 0, "the imported song carries notes (" + std::to_string(notes) + ")");
+          }
+        }
+        // THE SOUND EFFECTS ARE PART OF THE OPEN: the set carries the ROM's second bank, so the effects
+        // catalogue lists the game's 402 before any extra work.
+        akseq::codec::n64::N64SfxOptions sfxOptions;
+        auto effects = akseq::codec::n64::enumerateN64SoundEffects(loaded.value.set, sfxOptions);
+        check(effects.ok() && effects.value.rows.size() == 402,
+              "the opened set enumerates the game's 402 sound effects" +
+                  (effects.ok() ? std::string() : " (" + effects.error.detail + ")"));
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: Banjo-Kazooie section (no ROM under banjon64)\n");
+    }
+  }
+
   std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
   return gFailures == 0 ? 0 : 1;
 }

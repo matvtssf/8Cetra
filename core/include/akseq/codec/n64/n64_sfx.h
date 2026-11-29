@@ -167,6 +167,10 @@ struct N64SfxOptions {
   // with `ConkerBankPointers::PlainOffsets`, because it is the SDK's bank file untouched. Out of range is a
   // named refusal rather than an empty catalogue.
   int goldenEyeSfxBankIndex = 1;
+
+  // Banjo-Kazooie: the same shape (`banjo.h`) - the set's pair 1 is `sfxInstruments_init`'s one-instrument
+  // sound list, read with `ConkerBankPointers::PlainOffsets`.
+  int banjoSfxBankIndex = 1;
 };
 
 // Enumerate the set's sound effects. Total, pure, deterministic. Refusals by name:

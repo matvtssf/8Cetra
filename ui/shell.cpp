@@ -6454,6 +6454,33 @@ void MainWindow::refreshSongPanel() {
           {{"sendSites", std::to_string(fx.reverbSites)},
            {"volumeSites", std::to_string(fx.volumeSites)},
            {"panSites", std::to_string(fx.panSites)}}));
+    } else if (n64AbiName_ == "banjo-kazooie" && conkerFx_ != nullptr) {
+      // BANJO-KAZOOIE (2026-11-28): the same AL aux-bus machinery with the game's own six-section chain
+      // (`banjoFxParameters`) and NO per-voice filter. The card names the chain and the equal-power
+      // crossfade, at the game's own 22 kHz rate.
+      const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
+      facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.banjoName"));
+      facts.n64ReverbCitation = QString::fromStdString(akseq::loc::tr("song.value.reverb.banjoCitation"));
+      if (conkerFxParams_.has_value()) {
+        const auto& buses = *conkerFxParams_;
+        facts.n64ReverbDelayText = QString::fromStdString(akseq::loc::tr(
+            "song.value.reverb.banjoDelay",
+            {{"bus0", std::to_string(buses.bus[0].lengthSamples)},
+             {"sections0", std::to_string(buses.bus[0].sectionCount)}}));
+        const double bus0Ms = 1000.0 * static_cast<double>(buses.bus[0].lengthSamples) / 22000.0;
+        char ms0[16];
+        std::snprintf(ms0, sizeof(ms0), "%.1f", bus0Ms);
+        facts.n64ReverbBufferText = QString::fromStdString(
+            akseq::loc::tr("song.value.reverb.banjoBuffer", {{"ms0", ms0}}));
+      } else {
+        facts.n64ReverbDelayText = QStringLiteral("-");
+        facts.n64ReverbBufferText = QStringLiteral("-");
+      }
+      facts.n64ReverbModeText = QString::fromStdString(akseq::loc::tr(
+          "song.value.reverb.banjoMode",
+          {{"sendSites", std::to_string(fx.reverbSites)},
+           {"volumeSites", std::to_string(fx.volumeSites)},
+           {"panSites", std::to_string(fx.panSites)}}));
     } else if (n64AbiName_ == "conker" && conkerFx_ != nullptr) {
       const akseq::codec::n64::ConkerFxUsage& fx = *conkerFx_;
       facts.n64ReverbText = QString::fromStdString(akseq::loc::tr("song.value.reverb.conkerName"));
@@ -7492,11 +7519,16 @@ std::vector<akseq::play::N64RendererConfig::FilterMove> MainWindow::conkerFilter
 //
 // GOLDENEYE 007 (2026-11-28) needs NO lookup: its block is a documented constant (`goldenEyeFxParameters`), because
 // the cartridge stores it inside one compressed `.data` chunk rather than as bytes (`goldeneye.h` says why
-// scanning for it at open time is not an option). The same `ConkerFxParameters` shape feeds the same aux-bus
-// engine, so everything downstream is one path.
+// scanning for it at open time is not an option). BANJO-KAZOOIE is the same story (`banjoFxParameters`: the
+// chain is initialized data, `code_1D00.c`'s `sEffectsChain`). The same `ConkerFxParameters` shape feeds the same
+// aux-bus engine, so everything downstream is one path.
 std::shared_ptr<const akseq::codec::n64::ConkerFxParameters> MainWindow::conkerAuxBusParameters() {
   if (n64AbiName_ == "goldeneye") {
     conkerFxParams_ = akseq::codec::n64::goldenEyeFxParameters();
+    return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
+  }
+  if (n64AbiName_ == "banjo-kazooie") {
+    conkerFxParams_ = akseq::codec::n64::banjoFxParameters();
     return std::make_shared<const akseq::codec::n64::ConkerFxParameters>(*conkerFxParams_);
   }
   if (!conkerFxParams_.has_value() && !n64SourcePath_.empty()) {
@@ -11212,9 +11244,10 @@ bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
   // decoder first: a blob that does not decode to a sequence is refused, never written). A document with edits
   // is refused BY NAME: writing an MML sequence would produce a file the game cannot play, and a
   // compact-sequence writer is the remaining work (docs/222).
-  if (n64AbiName_ == "conker" || n64AbiName_ == "goldeneye") {
-    const std::string game =
-        n64AbiName_ == "goldeneye" ? "GoldenEye 007" : "Conker's Bad Fur Day";
+  if (n64AbiName_ == "conker" || n64AbiName_ == "goldeneye" || n64AbiName_ == "banjo-kazooie") {
+    const std::string game = n64AbiName_ == "goldeneye"   ? "GoldenEye 007"
+                             : n64AbiName_ == "banjo-kazooie" ? "Banjo-Kazooie"
+                                                              : "Conker's Bad Fur Day";
     if (!n64NativeSequenceBytes_.empty() && !undo_.canUndo()) {
       const auto decoded = akseq::codec::n64::decodeConkerSequence(n64NativeSequenceBytes_);
       if (!decoded.ok()) {

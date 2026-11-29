@@ -365,6 +365,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/conker_write.cpp
   src/codec/n64/conker_import.cpp
   src/codec/n64/goldeneye_format.cpp
+  src/codec/n64/banjo_format.cpp
   # GAMECUBE / WII JSYSTEM "JAudio" (2026-11-14). The measured formats and driver plan are docs/194/195; the
   # codec is a pure function of bytes: the container chain (GameCube FST, Yaz0, JKRArchive, TGC embedded disc
   # images), the BMS sequence bytecode, the BAA audio archive (sound table, WSYS wave systems, IBNK v1/v2 banks)

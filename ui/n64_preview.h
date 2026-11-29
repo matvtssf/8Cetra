@@ -37,6 +37,7 @@
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/conker.h"
+#include "akseq/codec/n64/banjo.h"  // buildBanjoSet: the ROM's asset table + both bank files
 #include "akseq/codec/n64/goldeneye.h"  // buildGoldenEyeSet: the ROM's music table + both bank files
 #include "akseq/codec/n64/n64_usf.h"
 #include "akseq/driver/driver.h"
@@ -104,6 +105,7 @@ struct N64LoadedSet {
     case MmlAbiId::Mm: return "mm";
     case MmlAbiId::Conker: return "conker";
   case MmlAbiId::GoldenEye: return "goldeneye";
+  case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -241,8 +243,13 @@ struct N64RomLocation {
   const bool goldenEyeNamed = probe.gameCode == "NGEE" || probe.gameCode == "NGEP" ||
                               probe.title.find("GOLDENEYE") != std::string::npos ||
                               probe.title.find("GOLDEN EYE") != std::string::npos;
+  // BANJO-KAZOOIE (2026-11-28): the fifth family - an asset table whose music entries inflate from `1172`
+  // chunks to compact sequences, over two `B1` bank files (`banjo.h`). NBKE/NBKP are the US/European codes.
+  const bool banjoNamed = probe.gameCode == "NBKE" || probe.gameCode == "NBKP" ||
+                          probe.title.find("BANJO-KAZOOIE") != std::string::npos ||
+                          probe.title.find("BANJO KAZOOIE") != std::string::npos;
   struct SystemAttempt {
-    const char* system;  // "sm64" / "zelda64" / "conker" / "goldeneye"
+    const char* system;  // "sm64" / "zelda64" / "conker" / "goldeneye" / "banjo-kazooie"
     akseq::base::Result<N64SetImage> result;
     std::string detail;
   };
@@ -257,6 +264,8 @@ struct N64RomLocation {
       result = locateOotSet(normalised, {}, &detail);
     } else if (name == "goldeneye") {
       result = buildGoldenEyeSet(normalised, &detail);
+    } else if (name == "banjo-kazooie") {
+      result = buildBanjoSet(normalised, &detail);
     } else {
       result = buildConkerSet(normalised, MmlAbiId::Conker, &detail);
     }
@@ -271,18 +280,21 @@ struct N64RomLocation {
   // The order: the named system first (cheapest, least ambiguous), then the others. The structural locators are
   // disjoint enough that a wrong first guess only costs a scan: SM64 walks a gMusicData ALSeqFile chain, the
   // Zelda64 one walks dmadata -> Yaz0 -> AudioTable, Conker's an asset directory with an `S1` + RZIP `B1`
-  // signature, and GoldenEye's a music table of `1172` chunks whose first entries inflate to compact sequences.
+  // signature, GoldenEye's a music table of `1172` chunks whose first entries inflate to compact sequences, and
+  // Banjo-Kazooie's an asset table of {count, 0xffffffff, metas} whose music assets do the same.
   std::vector<const char*> order;
   if (goldenEyeNamed) {
-    order = {"goldeneye", "conker", "sm64", "zelda64"};
+    order = {"goldeneye", "banjo-kazooie", "conker", "sm64", "zelda64"};
+  } else if (banjoNamed) {
+    order = {"banjo-kazooie", "goldeneye", "conker", "sm64", "zelda64"};
   } else if (conkerNamed) {
-    order = {"conker", "goldeneye", "sm64", "zelda64"};
+    order = {"conker", "goldeneye", "banjo-kazooie", "sm64", "zelda64"};
   } else if (sm64Named) {
-    order = {"sm64", "zelda64", "conker", "goldeneye"};
+    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie"};
   } else if (zeldaNamed) {
-    order = {"zelda64", "sm64", "conker", "goldeneye"};
+    order = {"zelda64", "sm64", "conker", "goldeneye", "banjo-kazooie"};
   } else {
-    order = {"sm64", "zelda64", "conker", "goldeneye"};
+    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie"};
   }
   bool recognised = false;
   for (const char* system : order) {
@@ -874,8 +886,10 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
   const int count = static_cast<int>(set.blobCount(akseq::codec::n64::N64BlobKind::Sequence));
   // THE COMPACT-SEQUENCE FAMILIES have no MML opcode table: their sequences are decoded by Conker's own decoder,
   // which reports the note count itself. GoldenEye 007's table starts with "No Music" (a lone control track, no
-  // notes) and ends with the Nulls, so the probe is what keeps the first open on a real song.
-  if (abi == akseq::codec::n64::MmlAbiId::Conker || abi == akseq::codec::n64::MmlAbiId::GoldenEye) {
+  // notes) and ends with the Nulls, so the probe is what keeps the first open on a real song. Banjo-Kazooie's
+  // track ids start on "Blank"/"Scrap" the same way.
+  if (abi == akseq::codec::n64::MmlAbiId::Conker || abi == akseq::codec::n64::MmlAbiId::GoldenEye ||
+      abi == akseq::codec::n64::MmlAbiId::BanjoKazooie) {
     for (int i = 0; i < count && i < maxProbes; ++i) {
       const std::span<const std::uint8_t> bytes =
           set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);

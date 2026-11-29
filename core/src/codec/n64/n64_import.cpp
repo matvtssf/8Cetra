@@ -24,6 +24,7 @@
 // This module is a pure function of its value: no file I/O, no UI, no globals (docs/83 §2).
 
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/banjo.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/goldeneye.h"
 
@@ -323,6 +324,7 @@ const char* abiIdName(MmlAbiId id) noexcept {
     case MmlAbiId::Mm: return "mm";
     case MmlAbiId::Conker: return "conker";
     case MmlAbiId::GoldenEye: return "goldeneye";
+    case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -2764,19 +2766,24 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   // its bank file read as the plain-offset `ALBankFile` it is, and its track-local pattern loops expanded to
   // the timeline the engine plays (`expandConkerLoops`). Conker's own route is unchanged: Rare's pointer
   // encoding and the linear stream.
+  //
+  // BANJO-KAZOOIE IS THE SAME FAMILY (`banjo.h`): its MidiBins decode with the same ALCSeq reader, its bank
+  // is the plain-offset `B1` file, and its six slot players share one 24-voice synth - so it reads through the
+  // GoldenEye route with its own names, its own asset-table container and its own defaults.
   const bool goldenEye = abiChoice.value.abi == MmlAbiId::GoldenEye;
-  if (abiChoice.value.abi == MmlAbiId::Conker || goldenEye) {
+  const bool banjoKazooie = abiChoice.value.abi == MmlAbiId::BanjoKazooie;
+  if (abiChoice.value.abi == MmlAbiId::Conker || goldenEye || banjoKazooie) {
     ConkerImportOptions conkerOptions;
     conkerOptions.sequenceIndex = options.sequenceIndex;
     conkerOptions.songLabel = sequenceName;
     conkerOptions.bakeVelocity = options.bakeVelocity;
     conkerOptions.targetReverbType = options.targetReverbType;
     conkerOptions.bank = options.bank;
-    if (goldenEye) {
-      conkerOptions.family = &kGoldenEyeFamily;
+    if (goldenEye || banjoKazooie) {
+      conkerOptions.family = banjoKazooie ? &kBanjoKazooieFamily : &kGoldenEyeFamily;
       conkerOptions.bankPointers = ConkerBankPointers::PlainOffsets;
       conkerOptions.expandLoops = true;
-      conkerOptions.bank.bankModelName = "goldeneye";
+      conkerOptions.bank.bankModelName = banjoKazooie ? "banjo-kazooie" : "goldeneye";
     }
     auto conker = importConkerSequenceSet(set, conkerOptions);
     if (!conker.ok()) {

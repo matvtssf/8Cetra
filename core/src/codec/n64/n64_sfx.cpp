@@ -688,6 +688,17 @@ Result<N64SfxCatalogue> enumerateGoldenEye(const N64SetImage& set, const N64SfxO
                                               /*engineSfxParameters=*/true});
 }
 
+// BANJO-KAZOOIE (`banjo.h`): the ROM's second bank is `sfxInstruments_init`'s one-instrument list, shipped
+// as the SDK's plain-offset `B1` file. The game's effect engine selects a sound by INDEX and plays it through
+// the SEQUENCE player's own law (`sfxInstruments_func_8033531C` -> the bank sound lookup), so the rows keep
+// the musical key/velocity reading - `engineSfxParameters` stays false, unlike GoldenEye's `snd.c` machine.
+Result<N64SfxCatalogue> enumerateBanjo(const N64SetImage& set, const N64SfxOptions& options) {
+  return enumerateBankSoundList(set, options.banjoSfxBankIndex, ConkerBankPointers::PlainOffsets,
+                                BankSfxSource{"Banjo-Kazooie", "BANJO_SFX_",
+                                              "the sound-effect engine's own sfx bank",
+                                              /*engineSfxParameters=*/false});
+}
+
 }  // namespace
 
 const char* n64SfxKindName(N64SfxKind kind) noexcept {
@@ -731,6 +742,10 @@ Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N
       // SDK's plain-offset `B1` file. The set carries it as blob pair 1, so the rows are the same shape Conker's
       // effects are - one record per sound - and the decode plays each through the same one-note import.
       return enumerateGoldenEye(set, options);
+    case MmlAbiId::BanjoKazooie:
+      // THE EFFECTS ARE THE ROM'S SECOND BANK (`banjo.h`): `sfxInstruments_init`'s one-instrument list, shipped
+      // as the SDK's plain-offset `B1` file as blob pair 1. The rows are the same shape Conker's effects are.
+      return enumerateBanjo(set, options);
     case MmlAbiId::Unknown:
       break;
   }
@@ -2003,24 +2018,28 @@ struct ZeldaEngineBankPrep {
 // length, which is what makes the effect audible for its whole sample instead of a fixed fraction of a second.
 Result<N64Import> decodeBankSfxRow(const N64SetImage& set, const N64SfxRow& row,
                                    const N64SfxDecodeOptions& options) {
-  // WHICH BANK PAIR the row came from: `blobIndex` (0 for Conker's single bank, 1 for GoldenEye's effects bank),
-  // and the pointer encoding follows the family - Conker's Rare encoding puts the external data in a Soundfont
-  // blob of its own, while GoldenEye's is the SDK's self-contained plain-offset file.
+  // WHICH BANK PAIR the row came from: `blobIndex` (0 for Conker's single bank, 1 for GoldenEye's and
+  // Banjo-Kazooie's effects bank), and the pointer encoding follows the family - Conker's Rare encoding puts
+  // the external data in a Soundfont blob of its own, while GoldenEye's and Banjo-Kazooie's are the SDK's
+  // self-contained plain-offset files.
   const bool goldenEye = set.abiHint == MmlAbiId::GoldenEye;
+  const bool banjoKazooie = set.abiHint == MmlAbiId::BanjoKazooie;
   const int bankIndex = row.blobIndex >= 0 ? row.blobIndex : 0;
   const auto control = set.blob(N64BlobKind::ConkerControl, bankIndex);
   const auto external =
-      goldenEye ? control : set.blob(N64BlobKind::Soundfont, 0);
+      (goldenEye || banjoKazooie) ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, bankIndex);
-  const char* game = goldenEye ? "GoldenEye 007" : "Conker";
+  const char* game = goldenEye ? "GoldenEye 007" : banjoKazooie ? "Banjo-Kazooie" : "Conker";
   if (control.empty() || external.empty() || samples.empty()) {
     return failure<N64Import>(Code::UnsupportedValue,
                               std::string(game) + ": the set image does not carry the row's bank pair (a "
-                              "ConkerControl blob" + std::string(goldenEye ? "" : ", a Soundfont blob") +
-                              " and a SampleBank blob)");
+                              "ConkerControl blob" +
+                                  std::string((goldenEye || banjoKazooie) ? "" : ", a Soundfont blob") +
+                                  " and a SampleBank blob)");
   }
   auto bank = parseConkerBank(control, external, samples,
-                              goldenEye ? ConkerBankPointers::PlainOffsets : ConkerBankPointers::RareEncoded);
+                              (goldenEye || banjoKazooie) ? ConkerBankPointers::PlainOffsets
+                                                          : ConkerBankPointers::RareEncoded);
   if (!bank.ok()) {
     return failure<N64Import>(bank.error.code, std::string(game) + " sound effect: " + bank.error.detail);
   }
@@ -2103,8 +2122,9 @@ Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& 
   if (set.bytes.empty() || set.blobs.empty()) {
     return failure<N64Import>(Code::TooSmall, "the set image has no bytes/blobs to decode a sound effect from");
   }
-  if (set.abiHint == MmlAbiId::Conker || set.abiHint == MmlAbiId::GoldenEye) {
-    // NEITHER IS AN MML MACHINE: their rows are bank SOUNDS and their document is a compact sequence.
+  if (set.abiHint == MmlAbiId::Conker || set.abiHint == MmlAbiId::GoldenEye ||
+      set.abiHint == MmlAbiId::BanjoKazooie) {
+    // NONE IS AN MML MACHINE: their rows are bank SOUNDS and their document is a compact sequence.
     if (row.kind != N64SfxKind::BankSfxRecord) {
       return failure<N64Import>(Code::UnsupportedValue,
                                 "the row '" + row.id + "' is not a sound-bank record (" +
