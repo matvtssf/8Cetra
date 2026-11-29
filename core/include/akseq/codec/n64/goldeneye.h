@@ -91,8 +91,9 @@ using Result = base::Result<T>;
 // hardware; 24 is the decomp's own ceiling.
 inline constexpr ConkerFamilyProfile kGoldenEyeFamily{
     "GoldenEye 007", "GoldenEye 007 (N64 compact MIDI)", "GoldenEye", "GoldenEye 007 compact sequence", 24, 0,
-    0.12};  // the measured mix headroom: 0.5 default master x 0.12 = 0.06, 0% of samples clipped, RMS 0.138
-           // against the USF oracle's 0.137 (see ConkerFamilyProfile::mixHeadroom)
+    0.7};   // the measured mix headroom: 0.5 default master x 0.7 = 0.35, 0% of samples clipped, RMS 0.115
+          // against the USF oracle's 0.137 (re-measured after the FIFO note-off fix restored the note tails; the
+          // first calibration, 0.12, was taken against a render that still clipped and was 6 dB too quiet)
 
 // =================================================================================================
 // The `1172` container

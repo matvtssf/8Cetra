@@ -937,7 +937,7 @@ void runRealRomSection(const std::filesystem::path& romPath) {
     auto imported = n64::importConkerSequenceSet(*set, mixOptions);
     check(imported.ok(), "3: Intro Eye imports for the headroom check");
     if (imported.ok()) {
-      check(std::abs(imported->nativeBank.mixHeadroom - 0.12) < 1e-6,
+      check(std::abs(imported->nativeBank.mixHeadroom - 0.7) < 1e-6,
             "3: the native material carries the family's measured mix headroom (got " +
                 std::to_string(imported->nativeBank.mixHeadroom) + ")");
       akseq::play::SessionPlanRequest request;
@@ -980,7 +980,8 @@ void runRealRomSection(const std::filesystem::path& romPath) {
                       100.0 * static_cast<double>(clipped) / static_cast<double>(std::max<long long>(1, total)));
           check(clipped == 0, "3: the default master does not clip the mix (" + std::to_string(clipped) +
                                   " sample(s) at full scale)");
-          check(rms > 0.01, "3: the mix is audible at the default master (rms " + std::to_string(rms) + ")");
+          check(rms > 0.06, "3: the mix sits at the game's level at the default master (rms " +
+                                 std::to_string(rms) + ", the oracle's is 0.137)");
         }
       }
     }

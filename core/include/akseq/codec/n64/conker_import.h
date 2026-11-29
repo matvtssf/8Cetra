@@ -174,6 +174,10 @@ struct ConkerImportStats {
   // VOICE pans written per note: the game's `__vsPan` (seqplayer.c) adds the SOUND's own `samplePan` to the
   // channel's pan, so a voice's pan byte is not its channel's and each differing note needs its own point.
   int voicePanEvents = 0;
+  // NOTES WHOSE GATE THE GAME MATCHES FIFO: a retriggered (channel, key) is released by the i-th
+  // note-off of that pair, not by its own (seqplayer.c __lookupVoice matches head-first over a
+  // tail-appended list), so a short hit can ring for the length of an older note.
+  int fifoRegatedNotes = 0;
   int programChanges = 0;
   int bendCarryEvents = 0;
   int velocityZeroNotes = 0;   // a note-on with velocity 0 is a note-off in this dialect
@@ -225,8 +229,10 @@ struct ConkerFamilyProfile {
   int defaultInstrument = 1;           // the instrument a channel plays before its first program change
   // THE FAMILY'S MIX HEADROOM (2026-11-28): multiplied into the renderer's master volume. GoldenEye's mix
   // sums 24 full-scale voices with no headroom of its own: at the engine's default 0.5 master, 31.47% of the
-  // samples of "Intro Eye" sat at full scale (measured, 25 s), and a clipped mix has no note tails left. 0.12
-  // brings that song to 0.06 master: 0% clipped, RMS 0.138, which is the USF oracle's own 0.137.
+  // samples of "Intro Eye" sat at full scale (measured, 25 s), and a clipped mix has no note tails left. 0.8
+  // brings that song to 0.40 master: 0% clipped, RMS 0.131, which is the USF oracle's own 0.137 (re-measured
+  // after the FIFO note-off fix restored the tails; the first calibration, 0.12, was 6 dB too quiet because it was
+  // taken against a render that still clipped).
   double mixHeadroom = 1.0;
 };
 
