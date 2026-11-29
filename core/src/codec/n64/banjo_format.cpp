@@ -596,7 +596,7 @@ Result<BanjoBanks> locateBanjoBanks(std::span<const std::uint8_t> rom) {
     const std::uint64_t tableRoom = std::min<std::uint64_t>(kMaxSampleBytes, rom.size() - tableStart);
     const auto control = rom.subspan(static_cast<std::size_t>(at), extent);
     const auto samples = rom.subspan(tableStart, static_cast<std::size_t>(tableRoom));
-    auto parsed = parseConkerBank(control, control, samples, ConkerBankPointers::PlainOffsets);
+    auto parsed = parseConkerBank(control, control, samples, ConkerBankPointers::PlainOffsetsAtBase);
     if (!parsed.ok() || parsed->parseErrors != 0 || parsed->sounds.empty()) continue;
     std::uint64_t furthest = 0;
     for (const ConkerWaveTable& wave : parsed->waves) {
