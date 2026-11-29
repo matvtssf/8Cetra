@@ -14,10 +14,7 @@ How to edit:
   other language is then used for both.
 * Keep one `en:`/`ja:` line per entry. Long sentences wrap fine in the app.
 
-Updated 2026-11-28 (0.8.14): the Nintendo 64 group gains Conker's Bad Fur Day and GoldenEye 007 — both
-of Rare's SDK-player cartridges, now imported from their own ROMs and played through the N64 RSP audio engine. The
-GoldenEye entry is the state after the first listening round with the USF oracle: per-voice panning, the game's own
-aux-bus room, an equal-power send and a measured mix headroom are in, and the open items are named.
+Updated 2026-11-28 (0.8.15): the Nintendo 64 group gains Banjo-Kazooie and Donkey Kong 64 alongside GoldenEye 007 and Conker's Bad Fur Day, with FIFO note-off and headroom fixes for GoldenEye and structural fallback removing fixed-count SM64/USF title gates for custom N64 ROMs.
 
 ## Nintendo GameCube / Wii
 
@@ -126,8 +123,16 @@ en: supported. The cartridge opens directly: 149 sequences and 2,786 bank sounds
 ja: 対応済み。カートリッジを直接開けます。149 シーケンスとバンク音 2,786 件を取り込み（全 149 曲デコード、解析エラー 0）、コンパクトシーケンスのループをモデルに展開し、ゲーム自身の 2 つの補助バス FX ブロックを構造的に特定して N64 RSP エンジンで再生します（共鳴フィルターは全タブ、全経路で同一のエフェクト）。残項目: UI のエフェクトページ、MP3 ストリーム 453 件、効果音カタログの残る境界。
 
 ### GoldenEye 007 — ゴールデンアイ 007
-en: supported. The ROM imports 63 songs and 261 sound-effect rows through the game's two `B1` banks and its compact-sequence player (division 384), with the track loops and tie ladders expanded into the model and every event's tick law checked against the decompilation. Playback runs on the N64 RSP engine at the synth's real 24-voice ceiling, through the game's own `AL_FX_CUSTOM` room, the equal-power CC91 send, the per-voice pan law (channel pan plus each sound's own `samplePan`), and a measured per-family mix headroom so the mix no longer clips. Open: the aux bus's return level (measured ~28 dB under the dry), notes on one-shot samples ending at the sample, and a full listening audit against the oracle.
-ja: 対応済み。ROM から 63 曲と効果音 261 行を、ゲーム自身の 2 つの `B1` バンクとコンパクトシーケンスプレイヤー（division 384）経由で取り込みます。トラックループとタイ・ラダーをモデルに展開し、各イベントの tick 法則は逆コンパイル資料と照合済み。再生は N64 RSP エンジンで、シンセ本来の 24 ボイス上限、ゲーム自身の `AL_FX_CUSTOM` ルーム、等パワーの CC91 センド、ボイスごとのパン法則（チャンネルパン + 各サウンドの `samplePan`）、実測したファミリー別ミックスヘッドルーム（クリップ解消）を使用します。残項目: 補助バスのリターン音量（実測でドライより約 28 dB 小さい）、ワンショットサンプルの終端で切れるノート、オラクルとの全曲聴き比べ。
+en: supported. The ROM imports 63 songs and 261 sound-effect rows through the game's two `B1` banks and its compact-sequence player (division 384), with FIFO compact-sequence note-off matching, tick-0 pre-loopstart tempo retention, and tie ladders expanded into the model and every event's tick law checked against the decompilation. Playback runs on the N64 RSP engine at the synth's real 24-voice ceiling, through the game's own `AL_FX_CUSTOM` room, the equal-power CC91 send, the per-voice pan law (channel pan plus each sound's own `samplePan`), and re-calibrated mix headroom (0.7). Open: the aux bus's return level (measured ~28 dB under the dry), notes on one-shot samples ending at the sample, and a full listening audit against the oracle.
+ja: 対応済み。ROM から 63 曲と効果音 261 行を、ゲーム自身の 2 つの `B1` バンクとコンパクトシーケンスプレイヤー（division 384）経由で取り込みます。FIFO ノートオフ整合・tick-0 ループ前テンポ保持・タイ展開と逆コンパイル照合済み。再生は N64 RSP エンジンで、シンセ本来の 24 ボイス上限、ゲーム自身の `AL_FX_CUSTOM` ルーム、等パワーの CC91 センド、ボイスごとのパン法則、再調整済みヘッドルーム（0.7）を使用します。残項目: 補助バスのリターン音量（実測でドライより約 28 dB 小さい）、ワンショットサンプルの終端で切れるノート、オラクルとの全曲聴き比べ。
+
+### Banjo-Kazooie — バンジョーとカズーイの大冒険
+en: supported. The ROM's asset table (5,575 entries) opens structurally, inflating 173 compact sequences (`1172` chunks, division 384) and both `B1` banks (music: 86 instruments / 244 sounds; SFX: 1 instrument / 402 sounds) using `+0` ADPCM frame alignment (`PlainOffsetsAtBase`), `sEffectsChain` (six sections on a 6,400-sample line at 22 kHz), and the sound player's `-6000` cent SFX rate law (`2*keyBase - 60`). Oracle A/B reaches 0.973 envelope correlation on Bubblegloop Swamp. Open: Banjo-Tooie, per-song level calibration across the corpus, and full listening audit.
+ja: 対応済み。ROM のアセットテーブル（5,575 件）を構造検出し、173 曲のコンパクトシーケンス（`1172` 圧縮、division 384）と 2 つの `B1` バンク（曲: 86 楽器 / 244 音、効果音: 1 楽器 / 402 音）を `+0` ADPCM フレーム整列（`PlainOffsetsAtBase`）、`sEffectsChain`（22 kHz / 6,400 サンプル線の 6 セクション）、効果音レート法則（`2*keyBase - 60`）で取り込み・再生します。残項目: バンジョーとカズーイの大冒険2（Banjo-Tooie）、全曲レベルの個別校正、全曲聴き比べ監査。
+
+### Donkey Kong 64 — ドンキーコング64
+en: supported. Opens via Master Pointer Table -> Table 0 (174 non-empty GZIP compact sequences, division 384, 165,562 notes decoded) and BlastCorps-LZB-compressed `B1` banks (music: 95 instruments / 303 sounds / 285 waves; SFX: 1 instrument / 1,126 sounds / 889 waves) with `+0` ADPCM framing, bit-exact `ALADPCMloop.state` seeding (`PlainOffsetsDirect`), over-64 bank allocation (`128..255` overflow), and `D_global_asm_807452D0` (eight sections on an 8,816-sample line at 22,050 Hz). Oracle A/B verified (DK Rap 0.916 chroma / 0.832 env correlation, Jungle Japes Starting Area 0.924 chroma, 0 clipped). Open: interactive runtime per-channel mute layers (`alCSPSetChlVol`) and full 174-song listening audit.
+ja: 対応済み。Master Pointer Table -> Table 0 から全 174 曲の GZIP コンパクトシーケンス（division 384、165,562 ノート）と BlastCorps LZB 圧縮された `B1` バンク（曲: 95 楽器 / 303 音 / 285 波形、効果音: 1 楽器 / 1,126 音 / 889 波形）を構造検出し、`+0` ADPCM フレーム・完全一致の `ALADPCMloop.state` 初期値（`PlainOffsetsDirect`）・64 超えプログラム割り当て（`128..255`）・`D_global_asm_807452D0`（22,050 Hz / 8,816 サンプル線の 8 セクション）で再生します。残項目: ゲーム実行時の動的チャンネルミュート層（`alCSPSetChlVol`）、全 174 曲の聴き比べ監査。
 
 ## NES 2A03
 
