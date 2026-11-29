@@ -409,6 +409,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
   const int maxTracks = std::max(1, options.maxTracks);
   int clippedForTrackCap = 0;
   int voicesCreated = 0;
+  std::vector<Event> orphanTempoEvents;
 
   for (const ConkerTrack& source : sequence.tracks) {
     if (source.events.empty()) continue;
@@ -686,7 +687,12 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           break;
       }
     }
-    if (notes.empty() && options.mergeEmptyTracks) continue;
+    if (notes.empty()) {
+      for (const PlannedControl& control : controls) {
+        if (control.event.category == Category::Tempo) orphanTempoEvents.push_back(control.event);
+      }
+      if (options.mergeEmptyTracks) continue;
+    }
     // FIFO (channel, key) NOTE-OFF RESOLUTION (`libultra` `csplayer.c` / `seqplayer.c`):
     // `ALCSPlayer` schedules an `AL_CSP_NOTEOFF_EVT` carrying only `(channel, key)` for each note's duration.
     // `__mapVoice` appends new voices to the tail of `vAllocHead` and `__lookupVoice` matches the oldest
@@ -948,6 +954,32 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     model.tracks.push_back(std::move(empty));
     out.stats.note("model: the source carries no note at all; one empty track was emitted so the model is "
                    "well formed");
+  }
+  if (!orphanTempoEvents.empty() && !model.tracks.empty()) {
+    Track& conductor = model.tracks.front();
+    int added = 0;
+    for (const Event& tempoEv : orphanTempoEvents) {
+      bool duplicate = false;
+      for (const Event& existing : conductor.events) {
+        if (existing.category == Category::Tempo && existing.tick == tempoEv.tick &&
+            existing.operand == tempoEv.operand) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        conductor.events.push_back(tempoEv);
+        conductor.endTick = std::max(conductor.endTick, tempoEv.tick);
+        ++out.stats.emittedEvents;
+        ++added;
+      }
+    }
+    if (added > 0) {
+      std::stable_sort(conductor.events.begin(), conductor.events.end(), [](const Event& a, const Event& b) {
+        if (a.tick != b.tick) return a.tick < b.tick;
+        return (a.category == Category::End) < (b.category == Category::End);
+      });
+    }
   }
   model.trackBits = trackBits;
   model.noteCount = static_cast<std::size_t>(out.stats.notes);

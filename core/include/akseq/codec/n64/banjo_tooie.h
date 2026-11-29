@@ -48,7 +48,7 @@ using Result = base::Result<T>;
 
 inline constexpr ConkerFamilyProfile kBanjoTooieFamily{
     "Banjo-Tooie", "Banjo-Tooie (N64 compact MIDI)", "Banjo-Tooie", "Banjo-Tooie compact sequence", 24, 1,
-    0.7};
+    1.0};   // Calibrated against 8 lazyusf2 44.1 kHz oracle WAVs (median our/ref RMS moved from 0.719 at 0.7 to ~1.0 at 1.0, 0% clipped).
 
 inline constexpr std::uint32_t kBanjoTooieMusicBaseAssetId = 0x1DDDu;
 inline constexpr std::uint32_t kBanjoTooieMusicSlotCount = 0xA1u;  // 0x1DDD..0x1E7D (145 active, 16 empty)
@@ -130,3 +130,4 @@ struct BanjoTooieBank {
                                                      std::string* detail = nullptr);
 
 }  // namespace akseq::codec::n64
+

@@ -358,6 +358,7 @@ int main() {
         "Grunty's Lair",
         "Spiral Mountain: Normal",
         "Mayahem Temple: Normal",
+        "Cloud Cuckooland: Normal",
         "Isle o' Hags: Normal",
     };
     for (const std::string& targetTitle : mustImport) {
@@ -384,6 +385,18 @@ int main() {
         const auto imp = n64::importConkerSequenceSet(*set, opt);
         check(imp.ok() && imp->hasBank && imp->stats.notes > 0 && imp->stats.unresolvedNotes == 0,
               "4: '" + targetTitle + "' imports cleanly with bank and 0 unresolved notes");
+        if (imp.ok() && (targetTitle == "An Evil Plan" || targetTitle == "Cloud Cuckooland: Normal")) {
+          bool hasTempoOnTrack0 = false;
+          if (!imp->sequence.tracks.empty()) {
+            for (const auto& ev : imp->sequence.tracks.front().events) {
+              if (ev.category == akseq::codec::akao::Category::Tempo) {
+                hasTempoOnTrack0 = true;
+                break;
+              }
+            }
+          }
+          check(hasTempoOnTrack0, "4: '" + targetTitle + "' preserves note-less conductor track 0 tempo in model");
+        }
       }
     }
 
