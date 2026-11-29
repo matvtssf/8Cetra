@@ -172,6 +172,10 @@ class OracleWindow:
 
         ttk.Label(source, text="Library (.usflib)", font=FONT).grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.lib_var = tk.StringVar(value=library)
+        if rip and not library:
+            # THE LIBRARY BELONGS TO THE RIP (browse_rip does the same): a window opened on a rip alone must
+            # still show the set it was ripped against, or Render goes out with no library at all.
+            self.lib_var.set(self.guess_library(rip))
         ttk.Entry(source, textvariable=self.lib_var, font=MONO).grid(row=1, column=1, sticky="ew", padx=(8, 6),
                                                                     pady=(6, 0))
         ttk.Button(source, text="Browse...", command=self.browse_library).grid(row=1, column=2, pady=(6, 0))
