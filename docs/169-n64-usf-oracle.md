@@ -534,8 +534,14 @@ JSON escaping in mind: a Windows path needs **forward slashes or doubled backsla
   `print()` added to `usf_oracle_mcp.py` would.
 * **The harness is a separate artifact.** `usf.run` returns `ok:false` with a sentence naming
   `build/oracle.exe` when the §4 build has not been done on that machine. It does not need rebuilding per session.
-* **Conker rips render silent** (their save states stop the compact-sequence player — docs/220 §6b). The server
-  reports that by name instead of returning zeros silently.
+* **Conker rips need compare mode, and now get it.** The harness used to run lazyusf's HLE audio path only, because
+  it reads the PSF container itself and never looked at the `_enablecompare` tag; that is why the Conker rips were
+  written off as unplayable. Compare (full RSP-microcode emulation) is now the default and they render — peak
+  22,872 / 9,092 / 16,113 / 2,469 on four rips (docs/220 §6b's correction). `USF_ORACLE_HLE=1` forces the old path.
+  Their save states still hold the player STOPPED, so whether the audio is the song or the game's other sources is
+  an A/B question, not a settled one.
+* **Banjo-Tooie rips still start no audio task**, in either mode and with the retail ROM wrapped as a base section
+  (6 rips sampled, all 6 fail). That is a fixture/state limit, not a harness flag.
 * **Renders are fast** (six seconds of GoldenEye audio in ~0.15 s), so a 5–10 s default `seconds` is cheap; a
   `toolCallTimeoutMs` of five minutes is generous, not necessary.
 * **The six state/RDRAM tools are absent** (`usf.state`, `usf.channels`, `usf.players`, `usf.notes`,
