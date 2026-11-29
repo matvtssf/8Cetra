@@ -151,8 +151,7 @@ struct Dk64Banks {
 // The audio set of a Donkey Kong 64 ROM
 // =================================================================================================
 
-// Note: `abiHint` defaults to GoldenEye temporarily until Phase 2 adds `MmlAbiId::Dk64` to `mml_abi.h`.
 [[nodiscard]] Result<N64SetImage> buildDk64Set(std::span<const std::uint8_t> rom, std::string* detail = nullptr,
-                                               MmlAbiId abiHint = MmlAbiId::GoldenEye);
+                                               MmlAbiId abiHint = MmlAbiId::Dk64);
 
 }  // namespace akseq::codec::n64

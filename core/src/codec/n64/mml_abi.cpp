@@ -529,6 +529,7 @@ const MmlAbi* mmlAbi(MmlAbiId id) noexcept {
     case MmlAbiId::Conker:       // not an MML machine: conker.h/csq own its byte stream
     case MmlAbiId::GoldenEye:    // (goldeneye.h)
     case MmlAbiId::BanjoKazooie: // (banjo.h)
+    case MmlAbiId::Dk64:         // (dk64.h)
     case MmlAbiId::Unknown: break;
   }
   return nullptr;

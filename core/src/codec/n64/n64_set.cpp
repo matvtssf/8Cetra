@@ -108,7 +108,8 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case MmlAbiId::Mm:
     case MmlAbiId::Conker:
     case MmlAbiId::GoldenEye:
-    case MmlAbiId::BanjoKazooie: return true;
+    case MmlAbiId::BanjoKazooie:
+    case MmlAbiId::Dk64: return true;
   }
   return false;
 }
@@ -122,6 +123,7 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case 4: return MmlAbiId::Conker;
     case 5: return MmlAbiId::GoldenEye;
     case 6: return MmlAbiId::BanjoKazooie;
+    case 7: return MmlAbiId::Dk64;
     default: return std::nullopt;
   }
 }
@@ -134,6 +136,7 @@ void writeI16LE(std::vector<std::uint8_t>& bytes, std::size_t offset, std::int16
     case MmlAbiId::Conker: return "conker";
     case MmlAbiId::GoldenEye: return "goldeneye";
     case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
+    case MmlAbiId::Dk64: return "dk64";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";

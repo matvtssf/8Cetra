@@ -38,6 +38,7 @@
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/banjo.h"  // buildBanjoSet: the ROM's asset table + both bank files
+#include "akseq/codec/n64/dk64.h"   // buildDk64Set: the MPT/Table 0 + LZB B1 bank files
 #include "akseq/codec/n64/goldeneye.h"  // buildGoldenEyeSet: the ROM's music table + both bank files
 #include "akseq/codec/n64/n64_usf.h"
 #include "akseq/driver/driver.h"
@@ -106,6 +107,7 @@ struct N64LoadedSet {
     case MmlAbiId::Conker: return "conker";
   case MmlAbiId::GoldenEye: return "goldeneye";
   case MmlAbiId::BanjoKazooie: return "banjo-kazooie";
+  case MmlAbiId::Dk64: return "dk64";
     case MmlAbiId::Unknown: break;
   }
   return "unknown";
@@ -248,8 +250,13 @@ struct N64RomLocation {
   const bool banjoNamed = probe.gameCode == "NBKE" || probe.gameCode == "NBKP" ||
                           probe.title.find("BANJO-KAZOOIE") != std::string::npos ||
                           probe.title.find("BANJO KAZOOIE") != std::string::npos;
+  // DONKEY KONG 64 (2026-11-28): the sixth family - Master Pointer Table -> Table 0 of GZIP compact
+  // sequences over two BlastCorps-LZB `B1` bank files (`dk64.h`). NDOE/NDOP/NDOJ are US/EU/JP codes.
+  const bool dk64Named = probe.gameCode == "NDOE" || probe.gameCode == "NDOP" ||
+                         probe.gameCode == "NDOJ" ||
+                         probe.title.find("DONKEY KONG 64") != std::string::npos;
   struct SystemAttempt {
-    const char* system;  // "sm64" / "zelda64" / "conker" / "goldeneye" / "banjo-kazooie"
+    const char* system;  // "sm64" / "zelda64" / "conker" / "goldeneye" / "banjo-kazooie" / "dk64"
     akseq::base::Result<N64SetImage> result;
     std::string detail;
   };
@@ -266,6 +273,8 @@ struct N64RomLocation {
       result = buildGoldenEyeSet(normalised, &detail);
     } else if (name == "banjo-kazooie") {
       result = buildBanjoSet(normalised, &detail);
+    } else if (name == "dk64") {
+      result = buildDk64Set(normalised, &detail);
     } else {
       result = buildConkerSet(normalised, MmlAbiId::Conker, &detail);
     }
@@ -280,21 +289,24 @@ struct N64RomLocation {
   // The order: the named system first (cheapest, least ambiguous), then the others. The structural locators are
   // disjoint enough that a wrong first guess only costs a scan: SM64 walks a gMusicData ALSeqFile chain, the
   // Zelda64 one walks dmadata -> Yaz0 -> AudioTable, Conker's an asset directory with an `S1` + RZIP `B1`
-  // signature, GoldenEye's a music table of `1172` chunks whose first entries inflate to compact sequences, and
-  // Banjo-Kazooie's an asset table of {count, 0xffffffff, metas} whose music assets do the same.
+  // signature, GoldenEye's a music table of `1172` chunks whose first entries inflate to compact sequences,
+  // Banjo-Kazooie's an asset table of {count, 0xffffffff, metas} whose music assets do the same, and DK64's a
+  // Master Pointer Table -> Table 0 of GZIP compact sequences over LZB `B1` banks.
   std::vector<const char*> order;
-  if (goldenEyeNamed) {
-    order = {"goldeneye", "banjo-kazooie", "conker", "sm64", "zelda64"};
+  if (dk64Named) {
+    order = {"dk64", "banjo-kazooie", "goldeneye", "conker", "sm64", "zelda64"};
+  } else if (goldenEyeNamed) {
+    order = {"goldeneye", "banjo-kazooie", "dk64", "conker", "sm64", "zelda64"};
   } else if (banjoNamed) {
-    order = {"banjo-kazooie", "goldeneye", "conker", "sm64", "zelda64"};
+    order = {"banjo-kazooie", "dk64", "goldeneye", "conker", "sm64", "zelda64"};
   } else if (conkerNamed) {
-    order = {"conker", "goldeneye", "banjo-kazooie", "sm64", "zelda64"};
+    order = {"conker", "goldeneye", "banjo-kazooie", "dk64", "sm64", "zelda64"};
   } else if (sm64Named) {
-    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie"};
+    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie", "dk64"};
   } else if (zeldaNamed) {
-    order = {"zelda64", "sm64", "conker", "goldeneye", "banjo-kazooie"};
+    order = {"zelda64", "sm64", "conker", "goldeneye", "banjo-kazooie", "dk64"};
   } else {
-    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie"};
+    order = {"sm64", "zelda64", "conker", "goldeneye", "banjo-kazooie", "dk64"};
   }
   bool recognised = false;
   for (const char* system : order) {
@@ -317,7 +329,7 @@ struct N64RomLocation {
     answer.error = {Code::UnsupportedValue,
                     "N64 ROM recognised (game code '" + probe.gameCode + "', title '" + located.title +
                         "', order " + romOrderText +
-                        ") but none of the four known N64 audio systems was found in it, so no half set "
+                        ") but none of the known N64 audio systems was found in it, so no half set "
                         "was built (" +
                         reasons + ")"};
     return answer;
@@ -326,7 +338,7 @@ struct N64RomLocation {
   located.abiName = std::string(n64AbiName(located.set.abiHint));
   // SAY WHICH SYSTEM ANSWERED, AND WHETHER THE TITLE NAMED IT - the honesty line a later reader needs when a
   // game we have never catalogued opens.
-  const bool named = sm64Named || zeldaNamed || conkerNamed || goldenEyeNamed;
+  const bool named = sm64Named || zeldaNamed || conkerNamed || goldenEyeNamed || banjoNamed || dk64Named;
   std::string head = named ? "audio system: " + located.abiName + " (named by the cartridge header)"
                            : "audio system: " + located.abiName +
                                  " (NOT named by this build - recognised structurally from the ROM's own "
@@ -889,7 +901,7 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
   // notes) and ends with the Nulls, so the probe is what keeps the first open on a real song. Banjo-Kazooie's
   // track ids start on "Blank"/"Scrap" the same way.
   if (abi == akseq::codec::n64::MmlAbiId::Conker || abi == akseq::codec::n64::MmlAbiId::GoldenEye ||
-      abi == akseq::codec::n64::MmlAbiId::BanjoKazooie) {
+      abi == akseq::codec::n64::MmlAbiId::BanjoKazooie || abi == akseq::codec::n64::MmlAbiId::Dk64) {
     for (int i = 0; i < count && i < maxProbes; ++i) {
       const std::span<const std::uint8_t> bytes =
           set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);

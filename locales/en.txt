@@ -2903,3 +2903,8 @@ song.value.reverb.banjoCitation = Banjo-Kazooie's driver: code_1D00.c's sEffects
 song.value.reverb.banjoDelay = bus 0: {bus0} samples, {sections0} section(s)
 song.value.reverb.banjoBuffer = {ms0} ms at 22,000 Hz (ring = the delay line)
 song.value.reverb.banjoMode = dry/wet is an equal-power crossfade: CC91 is the engine's wet fraction ({sendSites} site(s)); no per-voice filter; volume {volumeSites} site(s), pan {panSites} site(s)
+song.value.reverb.dk64Name = Donkey Kong 64 AL aux bus (the game's own)
+song.value.reverb.dk64Citation = Donkey Kong 64's driver: n_csplayer / D_global_asm_807452D0 AL_FX_CUSTOM block - eight sections on an 8,816-sample line at 22,050 Hz
+song.value.reverb.dk64Delay = bus 0: {bus0} samples, {sections0} section(s)
+song.value.reverb.dk64Buffer = {ms0} ms at 22,050 Hz (ring = the delay line)
+song.value.reverb.dk64Mode = dry/wet is an equal-power crossfade: CC91 is the engine's wet fraction ({sendSites} site(s)); no per-voice filter (no CC33/CC34/CC35 in 174 tracks); volume {volumeSites} site(s), pan {panSites} site(s)

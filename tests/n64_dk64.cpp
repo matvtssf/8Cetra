@@ -18,7 +18,9 @@
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/dk64.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/play/conker_aux_bus.h"
 
 #include <algorithm>
@@ -419,6 +421,25 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           checkEq(jumped, 0, "2: DK Rap looped samples have 0 seam jumps > 6x median step (worst=" +
                                  std::to_string(worstRatio) + "x)");
         }
+      }
+    }
+
+    // 6. N64 set dispatch + SFX catalogue + row decode (MmlAbiId::Dk64)
+    {
+      check(set->abiHint == n64::MmlAbiId::Dk64, "2: built DK64 set carries MmlAbiId::Dk64");
+      n64::N64ImportOptions n64Opts;
+      n64Opts.sequenceIndex = 74;  // MUSIC_75_DK_RAP
+      auto n64Imp = n64::importN64Set(*set, n64Opts);
+      check(n64Imp.ok() && n64Imp->abi == n64::MmlAbiId::Dk64 && n64Imp->hasBank && n64Imp->stats.notes > 0,
+            "2: importN64Set imports DK Rap via MmlAbiId::Dk64 with transcoded bank");
+      n64::N64SfxOptions sfxOpts;
+      auto sfx = n64::enumerateN64SoundEffects(*set, sfxOpts);
+      check(sfx.ok() && sfx->rows.size() == 1126,
+            "2: enumerateN64SoundEffects lists 1,126 DK64 SFX rows");
+      if (sfx.ok() && !sfx->rows.empty()) {
+        auto sfxImp = n64::decodeN64SoundEffect(*set, sfx->rows.front(), n64::N64SfxDecodeOptions{});
+        check(sfxImp.ok() && sfxImp->stats.notes == 1,
+              "2: decodeN64SoundEffect decodes DK64 SFX row 0");
       }
     }
   }

@@ -452,6 +452,61 @@ int main() {
     }
   }
 
+  // ---- 3e. DONKEY KONG 64 OPENS THROUGH THE SAME SHIPPING ROUTE ----------------------------------
+  {
+    std::error_code ec;
+    std::filesystem::path dk64Rom;
+    const std::filesystem::path folder = root / "donkeykong64";
+    if (std::filesystem::is_directory(folder, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string extension = entry.path().extension().string();
+        if (extension == ".z64" || extension == ".n64" || extension == ".v64") {
+          dk64Rom = entry.path();
+          break;
+        }
+      }
+    }
+    if (!dk64Rom.empty()) {
+      auto loaded = akseq::ui::loadN64SetFromPath(dk64Rom);
+      check(loaded.ok() && loaded.value.abiName == "dk64" && loaded.value.songs.size() == 174,
+            "the DK64 ROM opens through the shipping route (abi " +
+                std::string(loaded.ok() ? loaded.value.abiName : "?") + ", " +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        const int member = akseq::ui::firstN64MemberWithNotes(loaded.value.set, loaded.value.set.abiHint);
+        check(member >= 0, "DK64: first open lands on a track that decodes to notes (track " +
+                               std::to_string(member) + ")");
+        if (member >= 0) {
+          auto imported = akseq::ui::importN64SetSong(loaded.value.set, member, dk64Rom.string());
+          check(imported.ok(), "DK64: track " + std::to_string(member) +
+                                   " imports through the registered n64 driver" +
+                                   (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+          if (imported.ok()) {
+            check(!imported.value.bank.articulations.empty(),
+                  "DK64: imported song carries its transcoded bank (" +
+                      std::to_string(imported.value.bank.articulations.size()) + " row(s))");
+            long long notes = 0;
+            for (const auto& track : imported.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+              }
+            }
+            check(notes > 0, "DK64: imported song carries notes (" + std::to_string(notes) + ")");
+          }
+        }
+        akseq::codec::n64::N64SfxOptions sfxOptions;
+        auto effects = akseq::codec::n64::enumerateN64SoundEffects(loaded.value.set, sfxOptions);
+        check(effects.ok() && effects.value.rows.size() == 1126,
+              "DK64: opened set enumerates all 1,126 sound effects" +
+                  (effects.ok() ? std::string() : " (" + effects.error.detail + ")"));
+      }
+    } else {
+      std::printf("SKIP n64_dispatch: DK64 section (no ROM under donkeykong64)\n");
+    }
+  }
+
   std::printf("\nn64_dispatch: %s (%d failure(s))\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
   return gFailures == 0 ? 0 : 1;
 }

@@ -2666,3 +2666,8 @@ song.value.reverb.banjoCitation = バンジョーとカズーイのドライバ:
 song.value.reverb.banjoDelay = バス 0: {bus0} サンプル、{sections0} セクション
 song.value.reverb.banjoBuffer = 22,000 Hz で {ms0} ms（リング = 遅延線）
 song.value.reverb.banjoMode = 乾湿は等パワークロスフェード: CC91 がエンジンのウェット比率（{sendSites} 箇所）; 声ごとのフィルタは無し; 音量 {volumeSites} 箇所、パン {panSites} 箇所
+song.value.reverb.dk64Name = ドンキーコング 64 の AL 補助バス（ゲーム本体のもの）
+song.value.reverb.dk64Citation = ドンキーコング 64 のドライバ: n_csplayer / D_global_asm_807452D0 の AL_FX_CUSTOM ブロック - 22,050 Hz の 8,816 サンプル線に 8 セクション
+song.value.reverb.dk64Delay = バス 0: {bus0} サンプル、{sections0} セクション
+song.value.reverb.dk64Buffer = 22,050 Hz で {ms0} ms（リング = 遅延線）
+song.value.reverb.dk64Mode = 乾湿は等パワークロスフェード: CC91 がエンジンのウェット比率（{sendSites} 箇所）; 声ごとのフィルタは無し（174 トラックに CC33/CC34/CC35 は無い）; 音量 {volumeSites} 箇所、パン {panSites} 箇所

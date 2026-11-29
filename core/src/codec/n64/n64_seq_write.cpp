@@ -377,6 +377,7 @@ struct NoteFormChoice {
     case MmlAbiId::Conker:       // no MML writer exists for the compact-sequence family
     case MmlAbiId::GoldenEye:    // (goldeneye.h owns its byte stream)
     case MmlAbiId::BanjoKazooie: // (banjo.h owns its byte stream)
+    case MmlAbiId::Dk64:         // (dk64.h owns its byte stream)
     case MmlAbiId::Unknown:
       break;
   }
