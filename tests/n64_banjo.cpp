@@ -320,6 +320,50 @@ void runFixtureSection() {
   check(banks.ok() && banks.value.sfx.instruments == 1 && banks.value.sfx.sounds == 402,
         "4: the sound bank is the effect engine's one-instrument list of 402");
 
+  // THE SAMPLE DECODE LAW (2026-11-28, the user's "the samples are not decoding correctly"): the family's
+  // frame streams start AT the wave base - `PlainOffsetsAtBase`, no +7 prefix, no loop-state seeding.
+  // Measured with the phase probe (scratch/banjo/tools/bk_align.cpp): 244/244 music waves score a perfect
+  // frame-header run at +0 and ~1/16 at every other phase; decoding at GoldenEye's +7 pegged the PCM at the
+  // rail (the audit's clip fraction 0.9, rms 31891). The pins: every ADPCM wave parses with
+  // payloadOffset == sampleOffset and no loop-state seeding, and a decoded sound is NOT saturated.
+  if (banks.ok()) {
+    const auto& music = banks.value.music;
+    const auto control = std::span<const std::uint8_t>(rom).subspan(music.controlOffset, music.controlBytes);
+    const auto sampleSpan = std::span<const std::uint8_t>(rom).subspan(music.sampleOffset, music.sampleBytes);
+    auto parsed = n64::parseConkerBank(control, control, sampleSpan,
+                                       n64::ConkerBankPointers::PlainOffsetsAtBase);
+    check(parsed.ok(), "4: the music bank parses through the family's own pointer law" +
+                           (parsed.ok() ? std::string() : " (" + parsed.error.detail + ")"));
+    if (parsed.ok()) {
+      int adpcmWaves = 0;
+      int shifted = 0;
+      int seeding = 0;
+      for (const n64::ConkerWaveTable& wave : parsed->waves) {
+        if (wave.type != 0 || wave.sampleBytes <= 0) continue;
+        ++adpcmWaves;
+        if (wave.payloadOffset != wave.sampleOffset) ++shifted;
+        if (wave.seedLoopState) ++seeding;
+      }
+      checkEq(adpcmWaves, 244, "4: the music bank carries 244 ADPCM waves");
+      checkEq(shifted, 0, "4: NO wave carries GoldenEye's +7 frame prefix (the family decodes at base)");
+      checkEq(seeding, 0, "4: no wave seeds the decode from its file loop states");
+      n64::ConkerSoundImportOptions soundOptions;
+      soundOptions.sound = 0;
+      soundOptions.gateTicks = 48;
+      soundOptions.songLabel = "banjo sound 0";
+      auto decoded = n64::importConkerSound(*parsed, sampleSpan, soundOptions);
+      check(decoded.ok(), "4: sound 0 decodes through the one-sound import" +
+                              (decoded.ok() ? std::string() : " (" + decoded.error.detail + ")"));
+      if (decoded.ok() && !decoded->nativeBank.samples.empty() && !decoded->nativeBank.samples[0].pcm.empty()) {
+        const std::vector<std::int16_t>& pcm = decoded->nativeBank.samples[0].pcm;
+        float peak = 0.0f;
+        for (const std::int16_t sample : pcm) peak = std::max(peak, std::fabs(static_cast<float>(sample)));
+        check(peak < 32700.0f, "4: the decoded sample is not pegged at the rail (peak " +
+                                   std::to_string(peak) + " of 32768; the +7 decode's rms was 31891)");
+      }
+    }
+  }
+
   // THE CORPUS: all 173 tracks inflate and open on compact-sequence headers; the census pins what the
   // game's own data says (division, tempo metas, loops, programs), so a decoder change that breaks a
   // family law cannot pass silently.
@@ -398,7 +442,7 @@ void runFixtureSection() {
     // The SONG LOOP and the bank through the family import (the same route the driver uses).
     n64::ConkerImportOptions options;
     options.family = &n64::kBanjoKazooieFamily;
-    options.bankPointers = n64::ConkerBankPointers::PlainOffsets;
+    options.bankPointers = n64::ConkerBankPointers::PlainOffsetsAtBase;
     options.expandLoops = true;
     options.bank.bankModelName = "banjo-kazooie";
     // A REAL SONG with a song loop: "Jungle 2" is Mumbo's Mountain's track id 2 in the decomp's own names.

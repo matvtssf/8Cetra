@@ -388,6 +388,8 @@ struct ConkerWaveTable {
   std::uint32_t payloadOffset = 0;
   std::int32_t payloadBytes = 0;
   bool plainOffsets = false;
+  bool seedLoopState = true;
+  bool clampPredictor = false;
   // The whole-frame count the ADPCM decoder can read: payloadBytes / 9 frames of 16 samples.
   std::uint32_t vadpcmFrames = 0;
   std::uint32_t vadpcmSamples = 0;
@@ -444,8 +446,15 @@ struct ConkerBank {
 // untouched (GoldenEye 007's `instruments.ctl`, `goldeneye.h`) has every pointer be a PLAIN offset from the
 // file's start, so the same record graph is read through this switch rather than a second parser.
 enum class ConkerBankPointers : std::uint8_t {
-  RareEncoded = 0,  // Conker's own three bases (`control` and `external` are different blobs)
-  PlainOffsets = 1, // every pointer is file-relative; pass the ONE control blob as both `control` and `external`
+  RareEncoded = 0,       // Conker's own three bases (`control` and `external` are different blobs)
+  PlainOffsets = 1,      // file-relative pointers, 7-byte ADPCM frame prefix, no loop-state seeding (GoldenEye)
+  PlainOffsetsDirect = 2, // file-relative pointers, +0 ADPCM frame stream, loop-state seeding enabled (DK64)
+  // Banjo-Kazooie (2026-11-28, docs/223): plain file-relative pointers like GoldenEye's, but its frame
+  // streams start AT the wave's base (244/244 music waves and 402/402 sfx waves score a perfect frame
+  // header at +0, ~1/16 at every other phase - the probe is scratch/banjo/tools/bk_align.cpp), and the
+  // file's ALADPCMloop states do not fit its decode (the audit's least-squares gain ~0, GoldenEye's
+  // finding too), so no loop-state seeding either.
+  PlainOffsetsAtBase = 3,
 };
 
 // The 7-byte prefix the SDK's OWN bank file puts between a wave's `base` and its frame stream

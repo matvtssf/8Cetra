@@ -393,6 +393,8 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
     std::vector<int> tieIndexes;
     int noteIndex = 0;   // the ladder index of the note byte
     int noteTicks = 1;
+    // THE SOURCE CHANNEL this note came from: the game's note-off matching is per (channel, key), FIFO.
+    int channel = 0;
     // THE CHANNEL PAN AT THIS NOTE'S TICK (0..127, 64 = centre). `__vsPan` (seqplayer.c) adds the SOUND's own
     // `samplePan` to it, so a note's pan is `clamp((channelPan - 64) + samplePan, 0, 127)` - which is why a bank
     // full of panned sounds must not play every voice centred.
@@ -674,6 +676,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
           note.key = key.key;
           note.velocity = key.velocity;
           note.useIndex = useIndex;
+          note.channel = source.index;
           note.channelPan = state.channelPan;
           notes.push_back(note);
           ++out.stats.notes;
@@ -988,6 +991,7 @@ Result<ConkerImport> importConkerSequence(const ConkerSequence& sequence, const 
                  std::to_string(out.stats.volumeEvents) + " volume and " +
                  std::to_string(out.stats.panEvents) + " pan event(s), " +
                  std::to_string(out.stats.voicePanEvents) + " voice pan(s) from the sounds' own samplePan, " +
+                 std::to_string(out.stats.fifoRegatedNotes) + " note(s) re-gated by the game's FIFO note-off match, " +
                  std::to_string(out.stats.bendCarryEvents) + " pitch-register write(s) from " +
                  std::to_string(out.fx.bendSites) + " bend site(s)");
   if (out.fx.reverbSites > 0) {
@@ -1054,7 +1058,9 @@ Result<ConkerImport> importConkerSequenceSet(const N64SetImage& set, const Conke
   };
   const auto control = set.blob(N64BlobKind::ConkerControl, 0);
   // A PLAIN bank file is ONE blob (the SDK's own `instruments.ctl`): it is its own external data.
-  const bool plain = options.bankPointers == ConkerBankPointers::PlainOffsets;
+  const bool plain = options.bankPointers == ConkerBankPointers::PlainOffsets ||
+                     options.bankPointers == ConkerBankPointers::PlainOffsetsDirect ||
+                     options.bankPointers == ConkerBankPointers::PlainOffsetsAtBase;
   const auto external = plain ? control : set.blob(N64BlobKind::Soundfont, 0);
   const auto samples = set.blob(N64BlobKind::SampleBank, 0);
   if (control.empty() || external.empty() || samples.empty()) {

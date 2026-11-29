@@ -2781,7 +2781,10 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
     conkerOptions.bank = options.bank;
     if (goldenEye || banjoKazooie) {
       conkerOptions.family = banjoKazooie ? &kBanjoKazooieFamily : &kGoldenEyeFamily;
-      conkerOptions.bankPointers = ConkerBankPointers::PlainOffsets;
+      // Banjo-Kazooie reads plain offsets WITHOUT the 7-byte frame prefix (`conker.h`): its frame
+      // streams start at the wave base, and its loop states do not seed the decode (the audit's gain ~0).
+      conkerOptions.bankPointers =
+          banjoKazooie ? ConkerBankPointers::PlainOffsetsAtBase : ConkerBankPointers::PlainOffsets;
       conkerOptions.expandLoops = true;
       conkerOptions.bank.bankModelName = banjoKazooie ? "banjo-kazooie" : "goldeneye";
     }

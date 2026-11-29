@@ -4858,12 +4858,12 @@ struct ConkerSlot {
   // click on every pass - and the loop it is meant to protect is already seamless without it (its seam is within
   // a few times the sample's own median step). The caller's `useLoopStates` can still turn seeding off for any
   // form; it cannot turn it back on for this one.
-  decodeOptions.useLoopState = options.useLoopStates && !wave.plainOffsets;
+  decodeOptions.useLoopState = options.useLoopStates && wave.seedLoopState;
   decodeOptions.maxSamples = std::max<std::uint32_t>(options.maxSampleBytes / 2u, 1024u);
   // THE SDK'S OWN BANK FILE: a handful of frames name a predictor page past its book (measured < 1% of frames in
   // GoldenEye 007's two files). The hardware indexes the book without a bounds check, so those frames are clamped
   // into the last predictor (`conker.h`'s `payloadOffset` note) rather than costing the song its whole bank.
-  decodeOptions.clampPredictorPage = wave.plainOffsets;
+  decodeOptions.clampPredictorPage = wave.clampPredictor;
   const Result<VadpcmPcm> decoded = decodeVadpcm(payload, book, looped ? &loop : nullptr, decodeOptions);
   if (!decoded.ok()) {
     slot.error = "sound " + std::to_string(soundIndex) + " could not be decoded: " +
@@ -5068,9 +5068,10 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     }
     const ArtKey artKey{soundIndex, kitKey};
     auto artIt = articulationByKey.find(artKey);
+    constexpr std::size_t kConkerMaxPrograms = 256;
     if (artIt == articulationByKey.end()) {
       if (build.bank.articulations.size() >=
-          static_cast<std::size_t>(std::min<int>(options.maxArticulations, static_cast<int>(kMaxPrograms)))) {
+          static_cast<std::size_t>(std::min<int>(options.maxArticulations, static_cast<int>(kConkerMaxPrograms)))) {
         return fail("this song resolves to more than " + std::to_string(options.maxArticulations) +
                     " articulations; the model's 0xA1 program operand is one byte");
       }
@@ -5086,9 +5087,13 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
         program = kitProgram;
         percussion = true;
       } else {
-        if (nextMelodicProgram >= static_cast<int>(kMelodicProgramLimit)) {
-          return fail("this song resolves to more than 64 melodic rows (0..63); " +
-                      std::to_string(build.bank.articulations.size()) + " rows so far");
+        if (nextMelodicProgram == static_cast<int>(kMelodicProgramLimit)) {
+          nextMelodicProgram = static_cast<int>(play::AkaoBank::kPercussionProgramBase) +
+                               static_cast<int>(kMelodicProgramLimit);  // 128: skip 64..127 percussion band
+        }
+        if (nextMelodicProgram >= static_cast<int>(kConkerMaxPrograms)) {
+          return fail("this song resolves to more than " + std::to_string(kConkerMaxPrograms) +
+                      " program rows; " + std::to_string(build.bank.articulations.size()) + " rows so far");
         }
         program = nextMelodicProgram++;
       }
@@ -5217,7 +5222,7 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     build.bank.articulations[a].spuStart = layout->second.first;
     build.bank.articulations[a].spuLoop = layout->second.second;
   }
-  build.bank.programMap.assign(kMaxPrograms, -1);
+  build.bank.programMap.assign(256, -1);
   for (const auto& [program, art] : programToArticulation) {
     if (program >= 0 && static_cast<std::size_t>(program) < build.bank.programMap.size()) {
       build.bank.programMap[static_cast<std::size_t>(program)] = art;

@@ -1152,11 +1152,14 @@ Result<ConkerSequence> expandConkerLoops(std::span<const std::uint8_t> sequence,
     // state, so it is COUNTED in the facts and never pushed.
     const auto pushFirstPass = [&](const ConkerEvent& event, std::int32_t tick, bool fromPreLoop) {
       if (event.kind == ConkerEventKind::NoteOn) ++facts.linearNotes;
-      // Non-note setup events (such as Ch 0's opening Tempo at tick 0 before `FF 2E LoopStart`) sit outside
-      // the loop pattern and must survive into the expanded timeline when `tick == introEnd`.
-      if (tick < introEnd || (fromPreLoop && tick == introEnd && event.kind != ConkerEventKind::NoteOn)) {
+      // Non-note setup events (such as Ch 0's opening Tempo at tick 0 before `FF 2E LoopStart`, or another
+      // looping track's pre-loop `ProgramChange` at tick 1 when the earliest song loop starts at tick 0) sit
+      // outside the loop pattern and must survive into the expanded timeline clamped to `introEnd`.
+      if (tick < introEnd ||
+          (fromPreLoop && event.kind != ConkerEventKind::NoteOn &&
+           (tick == introEnd || first.loops))) {
         ConkerEvent copy = event;
-        copy.tick = tick;
+        copy.tick = std::min(tick, introEnd);
         push(copy);
       } else if (first.loops) {
         // A LOOPING TRACK's first-pass event inside [S,H): the steady state's cycle reproduces that tick.
@@ -1304,9 +1307,12 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
                                    std::span<const std::uint8_t> external,
                                    std::span<const std::uint8_t> samples,
                                    ConkerBankPointers pointers) {
-  // THE POINTER LAW. `PlainOffsets` reads the SDK's own bank file: every pointer is file-relative, so the
-  // one control blob is the external blob too and every record base is zero.
-  const bool plain = pointers == ConkerBankPointers::PlainOffsets;
+  // THE POINTER LAW. `PlainOffsets`/`PlainOffsetsDirect`/`PlainOffsetsAtBase` read the SDK's own bank file:
+  // every pointer is file-relative, so the one control blob is the external blob too and every record base
+  // is zero.
+  const bool plain = (pointers == ConkerBankPointers::PlainOffsets ||
+                      pointers == ConkerBankPointers::PlainOffsetsDirect ||
+                      pointers == ConkerBankPointers::PlainOffsetsAtBase);
   if (plain && external.data() != control.data()) {
     return fail<ConkerBank>(Code::UnsupportedValue,
                             "a plain-offset bank file is one blob: pass the same control span as the external one");
@@ -1554,12 +1560,15 @@ Result<ConkerBank> parseConkerBank(std::span<const std::uint8_t> control,
           // says how that was measured). A RAW16 WAVE IS NOT SHIFTED - its data starts exactly at `base`, and
           // that is visible in the bytes: GoldenEye's raw16 wave is a clean attack and a ramp at +0 and noise at
           // +7. Conker's Rare-encoded file shifts neither.
-          wave.plainOffsets = pointers == ConkerBankPointers::PlainOffsets;
-          const std::uint32_t prefix =
-              (wave.plainOffsets && type == 0) ? kPlainBankWavePrefixBytes : 0u;
+          wave.plainOffsets = plain;
+          const bool hasPrefix7 = (pointers == ConkerBankPointers::PlainOffsets && type == 0);
+          const std::uint32_t prefix = hasPrefix7 ? kPlainBankWavePrefixBytes : 0u;
           wave.payloadOffset = sampleOffset + prefix;
           wave.payloadBytes = static_cast<std::int32_t>(std::max<std::int64_t>(
               0, static_cast<std::int64_t>(sampleBytes) - static_cast<std::int64_t>(prefix)));
+          wave.seedLoopState = (pointers != ConkerBankPointers::PlainOffsets &&
+                                pointers != ConkerBankPointers::PlainOffsetsAtBase);
+          wave.clampPredictor = plain;
           const bool spanOk = sampleBytes > 0 && static_cast<std::uint64_t>(sampleOffset) +
                                                      static_cast<std::uint64_t>(sampleBytes) <=
                                                  samples.size();
