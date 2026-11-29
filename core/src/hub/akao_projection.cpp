@@ -271,6 +271,7 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     track.endTick = source.endTick;
     lengthTicks = std::max(lengthTicks, source.endTick);
     double lastNotePitch = 60.0;
+    double lastNoteTranspose = 0.0;
     double pitchSlideOffset = 0.0;
     // THE 0xD8 TUNING REGISTER (docs/221 follow-up): IT's E/F and volume-column pitch bends are baked as
     // 0xD8 events (the model's persistent tuning byte, raw/128 octave), and this walk used to ignore them, so
@@ -302,6 +303,24 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
     // fraction is Lufia's sixteenth-of-a-semitone second operand; every AKAO source states whole semitones.
     int transposeSemitones = 0;
     int transposeSixteenths = 0;
+    const auto currentTranspose = [&]() {
+      return static_cast<double>(transposeSemitones) + static_cast<double>(transposeSixteenths) / 16.0;
+    };
+    // Emit an instant pitch update for the sounding voice, coalescing consecutive 0-duration updates at the same
+    // tick so simultaneous 0xC0 Transpose + 0xD8 Tuning writes (N64 pitch-bend carry) land as a single step.
+    const auto emitInstantPitchSlide = [&](std::int32_t tick, double endPitch) {
+      if (!track.slides.empty() && track.slides.back().tick == tick && track.slides.back().durationTicks == 0) {
+        track.slides.back().endPitch = endPitch;
+        return;
+      }
+      HubPitchSlide slide;
+      slide.tick = tick;
+      slide.durationTicks = 0;
+      slide.endPitch = endPitch;
+      track.slides.push_back(slide);
+      ++projectedSlides;
+      ++projectedTypedPoints;
+    };
     bool reverbOn = false;
     double reverbDepth = 1.0;
     // A LANE POINT STATES THE WHOLE ENVELOPE (articulation_envelope.h). A stream writes ONE field at a time
@@ -327,10 +346,11 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           note.startTick = event.tick;
           note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
           note.pitch = static_cast<double>(event.key);
+          double noteTranspose = 0.0;
           if (activeKit < 0 || static_cast<std::size_t>(activeKit) >= sequence.drumKits.size() ||
               !bankAvailable(bank)) {
-            note.pitch += static_cast<double>(transposeSemitones) +
-                          static_cast<double>(transposeSixteenths) / 16.0;
+            noteTranspose = currentTranspose();
+            note.pitch += noteTranspose;
           }
           note.velocity = (event.operandBytes >= 1 && event.operand > 0)
                               ? std::clamp(static_cast<double>(event.operand) / 127.0, 0.0, 1.0)
@@ -352,7 +372,17 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             ++drumNotesProjected;
           }
           lastNotePitch = note.pitch;
+          lastNoteTranspose = noteTranspose;
           pitchSlideOffset = 0.0;
+          // Any 0xC0/0xD8 update that arrived earlier at `note.startTick` (before this note-on) already takes
+          // effect on `note.pitch` and the `tuningSemitones` slide below, rather than applying a stale slide
+          // computed relative to the previous note.
+          while (!track.slides.empty() && track.slides.back().tick == note.startTick &&
+                 track.slides.back().durationTicks == 0) {
+            track.slides.pop_back();
+            --projectedSlides;
+            --projectedTypedPoints;
+          }
           // THE NOTE INHERITS THE TUNING REGISTER. The engine zeroes its per-track pitch delta at each
           // note-on, so a non-zero 0xD8 in force needs its own zero-duration slide on this note; otherwise
           // every note after a bend would key on at the untuned pitch.
@@ -437,10 +467,20 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
           }
           if (event.opcode == 0xC0) {
             // TRANSPOSE: the Player keeps it as a per-track offset and every later note sounds at key +
-            // transpose. The hub's pitch is the SOUNDING pitch, so the offset is folded into the notes below.
+            // transpose, and also applies it immediately to any currently sounding voice (used by N64's
+            // 0xC0+0xD8 multi-semitone pitch-bend carry). The hub's pitch is the SOUNDING pitch, so the
+            // offset is folded into future notes AND emitted as a slide relative to the sounding note's own
+            // `lastNoteTranspose` (and clears `pitchSlideOffset` because 0xC0 is absolute).
             transposeSemitones = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
             transposeSixteenths = event.operandBytes >= 2 ? static_cast<int>(event.raw[1] & 0x0F) : 0;
+            pitchSlideOffset = 0.0;
             ++transposeEvents;
+            if (!track.notes.empty() &&
+                (activeKit < 0 || static_cast<std::size_t>(activeKit) >= sequence.drumKits.size() ||
+                 !bankAvailable(bank))) {
+              emitInstantPitchSlide(event.tick,
+                                    lastNotePitch + (currentTranspose() - lastNoteTranspose) + tuningSemitones);
+            }
           }
           // PROGRAM ASSIGNMENT (schema v1, docs/189 P2): 0xA1's single operand byte is the
           // articulation/program number, and the id matches the instrument namespace this projection builds
@@ -741,9 +781,10 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
               slide.tick = event.tick;
               slide.durationTicks = event.raw[0] == 0 ? 256 : static_cast<std::int32_t>(event.raw[0]);
               pitchSlideOffset += static_cast<double>(static_cast<std::int8_t>(event.raw[1]));
-              // The slide's end is the note's pitch plus the slide offset AND the tuning register in force:
-              // IT's 0xD8 is an absolute register that persists through E/F slides.
-              slide.endPitch = lastNotePitch + pitchSlideOffset + tuningSemitones;
+              // The slide's end is the note's pitch plus any 0xC0 change since the note started, the slide
+              // offset, AND the tuning register in force: IT's 0xD8 persists through E/F slides.
+              slide.endPitch = lastNotePitch + (currentTranspose() - lastNoteTranspose) + pitchSlideOffset +
+                               tuningSemitones;
               track.slides.push_back(slide);
               ++projectedSlides;
               ++projectedTypedPoints;
@@ -752,16 +793,14 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
             case 0xD8: {
               // 0xD8 TUNING: a SIGNED byte spanning one octave (raw/128 octave; the Player's own unit). It is
               // ABSOLUTE, so the event states the register's new value. A sounding note is bent to it with a
-              // zero-duration slide; a later note inherits it through the note-start slide above.
+              // zero-duration slide (relative to `lastNoteTranspose` + current `0xC0` transpose); a later note
+              // inherits it through the note-start slide above.
               tuningSemitones = static_cast<double>(static_cast<std::int8_t>(event.raw[0])) / 128.0 * 12.0;
-              if (!track.notes.empty()) {
-                HubPitchSlide slide;
-                slide.tick = event.tick;
-                slide.durationTicks = 0;
-                slide.endPitch = lastNotePitch + pitchSlideOffset + tuningSemitones;
-                track.slides.push_back(slide);
-                ++projectedSlides;
-                ++projectedTypedPoints;
+              if (!track.notes.empty() &&
+                  (activeKit < 0 || static_cast<std::size_t>(activeKit) >= sequence.drumKits.size() ||
+                   !bankAvailable(bank))) {
+                emitInstantPitchSlide(event.tick, lastNotePitch + (currentTranspose() - lastNoteTranspose) +
+                                                      pitchSlideOffset + tuningSemitones);
               }
               break;
             }

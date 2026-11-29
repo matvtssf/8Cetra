@@ -22,6 +22,7 @@
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/play/conker_aux_bus.h"
+#include "akseq/play/session_build.h"
 
 #include <algorithm>
 #include <array>
@@ -432,6 +433,31 @@ void runRealRomSection(const std::filesystem::path& romPath) {
       auto n64Imp = n64::importN64Set(*set, n64Opts);
       check(n64Imp.ok() && n64Imp->abi == n64::MmlAbiId::Dk64 && n64Imp->hasBank && n64Imp->stats.notes > 0,
             "2: importN64Set imports DK Rap via MmlAbiId::Dk64 with transcoded bank");
+      if (n64Imp.ok()) {
+        akseq::play::SessionPlanRequest planReq;
+        planReq.document = &n64Imp->sequence;
+        planReq.bank = n64Imp->bank.empty() ? nullptr : &n64Imp->bank;
+        planReq.sourceDriverId = "n64";
+        const akseq::play::SessionPlan planned = akseq::play::buildSessionPlan(planReq);
+        check(planned.refusal.empty() && planned.plan.tracks.size() > 15u,
+              "2: DK Rap buildSessionPlan reaches Track 16 (tracks=" +
+                  std::to_string(planned.plan.tracks.size()) + ")");
+        if (planned.plan.tracks.size() > 15u) {
+          const auto& tr16 = planned.plan.tracks[15];
+          bool hasDiveStart = false;
+          double maxBendPitch = 0.0;
+          for (const auto& n : tr16.notes) {
+            if (n.startTick == 7965 && std::abs(n.pitch - 47.0) < 0.01) hasDiveStart = true;
+          }
+          for (const auto& sl : tr16.slides) {
+            if (sl.tick >= 7965 && sl.tick <= 8086) maxBendPitch = std::max(maxBendPitch, sl.endPitch);
+          }
+          check(hasDiveStart, "2: DK Rap Track 16 note at tick 7965 starts at 47.0 (-5 st from key 52)");
+          check(maxBendPitch >= 51.8 && maxBendPitch <= 52.1,
+                "2: DK Rap Track 16 mid-note 0xC0+0xD8 bend reaches ~52.0 (+5 st), got " +
+                    std::to_string(maxBendPitch));
+        }
+      }
       n64::N64SfxOptions sfxOpts;
       auto sfx = n64::enumerateN64SoundEffects(*set, sfxOpts);
       check(sfx.ok() && sfx->rows.size() == 1126,

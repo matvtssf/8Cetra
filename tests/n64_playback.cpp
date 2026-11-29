@@ -1111,6 +1111,65 @@ void runN64PitchAndReverbSection() {
   check(hz96 > hz84 * 1.8 && hz96 < hz84 * 2.2, "pitch: key 96 (+36 st) keeps scaling (~2x key 84, no PS1 cap)");
   check(hz108 > hz96 * 1.8 && hz108 < hz96 * 2.2, "pitch: key 108 (+48 st) keeps scaling (~2x key 96)");
 
+  // 2b) Multi-semitone 0xC0 + 0xD8 pitch-bend carry during a held note (DK Rap Track 16 law):
+  // Note starts at key 52 under 0xC0=-5 (sounding 47.0), then mid-note sweeps back up to 0xC0=0, 0xD8=0 (52.0).
+  {
+    Sequence bendSeq;
+    bendSeq.ppqn = 48;
+    Track tr;
+    tr.events.push_back(makeEvent(Category::Control, 0xA1, 0, 0, -1, 0));
+    Event c0Init = makeEvent(Category::Control, 0xC0, 0, 0, -1, 0);
+    c0Init.operandBytes = 1;
+    c0Init.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(-5));
+    c0Init.operand = c0Init.raw[0];
+    tr.events.push_back(c0Init);
+    Event note = makeEvent(Category::Note, 0x00, 0, 96, 52, 0);
+    note.duration = 96;
+    tr.events.push_back(note);
+    Event c0End = makeEvent(Category::Control, 0xC0, 48, 0, -1, 0);
+    c0End.operandBytes = 1;
+    c0End.raw[0] = 0;
+    c0End.operand = 0;
+    tr.events.push_back(c0End);
+    Event d8End = makeEvent(Category::Control, 0xD8, 48, 0, -1, 0);
+    d8End.operandBytes = 1;
+    d8End.raw[0] = 0;
+    d8End.operand = 0;
+    tr.events.push_back(d8End);
+    tr.endTick = 96;
+    bendSeq.tracks.push_back(std::move(tr));
+
+    play::AkaoBank akaoBank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    akaoBank.articulations.push_back(art);
+    hub::PsxProjectionOptions projOpts;
+    projOpts.sourceDriver = "n64";
+    const auto proj = hub::projectPsxSequence(bendSeq, &akaoBank, projOpts);
+    const play::HubSchedule plan = play::scheduleFromHub(proj.score);
+    play::N64RendererConfig cfg;
+    cfg.sampleRate = 48000;
+    cfg.targetDriver = "n64";
+    cfg.maxVoices = 8;
+    cfg.reverbSendGain = 0.0f;
+    cfg.material = c4Bank;
+    play::N64Renderer renderer(cfg);
+    std::string err;
+    check(renderer.configureFromPlan(plan, &err), "pitch-bend: N64Renderer configures cleanly: " + err);
+    const std::size_t frames = 48000;  // 1.0 s (tick 48 at 120 BPM = 0.5 s)
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    renderer.render(left.data(), right.data(), frames);
+    const double earlyHz = estimateZeroCrossingHz(
+        std::vector<float>(left.begin(), left.begin() + 19200), cfg.sampleRate);
+    const double lateHz = estimateZeroCrossingHz(
+        std::vector<float>(left.begin() + 26400, left.begin() + 45600), cfg.sampleRate);
+    const double ratio = earlyHz > 0.0 ? (lateHz / earlyHz) : 0.0;
+    std::printf("  pitch-bend carry (-5->0 st): early=%.1f Hz, late=%.1f Hz (ratio %.3f, expected ~1.335)\n",
+                earlyHz, lateHz, ratio);
+    check(ratio > 1.28 && ratio < 1.39, "pitch-bend: held note bends up by +5 semitones on 0xC0 reset");
+  }
+
   // 3) Per-channel reverb send & custom parameters: dry track must not leak into aux wet bus, while 0xC2+0xEA track does.
   auto makeReverbSeq = [&](bool sendOn) {
     Sequence seq;

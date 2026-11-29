@@ -404,6 +404,80 @@ int main() {
       }
       check(tuningProjection.score.tracks[0].notes.size() == 2, "tuning: both notes are projected");
     }
+
+    // Mid-note 0xC0 + 0xD8 multi-semitone bend sweep + pre-note same-tick update check (DK Rap Track 16 law).
+    Sequence sweepSeq;
+    sweepSeq.ppqn = 48;
+    Track sweepTrack;
+    sweepTrack.endTick = 120;
+    {
+      Event sweepTempo = makeEvent(0xE8, Category::Tempo, 0);
+      sweepTempo.operandBytes = 2;
+      sweepTrack.events.push_back(sweepTempo);
+
+      auto pushC0 = [&](int tick, int semitones) {
+        Event e = makeEvent(0xC0, Category::Control, tick);
+        e.operandBytes = 1;
+        e.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+        e.operand = e.raw[0];
+        sweepTrack.events.push_back(e);
+      };
+      auto pushD8 = [&](int tick, int rawByte) {
+        Event e = makeEvent(0xD8, Category::Control, tick);
+        e.operandBytes = 1;
+        e.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(rawByte));
+        e.operand = e.raw[0];
+        sweepTrack.events.push_back(e);
+      };
+
+      // Note 1 starts under -5 st (52 - 5 = 47.0), sweeps mid-note back up to 52.0 via 0xC0+0xD8.
+      pushC0(0, -5);
+      Event n1 = makeEvent(0x00, Category::Note, 10);
+      n1.key = 52;
+      n1.duration = 60;
+      n1.deltaTime = 60;
+      sweepTrack.events.push_back(n1);
+
+      pushC0(20, -4);
+      pushD8(20, -5);  // -4 - 0.46875 = -4.46875 st => 47.53125
+      // At tick 30: -3.5 st -> C0=-4, D8=+5 (+0.46875) => 48.46875
+      pushC0(30, -4);
+      pushD8(30, 5);
+      // At tick 40: -2.0 st -> C0=-2, D8=0 => 50.0
+      pushC0(40, -2);
+      pushD8(40, 0);
+      // At tick 50: 0.0 st -> C0=0, D8=0 => 52.0
+      pushC0(50, 0);
+      pushD8(50, 0);
+
+      // Pre-note same-tick update right before Note 2 at tick 80: must NOT leave a stale slide from Note 1!
+      pushC0(80, -3);
+      pushD8(80, 0);
+      Event n2 = makeEvent(0x00, Category::Note, 80);
+      n2.key = 60;
+      n2.duration = 20;
+      n2.deltaTime = 20;
+      sweepTrack.events.push_back(n2);
+    }
+    sweepSeq.tracks.push_back(std::move(sweepTrack));
+    const PsxProjectionResult sweepProj = projectPsxSequence(sweepSeq, nullptr, options);
+    check(sweepProj.score.tracks.size() == 1, "bend sweep: track projected");
+    if (sweepProj.score.tracks.size() == 1) {
+      const auto& sTrack = sweepProj.score.tracks[0];
+      check(sTrack.notes.size() == 2 && std::abs(sTrack.notes[0].pitch - 47.0) < 1e-9 &&
+                std::abs(sTrack.notes[1].pitch - 57.0) < 1e-9,
+            "bend sweep: both notes fold initial/updated 0xC0 correctly (47.0, 57.0)");
+      // Slides at tick 20, 30, 40, 50 coalesced; NONE at tick 80 (since D8=0 after reset).
+      double pitchAt50 = -1.0;
+      bool anyAt80 = false;
+      for (const auto& sl : sTrack.slides) {
+        if (sl.tick == 50) pitchAt50 = sl.endPitch;
+        if (sl.tick == 80) anyAt80 = true;
+      }
+      check(std::abs(pitchAt50 - 52.0) < 1e-6,
+            "bend sweep: mid-note 0xC0+0xD8 sweep reaches 52.0 (+5 st), got " + std::to_string(pitchAt50));
+      check(!anyAt80, "bend sweep: pre-note 0xC0/0xD8 at tick 80 emits no stale note-1 slide at tick 80");
+    }
   }
 
   std::printf("== psx projection: the IT filter ramp in the software mixer ==\n");
