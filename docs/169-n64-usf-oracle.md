@@ -540,8 +540,16 @@ JSON escaping in mind: a Windows path needs **forward slashes or doubled backsla
   22,872 / 9,092 / 16,113 / 2,469 on four rips (docs/220 §6b's correction). `USF_ORACLE_HLE=1` forces the old path.
   Their save states still hold the player STOPPED, so whether the audio is the song or the game's other sources is
   an A/B question, not a settled one.
-* **Banjo-Tooie rips still start no audio task**, in either mode and with the retail ROM wrapped as a base section
-  (6 rips sampled, all 6 fail). That is a fixture/state limit, not a harness flag.
+* **Banjo-Tooie rips needed a different CORE, and now have one.** The kode54 core starts no audio task for them in
+  either mode, with or without the retail ROM wrapped as a base section (6 rips sampled, all 6 failed), and that
+  verdict stood until 2026-11-29. **lazyusf2** — derselbst's converter built on mupen64plus-derived emulation —
+  renders the same rips: `an evil plan.miniusf` gives real audio (peak 13,205, RMS 2,448 at 6 s; the raw dump's
+  per-2-second RMS runs 0.065-0.085 from the first second). It is installed at
+  `scratch/n64/oracle/lazyusf2/dumpresampled.exe` (built with the MSYS2 UCRT64 toolchain from
+  `scratch/conker/ref/usf/lazyusf2`, DLLs beside it) and `usf_oracle.render()` **falls back to it automatically**
+  whenever the primary harness reports "not generating any samples". The CLI, the GUI and the MCP server all get it,
+  because they share `render()`; the summary names the backend, so a fallback is never invisible. GoldenEye still
+  renders on the primary core (peak 13,008 at 4 s, unchanged) and Conker on it in compare mode (peak 22,872).
 * **Renders are fast** (six seconds of GoldenEye audio in ~0.15 s), so a 5–10 s default `seconds` is cheap; a
   `toolCallTimeoutMs` of five minutes is generous, not necessary.
 * **The six state/RDRAM tools are absent** (`usf.state`, `usf.channels`, `usf.players`, `usf.notes`,
