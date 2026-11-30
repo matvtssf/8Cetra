@@ -43,7 +43,7 @@ tab, what you did, and what you expected. A file name or a short description of 
 
 8Cetra is a one-person project. I have personally spent hundreds of dollars on the various platforms, tools
 and services it took to get the app to where it is today. If it is useful to you, **any generous donation to
-help keep the app going would be greatly appreciated**. It is never expected, and the app stays free either
+help keep the app going would be greatly appreciated**: [paypal.me/matvtssf](https://paypal.me/matvtssf). It is never expected, and the app stays free either
 way. Testing and bug reports help just as much.
 
 ## Screenshots
