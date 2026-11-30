@@ -198,7 +198,6 @@
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QMessageBox>
-#include <QProgressDialog>
 #include <QHBoxLayout>
 #include <QDoubleValidator>
 #include <QFont>
@@ -217,6 +216,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSplitter>
 #include <QScrollBar>
@@ -226,6 +226,7 @@
 #include <QTimer>
 #include <fstream>
 #include <cstdarg>
+#include <stdexcept>
 #include <QThread>
 #include <QElapsedTimer>
 #include <QToolButton>
@@ -9166,8 +9167,17 @@ bool MainWindow::saveSessionProject(const QString& path, std::string* error, std
 
 bool MainWindow::loadSessionProject(const QString& path, std::string* error, bool isRecovery) {
   if (error != nullptr) error->clear();
-  auto loaded = akseq::project::loadProject(akseq::ui::songPathString(path), error);
-  if (!loaded.has_value()) return false;
+  const std::string projectPathUtf8 = akseq::ui::songPathString(path);
+  std::string localError;
+  auto loaded = runWithLoadingProgress(
+      uiText("progress.project.title"), QFileInfo(path).fileName(),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::project::loadProject(projectPathUtf8, &localError);
+      });
+  if (!loaded.has_value()) {
+    if (error != nullptr) *error = std::move(localError);
+    return false;
+  }
   akseq::project::Project project = std::move(*loaded);
   const QString display = project.sourceName.empty()
                               ? QFileInfo(path).completeBaseName()
@@ -10275,42 +10285,56 @@ void MainWindow::openFolderByPath(const QString& chosen) {
   }
   recordRecentFolder(chosenDirectory);
 
-  bool looksLikeGcAudio = false;
-  std::filesystem::path wiiContentsFolder;
-  {
-    std::error_code gcEc;
-    for (std::filesystem::recursive_directory_iterator it(chosenDirectory, gcEc), end;
-         it != end && !gcEc; it.increment(gcEc)) {
-      if (it.depth() > 3) {
-        it.disable_recursion_pending();
-        continue;
-      }
-      if (!it->is_regular_file(gcEc)) continue;
-      std::string fileName = it->path().filename().string();
-      std::transform(fileName.begin(), fileName.end(), fileName.begin(),
-                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-      if (fileName.size() > 4 && fileName.compare(fileName.size() - 4, 4, ".app") == 0) {
-        wiiContentsFolder = it->path().parent_path();
-        break;
-      }
-      if (fileName.size() > 4 &&
-          (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
-           fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
-           (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
-            fileName.find("seq") != std::string::npos))) {
-        looksLikeGcAudio = true;
-      }
-    }
-  }
-  if (!wiiContentsFolder.empty()) {
-    openGcSource(wiiContentsFolder, -1, nullptr);
+  struct FolderScanOutcome {
+    bool looksLikeGcAudio = false;
+    std::filesystem::path wiiContentsFolder;
+    bool isN64 = false;
+  };
+  const QString folderName = akseq::ui::pathText(chosenDirectory.filename().empty()
+                                                     ? chosenDirectory
+                                                     : chosenDirectory.filename());
+  const FolderScanOutcome scan = runWithLoadingProgress(
+      uiText("progress.loading.folder", {{"folder", folderName.toStdString()}}),
+      akseq::ui::pathText(chosenDirectory),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        FolderScanOutcome out;
+        std::error_code gcEc;
+        for (std::filesystem::recursive_directory_iterator it(chosenDirectory, gcEc), end;
+             it != end && !gcEc; it.increment(gcEc)) {
+          if (it.depth() > 3) {
+            it.disable_recursion_pending();
+            continue;
+          }
+          if (!it->is_regular_file(gcEc)) continue;
+          std::string fileName = it->path().filename().string();
+          std::transform(fileName.begin(), fileName.end(), fileName.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (fileName.size() > 4 && fileName.compare(fileName.size() - 4, 4, ".app") == 0) {
+            out.wiiContentsFolder = it->path().parent_path();
+            break;
+          }
+          if (fileName.size() > 4 &&
+              (fileName.compare(fileName.size() - 4, 4, ".baa") == 0 ||
+               fileName.compare(fileName.size() - 4, 4, ".bms") == 0 ||
+               (fileName.compare(fileName.size() - 4, 4, ".arc") == 0 &&
+                fileName.find("seq") != std::string::npos))) {
+            out.looksLikeGcAudio = true;
+          }
+        }
+        if (out.wiiContentsFolder.empty() && !out.looksLikeGcAudio) {
+          out.isN64 = akseq::ui::isN64SourceFolder(chosenDirectory);
+        }
+        return out;
+      });
+  if (!scan.wiiContentsFolder.empty()) {
+    openGcSource(scan.wiiContentsFolder, -1, nullptr);
     return;
   }
-  if (looksLikeGcAudio) {
+  if (scan.looksLikeGcAudio) {
     openGcSource(chosenDirectory, -1, nullptr);
     return;
   }
-  if (akseq::ui::isN64SourceFolder(chosenDirectory)) {
+  if (scan.isN64) {
     openN64Rom(chosenDirectory);
     return;
   }
@@ -10441,6 +10465,15 @@ void MainWindow::openRecentSongEntry(const akseq::config::Settings::RecentSongEn
   }
 
   const bool prevSuppress = suppressModals_;
+  struct RecentProgressScope {
+    bool& flag;
+    bool prev;
+    RecentProgressScope(bool& f, bool enable) noexcept : flag(f), prev(f) {
+      if (enable) flag = true;
+    }
+    ~RecentProgressScope() { flag = prev; }
+  };
+  RecentProgressScope recentProgressScope(allowLoadingProgressWhileModalsSuppressed_, !prevSuppress);
   if (entry.kind == "snes") {
     if (romPath_ != sourcePath || snesSongs_.empty()) {
       setSuppressModals(true);
@@ -16481,6 +16514,11 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "driver.cap.alloc.oneToOne", "driver.cap.alloc.dynamic", "driver.cap.alloc.unlimited",
   "driver.cap.monoNoArp", "driver.cap.polyTracks", "driver.cap.multisample.yes",
   "driver.cap.multisample.no", "driver.cap.ff9Note", "driver.cap.ramLine",
+  "progress.gc.title", "progress.gc.done", "progress.gc.importing",
+  "progress.loading.file", "progress.loading.song", "progress.loading.sfx",
+  "progress.loading.folder", "progress.n64.title", "progress.iso.title",
+  "progress.snes.title", "progress.nes.title", "progress.project.title",
+  "progress.midi.title", "progress.sf2.title",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -16569,6 +16607,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"usable", "56 KiB"},
         {"encoding", "brr"},
         {"block", "16"},
+        {"title", "Prelude"},
+        {"folder", "music"},
     };
     for (const auto& [name, value] : extra) subs.push_back({name, value});
     const std::string text = akseq::loc::tr(key, std::span<const akseq::loc::Substitution>(subs));
@@ -23821,8 +23861,24 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     playback_.pause();
     transport_->setPlaying(false);
   }
-  std::ifstream f(romPath, std::ios::binary);
-  if (!f) {
+  struct RomReadOutcome {
+    bool opened = false;
+    std::vector<std::uint8_t> bytes;
+    std::string title;
+  };
+  RomReadOutcome romRead = runWithLoadingProgress(
+      uiText("progress.snes.title"), akseq::ui::pathText(romPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        RomReadOutcome out;
+        std::ifstream f(romPath, std::ios::binary);
+        if (!f) return out;
+        out.bytes = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f),
+                                              std::istreambuf_iterator<char>());
+        out.opened = true;
+        out.title = akseq::codec::snes::snesCartridgeTitle(out.bytes);
+        return out;
+      });
+  if (!romRead.opened) {
     // These three sentences were English QStringLiterals in an otherwise translated shell; they are new keys
     // because no existing one covered the SNES ROM path (docs/21). The path is a substitution, not a
     // concatenation, so the colon and its spacing move with the translation.
@@ -23830,7 +23886,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         uiText("status.rom.unreadable", {{"file", akseq::ui::pathUtf8(romPath)}}));
     return;
   }
-  romBytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  romBytes_ = std::move(romRead.bytes);
   romPath_ = romPath;
   // A SOURCE SWITCH CLEARS THE OTHER COLLECTIONS (docs/124). The Song Lists are chosen by source, and
   // `isNesRomOpen()`/`isIsoDiscOpen()` are tested before the SNES list; left standing, the OLD source's
@@ -23852,7 +23908,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   // validated internal header; the RD branch below deliberately clears the title again, because its only
   // header text is the translation patch's.
   romInfo_ = {};
-  romInfo_.title = akseq::codec::snes::snesCartridgeTitle(romBytes_);
+  romInfo_.title = std::move(romRead.title);
   // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
   setLoadedDocument(romBytes_, akseq::ui::pathText(romPath.filename()), "snes-rom");
   hexSequenceMatchesImage_ = false;
@@ -24309,15 +24365,29 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
     playback_.pause();
     transport_->setPlaying(false);
   }
-  std::ifstream f(romPath, std::ios::binary);
-  if (!f) {
+  struct NesReadOutcome {
+    bool opened = false;
+    std::vector<std::uint8_t> bytes;
+    akseq::codec::nes::NesRomProbe probe{};
+  };
+  NesReadOutcome nesRead = runWithLoadingProgress(
+      uiText("progress.nes.title"), akseq::ui::pathText(romPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        NesReadOutcome out;
+        std::ifstream f(romPath, std::ios::binary);
+        if (!f) return out;
+        out.bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        out.opened = true;
+        out.probe = akseq::codec::nes::probeNesRom(out.bytes);
+        return out;
+      });
+  if (!nesRead.opened) {
     statusBar()->showMessage(
         uiText("status.rom.unreadable", {{"file", akseq::ui::pathUtf8(romPath)}}));
     return;
   }
-  std::vector<std::uint8_t> bytes;
-  bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-  const auto probe = akseq::codec::nes::probeNesRom(bytes);
+  std::vector<std::uint8_t> bytes = std::move(nesRead.bytes);
+  const auto probe = nesRead.probe;
   if (probe.game == akseq::codec::nes::NesGame::Unknown) {
     statusBar()->showMessage(
         uiText("status.rom.unsupported", {{"file", akseq::ui::pathUtf8(romPath)}}));
@@ -24496,7 +24566,8 @@ void MainWindow::clearN64SourceState() {
 }
 
 bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
-                                QString* error) {
+                                QString* error,
+                                std::optional<akseq::codec::n64::N64SfxCatalogue> precomputedSfx) {
   if (error != nullptr) error->clear();
   if (loaded.songs.empty() || loaded.set.bytes.empty()) {
     if (error != nullptr) *error = QStringLiteral("the N64 source carries no sequence members");
@@ -24566,7 +24637,9 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   // handling and the open path share one index space. The enumeration is pure and total; a refusal is a NAMED
   // report line (and leaves a zero-row tab), never a fabricated row.
   n64SfxCatalogue_ = akseq::codec::n64::N64SfxCatalogue{};
-  {
+  if (precomputedSfx.has_value()) {
+    n64SfxCatalogue_ = std::move(*precomputedSfx);
+  } else {
     auto sfx = akseq::codec::n64::enumerateN64SoundEffects(n64Set_);
     if (sfx.ok()) {
       n64SfxCatalogue_ = std::move(sfx.value);
@@ -24604,22 +24677,53 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
     playback_.pause();
     transport_->setPlaying(false);
   }
-  auto loaded = akseq::ui::loadN64SetFromPath(romOrSetPath);
-  if (!loaded.ok()) {
+  struct N64LoadOutcome {
+    akseq::base::Result<akseq::ui::N64LoadedSet> loaded;
+    std::optional<akseq::codec::n64::N64SfxCatalogue> sfxCatalogue;
+  };
+  N64LoadOutcome outcome = runWithLoadingProgress(
+      uiText("progress.n64.title"), akseq::ui::pathText(romOrSetPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        N64LoadOutcome out;
+        out.loaded = akseq::ui::loadN64SetFromPath(
+            romOrSetPath, [&](int percent, const std::string& detail) {
+              if (percent >= 0) {
+                reporter.setProgress(percent, detail);
+              } else {
+                reporter.setIndeterminate(detail);
+              }
+            });
+        if (out.loaded.ok()) {
+          reporter.setIndeterminate("Enumerating sound effects...");
+          auto sfx = akseq::codec::n64::enumerateN64SoundEffects(out.loaded.value.set);
+          akseq::codec::n64::N64SfxCatalogue cat;
+          if (sfx.ok()) {
+            cat = std::move(sfx.value);
+          } else {
+            cat.diagnostics.push_back(
+                "SFX enumeration refused: " + std::string(akseq::base::codeName(sfx.error.code)) +
+                ": " + sfx.error.detail);
+          }
+          out.sfxCatalogue = std::move(cat);
+        }
+        return out;
+      });
+  if (!outcome.loaded.ok()) {
     statusBar()->showMessage(uiText("status.load.failed",
-                                    {{"detail", std::string(akseq::base::codeName(loaded.error.code)) +
-                                                    ": " + loaded.error.detail}}));
+                                    {{"detail", std::string(akseq::base::codeName(outcome.loaded.error.code)) +
+                                                    ": " + outcome.loaded.error.detail}}));
     return;
   }
-  const std::size_t songs = loaded.value.songs.size();
+  const std::size_t songs = outcome.loaded.value.songs.size();
   // ONE PICKED `.miniusf` FILE IS ONE SONG (user report 2026-11-12: "when loading a miniusf file the preview
   // song list loads? that's odd. It should just load the song I load"). The loader marks that offer
   // `singleSong`; the SOURCE and the SONG are the same thing there, so the open imports it directly and no
   // picker is raised - asking "which song of a one-song source" is the oddity the user reported. A folder, an
   // extracted set, a ROM and a set image keep the picker below.
-  const bool singleSongOffer = loaded.value.singleSong;
+  const bool singleSongOffer = outcome.loaded.value.singleSong;
   QString adoptError;
-  if (!adoptN64Source(std::move(loaded.value), romOrSetPath, &adoptError)) {
+  if (!adoptN64Source(std::move(outcome.loaded.value), romOrSetPath, &adoptError,
+                      std::move(outcome.sfxCatalogue))) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", adoptError.toStdString()}}));
     return;
   }
@@ -24669,8 +24773,8 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   gcSongTitles_.clear();
   gcCatalog_ = {};
   gcImportReport_.clear();
+  gcCueRows_.clear();
   gcSourcePath_ = path;
-  std::vector<std::uint8_t> bytes;
 
   // A WII "AudioRes" TREE, LISTED BY PATH (2026-11-19). An extracted Super Mario Galaxy disc keeps its music as
   // AudioRes/Stream/*.ast - the GameCube AST format this build already decodes - plus a Seqs/JaiSeq.arc of JAI2 BMS
@@ -24702,117 +24806,135 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     std::filesystem::path audioRes;
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec) && hasAudioResStreams(path, &audioRes)) {
-      gcAudioResRoot_ = audioRes;
-      const std::filesystem::path streams = audioRes / "Stream";
-      std::vector<std::filesystem::path> astFiles;
-      for (auto it = std::filesystem::directory_iterator(streams, ec);
-           it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        std::string extension = akseq::ui::pathUtf8(it->path().extension());
-        std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (it->is_regular_file(ec) && extension == ".ast") astFiles.push_back(it->path());
-      }
-      std::sort(astFiles.begin(), astFiles.end());
-      gcStreamPaths_ = astFiles;
-      std::size_t sequenced = 0;
-      {
-        const auto seqArc = audioRes / "Seqs" / "JaiSeq.arc";
-        if (std::filesystem::exists(seqArc, ec)) sequenced = 1;  // its count is not known without the RARC walk
-      }
-      for (std::size_t i = 0; i < astFiles.size(); ++i) {
-        akseq::collection::CatalogSong row;
-        row.kind = akseq::collection::SongKind::Music;
-        row.title = "Stream: " + akseq::ui::pathUtf8(astFiles[i].stem());
-        row.sourceIndex = static_cast<int>(i);
-        std::error_code sizeError;
-        row.length = static_cast<std::size_t>(std::filesystem::file_size(astFiles[i], sizeError));
-        gcCatalog_.music.push_back(std::move(row));
-      }
-      gcImportReport_.push_back("Wii AudioRes tree: " + std::to_string(astFiles.size()) +
-                                " streamed track(s) under " + akseq::ui::pathUtf8(audioRes));
-      if (sequenced != 0) {
-        gcImportReport_.push_back(
-            "the sequenced cues in Seqs/JaiSeq.arc decode (JAI2 BMS) but their bank (SMR.szs, a JAS2 IBNT/ENVT "
-            "container) is not readable yet, so they are not listed (docs/194 §194.23)");
-      }
-      if (astFiles.empty()) {
-        if (error != nullptr) *error = QStringLiteral("the AudioRes tree lists no .ast streams");
-        return false;
-      }
-      // THE SEQUENCED CUES, LISTED BESIDE THE STREAMS (2026-11-19). `Seqs/JaiSeq.arc` is a plain RARC of Yaz0-wrapped
-      // BMS bodies named `smg_<tune>_midi_cnv.szs`. 61 of the 105 share their tune with a stream, so each such row can
-      // PREVIEW that tune today; the rest refuse by name until the SMR.szs JAS2 bank reader lands (docs/194 §194.23).
-      {
-        const auto tuneKey = [](std::string name) {
-          std::transform(name.begin(), name.end(), name.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-          const auto stripPrefix = [&name](const char* prefix) {
-            const std::string text(prefix);
-            if (name.rfind(text, 0) == 0) name.erase(0, text.size());
-          };
-          const auto stripSuffix = [&name](const char* suffix) {
-            const std::string text(suffix);
-            if (name.size() >= text.size() && name.compare(name.size() - text.size(), text.size(), text) == 0) {
-              name.erase(name.size() - text.size());
+      struct WiiAudioResOutcome {
+        std::vector<std::filesystem::path> astFiles;
+        std::vector<GcCueRow> cueRows;
+        akseq::collection::SongCatalog catalog;
+        std::vector<std::string> report;
+        std::string error;
+      };
+      WiiAudioResOutcome wiiOut = runWithLoadingProgress(
+          uiText("progress.gc.title"), akseq::ui::pathText(path.filename()),
+          [&](akseq::ui::LoadingProgressReporter& reporter) {
+            WiiAudioResOutcome out;
+            std::error_code innerEc;
+            const std::filesystem::path streams = audioRes / "Stream";
+            reporter.setIndeterminate("Scanning AudioRes/Stream...");
+            for (auto it = std::filesystem::directory_iterator(streams, innerEc);
+                 it != std::filesystem::directory_iterator(); it.increment(innerEc)) {
+              if (innerEc) break;
+              std::string extension = akseq::ui::pathUtf8(it->path().extension());
+              std::transform(extension.begin(), extension.end(), extension.begin(),
+                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+              if (it->is_regular_file(innerEc) && extension == ".ast") out.astFiles.push_back(it->path());
             }
-          };
-          stripPrefix("smg_");
-          stripSuffix("_midi_cnv.szs");
-          stripSuffix("_midi_cnv");
-          stripSuffix(".ast");
-          stripSuffix("_strm");
-          stripSuffix("_multi");
-          return name;
-        };
-        std::map<std::string, std::filesystem::path> streamByTune;
-        for (const auto& streamPath : astFiles) {
-          streamByTune.emplace(tuneKey(akseq::ui::pathUtf8(streamPath.stem())), streamPath);
-        }
-        const std::filesystem::path seqArc = audioRes / "Seqs" / "JaiSeq.arc";
-        std::error_code arcEc;
-        if (std::filesystem::exists(seqArc, arcEc)) {
-          std::ifstream arcIn(seqArc, std::ios::binary);
-          std::vector<std::uint8_t> arcBytes((std::istreambuf_iterator<char>(arcIn)),
-                                             std::istreambuf_iterator<char>());
-          const auto members = akseq::codec::gc::readRarc(arcBytes, 4096, 16u * 1024u * 1024u);
-          if (members.ok()) {
-            for (const auto& member : members.value) {
-              if (member.path.empty()) continue;
-              std::string title = akseq::ui::pathUtf8(
-                  std::filesystem::path(member.path).stem());  // drop the .szs wrapper
-              const std::string key = tuneKey(title);
-              GcCueRow cue;
-              cue.title = "BGM: " + (key.empty() ? title : key);
-              if (const auto found = streamByTune.find(key); found != streamByTune.end()) {
-                cue.streamPath = found->second;
+            std::sort(out.astFiles.begin(), out.astFiles.end());
+            std::size_t sequenced = 0;
+            {
+              const auto seqArc = audioRes / "Seqs" / "JaiSeq.arc";
+              if (std::filesystem::exists(seqArc, innerEc)) sequenced = 1;
+            }
+            for (std::size_t i = 0; i < out.astFiles.size(); ++i) {
+              akseq::collection::CatalogSong row;
+              row.kind = akseq::collection::SongKind::Music;
+              row.title = "Stream: " + akseq::ui::pathUtf8(out.astFiles[i].stem());
+              row.sourceIndex = static_cast<int>(i);
+              std::error_code sizeError;
+              row.length = static_cast<std::size_t>(std::filesystem::file_size(out.astFiles[i], sizeError));
+              out.catalog.music.push_back(std::move(row));
+            }
+            out.report.push_back("Wii AudioRes tree: " + std::to_string(out.astFiles.size()) +
+                                 " streamed track(s) under " + akseq::ui::pathUtf8(audioRes));
+            if (sequenced != 0) {
+              out.report.push_back(
+                  "the sequenced cues in Seqs/JaiSeq.arc decode (JAI2 BMS) but their bank (SMR.szs, a JAS2 IBNT/ENVT "
+                  "container) is not readable yet, so they are not listed (docs/194 §194.23)");
+            }
+            if (out.astFiles.empty()) {
+              out.error = "the AudioRes tree lists no .ast streams";
+              return out;
+            }
+            const auto tuneKey = [](std::string name) {
+              std::transform(name.begin(), name.end(), name.begin(),
+                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+              const auto stripPrefix = [&name](const char* prefix) {
+                const std::string text(prefix);
+                if (name.rfind(text, 0) == 0) name.erase(0, text.size());
+              };
+              const auto stripSuffix = [&name](const char* suffix) {
+                const std::string text(suffix);
+                if (name.size() >= text.size() &&
+                    name.compare(name.size() - text.size(), text.size(), text) == 0) {
+                  name.erase(name.size() - text.size());
+                }
+              };
+              stripPrefix("smg_");
+              stripSuffix("_midi_cnv.szs");
+              stripSuffix("_midi_cnv");
+              stripSuffix(".ast");
+              stripSuffix("_strm");
+              stripSuffix("_multi");
+              return name;
+            };
+            std::map<std::string, std::filesystem::path> streamByTune;
+            for (const auto& streamPath : out.astFiles) {
+              streamByTune.emplace(tuneKey(akseq::ui::pathUtf8(streamPath.stem())), streamPath);
+            }
+            const std::filesystem::path seqArc = audioRes / "Seqs" / "JaiSeq.arc";
+            std::error_code arcEc;
+            if (std::filesystem::exists(seqArc, arcEc)) {
+              reporter.setIndeterminate("Reading Seqs/JaiSeq.arc...");
+              std::ifstream arcIn(seqArc, std::ios::binary);
+              std::vector<std::uint8_t> arcBytes((std::istreambuf_iterator<char>(arcIn)),
+                                                 std::istreambuf_iterator<char>());
+              const auto members = akseq::codec::gc::readRarc(arcBytes, 4096, 16u * 1024u * 1024u);
+              if (members.ok()) {
+                for (const auto& member : members.value) {
+                  if (member.path.empty()) continue;
+                  std::string title = akseq::ui::pathUtf8(
+                      std::filesystem::path(member.path).stem());
+                  const std::string key = tuneKey(title);
+                  GcCueRow cue;
+                  cue.title = "BGM: " + (key.empty() ? title : key);
+                  if (const auto found = streamByTune.find(key); found != streamByTune.end()) {
+                    cue.streamPath = found->second;
+                  }
+                  out.cueRows.push_back(std::move(cue));
+                }
+              } else {
+                out.report.push_back("the sequenced cue archive did not parse: " + members.error.detail);
               }
-              gcCueRows_.push_back(std::move(cue));
             }
-          } else {
-            gcImportReport_.push_back("the sequenced cue archive did not parse: " + members.error.detail);
-          }
-        }
-        std::sort(gcCueRows_.begin(), gcCueRows_.end(),
-                  [](const GcCueRow& a, const GcCueRow& b) { return a.title < b.title; });
-        std::size_t previewable = 0;
-        for (const auto& cue : gcCueRows_) {
-          if (!cue.streamPath.empty()) ++previewable;
-        }
-        for (std::size_t i = 0; i < gcCueRows_.size(); ++i) {
-          akseq::collection::CatalogSong row;
-          row.kind = akseq::collection::SongKind::Music;
-          row.title = gcCueRows_[i].title;
-          row.sourceIndex = static_cast<int>(astFiles.size() + i);
-          gcCatalog_.music.push_back(std::move(row));
-        }
-        if (!gcCueRows_.empty()) {
-          gcImportReport_.push_back(
-              "sequenced cues: " + std::to_string(gcCueRows_.size()) + " listed, " +
-              std::to_string(previewable) +
-              " with a stream of the same tune (its preview plays that stream; the sequenced arrangement needs the "
-              "SMR.szs JAS2 bank, docs/194 §194.23)");
-        }
+            std::sort(out.cueRows.begin(), out.cueRows.end(),
+                      [](const GcCueRow& a, const GcCueRow& b) { return a.title < b.title; });
+            std::size_t previewable = 0;
+            for (const auto& cue : out.cueRows) {
+              if (!cue.streamPath.empty()) ++previewable;
+            }
+            for (std::size_t i = 0; i < out.cueRows.size(); ++i) {
+              akseq::collection::CatalogSong row;
+              row.kind = akseq::collection::SongKind::Music;
+              row.title = out.cueRows[i].title;
+              row.sourceIndex = static_cast<int>(out.astFiles.size() + i);
+              out.catalog.music.push_back(std::move(row));
+            }
+            if (!out.cueRows.empty()) {
+              out.report.push_back(
+                  "sequenced cues: " + std::to_string(out.cueRows.size()) + " listed, " +
+                  std::to_string(previewable) +
+                  " with a stream of the same tune (its preview plays that stream; the sequenced arrangement needs the "
+                  "SMR.szs JAS2 bank, docs/194 §194.23)");
+            }
+            return out;
+          });
+      gcAudioResRoot_ = audioRes;
+      gcStreamPaths_ = std::move(wiiOut.astFiles);
+      gcCatalog_ = std::move(wiiOut.catalog);
+      gcImportReport_ = std::move(wiiOut.report);
+      for (auto& cue : wiiOut.cueRows) gcCueRows_.push_back(std::move(cue));
+      if (!wiiOut.error.empty()) {
+        if (error != nullptr) *error = QString::fromStdString(wiiOut.error);
+        return false;
       }
       for (const auto& row : gcCatalog_.music) gcSongTitles_.push_back(row.title);
       // THE SAME ROW-SELECTION RULE AS THE SET PATH: an explicit index opens it, a single document opens itself,
@@ -24842,178 +24964,6 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
   gcAudioResRoot_.clear();
   gcStreamPaths_.clear();
 
-  // THE LOAD IS LONG ENOUGH TO NEED A PROGRESS BAR (the user, 2026-11-14: "we also need a progress bar for
-  // when the isos are loading"): a 1.4 GiB disc image is streamed, and Twilight Princess reads 232 wave
-  // archives. The loader reports each audio file it reads; this modal is determinate from the first tick
-  // (the count comes before any file is read) and is not shown at all in a check run, where a modal would
-  // block the automation and a screenshot would photograph it instead of the result.
-  std::unique_ptr<QProgressDialog> progress;
-  if (isVisible() && !suppressModals_) {
-    progress = std::make_unique<QProgressDialog>(
-        QString::fromStdString(akseq::loc::tr("progress.gc.title")), QString(), 0, 100, this);
-    progress->setWindowTitle(QString::fromStdString(akseq::loc::tr("progress.gc.title")));
-    progress->setWindowModality(Qt::WindowModal);
-    progress->setCancelButton(nullptr);
-    progress->setMinimumDuration(350);
-    progress->setAutoClose(false);
-    progress->setAutoReset(false);
-    progress->setValue(0);
-  }
-  const auto reportProgress = [&progress](const akseq::codec::gc::GcSetLoadProgress& update) {
-    if (progress == nullptr) return;
-    int percent = 0;
-    if (update.filesTotal > 0) {
-      percent = static_cast<int>((update.filesDone * 100) / update.filesTotal);
-    } else if (update.bytesTotal > 0) {
-      percent = static_cast<int>(std::min<std::uint64_t>(100, (update.bytesDone * 100) / update.bytesTotal));
-    }
-    QString label = QString::fromStdString(akseq::loc::tr("progress.gc.title"));
-    if (!update.file.empty()) {
-      label += QStringLiteral("\n%1").arg(QString::fromStdString(update.file));
-    }
-    if (update.filesTotal > 0) {
-      label += QStringLiteral("  (%1/%2)").arg(update.filesDone).arg(update.filesTotal);
-    }
-    progress->setLabelText(label);
-    progress->setValue(static_cast<int>(std::clamp(percent, 0, 100)));
-    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-  };
-
-  if (std::filesystem::is_directory(path)) {
-    // A SHOWMIIWADS EXTRACTION IS A WII JAUDIO2 SOURCE, not a GameCube tree (docs/197): the folder's `.app`
-    // contents are already plaintext, and content 2's U8 holds `rockman9.brsar`. Build the WJ2S envelope; only
-    // a folder WITHOUT `.app` files falls through to the GC tree loader. If the caller passed the parent of the
-    // extraction, descend one level to the folder that actually holds the `.app` files.
-    std::filesystem::path wiiRoot = path;
-    bool hasAppContents = false;
-    {
-      std::error_code dirError;
-      for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
-        std::string extension = akseq::ui::pathUtf8(entry.path().extension());
-        std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (entry.is_regular_file() && extension == ".app") {
-          hasAppContents = true;
-          break;
-        }
-      }
-      if (!hasAppContents) {
-        for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
-          if (!entry.is_directory()) continue;
-          std::error_code innerError;
-          for (const auto& inner : std::filesystem::directory_iterator(entry.path(), innerError)) {
-            std::string extension = akseq::ui::pathUtf8(inner.path().extension());
-            std::transform(extension.begin(), extension.end(), extension.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (inner.is_regular_file() && extension == ".app") {
-              wiiRoot = entry.path();
-              hasAppContents = true;
-              break;
-            }
-          }
-          if (hasAppContents) break;
-        }
-      }
-    }
-    if (hasAppContents) {
-      std::string wiiError;
-      auto built = akseq::codec::wii::buildWiiSetFromExtractedFolder(wiiRoot, &wiiError);
-      if (!built.ok()) {
-        if (error != nullptr) *error = QString::fromStdString(wiiError.empty() ? built.error.detail : wiiError);
-        return false;
-      }
-      bytes = std::move(built.value);
-    } else {
-      auto built = akseq::codec::gc::buildSetFromDirectory(path, nullptr, reportProgress);
-      if (!built.ok()) {
-        if (error != nullptr) *error = QString::fromStdString(built.error.detail);
-        return false;
-      }
-      auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
-      if (!serialised.ok()) {
-        if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
-        return false;
-      }
-      bytes = std::move(serialised.value);
-    }
-  } else {
-    std::ifstream probe(path, std::ios::binary);
-    if (!probe) {
-      if (error != nullptr) *error = QString::fromStdString("cannot open " + path.string());
-      return false;
-    }
-    std::array<std::uint8_t, 0x440> header{};
-    probe.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-    const auto headerBytes = static_cast<std::size_t>(probe.gcount());
-    const bool isSetImage = headerBytes >= 12 && header[0] == 'G' && header[1] == 'C' &&
-                            header[2] == 'J' && header[3] == '1';
-    const bool isGameCubeDisc = headerBytes >= 0x440 && header[0x1C] == 0xC2 && header[0x1D] == 0x33 &&
-                                header[0x1E] == 0x9F && header[0x1F] == 0x3D;
-    // RVZ (Dolphin WIA-v2, zstd) has no readable ISO magic at the file start: the container magic is the
-    // discriminator, and the factory below decompresses/validates the embedded GameCube disc.
-    const bool isEvz = headerBytes >= 4 && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
-                       header[3] == 0x01;
-    // WIIWARE WAD (2026-11-14): WADs must be extracted and decrypted before their contents can be loaded.
-    // The product does not read the encrypted container and does not ask for/handle a Wii common key; the
-    // extracted `.app` folder is the supported route. Keep the refusal one sentence long.
-    const bool isWad = headerBytes >= 8 && header[0] == 0x00 && header[1] == 0x00 && header[2] == 0x00 &&
-                       header[3] == 0x20 && header[4] == 'I' && header[5] == 's';
-    if (isWad) {
-      if (error != nullptr) {
-        *error = QString::fromStdString(akseq::loc::tr("wad.extract.body"));
-      }
-      return false;
-    }
-    // WII DISC IMAGES (2026-11-19, the user's Super Mario Galaxy report): a Wii disc's files live in AES-encrypted
-    // partitions and the product neither reads the encrypted container nor handles a Wii common key, so the
-    // extracted folder is the supported route. Same one-sentence refusal shape as the WAD above ("put the same kind
-    // of error that the wad file puts up"): RVZ stores the disc type in its disc-info block at +0x48, and a Wii ISO
-    // carries the Wii magic at 0x18.
-    const auto be32At = [&header](std::size_t at) {
-      return (static_cast<std::uint32_t>(header[at]) << 24) |
-             (static_cast<std::uint32_t>(header[at + 1]) << 16) |
-             (static_cast<std::uint32_t>(header[at + 2]) << 8) | static_cast<std::uint32_t>(header[at + 3]);
-    };
-    const bool isWiiDiscRvz = headerBytes >= 0x4C && header[0] == 'R' && header[1] == 'V' && header[2] == 'Z' &&
-                              header[3] == 0x01 && be32At(0x48) == 2;
-    const bool isWiiDiscIso = headerBytes >= 0x1C && be32At(0x18) == 0x5D1C9EA3;
-    if (isWiiDiscRvz || isWiiDiscIso) {
-      if (error != nullptr) {
-        *error = QString::fromStdString(akseq::loc::tr("wii.disc.extract.body"));
-      }
-      return false;
-    } else if (isSetImage) {
-      std::ifstream in(path, std::ios::binary);
-      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    } else if (isGameCubeDisc || isEvz) {
-      // A DISC IMAGE IS STREAMED, NOT LOADED (gc_set.h / gc_disc_image.h): the loader reads the boot header and
-      // FST through the image interface and seeks for the audio files (an RVZ is decompressed on demand), then
-      // the set is serialised for the driver.
-      auto built = akseq::codec::gc::buildSetFromDiscImageFile(path, nullptr, reportProgress);
-      if (!built.ok()) {
-        if (error != nullptr) *error = QString::fromStdString(built.error.detail);
-        return false;
-      }
-      auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
-      if (!serialised.ok()) {
-        if (error != nullptr) *error = QString::fromStdString(serialised.error.detail);
-        return false;
-      }
-      bytes = std::move(serialised.value);
-    } else {
-      if (error != nullptr) {
-        *error = QStringLiteral("not a GameCube JAudio set image or a GameCube disc image (ISO/GCM/RVZ)");
-      }
-      return false;
-    }
-  }
-  if (progress != nullptr) {
-    progress->setLabelText(QString::fromStdString(akseq::loc::tr("progress.gc.done")));
-    progress->setValue(100);
-    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-    progress.reset();
-  }
-  gcSetBytes_ = std::move(bytes);
   const akseq::driver::InputDriver* gcDriver = nullptr;
   for (const akseq::driver::InputDriver* driver : akseq::driver::inputDrivers()) {
     if (driver->id() == "gc") gcDriver = driver;
@@ -25022,30 +24972,186 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
     if (error != nullptr) *error = QStringLiteral("the gc input driver is not registered in this build");
     return false;
   }
-  akseq::driver::InputBytes input;
-  input.kind = akseq::driver::InputKind::SetImage;
-  input.image = gcSetBytes_;
-  auto catalogue = gcDriver->list(input);
-  if (!catalogue.ok()) {
-    if (error != nullptr) *error = QString::fromStdString(catalogue.error.detail);
+
+  struct GcSourceLoadOutcome {
+    bool ok = false;
+    std::string errorLocKey;
+    std::string errorDetail;
+    std::vector<std::uint8_t> bytes;
+    akseq::collection::SongCatalog catalog;
+  };
+  GcSourceLoadOutcome gcOutcome = runWithLoadingProgress(
+      uiText("progress.gc.title"), akseq::ui::pathText(path.filename()),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        GcSourceLoadOutcome out;
+        const auto reportProgress = [&reporter](const akseq::codec::gc::GcSetLoadProgress& update) {
+          std::string detail = update.file;
+          if (update.filesTotal > 0) {
+            if (!detail.empty()) detail += "  ";
+            detail += "(" + std::to_string(update.filesDone) + "/" +
+                      std::to_string(update.filesTotal) + ")";
+          }
+          if (update.filesTotal > 0) {
+            const int percent = static_cast<int>((update.filesDone * 100) / update.filesTotal);
+            reporter.setProgress(percent, detail);
+          } else if (update.bytesTotal > 0) {
+            const int percent =
+                static_cast<int>(std::min<std::uint64_t>(100, (update.bytesDone * 100) / update.bytesTotal));
+            reporter.setProgress(percent, detail);
+          } else {
+            reporter.setIndeterminate(detail);
+          }
+        };
+
+        if (std::filesystem::is_directory(path)) {
+          std::filesystem::path wiiRoot = path;
+          bool hasAppContents = false;
+          {
+            std::error_code dirError;
+            for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
+              std::string extension = akseq::ui::pathUtf8(entry.path().extension());
+              std::transform(extension.begin(), extension.end(), extension.begin(),
+                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+              if (entry.is_regular_file() && extension == ".app") {
+                hasAppContents = true;
+                break;
+              }
+            }
+            if (!hasAppContents) {
+              for (const auto& entry : std::filesystem::directory_iterator(path, dirError)) {
+                if (!entry.is_directory()) continue;
+                std::error_code innerError;
+                for (const auto& inner : std::filesystem::directory_iterator(entry.path(), innerError)) {
+                  std::string extension = akseq::ui::pathUtf8(inner.path().extension());
+                  std::transform(extension.begin(), extension.end(), extension.begin(),
+                                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                  if (inner.is_regular_file() && extension == ".app") {
+                    wiiRoot = entry.path();
+                    hasAppContents = true;
+                    break;
+                  }
+                }
+                if (hasAppContents) break;
+              }
+            }
+          }
+          if (hasAppContents) {
+            reporter.setIndeterminate("Reading WiiWare contents...");
+            std::string wiiError;
+            auto built = akseq::codec::wii::buildWiiSetFromExtractedFolder(wiiRoot, &wiiError);
+            if (!built.ok()) {
+              out.errorDetail = wiiError.empty() ? built.error.detail : wiiError;
+              return out;
+            }
+            out.bytes = std::move(built.value);
+          } else {
+            auto built = akseq::codec::gc::buildSetFromDirectory(path, nullptr, reportProgress);
+            if (!built.ok()) {
+              out.errorDetail = built.error.detail;
+              return out;
+            }
+            auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+            if (!serialised.ok()) {
+              out.errorDetail = serialised.error.detail;
+              return out;
+            }
+            out.bytes = std::move(serialised.value);
+          }
+        } else {
+          std::ifstream probe(path, std::ios::binary);
+          if (!probe) {
+            out.errorDetail = "cannot open " + path.string();
+            return out;
+          }
+          std::array<std::uint8_t, 0x440> header{};
+          probe.read(reinterpret_cast<char*>(header.data()),
+                     static_cast<std::streamsize>(header.size()));
+          const auto headerBytes = static_cast<std::size_t>(probe.gcount());
+          const bool isSetImage = headerBytes >= 12 && header[0] == 'G' && header[1] == 'C' &&
+                                  header[2] == 'J' && header[3] == '1';
+          const bool isGameCubeDisc = headerBytes >= 0x440 && header[0x1C] == 0xC2 &&
+                                      header[0x1D] == 0x33 && header[0x1E] == 0x9F &&
+                                      header[0x1F] == 0x3D;
+          const bool isEvz = headerBytes >= 4 && header[0] == 'R' && header[1] == 'V' &&
+                             header[2] == 'Z' && header[3] == 0x01;
+          const bool isWad = headerBytes >= 8 && header[0] == 0x00 && header[1] == 0x00 &&
+                             header[2] == 0x00 && header[3] == 0x20 && header[4] == 'I' &&
+                             header[5] == 's';
+          if (isWad) {
+            out.errorLocKey = "wad.extract.body";
+            return out;
+          }
+          const auto be32At = [&header](std::size_t at) {
+            return (static_cast<std::uint32_t>(header[at]) << 24) |
+                   (static_cast<std::uint32_t>(header[at + 1]) << 16) |
+                   (static_cast<std::uint32_t>(header[at + 2]) << 8) |
+                   static_cast<std::uint32_t>(header[at + 3]);
+          };
+          const bool isWiiDiscRvz = headerBytes >= 0x4C && header[0] == 'R' && header[1] == 'V' &&
+                                    header[2] == 'Z' && header[3] == 0x01 && be32At(0x48) == 2;
+          const bool isWiiDiscIso = headerBytes >= 0x1C && be32At(0x18) == 0x5D1C9EA3;
+          if (isWiiDiscRvz || isWiiDiscIso) {
+            out.errorLocKey = "wii.disc.extract.body";
+            return out;
+          } else if (isSetImage) {
+            reporter.setIndeterminate("Reading " + path.filename().string());
+            std::ifstream in(path, std::ios::binary);
+            out.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+          } else if (isGameCubeDisc || isEvz) {
+            auto built = akseq::codec::gc::buildSetFromDiscImageFile(path, nullptr, reportProgress);
+            if (!built.ok()) {
+              out.errorDetail = built.error.detail;
+              return out;
+            }
+            auto serialised = akseq::codec::gc::serialiseSetImage(built.value);
+            if (!serialised.ok()) {
+              out.errorDetail = serialised.error.detail;
+              return out;
+            }
+            out.bytes = std::move(serialised.value);
+          } else {
+            out.errorDetail =
+                "not a GameCube JAudio set image or a GameCube disc image (ISO/GCM/RVZ)";
+            return out;
+          }
+        }
+
+        reporter.setIndeterminate("Listing GameCube songs...");
+        akseq::driver::InputBytes input;
+        input.kind = akseq::driver::InputKind::SetImage;
+        input.image = out.bytes;
+        auto catalogue = gcDriver->list(input);
+        if (!catalogue.ok()) {
+          out.errorDetail = catalogue.error.detail;
+          return out;
+        }
+        out.catalog = std::move(catalogue.value);
+        if (!akseq::codec::wii::looksLikeWiiSet(out.bytes)) {
+          auto streamSet = akseq::codec::gc::parseSetImage(out.bytes);
+          if (streamSet.ok() && !streamSet.value.streams.empty()) {
+            const int streamBase = static_cast<int>(streamSet.value.sequences.size());
+            for (std::size_t i = 0; i < streamSet.value.streams.size(); ++i) {
+              akseq::collection::CatalogSong row;
+              row.kind = akseq::collection::SongKind::Music;
+              row.title = "Stream: " + streamSet.value.streams[i].name;
+              row.sourceIndex = streamBase + static_cast<int>(i);
+              out.catalog.music.push_back(row);
+            }
+          }
+        }
+        out.ok = true;
+        return out;
+      });
+  if (!gcOutcome.ok) {
+    if (error != nullptr) {
+      *error = !gcOutcome.errorLocKey.empty()
+                   ? QString::fromStdString(akseq::loc::tr(gcOutcome.errorLocKey.c_str()))
+                   : QString::fromStdString(gcOutcome.errorDetail);
+    }
     return false;
   }
-  gcCatalog_ = std::move(catalogue.value);
-  // STREAMED MUSIC ROWS (2026-11-15): the set image carries AudioRes/Stream/*.ast. Each becomes a music row whose
-  // sourceIndex is the sequence count + stream index; the accept path decodes it into the GC preview engine.
-  if (!akseq::codec::wii::looksLikeWiiSet(gcSetBytes_)) {
-    auto streamSet = akseq::codec::gc::parseSetImage(gcSetBytes_);
-    if (streamSet.ok() && !streamSet.value.streams.empty()) {
-      const int streamBase = static_cast<int>(streamSet.value.sequences.size());
-      for (std::size_t i = 0; i < streamSet.value.streams.size(); ++i) {
-        akseq::collection::CatalogSong row;
-        row.kind = akseq::collection::SongKind::Music;
-        row.title = "Stream: " + streamSet.value.streams[i].name;
-        row.sourceIndex = streamBase + static_cast<int>(i);
-        gcCatalog_.music.push_back(row);
-      }
-    }
-  }
+  gcSetBytes_ = std::move(gcOutcome.bytes);
+  gcCatalog_ = std::move(gcOutcome.catalog);
   for (const akseq::collection::CatalogSong& row : gcCatalog_.music) gcSongTitles_.push_back(row.title);
   if (gcSongTitles_.empty()) {
     if (error != nullptr) *error = QStringLiteral("the set lists no songs");
@@ -25104,18 +25210,27 @@ bool MainWindow::openGcSource(const std::filesystem::path& path, int requestedSo
 // stream of the same tune. The decode and the preview engine are the set-image stream path, unchanged.
 bool MainWindow::openGcStreamPath(const std::filesystem::path& streamPath, const std::string& labelOverride,
                                   QString* error, bool previewOnly) {
-  std::ifstream in(streamPath, std::ios::binary);
-  if (!in) {
-    if (error != nullptr) *error = QString::fromStdString("cannot open " + streamPath.string());
-    return false;
-  }
-  std::vector<std::uint8_t> streamBytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  const auto decoded = akseq::codec::gc::decodeGcStream(streamBytes);
+  const std::string streamName = labelOverride.empty() ? akseq::ui::pathUtf8(streamPath.stem()) : labelOverride;
+  const auto loadStream = [&]() -> akseq::codec::gc::Result<akseq::codec::gc::GcStream> {
+    std::ifstream in(streamPath, std::ios::binary);
+    if (!in) {
+      return {.value = {},
+              .error = {akseq::base::Code::Io, "cannot open " + streamPath.string(), 0}};
+    }
+    std::vector<std::uint8_t> streamBytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+    return akseq::codec::gc::decodeGcStream(streamBytes);
+  };
+  auto decoded = previewOnly
+                     ? loadStream()
+                     : runWithLoadingProgress(
+                           uiText("progress.loading.song", {{"title", streamName}}),
+                           akseq::ui::pathText(streamPath.filename()),
+                           [&](akseq::ui::LoadingProgressReporter&) { return loadStream(); });
   if (!decoded.ok()) {
     if (error != nullptr) *error = QString::fromStdString(decoded.error.detail);
     return false;
   }
-  const std::string streamName = labelOverride.empty() ? akseq::ui::pathUtf8(streamPath.stem()) : labelOverride;
   if (!previewOnly) {
     // THE OPEN VERB LOADS A DOCUMENT (the user, 2026-11-21: streamed music "should probably just be one
     // long sample that plays in 2 tracks (one L one R)"). It used to start the sandbox engine and return
@@ -25333,7 +25448,14 @@ bool MainWindow::openGcSong(int songIndex, QString* error, bool previewOnly) {
       return false;
     }
     const auto& stream = streamSet.value.streams[streamIndex];
-    const auto decoded = akseq::codec::gc::decodeGcStream(stream.bytes);
+    auto decoded = previewOnly
+                       ? akseq::codec::gc::decodeGcStream(stream.bytes)
+                       : runWithLoadingProgress(
+                             uiText("progress.loading.song", {{"title", stream.name}}),
+                             akseq::ui::pathText(gcSourcePath_.filename()),
+                             [&](akseq::ui::LoadingProgressReporter&) {
+                               return akseq::codec::gc::decodeGcStream(stream.bytes);
+                             });
     if (!decoded.ok()) {
       if (error != nullptr) *error = QString::fromStdString(decoded.error.detail);
       return false;
@@ -25368,29 +25490,11 @@ bool MainWindow::openGcSong(int songIndex, QString* error, bool previewOnly) {
   input.image = gcSetBytes_;
   akseq::driver::ImportOptions options;
   options.sourceSlot = songIndex;
-  // THE IMPORT IS THE OTHER LONG PHASE (the user, 2026-11-14: "loading a song also takes like 20 seconds without
-  // a progress bar"). The set-assembly dialog covers the ISO/RVZ/tree read; this covers the decode/project/bake
-  // that follows, so a multi-second import is never a silent window. Suppressed in check runs like the other one.
-  std::unique_ptr<QProgressDialog> importProgress;
-  if (isVisible() && !suppressModals_) {
-    importProgress = std::make_unique<QProgressDialog>(
-        QString::fromStdString(akseq::loc::tr("progress.gc.importing",
-                                              {{"title", gcSongTitles_[static_cast<std::size_t>(songIndex)]}})),
-        QString(), 0, 0, this);
-    importProgress->setWindowTitle(importProgress->labelText());
-    importProgress->setWindowModality(Qt::WindowModal);
-    importProgress->setCancelButton(nullptr);
-    importProgress->setMinimumDuration(200);
-    importProgress->setAutoClose(false);
-    importProgress->setAutoReset(false);
-    importProgress->show();
-    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-  }
-  auto imported = gcDriver->read(input, options);
-  if (importProgress != nullptr) {
-    importProgress->close();
-    importProgress.reset();
-  }
+  auto imported = runWithLoadingProgress(
+      uiText("progress.gc.importing",
+             {{"title", gcSongTitles_[static_cast<std::size_t>(songIndex)]}}),
+      akseq::ui::pathText(gcSourcePath_.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) { return gcDriver->read(input, options); });
   if (!imported.ok()) {
     if (error != nullptr) *error = QString::fromStdString(imported.error.detail);
     return false;
@@ -25561,41 +25665,50 @@ bool MainWindow::openGcBmsFile(const std::filesystem::path& file, QString* error
   const auto hasSuffix = [](const std::string& value, const std::string& suffix) {
     return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
   };
-  std::filesystem::path probe = file.parent_path();
-  std::filesystem::path baaRoot;
-  std::filesystem::path jaiRoot;
-  for (int level = 0; level < 6 && !probe.empty(); ++level) {
-    bool hasBaa = false;
-    bool hasIbnk = false;
-    bool hasWsys = false;
-    std::error_code scanError;
-    for (std::filesystem::recursive_directory_iterator it(probe, scanError), end;
-         it != end && !scanError; it.increment(scanError)) {
-      if (it.depth() > 3) {
-        it.disable_recursion_pending();
-        continue;
-      }
-      if (!it->is_regular_file(scanError)) continue;
-      const std::string name = lowerName(it->path().filename().string());
-      if (hasSuffix(name, ".baa")) {
-        hasBaa = true;
-        break;
-      }
-      if (hasSuffix(name, ".ibnk")) hasIbnk = true;
-      if (hasSuffix(name, ".wsys")) hasWsys = true;
-    }
-    if (hasBaa && baaRoot.empty()) baaRoot = probe;
-    if (hasIbnk && hasWsys && jaiRoot.empty()) jaiRoot = probe;
-    if (!baaRoot.empty()) break;  // the nearest JAudio v2 tree wins
-    const std::filesystem::path parent = probe.parent_path();
-    if (parent.empty() || parent == probe) break;
-    probe = parent;
-  }
-  if (!baaRoot.empty()) {
-    return openGcSource(baaRoot, -1, error, QString::fromStdString(file.filename().string()));
+  struct BmsTreeWalk {
+    std::filesystem::path baaRoot;
+    std::filesystem::path jaiRoot;
+  };
+  const BmsTreeWalk walk = runWithLoadingProgress(
+      uiText("progress.loading.file", {{"file", akseq::ui::pathUtf8(file.filename())}}),
+      akseq::ui::pathText(file.parent_path()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        BmsTreeWalk out;
+        std::filesystem::path probe = file.parent_path();
+        for (int level = 0; level < 6 && !probe.empty(); ++level) {
+          bool hasBaa = false;
+          bool hasIbnk = false;
+          bool hasWsys = false;
+          std::error_code scanError;
+          for (std::filesystem::recursive_directory_iterator it(probe, scanError), end;
+               it != end && !scanError; it.increment(scanError)) {
+            if (it.depth() > 3) {
+              it.disable_recursion_pending();
+              continue;
+            }
+            if (!it->is_regular_file(scanError)) continue;
+            const std::string name = lowerName(it->path().filename().string());
+            if (hasSuffix(name, ".baa")) {
+              hasBaa = true;
+              break;
+            }
+            if (hasSuffix(name, ".ibnk")) hasIbnk = true;
+            if (hasSuffix(name, ".wsys")) hasWsys = true;
+          }
+          if (hasBaa && out.baaRoot.empty()) out.baaRoot = probe;
+          if (hasIbnk && hasWsys && out.jaiRoot.empty()) out.jaiRoot = probe;
+          if (!out.baaRoot.empty()) break;  // the nearest JAudio v2 tree wins
+          const std::filesystem::path parent = probe.parent_path();
+          if (parent.empty() || parent == probe) break;
+          probe = parent;
+        }
+        return out;
+      });
+  if (!walk.baaRoot.empty()) {
+    return openGcSource(walk.baaRoot, -1, error, QString::fromStdString(file.filename().string()));
   }
   if (error != nullptr) {
-    *error = QString::fromStdString(akseq::loc::tr(jaiRoot.empty() ? "gc.bms.noBank" : "gc.bms.jaiV1"));
+    *error = QString::fromStdString(akseq::loc::tr(walk.jaiRoot.empty() ? "gc.bms.noBank" : "gc.bms.jaiV1"));
   }
   return false;
 }
@@ -25804,8 +25917,13 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
   // in its own order (two variations may name one sequence), so `N64SongEntry::sequenceIndex` is the
   // handle the driver takes; passing the row would import a different song.
   const akseq::ui::N64SongEntry& member = n64Songs_[static_cast<std::size_t>(songIndex)];
-  auto imported = akseq::ui::importN64SetSong(n64Set_, member.sequenceIndex,
-                                              akseq::ui::pathUtf8(n64SourcePath_));
+  const std::string sourcePathUtf8 = akseq::ui::pathUtf8(n64SourcePath_);
+  auto imported = runWithLoadingProgress(
+      uiText("progress.loading.song", {{"title", member.title}}),
+      QString::fromStdString(n64SourceName_),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::ui::importN64SetSong(n64Set_, member.sequenceIndex, sourcePathUtf8);
+      });
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("N64 import: %1: %2")
@@ -25834,18 +25952,50 @@ bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int song
   const auto stageMs = [](std::chrono::steady_clock::time_point from) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
   };
-  auto loaded = akseq::ui::loadN64SetFromPath(path);
-  if (!loaded.ok()) {
+  struct N64CheckOutcome {
+    akseq::base::Result<akseq::ui::N64LoadedSet> loaded;
+    std::optional<akseq::codec::n64::N64SfxCatalogue> sfxCatalogue;
+  };
+  N64CheckOutcome outcome = runWithLoadingProgress(
+      uiText("progress.n64.title"), akseq::ui::pathText(path.filename()),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        N64CheckOutcome out;
+        out.loaded = akseq::ui::loadN64SetFromPath(
+            path, [&](int percent, const std::string& detail) {
+              if (percent >= 0) {
+                reporter.setProgress(percent, detail);
+              } else {
+                reporter.setIndeterminate(detail);
+              }
+            });
+        if (out.loaded.ok()) {
+          reporter.setIndeterminate("Enumerating sound effects...");
+          auto sfx = akseq::codec::n64::enumerateN64SoundEffects(out.loaded.value.set);
+          akseq::codec::n64::N64SfxCatalogue cat;
+          if (sfx.ok()) {
+            cat = std::move(sfx.value);
+          } else {
+            cat.diagnostics.push_back(
+                "SFX enumeration refused: " + std::string(akseq::base::codeName(sfx.error.code)) +
+                ": " + sfx.error.detail);
+          }
+          out.sfxCatalogue = std::move(cat);
+        }
+        return out;
+      });
+  if (!outcome.loaded.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("%1: %2")
-                   .arg(QString::fromStdString(akseq::base::codeName(loaded.error.code)),
-                        QString::fromStdString(loaded.error.detail));
+                   .arg(QString::fromStdString(akseq::base::codeName(outcome.loaded.error.code)),
+                        QString::fromStdString(outcome.loaded.error.detail));
     }
     return false;
   }
   const double loadMs = stageMs(started);
   auto adopted = std::chrono::steady_clock::now();
-  if (!adoptN64Source(std::move(loaded.value), path, error)) return false;
+  if (!adoptN64Source(std::move(outcome.loaded.value), path, error, std::move(outcome.sfxCatalogue))) {
+    return false;
+  }
   const double adoptMs = stageMs(adopted);
   // A NEGATIVE index means "the first MUSIC member" (member 0 is the engine's SFX program on both ABIs;
   // the Zelda64 `.prg` blobs are programs too, and a ROM-located set is probed for the first member that
@@ -25914,7 +26064,13 @@ bool MainWindow::openN64SoundEffectImpl(int sfxIndex, QString* error) {
   }
   const akseq::codec::n64::N64SfxRow& row =
       n64SfxCatalogue_.rows[static_cast<std::size_t>(sfxIndex)];
-  auto decoded = akseq::codec::n64::decodeN64SoundEffect(n64Set_, row);
+  const std::string label = akseq::codec::n64::n64SfxRowLabel(row);
+  auto decoded = runWithLoadingProgress(
+      uiText("progress.loading.sfx", {{"title", label}}),
+      QString::fromStdString(n64SourceName_),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::codec::n64::decodeN64SoundEffect(n64Set_, row);
+      });
   if (!decoded.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("N64 sound effect: %1: %2")
@@ -25934,7 +26090,6 @@ bool MainWindow::openN64SoundEffectImpl(int sfxIndex, QString* error) {
   song.report = std::move(decoded.value.stats.diagnostics);
   song.versionText = std::move(decoded.value.versionText);
   song.songName = std::move(decoded.value.gameName);
-  const std::string label = akseq::codec::n64::n64SfxRowLabel(row);
   std::string provenance = n64SourceName_ + " (" + n64AbiName_ + ", sound effect row " +
                            std::to_string(sfxIndex) + " \"" + label + "\")";
   return loadN64ImportedSong(std::move(song), label, std::move(provenance), -1, sfxIndex, error);
@@ -25964,69 +26119,82 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   }
   statusBar()->showMessage(uiText("status.iso.scanning",
                                  {{"file", akseq::ui::pathUtf8(discPath.filename())}}));
-  auto scanned = akseq::codec::psx::scanFf7Disc(discPath);
-  if (!scanned.ok()) {
-    // NOT FF7: ROUTE TO THE SECOND ISO FAMILY, the TOSE SNTp discs (FF6 PSX / Chrono Trigger PSX). The probe
-    // is cheap (a few file heads) and only a disc it claims is walked in full, so an unrelated image still
-    // refuses immediately. This is a ROUTER, not a second open path: the FF7 block below is untouched.
-    const auto probe = akseq::codec::psx::probeSntpDisc(discPath);
-    if (probe.ok() && probe.value.isSntp) {
-      auto full = akseq::codec::psx::scanSntpDisc(discPath);
-      if (full.ok() && full.value.isSntp) {
-        clearIsoSourceState();
-        sntpIsoScan_ = std::move(full.value);
-        isoDiscPath_ = discPath;
-        // THE COLLECTIONS ARE MUTUALLY EXCLUSIVE, exactly as the FF7 path below says.
-        romBytes_.clear();
-        romPath_.clear();
-        snesSongs_.clear();
-        romInfo_ = {};
-        nesRomProbe_ = {};
-        activeNesSongIndex_ = -1;
-        activeNesSfxRow_ = -1;
-        activeSnesSongIndex_ = -1;
-        activeSnesSfxRow_ = -1;
-        driverId_ = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
-        if (!driverId_.empty()) {
-          std::string meta = "disc: " + sntpIsoScan_.volumeLabel;
-          std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
-          (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, metaBytes,
-                                                  akseq::ui::pathUtf8(discPath.filename()),
-                                                  /*fullLibrary=*/true, suppressModals_);
-        }
-        buildSntpIsoOffer(discPath);
-        const std::string discName = sntpIsoScan_.volumeLabel.empty()
-                                         ? std::string("SNTp disc")
-                                         : sntpIsoScan_.volumeLabel;
-        statusBar()->showMessage(
-            uiText("status.iso.loaded",
-                   {{"title", discName},
-                    {"songs", std::to_string(sntpIsoCatalog_.music.size())},
-                    {"effects", std::to_string(sntpIsoCatalog_.soundEffects.size())},
-                    {"file", akseq::ui::pathUtf8(discPath.filename())}}),
-            8000);
-        if (!suppressModals_) {
-          showSongListDialog(SongListDialog::Mode::Iso);
-        } else if (!sntpIsoRowRefs_.empty()) {
-          QString error;
-          if (!openIsoSong(akseq::collection::SongKind::Music, 0, &error) && !error.isEmpty()) {
-            statusBar()->showMessage(
-                uiText("status.load.failed", {{"detail", error.toStdString()}}));
+  struct IsoScanOutcome {
+    akseq::codec::psx::Result<akseq::codec::psx::Ff7DiscScan> ff7;
+    bool triedSntp = false;
+    akseq::codec::psx::Result<akseq::codec::psx::SntpDiscScan> sntp;
+  };
+  IsoScanOutcome outcome = runWithLoadingProgress(
+      uiText("progress.iso.title"), akseq::ui::pathText(discPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        IsoScanOutcome out;
+        reporter.setIndeterminate("Scanning PlayStation disc image...");
+        out.ff7 = akseq::codec::psx::scanFf7Disc(discPath);
+        if (!out.ff7.ok()) {
+          const auto probe = akseq::codec::psx::probeSntpDisc(discPath);
+          if (probe.ok() && probe.value.isSntp) {
+            out.triedSntp = true;
+            reporter.setIndeterminate("Scanning SNTp disc tracks...");
+            out.sntp = akseq::codec::psx::scanSntpDisc(discPath);
           }
         }
-        return;
+        return out;
+      });
+  if (!outcome.ff7.ok()) {
+    if (outcome.triedSntp && outcome.sntp.ok() && outcome.sntp.value.isSntp) {
+      clearIsoSourceState();
+      sntpIsoScan_ = std::move(outcome.sntp.value);
+      isoDiscPath_ = discPath;
+      // THE COLLECTIONS ARE MUTUALLY EXCLUSIVE, exactly as the FF7 path below says.
+      romBytes_.clear();
+      romPath_.clear();
+      snesSongs_.clear();
+      romInfo_ = {};
+      nesRomProbe_ = {};
+      activeNesSongIndex_ = -1;
+      activeNesSfxRow_ = -1;
+      activeSnesSongIndex_ = -1;
+      activeSnesSfxRow_ = -1;
+      driverId_ = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
+      if (!driverId_.empty()) {
+        std::string meta = "disc: " + sntpIsoScan_.volumeLabel;
+        std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
+        (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, metaBytes,
+                                                akseq::ui::pathUtf8(discPath.filename()),
+                                                /*fullLibrary=*/true, suppressModals_);
       }
+      buildSntpIsoOffer(discPath);
+      const std::string discName = sntpIsoScan_.volumeLabel.empty()
+                                       ? std::string("SNTp disc")
+                                       : sntpIsoScan_.volumeLabel;
+      statusBar()->showMessage(
+          uiText("status.iso.loaded",
+                 {{"title", discName},
+                  {"songs", std::to_string(sntpIsoCatalog_.music.size())},
+                  {"effects", std::to_string(sntpIsoCatalog_.soundEffects.size())},
+                  {"file", akseq::ui::pathUtf8(discPath.filename())}}),
+          8000);
+      if (!suppressModals_) {
+        showSongListDialog(SongListDialog::Mode::Iso);
+      } else if (!sntpIsoRowRefs_.empty()) {
+        QString error;
+        if (!openIsoSong(akseq::collection::SongKind::Music, 0, &error) && !error.isEmpty()) {
+          statusBar()->showMessage(
+              uiText("status.load.failed", {{"detail", error.toStdString()}}));
+        }
+      }
+      return;
     }
     // A NAMED REFUSAL, not an empty list: neither family claimed the image, and the FF7 error says what a
     // malformed or foreign image was.
     statusBar()->showMessage(
         uiText("status.iso.unsupported",
-               {{"detail", std::string(akseq::base::codeName(scanned.error.code)) + ": " +
-                              scanned.error.detail}}));
+               {{"detail", std::string(akseq::base::codeName(outcome.ff7.error.code)) + ": " +
+                              outcome.ff7.error.detail}}));
     return;
   }
 
-  isoScan_ = std::move(scanned.value);
+  isoScan_ = std::move(outcome.ff7.value);
   isoDiscPath_ = discPath;
   // A DISC SOURCE SWITCH CLEARS THE OTHER DISC FAMILY, so an SNTp catalogue cannot answer for an FF7 row.
   sntpIsoScan_ = {};
@@ -26111,8 +26279,15 @@ bool MainWindow::openIsoSongImpl(akseq::collection::SongKind kind, int sourceInd
     if (error != nullptr) *error = QStringLiteral("disc song index out of range");
     return false;
   }
-  auto decoded = akseq::codec::psx::decodeFf7DiscSong(isoDiscPath_, isoScan_,
-                                                      static_cast<std::size_t>(sourceIndex));
+  const std::string rowTitle = isoScan_.songs[static_cast<std::size_t>(sourceIndex)].row.title;
+  const char* key = kind == akseq::collection::SongKind::SoundEffect ? "progress.loading.sfx"
+                                                                   : "progress.loading.song";
+  auto decoded = runWithLoadingProgress(
+      uiText(key, {{"title", rowTitle}}), akseq::ui::pathText(isoDiscPath_.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::codec::psx::decodeFf7DiscSong(isoDiscPath_, isoScan_,
+                                                    static_cast<std::size_t>(sourceIndex));
+      });
   if (!decoded.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("disc decode: %1: %2")
@@ -26248,42 +26423,51 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
   }
 
   // THE PSX ROW: decode the disc overlay, then hand the ordinary PSF path the flattened program as a file.
-  auto decoded = akseq::codec::psx::decodeSntpDiscSong(isoDiscPath_, sntpIsoScan_,
-                                                       static_cast<std::size_t>(ref.index));
-  if (!decoded.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("disc decode: %1: %2")
-                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
-                        QString::fromStdString(decoded.error.detail));
-    }
+  const std::string rowTitle =
+      sntpIsoScan_.songs[static_cast<std::size_t>(ref.index)].row.title;
+  struct SntpStageOutcome {
+    std::string stageError;
+    std::vector<std::uint8_t> psfBytes;
+  };
+  SntpStageOutcome stagedOut = runWithLoadingProgress(
+      uiText("progress.loading.song", {{"title", rowTitle}}),
+      akseq::ui::pathText(isoDiscPath_.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        SntpStageOutcome out;
+        auto decoded = akseq::codec::psx::decodeSntpDiscSong(isoDiscPath_, sntpIsoScan_,
+                                                             static_cast<std::size_t>(ref.index));
+        if (!decoded.ok()) {
+          out.stageError = std::string("disc decode: ") +
+                           std::string(akseq::base::codeName(decoded.error.code)) + ": " +
+                           decoded.error.detail;
+          return out;
+        }
+        akseq::psf::Psf song;
+        akseq::psf::Psf library;
+        library.header.version = akseq::psf::kPsf1Version;
+        library.exe.assign(0x800, 0);
+        std::memcpy(library.exe.data(), "PS-X EXE", 8);
+        akseq::psf::Program flat;
+        flat.loadVma = decoded.value.program.loadVma;
+        flat.image = decoded.value.program.image;
+        const auto selfContained = akseq::psf::makeSelfContained(song, library, flat, flat.image);
+        if (!selfContained.ok()) {
+          out.stageError = "disc import: " + selfContained.error.detail;
+          return out;
+        }
+        const auto bytes = akseq::psf::serialize(selfContained.value);
+        if (!bytes.ok()) {
+          out.stageError = "disc import: " + bytes.error.detail;
+          return out;
+        }
+        out.psfBytes = std::move(bytes.value);
+        return out;
+      });
+  if (!stagedOut.stageError.empty()) {
+    if (error != nullptr) *error = QString::fromStdString(stagedOut.stageError);
     return false;
   }
-  akseq::psf::Psf song;
-  akseq::psf::Psf library;
-  library.header.version = akseq::psf::kPsf1Version;
-  // A MINIMAL VALID PS-X EXE HEADER. `makeSelfContained` copies the first 0x800 bytes from the library
-  // program (that is where a PS-X EXE's own header lives) and overwrites only the text VMA/size, so the
-  // staged file must carry the 8-byte signature or `psf::flatten` refuses it before the importer runs.
-  library.exe.assign(0x800, 0);
-  std::memcpy(library.exe.data(), "PS-X EXE", 8);
-  akseq::psf::Program flat;
-  flat.loadVma = decoded.value.program.loadVma;
-  flat.image = decoded.value.program.image;
-  const auto selfContained = akseq::psf::makeSelfContained(song, library, flat, flat.image);
-  if (!selfContained.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("disc import: %1")
-                   .arg(QString::fromStdString(selfContained.error.detail));
-    }
-    return false;
-  }
-  const auto bytes = akseq::psf::serialize(selfContained.value);
-  if (!bytes.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("disc import: %1").arg(QString::fromStdString(bytes.error.detail));
-    }
-    return false;
-  }
+  const std::vector<std::uint8_t>& serializedPsfBytes = stagedOut.psfBytes;
   // WHERE THE HAND-OFF FILE GOES. The ordinary answer is the OS temp directory, but a mode that can only
   // write inside its own tree (a sandboxed run, an installer check) would refuse it, and the fallback keeps
   // the ordinary PSF path usable there too: temp, then the app's cache/local-data directory, then the
@@ -26308,8 +26492,8 @@ bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceInd
       stageError = stagedFile.errorString();
       continue;
     }
-    const qint64 want = static_cast<qint64>(bytes.value.size());
-    if (stagedFile.write(reinterpret_cast<const char*>(bytes.value.data()), want) != want) {
+    const qint64 want = static_cast<qint64>(serializedPsfBytes.size());
+    if (stagedFile.write(reinterpret_cast<const char*>(serializedPsfBytes.data()), want) != want) {
       stageError = stagedFile.errorString();
       stagedFile.close();
       std::error_code removeError;
@@ -26379,15 +26563,28 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
   // `label` NAMES THE SONG WHEN IT IS NOT THE FILE. An FF5 ROM song is chosen from a generated table and
   // has no `.spc` of its own, so the caller synthesises the image and passes the song's title here. Without
   // it the title bar and Song Info would show the ROM's filename for all 67 songs.
-  std::vector<std::uint8_t> bytes;
-  {
-    std::ifstream in(spcPath, std::ios::binary);
-    if (!in) {
-      if (error) *error = QStringLiteral("cannot read %1").arg(akseq::ui::pathText(spcPath));
-      return false;
-    }
-    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  struct SpcReadOutcome {
+    bool opened = false;
+    std::vector<std::uint8_t> bytes;
+  };
+  const std::string spcDisplay = label.isEmpty() ? akseq::ui::pathUtf8(spcPath.filename())
+                                                 : label.toStdString();
+  SpcReadOutcome spcRead = runWithLoadingProgress(
+      uiText("progress.loading.file", {{"file", spcDisplay}}),
+      akseq::ui::pathText(spcPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        SpcReadOutcome out;
+        std::ifstream in(spcPath, std::ios::binary);
+        if (!in) return out;
+        out.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        out.opened = true;
+        return out;
+      });
+  if (!spcRead.opened) {
+    if (error) *error = QStringLiteral("cannot read %1").arg(akseq::ui::pathText(spcPath));
+    return false;
   }
+  std::vector<std::uint8_t> bytes = std::move(spcRead.bytes);
   if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
 
   if (!openSpcBytes(bytes, error, label, replaceBank)) return false;
@@ -27945,20 +28142,31 @@ std::string MainWindow::nesSongTitle(int song) const {
 
 bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int songIndex,
                                     QString* error, bool askAboutMapping) {
-  std::ifstream f(romPath, std::ios::binary);
-  if (!f) {
+  struct NesCheckOutcome {
+    bool opened = false;
+    std::vector<std::uint8_t> bytes;
+    akseq::codec::nes::NesRomProbe probe{};
+  };
+  NesCheckOutcome nesRead = runWithLoadingProgress(
+      uiText("progress.nes.title"), akseq::ui::pathText(romPath.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        NesCheckOutcome out;
+        std::ifstream f(romPath, std::ios::binary);
+        if (!f) return out;
+        out.bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        out.opened = true;
+        out.probe = akseq::codec::nes::probeNesRom(out.bytes);
+        return out;
+      });
+  if (!nesRead.opened) {
     if (error != nullptr) {
       *error = QStringLiteral("ROM not found or unreadable: %1")
                    .arg(akseq::ui::pathText(romPath));
     }
     return false;
   }
-  // `.assign` rather than a two-iterator construction: `T v(a, b)` with iterators is the classic
-  // most-vexing-parse (the compiler reads it as a function declaration, which is exactly what it did
-  // here), and `openRom` sidesteps it the same way.
-  std::vector<std::uint8_t> bytes;
-  bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-  const auto probe = akseq::codec::nes::probeNesRom(bytes);
+  std::vector<std::uint8_t> bytes = std::move(nesRead.bytes);
+  const auto probe = nesRead.probe;
   if (probe.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) {
       *error = QStringLiteral("not a recognised Final Fantasy 1/2/3 (NES) image: %1")
@@ -28224,7 +28432,22 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
       replaceNesBank ? akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs)
                      : akseq::codec::nes::NesHighPrograms{};
 
-  const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex, targetOptions);
+  struct NesDecodeOutcome {
+    akseq::codec::nes::NesRomSong song;
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+  };
+  NesDecodeOutcome nesDecoded = runWithLoadingProgress(
+      uiText("progress.loading.song", {{"title", nesSongTitle(songIndex)}}),
+      akseq::ui::pathText(romPath_.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        NesDecodeOutcome out;
+        out.song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex, targetOptions);
+        if (out.song.ok) {
+          out.bank = nesBankForDecodedSong(nesVoiceSpecs, out.song);
+        }
+        return out;
+      });
+  const auto& song = nesDecoded.song;
   if (!song.ok) {
     // The decode's own sentence, not a rewrite: it names the channel, the address or the table that
     // refused, which is the difference between a bug report and a guess.
@@ -28235,19 +28458,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   nesSequence_ = song.sequence;
   driverId_ = akseq::codec::nes::nesGameId(song.game);
 
-  // ---- AND PLAY IT -------------------------------------------------------------------------------
-  //
-  // The base voice specs were built ABOVE, before the decode, because the high-note fan-out is baked into
-  // the sequence from the same list the bank is built from: `nesImportVoiceSpecs` is the 39-voice bank
-  // (four pulse duties and the triangle at the C4 reference period, the noise placeholder, the sixteen
-  // 2A03 noise codes on both taps, the recorded kick — nes_bank.h documents each), and its articulation
-  // indices 0..38 are stable whether or not the octave copies follow it.
-  //
-  // THE BANK'S CONSTRUCTION IS A HELPER (docs/124 W2) because the sound-effect path needs the identical
-  // one: the source's fitted envelopes become the articulation ADSRs, then the synthesized 2A03 bank is
-  // built. `nesBankForDecodedSong` owns that, so a song and an effect from the same source cannot sound
-  // different for the same reason.
-  std::shared_ptr<const akseq::play::AkaoBank> bank = nesBankForDecodedSong(nesVoiceSpecs, song);
+  std::shared_ptr<const akseq::play::AkaoBank> bank = std::move(nesDecoded.bank);
   if (bank != nullptr && !bank->empty()) {
     loadedSourceBank_ = bank;
   } else {
@@ -28396,7 +28607,22 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
   targetOptions.multisample = bankIsMultisample;
   targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
 
-  const auto sfx = akseq::codec::nes::decodeNesRomSoundEffect(romBytes_, sfxIndex, targetOptions);
+  struct NesSfxDecodeOutcome {
+    akseq::codec::nes::NesRomSong sfx;
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+  };
+  NesSfxDecodeOutcome nesSfxDecoded = runWithLoadingProgress(
+      uiText("progress.loading.sfx", {{"title", "Sound Effect " + std::to_string(sfxIndex)}}),
+      akseq::ui::pathText(romPath_.filename()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        NesSfxDecodeOutcome out;
+        out.sfx = akseq::codec::nes::decodeNesRomSoundEffect(romBytes_, sfxIndex, targetOptions);
+        if (out.sfx.ok) {
+          out.bank = nesBankForDecodedSong(nesVoiceSpecs, out.sfx);
+        }
+        return out;
+      });
+  const auto& sfx = nesSfxDecoded.sfx;
   if (!sfx.ok) {
     if (error != nullptr) *error = QString::fromStdString(sfx.error);
     return false;
@@ -28416,8 +28642,7 @@ bool MainWindow::openNesSoundEffectImpl(int sfxIndex, QString* error) {
   driverId_ = akseq::codec::nes::nesGameId(sfx.game);
   nesSequence_ = sfx.sequence;
 
-  const std::shared_ptr<const akseq::play::AkaoBank> bank =
-      nesBankForDecodedSong(nesVoiceSpecs, sfx);
+  const std::shared_ptr<const akseq::play::AkaoBank> bank = std::move(nesSfxDecoded.bank);
   if (bank != nullptr && !bank->empty()) {
     loadedSourceBank_ = bank;
   } else {
@@ -28780,8 +29005,13 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     //
     // The `.spc` route itself stays in the code and in the Open modal, because the user's own card offers it
     // and removing a working entry point is not what was asked. What is gone is the ROM path DEPENDING on it.
-    auto image = akseq::codec::snes::buildFf5SpcFromRom(
-        romBytes_, akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)]);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildFf5SpcFromRom(
+              romBytes_, akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)]);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("FF5 ROM image: %1")
@@ -28813,8 +29043,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
-    auto image =
-        akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesEntry.index);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesEntry.index);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("%1 ROM image: %2")
@@ -28840,8 +29074,13 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
-    auto image = akseq::codec::snes::buildNinSpcSmasRomSpc(romBytes_, ninspcSmasRom_,
-                                                           static_cast<std::size_t>(snesEntry.index));
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildNinSpcSmasRomSpc(
+              romBytes_, ninspcSmasRom_, static_cast<std::size_t>(snesEntry.index));
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("Super Mario All-Stars ROM image: %1")
@@ -28871,8 +29110,13 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
     const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
-    auto image = akseq::codec::snes::buildSnescartSpcFromRom(
-        game, static_cast<std::size_t>(songIndex), romBytes_);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildSnescartSpcFromRom(
+              game, static_cast<std::size_t>(songIndex), romBytes_);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("%1 ROM image: %2")
@@ -28890,7 +29134,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
-    auto image = akseq::codec::snes::buildLufiaSpcFromRom(romBytes_, snesEntry.index);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildLufiaSpcFromRom(romBytes_, snesEntry.index);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("Lufia ROM image: %1").arg(QString::fromStdString(image.error.detail));
@@ -28914,7 +29163,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
     std::string detail;
-    auto image = akseq::codec::snes::buildRdSpcFromRom(romBytes_, snesEntry.index, &detail);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildRdSpcFromRom(romBytes_, snesEntry.index, &detail);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("Radical Dreamers ROM image: %1")
@@ -29226,7 +29480,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
       if (error) *error = QStringLiteral("FF6 decode: this build's FF6 driver cannot decode a ROM song");
       return false;
     }
-    auto decoded = importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+    auto decoded = runWithLoadingProgress(
+        uiText("progress.loading.song", {{"title", snesEntry.title}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+        });
     if (!decoded.ok()) {
       if (error) {
         *error = QStringLiteral("FF6 decode: %1").arg(QString::fromStdString(decoded.error.detail));
@@ -29578,7 +29837,12 @@ bool MainWindow::openSnesSongImpl(int songIndex, QString* error, bool replaceBan
   opts.reverbType = rememberedSnesReverb_ >= 0 ? rememberedSnesReverb_ : 7;
   if (rememberedSnesReverb_ >= 0) opts.deriveReverbFromEcho = false;
 
-  auto decoded = akseq::codec::snes::decodeSnesSongToFf7(romBytes_, snesEntry.index, opts);
+  auto decoded = runWithLoadingProgress(
+      uiText("progress.loading.song", {{"title", snesEntry.title}}),
+      akseq::ui::pathText(romPath_.stem()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::codec::snes::decodeSnesSongToFf7(romBytes_, snesEntry.index, opts);
+      });
   if (!decoded.ok()) {
     if (error) *error = QStringLiteral("SNES decode: %1").arg(QString::fromStdString(decoded.error.detail));
     return false;
@@ -29675,18 +29939,6 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   // bank's table index), never a music song index; `listNinSpcCartSoundEffects` is the list the tab
   // shows, so the active row is resolved against it rather than against the raw index.
   if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
-    auto image = akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, sfxIndex);
-    if (!image.ok()) {
-      if (error != nullptr) {
-        *error = QStringLiteral("%1 sound effect %2: %3")
-                     .arg(QString::fromUtf8(
-                         akseq::codec::snes::ninSpcCartGameName(ninspcCart_.game)))
-                     .arg(sfxIndex)
-                     .arg(QString::fromStdString(image.error.detail));
-      }
-      return false;
-    }
-    activeSnesSfxRow_ = 0;
     std::string effectTitle;
     {
       int localRow = 0;
@@ -29701,6 +29953,22 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
       activeSnesSfxRow_ = localRow;
     }
     if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.sfx", {{"title", effectTitle}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, sfxIndex);
+        });
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("%1 sound effect %2: %3")
+                     .arg(QString::fromUtf8(
+                         akseq::codec::snes::ninSpcCartGameName(ninspcCart_.game)))
+                     .arg(sfxIndex)
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
     // THE QUINTET EFFECTS PLAY AT THE DRIVER'S OWN SFX RATE, not the stream's composer default (see
     // openNinSpcSpc: the `$E7` handler is SFX-gated on these two games). Set only for them; SMW's
@@ -29717,15 +29985,20 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   // resolves to the effect stream at $2424, so the SAME BSGAME decoder walks it and the slot-keyed bank
   // carries the resident DIR slots — no new decoder and no second open path.
   if (lufiaRomVersion_ >= 0) {
-    auto image = akseq::codec::snes::buildLufiaSfxSpcFromRom(romBytes_, sfxIndex);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "Sound Effect %02X", sfxIndex);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.sfx", {{"title", std::string(buf)}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildLufiaSfxSpcFromRom(romBytes_, sfxIndex);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("Lufia SFX: %1").arg(QString::fromStdString(image.error.detail));
       }
       return false;
     }
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "Sound Effect %02X", sfxIndex);
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
     const bool opened = openSpcBytes(*image, error, QString::fromUtf8(buf),
                                      /*replaceBank=*/false, /*fromRom=*/true);
@@ -29733,8 +30006,15 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
     return opened;
   }
   if (rdRomMode_) {
+    char title[40];
+    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
     std::string detail;
-    auto image = akseq::codec::snes::buildRdSfxSpcFromRom(romBytes_, sfxIndex, &detail);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.sfx", {{"title", std::string(title)}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildRdSfxSpcFromRom(romBytes_, sfxIndex, &detail);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("Radical Dreamers sound effect %1: %2")
@@ -29754,8 +30034,6 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
       }
       activeSnesSfxRow_ = localRow;
     }
-    char title[40];
-    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
     const bool opened = openSpcBytes(*image, error, QString::fromUtf8(title), /*replaceBank=*/false,
                                      /*fromRom=*/true);
@@ -29768,8 +30046,15 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
   // SD2/SD3/SMRPG: synthesise the effect's SPC and take the ONE snapshot path, exactly as a
   // music row does — bank, target and (for the Suzuki games) the playback bridge come free.
   if (snescartRomGame_ >= 0) {
+    char title[32];
+    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
     const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
-    auto image = akseq::codec::snes::buildSnescartSfxSpcFromRom(game, sfxIndex, romBytes_);
+    auto image = runWithLoadingProgress(
+        uiText("progress.loading.sfx", {{"title", std::string(title)}}),
+        akseq::ui::pathText(romPath_.stem()),
+        [&](akseq::ui::LoadingProgressReporter&) {
+          return akseq::codec::snes::buildSnescartSfxSpcFromRom(game, sfxIndex, romBytes_);
+        });
     if (!image.ok()) {
       if (error != nullptr) {
         *error = QStringLiteral("%1 SFX: %2")
@@ -29778,8 +30063,6 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
       }
       return false;
     }
-    char title[32];
-    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
     return openSpcBytes(*image, error, QString::fromUtf8(title), /*replaceBank=*/false,
                         /*fromRom=*/true);
@@ -29789,19 +30072,6 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
     if (error != nullptr) *error = QStringLiteral("this ROM's driver has no sound-effect reader");
     return false;
   }
-  akseq::codec::snes::SnesImportOptions opts{};
-  opts.reverbType = 7;
-  opts.convertSwellsToExpressionFade = true;
-  auto decoded = importDriver->decodeRomSoundEffect(romBytes_, sfxIndex, opts);
-  if (!decoded.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("SNES sound-effect decode: %1: %2")
-                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
-                        QString::fromStdString(decoded.error.detail));
-    }
-    return false;
-  }
-
   // THE TITLE IS THE ROW'S, for the window/status. The effect's index space is the driver's SFX index
   // space, not a music song index, so the list is walked rather than indexing `snesSongs_`.
   std::string effectTitle;
@@ -29814,6 +30084,24 @@ bool MainWindow::openSnesSoundEffectImpl(int sfxIndex, QString* error) {
     }
   }
   if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
+
+  akseq::codec::snes::SnesImportOptions opts{};
+  opts.reverbType = 7;
+  opts.convertSwellsToExpressionFade = true;
+  auto decoded = runWithLoadingProgress(
+      uiText("progress.loading.sfx", {{"title", effectTitle}}),
+      akseq::ui::pathText(romPath_.stem()),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return importDriver->decodeRomSoundEffect(romBytes_, sfxIndex, opts);
+      });
+  if (!decoded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SNES sound-effect decode: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                        QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
 
   // THE BANK: THE GAME'S RESIDENT SFX SAMPLES, not the music library (docs/127 section 8). An SNES AKAO
   // effect's programs ARE the driver's boot-loaded DIR slots 0-7, and the music builders cannot serve that:
@@ -30417,6 +30705,224 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
   }
   say("nes import: %s", ok ? "PASS - every row names the bank in use and the ff9 case keeps the copies"
                            : "FAIL - a row, the bank or the ff9 case is wrong");
+  return out;
+}
+
+std::vector<std::string> MainWindow::loadingProgressSelfTest(const QString& screenshotPath) {
+  std::vector<std::string> out;
+  const auto check = [&out](bool ok, const std::string& what) {
+    out.push_back(std::string(ok ? "PASS" : "FAIL") + ": " + what);
+  };
+
+  if (!isVisible()) {
+    show();
+    QCoreApplication::processEvents();
+  }
+
+  // 1. Direct widget + dismissal-lock check.
+  {
+    akseq::ui::LoadingProgressDialog dlg(
+        theme_, QStringLiteral("Loading Nintendo 64 source..."),
+        QStringLiteral("Banjo-Tooie (USA).z64"), this);
+    dlg.show();
+    QCoreApplication::processEvents();
+    check(dlg.isVisible(), "direct dialog shows");
+    check(dlg.progressBar() != nullptr && dlg.progressBar()->maximum() == 0,
+          "direct dialog starts indeterminate (maximum == 0)");
+    dlg.reject();
+    QCoreApplication::processEvents();
+    check(dlg.isVisible() && dlg.isLocked(),
+          "direct dialog stays locked against reject() while active");
+    dlg.setProgress(65, QStringLiteral("Locating audio tables: BANJO-TOOIE"));
+    QCoreApplication::processEvents();
+    check(dlg.progressBar() != nullptr && dlg.progressBar()->minimum() == 0 &&
+              dlg.progressBar()->maximum() == 100 && dlg.progressBar()->value() == 65 &&
+              dlg.percentText() == QStringLiteral("65%"),
+          "direct dialog updates determinate progress to 65%");
+    dlg.finishAndClose();
+    QCoreApplication::processEvents();
+    check(!dlg.isVisible(), "direct dialog closes after finishAndClose()");
+  }
+
+  // 2. Live worker-thread runner + optional screenshot at 65% + void + exception propagation.
+  {
+    const std::thread::id guiThreadId = std::this_thread::get_id();
+    std::thread::id workerThreadId{};
+    bool screenshotSaved = false;
+    const int value = akseq::ui::runWithLoadingProgress(
+        this, theme_, /*suppressModals=*/false, uiText("progress.n64.title"),
+        QStringLiteral("Banjo-Tooie (USA).z64"),
+        [&](akseq::ui::LoadingProgressReporter& reporter) -> int {
+          workerThreadId = std::this_thread::get_id();
+          reporter.setProgress(30, "Reading ROM...");
+          std::this_thread::sleep_for(std::chrono::milliseconds(45));
+          reporter.setProgress(65, "Locating audio tables: BANJO-TOOIE");
+          std::this_thread::sleep_for(std::chrono::milliseconds(55));
+          if (!screenshotPath.isEmpty()) {
+            QMetaObject::invokeMethod(
+                this,
+                [&]() {
+                  QCoreApplication::processEvents();
+                  auto* active = akseq::ui::LoadingProgressDialog::activeDialog();
+                  if (active != nullptr) {
+                    QPixmap shot = this->grab();
+                    QPixmap dlgShot = active->grab();
+                    if (!shot.isNull() && !dlgShot.isNull()) {
+                      QPainter painter(&shot);
+                      const QPoint offset =
+                          active->mapToGlobal(QPoint(0, 0)) - this->mapToGlobal(QPoint(0, 0));
+                      painter.drawPixmap(offset, dlgShot);
+                      painter.end();
+                    }
+                    const QFileInfo fi(screenshotPath);
+                    if (!fi.dir().exists()) QDir().mkpath(fi.dir().absolutePath());
+                    screenshotSaved = !shot.isNull() && shot.save(screenshotPath, "PNG");
+                  }
+                },
+                Qt::BlockingQueuedConnection);
+          }
+          reporter.setProgress(100, "Done");
+          std::this_thread::sleep_for(std::chrono::milliseconds(40));
+          return 42;
+        });
+    check(workerThreadId != std::thread::id{} && workerThreadId != guiThreadId,
+          "worker runs off the GUI thread");
+    check(value == 42, "value-returning runWithLoadingProgress returns worker result (42)");
+    check(akseq::ui::LoadingProgressDialog::activeDialog() == nullptr,
+          "active dialog cleared after completion");
+    if (!screenshotPath.isEmpty()) {
+      check(screenshotSaved, "saved live loading progress screenshot: " + screenshotPath.toStdString());
+    }
+
+    bool voidRan = false;
+    akseq::ui::runWithLoadingProgress(
+        this, theme_, /*suppressModals=*/false, QStringLiteral("Loading..."),
+        QStringLiteral("void check"),
+        [&](akseq::ui::LoadingProgressReporter&) { voidRan = true; });
+    check(voidRan, "void-returning runWithLoadingProgress runs task");
+
+    bool caughtException = false;
+    try {
+      akseq::ui::runWithLoadingProgress(
+          this, theme_, /*suppressModals=*/false, QStringLiteral("Loading..."),
+          QStringLiteral("exception check"),
+          [&](akseq::ui::LoadingProgressReporter&) -> void {
+            throw std::runtime_error("intentional worker error");
+          });
+    } catch (const std::runtime_error&) {
+      caughtException = true;
+    }
+    check(caughtException && akseq::ui::LoadingProgressDialog::activeDialog() == nullptr,
+          "worker exception propagates and cleans up active dialog");
+  }
+
+  // 3. Shipped open-route wiring check across available workspace fixtures.
+  {
+    const bool prevSuppress = suppressModals_;
+    suppressModals_ = true;
+    const auto findFirstWithExt = [](const std::filesystem::path& dir,
+                                     std::initializer_list<const char*> exts) {
+      std::filesystem::path found;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec)) return found;
+      std::vector<std::filesystem::path> entries;
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = akseq::ui::pathUtf8(entry.path().extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        for (const char* want : exts) {
+          if (ext == want) {
+            entries.push_back(entry.path());
+            break;
+          }
+        }
+      }
+      std::sort(entries.begin(), entries.end());
+      if (!entries.empty()) found = entries.front();
+      return found;
+    };
+
+    loadingProgressInvocations_ = 0;
+
+    if (const auto psf = findFirstWithExt("FF7PSF", {".minipsf"}); psf.empty()) {
+      out.push_back("SKIP: FF7PSF fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      QString err;
+      const bool ok = openSong(akseq::ui::pathText(psf), &err);
+      check(loadingProgressInvocations_ > before && ok,
+            "PSF openSong invokes loading progress (" + psf.filename().string() + ")");
+    }
+
+    if (const auto spc = findFirstWithExt("FF5SNES", {".spc"}); spc.empty()) {
+      out.push_back("SKIP: FF5SNES .spc fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      QString err;
+      const bool ok = openSpc(spc, &err);
+      check(loadingProgressInvocations_ > before && ok,
+            "SPC openSpc invokes loading progress (" + spc.filename().string() + ")");
+    }
+
+    std::filesystem::path snesRom = findFirstWithExt("FF4SNES", {".sfc", ".smc"});
+    if (snesRom.empty()) snesRom = findFirstWithExt("FF5SNES", {".sfc", ".smc"});
+    if (snesRom.empty()) {
+      out.push_back("SKIP: FF4SNES/FF5SNES ROM fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      openRom(snesRom);
+      check(loadingProgressInvocations_ > before && romRefusal_.empty(),
+            "SNES openRom invokes loading progress (" + snesRom.filename().string() + ")");
+    }
+
+    if (const auto nesRom = findFirstWithExt("FF123NES", {".nes"}); nesRom.empty()) {
+      out.push_back("SKIP: FF123NES ROM fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      QString err;
+      const bool ok = openNesRomForCheck(nesRom, 0, &err, /*askAboutMapping=*/false);
+      check(loadingProgressInvocations_ > before && ok,
+            "NES openNesRomForCheck invokes loading progress (" + nesRom.filename().string() + ")");
+    }
+
+    std::filesystem::path n64Rom = findFirstWithExt("Mario64N64", {".z64", ".n64", ".v64"});
+    if (n64Rom.empty()) n64Rom = findFirstWithExt("banjo2n64", {".z64", ".n64", ".v64"});
+    if (n64Rom.empty()) {
+      out.push_back("SKIP: Mario64N64/banjo2n64 ROM fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      QString err;
+      const bool ok = openN64FileForCheck(n64Rom, -1, &err);
+      check(loadingProgressInvocations_ > before && ok,
+            "N64 openN64FileForCheck invokes loading progress (" + n64Rom.filename().string() + ")");
+    }
+
+    std::filesystem::path gcSource = findFirstWithExt("gc", {".gcset", ".iso", ".gcm", ".rvz"});
+    if (gcSource.empty()) {
+      std::error_code gcEc;
+      if (std::filesystem::is_directory("gc", gcEc)) {
+        for (const auto& entry : std::filesystem::directory_iterator("gc", gcEc)) {
+          if (entry.is_directory(gcEc)) {
+            gcSource = entry.path();
+            break;
+          }
+        }
+      }
+    }
+    if (gcSource.empty()) {
+      out.push_back("SKIP: gc fixture absent");
+    } else {
+      const int before = loadingProgressInvocations_;
+      QString err;
+      const bool ok = openGcFileForCheck(gcSource, 0, &err);
+      check(loadingProgressInvocations_ > before && ok,
+            "GC openGcFileForCheck invokes loading progress (" + gcSource.filename().string() + ")");
+    }
+
+    suppressModals_ = prevSuppress;
+  }
+
   return out;
 }
 
@@ -33841,8 +34347,12 @@ bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, 
   // info column and the Song List preview use, so accepting a row and auditioning it cannot import the
   // module differently — and a future module-file driver is picked up by all three at once, because the
   // call is `detectInputDriver` + the driver contract rather than an `it`-only codec call.
-  const auto imported = akseq::ui::importItModuleBytes(std::span<const std::uint8_t>(bytes),
-                                                       akseq::ui::songPathString(path));
+  const std::string itPathUtf8 = akseq::ui::songPathString(path);
+  const auto imported = runWithLoadingProgress(
+      uiText("progress.loading.file", {{"file", label.toStdString()}}), label,
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::ui::importItModuleBytes(std::span<const std::uint8_t>(bytes), itPathUtf8);
+      });
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("module: %1: %2")
@@ -33963,20 +34473,48 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // only Code::LibMissing - a sibling that is simply not there - falls back to the tolerant load, which
   // keeps the members that exist and reports what is missing. Corruption, a `..`-escaping reference and
   // depth overflow still fail: "missing" must never be read as "malformed".
-  akseq::psf::ChainLoadReport chainReport;
-  auto chain = akseq::psf::loadChain(fsPath);
-  if (!chain.ok() && chain.error.code == akseq::psf::Code::LibMissing) {
-    auto tolerant = akseq::psf::loadChainAllowMissingLibraries(fsPath, &chainReport);
-    if (!tolerant.ok()) {
-      if (error) {
-        *error = QStringLiteral("chain: %1: %2")
-                     .arg(QString::fromStdString(akseq::base::codeName(tolerant.error.code)),
-                          QString::fromStdString(tolerant.error.detail));
-      }
-      return false;
-    }
-    chain = std::move(tolerant);
-  }
+  struct PsfLoadOutcome {
+    akseq::psf::ChainLoadReport chainReport;
+    akseq::psf::Result<std::vector<akseq::psf::Psf>> chain;
+    bool isPsf2Chain = false;
+    akseq::psf::Result<akseq::psf::Program> program;
+    std::vector<std::uint8_t> documentBytes;
+    bool hasDocumentBytes = false;
+  };
+  PsfLoadOutcome psfOut = runWithLoadingProgress(
+      uiText("progress.loading.file", {{"file", fileInfo.fileName().toStdString()}}),
+      fileInfo.fileName(),
+      [&](akseq::ui::LoadingProgressReporter& reporter) {
+        PsfLoadOutcome out;
+        reporter.setIndeterminate("Reading PSF chain...");
+        out.chain = akseq::psf::loadChain(fsPath);
+        if (!out.chain.ok() && out.chain.error.code == akseq::psf::Code::LibMissing) {
+          auto tolerant = akseq::psf::loadChainAllowMissingLibraries(fsPath, &out.chainReport);
+          if (!tolerant.ok()) {
+            out.chain = std::move(tolerant);
+            return out;
+          }
+          out.chain = std::move(tolerant);
+        }
+        if (!out.chain.ok()) return out;
+        out.isPsf2Chain =
+            std::any_of(out.chain.value.begin(), out.chain.value.end(),
+                        [](const akseq::psf::Psf& member) { return member.isPsf2; });
+        if (!out.isPsf2Chain) {
+          reporter.setIndeterminate("Flattening program image...");
+          out.program = akseq::psf::flatten(out.chain.value);
+        } else {
+          out.program.value = akseq::psf::Program{};
+        }
+        if (out.program.ok()) {
+          if (akseq::play::readFileBytes(fsPath, out.documentBytes) && !out.documentBytes.empty()) {
+            out.hasDocumentBytes = true;
+          }
+        }
+        return out;
+      });
+  akseq::psf::ChainLoadReport chainReport = std::move(psfOut.chainReport);
+  auto chain = std::move(psfOut.chain);
   if (!chain.ok()) {
     // THE DETAIL, NOT ONLY THE CODE. This sentence used to be "chain: LibMissing" with the library's
     // name dropped, so the user could not tell which file to fetch.
@@ -33987,19 +34525,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     return false;
   }
-  // WHETHER THE SAMPLES CAN ONLY COME FROM THIS FILE. With no resolved `_lib` the chain is one member -
-  // the file itself - and its flattened image is the only source of samples there is. Two or more
-  // members means a library WAS resolved (beside the song, or in one of the nearby folders the chain walk
-  // searches), so the full sample set is available and the enclosed-samples notice would be a lie. The
-  // status bar reads this through `refreshFromModel`.
   const bool samplesFromThisFileOnly = chain.value.size() == 1;
   psfSelfContained_ = samplesFromThisFileOnly;
-  // ON ANY LATER FAILURE, A MISSING LIBRARY IS NAMED, WITH WHAT TO DO ABOUT IT. An overlay alone carries
-  // its sequence and nothing else, so the per-format importers refuse it ("NoSequence", "no AKAO bank in
-  // this image", "the shared bank ... is missing"); that refusal must say the file needs the `.psflib` it
-  // names and where to put it, not leave the user thinking the file itself is broken. The chain walk
-  // looks beside the song and in the folders around it (psf_file.h), so the instruction is "next to the
-  // songs", which is also where a correctly unpacked set keeps it.
   const auto withLibraryNote = [&](QString message) {
     if (chainReport.missingLibraries.empty()) return message;
     std::string names;
@@ -34012,22 +34539,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                                     "encloses can be used. Copy %1 next to the songs and reopen the set")
                        .arg(QString::fromStdString(names));
   };
-  // ---- PSF2 / FFX (docs/122/123): NO PROGRAM IMAGE EXISTS ---------------------------------------
-  //
-  // A PSF2 chain's content is its members' FILESYSTEMS (parse() refuses a program section), so
-  // flatten() would fail by design. Detection and the importer below work from the song member's
-  // own `psf2Files`; `program.value.image` stays empty for this family, which is also why every
-  // looksLike* predicate is gated on `flat` — an empty span must never reach one unguarded.
-  const bool isPsf2Chain =
-      std::any_of(chain.value.begin(), chain.value.end(),
-                  [](const akseq::psf::Psf& member) { return member.isPsf2; });
+  const bool isPsf2Chain = psfOut.isPsf2Chain;
   const bool flat = !isPsf2Chain;
-  akseq::psf::Result<akseq::psf::Program> program;
-  if (flat) {
-    program = akseq::psf::flatten(chain.value);
-  } else {
-    program.value = akseq::psf::Program{};  // no program: the filesystem members carry the song
-  }
+  akseq::psf::Result<akseq::psf::Program> program = std::move(psfOut.program);
   if (!program.ok()) {
     if (error) {
       *error = withLibraryNote(
@@ -34035,28 +34549,15 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     return false;
   }
-  // THE TITLE BELONGS TO THE DOCUMENT BEING INSTALLED. `songDisplayTitle_` is written by the routes that
-  // know a title (an N64 set row's title, an `.spc`/ROM table title); the PSF family has none, so it must be
-  // emptied here or the PREVIOUS source's title outlives the load. MEASURED 2026-11-13: after a Zelda N64
-  // source, opening XGPSX/119 Stage of Death left `akseq_status.display_name` at "01 Title Theme" while
-  // path/format/driver/bank were all XG; a fresh XG load names its own path. Empty = currentSongLabel()
-  // falls back to the loaded path, which is what a fresh PSF load shows.
   songDisplayTitle_.clear();
   songPath_ = resolvedPath;
   if (fsPath.has_parent_path()) {
     songFolder_ = fsPath.parent_path();
   }
-  // THE HEX VIEWER'S CONTAINER SOURCE IS THE FILE THE USER OPENED, read once and kept (docs/89): a `.minipsf`
-  // is the document, and re-reading it from the grid would let a check describe a file that has since changed.
-  // A read failure is not fatal — the sequence view still works — so the container source simply does not
-  // appear, which is the honest outcome.
-  {
-    std::vector<std::uint8_t> documentBytes;
-    if (akseq::play::readFileBytes(fsPath, documentBytes) && !documentBytes.empty()) {
-      setLoadedDocument(std::move(documentBytes), QFileInfo(resolvedPath).fileName(), "psf");
-    } else {
-      clearLoadedDocument();
-    }
+  if (psfOut.hasDocumentBytes) {
+    setLoadedDocument(std::move(psfOut.documentBytes), QFileInfo(resolvedPath).fileName(), "psf");
+  } else {
+    clearLoadedDocument();
   }
   // Until a native FF7 decode proves otherwise, the model and the flattened image are NOT one object.
   hexSequenceMatchesImage_ = false;

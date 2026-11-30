@@ -61,6 +61,7 @@ struct CommandLineOptions {
   QCommandLineOption n64RomOption{QStringLiteral("uninitialised")};
   QCommandLineOption n64SongOption{QStringLiteral("uninitialised")};
   QCommandLineOption n64TestOption{QStringLiteral("uninitialised")};
+  QCommandLineOption loadingProgressSelfTestOption{QStringLiteral("uninitialised")};
   // THE GAMECUBE / WII JAUDIO OPEN ROUTE (2026-11-14, docs/194/195): the loader-built GCJ1 set image or
   // an extracted GameCube tree, plus the member index. Same shipping body the Open picker calls.
   QCommandLineOption gcSetOption{QStringLiteral("uninitialised")};

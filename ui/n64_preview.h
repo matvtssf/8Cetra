@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -63,6 +64,9 @@
 namespace akseq::ui {
 
 using akseq::base::Code;
+
+// Optional progress callback for long N64 ROM/USF/set loads (`percent < 0` means indeterminate).
+using N64LoadProgressFn = std::function<void(int percent, const std::string& detail)>;
 
 // ONE SONG THE OPENED SET OFFERS, as the Song List shows it and hands it back. `sequenceIndex` is the
 // value the driver import takes as `ImportOptions::sourceSlot`; it is the set's Sequence-blob position, which
@@ -536,22 +540,23 @@ struct N64RomLocation {
 }
 
 [[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadUsfSingleSong(
-    const std::filesystem::path& pickedFile);
+    const std::filesystem::path& pickedFile, const N64LoadProgressFn& progress = {});
 
 // BUILD THE SET FOR A USF SOURCE. See the block comment above for the merge law.
 [[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadUsfSource(
-    const std::filesystem::path& pickedPath) {
+    const std::filesystem::path& pickedPath, const N64LoadProgressFn& progress = {}) {
   using namespace akseq::codec::n64;
   std::error_code ec;
   const bool pickedDirectory = std::filesystem::is_directory(pickedPath, ec);
   const std::filesystem::path folder = pickedDirectory ? pickedPath : pickedPath.parent_path();
   akseq::codec::n64::UsfLoadOptions options;  // the USF loader's defaults: ABI inferred, decode-validated
+  if (progress) progress(-1, "Scanning USF folder: " + folder.filename().string());
   std::string catalogueDetail;
   auto catalogue = akseq::codec::n64::scanUsfFolder(folder, options, &catalogueDetail);
   if (!catalogue.ok()) {
     if (!pickedDirectory && n64LowerExtension(pickedPath) == ".usflib" &&
         catalogue.error.code == Code::BadSignature) {
-      return loadUsfSingleSong(pickedPath);
+      return loadUsfSingleSong(pickedPath, progress);
     }
     return n64Failure(catalogue.error.code, "USF set: " + catalogue.error.detail);
   }
@@ -565,6 +570,7 @@ struct N64RomLocation {
   // set IS the set and the USF catalogue contributes one row per track with its real title and the rip's
   // order. A variation that differs only in save-state patches shares its sequence and is named as such in
   // the report; nothing is invented and the bank stays table-correct.
+  if (progress) progress(-1, "Checking companion N64 ROM...");
   std::string companionNote;
   std::optional<N64SetImage> companionSet = companionRomSet(folder, catalogue.value.abi, &companionNote);
   if (companionSet.has_value()) {
@@ -624,7 +630,14 @@ struct N64RomLocation {
   std::optional<N64SetImage> base;
   std::string buildNotes;
   int skipped = 0;
-  for (const akseq::codec::n64::UsfSongInfo& song : catalogue.value.songs) {
+  const std::size_t totalSongs = catalogue.value.songs.size();
+  for (std::size_t songIdx = 0; songIdx < totalSongs; ++songIdx) {
+    const akseq::codec::n64::UsfSongInfo& song = catalogue.value.songs[songIdx];
+    if (progress) {
+      const int pct = static_cast<int>(((songIdx + 1) * 100) / totalSongs);
+      progress(pct, song.path.filename().string() + " (" + std::to_string(songIdx + 1) + "/" +
+                        std::to_string(totalSongs) + ")");
+    }
     if (!song.sequenceExtractable) {
       ++skipped;
       buildNotes += "skip: " + song.path.filename().string() + ": " + song.note + "\n";
@@ -683,6 +696,7 @@ struct N64RomLocation {
                            : tables.abiHint;
   std::string locatorNote = catalogueDetail;
   if (!buildNotes.empty()) locatorNote += (locatorNote.empty() ? "" : "\n") + buildNotes;
+  if (progress) progress(99, "Merging USF set...");
   auto merged = akseq::codec::n64::buildSetImage(inputs, abi, sourceName, locatorNote);
   if (!merged.ok()) {
     return n64Failure(merged.error.code, "USF set merge: " + merged.error.detail);
@@ -705,9 +719,10 @@ struct N64RomLocation {
 // ONE `.miniusf` FILE IS ONE SONG (user report 2026-11-12: "when loading a miniusf file the preview song list
 // loads? that's odd. It should just load the song I load").
 [[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadUsfSingleSong(
-    const std::filesystem::path& pickedFile) {
+    const std::filesystem::path& pickedFile, const N64LoadProgressFn& progress) {
   using namespace akseq::codec::n64;
   akseq::codec::n64::UsfLoadOptions options;  // defaults: ABI inferred, decode-validated
+  if (progress) progress(-1, "Inspecting " + pickedFile.filename().string());
   std::string songDetail;
   auto inspected = akseq::codec::n64::inspectUsfSong(pickedFile, options, &songDetail);
   if (!inspected.ok()) {
@@ -718,6 +733,7 @@ struct N64RomLocation {
   const std::string sourceName =
       song.game.empty() ? pickedFile.parent_path().filename().string() : song.game;
 
+  if (progress) progress(-1, "Loading companion N64 ROM...");
   std::string companionNote;
   std::optional<N64SetImage> companionSet = companionRomSet(folder, song.abi, &companionNote);
   N64LoadedSet loaded;
@@ -798,6 +814,7 @@ struct N64RomLocation {
   // omits the soundfont/sample payloads, so the importer reports the bank degradation by name; nothing is
   // fabricated).
   std::string buildDetail;
+  if (progress) progress(-1, "Extracting USF sequence: " + pickedFile.filename().string());
   auto built = akseq::codec::n64::buildUsfSet(pickedFile, options, &buildDetail);
   if (!built.ok()) {
     return n64Failure(built.error.code, "USF song: " + built.error.detail);
@@ -916,13 +933,15 @@ namespace detail {
 }  // namespace detail
 
 inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem::path& sourcePath,
-                                     akseq::codec::n64::MmlAbiId setAbi) {
+                                     akseq::codec::n64::MmlAbiId setAbi,
+                                     const N64LoadProgressFn& progress = {}) {
   using akseq::codec::n64::MmlAbiId;
   using akseq::codec::n64::N64BlobKind;
   std::error_code ec;
   const std::filesystem::path folder =
       std::filesystem::is_directory(sourcePath, ec) ? sourcePath : sourcePath.parent_path();
   if (!looksLikeUsfSource(folder)) return;  // no rip beside this source: the seq names stand
+  if (progress) progress(-1, "Scanning companion USF titles...");
   const auto appendNote = [&loaded](const std::string& line) {
     loaded.locatorNote += (loaded.locatorNote.empty() ? "" : "\n") + line;
   };
@@ -1070,7 +1089,7 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
 // built/located through the codec's own tested routes; every failure is a NAMED `Result` error with the
 // locator's/loader's detail, never a partial set. The user's files are read-only and never written.
 [[nodiscard]] inline akseq::base::Result<N64LoadedSet> loadN64SetFromPath(
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path, const N64LoadProgressFn& progress = {}) {
   using namespace akseq::codec::n64;
   std::error_code ec;
   // A USF SET IS ITS OWN SOURCE KIND (issue 1, 2026-11-10): a folder of miniUSFs (or any one of the files)
@@ -1084,11 +1103,12 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
     const std::string extension = n64_detail::n64LowerExtension(path);
     const bool pickedSongFile = std::filesystem::is_regular_file(path, fileEc) &&
                                 (extension == ".miniusf" || extension == ".usf");
-    if (pickedSongFile) return n64_detail::loadUsfSingleSong(path);
-    return n64_detail::loadUsfSource(path);
+    if (pickedSongFile) return n64_detail::loadUsfSingleSong(path, progress);
+    return n64_detail::loadUsfSource(path, progress);
   }
   const bool isDirectory = std::filesystem::is_directory(path, ec);
   if (isDirectory) {
+    if (progress) progress(-1, "Reading extracted N64 set: " + path.filename().string());
     std::string detail;
     auto built = buildSetFromExtractedFiles(path, MmlAbiId::Unknown, &detail);
     if (!built.ok()) {
@@ -1111,6 +1131,7 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
     return {.value = std::move(loaded), .error = {}};
   }
 
+  if (progress) progress(-1, "Reading " + path.filename().string());
   std::vector<std::uint8_t> bytes;
   if (!akseq::play::readFileBytes(path, bytes) || bytes.empty()) {
     return n64_detail::n64Failure(Code::Io, "cannot read " + path.string());
@@ -1120,6 +1141,10 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
     // A RAW ROM. `locateRomBytes` owns BOTH the named-title fast path and the structural trial of either music
     // system (the user's 2026-11-12 "no gates for other games using the same system" request), so this is the
     // ONE place that decides how a ROM is read - the open route no longer carries a second copy of that law.
+    if (progress) {
+      progress(-1, "Locating audio tables: " +
+                       (probe.title.empty() ? path.filename().string() : probe.title));
+    }
     auto located = n64_detail::locateRomBytes(bytes, path.string());
     if (!located.ok()) {
       return n64_detail::n64Failure(located.error.code, located.error.detail);
@@ -1140,11 +1165,12 @@ inline void attachCompanionUsfTitles(N64LoadedSet& loaded, const std::filesystem
     }
     // THE RIP BESIDE THE ROM TITLES ITS ROWS (user report 2026-11-12, item 5): the sequence table stores no
     // names, so without this the list is "seq_<n>.aseq" and nothing else.
-    n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint);
+    n64_detail::attachCompanionUsfTitles(loaded, path, loaded.set.abiHint, progress);
     return {.value = std::move(loaded), .error = {}};
   }
 
   // NOT A ROM: a set image written by a builder/anchor is accepted directly (the same span the driver reads).
+  if (progress) progress(-1, "Parsing N64 set image: " + path.filename().string());
   auto parsed = parseSetImage(bytes);
   if (!parsed.ok()) {
     return n64_detail::n64Failure(

@@ -601,7 +601,12 @@ QString Theme::dialogStyleSheet() const {
              " background: @control; }"
              "QCheckBox::indicator:hover { border-color: @accent; }"
              "QCheckBox::indicator:checked { background: @accent; border-color: @accent; }"
-             "QCheckBox::indicator:checked:hover { background: @accentHover; border-color: @accentHover; }");
+             "QCheckBox::indicator:checked:hover { background: @accentHover; border-color: @accentHover; }"
+
+             // ---- loading progress bar ----
+             "QProgressBar { background: @control; color: @text; border: 1px solid @border; border-radius: 4px; "
+             "text-align: center; min-height: 12px; max-height: 14px; }"
+             "QProgressBar::chunk { background: @accent; border-radius: 3px; }");
 
   // THE REPLACEMENT TABLE, longest token first. `@text` is a prefix of `@textDim`/`@textFaint`, `@panel` of
   // `@panelAlt`, `@control` of `@controlHover`, `@accent` of `@accentHover` and `@pane` of `@panel`, so

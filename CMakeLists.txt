@@ -226,6 +226,8 @@ set(AKSEQ_UI_SOURCES
   # fuller-cache warning when the load is one song of a bigger library.
   library_cache_prompt.h
   library_cache_prompt.cpp
+  loading_progress.h
+  loading_progress.cpp
   # THE MIDI IMPORT OPTIMIZATION MODAL (docs/153): what the file contains, the target's budget, the
   # wired policies and the presets. Frameless, theme-styled, catalogue-driven like every other modal.
   midi_import_dialog.h

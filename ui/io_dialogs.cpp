@@ -12,6 +12,7 @@
 
 #include "io_dialogs.h"
 #include "dialog_chrome.h"
+#include "loading_progress.h"
 #include "midi_import_dialog.h"  // the MIDI import optimization modal (docs/153)
 
 #include "playback.h"  // the audition columns call playAuditionFromBank on the shell's own player
@@ -781,7 +782,15 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   // and the parsed-file overload lands with the converter rewrite.)
   akseq::midi::MidiAnalysis analysis;
   std::string failure;
-  if (!akseq::midi::analyzeMidiFile(songPathString(path), model, initialTargetDriverId, analysis, &failure)) {
+  const std::string midiFilePath = songPathString(path);
+  const QString midiFileName = QFileInfo(path).fileName();
+  const bool analyzed = akseq::ui::runWithLoadingProgress(
+      parent, theme, /*suppressModals=*/false, locText("progress.midi.title"), midiFileName,
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::midi::analyzeMidiFile(midiFilePath, model, initialTargetDriverId, analysis,
+                                            &failure);
+      });
+  if (!analyzed) {
     setError(error, failure.empty() ? std::string("MIDI analysis failed") : failure);
     return false;
   }
@@ -804,11 +813,16 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   // import a SoundFont or pick the GM numbering on the Sound library row, and both change the model the
   // detected pane was built from (docs/160 §160.2).
   options.choices = dialog.choices();
+  const akseq::config::InstrumentModel effectiveModel = dialog.effectivePatchModel();
   std::vector<std::string> lines;
   std::vector<std::string> appliedLines;
   akseq::edit::NoteVelocities importedVelocities;
-  const bool ok = akseq::midi::importMidi(songPathString(path), imported, dialog.effectivePatchModel(),
-                                          options, &failure, &importedVelocities, &lines, &appliedLines);
+  const bool ok = akseq::ui::runWithLoadingProgress(
+      parent, theme, /*suppressModals=*/false, locText("progress.midi.title"), midiFileName,
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::midi::importMidi(midiFilePath, imported, effectiveModel, options, &failure,
+                                       &importedVelocities, &lines, &appliedLines);
+      });
   if (!ok) {
     setError(error, failure.empty() ? std::string("MIDI import failed") : failure);
     return false;
@@ -839,13 +853,16 @@ QString chooseSoundFontFile(QWidget* parent, const QString& title) {
 
 bool importSoundFont(QWidget* parent, const Theme& theme, akseq::sf2::Sf2ImportResult& out,
                      std::vector<std::string>* report, QString* error) {
-  (void)theme;
   if (error != nullptr) error->clear();
   const QString path = chooseSoundFontFile(parent, locText("io.title.importSoundFont"));
   if (path.isEmpty()) return false;  // cancelled: *error stays empty, per the convention at the top
   std::string failure;
-  std::optional<akseq::sf2::Sf2ImportResult> imported =
-      akseq::sf2::importSf2File(songPathString(path), &failure);
+  const std::string sf2Path = songPathString(path);
+  std::optional<akseq::sf2::Sf2ImportResult> imported = akseq::ui::runWithLoadingProgress(
+      parent, theme, /*suppressModals=*/false, locText("progress.sf2.title"), QFileInfo(path).fileName(),
+      [&](akseq::ui::LoadingProgressReporter&) {
+        return akseq::sf2::importSf2File(sf2Path, &failure);
+      });
   if (!imported.has_value()) {
     setError(error, failure.empty() ? std::string("SoundFont import failed") : failure);
     return false;

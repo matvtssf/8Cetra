@@ -72,6 +72,11 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Open the AKSEQ_N64_DIR fixtures through the shipping N64 route, report the located "
                      "songs/imported model/bank, then exit."));
   parser.addOption(opts.n64TestOption);
+  opts.loadingProgressSelfTestOption = QCommandLineOption(
+      QStringLiteral("selftest-loading-progress"),
+      QStringLiteral("Verify the unified themed loading progress dialog, worker threading, and open-route "
+                     "wiring, then exit."));
+  parser.addOption(opts.loadingProgressSelfTestOption);
   // THE GAMECUBE / WII JAUDIO ROUTE (2026-11-14, docs/194/195). The family's input is a loader-built
   // GCJ1 set image, so the headless entry point takes the SOURCE (an extracted tree directory or a
   // `.gcset`) and the member index; it runs the same `openGcSource` the Open picker and Folder card run.

@@ -16,6 +16,7 @@
 #include "playhead_overlay.h"
 #include "instrument_panel.h"
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
+#include "loading_progress.h"  // unified themed loading progress dialog for all loaded files
 #include "mml_view.h"
 #include "hex_view.h"  // `HexPane`: the hex viewer that shares the MML tab (docs/89)
 #include "n64_preview.h"  // the N64 loader-built set image + driver import (docs/165-170)
@@ -1016,6 +1017,7 @@ class MainWindow : public QMainWindow {
   // A project file that only passes its core ctest has not proved the session fields travel; this does.
   [[nodiscard]] std::vector<std::string> projectSelfTest();
   [[nodiscard]] std::vector<std::string> recoverySelfTest();
+  [[nodiscard]] std::vector<std::string> loadingProgressSelfTest(const QString& screenshotPath = {});
   // THE ISO SOURCE, drivable without the file picker: scan the image, report what it found, and open a
   // catalogue row through `openIsoSong`. `row` is the row WITHIN the kind's tab (0-based), which is what
   // `--iso-song N` / `--iso-sfx N` mean to a user reading the list. Non-FF7/malformed images refuse with
@@ -2481,7 +2483,8 @@ class MainWindow : public QMainWindow {
   // headless entry point share this so the two cannot install different state. Returns false with a sentence
   // when the source is not one this build can hold.
   bool adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
-                      QString* error);
+                      QString* error,
+                      std::optional<akseq::codec::n64::N64SfxCatalogue> precomputedSfx = std::nullopt);
   // Clear the open-source state (bytes kept nowhere: the document belongs to the load that set it). Called
   // by `openN64Rom` before it installs a new set; the other routes leave it inert via `isN64SetOpen`.
   void clearN64SourceState();
@@ -2616,6 +2619,24 @@ class MainWindow : public QMainWindow {
   // Set once from main() when any check flag is present: the song-list modal must not block a
   // headless run (see `setSuppressModals`).
   bool suppressModals_ = false;
+  bool allowLoadingProgressWhileModalsSuppressed_ = false;
+  int loadingProgressInvocations_ = 0;
+  QString lastLoadingProgressTitle_;
+  QString lastLoadingProgressDetail_;
+
+  [[nodiscard]] bool allowLoadingProgress() const noexcept {
+    return isVisible() && (!suppressModals_ || allowLoadingProgressWhileModalsSuppressed_);
+  }
+
+  template <class Fn>
+  auto runWithLoadingProgress(const QString& title, const QString& initialDetail, Fn&& work)
+      -> std::decay_t<decltype(work(std::declval<akseq::ui::LoadingProgressReporter&>()))> {
+    ++loadingProgressInvocations_;
+    lastLoadingProgressTitle_ = title;
+    lastLoadingProgressDetail_ = initialDetail;
+    return akseq::ui::runWithLoadingProgress(this, theme_, !allowLoadingProgress(), title,
+                                             initialDetail, std::forward<Fn>(work));
+  }
   // WHY THE FF8/FF9 MAPPING MODAL WAS OR WAS NOT SHOWN ON THE LAST LOAD, as one printable line.
   //
   // THE USER'S QUESTION, 2026-10-18: "why is the mapping modal popping up when an input driver imports

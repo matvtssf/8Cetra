@@ -330,6 +330,7 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.nesRomOption) ||
                         parser.isSet(opts.n64RomOption) ||
                         parser.isSet(opts.n64TestOption) ||
+                        parser.isSet(opts.loadingProgressSelfTestOption) ||
                         parser.isSet(opts.gcSetOption) ||
                         parser.isSet(opts.songTabsOption) ||
                         parser.isSet(opts.isoOption) ||
@@ -1171,7 +1172,7 @@ int main(int argc, char** argv) {
 
   // The self-screenshot. Long enough after show() that the first paint, the bank parse and the layout have
   // all settled — a capture at 200 ms shows a half-built window and a review would report that as a defect.
-  if (parser.isSet(opts.shotOption)) {
+  if (parser.isSet(opts.shotOption) && !parser.isSet(opts.loadingProgressSelfTestOption)) {
     const QString path = parser.value(opts.shotOption);
     bool ok = false;
     const int delayMs = parser.value(opts.shotDelayOption).toInt(&ok);
@@ -1626,6 +1627,21 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("n64 import self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(opts.loadingProgressSelfTestOption)) {
+    const QString shotPath =
+        parser.isSet(opts.shotOption) ? parser.value(opts.shotOption) : QString();
+    QTimer::singleShot(700, [&window, shotPath, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.loadingProgressSelfTest(shotPath)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("loading progress self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });
