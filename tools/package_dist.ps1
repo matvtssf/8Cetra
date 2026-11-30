@@ -1,4 +1,4 @@
-# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
+﻿# package_dist.ps1 - build 8Cetra from the CURRENT tree and produce a self-contained,
 # portable Windows folder + zip that a user can run with no Qt, no MSVC and no build tools.
 #
 # WHY THIS EXISTS. The repository ships source. A tester who is handed a checkout cannot run it:
@@ -785,9 +785,17 @@ if (Test-Path -LiteralPath $catalogueFixture) {
 # --- 8b. promote the verified staging folder over the previous package ----------------------------
 # Reached only after every check above passed; a failure exits earlier and leaves the previous package
 # exactly as it was, with the staging folder beside it for inspection.
+# Promote the Medium-integrity verified $root copy when it is on the same volume as $finalPkg:
+# dist\ carries a Low Mandatory Level SACL inherited from the workspace, which causes Windows to
+# fail DLL initialization (0xC0000142) if a tree created under dist\ is launched directly.
 Step 'Promoting the verified package'
 if (Test-Path -LiteralPath $finalPkg) { Remove-Item -LiteralPath $finalPkg -Recurse -Force }
-Move-Item -LiteralPath $pkg -Destination $finalPkg
+if ((Test-Path -LiteralPath $root) -and ([System.IO.Path]::GetPathRoot($root) -ieq [System.IO.Path]::GetPathRoot($finalPkg))) {
+    Move-Item -LiteralPath $root -Destination $finalPkg
+    if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+} else {
+    Move-Item -LiteralPath $pkg -Destination $finalPkg
+}
 $pkg = $finalPkg
 
 # --- 9. summary + zip ----------------------------------------------------------------------------

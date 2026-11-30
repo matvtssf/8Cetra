@@ -26122,7 +26122,7 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   struct IsoScanOutcome {
     akseq::codec::psx::Result<akseq::codec::psx::Ff7DiscScan> ff7;
     bool triedSntp = false;
-    akseq::codec::psx::Result<akseq::codec::psx::SntpDiscScan> sntp;
+    akseq::codec::psx::Result<akseq::codec::psx::SntpIsoScan> sntp;
   };
   IsoScanOutcome outcome = runWithLoadingProgress(
       uiText("progress.iso.title"), akseq::ui::pathText(discPath.filename()),
