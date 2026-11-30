@@ -21,12 +21,30 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 
 ## Download
 
-**8Cetra 0.8.13** (released 2026-11-22). Download from the release page and verify with the sibling `.sha256`:
+**8Cetra 0.8.16** (released 2026-11-30). Download from the release page and verify with the sibling `.sha256`:
 
-- **Windows:** `8Cetra-0.8.13-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
-- **macOS (x86_64):** `8Cetra-0.8.13-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
+- **Windows:** `8Cetra-0.8.16-win64.zip` (or the portable folder in `dist/8Cetra`) — unzip and run `8Cetra.exe`. Portable, unsigned (Windows shows one SmartScreen warning on first run).
+- **macOS (x86_64):** `8Cetra-0.8.16-macos-x86_64.zip` — unzip and open `8Cetra.app` (unsigned bundle: right-click ▸ Open on first run).
 
-Release notes: [docs/releases/0.8.13.md](docs/releases/0.8.13.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer in this release, so macOS updates are manual downloads.
+Release notes: [docs/releases/0.8.16.md](docs/releases/0.8.16.md); self-update (Windows): Help ▸ Check for Updates (docs/146). The macOS bundle has no in-app installer in this release, so macOS updates are manual downloads.
+
+## Help wanted: bug hunting
+
+8Cetra reads a lot of formats and has a lot of surface area, and one person cannot test all of it. **We need
+help going through the features of every tab and every input driver to find bugs**: open your own files,
+click through the Song List, Instruments, Info, Tracker, MML and Samples tabs, try the editing, convert and
+export paths, and compare playback against the original game or rip. Wrong notes, wrong instruments, wrong
+pitch or volume, crashes, hangs, files that will not open, and anything that looks off are all useful.
+
+Please open an issue on GitHub with the driver (FF7 PSF, SNES, NES, N64, GameCube/Wii, NDS, IT, ...), the
+tab, what you did, and what you expected. A file name or a short description of the song is enough to start.
+
+## Support the project
+
+8Cetra is a one-person project. I have personally spent hundreds of dollars on the various platforms, tools
+and services it took to get the app to where it is today. If it is useful to you, **any generous donation to
+help keep the app going would be greatly appreciated**. It is never expected, and the app stays free either
+way. Testing and bug reports help just as much.
 
 ## Screenshots
 
