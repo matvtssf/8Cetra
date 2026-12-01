@@ -418,7 +418,9 @@ int main() {
     using namespace akseq;
     std::vector<std::int16_t> sourcePcm(2048);
     for (std::size_t i = 0; i < sourcePcm.size(); ++i) {
-      const double phase = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 44100.0;
+      // A WHOLE NUMBER OF PERIODS IN THE SAMPLE: the loop seam is continuous, so this exercises a sustained voice
+      // rather than the `loopStart == 0` hard-seam workaround (which the renderer still applies to a real click).
+      const double phase = 2.0 * 3.14159265358979323846 * static_cast<double>(i % 64) / 64.0;
       sourcePcm[i] = static_cast<std::int16_t>(12000.0 * std::sin(phase));
     }
     const play::AdpcmStream encoded = play::encodeSpuAdpcm(sourcePcm, 0);  // LOOPED: the voice must sustain

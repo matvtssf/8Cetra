@@ -3669,7 +3669,8 @@ void Playback::buildSdspEngine(const akseq::codec::akao::Sequence& seq, std::uin
     sdspEngineBuildSummary_ = "plan source: " + planSource + "; plan " + std::to_string(planNotes) +
                               " note(s), " + std::to_string(plan.tracks.size()) + " track(s), length " +
                               std::to_string(plan.lengthTicks) + "; engine software mixer; " +
-                              std::to_string(engine->decodedSamples()) + " bank sample(s) decoded, " +
+                              std::to_string(engine->nativeSamples()) + " native PCM sample(s), " +
+                              std::to_string(engine->decodedSamples()) + " bank row(s) decoded, " +
                               std::to_string(engine->plannedNotesWithSample()) + "/" +
                               std::to_string(engine->plannedNotes()) + " planned note(s) resolve; no reverb bus (named)";
     sdspEngine_ = std::move(engine);

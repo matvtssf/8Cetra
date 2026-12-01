@@ -10,7 +10,10 @@
 //
 //   1. `play::AkaoBank` — ENCODED sample bytes the existing Player can sound: one PSX-ADPCM articulation per
 //      module sample, forwarded loops, correct C5 tuning, and octave-up copies for notes above the PSX pitch
-//      register's 4x ceiling (docs/60's law, applied to a tracker source);
+//      register's 4x ceiling (docs/60's law, applied to a tracker source). The SAME bank also carries the
+//      module's NATIVE PCM and its own loop points in `AkaoBank::sourcePcm`, which is what the IT software mixer
+//      sounds: no 28-sample repeat-address grid, no loop-body repeat, no resample (docs/227). The two forms are
+//      one build because they share the key map, the model and the resolver; they are different targets.
 //   2. `config::InstrumentModel` — the Samples and Instruments tabs' data: one `Sample` per module sample,
 //      one `Instrument` per module instrument, its 120-key map resolved to key-range regions (and, for a
 //      key-mapped percussion kit, to per-key drum records);

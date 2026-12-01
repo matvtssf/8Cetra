@@ -159,15 +159,9 @@ struct EncodedRow {
   int loopRepeats = 1;
   int loopPitchCorrectionCents = 0;
   double snrDb = 100.0;
-  std::uint32_t sourcePcmFrames = 0;
   int encodedRateHz = static_cast<int>(kSpuRateDouble);
   int unityKey = 72;
   int fineTuneCents = 0;
-  // THE EXACT PCM FED TO THE ENCODER, kept for the software mixer (which should not hear PSX ADPCM's 4-bit
-  // quantisation on quiet samples). It is at the storage rate the encoder used; `sourceLoopStart` is in
-  // frames, 0 for a one-shot.
-  std::vector<std::int16_t> sourcePcm;
-  std::uint32_t sourceLoopStart = 0;
 };
 
 // `pcm` is the playable source-domain PCM (for a looped sample it is already truncated at the loop end, and
@@ -196,7 +190,6 @@ EncodedRow encodePcm(const std::vector<std::int16_t>& pcm, std::size_t loopBegin
     out.error = "the loop start is past the sample";
     return out;
   }
-  out.sourcePcmFrames = static_cast<std::uint32_t>(pcm.size());
   out.encodedRateHz = static_cast<int>(std::lround(storageRateHz));
 
   // 1. Repeat the loop body before encoding: a PSX repeat address is a whole number of 28-sample blocks, and
@@ -286,8 +279,6 @@ EncodedRow encodePcm(const std::vector<std::int16_t>& pcm, std::size_t loopBegin
   out.ok = true;
   out.blocks = encoded.blocks;
   out.loopBlock = loopBlock;
-  out.sourcePcm = encodedInput;
-  out.sourceLoopStart = looped ? static_cast<std::uint32_t>(loopBlock * kBlockSamples) : 0;
 
   // 6. The measured round trip (the input zero-padded exactly as the encoder pads its target).
   std::vector<std::int16_t> reference(encodedInput.begin(), encodedInput.end());
@@ -313,6 +304,9 @@ struct EffectiveSample {
   bool ok = false;
   std::string error;
   std::vector<std::int16_t> pcm;  // mono, truncated/mirrored as above
+  // THE MODULE'S OWN FRAMES, before any PSX shaping: the software mixer sounds these with the module's exact
+  // loop points (see AkaoBank::SourcePcm). Copying this vector is what keeps the PSX grid out of native playback.
+  std::vector<std::int16_t> nativePcm;
   std::uint32_t declaredC5Speed = 0;
   std::uint32_t effectiveC5Speed = kDefaultC5Speed;
   bool looped = false;
@@ -359,6 +353,9 @@ EffectiveSample prepareSample(const Sample& sample, const ItBankOptions& options
     }
   }
   out.stereoMixedDown = channels == 2;
+  // THE NATIVE FRAMES ARE KEPT BEFORE ANY PSX SHAPING (loop truncation, repeat extension, ping-pong mirror). The
+  // software mixer's material is this vector and the module's own loop points, not the encoder's input.
+  out.nativePcm = out.pcm;
   out.declaredC5Speed = sample.c5Speed;
   out.effectiveC5Speed = sample.c5Speed == 0 ? kDefaultC5Speed : sample.c5Speed;
   if (sample.c5Speed == 0) diagnose("the C5 speed is 0; the tracker convention (8363 Hz) is used");
@@ -433,6 +430,43 @@ EffectiveSample prepareSample(const Sample& sample, const ItBankOptions& options
   }
   out.ok = true;
   return out;
+}
+
+// THE NATIVE SAMPLE MATERIAL (the software mixer's copy). The module's decoded frames plus the module's OWN
+// loop points: no 28-sample grid, no loop-body repeat, no resample. IT's `GetLoopInformation` law is stated
+// here as data: a held voice uses the sustain loop when present; a released voice uses the normal loop, or the
+// rest of the sample when there is no normal loop. The PSX row keeps its own shaped copy above.
+play::AkaoBank::SourcePcm nativeSourceForSample(const Sample& sample, const EffectiveSample& effective) {
+  play::AkaoBank::SourcePcm source;
+  source.pcm = effective.nativePcm;
+  const std::size_t frames = source.pcm.size();
+  const auto endOf = [frames](std::uint32_t end) {
+    return end == 0 ? frames : std::min<std::size_t>(end, frames);
+  };
+  source.sampleRate = effective.effectiveC5Speed;
+  source.rootKey = 72;  // IT C-5 = note 60 = model key 72; `sampleRate` is the rate at note 60
+  source.tuneCents = 0;
+  const std::uint32_t loopBegin = sample.loopBegin;
+  const std::size_t loopEnd = endOf(sample.loopEnd);
+  if (sample.looped && static_cast<std::size_t>(loopBegin) < loopEnd && loopBegin < frames) {
+    source.looped = true;
+    source.loopStart = loopBegin;
+    source.loopEnd = static_cast<std::uint32_t>(loopEnd);
+    source.pingPong = sample.pingPongLoop;
+  } else {
+    source.loopEnd = static_cast<std::uint32_t>(frames);
+  }
+  const std::uint32_t sustainBegin = sample.sustainBegin;
+  const std::size_t sustainEnd = endOf(sample.sustainEnd);
+  if (sample.sustainLooped && static_cast<std::size_t>(sustainBegin) < sustainEnd && sustainBegin < frames) {
+    source.sustainLooped = true;
+    source.sustainStart = sustainBegin;
+    source.sustainEnd = static_cast<std::uint32_t>(sustainEnd);
+    source.pingPongSustain = sample.pingPongSustain;
+  } else {
+    source.sustainEnd = static_cast<std::uint32_t>(frames);
+  }
+  return source;
 }
 
 }  // namespace
@@ -913,11 +947,8 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
     build.articulation = static_cast<int>(out.bank.articulations.size());
     build.program = build.articulation;
     out.bank.articulations.push_back(articulation);
-    play::AkaoBank::SourcePcm source;
-    source.pcm = build.row.sourcePcm;
-    source.loopStart = build.row.sourceLoopStart;
-    source.looped = build.effective.looped;
-    out.bank.sourcePcm.push_back(std::move(source));
+    // THE SOFTWARE MIXER'S MATERIAL: the module's own frames and loop points, not the encoder's input.
+    out.bank.sourcePcm.push_back(nativeSourceForSample(sample, build.effective));
     out.bank.articulationNames.push_back(info.name.empty() ? ("Sample " + std::to_string(s + 1))
                                                            : info.name);
     out.programArtIds.push_back(static_cast<int>(s));
@@ -1067,7 +1098,8 @@ ItBankResult buildItBank(const Module& module, const ItBankOptions& options) {
     const int copyArticulation = static_cast<int>(out.bank.articulations.size());
     const int copyProgram = copyArticulation;
     out.bank.articulations.push_back(copy);
-    out.bank.sourcePcm.push_back(play::AkaoBank::SourcePcm{});  // an octave copy keeps its ADPCM row
+    out.bank.sourcePcm.push_back(
+        nativeSourceForSample(module.samples[s], build.effective));  // the same native frames
     out.bank.articulationNames.push_back(
         (info.name.empty() ? ("Sample " + std::to_string(s + 1)) : info.name) + " (+" +
         std::to_string(shift) + " octave" + (shift > 1 ? "s" : "") + ")");

@@ -348,6 +348,80 @@ void testOneShotTranscode() {
 }
 
 // ===============================================================================================================
+// [2b] THE NATIVE MATERIAL: the module's own frames and exact loop points, not the PSX 28-sample grid
+// ===============================================================================================================
+void testNativeMaterial() {
+  Module module = makeModule(false);
+  Sample sample = makeSample("native", sineWave(64, 512), 22050);
+  setForwardLoop(sample, 100, 300);
+  module.samples.push_back(std::move(sample));
+  const ItBankResult build = akseq::codec::it::buildItBank(module);
+  check(build.ok(), "buildItBank ok on a native-material module");
+  check(build.bank.sourcePcm.size() == 1, "one native source row");
+  if (build.bank.sourcePcm.size() == 1) {
+    const akseq::play::AkaoBank::SourcePcm& native = build.bank.sourcePcm[0];
+    checkEqual(static_cast<long long>(native.pcm.size()), 512,
+               "the native frames are the module's FULL sample (the PSX row is the one truncated)");
+    checkEqual(native.looped, true, "the native row is looped");
+    checkEqual(static_cast<long long>(native.loopStart), 100, "the native loop start is the header's, unsnapped");
+    checkEqual(static_cast<long long>(native.loopEnd), 300, "the native loop end is the header's");
+    checkEqual(static_cast<long long>(native.sampleRate), 22050, "the native rate is the sample's c5 speed");
+    checkEqual(native.rootKey, 72, "the native root key is IT C-5 = model key 72");
+    checkEqual(native.tuneCents, 0, "the native row has no PSX grid correction folded into it");
+    checkEqual(native.pingPong, false, "a forward loop is not ping-pong");
+  }
+  const akseq::play::BankPcmMaterial material = akseq::play::buildBankPcmMaterial(build.bank);
+  check(material.nativeSamples == 1, "the material counts the native row");
+  if (material.sources.size() == 1) {
+    const akseq::play::SdspSampleSource& source = material.sources[0];
+    checkEqual(source.nativeSource, true, "the software mixer knows this row is native (no fades/crossfade)");
+    checkEqual(static_cast<long long>(source.pcm.size()), 512, "the mixer sounds all 512 native frames");
+    checkEqual(source.looped, true, "the mixer loops the native row");
+    checkEqual(static_cast<long long>(source.loopStartSamples), 100, "the mixer's loop start is the module's");
+    checkEqual(static_cast<long long>(source.loopEndSamples), 300, "the mixer's loop end is the module's");
+    checkNear(source.sourceRateHz, 22050.0, 0.5, "the mixer's pitch rate is the sample's c5 speed");
+    checkEqual(source.rootKey, 72, "the mixer's root key is model key 72");
+  }
+
+  // A PING-PONG LOOP: the material is the same period as a forward loop over [body, reversed body], and its
+  // length is 2B-2, so the tracker's loop DURATION (and pitch) is preserved exactly.
+  Module pingPongModule = makeModule(false);
+  Sample pingPong = makeSample("ping", sineWave(64, 512), 22050);
+  setForwardLoop(pingPong, 100, 300);
+  pingPong.pingPongLoop = true;
+  pingPongModule.samples.push_back(std::move(pingPong));
+  const ItBankResult pingPongBuild = akseq::codec::it::buildItBank(pingPongModule);
+  const akseq::play::BankPcmMaterial pingPongMaterial =
+      akseq::play::buildBankPcmMaterial(pingPongBuild.bank);
+  if (pingPongMaterial.sources.size() == 1) {
+    checkEqual(static_cast<long long>(pingPongMaterial.sources[0].loopEndSamples -
+                                      pingPongMaterial.sources[0].loopStartSamples),
+               398, "a ping-pong body of 200 frames becomes the 2B-2 = 398-frame period");
+  }
+
+  // A SUSTAIN-ONLY SAMPLE: the fields travel to the mixer, which switches to the tail at key-off.
+  Module sustainModule = makeModule(false);
+  Sample sustain = makeSample("sustain", sineWave(64, 512), 22050);
+  sustain.sustainLooped = true;
+  sustain.sustainBegin = 50;
+  sustain.sustainEnd = 150;
+  sustainModule.samples.push_back(std::move(sustain));
+  const ItBankResult sustainBuild = akseq::codec::it::buildItBank(sustainModule);
+  const akseq::play::BankPcmMaterial sustainMaterial =
+      akseq::play::buildBankPcmMaterial(sustainBuild.bank);
+  if (sustainBuild.bank.sourcePcm.size() == 1 && sustainMaterial.sources.size() == 1) {
+    checkEqual(sustainBuild.bank.sourcePcm[0].sustainLooped, true, "the sustain loop is carried natively");
+    checkEqual(static_cast<long long>(sustainBuild.bank.sourcePcm[0].sustainStart), 50,
+               "the sustain loop start is the header's");
+    checkEqual(sustainMaterial.sources[0].sustainLooped, true, "the mixer receives the sustain loop");
+    checkEqual(static_cast<long long>(sustainMaterial.sources[0].sustainStartSamples), 50,
+               "the mixer's sustain start is the header's");
+    checkEqual(static_cast<long long>(sustainMaterial.sources[0].sustainEndSamples), 150,
+               "the mixer's sustain end is the header's");
+  }
+}
+
+// ===============================================================================================================
 // [3a] A FORWARD LOOP: body length on the 28-sample grid, block flags, addresses, repeat search
 // ===============================================================================================================
 void testForwardLoop() {
@@ -983,6 +1057,7 @@ int main() {
   using namespace akseq::codec::it;
   testKeyLaw();
   testOneShotTranscode();
+  testNativeMaterial();
   testForwardLoop();
   testLoopTruncatesTail();
   testPingPong();

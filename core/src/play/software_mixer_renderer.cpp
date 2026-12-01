@@ -90,9 +90,11 @@ SoftwareMixerRenderer::SoftwareMixerRenderer(const SoftwareMixerConfig& config, 
 
 bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::string* error) {
   itSession_ = schedule.sourceDriver == "it" || config_.targetDriver == "it";
-  // THE MATERIAL: the shared bank -> PCM builder decodes every merged articulation row once (same decode the SPU2 engine
-  // sounds); a row that cannot be located is left empty and the engine counts its notes as missing.
+  // THE MATERIAL: the shared bank -> PCM builder. A tracker import's rows are its OWN decoded frames and exact
+  // loop points; a PSX/image bank's rows are decoded from the ADPCM sections. The difference is what the IT
+  // target sounds: no 4-bit quantisation and no 28-sample loop grid on an IT module.
   material_ = buildBankPcmMaterial(bank_);
+  nativeMaterial_ = material_.nativeSamples > 0;
   // A ONE-SHOT SAMPLE THAT ENDS OFF ZERO CLICKS. rocksolid's decoded samples include rows ending at
   // -14962 and -17079 of 32768 (the speech/drum tails), and the engine stops exactly at the sample end, so
   // the last sample is a step to silence. A short ramp on the last 128 frames (~2.9 ms at 44.1 kHz) of each
@@ -101,17 +103,28 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   // changed. The same length is faded IN at the sample start: a sample whose first frame is already at full
   // amplitude (several of rocksolid's drum hits) is a step from silence at every note-on, which is the
   // owner's "all channels and notes are clicking".
+  //
+  // A NATIVE SOURCE ROW IS SKIPPED: an IT module's frames and loop seam are the module's own, and a crossfade or
+  // fade-in would be a second edit to material that is already correct (the measured defect this file exists for
+  // was the PSX grid shifting a loop's phase, not a missing fade).
   for (std::size_t row = 0; row < material_.sources.size() && row < material_.pcm.size(); ++row) {
     std::vector<std::int16_t>& pcm = material_.pcm[row];
     const SdspSampleSource& source = material_.sources[row];
+    if (source.nativeSource) continue;
     if (source.looped) {
-      // A loop that starts at frame 0 has no pre-loop material to crossfade into; when its head is zero and its
-      // tail is not, every wrap is a hard step (the measured track-12 click train). A one-shot row is the
-      // honest render of that loop, and it is what a tracker's own player does when the loop point is the
-      // sample start. A loop with a real pre-head region is crossfaded below.
+      // A loop that starts at frame 0 has no pre-loop material to crossfade into. If its seam is a HARD STEP (the
+      // measured track-12 click train: head zero, tail far from zero), a one-shot row is the honest render and it
+      // is what a tracker's own player does for that data. A genuinely seamless loop that starts at 0 keeps its
+      // loop: disabling every frame-0 loop cut valid wavetable loops short.
       if (source.loopStartSamples == 0) {
-        material_.sources[row].looped = false;
-        continue;
+        const std::size_t seamEnd = std::min(source.loopEndSamples, pcm.size());
+        const int seamStep = seamEnd > 1 ? std::abs(static_cast<int>(pcm[seamEnd - 1]) -
+                                                    static_cast<int>(pcm[0]))
+                                         : 0;
+        if (seamStep > 512) {
+          material_.sources[row].looped = false;
+          continue;
+        }
       }
       // A LOOP'S SEAM IS A HARD JUMP. The source loop point is a sample index, not a zero crossing; the tail
       // frame therefore steps to the head frame at every wrap, which is the periodic click measured on
@@ -149,6 +162,7 @@ bool SoftwareMixerRenderer::configureFromPlan(const HubSchedule& schedule, std::
   engineConfig.sampleRate = config_.sampleRate;
   engineConfig.maxVoices = config_.maxVoices;
   engineConfig.masterVolume = config_.masterVolume;
+  engineConfig.maxPitchStep = config_.maxPitchStep;
   // THE IT FILTER'S HEADROOM (docs/221 §8). The resonant filter's source law carries a fixed-point trim:
   // at low resonance it is >1 (1.63 at amount 0, ~1.26 at the rocksolid 48), so a filtered IT mix used to
   // reach full scale and hard-clip at the engine's output stage. Measured on rocksolid: the filtered path
@@ -183,7 +197,11 @@ void SoftwareMixerRenderer::releaseAll() noexcept { engine_.releaseAll(); }
 
 void SoftwareMixerRenderer::render(float* left, float* right, std::size_t frames) noexcept {
   engine_.render(left, right, frames);
-  if (!itSession_ || frames < 4) return;
+  // A NATIVE SOURCE'S OUTPUT IS NOT REPAIRED. These repairs were added while the mixer sounded a PSX-ADPCM decode
+  // of the module (one-sample dropouts, note-end steps); with the module's own frames and exact loops they would
+  // only smooth real waveform features. The measured IT module renders without them (mcp akseq_mixer_render:
+  // 0 clicks over the 0.10 step threshold and no repair sites).
+  if (!itSession_ || nativeMaterial_ || frames < 4) return;
   const auto repairCut = [this, frames](float* data) noexcept {
     // A NOTE THAT ENDS ON A NON-ZERO SAMPLE IS A STEP TO SILENCE. The engine can stop a voice on the note
     // boundary with the waveform at -0.15; the MCP capture shows -0.152 -> 0.000 on track 12. Fade the

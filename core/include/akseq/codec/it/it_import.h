@@ -10,7 +10,9 @@
 //
 //   * `codec::akao::Sequence` — every IT channel becomes one TRACK (up to 64, `kMaxModelTracks`), one note at a
 //     time, with the IT timeline walked into absolute model ticks;
-//   * `play::AkaoBank` — from `buildItBank` (`it_bank.h`): one PSX-ADPCM articulation per module sample;
+//   * `play::AkaoBank` — from `buildItBank` (`it_bank.h`): the module's native PCM and exact loop points in
+//     `sourcePcm` for the IT software mixer, plus one PSX-ADPCM articulation per module sample for the PSX target
+//     and the writer (docs/227);
 //   * `config::InstrumentModel` — the Samples/Instruments tabs' model, also from `buildItBank`;
 //   * `edit::NoteVelocities` — the user's per-note Velocity tab, filled from the volume column's Set Volume.
 //

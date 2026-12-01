@@ -23,7 +23,7 @@ pwsh -File tools\devbuild.ps1 -Target it_import -Test "^it_import$"
 | `ItImport` field | what it is |
 |---|---|
 | `sequence` | `codec::akao::Sequence` — one TRACK per sounding IT channel (up to 64), IT ticks as model ticks |
-| `bank` | `play::AkaoBank` from `buildItBank` — one PSX-ADPCM articulation per module sample |
+| `bank` | `play::AkaoBank` from `buildItBank` — one PSX-ADPCM articulation per module sample for the PSX target/export, plus the module's native PCM and exact loop points in `sourcePcm` for the IT software mixer (docs/227) |
 | `instrumentModel` | `config::InstrumentModel` from `buildItBank` — the Samples/Instruments tabs' lists |
 | `velocities` | `edit::NoteVelocities` — the per-note Velocity tab, filled from the volume column |
 | `stats` | `ItImportStats` — every class's count, for the report and docs |

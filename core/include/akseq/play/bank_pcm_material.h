@@ -26,6 +26,9 @@ struct BankPcmMaterial {
   std::vector<std::vector<std::int16_t>> pcm;
   std::vector<SdspSampleSource> sources;
   std::size_t decodedSamples = 0;
+  // Rows that sound the importer's OWN frames (`SourcePcm`), not a PSX-ADPCM decode. The software mixer skips its
+  // click-repair fades/crossfade for these: the module's loop is already exact.
+  std::size_t nativeSamples = 0;
 };
 
 // Decode every articulation row of the bank (the merged view) into PCM. Never throws; an unlocatable row stays empty.

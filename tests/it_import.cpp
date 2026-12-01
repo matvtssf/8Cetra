@@ -11,6 +11,9 @@
 #include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/edit/song_edit.h"
+#include "akseq/hub/it_projection.h"
+#include "akseq/play/hub_schedule.h"
+#include "akseq/play/software_mixer_renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1888,6 +1891,75 @@ void testVolumeFadeInFromZero() {
         "fade-in: note velocity is unity (127) so Player does not silence the 0xA3 ramp");
 }
 
+// THE NATIVE LOOP PATH (2026-11-30, the user's ff7ac_cloudsmiles click report). An IT sample's loop start is an
+// arbitrary frame; the PSX bank snapped it to a 28-sample block, which shifts the waveform's phase and clicks at
+// every wrap. The software mixer must instead sound the module's exact frames and loop points. This test builds a
+// loop whose body is exactly three periods (so the native seam is continuous) at a start the PSX grid cannot keep,
+// then renders through the REAL software mixer: the old path fails on the loop point and on the seam step.
+void testNativeLoopMixer() {
+  Module module = baseModule(1, 64);
+  Sample sample;
+  sample.present = true;
+  sample.name = "native-loop";
+  sample.filename = "NATIVE.WAV";
+  sample.channels = 1;
+  sample.volume = 64;
+  sample.globalVolume = 64;
+  sample.c5Speed = 22050;
+  constexpr std::size_t kFrames = 1024;
+  sample.pcm.resize(kFrames);
+  for (std::size_t i = 0; i < kFrames; ++i) {
+    const double phase = 2.0 * 3.14159265358979323846 * static_cast<double>(i % 64) / 64.0;
+    sample.pcm[i] = static_cast<std::int16_t>(std::lround(12000.0 * std::sin(phase)));
+  }
+  sample.lengthFrames = static_cast<std::uint32_t>(kFrames);
+  sample.looped = true;
+  sample.loopBegin = 100;
+  sample.loopEnd = 292;  // 192 frames = 3 periods: continuous at the native loop point, not on the 28 grid
+  module.samples.push_back(std::move(sample));
+  module.header.sampleCount = 1;
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+
+  const auto imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "native loop: import succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.bank.sourcePcm.size() == 1, "native loop: the bank carries one native source row");
+  if (imported.value.bank.sourcePcm.size() == 1) {
+    const akseq::play::AkaoBank::SourcePcm& native = imported.value.bank.sourcePcm[0];
+    check(native.pcm.size() == kFrames, "native loop: the native frames are the full sample, not loop-truncated");
+    check(native.loopStart == 100 && native.loopEnd == 292,
+          "native loop: the loop points are the module's own, not the 28-sample grid");
+  }
+
+  akseq::hub::ItProjectionOptions projectionOptions;
+  const akseq::hub::ItProjectionResult projection =
+      akseq::hub::projectItImport(imported.value, projectionOptions);
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
+  akseq::play::SoftwareMixerConfig config;
+  config.sampleRate = 48000;
+  config.targetDriver = "it";
+  akseq::play::SoftwareMixerRenderer renderer(config, imported.value.bank);
+  std::string error;
+  check(renderer.configureFromPlan(plan, &error), "native loop: the software mixer configures: " + error);
+  check(renderer.nativeSamples() == 1, "native loop: the mixer sounds the module's own PCM");
+  std::vector<float> left(48000, 0.0f);
+  std::vector<float> right(48000, 0.0f);
+  renderer.render(left.data(), right.data(), left.size());
+  // THE STEADY PART (0.2..0.8 s): a held note's waveform. A PSX grid shift (12 frames of a 64-frame wave) puts a
+  // phase step here hundreds of times the waveform's own per-sample slope; the native loop is continuous.
+  double maxStep = 0.0;
+  std::size_t clicks = 0;
+  for (std::size_t i = 9600; i < 38400; ++i) {
+    const double step = std::fabs(static_cast<double>(left[i]) - static_cast<double>(left[i - 1]));
+    maxStep = std::max(maxStep, step);
+    if (step > 0.10) ++clicks;
+  }
+  check(maxStep < 0.08, "native loop: the loop seam is continuous (max step " + std::to_string(maxStep) + ")");
+  check(clicks == 0, "native loop: no click over the 0.10 step threshold");
+  std::cout << "   native loop: max step " << maxStep << ", clicks " << clicks << std::endl;
+}
+
 int main() {
   const auto run = [](const char* name, void (*test)()) {
     std::cout << "== " << name << std::endl;
@@ -1918,6 +1990,7 @@ int main() {
   run("GFF slur", testGffSlur);
   run("NNA continue", testNnaContinue);
   run("volume fade-in from zero", testVolumeFadeInFromZero);
+  run("native loop mixer", testNativeLoopMixer);
 
   int corpusCode = 0;
 #ifdef AKSEQ_IT_DIR

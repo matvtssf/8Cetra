@@ -29,8 +29,11 @@
 #include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/codec/it/it_write.h"
+#include "akseq/hub/it_projection.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/hub_schedule.h"
 #include "akseq/play/player.h"
+#include "akseq/play/software_mixer_renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -496,6 +499,92 @@ int renderFile(const fs::path& path, const fs::path& outWav, double seconds) {
   return peak > 0 ? kExitOk : kExitFailure;
 }
 
+// Render an imported module through the target's OWN engine (the software mixer) instead of the PS1 Player.
+// This is the engine 8Cetra plays an IT song with, so a loop-click measurement here is a measurement of the
+// product path: it reports the native sample count and the waveform's step/clip census, not just "makes sound".
+int mixFile(const fs::path& path, const fs::path& outWav, double seconds) {
+  std::vector<std::uint8_t> bytes;
+  if (!readAll(path, bytes)) {
+    std::fprintf(stderr, "ittool: cannot read %s\n", path.string().c_str());
+    return kExitUsage;
+  }
+  const auto imported = importBytes(bytes);
+  if (!imported.ok()) {
+    std::printf("FAIL import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                imported.error.detail.c_str());
+    return kExitFailure;
+  }
+  const it::ItImport& song = imported.value;
+  if (song.sequence.tracks.empty()) {
+    std::printf("FAIL: the import produced no tracks\n");
+    return kExitFailure;
+  }
+  akseq::hub::ItProjectionOptions projectionOptions;
+  projectionOptions.sourceContainer = path.string();
+  const akseq::hub::ItProjectionResult projection =
+      akseq::hub::projectItImport(song, projectionOptions);
+  const akseq::play::HubSchedule plan = akseq::play::scheduleFromHub(projection.score);
+  akseq::play::SoftwareMixerConfig config;
+  config.sampleRate = 48000;
+  config.targetDriver = "it";
+  akseq::play::SoftwareMixerRenderer renderer(config, song.bank);
+  std::string error;
+  if (!renderer.configureFromPlan(plan, &error)) {
+    std::printf("FAIL configure: %s\n", error.c_str());
+    return kExitFailure;
+  }
+  const double songSeconds = plan.lengthTicks > 0
+                                 ? renderer.secondsAtTick(plan.lengthTicks)
+                                 : 0.0;
+  const double window = seconds > 0.0 ? std::min(seconds, songSeconds > 0.0 ? songSeconds : seconds)
+                                      : songSeconds;
+  const std::size_t frames = static_cast<std::size_t>(std::max(0.0, window) * config.sampleRate);
+  if (frames == 0) {
+    std::printf("FAIL: the render window is empty\n");
+    return kExitFailure;
+  }
+  std::vector<float> left(frames, 0.0f);
+  std::vector<float> right(frames, 0.0f);
+  renderer.render(left.data(), right.data(), frames);
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  double peak = 0.0;
+  double squares = 0.0;
+  double maxStep = 0.0;
+  std::size_t clicks = 0;
+  float previous = 0.0f;
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    const float l = std::clamp(left[frame], -1.0f, 1.0f);
+    const float r = std::clamp(right[frame], -1.0f, 1.0f);
+    pcm[frame * 2] = static_cast<std::int16_t>(std::lround(l * 32767.0f));
+    pcm[frame * 2 + 1] = static_cast<std::int16_t>(std::lround(r * 32767.0f));
+    const float mono = 0.5f * (l + r);
+    peak = std::max({peak, static_cast<double>(std::abs(l)), static_cast<double>(std::abs(r))});
+    squares += static_cast<double>(l) * left[frame] + static_cast<double>(r) * right[frame];
+    if (frame > 0) {
+      const double step = std::abs(static_cast<double>(mono) - static_cast<double>(previous));
+      maxStep = std::max(maxStep, step);
+      if (step > 0.10) ++clicks;
+    }
+    previous = mono;
+  }
+  const double rms = std::sqrt(squares / static_cast<double>(frames * 2));
+  std::printf("%s\n", path.filename().string().c_str());
+  std::printf("  engine     software mixer; %zu native PCM sample(s), %zu bank row(s) decoded; %zu/%zu notes resolve\n",
+              renderer.nativeSamples(), renderer.decodedSamples(), renderer.plannedNotesWithSample(),
+              renderer.plannedNotes());
+  std::printf("  render     %.3f s at %u Hz, peak %.3f, RMS %.4f, max step %.4f, clicks>0.10 %zu, repairs %zu\n",
+              window, config.sampleRate, peak, rms, maxStep, clicks,
+              renderer.dropoutRepairsForCheck());
+  if (!outWav.empty()) {
+    if (!akseq::play::writeWav(outWav.string(), pcm, config.sampleRate)) {
+      std::printf("FAIL: cannot write %s\n", outWav.string().c_str());
+      return kExitUsage;
+    }
+    std::printf("  wav        %s\n", outWav.string().c_str());
+  }
+  return peak > 0.0 ? kExitOk : kExitFailure;
+}
+
 void usage() {
   std::printf(
       "ittool - Impulse Tracker (.it) container / import / export report\n"
@@ -508,6 +597,9 @@ void usage() {
       "  ittool --render <file.it> <out.wav> [--seconds N]\n"
       "                                       import, render through the Player, write a WAV and report\n"
       "                                       peak/RMS/non-silent (the 'it makes sound' check)\n"
+      "  ittool --mix <file.it> <out.wav> [--seconds N]\n"
+      "                                       import, render through the IT software mixer (the engine the\n"
+      "                                       product plays), and report native samples/step/clicks\n"
       "  ittool --corpus <dir> [--import] [--verbose]\n"
       "                                       walk a directory (depth <= 2) and census every .it\n"
       "\n"
@@ -535,6 +627,7 @@ int main(int argc, char** argv) {
     else if (arg == "--export") mode = "export";
     else if (arg == "--roundtrip") mode = "roundtrip";
     else if (arg == "--render") mode = "render";
+    else if (arg == "--mix") mode = "mix";
     else if (arg == "--corpus") mode = "corpus";
     else if (arg == "--text") text = true;
     else if (arg == "--verbose") verbose = true;
@@ -578,6 +671,10 @@ int main(int argc, char** argv) {
   if (mode == "render") {
     if (positional.size() != 2) { usage(); return kExitUsage; }
     return renderFile(positional[0], positional[1], renderSeconds);
+  }
+  if (mode == "mix") {
+    if (positional.size() != 2) { usage(); return kExitUsage; }
+    return mixFile(positional[0], positional[1], renderSeconds);
   }
   if (mode == "corpus") {
     if (positional.size() != 1) { usage(); return kExitUsage; }

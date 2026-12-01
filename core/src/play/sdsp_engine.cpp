@@ -307,6 +307,27 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
       }
       decoded.sourceRate = kSdspRate;
       decoded.rootKey = kDefaultRootKey;
+      // THE SOURCE'S OWN PITCH LAW (an IT import): the frames are the module's own and `sourceRateHz` is its
+      // c5 speed, so the plan's PSX-bank rate/key fold must not override them.
+      if (source.sourceRateHz > 0.0) {
+        decoded.sourceRate = source.sourceRateHz;
+        decoded.nativePitch = true;
+      }
+      if (source.rootKey >= 0) {
+        decoded.rootKey = source.rootKey;
+        decoded.nativePitch = true;
+      }
+      decoded.tuneCents = source.tuneCents;
+      // IT'S SUSTAIN LOOP: valid only inside the PCM, and only when it is a real region.
+      if (source.sustainLooped) {
+        const std::size_t sustainStart = std::min(source.sustainStartSamples, decoded.pcm.size());
+        const std::size_t sustainEnd = std::min(source.sustainEndSamples, decoded.pcm.size());
+        if (sustainStart + 1 < sustainEnd) {
+          decoded.sustainLooped = true;
+          decoded.sustainStart = sustainStart;
+          decoded.sustainEnd = sustainEnd;
+        }
+      }
       samples_.push_back(std::move(decoded));
       continue;
     }
@@ -338,9 +359,12 @@ bool SdspEngine::configure(const SdspEngineConfig& config, const HubSchedule& sc
     const std::optional<int> ordinal = resolveSampleIndex(sample.id);
     if (!ordinal.has_value() || *ordinal < 0 || static_cast<std::size_t>(*ordinal) >= samples_.size()) continue;
     DecodedSample& decoded = samples_[static_cast<std::size_t>(*ordinal)];
-    if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
-    decoded.rootKey = sample.rootKey;
-    decoded.tuneCents = sample.tuneCents;
+    // A NATIVE SOURCE STATS ITS OWN PITCH (the IT mixer): the plan's bank-derived rate/key fold would detune it.
+    if (!decoded.nativePitch) {
+      if (sample.sampleRate > 0) decoded.sourceRate = static_cast<double>(sample.sampleRate);
+      decoded.rootKey = sample.rootKey;
+      decoded.tuneCents = sample.tuneCents;
+    }
   }
 
   // ---- the echo output stage: the hub's S-DSP state -> the chip unit -------------------------------------
@@ -872,7 +896,8 @@ void SdspEngine::startNote(const NoteOn& note) noexcept {
   target->step = (sample.sourceRate / static_cast<double>(config_.sampleRate)) *
                  std::pow(2.0, (note.pitch - static_cast<double>(sample.rootKey)) / 12.0) *
                  std::pow(2.0, static_cast<double>(sample.tuneCents) / 1200.0);
-  target->step = std::clamp(target->step, 1.0 / 64.0, 64.0);
+  target->step = std::clamp(target->step, 1.0 / 64.0,
+                            config_.maxPitchStep > 1.0 ? config_.maxPitchStep : 64.0);
   // THE PMON BASE: samples advanced per S-DSP 32 kHz tick before modulation (the hardware's 14-bit pitch register).
   target->baseStep32k = target->step * (config_.sampleRate / 32000.0);
   target->slot = static_cast<int>(target - voices_.data());
@@ -886,6 +911,14 @@ void SdspEngine::releaseNote(std::uint64_t noteId) noexcept {
     if (voice.stage == Voice::Stage::Release) return;
     voice.stage = Voice::Stage::Release;
     voice.stageSeconds = 0.0;
+    // IT'S KEY-OFF LOOP SWITCH: a released voice uses the normal loop (or the sample's tail when there is none).
+    voice.loopReleased = true;
+    // The loop REGION may change here (sustain -> normal). The resampler's wrap history belongs to the region it
+    // was reading, so a switched voice starts a fresh region at the normal loop's head samples.
+    if (voice.sampleIndex >= 0 && static_cast<std::size_t>(voice.sampleIndex) < samples_.size() &&
+        samples_[static_cast<std::size_t>(voice.sampleIndex)].sustainLooped) {
+      voice.loopWrapped = false;
+    }
     return;
   }
 }
@@ -1097,6 +1130,13 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
     return false;
   }
   if (voice.position < 0.0) voice.position = 0.0;
+  // IT'S TWO-PHASE LOOP (the official driver's `GetLoopInformation`): while the key is held the SUSTAIN loop is
+  // the region when the sample has one; on key-off the voice uses the NORMAL loop, or - with no normal loop -
+  // stops looping and plays the rest of the sample. A sample with only a normal loop uses it in both phases.
+  const bool useSustainLoop = sample.sustainLooped && !voice.loopReleased;
+  const bool looping = useSustainLoop || sample.looping;
+  const std::size_t loopStart = useSustainLoop ? sample.sustainStart : sample.loopStart;
+  const std::size_t loopEnd = useSustainLoop ? sample.sustainEnd : sample.loopEnd;
   // A LOOPING SAMPLE PLAYS ITS ATTACK FIRST (measured 2026-11-14, the user's "the samples do sound like they
   // have no attacks" / "a lot of notes have silence before they play"). A looped source is a one-shot PREFIX
   // [0, loopStart) followed by the loop [loopStart, loopEnd). The old code wrapped the cursor to loopStart
@@ -1104,16 +1144,15 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   // motion recorded in it) was replaced by one frozen loop-point value until the cursor reached loopStart -
   // measured on kakariko.bms track 6, whose first note was silent for 0.25 s and then entered the loop. The
   // voice now runs the prefix and wraps only at loopEnd.
-  const double end = sample.looping ? static_cast<double>(sample.loopEnd)
-                                    : static_cast<double>(sample.pcm.size());
+  const double end = looping ? static_cast<double>(loopEnd) : static_cast<double>(sample.pcm.size());
   if (voice.position >= end) {
-    if (!sample.looping) {
+    if (!looping) {
       voice.active = false;
       ++status_.notesEnded;
       return false;
     }
-    const double start = static_cast<double>(sample.loopStart);
-    const double length = static_cast<double>(sample.loopEnd - sample.loopStart);
+    const double start = static_cast<double>(loopStart);
+    const double length = static_cast<double>(loopEnd - loopStart);
     if (length <= 0.0) {
       voice.active = false;
       ++status_.notesEnded;
@@ -1132,15 +1171,15 @@ bool SdspEngine::renderSample(Voice& voice, float* value) noexcept {
   // sample it is about to leave and the one arriving, with a one-sample group delay - read through the loop wrap
   // (or clamped at the ends of a one-shot / the sample's start). The phase is the fractional position;
   // SdspGaussian performs the hardware's exact per-term shifted arithmetic.
-  const bool afterWrap = sample.looping && voice.loopWrapped;
-  const auto sampleAt = [&sample, afterWrap](std::ptrdiff_t at) -> double {
+  const bool afterWrap = looping && voice.loopWrapped;
+  const auto sampleAt = [&sample, looping, loopStart, loopEnd, afterWrap](std::ptrdiff_t at) -> double {
     if (sample.pcm.empty()) return 0.0;
     std::ptrdiff_t indexAt = at;
-    if (sample.looping) {
-      const std::ptrdiff_t regionStart = static_cast<std::ptrdiff_t>(sample.loopStart);
-      const std::ptrdiff_t regionLength = static_cast<std::ptrdiff_t>(sample.loopEnd - sample.loopStart);
+    if (looping) {
+      const std::ptrdiff_t regionStart = static_cast<std::ptrdiff_t>(loopStart);
+      const std::ptrdiff_t regionLength = static_cast<std::ptrdiff_t>(loopEnd - loopStart);
       if (regionLength <= 0) return static_cast<double>(sample.pcm[0]);
-      if (indexAt >= static_cast<std::ptrdiff_t>(sample.loopEnd)) {
+      if (indexAt >= static_cast<std::ptrdiff_t>(loopEnd)) {
         const std::ptrdiff_t offset = (indexAt - regionStart) % regionLength;
         indexAt = regionStart + (offset < 0 ? offset + regionLength : offset);
       } else if (indexAt < 0) {

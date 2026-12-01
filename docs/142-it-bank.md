@@ -13,6 +13,15 @@ The bank is the project's one `play::AkaoBank` (its sample encoding is PSX ADPCM
 The engine that sounds it is the **session target's**, not a fixed PlayStation one: the shared Player when this
 round landed, and the IT target's own software mixer since docs/189 §189.17.
 
+**THE NATIVE MATERIAL (2026-11-30, the user's ff7ac_cloudsmiles click report).** The PSX row is for the PSX
+target and for export; it is NOT what the IT target sounds. `AkaoBank::sourcePcm` carries the module's own
+decoded frames and its own loop points (`loopStart`/`loopEnd`, sustain loop, ping-pong flags) at the sample's
+`c5Speed`, with `rootKey = 72` and no rate/loop correction. `buildBankPcmMaterial` hands that to the software
+mixer, which skips its PSX-era fades/crossfade/repair heuristics for those rows. The reason is measured: a PSX
+repeat address is a 16-byte/28-sample block, so the old source PCM snapped each loop start to that grid (the
+user's samples moved by 1–13 frames) and the waveform's phase jumped at every wrap — up to 339% RMS seam step
+where the module's own seam is 5–38%. The law, the measured numbers and the verification are docs/226.
+
 **The two user requirements it serves, verbatim** (docs/138 §1):
 
 > 6. all samples should be imported into the sample list, all instruments that use those samples and mapped
@@ -53,6 +62,7 @@ codec::it::Module
    │                     └── adsrFieldsFromEnvelope   (volume envelope → PSX ADSR, §8)
    │
    ├── samples ─────► prepareSample           (mono mixdown, loop choice, tail truncation, ping-pong mirror)
+   │                     ├── nativeSourceForSample  (exact frames + module loop points) ──► sourcePcm (IT mixer)
    │                     └── encodePcm         (rate fold, loop-body repeats, encodeSpuAdpcm, SNR)
    │                           └── AkaoArticulation ──► play::AkaoBank  §2–§4
    │

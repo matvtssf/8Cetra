@@ -289,15 +289,34 @@ struct AkaoBank {
   // collection overrides an earlier one for the ids it actually defines.
   std::vector<AkaoArticulation> articulations;
 
-  // THE SOURCE PCM AN IMPORTER ENCODED, parallel to `articulations`. The software mixer sounds a tracker
-  // module's own decoded samples, not the 4-bit PSX ADPCM the Player needs: quiet material is exactly where
-  // the ADPCM quantisation is audible (the owner's "soft samples click"). Empty for an image bank, and empty
-  // for an octave copy (its ADPCM row is the fallback). The PCM is at the articulation's `storedRateHz`, the
-  // same rate the encoder used, so `unityKey`/`fineTuneCents` still describe its pitch.
+  // THE SOURCE'S OWN PCM, parallel to `articulations`, for the software-mixer engines. A tracker import keeps
+  // the module's decoded frames and its loop points EXACTLY as the module stated them; the PSX ADPCM row stays
+  // in the collection for the PSX Player and for export, and is not what the IT mixer sounds. This is the
+  // distinction that fixes the owner's "it's importing the samples as playstation samples": the 28-sample
+  // repeat-address grid is a PSX constraint, and snapping an IT loop start to it shifts the waveform's phase
+  // by up to 13 frames (measured 339% RMS seam step on the user's trumpet/tuba loops; native seams are 5-38%).
+  //
+  // EMPTY for an image bank. For an octave copy the base sample's data is repeated here (the copy exists only
+  // for the PSX pitch-register ceiling; the native mixer sounds the same frames at the same model key).
+  //
+  // `sampleRate`/`rootKey`/`tuneCents` are the TRACKER's own pitch law: the frames sound at `sampleRate` when
+  // the model plays `rootKey` (C-5 = 72 for IT). 0 / -1 means "use the articulation's stored rate/key" (an
+  // importer that did not state native pitch). The loop fields are the module's own frame indices: `loopEnd`
+  // is exclusive, 0 means the sample's end, and `sustain` is the while-key-held loop (IT's `GetLoopInformation`
+  // switches to the NORMAL loop at key-off, or disables looping when there is no normal loop).
   struct SourcePcm {
-    std::vector<std::int16_t> pcm;
+    std::vector<std::int16_t> pcm;  // exact source-domain frames, mono, untruncated
     std::uint32_t loopStart = 0;
+    std::uint32_t loopEnd = 0;  // 0 = pcm.size()
     bool looped = false;
+    bool pingPong = false;
+    std::uint32_t sustainStart = 0;
+    std::uint32_t sustainEnd = 0;  // 0 = pcm.size()
+    bool sustainLooped = false;
+    bool pingPongSustain = false;
+    std::uint32_t sampleRate = 0;  // the rate at which these frames sound at `rootKey`
+    int rootKey = -1;              // -1 = use the articulation's unity key
+    int tuneCents = 0;
   };
   std::vector<SourcePcm> sourcePcm;
 

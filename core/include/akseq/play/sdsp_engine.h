@@ -68,6 +68,21 @@ struct SdspSampleSource {
   std::span<const std::int16_t> pcm{};
   std::size_t loopStartSamples = 0;
   std::size_t loopEndSamples = 0;
+  // THE SOURCE'S OWN PITCH LAW (an Impulse Tracker import). When set, these override the plan's HubSample rate and
+  // root key: the frames sound at `sourceRateHz` when the model plays `rootKey`, with `tuneCents` on top. This is
+  // what lets the IT mixer sound the module's native c5 speed instead of the PSX bank's rate-folded key.
+  double sourceRateHz = 0.0;  // 0 = use the plan's sample rate (the historical behaviour)
+  int rootKey = -1;           // -1 = use the plan's root key
+  int tuneCents = 0;
+  // THE EXACT SOURCE MATERIAL: no encoder grid, no resampling, no fades applied by the caller. The software mixer
+  // uses this to skip its click-repair heuristics for rows that are already the module's own waveform.
+  bool nativeSource = false;
+  // IT'S SUSTAIN LOOP (while the key is held). On key-off the engine switches to the normal loop above, or stops
+  // looping and plays the rest of the sample when there is no normal loop (the official driver's
+  // `GetLoopInformation` law). `sustainLooped` is ignored when the region is empty.
+  bool sustainLooped = false;
+  std::size_t sustainStartSamples = 0;
+  std::size_t sustainEndSamples = 0;
   std::optional<hub::HubAdsrLane> nativeEnvelope;
 };
 
@@ -84,6 +99,10 @@ struct SdspEngineConfig {
   unsigned sampleRate = 44100;  // the host's output rate; the S-DSP's own rate is 32000
   int maxVoices = 8;            // the S-DSP's eight; configurable so a check can prove the cap
   std::vector<SdspSampleSource> samples;
+  // THE PITCH STEP CEILING. A native source's c5 speed can be far above the host rate (a 117 kHz tracker
+  // sample on a 48 kHz device is already 2.4 source frames per output frame), and a high note multiplies it;
+  // clamping at the S-DSP-era 64 would play those notes flat instead of decimating. The software mixer raises it.
+  double maxPitchStep = 64.0;
   // EXPLICIT HUB SAMPLE IDS (2026-11-14, the GameCube engine): when non-empty, samples[i] answers sampleIds[i]
   // instead of the historical "psx:smp:<i>" ordinal parse. This is how a family whose hub ids are namespaced
   // ("gc:<bank>:<archive>#<wave>") hands the shared scheduler its own material without renaming the hub's ids.
@@ -262,6 +281,14 @@ class SdspEngine {
     double sourceRate = 32000.0;
     int rootKey = 60;
     int tuneCents = 0;  // the row's fine tuning, applied to the pitch alongside the key (Player::pitchFor parity)
+    // THE SOURCE'S OWN PITCH (an IT import): when true, the plan's HubSample rate/root key do not override these,
+    // because the frames are the module's own and `sourceRate` is its c5 speed.
+    bool nativePitch = false;
+    // IT'S SUSTAIN LOOP: used while the key is held; a released voice uses `looping` (the normal loop) or, when
+    // there is none, plays the rest of the sample.
+    bool sustainLooped = false;
+    std::size_t sustainStart = 0;
+    std::size_t sustainEnd = 0;
     std::optional<hub::HubAdsrLane> nativeEnvelope;
   };
   struct Voice {
@@ -276,6 +303,10 @@ class SdspEngine {
     // jump). Reading the prefix there is a step in the interpolation kernel at every pass - a click per loop,
     // the 2026-11-28 "still hearing clicks in sample loops" report.
     bool loopWrapped = false;
+    // THE KEY-OFF LOOP SWITCH: set by releaseNote. An IT sample's sustain loop sounds while the key is held; on
+    // note-off the voice switches to the normal loop, or (sustain-only) stops looping and plays the sample's tail
+    // - the official driver's `GetLoopInformation` law.
+    bool loopReleased = false;
     double step = 1.0;
     double baseStep32k = 1.0;  // samples per 32 kHz S-DSP tick at the unmodulated pitch (PMON's base)
     int slot = 0;               // this voice's S-DSP voice number (PMON and the VU strip are per slot)
