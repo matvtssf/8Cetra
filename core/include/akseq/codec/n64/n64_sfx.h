@@ -12,12 +12,13 @@
 //                       SM64: sequence 0 (`00_sound_player`) is the SFX program, and its eight `soundref`
 //                       dynamic tables hold 624 u16 sequence offsets indexed by sound id
 //                       (112+56+64+128+40+128+32+64; docs/165 §3.2/§12).
-//                       OoT/MM: sequence 0's SEVEN per-bank CHAN dyntables hold the 1259 u16 script offsets
-//                       of the non-voice SFX banks (player 224, item 80, environment 248, enemy 499, system
-//                       72, ocarina 8, voice 128; decomp table specs `oot/tools/extract_audio.py:158-186`,
-//                       docs/166 §9.4/§10.4). Each table entry is one row; the row carries the table/bank,
-//                       the entry index and the raw script offset so N7b can decode the entry through the
-//                       ordinary importer. This is what puts the user's missing non-voice effects in the tab.
+//                       OoT/MM: sequence 0's per-bank CHAN dyntables hold the u16 script offsets of the
+//                       non-voice SFX banks. OoT (decomp `oot/tools/extract_audio.py`): 1,259 offsets over
+//                       seven banks (player 224, item 80, environment 248, enemy 499, system 72, ocarina 8,
+//                       voice 128). MM (`mm/tools/extract_audio.py`): 2,275 offsets (player 464, item 112,
+//                       environment 464, enemy 733, system 96, ocarina 16, voice 390). Each table entry is one
+//                       row; the row carries the table/bank, the entry index and the raw script offset so N7b
+//                       can decode the entry through the ordinary importer.
 //   (c) EngineIoUnenumerable — the honest class: sounds triggered only through engine I/O slots, `runseq`
 //                       or game-state branches are not statically enumerable, and the games' sound-ID
 //                       *name* tables (SM64 `SOUND_*`, Zelda64 `NA_SE_*`) live in the game's headers, not in
@@ -33,10 +34,13 @@
 //
 // MEASURED CATALOGUE SIZE (docs/170 §8.2/§9 and the 2026-11-10 SFX-tab measurements, [M]): retail OoT
 // carries 177 font SFX entries (fonts 0 and 1, 136 + 41) PLUS 1,259 engine-script rows from sequence 0's
-// seven per-bank CHAN dyntables (the non-voice effects; player 224, item 80, environment 248, enemy 499,
-// system 72, ocarina 8, voice 128; decomp table specs). The `NA_SE_*` id NAMES (1,263 ids in 7 banks) stay
-// game-header data and are never invented; 4 inventory ids have no seq-0 table entry in the decomp spec.
-// Retail SM64 carries 624 seq-0 soundref script entries and 483 `SOUND_*` engine ids (no per-font list).
+// seven per-bank CHAN dyntables (the non-voice effects; docs/166 §9.4/§10.4). Retail MM carries 541 font SFX
+// entries PLUS 2,275 engine-script rows (the `mm/tools/extract_audio.py` layout, added 2026-11-30: its
+// handlers dispatch through 2-3 channels per bank and select a sub-block from the id's high bits, but the
+// CHAN tables are contiguous, so one bank is one table). The `NA_SE_*` id NAMES (1,263 ids in 7 banks on
+// OoT) stay game-header data and are never invented; 4 OoT inventory ids have no seq-0 table entry in the
+// decomp spec. Retail SM64 carries 624 seq-0 soundref script entries and 483 `SOUND_*` engine ids (no
+// per-font list).
 
 #pragma once
 
@@ -150,16 +154,17 @@ struct N64SfxOptions {
   // so 0 is the documented default (docs/165 §3.2); a caller with a reordered set can name another.
   int sm64SoundPlayerBlobIndex = 0;
 
-  // Zelda64/OoT: enumerate the game's own SFX dispatch rows from sequence 0's SEVEN per-bank CHAN dyntables
-  // (the non-voice effects live here: environment/enemy/system/...). The tables are the decomp's documented
-  // layout (`oot/tools/extract_audio.py:158-186`; docs/166 §9.4/§10.4): player 224 (128+96), item 80,
-  // environment 248, enemy 499, system 72, ocarina 8, voice 128 = 1259 CHAN-script offsets. This is the
-  // shape the retail OoT set actually carries; the NA_SE_* id NAMES are still game-header data (never
-  // fabricated), and the 1263-id inventory's remaining 4 ids have no table entry in the decomp spec.
+  // Zelda64 (OoT/MM): enumerate the game's own SFX dispatch rows from sequence 0's per-bank CHAN dyntables
+  // (the non-voice effects live here: environment/enemy/system/...). The tables are each title's decomp
+  // layout: OoT (`oot/tools/extract_audio.py:158-186`; docs/166 §9.4/§10.4) player 224 (128+96), item 80,
+  // environment 248, enemy 499, system 72, ocarina 8, voice 128 = 1259 offsets; MM (`mm/tools/extract_audio.py`)
+  // player 464, item 112, environment 464, enemy 733, system 96, ocarina 16, voice 390 = 2275 offsets. The
+  // NA_SE_* id NAMES are still game-header data (never fabricated); 4 of OoT's 1263 inventory ids have no
+  // table entry in the decomp spec.
   bool enumerateZeldaEngineScripts = true;
   // Which Sequence blob is Zelda64's sequence 0. -1 = detect it: the extracted blob named `seq_0...`, else
-  // the first Sequence blob whose documented seven-table layout validates (every table in the blob, every
-  // entry a plausible script offset). Out of range is a named refusal.
+  // the first Sequence blob whose layout for the set's ABI validates (every table in the blob, every entry a
+  // plausible script offset). Out of range is a named refusal.
   int zeldaSfxSequenceBlobIndex = -1;
 
   // GoldenEye 007: which ConkerControl/SampleBank blob PAIR is the game's effects bank (`goldeneye.h`: the set
@@ -244,8 +249,22 @@ struct N64SfxOptions {
 // are untouched, so the document is the set's own code, not a re-encoding. The prologue's own commands are
 // stripped from the resulting document (they are channel init, not the effect). If the context cannot be
 // established the decode falls back to the direct wrapper and says so in a `decode:` report line; it never
-// guesses silently. The context decode is measured on SM64 only this round; OoT/MM keep the direct wrapper
-// (the same class of defect there is an unmeasured follow-up, not a silent change).
+// guesses silently.
+//
+// ZELDA64 DECODE CONTEXT (2026-11-30). A Zelda row is what the bank's HANDLER dispatches: the handler owns
+// the channel, waits for a request in the sequence IO ports, runs its per-request setup and then `dyncall`s
+// the row. That setup is where the channel's stereo weight is stated, and the two games state it on opposite
+// sides of the wait loop: OoT's system handler has `panweight 0` BEFORE the loop (0x56FE), MM's AFTER it
+// (A4A9). Redirecting the loop's first instruction at the row (the previous behaviour) therefore skipped
+// MM's `panweight 0` and left the channel at the mapper's default weight, where the channel's centre pan
+// overrides every layer `notepan`: measured on MM `NA_SE_SY_WIN_SCROLL_RIGHT` (layer `notepan 104`, rendered
+// as pan 64) and the whole OoT system bank (all pans 64). The Zelda decode now runs the handler TO ITS
+// DISPATCH: decode the handler, point its wait-loop back edge past the loop, decode again to find the
+// one-byte `dyncall`, overwrite that byte with a channel `jump` to the row (its two overwritten bytes are the
+// handler's unreachable post-dispatch loop), and decode. The document keeps the handler's inherited STATE
+// commands (`pan`, `panweight`, volume/gain, instrument/font, reverb, `effects`) and drops its flow and
+// table/IO plumbing, which describe the handler rather than the effect. If any step cannot be established the
+// old prologue redirect is used and the report names why.
 //
 // The resulting neutral channel is mapped through the same `importN64SequenceOnly`. Because that sequence-only
 // mapper has no bank and bakes no program changes (docs/167 §167.5.3), the engine-script decoders then bake

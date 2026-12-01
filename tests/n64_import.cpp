@@ -723,8 +723,9 @@ std::vector<std::string> gapReport() {
       "delay*time/258 ticks, non-special = ceil(0.744*time) updates at 180 Hz; the ramp is linear where the "
       "engine's is the bend table's convex curve - endpoints exact, shape approximated - the 2026-11-10 "
       "audit's SFX-rate fix)",
-      "per-note pan: 1 layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
-      "per-note or blended pan has no home and is dropped (G9)",
+      "stereo/headset pan law: 1 `effects`/layer `stereo` site(s); the pan POSITIONS are carried as 0xAA (layer "
+      "notepan blended with the channel pan at the sequence's panweight), but the AL stereo/headset gain law "
+      "and its strong-side bits have no model home (G9)",
       "random/variation: 1 command(s) dropped; they are runtime properties, not byte functions (G10)",
       "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
       "music lane (G11)",

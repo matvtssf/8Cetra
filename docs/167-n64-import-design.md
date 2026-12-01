@@ -1326,6 +1326,13 @@ they are not silently papered over):
   **track**. If the layer policy gives that layer its own track, the track's `0xAA Pan` can carry a layer
   value; a *per-note* pan inside a layer has no model or hub home and is dropped with a count, per case in
   the report.
+  * **UPDATE 2026-11-14**: the layer pan register and the channel `panweight` blend were implemented
+    (`applyPanLaw`): `notepan` changes are carried as `0xAA` pan points at their ticks, including
+    note-to-note alternation inside one layer, because each layer is its own model track (Flatten policy).
+  * **UPDATE 2026-11-30** (docs/226): what remains dropped is only the `effects`/layer-`stereo` **gain
+    law** (the AL stereo/headset pan tables and strong-side bits), now counted as the stereo/law class and
+    named that way in the report. The positions themselves are carried; the Zelda64 SFX system-bank
+    evidence is in docs/226.
 * **G10 — Random/variation commands cannot be baked.** `rand` (9 measured OoT uses) and the velocity/gate
   random-variance fields are runtime properties, not byte functions [C: docs/166 §4.7, §5.1]; the import
   counts and drops them (the hub has no "variation" lane).

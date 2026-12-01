@@ -649,6 +649,9 @@ constexpr std::size_t kEntryStride = kChannelScriptBytes + kLayerScriptBytes;
 // Forward declaration: the N7c fixture helpers (defined after the real-set sections) are used by the
 // real-SM64 pins too.
 [[nodiscard]] std::vector<int> modelNoteKeys(const N64Import& imported);
+// The 0xAA pan values the decoded document actually carries, in track/event order (the authored stereo
+// positions the system-menu pins read).
+[[nodiscard]] std::vector<int> modelPanValues(const N64Import& imported);
 
 [[nodiscard]] bool reportContains(const N64Import& imported, const std::string& needle) {
   for (const std::string& line : imported.stats.diagnostics) {
@@ -1414,6 +1417,113 @@ void printSfxReport(const N64Import& imported) {
   return input ? bytes : std::vector<std::uint8_t>{};
 }
 
+// The real OoT CARTRIDGE (a `.z64` under `<AKSEQ_N64_DIR>/Zelda64N64`). The extracted census set is absent on
+// most machines, so the ROM route is what keeps the system-bank pins running. It also pins the round's
+// user-visible fact: OoT's system-menu effects pan their layers with `notepan` in sequence 0
+// (`oot/assets/audio/sequences/seq_0.prg.seq`: WIN_OPEN 54/74, _SCROLL_LEFT 24, _SCROLL_RIGHT 104, DECIDE
+// 34/94/...), and the decode must carry those as 0xAA pan events. Before the 2026-11-30 handler-dispatch
+// decode every one of them came out as the channel's centre pan 64.
+void realOotRomSection(const std::filesystem::path& root, bool* ran) {
+  const std::filesystem::path ootDir = root / "Zelda64N64";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(ootDir, ec)) {
+    std::printf("SKIP n64_sfx: real OoT ROM section (no Zelda64N64 folder under AKSEQ_N64_DIR)\n");
+    return;
+  }
+  std::filesystem::path romPath;
+  for (std::filesystem::directory_iterator it(ootDir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = it->path().extension().string();
+    if (extension == ".z64" || extension == ".v64" || extension == ".n64") {
+      romPath = it->path();
+      break;
+    }
+  }
+  if (romPath.empty()) {
+    std::printf("SKIP n64_sfx: real OoT ROM section (no .z64/.v64/.n64 under %s)\n", ootDir.string().c_str());
+    return;
+  }
+  const std::vector<std::uint8_t> raw = readWholeFile(romPath);
+  if (raw.empty()) {
+    check(false, "real oot rom: cannot read " + romPath.string());
+    return;
+  }
+  const akseq::codec::n64::N64RomProbe probe = akseq::codec::n64::probeN64Rom(raw);
+  check(probe.order != akseq::codec::n64::N64RomOrder::Unknown, "real oot rom: the fixture is an N64 image");
+  if (probe.order == akseq::codec::n64::N64RomOrder::Unknown) return;
+  const std::vector<std::uint8_t> normalised = akseq::codec::n64::normaliseN64Rom(raw, probe.order);
+  std::string detail;
+  auto located = akseq::codec::n64::locateOotSet(normalised, {}, &detail);
+  check(located.ok(), "real oot rom: locateOotSet locates the OoT audio set");
+  if (!located.ok()) {
+    std::printf("  %s\n", located.error.detail.c_str());
+    return;
+  }
+  *ran = true;
+  check(located->abiHint == MmlAbiId::Oot, "real oot rom: the cartridge's game code selects the Oot ABI");
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*located);
+  check(catalogue.ok(), "real oot rom: the cartridge set enumerates sound-effect rows");
+  if (!catalogue.ok()) {
+    std::printf("  %s\n", catalogue.error.detail.c_str());
+    return;
+  }
+  int fontRows = 0;
+  std::array<int, 7> enginePerBank{};
+  int engineRows = 0;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::FontSfxList) {
+      ++fontRows;
+    } else if (row.kind == N64SfxKind::EngineScript && row.engineBank >= 0 && row.engineBank < 7) {
+      ++engineRows;
+      ++enginePerBank[static_cast<std::size_t>(row.engineBank)];
+    }
+  }
+  std::printf("  [M] real oot rom: %d font + %d engine row(s), Audiobank %zu B\n", fontRows, engineRows,
+              located->blob(N64BlobKind::Soundfont).size());
+  if (engineRows == 1259 && fontRows == 177) {
+    check(enginePerBank == std::array<int, 7>{224, 80, 248, 499, 72, 8, 128},
+          "real oot rom: 1259 engine rows, player 224 / item 80 / environment 248 / enemy 499 / system 72 / "
+          "ocarina 8 / voice 128");
+  } else {
+    std::printf("  [M] real oot rom: this build measures %d engine row(s); the exact table-count pins are "
+                "skipped\n",
+                engineRows);
+  }
+  struct PanCase {
+    const char* id;
+    std::vector<int> pans;
+  };
+  const PanCase cases[] = {
+      {"SFX_ENGINE_system_000", {54, 74}},                          // NA_SE_SY_WIN_OPEN: two layers, L/R
+      {"SFX_ENGINE_system_037", {24}},                              // NA_SE_SY_WIN_SCROLL_LEFT
+      {"SFX_ENGINE_system_038", {104}},                             // NA_SE_SY_WIN_SCROLL_RIGHT
+      {"SFX_ENGINE_system_008", {34, 94, 34, 94, 34, 94, 64}},      // NA_SE_SY_DECIDE: the alternation
+  };
+  for (const PanCase& panCase : cases) {
+    const N64SfxRow* row = nullptr;
+    for (const N64SfxRow& candidate : catalogue->rows) {
+      if (candidate.id == panCase.id) row = &candidate;
+    }
+    check(row != nullptr, std::string("real oot rom: the catalogue offers ") + panCase.id);
+    if (row == nullptr) continue;
+    const auto decoded = akseq::codec::n64::decodeN64SoundEffect(*located, *row);
+    check(decoded.ok(), std::string("real oot rom: ") + panCase.id + " decodes");
+    if (!decoded.ok()) {
+      std::printf("  %s\n", decoded.error.detail.c_str());
+      continue;
+    }
+    const std::vector<int> pans = modelPanValues(*decoded);
+    std::string got;
+    std::string want;
+    for (int value : pans) got += std::to_string(value) + " ";
+    for (int value : panCase.pans) want += std::to_string(value) + " ";
+    std::printf("    [M] real oot rom %s pan events: %s\n", panCase.id, got.c_str());
+    check(pans == panCase.pans, std::string("real oot rom: ") + panCase.id +
+                                    " carries the sequence's authored notepan positions (" + want +
+                                    "), not the channel's centre pan");
+  }
+}
+
 // The real extracted OoT set, when the census fixture exists. Pins the measured 177 font SFX entries for the
 // documented build (Audiobank 117,328 B / Audiotable 4,590,288 B / 109 sequence files, docs/166 §3.5,
 // docs/170 §3/§8), decodes the first and last offered row and prints their report lines. A different build is
@@ -1422,7 +1532,9 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
   std::filesystem::path ootPath = root / "scratch" / "n64" / "work" / "census" / "oot";
   std::error_code ec;
   if (!std::filesystem::is_directory(ootPath, ec)) {
-    std::printf("SKIP n64_sfx: real OoT section (no scratch/n64/work/census/oot under AKSEQ_N64_DIR)\n");
+    std::printf("SKIP n64_sfx: real OoT extracted-set section (no scratch/n64/work/census/oot under "
+                "AKSEQ_N64_DIR); the cartridge route runs instead\n");
+    realOotRomSection(root, ran);
     return;
   }
   *ran = true;
@@ -1983,10 +2095,19 @@ void realMmSection(const std::filesystem::path& root, bool* ran) {
   std::printf("  [M] real mm: %zu row(s) (%d font), Audiobank %zu B (documented build: %s)\n",
               catalogue->rows.size(), fontRows, bankBytes, documentedBuild ? "yes" : "no");
   if (documentedBuild) {
-    check(catalogue->rows.size() == 542 && fontRows == 541,
-          "real mm: the measured MM build enumerates 541 font SFX rows + the one honest unenumerable-class "
-          "row (docs/178's new ROM; the engine-script shape is OoT-only until MM's seven-table layout is "
-          "catalogued)");
+    check(catalogue->rows.size() == 2817 && fontRows == 541,
+          "real mm: the measured MM build enumerates 541 font SFX rows + 2,275 engine-script rows from the "
+          "mm/tools/extract_audio.py layout (player 464, item 112, environment 464, enemy 733, system 96, "
+          "ocarina 16, voice 390) + the one unenumerable-class row");
+    std::array<int, 7> perBank{};
+    for (const N64SfxRow& row : catalogue->rows) {
+      if (row.kind == N64SfxKind::EngineScript && row.engineBank >= 0 && row.engineBank < 7) {
+        ++perBank[static_cast<std::size_t>(row.engineBank)];
+      }
+    }
+    check(perBank == std::array<int, 7>{464, 112, 464, 733, 96, 16, 390},
+          "real mm: the engine rows follow the MM bank layout (player 464 / item 112 / environment 464 / "
+          "enemy 733 / system 96 / ocarina 16 / voice 390)");
   }
   check(row1023 != nullptr, "real mm: the catalogue offers FONT_SFX_1_023");
   if (row1023 != nullptr) {
@@ -2016,6 +2137,42 @@ void realMmSection(const std::filesystem::path& root, bool* ran) {
               "truncation");
       }
     }
+  }
+  // ---- THE SYSTEM BANK'S AUTHORED STEREO (2026-11-30) ------------------------------------------------
+  // MM's system handler states `effects TRUE` and `panweight 0` and its menu effects pan their layers with
+  // `notepan` (mm/assets/audio/sequences/seq_0.prg.seq: NA_SE_SY_WIN_OPEN layers 54/74, _SCROLL_LEFT 24,
+  // _SCROLL_RIGHT 104, DECIDE 34/94/...). The decode must carry those as 0xAA pan events. The falsifier is
+  // the pre-fix behaviour: MM's `panweight 0` sits AFTER the handler's wait loop, so the old prologue
+  // redirect skipped it and every one of these came out as the channel's centre pan 64.
+  struct PanCase {
+    const char* id;
+    std::vector<int> pans;
+  };
+  const PanCase panCases[] = {
+      {"SFX_ENGINE_system_000", {54, 74}},
+      {"SFX_ENGINE_system_037", {24}},
+      {"SFX_ENGINE_system_038", {104}},
+      {"SFX_ENGINE_system_008", {34, 94, 34, 94, 34, 94, 64}},
+  };
+  for (const PanCase& panCase : panCases) {
+    const N64SfxRow* panRow = nullptr;
+    for (const N64SfxRow& candidate : catalogue->rows) {
+      if (candidate.id == panCase.id) panRow = &candidate;
+    }
+    check(panRow != nullptr, std::string("real mm: the catalogue offers ") + panCase.id);
+    if (panRow == nullptr) continue;
+    const auto decoded = decodeN64SoundEffect(*located, *panRow);
+    check(decoded.ok(), std::string("real mm: ") + panCase.id + " decodes");
+    if (!decoded.ok()) continue;
+    const std::vector<int> pans = modelPanValues(*decoded);
+    std::string got;
+    std::string want;
+    for (int value : pans) got += std::to_string(value) + " ";
+    for (int value : panCase.pans) want += std::to_string(value) + " ";
+    std::printf("    [M] real mm %s pan events: %s\n", panCase.id, got.c_str());
+    check(pans == panCase.pans, std::string("real mm: ") + panCase.id +
+                                    " carries the sequence's authored notepan positions (" + want +
+                                    "), not the channel's centre pan");
   }
 }
 
@@ -2299,6 +2456,18 @@ std::vector<int> modelNoteKeys(const N64Import& imported) {
   }
   std::sort(keys.begin(), keys.end());
   return keys;
+}
+
+std::vector<int> modelPanValues(const N64Import& imported) {
+  std::vector<int> pans;
+  for (const auto& track : imported.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Control && event.opcode == 0xAA) {
+        pans.push_back(event.operand);
+      }
+    }
+  }
+  return pans;
 }
 
 int countOpcode(const N64Import& imported, std::uint8_t opcode) {

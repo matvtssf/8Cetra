@@ -1391,9 +1391,16 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
     stats.note(std::move(line));
   }
   if (stats.perNotePanEvents > 0) {
-    stats.note("per-note pan: " + std::to_string(stats.perNotePanEvents) +
-               " layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
-               "per-note or blended pan has no home and is dropped (G9)");
+    // WHAT THIS CLASS IS NOW (2026-11-30). The pan POSITIONS are carried: the layer `notepan` register and
+    // the channel `panweight` blend are composed by `applyPanLaw` into 0xAA events. What has no model home is
+    // the AL stereo/headset PAN LAW the `effects`/`stereo` bits select (decomp playback.c Audio_InitSampleState:
+    // `gStereoPanVolume`/`gHeadsetPanVolume` instead of `gDefaultPanVolume`, plus the "strong" side bits and
+    // the headset Haas delay). The sequence states it, the model cannot say "use another law", so it is counted
+    // here and named - never silently dropped.
+    stats.note("stereo/headset pan law: " + std::to_string(stats.perNotePanEvents) +
+               " `effects`/layer `stereo` site(s); the pan POSITIONS are carried as 0xAA (layer notepan blended "
+               "with the channel pan at the sequence's panweight), but the AL stereo/headset gain law and its "
+               "strong-side bits have no model home (G9)");
   }
   if (stats.randomEvents > 0) {
     stats.note("random/variation: " + std::to_string(stats.randomEvents) +

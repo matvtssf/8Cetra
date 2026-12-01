@@ -76,7 +76,8 @@ struct ZeldaEngineBank {
   int blockCount;
   int totalEntries;
 };
-constexpr ZeldaEngineBank kZeldaEngineBanks[] = {
+// OoT: the retail/beta layout (decomp `oot/tools/extract_audio.py`'s seq_disas_tables rows for sequence 0).
+constexpr ZeldaEngineBank kZeldaOotEngineBanks[] = {
     {"player", 0, {{0x00E1, 128}, {0x01E1, 96}}, 2, 224},
     {"item", 1, {{0x0EE3, 80}, {0, 0}}, 1, 80},
     {"environment", 2, {{0x16D5, 248}, {0, 0}}, 1, 248},
@@ -85,17 +86,51 @@ constexpr ZeldaEngineBank kZeldaEngineBanks[] = {
     {"ocarina", 5, {{0x5EE5, 8}, {0, 0}}, 1, 8},
     {"voice", 6, {{0x5FF2, 128}, {0, 0}}, 1, 128},
 };
-constexpr int kZeldaEngineBankCount = sizeof(kZeldaEngineBanks) / sizeof(kZeldaEngineBanks[0]);
-constexpr std::uint32_t kZeldaEngineSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last table end = 0x60F2
+constexpr int kZeldaOotEngineBankCount = sizeof(kZeldaOotEngineBanks) / sizeof(kZeldaOotEngineBanks[0]);
+constexpr std::uint32_t kZeldaOotSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last table end = 0x60F2
+
+// MM: the layout its own decomp declares (`mm/tools/extract_audio.py:179-194`, the sequence-0 CHAN rows).
+// MM dispatches through TWO or THREE handlers per bank and selects a sub-block from the id's high bits, but
+// the CHAN tables themselves are contiguous, so a bank is one table here. The handler's `dyntbl` operands
+// point inside these tables (`TABLE_PLAYER + 2*3*128` and the `ARRAY_011E` sub-table pointers).
+constexpr ZeldaEngineBank kZeldaMmEngineBanks[] = {
+    {"player", 0, {{0x012E, 464}, {0, 0}}, 1, 464},
+    {"item", 1, {{0x1990, 112}, {0, 0}}, 1, 112},
+    {"environment", 2, {{0x23E8, 464}, {0, 0}}, 1, 464},
+    {"enemy", 3, {{0x567E, 733}, {0, 0}}, 1, 733},
+    {"system", 4, {{0xA4C1, 96}, {0, 0}}, 1, 96},
+    {"ocarina", 5, {{0xB163, 16}, {0, 0}}, 1, 16},
+    {"voice", 6, {{0xB30E, 390}, {0, 0}}, 1, 390},
+};
+constexpr int kZeldaMmEngineBankCount = sizeof(kZeldaMmEngineBanks) / sizeof(kZeldaMmEngineBanks[0]);
+constexpr std::uint32_t kZeldaMmSeq0MinBytes = 0xB163u + 2u * 16u;  // last table end = 0xB183
+
+// ONE GAME'S LAYOUT. The tables are game-header/decomp data, never a retail ROM offset guess: each entry is
+// validated as a script offset inside the set's own sequence-0 blob before a row is offered.
+struct ZeldaEngineLayout {
+  const char* name;
+  const ZeldaEngineBank* banks;
+  int bankCount;
+  std::uint32_t minBytes;
+  int retailSoundIds;  // the measured NA_SE_* inventory; -1 = not measured for this title
+};
+[[nodiscard]] ZeldaEngineLayout zeldaEngineLayout(MmlAbiId abi) noexcept {
+  if (abi == MmlAbiId::Mm) {
+    return {"mm", kZeldaMmEngineBanks, kZeldaMmEngineBankCount, kZeldaMmSeq0MinBytes, -1};
+  }
+  return {"oot", kZeldaOotEngineBanks, kZeldaOotEngineBankCount, kZeldaOotSeq0MinBytes, kOotRetailSoundIds};
+}
 
 // A Sequence blob's payload is a plausible sequence 0 for this layout when it is long enough for the last
 // table and EVERY table entry is a CHAN-script offset inside the blob (the wrapper reserves bytes 0..3, so 4
 // is the first usable script offset). This is the structural fallback for a set whose blob names are stripped.
-[[nodiscard]] bool zeldaEngineLayoutValid(std::span<const std::uint8_t> sequence) {
-  if (sequence.size() < kZeldaEngineSeq0MinBytes) {
+[[nodiscard]] bool zeldaEngineLayoutValid(std::span<const std::uint8_t> sequence,
+                                          const ZeldaEngineLayout& layout) {
+  if (sequence.size() < layout.minBytes) {
     return false;
   }
-  for (const ZeldaEngineBank& bank : kZeldaEngineBanks) {
+  for (int i = 0; i < layout.bankCount; ++i) {
+    const ZeldaEngineBank& bank = layout.banks[i];
     for (int block = 0; block < bank.blockCount; ++block) {
       const ZeldaEngineBlock& spec = bank.blocks[block];
       const std::uint64_t blockEnd = static_cast<std::uint64_t>(spec.offset) + 2u * spec.entries;
@@ -128,8 +163,10 @@ constexpr std::uint32_t kZeldaEngineSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last
 }
 
 // Which Sequence blob is Zelda64's sequence 0: the requested ordinal, else the extracted blob whose name is
-// `seq_0...`, else the first blob whose documented layout validates. -1 with a reason when none does.
-[[nodiscard]] int findZeldaSeq0Blob(const N64SetImage& set, int requestedOrdinal, std::string* why) {
+// `seq_0...`, else the first blob whose layout validates (the title's own table layout). -1 with a reason when
+// none does.
+[[nodiscard]] int findZeldaSeq0Blob(const N64SetImage& set, int requestedOrdinal,
+                                    const ZeldaEngineLayout& layout, std::string* why) {
   const std::vector<int> ordinals = sequenceBlobOrdinals(set);
   if (ordinals.empty()) {
     *why = "the set carries no Sequence blob, so sequence 0's per-bank SFX dyntables are not in it";
@@ -141,9 +178,9 @@ constexpr std::uint32_t kZeldaEngineSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last
              std::to_string(ordinals.size()) + " Sequence blob(s)";
       return -1;
     }
-    if (!zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, requestedOrdinal))) {
+    if (!zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, requestedOrdinal), layout)) {
       *why = "Sequence blob " + std::to_string(requestedOrdinal) +
-             " does not carry the documented sequence-0 seven-table layout";
+             " does not carry the documented " + std::string(layout.name) + " sequence-0 layout";
       return -1;
     }
     return requestedOrdinal;
@@ -155,18 +192,19 @@ constexpr std::uint32_t kZeldaEngineSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last
       continue;
     }
     if (blob.name.find("seq_0") != std::string::npos &&
-        zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, sequenceOrdinal))) {
+        zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, sequenceOrdinal), layout)) {
       return sequenceOrdinal;
     }
     ++sequenceOrdinal;
   }
   for (int ordinal = 0; ordinal < static_cast<int>(ordinals.size()); ++ordinal) {
-    if (zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, ordinal))) {
+    if (zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, ordinal), layout)) {
       return ordinal;
     }
   }
-  *why = "no Sequence blob carries the documented sequence-0 seven-table layout (at least 0x60F2 bytes with "
-         "every table entry a script offset inside the blob)";
+  *why = "no Sequence blob carries the documented " + std::string(layout.name) +
+         " sequence-0 layout (at least " + std::to_string(layout.minBytes) +
+         " bytes with every table entry a script offset inside the blob)";
   return -1;
 }
 
@@ -295,7 +333,9 @@ struct ZeldaEngineEnumeration {
   int unreadable = 0;
   bool requested = true;
   bool sequenceFound = false;
-  int perBank[kZeldaEngineBankCount] = {};
+  const char* layoutName = "oot";
+  int retailSoundIds = kOotRetailSoundIds;
+  int perBank[kN64SfxZeldaEngineBankCount] = {};
 };
 
 [[nodiscard]] std::string zeldaReportLine(int fontEntries, int fontsWithLists,
@@ -306,21 +346,27 @@ struct ZeldaEngineEnumeration {
     line += " + 0 engine-script entries (engine-script enumeration was disabled by the caller)";
   } else if (engine.sequenceFound) {
     line += " + " + std::to_string(engine.entries) +
-            " engine-script entries from sequence 0's 7 per-bank CHAN dyntables";
+            " engine-script entries from sequence 0's 7 per-bank CHAN dyntables (" +
+            std::string(engine.layoutName) + " layout)";
     if (engine.unreadable != 0) {
       line += " (" + std::to_string(engine.unreadable) + " table entries were not a readable script offset)";
     }
   } else {
-    line += " + 0 engine-script entries (no sequence-0 seven-table layout in this set)";
+    line += " + 0 engine-script entries (no sequence-0 per-bank dyntable layout in this set)";
   }
-  line += "; the " + std::to_string(kOotRetailSoundIds) +
-          " NA_SE_* id NAMES live in the game's headers (not in an extracted set)";
-  if (engine.sequenceFound) {
-    const int withoutEntry = engine.entries < kOotRetailSoundIds ? kOotRetailSoundIds - engine.entries : 0;
-    if (withoutEntry > 0) {
-      line += ", and " + std::to_string(withoutEntry) +
-              " inventory ids have no sequence-0 table entry (game-code special cases)";
+  if (engine.retailSoundIds > 0) {
+    line += "; the " + std::to_string(engine.retailSoundIds) +
+            " NA_SE_* id NAMES live in the game's headers (not in an extracted set)";
+    if (engine.sequenceFound) {
+      const int withoutEntry =
+          engine.entries < engine.retailSoundIds ? engine.retailSoundIds - engine.entries : 0;
+      if (withoutEntry > 0) {
+        line += ", and " + std::to_string(withoutEntry) +
+                " inventory ids have no sequence-0 table entry (game-code special cases)";
+      }
     }
+  } else {
+    line += "; the NA_SE_* id NAMES live in the game's headers (not in an extracted set)";
   }
   line += ", and engine I/O-triggered effects (runseq / channel IO) are not statically enumerable: 0 "
           "fabricated ids.";
@@ -485,59 +531,57 @@ struct ZeldaEngineEnumeration {
   ZeldaEngineEnumeration engine;
   int seq0Ordinal = -1;
   engine.requested = options.enumerateZeldaEngineScripts;
+  const ZeldaEngineLayout layout = zeldaEngineLayout(set.abiHint);
+  engine.layoutName = layout.name;
+  engine.retailSoundIds = layout.retailSoundIds;
   if (options.enumerateZeldaEngineScripts) {
-    if (set.abiHint == MmlAbiId::Mm) {
-      catalogue.diagnostics.push_back(
-          "zelda64: the MM seq-0 layout is not the OoT seven-CHAN-table one (MM mixes TABLE-section dyntables, "
-          "docs/166 §6.3), so the engine-script rows are not enumerated from this set");
+    std::string why;
+    seq0Ordinal = findZeldaSeq0Blob(set, options.zeldaSfxSequenceBlobIndex, layout, &why);
+    if (seq0Ordinal < 0) {
+      // A font-only set (no Sequence blob at all) is not a defect: the report line already says the class has
+      // no sequence-0 layout. A set that DOES carry sequences but no sequence-0 layout is a diagnostic.
+      if (set.blobCount(N64BlobKind::Sequence) != 0) {
+        catalogue.diagnostics.push_back("zelda64: " + why +
+                                        "; the engine-script (non-voice) class is not enumerated, and the report "
+                                        "names the missing class");
+      }
     } else {
-      std::string why;
-      seq0Ordinal = findZeldaSeq0Blob(set, options.zeldaSfxSequenceBlobIndex, &why);
-      if (seq0Ordinal < 0) {
-        // A font-only set (no Sequence blob at all) is not a defect: the report line already says the class has
-        // no sequence-0 layout. A set that DOES carry sequences but no sequence-0 layout is a diagnostic.
-        if (set.blobCount(N64BlobKind::Sequence) != 0) {
-          catalogue.diagnostics.push_back("zelda64: " + why +
-                                          "; the engine-script (non-voice) class is not enumerated, and the report "
-                                          "names the missing class");
-        }
-      } else {
-        engine.sequenceFound = true;
-        const std::span<const std::uint8_t> sequence = set.blob(N64BlobKind::Sequence, seq0Ordinal);
-        for (const ZeldaEngineBank& bank : kZeldaEngineBanks) {
-          int entryIndex = 0;
-          for (int block = 0; block < bank.blockCount; ++block) {
-            const ZeldaEngineBlock& spec = bank.blocks[block];
-            for (std::uint32_t entry = 0; entry < spec.entries; ++entry, ++entryIndex) {
-              const std::uint16_t scriptOffset =
-                  beU16(sequence, static_cast<std::size_t>(spec.offset) + 2u * entry);
-              if (scriptOffset < 4u || static_cast<std::size_t>(scriptOffset) >= sequence.size()) {
-                ++engine.unreadable;
-                catalogue.diagnostics.push_back(
-                    "zelda64: " + std::string(bank.name) + " dyntable entry " + std::to_string(entryIndex) +
-                    " at sequence offset " + hexValue(static_cast<std::uint32_t>(spec.offset) + 2u * entry, 4) +
-                    " is " + std::to_string(scriptOffset) + " (not a CHAN-script offset inside the " +
-                    std::to_string(sequence.size()) + "-byte sequence blob); skipped, not fabricated");
-                continue;
-              }
-              N64SfxRow row;
-              row.kind = N64SfxKind::EngineScript;
-              row.sourceKind = N64BlobKind::Sequence;
-              row.blobIndex = seq0Ordinal;
-              row.engineBank = bank.bank;
-              row.scriptTableOffset = spec.offset;
-              row.soundrefBlock = bank.bank;
-              row.soundrefEntry = entryIndex;
-              row.scriptOffset = scriptOffset;
-              row.id = std::string("SFX_ENGINE_") + bank.name + "_" + paddedIndex(entryIndex);
-              row.note = "sequence 0 " + std::string(bank.name) + " CHAN dyntable at sequence offset " +
-                         hexValue(spec.offset, 4) + ", entry " + std::to_string(entryIndex) +
-                         " -> channel script at sequence offset " + hexValue(scriptOffset, 4) +
-                         " (decomp table specs; docs/166 §9.4)";
-              catalogue.rows.push_back(std::move(row));
-              ++engine.entries;
-              ++engine.perBank[static_cast<std::size_t>(bank.bank)];
+      engine.sequenceFound = true;
+      const std::span<const std::uint8_t> sequence = set.blob(N64BlobKind::Sequence, seq0Ordinal);
+      for (int bankIndex = 0; bankIndex < layout.bankCount; ++bankIndex) {
+        const ZeldaEngineBank& bank = layout.banks[bankIndex];
+        int entryIndex = 0;
+        for (int block = 0; block < bank.blockCount; ++block) {
+          const ZeldaEngineBlock& spec = bank.blocks[block];
+          for (std::uint32_t entry = 0; entry < spec.entries; ++entry, ++entryIndex) {
+            const std::uint16_t scriptOffset =
+                beU16(sequence, static_cast<std::size_t>(spec.offset) + 2u * entry);
+            if (scriptOffset < 4u || static_cast<std::size_t>(scriptOffset) >= sequence.size()) {
+              ++engine.unreadable;
+              catalogue.diagnostics.push_back(
+                  "zelda64: " + std::string(bank.name) + " dyntable entry " + std::to_string(entryIndex) +
+                  " at sequence offset " + hexValue(static_cast<std::uint32_t>(spec.offset) + 2u * entry, 4) +
+                  " is " + std::to_string(scriptOffset) + " (not a CHAN-script offset inside the " +
+                  std::to_string(sequence.size()) + "-byte sequence blob); skipped, not fabricated");
+              continue;
             }
+            N64SfxRow row;
+            row.kind = N64SfxKind::EngineScript;
+            row.sourceKind = N64BlobKind::Sequence;
+            row.blobIndex = seq0Ordinal;
+            row.engineBank = bank.bank;
+            row.scriptTableOffset = spec.offset;
+            row.soundrefBlock = bank.bank;
+            row.soundrefEntry = entryIndex;
+            row.scriptOffset = scriptOffset;
+            row.id = std::string("SFX_ENGINE_") + bank.name + "_" + paddedIndex(entryIndex);
+            row.note = "sequence 0 " + std::string(bank.name) + " CHAN dyntable at sequence offset " +
+                       hexValue(spec.offset, 4) + ", entry " + std::to_string(entryIndex) +
+                       " -> channel script at sequence offset " + hexValue(scriptOffset, 4) +
+                       " (decomp table specs; docs/166 §9.4)";
+            catalogue.rows.push_back(std::move(row));
+            ++engine.entries;
+            ++engine.perBank[static_cast<std::size_t>(bank.bank)];
           }
         }
       }
@@ -749,17 +793,17 @@ const char* n64SfxKindName(N64SfxKind kind) noexcept {
 }
 
 const char* n64SfxEngineBankName(int bank) noexcept {
-  if (bank < 0 || bank >= kZeldaEngineBankCount) {
+  if (bank < 0 || bank >= kZeldaOotEngineBankCount) {
     return "unknown";
   }
-  return kZeldaEngineBanks[static_cast<std::size_t>(bank)].name;
+  return kZeldaOotEngineBanks[static_cast<std::size_t>(bank)].name;
 }
 
 int n64SfxZeldaEngineBankEntries(int bank) noexcept {
-  if (bank < 0 || bank >= kZeldaEngineBankCount) {
+  if (bank < 0 || bank >= kZeldaOotEngineBankCount) {
     return 0;
   }
-  return kZeldaEngineBanks[static_cast<std::size_t>(bank)].totalEntries;
+  return kZeldaOotEngineBanks[static_cast<std::size_t>(bank)].totalEntries;
 }
 
 Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N64SfxOptions& options) {
@@ -1333,6 +1377,188 @@ struct ChannelContextDecode {
   MmlSequence decoded;
 };
 
+// WHICH CHANNEL STATE A HANDLER ESTABLISHES FOR THE ROW IT DISPATCHES. The handler is not the effect: its
+// flow, table plumbing and engine I/O describe how the game routes a request. Its STATE commands are the
+// context the row plays in, and two of them are audible: `panweight` (how the channel's pan and the layer's
+// `notepan` blend - docs/166 §4.7) and `effects` (the stereo/headset pan law). The rest keep the row's
+// instrument/level/reverb honest. Everything else the handler executes before the row is dropped from the
+// document and named in the report's one prologue line, so the report still describes the effect.
+[[nodiscard]] bool isInheritedZeldaChannelState(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::Pan:
+    case MmlCommandKind::PanWeight:
+    case MmlCommandKind::Volume:
+    case MmlCommandKind::ChangeVolume:
+    case MmlCommandKind::VolumeScale:
+    case MmlCommandKind::Gain:
+    case MmlCommandKind::Reverb:
+    case MmlCommandKind::ReverbIndex:
+    case MmlCommandKind::Sustain:
+    case MmlCommandKind::EnvelopeSelect:
+    case MmlCommandKind::ReleaseRate:
+    case MmlCommandKind::Instrument:
+    case MmlCommandKind::Soundfont:
+    case MmlCommandKind::FontInstrument:
+    case MmlCommandKind::Stereo:
+    case MmlCommandKind::Priority:
+    case MmlCommandKind::NotePriority:
+    case MmlCommandKind::Transpose:
+    case MmlCommandKind::Rtranspose:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// DECODE A ZELDA ENGINE ROW AT THE POINT THE HANDLER DISPATCHES IT. A Zelda SFX id is not dispatched by the
+// row script: the bank's HANDLER owns the channel, loops until the game posts a request in the sequence IO
+// ports, runs its per-request setup, and only then `dyncall`s the row. The setup is where `panweight` is
+// stated - and the two games place it differently: OoT's system handler states `panweight 0` BEFORE its wait
+// loop (0x56FE), MM's states it AFTER the loop (A4A9). Redirecting the wait loop's first instruction at the
+// row (what this decoder used to do for every Zelda row) therefore skipped MM's statement entirely and left
+// the channel at the importer's default weight, where the channel's centre pan overrides every layer
+// `notepan` - measured on MM's NA_SE_SY_WIN_SCROLL_RIGHT (layer `notepan 104`) and OoT's system bank.
+//
+// The walk is the engine's own once a request has arrived, with the wait loop short-circuited:
+//   1. decode the handler; the wait loop's back edge is the only backward jump the walk reaches;
+//   2. point that jump past the loop and decode again, so the post-loop setup executes and the handler's
+//      one-byte `dyncall` appears in the command list;
+//   3. overwrite the `dyncall` byte with a channel `jump` to the row (the two bytes it overwrites are the
+//      handler's post-dispatch loop, unreachable once the jump is taken, so no real script byte changes);
+//   4. decode once more and keep the row's commands plus the handler's inherited state commands.
+struct ZeldaDispatchDecode {
+  bool ok = false;
+  std::string reason;
+  MmlSequence decoded;
+};
+
+[[nodiscard]] ZeldaDispatchDecode decodeZeldaRowAtDispatch(const std::vector<std::uint8_t>& sequence,
+                                                           std::uint32_t prologue, int channel,
+                                                           std::uint32_t scriptOffset, const MmlAbi& abi,
+                                                           const SoundrefWrapperOpcodes& opcodes,
+                                                           MmlDecodeStats* stats) {
+  ZeldaDispatchDecode out;
+  const auto wrapPrologue = [&](std::vector<std::uint8_t>& patched) {
+    patched[0] = static_cast<std::uint8_t>(opcodes.loadChannel | (channel & opcodes.channelMask));
+    patched[1] = static_cast<std::uint8_t>((prologue >> 8) & 0xFFu);
+    patched[2] = static_cast<std::uint8_t>(prologue & 0xFFu);
+    patched[3] = static_cast<std::uint8_t>(opcodes.end);
+  };
+  const auto channelCommands = [&](MmlSequence& decoded) -> std::vector<MmlCommand>* {
+    for (MmlChannel& candidate : decoded.channels) {
+      if (candidate.index == channel && candidate.present) return &candidate.commands;
+    }
+    return nullptr;
+  };
+  const auto decode = [&](std::vector<std::uint8_t> bytes, MmlDecodeStats* decodeStats,
+                          MmlSequence* decoded) {
+    auto walked = decodeMmlSequence(bytes, abi.id,
+                                    MmlDecodeOptions{static_cast<std::uint32_t>(bytes.size())}, decodeStats);
+    if (!walked.ok()) {
+      out.reason = std::string(base::codeName(walked.error.code)) + ": " + walked.error.detail;
+      return false;
+    }
+    *decoded = std::move(*walked);
+    return true;
+  };
+  const auto findDispatch = [&](const std::vector<MmlCommand>& commands) -> std::uint32_t {
+    std::uint32_t offset = 0;
+    for (const MmlCommand& command : commands) {
+      if (command.kind == MmlCommandKind::DynamicCall) {
+        offset = command.offset;
+        break;
+      }
+    }
+    return offset;
+  };
+
+  // Pass 1: the handler as written. The walk stops at the wait loop's back edge, or reaches the dispatch
+  // directly when the handler has no wait loop.
+  std::vector<std::uint8_t> stream(sequence.begin(), sequence.end());
+  wrapPrologue(stream);
+  MmlSequence first;
+  MmlDecodeStats firstStats;
+  if (!decode(stream, &firstStats, &first)) return out;
+  std::vector<MmlCommand>* firstCommands = channelCommands(first);
+  if (firstCommands == nullptr) {
+    out.reason = "the handler started no channel script for channel " + std::to_string(channel);
+    return out;
+  }
+  std::uint32_t dispatchOffset = findDispatch(*firstCommands);
+  if (dispatchOffset == 0) {
+    // The wait loop: a backward jump the walk emitted before stopping. Both encodings occur (absolute
+    // `chan_jump <u16>` in every Zelda handler measured; the relative form is accepted for completeness).
+    std::uint32_t backJump = 0;
+    bool backJumpIsRelative = false;
+    for (const MmlCommand& command : *firstCommands) {
+      if (command.kind != MmlCommandKind::Jump && command.kind != MmlCommandKind::JumpRelative) continue;
+      if (command.target > command.offset) continue;  // forward jumps are followed by the walk, not the loop
+      const std::uint8_t argBytes = abi.channelRules[command.opcode].argBytes;
+      if (command.kind == MmlCommandKind::Jump && argBytes != 2) continue;
+      if (command.kind == MmlCommandKind::JumpRelative && argBytes != 1) continue;
+      backJump = command.offset;
+      backJumpIsRelative = command.kind == MmlCommandKind::JumpRelative;
+    }
+    if (backJump == 0 || backJump + (backJumpIsRelative ? 2u : 3u) > sequence.size()) {
+      out.reason = "the channel handler has no wait-loop back edge to step past";
+      return out;
+    }
+    const std::uint32_t past = backJump + (backJumpIsRelative ? 2u : 3u);
+    if (backJumpIsRelative) {
+      stream[backJump + 1] = 0;  // relative 0 = the next instruction
+    } else {
+      stream[backJump + 1] = static_cast<std::uint8_t>((past >> 8) & 0xFFu);
+      stream[backJump + 2] = static_cast<std::uint8_t>(past & 0xFFu);
+    }
+    MmlSequence setup;
+    MmlDecodeStats setupStats;
+    if (!decode(stream, &setupStats, &setup)) return out;
+    std::vector<MmlCommand>* setupCommands = channelCommands(setup);
+    if (setupCommands == nullptr) {
+      out.reason = "the handler's post-loop setup lost the channel script";
+      return out;
+    }
+    dispatchOffset = findDispatch(*setupCommands);
+    if (dispatchOffset == 0) {
+      out.reason = "the channel handler has no dyncall dispatch";
+      return out;
+    }
+  }
+  if (static_cast<std::size_t>(dispatchOffset) + 3 > sequence.size()) {
+    out.reason = "the handler's dyncall sits too close to the end of the sequence to redirect";
+    return out;
+  }
+  if (opcodes.jump < 0) {
+    out.reason = "the ABI has no channel jump opcode to redirect the dispatch with";
+    return out;
+  }
+  stream[dispatchOffset] = static_cast<std::uint8_t>(opcodes.jump);
+  stream[dispatchOffset + 1] = static_cast<std::uint8_t>((scriptOffset >> 8) & 0xFFu);
+  stream[dispatchOffset + 2] = static_cast<std::uint8_t>(scriptOffset & 0xFFu);
+  MmlSequence finalDecoded;
+  MmlDecodeStats finalStats;
+  if (!decode(std::move(stream), &finalStats, &finalDecoded)) return out;
+  std::vector<MmlCommand>* commands = channelCommands(finalDecoded);
+  if (commands == nullptr) {
+    out.reason = "the redirected handler lost the channel script";
+    return out;
+  }
+  // The row's own commands, plus the handler's inherited state. Everything the handler executed before the
+  // row that is NOT state (the wait loop, the table load, the IO reads) describes the handler, not the
+  // effect, and is named in the caller's one prologue line instead.
+  commands->erase(std::remove_if(commands->begin(), commands->end(),
+                                 [&](const MmlCommand& command) {
+                                   return command.offset < scriptOffset &&
+                                          !isInheritedZeldaChannelState(command.kind);
+                                 }),
+                  commands->end());
+  if (stats != nullptr) *stats = finalStats;
+  out.decoded = std::move(finalDecoded);
+  out.ok = true;
+  out.reason.clear();
+  return out;
+}
+
 [[nodiscard]] ChannelContextDecode decodeRowInChannelContext(const std::vector<std::uint8_t>& sequence,
                                                              std::uint32_t scriptOffset, int channel,
                                                              const MmlAbi& abi,
@@ -1369,6 +1595,23 @@ struct ChannelContextDecode {
   if (prologue < 4 || static_cast<std::size_t>(prologue) >= sequence.size()) {
     out.reason = "sequence 0 has no startchannel target for channel " + std::to_string(channel);
     return out;
+  }
+  // ZELDA: run the HANDLER to its dispatch. The row is what the handler calls; the handler is what states
+  // the channel's `panweight` (and `effects`), and without those every layer `notepan` is overridden by the
+  // channel's centre pan. See `decodeZeldaRowAtDispatch`.
+  if (abi.id == MmlAbiId::Oot || abi.id == MmlAbiId::Mm) {
+    ZeldaDispatchDecode dispatch =
+        decodeZeldaRowAtDispatch(sequence, prologue, channel, scriptOffset, abi, *opcodes, stats);
+    if (dispatch.ok) {
+      dispatch.decoded.diagnostics.push_back(
+          "the row decoded at its handler's dispatch: the bank handler ran (one pass through its wait loop) "
+          "before the row script, so the row plays in the channel state the engine establishes - panweight, "
+          "effects/stereo bits, font, reverb index");
+      out.decoded = std::move(dispatch.decoded);
+      out.ok = true;
+      return out;
+    }
+    out.reason = "the handler-dispatch decode was unavailable (" + dispatch.reason + ")";
   }
   const auto wrapPrologue = [&](std::vector<std::uint8_t>& patched) {
     patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
@@ -1446,9 +1689,14 @@ struct ChannelContextDecode {
     }
     break;
   }
-  decoded->diagnostics.push_back(
+  std::string contextLine =
       "the row decoded in its channel prologue context: the channel init (chan_largenoteson and the channel's "
-      "note mode) ran before the row script, as the engine runs it (docs/165 §12)");
+      "note mode) ran before the row script, as the engine runs it (docs/165 §12)";
+  if (!out.reason.empty()) {
+    contextLine += "; the handler-dispatch decode that would have carried the handler's panweight/effects "
+                   "state was unavailable: " + out.reason;
+  }
+  decoded->diagnostics.push_back(std::move(contextLine));
   out.decoded = std::move(*decoded);
   out.ok = true;
   return out;
@@ -1942,10 +2190,11 @@ struct ZeldaEngineBankPrep {
 [[nodiscard]] Result<N64Import> decodeZeldaEngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
                                                           const MmlAbi& abi,
                                                           const N64SfxDecodeOptions& options) {
-  if (abi.id != MmlAbiId::Oot) {
+  if (abi.id != MmlAbiId::Oot && abi.id != MmlAbiId::Mm) {
     return failure<N64Import>(Code::UnsupportedValue,
-                              "the Zelda64 engine-script SFX shape is enumerated for the OoT seven-table layout "
-                              "only (docs/166 §9.4); this set names the " + std::string(abi.name) + " ABI");
+                              "the Zelda64 engine-script SFX shape is enumerated for the OoT and MM per-bank "
+                              "CHAN-dyntable layouts only (docs/166 §9.4, mm/tools/extract_audio.py); this set "
+                              "names the " + std::string(abi.name) + " ABI");
   }
   if (row.engineBank < 0 || row.engineBank >= kN64SfxZeldaEngineBankCount) {
     return failure<N64Import>(Code::CorruptHeader,

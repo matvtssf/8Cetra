@@ -325,7 +325,9 @@ struct N64ImportStats {
   int portamentoEvents = 0;
   int portamentoGlides = 0;      // layer-scope portamento sites carried as per-note glide-ins
   int portamentoCutShort = 0;    // glides a channel bend's register write landed inside (the bend wins)
-  int perNotePanEvents = 0;      // per-note/stereo/pan-weight sites (G9)
+  int perNotePanEvents = 0;      // stereo/headset PAN-LAW sites (channel `effects`, layer `stereo`; G9). The pan
+                                 // POSITIONS themselves are carried: layer `notepan` blended with the channel
+                                 // pan at the sequence's `panweight`, emitted as 0xAA (applyPanLaw)
   int randomEvents = 0;          // G10
   int engineEvents = 0;          // G11 (sequence IO, messages, pool/channel management)
   int filterEvents = 0;          // G13
@@ -340,7 +342,7 @@ struct N64ImportStats {
                                  // (value/128, seqplayer.c:1385; counted-only before the round-2 audit)
 
   int loops = 0;       // tracks carrying a 0xC8/0xC9|0xCA pair (all kept tracks when a loop is supplied)
-  int droppedEvents = 0;  // total of the DROPPED classes (priority, per-note pan, random,
+  int droppedEvents = 0;  // total of the DROPPED classes (priority, stereo/headset pan law, random,
                           // engine IO, filters, self-modifying stores, unmapped); approximations, the
                           // carried bend sites and N2 deferrals are counted in their own fields and are
                           // NOT part of this total
