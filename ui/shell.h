@@ -2135,6 +2135,9 @@ class MainWindow : public QMainWindow {
  private:
   void openAboutDialog();
   void openHelpDialog();
+  // THE FEEDBACK ROUTES (2026-12-01): one handler for both Help-menu entries. `templateName` is the
+  // `.github/ISSUE_TEMPLATE/` file name, so the menu and the URL cannot disagree about which form opens.
+  void openIssueForm(const char* templateName);
   // THE SNAP GRID (the user, 2026-10-24): the level, the triplet/dotted modifiers, the typed quantity and the
   // on/off switch, in ONE value that the snap pane edits and the three panes snap with. `SnapGrid` lives in
   // `ui/snap_grid.h`, beside the arithmetic that turns it into ticks.

@@ -180,10 +180,12 @@
 #include <QComboBox>
 #include <QCloseEvent>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QSpinBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QFileSystemWatcher>
@@ -222,6 +224,7 @@
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QSysInfo>
 #include <QTabBar>
 #include <QTimer>
 #include <fstream>
@@ -230,6 +233,7 @@
 #include <QThread>
 #include <QElapsedTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -759,6 +763,34 @@ QAction* markText(QAction* action, const char* key) {
 // Add a menu entry whose text is the catalog's, remembering the key. The key is named ONCE here, so a call
 // site cannot pass a key that disagrees with the word it just resolved.
 QAction* menuText(QMenu* menu, const char* key) { return markText(menu->addAction(uiText(key)), key); }
+
+// THE FEEDBACK ROUTES (2026-12-01). The tracker is this repository's GitHub Issues, and the two forms live
+// in `.github/ISSUE_TEMPLATE/`. The URL is built in ONE place so `--selftest-ui` can read it back; a
+// mistyped template name would otherwise only be found by a user who got a 404 on a private repository.
+constexpr char kIssuesNewUrl[] = "https://github.com/matvtssf/8Cetra/issues/new";
+
+QString issueFormUrl(const char* templateName) {
+  return QString::fromLatin1(kIssuesNewUrl) + QStringLiteral("?template=") +
+         QString::fromLatin1(templateName);
+}
+
+// WHAT "REPORT A BUG" PUTS ON THE CLIPBOARD. These are the three facts a maintainer cannot read off a
+// screenshot: which build, which platform, and which output driver the session is on. The driver word is
+// chosen here rather than read from the preferences catalog, because the report is pasted into an English
+// form and `preferences.driver.coreaudio` would put a Japanese word in it under `--locale ja`.
+QString diagnosticBlock(const akseq::audio::AudioOutputDesc& audio) {
+  QStringList lines;
+  lines << QStringLiteral("8Cetra ") + QCoreApplication::applicationVersion();
+  lines << QStringLiteral("%1 (%2)").arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture());
+#ifdef Q_OS_MACOS
+  const QString backend = QStringLiteral("CoreAudio");
+#else
+  const QString backend = audio.driver == akseq::audio::DriverKind::Asio ? QStringLiteral("ASIO")
+                                                                         : QStringLiteral("WASAPI");
+#endif
+  lines << QStringLiteral("Audio: %1, %2 Hz, %3-bit").arg(backend).arg(audio.sampleRate).arg(audio.bitsPerSample);
+  return lines.join(QLatin1Char('\n'));
+}
 
 // ---------------------------------------------------------------------------------------------
 // RESERVING A WIDTH SO A LANGUAGE CHANGE CANNOT MOVE ANYTHING
@@ -4504,6 +4536,17 @@ void MainWindow::buildUi() {
     helpAction->setShortcut(QKeySequence::HelpContents);
     connect(helpAction, &QAction::triggered, this, &MainWindow::openHelpDialog);
 
+    // THE FEEDBACK ROUTES (2026-12-01). The user asked for both entries here: one opens the bug report
+    // form, one the feature request form. They are a pair and sit together, above the update check.
+    helpMenu->addSeparator();
+    {
+      auto* reportAction = menuText(helpMenu, "menu.help.reportBug");
+      connect(reportAction, &QAction::triggered, this, [this]() { openIssueForm("bug_report.yml"); });
+      auto* featureAction = menuText(helpMenu, "menu.help.requestFeature");
+      connect(featureAction, &QAction::triggered, this, [this]() { openIssueForm("feature_request.yml"); });
+    }
+    helpMenu->addSeparator();
+
     // THE MANUAL UPDATE CHECK (docs/146). The same flow as the automatic launch check, but user-initiated:
     // it reports failures, says "up to date" when asked, and shows the feed's answer even for a version the
     // user once skipped.
@@ -6161,6 +6204,23 @@ void MainWindow::openAboutDialog() {
 void MainWindow::openHelpDialog() {
   HelpDialog dialog(theme_, this);
   dialog.exec();
+}
+
+// THE FEEDBACK ROUTES (2026-12-01). Both Help-menu entries land here. The build details go to the clipboard
+// FIRST, because GitHub's issue forms cannot be prefilled from a URL's body: the form's Diagnostics field
+// is where the user pastes them, and the form's own introduction says so.
+void MainWindow::openIssueForm(const char* templateName) {
+  const QString details = diagnosticBlock(audioSettings_);
+  QGuiApplication::clipboard()->setText(details);
+  const QString url = issueFormUrl(templateName);
+  if (QDesktopServices::openUrl(QUrl(url))) {
+    statusBar()->showMessage(uiText("status.reportCopied"), 8000);
+    return;
+  }
+  // THE BROWSER MAY BE UNREACHABLE (no default handler, or a locked-down profile). Keep the details and
+  // append the link, so the report can still be filed by hand instead of the click doing nothing.
+  QGuiApplication::clipboard()->setText(details + QStringLiteral("\n\n") + url);
+  statusBar()->showMessage(uiText("status.reportOpenFailed"), 8000);
 }
 
 void MainWindow::refreshSongPanel() {
@@ -15367,6 +15427,36 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     out.push_back(std::move(line));
   };
 
+  // ---- THE FEEDBACK ROUTES (2026-12-01) ---------------------------------------------------------
+  //
+  // The user asked for Report a Bug and Request a Feature under Help. `--ui-strings` proves the labels
+  // resolve in both catalogues, but it walks the CATALOG, not the menu: a menu entry dropped from the
+  // construction would pass it. This walks the real action tree, reads each action's text back, and
+  // pins the two URLs to the issue-form files. If the entry, the key, or a template name is wrong, the
+  // `gate_ui` test fails here instead of a user finding a 404.
+  {
+    const auto actionFor = [this](const char* key) -> QAction* {
+      const QString wanted = QString::fromLatin1(key);
+      for (QAction* action : findChildren<QAction*>()) {
+        if (action->property("locKey").toString() == wanted) return action;
+      }
+      return nullptr;
+    };
+    for (const char* key : {"menu.help.reportBug", "menu.help.requestFeature"}) {
+      const QAction* action = actionFor(key);
+      const bool ok = action != nullptr && action->text() == uiText(key);
+      say("help menu %s: %s", key, ok ? "OK" : "FAIL");
+    }
+    const QString bugUrl = issueFormUrl("bug_report.yml");
+    const QString featureUrl = issueFormUrl("feature_request.yml");
+    const bool urlsOk =
+        bugUrl == QStringLiteral(
+                      "https://github.com/matvtssf/8Cetra/issues/new?template=bug_report.yml") &&
+        featureUrl == QStringLiteral(
+                          "https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml");
+    say("feedback form URLs: %s", urlsOk ? "OK" : "FAIL");
+  }
+
   // ---- THE DRIVER PICKERS: ONE ORDER, ONE LABEL (the user, 2026-11-08) --------------------------
   //
   // The request: "please reorder the output driver dropdown lists to match their release orders ...
@@ -16302,6 +16392,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "menu.edit.selectAll", "menu.edit.selectNone", "status.selectAll.track", "status.selectAll.song",
       "status.selectAll.none", "status.selectNone.done", "status.selectNone.empty",
       "menu.options",        "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
+      // THE FEEDBACK ROUTES (2026-12-01): the two Help entries and the two status lines their handler
+      // shows. Listed so a missing ja entry is a FAIL line here rather than an English word under the
+      // status bar in one locale only.
+      "menu.help.reportBug", "menu.help.requestFeature", "status.reportCopied", "status.reportOpenFailed",
       "preferences.title",   "about.title",
       "transport.reverb",    "transport.snap.off", "transport.loop.on",  "transport.bpm",
       "transport.position",  "status.noundo",      "io.wav.export",      "pane.envelope",

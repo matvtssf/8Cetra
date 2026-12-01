@@ -1,0 +1,136 @@
+name: Bug report
+description: Something is wrong in 8Cetra - wrong notes, wrong samples, a crash, a hang, or a file that will not open
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. 8Cetra reads a lot of formats and one person cannot test them all, so a
+        concrete report is genuinely useful.
+
+        **If you used Help > Report a Bug**, the build details are already on your clipboard. Paste them
+        into the "Diagnostics" field below.
+
+        **Do not attach game files** - ROMs, PSF/MiniPSF sets, `.psflib` libraries, `.spc` snapshots, or
+        extracted sample folders. A file name or a short description of the song is enough to start, and
+        if a file is genuinely needed we can arrange a private channel.
+
+  - type: input
+    id: version
+    attributes:
+      label: 8Cetra version
+      description: "Help > About 8Cetra shows it, for example 0.8.17. A report without a version usually cannot be reproduced."
+      placeholder: "0.8.17"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running 8Cetra?
+      options:
+        - Release zip (Windows)
+        - Release app (macOS)
+        - Built from source
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: Which format driver were you using?
+      description: The format the file came from, not the audio device. The audio device has its own field below.
+      options:
+        - PlayStation PSF (FF7 / FF8 / FF9)
+        - PlayStation PSF (other game)
+        - SNES AKAO (FF4 / FF5 / FF6 / Chrono Trigger)
+        - SNES N-SPC (SD2 / SD3 / SMRPG / SMW / Lufia / ...)
+        - NES
+        - Nintendo 64
+        - GameCube / Wii
+        - PlayStation 2 / SPU2
+        - NDS / 2SF
+        - Impulse Tracker (IT)
+        - MIDI import or SoundFont
+        - Conversion or export
+        - Other or not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where in the app did it happen?
+      options:
+        - Sequencer (piano roll and arrangement)
+        - Score
+        - Song List
+        - Instruments
+        - Info
+        - Tracker
+        - MML
+        - Samples
+        - Mixer or effects
+        - Opening or importing a file
+        - Exporting or converting
+        - Somewhere else
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The shortest sequence that shows the problem. If it needs a specific song, name the song.
+      placeholder: |
+        1. Open ...
+        2. Go to the ... tab
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what happened instead?
+      description: For audio problems, comparison against the original game or rip is the most useful thing you can give.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reference
+    attributes:
+      label: Does the original game or rip behave the same way?
+      description: Comparing against the original is the fastest way to tell a decoder bug from a playback bug.
+      options:
+        - No - 8Cetra is wrong and the original is not
+        - Yes - the original does it too
+        - I cannot compare
+        - Not audio-related
+    validations:
+      required: true
+
+  - type: input
+    id: audio
+    attributes:
+      label: Audio driver and device (only if the problem is audio)
+      description: "Preferences > Audio shows these, for example WASAPI / Speakers, 44100 Hz."
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Paste the block that Help > Report a Bug copied to your clipboard. A crash dialog's text is useful here too.
+      render: text
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
+        - label: I am not attaching ROMs, PSF/MiniPSF sets, .psflib libraries, or other game data.
+          required: true

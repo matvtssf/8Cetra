@@ -2463,6 +2463,10 @@ update.error.noChecksum = This release does not publish a checksum for its packa
 update.upToDate = 8Cetra is up to date (version {current}).
 update.installFailed = The update could not be installed
 menu.help.updates = Check for Updates...
+menu.help.reportBug = Report a Bug...
+menu.help.requestFeature = Request a Feature...
+status.reportCopied = Build details copied to the clipboard. Paste them into the Diagnostics field of the form.
+status.reportOpenFailed = Could not open the browser. The build details and the report link are on the clipboard.
 
 # --- bilingual audit round (docs/21 Part III, 2026-10-25) -------------------------------
 # User-visible strings that the UI wrote as English literals. Added by the audit round

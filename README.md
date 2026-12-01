@@ -36,8 +36,15 @@ click through the Song List, Instruments, Info, Tracker, MML and Samples tabs, t
 export paths, and compare playback against the original game or rip. Wrong notes, wrong instruments, wrong
 pitch or volume, crashes, hangs, files that will not open, and anything that looks off are all useful.
 
-Please open an issue on GitHub with the driver (FF7 PSF, SNES, NES, N64, GameCube/Wii, NDS, IT, ...), the
-tab, what you did, and what you expected. A file name or a short description of the song is enough to start.
+**Report a bug:** use **Help ▸ Report a Bug** (it copies your build details to the clipboard and opens the
+[bug report form](https://github.com/matvtssf/8Cetra/issues/new?template=bug_report.yml)), or open the form
+directly. Include the version from Help ▸ About 8Cetra, the format driver (FF7 PSF, SNES, NES, N64,
+GameCube/Wii, NDS, IT, ...), the tab, what you did, and what you expected. A file name or a short description
+of the song is enough to start. **Do not attach ROMs, PSF/MiniPSF sets, `.psflib` libraries, or other game
+data** - if a file is essential we can arrange a private channel.
+
+**Request a feature:** **Help ▸ Request a Feature**, or the
+[feature request form](https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml).
 
 ## Support the project
 

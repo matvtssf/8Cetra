@@ -29,6 +29,18 @@ NDS/Nitro 2SF、そして Impulse Tracker モジュールです。**8 はオク�
 
 リリースノート: [docs/releases/0.8.13.md](docs/releases/0.8.13.md)、自動更新 (Windows): ヘルプ ▸ Check for Updates (docs/146)。macOS 版にはこのリリースでは自動インストーラーがないため、更新は手動ダウンロードになります。
 
+## バグ報告と機能リクエスト
+
+**ヘルプ ▸ バグを報告** を選ぶと、ビルド情報がクリップボードにコピーされ、GitHub の
+[不具合報告フォーム](https://github.com/matvtssf/8Cetra/issues/new?template=bug_report.yml)が開きます。
+バージョン (ヘルプ ▸ 8Cetra について)、形式ドライバ、タブ、行った操作、期待した結果を添えてください。
+曲名だけでも調査を始められます。**ROM、PSF/MiniPSF セット、`.psflib`、その他のゲームデータは
+添付しないでください。**
+
+機能の要望は **ヘルプ ▸ 機能をリクエスト** から
+[機能リクエストフォーム](https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml)
+を開けます。
+
 ## スクリーンショット
 
 | 背景 (曲未読込) | シーケンサ / ピアノロール | インストゥルメント / エンベロープ | 曲情報 (Wii -> FF7 変換) |

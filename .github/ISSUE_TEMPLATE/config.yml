@@ -1,0 +1,9 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: Documentation
+    url: https://github.com/matvtssf/8Cetra/blob/main/docs/README.md
+    about: Format notes, driver coverage, release notes and the rest of the documentation index.
+  - name: Download and changelog
+    url: https://github.com/matvtssf/8Cetra/releases
+    about: Check whether a newer release already fixes the problem before opening a report.

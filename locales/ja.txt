@@ -2229,6 +2229,10 @@ update.error.noChecksum = このリリースはパッケージのチェックサ
 update.upToDate = 8Cetra は最新です（バージョン {current}）。
 update.installFailed = アップデートをインストールできませんでした
 menu.help.updates = アップデートを確認...
+menu.help.reportBug = バグを報告...
+menu.help.requestFeature = 機能をリクエスト...
+status.reportCopied = ビルド情報をクリップボードにコピーしました。フォームの「Diagnostics」欄に貼り付けてください。
+status.reportOpenFailed = ブラウザーを開けませんでした。ビルド情報と報告用リンクをクリップボードにコピーしました。
 
 # --- バイリンガル監査ラウンド (docs/21 Part III, 2026-10-25) ---------------------------------
 # UI が英語リテラルのまま表示していた文言。Song Info ペイン、ドライバーモーダル、

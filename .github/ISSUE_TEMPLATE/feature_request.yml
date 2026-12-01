@@ -1,0 +1,89 @@
+name: Feature request
+description: Suggest a capability, a format, or a workflow that 8Cetra does not have yet
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feature requests are welcome, and the ones that help most describe the task you are trying to
+        finish rather than only the control you would like to see. 8Cetra is a one-person project, so a
+        request that names a concrete use is easier to act on than a broad one.
+
+        Please do not attach game files. A file name or a description is enough.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task or workflow that 8Cetra gets in the way of today.
+      placeholder: |
+        I am trying to ...
+        Right now I have to ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like 8Cetra to do?
+      description: A menu item, a tab, an import or export route, a keyboard shortcut - whatever the shape is.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of 8Cetra does this touch?
+      options:
+        - Sequencer (piano roll and arrangement)
+        - Score
+        - Song List
+        - Instruments
+        - Info
+        - Tracker
+        - MML
+        - Samples
+        - Mixer or effects
+        - Opening or importing a file
+        - Exporting or converting
+        - Playback or audio output
+        - Interface and usability
+        - Build, packaging or macOS
+        - Something else
+    validations:
+      required: true
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: Which format or driver does this concern, if any?
+      options:
+        - Not format-specific
+        - PlayStation PSF (FF7 / FF8 / FF9)
+        - PlayStation PSF (other game)
+        - SNES AKAO
+        - SNES N-SPC
+        - NES
+        - Nintendo 64
+        - GameCube / Wii
+        - PlayStation 2 / SPU2
+        - NDS / 2SF
+        - Impulse Tracker (IT)
+        - MIDI or SoundFont
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried instead?
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this is not already requested.
+          required: true
+        - label: I would be willing to test a build that implements this.
