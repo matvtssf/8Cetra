@@ -1506,6 +1506,18 @@ target_link_libraries(nes_ff3_diag PRIVATE akseq_core)
 target_compile_options(nes_ff3_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(nes_ff3_diag PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
 
+# FF3's ONSET GRACE NOTES (the 1-tick notes and the 2-tick runs a phrase slurs out of - "Elia, the
+# Maiden of Water" opens notes with them) must survive all three stages: the walk, the hub the app
+# plays, and the AKAO target. No-argument run is the gate; `--dump <song> <track> [from to]` and
+# `--census <song>` print the three stages for a fix round. The ROM is a fixture and is never
+# committed, so a missing file SKIPS (exit 3).
+add_executable(nes_ff3_grace nes_ff3_grace.cpp)
+target_link_libraries(nes_ff3_grace PRIVATE akseq_core)
+target_compile_options(nes_ff3_grace PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_ff3_grace PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_ff3_grace COMMAND nes_ff3_grace)
+set_tests_properties(nes_ff3_grace PROPERTIES SKIP_RETURN_CODE 3)
+
 # DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
 # unity per articulation - the measurement behind the noise rate and the kick pitch.
 add_executable(nes_noise_diag nes_noise_diag.cpp)

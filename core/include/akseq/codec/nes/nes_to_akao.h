@@ -255,7 +255,17 @@ struct NesTargetTally {
   int endlessLoopsFilled = 0;
   int percussionNotes = 0;
   int foldedStateEvents = 0;    // NES writes whose effect the articulation/bank absorbs
+  // TICKS THE CODEC COULD NOT WRITE. Structurally ZERO: every span is now either an exact sum of
+  // delta-table entries or is written through `0xA2` (`nextNoteLengthCues`), so a non-zero value is a codec
+  // defect rather than a format limit - tests/nes_ff3_grace gates it at zero over the three ROMs.
   int ticksNotRepresentable = 0;
+  // SPANS OF 1, 2 OR 5 TICKS - the three no sum of delta-table entries reaches - each written as
+  // `0xA2 NextNoteLength` followed by the note/tie/rest byte. The table's smallest entry is 3 and a NES
+  // one-frame note is TWO master ticks, so this is where FF3's grace notes live ("Elia, the Maiden of
+  // Water": a G one frame long slurring into the F after it) and FF2's one-frame arpeggio. Before the cue
+  // the codec dropped every one and counted the ticks; this says how many came back. Zero on a song with
+  // no one-frame note is the ordinary reading.
+  int nextNoteLengthCues = 0;
   std::vector<std::string> losses;
 
   [[nodiscard]] int totalLosses() const { return static_cast<int>(losses.size()); }

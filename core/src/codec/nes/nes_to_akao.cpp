@@ -79,26 +79,72 @@ constexpr std::uint8_t kOpTempo = 0xE8;
 constexpr std::uint8_t kTieBase = 0x84;
 constexpr std::uint8_t kRestBase = 0x8F;
 
+// `0xA2 NextNoteLength`: ONE operand, and it is the delta of the NEXT note-like byte - a note, a tie or
+// a rest - whatever length code that byte carries (akao_seq.cpp: `useOneTime` -> `delta = oneTimeDeltaTime`).
+constexpr std::uint8_t kOpNextNoteLength = 0xA2;
+
 // The FF7 drum rule's base: on a percussion track the note byte selects a record in octave 2
 // (`kDrumOctave * 12 + op / 11`). WHICH record is the per-song instrument map's decision (Phase 2),
 // so this codec names the first one and tallies that the choice is outstanding.
 constexpr int kDrumKey = 24;
 
-int deltaIndexFor(int ticks, int* usedTicks) {
-  // Greedy: the largest table entry that still fits. The table is a musical set (whole down to a
-  // 64th, with triplets), so a NES span usually lands exactly; a sum that cannot be reached is
-  // counted rather than silently stretched.
+// WHETHER A SPAN IS A SUM OF DELTA-TABLE ENTRIES. The table is {192,96,48,24,12,6,3,32,16,8,4}, and 3 and
+// 4 between them make every value from 6 upwards, so the spans NO sum reaches are exactly 1, 2 and 5.
+bool spanIsTableSum(std::int32_t ticks) noexcept {
+  return ticks == 3 || ticks == 4 || ticks >= 6;
+}
+
+// THE TABLE ENTRIES THAT SUM TO `ticks`, in the order they are written - EMPTY when no sum exists.
+//
+// NOT "the largest entry that still fits". That greedy is wrong exactly where it matters: 18 takes 16
+// and is left holding 2, which is no entry at all, so the span came out two ticks short and the remainder
+// went to `ticksNotRepresentable` - although 18 is 12 + 6. Measured over the three ROMs before this
+// function existed: 2,522 ticks in 28 songs, the very first notes of FF1's Prelude among them (18 written,
+// 16 played, in both of its tracks). Each piece is now chosen so that what it LEAVES is itself writable,
+// and the same rule finishes the rest: 18 = 12 + 6, 14 = 8 + 6, 10 = 6 + 4, 22 = 16 + 6.
+std::vector<int> deltaIndicesFor(std::int32_t ticks) {
+  std::vector<int> indices;
   const auto table = deltaTimeTable();
-  int best = -1;
-  int bestTicks = 0;
-  for (std::size_t i = 0; i < table.size(); ++i) {
-    if (static_cast<int>(table[i]) <= ticks && static_cast<int>(table[i]) > bestTicks) {
-      bestTicks = static_cast<int>(table[i]);
-      best = static_cast<int>(i);
+  std::int32_t remaining = ticks;
+  while (remaining > 0) {
+    int chosen = -1;
+    std::int32_t chosenTicks = 0;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      const std::int32_t entry = static_cast<std::int32_t>(table[i]);
+      if (entry > remaining || entry <= chosenTicks) continue;
+      const std::int32_t left = remaining - entry;
+      if (left != 0 && !spanIsTableSum(left)) continue;
+      chosen = static_cast<int>(i);
+      chosenTicks = entry;
     }
+    if (chosen < 0) {
+      // 1, 2 or 5: the caller writes the span through `0xA2` instead.
+      return {};
+    }
+    indices.push_back(chosen);
+    remaining -= chosenTicks;
   }
-  *usedTicks = best >= 0 ? bestTicks : 0;
-  return best;
+  return indices;
+}
+
+// THE LENGTH CODE A CUED BYTE CARRIES. The cue's operand is the delta the driver plays, so the byte's own
+// code is never read; it is still kept as close to the truth as the table allows - the longest entry that
+// does not exceed the span, or the shortest one when the span is below them all - so that a reader which
+// ignores `0xA2` is one tick out rather than a whole note out.
+int nearestDeltaIndexFor(std::int32_t ticks) {
+  const auto table = deltaTimeTable();
+  int below = -1;
+  std::int32_t belowTicks = 0;
+  std::size_t smallest = 0;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    const std::int32_t entry = static_cast<std::int32_t>(table[i]);
+    if (entry <= ticks && entry > belowTicks) {
+      below = static_cast<int>(i);
+      belowTicks = entry;
+    }
+    if (entry < static_cast<std::int32_t>(table[smallest])) smallest = i;
+  }
+  return below >= 0 ? below : static_cast<int>(smallest);
 }
 
 Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
@@ -117,22 +163,71 @@ Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
   return event;
 }
 
+// =============================================================================================
+// THE ONE-FRAME NOTE, WRITTEN AS THE NOTE IT IS
+// =============================================================================================
+//
+// A NES tick is two master ticks, so a note the ROM wrote with length code $F - ONE frame, a sixteenth of
+// a beat - is a two-tick note, and the delta table has no entry below three. `emitSpan` used to give up on
+// such a span and count it, which SILENCED a gesture these engines lean on: FF3's grace notes - "Elia, the
+// Maiden of Water" writes `rest 3 | rest 2 | G 1 | F 12`, a G one frame long slurring into the F after it,
+// in both squares - and FF2's one-frame arpeggio in "Sound Effect 5" (52 of them back to back). The user's
+// report was exactly that: "a little trill slur at the beginning of some notes, however our interpretation
+// of it seems to have it missing". Measured before the cue: 129 notes in 11 songs (FF2 60, FF3 69), every
+// one absent from the target the app plays and from the exported bytes.
+//
+// THE FORMAT WRITES THE SPAN, and writes it exactly. `0xA2 NextNoteLength` followed by the note byte sets
+// that byte's delta to the operand: the decoder resolves it (`useOneTime`), the encoder's own filler has
+// used the same pair for a 1-, 2- or 5-tick gap since the decay round (akao_encode.cpp's `pushFiller`),
+// and the real FF7 corpus carries 15,307 of them. So nothing is approximated, borrowed from a neighbour or
+// moved to a coarser grid here (docs/126 §2.4 doubles the SFX grid because that path was written before
+// this cue): the grace note lands on its own tick with its own two ticks, and every note after it is where
+// the ROM put it.
+//
+// THE NOTE'S ATTACK IS STILL THE NOTE'S. The hub writes a note's level on the note's own tick (nes_hub.cpp),
+// the cue is pushed on that tick immediately before the byte, and the codec's cursor is still there - so
+// the expression set, the cue and the note are one same-tick cluster, in that order.
+
+// The cue for a byte of `ticks` on `tick`.
+Event nextNoteLengthCue(std::int32_t tick, std::int32_t ticks) {
+  return controlEvent(kOpNextNoteLength, "NextNoteLength", tick, ticks, 1,
+                      static_cast<std::uint8_t>(ticks));
+}
+
+// THE BYTE THAT CARRIES A SPAN NO SUM REACHES (1, 2 or 5 ticks): the cue, then the family's byte with the
+// nearest length code. Returns how many events were added, always two.
+int emitCuedSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int family, Category category,
+                 const char* mnemonic, NesTargetTally& tally) {
+  Event event;
+  event.tick = tick;
+  event.operandBytes = 0;
+  event.opcode = static_cast<std::uint8_t>(family + nearestDeltaIndexFor(ticks));
+  event.category = category;
+  event.mnemonic = mnemonic;
+  event.deltaTime = ticks;
+  event.duration = ticks;
+  out.push_back(nextNoteLengthCue(tick, ticks));
+  out.push_back(event);
+  ++tally.nextNoteLengthCues;
+  return 2;
+}
+
 // Emit a span of `ticks` as TIES ONLY, with no note and no rest: the bytes that EXTEND a note which is
 // already sounding. This is what an FF1 square channel's rest becomes (`nes_hub.cpp`'s rest branch):
 // docs/36 §2.4, a rest cannot silence a square - `Music_ApplyLength_Rest` does not reset the envelope
 // position, so the hardware keeps the tone and its volume macro running through it. AKAO's tie byte is
 // the same instruction: same voice, no re-attack, clock advanced. Returns the number of tie bytes.
 int emitTieSpan(std::vector<Event>& out, std::int32_t tick, int ticks, NesTargetTally& tally) {
-  int remaining = ticks;
-  int ties = 0;
+  if (ticks <= 0) return 0;
+  const std::vector<int> indices = deltaIndicesFor(ticks);
+  if (indices.empty()) {
+    emitCuedSpan(out, tick, ticks, kTieBase, Category::Tie, "Tie", tally);
+    ++tally.ties;
+    return 1;
+  }
   std::int32_t at = tick;
-  while (remaining > 0) {
-    int used = 0;
-    const int index = deltaIndexFor(remaining, &used);
-    if (index < 0) {
-      tally.ticksNotRepresentable += remaining;
-      break;
-    }
+  for (const int index : indices) {
+    const std::int32_t used = static_cast<std::int32_t>(deltaTimeTable()[static_cast<std::size_t>(index)]);
     Event event;
     event.tick = at;
     event.operandBytes = 0;
@@ -142,29 +237,46 @@ int emitTieSpan(std::vector<Event>& out, std::int32_t tick, int ticks, NesTarget
     event.deltaTime = used;
     event.duration = used;
     out.push_back(event);
-    ++ties;
     ++tally.ties;
     at += used;
-    remaining -= used;
   }
-  return ties;
+  return static_cast<int>(indices.size());
 }
 
 // Emit a span of `ticks` as one note (or rest) plus as many ties as the delta table needs. Returns
-// the number of tie bytes emitted and adds whatever could not be expressed to `tally`.
+// the number of tie bytes emitted. Every span is written in full: a sum of table entries, or - for the
+// three the table cannot sum - a `0xA2` cue (see `emitCuedSpan`).
 int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchClass, int key,
              bool isRest, std::uint32_t sourceBinding, NesTargetTally& tally) {
-  int remaining = ticks;
-  int ties = 0;
-  bool first = true;
-  std::int32_t at = tick;
-  while (remaining > 0) {
-    int used = 0;
-    const int index = deltaIndexFor(remaining, &used);
-    if (index < 0) {
-      tally.ticksNotRepresentable += remaining;
-      break;
+  if (ticks <= 0) return 0;
+  const std::vector<int> indices = deltaIndicesFor(ticks);
+  if (indices.empty()) {
+    if (isRest) {
+      emitCuedSpan(out, tick, ticks, kRestBase, Category::Rest, "Rest", tally);
+      ++tally.rests;
+    } else {
+      // The cue goes first, on the note's own tick; the byte that follows is the note.
+      Event event;
+      event.tick = tick;
+      event.operandBytes = 0;
+      event.opcode = static_cast<std::uint8_t>(pitchClass * 11 + nearestDeltaIndexFor(ticks));
+      event.category = Category::Note;
+      event.mnemonic = "Note";
+      event.key = key;
+      event.duration = ticks;
+      event.target = sourceBinding;  // the landed model event, for the note tools' binding
+      event.deltaTime = ticks;
+      out.push_back(nextNoteLengthCue(tick, ticks));
+      out.push_back(event);
+      ++tally.notes;
+      ++tally.nextNoteLengthCues;
     }
+    return 0;
+  }
+  std::int32_t at = tick;
+  bool first = true;
+  for (const int index : indices) {
+    const std::int32_t used = static_cast<std::int32_t>(deltaTimeTable()[static_cast<std::size_t>(index)]);
     Event event;
     event.tick = at;
     event.operandBytes = 0;
@@ -188,7 +300,6 @@ int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchCla
       event.category = Category::Tie;
       event.mnemonic = "Tie";
       event.duration = used;
-      ++ties;
       ++tally.ties;
     }
     event.deltaTime = used;
@@ -196,10 +307,9 @@ int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchCla
     // the note sounding for all of it.
     out.push_back(event);
     at += used;
-    remaining -= used;
     first = false;
   }
-  return ties;
+  return static_cast<int>(indices.size()) - 1;
 }
 
 // THE 2A03's SIXTEEN NOISE PERIODS, in CPU cycles per LFSR step, and the SPU clock nearest each.
