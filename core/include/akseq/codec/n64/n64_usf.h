@@ -51,11 +51,27 @@
 // USF's sparse ROM (measured: 0 of its 3,984 bytes carried), so it is refused by name (Code::NoSequence)
 // with the reason in the report; it is never filled with zeros and called a song.
 //
+// PACKED SEQUENCES AND THE RUNTIME BANK (2026-11-30). A USF set whose game tags match no known family can
+// still carry its whole soundtrack. Super Smash Bros. 64 stores 47 bare compact-MIDI blobs head-to-tail in
+// its sparse ROM (68-byte header: 16 track offsets, division at 0x40) and nothing in the file names their
+// ids; the miniUSF selector's immediate is the only ordering the container offers, so id N is the N-th blob
+// of the longest contiguous run. The run is found by structure alone (a header whose track-0 offset is the
+// 68-byte header size, whose other offsets ascend, whose division is plausible, and whose last track reaches
+// a 0xFF 0x2F terminator). The measured corpus: 47 blobs from ROM 0xB2792C to 0xB4E250, and the non-looping
+// songs' decoded lengths match their `length` tags (Intro 78.5 s vs 1:17.123; Continue 7.12 s vs 0:07), which
+// is the id-order proof. The sample tables are not in the sparse ROM (the game read them at boot, before the
+// rip recorded), but the driver's loaded libultra ALBank is in the save state: `buildLoadedAlBank` rebuilds
+// the SDK bank file (one 'B1' header, plain file offsets, the percussion instrument at +8 and inst[] at +12)
+// plus the VADPCM sample blob its wave tables index. Attaching it as `ConkerControl` + `SampleBank` and
+// marking the image with the plain-offset-direct hint makes the existing bank reader sound the sequences.
+//
 // DELIBERATELY OUT OF SCOPE. Recognising USF sets whose save state does not carry the code segment (the
 // resulting ABI cannot be validated structurally), PSF versions other than 0x21, `_libN` numbered
-// libraries, and rebuilding the soundfont/sample blobs from the save state's audio cache (measured
-// present for the base song; resolving cache-buffer addresses is a later increment, docs/169's oracle is
-// the reference for it). None is guessed: each is a named refusal or a reported gap.
+// libraries, and rebuilding a *Zelda64/SM64* soundfont/sample bank from the save state's audio cache
+// (measured present for the base song; resolving cache-buffer addresses is a later increment, docs/169's
+// oracle is the reference for it). The compact-MIDI runtime ALBank above is the exception: its records are
+// self-describing in RDRAM and its sample bytes are carried. None of the remaining gaps is guessed: each is
+// a named refusal or a reported gap.
 //
 // Everything here is a pure function of the files it reads: read-only I/O, no UI, no globals, writes
 // nothing (docs/83 §2, docs/167 §167.8.3). The user's bytes stay the native anchor.

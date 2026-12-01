@@ -1150,6 +1150,73 @@ void testRealFixtures(const std::filesystem::path& root) {
   }
 }
 
+// ---- Super Smash Bros. 64: the packed-run fallback (2026-11-30) --------------------------------
+// The USF set carries its whole soundtrack as bare compact-MIDI blobs in the sparse ROM, and the game's
+// id->address table is not in the file. The loader therefore uses the pinned selector id as the run
+// position. The independent check that this is the right song is the miniUSF's own length tag: Peach's
+// Castle is 2:44.882, so a run position one off would land on a song of a different length.
+void testSmashFixture(const std::filesystem::path& root) {
+  std::printf("-- smashbrosn64 (packed sequence run) --\n");
+  std::error_code ec;
+  const std::filesystem::path dir = root / "smashbrosn64";
+  if (!std::filesystem::is_directory(dir, ec)) {
+    std::printf("SKIP smash fixtures: no smashbrosn64 folder under %s\n", root.string().c_str());
+    return;
+  }
+  UsfLoadOptions options;
+  std::string detail;
+  const auto catalogue = akseq::codec::n64::scanUsfFolder(dir, options, &detail);
+  check(catalogue.ok(), "smash fixtures: folder scan succeeds");
+  if (!catalogue.ok()) return;
+  check(catalogue.value.songs.size() == 47, "smash fixtures: 47 miniUSFs parsed");
+  int extractable = 0;
+  for (const UsfSongInfo& song : catalogue.value.songs) {
+    if (song.sequenceExtractable) ++extractable;
+  }
+  check(extractable == 47, "smash fixtures: all 47 packed sequences extract (measured " +
+                               std::to_string(extractable) + ")");
+  const UsfSongInfo* peach = nullptr;
+  const UsfSongInfo* intro = nullptr;
+  for (const UsfSongInfo& song : catalogue.value.songs) {
+    if (song.title == "Peach's Castle") peach = &song;
+    if (song.title == "Intro") intro = &song;
+  }
+  check(peach != nullptr, "smash fixtures: Peach's Castle row present");
+  check(intro != nullptr && intro->sequenceId == 33, "smash fixtures: Intro row names sequence id 33");
+  if (peach == nullptr) return;
+  check(peach->sequenceId == 6, "smash fixtures: Peach's Castle selector id is 6");
+  const auto image = akseq::codec::n64::buildUsfSet(peach->path, options, &detail);
+  check(image.ok(), "smash fixtures: Peach's Castle buildUsfSet succeeds");
+  if (!image.ok()) return;
+  const auto imported = akseq::codec::n64::importN64Set(image.value);
+  check(imported.ok(), "smash fixtures: Peach's Castle imports");
+  if (!imported.ok()) return;
+  check(imported.value.stats.notes > 100, "smash fixtures: Peach's Castle has notes (" +
+                                              std::to_string(imported.value.stats.notes) + ")");
+  check(imported.value.hasBank && !imported.value.bank.articulations.empty(),
+        "smash fixtures: the rebuilt runtime ALBank attaches (" +
+            std::to_string(imported.value.bank.articulations.size()) + " articulation(s), " +
+            std::to_string(imported.value.bank.samples.size()) + " sample(s))");
+  // THE ID ORDER, CHECKED AGAINST THE RIP'S OWN LENGTH TAG. Intro is 1:17.123 and does not loop in the
+  // rip, so a run position off by one lands on a song whose decoded length is nowhere near it. Peach's
+  // Castle is not used here: its 2:44.882 tag counts loop passes and the sequence's one pass is ~84 s.
+  if (intro != nullptr) {
+    std::string introDetail;
+    const auto introImage = akseq::codec::n64::buildUsfSet(intro->path, options, &introDetail);
+    check(introImage.ok(), "smash fixtures: Intro buildUsfSet succeeds");
+    if (introImage.ok()) {
+      const auto introImport = akseq::codec::n64::importN64Set(introImage.value);
+      check(introImport.ok(), "smash fixtures: Intro imports");
+      if (introImport.ok()) {
+        const double seconds = introImport.value.stats.sequenceSeconds;
+        check(seconds > 76.0 && seconds < 80.5,
+              "smash fixtures: Intro's decoded length matches the 1:17.123 tag (" +
+                  std::to_string(static_cast<int>(seconds)) + " s)");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1170,6 +1237,7 @@ int main() {
     return 1;
   }
   testRealFixtures(root);
+  testSmashFixture(root);
 
   if (gFailures == 0) {
     std::printf("n64_usf: PASS (all checks)\n");

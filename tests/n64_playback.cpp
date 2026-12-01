@@ -63,6 +63,7 @@
 #include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/n64_usf.h"
 #include "akseq/hub/hub_score.h"
 #include "akseq/hub/planner.h"
 #include "akseq/hub/project_hub.h"
@@ -576,8 +577,39 @@ struct RenderStats {
 constexpr double kPeakFloorDbfs = -40.0;
 constexpr double kRmsFloorDbfs = -60.0;
 
+// A 16-bit stereo WAV of the rendered PCM, for an A/B against the USF oracle. Test-only diagnostic: written
+// only when the caller names a path (the Smash section takes it from AKSEQ_SMASH_WAV), never as a side effect.
+void writeRenderWav(const std::string& path, const std::vector<std::int16_t>& pcm, int sampleRate) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return;
+  const auto le16 = [&out](std::uint16_t value) {
+    out.put(static_cast<char>(value & 0xFFu));
+    out.put(static_cast<char>((value >> 8) & 0xFFu));
+  };
+  const auto le32 = [&out](std::uint32_t value) {
+    out.put(static_cast<char>(value & 0xFFu));
+    out.put(static_cast<char>((value >> 8) & 0xFFu));
+    out.put(static_cast<char>((value >> 16) & 0xFFu));
+    out.put(static_cast<char>((value >> 24) & 0xFFu));
+  };
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(pcm.size() * 2u);
+  out.write("RIFF", 4);
+  le32(36u + dataBytes);
+  out.write("WAVEfmt ", 8);
+  le32(16u);
+  le16(1u);
+  le16(2u);
+  le32(static_cast<std::uint32_t>(sampleRate));
+  le32(static_cast<std::uint32_t>(sampleRate) * 4u);
+  le16(4u);
+  le16(16u);
+  out.write("data", 4);
+  le32(dataBytes);
+  for (const std::int16_t sample : pcm) le16(static_cast<std::uint16_t>(sample));
+}
+
 RenderStats renderModel(const Sequence& sequence, const play::PlayerOptions& options, double seconds,
-                        const std::string& label) {
+                        const std::string& label, const std::string& wavPath = {}) {
   RenderStats stats;
   const auto frames =
       static_cast<std::size_t>(seconds * static_cast<double>(options.sampleRate) + 0.5);
@@ -607,6 +639,7 @@ RenderStats renderModel(const Sequence& sequence, const play::PlayerOptions& opt
   }
   stats.checksum = fnv;
   stats.notesTriggered = player.notesTriggered();
+  if (!wavPath.empty()) writeRenderWav(wavPath, pcm, options.sampleRate);
   if (stats.peak > 0) {
     stats.peakDbfs = 20.0 * std::log10(static_cast<double>(stats.peak) / 32768.0);
   }
@@ -1772,6 +1805,71 @@ int runOotBytesRouteSection(const std::string& root) {
   return 0;
 }
 
+// ---- [6] the packed-sequence USF folder: the rebuilt bank renders ---------------------------------
+
+int runSmashUsfSection(const std::string& root) {
+  std::printf("== [6] fixture-gated: a packed-sequence USF renders with its rebuilt bank ==\n");
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::path(root) / "smashbrosn64";
+  if (!std::filesystem::is_directory(dir, ec)) {
+    std::printf("SKIP [6]: no smashbrosn64 under AKSEQ_N64_DIR\n");
+    return 0;
+  }
+  n64::UsfLoadOptions options;
+  std::string detail;
+  const akseq::base::Result<n64::UsfCatalogue> catalogue = n64::scanUsfFolder(dir, options, &detail);
+  check(catalogue.ok(), "smash: the USF folder scans");
+  if (!catalogue.ok()) return 1;
+  const n64::UsfSongInfo* intro = nullptr;
+  for (const n64::UsfSongInfo& song : catalogue.value.songs) {
+    if (song.title == "Intro") intro = &song;
+  }
+  check(intro != nullptr, "smash: the Intro row is present");
+  if (intro == nullptr) return 1;
+  std::string buildDetail;
+  const akseq::base::Result<n64::N64SetImage> image =
+      n64::buildUsfSet(intro->path, options, &buildDetail);
+  check(image.ok(), "smash: Intro's set image builds");
+  if (!image.ok()) return 1;
+  const akseq::base::Result<n64::N64Import> imported = n64::importN64Set(image.value);
+  check(imported.ok(), "smash: Intro imports");
+  if (!imported.ok()) return 1;
+  const n64::N64Import& result = imported.value;
+  const int notes = countNotes(result.sequence);
+  std::printf("  smash import: %zu track(s), %d note(s), hasBank=%d, articulations=%d, samples=%d, "
+              "encodedBytes=%d, snr=%.2f dB\n",
+              result.sequence.tracks.size(), notes, result.hasBank ? 1 : 0,
+              result.stats.bankArticulations, result.stats.bankSamples,
+              result.stats.bankEncodedSampleBytes, result.stats.bankWorstSnrDb);
+  check(result.hasBank, "smash: the rebuilt runtime ALBank is attached (hasBank == true)");
+  check(!result.bank.empty(), "smash: the rebuilt bank is non-empty");
+  check(notes > 100, "smash: the canonical model carries notes");
+  {
+    int silentSamples = 0;
+    for (const n64::N64NativeSample& sample : result.nativeBank.samples) {
+      int peak = 0;
+      for (const std::int16_t value : sample.pcm) {
+        peak = std::max(peak, std::abs(static_cast<int>(value)));
+      }
+      if (peak < 64) ++silentSamples;
+    }
+    std::printf("  smash model: %zu track(s), %d note(s); native samples %zu (%d silent)\n",
+                result.sequence.tracks.size(), notes, result.nativeBank.samples.size(), silentSamples);
+    check(silentSamples == 0, "smash: every articulation carries decoded PCM (no silent sample)");
+  }
+  play::PlayerOptions playerOptions;
+  playerOptions.sampleRate = 32006;  // the oracle renders Smash at 32006 Hz; A/B at the same rate
+  playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+  std::string wavPath = environmentText("AKSEQ_SMASH_WAV");
+  const RenderStats rendered = renderModel(result.sequence, playerOptions, 3.0, "smash Intro", wavPath);
+  check(rendered.peakDbfs > kPeakFloorDbfs,
+        "smash: Intro renders AUDIBLE (peak above -40 dBFS, got " + std::to_string(rendered.peakDbfs) + ")");
+  check(rendered.rmsDbfs > kRmsFloorDbfs,
+        "smash: Intro renders a real RMS level (above -60 dBFS, got " + std::to_string(rendered.rmsDbfs) +
+            ")");
+  return gFailures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -1835,6 +1933,13 @@ int main() {
     std::printf("n64_playback: note - the optional OoT bytes-route section was skipped\n");
   }
 
+  const int smashResult = runSmashUsfSection(root);
+  if (smashResult == 1) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (Smash USF section)\n", gChecks,
+                gFailures);
+    return 1;
+  }
+
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
     return 1;
@@ -1844,6 +1949,7 @@ int main() {
               gChecks);
   return 0;
 }
+
 
 
 

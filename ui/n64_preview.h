@@ -688,6 +688,11 @@ struct N64RomLocation {
   };
   addKind(N64BlobKind::AudioTables);
   addKind(N64BlobKind::EngineTable);
+  // THE REBUILT BANK TRAVELS WITH THE FIRST SONG'S SET. A packed-sequence USF carries no bank file, but the
+  // loader rebuilds one from the save state's loaded ALBank (n64_usf's LoadedAlBank); without these two blobs
+  // the merged folder set would list every song and play them with no instruments.
+  addKind(N64BlobKind::ConkerControl);
+  addKind(N64BlobKind::SampleBank);
   for (std::size_t i = 0; i < sequences.size(); ++i) {
     inputs.push_back(N64SetInput{N64BlobKind::Sequence, sequenceNames[i], sequences[i]});
   }
@@ -701,6 +706,7 @@ struct N64RomLocation {
   if (!merged.ok()) {
     return n64Failure(merged.error.code, "USF set merge: " + merged.error.detail);
   }
+  merged.value.compactBankPointers = tables.compactBankPointers;
   N64LoadedSet loaded;
   loaded.set = std::move(merged.value);
   loaded.sourceKind = "usf";

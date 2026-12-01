@@ -399,6 +399,20 @@ Result<N64SetImage> buildSetImage(std::span<const N64SetInput> inputs, MmlAbiId 
   image.bytes.assign(static_cast<std::size_t>(total), 0u);
   image.abiHint = abiHint;
   image.flags = 0;
+  // A REBUILT-FROM-USF BANK has a shape of its own: the ConkerControl graph plus its VADPCM store and no
+  // external B1 blob. That is the plain-offset SDK layout the rebuild emits, so the pointer vocabulary is
+  // derived from the blobs themselves and survives the bytes (the wire flags field is reserved).
+  {
+    bool control = false;
+    bool samples = false;
+    bool external = false;
+    for (const N64SetInput& input : inputs) {
+      control = control || input.kind == N64BlobKind::ConkerControl;
+      samples = samples || input.kind == N64BlobKind::SampleBank;
+      external = external || input.kind == N64BlobKind::Soundfont;
+    }
+    if (abiHint == MmlAbiId::Conker && control && samples && !external) image.compactBankPointers = 2;
+  }
   image.sourceName = std::move(sourceName);
   image.locatorNote = std::move(locatorNote);
 
@@ -556,6 +570,10 @@ Result<N64SetImage> parseSetImage(std::span<const std::uint8_t> bytes) {
   image.abiHint = *abiHint;
   image.flags = 0;
   image.blobs = std::move(blobs);
+  if (image.abiHint == MmlAbiId::Conker && image.blobCount(N64BlobKind::ConkerControl) > 0 &&
+      image.blobCount(N64BlobKind::SampleBank) > 0 && image.blobCount(N64BlobKind::Soundfont) == 0) {
+    image.compactBankPointers = 2;  // the rebuilt-from-USF shape (see buildSetImage)
+  }
   image.locatorNote = "parsed set image: " + std::to_string(blobCount) + " blob(s), " +
                       std::to_string(bytes.size()) + " bytes";
   return okResult(std::move(image));

@@ -171,6 +171,13 @@ struct N64SetImage {
   std::string locatorNote;  // how the spans were found/validated (report only, not serialised)
   std::vector<N64SetBlob> blobs;
 
+  // IN-MEMORY HINT, NOT PART OF THE WIRE FORMAT: how the compact-MIDI bank's pointers are written. The value
+  // is the `ConkerBankPointers` enumerator (0 = RareEncoded, 1 = PlainOffsets, 2 = PlainOffsetsDirect,
+  // 3 = PlainOffsetsAtBase, 4 = BanjoTooieFlat). A USF image whose bank was rebuilt from the save state's
+  // loaded ALBank sets 2 (plain offsets, frames at +0); every other source leaves 0 so the importer's family
+  // choice is unchanged. A parsed wire image carries no such field and takes the family default.
+  std::uint8_t compactBankPointers = 0;
+
   // The `index`-th blob of `kind` in this image, or an EMPTY span when `index` is out of range for that kind
   // (bounds-checked: no pointer arithmetic on a bad index; docs/167 §167.2.8).
   [[nodiscard]] std::span<const std::uint8_t> blob(N64BlobKind kind, int index = 0) const;

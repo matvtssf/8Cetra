@@ -562,6 +562,57 @@ int main() {
     }
   }
 
+  // ---- 3g. SUPER SMASH BROS. 64: THE PACKED-RUN USF FOLDER ---------------------------------------
+  // The rip carries its soundtrack as bare compact-MIDI blobs in the sparse ROM and no id table, so the
+  // loader pins each miniUSF's selector id to the packed run position. The folder must open as 47 rows and
+  // one row must import real notes; the bank is honestly absent, so no sample rows are claimed.
+  {
+    std::error_code ec;
+    const std::filesystem::path smashDir = root / "smashbrosn64";
+    if (!std::filesystem::is_directory(smashDir, ec)) {
+      std::printf("SKIP n64_dispatch: Smash section (no smashbrosn64 under AKSEQ_N64_DIR)\n");
+    } else {
+      auto loaded = akseq::ui::loadN64SetFromPath(smashDir);
+      check(loaded.ok() && loaded.value.songs.size() == 47,
+            "the Smash USF folder opens through the shipping route (" +
+                std::to_string(loaded.ok() ? loaded.value.songs.size() : 0u) + " songs)" +
+                (loaded.ok() ? "" : " (" + loaded.error.detail + ")"));
+      if (loaded.ok()) {
+        int member = -1;
+        for (std::size_t i = 0; i < loaded.value.songs.size(); ++i) {
+          // The rip's rows carry the USF track number before the title ("06 Peach's Castle").
+          if (loaded.value.songs[i].title.find("Peach's Castle") != std::string::npos) {
+            member = static_cast<int>(i);
+          }
+        }
+        check(member >= 0, "the Smash folder lists Peach's Castle");
+        if (member >= 0) {
+          auto imported = akseq::ui::importN64SetSong(loaded.value.set, member, smashDir.string());
+          check(imported.ok(), "Peach's Castle imports through the registered n64 driver" +
+                                   (imported.ok() ? "" : " (" + imported.error.detail + ")"));
+          if (imported.ok()) {
+            long long peak = 0;
+            if (imported.value.n64NativeBank) {
+              for (const auto& nativeSample : imported.value.n64NativeBank->samples) {
+                for (const std::int16_t value : nativeSample.pcm) {
+                  peak = std::max<long long>(peak, value < 0 ? -static_cast<long long>(value) : value);
+                }
+              }
+            }
+            check(peak > 1000, "the rebuilt bank carries decoded PCM (peak " + std::to_string(peak) + ")");
+            long long notes = 0;
+            for (const auto& track : imported.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+              }
+            }
+            check(notes > 0, "Peach's Castle carries notes (" + std::to_string(notes) + ")");
+          }
+        }
+      }
+    }
+  }
+
   // ---- 4b. ALL RAREWARE .miniusf SETS OPEN & IMPORT THROUGH THE SHIPPING ROUTE -------------------
   {
     std::error_code ec;

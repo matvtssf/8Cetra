@@ -2808,6 +2808,11 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                                          : banjoTooie   ? "banjo-tooie"
                                          : banjoKazooie ? "banjo-kazooie"
                                                         : "goldeneye";
+    } else if (set.compactBankPointers != 0) {
+      // A generic compact-MIDI set (no family tag) whose bank was rebuilt from a USF save state: the hint
+      // names the pointer vocabulary the rebuilt blob uses. Absent the hint the Conker default (RareEncoded)
+      // is kept, so standalone B1 sets are unchanged.
+      conkerOptions.bankPointers = static_cast<ConkerBankPointers>(set.compactBankPointers);
     }
     auto conker = importConkerSequenceSet(set, conkerOptions);
     if (!conker.ok()) {

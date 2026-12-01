@@ -26,10 +26,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1673,6 +1675,348 @@ bool findSparseGoldenEyeMusicTable(std::span<const std::uint8_t> rom, GoldenEyeM
 
 // ---- library context ---------------------------------------------------------------------------
 
+// A compact-MIDI sequence stored in the sparse ROM as a bare 68-byte-header blob (16 track offsets,
+// division at 0x40), packed head-to-tail with its neighbours. This is the shape a libultra game's music
+// data takes when the sequence table itself lived in the code segment the USF does not carry: the songs
+// are all present, but nothing in the file says which id is which. Games that pack the blobs in table
+// order (measured on the Super Smash Bros. set: 47 consecutive headers, 0xB2792C..0xB4E250, and the
+// fanfare ids 11-25 are the short 0.5-1.6 KB blobs) then let the pinned selector id be the run index.
+struct PackedCompactSequence {
+  std::uint32_t offset = 0;  // offset of the 68-byte header in the sparse ROM image
+  std::uint32_t size = 0;    // header + tracks + end-of-track, i.e. the next header's offset minus this one
+};
+
+// Locate the longest run of contiguous packed compact-MIDI sequences. Structural only: no byte is read
+// outside the sparse-ROM image, and a run needs at least four members so one chance header cannot become
+// a "bank". Returns the run in ROM order (which is the table order for the games this supports).
+std::vector<PackedCompactSequence> locatePackedCompactSequences(std::span<const std::uint8_t> rom) {
+  struct Candidate {
+    std::uint32_t offset = 0;
+    std::uint32_t lastTrack = 0x44u;
+    std::uint32_t end = 0;
+  };
+  std::vector<Candidate> candidates;
+  for (std::size_t at = 0; at + 0x48u <= rom.size(); at += 4u) {
+    if (readBe32(rom, at) != 0x44u) continue;  // every track-0 offset is the 68-byte header size
+    const std::uint32_t division = readBe32(rom, at + 0x40u);
+    if (division == 0u || division > 0x10000u) continue;
+    std::uint32_t prev = 0x44u;
+    std::uint32_t last = 0x44u;
+    bool ok = true;
+    for (int t = 1; t < 16; ++t) {
+      const std::uint32_t trackOff = readBe32(rom, at + 4u * static_cast<std::size_t>(t));
+      if (trackOff == 0u) continue;
+      if (trackOff <= prev || trackOff > 0x100000u) {
+        ok = false;
+        break;
+      }
+      prev = trackOff;
+      last = trackOff;
+    }
+    if (!ok) continue;
+    // One-track sequences exist (the Hammer jingle is one), so zero extra tracks is legal; what makes a
+    // header real is that a track terminator is reachable from its last track start.
+    const std::uint32_t end = scanCompactSeqEnd(rom, static_cast<std::uint32_t>(at), last);
+    if (end <= 0x44u) continue;
+    candidates.push_back(Candidate{static_cast<std::uint32_t>(at), last, end});
+  }
+
+  std::size_t bestStart = 0;
+  std::size_t bestCount = 0;
+  for (std::size_t i = 0; i < candidates.size();) {
+    std::size_t j = i + 1;
+    while (j < candidates.size()) {
+      const std::uint32_t gap = candidates[j].offset - candidates[j - 1].offset;
+      // Packed neighbours: the next header sits past this sequence's last track start and within a
+      // plausible single-sequence span.
+      if (gap <= candidates[j - 1].lastTrack || gap > 0x100000u) break;
+      ++j;
+    }
+    if (j - i > bestCount) {
+      bestCount = j - i;
+      bestStart = i;
+    }
+    i = j;
+  }
+  std::vector<PackedCompactSequence> out;
+  if (bestCount < 4) return out;
+  out.reserve(bestCount);
+  for (std::size_t k = 0; k < bestCount; ++k) {
+    PackedCompactSequence entry;
+    entry.offset = candidates[bestStart + k].offset;
+    if (k + 1 < bestCount) {
+      entry.size = candidates[bestStart + k + 1].offset - entry.offset;
+    } else {
+      entry.size = candidates[bestStart + k].end;
+    }
+    if (entry.size <= 0x44u) break;
+    out.push_back(entry);
+  }
+  return out;
+}
+
+// ---- the bank the game loaded into RDRAM ---------------------------------------------------------
+
+// The bare USF carries the sequences (packed blobs, above) but not the game's id table, and the sample
+// data alone is silent without the instrument/sound/wave records that name it. Those records are not in
+// the sparse ROM: the game read them at boot, before the rip started recording. They ARE in the save
+// state's RDRAM, because the driver had them loaded when the state was captured. The Smash Bros. set is
+// the measured case: one libultra ALBank at RDRAM 0x4D930, 43 instruments at 32000 Hz, whose wave tables
+// point straight into the carried ROM ranges. `buildLoadedAlBank` rebuilds the SDK bank file those in-RAM
+// records describe (plain file offsets, one 'B1' header) plus the VADPCM sample blob the waves index, so
+// the existing plain-offset bank reader attaches real instruments instead of playing notes with no sound.
+struct LoadedAlBank {
+  Bytes control;
+  Bytes samples;
+  int instruments = 0;
+  int sounds = 0;
+  int waves = 0;
+  int books = 0;
+  int loops = 0;
+  int missingSamples = 0;
+  std::uint32_t bankOffset = 0;
+  std::string note;
+};
+
+bool buildLoadedAlBank(std::span<const std::uint8_t> rdram, std::span<const std::uint8_t> rom,
+                       LoadedAlBank* out) {
+  if (rdram.size() < 0x1000u || rom.empty()) return false;
+
+  // 1. The ALBank: s16 instCount; u8 flags; u8 pad; s32 sampleRate; -> instrument pointers. The pointer
+  //    table is what separates a real bank from a coincidental count/rate pair.
+  std::uint32_t bankAt = 0;
+  int instrumentCount = 0;
+  for (std::uint32_t off = 0; off + 16u <= rdram.size(); off += 2u) {
+    const int count = readBe16(rdram, off);
+    if (count < 1 || count > 128) continue;
+    if (rdram[off + 3u] != 0u) continue;
+    const std::uint32_t rate = readBe32(rdram, off + 4u);
+    if (rate < 8000u || rate > 48000u) continue;
+    int valid = 0;
+    for (int i = 0; i < count; ++i) {
+      const std::uint32_t va = readBe32(rdram, off + 8u + 4u * static_cast<std::uint32_t>(i));
+      if (va >= 0x80000000u && va - 0x80000000u < rdram.size()) ++valid;
+    }
+    if (valid >= 4 && valid * 2 >= count && count > instrumentCount) {
+      instrumentCount = count;
+      bankAt = off;
+    }
+  }
+  if (instrumentCount == 0) return false;
+
+  const auto rdramOffset = [&rdram](std::uint32_t va, std::uint32_t needed) -> std::uint32_t {
+    if (va < 0x80000000u) return 0xFFFFFFFFu;
+    const std::uint32_t at = va - 0x80000000u;
+    if (static_cast<std::uint64_t>(at) + needed > rdram.size()) return 0xFFFFFFFFu;
+    return at;
+  };
+
+  Bytes control;
+  Bytes samples;
+  const auto grow = [&control](std::size_t bytes) -> std::uint32_t {
+    const std::uint32_t at = static_cast<std::uint32_t>(control.size());
+    control.resize(control.size() + bytes, 0);
+    return at;
+  };
+  const auto w8 = [&control](std::uint32_t at, std::uint8_t value) {
+    if (at < control.size()) control[at] = value;
+  };
+  const auto w16 = [&control](std::uint32_t at, std::uint16_t value) {
+    if (at + 2u <= control.size()) {
+      control[at] = static_cast<std::uint8_t>(value >> 8);
+      control[at + 1u] = static_cast<std::uint8_t>(value & 0xFFu);
+    }
+  };
+  const auto w32 = [&control](std::uint32_t at, std::uint32_t value) {
+    if (at + 4u <= control.size()) {
+      control[at] = static_cast<std::uint8_t>(value >> 24);
+      control[at + 1u] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+      control[at + 2u] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+      control[at + 3u] = static_cast<std::uint8_t>(value & 0xFFu);
+    }
+  };
+
+  std::unordered_map<std::uint32_t, std::uint32_t> envelopes;
+  std::unordered_map<std::uint32_t, std::uint32_t> keyMaps;
+  std::unordered_map<std::uint32_t, std::uint32_t> waves;
+  std::unordered_map<std::uint32_t, std::uint32_t> books;
+  std::unordered_map<std::uint32_t, std::uint32_t> loops;
+  std::unordered_map<std::uint32_t, std::uint32_t> sounds;
+  int missing = 0;
+  int soundsWritten = 0;
+
+  const auto appendEnvelope = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = envelopes.find(va);
+    if (found != envelopes.end()) return found->second;
+    const std::uint32_t at = grow(16);
+    const std::uint32_t src = rdramOffset(va, 16);
+    if (src != 0xFFFFFFFFu)
+      std::copy_n(rdram.begin() + static_cast<std::ptrdiff_t>(src), 16,
+                  control.begin() + static_cast<std::ptrdiff_t>(at));
+    envelopes.emplace(va, at);
+    return at;
+  };
+  const auto appendKeyMap = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = keyMaps.find(va);
+    if (found != keyMaps.end()) return found->second;
+    const std::uint32_t at = grow(8);
+    const std::uint32_t src = rdramOffset(va, 8);
+    if (src != 0xFFFFFFFFu)
+      std::copy_n(rdram.begin() + static_cast<std::ptrdiff_t>(src), 8,
+                  control.begin() + static_cast<std::ptrdiff_t>(at));
+    keyMaps.emplace(va, at);
+    return at;
+  };
+  const auto appendBook = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = books.find(va);
+    if (found != books.end()) return found->second;
+    const std::uint32_t src = rdramOffset(va, 8);
+    if (src == 0xFFFFFFFFu) return 0;
+    const std::uint32_t order = readBe32(rdram, src);
+    const std::uint32_t npredictors = readBe32(rdram, src + 4u);
+    if (order < 1u || order > 8u || npredictors < 1u || npredictors > 8u) return 0;
+    const std::uint32_t coefficientBytes = order * npredictors * 8u * 2u;
+    const std::uint32_t at = grow(8u + coefficientBytes);
+    w32(at, order);
+    w32(at + 4u, npredictors);
+    if (static_cast<std::uint64_t>(src) + 8u + coefficientBytes <= rdram.size()) {
+      std::copy_n(rdram.begin() + static_cast<std::ptrdiff_t>(src + 8u),
+                  static_cast<std::ptrdiff_t>(coefficientBytes),
+                  control.begin() + static_cast<std::ptrdiff_t>(at + 8u));
+    }
+    books.emplace(va, at);
+    return at;
+  };
+  const auto appendLoop = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = loops.find(va);
+    if (found != loops.end()) return found->second;
+    const std::uint32_t src = rdramOffset(va, 44);
+    if (src == 0xFFFFFFFFu) return 0;
+    const std::uint32_t at = grow(44);
+    std::copy_n(rdram.begin() + static_cast<std::ptrdiff_t>(src), 44,
+                control.begin() + static_cast<std::ptrdiff_t>(at));
+    loops.emplace(va, at);
+    return at;
+  };
+  const auto appendWave = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = waves.find(va);
+    if (found != waves.end()) return found->second;
+    const std::uint32_t src = rdramOffset(va, 24);
+    if (src == 0xFFFFFFFFu) return 0;
+    const std::uint32_t at = grow(24);
+    const std::uint32_t base = readBe32(rdram, src);
+    std::uint32_t length = readBe32(rdram, src + 4u);
+    const std::uint8_t type = rdram[src + 8u];
+    const std::uint8_t flags = rdram[src + 9u];
+    const std::uint8_t useFlag = rdram[src + 10u];
+    const std::uint32_t loopVa = readBe32(rdram, src + 12u);
+    const std::uint32_t bookVa = readBe32(rdram, src + 16u);
+    const std::uint32_t field14 = readBe32(rdram, src + 20u);
+    std::uint32_t sampleOffset = 0;
+    if (length > 0 && static_cast<std::uint64_t>(base) + length <= rom.size()) {
+      sampleOffset = static_cast<std::uint32_t>((samples.size() + 15u) & ~std::size_t(15u));
+      samples.resize(sampleOffset);
+      samples.insert(samples.end(), rom.begin() + static_cast<std::ptrdiff_t>(base),
+                     rom.begin() + static_cast<std::ptrdiff_t>(base + length));
+    } else {
+      length = 0;
+      ++missing;
+    }
+    const std::uint32_t bookOffset = bookVa != 0 ? appendBook(bookVa) : 0;
+    const std::uint32_t loopOffset = loopVa != 0 ? appendLoop(loopVa) : 0;
+    w32(at, sampleOffset);
+    w32(at + 4u, length);
+    w8(at + 8u, type);
+    w8(at + 9u, flags);
+    w8(at + 10u, useFlag);
+    w32(at + 12u, loopOffset);
+    w32(at + 16u, bookOffset);
+    w32(at + 20u, field14);
+    waves.emplace(va, at);
+    return at;
+  };
+  const auto appendSound = [&](std::uint32_t va) -> std::uint32_t {
+    const auto found = sounds.find(va);
+    if (found != sounds.end()) return found->second;
+    const std::uint32_t src = rdramOffset(va, 16);
+    if (src == 0xFFFFFFFFu) return 0;
+    const std::uint32_t at = grow(16);
+    const std::uint32_t envelope = appendEnvelope(readBe32(rdram, src));
+    const std::uint32_t keyMap = appendKeyMap(readBe32(rdram, src + 4u));
+    const std::uint32_t wave = appendWave(readBe32(rdram, src + 8u));
+    if (envelope == 0 || keyMap == 0 || wave == 0) return 0;
+    w32(at, envelope);
+    w32(at + 4u, keyMap);
+    w32(at + 8u, wave);
+    w8(at + 12u, rdram[src + 12u]);
+    w8(at + 13u, rdram[src + 13u]);
+    w8(at + 14u, rdram[src + 14u]);
+    sounds.emplace(va, at);
+    return at;
+  };
+
+  const auto appendInstrument = [&](std::uint32_t va) -> std::uint32_t {
+    const std::uint32_t src = rdramOffset(va, 16);
+    if (src == 0xFFFFFFFFu) return 0;
+    const int soundCount = readBe16(rdram, src + 14u);
+    if (soundCount < 0 || soundCount > 256) return 0;
+    const std::uint32_t at = grow(16u + 4u * static_cast<std::uint32_t>(soundCount));
+    for (int s = 0; s < soundCount; ++s) {
+      const std::uint32_t soundVa = readBe32(rdram, src + 16u + 4u * static_cast<std::uint32_t>(s));
+      const std::uint32_t soundAt = soundVa != 0 ? appendSound(soundVa) : 0;
+      w32(at + 16u + 4u * static_cast<std::uint32_t>(s), soundAt);
+      if (soundAt != 0) ++soundsWritten;
+    }
+    for (int b = 0; b < 12; ++b) w8(at + static_cast<std::uint32_t>(b), rdram[src + b]);
+    w16(at + 12u, readBe16(rdram, src + 12u));
+    w16(at + 14u, static_cast<std::uint16_t>(soundCount));
+    return at;
+  };
+
+  control.resize(8, 0);
+  w16(0, 0x4231u);  // 'B1': the plain-offset reader's bank-file magic
+  w16(2, 1);        // one bank
+  w32(4, 8);        // its record follows the header
+  const std::uint32_t bankOffset = 8;
+  control.resize(bankOffset + 12u, 0);
+  w16(bankOffset, static_cast<std::uint16_t>(instrumentCount));
+  w8(bankOffset + 2u, rdram[bankAt + 2u]);
+  w8(bankOffset + 3u, 0);
+  w32(bankOffset + 4u, readBe32(rdram, bankAt + 4u));
+  const std::uint32_t instTable = bankOffset + 12u;
+  control.resize(instTable + 4u * static_cast<std::size_t>(instrumentCount), 0);
+
+  // LIBULTRA'S ALBank PUTS A PERCUSSION INSTRUMENT between `sampleRate` and `inst[]`: the word at +8 is a
+  // pointer, and the instrument table starts at +12. Reading the table from +8 counted that pointer as
+  // instrument 0, so every program played the NEXT instrument's sample (measured on Super Smash Bros.:
+  // the old read put the 25-sound drum kit at instrument 0 and an unparseable nested-bank record at
+  // instrument 1; the real table starts at +12 and its last entry is a valid instrument).
+  const std::uint32_t percussionVa = readBe32(rdram, bankAt + 8u);
+  w32(bankOffset + 8u, percussionVa != 0 ? appendInstrument(percussionVa) : 0);
+  for (int i = 0; i < instrumentCount; ++i) {
+    const std::uint32_t instVa = readBe32(rdram, bankAt + 12u + 4u * static_cast<std::uint32_t>(i));
+    w32(instTable + 4u * static_cast<std::uint32_t>(i), appendInstrument(instVa));
+  }
+
+  if (samples.empty() || waves.empty() || soundsWritten == 0) return false;
+
+  out->control = std::move(control);
+  out->samples = std::move(samples);
+  out->instruments = instrumentCount;
+  out->sounds = soundsWritten;
+  out->waves = static_cast<int>(waves.size());
+  out->books = static_cast<int>(books.size());
+  out->loops = static_cast<int>(loops.size());
+  out->missingSamples = missing;
+  out->bankOffset = bankAt;
+  out->note = "runtime ALBank at RDRAM " + hexText(bankAt) + " (" + std::to_string(instrumentCount) +
+              " instruments, " + std::to_string(soundsWritten) + " sounds, " + std::to_string(waves.size()) +
+              " wave tables, " + std::to_string(books.size()) + " books, " + std::to_string(loops.size()) +
+              " loops, " + std::to_string(out->samples.size()) + " B samples" +
+              (missing > 0 ? ", " + std::to_string(missing) + " sample(s) outside the carried ROM" : "") + ")";
+  return true;
+}
+
 struct LibraryContext {
   std::filesystem::path path;
   Container container;
@@ -1691,6 +2035,12 @@ struct LibraryContext {
   bool hasAlcSeq = false;
   bool alcSeqIsBt32 = false;
   std::vector<AlcSeqCandidate> alcSeqCandidates;
+  // Songs that exist only as packed bare blobs in the sparse ROM (see PackedCompactSequence). Empty for
+  // every family whose own table locator already names its sequences.
+  std::vector<PackedCompactSequence> packedSequences;
+  // The bank the driver had loaded in RDRAM when the save state was captured, rebuilt as an SDK bank file
+  // plus its VADPCM sample blob (see LoadedAlBank). Empty when no ALBank was recognised.
+  std::optional<LoadedAlBank> loadedBank;
   std::string detail;
 };
 
@@ -1792,6 +2142,24 @@ Result<LibraryContext> loadLibraryContext(const std::filesystem::path& libraryPa
       detail += "; compact-MIDI ALCSeq in RDRAM (" + std::to_string(context.alcSeqCandidates.size()) +
                 " candidate(s), first struct " + hexText(context.alcSeqCandidates.front().structOffset) +
                 ", division " + std::to_string(context.alcSeqCandidates.front().division) + ")";
+    }
+  }
+  // THE PACKED-BLOB FALLBACK. Only when no family locator claimed the library: a bare run of compact-MIDI
+  // sequences in the ROM means the songs survived the rip while the game's id table did not. The run's
+  // position is the only id ordering the file offers, so it is used, and the report says so.
+  if (!context.sm64Ready && !context.ootReady && !context.goldenEyeReady && !context.rom.bytes.empty()) {
+    context.packedSequences = locatePackedCompactSequences(context.rom.bytes);
+    if (!context.packedSequences.empty()) {
+      detail += "; packed compact-MIDI sequences at ROM " + hexText(context.packedSequences.front().offset) +
+                " (" + std::to_string(context.packedSequences.size()) + " blobs, run order used as the id order)";
+      // The sample tables are not in the sparse ROM, but the driver's loaded ALBank is in the save state.
+      LoadedAlBank bank;
+      if (buildLoadedAlBank(context.rdram, context.rom.bytes, &bank)) {
+        detail += "; " + bank.note;
+        context.loadedBank = std::move(bank);
+      } else {
+        detail += "; no runtime ALBank found in the save state (the songs keep their notes, bank-less)";
+      }
     }
   }
   context.detail = std::move(detail);
@@ -1967,6 +2335,19 @@ Result<SongSelection> resolveCompactOrGenericSelection(const Payload& payload, c
     selection.sequenceId = selection.selector.sequenceId;
     selection.sourceIndex = selection.sequenceId;
     selection.tableIndex = selection.sequenceId;
+    // A library whose only sequence data is the packed ROM run (see PackedCompactSequence): the pinned
+    // id indexes that run directly, which is more trustworthy than the save state's resident copy (that
+    // copy can hold the previous song, not the one this miniUSF selects).
+    if (!library.packedSequences.empty() && selection.sequenceId >= 0 &&
+        static_cast<std::size_t>(selection.sequenceId) < library.packedSequences.size()) {
+      const PackedCompactSequence& packed =
+          library.packedSequences[static_cast<std::size_t>(selection.sequenceId)];
+      selection.sequenceOffset = packed.offset;
+      selection.expectedSize = packed.size;
+      selection.selector.evidence += " -> packed sequence " + std::to_string(selection.sequenceId) + " of " +
+                                      std::to_string(library.packedSequences.size()) + " at ROM " +
+                                      hexText(packed.offset) + " (" + std::to_string(packed.size) + " B)";
+    }
     return ok(std::move(selection));
   }
 
@@ -2157,6 +2538,32 @@ Result<SongPlan> planSongImpl(const Payload& payload, const LibraryContext& libr
                   (plan.decoded ? ", decoded " + std::to_string(plan.decodeNotes) + " note(s)" : "");
       return ok(std::move(plan));
     }
+    if (expectedSize != 0u &&
+        static_cast<std::uint64_t>(plan.sequenceOffset) + expectedSize <= effective.bytes.size()) {
+      plan.sequenceBytes.assign(effective.bytes.begin() + static_cast<std::ptrdiff_t>(plan.sequenceOffset),
+                                effective.bytes.begin() +
+                                    static_cast<std::ptrdiff_t>(plan.sequenceOffset + expectedSize));
+      plan.sequencePresent = true;
+      if (options.validateByDecode) {
+        const auto decoded =
+            decodeConkerSequence(plan.sequenceBytes, 100000, ConkerSequenceLayout::Standard16);
+        if (!decoded.ok()) {
+          return fail<SongPlan>(decoded.error.code,
+                                "USF: packed compact-MIDI sequence id " + std::to_string(plan.sequenceId) +
+                                    " at ROM " + hexText(plan.sequenceOffset) + ": " + decoded.error.detail,
+                                decoded.error.offset);
+        }
+        plan.decoded = true;
+        plan.decodeNotes = decoded.value.notes;
+        plan.decodeCommands = decoded.value.activeTracks;
+      }
+      plan.note = "packed compact-MIDI sequence id " + std::to_string(plan.sequenceId) + " at ROM " +
+                  hexText(plan.sequenceOffset) + ", " + std::to_string(plan.sequenceBytes.size()) + " B" +
+                  (plan.decoded ? ", decoded " + std::to_string(plan.decodeCommands) + " command(s)/" +
+                                      std::to_string(plan.decodeNotes) + " note(s)"
+                                : "");
+      return ok(std::move(plan));
+    }
     return fail<SongPlan>(
         Code::NoSequence,
         "USF: compact-MIDI rip names sequence id " + std::to_string(plan.sequenceId) +
@@ -2329,23 +2736,27 @@ std::string songDetail(const Payload& payload, const LibraryContext& library, co
   text += "selector: " + plan.selector.evidence + "\n";
   text += "sequence: " + plan.note + "\n";
   text += "audio tables: " + descriptorNote + "\n";
-  text += "not recovered (no fake data emitted): ";
-  if (plan.abi == MmlAbiId::Sm64) {
-    const std::uint32_t ctlBytes = library.ctl.found ? library.ctl.lastEnd : 0;
-    const std::uint32_t tblBytes = library.tbl.found ? library.tbl.lastEnd : 0;
-    text += ".ctl/.tbl payload spans are only partly carried by the USF ROM (sparse ranges), so no "
-            "Soundfont/SampleBank blob is attached; the importer will report the bank path degraded by name"
-            " (ctl span " + std::to_string(ctlBytes) + " B, tbl span " + std::to_string(tblBytes) + " B)";
-  } else if (isCompactMidiAbi(plan.abi)) {
-    text += "compact-MIDI B1/flat bank payloads are not packaged inside the standalone USF container";
+  if (isCompactMidiAbi(plan.abi) && library.loadedBank.has_value()) {
+    text += "bank: " + library.loadedBank->note + "\n";
   } else {
-    text += "Audiobank/Audiotable payloads are only partly carried by the USF ROM, so no "
-            "Soundfont/SampleBank blob is attached (Audiobank " +
-            std::to_string(library.oot.soundfont.realSizeSum) + " B, Audiotable " +
-            std::to_string(library.oot.samplebank.realSizeSum) + " B intended by the tables); the importer "
-            "will report the Zelda64 bank path degraded by name";
+    text += "not recovered (no fake data emitted): ";
+    if (plan.abi == MmlAbiId::Sm64) {
+      const std::uint32_t ctlBytes = library.ctl.found ? library.ctl.lastEnd : 0;
+      const std::uint32_t tblBytes = library.tbl.found ? library.tbl.lastEnd : 0;
+      text += ".ctl/.tbl payload spans are only partly carried by the USF ROM (sparse ranges), so no "
+              "Soundfont/SampleBank blob is attached; the importer will report the bank path degraded by name"
+              " (ctl span " + std::to_string(ctlBytes) + " B, tbl span " + std::to_string(tblBytes) + " B)";
+    } else if (isCompactMidiAbi(plan.abi)) {
+      text += "compact-MIDI B1/flat bank payloads are not packaged inside the standalone USF container";
+    } else {
+      text += "Audiobank/Audiotable payloads are only partly carried by the USF ROM, so no "
+              "Soundfont/SampleBank blob is attached (Audiobank " +
+              std::to_string(library.oot.soundfont.realSizeSum) + " B, Audiotable " +
+              std::to_string(library.oot.samplebank.realSizeSum) + " B intended by the tables); the importer "
+              "will report the Zelda64 bank path degraded by name";
+    }
+    text += "\n";
   }
-  text += "\n";
   return text;
 }
 
@@ -2375,12 +2786,30 @@ Result<N64SetImage> buildImageFromPlan(const Payload& payload, const LibraryCont
       : isCompactMidiAbi(plan.abi) ? payload.miniPath.stem().string()
                                    : "seq_" + std::to_string(plan.tableIndex) + ".aseq";
   inputs.push_back(N64SetInput{N64BlobKind::Sequence, sequenceName, plan.sequenceBytes});
+  // THE PLAYABLE BANK. A packed-sequence USF has no B1 blob, but the save state's loaded ALBank names every
+  // instrument and its samples live in the carried ROM, so the rebuilt control graph and sample store ride
+  // with the set. `compactBankPointers` then tells the importer these are plain file offsets, not the
+  // Rare-encoded B1 pointers a standalone Conker bank uses.
+  if (isCompactMidiAbi(plan.abi) && library.loadedBank.has_value()) {
+    const LoadedAlBank& bank = *library.loadedBank;
+    inputs.push_back(N64SetInput{N64BlobKind::ConkerControl, "bank_control", bank.control});
+    inputs.push_back(N64SetInput{N64BlobKind::SampleBank, "bank_samples", bank.samples});
+    descriptorNote = "attached (" + std::to_string(bank.control.size()) + " B runtime ALBank control + " +
+                     std::to_string(bank.samples.size()) + " B VADPCM samples; " +
+                     std::to_string(bank.instruments) + " instruments, " + std::to_string(bank.sounds) +
+                     " sounds, " + std::to_string(bank.waves) + " wave tables)";
+  }
   const std::string detail = songDetail(payload, library, plan, descriptorNote);
   const Bytes provenance(detail.begin(), detail.end());
   inputs.push_back(N64SetInput{N64BlobKind::EngineTable, "provenance", provenance});
   Result<N64SetImage> image =
       buildSetImage(inputs, plan.abi, songSourceName(payload.mini, payload.miniPath), detail);
   if (!image.ok()) return image;
+  if (isCompactMidiAbi(plan.abi) && library.loadedBank.has_value()) {
+    // ConkerBankPointers::PlainOffsetsDirect: the rebuilt graph is the SDK's own file layout (every pointer
+    // a plain offset, no 7-byte frame prefix), which is what the parser reads for DK64's bank files too.
+    image.value.compactBankPointers = 2;
+  }
   image.value.locatorNote = detail;
   return image;
 }
