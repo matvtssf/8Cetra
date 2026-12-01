@@ -1519,16 +1519,24 @@ The choice is an **option**, not a policy buried in the builder, because it is t
 does not fit at (B) may fit at (A) with no fidelity cost [C: `nds_bank.h:192-198` records the same measured
 argument for the DS].
 
-### 167.5.7 The bank budget (the binding constraint, from day one)
+### 167.5.7 The bank budget (optional since 2026-11-30)
 
-`N64BankOptions` copies `NdsBankOptions`' fields and its enforcement [C: `nds_bank.h:187-214`]:
+`N64BankOptions` started with `NdsBankOptions`' fields and its enforcement [C: `nds_bank.h:187-214`]:
 `spuBase = 0x2000`, `aramBudget = 512 KiB`, `fitAram` enforcing `encodedSampleBytes + spuBase <=
 aramBudget`, `maxArticulations`, `maxSampleBytes`. The builder **computes** the encoded size (the
 `encodedSampleBytes` sum over rows) and never truncates: an over-budget song is reported **by name** and
 the Player's upload would drop the tail if we let it — the NDS round needed this because 4 of its 186
-songs' flat banks exceeded the window [C: docs/121 §7.4 R4, §8.4 D4]. The same rule applies here from the
-first commit, because an N64 bank's size is not known yet [docs/166 §3.5 measures OoT's segment sizes;
-the per-song bank census is docs/170's].
+songs' flat banks exceeded the window [C: docs/121 §7.4 R4, §8.4 D4].
+
+THAT CEILING WAS WRONG FOR THIS TARGET. Since the per-output-driver engines (docs/189), an N64 session plays
+through `N64Renderer`, which sounds `N64NativeBank`'s native VADPCM decode and reports no sample-RAM limit; the
+PSX-ADPCM transcode in the same build only feeds the Samples/Instruments views, the `.it`/`.sf2` writers and PSX
+conversions. Bounding it to 512 KiB made the ladder store every row at 38 % of its source rate on DK64 *DK Rap*,
+and the `.it` export carried that ~8.3 kHz bandwidth into a format with no such limit (docs/224 §5). So
+`aramBudget` now defaults to **0 = no sample-RAM limit**: with 0 the ladder is skipped (no song-wide downshift;
+the exact-grid solver's own rate choice for a looped row still applies) and the report says so. A caller that
+genuinely uploads the bank into a 512 KiB SPU sets the window explicitly and gets the ladder, the over-budget
+names and `fitsAram` exactly as before. `NdsBankOptions` is unchanged.
 
 ### 167.5.8 What the bank report must contain
 

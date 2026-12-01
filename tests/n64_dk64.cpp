@@ -15,6 +15,8 @@
 //         frame offset, verifying 0 jumps > 6x median step at the loop-start frame boundary).
 //       - 8-section `AL_FX_CUSTOM` reverb (`D_global_asm_807452D0`) impulse response tail + decay gate.
 
+#include "akseq/codec/it/it_module.h"
+#include "akseq/codec/it/it_write.h"
 #include "akseq/codec/n64/conker.h"
 #include "akseq/codec/n64/conker_import.h"
 #include "akseq/codec/n64/dk64.h"
@@ -421,6 +423,76 @@ void runRealRomSection(const std::filesystem::path& romPath) {
           check(loopedSamples > 0, "2: DK Rap bank has looped samples (" + std::to_string(loopedSamples) + ")");
           checkEq(jumped, 0, "2: DK Rap looped samples have 0 seam jumps > 6x median step (worst=" +
                                  std::to_string(worstRatio) + "x)");
+          // THE ARAM LIMIT MUST NOT TOUCH A TARGET THAT HAS NONE (2026-11-30: the user's "a lot of the
+          // samples were downsampled and sound bad" on an exported DK Rap .it). The N64 renderer sounds the
+          // native VADPCM decode and the .it writer has no sample-RAM window, so the PSX transcode must not be
+          // fitted to that window. MEASURED before this check existed: 509,792 bytes, every row at 38 % of its
+          // 22,050 Hz source rate (the ladder's 0.375 rung), and the exported module carried exactly that. At
+          // the no-limit plan the same bank is 1,558,928 bytes (over the PS1 window) and is written whole.
+          const auto& bankStats = dkRapImp->stats;
+          check(bankStats.bankFitsAram, "2: DK Rap bank fits the N64 target's no-limit window");
+          check(bankStats.bankEncodedSampleBytes > 512 * 1024,
+                "2: DK Rap bank keeps its full-rate payload (" +
+                    std::to_string(bankStats.bankEncodedSampleBytes) +
+                    " bytes > the PS1 512 KiB window), not a downshifted one");
+          bool downshiftReported = false;
+          bool noLimitStated = false;
+          for (const std::string& line : bankStats.diagnostics) {
+            if (line.find("fitted at") != std::string::npos) downshiftReported = true;
+            if (line.find("no ARAM downshift") != std::string::npos) noLimitStated = true;
+          }
+          check(noLimitStated && !downshiftReported,
+                "2: DK Rap bank report states no ARAM downshift (the N64 target has no window)");
+          int rateRows = 0;
+          double worstRateRatio = 1.0;
+          for (const n64::N64TranscodedSample& sample : dkRapImp->samples) {
+            if (!(sample.sourceRateHz > 0.0) || sample.encodedRateHz <= 0) continue;
+            ++rateRows;
+            worstRateRatio =
+                std::min(worstRateRatio, static_cast<double>(sample.encodedRateHz) / sample.sourceRateHz);
+          }
+          check(rateRows > 100 && worstRateRatio > 0.65,
+                "2: no DK Rap row is stored below 65 % of its source rate (worst " +
+                    std::to_string(static_cast<int>(std::lround(worstRateRatio * 100.0))) + "%)");
+          // THE USER'S REPORT, END TO END: DK Rap -> .it. The writer copies each articulation's PSX-ADPCM run
+          // as-is, so the module's total frame count is a direct measurement of the bank's stored rates.
+          // MEASURED on the pre-fix bank: 115 samples / 892,136 frames (509,792 PSX bytes); at the source rate
+          // the same song is 2,728,124 frames (1,558,928 PSX bytes). A module that carries the downshifted
+          // bank cannot reach the 2,000,000-frame floor.
+          if (!dkRapImp->nativeBank.samples.empty() && !dkRapImp->samples.empty()) {
+            const n64::N64NativeSample& native0 = dkRapImp->nativeBank.samples.front();
+            const n64::N64TranscodedSample& row0 = dkRapImp->samples.front();
+            std::printf(
+                "  DK Rap row 0: native %zu frame(s), loop %u..%u at %.0f Hz; bank %u PCM -> %zu encoded "
+                "byte(s) at %d Hz (source %.0f Hz)\n",
+                native0.pcm.size(), native0.loopStartSamples, native0.loopEndSamples,
+                native0.sourceRateHz, row0.pcmSamples, row0.encodedBytes, row0.encodedRateHz,
+                row0.sourceRateHz);
+          }
+          {
+            akseq::codec::it::ExportReport itReport;
+            const auto itBytes = akseq::codec::it::exportItFile(dkRapImp->sequence, dkRapImp->bank,
+                                                               nullptr, nullptr, {}, &itReport);
+            check(itBytes.ok(), "2: DK Rap exports to an .it module");
+            if (itBytes.ok()) {
+              const auto parsedIt = akseq::codec::it::readItFile(itBytes.value);
+              check(parsedIt.ok(), "2: the exported DK Rap .it re-reads");
+              if (parsedIt.ok()) {
+                std::uint64_t frames = 0;
+                for (const akseq::codec::it::Sample& sample : parsedIt.value.samples) {
+                  frames += sample.lengthFrames;
+                }
+                checkEq(static_cast<int>(parsedIt.value.samples.size()), 115,
+                        "2: the exported module carries the bank's 115 samples");
+                check(frames > 2000000,
+                      "2: the exported module carries full-rate sample frames (" + std::to_string(frames) +
+                          ", not the 892,136-frame downshift)");
+                std::printf("  DK Rap -> .it: %d sample(s), %llu frame(s) from the bank's %d encoded bytes\n",
+                            static_cast<int>(parsedIt.value.samples.size()),
+                            static_cast<unsigned long long>(frames), bankStats.bankEncodedSampleBytes);
+              }
+            }
+          }
         }
       }
     }

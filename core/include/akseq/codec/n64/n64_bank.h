@@ -453,6 +453,7 @@ struct N64BankBuild {
   double envelopeWorstChosenSeconds = 0.0;  // the worst segment's chosen field time
   int decayIndexRows = 0;           // Zelda64: use rows whose release came from adsrDecayIndex
   std::vector<int> decayIndexesSeen;  // Zelda64: the distinct indices, ascending (report lines)
+  // True when the build fits its `aramBudget`; always true when the budget is 0 (= no limit).
   bool fitsAram = true;
   std::vector<std::string> diagnostics;
   [[nodiscard]] bool ok() const noexcept { return usesUnresolved == 0; }
@@ -460,16 +461,27 @@ struct N64BankBuild {
 
 struct N64BankOptions {
   // The SPU byte address the synthesised bank is uploaded to (the FF8/FF9/NDS importers' base,
-  // docs/167 §167.5.7).
+  // docs/167 §167.5.7). Only meaningful when a caller supplies an `aramBudget`.
   std::uint32_t spuBase = 0x2000;
-  // The SPU ARAM window a per-song bank must fit: `encodedSampleBytes + spuBase <= aramBudget`.
-  std::uint32_t aramBudget = 512u * 1024u;
+  // The sample-RAM window a per-song bank must fit: `encodedSampleBytes + spuBase <= aramBudget`.
+  //
+  // 0 = NO LIMIT, and that is the default. THE N64 TARGET DOES NOT READ THIS BANK: the N64 renderer sounds
+  // `N64NativeBank`'s native VADPCM decode (`playback.cpp`, docs/189 189.18), and the ARAM pane reports no
+  // sample-RAM limit for an N64 target. This PSX-ADPCM transcode is what the Samples/Instruments views, the
+  // `.it`/`.sf2` writers and any PSX conversion consume - formats and engines with no 512 KiB window of
+  // their own. Bounding it to the PS1's window made an over-budget song store EVERY row at a fraction of
+  // its source rate and carried that loss into those files: MEASURED on DK64 "DK Rap", 509,792 of 524,288
+  // bytes at 38 % of each row's source rate (22,050 Hz -> ~8,270 Hz), which is the user's "a lot of the
+  // samples were downsampled and sound bad" in the exported `.it`. A caller that really does upload the
+  // bank into a 512 KiB SPU sets the window explicitly.
+  std::uint32_t aramBudget = 0;
   // Store every sample at the SPU's own 44100 Hz instead of at its source rate. Native-rate storage is
   // the default (docs/167 §167.5.6(A): no resampling error, the rate is folded into tuning).
   bool resampleTo44100 = false;
-  // Enforce the ARAM window: a song over the flat plan is retried at the downshift ladder (the exact-grid
-  // solver re-solves each looped row at the smaller target), and a song that still does not fit is
-  // REPORTED by name and `fitsAram` is false. Never truncates a bank.
+  // Enforce a NON-ZERO `aramBudget`: a song over the flat plan is retried at the downshift ladder (the
+  // exact-grid solver re-solves each looped row at the smaller target), and a song that still does not fit
+  // is REPORTED by name and `fitsAram` is false. Never truncates a bank. With the default budget 0 the
+  // ladder never runs: no song-wide downshift, though a looped row's exact-grid rate choice still applies.
   bool fitAram = true;
   int maxArticulations = 512;
   std::uint32_t maxSampleBytes = 4u * 1024u * 1024u;

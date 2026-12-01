@@ -1973,6 +1973,50 @@ namespace {
   return line;
 }
 
+// THE ARAM WINDOW IS OPTIONAL (2026-11-30). `N64BankOptions::aramBudget == 0` means the caller's target has
+// NO sample-RAM limit - the N64 renderer plays `N64NativeBank`'s native material and the .it/.sf2 writers have
+// no window at all - so the downshift ladder must not run and no row is fitted to a 512 KiB window. A non-zero
+// budget keeps the PS1 window's law, ladder and report wording exactly as before.
+[[nodiscard]] bool aramWindowIsLimited(const N64BankOptions& options) noexcept {
+  return options.aramBudget > 0;
+}
+
+[[nodiscard]] std::uint64_t usableAramBytes(const N64BankOptions& options) noexcept {
+  return options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+}
+
+// The `ARAM:` report line for one build. The no-limit case is stated rather than printed as a 0-byte budget.
+// It must NOT claim "the source rate" for every row: the exact-grid solver may store a looped row above (or
+// within its 0.70x band below) the source rate to place the loop on the 28-sample grid. What the no-limit case
+// guarantees is that no SONG-WIDE downshift is applied.
+[[nodiscard]] std::string aramReportLine(const N64BankBuild& build, const N64BankOptions& options,
+                                         double aramScale, bool policyExhausted,
+                                         const std::string& songName) {
+  if (!aramWindowIsLimited(options)) {
+    return "ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
+           std::to_string(options.spuBase) + " = " +
+           std::to_string(build.encodedSampleBytes + options.spuBase) +
+           " bytes with no ARAM downshift (the N64 target has no sample-RAM limit: no row is fitted to a "
+           "512 KiB window; the exact-grid loop solver's own rate choice still applies)";
+  }
+  if (build.fitsAram) {
+    return "ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
+           std::to_string(options.spuBase) + " = " +
+           std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
+           std::to_string(options.aramBudget) + " bytes: fits" +
+           (aramScale < 0.999
+                ? " (fitted at " +
+                      std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
+                      " % of each row's source rate)"
+                : std::string());
+  }
+  const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
+  const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
+  return "ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" + std::to_string(used) + " of " +
+         std::to_string(options.aramBudget) + ") for song " + songName +
+         (policyExhausted ? " after the downshift ladder" : "");
+}
+
 }  // namespace
 N64RowEncodeFacts encodeN64RowForTest(std::span<const std::int16_t> pcm,
                                       std::int64_t loopStartSource, double sourceRate,
@@ -2397,12 +2441,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       if (slot.encoded.ok) encodedTotal += slot.encoded.blocks.size();
     }
   };
-  const std::uint64_t usableAram =
-      options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+  const bool aramLimited = aramWindowIsLimited(options);
+  const std::uint64_t usableAram = usableAramBytes(options);
   encodeAll(1.0);
-  bool fitted = encodedTotal <= usableAram;
+  bool fitted = !aramLimited || encodedTotal <= usableAram;
   bool policyExhausted = false;
-  if (!fitted && options.fitAram) {
+  if (aramLimited && !fitted && options.fitAram) {
     for (const double scale : kAramDownshifts) {
       if (std::fabs(scale - 1.0) < 1e-9) continue;
       aramScale = scale;
@@ -2842,23 +2886,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       "tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the model keeps "
       "the source's own key, and each row's unity key folds its STORAGE rate against the Player's 44100 Hz "
       "reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)");
-  if (build.fitsAram) {
-    build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
-                                std::to_string(options.spuBase) + " = " +
-                                std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
-                                std::to_string(options.aramBudget) + " bytes: fits" +
-                                (aramScale < 0.999
-                                     ? " (fitted at " +
-                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
-                                           " % of each row's source rate)"
-                                     : std::string()));
-  } else {
-    const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
-    const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
-    build.diagnostics.push_back("ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" +
-                                std::to_string(used) + " of " + std::to_string(options.aramBudget) +
-                                ") for song " + songName + (policyExhausted ? " after the downshift ladder" : ""));
-  }
+  build.diagnostics.push_back(aramReportLine(build, options, aramScale, policyExhausted, songName));
   for (const auto& [reason, count] : unresolvedReasons) {
     build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
   }
@@ -4179,14 +4207,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     }
     return total;
   };
-  const std::uint64_t usableAram =
-      options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+  const bool aramLimited = aramWindowIsLimited(options);
+  const std::uint64_t usableAram = usableAramBytes(options);
   std::size_t encodedTotal = encodeAll(1.0);
-  bool fitted = encodedTotal <= usableAram;
+  bool fitted = !aramLimited || encodedTotal <= usableAram;
   bool policyExhausted = false;
   double aramScale = 1.0;  // < 1 when the ARAM ladder had to shrink every row's target rate (named in the report)
 
-  if (!fitted && options.fitAram) {
+  if (aramLimited && !fitted && options.fitAram) {
     for (const double scale : kAramDownshifts) {
       if (std::fabs(scale - 1.0) < 1e-9) continue;
       aramScale = scale;
@@ -4679,23 +4707,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       "tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x the "
       "32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds its "
       "storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)");
-  if (build.fitsAram) {
-    build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
-                                std::to_string(options.spuBase) + " = " +
-                                std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
-                                std::to_string(options.aramBudget) + " bytes: fits" +
-                                (aramScale < 0.999
-                                     ? " (fitted at " +
-                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
-                                           " % of each row's source rate)"
-                                     : std::string()));
-  } else {
-    const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
-    const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
-    build.diagnostics.push_back("ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" +
-                                std::to_string(used) + " of " + std::to_string(options.aramBudget) +
-                                ") for song " + songName + (policyExhausted ? " after the downshift ladder" : ""));
-  }
+  build.diagnostics.push_back(aramReportLine(build, options, aramScale, policyExhausted, songName));
   for (const auto& [reason, count] : unresolvedReasons) {
     build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
   }
@@ -4966,13 +4978,13 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
     }
     return total;
   };
-  const std::uint64_t usableAram =
-      options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+  const bool aramLimited = aramWindowIsLimited(options);
+  const std::uint64_t usableAram = usableAramBytes(options);
   std::size_t encodedTotal = encodeAll(1.0);
-  bool fitted = encodedTotal <= usableAram;
+  bool fitted = !aramLimited || encodedTotal <= usableAram;
   bool policyExhausted = false;
   double aramScale = 1.0;
-  if (!fitted && options.fitAram) {
+  if (aramLimited && !fitted && options.fitAram) {
     for (const double scale : kAramDownshifts) {
       if (std::fabs(scale - 1.0) < 1e-9) continue;
       aramScale = scale;
@@ -5299,23 +5311,7 @@ Result<N64BankBuild> buildConkerBank(const ConkerBank& bank, std::span<const std
                                 " snapped to the block grid, " + std::to_string(build.loopDroppedSamples) +
                                 " encoded one-shot (the loop is not in the model)");
   }
-  if (build.fitsAram) {
-    build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
-                                std::to_string(options.spuBase) + " = " +
-                                std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
-                                std::to_string(options.aramBudget) + " bytes: fits" +
-                                (aramScale < 0.999
-                                     ? " (fitted at " +
-                                           std::to_string(static_cast<int>(std::lround(aramScale * 100.0))) +
-                                           " % of each row's source rate)"
-                                     : std::string()));
-  } else {
-    const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
-    const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
-    build.diagnostics.push_back("ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" +
-                                std::to_string(used) + " of " + std::to_string(options.aramBudget) +
-                                ") for song " + songName + (policyExhausted ? " after the downshift ladder" : ""));
-  }
+  build.diagnostics.push_back(aramReportLine(build, options, aramScale, policyExhausted, songName));
   for (const auto& [reason, count] : unresolvedReasons) {
     build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
   }
