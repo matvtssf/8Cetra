@@ -174,6 +174,10 @@ set(AKSEQ_UI_SOURCES
   theme.cpp
   command_line.h
   command_line.cpp
+  # External URLs go through the OS's default handler, with the Explorer handoff for an elevated build
+  # (ui/external_link.h explains why the direct route fails there).
+  external_link.h
+  external_link.cpp
   cakewalk_zoom_widget.h
   cakewalk_zoom_widget.cpp
   icons.h

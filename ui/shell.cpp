@@ -7,6 +7,7 @@
 #include "driver_picker.h"  // driverPickerLabel / outputWritersInCatalogueOrder: asserted by --selftest-ui
 #include "effect_names.h"  // the catalog's effect words: the rack tabs and lanes now show these
 #include "export_dialog.h"
+#include "external_link.h"  // the default handler, and the Explorer handoff when this process is elevated
 #include "help_dialogs.h"
 #include "icons.h"
 #include "svg_icons.h"
@@ -185,7 +186,6 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QDesktopServices>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QFileSystemWatcher>
@@ -6224,7 +6224,7 @@ void MainWindow::openIssueForm(const QString& templateName) {
   const QString details = diagnosticBlock(audioSettings_);
   QGuiApplication::clipboard()->setText(details);
   const QString url = issueFormUrl(templateName);
-  if (QDesktopServices::openUrl(QUrl(url))) {
+  if (akseq::ui::openExternalUrl(QUrl(url))) {
     statusBar()->showMessage(uiText("status.reportCopied"), 8000);
     return;
   }
@@ -15476,6 +15476,30 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         issueFormUrl(featureTemplate) ==
             QStringLiteral("https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml");
     say("feedback form targets: %s", targetsOk ? "OK" : "FAIL");
+  }
+
+  // ---- OPENING AN EXTERNAL LINK (2026-12-01) ----------------------------------------------------
+  //
+  // The user's report: every link raised Edge's "running with elevated privileges" dialog. The copy of
+  // 8Cetra they launched carried an administrator token, and Windows will not start the default browser
+  // from one. The route is chosen by `planExternalOpen`, and these lines pin the decision without
+  // opening a browser: direct ShellExecute normally, Explorer as the medium-integrity handoff when the
+  // process is elevated. The elevation line is printed because it decides which route a real click
+  // takes, and it is invisible in every other report.
+  {
+    const QUrl link(QStringLiteral("https://github.com/matvtssf/8Cetra/issues/new"));
+    const akseq::ui::ExternalOpenPlan normal = akseq::ui::planExternalOpen(link, false);
+    const akseq::ui::ExternalOpenPlan elevated = akseq::ui::planExternalOpen(link, true);
+    say("this process is elevated: %s", akseq::ui::processIsElevated() ? "yes" : "no");
+    const bool normalOk = normal.useDesktopServices && normal.program.isEmpty();
+    say("external link route (normal): %s", normalOk ? "OK" : "FAIL");
+#ifdef Q_OS_WIN
+    const bool elevatedOk = !elevated.useDesktopServices && !elevated.program.isEmpty() &&
+                            elevated.arguments == QStringList{link.toString()};
+#else
+    const bool elevatedOk = elevated.useDesktopServices && elevated.program.isEmpty();
+#endif
+    say("external link route (elevated): %s", elevatedOk ? "OK" : "FAIL");
   }
 
   // ---- THE DRIVER PICKERS: ONE ORDER, ONE LABEL (the user, 2026-11-08) --------------------------
