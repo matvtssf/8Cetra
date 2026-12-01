@@ -6222,16 +6222,33 @@ void MainWindow::openHelpDialog() {
 // is where the user pastes them, and the form's own introduction says so.
 void MainWindow::openIssueForm(const QString& templateName) {
   const QString details = diagnosticBlock(audioSettings_);
-  QGuiApplication::clipboard()->setText(details);
   const QString url = issueFormUrl(templateName);
+  // THE LINK GOES ON THE CLIPBOARD IN BOTH OUTCOMES: it is the fallback when the browser cannot be
+  // started, and it costs nothing when it can.
+  QGuiApplication::clipboard()->setText(details + QStringLiteral("\n\n") + url);
+
+  // WINDOWS WILL NOT START A BROWSER FROM AN ELEVATED PROCESS (external_link.h has the long version).
+  // Trying it produces Edge's own "running with elevated privileges" dialog, whose restart path fails
+  // back into the same elevated shell - so the user is told what happened instead of watching nothing
+  // open. The link is already on the clipboard, which the message says.
+  if (akseq::ui::processIsElevated()) {
+    QMessageBox box(this);
+    box.setWindowTitle(uiText("report.elevated.title"));
+    box.setIcon(QMessageBox::Information);
+    box.setText(uiText("report.elevated.text"));
+    box.exec();
+    return;
+  }
+
   if (akseq::ui::openExternalUrl(QUrl(url))) {
     statusBar()->showMessage(uiText("status.reportCopied"), 8000);
     return;
   }
-  // THE BROWSER MAY BE UNREACHABLE (no default handler, or a locked-down profile). Keep the details and
-  // append the link, so the report can still be filed by hand instead of the click doing nothing.
-  QGuiApplication::clipboard()->setText(details + QStringLiteral("\n\n") + url);
-  statusBar()->showMessage(uiText("status.reportOpenFailed"), 8000);
+  QMessageBox box(this);
+  box.setWindowTitle(uiText("report.openFailed.title"));
+  box.setIcon(QMessageBox::Warning);
+  box.setText(uiText("status.reportOpenFailed"));
+  box.exec();
 }
 
 void MainWindow::refreshSongPanel() {
@@ -15480,27 +15497,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
 
   // ---- OPENING AN EXTERNAL LINK (2026-12-01) ----------------------------------------------------
   //
-  // The user's report: every link raised Edge's "running with elevated privileges" dialog. The copy of
-  // 8Cetra they launched carried an administrator token, and Windows will not start the default browser
-  // from one. The route is chosen by `planExternalOpen`, and these lines pin the decision without
-  // opening a browser: direct ShellExecute normally, Explorer as the medium-integrity handoff when the
-  // process is elevated. The elevation line is printed because it decides which route a real click
-  // takes, and it is invisible in every other report.
-  {
-    const QUrl link(QStringLiteral("https://github.com/matvtssf/8Cetra/issues/new"));
-    const akseq::ui::ExternalOpenPlan normal = akseq::ui::planExternalOpen(link, false);
-    const akseq::ui::ExternalOpenPlan elevated = akseq::ui::planExternalOpen(link, true);
-    say("this process is elevated: %s", akseq::ui::processIsElevated() ? "yes" : "no");
-    const bool normalOk = normal.useDesktopServices && normal.program.isEmpty();
-    say("external link route (normal): %s", normalOk ? "OK" : "FAIL");
-#ifdef Q_OS_WIN
-    const bool elevatedOk = !elevated.useDesktopServices && !elevated.program.isEmpty() &&
-                            elevated.arguments == QStringList{link.toString()};
-#else
-    const bool elevatedOk = elevated.useDesktopServices && elevated.program.isEmpty();
-#endif
-    say("external link route (elevated): %s", elevatedOk ? "OK" : "FAIL");
-  }
+  // The user's report: every link raised Edge's "running with elevated privileges" dialog, because the
+  // copy of 8Cetra they launched carried an administrator token and Windows will not start a browser
+  // from one. The handler now checks this and explains it instead of trying. This line prints the fact
+  // that decides which path a click takes, and it is invisible in every other report.
+  say("this process is elevated: %s", akseq::ui::processIsElevated() ? "yes" : "no");
 
   // ---- THE DRIVER PICKERS: ONE ORDER, ONE LABEL (the user, 2026-11-08) --------------------------
   //
@@ -16441,6 +16442,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // shows. Listed so a missing ja entry is a FAIL line here rather than an English word under the
       // status bar in one locale only.
       "menu.help.reportBug", "menu.help.requestFeature", "status.reportCopied", "status.reportOpenFailed",
+      // THE ELEVATED-BROWSER MESSAGE (2026-12-01): Windows will not start a browser from an elevated
+      // process, so the handler explains it. Both locales are checked here for the same reason.
+      "report.elevated.title", "report.elevated.text", "report.openFailed.title",
       "preferences.title",   "about.title",
       "transport.reverb",    "transport.snap.off", "transport.loop.on",  "transport.bpm",
       "transport.position",  "status.noundo",      "io.wav.export",      "pane.envelope",

@@ -2233,6 +2233,9 @@ menu.help.reportBug = バグを報告...
 menu.help.requestFeature = 機能をリクエスト...
 status.reportCopied = ビルド情報をクリップボードにコピーしました。フォームの「Diagnostics」欄に貼り付けてください。
 status.reportOpenFailed = ブラウザーを開けませんでした。ビルド情報と報告用リンクをクリップボードにコピーしました。
+report.elevated.title = 8Cetra は管理者として実行されています
+report.elevated.text = 8Cetra が管理者権限で実行されているため、Windows は Web ブラウザーを開けません。報告用リンクとビルド情報はクリップボードにコピーしました。ブラウザーに貼り付けてください。リンクを直接開くには、8Cetra を管理者権限なしで起動してください。
+report.openFailed.title = ブラウザーを開けませんでした
 
 # --- バイリンガル監査ラウンド (docs/21 Part III, 2026-10-25) ---------------------------------
 # UI が英語リテラルのまま表示していた文言。Song Info ペイン、ドライバーモーダル、

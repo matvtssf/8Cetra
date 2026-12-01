@@ -2467,6 +2467,9 @@ menu.help.reportBug = Report a Bug...
 menu.help.requestFeature = Request a Feature...
 status.reportCopied = Build details copied to the clipboard. Paste them into the Diagnostics field of the form.
 status.reportOpenFailed = Could not open the browser. The build details and the report link are on the clipboard.
+report.elevated.title = 8Cetra is running as administrator
+report.elevated.text = Windows will not open a web browser from an app running with administrator rights. The report link and the build details are on the clipboard - paste them into your browser. To open links directly, close 8Cetra and start it without administrator rights.
+report.openFailed.title = Could not open the browser
 
 # --- bilingual audit round (docs/21 Part III, 2026-10-25) -------------------------------
 # User-visible strings that the UI wrote as English literals. Added by the audit round
