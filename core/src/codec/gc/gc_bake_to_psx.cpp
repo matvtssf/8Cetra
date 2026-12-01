@@ -234,6 +234,7 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   std::set<int> banksUsed;
   std::size_t mappedSlots = 0;
   std::size_t multiRegion = 0;
+  std::size_t velocityRegionsCollapsed = 0;
   std::size_t percussionSkipped = 0;
   std::size_t drumKeysMapped = 0;
   std::size_t wavesMissing = 0;
@@ -371,77 +372,141 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                            "silent");
       continue;
     }
-    const GcKeyRegion& region = instrument->keyRegions.front();
-    if (region.velocities.empty()) {
+    if (instrument->keyRegions.size() > 1 || instrument->keyRegions.front().velocities.size() > 1) {
+      ++multiRegion;
+    }
+    if (instrument->keyRegions.front().velocities.empty()) {
       out.report.push_back("instrument slot " + std::to_string(slot) + " has no velocity region: the slot stays "
                            "silent");
       continue;
     }
-    if (instrument->keyRegions.size() > 1 || region.velocities.size() > 1) ++multiRegion;
-    const GcVelocityRegion& velocity = region.velocities.front();
-    // THE BANK'S WAVE BANK: JAudio's own docs give TP wave bank 0 = sound effects, 1 = music, and every TP region
-    // carries wsysId 0. The bank, not the region field, selects the sample archives.
-    const GcWave* wave = resolveWave(archive, source->waveBankId, velocity.waveId);
-    if (wave == nullptr) {
+    // EVERY KEY REGION IS BAKED, NOT JUST THE FIRST (2026-12-01). This is the source of the owner's "none of
+    // the samples used in Twilight Princess's music are exporting correctly": a JAudio instrument is a CHAIN
+    // of key regions (the hub's instruments carry them, `HubInstrument::regions`), and this bake kept only
+    // `keyRegions.front()` — so the Fallback bank had one sample per program, the writer had no key map to
+    // build, and every key of a key-split instrument played the same wave transposed. The regions are now
+    // published through `instrumentLayout` (config/instrument_layout.h), which is the description every
+    // consumer of a bank's grouping reads, so an IT/SF2/MIDI export can carry the splits.
+    //
+    // A VELOCITY SPLIT INSIDE ONE KEY REGION is still collapsed to its first entry: IT's instrument keyboard
+    // table has no velocity dimension. That is counted and named below, never silent.
+    config::BankInstrumentLayout layout;
+    layout.name = "GC bank " + std::to_string(request.bankId) + " program " + std::to_string(request.program);
+    layout.drum = false;
+    std::int32_t representative = -1;
+    int previousBaseKey = -1;
+    for (const GcKeyRegion& keyRegion : instrument->keyRegions) {
+      if (keyRegion.velocities.empty()) {
+        ++wavesMissing;
+        continue;
+      }
+      // THE REGION'S KEY RANGE. JAudio's `Inst` record carries a chain of key regions ordered by `baseKey`,
+      // which is the ROOT of that region's wave AND its upper key bound: region i covers
+      // (baseKey[i-1], baseKey[i]], the first spans from key 0, and the last reaches 127
+      // (gc_hub_material.cpp states the same law; the hub's regions are built from it).
+      const int baseKey = static_cast<int>(keyRegion.baseKey);
+      const int lowKey = previousBaseKey < 0 ? 0 : previousBaseKey + 1;
+      const int highKey = std::clamp(std::max(lowKey, baseKey), 0, 127);
+      previousBaseKey = std::max(previousBaseKey, baseKey);
+      if (keyRegion.velocities.size() > 1) ++velocityRegionsCollapsed;
+      const GcVelocityRegion& velocityRegion = keyRegion.velocities.front();
+      // THE BANK'S WAVE BANK: JAudio's own docs give TP wave bank 0 = sound effects, 1 = music, and every TP
+      // region carries wsysId 0. The bank, not the region field, selects the sample archives.
+      const GcWave* regionWave = resolveWave(archive, source->waveBankId, velocityRegion.waveId);
+      if (regionWave == nullptr) {
+        ++wavesMissing;
+        continue;
+      }
+      std::span<const std::uint8_t> regionArchiveBytes;
+      const auto cachedRegion = archiveCache.find(regionWave->archive);
+      if (cachedRegion != archiveCache.end()) {
+        regionArchiveBytes = cachedRegion->second;
+      } else {
+        regionArchiveBytes = loadArchive(regionWave->archive);
+        archiveCache.emplace(regionWave->archive, regionArchiveBytes);
+      }
+      if (regionArchiveBytes.empty()) {
+        ++wavesMissing;
+        continue;
+      }
+      auto pcmResult = decodeWave(*regionWave, regionArchiveBytes);
+      if (!pcmResult.ok()) {
+        out.report.push_back("sample for slot " + std::to_string(slot) + " was not mapped: " +
+                             pcmResult.error.detail);
+        continue;
+      }
+      std::vector<std::int16_t> pcm = std::move(pcmResult.value);
+      std::int64_t loopStart =
+          regionWave->loops ? static_cast<std::int64_t>(std::min(regionWave->loopStart, regionWave->sampleCount))
+                            : -1;
+      if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
+      const bool loopedSample = loopStart >= 0;
+      if (loopedSample) ++looped;
+      const double srcRate =
+          regionWave->sampleRate > 0.0F ? static_cast<double>(regionWave->sampleRate) : options.targetRate;
+      const double prefRate = options.targetRate > 0.0 ? options.targetRate : srcRate;
+      bool didResample = false;
+      bool adjustedRate = false;
+      const double encodedRate = alignOrResampleWaveForPsx(
+          pcm, loopStart, loopedSample, srcRate, prefRate, didResample, adjustedRate);
+      if (didResample) ++resampled;
+      const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
+      if (stream.blocks.empty()) continue;
+      play::AkaoArticulation articulation;
+      articulation.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
+      articulation.spuLoop = stream.looped
+                                 ? articulation.spuStart + static_cast<std::uint32_t>(stream.loopBlock * 16)
+                                 : articulation.spuStart;
+      articulation.adsrFields = kTransparentAdsr;
+      articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
+      if (adjustedRate) {
+        splitUnityAndCents(static_cast<int>(regionWave->baseKey), prefRate, encodedRate,
+                           articulation.unityKey, articulation.fineTuneCents);
+      } else {
+        articulation.unityKey = static_cast<int>(regionWave->baseKey);
+        articulation.fineTuneCents = 0;
+      }
+      articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
+      out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
+      const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
+      out.bank.articulations.push_back(articulation);
+      out.bank.articulationNames.push_back(lowKey == highKey
+                                               ? (layout.name + " key " + std::to_string(lowKey))
+                                               : (layout.name + " keys " + std::to_string(lowKey) + "-" +
+                                                  std::to_string(highKey)));
+      config::BankRegionLayout regionLayout;
+      regionLayout.articulation = articulationIndex;
+      regionLayout.keyLow = lowKey;
+      regionLayout.keyHigh = highKey;
+      regionLayout.pan = 64;
+      layout.regions.push_back(regionLayout);
+      // THE SLOT'S REPRESENTATIVE: the region that covers the model's middle C (72), else the first baked.
+      if (representative < 0) representative = articulationIndex;
+      if (72 >= regionLayout.keyLow && 72 <= regionLayout.keyHigh) representative = articulationIndex;
+    }
+    if (representative < 0) {
       ++wavesMissing;
       continue;
     }
-    std::span<const std::uint8_t> archiveBytes;
-    const auto cached = archiveCache.find(wave->archive);
-    if (cached != archiveCache.end()) {
-      archiveBytes = cached->second;
-    } else {
-      archiveBytes = loadArchive(wave->archive);
-      archiveCache.emplace(wave->archive, archiveBytes);
-    }
-    if (archiveBytes.empty()) {
-      ++wavesMissing;
-      continue;
-    }
-    auto pcmResult = decodeWave(*wave, archiveBytes);
-    if (!pcmResult.ok()) {
-      out.report.push_back("sample for slot " + std::to_string(slot) + " was not mapped: " +
-                           pcmResult.error.detail);
-      continue;
-    }
-    std::vector<std::int16_t> pcm = std::move(pcmResult.value);
-    std::int64_t loopStart =
-        wave->loops ? static_cast<std::int64_t>(std::min(wave->loopStart, wave->sampleCount)) : -1;
-    if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
-    const bool loopedSample = loopStart >= 0;
-    if (loopedSample) ++looped;
-    const double srcRate =
-        wave->sampleRate > 0.0F ? static_cast<double>(wave->sampleRate) : options.targetRate;
-    const double prefRate = options.targetRate > 0.0 ? options.targetRate : srcRate;
-    bool didResample = false;
-    bool adjustedRate = false;
-    const double encodedRate = alignOrResampleWaveForPsx(
-        pcm, loopStart, loopedSample, srcRate, prefRate, didResample, adjustedRate);
-    if (didResample) ++resampled;
-    const play::AdpcmStream stream = play::encodeSpuAdpcm(pcm, loopedSample ? loopStart : -1);
-    if (stream.blocks.empty()) continue;
-    play::AkaoArticulation articulation;
-    articulation.spuStart = options.spuDest + static_cast<std::uint32_t>(out.bank.samples.size());
-    articulation.spuLoop = stream.looped
-                               ? articulation.spuStart + static_cast<std::uint32_t>(stream.loopBlock * 16)
-                               : articulation.spuStart;
-    articulation.adsrFields = kTransparentAdsr;
-    articulation.adsr = play::adsrFromFields(kTransparentAdsr.data());
-    if (adjustedRate) {
-      splitUnityAndCents(static_cast<int>(wave->baseKey), prefRate, encodedRate,
-                         articulation.unityKey, articulation.fineTuneCents);
-    } else {
-      articulation.unityKey = static_cast<int>(wave->baseKey);
-      articulation.fineTuneCents = 0;
-    }
-    articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(encodedRate));
-    out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
-    const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
-    out.bank.articulations.push_back(articulation);
-    out.bank.articulationNames.push_back("GC bank " + std::to_string(request.bankId) + " program " +
-                                         std::to_string(request.program));
     if (programMap.size() <= slot) programMap.resize(slot + 1, -1);
-    programMap[slot] = articulationIndex;
+    programMap[slot] = representative;
+    // THE BANK PROGRAM SELECTS IT TOO (2026-12-01). A GC document addresses its instruments by SLOT (the
+    // import's `instrumentSlots`, and `gc_import` writes those numbers into 0xA1), while a HUB instrument's
+    // id names the SOURCE bank program (`gc:<bank>:program190`) and an export realized from the hub carries
+    // THAT number. This bake published only the slot spelling, so a realized export's 0xA1 operands resolved
+    // to nothing: measured on Twilight Princess `shop04.bms`, the writer was handed programs 0 / 7 / 120 /
+    // 190 while the map knew 0 / 1 / 2 / 3, so no program selected the bank's grouping and every instrument
+    // fell back to one sample across the keyboard. Both spellings are published; where they collide they name
+    // the same instrument (slot 0 IS program 0 in a bank whose slots are its first programs).
+    if (request.program >= 0) {
+      const auto programAt = static_cast<std::size_t>(request.program);
+      if (programMap.size() <= programAt) programMap.resize(programAt + 1, -1);
+      if (programMap[programAt] < 0) programMap[programAt] = representative;
+    }
+    if (layout.regions.size() > 1) {
+      if (out.bank.instrumentLayout.size() <= slot) out.bank.instrumentLayout.resize(slot + 1);
+      out.bank.instrumentLayout[slot] = std::move(layout);
+    }
     banksUsed.insert(request.bankId);
     ++mappedSlots;
   }
@@ -493,8 +558,14 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   }
   if (multiRegion != 0) {
     out.report.push_back(std::to_string(multiRegion) +
-                         " instrument(s) have more than one key/velocity region; only the first region is "
-                         "projected in this increment");
+                         " instrument(s) carry more than one key region: every region is baked and published "
+                         "through the bank's instrument grouping, so a key-split instrument exports as a real "
+                         "key map (an earlier round baked only the first region and every key played one sample)");
+  }
+  if (velocityRegionsCollapsed != 0) {
+    out.report.push_back(std::to_string(velocityRegionsCollapsed) +
+                         " key region(s) carry more than one VELOCITY split; only the first is baked, because a "
+                         "tracker instrument's keyboard table has no velocity dimension (named, not silent)");
   }
   if (drumKeysMapped != 0) {
     out.report.push_back(std::to_string(drumKeysMapped) +

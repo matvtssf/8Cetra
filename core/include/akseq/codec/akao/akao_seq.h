@@ -335,6 +335,20 @@ struct Sequence {
   std::int32_t ppqn = kPpqn;
   // Which driver's bytes the events came from. AKAO by default, so every existing path is unchanged.
   SourceDriver driver = SourceDriver::Akao;
+  // THE IT IMPORT'S OWN `^^^` NOTE-CUT ENCODING, and the reason it must be a FLAG rather than inferred.
+  //
+  // `it_import` writes a `0xB2 AdsrReleaseRate` control event with a 0/1 operand at a row that carried a
+  // `^^^` NOTE CUT, because the canonical note event has no "ends with no release" field (the model's
+  // instrument envelope is the release). A DIFFERENT writer reading that same opcode sees the SOURCE
+  // driver's release-rate command, whose operand means whatever that driver's register means — on the
+  // Nintendo 64 `adsrDecayIndex` 0 is "hold for ever" and 1 is a 22-second release (docs/214), the exact
+  // opposite of a cut. Reading it as a cut is how a foreign song's long notes were truncated: measured
+  // 2026-12-01 on Zelda 64 (72 notes), SMRPG (7,744) and Twilight Princess (760) as `^^^` cells, with the
+  // instrument's own envelope already saying what the end should sound like.
+  //
+  // So the fact lives on the model, set only by the IT import (and by nothing else), and the IT writer is
+  // the only reader. Every other driver's `0xB2` is what its driver says it is: an envelope statement.
+  bool itNoteCutMarkers = false;
   // The S-DSP echo state when this model came from (or is destined for) the SNES family; `present` is
   // false for every PlayStation source, so nothing existing changes. See `SnesEchoState` above.
   SnesEchoState snesEcho;

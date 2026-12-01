@@ -268,6 +268,15 @@ struct ExportReport {
   int pitchBendRuns = 0;            // 0xA4 bends written as Exx/Fxx portamento runs
   int shortInstruments = 0;         // "short" instrument copies created (envelope ends the note)
   int shortInstrumentNotes = 0;     // notes ended by a short copy instead of a cut cell
+  // NOTES ENDED BY A CUT THE SOURCE ITSELF STATED. Only an .it module can state one (its `^^^` row), which
+  // the import carries as a `0xB2` marker; every other source's note end is a `===` release, because the
+  // instrument's own envelope is what says how the note ends. A non-zero count from a non-IT source is a
+  // defect, not a setting.
+  int sourceCutNotes = 0;
+  // INSTRUMENTS WHOSE SOURCE ENVELOPE FADES TO SILENCE WHILE THE KEY IS STILL DOWN. A tracker envelope has one
+  // sustain point and cannot say "release from wherever you are", so such a note is ended by a per-length
+  // "short" copy; a note held past the source's fade sounds longer than the source in the module.
+  int heldFadeInstruments = 0;
   int drumInstruments = 0;          // per-drum-key instruments built from 0EC kit records
   int drumNotes = 0;                // notes placed through a kit record
   int glideOverriddenEffects = 0;   // G FF cells that displaced a command on a slur-target row

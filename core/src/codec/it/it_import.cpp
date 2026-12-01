@@ -2785,6 +2785,10 @@ Result<ItImport> importIt(const Module& module, const ItImportOptions& options) 
   Sequence& sequence = out.sequence;
   sequence.ppqn = kItModelPpqn;
   sequence.driver = SourceDriver::Akao;  // the events are canonical AKAO opcodes, exactly as the NDS import
+  // THE `^^^` NOTE CUT IS A TRACKER FACT THIS MODEL ENCODES AS A `0xB2` EVENT (akao_seq.h's flag). Set HERE
+  // and nowhere else, so the writer can tell its own round-trip marker from a source driver's release-rate
+  // command whose operand means something else entirely.
+  sequence.itNoteCutMarkers = true;
   sequence.reverbType = 0;               // Impulse Tracker has no reverb unit (user item 8)
   sequence.snesEcho = codec::akao::SnesEchoState{};  // and no S-DSP echo
   sequence.offset = 0;

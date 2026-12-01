@@ -1874,12 +1874,18 @@ void testNoteInsideExpressionFadeUsesTheRampLevel() {
   }
 }
 
-// THE USER'S 2026-11-07 REPORT, length half: "the notes also play a bit long but it looks like you don't
-// have space to cut the notes, normally how I would do it in Impulse Tracker is modify the volume
-// envelope for the instrument". 2-tick plucks under a per-row pan change: the row's effect column is
-// taken, so each note ends by a "short" copy of its instrument whose envelope ends at 2 ticks — the pan
-// cells survive and nothing rings.
-void testShortInstrumentEndsNotesWhenTheColumnIsTaken() {
+// THE NOTE-END LAW (rewritten 2026-12-01). This fixture is a REAL FF7-shaped register: instant attack,
+// sustain level 15 (hold at full), a frozen sustain and an instant release — the "hold at full" template every
+// FF7 instrument record carries. 2-tick plucks under a per-row pan change, so the row's effect column is taken.
+//
+// WHAT THIS USED TO ASSERT, and why it was wrong: "every pluck ends by the short copy's envelope" — the writer
+// picked `^^^`/a short copy whenever the instrument's simulated release was shorter than 50 ms, so a
+// hold-at-full instrument (whose envelope DOES hold until the key lifts) had every note hard-cut anyway. That
+// threshold is what cut 7,744 notes of a Super Mario RPG song and 72 of an Ocarina of Time one (2026-12-01).
+// A hold-at-full envelope carries a sustain point, so a tracker note-off IS the faithful end: the note releases
+// through the envelope, and where the next note starts on the end's row that key-on ends it (NNA = cut).
+// The pan cells must still survive — that was the point of the report this test came from.
+void testHoldAtFullNotesEndWithoutInventedCuts() {
   Sequence sequence;
   sequence.ppqn = 24;
   sequence.trackBits = 0x1;
@@ -1898,27 +1904,59 @@ void testShortInstrumentEndsNotesWhenTheColumnIsTaken() {
   sequence.tracks.push_back(std::move(track));
 
   const ExportResult result = runExport(sequence, makeHoldAtFullBank(), nullptr);
-  checkEq(result.report.shortInstruments, 1, "one short copy serves every 2-tick note");
-  checkEq(result.report.shortInstrumentNotes, 4, "every pluck ends by the short copy's envelope");
+  checkEq(result.report.shortInstruments, 0, "a hold-at-full instrument needs no short copy");
+  checkEq(result.report.sourceCutNotes, 0, "no note is cut when the source never stated a cut");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
-  check(rows.size() > 3, "the short-instrument fixture produced a pattern long enough");
+  check(rows.size() > 3, "the pan fixture produced a pattern long enough");
   if (rows.size() > 3) {
     for (int row = 0; row < 4; ++row) {
       checkEq(rows[row][0].effect, 24, "row " + std::to_string(row) + " keeps its pan command (X)");
-      checkEq(rows[row][0].instrument, 2, "row " + std::to_string(row) + " plays the short copy");
+      check(rows[row][0].instrument == 1, "row " + std::to_string(row) + " plays the plain instrument");
+      check(rows[row][0].note != 254, "row " + std::to_string(row) + " is not a note cut");
     }
   }
-  if (result.module.instruments.size() >= 2) {
-    const akseq::codec::it::Envelope& env = result.module.instruments[1].volumeEnvelope;
-    checkEq(env.pointCount, 3, "the short copy's envelope: hold, hold, silent");
-    if (env.pointCount == 3) {
-      checkEq(env.points[1].tick, 1, "full level through tick 1");
-      checkEq(env.points[2].tick, 2, "silent at the note's own end tick");
-      checkEq(env.points[2].value, 0, "the copy's envelope ends in silence");
-    }
-    check(result.module.instruments[1].name.find("short") != std::string::npos,
-          "the copy is named the user's way (\"short\")");
+  // The instrument itself carries the hold-then-release shape, so a note-off has something to release.
+  if (!result.module.instruments.empty()) {
+    const akseq::codec::it::Envelope& env = result.module.instruments[0].volumeEnvelope;
+    check(env.enabled, "the instrument carries a volume envelope");
+    check(env.sustainEnabled, "the envelope has a sustain point for `===` to leave");
   }
+}
+
+// THE OTHER SHAPE (the case that still needs the short copy): an envelope whose source FADES TO SILENCE while
+// the key is still down has no sustain point to release from, so the writer ends those notes with a per-length
+// copy whose envelope follows the source's held curve and reaches silence at the note's own end.
+void testFadeWhileHeldNotesEndByShortCopy() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 16;
+  sequence.noteCount = 4;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  for (int k = 0; k < 4; ++k) {
+    track.events.push_back(makeNote(k * 6, 72, 2, static_cast<std::uint32_t>(k * 2 + 1)));
+  }
+  track.events.push_back(makeEnd(48, 9));
+  sequence.tracks.push_back(std::move(track));
+
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::chip::spu::EnvelopeRegister& reg = bank.articulations[0].adsr;
+  reg.attackShift = 0;
+  reg.attackStep = 3;
+  reg.sustainLevel = 12;        // the decay lands at -6 dB
+  reg.sustainDecreasing = true;  // and the sustain then RAMPS DOWN to silence while the key is held
+  reg.sustainShift = 6;
+  reg.sustainStep = 1;
+  reg.releaseShift = 4;
+
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  check(result.report.heldFadeInstruments >= 1,
+        "the fade-while-held shape is counted in the report");
+  checkEq(result.report.sourceCutNotes, 0, "the short copy replaces the cut, it does not add one");
+  check(result.report.shortInstruments >= 1,
+        "a fade-while-held instrument gets a per-length copy to end its notes");
 }
 
 // THE USER'S 2026-11-07 REPORT (Fighting / Crazy Motorcycle): "notes play indefinitely and not using
@@ -2614,7 +2652,8 @@ int main() {
   testDrumKitNotesUseTheKitRecords();
   testTiedNoteUnderVolumeSlideKeepsItsLength();
   testNoteInsideExpressionFadeUsesTheRampLevel();
-  testShortInstrumentEndsNotesWhenTheColumnIsTaken();
+  testHoldAtFullNotesEndWithoutInventedCuts();
+  testFadeWhileHeldNotesEndByShortCopy();
   testSlurRunIsNotARoll();
   testVolumeColumnG9ImportsAsSlur();
   testFixtureExport();

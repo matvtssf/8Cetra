@@ -497,6 +497,8 @@ struct BuildTally {
   int instrumentsDeduplicated = 0;     // byte-identical written instruments merged into their first copy
   int pitchBendRuns = 0;               // 0xA4 bends written as Exx/Fxx portamento runs
   int shortInstruments = 0;            // "short" instrument copies created (the user's envelope cut)
+  int heldFadeInstruments = 0;         // envelopes whose source fades to silence while the key is held
+  int groupedEnvelopesDisagreed = 0;   // bank-grouped instruments whose regions carry different envelopes
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
   int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
   int bankKitNotes = 0;                // notes placed through a bank kit row
@@ -908,6 +910,97 @@ class SongBuilder {
     report_.initialTempo = itTempoForBpm(tempoMap_.front().bpm, ppqn, tickScale);
   }
 
+  // ---- the bank's own instrument grouping ---------------------------------------------------------
+  //
+  // A BANK THAT DECLARES ITS GROUPING KNOWS WHICH REGIONS ARE ONE INSTRUMENT, and that description is
+  // `AkaoBank::instrumentLayout` (config/instrument_layout.h; docs/150). Its own comment states what it is
+  // for: "`modelFromBank` is what the Instruments tab and the shell's model are built from when a bank
+  // declares its own grouping; when the list is empty `modelFromBank` makes one instrument per PROGRAM".
+  //
+  // THE IT WRITER USED TO IGNORE IT, and that is the "none of the samples are right" report: a key-split
+  // instrument (a GameCube/Wii bank's per-key wave map, a SNES kit piece, FFX's stereo chains) was written
+  // as ONE 1:1 instrument naming ONE sample for all 120 keys, so every key of a multi-region instrument
+  // played the same sample transposed. Measured 2026-12-01 on Twilight Princess `shop04.bms` (GC song 139):
+  // 19 written instruments, every one of them `keys=120 runs=[[0,120,60]]`, for a hub that carries 684
+  // samples and 238 region-mapped instruments; and on Super Mario RPG 101 the 12 kit rows were not in the
+  // module at all. IT expresses the grouping exactly — its instrument is a 120-key table of (note, sample)
+  // pairs — so the fix is to build the table from the bank's regions instead of from one articulation.
+  //
+  // WHICH ENTRIES ARE WRITTEN: only those a PROGRAM event selects (plus, for a kit entry, a kit row a
+  // percussion note actually hits). An AKAO bank carries every program the game ships; writing 128 instruments
+  // of which 4 sound is the bloat docs/141 §"one instrument per used articulation" already rejected.
+  [[nodiscard]] std::vector<std::size_t> layoutEntriesToWrite() {
+    std::vector<std::size_t> entries;
+    if (bank_.instrumentLayout.empty()) return entries;
+    if (model_ != nullptr && !model_->instruments.empty()) return entries;  // the model IS the grouping
+    std::set<int> usedPrograms;
+    for (const codec::akao::Track& track : sequence_.tracks) {
+      for (const Event& event : track.events) {
+        if (event.category == Category::Control &&
+            (event.opcode == 0xA1 || event.opcode == 0xF2 || event.opcode == 0xF4)) {
+          const int program = event.opcode == 0xF4 ? event.raw[0] : (event.operand & 0xFF);
+          if (program >= 0) usedPrograms.insert(program);
+        }
+      }
+    }
+    usedPrograms_ = usedPrograms;  // the report names them when no grouping entry is selected
+    // A KIT ENTRY IS ALSO REACHED BY A PERCUSSION NOTE'S KEY (the bank's `percussionIndex` rows), which no
+    // 0xA1 names on every family. Mark the entry whose single-key region is that key.
+    std::set<int> percussionKeys;
+    for (const codec::akao::Track& track : sequence_.tracks) {
+      if (track.voiceKind != codec::akao::VoiceKind::Percussion) continue;
+      for (const Event& event : track.events) {
+        if (event.category == Category::Note && event.key >= 0) percussionKeys.insert(event.key);
+      }
+    }
+    // THE PROGRAM A DOCUMENT EMITS AND THE BANK'S PROGRAM MAP ARE NOT ALWAYS THE SAME NUMBERING. A GameCube
+    // document addresses its bank by SLOT (`instrumentSlots`, and its 0xA1 operands are those slot numbers);
+    // the bake's `programMap` is what resolves a slot to an articulation, and the writer may be handed a
+    // sequence whose operands are either spelling. So a used program is matched BOTH ways: directly as an
+    // entry index, and through the bank's own map to the articulation the program selects, whose owning entry
+    // is the instrument the program meant. Only a program the bank actually maps is resolved this way; the
+    // `program % articulationCount()` fallback is not a mapping and must never select an instrument.
+    std::map<std::size_t, std::size_t> articulationToEntry;
+    for (std::size_t entry = 0; entry < bank_.instrumentLayout.size(); ++entry) {
+      for (const config::BankRegionLayout& region : bank_.instrumentLayout[entry].regions) {
+        if (region.articulation < 0) continue;
+        articulationToEntry.emplace(static_cast<std::size_t>(region.articulation), entry);
+      }
+    }
+    std::set<std::size_t> wantedEntries;
+    for (const int program : usedPrograms) {
+      if (program < 0) continue;
+      if (static_cast<std::size_t>(program) < bank_.instrumentLayout.size() &&
+          !bank_.instrumentLayout[static_cast<std::size_t>(program)].regions.empty()) {
+        wantedEntries.insert(static_cast<std::size_t>(program));
+      }
+      const bool mapped = static_cast<std::size_t>(program) < bank_.programMap.size() &&
+                          bank_.programMap[static_cast<std::size_t>(program)] >= 0;
+      if (!mapped) continue;
+      const std::size_t resolved = bank_.articulationForProgram(program);
+      if (const auto owner = articulationToEntry.find(resolved); owner != articulationToEntry.end()) {
+        wantedEntries.insert(owner->second);
+      }
+    }
+    for (std::size_t entry = 0; entry < bank_.instrumentLayout.size(); ++entry) {
+      const config::BankInstrumentLayout& layout = bank_.instrumentLayout[entry];
+      if (layout.regions.empty()) continue;  // a hole in the layout (the GC bake resizes by program)
+      bool wanted = wantedEntries.count(entry) != 0;
+      if (!wanted) {
+        for (const config::BankRegionLayout& region : layout.regions) {
+          if (region.articulation < 0) continue;
+          if (layout.drum && region.keyLow == region.keyHigh &&
+              percussionKeys.count(region.keyLow) != 0) {
+            wanted = true;
+            break;
+          }
+        }
+      }
+      if (wanted) entries.push_back(entry);
+    }
+    return entries;
+  }
+
   // ---- samples: the articulations the song plays, decoded and tuned ------------------------------
   //
   // THE USER'S 2026-11-06 ITEM 3: "Not every sample needs to be exported. We're going far beyond impulse
@@ -920,6 +1013,7 @@ class SongBuilder {
     const std::size_t available = bank_.articulationCount();
     usedArticulations_.assign(available, false);
     if (available == 0) return;
+    layoutEntries_ = layoutEntriesToWrite();
     for (const auto& track : timeline_.tracks) {
       int program = 0;
       for (const Event& event : track.events) {
@@ -933,6 +1027,26 @@ class SongBuilder {
           if (articulation < available) usedArticulations_[articulation] = true;
         }
       }
+    }
+    // A WRITTEN KEY MAP'S REGIONS ARE USERS (see `layoutEntriesToWrite`): the sample a key selects is named
+    // by the region, never by an 0xA1, so without this a multi-region instrument's other halves would not be
+    // written and every key would read as "no sample".
+    std::size_t layoutSamplesAdded = 0;
+    for (const std::size_t entry : layoutEntries_) {
+      for (const config::BankRegionLayout& region : bank_.instrumentLayout[entry].regions) {
+        if (region.articulation < 0) continue;
+        const auto index = static_cast<std::size_t>(region.articulation);
+        if (index >= available || usedArticulations_[index]) continue;
+        usedArticulations_[index] = true;
+        ++layoutSamplesAdded;
+      }
+    }
+    if (layoutSamplesAdded > 0) {
+      report_.diagnostics.push_back(
+          std::to_string(layoutSamplesAdded) +
+          " bank articulation(s) were added to the written samples because the bank's own instrument "
+          "grouping names them: a key-split or kit instrument selects its sample by KEY, not by any program "
+          "the sequence emits");
     }
     // THE KIT RECORDS ARE USERS TOO (the user's Fighting/Motorcycle report): a drum track carries no
     // 0xA1 of its own — it goes straight onto a kit with 0xEC — so without this the kit's articulations
@@ -1193,6 +1307,121 @@ class SongBuilder {
           programToInstrument_.emplace(program, modelIndexToWritten[i]);
         }
       }
+    } else if (!layoutEntries_.empty()) {
+      // THE BANK'S OWN GROUPING (see `layoutEntriesToWrite`): one IT instrument per layout entry, its
+      // keyboard table built from the entry's REGIONS. `keyboardNote` stays 1:1 because the pitch law needs
+      // no per-key transpose: a sample's C-5 speed is `c5SpeedForUnity` at ITS unity key, and the written
+      // note is already `modelKey - 12`, so the pair cancels to the source's own pitch (see the header's
+      // note mapping). A region that names no sample leaves its keys empty, which is a fact of the source
+      // map rather than a hole filled with a neighbour's sound.
+      std::map<std::size_t, int> articulationToInstrument;     // articulation -> WRITTEN INSTRUMENT number
+      std::map<std::size_t, int> articulationToSampleNumber;   // articulation -> WRITTEN SAMPLE number
+      const auto sampleNumberFor = [&](std::size_t articulation) -> int {
+        if (const auto known = articulationToSampleNumber.find(articulation);
+            known != articulationToSampleNumber.end()) {
+          return known->second;
+        }
+        const int mapped = articulation < articulationToSample_.size()
+                               ? articulationToSample_[articulation]
+                               : 0;
+        if (mapped > 0) articulationToSampleNumber.emplace(articulation, mapped);
+        return mapped > 0 ? mapped : 0;
+      };
+      for (const std::size_t entry : layoutEntries_) {
+        if (instruments_.size() >= instrumentCeiling) {
+          ++tally_.instrumentsDroppedByCeiling;
+          continue;
+        }
+        const config::BankInstrumentLayout& layout = bank_.instrumentLayout[entry];
+        Instrument instrument;
+        instrument.present = true;
+        instrument.name = layout.name.empty() ? ("Bank instrument " + std::to_string(entry))
+                                              : layout.name;
+        for (int key = 0; key < kKeyboardKeys; ++key) {
+          const int modelKey = key + 12;
+          int sampleNumber = 0;
+          for (const config::BankRegionLayout& candidate : layout.regions) {
+            if (modelKey < candidate.keyLow || modelKey > candidate.keyHigh) continue;
+            // the driver's own rule: the FIRST region whose range contains the note wins
+            if (candidate.articulation >= 0) {
+              sampleNumber = sampleNumberFor(static_cast<std::size_t>(candidate.articulation));
+            }
+            break;
+          }
+          instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+          instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+        }
+        // THE ENVELOPE: the entry's own articulation. A grouped instrument states ONE envelope per
+        // instrument in the bank's contract, and the region rows carry their own ADSR only where the format
+        // has per-region envelopes; the first playable region is the representative. A layout whose regions
+        // disagree is counted so the report can say the module carries one of them.
+        const play::AkaoArticulation* articulation = nullptr;
+        std::int32_t firstSustainNibble = -1;
+        for (const config::BankRegionLayout& candidate : layout.regions) {
+          if (candidate.articulation < 0) continue;
+          const auto artIndex = static_cast<std::size_t>(candidate.articulation);
+          if (artIndex >= bank_.articulations.size()) continue;
+          if (articulation == nullptr) {
+            articulation = &bank_.articulations[artIndex];
+            firstSustainNibble = articulation->adsrFields[2];
+            continue;
+          }
+          if (bank_.articulations[artIndex].adsrFields[2] != firstSustainNibble) {
+            ++tally_.groupedEnvelopesDisagreed;
+            break;
+          }
+        }
+        applyAdsrEnvelope(instrument, articulation);
+        instrument.defaultPan = 128;
+        instrument.globalVolume = 128;
+        const int number = static_cast<int>(instruments_.size()) + 1;
+        for (const config::BankRegionLayout& candidate : layout.regions) {
+          if (candidate.articulation < 0) continue;
+          articulationToInstrument.emplace(static_cast<std::size_t>(candidate.articulation), number);
+        }
+        instrumentLayoutToWritten_.emplace(entry, number);
+        // WHAT THE ENTRY ACTUALLY CARRIED, per written instrument: a key map built from regions that all name
+        // ONE articulation is indistinguishable from the 1:1 fallback in the module, so the report states both
+        // counts rather than claiming a key split it did not write. (`instrument` is moved from below, so the
+        // name is copied first.)
+        const std::string writtenName = instrument.name;
+        std::set<int> distinctSamples;
+        for (const config::BankRegionLayout& candidate : layout.regions) {
+          if (candidate.articulation >= 0) {
+            distinctSamples.insert(sampleNumberFor(static_cast<std::size_t>(candidate.articulation)));
+          }
+        }
+        instruments_.push_back(std::move(instrument));
+        std::string regionText;
+        for (const config::BankRegionLayout& candidate : layout.regions) {
+          if (!regionText.empty()) regionText += ", ";
+          regionText += std::to_string(candidate.keyLow) + "-" + std::to_string(candidate.keyHigh) +
+                        "->art" + std::to_string(candidate.articulation) + "/smp" +
+                        std::to_string(candidate.articulation >= 0
+                                           ? sampleNumberFor(static_cast<std::size_t>(candidate.articulation))
+                                           : 0);
+        }
+        report_.diagnostics.push_back(
+            "instrument " + std::to_string(number) + " (\"" + writtenName + "\"): " +
+            std::to_string(layout.regions.size()) + " key region(s) naming " +
+            std::to_string(distinctSamples.size()) + " distinct sample(s): " + regionText);
+      }
+      articulationToWritten_ = articulationToInstrument;
+      // THE PROGRAM -> INSTRUMENT MAP FOLLOWS THE GROUPING, not the articulation the program resolves to:
+      // the entry IS the instrument a program selects (the whole point of the layout).
+      for (const auto& [entry, number] : instrumentLayoutToWritten_) {
+        if (entry <= 255) programToInstrument_.emplace(static_cast<int>(entry), number);
+      }
+      // ... and a program the layout does NOT group keeps the articulation route below.
+      for (int program = 0; program < 128; ++program) {
+        if (programToInstrument_.count(program) != 0) continue;
+        const std::size_t articulation = bank_.articulationForProgram(program);
+        const int number = articulation < bank_.articulations.size() &&
+                                   articulationToInstrument.count(articulation) != 0
+                               ? articulationToInstrument[articulation]
+                               : 0;
+        programToInstrument_.emplace(program, number);
+      }
     } else {
       // ONE IT INSTRUMENT PER USED ARTICULATION, not per program (the user's 2026-11-07 report: "I don't
       // know why some of the instruments are duplicated" — a 3-sample song wrote 128 instruments, one per
@@ -1274,6 +1503,58 @@ class SongBuilder {
         programToInstrument_.emplace(program, static_cast<int>(i) + 1);
       }
     }
+    // WHICH DESCRIPTION OF THE SONG'S INSTRUMENTS THIS MODULE CARRIES, said plainly: the three routes produce
+    // different modules from the same song, and a reader (or the next round) must not have to guess which one
+    // ran. A key-mapped instrument is the only route that can carry a multi-region/key-split source.
+    const auto keyMappedCount = [this]() {
+      std::size_t mapped = 0;
+      for (const Instrument& instrument : instruments_) {
+        bool varied = false;
+        for (int key = 1; key < kKeyboardKeys; ++key) {
+          if (instrument.keyboardSample[static_cast<std::size_t>(key)] !=
+              instrument.keyboardSample[0]) {
+            varied = true;
+            break;
+          }
+        }
+        if (varied) ++mapped;
+      }
+      return mapped;
+    };
+    const std::size_t keyMapped = keyMappedCount();
+    std::string route;
+    if (model_ != nullptr && !model_->instruments.empty()) {
+      route = "from the session's instrument model (" + std::to_string(model_->instruments.size()) +
+              " row(s))";
+    } else if (!layoutEntries_.empty()) {
+      route = "from the BANK's own instrument grouping (" + std::to_string(layoutEntries_.size()) +
+              " of " + std::to_string(bank_.instrumentLayout.size()) + " declared entr(ies))";
+    } else {
+      std::string programs;
+      int shown = 0;
+      for (const int program : usedPrograms_) {
+        if (shown++ >= 12) {
+          programs += " ...";
+          break;
+        }
+        programs += " " + std::to_string(program);
+        if (static_cast<std::size_t>(program) < bank_.programMap.size() &&
+            bank_.programMap[static_cast<std::size_t>(program)] >= 0) {
+          programs += "->art" + std::to_string(bank_.programMap[static_cast<std::size_t>(program)]);
+        } else {
+          programs += "(unmapped)";
+        }
+      }
+      route = "one per used articulation: " +
+              std::string(bank_.instrumentLayout.empty()
+                              ? "the bank declares no instrument grouping"
+                              : "the bank declares " + std::to_string(bank_.instrumentLayout.size()) +
+                                    " grouping entr(ies) but none is selected by the used program(s):" + programs);
+    }
+    report_.diagnostics.push_back(std::to_string(instruments_.size()) +
+                                  " instrument(s) written " + route + "; " +
+                                  std::to_string(keyMapped) +
+                                  " of them carry a KEY MAP (more than one sample across the keyboard)");
   }
 
   Instrument instrumentFromModel(const config::Instrument& source) {
@@ -1285,7 +1566,7 @@ class SongBuilder {
     instrument.nna = clampInt(source.nna, 0, 3);
     instrument.dct = clampInt(source.dct, 0, 3);
     instrument.dca = clampInt(source.dca, 0, 2);
-    instrument.fadeOut = clampInt(source.fadeOut, 0, 65535);
+    instrument.fadeOut = static_cast<std::uint16_t>(clampInt(source.fadeOut, 0, 65535));
     instrument.globalVolume = 128;
     instrument.defaultPan = 128;
     // THE TRACKER INSTRUMENT'S OWN FILTER AND ENVELOPES (docs/221). When the model carries them (an IT
@@ -1374,8 +1655,12 @@ class SongBuilder {
   // which is what an envelope-less instrument with a zero fadeout does in every IT player. Every
   // instrument gets a 128 fadeout as the backstop that kills whatever the envelope leaves (IT applies the
   // fadeout once the volume envelope has finished; 128 of 1024 per tick is this app's own importer law).
-  // The release-seconds sentinel for "this instrument's bank carries no usable ADSR": the end policy
-  // reads >= kAudibleReleaseSeconds as "release", so the sentinel forces the releasing end.
+  //
+  // `instrumentReleaseSeconds_` is no longer an END POLICY input: a note-off is always a release now, so
+  // the writer does not decide the end's class from a threshold on this number (that threshold is what cut
+  // 7,744 notes of an SMRPG song). It is kept because the report states how many written instruments carry
+  // a measured release at all, which is the one thing a reader needs to tell "the module releases through
+  // the source's envelope" from "the module falls back to the fadeout". The sentinel marks the latter.
   static constexpr double kNoAdsrInformation = 1.0e9;
 
   // ---- THE "SHORT" INSTRUMENT (the user's tracking technique) --------------------------------------
@@ -1558,6 +1843,7 @@ class SongBuilder {
 
     instruments_.push_back(std::move(variant));
     instrumentReleaseSeconds_.push_back(0.0);  // a short copy ends itself; it never asks for a release
+    instrumentSelfEnds_.push_back(0);
     const int number = static_cast<int>(instruments_.size());
     shortVariants_.emplace(key, number);
     ++tally_.shortInstruments;
@@ -1570,6 +1856,7 @@ class SongBuilder {
       // Keep the release vector aligned with the written instrument numbers; no ADSR known means the
       // end policy releases (the no-information rule below).
       instrumentReleaseSeconds_.push_back(kNoAdsrInformation);
+      instrumentSelfEnds_.push_back(0);
       return;
     }
     const AdsrShape shape = simulateAdsr(articulation->adsr);
@@ -1590,7 +1877,11 @@ class SongBuilder {
         noInformation || shape.attackOrDecayIncomplete
             ? kNoAdsrInformation
             : shape.releaseSeconds);
-    if (shape.attackOrDecayIncomplete) return;  // a frozen register: the fadeout backstop is the answer
+    if (shape.attackOrDecayIncomplete) {
+      instrumentSelfEnds_.push_back(0);
+      return;  // a frozen register: the fadeout backstop is the answer
+    }
+    instrumentSelfEnds_.push_back(shape.selfTerminating ? 1 : 0);
     const int itTempo = report_.initialTempo;
 
     Envelope& env = instrument.volumeEnvelope;
@@ -1629,37 +1920,53 @@ class SongBuilder {
     const int attackEndTick = env.points[static_cast<std::size_t>(attackEndIndex)].tick;
     const int decayTick = attackEndTick + envelopeTickFor(shape.decaySeconds, itTempo);
 
-    if (!shape.selfTerminating) {
-      // The ordinary case: the sustain settles at a level and holds it until key-off. The sustain loop
-      // anchors there and the release follows as the tail, so a note-off plays the SPU's release. The
-      // decay node carries the decay target; a sustain whose settled level differs (the SPU sustain
-      // always ramps) gets a second node for the settle.
+    // THE ENVELOPE'S SHAPE, AND THE ONE THING A TRACKER ENVELOPE CANNOT SAY.
+    //
+    // TWO SHAPES, decided by the SOURCE's own envelope (`simulateAdsr`):
+    //
+    //  * IT HOLDS: the sustain settles at a level and stays there until key-off. Written as attack → decay →
+    //    a settle node → a sustain point there → the release tail. A `===` then releases exactly as the
+    //    source's register does, so EVERY note end is a `===` (see the note-off pass).
+    //
+    //  * IT FADES WHILE HELD (a "self-terminating" sustain — piano/pluck rows, and Ocarina of Time's three
+    //    plucked articulations): the source has already reached silence before the key lifts, so there is
+    //    no level for a key-off to release FROM. Written as attack → decay → the fade to zero with NO
+    //    sustain point. A tracker envelope has ONE sustain point, so it cannot express "release from
+    //    wherever you are"; such a note is therefore ended by the writer's own per-length "short" copy
+    //    (`shortInstrumentFor`), whose envelope follows the source's held curve and then reaches silence at
+    //    the note's own end. That is the user's own tracking technique and it is the only spelling that
+    //    keeps both the source's decay AND the note's length.
+    {
       int sustainIndex = attackEndIndex;
-      if (valueOf(shape.decayTargetRaw) != 64) {
-        push(decayTick, valueOf(shape.decayTargetRaw));
+      const int decayTargetValue = valueOf(shape.decayTargetRaw);
+      if (decayTargetValue != 64) {
+        push(decayTick, decayTargetValue);
         sustainIndex = node - 1;
       }
-      if (valueOf(shape.holdLevelRaw) != valueOf(shape.decayTargetRaw)) {
+      if (shape.selfTerminating) {
+        // The source's own fade to silence, in the same places, with no sustain point. The note-end pass
+        // gives these instruments a per-length copy; the fade is what a note held to the end of the piece
+        // sounds like.
         push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
                  envelopeTickFor(shape.settleSeconds, itTempo),
-             valueOf(shape.holdLevelRaw));
-        sustainIndex = node - 1;
+             0);
+        ++tally_.heldFadeInstruments;
+      } else {
+        const int holdValue = valueOf(shape.holdLevelRaw);
+        if (holdValue != decayTargetValue) {
+          push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
+                   envelopeTickFor(shape.settleSeconds, itTempo),
+               holdValue);
+          sustainIndex = node - 1;
+        }
+        env.sustainEnabled = true;
+        env.sustainBegin = sustainIndex;
+        env.sustainEnd = sustainIndex;
+        // The tail: from the sustained level to silence, over the source's own release time.
+        push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
+                 envelopeTickFor(shape.releaseSeconds, itTempo),
+             0);
       }
-      env.sustainEnabled = true;
-      env.sustainBegin = sustainIndex;
-      env.sustainEnd = sustainIndex;
-      push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
-               envelopeTickFor(shape.releaseSeconds, itTempo),
-           0);
-    } else {
-      // A self-terminating sustain (piano-like): the SPU floors at zero while the key is still down, so
-      // the note dies on its own and there is nothing for a note-off to release. The envelope runs attack,
-      // decay, the sustain ramp to silence — and the fadeout backstop ends the voice at the envelope end.
-      push(decayTick, valueOf(shape.decayTargetRaw));
-      const int sustainTick =
-          env.points[static_cast<std::size_t>(node - 1)].tick +
-          envelopeTickFor(shape.settleSeconds, itTempo);
-      push(sustainTick, 0);
     }
     env.pointCount = node;
   }
@@ -1685,12 +1992,21 @@ class SongBuilder {
     std::vector<PendingNote> pendingNotes;
     std::vector<TrackState> states(trackCount_);
 
-    // Pass A: the note-off class hints. An instantaneous 0xB2 release at a tick is how it-import bakes a
-    // `^^^` cut; the writer emits 254 there rather than 255. It never invents 253: a fade is a baked volume
-    // ramp in the model, and the terminal event is a normal note off.
-    for (std::size_t t = 0; t < trackCount_; ++t) {
-      for (const Event& event : timeline_.tracks[t].events) {
-        if (event.opcode == 0xB2 && event.raw[0] <= 1) states[t].instantReleaseTicks.push_back(event.tick);
+    // Pass A: the note-off class hints. An instantaneous 0xB2 release at a tick is how `it_import` bakes a
+    // `^^^` cut, so the writer emits 254 there rather than 255. It never invents 253: a fade is a baked
+    // volume ramp in the model, and the terminal event is a normal note off.
+    //
+    // THIS READ IS GATED ON THE MODEL'S OWN PROVENANCE (akao_seq.h's `itNoteCutMarkers`). A `0xB2` from any
+    // other source is the SOURCE DRIVER'S release-rate command, and its operand is that driver's register
+    // value: on the N64 the same byte is `adsrDecayIndex`, where 0 is "hold for ever" and 1 is a 22-second
+    // release. Treating it as a cut truncated 72 notes of an Ocarina of Time song, 7,744 of a Super Mario RPG
+    // one and 760 of a Twilight Princess one (measured 2026-12-01) — the instrument's own envelope said what
+    // the end should sound like, and this pass overrode it.
+    if (sequence_.itNoteCutMarkers) {
+      for (std::size_t t = 0; t < trackCount_; ++t) {
+        for (const Event& event : timeline_.tracks[t].events) {
+          if (event.opcode == 0xB2 && event.raw[0] <= 1) states[t].instantReleaseTicks.push_back(event.tick);
+        }
       }
     }
     const auto hasInstantReleaseNear = [&states](std::size_t t, std::int32_t tick) {
@@ -2033,12 +2349,25 @@ class SongBuilder {
     // model's sounding length (`audibleTicksOfNote`: written span minus the driver's two-tick cut, plus any
     // ties) is what a staccato part needs; a note whose end row is the next note's row needs nothing.
     //
-    // THE OFF IS A RELEASE, NOT A CUT (the user's 2026-11-07 report: "note offs aren't working any more").
-    // The driver ends every note two ticks early, so on a coarse grid almost every end is off the row —
-    // and the previous round encoded those as SCx, a HARD cut, which threw away the instrument envelope's
-    // release on nearly every note of the song. A normal end goes back to `===` on its rounded row (up to
-    // half a row of quantisation, masked by the release); only the instantaneous-release class (0xB2) —
-    // the user's original "odd cut offs" — keeps the exact SCx / `^^^` treatment.
+    // THE OFF IS A RELEASE, NOT A CUT (the user's 2026-11-07 report: "note offs aren't working any more"),
+    // AND THE INSTRUMENT'S ENVELOPE IS WHAT DECIDES WHAT THE END SOUNDS LIKE. The writer used to pick between
+    // `===` and `^^^` from a 50 ms threshold on a simulated release time, so a source whose envelope the
+    // bank conversion could not carry exactly (a snare's 8 ms S-DSP KOFF, an N64 row whose PSX ADSR was
+    // saturated, the GC bake's transparent pair) had EVERY note hard-cut — measured 2026-12-01 as 7,744 of
+    // 7,923 notes on a Super Mario RPG song and 760 of 876 on a Twilight Princess one. That is the writer
+    // overriding the ADSR it had just written: exactly backwards, because a tracker note-off is the same
+    // fact as a driver key-off, and the envelope's release segment is what the driver does next.
+    //
+    // So the law is now THREE cases, each decided by a fact about the SOURCE:
+    //   * the source stated a cut (only the IT import can, akhao_seq.h's `itNoteCutMarkers`) -> the
+    //     exact-tick cut class (`^^^` / SCx), unchanged;
+    //   * the source's envelope holds a sustain level -> `===` on the end's rounded row, up to half a row of
+    //     quantisation that the release masks. This is the case the writer used to get wrong;
+    //   * the source's envelope fades to silence while the key is down -> the per-length "short" copy, whose
+    //     envelope reaches silence at the note's own end (a `===` has no sustain point to release from).
+    // An instrument whose bank carries no usable envelope writes `===`: the 128 fadeout is the backstop that
+    // ends it, which is a fade rather than an instant silence and is the honest spelling of "this instrument
+    // states no release". No case writes a cut the source did not state.
     //
     // A SLUR RUN HAS NO NOTE OFFS BETWEEN ITS NOTES: the AKAO slur keeps the voice sounding and retunes it, so
     // the written `G FF` glides must not be cut by a `===` a couple of ticks before the target. The LAST note
@@ -2056,38 +2385,51 @@ class SongBuilder {
           midSlur = true;
         }
         if (midSlur) continue;
-        const bool cut = hasInstantReleaseNear(note.track, note.endTick);
-        // THE END POLICY (the user, 2026-11-07: "I wouldn't use === commands in an FF4/5/6/7 remake
-        // because it was rare for them to use release in their ADSR when notes cut (except Tifa's theme)
-        // but in an FF8/9/X remake I would most certainly use === commands" - and Tifa's flute/bassoon
-        // carry a real release in their bank ADSR). The instrument's OWN simulated ADSR decides: an
-        // audible release tail writes `===` so the envelope releases; a fast/absent release cuts, which
-        // is what the driver did. One law; the driver families and the Tifa exception fall out of the
-        // bank data instead of a per-game flag.
-        static constexpr double kAudibleReleaseSeconds = 0.05;
-        const bool releases =
-            note.instrument >= 1 &&
-            static_cast<std::size_t>(note.instrument) <= instrumentReleaseSeconds_.size() &&
-            instrumentReleaseSeconds_[static_cast<std::size_t>(note.instrument - 1)] >=
-                kAudibleReleaseSeconds;
+        // THE SOURCE'S OWN CUT, and only that (`itNoteCutMarkers`): the IT import's `^^^` encoding. A `0xB2`
+        // from any other driver states a release RATE and never "end this note with no release".
+        const bool cut = sequence_.itNoteCutMarkers && hasInstantReleaseNear(note.track, note.endTick);
+        // AN INSTRUMENT WHOSE SOURCE FADES TO SILENCE WHILE THE KEY IS HELD has no sustain point for a
+        // `===` to release from (`applyAdsrEnvelope`'s second shape). The faithful spelling is the writer's
+        // own per-length copy: its envelope follows the source's held curve and reaches silence at the
+        // note's own end, so the source's decay and the note's length are both kept, and no `^^^` is
+        // written. Only if the copy cannot be made (the instrument ceiling or the cap) does the note fall
+        // through to a `===`, where the envelope's own fade to zero ends it.
+        const bool selfEnds = note.instrument >= 1 &&
+                              static_cast<std::size_t>(note.instrument) <= instrumentSelfEnds_.size() &&
+                              instrumentSelfEnds_[static_cast<std::size_t>(note.instrument - 1)] != 0;
+        if (!cut && selfEnds) {
+          Cell& noteCell = grid_[cellIndex(note.track, note.row)];
+          const int lengthItTicks = std::max<std::int32_t>(
+              1, (note.endTick - note.tick) / std::max(timing_.tickScale, 1));
+          const int variant = noteCell.instrument > 0
+                                  ? shortInstrumentFor(noteCell.instrument, lengthItTicks)
+                                  : 0;
+          if (variant > 0) {
+            noteCell.instrument = static_cast<std::int16_t>(variant);
+            ++tally_.noteOffs;
+            ++tally_.shortInstrumentNotes;
+            continue;
+          }
+        }
         const int endRow = rowForPlacement(note.endTick);
         const int floorRow = timing_.rowFloorFor(note.endTick);
         const int endDelay = timing_.subRowDelayFor(note.endTick);
         const bool validSubDelay = (endDelay > 0 && endDelay < timing_.speed && endDelay <= 15);
-        if (releases) {
-          // `===` on the end's rounded row: the envelope leaves its sustain loop and releases.
-          // If the rounded end landed on the onset row itself, place `===` on the next free row rather than
-          // dropping the release and sustaining forever.
+        if (!cut) {
+          // `===` on the end's rounded row: the envelope leaves its sustain loop and runs its release.
+          // If the rounded end landed on the onset row itself, place `===` on the next row rather than
+          // dropping the release and sustaining forever; a row already carrying a note needs nothing,
+          // because that note's key-on ends this one (the written instruments are NNA = cut).
           const int relRow = endRow > note.row ? endRow : (note.row + 1);
           if (relRow >= timing_.totalRows) continue;
           Cell& cell = grid_[cellIndex(note.track, relRow)];
-          if (cell.note != kNone) continue;  // the next note's attack ends it
+          if (cell.note != kNone) continue;
           cell.note = static_cast<std::int16_t>(kNoteOff);
           ++tally_.noteOffs;
           continue;
         }
-        // THE CUT. A lost cut is a note that plays forever (the user: "the note cut commands should
-        // override other effects").
+        // THE CUT, for a source that stated one. A lost cut is a note that plays forever (the user: "the
+        // note cut commands should override other effects").
         if (endDelay == 0 || !validSubDelay) {
           if (endRow > note.row && endRow < timing_.totalRows) {
             Cell& cell = grid_[cellIndex(note.track, endRow)];
@@ -3072,6 +3414,8 @@ class SongBuilder {
     report_.pitchBendRuns = tally_.pitchBendRuns;
     report_.shortInstruments = tally_.shortInstruments;
     report_.shortInstrumentNotes = tally_.shortInstrumentNotes;
+    report_.sourceCutNotes = static_cast<int>(tally_.cuts);
+    report_.heldFadeInstruments = tally_.heldFadeInstruments;
     report_.drumInstruments = tally_.drumInstruments;
     report_.drumNotes = tally_.drumNotes;
     report_.glideOverriddenEffects = tally_.glideOverriddenEffects;
@@ -3139,7 +3483,9 @@ class SongBuilder {
     }
     if (tally_.cuts > 0) {
       add(std::to_string(tally_.cuts) +
-          " note(s) ended by an instantaneous-release command written as `^^^` (cut) rather than `===`");
+          " note(s) the SOURCE ended with an instantaneous release (the IT import's own `^^^` marker) were "
+          "written as `^^^` / SCx at their exact tick; every other note end is `===` on its rounded row and "
+          "extends the instrument's measured release, never a cut");
     }
     if (tally_.noteDelays > 0) {
       add(std::to_string(tally_.noteDelays) +
@@ -3152,8 +3498,7 @@ class SongBuilder {
     }
     if (tally_.delayedCuts > 0) {
       add(std::to_string(tally_.delayedCuts) +
-          " instantaneous-release note end(s) off the row grid written as note cuts (SCx) at their exact "
-          "tick; ordinary ends are `===` on their rounded row so the instrument's release sounds");
+          " source-stated note cut(s) off the row grid written as note cuts (SCx) at their exact tick");
     }
     if (tally_.retriggerRuns > 0) {
       add(std::to_string(tally_.retriggerRuns) +
@@ -3264,13 +3609,20 @@ class SongBuilder {
           "waveform is planted as S3x/S4x/S5x on the row before the run; rates and depths convert "
           "through it_lfo_map's laws — audible, not sample-exact");
     }
-    add("volume envelopes: every instrument carries its bank articulation's SPU ADSR as nodes — attack, "
-        "decay, a sustain loop and the release a note-off (`===`) follows, measured by simulating the "
-        "Player's own envelope generator at 44.1 kHz. Node ticks are in the header tempo's ticks (2.5/"
-        "tempo s); segments the SPU ramps exponentially are written as one linear ramp over the same "
-        "duration; a sustain that decays to zero while held is written self-terminating with no loop. The "
-        "per-track 0xAD-0xB2 ADSR overrides stay dropped (counted under control events); a 128 fadeout is "
-        "the backstop that ends whatever the envelope leaves sounding");
+    add("volume envelopes: every instrument carries its source envelope as nodes — attack, decay, a "
+        "sustain point and the release a note-off (`===`) follows, measured by simulating the Player's own "
+        "envelope generator at 44.1 kHz. Node ticks are in the header tempo's ticks (2.5/tempo s); segments "
+        "the SPU ramps exponentially are written as one linear ramp over the same duration. A note end is "
+        "ALWAYS `===` — the release is the envelope's job, never a `^^^` cut the writer invents; only a cut "
+        "the SOURCE stated (an .it module's own `^^^`) is written as one. A 128 fadeout is the backstop that "
+        "ends whatever the envelope leaves sounding");
+    if (tally_.heldFadeInstruments > 0) {
+      add(std::to_string(tally_.heldFadeInstruments) +
+          " instrument envelope(s) fade to silence while the KEY IS STILL DOWN in the source (a "
+          "self-terminating sustain); the module holds the settled level until the key lifts and runs the "
+          "tail then, because a tracker envelope has one sustain point rather than a per-note decay. A note "
+          "held past the source's fade therefore sounds longer than the source — named here, not silent");
+    }
     if (!module_.samples.empty()) {
       add("samples: uncompressed signed 16-bit PCM, mono, decoded from each articulation's PSX ADPCM run");
     }
@@ -3295,6 +3647,16 @@ class SongBuilder {
   std::vector<Instrument> instruments_;
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
+  // PER WRITTEN INSTRUMENT: does its source envelope reach silence while the key is still down? The note-end
+  // pass needs it to choose the per-length copy instead of a `===` (see `applyAdsrEnvelope`'s two shapes).
+  std::vector<char> instrumentSelfEnds_;
+  // THE BANK'S DECLARED GROUPING, resolved once (`layoutEntriesToWrite`): the layout entries this export
+  // writes, and the written instrument number each one became.
+  std::vector<std::size_t> layoutEntries_;
+  std::map<std::size_t, int> instrumentLayoutToWritten_;
+  // The program numbers the sequence's own events select (the report names them when a declared bank
+  // grouping selects none of them).
+  std::set<int> usedPrograms_;
   std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
   std::map<std::size_t, int> drumInstruments_;        // kit record articulation -> written instrument
   // The no-model route's articulation -> written instrument, so a percussion note names the instrument the bank
