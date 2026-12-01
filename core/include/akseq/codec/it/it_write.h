@@ -159,6 +159,7 @@
 #include "akseq/codec/it/it_module.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/hub/hub_score.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstddef>
@@ -304,7 +305,7 @@ struct ExportReport {
     const codec::akao::Sequence& sequence, const play::AkaoBank& bank,
     const config::InstrumentModel* model = nullptr,
     const edit::NoteVelocities* velocities = nullptr, const WriteOptions& options = {},
-    ExportReport* report = nullptr);
+    ExportReport* report = nullptr, const hub::HubScore* hub = nullptr);
 
 // =============================================================================
 // STAGE 1 — the canonical model to a container module
@@ -319,7 +320,8 @@ struct ExportReport {
                                            const config::InstrumentModel* model = nullptr,
                                            const edit::NoteVelocities* velocities = nullptr,
                                            const WriteOptions& options = {},
-                                           ExportReport* report = nullptr);
+                                           ExportReport* report = nullptr,
+                                           const hub::HubScore* hub = nullptr);
 
 // =============================================================================
 // STAGE 2 — the container module to bytes

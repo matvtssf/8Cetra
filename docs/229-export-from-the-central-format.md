@@ -113,18 +113,32 @@ more than one key/velocity region; only the first region is projected in this in
   module here carries: the source's own samples, transcoded (PSX ADPCM decoded to PCM for IT), never a
   substitute from the target game.
 
-## 229.5 Still open, named
+## 229.5 The JAS envelope now reaches the module (and what is still upstream)
 
-* **The JAS envelope does not reach the IT module.** The GC bake's ADSR is the transparent pair by design
-  ("the PS1 fallback bake cannot carry the JAS envelope... the GC DSP engine reads the import's hub ADSR lane
-  instead"), so every TP instrument in the module is attack-instant, hold-at-full, short release. The hub HAS
-  the lane (2 ADSR lane points fitted from the bank's volume oscillator); the IT writer is not handed the hub.
-  Wiring the hub's lane into the writer's envelope is the next increment and is the remaining half of "the
-  export does not sound like the song".
+**Fixed in the same round.** The GC bake's ADSR is the transparent pair by design ("the PS1 fallback bake cannot
+carry the JAS envelope ... the GC DSP engine reads the import's hub ADSR lane instead"), so the IT writer built
+every TP instrument from a register that says "no shaping". The hub HAS the lane (fitted from the bank's volume
+oscillator), so the hub is now handed to the writer (`OutputRequest::hub` → `it_write`'s `hub_`) and the writer
+takes an instrument's envelope from it **only where the bank's own register is the transparent pair**. The
+resolution goes through the bank's program map, because a hub instrument names the SOURCE bank program
+(`gc:11:program190`) while a bank grouping is indexed by the document's SLOT.
+
+Measured on `shop04.bms`: the writer reports `2 instrument(s) name a bank envelope that is the bake's TRANSPARENT
+pair; 2 of them took the session hub's ADSR lane instead`, and instrument 2 (`GC bank 11 program 7`) is written
+with **`[[0,64],[84,4],[86,0]]`** — a real decay and release — instead of `[[0,64],[1,0]]` (attack, hold, 16 ms).
+
+**Still upstream, named:** the hub for this song carries only **2 ADSR lane points over 12 tracks**, so most
+instruments have no lane to inherit and keep the transparent shape (instrument 1 among them — its hub lane at
+its program's onset is the neutral lane, which is byte-for-byte what the bake writes). Widening the GC/Wii
+import's lane projection is the next work item; the writer's half is done.
+
+Other named remainders:
+
 * **Velocity splits inside one key region** are still collapsed to the first (a tracker keyboard table has no
   velocity dimension). Counted and named in the bake's report.
-* **The IT import's own cut marker** keeps the `0xB2 ≤ 1` encoding; a model edited by hand to mean something
-  else cannot express a cut. Acceptable: it is a round-trip fact, not an interchange format.
+* **The IT import's own cut marker** keeps the `0xB2 ≤ 1` encoding; a hand-edited model cannot express a cut.
+  Acceptable: it is a round-trip fact, not an interchange format.
+* **One envelope per instrument**: a program whose hub lane changes mid-song keeps the lane from its first use.
 
 ## 229.6 Verification
 

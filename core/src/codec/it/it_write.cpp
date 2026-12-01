@@ -35,6 +35,8 @@
 #include "akseq/codec/it/it_lfo_map.h"  // the ONE IT <-> AKAO LFO mapping (shared with the importer)
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
+#include "akseq/hub/articulation_envelope.h"  // envelopeLaneInForce: the hub lane a program sits under
+#include "akseq/hub/envelope_matrix.h"        // psxAdsrFromHubEnvelope: a lane -> the eight ADSR fields
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/player.h"
 #include "akseq/play/timeline_expand.h"
@@ -499,6 +501,8 @@ struct BuildTally {
   int shortInstruments = 0;            // "short" instrument copies created (the user's envelope cut)
   int heldFadeInstruments = 0;         // envelopes whose source fades to silence while the key is held
   int groupedEnvelopesDisagreed = 0;   // bank-grouped instruments whose regions carry different envelopes
+  int hubEnvelopes = 0;                // instruments whose envelope came from the hub lane (transparent bank)
+  int transparentBankEnvelopes = 0;    // instruments whose bank envelope is the bake's transparent pair
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
   int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
   int bankKitNotes = 0;                // notes placed through a bank kit row
@@ -614,13 +618,15 @@ struct RetriggerRun {
 class SongBuilder {
  public:
   SongBuilder(const Sequence& sequence, const play::AkaoBank& bank, const config::InstrumentModel* model,
-              const edit::NoteVelocities* velocities, const WriteOptions& options, ExportReport& report)
+              const edit::NoteVelocities* velocities, const WriteOptions& options, ExportReport& report,
+              const hub::HubScore* hub)
       : sequence_(sequence),
         bank_(bank),
         model_(model),
         velocities_(velocities),
         options_(options),
-        report_(report) {}
+        report_(report),
+        hub_(hub) {}
 
   Result<Module> build() {
     if (sequence_.tracks.empty()) {
@@ -1371,7 +1377,7 @@ class SongBuilder {
             break;
           }
         }
-        applyAdsrEnvelope(instrument, articulation);
+        applyEnvelopeFor(instrument, articulation, static_cast<int>(entry));
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
         const int number = static_cast<int>(instruments_.size()) + 1;
@@ -1616,10 +1622,11 @@ class SongBuilder {
       instrument.panEnvelope.enabled = false;
       instrument.pitchEnvelope.enabled = false;
       const std::size_t articulation = bank_.articulationForProgram(source.program);
-      applyAdsrEnvelope(instrument,
-                        articulation < bank_.articulations.size()
-                            ? &bank_.articulations[articulation]
-                            : nullptr);
+      applyEnvelopeFor(instrument,
+                       articulation < bank_.articulations.size()
+                           ? &bank_.articulations[articulation]
+                           : nullptr,
+                       source.program);
     }
 
     const bool hasKit = !source.drumRecords.empty();
@@ -1848,6 +1855,105 @@ class SongBuilder {
     shortVariants_.emplace(key, number);
     ++tally_.shortInstruments;
     return number;
+  }
+
+  // ---- the hub's envelope, for a target bank that cannot state one --------------------------------
+  //
+  // A GAMECUBE / WII PS1 FALLBACK BAKE APPLIES A TRANSPARENT ENVELOPE TO EVERY SAMPLE, on purpose, and says so:
+  // "the PS1 fallback bake cannot carry the JAS envelope ... the GC DSP engine reads the import's hub ADSR lane
+  // instead" (docs/194 §194.11). The hub HAS that lane — the GC import fits the bank's volume oscillator to
+  // attack/decay/sustain/release — so a foreign writer that reads only the bank gets attack-instant,
+  // hold-at-full, shortest-release instruments, which is not what the song sounds like.
+  //
+  // THE LANE IS TAKEN AT THE TICK THE PROGRAM TAKES EFFECT, which is where the projection puts it
+  // (`akao_projection` seeds a lane per ProgramChange from the articulation, and the GC/Wii import projects the
+  // JAS oscillator there). The FIRST program use wins: one IT instrument carries one envelope, and a program
+  // whose lane changes mid-song is a real limitation of the format, named in the report rather than silently
+  // taking the later value.
+  [[nodiscard]] const std::array<std::uint8_t, 8>* hubEnvelopeForProgram(int program) {
+    if (hub_ == nullptr || program < 0) return nullptr;
+    if (!hubEnvelopesReady_) {
+      hubEnvelopesReady_ = true;
+      // THE HUB'S PROGRAM NUMBER AND THIS BANK'S ENTRY NUMBER ARE NOT THE SAME KEY. A GC document's hub names
+      // its instruments by the SOURCE bank program (`gc:11:program190`), while the bank's grouping is indexed
+      // by the document's SLOT; the bake publishes the same articulation under both spellings, so a hub program
+      // is resolved through the bank's program map to the articulation it selects and then to the grouping
+      // entry that owns that articulation. The result is stored under BOTH keys, so a caller may ask by either.
+      std::map<std::size_t, std::size_t> articulationToEntry;
+      for (std::size_t entry = 0; entry < bank_.instrumentLayout.size(); ++entry) {
+        for (const config::BankRegionLayout& region : bank_.instrumentLayout[entry].regions) {
+          if (region.articulation >= 0) {
+            articulationToEntry.emplace(static_cast<std::size_t>(region.articulation), entry);
+          }
+        }
+      }
+      for (const hub::HubTrack& track : hub_->tracks) {
+        for (const hub::HubProgramChange& change : track.programs) {
+          if (change.program < 0) continue;
+          if (hubEnvelopes_.count(change.program) == 0) {
+            const hub::HubAdsrLane lane = hub::envelopeLaneInForce(track.envelopes, change.tick);
+            hubEnvelopes_.emplace(change.program, hub::psxAdsrFromHubEnvelope(lane));
+          }
+          // ... and the same lane under the grouping entry that owns the articulation the program selects.
+          const bool mapped = static_cast<std::size_t>(change.program) < bank_.programMap.size() &&
+                              bank_.programMap[static_cast<std::size_t>(change.program)] >= 0;
+          if (!mapped) continue;
+          const std::size_t resolved = bank_.articulationForProgram(change.program);
+          const auto owner = articulationToEntry.find(resolved);
+          if (owner == articulationToEntry.end()) continue;
+          const int entry = static_cast<int>(owner->second);
+          if (hubEnvelopes_.count(entry) != 0) continue;
+          const hub::HubAdsrLane lane = hub::envelopeLaneInForce(track.envelopes, change.tick);
+          hubEnvelopes_.emplace(entry, hub::psxAdsrFromHubEnvelope(lane));
+        }
+      }
+    }
+    const auto found = hubEnvelopes_.find(program);
+    if (!hubReported_) {
+      hubReported_ = true;
+      std::size_t changes = 0;
+      std::size_t lanes = 0;
+      if (hub_ != nullptr) {
+        for (const hub::HubTrack& track : hub_->tracks) {
+          changes += track.programs.size();
+          lanes += track.envelopes.size();
+        }
+      }
+      report_.diagnostics.push_back(
+          std::string("envelopes: the session hub ") +
+          (hub_ == nullptr ? "was NOT supplied" : "supplied") + " (" +
+          std::to_string(hub_ != nullptr ? hub_->tracks.size() : 0) + " track(s), " + std::to_string(changes) +
+          " program change(s), " + std::to_string(lanes) + " ADSR lane(s)); " +
+          std::to_string(hubEnvelopes_.size()) + " program/entry key(s) resolved to a lane");
+    }
+    return found != hubEnvelopes_.end() ? &found->second : nullptr;
+  }
+
+  // THE ONE PLACE THAT DECIDES WHICH ENVELOPE AN INSTRUMENT GETS. The bank's articulation is the source of
+  // truth whenever it states anything; the hub's lane answers only for the transparent pair a bake writes, and
+  // the count is reported so a module cannot take a converted envelope without saying so.
+  void applyEnvelopeFor(Instrument& instrument, const play::AkaoArticulation* articulation, int program) {
+    if (articulation != nullptr) {
+      const std::array<std::uint8_t, 8>& fields = articulation->adsrFields;
+      // The bake's own transparent pair (gc_bake_to_psx.cpp's `kTransparentAdsr`): instant attack, decay that
+      // cannot run (sustain level 1.0), a frozen sustain and the fastest release. A register that says "no
+      // shaping" is exactly the one the hub can improve on.
+      const bool transparent = fields[0] == 1 && fields[1] == 15 && fields[2] == 15 && fields[3] == 127 &&
+                               fields[4] == 0 && fields[6] == 0;
+      if (transparent) {
+        ++tally_.transparentBankEnvelopes;
+        if (const std::array<std::uint8_t, 8>* hubFields = hubEnvelopeForProgram(program);
+            hubFields != nullptr) {
+          play::AkaoArticulation overridden = *articulation;
+          overridden.adsrFields = *hubFields;
+          overridden.adsr = play::adsrFromFields(overridden.adsrFields.data());
+          applyAdsrEnvelope(instrument, &overridden);
+          ++tally_.hubEnvelopes;
+          return;
+        }
+      }
+    }
+    applyAdsrEnvelope(instrument, articulation);
   }
 
   void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
@@ -3616,8 +3722,19 @@ class SongBuilder {
         "ALWAYS `===` — the release is the envelope's job, never a `^^^` cut the writer invents; only a cut "
         "the SOURCE stated (an .it module's own `^^^`) is written as one. A 128 fadeout is the backstop that "
         "ends whatever the envelope leaves sounding");
-    if (tally_.heldFadeInstruments > 0) {
-      add(std::to_string(tally_.heldFadeInstruments) +
+    if (tally_.transparentBankEnvelopes > 0) {
+      add(std::to_string(tally_.transparentBankEnvelopes) +
+          " instrument(s) name a bank envelope that is the bake's TRANSPARENT pair (instant attack, full "
+          "sustain, shortest release); " + std::to_string(tally_.hubEnvelopes) +
+          " of them took the session hub's ADSR lane instead");
+    }
+    if (tally_.hubEnvelopes > 0) {      add(std::to_string(tally_.hubEnvelopes) +
+          " instrument envelope(s) came from the SESSION HUB's ADSR lane, not from the bank: the target bank "
+          "carries only the bake's transparent pair (a GameCube/Wii PS1 fallback bake cannot carry the JAS "
+          "envelope), so the lane the import fitted from the bank's volume oscillator is what shapes these "
+          "instruments");
+    }
+    if (tally_.heldFadeInstruments > 0) {      add(std::to_string(tally_.heldFadeInstruments) +
           " instrument envelope(s) fade to silence while the KEY IS STILL DOWN in the source (a "
           "self-terminating sustain); the module holds the settled level until the key lifts and runs the "
           "tail then, because a tracker envelope has one sustain point rather than a per-note decay. A note "
@@ -3635,6 +3752,9 @@ class SongBuilder {
   const edit::NoteVelocities* velocities_ = nullptr;
   const WriteOptions& options_;
   ExportReport& report_;
+  // THE SESSION'S CENTRAL DOCUMENT, when the caller has one (`OutputRequest::hub`). Read for ONE fact: an
+  // instrument's envelope, when the target bank cannot state it (see `envelopeOverrideForProgram`).
+  const hub::HubScore* hub_ = nullptr;
 
   play::ExpandedTimeline timeline_;
   Timing timing_;
@@ -3657,6 +3777,10 @@ class SongBuilder {
   // The program numbers the sequence's own events select (the report names them when a declared bank
   // grouping selects none of them).
   std::set<int> usedPrograms_;
+  // THE HUB'S ADSR LANES, resolved per program on first use (`hubEnvelopeForProgram`).
+  std::map<int, std::array<std::uint8_t, 8>> hubEnvelopes_;
+  bool hubEnvelopesReady_ = false;
+  bool hubReported_ = false;
   std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
   std::map<std::size_t, int> drumInstruments_;        // kit record articulation -> written instrument
   // The no-model route's articulation -> written instrument, so a percussion note names the instrument the bank
@@ -3951,11 +4075,11 @@ int itTempoForBpm(double bpm, int ppqn, int tickScale) noexcept {
 Result<Module> moduleFromSong(const codec::akao::Sequence& sequence, const play::AkaoBank& bank,
                               const config::InstrumentModel* model,
                               const edit::NoteVelocities* velocities, const WriteOptions& options,
-                              ExportReport* report) {
+                              ExportReport* report, const hub::HubScore* hub) {
   ExportReport localReport;
   ExportReport& outReport = report != nullptr ? *report : localReport;
   outReport = ExportReport{};
-  SongBuilder builder(sequence, bank, model, velocities, options, outReport);
+  SongBuilder builder(sequence, bank, model, velocities, options, outReport, hub);
   Result<Module> result = builder.build();
   if (!result.ok()) {
     outReport.ok = false;
@@ -3968,10 +4092,11 @@ Result<std::vector<std::uint8_t>> exportItFile(const codec::akao::Sequence& sequ
                                               const play::AkaoBank& bank,
                                               const config::InstrumentModel* model,
                                               const edit::NoteVelocities* velocities,
-                                              const WriteOptions& options, ExportReport* report) {
+                                              const WriteOptions& options, ExportReport* report,
+                                              const hub::HubScore* hub) {
   ExportReport localReport;
   ExportReport& outReport = report != nullptr ? *report : localReport;
-  Result<Module> module = moduleFromSong(sequence, bank, model, velocities, options, &outReport);
+  Result<Module> module = moduleFromSong(sequence, bank, model, velocities, options, &outReport, hub);
   if (!module.ok()) return Result<std::vector<std::uint8_t>>{{}, module.error};
   std::vector<std::string> serialiseDiagnostics;
   Result<std::vector<std::uint8_t>> bytes =

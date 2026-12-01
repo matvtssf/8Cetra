@@ -275,6 +275,13 @@ struct OutputRequest {
   // The bank to carry, when the target has one. Null for the FF7 host-image path, whose samples are
   // already in the host image.
   const play::AkaoBank* bank = nullptr;
+  // THE SESSION'S CENTRAL DOCUMENT, when the caller has one. A writer that must carry a SOURCE fact the landed
+  // model does not hold reads it here. The one reader today is the Impulse Tracker writer, which takes an
+  // instrument's envelope from the hub's ADSR lanes when the target bank carries only the bake's transparent
+  // pair (a GameCube/Wii PS1 fallback bake, docs/194 §194.11) — without it every TP instrument in the module is
+  // attack-instant, hold-at-full, shortest release, which is not what the song sounds like. Null is the
+  // ordinary case and every other writer ignores the pointer.
+  const hub::HubScore* hub = nullptr;
   // THE DRIVER THE MODEL CAME FROM, when it is not the target's. The SNES writers cannot execute a foreign
   // driver's drum-mode markers, slurs or legato commands; the model must be baked for the target before it is
   // written (`bakeForTargetDriver`). The shell sets this from the loaded document's driver so every export

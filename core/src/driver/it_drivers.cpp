@@ -127,7 +127,7 @@ class ItOutputDriver final : public OutputDriver {
     if (!request.title.empty()) options.songName = request.title;
     it::ExportReport report;
     auto exported = it::exportItFile(*request.sequence, *request.bank, request.instrumentModel,
-                                     request.velocities, options, &report);
+                                     request.velocities, options, &report, request.hub);
     if (!exported.ok()) return {.value = std::move(result), .error = exported.error};
 
     result.bytes = std::move(exported.value);

@@ -11291,6 +11291,14 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   }
   request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
+  // THE CENTRAL DOCUMENT TRAVELS WITH THE REQUEST (2026-12-01). A target bank can be unable to state a source
+  // fact: a GameCube/Wii PS1 fallback bake applies the TRANSPARENT envelope to every sample by design, because
+  // the JAS envelope is a volume oscillator rather than an S-DSP register (docs/194 §194.11). The hub holds the
+  // lane the import fitted from that oscillator, so the writer takes the envelope from THERE where the bank
+  // states nothing — without it every TP instrument in the module is attack-instant, hold-at-full, shortest
+  // release, which is not what the song sounds like. The writer consults the hub only in that one case, and its
+  // report names every instrument that took one.
+  request.hub = sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_;
   // THE VELOCITY TABLE IS KEYED BY (track, the note event's byte offset) AND A REALIZATION REBUILDS THE
   // EVENTS, so it cannot travel with a realized model. It is empty for every document that takes this route
   // today (the GameCube/Wii import carries its accents in the hub, not in this table); when it is not, the
@@ -11828,6 +11836,13 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   if (exportModel == nullptr) exportModel = exportSequenceForOutputTarget(std::string(driver->id()));
   request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
+  // THE CENTRAL DOCUMENT TRAVELS WITH THE REQUEST (2026-12-01). A target bank can be unable to state a source
+  // fact — a GameCube/Wii PS1 fallback bake applies the transparent envelope by design, because the JAS
+  // envelope is a volume oscillator and not an S-DSP register (docs/194 §194.11). The hub holds the lane the
+  // import fitted from that oscillator, so the IT writer reads the envelope from THERE when the bank has only
+  // the transparent pair. Passing it always is harmless: the IT writer is the only reader, and it consults the
+  // hub only where the bank states nothing (the report line names every instrument that took one).
+  request.hub = sessionHubScore_.tracks.empty() ? nullptr : &sessionHubScore_;
   request.driverBase = driverBase;
   request.title = currentSongLabel();
   if (!driver->canEncode(request)) {
