@@ -769,9 +769,14 @@ QAction* menuText(QMenu* menu, const char* key) { return markText(menu->addActio
 // mistyped template name would otherwise only be found by a user who got a 404 on a private repository.
 constexpr char kIssuesNewUrl[] = "https://github.com/matvtssf/8Cetra/issues/new";
 
-QString issueFormUrl(const char* templateName) {
-  return QString::fromLatin1(kIssuesNewUrl) + QStringLiteral("?template=") +
-         QString::fromLatin1(templateName);
+// THE TWO FORMS, NAMED ONCE. They travel on the menu actions as an `issueTemplate` property, so the
+// check can read back which form each entry opens instead of trusting that the literal in the lambda
+// happens to match the literal the URL helper is tested with.
+constexpr char kBugTemplate[] = "bug_report.yml";
+constexpr char kFeatureTemplate[] = "feature_request.yml";
+
+QString issueFormUrl(const QString& templateName) {
+  return QString::fromLatin1(kIssuesNewUrl) + QStringLiteral("?template=") + templateName;
 }
 
 // WHAT "REPORT A BUG" PUTS ON THE CLIPBOARD. These are the three facts a maintainer cannot read off a
@@ -4541,9 +4546,15 @@ void MainWindow::buildUi() {
     helpMenu->addSeparator();
     {
       auto* reportAction = menuText(helpMenu, "menu.help.reportBug");
-      connect(reportAction, &QAction::triggered, this, [this]() { openIssueForm("bug_report.yml"); });
+      reportAction->setProperty("issueTemplate", QString::fromLatin1(kBugTemplate));
+      connect(reportAction, &QAction::triggered, this, [this, reportAction]() {
+        openIssueForm(reportAction->property("issueTemplate").toString());
+      });
       auto* featureAction = menuText(helpMenu, "menu.help.requestFeature");
-      connect(featureAction, &QAction::triggered, this, [this]() { openIssueForm("feature_request.yml"); });
+      featureAction->setProperty("issueTemplate", QString::fromLatin1(kFeatureTemplate));
+      connect(featureAction, &QAction::triggered, this, [this, featureAction]() {
+        openIssueForm(featureAction->property("issueTemplate").toString());
+      });
     }
     helpMenu->addSeparator();
 
@@ -6209,7 +6220,7 @@ void MainWindow::openHelpDialog() {
 // THE FEEDBACK ROUTES (2026-12-01). Both Help-menu entries land here. The build details go to the clipboard
 // FIRST, because GitHub's issue forms cannot be prefilled from a URL's body: the form's Diagnostics field
 // is where the user pastes them, and the form's own introduction says so.
-void MainWindow::openIssueForm(const char* templateName) {
+void MainWindow::openIssueForm(const QString& templateName) {
   const QString details = diagnosticBlock(audioSettings_);
   QGuiApplication::clipboard()->setText(details);
   const QString url = issueFormUrl(templateName);
@@ -15442,19 +15453,29 @@ std::vector<std::string> MainWindow::uiSelfTest() {
       }
       return nullptr;
     };
-    for (const char* key : {"menu.help.reportBug", "menu.help.requestFeature"}) {
-      const QAction* action = actionFor(key);
-      const bool ok = action != nullptr && action->text() == uiText(key);
-      say("help menu %s: %s", key, ok ? "OK" : "FAIL");
-    }
-    const QString bugUrl = issueFormUrl("bug_report.yml");
-    const QString featureUrl = issueFormUrl("feature_request.yml");
-    const bool urlsOk =
-        bugUrl == QStringLiteral(
-                      "https://github.com/matvtssf/8Cetra/issues/new?template=bug_report.yml") &&
-        featureUrl == QStringLiteral(
-                          "https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml");
-    say("feedback form URLs: %s", urlsOk ? "OK" : "FAIL");
+    const QAction* report = actionFor("menu.help.reportBug");
+    const QAction* feature = actionFor("menu.help.requestFeature");
+    const bool reportOk = report != nullptr && report->text() == uiText("menu.help.reportBug");
+    say("help menu menu.help.reportBug: %s", reportOk ? "OK" : "FAIL");
+    const bool featureOk =
+        feature != nullptr && feature->text() == uiText("menu.help.requestFeature");
+    say("help menu menu.help.requestFeature: %s", featureOk ? "OK" : "FAIL");
+
+    // THE TEMPLATE TRAVELS ON THE ACTION, and the handler opens whatever the property says. Reading it
+    // back is what makes this a check of the WIRING instead of a second copy of the same literal: a
+    // wrong property, or an entry wired to the other form, fails on this line.
+    const QString bugTemplate =
+        report != nullptr ? report->property("issueTemplate").toString() : QString();
+    const QString featureTemplate =
+        feature != nullptr ? feature->property("issueTemplate").toString() : QString();
+    const bool targetsOk =
+        bugTemplate == QString::fromLatin1(kBugTemplate) &&
+        featureTemplate == QString::fromLatin1(kFeatureTemplate) &&
+        issueFormUrl(bugTemplate) ==
+            QStringLiteral("https://github.com/matvtssf/8Cetra/issues/new?template=bug_report.yml") &&
+        issueFormUrl(featureTemplate) ==
+            QStringLiteral("https://github.com/matvtssf/8Cetra/issues/new?template=feature_request.yml");
+    say("feedback form targets: %s", targetsOk ? "OK" : "FAIL");
   }
 
   // ---- THE DRIVER PICKERS: ONE ORDER, ONE LABEL (the user, 2026-11-08) --------------------------
