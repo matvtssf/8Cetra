@@ -16546,7 +16546,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
     const std::map<std::string, std::string> extra = {
         {"nes", familyList({"ff1", "ff2", "ff3"})},
         {"snes", familyList({"ff4", "ff5", "ff6", "ct"})},
-        {"psx", familyList({"ff7", "ff8", "ff9", "ff5psx", "ff1psx", "ff6psx", "ctpsx", "xgpsx"})},
+        {"psx", familyList({"ff7", "ff8", "ff9", "ff5psx", "ff1psx", "ff6psx", "ctpsx", "xgpsx", "fftpsx"})},
         {"ps2", familyList({"ffx"})},
         {"nds", familyList({"ctds", "ff3ds", "ff4ds", "nds"})},
     };
@@ -19549,7 +19549,7 @@ void MainWindow::previewPlaySongImpl(int row) {
       akseq::codec::smd::XgImportOptions xgOptions;
       auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
       if (!imported.ok()) {
-        importFailure = QStringLiteral("XGPSX import: %1: %2")
+        importFailure = QStringLiteral("SMD/WDS import: %1: %2")
                             .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
                                  QString::fromStdString(imported.error.detail));
       } else {
@@ -32682,6 +32682,7 @@ std::vector<std::string> MainWindow::mappingMatrixReport() {
   sources.push_back({"ff6psx", filesIn({"FFAPSX/FF6"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
   sources.push_back({"ff1psx", filesIn({"FF12PSF"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
   sources.push_back({"xgpsx", filesIn({"XGPSX"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
+  sources.push_back({"fftpsx", filesIn({"FFTPSX"}, {".psf", ".minipsf"}, 4), LoadKind::Psf});
   sources.push_back({"ffx", filesIn({"FFXPS2"}, {".minipsf2", ".psf2"}, 4), LoadKind::Psf});
   sources.push_back({"ff4", filesIn({"FF4SNES"}, {".spc"}, 6), LoadKind::Spc});
   sources.push_back({"ff5", filesIn({"FF5SNES"}, {".spc"}, 6), LoadKind::Spc});
@@ -34635,7 +34636,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   const std::string sourceSystemId = isFf8   ? "ff8"
                                      : isFf9 ? "ff9"
                                      : isFfx  ? "ffx"
-                                     : isXg  ? "xgpsx"
+                                     : isXg  ? akseq::codec::smd::smdGameId(program.value.image,
+                                                                            program.value.loadVma)
                                      : isNds ? ndsSourceId
                                      : isPsx ? psxSourceId
                                              : "ff7";
@@ -35211,7 +35213,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
     if (!imported.ok()) {
       if (error) {
-        *error = withLibraryNote(QStringLiteral("XGPSX import: %1: %2")
+        *error = withLibraryNote(QStringLiteral("SMD/WDS import: %1: %2")
                                      .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
                                           QString::fromStdString(imported.error.detail)));
       }
@@ -35227,7 +35229,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = std::move(imported.value.programArtIds);
-    driverId_ = "xgpsx";
+    driverId_ = imported.value.game;
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
         akseq::codec::akao::looksLikeFf9Image(flattened_)) {
       flattened_.clear();

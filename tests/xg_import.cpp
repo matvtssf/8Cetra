@@ -631,6 +631,48 @@ void corpus() {
     check(peak > 100, "the converted model renders sound (2 s, peak > 100)");
 #endif
   }
+
+  // ---- FFT: the SAME engine's `dwds` bank variant (two named songs, the user's test scope) ----------
+  //
+  // The sequence side is the XG grammar unchanged; only the sample bank differs (dwds: byte-offset
+  // ptBody/ptLoop, six per-byte ADSR fields). These two files pin that the variant is detected as
+  // "fftpsx" (not Xenogears) and that the bank is built with samples and programs.
+  const fs::path fftDir = dir.parent_path() / "FFTPSX";
+  if (fs::exists(fftDir)) {
+    struct FftCase {
+      const char* file;
+      int tracks;
+      int notes;
+    };
+    // Counts measured by this import on 2026-11-30 (one pass, finite repeats unrolled):
+    // 105 578 notes / 21 tracks, 128 2931 notes / 17 tracks.
+    const FftCase fftCases[] = {{"105 Character Making.psf", 21, 578},
+                                {"128 Decisive Battle.psf", 17, 2931}};
+    std::printf("== FFT dwds variant: %s ==\n", fftDir.string().c_str());
+    for (const FftCase& fftCase : fftCases) {
+      const std::string name = fftCase.file;
+      auto fftChain = akseq::psf::loadChain(fftDir / fftCase.file);
+      check(fftChain.ok(), "FFT chain resolves: " + name);
+      if (!fftChain.ok()) continue;
+      auto fftProgram = akseq::psf::flatten(fftChain.value);
+      check(fftProgram.ok(), "FFT flatten: " + name);
+      if (!fftProgram.ok()) continue;
+      check(akseq::codec::smd::smdGameId(fftProgram.value.image, fftProgram.value.loadVma) == "fftpsx",
+            "FFT game id is fftpsx: " + name);
+      auto fftSong = akseq::codec::smd::importXg(fftProgram.value.image, fftProgram.value.loadVma);
+      check(fftSong.ok(), "FFT import: " + name);
+      if (!fftSong.ok()) continue;
+      const XgImport& song = fftSong.value;
+      std::printf("  FFT %s: tracks=%d notes=%d programs=%d samples=%d bytes=%d\n", fftCase.file,
+                  song.stats.sourceTracks, song.stats.notes, song.stats.programs, song.stats.samples,
+                  song.stats.sampleBytes);
+      check(song.game == "fftpsx", "import reports fftpsx: " + name);
+      check(song.stats.sourceTracks == fftCase.tracks, "FFT track count: " + name);
+      check(song.stats.notes == fftCase.notes, "FFT note count: " + name);
+      check(song.stats.programs > 0 && !song.bank.articulations.empty(), "FFT bank built: " + name);
+      check(song.stats.samples > 0 && song.stats.sampleBytes > 0, "FFT samples copied: " + name);
+    }
+  }
 }
 
 }  // namespace

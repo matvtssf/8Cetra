@@ -1180,10 +1180,11 @@ bool SongListDialog::psxPreferredOutputTargetForImage(std::span<const std::uint8
   if (akseq::codec::psx::looksLikeSntpImage(image, loadVma)) {
     return resolveTarget(akseq::codec::psx::sntpGameId(image, loadVma));
   }
-  // SQUARE SMD/WDS (XENOGEARS, docs/118): the same rule as its two siblings — a source-only PlayStation
-  // system whose default target is ff9 (config::kSourceOutputTargets).
+  // SQUARE SMD/WDS (XENOGEARS / FINAL FANTASY TACTICS, docs/118): the same rule as its two siblings — a
+  // source-only PlayStation system whose default target is ff9 (config::kSourceOutputTargets). The game id
+  // is the bank variant: FFT's `dwds` vs Xenogears' `wds `.
   if (akseq::codec::smd::looksLikeXgImage(image, loadVma)) {
-    return resolveTarget("xgpsx");
+    return resolveTarget(akseq::codec::smd::smdGameId(image, loadVma));
   }
   // NINTENDO DS 2SF (docs/120, 2026-10-21): the Nitro SDAT family's game id comes from the archive's own
   // SYMB sequence names ("ctds"/"ff3ds"/"ff4ds"); a standard archive matching none uses the general "nds"

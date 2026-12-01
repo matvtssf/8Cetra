@@ -168,6 +168,10 @@ struct WdsBank {
   std::uint32_t sampleBytes = 0;  // szSampColl
   std::uint32_t lastInstrument = 0;
   std::uint32_t spuBase = 0;  // the SPU RAM byte address the collection is uploaded to (+0x28)
+  // FFT's `dwds` variant (VGMTrans `WdsInstrSet::VERSION_DWDS`, FFTInstr.cpp): same 0x30 header and
+  // record table, but ptBody/ptLoop are BYTE offsets (not 8-byte units) and the envelope is six
+  // individual bytes (Ar, Dr, Sr, Rr, Sl, Am) instead of the packed rate/mode words.
+  bool dwds = false;
   std::vector<WdsInstrument> instruments;
 
   [[nodiscard]] std::uint32_t sampleCollectionVma() const noexcept { return vma + headerSize; }
@@ -259,14 +263,17 @@ bool parseSmd(const psx::Image& image, std::uint32_t vma, SmdHeader& out) {
   return true;
 }
 
-// Validate a candidate "wds " bank against the driver's own record layout (docs/118 §5/§6.3).
+// Validate a candidate "wds " (Xenogears) or "dwds" (FFT) bank against the driver's own record layout
+// (docs/118 §5/§6.3; FFT's variant from VGMTrans FFTInstr.cpp's VERSION_DWDS branch).
 bool parseWds(const psx::Image& image, std::uint32_t vma, WdsBank& out) {
   if (!image.contains(vma, 0x30)) return false;
-  if (image.u8(vma) != 'w' || image.u8(vma + 1) != 'd' || image.u8(vma + 2) != 's' ||
-      image.u8(vma + 3) != ' ') {
-    return false;
-  }
+  const bool wds = image.u8(vma) == 'w' && image.u8(vma + 1) == 'd' && image.u8(vma + 2) == 's' &&
+                   image.u8(vma + 3) == ' ';
+  const bool dwds = image.u8(vma) == 'd' && image.u8(vma + 1) == 'w' && image.u8(vma + 2) == 'd' &&
+                    image.u8(vma + 3) == 's';
+  if (!wds && !dwds) return false;
   WdsBank bank;
+  bank.dwds = dwds;
   bank.vma = vma;
   bank.offset = image.offsetOf(vma);
   bank.headerSize = image.u32(vma + 0x10);
@@ -293,9 +300,22 @@ bool parseWds(const psx::Image& image, std::uint32_t vma, WdsBank& out) {
     instrument.loopUnits = image.u16(recordVma + 0x04);
     instrument.fineTune = image.u8(recordVma + 0x06);
     instrument.semitoneTune = static_cast<std::int8_t>(image.u8(recordVma + 0x07));
-    instrument.rateWord = image.u32(recordVma + 0x08);
-    instrument.modeWord = image.u16(recordVma + 0x0C);
-    composeAdsr(instrument);
+    if (dwds) {
+      // FFT: Ar, Dr, Sr, Rr, Sl, Am are individual bytes at +0x08..+0x0D (FFTInstr.cpp VERSION_DWDS).
+      const std::uint8_t ar = image.u8(recordVma + 0x08);
+      const std::uint8_t dr = image.u8(recordVma + 0x09);
+      const std::uint8_t sr = image.u8(recordVma + 0x0A);
+      const std::uint8_t rr = image.u8(recordVma + 0x0B);
+      const std::uint8_t sl = image.u8(recordVma + 0x0C);
+      const std::uint8_t am = image.u8(recordVma + 0x0D);
+      instrument.adsr1 = static_cast<std::uint16_t>(((am > 1) ? 0x8000u : 0u) | ((ar & 0x7Fu) << 8) |
+                                                    ((dr & 0x0Fu) << 4) | (sl & 0x0Fu));
+      instrument.adsr2 = static_cast<std::uint16_t>(((sr & 0x7Fu) << 6) | (rr & 0x1Fu));
+    } else {
+      instrument.rateWord = image.u32(recordVma + 0x08);
+      instrument.modeWord = image.u16(recordVma + 0x0C);
+      composeAdsr(instrument);
+    }
     bank.instruments.push_back(instrument);
   }
   out = std::move(bank);
@@ -314,14 +334,16 @@ struct SampleSpan {
 SampleSpan instrumentSampleSpan(const psx::Image& image, const WdsBank& bank, std::size_t index) {
   SampleSpan span;
   const WdsInstrument& instrument = bank.instruments[index];
+  // Xenogears' `wds ` stores ptBody/ptLoop in 8-byte units; FFT's `dwds` stores byte offsets.
+  const std::uint64_t unit = bank.dwds ? 1u : 8u;
   const std::uint64_t collectionStart = bank.offset + bank.headerSize;
-  const std::uint64_t start = collectionStart + static_cast<std::uint64_t>(instrument.bodyUnits) * 8u;
+  const std::uint64_t start = collectionStart + static_cast<std::uint64_t>(instrument.bodyUnits) * unit;
   const std::uint64_t collectionEnd = collectionStart + bank.sampleBytes;
   if (start >= collectionEnd) return span;
   std::uint64_t next = collectionEnd;
   for (std::size_t i = 0; i < bank.instruments.size(); ++i) {
     if (i == index) continue;
-    const std::uint64_t other = collectionStart + static_cast<std::uint64_t>(bank.instruments[i].bodyUnits) * 8u;
+    const std::uint64_t other = collectionStart + static_cast<std::uint64_t>(bank.instruments[i].bodyUnits) * unit;
     if (other > start && other < next) next = other;
   }
   std::uint64_t length = std::min(next, collectionEnd) - start;
@@ -329,11 +351,11 @@ SampleSpan instrumentSampleSpan(const psx::Image& image, const WdsBank& bank, st
   if (length < 16) return span;
   span.imageOffset = static_cast<std::uint32_t>(start);
   span.bytes = static_cast<std::uint32_t>(length);
-  const std::uint64_t loop = static_cast<std::uint64_t>(instrument.loopUnits) * 8u;
+  const std::uint64_t loop = static_cast<std::uint64_t>(instrument.loopUnits) * unit;
   if (instrument.loopUnits != 0 && loop + 16 <= length) {
     // The loop must land on a block whose flags carry LOOP START (the driver uses ptLoop directly).
     const std::uint8_t flags = image.u8(bank.vma + bank.headerSize +
-                                        static_cast<std::uint32_t>(static_cast<std::uint64_t>(instrument.bodyUnits) * 8u + loop) + 1u);
+                                        static_cast<std::uint32_t>(static_cast<std::uint64_t>(instrument.bodyUnits) * unit + loop) + 1u);
     if ((flags & 0x04u) != 0) {
       span.loopOffset = static_cast<std::uint32_t>(loop);
       span.loops = true;
@@ -347,8 +369,8 @@ const WdsBank* bankById(const std::map<std::uint32_t, WdsBank>& banks, std::uint
   return it == banks.end() ? nullptr : &it->second;
 }
 
-std::string bankLabelText(const std::map<std::uint32_t, WdsBank>& banks, bool usedShared) {
-  std::string text = "Xenogears WDS bank";
+std::string bankLabelText(const std::map<std::uint32_t, WdsBank>& banks, bool usedShared, bool fft) {
+  std::string text = fft ? "Final Fantasy Tactics WDS (dwds) bank" : "Xenogears WDS bank";
   if (banks.size() == 1) {
     text += " (bank " + std::to_string(banks.begin()->first) + ", " +
             std::to_string(banks.begin()->second.instruments.size()) + " instruments)";
@@ -759,12 +781,15 @@ bool looksLikeXgImage(std::span<const std::uint8_t> image, std::uint32_t imageVm
     // At least one real WDS bank (the driver's bank-251 template does not count).
     const std::uint32_t limit = static_cast<std::uint32_t>(std::min<std::size_t>(image.size(), 0x200000));
     for (std::uint32_t offset = 0; offset + 0x30 <= limit; offset += 4) {
-      if (image[offset] != 'w' || image[offset + 1] != 'd' || image[offset + 2] != 's' ||
-          image[offset + 3] != ' ') {
+      const bool wds = image[offset] == 'w' && image[offset + 1] == 'd' && image[offset + 2] == 's' &&
+                       image[offset + 3] == ' ';
+      const bool dwds = image[offset] == 'd' && image[offset + 1] == 'w' && image[offset + 2] == 'd' &&
+                        image[offset + 3] == 's';
+      if (!wds && !dwds) {
         continue;
       }
       WdsBank bank;
-      if (parseWds(view, imageVma + offset, bank) && bank.id != kTemplateBankId) return true;
+      if (parseWds(view, imageVma + offset, bank) && (bank.dwds || bank.id != kTemplateBankId)) return true;
     }
   } catch (...) {
     return false;
@@ -774,6 +799,26 @@ bool looksLikeXgImage(std::span<const std::uint8_t> image, std::uint32_t imageVm
 
 std::string xgGameId(std::span<const std::uint8_t> image, std::uint32_t imageVma) noexcept {
   return looksLikeXgImage(image, imageVma) ? std::string("xgpsx") : std::string();
+}
+
+// FFT's `dwds` bank is the family's other member (the engine Square also used for Xenogears; the
+// sequence language and dispatch table are the same). The bank variant is the structural game id.
+std::string smdGameId(std::span<const std::uint8_t> image, std::uint32_t imageVma) noexcept {
+  if (!looksLikeXgImage(image, imageVma)) return std::string();
+  try {
+    const psx::Image view(image, imageVma);
+    const std::uint32_t limit = static_cast<std::uint32_t>(std::min<std::size_t>(image.size(), 0x200000));
+    for (std::uint32_t offset = 0; offset + 0x30 <= limit; offset += 4) {
+      if (image[offset] != 'd' || image[offset + 1] != 'w' || image[offset + 2] != 'd' ||
+          image[offset + 3] != 's') {
+        continue;
+      }
+      WdsBank bank;
+      if (parseWds(view, imageVma + offset, bank) && bank.dwds) return std::string("fftpsx");
+    }
+  } catch (...) {
+  }
+  return std::string("xgpsx");
 }
 
 std::string xgInternalTitle(std::span<const std::uint8_t> image, std::uint32_t imageVma) noexcept {
@@ -928,22 +973,26 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                                   Error{Code::NoSequence,
                                         "no valid 'smds' sequence bank in the image (Xenogears SMD/WDS)", 0}};
   }
-  out.game = "xgpsx";
   out.family = "square-smds";
 
   // ---- the WDS sample banks (the driver's own template bank 251 is not a song bank) --------------
   std::map<std::uint32_t, WdsBank> banks;
   int templateBanks = 0;
+  bool fftFamily = false;
   const std::uint32_t scanLimit =
       static_cast<std::uint32_t>(std::min<std::size_t>(imageBytes.size(), 0x200000));
   for (std::uint32_t offset = 0; offset + 0x30 <= scanLimit; offset += 4) {
-    if (imageBytes[offset] != 'w' || imageBytes[offset + 1] != 'd' || imageBytes[offset + 2] != 's' ||
-        imageBytes[offset + 3] != ' ') {
+    const bool wds = imageBytes[offset] == 'w' && imageBytes[offset + 1] == 'd' &&
+                     imageBytes[offset + 2] == 's' && imageBytes[offset + 3] == ' ';
+    const bool dwds = imageBytes[offset] == 'd' && imageBytes[offset + 1] == 'w' &&
+                      imageBytes[offset + 2] == 'd' && imageBytes[offset + 3] == 's';
+    if (!wds && !dwds) {
       continue;
     }
     WdsBank bank;
     if (!parseWds(image, imageVma + offset, bank)) continue;
-    if (bank.id == kTemplateBankId) {
+    if (bank.dwds) fftFamily = true;
+    if (!bank.dwds && bank.id == kTemplateBankId) {
       ++templateBanks;
       continue;
     }
@@ -954,6 +1003,8 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         XgImport{}, Error{Code::NoSequence, "the image carries an SMD bank but no valid WDS sample bank", 0}};
   }
   out.stats.banksDecoded = static_cast<int>(banks.size());
+  // The game id is the bank variant: FFT's `dwds`, Xenogears' `wds ` (same sequence engine).
+  out.game = fftFamily ? "fftpsx" : "xgpsx";
 
   // The SMD's associated bank id is the per-track default; it must name a real bank (all 46 corpus
   // files satisfy this), otherwise the first bank is the fallback and the divergence is reported.
@@ -1119,7 +1170,13 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
       }
       if (event.kind != RawKind::Control) continue;
       switch (event.opcode) {
-        case 0xAC: program = event.operands[0]; break;
+        case 0xAC: {
+          const WdsBank* bank = bankById(banks, bankId);
+          if (bank != nullptr && event.operands[0] < bank->instruments.size()) {
+            program = event.operands[0];
+          }
+          break;
+        }
         case 0xFE: bankId = resolveBankId(event.operands[0]); break;
         case 0xFC:
           bankId = resolveBankId(event.operands[0]);
@@ -1178,7 +1235,7 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     origin.bankId = static_cast<int>(bank.id);
     origin.program = program;
     origin.sampleIndex = specIndex;
-    origin.sourceOffset = instrument.bodyUnits * 8u;
+    origin.sourceOffset = instrument.bodyUnits * (bank.dwds ? 1u : 8u);
     origin.bytes = span.bytes;
     origin.loopOffset = span.loopOffset;
     origin.loops = span.loops;
@@ -1244,7 +1301,8 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
     out.sourceInstruments.instruments.push_back(std::move(kit));
   }
   out.bankLabel = bankLabelText(banks, banks.count(kSharedBankId) != 0 &&
-                                          programIndex.count(ProgramKey{kSharedBankId, 0}) != 0);
+                                          programIndex.count(ProgramKey{kSharedBankId, 0}) != 0,
+                                fftFamily);
   out.stats.instrumentsPerBank = 0;
 
   // ---- convert every track ----------------------------------------------------------------------
@@ -1372,9 +1430,16 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
         case 0x98: case 0x99: case 0x9A:             // loops are unrolled by the walk
         case 0x90: case 0x91:                        // track end / loop point
           break;
-        case 0xAC:  // program change inside the current bank
-          program = event.operands[0];
+        case 0xAC: {  // program change inside the current bank
+          // FFT's single 176-instrument bank indexes the operand DIRECTLY (there is no 0xFE bank
+          // select in its corpus). An operand past the bank's end is not an instrument; keep the
+          // current program rather than clamping onto the last record (the 255 case, 1,267 uses).
+          const WdsBank* bank = bankById(banks, bankId);
+          if (bank != nullptr && event.operands[0] < bank->instruments.size()) {
+            program = event.operands[0];
+          }
           break;
+        }
         case 0xFE:  // bank select
           bankId = resolveBankId(event.operands[0]);
           ++out.stats.bankSwitches;

@@ -38,6 +38,11 @@ namespace akseq::codec::smd {
 [[nodiscard]] std::string xgGameId(std::span<const std::uint8_t> image,
                                    std::uint32_t imageVma) noexcept;
 
+// The SMD/WDS family's game identity: "fftpsx" when the image carries Final Fantasy Tactics' `dwds`
+// sample bank, "xgpsx" when it carries Xenogears' `wds ` one, otherwise "" (the structural predicate).
+[[nodiscard]] std::string smdGameId(std::span<const std::uint8_t> image,
+                                    std::uint32_t imageVma) noexcept;
+
 // The tally of a conversion: what the source carried, what the model got, and what was approximated or
 // dropped. Tests assert these counts against the docs/118 §8 census.
 struct XgImportStats {
@@ -168,7 +173,7 @@ struct XgImport {
   // the shell/mapping code reads a table rather than assuming.
   std::vector<int> programArtIds;
 
-  std::string game;       // "xgpsx"
+  std::string game;       // "xgpsx" | "fftpsx"
   std::string family;     // "square-smd"
   std::string bankLabel;  // English diagnostic text
   bool hasBank = false;

@@ -867,6 +867,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},  // released 1998-02-11
 
+    // FINAL FANTASY TACTICS — THE SAME SMD/WDS ENGINE'S `dwds` BANK VARIANT (2026-11-30). One sequencer,
+    // one sequence grammar and one dispatch table; only the sample bank differs (byte offsets and
+    // per-byte ADSR fields). It gets its own row because the id names the game, which is what the Song
+    // List, the target rule and the user's imports talk about. The source hardware is the same
+    // PlayStation SPU; the track ceiling is the SMD header's own (the measured corpus tops out at 23, and
+    // the engine's model ceiling is 25 like Xenogears').
+    {"fftpsx", "driver.title.fftpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},  // released 1997-06-20
+
     // THE PLAYSTATION NON-AKAO INPUT SYSTEMS (2026-10-20, docs/100-105). These are SOURCES, not output
     // formats: there is no Sony-libsnd writer and no TOSE writer, and their imported songs are the
     // FF7-shaped model from the moment they land. They are `Current` because this build now imports and
@@ -1323,6 +1332,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff6psx", "ff9"},  // TOSE SNTp — FF6 PSX
     {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
     {"xgpsx", "ff9"},   // Square SMD/WDS — Xenogears
+    {"fftpsx", "ff9"},  // Square SMD/WDS (`dwds` bank) — Final Fantasy Tactics
     {"ctds", "ff9"},    // Nitro 2SF/SDAT — Chrono Trigger DS
     {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
     {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS

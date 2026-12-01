@@ -349,15 +349,23 @@ const PsxInputDriver kCtPsx("ctpsx", "ctpsx", config::AkaoVersion::ToseSntp,
                             &codec::psx::looksLikeSntpImage, &codec::psx::sntpGameId,
                             &codec::psx::importSntp);
 
-// ---- SQUARE SMD/WDS (XENOGEARS) ------------------------------------------------------------------
+// ---- SQUARE SMD/WDS (XENOGEARS, FINAL FANTASY TACTICS) -------------------------------------------
 //
 // The third PlayStation non-AKAO source (2026-10-21, docs/118). The engine is Square's SMD sequence + WDS
 // sample-bank system; the adapter is the same thin translation as its two siblings: detection is the
 // decoder's own structural predicate, and the read hands back the FF7-shaped model plus the synthesised
 // WDS bank. Its default output target is ff9 (config::kSourceOutputTargets), like the Sony/TOSE rows.
-class XgInputDriver final : public InputDriver {
+//
+// TWO GAME ROWS FOR ONE DECODER, the Sony/TOSE precedent: the id names the GAME (what the Song List and the
+// target rule talk about) and the game is decided STRUCTURALLY by the bank variant — FFT's `dwds` versus
+// Xenogears' `wds ` (codec::smd::smdGameId). The sequence language and the dispatch table are the same.
+class SmdInputDriver final : public InputDriver {
  public:
-  [[nodiscard]] std::string_view id() const noexcept override { return "xgpsx"; }
+  using GameFn = std::string (*)(std::span<const std::uint8_t>, std::uint32_t);
+
+  SmdInputDriver(std::string_view id, GameFn gameOf) : id_(id), gameOf_(gameOf) {}
+
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
   [[nodiscard]] config::AkaoVersion version() const noexcept override {
     return config::AkaoVersion::SquareSmdWds;
   }
@@ -365,7 +373,8 @@ class XgInputDriver final : public InputDriver {
 
   [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
     return bytes.kind == InputKind::PsfImage &&
-           codec::smd::looksLikeXgImage(bytes.image, bytes.loadVma);
+           codec::smd::looksLikeXgImage(bytes.image, bytes.loadVma) &&
+           gameOf_(bytes.image, bytes.loadVma) == id_;
   }
 
   [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
@@ -383,9 +392,14 @@ class XgInputDriver final : public InputDriver {
     song.report = song.sequence.diagnostics;
     return {.value = std::move(song), .error = {}};
   }
+
+ private:
+  std::string_view id_;
+  GameFn gameOf_;
 };
 
-const XgInputDriver kXg;
+const SmdInputDriver kXg("xgpsx", &codec::smd::smdGameId);
+const SmdInputDriver kFft("fftpsx", &codec::smd::smdGameId);
 
 // ---- NINTENDO DS / NITRO (2SF + SDAT/SSEQ/SBNK) ---------------------------------------------------
 //
@@ -943,9 +957,9 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // satisfy, so its position is only about not paying for it on other families — before ff7 with the
   // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
-                                               &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
-                                               &kNds,   &kN64,    &kGc,     &kFfx,    builtinItInputDriver(),
-                                               &kFf7};
+                                               &kCtPsx, &kXg,     &kFft,    &kCtDs,   &kFf3Ds,
+                                               &kFf4Ds, &kNds,    &kN64,    &kGc,     &kFfx,
+                                               builtinItInputDriver(), &kFf7};
   return kInputs;
 }
 

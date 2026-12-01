@@ -1392,3 +1392,33 @@ are AKAO but have `instrRel = drumRel = 0` header variants our `looksLikeFf9Imag
 reads them as Akao Seq 11/37); 32-track songs are cut to 24 channels (79 source tracks dropped
 corpus-wide); the CC-only `FE 0x13` is currently treated as an end alias by our decoder (occurs in
 114/119/302) and `FC 0x0B` differs in CC.
+
+## 17. Final Fantasy Tactics: the `dwds` bank variant (implemented 2026-11-30)
+
+**In this tree at `FFTPSX/`: 99 songs + one shared `Final Fantasy Tactics.psflib`.** Each song PSF is a
+miniPSF whose PS-X EXE text starts at VMA `0x80100000` with `smds` at its first byte (the exact VMA the
+XG decoder's measured `kSmdExpectedVma` already names); the driver and the sample bank live in the
+psflib, which the PSF loader already flattens. **The sequence side is the XG grammar unchanged:** all 99
+headers parse, and all **1,754/1,754 tracks** walk to their terminating `0x90` with the existing operand
+width table (60,057 notes, zero desyncs), and every song's percussion count is 0.
+
+The one variant is the bank: FFT's **`dwds`** (VGMTrans `WdsInstrSet::VERSION_DWDS`, `FFTInstr.cpp`).
+It has the same 0x30-byte header and header-size rule and the same 0x10-byte instrument records, but:
+
+* `ptBody`/`ptLoop` are **byte offsets**, not 8-byte units (XG's `wds ` multiplies by 8);
+* the envelope is **six individual bytes** at +0x08..+0x0D — `Ar, Dr, Sr, Rr, Sl, Am` — not the packed
+  rate/mode words;
+* the signature is `dwds`, and the bank id is 0 (one 176-instrument bank; the SMD's associated bank is 0).
+
+The decoder accepts both signatures, sets the bank flavor from the signature, uses the byte-offset rule
+for `dwds`, composes `ADSR1/2` from the six bytes, and reports the family as `fftpsx` (Xenogears remains
+`xgpsx`). `0xAC` indexes the single bank **directly** (FFT has no `0xFE` bank select); an operand past the
+176-record bank (the 255 case, 1,267 uses corpus-wide) is ignored rather than clamped onto the last
+record. Two songs are pinned in `tests/xg_import.cpp` (105 Character Making, 128 Decisive Battle); the
+rest of the 99-song corpus is not gated yet.
+
+**Measured facts this section adds:** all 99 songs' SMD headers parse (track counts 15–23); 60,057 notes
+in a single linear pass; all 176 `dwds` record offsets are 16-byte aligned and below the 480 KiB
+collection; no song carries a percussion table, so no kit port was needed. The driver at
+`0x80028B0C` carries the same 128-entry dispatch-table shape as XG's `0x80050624` (same alias groups, 62
+of 128 handlers at the same relative offset), which is why the XG-measured sequence semantics carry.

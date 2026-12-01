@@ -329,6 +329,28 @@ constexpr DriverInstrumentProfile kXgPsx = makeProfile(
             baked("0xB2 ReleaseRate baked from WDS record ADSR2"),
             baked("0xA1 ProgramChange per (bank, program) pair")});
 
+// FINAL FANTASY TACTICS — the same SMD/WDS engine with FFT's `dwds` bank variant (2026-11-30). Same
+// sequence-side effects; the envelope comes from the bank variant's six individual ADSR bytes instead of
+// Xenogears' packed words, and the import re-encodes them the same way.
+constexpr DriverInstrumentProfile kFftPsx = makeProfile(
+    "fftpsx", false,
+    Methods{baked("0xA3 Volume baked from source 0xE0/0xE1 channel volume"),
+            baked("0xAA Pan baked from source 0xE8/0xE9 pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from source 0xBA/0xBB per-track send"),
+            baked("0xAD AttackRate baked from dwds record Ar/Am"),
+            baked("0xB1 SustainRate baked from dwds record Sr"),
+            baked("0xBB SustainMode baked from dwds record Am"),
+            baked("0xB2 ReleaseRate baked from dwds record Rr"),
+            baked("0xA1 ProgramChange per dwds instrument index")},
+    Methods{baked("0xA3 Volume baked from source 0xE0/0xE1 channel volume"),
+            baked("0xAA Pan baked from source 0xE8/0xE9 pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from source 0xBA/0xBB per-track send"),
+            baked("0xAD AttackRate baked from dwds record Ar/Am"),
+            baked("0xB1 SustainRate baked from dwds record Sr"),
+            baked("0xBB SustainMode baked from dwds record Am"),
+            baked("0xB2 ReleaseRate baked from dwds record Rr"),
+            baked("0xA1 ProgramChange per dwds instrument index")});
+
 // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/120). Three source rows for one decoder, like the
 // Sony/TOSE pair. A DS SBNK *does* carry per-instrument envelope fields and a drum/key-split organisation,
 // but there is no DS writer in this build: the imported song is the FF7-shaped model, played by the PSX
@@ -540,7 +562,7 @@ constexpr DriverInstrumentProfile kGc = makeProfile(
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
-                                                 kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
+                                                 kXgPsx,  kFftPsx, kFfx,    kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kN64,     kActraiser, kActraiser2, kSmw,
                                                  kSmas,   kSd2,     kSd3,    kSmrpg,  kLufia1, kLufia2, kIt,
                                                  kGc};
