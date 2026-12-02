@@ -3341,10 +3341,19 @@ class SongBuilder {
     // automation is still written as Set Volume cells at its OWN ticks (see placeVolumeCell), so the two
     // directions stay separate; for an IT-imported model they are two views of the same original byte and
     // the round trip is exact.
-    if (velocities_ != nullptr) {
-      const int velocity = clampInt(
-          velocities_->get(static_cast<std::uint8_t>(track), event.offset), 1,
-          edit::NoteVelocities::kMax);
+    if (velocities_ != nullptr || event.velocity > 0) {
+      // THE EDITOR'S TABLE FIRST, THEN THE SOURCE'S OWN VELOCITY. `NoteVelocities::get` returns 127 for "nothing
+      // set", so an EMPTY table must not blank a velocity the source states - measured on Twilight Princess
+      // shop04: the session always passes a table (usually empty), and taking its default cleared every note's
+      // hub velocity, so the module had no volume columns at all (docs/233 §233.15).
+      const int tableVelocity = velocities_ != nullptr
+                                    ? clampInt(velocities_->get(static_cast<std::uint8_t>(track), event.offset), 1,
+                                               edit::NoteVelocities::kMax)
+                                    : edit::NoteVelocities::kDefault;
+      const int velocity = tableVelocity != edit::NoteVelocities::kDefault
+                               ? tableVelocity
+                               : (event.velocity > 0 ? clampInt(event.velocity, 1, 127)
+                                                     : edit::NoteVelocities::kDefault);
       if (velocity != edit::NoteVelocities::kDefault) {
         // Inverse of it_import's velocityForVolumeColumn (0..64 -> 1..127) so the table survives the trip.
         cell.volume = static_cast<std::int16_t>(levelToItVolume(velocity));

@@ -655,6 +655,12 @@ PsxRealizeResult realizePsxSequence(const HubScore& scoreIn, const PsxRealizeOpt
       event.mnemonic = "Note";
       event.tick = std::max<std::int32_t>(0, hubNote.startTick);
       event.key = static_cast<int>(std::lround(hubNote.pitch));
+      // THE HUB'S OWN VELOCITY: the central format states it per note, so an output must not drop it (AGENTS.md
+      // section 16.2). 0 stays 0 = "no velocity stated"; otherwise 1..127.
+      if (hubNote.velocity > 0.0) {
+        event.velocity = static_cast<std::int32_t>(
+            std::clamp(std::lround(hubNote.velocity * 127.0), 1L, 127L));
+      }
       if (static_cast<double>(event.key) != hubNote.pitch) ++fractionalPitches;
       event.duration = kDeltaTicks[durationIndex];
       event.deltaTime = event.duration;

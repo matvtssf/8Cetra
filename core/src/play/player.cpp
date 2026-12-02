@@ -638,13 +638,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     if (options.useN64Reverb) {
       auto unit = std::make_unique<N64Reverb>();
       const auto system = static_cast<N64ReverbSystem>(options.n64ReverbSystem);
-      const int preset = options.n64ReverbPreset >= 0
-                             ? options.n64ReverbPreset
-                             : n64ReverbDefaultPresetIndex(system);
+      // Named `n64Preset` because this function already has a `preset` (C4456: a shadowed name is a warning, and the
+      // bar is zero warnings).
+      const int n64Preset = options.n64ReverbPreset >= 0
+                                ? options.n64ReverbPreset
+                                : n64ReverbDefaultPresetIndex(system);
       const bool configured =
           options.n64ReverbParams.has_value()
               ? unit->configure(*options.n64ReverbParams, static_cast<int>(sampleRate_))
-              : unit->configure(system, preset, static_cast<int>(sampleRate_));
+              : unit->configure(system, n64Preset, static_cast<int>(sampleRate_));
       if (configured) {
         n64Reverb_ = std::move(unit);
         n64ReverbSend_.assign(kReverbSendChunkFrames * 2, 0.0f);

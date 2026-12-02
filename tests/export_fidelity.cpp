@@ -410,6 +410,19 @@ void testHubMaterialToItKeepsNotesKeysAndLengths() {
     check(allPositive, "every note comes back with a real length");
   }
   check(imported.value.bank.articulationCount() >= 1, "the hub-backed module carries its sample bank");
+
+  // THE HUB'S VELOCITY REACHES THE MODULE (AGENTS.md section 16.2). `makeHub` states 0.75 on every note; before this
+  // the realized model carried no velocity, `request.velocities` is null on the hub route, and the module's notes
+  // played at the instrument's default - a source fact the writer dropped. 0.75 * 64 = 48 in IT's volume column.
+  int volumeCells = 0;
+  for (const akseq::codec::it::Pattern& pattern : module.value.patterns) {
+    for (const akseq::codec::it::Row& row : pattern.rowsData) {
+      for (const akseq::codec::it::Cell& cell : row.cells) {
+        if (cell.volume >= 0) ++volumeCells;
+      }
+    }
+  }
+  checkEq(volumeCells, 3, "every hub note carries its velocity in the volume column");
 }
 
 void testMidiRoundTripKeepsNotesAndWidensTheWheel() {

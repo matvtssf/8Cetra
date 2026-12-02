@@ -168,6 +168,10 @@ struct Event {
   std::int32_t deltaTime = 0;      // for notes/ties/rests
   std::int32_t duration = 0;       // note or tie length in ticks
   std::int32_t key = -1;           // absolute key for notes, -1 otherwise
+  // THE NOTE'S VELOCITY, when the source states one. 0 means "the source stated none", which is NOT "silent": a
+  // writer with no velocity table of its own (an IT export of a realized hub, AGENTS.md section 16) must then keep
+  // the instrument's default instead of inventing a level. 1..127 otherwise (docs/233 §233.15).
+  std::int32_t velocity = 0;
   std::int32_t operand = 0;        // convenience: first operand, or the little-endian pair
   std::int32_t signedOperand = 0;  // convenience: same, interpreted as signed
   std::uint32_t target = 0;        // destination index for branches
