@@ -13,14 +13,16 @@ The bank is the project's one `play::AkaoBank` (its sample encoding is PSX ADPCM
 The engine that sounds it is the **session target's**, not a fixed PlayStation one: the shared Player when this
 round landed, and the IT target's own software mixer since docs/189 §189.17.
 
-**THE NATIVE MATERIAL (2026-11-30, the user's ff7ac_cloudsmiles click report).** The PSX row is for the PSX
-target and for export; it is NOT what the IT target sounds. `AkaoBank::sourcePcm` carries the module's own
+**THE NATIVE MATERIAL (2026-11-30, the user's ff7ac_cloudsmiles click report).** The PSX row is the PSX/SPU
+target's; it is NOT what the IT target sounds, and (CORRECTED 2026-12-01) it is not what the `.it` export writes
+either — `it_write`'s `decodeArticulationRun` prefers the native rows, so the PSX row is reached only for an
+articulation that has none (docs/233 §233.9; AGENTS.md §16). `AkaoBank::sourcePcm` carries the module's own
 decoded frames and its own loop points (`loopStart`/`loopEnd`, sustain loop, ping-pong flags) at the sample's
 `c5Speed`, with `rootKey = 72` and no rate/loop correction. `buildBankPcmMaterial` hands that to the software
 mixer, which skips its PSX-era fades/crossfade/repair heuristics for those rows. The reason is measured: a PSX
 repeat address is a 16-byte/28-sample block, so the old source PCM snapped each loop start to that grid (the
 user's samples moved by 1–13 frames) and the waveform's phase jumped at every wrap — up to 339% RMS seam step
-where the module's own seam is 5–38%. The law, the measured numbers and the verification are docs/226.
+where the module's own seam is 5–38%. The law, the measured numbers and the verification are docs/227.
 
 **The two user requirements it serves, verbatim** (docs/138 §1):
 
@@ -660,3 +662,4 @@ above is the corrected run; the per-module check now runs corpus-wide as part of
    naming it in an audit would say whether it is a malformed row or a legitimately hard transient.
 7. **IT 2.15 compressed samples** — the parser handles both schemes, but no corpus file uses 2.15, so that
    path has synthetic coverage only (docs/139 §8).
+

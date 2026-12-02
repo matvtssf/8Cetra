@@ -8,6 +8,13 @@ it_write -Test "^it_write$"` is green (**444 checks**; parser round-trip, import
 the 5-module `I:/music work` corpus pass-through). This is the implementation record and the encode law; the
 container FORMAT is docs/139, the canonical import is docs/140, the sample/instrument direction is docs/142.
 
+**CORRECTED 2026-12-01 (AGENTS.md §16):** §4.1, §5.2, §5.3 and §6.3 were revised against the code as of this
+date — the export takes the bank's native PCM rows where the source published them (not the PSX row), one IT
+instrument per the bank's DECLARED grouping, and each instrument's volume envelope from the bank's ADSR
+register or, where that register is the bake's transparent pair, from the session hub's ADSR lane. The
+measurements of 2026-10-24 in §7 are unchanged; docs/229 §229.2/§229.5 and docs/233 §233.6/§233.9 carry the
+evidence.
+
 **Scope.** One direction: `codec::akao::Sequence` + `play::AkaoBank` (+ optional `config::InstrumentModel` and
 `edit::NoteVelocities`) → a valid IT 2.14/2.15 module. The input side (`.it` → model) is another workstream and
 is not described here except where the two meet (the note-off, loop and volume conventions the importer and
@@ -276,8 +283,13 @@ note-off between the two notes.]
 
 ### 4.1 Decoding the bank's PSX ADPCM
 
-One IT sample per bank articulation — the user's "all samples in the sample list" round-trip. For each
-articulation the writer decodes the 16-byte PSX ADPCM blocks with the project's own `chip::spu::decodeBlock`
+One IT sample per bank articulation — the user's "all samples in the sample list" round-trip. **The bank's
+native rows win where the source published them:** `AkaoBank::sourcePcm` is the source-domain PCM and the loop
+points a bake or an IT import states BESIDE its PSX row, and `decodeArticulationRun` writes those frames and
+loop points (docs/227 §2, docs/233 §233.9) — so a GameCube/Wii, SNES-auto or `.it` bank reaches the module
+without a second 4-bit quantisation, and the PSX-ADPCM row exists for the PSX/SPU target rather than for this
+export. Only an articulation with no native row falls back to the PSX row, where the writer decodes the 16-byte
+PSX ADPCM blocks with the project's own `chip::spu::decodeBlock`
 (the same decoder the Player and the SF2 exporter use) and bounds the run by
 
 * the articulation's **end-flagged block** (END is bit 0 of the block's flags byte; the hardware stops there),
@@ -292,6 +304,13 @@ a sample is never assumed 0: the articulation's own `spuStart` is the offset.
 Measured on the fixture (synthesized two-block run, block 1 = END|REPEAT, `spuLoop` = block 1's address):
 56 decoded frames, `loopBegin = 28`, `loopEnd = 56`, `looped` set [M: `checkFixtureHeader`, exact byte offsets
 and values]. A run that hits the writer's 4,194,304-sample ceiling is clipped and counted.
+
+**Which BANK the writer is handed, which is the law's real subject.** A target that can take PCM exports from
+the central format's own material: `hubMaterialBankForExport` (`ui/shell.cpp`) builds the bank from the session
+`hub::HubScore` plus its native material through `bakeHubMaterialToAkaoBank`, so the export cannot re-resolve a
+region the way the PSX bake does (AGENTS.md §16, docs/233). The selected bake stays for the PSX/SPU target,
+which is the only target that needs the fallback encoding. With no hub material in the session the request
+falls back to `playback_.sharedBank()` and the report says so by name rather than exporting silence.
 
 ### 4.2 The tuning law (C5Speed), and why `storedRateHz` is NOT multiplied in
 
@@ -369,19 +388,42 @@ sample headers (turittl: 94 source sample slots → 21 written samples-with-PCM,
 criterion; the 21 are the ones that make sound). The container pass-through path (`writeItFile` of a parsed
 Module) preserves every slot.
 
-### 5.2 Without a model (the FF7-shaped export)
+### 5.2 Without a model (the hub-material export)
 
-One IT instrument per bank program (128, AKAO's program range), each keyboard entry mapping all 120 keys to the
-articulation `AkaoBank::articulationForProgram(program)` selects, with a 1:1 played note. This is the "export
-the PSX bank as an IT module" case: a tracker user gets the program list they know, and §4.2 makes every note
-sound at the model's pitch.
+**One IT instrument per bank GROUPING where the bank declares one.** `AkaoBank::instrumentLayout`
+(`config/instrument_layout.h`, docs/150) is the bank's own statement of which regions are one instrument, and
+`buildInstruments` writes one IT instrument per layout entry the song selects, its 120-key table built from the
+entry's regions under the source's own first-region-wins rule (docs/229 §229.2/§229.3: the SMRPG kit rows and
+the Twilight Princess key splits both reach the module this way, measured 14 → 33 instruments and 2- and
+3-region maps). A bank that declares no grouping falls back to **one instrument per USED ARTICULATION**, each
+mapping all 120 keys to that articulation 1:1, and a program the grouping does not cover keeps the
+`AkaoBank::articulationForProgram(program)` route. It is not one instrument per AKAO program: that was the
+first implementation, it wrote 128 byte-identical instruments for a 3-sample song and was replaced on the
+user's 2026-11-07 report. §4.2 makes every note sound at the model's pitch, and the report counts which route
+each written instrument took.
 
-### 5.3 Envelopes are OFF, and this is deliberate
+### 5.3 The volume envelope comes from the source's ADSR register
 
-The canonical model bakes envelopes into events: `0xAD`–`0xB3` field commands, `0xA9` ramps, the importer's
-baked release/fade (§3.5). The writer therefore writes all three envelopes with flags 0 and no nodes and says
-so in the report. It does not invent an envelope from a bank ADSR, and it does not pretend the model carries
-one. The only exception is a **parsed Module** sent through stage 2: its envelopes are re-emitted (absolute
+The bank articulation's ADSR register is the source's own statement of the instrument's shape, so
+`applyAdsrEnvelope` simulates it with the chip law (`chip::spu::Ramp`) and writes IT's VOLUME envelope from the
+result: attack to full, decay to the sustain level, a frozen or a continuing sustain, and the release node, with
+the instrument's fadeout as the backstop. A register that states nothing (all-zero, the IT/N-SPC bank case) is
+counted as no information and the end policy releases instead of cutting. The pitch and pan envelopes stay
+flags 0 — the model's vibrato and pan motion are events (§5.4), not envelopes.
+
+**Where the bank's register is the bake's TRANSPARENT pair the envelope comes from the HUB.** A GameCube/Wii
+PS1 fallback bake cannot carry the JAS envelope, so it writes a pair that says "no shaping"; the writer then
+takes the instrument's envelope from the session hub's ADSR lane (`OutputRequest::hub` → `it_write`'s `hub_`),
+resolved per program through the bank's program map because a hub instrument names the SOURCE bank program
+while a grouping is indexed by the document's slot (docs/229 §229.5: `2 instrument(s) name a bank envelope that
+is the bake's TRANSPARENT pair; 2 of them took the session hub's ADSR lane instead`). A program whose envelope
+came from the hub is never copied from the sequence's `0xAD`–`0xB3` register (`hubEnvelopePrograms_`) — that
+register is the same hub lane restated, and copying it replaced a real decay with a hold, ringing 249 of 876
+Twilight Princess notes (docs/233 §233.6). Separately, a track register that differs from its bank row becomes
+a named instrument VARIANT whose name ends in `env` (`envelopeVariantFor`, ≤ 48, counted), which is how a
+per-track `0xAD`–`0xB3` override reaches the module.
+
+The only other exception is a **parsed Module** sent through stage 2: its envelopes are re-emitted (absolute
 nodes, carry flag cleared because the parser normalises carry), because that path is a container re-save, not a
 model export.
 
@@ -444,10 +486,11 @@ Everything below is counted in `ExportReport` and/or named in `diagnostics`; not
 The writer carries notes, program changes, volume/expression (+fades), pan (+fades), the three LFO families,
 tempo and the loop. Everything else in the AKAO control vocabulary has no IT cell and is dropped by class in
 the report — notably `0xA4` pitch slides and `0xD8` tuning (IT `E/F/G` slides are a different arithmetic and
-would be an invention, not a conversion), the ADSR field commands (`0xAD`–`0xB3`; envelopes are off, §5.3), the
-reverb/PMOD/noise switches, slur/legato, alternate and overlay voices, the drum kit on/off commands and the
-`0xF2` sample-offset semantics. The corpus fixture songs exercise none of the expressive ones through this
-path; the count is there so a song that uses them says so.
+would be an invention, not a conversion), the ADSR field commands that state no track override (`0xAD`–`0xB3`;
+the ones that do state one reach the module as the named envelope-variant copies of §5.3, and the mode bytes
+stay dropped), the reverb/PMOD/noise switches, slur/legato, alternate and overlay voices, the drum kit on/off
+commands and the `0xF2` sample-offset semantics. The corpus fixture songs exercise none of the expressive ones
+through this path; the count is there so a song that uses them says so.
 
 `ExportReport` also counts: keys clamped into C-0..B-9, notes that share a row/channel after quantisation,
 events past the truncation budget, notes with no instrument mapping, effect-column conflicts, tempo placement

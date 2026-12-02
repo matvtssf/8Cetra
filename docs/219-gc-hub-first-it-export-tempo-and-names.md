@@ -127,7 +127,10 @@ articulation the sequence never plays must still write that sample and name it i
 `gcSlotInstrumentModelFromHub` numbers its samples by the SOURCE's hub sample list — **684 rows against a
 115-articulation baked bank**. The shell therefore no longer hands this writer a hub-keyed model
 (`exportItModule` reports why), and the writer builds its instruments 1:1 from the bank's `programMap`, which is
-the bake's own (bank, program) → articulation answer.
+the bake's own (bank, program) → articulation answer. *(CORRECTED 2026-12-01: "1:1 from the programMap" was this
+round's state. The writer now builds one IT instrument per **`AkaoBank::instrumentLayout`** grouping where the
+bank declares one, from the entry's key regions, and the bake publishes every region rather than the first —
+docs/229 §229.2/§229.3; AGENTS.md §16.)*
 
 **3. A percussion track's key selects a bank kit row, and nothing said so.** The bake publishes each kit piece
 as its own articulation carrying `percussionIndex`, addressed from a sequence through
@@ -173,7 +176,10 @@ Change button calls, at 600 ms: after every load flag, before the 900 ms export 
   the change docs/207 §207.1 does for the PSX projection only, and a change with a much wider blast radius
   (every tick the editor shows, and `sessionHubDisagreesWithDocument` compares hub ticks with the model's).
   This is the honest remainder of the owner's "the tempo for the music is slower": named here so the next round
-  starts from it.
+  starts from it. *(CORRECTED 2026-12-01, direction only: the divergence is a HUB-CONSUMPTION gap, not a
+  permanent remainder. AGENTS.md §16.3 makes "the editor and the export agree" the acceptance test, so the fix
+  is the one the bullet calls "giving this target the hub", not living with 121.93; the display model stating a
+  fact the hub already states is the defect class §16.2 names.)*
 * **The GC hub's loop is `1766..1766` ticks at 48 ppq** (`4416..4416` at 120) — start equals end, so the
   realization reports `NOT realized (named): the hub's loop structure (kind infinite, ticks 1766..1766) has no
   AKAO spelling` and the module carries no `Bxx`. `shop04` loops in game; the projection is taking the wrong
@@ -182,6 +188,8 @@ Change button calls, at 600 ms: after every load flag, before the 900 ms export 
   played, so they are (correctly) not written — but the bake's Perc-table census is the whole bank's, and the
   same limitation the module path already reports applies to the model: only the FIRST key region of a
   multi-region instrument is baked, so a key-split instrument still plays one sample in the module.
+  *(CORRECTED 2026-12-01: every key region is baked and published through `AkaoBank::instrumentLayout` now, and
+  the module carries the 2- and 3-region key maps — docs/229 §229.3; AGENTS.md §16.)*
 * **A song needing more than 64 monophonic lanes** would now be held to IT's channel count by the split's own
   budget; the realization names what it dropped, and this song needed 19.
 

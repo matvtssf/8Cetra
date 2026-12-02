@@ -352,12 +352,16 @@ driver `it`, and "mapping modal: not applicable (a it source has no instrument-t
 
 `exportPsfWithOutputDriver` is the funnel for every non-ff7 target. Before its driver-base hunt (which would
 wrongly ask for a PSF base) it routes the `it` writer to `MainWindow::exportItModule`: fill `OutputRequest`
-with the sequence, `playback_.sharedBank()`, the velocity table and the instrument model, call `encode()`,
+with the sequence, the export bank, the session hub, the velocity table and the instrument model, call `encode()`,
 write `result.bytes` verbatim — a module is `OutputForm::ModuleFile`; its bytes ARE the file, the same
 precedent as the SPC snapshot route — and report the writer's diagnostics through `psfExportDetail_`, the
-channel the Export dialog already shows. The interactive picker suggests `<song>_edited.it` with the module
-filter. `driver::writePsf` refuses a ModuleFile by name, so a missed branch cannot wrap module bytes in a PSF
-header.
+channel the Export dialog already shows. *(CORRECTED 2026-12-01: `request.bank` now comes from
+`hubMaterialBankForExport` — the hub score plus its native material, through `bakeHubMaterialToAkaoBank` — and
+`playback_.sharedBank()` is only the fallback when the session has no hub material, with the reason named;
+`request.hub` carries the central document itself, which the writer reads for an instrument's envelope where the
+bank's register is a bake's TRANSPARENT pair — docs/229 §229.5; AGENTS.md §16.)* The interactive picker suggests
+`<song>_edited.it` with the module filter. `driver::writePsf` refuses a ModuleFile by name, so a missed branch
+cannot wrap module bytes in a PSF header.
 
 ### 9.5 Verification record (2026-10-24)
 

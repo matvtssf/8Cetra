@@ -4,6 +4,14 @@
 wrong when converted to IT. It also corrupts within 8Cetra's playback."* This file records what was measured, so the
 next round starts from data.
 
+> **RETRACTED 2026-12-01, same day, by [233](233-tp-samples-correction.md).** §232.1's conclusion — that the
+> written bytes are not the waves the central format carries — was **two arithmetic bugs in the measuring
+> script** (a frame count compared across a resample, then the rate compensation inverted), not a fact about the
+> export. With the bake's target rate applied, **18 of 19 samples match a hub wave**, every source loop is
+> carried, and the mismatch is the wave NUMBERING (docs/233 §233.1–§233.2). The measurements in §232.2 and
+> §232.3 stay as they were taken; read them with docs/233's correction, and note that the export's job is to
+> write the hub's material, which is what it does.
+
 ## 232.1 The key map is right; the samples are not the hub's waves
 
 `scratch/central-fidelity/compare_it_samples.py` matches the module's sample NAMES against the session hub's, and

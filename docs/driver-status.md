@@ -185,5 +185,5 @@ ja: ほぼ完成に近づいています。FF3/4 DS と同じ状態。残項目:
 ## Impulse Tracker
 
 ### Impulse Tracker (.it)
-en: near completion. Import and export verified against a 469-module corpus with write→read round trips, including bank-ADSR envelopes, Qxy rolls and glide. Open: a listening audit on complex modules.
-ja: 完成に近づいています。469 モジュールのコーパスと書き込み→読み込み往復で検証済み（バンク ADSR エンベロープ、Qxy ロール、グライド含む）。残項目: 複雑なモジュールでの聴き比べ監査
+en: near completion. Import and export verified against a 469-module corpus with write→read round trips, including the instrument envelopes (the bank ADSR, or the hub's ADSR lane where the bank register is a bake's transparent pair), Qxy rolls and glide. Open: a listening audit on complex modules.
+ja: 完成に近づいています。469 モジュールのコーパスと書き込み→読み込み往復で検証済み（音色エンベロープはバンク ADSR、バンクのレジスタがベイクの透過ペアの場合はハブの ADSR レーン、Qxy ロール、グライド含む）。残項目: 複雑なモジュールでの聴き比べ監査

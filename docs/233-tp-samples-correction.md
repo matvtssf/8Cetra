@@ -219,3 +219,61 @@ target, `oscillatorIsUnity` in `gc_audio_archive.h`), and the hub has no filter 
 a hub `HubFilterPoint` lane (the schema already has `filters` on a track, added for the resonant low-pass work), a
 projection from the instrument's FX oscillator, and the IT writer emitting `Zxx` cutoff/resonance commands per
 instrument change (docs/221 already maps cutoff/resonance on the IT side).
+
+## 233.10 THE WAVES WERE WRONG PER REGION: the export re-resolved what the hub already stated
+
+The owner's next report, after the envelopes were fixed: *"Twilight Princess Shop04 converted to IT sounds like the IT
+now but it's still using all the wrong samples lol"*. Notes, levels and envelopes had just been measured correct, so
+the remaining suspect was which WAVE each key names — and that is where the architecture showed through.
+
+**The measurement.** The hub's own regions for the song's four programs, next to the wave the exported module carried
+for the same region (matched by frame count and pitch rate, the method of §233.1):
+
+```
+hub  gc:11:program190 : key   0.. 56 -> Z2BgmWave_51.aw#9
+                        key  57..127 -> Z2BgmWave_51.aw#10
+hub  gc:11:program7   : key   0.. 66 -> Z2BgmWave_0.aw#88
+module (before)       : program190 region 1 -> Z2BgmWave_0.aw#88   <- PROGRAM 7's wave
+```
+
+So the module was playing wave #88 - the wave the hub assigns to a *different program* - on program 190's lower half.
+The archive bake (`bakeGcSelectedInstruments`) re-resolves every region from the `GcAudioArchive` by
+`(waveBankId, waveId)`; the hub is built by `gc_hub_material` from the same archive but keeps the region records the
+editor plays. Where the two disagree, the export used the re-resolution and the editor used the hub, so **the IT
+module and the app played different waves** - exactly a `GC > IT` path beside the `GC > hub > IT` one.
+
+**The fix (`ui/shell.cpp`, `hubMaterialBankForExport`).** A target that can take PCM is handed a bank baked **from the
+hub score + hub material** (`bakeHubMaterialToAkaoBank`), with `playback_.sharedBank()` only as a named fallback. The
+report line says which happened:
+
+```
+export: the bank was baked from the CENTRAL FORMAT (the hub's 684 sample(s) and its own key regions), not from a
+        GameCube-to-PSX re-resolution, so the module plays the waves the editor plays
+```
+
+After the change the module is 5.2 MB of PCM from the hub's material, 118 samples used, **876/876 notes resolve**, and
+its instruments' key ranges are the hub's (`program7`: 0-54/55-64/65-115 in IT keys = 0-66/67-76/77-127 in model keys).
+
+## 233.11 THE SECOND HALF: a grouped kit's note was a unison pitch, so every drum played one piece
+
+The hub-backed bank exposed a writer assumption. With the hub material the kit is ONE instrument with a key map (81
+regions over 80 kit keys), and `it_write`'s percussion path only knew how to write a kit row that carried its own
+`percussionIndex` - the archive bake's shape. For a grouped kit it fell through to the program's instrument and left
+the note cell at whatever the generic path had written:
+
+```
+module instrument 1 ('GC program 0', the kit): 559 notes, DISTINCT PITCHES 1, all at IT note 66
+its key map:                                    key 0->1, 1->2, 2->3, 3..4->4, 5->5, 6->6, ... (a wave per key)
+```
+
+559 percussion notes, one pitch, while the map carried a different wave for every key: every drum piece played the
+wave at key 66. That is the owner's "all the wrong samples", and it is a *writer* defect, not a bank one.
+
+**The fix (`it_write`).** A percussion note whose instrument is a grouped kit is written at its own key
+(`cell.note = clampedKey`, which is already the IT note), because the key map is the piece selector. Pinned by
+`testGroupedKitWritesThePiecesKey`: two kit notes at model keys 40 and 76 must reach IT notes **28 and 64**; before the
+fix both came out as the same unison pitch. `it_write` 695 -> 700 checks.
+
+**Where this leaves the report.** The export now reads the same regions the editor reads, and a kit piece keeps its
+key. The remaining audible difference on this song is the +2.7x above 12 kHz of §233.8 - the JAS FX/low-pass oscillator
+the import does not carry - which is a missing HUB FIELD (AGENTS.md §16.3), not a conversion path.

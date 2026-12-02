@@ -43,7 +43,9 @@ itself a source of audible crackle. Both were compensating for material the impo
 ## 2. The law now implemented
 
 **The IT target sounds the module's own frames and loop points; the PSX ADPCM row is only for the PSX target
-and for export.** `AkaoBank::SourcePcm` now states a native sample:
+and for export.** *(CORRECTED 2026-12-01: "and for export" was true the day this was written — the writer's
+`decodeArticulationRun` had no native path yet. It prefers these same rows now, so the `.it` export does not read
+the PSX row where a native one exists; AGENTS.md §16, docs/233 §233.9.)* `AkaoBank::SourcePcm` now states a native sample:
 
 * `pcm` — the module's decoded frames, mono (stereo mixed down), **untruncated**, at the sample's `c5Speed`;
 * `loopStart`/`loopEnd` — the sample header's own frame indices, `loopEnd` exclusive (0 = the sample end);
@@ -106,3 +108,6 @@ The canonical sequence is still the app's model (every driver imports into it); 
 IT writer are unchanged. The PSX ADPCM row is still built, because the PSX target and the `.it` exporter need
 it — the difference is that the IT driver now has its own sample representation for playback, which is what
 the user asked for: "The Impulse Tracker driver should not be based on FF7 Akao, it's its own driver."
+
+*(CORRECTED 2026-12-01: the second sentence's "the `.it` exporter need it" no longer holds — the exporter now
+prefers these same native rows (§2's note; docs/233 §233.9). The PSX row is the PSX/SPU target's.)*

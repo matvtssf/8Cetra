@@ -461,7 +461,8 @@ branch), synthetic-wave base-key convention, MM's seq-0 layout (no engine rows; 
 **neutral hub is the editor** (docs/158 decision, Phase 1 projection for N-SPC/Suzuki/NES, Phase 2
 foundation), **imported source-byte songs are editable** (notes as the output music, effect rack tabs in
 their own dialect), the **box-selection group drag**, **IT export following the Player's laws** (bank-ADSR
-envelopes, slur law, fades, drums), the **Suzuki engines' measured driver laws** (the wrong-register echo
+envelopes — since docs/229 §229.5 the hub's ADSR lane where the bank register is a bake's transparent pair —
+slur law, fades, drums), the **Suzuki engines' measured driver laws** (the wrong-register echo
 defect fixed; the S-DSP echo, not the PS1 reverb; pitch median +0.7 cents vs the cartridge),
 **foreign→PS1/PS2 exports verified in the real player**, the **edit-while-playing seam**, the
 **double-render fix** (song at 2× with a click every buffer), **MIDI patches through the output driver's GM
