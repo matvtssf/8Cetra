@@ -313,3 +313,18 @@ native rows at all. It runs in core with no UI binary and no fixture, which is w
 
 The assertion that caught the missing rows was literally "the baked bank carries the hub's native PCM rows, so a PCM
 target skips the PSX encoding" - it failed on the first run, which is the only evidence that a gate is worth having.
+
+## 233.14 Where the "wrong samples" report now stands, item by item
+
+| the owner's words | the defect | the fix | the gate |
+|---|---|---|---|
+| "still using all the wrong samples" (per key) | the archive bake re-resolved regions the hub had already stated: program 190's lower half played `Z2BgmWave_0.aw#88`, which the hub gives to another program | the IT export bakes its bank from the hub (`hubMaterialBankForExport`) | `export_fidelity` `testHubMaterialToItKeepsNotesKeysAndLengths` |
+| "all the wrong samples" (drums) | 559 percussion notes at ONE pitch (IT 66) against a key map carrying a wave per key | a percussion note whose instrument is a grouped kit keeps its own key | `it_write` `testGroupedKitWritesThePiecesKey`, `multisample_bake` check 6 |
+| "sounds like the IT now but …" (ringing) | register copies replacing the hub's envelope on looped samples | a hub-shaped program is never copied from the sequence's restated register | `it_write` `testNoReleaseEndsAreCutsAndRealReleasesAreNoteOffs` + the report |
+| brightness (+2.7x above 12 kHz) | the JAS FX/low-pass oscillator is not carried; the hub has no filter lane populated | **not fixed**: a hub field, per AGENTS.md §16.3 | none yet |
+
+What is true now, and what it rests on: the module's samples are the same waves the editor plays, chosen by the same
+regions, at the same keys, because both come from one place (`bakeHubMaterialToAkaoBank` over the session hub). The
+remaining audible difference is a MISSING HUB FIELD (the FX filter), not a conversion path - which is exactly the
+distinction AGENTS.md §16.3 draws, and it is why the earlier attempts (removing the ADPCM generation, moving the bank)
+changed the spectrum by nothing.
