@@ -527,9 +527,12 @@ void checkFixtureHeader(const ExportResult& result) {
           "the pattern's packed length agrees with where the sample header begins");
   // The first row's two cells, byte for byte: track 0 note C-5 + instrument 1 + volume 64, then track 1's
   // volume 50 and pan-left Xxx. This is the pin the task asks for: a structural change moves these bytes.
+  // THE LEVEL LANE IS CHANNEL STATE (owner, 2026-12-01, docs/231): the volume column sets the note on that row and
+  // forgets it, so a track's own 0xA3/0xA8 level is written as `Mxx` (set channel volume, persistent) and the volume
+  // column stays reserved for a note's velocity.
   const std::uint8_t expectedOpening[] = {
-      0x81, 0x07, 0x3C, 0x01, 0x40,  // ch 0: note 60, instrument 1, volume 64
-      0x82, 0x04, 0x32,              // ch 1: volume 50 (the pan folded into the channel default)
+      0x81, 0x07, 0x3C, 0x01, 0x40,  // ch 0: note 60, instrument 1, volume 64 (that NOTE's level)
+      0x82, 0x08, 0x0D, 0x32,        // ch 1: M50 - the track's level as persistent channel volume
       0x00                           // end of row 0
   };
   const std::size_t openingAt = kFixturePatternOffset + 8;
@@ -628,8 +631,10 @@ void checkFixtureCells(const ExportResult& result) {
   checkEq(rows[0][0].note, 60, "track 0's first note is IT C-5 (model key 72 - 12)");
   checkEq(rows[0][0].instrument, 1, "track 0's first note selects instrument 1");
   checkEq(rows[0][0].volume, 64, "track 0's first note has full volume");
-  checkEq(rows[0][1].volume, 50, "track 1's opening Volume 100 -> IT volume 50");
-  checkEq(rows[0][1].effect, -1, "the constant pan folded into the channel default, no Xxx cell");
+  checkEq(rows[0][1].effect, 13, "track 1's Volume 100 is Mxx channel volume, not a note volume");
+  checkEq(rows[0][1].param, 50, "the Mxx operand is IT volume 50");
+  checkEq(rows[0][1].volume, -1, "the volume column stays free: it is a NOTE's level, not the channel's");
+  check(rows[0][1].effect != 24, "the constant pan folded into the channel default, no Xxx cell");
   checkEq(rows[2][1].note, 48, "track 1's note at tick 12 -> row 2 (model key 60 -> IT note 48)");
   checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
   checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");

@@ -46,6 +46,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -107,6 +108,7 @@ constexpr std::uint8_t kEffectTremolo = effectByte('R');
 constexpr std::uint8_t kEffectSpecial = effectByte('S');  // S3x/S4x/S5x waveforms, SCx cut, SDx delay
 constexpr std::uint8_t kEffectRetrigger = effectByte('Q');  // Qxy: retrigger the note every y ticks
 constexpr std::uint8_t kEffectTempo = effectByte('T');
+constexpr std::uint8_t kEffectChannelVolume = effectByte('M');  // Mxx: set CHANNEL volume (persistent)
 constexpr std::uint8_t kEffectPan = effectByte('X');
 constexpr std::uint8_t kEffectPanbrello = effectByte('Y');
 
@@ -506,6 +508,8 @@ struct BuildTally {
   int envelopeVariants = 0;           // instrument copies made for a track's own ADSR register
   int notesWithTrackEnvelope = 0;     // notes written through such a copy
   int envelopeVariantCapped = 0;      // register states that could not get a copy (the cap or the ceiling)
+  int channelVolumeCells = 0;         // Mxx cells: a track's own level lane, the persistent spelling
+  int channelVolumeSkipped = 0;       // level points whose row had no free effect column for Mxx
   int hubEnvelopeChanged = 0;         // programs a song plays through a different hub lane after its first use
   int shortVariantCapped = 0;         // fade-while-held notes that kept `===` because no length copy could be made
   int lfoBendEvents = 0;              // pitch-wheel points written for baked LFOs (density x cycles)
@@ -2238,12 +2242,12 @@ class SongBuilder {
             break;
           case 0xA3:  // Volume
             track.volume = event.operand & 0x7F;
-            placeVolumeCell(t, combinedLevel(track.volume, track.expression), event.tick);
+            queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
             break;
           case 0xA8:  // Expression
             track.expression = event.operand & 0x7F;
             track.expressionPoints[event.tick] = track.expression;
-            placeVolumeCell(t, combinedLevel(track.volume, track.expression), event.tick);
+            queueChannelVolume(t, combinedLevel(track.volume, track.expression), event.tick);
             break;
           case 0xA9: {  // ExpressionFade: the Player's own step cues (player.cpp `case 0xA9`)
             // THE PLAYER'S LAW, as points: `steps = clamp(length, 1, 64)` cues at
@@ -2804,6 +2808,11 @@ class SongBuilder {
       }
     }
 
+    // THE LEVEL LANES GO IN LAST, AS `Mxx` (see `queueChannelVolume`): they are channel state, and they are written
+    // after every note, effect and the constant-pan fold (which is what frees those rows' effect column) so the
+    // persistent value wins its row instead of being dropped by a cell that happened to be placed there first.
+    flushChannelVolume();
+
     // Pack the grid into patterns. The last pattern carries only the rows that exist.
     const int patternCount = (timing_.totalRows + timing_.rowsPerPattern - 1) / timing_.rowsPerPattern;
     module_.patterns.reserve(static_cast<std::size_t>(patternCount));
@@ -2880,21 +2889,48 @@ class SongBuilder {
     return clampInt((level127 * 64 + 63) / 127, 0, 64);
   }
 
-  void placeVolumeCell(std::size_t track, int level127, std::int32_t tick) {
+  // A TRACK'S LEVEL IS CHANNEL STATE, AND THE VOLUME COLUMN DOES NOT HOLD CHANNEL STATE.
+  //
+  // The owner, 2026-12-01: "you're trying to set channel volume states using regular note velocity numbers. If
+  // you're trying to set master volume you should be using the Mxy command. note velocity volume columns do change
+  // volume for the note playing or the note velocity, but it DOES NOT remember the starting state when a new note
+  // is played (at that point it plays the default volume of the instrument, which then scales from the default
+  // volume set in the sample)".
+  //
+  // So the model's 0xA3 Volume / 0xA8 Expression / 0xA9 fade lanes — which are TRACK state, exactly what the
+  // Player holds across notes — become `Mxx` (set channel volume, 0..64, persistent) on the row they happen, and
+  // the note row's volume column stays reserved for a note's own velocity. A row whose effect column is already
+  // taken by a command cannot carry the persistent value; that is counted (`channelVolumeSkipped`) and, where it is
+  // safe (a note row with no velocity table), the old volume-column spelling is used as the fallback.
+  struct ChannelVolumePoint {
+    std::size_t track = 0;
+    int row = 0;
+    int value = 0;  // 0..64
+  };
+  std::vector<ChannelVolumePoint> channelVolumePoints_;
+
+  void queueChannelVolume(std::size_t track, int level127, std::int32_t tick) {
     const int row = rowForPlacement(tick);
     if (row < 0 || row >= timing_.totalRows) return;
-    Cell& cell = grid_[cellIndex(track, row)];
-    // THE NOTE ROW'S VOLUME BYTE IS RESERVED FOR VELOCITY when the caller passed the velocity table (the
-    // whole point of the velocity/level split). On a coarse row grid a level event up to half a row after
-    // a note rounds onto the note's floor row, and the importer would read the level byte as that note's
-    // velocity — measured on compare.it: 318 of 360 notes gained phantom velocities. A note walked later
-    // in the same row already clears the byte; this guard covers the other walk order.
-    if (velocities_ != nullptr && cell.note != kNone) {
-      ++tally_.volumeCellsSkippedOnNoteRows;
-      return;
+    channelVolumePoints_.push_back({track, row, levelToItVolume(level127)});
+  }
+
+  void flushChannelVolume() {
+    for (const ChannelVolumePoint& point : channelVolumePoints_) {
+      Cell& cell = grid_[cellIndex(point.track, point.row)];
+      if (cell.effect == kNone || cell.effect == kEffectChannelVolume) {
+        cell.effect = static_cast<std::int16_t>(kEffectChannelVolume);
+        cell.param = static_cast<std::uint8_t>(point.value);
+        ++tally_.channelVolumeCells;
+        continue;
+      }
+      ++tally_.channelVolumeSkipped;
+      if (cell.note != kNone && velocities_ == nullptr) {
+        cell.volume = static_cast<std::int16_t>(point.value);
+        ++tally_.volumeCells;
+      }
     }
-    cell.volume = static_cast<std::int16_t>(levelToItVolume(level127));
-    ++tally_.volumeCells;
+    channelVolumePoints_.clear();
   }
 
   // 0xA9 ExpressionFade: the Player emits `steps = clamp(length,1,64)` instantaneous values. Writing one Set
@@ -2907,7 +2943,7 @@ class SongBuilder {
     const int endRow = rowForPlacement(tick + length);
     for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
       const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
-      placeVolumeCell(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
+      queueChannelVolume(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
     }
   }
 

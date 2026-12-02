@@ -90,6 +90,32 @@ this is a fact rather than a shipped regression.
 Everything below was still true after the revert: the rollback in §231.4 stays, and the tree is green (`it_write`
 693, `export_fidelity` 0 failures).
 
+## 231.7 ROUND 3: the level lane is `Mxx` now — landed, with the bug the pins found
+
+The owner's second law is in the writer:
+
+* `0xA3 Volume` / `0xA8 Expression` / `0xA9 fade` are **track state**, so they are written as **`Mxx`** (set channel
+  volume, 0..64, persistent) on the row they happen, from a queue flushed once per pattern build.
+* The **volume column stays reserved for a note's own velocity** — that is what it means in a tracker, and it forgets
+  itself on the next note, which was the owner's point: "it DOES NOT remember the starting state when a new note is
+  played".
+* When a row's effect column is genuinely taken by another command, the level point is counted
+  (`channelVolumeSkipped`) rather than silently lost.
+
+**The bug the byte-level pins found, and it is the interesting part.** The level lanes must be flushed *after* the
+constant-pan fold, not before it: on the fixture, row 0's effect column held the `Xxx` pan cell, so the `Mxx` never
+landed, the pan fold then emptied the row, and the module came out with a *missing* level change and an empty volume
+column. Measured through the debug seam: `mxx-write: track=1 row=0 value=48 oldEffect=24` (24 is `Xxx`). Moving the
+flush to just before the pattern packing fixed it, and the structural pin now reads the row's own bytes:
+
+```
+ch 0: 0x81 0x07 0x3C 0x01 0x40     note 60, instrument 1, volume 64 (that NOTE's level)
+ch 1: 0x82 0x08 0x0D 0x32          M50 — the track's level, persistent
+```
+
+**Verification:** `it_write` 693 → **695** checks (the byte pin plus the walked-pattern pin rewritten for `Mxx`),
+`export_fidelity` 0 failures, `it_import` all, `hub_export` 105, `verify_area` 10/10, zero warnings.
+
 ## 231.5 Verification of this round
 
 | what | how | result |
