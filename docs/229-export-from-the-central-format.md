@@ -158,3 +158,32 @@ arrays (120 notes then 120 samples) and then computed its runs wrongly, so it re
 file whose bytes were already correct. IT's keyboard is **interleaved** — `{note, sample}` per key — as both
 `it_write.cpp`'s `writeInstrumentHeader` and `it_module.cpp`'s `parseKeyboard` say. When a dump disagrees with the
 writer, read the bytes by hand before changing the writer (AGENTS.md §15.2).
+
+## 229.6 Audit item (1) closed: GM drum keys — every kit piece keeps a key of its own
+
+The audit's "GM drum key re-assignment" item was open because SF2 percussion lives in bank 128 under a single
+program, and a naive writer clamps each piece into General MIDI's 35..81 window — which DROPS any piece a source kit
+keys outside it (Twilight Princess keys its kits from 12, and a merged second kit can collide inside the window).
+
+The decision belongs to the plan, and it is already the right one: `assignDrumPiece` in `hub_export.cpp` gives every
+**distinct** piece (identity = sample + pitch ratio + volume + pan + sounding key) its own key from 36 upward, sharing a
+key only when two source kits really play the same piece, and counting exhaustion at 128. `exportSf2FromHub` consumes
+those zones, so the piece that used to be clamped away has a key of its own.
+
+Pinned now by `tests/hub_export.cpp` `testKitPiecesOutsideTheGmWindowKeepAKey`: a kit keyed at **12, 60 and 120**
+produces **three** zones at three distinct keys and three planned hits — the two pieces outside GM's window included.
+(`hub_export` 105 -> 113 checks.)
+
+Two limits worth naming rather than hiding:
+
+* the keys are **assigned**, not General-MIDI-faithful, so an external player's channel-10 keyboard does not match a
+  GM map note for note. Faithful GM keys would require knowing which source piece IS the GM kick/snare, which the
+  source does not state; inventing that mapping is worse than a documented assignment.
+* pieces are shared across kits by identity, which is why the two-kit case yields one preset rather than two — the
+  alternative (two presets in bank 128) is legal SF2 but no MIDI file can select the second on channel 10, so it would
+  be a file nobody can play.
+
+With this item closed, every entry of the audit list has either a fix and a gate or a documented, measured decision:
+(7) one envelope per instrument (measured: no program changes its lane mid-song, plus the `hubEnvelopePrograms_`
+guard), (8) the 48 short-variant cap (counted in the report), (1) GM drum keys (above), (4) the 32-points-per-cycle LFO
+(pinned), plus the four dropped source facts of docs/233 §233.6-233.15.

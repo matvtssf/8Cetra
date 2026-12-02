@@ -593,6 +593,69 @@ void testPlanAndPair() {
 // kit's change sound the next notes with the other kit's samples (measured on TP shop04: 308 of 612 drum notes).
 // The plan must therefore merge every kit the song uses into ONE bank-128 preset at program 0, with a distinct key
 // per piece and every drum note naming that preset.
+void testKitPiecesOutsideTheGmWindowKeepAKey() {
+  // GM's drum window is 35..81 and an SF2 drum bank has 128 keys, so a kit piece keyed at 12 or 100 is NOT
+  // unrepresentable - it only needs a key of its own. The plan assigns one key per distinct piece from 36 upward
+  // (`assignDrumPiece`), and this pins the case that used to be lost to a clamp: pieces far outside the window must
+  // still get zones and their notes must state the assigned keys (audit item: GM drum key re-assignment).
+  HubScore hub = makeHub();
+  hub.tracks.resize(1);
+  hub.tracks[0].voiceKind = "percussion";
+  HubInstrument kit;
+  kit.id = "test:widekit";
+  kit.name = "Wide kit";
+  kit.kind = HubInstrument::Kind::Drum;
+  const int keys[3] = {12, 60, 120};
+  for (int i = 0; i < 3; ++i) {
+    hub.samples.push_back(makeSample("test:wide" + std::to_string(i), "piece" + std::to_string(i), keys[i], 32000));
+    HubRegion piece;
+    piece.lowKey = keys[i];
+    piece.highKey = keys[i];
+    piece.sample = "test:wide" + std::to_string(i);
+    piece.volume = 1.0;
+    kit.regions.push_back(piece);
+  }
+  hub.instruments.clear();
+  hub.instruments.push_back(kit);
+  hub.tracks[0].programs.clear();
+  hub.tracks[0].programs.push_back(HubProgramChange{0, 0, "test:widekit"});
+  hub.tracks[0].notes.clear();
+  for (int i = 0; i < 3; ++i) {
+    HubNote note;
+    note.startTick = i * 120;
+    note.durationTicks = 60;
+    note.pitch = keys[i];
+    note.velocity = 0.8;
+    hub.tracks[0].notes.push_back(note);
+  }
+  hub.tracks[0].endTick = 480;
+
+  MidiSf2ExportOptions options;
+  HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error),
+        "the wide-kit hub builds a plan: " + error);
+  int drumVariant = -1;
+  for (std::size_t v = 0; v < plan.variants.size(); ++v) {
+    if (plan.variants[v].drum) drumVariant = static_cast<int>(v);
+  }
+  check(drumVariant >= 0, "the wide kit becomes a drum variant");
+  if (drumVariant < 0) return;
+  const auto& variants = plan.variants[static_cast<std::size_t>(drumVariant)];
+  check(variants.zones.size() == 3,
+        "all three pieces get a zone, including the ones outside GM's 35..81: " +
+            std::to_string(variants.zones.size()));
+  std::set<int> keysUsed;
+  for (const auto& zone : variants.zones) keysUsed.insert(zone.lowKey);
+  check(keysUsed.size() == 3, "every piece keeps a key of its own: " + std::to_string(keysUsed.size()));
+  int notes = 0;
+  for (const HubExportNote& note : plan.notes[0]) {
+    ++notes;
+    check(keysUsed.count(note.key) == 1, "each hit states an assigned key");
+  }
+  check(notes == 3, "all three hits are planned: " + std::to_string(notes));
+}
+
 void testTwoSourceKitsBecomeOnePreset() {
   HubScore hub = makeHub();
   // A second kit, selected at tick 480 by the drums track, with its own piece at key 40.
@@ -1050,6 +1113,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the progress log
   std::printf("hub export tests\n");
   testPlanAndPair();
+  testKitPiecesOutsideTheGmWindowKeepAKey();
   testTwoSourceKitsBecomeOnePreset();
   testOptionsChangeThePair();
   testVelocity();
