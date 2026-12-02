@@ -91,3 +91,44 @@ match NO hub wave") that was reported as a finding. The checks that would have c
 row's arithmetic by hand against a known wave (`126,528 x 44,100/32,000 = 174,384` — exactly the module's first
 sample), and validate the matcher on a deliberately-constructed match before trusting a negative. A negative from an
 unvalidated tool is not evidence; it is a hypothesis about the tool.
+## 233.6 The energy defect, found and reduced: register copies were replacing the JAS envelope
+
+docs/233 §233.5 measured the module at **3.4x** the source's energy on Twilight Princess. This round found the
+mechanism and removed a third of it.
+
+**The mechanism.** `it_write` copies an instrument when the SEQUENCE's own ADSR register differs from the bank row's
+(docs/229 §229.5 item 7). The PlayStation realization restates every HUB ADSR lane as `0xAD..0xBF` events, so on a GC
+song those events are not a statement — they are the hub lane read back. The copy therefore replaced a real
+decay/release with whatever that block says, and on TP it says **hold**. Reading the module:
+
+```
+instrument  4 'Articulation 82 env'             notes= 65  samples=[17]        looped=[False]
+instrument  6 'GC bank 11 program  env'         notes= 77  samples=[18,19,20]  looped=[True,True,True]
+instrument  8 'Articulation 84 env'             notes=107  samples=[19]        looped=[True]
+instrument 19 'Z2BgmWave_37.aw#433'             notes= 12  samples=[13]        looped=[True]
+```
+
+**249 of 876 notes** went through such copies, and the looped ones sustain for ever with a hold envelope — the ringing
+and the energy.
+
+**The fix.** A program whose envelope came from the HUB is never copied from the sequence's register
+(`hubEnvelopePrograms_`), because the register is that same lane restated.
+
+**Measured after** (same 12 s, same tools as §233.5):
+
+| | before | after |
+|---|---|---|
+| module RMS (mixer units) | 0.0807 | **0.0634** |
+| module / source RMS | 3.37x | **2.40x** |
+| clicks > 0.10 in 12 s | 4,987 | **1,792** |
+| 20 ms envelope correlation | 0.748 | 0.752 |
+
+`it_write` 695 checks, 0 failures.
+
+**What is left of the 2.4x**, and it is now a single cause: **most instruments still have no envelope at all.** Only
+**2 of the four** programs in this song get a hub ADSR lane (the import reports "2 ADSR lane point(s)" against 739
+fitted instruments in the archive), and none of the kit rows do — so their samples, several of them LOOPED, sustain at
+full level. The source shapes all of them through the JAS volume oscillator. The next step is therefore in the
+PROJECTION, not the writer: every program change (and every percussion instrument) that has a fitted envelope must
+push a hub ADSR lane, which the writer already consumes.
+

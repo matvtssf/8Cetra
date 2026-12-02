@@ -1979,6 +1979,7 @@ class SongBuilder {
           overridden.adsr = play::adsrFromFields(overridden.adsrFields.data());
           applyAdsrEnvelope(instrument, &overridden);
           ++tally_.hubEnvelopes;
+          hubEnvelopePrograms_.insert(program);
           return;
         }
       }
@@ -3243,7 +3244,8 @@ class SongBuilder {
       // events, so comparing against the bank row would find a difference that is not one and copy every
       // instrument — measured: the "rocksolid" round trip lost 63 cutoff and 2 resonance commands because the
       // copies pushed instruments out of the module's ceiling.
-      if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.adsrKnown && model_ == nullptr) {
+      if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.adsrKnown && model_ == nullptr &&
+          hubEnvelopePrograms_.count(state.program) == 0) {
         const std::size_t baseArticulation = bank_.articulationForProgram(state.program);
         const bool differs = baseArticulation >= bank_.articulations.size() ||
                              bank_.articulations[baseArticulation].adsrFields != state.adsr;
@@ -3944,6 +3946,7 @@ class SongBuilder {
   std::set<int> usedPrograms_;
   // THE HUB'S ADSR LANES, resolved per program on first use (`hubEnvelopeForProgram`).
   std::map<int, std::array<std::uint8_t, 8>> hubEnvelopes_;
+  std::set<int> hubEnvelopePrograms_;  // programs whose envelope came from the hub
   bool hubEnvelopesReady_ = false;
   bool hubReported_ = false;
   std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
