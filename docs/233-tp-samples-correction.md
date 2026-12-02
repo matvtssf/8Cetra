@@ -187,3 +187,35 @@ Blackman-windowed sinc, so the resample itself is clean.
 own frames. The GC bake can publish native rows beside its PSX rows (the PSX one still needed for the PSX target), and
 the IT export then never touches the ADPCM round trip. That removes one whole lossy generation and is a bake+writer
 change, not a new format.
+
+## 233.9 Round 9: the native PCM rows are in — and they prove the brightness is the missing JAS FX filter
+
+The bake now publishes `AkaoBank::sourcePcm` beside its PSX-ADPCM rows (the frames it just encoded, with their loop
+points, rate, root key), and the IT writer prefers them (`decodeArticulationRun`). That is docs/227's native-row path
+finally used by an export, and it is worth having on its own: the module carries **source-domain frames** rather than
+a decode of a re-quantisation of them.
+
+**And it changed the spectrum by nothing.** Same 12 s, same band analysis, after the round trip was removed:
+
+```
+band (Hz)      before PCM rows   after PCM rows   source
+12000-20000    0.00516          0.00516          0.00190
+centroid       4596 Hz          4596 Hz          2887 Hz
+```
+
+The module's high band is **2.7x the source with the second 4-bit generation gone**, so the ADPCM round trip was not
+the cause. The cause is named in the import's own report, which has been saying it from the start:
+
+> "this material carries samples and key/velocity regions only; the instrument envelope is projected by the import
+> as hub ADSR lanes, and the **JAS pitch/pan/FX oscillators are still not sounded**"
+
+A JAS instrument's `OSCT`/`FX` oscillator is a per-instrument **low-pass**; the source render applies it, the module
+plays the raw decoded waves, so everything above ~5 kHz is 1.7-2.7x too loud and the centroid sits 1.7 kHz high. That
+is a timbre gap, not a sample-identity one: the waves are the right waves (§233.1), the notes are 1:1 (§233.6), the
+levels match the hub (§233.7), and the frames are now the source's own.
+
+**Next increment:** carry the FX oscillator. The material already parses and stores it (`GcOscillator` with a Filter
+target, `oscillatorIsUnity` in `gc_audio_archive.h`), and the hub has no filter lane to put it in, so the shape is:
+a hub `HubFilterPoint` lane (the schema already has `filters` on a track, added for the resonant low-pass work), a
+projection from the instrument's FX oscillator, and the IT writer emitting `Zxx` cutoff/resonance commands per
+instrument change (docs/221 already maps cutoff/resonance on the IT side).

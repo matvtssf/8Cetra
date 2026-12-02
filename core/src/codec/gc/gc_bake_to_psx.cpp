@@ -230,6 +230,23 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
                        "attack, full sustain, shortest release) is applied to every baked sample; the GC DSP "
                        "engine reads the import's hub ADSR lane instead (docs/194 §194.11)");
   std::map<std::string, std::span<const std::uint8_t>, std::less<>> archiveCache;
+  // THE SAME FRAMES, AS PCM (docs/227's native rows, published here so a PCM target never sees the ADPCM round trip:
+  // docs/233 §233.8 measured a GameCube wave reaching the IT module as GC-ADPCM4 -> PCM -> PSX-ADPCM -> PCM, whose
+  // second 4-bit quantisation is the +2.7x at 12-20 kHz the owner hears). A writer that prefers `sourcePcm` - the IT
+  // writer now does - sounds the wave itself, while the PSX target still uses the encoded row beside it.
+  const auto publishNativePcm = [&out](const std::vector<std::int16_t>& pcm, std::int64_t loopStart, bool looped,
+                                       double framesRateHz, int rootKey, int tuneCents) {
+    out.bank.sourcePcm.resize(out.bank.articulations.size());
+    play::AkaoBank::SourcePcm& row = out.bank.sourcePcm.back();
+    row = {};
+    row.pcm = pcm;
+    row.looped = looped;
+    row.loopStart = looped && loopStart > 0 ? static_cast<std::uint32_t>(loopStart) : 0;
+    row.loopEnd = looped ? static_cast<std::uint32_t>(pcm.size()) : 0;
+    row.sampleRate = static_cast<std::uint32_t>(std::lround(framesRateHz));
+    row.rootKey = rootKey;
+    row.tuneCents = tuneCents;
+  };
   std::vector<std::int32_t> programMap;
   std::set<int> banksUsed;
   std::size_t mappedSlots = 0;
@@ -369,6 +386,7 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
         out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
         const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
         out.bank.articulations.push_back(articulation);
+        publishNativePcm(pcm, -1, false, encodedRate, articulation.unityKey, articulation.fineTuneCents);
         // THE HUB'S OWN SAMPLE SPELLING (`archive#waveId`): the SF2 kit zones resolve a drum record's
         // sample to its articulation by this name, because the hub names its samples the same way.
         out.bank.articulationNames.push_back(wave->archive + "#" + std::to_string(wave->waveId));
@@ -511,6 +529,7 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
       out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
       const auto articulationIndex = static_cast<std::int32_t>(out.bank.articulations.size());
       out.bank.articulations.push_back(articulation);
+      publishNativePcm(pcm, loopStart, loopedSample, encodedRate, articulation.unityKey, articulation.fineTuneCents);
       out.bank.articulationNames.push_back(lowKey == highKey
                                                ? (layout.name + " key " + std::to_string(lowKey))
                                                : (layout.name + " keys " + std::to_string(lowKey) + "-" +

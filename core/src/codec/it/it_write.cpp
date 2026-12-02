@@ -312,6 +312,21 @@ DecodedRun decodeArticulationRun(const play::AkaoBank& bank, std::size_t index) 
   DecodedRun run;
   if (index >= bank.articulations.size()) return run;
   const play::AkaoArticulation& articulation = bank.articulations[index];
+  // THE BANK'S OWN FRAMES WIN. `AkaoBank::sourcePcm` is the source-domain PCM a native row carries (docs/227); when a
+  // bake publishes it, the IT module gets the wave's real frames instead of a decode of a re-quantisation of them.
+  if (index < bank.sourcePcm.size() && !bank.sourcePcm[index].pcm.empty()) {
+    const play::AkaoBank::SourcePcm& source = bank.sourcePcm[index];
+    run.pcm = source.pcm;
+    run.looped = source.looped;
+    const std::size_t frames = run.pcm.size();
+    if (source.looped) {
+      run.loopBegin = static_cast<std::uint32_t>(
+          std::min<std::size_t>(source.loopStart, frames > 0 ? frames - 1 : 0));
+      const std::size_t end = source.loopEnd == 0 ? frames : std::min<std::size_t>(source.loopEnd, frames);
+      run.loopEnd = static_cast<std::uint32_t>(std::max<std::size_t>(end, run.loopBegin + 1));
+    }
+    return run;
+  }
 
   const play::AkaoSampleCollection* collection = bank.collectionForArticulation(index);
   const std::uint8_t* data = collection != nullptr ? collection->samples.data() : bank.samples.data();
@@ -1196,6 +1211,7 @@ class SongBuilder {
   }
 
   void buildSamples() {
+    std::size_t nativePcmRows = 0;
     collectUsedArticulations();
     const std::size_t available = bank_.articulationCount();
     const std::size_t used = static_cast<std::size_t>(std::count(usedArticulations_.begin(),
@@ -1226,6 +1242,7 @@ class SongBuilder {
       sample.channels = 1;
 
       const DecodedRun run = decodeArticulationRun(bank_, i);
+      if (i < bank_.sourcePcm.size() && !bank_.sourcePcm[i].pcm.empty()) ++nativePcmRows;
       sample.pcm = run.pcm;
       if (run.clipped) ++tally_.samplesClipped;
       if (sample.pcm.empty()) {
@@ -1245,6 +1262,11 @@ class SongBuilder {
                            : 8363u;
       articulationToSample_[i] = static_cast<int>(samples_.size()) + 1;
       samples_.push_back(std::move(sample));
+    }
+    if (nativePcmRows != 0) {
+      report_.diagnostics.push_back(std::to_string(nativePcmRows) +
+                                    " sample(s) took the BANK's own PCM frames (the source-domain row), not a decode "
+                                    "of a re-quantisation of them");
     }
     if (!bank_.streamedSamples.empty()) {
       report_.diagnostics.push_back(
@@ -4614,3 +4636,4 @@ Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
 }
 
 }  // namespace akseq::codec::it
+
