@@ -308,6 +308,25 @@ struct BaaSection {
       wave.loopStart = readU32(bytes, waveOffset + 20);
       wave.loopEnd = readU32(bytes, waveOffset + 24);
       wave.sampleCount = readU32(bytes, waveOffset + 28);
+      // THE WAVE'S OWN PREDICTOR TABLE sits at `start - 0x20` (JAS `AdpcmInfo`: 16 coefficient pairs, then gain and
+      // the initial predictor scale). It is used only when it looks like a table rather than the tail of another
+      // wave's data: every coefficient within +/-8192, and at least one pair with a non-zero second element.
+      if (wave.start >= 0x20 && inBounds(bytes, wave.start - 0x20, 0x20)) {
+        std::array<std::int16_t, 32> candidate{};
+        bool plausible = false;
+        for (int i = 0; i < 16; ++i) {
+          const std::int16_t c0 = readS16(bytes, wave.start - 0x20 + static_cast<std::uint32_t>(i) * 4);
+          const std::int16_t c1 = readS16(bytes, wave.start - 0x20 + static_cast<std::uint32_t>(i) * 4 + 2);
+          candidate[static_cast<std::size_t>(i) * 2] = c0;
+          candidate[static_cast<std::size_t>(i) * 2 + 1] = c1;
+          if (c0 < -8192 || c0 > 8192 || c1 < -8192 || c1 > 8192) plausible = false;
+          if (c1 != 0) plausible = true;
+        }
+        if (plausible && candidate != std::array<std::int16_t, 32>{}) {
+          wave.coefficients = candidate;
+          wave.hasCoefficients = true;
+        }
+      }
       waves.push_back(std::move(wave));
     }
   }
@@ -607,7 +626,9 @@ bool oscillatorIsUnity(const GcOscillator& oscillator) noexcept {
   return !oscillator.attackSustain.vectors.empty() || !oscillator.releaseDecay.vectors.empty();
 }
 
-Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> frames) {
+namespace {
+Result<std::vector<std::int16_t>> decodeAdpcm4With(std::span<const std::uint8_t> frames,
+                                                  const std::int16_t (*coefficients)[2]) {
   if (frames.size() % 9 != 0) {
     return {.error = {.code = Code::CorruptHeader,
                       .detail = "GC ADPCM4 data is not a whole number of 9-byte frames",
@@ -620,8 +641,8 @@ Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> fra
   for (std::size_t frame = 0; frame < frames.size(); frame += 9) {
     const std::uint8_t header = frames[frame];
     const std::int32_t scale = 1 << ((header >> 4) & 0x0Fu);
-    const std::int16_t coefficient0 = kCoefficients[header & 0x0Fu][0];
-    const std::int16_t coefficient1 = kCoefficients[header & 0x0Fu][1];
+    const std::int16_t coefficient0 = coefficients[header & 0x0Fu][0];
+    const std::int16_t coefficient1 = coefficients[header & 0x0Fu][1];
     for (std::size_t byte = 1; byte < 9; ++byte) {
       for (int half = 0; half < 2; ++half) {
         const std::uint8_t nibble = half == 0 ? static_cast<std::uint8_t>(frames[frame + byte] >> 4)
@@ -638,6 +659,11 @@ Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> fra
   }
   return {.value = std::move(pcm)};
 }
+}  // namespace
+
+Result<std::vector<std::int16_t>> decodeAdpcm4(std::span<const std::uint8_t> frames) {
+  return decodeAdpcm4With(frames, kCoefficients);
+}
 
 Result<std::vector<std::int16_t>> decodeWave(const GcWave& wave, std::span<const std::uint8_t> archiveBytes) {
   if (wave.format != kFormatGcAdpcm4) {
@@ -650,7 +676,12 @@ Result<std::vector<std::int16_t>> decodeWave(const GcWave& wave, std::span<const
                       .detail = "wave range is outside the .aw archive (" + wave.archive + ")",
                       .offset = wave.start}};
   }
-  return decodeAdpcm4(archiveBytes.subspan(wave.start, wave.length));
+  if (wave.hasCoefficients) {
+    static_assert(sizeof(std::int16_t[32]) == sizeof(std::int16_t[16][2]));
+    const auto* table = reinterpret_cast<const std::int16_t(*)[2]>(wave.coefficients.data());
+    return decodeAdpcm4With(archiveBytes.subspan(wave.start, wave.length), table);
+  }
+  return decodeAdpcm4With(archiveBytes.subspan(wave.start, wave.length), kCoefficients);
 }
 
 const GcWave* resolveWave(const GcAudioArchive& archive, int wsysId, int waveId) {

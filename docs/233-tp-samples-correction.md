@@ -362,3 +362,42 @@ cells (0.75 x 64 = 48), so a writer that drops them fails a test instead of reac
 different measurement: the envelope (docs/233 §233.6), the region/wave (`§233.10`), the kit piece's key (`§233.11`),
 and now the velocity. All four are things the hub already stated; none was missing from the source. That is the
 defect class AGENTS.md section 16 names, and it is now covered by gates on the hub route rather than by reports.
+
+## 233.16 The brightness, third attempt: not the FX filter (measured) — the wave's OWN predictor table
+
+`§233.8-233.9` blamed the +2.7x above 12 kHz on a missing JAS FX low-pass. **That was wrong, and one counting line
+says so.** `gc_import` now counts the FX oscillators it parses:
+
+```
+JAS FX (low-pass) oscillator(s): ... on the song's instruments, ... of them NOT unity
+```
+
+It did not print on `shop04` at all: **zero FX oscillators**. There is no low-pass to carry for this song. (The line
+stays: another game may have them, and then the report names the gap instead of the code assuming it.)
+
+So what adds the top end? A GC wave carries its **own 16-pair ADPCM predictor table** (JAS `AdpcmInfo.coef[16]`, stored
+immediately before the ADPCM data), and our decoder was using libJAudio's *standard* table for every wave. A wrong
+predictor changes neither pitch nor length: it adds broadband error, which is exactly a bright, hissy decode.
+
+`GcWave` now carries the table (read from `start - 0x20`, accepted only when it looks like a table rather than the
+tail of the previous wave's data: every coefficient within +/-8192 and at least one non-zero second element), and
+`decodeWave` uses it when present, falling back to the standard table.
+
+Measured on `shop04`, 12 s, both renders normalised to their own peak:
+
+| | standard table (before) | the wave's own table | source |
+|---|---|---|---|
+| RMS ratio to the source | 0.86 | **0.97** | 1.00 |
+| spectral centroid | 4596 Hz | **3984 Hz** | 2887 Hz |
+| 5000-12000 Hz | 1.71x | 1.85x | 1.00 |
+| 12000-20000 Hz | 2.71x | **2.18x** | 1.00 |
+| clicks > 0.10 | 62 | 62 | - |
+
+The level match is the strongest evidence the table is right (a wrong predictor would not land the RMS on the source's
+within 3 %), and the centroid moved 600 Hz toward it. The remaining 2.2x above 12 kHz is still open; candidates now are
+the ADPCM4 decode's scaling beyond the predictor (the `<<11` accumulator), the mixer's 44.1 -> 48 kHz stage, and the
+source render's own path - not the export, which now reads the hub and the hub's own frames.
+
+**This one is not an export defect at all**: `decodeWave` is shared by the editor's playback, so the app was equally
+bright before. It is an import/decode defect, which is why §16.4's rule (compare hub against output first) kept
+pointing at the export while the answer was upstream of it.

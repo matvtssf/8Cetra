@@ -270,6 +270,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   std::size_t programChangesUnresolved = 0;  // no bank/instrument row for the change
   std::size_t percussionInstruments = 0;     // a kit's envelope is not a volume oscillator
   std::size_t pitchOscillators = 0;
+  std::size_t fxOscillators = 0;
+  std::size_t fxOscillatorsModulated = 0;
   std::size_t pitchOscillatorsModulated = 0;
   for (auto& trackEntry : tracks) {
     const auto id = trackEntry.first;
@@ -293,6 +295,14 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
       }
       if (instrument->percussion) ++percussionInstruments;
       for (const GcOscillator& oscillator : instrument->oscillators) {
+        if (oscillator.target == GcOscillatorTarget::Fx) {
+          // THE FX OSCILLATOR IS THE JAS LOW-PASS. It is parsed and stored but nothing sounds it - not the engine, not
+          // any writer - so counting it (and its unity state) is the only honest way to know whether a "too bright"
+          // report is this or something else (docs/233 §233.16).
+          ++fxOscillators;
+          if (!oscillatorIsUnity(oscillator)) ++fxOscillatorsModulated;
+          continue;
+        }
         if (oscillator.target != GcOscillatorTarget::Pitch) continue;
         ++pitchOscillators;
         if (!oscillatorIsUnity(oscillator)) ++pitchOscillatorsModulated;
@@ -332,6 +342,13 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.report.push_back(std::to_string(instrumentsWithoutEnvelope) +
                             " program change(s) name an instrument with no volume envelope; the engine's "
                             "documented default ADSR shapes those notes");
+  }
+  if (fxOscillators != 0) {
+    result.report.push_back("JAS FX (low-pass) oscillator(s): " + std::to_string(fxOscillators) +
+                            " on the song's instruments, " + std::to_string(fxOscillatorsModulated) +
+                            " of them NOT unity; the filter is parsed and stored but neither the engine nor any "
+                            "writer sounds it yet, so the source's low-pass is missing from playback and from every "
+                            "export");
   }
   if (pitchOscillators != 0 && pitchOscillatorsModulated == 0) {
     // MEASURED, NOT GUESSED (docs/194 §194.7): every Pitch-target oscillator the TP corpus carries is a constant

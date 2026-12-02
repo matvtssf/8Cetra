@@ -51,6 +51,7 @@
 #include "akseq/base/error.h"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -79,6 +80,12 @@ struct GcWave {
   std::uint32_t loopStart = 0;
   std::uint32_t loopEnd = 0;
   std::uint32_t sampleCount = 0;
+  // THE WAVE'S OWN PREDICTOR TABLE (JAS `AdpcmInfo.coef[16]`, stored immediately BEFORE the ADPCM data). Left at
+  // zeros when the archive does not carry a plausible table, in which case the decoder uses libJAudio's standard one
+  // (docs/233 §233.16: a wrong predictor does not change pitch or level, it adds broadband noise - which is exactly
+  // the +2.7x above 12 kHz measured against the source).
+  std::array<std::int16_t, 32> coefficients{};
+  bool hasCoefficients = false;
 };
 
 struct GcVelocityRegion {
