@@ -153,3 +153,37 @@ Also added this round, because the report said "2 ADSR lane point(s)" and nothin
 counts WHY a program change yields no lane — `11 program change(s) address a PERCUSSION instrument, which carries no
 volume oscillator`. That is the whole percussion problem in one line: 612 of 876 notes, no envelope, and the kit rows'
 own volume lives in the Perc record.
+
+## 233.8 Round 8: the "2.4x" was a level artefact; the real defect is a SECOND lossy generation
+
+Band analysis, both renders normalised to their own peak (`band_ab.py`), settles what the 2.4x was:
+
+```
+band (Hz)      source    module   ratio
+20-200         0.0457    0.0377    0.83
+200-1000       0.0379    0.0372    0.98
+1000-2000      0.0449    0.0289    0.64
+2000-5000      0.0379    0.0351    0.93
+5000-12000     0.0099    0.0169    1.71
+12000-20000    0.0019    0.0051    2.71
+centroid       2887 Hz   4599 Hz
+rms            0.1190    0.1023    0.86
+```
+
+So the module is **quieter** than the source in the low and mid bands and **brighter above 5 kHz**, with a spectral
+centroid 1.6 kHz higher. The "2.4x" in §233.6 was an absolute-level comparison: `gc_render` writes the source at peak
+0.19 of full scale, the module's mixer at 0.73 — a master-gain difference, not a content difference. What the owner
+hears as "samples wrong" is the **timbral** difference: the module is hissy.
+
+**The cause is architectural, and it is the same one docs/227 fixed for the IT import.** A GC wave travels
+`GC ADPCM4 -> PCM -> PSX ADPCM -> PCM` to reach the module: the bake re-encodes every wave as PlayStation ADPCM
+because its consumer used to be the PSX engine, and the IT writer then decodes that ADPCM back to PCM. Two 4-bit
+quantisations in series, with a different predictor law each time, put their noise where 4-bit ADPCM is weakest — the
+top of the band. That is exactly the +2.7x at 12-20 kHz, and it is not a filter that is missing: `resamplePcm` is a
+Blackman-windowed sinc, so the resample itself is clean.
+
+**The fix direction, already available:** doc 227 taught `AkaoBank::SourcePcm` to carry **native PCM** rows
+(`SdspSampleSource::nativeSource`) and the IT writer to sound them untouched — that is how an imported `.it` plays its
+own frames. The GC bake can publish native rows beside its PSX rows (the PSX one still needed for the PSX target), and
+the IT export then never touches the ADPCM round trip. That removes one whole lossy generation and is a bake+writer
+change, not a new format.
