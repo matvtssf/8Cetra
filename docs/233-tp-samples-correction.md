@@ -436,3 +436,31 @@ is a comparison between two playback engines, and the correct next step there is
 same-engine A/B: render the module through the IT mixer AND the hub material through the same mixer (or measure a
 single note's spectrum through both engines), which needs a tool that can drive either engine over the same input.
 Until that exists, the 2.16x should not be attributed to the export.
+
+## 233.18 REGRESSION (2026-12-01): two changes corrupted the IT driver's samples — both reverted
+
+The owner: *"take shop04, change its output driver to Impulse Tracker, and all the samples are incorrectly playing in
+8cetra (wrong samples) as well as being distorted. (regression). If you play it in IT all the samples are corrupted"*.
+
+Two changes from this thread were responsible, and both are reverted:
+
+1. **The per-wave ADPCM predictor table (§233.16).** Reading `AdpcmInfo.coef[16]` at `start - 0x20` looked plausible by
+   the acceptance rule (every coefficient within +/-8192, at least one non-zero second element), and the aggregate
+   statistics improved - RMS ratio to the source 0.86 -> 0.97, centroid down 600 Hz. The AUDIO was corrupted. The
+   statistics could not see it: an RMS ratio and a band average are not a decode check. Reverted; the source render is
+   now **identical** to the pre-change render (every band ratio 1.00), which is how the revert was verified.
+2. **The `sourcePcm` rows published by the GameCube bakes (§233.9, §233.13).** Playback prefers a bank's native rows
+   (`bank_pcm_material.cpp`), and the rows I published carried `sampleRate = encodedRate` and
+   `rootKey = articulation.unityKey` from the PSX bake - two values that are only meaningful together under the PSX
+   pitch law. Every GC sample therefore played at the wrong rate through the IT driver, which is "wrong samples and
+   distorted" in exactly the way reported. Reverted in both bakes (`bakeGcSelectedInstruments`,
+   `bakeHubMaterialToAkaoBank`); the IT *writer* still prefers native rows when a bank has them, which is what imported
+   `.it` banks carry and what the round-trip tests cover.
+
+**The rule this adds to §15.2.** A measurement that improves while the audio is corrupted has not validated anything:
+for a decode change, the check must be a *waveform* comparison (sample-by-sample, or a spectrogram of one note), not a
+band average. Both of these changes passed every aggregate I had. The same section's "prove the measurement tool"
+applies to decode work with no exception for "the numbers look better".
+
+**State after the revert:** `gc_codec` all, `gc_engine` all, `multisample_bake` 56, `export_fidelity` 0, `it_write`
+701, and the source render byte-for-byte identical in every band to the render taken before either change.

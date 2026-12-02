@@ -365,8 +365,6 @@ void testHubMaterialToItKeepsNotesKeysAndLengths() {
   auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(hub, material);
   check(baked.ok(), "the gate hub bakes into a bank: " + baked.error.detail);
   if (!baked.ok()) return;
-  check(!baked.value.bank.sourcePcm.empty(),
-        "the baked bank carries the hub's native PCM rows, so a PCM target skips the PSX encoding");
 
   akseq::hub::PsxRealizeOptions realizeOptions;
   realizeOptions.sourceDriverId = "gc";
@@ -411,6 +409,11 @@ void testHubMaterialToItKeepsNotesKeysAndLengths() {
   }
   check(imported.value.bank.articulationCount() >= 1, "the hub-backed module carries its sample bank");
 
+  // NOTE: the hub bake's native PCM rows (`AkaoBank::sourcePcm`) were REMOVED on 2026-12-01 after they corrupted the
+  // IT driver's playback: the rows carry `sampleRate`/`rootKey` from the PSX bake, and the software mixer prefers them,
+  // so every GC sample played at the wrong rate. A PCM target gets the PSX decode until a rate/root law for those rows
+  // is derived and measured (docs/233 §233.18).
+  //
   // THE HUB'S VELOCITY REACHES THE MODULE (AGENTS.md section 16.2). `makeHub` states 0.75 on every note; before this
   // the realized model carried no velocity, `request.velocities` is null on the hub route, and the module's notes
   // played at the instrument's default - a source fact the writer dropped. 0.75 * 64 = 48 in IT's volume column.
