@@ -295,3 +295,21 @@ Both assertions measure the module the *writer* builds, not a file, so they hold
 Note on the one thing that had to be corrected in the gate itself: the IT keyboard table is indexed by **IT note**
 (model key - 12), not by model key. The first version asserted at model keys 40/60/84 and failed on a correctly built
 module; it now asserts at IT 18/48/88. That is the §15.2 rule applied to the gate rather than to a render.
+
+## 233.13 The hub bake publishes native rows, and the gate covers the hub route
+
+Two things landed together because the new gate demanded them.
+
+**`bakeHubMaterialToAkaoBank` now publishes `AkaoBank::sourcePcm` beside its PSX rows.** It did not before, so the IT
+export from a hub-backed bank still went *hub material -> PSX ADPCM -> PCM*, even after §233.10 moved the export onto
+the hub. The native row is the same frames the editor plays, after the target's own resample, with its loop points,
+rate and root key; the IT writer prefers it (§233.9).
+
+**`tests/export_fidelity.cpp` now has a hub route**, `testHubMaterialToItKeepsNotesKeysAndLengths`: hub score + hub
+material -> `bakeHubMaterialToAkaoBank` -> `realizePsxSequence` (target `it`) -> `exportItFile` -> `readItFile` ->
+`importIt`, asserting the three notes come back with keys 60/64/67 and real lengths, and that the baked bank carries
+native rows at all. It runs in core with no UI binary and no fixture, which is what the fidelity gate was for
+(docs/230).
+
+The assertion that caught the missing rows was literally "the baked bank carries the hub's native PCM rows, so a PCM
+target skips the PSX encoding" - it failed on the first run, which is the only evidence that a gate is worth having.

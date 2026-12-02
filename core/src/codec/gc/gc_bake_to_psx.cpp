@@ -821,6 +821,22 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
       out.bank.samples.insert(out.bank.samples.end(), stream.blocks.begin(), stream.blocks.end());
       const auto artIndex = static_cast<std::int32_t>(out.bank.articulations.size());
       out.bank.articulations.push_back(art);
+      // THE HUB'S OWN FRAMES AS THE NATIVE ROW (AGENTS.md section 16: an output reads what the hub states, and a
+      // target that can take PCM must not be handed a re-quantisation). `pcm` here IS the hub material's frames
+      // after the target's resample, so it is the same audio the editor plays; the IT writer prefers it over a
+      // decode of the PSX blocks beside it (docs/227's native rows, docs/233 §233.9).
+      out.bank.sourcePcm.resize(out.bank.articulations.size());
+      {
+        play::AkaoBank::SourcePcm& native = out.bank.sourcePcm.back();
+        native = {};
+        native.pcm = pcm;
+        native.looped = looped;
+        native.loopStart = looped && loopStart > 0 ? static_cast<std::uint32_t>(loopStart) : 0;
+        native.loopEnd = looped ? static_cast<std::uint32_t>(pcm.size()) : 0;
+        native.sampleRate = static_cast<std::uint32_t>(std::lround(alignedRate));
+        native.rootKey = unityInt;
+        native.tuneCents = fineCents;
+      }
       out.bank.articulationNames.push_back(label.empty() ? src.id : label);
       out.stats.encodedBytes += stream.blocks.size();
       if (stream.looped) ++out.stats.samplesLooped;

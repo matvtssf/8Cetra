@@ -14,11 +14,14 @@
 //
 // The gate is deliberately fixture-free (a synthetic bank and a synthetic hub), so it runs everywhere and its
 // failures are always a law changing rather than a file moving.
+#include "akseq/codec/gc/gc_bake_to_psx.h"
 #include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/export/hub_export.h"
 #include "akseq/hub/hub_score.h"
+#include "akseq/hub/psx_realize.h"
+#include "akseq/play/gc_material.h"
 #include "akseq/midi/midi_io.h"
 #include "akseq/play/akao_bank.h"
 
@@ -339,6 +342,76 @@ akseq::hub::HubScore makeHub() {
   return hub;
 }
 
+// ---- the hub half: the CENTRAL FORMAT's own path to IT ---------------------------------------------
+// AGENTS.md section 16: the export reads the hub, and this gate exercises exactly that route - hub score + hub
+// material -> `bakeHubMaterialToAkaoBank` -> realize -> `exportItFile` -> re-import - so a note, a pitch or a
+// duration that the hub states and the module loses fails HERE, without a UI binary or a fixture.
+void testHubMaterialToItKeepsNotesKeysAndLengths() {
+  const akseq::hub::HubScore hub = makeHub();
+
+  akseq::play::GcNativeMaterial material;
+  akseq::play::GcNativeSample native;
+  native.id = "gate:smp:0";
+  native.sampleRate = 32000;
+  native.rootKey = 72;
+  constexpr double kPi = 3.14159265358979323846;
+  native.pcm.resize(1600);
+  for (std::size_t i = 0; i < native.pcm.size(); ++i) {
+    native.pcm[i] = static_cast<std::int16_t>(
+        16000.0 * std::sin(2.0 * kPi * 220.0 * static_cast<double>(i) / 32000.0));
+  }
+  material.samples.push_back(std::move(native));
+
+  auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(hub, material);
+  check(baked.ok(), "the gate hub bakes into a bank: " + baked.error.detail);
+  if (!baked.ok()) return;
+  check(!baked.value.bank.sourcePcm.empty(),
+        "the baked bank carries the hub's native PCM rows, so a PCM target skips the PSX encoding");
+
+  akseq::hub::PsxRealizeOptions realizeOptions;
+  realizeOptions.sourceDriverId = "gc";
+  realizeOptions.targetDriverId = "it";
+  const akseq::hub::PsxRealizeResult realized = akseq::hub::realizePsxSequence(hub, realizeOptions);
+  check(realized.ok, "the gate hub realizes for the IT target");
+  if (!realized.ok) return;
+
+  akseq::codec::it::ExportReport report;
+  auto bytes = akseq::codec::it::exportItFile(realized.sequence, baked.value.bank, nullptr, nullptr, {}, &report,
+                                              &hub);
+  check(bytes.ok(), "the hub's own bank exports to a module: " + bytes.error.detail);
+  if (!bytes.ok()) return;
+  auto module = akseq::codec::it::readItFile(bytes.value);
+  check(module.ok(), "the module parses back: " + module.error.detail);
+  if (!module.ok()) return;
+  akseq::codec::it::ItImportOptions importOptions;
+  auto imported = akseq::codec::it::importIt(module.value, importOptions);
+  check(imported.ok(), "the module imports back: " + imported.error.detail);
+  if (!imported.ok()) return;
+
+  // THE THREE NOTES THE HUB STATES COME BACK: same keys, same order, non-zero length.
+  std::vector<int> keys;
+  std::vector<std::int32_t> lengths;
+  for (const Track& track : imported.value.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category != Category::Note || event.key < 0) continue;
+      keys.push_back(event.key);
+      lengths.push_back(event.duration);
+    }
+  }
+  checkEq(static_cast<long long>(keys.size()), 3LL, "every hub note reaches the module and comes back");
+  if (keys.size() == 3) {
+    checkEq(keys[0], 60, "the hub's first pitch survives");
+    checkEq(keys[1], 64, "the hub's second pitch survives");
+    checkEq(keys[2], 67, "the hub's third pitch survives");
+    bool allPositive = true;
+    for (const std::int32_t length : lengths) {
+      if (length <= 0) allPositive = false;
+    }
+    check(allPositive, "every note comes back with a real length");
+  }
+  check(imported.value.bank.articulationCount() >= 1, "the hub-backed module carries its sample bank");
+}
+
 void testMidiRoundTripKeepsNotesAndWidensTheWheel() {
   const akseq::hub::HubScore hub = makeHub();
   akseq::exporter::MidiSf2ExportOptions options;
@@ -409,6 +482,7 @@ int main() {
   std::printf("export fidelity gate\n");
   testItRoundTripKeepsTheSourceFacts();
   testKeySplitInstrumentSurvivesTheRoundTrip();
+  testHubMaterialToItKeepsNotesKeysAndLengths();
   testMidiRoundTripKeepsNotesAndWidensTheWheel();
   std::printf("export fidelity: %d failure(s)\n", failures);
   return failures == 0 ? 0 : 1;
