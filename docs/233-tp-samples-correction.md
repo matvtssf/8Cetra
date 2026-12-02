@@ -57,6 +57,33 @@ plays the wrong wave. That is "the samples are wrong" with the key map verified 
 module key selects against the region the hub's key selects for the same instrument. If the regions differ by an
 octave, the fix is the key-space conversion at the GC import/projection boundary, not the writer.
 
+## 233.5 The failing window, measured (Twilight Princess, first 12 s)
+
+Same method as the OoT check, with `tools/gc_render.exe` for the source and `ittool --mix` for the module:
+
+```
+source (gc_render, 12 s):  peak 6228   rms 741.2
+module (ittool --mix):     peak 24504  rms 2496.0
+20 ms RMS envelope correlation over 12 s: 0.748        (OoT 6: 0.982)
+windows where the module is >1.8x the source: 108 of 600
+```
+
+So TP is where the complaint lives: the module carries roughly **3.4x the source's energy** and diverges in 18 % of
+the windows, against a near-perfect match on the OoT fixture. Reading the module's own cells in the first diverging
+window (rows 30-40, ≈4.0-4.6 s) shows what that extra energy is:
+
+* **every percussion note is written at IT note 48** (the unison-pitch law for kit rows — correct in itself, since
+  the instrument column carries the piece);
+* **the same melodic note (48) appears on six or more channels at once** with several different instruments
+  (12, 13, 14, 15, 16), which is the polyphonic split's monophonic lanes duplicating a unison line;
+* **hundreds of `===` cells**, one on almost every lane on almost every row.
+
+That is a *realization* shape, not the source's notes: 876 hub notes become 19 monophonic lanes, each ending its note
+constantly. Whether it is correct (a genuine 19-voice texture) or a duplication artifact is the next measurement: for
+one window, print the hub's notes (track, tick, pitch) next to the module's cells and pair them by tick. If the module
+has more cells than the hub has notes in that window, the split is duplicating; if it has the same count, the level
+difference is in the samples' gain, not in the notes.
+
 ## 233.4 The lesson, recorded because it cost a round
 
 Both bugs were in a throwaway Python script, and both produced a *confident* negative ("19 of 20 exported samples
