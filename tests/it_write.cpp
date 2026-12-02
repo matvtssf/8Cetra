@@ -439,6 +439,54 @@ void testModelKeyMapWritesTheSamplesItNames() {
         "the key map's high zone names the second written sample, and its low zone the first");
 }
 
+void testGroupedKitWritesThePiecesKey() {
+  // A GROUPED KIT, NOT ROWS WITH `percussionIndex` (docs/233 §233.11). When a bank publishes its kit as one
+  // instrument with a KEY MAP (which is what the central format's material does), the key map is the piece selector,
+  // so the note must be the key the source names. Before this fix all 559 percussion notes of Twilight Princess
+  // `shop04` were written at ONE pitch (IT 66) while the map carried a different wave per key, so every drum piece
+  // played the wave at key 66 - the owner's "it's still using all the wrong samples".
+  akseq::play::AkaoBank bank = makeTwoArticulationBank();
+  bank.instrumentLayout.clear();
+  akseq::config::BankInstrumentLayout kit;
+  kit.name = "GC program 0";
+  kit.drum = true;
+  akseq::config::BankRegionLayout low;
+  low.articulation = 0;
+  low.keyLow = 0;
+  low.keyHigh = 59;
+  akseq::config::BankRegionLayout high;
+  high.articulation = 1;
+  high.keyLow = 60;
+  high.keyHigh = 127;
+  kit.regions = {low, high};
+  bank.instrumentLayout.push_back(kit);
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track notes;
+  notes.offset = 0;
+  notes.endTick = 96;
+  notes.reachedEnd = true;
+  notes.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+  notes.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  notes.events.push_back(makeNote(0, 40, 12, 1));
+  notes.events.push_back(makeNote(24, 76, 12, 2));
+  notes.events.push_back(makeEnd(96, 3));
+  sequence.tracks.push_back(std::move(notes));
+
+  const ExportResult out = runExport(sequence, bank, nullptr);
+  std::vector<int> written;
+  for (const Row& row : out.module.patterns.front().rowsData) {
+    for (const Cell& cell : row.cells) {
+      if (cell.note >= 0 && cell.instrument > 0) written.push_back(cell.note);
+    }
+  }
+  check(written.size() >= 2, "both kit notes are written");
+  // key 40 -> IT 28, key 76 -> IT 64: two DIFFERENT keys, because the map selects the piece.
+  checkEq(written.size() >= 2 ? written[0] : -1, 28, "the first kit piece is written at its own key");
+  checkEq(written.size() >= 2 ? written[1] : -1, 64, "the second kit piece is written at ITS key, not the first's");
+}
+
 void testPercussionTrackUsesTheBankKitRow() {
   // A BANK KIT ROW: articulation 1 answers `percussionIndex` 38 and carries its own unity key. No program event
   // in the song names it — a GameCube percussion track keys the kit directly — so the writer must resolve the
@@ -2712,6 +2760,7 @@ int main() {
   testAdsrEnvelopeFromRealRegister();
   testUsedSamplesOnly();
   testModelKeyMapWritesTheSamplesItNames();
+  testGroupedKitWritesThePiecesKey();
   testPercussionTrackUsesTheBankKitRow();
   testTremoloRunsPerRowWithWaveform();
   testVibratoDelayUsesFineU();

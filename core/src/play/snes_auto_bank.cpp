@@ -4392,6 +4392,21 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
                                  row.percussionPan >= 0 ? row.percussionPan : 64,
                                  row.percussionIndex >= 0 ? 60 + row.percussionIndex : -1);
     bank.articulations.push_back(art);
+    // THE SAME FRAMES, AS PCM (docs/227's native rows; docs/233 §233.9 for why an export must not decode the PSX
+    // transcoding when the source frames are right here). The BRR decode IS the source domain — 32000 Hz, its own
+    // loop points in frames — so a PCM target (the IT writer) sounds the wave itself and skips a lossy generation.
+    {
+      bank.sourcePcm.resize(bank.articulations.size());
+      AkaoBank::SourcePcm& native = bank.sourcePcm.back();
+      native = {};
+      native.pcm = decoded.pcm;
+      native.looped = isLooped && sourceLoop > 0 && static_cast<std::size_t>(sourceLoop) < native.pcm.size();
+      native.loopStart = native.looped ? static_cast<std::uint32_t>(sourceLoop) : 0;
+      native.loopEnd = native.looped ? static_cast<std::uint32_t>(native.pcm.size()) : 0;
+      native.sampleRate = 32000;  // the S-DSP's fixed rate; the row's own `storedRateHz` keeps the fold
+      native.rootKey = art.unityKey;
+      native.tuneCents = art.fineTuneCents;
+    }
     bank.articulationNames.push_back(row.name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());

@@ -587,3 +587,44 @@ report the corpus count as corroboration, not as the proof.
 A habit worth keeping: when a report says "quiet", "short", "clipped" or "no release", the first two questions are
 **what is the peak and the full-scale sample count** and **what does the envelope do after the note's own end** —
 both answer in one command, and both were the actual answer the last time this section was needed.
+
+## 16. THE CENTRAL FORMAT IS THE ONLY SOURCE — input > hub > output, never input > output
+
+**The user's instruction, 2026-12-01, stated repeatedly and now written here so it stops being re-litigated:**
+
+> "the central format should be outputting to IT and sounding like IT and then exporting to IT (ie: wysiwyg in the
+> editor, and outputs to that format and should sound the same as best it can) .. the reason I say that is because
+> when I play other songs from other input drivers and I hear them output, then convert to .IT, they sound much
+> closer and use the right samples..which tells me something is still trying to convert from GC > IT instead of
+> GC > Central format > IT"
+
+That is the architecture, not a preference. Read it as four hard rules.
+
+**16.1 One pipeline.** Every input driver (`gc/jai`, `gc/brsar`, `n64`, `snes`, `psx/psf`, `it`, `midi/sf2`) produces the
+hub (`hub::HubScore` + `play::AkaoBank` + native material). Every output — playback, IT, MIDI, SF2, PSX, SNES, N64 —
+reads **that**. An input-to-output path that skips the hub is a defect, even when it happens to sound acceptable.
+
+**16.2 A driver may not re-derive what the hub already states.** Re-resolving an archive by program id, re-encoding a
+wave for a target that can take PCM, re-reading a JAS instrument when the hub holds its regions, re-fitting an envelope
+the import already fitted — each of those is this defect class, and each has already cost a release:
+`samples wrong per key` (docs/233 §233.10: the bake re-resolved program 190's region to another program's wave while
+the hub was right), `notes ring / energy 3.4x` (§233.6: register copies replacing the hub's envelope), `+2.7x at
+12-20 kHz` (§233.8-233.9), the PSX ADPCM generation, and `AkaoBank`'s SPU-shaped fields deciding what a GameCube bank
+can carry.
+
+**16.3 WYSIWYG is the acceptance test.** What the editor plays and what an export sounds like must agree, up to what
+the target format can physically express. When they differ, the **export** is wrong — not "the target's character",
+not "a known limitation", not "expected for this family". If the hub cannot state a fact the editor needs, the hub gains
+the field (a lane, a region dimension, a sample row); side channels bolted onto the bank (`sourcePcm`,
+`hubEnvelopePrograms_`) are evidence the hub is missing something, and that is a TODO, not a design.
+
+**16.4 Verification is hub-vs-output, not source-vs-output.** An A/B that compares the *game's* render against the
+module measures two conversions and blames one. The gate for a "sounds wrong" report is: render the hub (the editor's
+own path) and the export, compare per key / per note / per 20 ms; then, separately, compare the hub against the source
+to decide whether the **import** is wrong. docs/233 §233.5 measured a 3.4x energy difference that was entirely the
+export, and §233.8 a +2.7x brightness that was a missing hub field.
+
+**16.5 The concrete violations to grep for.** `request.bank = playback_.sharedBank()` for a PCM target (use
+`hubMaterialBankForExport`); a bake that resolves waves from an archive for a non-PSX target; an `it_write`/`sf2`
+branch that reads `bank_.articulations` where the hub has the same fact; any `report` line that says "the target cannot
+express X" without a hub lane behind it.

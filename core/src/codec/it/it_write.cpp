@@ -3296,6 +3296,14 @@ class SongBuilder {
               clampInt(itNoteForModelKey(unityKey), kNoteMin, kNoteMax));
           ++tally_.drumNotes;
           ++tally_.bankKitNotes;
+        } else if (track < sequence_.tracks.size() &&
+                   sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion) {
+          // A GROUPED KIT: the instrument's KEY MAP is the piece selector, so the note must be the key the source
+          // names. Measured on Twilight Princess `shop04` before this: 559 percussion notes were written at ONE
+          // pitch (IT 66) while the kit's map carried a different wave for every key, so every drum piece played
+          // the wave at key 66 - "it's still using all the wrong samples" (docs/233 §233.11).
+          cell.note = static_cast<std::int16_t>(clampedKey);  // `clampedKey` is ALREADY the IT note
+          ++tally_.drumNotes;
         }
       } else {
         ++tally_.notesWithoutInstrument;

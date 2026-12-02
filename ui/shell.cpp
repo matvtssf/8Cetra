@@ -11205,6 +11205,37 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
 // plays nothing. The request carries the session's two extensions — the per-note velocity table and the
 // source instrument list — because an `.it` export from an IT document must keep them; no other target reads
 // them, and null is the ordinary PSF/SPC/SNES case.
+// THE BANK A PCM TARGET EXPORTS FROM: THE CENTRAL FORMAT'S OWN MATERIAL (2026-12-01, docs/233 §233.10).
+//
+// The owner's rule: "the central format should be outputting to IT and sounding like IT and then exporting to IT (ie:
+// wysiwyg in the editor) ... something is still trying to convert from GC > IT instead of GC > Central format > IT".
+// The selected bake re-resolves every region from the archive, and it can disagree with the hub the editor plays -
+// measured on Twilight Princess `shop04`: the hub's program 190 maps keys 0..56 to `Z2BgmWave_51.aw#9`, while the
+// exported module played `Z2BgmWave_0.aw#88`, a wave the hub assigns to a DIFFERENT program. The notes, levels and
+// envelopes were all right; the WAVES were wrong, which is exactly "it's still using all the wrong samples".
+//
+// So a target that can take PCM builds its bank from the hub score + hub material instead: the same data the app
+// plays and the same regions the game's own instrument states. The selected bake stays for the PSX target, which is
+// the only one that needs the fallback encoding. Returns nullptr and a NAMED note when the session has no hub
+// material, so the caller falls back to the playback bank rather than exporting silence.
+const akseq::play::AkaoBank* MainWindow::hubMaterialBankForExport(
+    std::shared_ptr<const akseq::play::AkaoBank>& keep, std::vector<std::string>& notes) {
+  const std::shared_ptr<const akseq::play::GcNativeMaterial> material = playback_.gcNativeMaterial();
+  if (sessionHubScore_.tracks.empty() || material == nullptr || material->samples.empty()) return nullptr;
+  auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(sessionHubScore_, *material);
+  if (!baked.ok()) {
+    notes.push_back("export: the hub's own material could not be baked (" + baked.error.detail +
+                    "); the playback bank is used instead, so a GC/Wii song's samples may not match the editor");
+    return nullptr;
+  }
+  keep = std::make_shared<const akseq::play::AkaoBank>(std::move(baked.value.bank));
+  notes.push_back("export: the bank was baked from the CENTRAL FORMAT (the hub's " +
+                  std::to_string(material->samples.size()) + " sample(s) and its own key regions), not from a "
+                  "GameCube-to-PSX re-resolution, so the module plays the waves the editor plays");
+  for (const std::string& line : baked.value.report) notes.push_back("export: " + line);
+  return keep.get();
+}
+
 bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   if (error != nullptr) error->clear();
   const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById("it");
@@ -11290,7 +11321,9 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     }
   }
   request.sequence = exportModel.get();
-  request.bank = playback_.sharedBank().get();
+  std::shared_ptr<const akseq::play::AkaoBank> hubBankKeep;
+  request.bank = hubMaterialBankForExport(hubBankKeep, realizationDetail);
+  if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
   // THE CENTRAL DOCUMENT TRAVELS WITH THE REQUEST (2026-12-01). A target bank can be unable to state a source
   // fact: a GameCube/Wii PS1 fallback bake applies the TRANSPARENT envelope to every sample by design, because
   // the JAS envelope is a volume oscillator rather than an S-DSP register (docs/194 §194.11). The hub holds the
@@ -11835,7 +11868,11 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   }
   if (exportModel == nullptr) exportModel = exportSequenceForOutputTarget(std::string(driver->id()));
   request.sequence = exportModel.get();
-  request.bank = playback_.sharedBank().get();
+  std::shared_ptr<const akseq::play::AkaoBank> hubBankKeep;
+  if (std::string(driver->id()) == "it") {
+    request.bank = hubMaterialBankForExport(hubBankKeep, psfExportDetail_);
+  }
+  if (request.bank == nullptr) request.bank = playback_.sharedBank().get();
   // THE CENTRAL DOCUMENT TRAVELS WITH THE REQUEST (2026-12-01). A target bank can be unable to state a source
   // fact — a GameCube/Wii PS1 fallback bake applies the transparent envelope by design, because the JAS
   // envelope is a volume oscillator and not an S-DSP register (docs/194 §194.11). The hub holds the lane the

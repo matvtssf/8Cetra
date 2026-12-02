@@ -759,6 +759,12 @@ class MainWindow : public QMainWindow {
   // THE .it OUTPUT DRIVER. The model + bank + the session's two side tables encode to a complete module and
   // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
   // verbatim write and NOT a PSF wrapper.
+  // THE CENTRAL FORMAT'S OWN BANK FOR A PCM TARGET (docs/233 §233.10): the hub score + hub material baked into a
+  // portable bank, so an export plays the waves the editor plays instead of a GameCube-to-PSX re-resolution.
+  // Returns nullptr (and a NAMED note) when the session has no hub material.
+  const akseq::play::AkaoBank* hubMaterialBankForExport(std::shared_ptr<const akseq::play::AkaoBank>& keep,
+                                                        std::vector<std::string>& notes);
+
   bool exportItModule(const QString& outPath, QString* error);
   // THE N64 MML WRITER'S SHELL SIDE (docs/165-170, docs/167 §167.10): `OutputForm::SequenceFile` bytes are
   // a COMPLETE file and are written verbatim — never wrapped in a PSF/SPC container. The report text says
