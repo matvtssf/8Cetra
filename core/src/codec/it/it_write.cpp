@@ -503,6 +503,9 @@ struct BuildTally {
   int groupedEnvelopesDisagreed = 0;   // bank-grouped instruments whose regions carry different envelopes
   int hubEnvelopes = 0;                // instruments whose envelope came from the hub lane (transparent bank)
   int transparentBankEnvelopes = 0;    // instruments whose bank envelope is the bake's transparent pair
+  int envelopeVariants = 0;           // instrument copies made for a track's own ADSR register
+  int notesWithTrackEnvelope = 0;     // notes written through such a copy
+  int envelopeVariantCapped = 0;      // register states that could not get a copy (the cap or the ceiling)
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
   int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
   int bankKitNotes = 0;                // notes placed through a bank kit row
@@ -549,6 +552,11 @@ struct TrackState {
   // sounds. `expression` is only the walk's running end value; `expressionAt` answers the musical one.
   std::map<std::int32_t, int> expressionPoints;
   int program = 0;       // 0xA1 / 0xF2 / 0xF4 primary
+  // THE TRACK'S OWN ENVELOPE REGISTER (0xAD..0xB2/0xB7/0xBB/0xBF patch it field by field). `adsrKnown` means the
+  // sequence has stated at least one field, so `adsr` — not the bank row's envelope — is what a note sounds
+  // through. `0xB3 AdsrDefault` clears it (the row's envelope is back in force).
+  std::array<std::uint8_t, 8> adsr{};
+  bool adsrKnown = false;
   bool vibratoArmed = false;
   int vibratoRate = 0;
   int vibratoShape = 0;
@@ -1956,6 +1964,43 @@ class SongBuilder {
     applyAdsrEnvelope(instrument, articulation);
   }
 
+  // ---- THE SEQUENCE'S OWN ENVELOPE: one instrument variant per distinct track register ------------
+  //
+  // AKAO patches ONE field of the track's envelope register per command (0xAD attack rate, 0xAE decay, 0xAF
+  // sustain level, 0xB1 sustain rate, 0xB2 release, and the three mode bytes), so the shape a note sounds through
+  // is the bank row's envelope with the track's overrides on top. A tracker instrument carries one envelope, so
+  // the faithful spelling is a COPY of the instrument whose envelope is the overridden register — the same
+  // technique `shortInstrumentFor` uses, cached per (base instrument, register) pair so a song with two or three
+  // override states does not flood the instrument list.
+  static constexpr std::size_t kMaxEnvelopeVariants = 48;
+
+  int envelopeVariantFor(int baseNumber, const std::array<std::uint8_t, 8>& fields) {
+    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return baseNumber;
+    const auto key = std::make_pair(baseNumber, fields);
+    if (const auto found = envelopeVariants_.find(key); found != envelopeVariants_.end()) return found->second;
+    if (envelopeVariants_.size() >= kMaxEnvelopeVariants) {
+      ++tally_.envelopeVariantCapped;
+      return baseNumber;
+    }
+    if (instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) {
+      ++tally_.envelopeVariantCapped;
+      return baseNumber;
+    }
+    Instrument variant = instruments_[static_cast<std::size_t>(baseNumber - 1)];  // a copy: push may move
+    play::AkaoArticulation articulation;
+    articulation.adsrFields = fields;
+    articulation.adsr = play::adsrFromFields(fields.data());
+    applyAdsrEnvelope(variant, &articulation);
+    std::string name = variant.name;
+    if (name.size() > 19) name.resize(19);
+    variant.name = name + " env";
+    instruments_.push_back(std::move(variant));
+    const int number = static_cast<int>(instruments_.size());
+    envelopeVariants_.emplace(key, number);
+    ++tally_.envelopeVariants;
+    return number;
+  }
+
   void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
     instrument.fadeOut = 128;
     if (articulation == nullptr) {
@@ -2335,6 +2380,25 @@ class SongBuilder {
             if (track.slur) ++tally_.slurRuns;
             track.slur = false;
             track.slurNotes = 0;
+            break;
+          // 0xAD..0xB2 / 0xB7 / 0xBB / 0xBF: THE SEQUENCE'S OWN ENVELOPE OVERRIDES (docs/229 §229.5 item 7).
+          //
+          // AKAO's ADSR commands patch one field at a time on the TRACK's envelope register, so what a note
+          // sounds through is the bank row's envelope with the track's overrides applied. The writer used to
+          // COUNT these as "no IT equivalent" and drop them, which meant the bank row's envelope was always
+          // written — the same defect class as the invented note cuts: the source stated a shape and the writer
+          // decided otherwise. The state is now tracked here and `placeNote` swaps in a per-envelope instrument
+          // variant where the track's register differs from the row's.
+          case 0xAD: track.adsr[0] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xAE: track.adsr[1] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xAF: track.adsr[2] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xB1: track.adsr[3] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xB2: track.adsr[4] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xB7: track.adsr[5] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xBB: track.adsr[6] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xBF: track.adsr[7] = event.raw[0]; track.adsrKnown = true; break;
+          case 0xB3:  // AdsrDefault: reload the current program's envelope — the bank row's, i.e. forget overrides
+            track.adsrKnown = false;
             break;
           case 0xE8:  // Tempo: applied globally
           case 0xC8:
@@ -3117,6 +3181,26 @@ class SongBuilder {
         instrument = kitRow != nullptr ? kitInstrumentForBankRow(kitRowArticulation)
                                        : instrumentForStreamNote(state.program, clampedKey);
       }
+      // THE TRACK'S OWN ENVELOPE, when the sequence states one that differs from the bank row's (see
+      // `envelopeVariantFor`). A kit row and a drum record carry their own register on the row, so they keep it.
+      //
+      // NOT WHEN THE MODEL IS THE SONG'S OWN ENVELOPE SOURCE: an `.it` import carries each instrument's envelope
+      // in the MODEL (`config::Instrument::envelopes`, docs/221) and also bakes the same fields into 0xAD..0xBF
+      // events, so comparing against the bank row would find a difference that is not one and copy every
+      // instrument — measured: the "rocksolid" round trip lost 63 cutoff and 2 resonance commands because the
+      // copies pushed instruments out of the module's ceiling.
+      if (instrument > 0 && drum == nullptr && kitRow == nullptr && state.adsrKnown && model_ == nullptr) {
+        const std::size_t baseArticulation = bank_.articulationForProgram(state.program);
+        const bool differs = baseArticulation >= bank_.articulations.size() ||
+                             bank_.articulations[baseArticulation].adsrFields != state.adsr;
+        if (differs) {
+          const int variant = envelopeVariantFor(instrument, state.adsr);
+          if (variant != instrument) {
+            instrument = variant;
+            ++tally_.notesWithTrackEnvelope;
+          }
+        }
+      }
       if (instrument > 0) {
         cell.instrument = static_cast<std::int16_t>(instrument);
         if (drum != nullptr) {
@@ -3522,6 +3606,9 @@ class SongBuilder {
     report_.shortInstrumentNotes = tally_.shortInstrumentNotes;
     report_.sourceCutNotes = static_cast<int>(tally_.cuts);
     report_.heldFadeInstruments = tally_.heldFadeInstruments;
+    report_.trackEnvelopeVariants = tally_.envelopeVariants;
+    report_.trackEnvelopeNotes = tally_.notesWithTrackEnvelope;
+    report_.trackEnvelopeCapped = tally_.envelopeVariantCapped;
     report_.drumInstruments = tally_.drumInstruments;
     report_.drumNotes = tally_.drumNotes;
     report_.glideOverriddenEffects = tally_.glideOverriddenEffects;
@@ -3734,6 +3821,18 @@ class SongBuilder {
           "envelope), so the lane the import fitted from the bank's volume oscillator is what shapes these "
           "instruments");
     }
+    if (tally_.envelopeVariants > 0) {
+      add(std::to_string(tally_.notesWithTrackEnvelope) + " note(s) were written through " +
+          std::to_string(tally_.envelopeVariants) +
+          " instrument cop(ies) carrying the SEQUENCE's own ADSR register (its 0xAD-0xBF commands patch the "
+          "track's envelope field by field; the copy is the only way one tracker instrument can sound two "
+          "different registers)");
+    }
+    if (tally_.envelopeVariantCapped > 0) {
+      add(std::to_string(tally_.envelopeVariantCapped) +
+          " track envelope state(s) could not get a copy (the variant cap or the instrument ceiling), so those "
+          "notes kept their bank row's envelope — named here, not silent");
+    }
     if (tally_.heldFadeInstruments > 0) {      add(std::to_string(tally_.heldFadeInstruments) +
           " instrument envelope(s) fade to silence while the KEY IS STILL DOWN in the source (a "
           "self-terminating sustain); the module holds the settled level until the key lifts and runs the "
@@ -3774,6 +3873,8 @@ class SongBuilder {
   // writes, and the written instrument number each one became.
   std::vector<std::size_t> layoutEntries_;
   std::map<std::size_t, int> instrumentLayoutToWritten_;
+  // One instrument copy per (base instrument, the track's own ADSR register): see `envelopeVariantFor`.
+  std::map<std::pair<int, std::array<std::uint8_t, 8>>, int> envelopeVariants_;
   // The program numbers the sequence's own events select (the report names them when a declared bank
   // grouping selects none of them).
   std::set<int> usedPrograms_;

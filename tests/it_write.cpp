@@ -1926,6 +1926,52 @@ void testHoldAtFullNotesEndWithoutInventedCuts() {
 // THE OTHER SHAPE (the case that still needs the short copy): an envelope whose source FADES TO SILENCE while
 // the key is still down has no sustain point to release from, so the writer ends those notes with a per-length
 // copy whose envelope follows the source's held curve and reaches silence at the note's own end.
+// THE SEQUENCE'S OWN ENVELOPE (docs/229 §229.5 item 7). AKAO's 0xAD..0xBF commands patch the TRACK's envelope
+// register field by field, so what a note sounds through is the bank row's envelope with those overrides applied.
+// The writer used to drop them and always write the row's envelope — the same defect class as the invented cuts:
+// the source stated a shape and the writer substituted its own. A note whose register differs is now written
+// through a COPY of the instrument carrying that register (one copy per distinct state, cached).
+void testTrackAdsrOverridesReachTheModule() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 17;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 96;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 0));
+  // Sustain level nibble 4 and release rate 20: nothing the fixture bank's row says.
+  track.events.push_back(makeControl(0, 0xAF, Category::Control, "AdsrSustainLevel", 4, 1));
+  track.events.push_back(makeControl(0, 0xB2, Category::Control, "AdsrReleaseRate", 20, 2));
+  track.events.push_back(makeNote(0, 72, 48, 3));
+  track.events.push_back(makeEnd(96, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const akseq::play::AkaoBank bank = makeFixtureBank();
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  checkEq(result.report.trackEnvelopeVariants, 1, "one instrument copy carries the track's own ADSR register");
+  checkEq(result.report.trackEnvelopeNotes, 1, "the note is written through that copy");
+  checkEq(result.report.trackEnvelopeCapped, 0, "the copy fits under the cap and the instrument ceiling");
+  check(result.report.diagnostics.size() >= 1, "the export reports the copy");
+  if (result.module.instruments.size() >= 2) {
+    const akseq::codec::it::Envelope& base = result.module.instruments[0].volumeEnvelope;
+    const akseq::codec::it::Envelope& copy = result.module.instruments[1].volumeEnvelope;
+    bool differs = base.pointCount != copy.pointCount;
+    for (int p = 0; !differs && p < base.pointCount && p < copy.pointCount; ++p) {
+      if (base.points[static_cast<std::size_t>(p)].tick != copy.points[static_cast<std::size_t>(p)].tick ||
+          base.points[static_cast<std::size_t>(p)].value != copy.points[static_cast<std::size_t>(p)].value) {
+        differs = true;
+      }
+    }
+    check(differs, "the copy's envelope differs from the bank row's (it is the sequence's register)");
+    check(result.module.instruments[1].name.find("env") != std::string::npos,
+          "the copy is named so a reader can tell it from the row's instrument");
+  }
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(!rows.empty() && rows[0][0].instrument == 2, "the note's instrument column names the copy");
+}
+
 void testFadeWhileHeldNotesEndByShortCopy() {
   Sequence sequence;
   sequence.ppqn = 24;
@@ -2653,6 +2699,7 @@ int main() {
   testTiedNoteUnderVolumeSlideKeepsItsLength();
   testNoteInsideExpressionFadeUsesTheRampLevel();
   testHoldAtFullNotesEndWithoutInventedCuts();
+  testTrackAdsrOverridesReachTheModule();
   testFadeWhileHeldNotesEndByShortCopy();
   testSlurRunIsNotARoll();
   testVolumeColumnG9ImportsAsSlur();

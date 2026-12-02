@@ -892,6 +892,68 @@ void testStoredHubRoundTripKeepsPitchRatio() {
         "the pan LFO survives JSON");
 }
 
+// A DIVE DEEPER THAN THE OPTION MUST STILL EXPORT AS ITSELF (2026-12-01, docs/229's defect class). The writer
+// used to scale every wheel value by the caller's fixed 12 semitones and clamp anything wider, so a source slide
+// of 19 semitones came out flattened — the same song reacting differently depending on an option that is not part
+// of the song. The plan now measures the widest note-relative excursion the song's own slides ask for, and the
+// MIDI writer states the LARGER of that and the option as RPN 0.
+void testWideSlideRaisesTheBendRangeInsteadOfBeingClamped() {
+  HubScore hub = makeHub();
+  if (hub.tracks.empty()) return;
+  HubTrack& track = hub.tracks.front();
+  track.notes.clear();
+  track.slides.clear();
+  HubNote note;
+  note.startTick = 0;
+  note.durationTicks = 960;
+  note.pitch = 60.0;
+  note.velocity = 1.0;
+  track.notes.push_back(note);
+  HubPitchSlide dive;
+  dive.tick = 0;
+  dive.durationTicks = 480;
+  dive.endPitch = 79.0;  // 19 semitones up: wider than the 12-semitone option
+  track.slides.push_back(dive);
+  for (HubTrack& other : hub.tracks) {
+    if (&other == &track) continue;
+    other.notes.clear();
+    other.slides.clear();
+  }
+
+  akseq::exporter::MidiSf2ExportOptions options;
+  akseq::exporter::HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, options, &plan, &error), "the wide-slide hub plans: " + error);
+  check(plan.pitchBendRangeSemitones >= 19.0,
+        "the plan asks for at least the 19 semitones the slide needs (got " +
+            std::to_string(plan.pitchBendRangeSemitones) + ")");
+  bool named = false;
+  for (const std::string& line : plan.report) {
+    if (line.find("bend range") != std::string::npos) named = true;
+  }
+  check(named, "the plan's report names the widened bend range");
+
+  const std::string path = "hub_export_wide_slide.mid";
+  std::vector<std::string> report;
+  check(akseq::exporter::exportMidiFromHub(path, hub, plan, options, &report, &error),
+        "the wide-slide MIDI writes: " + error);
+  bool clampedLine = false;
+  bool clampedNonZero = false;
+  for (const std::string& line : report) {
+    if (line.find("pitch slide(s) baked") == std::string::npos) continue;
+    clampedLine = true;
+    // "... N pitch slide(s) baked, M clamped by the wheel's range": M must be 0.
+    const std::size_t at = line.find("clamped by the wheel's range");
+    if (at == std::string::npos) continue;
+    const std::size_t comma = line.rfind(", ", at);
+    if (comma == std::string::npos) continue;
+    clampedNonZero = std::atoi(line.c_str() + comma + 2) != 0;
+  }
+  check(clampedLine, "the MIDI report says how many slides the wheel's range clamped");
+  check(!clampedNonZero, "no slide is clamped once the range covers the song");
+  std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -903,6 +965,7 @@ int main() {
   testVelocity();
   testProjectionFoldsTranspose();
   testStoredHubRoundTripKeepsPitchRatio();
+  testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

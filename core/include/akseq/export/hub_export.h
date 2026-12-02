@@ -159,6 +159,12 @@ struct HubExportPlan {
   std::vector<std::string> report;
   std::size_t notesWithNoInstrument = 0;
   std::size_t variantsOverPatchLimit = 0;
+  // THE PITCH-BEND RANGE THIS SONG NEEDS, in semitones: the widest note-relative excursion any of its own slides
+  // asks for (0 when it has none). The MIDI writer writes the LARGER of this and the caller's option as RPN 0, so
+  // a wide dive is exported at its true depth instead of being clipped at an arbitrary 12 semitones — the
+  // `slidesClamped` count then only reports what the format itself cannot hold (96 semitones). The value lives on
+  // the PLAN because both writers read the plan and the range must not differ between two runs of one song.
+  double pitchBendRangeSemitones = 0.0;
 };
 
 // Build the one plan both writers read. Deterministic: the same hub and options produce the same patch numbers,

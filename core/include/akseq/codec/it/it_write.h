@@ -278,6 +278,13 @@ struct ExportReport {
   // sustain point and cannot say "release from wherever you are", so such a note is ended by a per-length
   // "short" copy; a note held past the source's fade sounds longer than the source in the module.
   int heldFadeInstruments = 0;
+  // THE SEQUENCE'S OWN ENVELOPE (docs/229 §229.5 item 7): the AKAO track patches its ADSR register with 0xAD..0xBF
+  // commands, which the writer used to drop. A note whose track register differs from its bank row's envelope is
+  // written through a COPY of the instrument carrying that register. `trackEnvelopeCapped` counts notes that could
+  // not get a copy (the variant cap or the instrument ceiling) and therefore kept the row's envelope.
+  int trackEnvelopeVariants = 0;
+  int trackEnvelopeNotes = 0;
+  int trackEnvelopeCapped = 0;
   int drumInstruments = 0;          // per-drum-key instruments built from 0EC kit records
   int drumNotes = 0;                // notes placed through a kit record
   int glideOverriddenEffects = 0;   // G FF cells that displaced a command on a slur-target row

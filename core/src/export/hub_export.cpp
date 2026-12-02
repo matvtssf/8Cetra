@@ -437,6 +437,37 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
 
   std::size_t notes = 0;
   for (const auto& trackNotes : plan->notes) notes += trackNotes.size();
+  // THE BEND RANGE THIS SONG ACTUALLY ASKS FOR (2026-12-01). The writer used to scale every wheel value by the
+  // caller's fixed 12 semitones and clamp anything wider, so a source dive deeper than an octave exported as a
+  // flattened approximation of itself — the same song reacting differently depending on an option, which is the
+  // defect class docs/229 names. The plan measures the widest NOTE-RELATIVE excursion of the song's own slides
+  // (the same "note at or before the slide, wheel relative to its key" law the writer applies) and the MIDI
+  // writer writes the larger of this and the option as RPN 0. A slide the format genuinely cannot hold
+  // (beyond 96 semitones) is still counted by `slidesClamped`.
+  {
+    double widestSemitones = 0.0;
+    for (std::size_t t = 0; t < plan->notes.size() && t < score.tracks.size(); ++t) {
+      for (const hub::HubPitchSlide& slide : score.tracks[t].slides) {
+        double notePitch = -1.0;
+        for (const HubExportNote& note : plan->notes[t]) {
+          if (note.startTick > slide.tick) break;
+          if (note.startTick + std::max<std::int32_t>(note.durationTicks, 1) <= slide.tick) continue;
+          notePitch = note.pitch;
+        }
+        if (notePitch < 0.0) continue;
+        widestSemitones = std::max(widestSemitones, std::fabs(slide.endPitch - notePitch));
+      }
+    }
+    plan->pitchBendRangeSemitones = std::ceil(widestSemitones);
+    if (plan->pitchBendRangeSemitones > options.pitchBendRangeSemitones) {
+      plan->report.push_back(
+          "hub export plan: the song's own pitch slides need a " +
+          std::to_string(static_cast<int>(plan->pitchBendRangeSemitones)) +
+          "-semitone bend range (the option asked for " +
+          std::to_string(static_cast<int>(std::lround(options.pitchBendRangeSemitones))) +
+          "); the MIDI file states the wider range as RPN 0 instead of clipping the slides");
+    }
+  }
   plan->report.push_back("hub export plan: " + std::to_string(plan->variants.size()) + " preset(s), " +
                          std::to_string(notes) + " note(s), " + std::to_string(programPoints) +
                          " program change(s)");
@@ -626,7 +657,10 @@ bool exportMidiFromHub(const std::string& path, const hub::HubScore& score, cons
   }
 
   const std::int32_t tpq = score.timing.ticksPerQuarter > 0 ? score.timing.ticksPerQuarter : 48;
-  const double rangeSemitones = clampValue(options.pitchBendRangeSemitones, 1.0, 96.0);
+  // THE RANGE THE SONG NEEDS WINS OVER THE OPTION (`HubExportPlan::pitchBendRangeSemitones`): a slide is source
+  // data, and clipping it at a fixed 12 semitones made the same song export differently from what it plays.
+  const double rangeSemitones =
+      clampValue(std::max(options.pitchBendRangeSemitones, plan.pitchBendRangeSemitones), 1.0, 96.0);
   const std::size_t numTracks = std::max<std::size_t>(score.tracks.size(), 1);
 
   // WHO USES WHICH MELODIC CHANNEL. One channel per track until the fifteen run out; the extra tracks share

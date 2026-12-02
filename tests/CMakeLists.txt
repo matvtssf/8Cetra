@@ -2685,3 +2685,10 @@ target_compile_definitions(mm9_import PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(mm9_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME mm9_import COMMAND mm9_import)
 set_tests_properties(mm9_import PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE EXPORT-FIDELITY GATE (docs/229 §229.4, docs/230): exports go FROM the central format and must not invent a
+# musical decision the source already made. Fixture-free by design, so it runs everywhere.
+add_executable(export_fidelity export_fidelity.cpp)
+target_link_libraries(export_fidelity PRIVATE akseq_core)
+target_compile_options(export_fidelity PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME export_fidelity COMMAND export_fidelity)
