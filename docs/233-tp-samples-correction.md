@@ -277,3 +277,21 @@ fix both came out as the same unison pitch. `it_write` 695 -> 700 checks.
 **Where this leaves the report.** The export now reads the same regions the editor reads, and a kit piece keeps its
 key. The remaining audible difference on this song is the +2.7x above 12 kHz of §233.8 - the JAS FX/low-pass oscillator
 the import does not carry - which is a missing HUB FIELD (AGENTS.md §16.3), not a conversion path.
+
+## 233.12 The gate: hub material -> bank -> module, asserted in core
+
+The two defects of §233.10-233.11 are now a test that runs without the UI binary, `tests/multisample_bake.cpp`
+check 6. It builds the synthetic hub (a 3-region melodic instrument and a 3-piece kit), bakes it with
+`bakeHubMaterialToAkaoBank`, realizes it for the IT target and calls `moduleFromSong`, then asserts:
+
+* the module carries **three different samples** across the melodic instrument's keyboard (model keys 30/60/100 ->
+  IT notes 18/48/88) — it fails if a bake keeps only the first key region, which is what the archive bake did;
+* the kit's pieces are written at **three different notes** — it fails on the previous writer, which wrote every
+  percussion note at one unison pitch (shop04: 559 notes at IT note 66).
+
+Both assertions measure the module the *writer* builds, not a file, so they hold for any caller (the shell's
+`hubMaterialBankForExport`, a future tool, or a test). `multisample_bake` 56 checks, 0 failures.
+
+Note on the one thing that had to be corrected in the gate itself: the IT keyboard table is indexed by **IT note**
+(model key - 12), not by model key. The first version asserted at model keys 40/60/84 and failed on a correctly built
+module; it now asserts at IT 18/48/88. That is the §15.2 rule applied to the gate rather than to a render.
