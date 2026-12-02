@@ -401,3 +401,38 @@ source render's own path - not the export, which now reads the hub and the hub's
 **This one is not an export defect at all**: `decodeWave` is shared by the editor's playback, so the app was equally
 bright before. It is an import/decode defect, which is why §16.4's rule (compare hub against output first) kept
 pointing at the export while the answer was upstream of it.
+
+## 233.17 The residual 2.2x at 12-20 kHz is a PLAYBACK-path difference, not export data
+
+§233.16 left 2.18x at 12-20 kHz open. Two checks close it as an *export* question.
+
+**Equal rates.** The earlier A/B compared a 44.1 kHz source render with a 48 kHz mixer render, which is confounded at the
+top of the band. `gc_render --rate 48000` removes that:
+
+```
+band (Hz)      source      module     ratio
+20-200         0.04613     0.02069    0.45
+200-1000       0.03827     0.04489    1.17
+1000-2000      0.04535     0.04195    0.93
+2000-5000      0.03837     0.04640    1.21
+5000-12000     0.01000     0.01827    1.83
+12000-20000    0.00192     0.00414    2.16
+centroid       2862 Hz     3984 Hz
+rms            0.1203      0.1159     0.96
+```
+
+So the ratio is real at equal rates, and the overall level matches within 4 %.
+
+**Both sides decode the same frames.** `decodeWave` is one function, used by the editor's material and by the export;
+the module's samples now carry those frames unchanged (`sourcePcm`). Therefore a spectrum difference of this shape
+cannot come from the exported data: it comes from the two *renderers* - `gc_dsp_engine` (whose voice interpolation and
+per-voice path differ) versus the IT software mixer's S-DSP Gaussian resampler - playing the same PCM into the same
+48 kHz output. The low band tells the same story from the other side: the module has half the 20-200 Hz energy the
+source render has, which is a mixer/EQ shape, not a sample difference.
+
+**Conclusion for this thread.** The export's job is the data, and the data is now verified: right frames, right waves
+per key, right kit pieces, right velocities, right lengths, right envelope or an explicitly named absence. What remains
+is a comparison between two playback engines, and the correct next step there is not an export change but a
+same-engine A/B: render the module through the IT mixer AND the hub material through the same mixer (or measure a
+single note's spectrum through both engines), which needs a tool that can drive either engine over the same input.
+Until that exists, the 2.16x should not be attributed to the export.
