@@ -530,7 +530,8 @@ struct BuildTally {
   int lfoBendEvents = 0;              // pitch-wheel points written for baked LFOs (density x cycles)
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
   int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
-  int bankKitNotes = 0;                // notes placed through a bank kit row
+  int bankKitNotes = 0;                // notes placed through a bank kit row (its own `percussionIndex`)
+  int groupedKitNotes = 0;             // notes placed through a GROUPED kit's key map (the key is the piece)
   int drumNotes = 0;                   // notes placed through a kit record
   int shortInstrumentNotes = 0;        // notes ended by a short copy's envelope instead of a cut cell
   int glideOverriddenEffects = 0;      // G FF cells that displaced a command on a slur-target row
@@ -3304,6 +3305,7 @@ class SongBuilder {
           // the wave at key 66 - "it's still using all the wrong samples" (docs/233 §233.11).
           cell.note = static_cast<std::int16_t>(clampedKey);  // `clampedKey` is ALREADY the IT note
           ++tally_.drumNotes;
+          ++tally_.groupedKitNotes;
         }
       } else {
         ++tally_.notesWithoutInstrument;
@@ -3815,6 +3817,12 @@ class SongBuilder {
           " instrument(s) built from the BANK's own kit rows: the target bake publishes each kit piece as an "
           "articulation with a `percussionIndex`, whose 64+key program region reaches only keys 0..63, so a "
           "percussion track is resolved by its key instead and the note is written at the row's unity pitch");
+    }
+    if (tally_.groupedKitNotes > 0) {
+      add(std::to_string(tally_.groupedKitNotes) +
+          " percussion note(s) placed through a GROUPED kit's own key map: the central format publishes the kit as "
+          "one instrument whose key ranges name the pieces (docs/233 §233.11), so each note keeps its own key and the "
+          "key map selects the wave");
     }
     if (tally_.shortInstruments > 0) {
       add(std::to_string(tally_.shortInstrumentNotes) + " note(s) ended by " +

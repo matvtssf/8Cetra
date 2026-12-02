@@ -485,6 +485,11 @@ void testGroupedKitWritesThePiecesKey() {
   // key 40 -> IT 28, key 76 -> IT 64: two DIFFERENT keys, because the map selects the piece.
   checkEq(written.size() >= 2 ? written[0] : -1, 28, "the first kit piece is written at its own key");
   checkEq(written.size() >= 2 ? written[1] : -1, 64, "the second kit piece is written at ITS key, not the first's");
+  bool reportNamesIt = false;
+  for (const std::string& line : out.report.diagnostics) {
+    if (line.find("GROUPED kit") != std::string::npos) reportNamesIt = true;
+  }
+  check(reportNamesIt, "the report names the grouped-kit route (the key map is the piece selector)");
 }
 
 void testPercussionTrackUsesTheBankKitRow() {
