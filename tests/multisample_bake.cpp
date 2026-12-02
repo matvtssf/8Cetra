@@ -1,6 +1,7 @@
 #include "akseq/hub/multisample_bake.h"
 
 #include "akseq/codec/gc/gc_bake_to_psx.h"
+#include "akseq/codec/it/it_write.h"
 #include "akseq/hub/psx_realize.h"
 #include "akseq/play/gc_material.h"
 
@@ -185,6 +186,67 @@ int main() {
     check(bakedBank.value.bank.instrumentLayout[1].drum &&
               bakedBank.value.bank.instrumentLayout[1].regions.size() == 3,
           "baked instrumentLayout[1] marks drum=true and preserves all 3 drum key regions");
+  }
+
+
+  // 6. HUB -> IT, THE FIDELITY GATE (docs/233 §233.10-233.11, AGENTS.md §16). The IT export is handed a bank baked
+  //    from the HUB, so the module must carry the hub's REGIONS and the kit's own KEYS. Two defects this pins, both
+  //    measured on Twilight Princess `shop04`:
+  //      * the archive bake re-resolved regions and the module played another program's wave;
+  //      * every percussion note was written at ONE unison pitch while the kit's key map carries a wave per key,
+  //        so all 559 drum notes played the wave at key 66.
+  {
+    akseq::play::GcNativeMaterial mat;
+    for (int i = 0; i < 6; ++i) {
+      akseq::play::GcNativeSample s;
+      s.id = "gc:smp:" + std::to_string(i);
+      s.sampleRate = 32000;
+      s.rootKey = 60;
+      s.pcm = makeSine(220.0 + 55.0 * static_cast<double>(i));
+      mat.samples.push_back(std::move(s));
+    }
+    auto baked = akseq::codec::gc::bakeHubMaterialToAkaoBank(base, mat);
+    check(baked.ok(), "the hub material bakes into a bank for a PCM target");
+    if (baked.ok()) {
+      PsxRealizeOptions opts;
+      opts.sourceDriverId = "gc";
+      opts.targetDriverId = "it";
+      const PsxRealizeResult realized = realizePsxSequence(base, opts);
+      check(realized.ok, "the hub realizes for the IT target");
+      akseq::codec::it::ExportReport report;
+      auto module = akseq::codec::it::moduleFromSong(realized.sequence, baked.value.bank, nullptr, nullptr, {},
+                                                     &report);
+      check(module.ok(), "the hub-backed bank exports to a module");
+      if (module.ok()) {
+        // THE MELODIC INSTRUMENT'S KEY MAP NAMES THREE DIFFERENT SAMPLES: the hub states regions 0-47/48-71/72-127.
+        const akseq::codec::it::Module& built = module.value;
+        bool threeZones = false;
+        int kitDistinctNotes = 0;
+        for (const akseq::codec::it::Instrument& instrument : built.instruments) {
+          const auto& keys = instrument.keyboardSample;
+          // THE KEYBOARD TABLE IS INDEXED BY IT NOTE (model key - 12): model 30/60/100 -> IT 18/48/88.
+            if (keys[18] >= 0 && keys[48] >= 0 && keys[88] >= 0 && keys[18] != keys[48] && keys[48] != keys[88] &&
+                keys[18] != keys[88]) {
+              threeZones = true;
+            }
+        }
+        check(threeZones, "the module carries the hub's three melodic key regions as three different samples");
+
+        // THE KIT'S NOTES KEEP THEIR KEYS: 36, 38, 42 -> three DIFFERENT notes (the old behaviour wrote one pitch).
+        std::vector<int> kitNotes;
+        for (const akseq::codec::it::Pattern& pattern : built.patterns) {
+          for (const akseq::codec::it::Row& row : pattern.rowsData) {
+            for (const akseq::codec::it::Cell& cell : row.cells) {
+              if (cell.note >= 0 && cell.note < 120 && kitNotes.size() < 64) kitNotes.push_back(cell.note);
+            }
+          }
+        }
+        std::sort(kitNotes.begin(), kitNotes.end());
+        kitNotes.erase(std::unique(kitNotes.begin(), kitNotes.end()), kitNotes.end());
+        kitDistinctNotes = static_cast<int>(kitNotes.size());
+        check(kitDistinctNotes >= 3, "the kit's pieces are written at their own keys, not one unison pitch");
+      }
+    }
   }
 
   std::printf("multisample_bake checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
