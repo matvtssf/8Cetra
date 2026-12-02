@@ -132,3 +132,24 @@ full level. The source shapes all of them through the JAS volume oscillator. The
 PROJECTION, not the writer: every program change (and every percussion instrument) that has a fitted envelope must
 push a hub ADSR lane, which the writer already consumes.
 
+
+## 233.7 Round 7: three source scalars the GC bake never applied, and what they did (and did not) fix
+
+Chasing the remaining 2.4x, three dropped source facts were found and applied — each correct-by-source, each
+reported, and **none of them moves this song's aggregate**, which is itself the useful measurement:
+
+| source fact | where it was dropped | measured effect on `shop04` |
+|---|---|---|
+| a kit piece is a ONE-SHOT (JAS percussion carries no volume oscillator, so the sample ends the note) | the bake kept the wave's loop flag, so a looping drum wave reached a target with no envelope | **module changed** (hash differs from the previous export) |
+| the Perc/Pmap VOLUME scalar (`Pmap` +0x04) | the bake encoded every kit piece at full scale | 2 pieces scaled; aggregate unchanged (they are at unity) |
+| the JAS Inst record's VOLUME scalar | **neither** the bake nor the hub projection ever read `GcInstrument::volume` | 0 instruments scaled: the value is 1.0 throughout this bank |
+
+So the 2.4x is **not** a per-instrument gain, not a loop, and (from §233.6's density pairing) not the notes: it is
+**per-channel level**. The next measurement is a per-channel A/B — render the source with one channel soloed
+(`psfinfo --render ... muteMaskHex`, `gc_render --dry`) against the module's same channel in `ittool --mix` — which
+names the channel that is loud instead of the mix that is loud.
+
+Also added this round, because the report said "2 ADSR lane point(s)" and nothing explained it: the projection now
+counts WHY a program change yields no lane — `11 program change(s) address a PERCUSSION instrument, which carries no
+volume oscillator`. That is the whole percussion problem in one line: 612 of 876 notes, no envelope, and the kit rows'
+own volume lives in the Perc record.

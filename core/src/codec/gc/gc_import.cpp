@@ -267,6 +267,8 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
   // instrument states no volume oscillator keeps the engine's documented default and says so in the report.
   std::size_t envelopeLanes = 0;
   std::size_t instrumentsWithoutEnvelope = 0;
+  std::size_t programChangesUnresolved = 0;  // no bank/instrument row for the change
+  std::size_t percussionInstruments = 0;     // a kit's envelope is not a volume oscillator
   std::size_t pitchOscillators = 0;
   std::size_t pitchOscillatorsModulated = 0;
   for (auto& trackEntry : tracks) {
@@ -274,7 +276,10 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     auto& track = trackEntry.second;
     for (const hub::HubProgramChange& change : track.programs) {
       const GcBank* bank = findBank(archive.value, bankAt(id, change.tick));
-      if (bank == nullptr) continue;
+      if (bank == nullptr) {
+        ++programChangesUnresolved;
+        continue;
+      }
       const GcInstrument* instrument = nullptr;
       for (const GcInstrument& candidate : bank->instruments) {
         if (candidate.program == change.program) {
@@ -282,7 +287,11 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
           break;
         }
       }
-      if (instrument == nullptr) continue;
+      if (instrument == nullptr) {
+        ++programChangesUnresolved;
+        continue;
+      }
+      if (instrument->percussion) ++percussionInstruments;
       for (const GcOscillator& oscillator : instrument->oscillators) {
         if (oscillator.target != GcOscillatorTarget::Pitch) continue;
         ++pitchOscillators;
@@ -308,6 +317,16 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
     result.report.push_back("JAS bank envelope(s): " + std::to_string(envelopeLanes) +
                             " ADSR lane point(s) projected from the bank's volume oscillator (the piecewise "
                             "vector curve is fitted to attack/decay/sustain/release, docs/194 §194.11)");
+  }
+  if (programChangesUnresolved != 0) {
+    result.report.push_back(std::to_string(programChangesUnresolved) +
+                            " program change(s) name no bank/instrument row, so no ADSR lane could be projected for "
+                            "them (the engine keeps its default envelope there)");
+  }
+  if (percussionInstruments != 0) {
+    result.report.push_back(std::to_string(percussionInstruments) +
+                            " program change(s) address a PERCUSSION instrument, which carries no volume oscillator: "
+                            "their lanes come from the drum record, not from this pass");
   }
   if (instrumentsWithoutEnvelope != 0 && envelopeLanes == 0) {
     result.report.push_back(std::to_string(instrumentsWithoutEnvelope) +

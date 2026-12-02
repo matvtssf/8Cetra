@@ -238,6 +238,9 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   std::size_t percussionSkipped = 0;
   std::size_t drumKeysMapped = 0;
   std::size_t wavesMissing = 0;
+  std::size_t instrumentGainsApplied = 0;  // melodic samples scaled by the JAS Inst volume
+  std::size_t drumGainsApplied = 0;   // kit pieces scaled by their Perc/Pmap volume
+  std::size_t drumGainsClamped = 0;   // records asking for more than unity
   std::size_t resampled = 0;
   std::size_t looped = 0;
   for (std::size_t slot = 0; slot < requests.size(); ++slot) {
@@ -306,7 +309,31 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
         std::int64_t loopStart =
             wave->loops ? static_cast<std::int64_t>(std::min(wave->loopStart, wave->sampleCount)) : -1;
         if (loopStart >= static_cast<std::int64_t>(pcm.size())) loopStart = -1;
+        // A KIT PIECE IS A ONE-SHOT (2026-12-01, docs/233 §233.6). JAS percussion carries no volume oscillator - its
+        // Perc/Pmap record has a volume scalar and nothing else - so a percussion note is ended by its SAMPLE, not by
+        // an envelope. The bake used to keep the wave's own loop flag, so a looping drum wave reached a target with no
+        // envelope and rang for ever: measured on Twilight Princess `shop04.bms`, 612 of 876 notes are percussion, and
+        // the module carried 2.4x the source's energy with those loops audible. A one-shot ends where the wave does,
+        // which is what the engine does with it.
+        loopStart = -1;
         const bool loopedSample = loopStart >= 0;
+        // THE PERC RECORD'S VOLUME SCALAR (Pmap +0x04), which every kit piece carries and this bake used to DROP:
+        // the sample was encoded at full scale whatever the record said, so a percussion track played much louder
+        // than the source (docs/233 §233.6: 612 of 876 notes on Twilight Princess `shop04.bms` are percussion, and
+        // the module carried 2.4x the source's energy). The scalar is linear gain; a value above unity is clamped to
+        // it and counted, because the encoded wave has no headroom to spend.
+        {
+          const double gain = static_cast<double>(drumKey.volume) *
+                              std::clamp(static_cast<double>(instrument->volume), 0.0, 1.0);
+          if (gain > 1.0 + 1e-6) ++drumGainsClamped;
+          const double applied = std::clamp(gain, 0.0, 1.0);
+          if (applied < 0.999) {
+            for (std::int16_t& sample : pcm) {
+              sample = static_cast<std::int16_t>(std::lround(static_cast<double>(sample) * applied));
+            }
+            ++drumGainsApplied;
+          }
+        }
         if (loopedSample) ++looped;
         const double srcRate =
             wave->sampleRate > 0.0F ? static_cast<double>(wave->sampleRate) : options.targetRate;
@@ -436,6 +463,20 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
         continue;
       }
       std::vector<std::int16_t> pcm = std::move(pcmResult.value);
+      // THE INSTRUMENT'S OWN VOLUME SCALAR (the JAS Inst record), which NEITHER the hub projection NOR this bake ever
+      // applied. The engine plays `instrumentVolume x velocityRegionVolume x channelVolume`, so ignoring it made every
+      // GameCube instrument play at full scale: measured on Twilight Princess `shop04.bms`, the exported module carries
+      // 2.4x the source's energy with the notes already 1:1 (docs/233 §233.5-233.6). This bake has no per-articulation
+      // volume field, so the scalar is folded into the PCM once, at encode time.
+      {
+        const double instrumentGain = std::clamp(static_cast<double>(instrument->volume), 0.0, 1.0);
+        if (instrumentGain < 0.999) {
+          for (std::int16_t& sample : pcm) {
+            sample = static_cast<std::int16_t>(std::lround(static_cast<double>(sample) * instrumentGain));
+          }
+          ++instrumentGainsApplied;
+        }
+      }
       std::int64_t loopStart =
           regionWave->loops ? static_cast<std::int64_t>(std::min(regionWave->loopStart, regionWave->sampleCount))
                             : -1;
@@ -581,6 +622,21 @@ Result<GcPsxBakeResult> bakeGcSelectedInstruments(const GcAudioArchive& archive,
   if (wavesMissing != 0) {
     out.report.push_back(std::to_string(wavesMissing) +
                          " instrument region(s) referenced a wave that does not resolve in the wave systems");
+  }
+  if (instrumentGainsApplied != 0) {
+    out.report.push_back(std::to_string(instrumentGainsApplied) +
+                         " melodic sample(s) were encoded at their instrument's OWN JAS volume, a scalar neither this "
+                         "bake nor the hub projection ever applied (every instrument therefore played at full scale)");
+  }
+  if (drumGainsApplied != 0) {
+    out.report.push_back(std::to_string(drumGainsApplied) +
+                         " kit piece(s) were encoded at their OWN Perc/Pmap volume (the record's scalar, which this "
+                         "bake used to drop and every piece therefore played at full scale)");
+  }
+  if (drumGainsClamped != 0) {
+    out.report.push_back(std::to_string(drumGainsClamped) +
+                         " kit piece(s) ask for a volume above unity and were clamped to it (the encoded wave has no "
+                         "headroom to spend)");
   }
   return {.value = std::move(out)};
 }
