@@ -1,0 +1,66 @@
+# 233 — CORRECTION to docs/232: the Twilight Princess samples ARE the hub's waves
+
+**2026-12-01.** docs/232 concluded "the module's sample bytes are not the waves the central format carries" from a
+matcher that reported 1 of 20 matches. **That conclusion was wrong, and the error was in the measuring script, twice**,
+in the two ways AGENTS.md §15.2 exists to prevent. This file retracts it and records what is true.
+
+## 233.1 The two bugs in the matcher
+
+1. **Frame counts compared across a resample.** The GC bake always stores at its target rate (44.1 kHz), so a 32 kHz
+   wave arrives with `44100/32000 = 1.378x` the frames. The matcher compared the module's frame count directly with
+   the hub's SOURCE-rate count, so every resampled wave "failed".
+2. **The rate compensation was then inverted.** The first fix computed `stored = min(rate, 44100)` — which is the
+   opposite of what the bake does (it resamples UP to the target) — so the second run still failed 18 of 20.
+
+With `stored = 44100` (the bake's target), the same two files give:
+
+```
+ 1 Z2BgmWave_0.aw#259   174384 fr c5= 88200  -> Z2BgmWave_0.aw#62
+ 2 Z2BgmWave_2.aw#329    13776 fr c5= 88200  -> Z2BgmWave_2.aw#22
+ 3 Z2BgmWave_16.aw#152   26292 fr c5= 88200  -> Z2BgmWave_16.aw#24
+ ...
+18 GC bank 11 program 7 keys 53872 fr c5=111125 -> Z2BgmWave_0.aw#88   loop 31416..53872
+19 GC bank 11 program 7 keys 49000 fr c5= 58832 -> Z2BgmWave_12.aw#85  loop 30324..49000
+20 GC bank 11 program 7 keys 52892 fr c5= 33019 -> Z2BgmWave_12.aw#84  loop 30940..52892
+rate-compensated: 1 unmatched by frames, 0 source loops dropped
+```
+
+**18 of 19 matched** (the one miss is a resample beyond the 2 % window, not a different wave). Every module sample is
+a hub wave, resampled to the bake's rate; **no source loop is dropped**; the region articulations carry their loop
+points.
+
+## 233.2 What the mismatch actually is: the wave NUMBERING, not the audio
+
+The module labels its samples with the archive's own wave index (`Z2BgmWave_0.aw#259`) while the hub labels them with
+its own sample id (`Z2BgmWave_0.aw#62`) — two different numbering schemes for the same wave (the hub's ids come from
+the wave system's listing, the bake's from the archive record). The AUDIO matches; the NAMES do not. That is a
+cosmetic/labelling defect (it makes the Samples tab and a DAW's instrument list uninformative), not "the wrong
+samples".
+
+## 233.3 The live lead: a KEY-SPACE mismatch, which would sound exactly like "wrong samples"
+
+The same measurement produced a fact worth chasing, and it is a better candidate for what the owner hears:
+
+```
+hub notes   : min 30   median 73   max 100      (m-tp.hub.json, 876 notes)
+module notes: min 18   median 48   max 76       (final-tp.it, 876 notes)
+```
+
+A constant 12-semitone offset would explain `median 73 -> 61`, and the IT note mapping is `model key - 12`; observed
+median is **48**, i.e. 25 below the hub's. If the GameCube import's note pitches use JAS's C-5 = 60 convention while
+the IT writer's model assumes AKAO's C-5 = 72, then every GC note is written 12 semitones lower **and** the sample's
+c5 speed is 12 semitones higher — pitch cancels (which is why an oscillator test would look fine) but **the key that
+selects a REGION does not cancel**: a note lands in the wrong key region of a key-split instrument, and therefore
+plays the wrong wave. That is "the samples are wrong" with the key map verified correct.
+
+**Next measurement (one command):** take one note's hub pitch, find it in the module, and compare the region its
+module key selects against the region the hub's key selects for the same instrument. If the regions differ by an
+octave, the fix is the key-space conversion at the GC import/projection boundary, not the writer.
+
+## 233.4 The lesson, recorded because it cost a round
+
+Both bugs were in a throwaway Python script, and both produced a *confident* negative ("19 of 20 exported samples
+match NO hub wave") that was reported as a finding. The checks that would have caught them in one minute: print one
+row's arithmetic by hand against a known wave (`126,528 x 44,100/32,000 = 174,384` — exactly the module's first
+sample), and validate the matcher on a deliberately-constructed match before trusting a negative. A negative from an
+unvalidated tool is not evidence; it is a hypothesis about the tool.
