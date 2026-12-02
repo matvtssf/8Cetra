@@ -62,6 +62,34 @@ module's 20 samples), and whether the bake's per-region wave/pitch is the one th
 call for. The key MAP is verified (keys 0-44 → sample 16, 45-115 → sample 17 for program 190); the bytes and rates
 of those samples were not measured against the source waves.
 
+## 231.6 ROUND 2: the cut path DROPS ends the `===` path wrote — measured, so the law is not landed yet
+
+A second implementation attempt (release length taken from `release tick − sustain tick`, sentinels for
+no-information / frozen / fade-while-held) built and passed everything EXCEPT the note-end placement, and the
+measurement is the reason it was reverted again:
+
+```
+fixture: makeFixtureSong() (4 notes, ends at ticks 11/23/35/46, ENVELOPE RELEASE = 1 IT TICK)
+  with `===` ends (before)   : 2 end cells written (rows 6 and 8); the third end shares the next note's row
+  with cut ends    (after)   : 0 end cells written  <- the notes are left UNENDED
+```
+
+The cut branch is not a drop-in replacement for the `===` branch: it only writes where the end lands on a LATER row
+and a later row is free (`endRow > note.row && cell.note == kNone`), otherwise it falls through to SCx on the floor
+row, then to a short copy, then to forcing SCx — and in this fixture every one of those steps declines, so the note
+rings until the next note (or forever, if it is the last). That is worse than the thing the owner reported, which is
+why the tree is back on the pushed state.
+
+**The next attempt must start from the placement rules, not from the decision.** Concretely: (a) an end that lands on
+the onset row itself needs the short-envelope copy (the owner's own preference) rather than falling through with no
+cell; (b) a note whose end row carries the NEXT note needs nothing only if that next note really starts there — the
+fixture's third end shares a row with a note on a DIFFERENT channel; (c) the SCx fallback must be attempted before
+giving up. The gate (`export_fidelity`) and `it_write`'s structural pins are what caught it, and they are the reason
+this is a fact rather than a shipped regression.
+
+Everything below was still true after the revert: the rollback in §231.4 stays, and the tree is green (`it_write`
+693, `export_fidelity` 0 failures).
+
 ## 231.5 Verification of this round
 
 | what | how | result |
