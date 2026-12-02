@@ -3254,6 +3254,18 @@ class SongBuilder {
         kitRowArticulation = bankKitRowFor(event.key);
         if (kitRowArticulation >= 0) kitRow = &bank_.articulations[static_cast<std::size_t>(kitRowArticulation)];
       }
+      // A GROUPED KIT WINS OVER THE PER-PIECE SHAPES. `bakeHubMaterialToAkaoBank` publishes a kit BOTH as drum
+      // records / `percussionIndex` rows (the legacy shape) AND as one grouped instrument with a key map (the shape
+      // the editor plays). Measured on shop04 while the per-piece shapes were allowed to win: 559 of 559 percussion
+      // notes were written at ONE unity pitch, so every piece played the wave at IT 66 - the owner's "still using
+      // wrong samples". The key map selects the piece, so when the bank groups the kit the note keeps its key.
+      if (track < sequence_.tracks.size() &&
+          sequence_.tracks[track].voiceKind == codec::akao::VoiceKind::Percussion &&
+          programIsGroupedKit(state.program)) {
+        drum = nullptr;
+        kitRow = nullptr;
+        kitRowArticulation = -1;
+      }
       int instrument = drum != nullptr ? drumInstrumentFor(*drum) : 0;
       if (drum == nullptr) {
         instrument = kitRow != nullptr ? kitInstrumentForBankRow(kitRowArticulation)
@@ -3516,6 +3528,23 @@ class SongBuilder {
   // CONFLICTING entry (the same instrument+key needed for two different samples by two programs) falls back to
   // a synthesised 1:1 instrument for that articulation. The result is always the right sample at the right
   // absolute pitch, and the model's instrument list/count survives wherever the source map allowed it.
+  // TRUE when the BANK groups this program as ONE kit instrument with a key map (the central format's shape: the
+  // hub publishes a kit as a single instrument whose key ranges name the pieces). When it does, the key map IS the
+  // piece selector, so a percussion note keeps its key instead of the drum record's unity pitch or a kit row's.
+  [[nodiscard]] bool programIsGroupedKit(int program) const {
+    const auto programIt = programToInstrument_.find(program);
+    if (programIt == programToInstrument_.end() || programIt->second == 0) return false;
+    const int number = programIt->second;
+    for (const auto& entryAndNumber : instrumentLayoutToWritten_) {
+      if (entryAndNumber.second != number) continue;
+      const std::size_t entry = entryAndNumber.first;
+      if (entry >= bank_.instrumentLayout.size()) return false;
+      const config::BankInstrumentLayout& layout = bank_.instrumentLayout[entry];
+      return layout.drum && layout.regions.size() > 1;
+    }
+    return false;
+  }
+
   int instrumentForStreamNote(int program, int writtenNote) {
     if (writtenNote < 0 || writtenNote > kNoteMax) return instrumentForProgram(program);
     if (bank_.articulations.empty() || samples_.empty()) return instrumentForProgram(program);
