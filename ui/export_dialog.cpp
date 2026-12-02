@@ -308,19 +308,28 @@ MidiSf2OptionsDialog::MidiSf2OptionsDialog(const Theme& theme,
   grid->addWidget(new QLabel(text(kBendRangeKey), card), 1, 0);
   grid->addWidget(bendRange_, 1, 1);
 
+  percussion_ = new QComboBox(card);
+  percussion_->setObjectName(QStringLiteral("exportMidiPercussion"));
+  percussion_->addItem(text(MidiSf2OptionsDialog::kPercussionDrumKey), 0);
+  percussion_->addItem(text(MidiSf2OptionsDialog::kPercussionTrackKey), 1);
+  percussion_->setCurrentIndex(current.percussionOnDrumChannel ? 0 : 1);
+  percussion_->setToolTip(text(MidiSf2OptionsDialog::kPercussionKey));
+  grid->addWidget(new QLabel(text(MidiSf2OptionsDialog::kPercussionKey), card), 2, 0);
+  grid->addWidget(percussion_, 2, 1);
+
   const auto addCheck = [&](int row, const char* key, bool checked) {
     auto* box = new QCheckBox(text(key), card);
     box->setChecked(checked);
     grid->addWidget(box, row, 0, 1, 2);
     return box;
   };
-  slurs_ = addCheck(2, kSlursKey, current.slursToPitchWheel);
-  slides_ = addCheck(3, kSlidesKey, current.bakePitchSlides);
-  envelopes_ = addCheck(4, kEnvelopesKey, current.envelopesIntoSf2);
-  velocity_ = addCheck(5, kVelocityKey, current.translateVelocity);
-  volumeSlides_ = addCheck(6, kVolumeSlidesKey, current.volumeSlidesToExpression);
-  gmEffects_ = addCheck(7, kGmEffectsKey, current.effectsToGmCc);
-  loopMarkers_ = addCheck(8, kLoopMarkersKey, current.loopMarkers);
+  slurs_ = addCheck(3, kSlursKey, current.slursToPitchWheel);
+  slides_ = addCheck(4, kSlidesKey, current.bakePitchSlides);
+  envelopes_ = addCheck(5, kEnvelopesKey, current.envelopesIntoSf2);
+  velocity_ = addCheck(6, kVelocityKey, current.translateVelocity);
+  volumeSlides_ = addCheck(7, kVolumeSlidesKey, current.volumeSlidesToExpression);
+  gmEffects_ = addCheck(8, kGmEffectsKey, current.effectsToGmCc);
+  loopMarkers_ = addCheck(9, kLoopMarkersKey, current.loopMarkers);
   column->addWidget(card);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -346,6 +355,7 @@ akseq::exporter::MidiSf2ExportOptions MidiSf2OptionsDialog::options() const {
   out.volumeSlidesToExpression = volumeSlides_ != nullptr && volumeSlides_->isChecked();
   out.effectsToGmCc = gmEffects_ != nullptr && gmEffects_->isChecked();
   out.loopMarkers = loopMarkers_ != nullptr && loopMarkers_->isChecked();
+  out.percussionOnDrumChannel = percussion_ == nullptr || percussion_->currentIndex() == 0;
   return out;
 }
 

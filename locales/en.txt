@@ -2932,3 +2932,6 @@ song.value.reverb.banjoTooieCitation = Banjo-Tooie's driver: sEffectsChain (0x80
 song.value.reverb.banjoTooieDelay = bus 0: {bus0} samples, {sections0} section(s)
 song.value.reverb.banjoTooieBuffer = {ms0} ms at 22,050 Hz (ring = the delay line)
 song.value.reverb.banjoTooieMode = dry/wet is an equal-power crossfade: CC91 is the engine's wet fraction ({sendSites} site(s)); no per-voice filter; volume {volumeSites} site(s), pan {panSites} site(s)
+export.midi.percussion = Percussion
+export.midi.percussion.drumChannel = Channel 10, one kit (General MIDI)
+export.midi.percussion.trackChannels = Keep each kit on its own channel

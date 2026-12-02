@@ -76,6 +76,9 @@ class MidiSf2OptionsDialog : public QDialog {
   static constexpr const char* kVolumeSlidesKey = "export.midi.volumeSlides";
   static constexpr const char* kGmEffectsKey = "export.midi.gmEffects";
   static constexpr const char* kLoopMarkersKey = "export.midi.loopMarkers";
+  static constexpr const char* kPercussionKey = "export.midi.percussion";
+  static constexpr const char* kPercussionDrumKey = "export.midi.percussion.drumChannel";
+  static constexpr const char* kPercussionTrackKey = "export.midi.percussion.trackChannels";
   static constexpr const char* kHintKey = "export.midi.optionsHint";
   static constexpr const char* kSummaryKey = "export.midi.summary";
 
@@ -90,6 +93,7 @@ class MidiSf2OptionsDialog : public QDialog {
   QCheckBox* volumeSlides_ = nullptr;
   QCheckBox* gmEffects_ = nullptr;
   QCheckBox* loopMarkers_ = nullptr;
+  QComboBox* percussion_ = nullptr;
 };
 
 // Which exporter the modal chose.

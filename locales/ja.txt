@@ -2695,3 +2695,6 @@ song.value.reverb.banjoTooieCitation = バンジョーとカズーイの大冒�
 song.value.reverb.banjoTooieDelay = バス 0: {bus0} サンプル、{sections0} セクション
 song.value.reverb.banjoTooieBuffer = 22,050 Hz で {ms0} ms（リング = 遅延線）
 song.value.reverb.banjoTooieMode = 乾湿は等パワークロスフェード: CC91 がエンジンのウェット比率（{sendSites} 箇所）; 声ごとのフィルタは無し; 音量 {volumeSites} 箇所、パン {panSites} 箇所
+export.midi.percussion = パーカッション
+export.midi.percussion.drumChannel = チャンネル10、1つのキット (General MIDI)
+export.midi.percussion.trackChannels = 各キットをそれぞれのチャンネルに保つ

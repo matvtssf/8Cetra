@@ -593,6 +593,61 @@ void testPlanAndPair() {
 // kit's change sound the next notes with the other kit's samples (measured on TP shop04: 308 of 612 drum notes).
 // The plan must therefore merge every kit the song uses into ONE bank-128 preset at program 0, with a distinct key
 // per piece and every drum note naming that preset.
+void testPercussionCanStayOffTheDrumChannel() {
+  // THE OWNER'S SETTING (2026-12-01): "using channel 10 for drum mapping should be an optional setting in the midi
+  // export modal, the problem is of course some games might use multiple drum maps and that would be a problem".
+  // With the option OFF a percussion track keeps its own channel and its instrument is an ordinary melodic preset in
+  // bank 0, at the SOURCE's keys - so two kits coexist. With it ON (the default) everything merges onto channel 10.
+  HubScore hub = makeHub();
+  MidiSf2ExportOptions onOptions;
+  onOptions.percussionOnDrumChannel = true;
+  HubExportPlan onPlan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(hub, onOptions, &onPlan, &error), "the drum-channel plan builds: " + error);
+  int drumVariantsOn = 0;
+  for (const auto& variant : onPlan.variants) {
+    if (variant.drum) ++drumVariantsOn;
+  }
+  check(drumVariantsOn == 1, "the default routes percussion to one bank-128 kit");
+
+  MidiSf2ExportOptions offOptions;
+  offOptions.percussionOnDrumChannel = false;
+  HubExportPlan offPlan;
+  check(akseq::exporter::buildHubExportPlan(hub, offOptions, &offPlan, &error),
+        "the melodic-percussion plan builds: " + error);
+  int drumVariantsOff = 0;
+  for (const auto& variant : offPlan.variants) {
+    if (variant.drum) ++drumVariantsOff;
+  }
+  check(drumVariantsOff == 0, "with the option off no bank-128 variant is created");
+  // THE NOTE KEEPS THE SOURCE KEY, so it addresses its kit's own preset rather than an assigned one.
+  // ORDER-INDEPENDENT: the plan sorts notes by tick, so compare the KEYS as a sorted list against the source pitches.
+  std::vector<int> wanted;
+  for (const HubNote& note : hub.tracks[1].notes) {
+    wanted.push_back(std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127));
+  }
+  // `key < 0` is the contract's "sound at the note's own pitch" (see the writer's `note.key >= 0 ? ... : ...`), so the
+  // effective key is what has to match the source.
+  std::vector<int> planned;
+  for (const HubExportNote& note : offPlan.notes[1]) {
+    planned.push_back(note.key >= 0 ? note.key
+                                    : std::clamp(static_cast<int>(std::lround(note.pitch)), 0, 127));
+  }
+  std::sort(wanted.begin(), wanted.end());
+  std::sort(planned.begin(), planned.end());
+  std::string plannedText;
+  for (const int key : planned) plannedText += std::to_string(key) + " ";
+  std::string wantedText;
+  for (const int key : wanted) wantedText += std::to_string(key) + " ";
+  check(wanted == planned, "each percussion note keeps the source's own key (planned [" + plannedText + "] source [" +
+                               wantedText + "])");
+  bool reportNamesIt = false;
+  for (const std::string& line : offPlan.report) {
+    if (line.find("percussion on channel 10" ) != std::string::npos) reportNamesIt = true;
+  }
+  check(reportNamesIt, "the report names the setting and its consequence");
+}
+
 void testKitPiecesOutsideTheGmWindowKeepAKey() {
   // GM's drum window is 35..81 and an SF2 drum bank has 128 keys, so a kit piece keyed at 12 or 100 is NOT
   // unrepresentable - it only needs a key of its own. The plan assigns one key per distinct piece from 36 upward
@@ -1113,6 +1168,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the progress log
   std::printf("hub export tests\n");
   testPlanAndPair();
+  testPercussionCanStayOffTheDrumChannel();
   testKitPiecesOutsideTheGmWindowKeepAKey();
   testTwoSourceKitsBecomeOnePreset();
   testOptionsChangeThePair();

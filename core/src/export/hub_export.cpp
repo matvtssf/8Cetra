@@ -138,6 +138,8 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
   int mergedDrumVariant = -1;
   int nextDrumKey = kFirstDrumKey;
   std::size_t drumNotesMerged = 0;
+  std::size_t percussionNotesWithoutDrumChannel = 0;  // notes written as melodic presets because the option is off
+  std::set<std::string> percussionKitsOffDrumChannel;  // the distinct kits that keep their own preset
   std::size_t drumPieces = 0;
   std::size_t drumEnvelopesBaked = 0;
   std::size_t drumNotesWithoutPiece = 0;
@@ -391,7 +393,12 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
     // change stands in (the engine's own "in force" reading) and that is stated in the report.
     if (!changes.empty() || !track.notes.empty()) {
       const hub::HubProgramChange* initialChange = resolveChange(0);
-      const int initial = isDrumChange(initialChange) ? ensureMergedDrumKit() : resolveVariant(0);
+      // THE CHANNEL-10 OPTION GOVERNS THIS TOO (the initial program for a percussion track): with it off the kit is an
+      // ordinary melodic preset on the track's own channel, so `resolveVariant` builds it and no bank-128 variant is
+      // created (docs/229 §229.7).
+      const int initial = (isDrumChange(initialChange) && options.percussionOnDrumChannel)
+                              ? ensureMergedDrumKit()
+                              : resolveVariant(0);
       if (initial >= 0) {
         plan->programs[t].push_back(HubExportProgramPoint{0, initial});
         ++programPoints;
@@ -406,7 +413,7 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
       out.velocity = clampValue(note.velocity, 0.0, 1.0);
       out.slurred = note.slurred;
       const hub::HubProgramChange* change = resolveChange(out.startTick);
-      if (change != nullptr && isDrumChange(change)) {
+      if (change != nullptr && isDrumChange(change) && options.percussionOnDrumChannel) {
         // ONE KIT FOR THE WHOLE SONG. Every percussion track is on MIDI's channel 10, so a per-instrument
         // program would let one kit's program change select the next track's notes with the wrong samples - the
         // "some percussive instruments are incorrect" report. The pieces are merged into one preset instead and
@@ -419,6 +426,13 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
         if (assigned >= 0) out.key = assigned;
       } else {
         out.variant = resolveVariant(out.startTick);
+        // PERCUSSION WITH THE CHANNEL-10 ROUTE OFF: the kit is an ordinary preset on the track's own channel, playing
+        // the SOURCE's key, so several kits coexist (the owner's multiple-drum-map case). Counted so the report can
+        // say the file is not a GM drum part.
+        if (change != nullptr && isDrumChange(change)) {
+          ++percussionNotesWithoutDrumChannel;
+          if (!change->instrumentId.empty()) percussionKitsOffDrumChannel.insert(change->instrumentId);
+        }
       }
       if (out.variant < 0) ++plan->notesWithNoInstrument;
 
@@ -493,6 +507,14 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
   if (lfosBaked > 0) {
     plan->report.push_back("hub export plan: " + std::to_string(lfosBaked) +
                            " preset LFO rate(s) baked in Hz (freqModLFO); the depth is CC1");
+  }
+  if (percussionNotesWithoutDrumChannel > 0) {
+    plan->report.push_back(
+        "hub export plan: " + std::to_string(percussionNotesWithoutDrumChannel) + " percussion hit(s) from " +
+        std::to_string(percussionKitsOffDrumChannel.size()) +
+        " kit(s) stay on their own track channels as melodic presets in bank 0, at the source's own keys - the "
+        "'percussion on channel 10' option is off, so several kits coexist but a General MIDI player will not "
+        "recognise the part as percussion");
   }
   if (drumNotesMerged > 0) {
     plan->report.push_back(

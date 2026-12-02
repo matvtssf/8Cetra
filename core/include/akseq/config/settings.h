@@ -178,6 +178,10 @@ struct Settings {
   bool midiSf2VolumeSlides = true;
   bool midiSf2GmEffects = true;
   bool midiSf2LoopMarkers = true;
+  // PERCUSSION ON MIDI CHANNEL 10 (the owner, 2026-12-01: "using channel 10 for drum mapping should be an optional
+  // setting in the midi export modal, the problem is of course some games might use multiple drum maps"). Off keeps
+  // each kit on its own track channel as a melodic preset, which is what a game with several drum maps needs.
+  bool midiSf2PercussionDrumChannel = true;
 
   // -------------------------------------------------------------------------------------------
   // THE MCP SERVER (docs/47). The port is the only thing that varies: the transport binds loopback

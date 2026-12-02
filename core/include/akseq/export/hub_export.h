@@ -69,6 +69,18 @@ struct MidiSf2ExportOptions {
   bool envelopesIntoSf2 = true;
   // The hub's velocity is the source's own accent; off writes a flat 100 like a channel that carries none.
   bool translateVelocity = true;
+  // PERCUSSION ON MIDI CHANNEL 10 (the owner, 2026-12-01: "using channel 10 for drum mapping should be an optional
+  // setting in the midi export modal, the problem is of course some games might use multiple drum maps and that would
+  // be a problem").
+  //
+  // ON (the default): every percussion track is routed to MIDI channel 10 and all its kits merge into ONE preset, with
+  // each distinct piece re-keyed from 36 upward (see `assignDrumPiece`). That is what a General MIDI player expects,
+  // and it is why a second kit cannot keep its own program - channel 10 has no per-track program on a real GM device.
+  //
+  // OFF: percussion stays on its own track channels as ordinary melodic presets in bank 0, one per source kit, with
+  // the source's own keys and pitches. Several kits then coexist (the multiple-drum-map case), at the cost of GM
+  // players not recognising the part as percussion - which is exactly why this is a setting and not a decision.
+  bool percussionOnDrumChannel = true;
   // A hub level point with a fade length is a slide. On: it is written as CC11 (expression) over CC7 (volume),
   // so the track's static level survives. Off: CC7, the plain volume controller.
   bool volumeSlidesToExpression = true;

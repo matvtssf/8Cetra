@@ -5895,6 +5895,7 @@ void MainWindow::applyPersistedPreferences() {
     options.volumeSlidesToExpression = settings.midiSf2VolumeSlides;
     options.effectsToGmCc = settings.midiSf2GmEffects;
     options.loopMarkers = settings.midiSf2LoopMarkers;
+  options.percussionOnDrumChannel = settings.midiSf2PercussionDrumChannel;
     midiSf2Options_ = options;
   }
 
@@ -37234,6 +37235,7 @@ void MainWindow::saveViewSettings() {
   settings.midiSf2VolumeSlides = midiSf2Options_.volumeSlidesToExpression;
   settings.midiSf2GmEffects = midiSf2Options_.effectsToGmCc;
   settings.midiSf2LoopMarkers = midiSf2Options_.loopMarkers;
+  settings.midiSf2PercussionDrumChannel = midiSf2Options_.percussionOnDrumChannel;
 
   const bool wroteFit = !userChoseScale_;
   settings.metronomeOn = metronomeOn_;
