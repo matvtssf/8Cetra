@@ -140,8 +140,11 @@ docs/229 was taken on a warm run (the exports were repeated after the first pass
 
 | what | how | result |
 |---|---|---|
-| gate | `pwsh -File tools/devbuild.ps1 -Target export_fidelity` then the exe | 0 failures (3 invariants + MIDI round trip) |
+| gate | `pwsh -File tools/devbuild.ps1 -Target export_fidelity` then the exe | 0 failures (3 invariants, the MIDI round trip and the hub route) |
+| **hub route** | `tests/export_fidelity.cpp` `testHubMaterialToItKeepsNotesKeysAndLengths` | hub score + hub material → `bakeHubMaterialToAkaoBank` → `realizePsxSequence` (target `it`) → `exportItFile` → `readItFile` → `importIt`; keys 60/64/67 survive with real lengths, and the baked bank must carry **native PCM rows** (docs/233 §233.13) |
+| hub → IT regions and kit keys | `tests/multisample_bake.cpp` check 6 | three different samples across the melodic key regions, three different notes across the kit pieces (docs/233 §233.12) |
 | bend range | `tests/hub_export.cpp` `testWideSlideRaisesTheBendRangeInsteadOfBeingClamped` | plan range ≥ 19 semitones, 0 clamped |
 | ADSR overrides | `tests/it_write.cpp` `testTrackAdsrOverridesReachTheModule` | 1 copy, 1 note, differing envelope, "env" name |
-| IT regression | `it_write` | 684 → 693 checks, 0 failures |
-| MIDI/SF2 | `hub_export` | 98 checks, 0 failures |
+| grouped kit key | `tests/it_write.cpp` `testGroupedKitWritesThePiecesKey` | keys 40/76 → IT notes 28/64 (not one unison pitch) |
+| IT regression | `it_write` | 693 → **700** checks, 0 failures |
+| MIDI/SF2 | `hub_export` | 105 checks, 0 failures |
