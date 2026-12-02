@@ -60,3 +60,7 @@ else()
   target_compile_options(ff6_spc_dump PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ittool PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# gc_bake_probe - GC hub material -> PSX bake -> decode round trip, per sample (IT-driver corruption hunt).
+add_executable(gc_bake_probe gc_bake_probe/main.cpp)
+target_link_libraries(gc_bake_probe PRIVATE akseq_core)

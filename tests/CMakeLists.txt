@@ -2692,3 +2692,8 @@ add_executable(export_fidelity export_fidelity.cpp)
 target_link_libraries(export_fidelity PRIVATE akseq_core)
 target_compile_options(export_fidelity PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME export_fidelity COMMAND export_fidelity)
+
+add_executable(gc_bake_roundtrip gc_bake_roundtrip.cpp)
+target_link_libraries(gc_bake_roundtrip PRIVATE akseq_core)
+target_compile_options(gc_bake_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gc_bake_roundtrip COMMAND gc_bake_roundtrip)

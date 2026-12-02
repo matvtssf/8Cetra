@@ -981,9 +981,15 @@ Result<GcPsxBakeResult> bakeHubMaterialToAkaoBank(
 
   const double initialMax = options.targetRate > 0.0 ? std::min(options.targetRate, 32000.0) : 32000.0;
   Result<GcPsxBakeResult> baked = buildAtMaxRate(initialMax);
-  if (baked.ok() && baked.value.bank.samples.size() > 460u * 1024u) {
+  // THE 16 kHz COMPACTION IS ALL-OR-NOTHING (2026-12-02, the "Twilight Princess shop04 IT driver is distorted" report).
+  // It used to be adopted whenever it was merely SMALLER. `resamplePcm` has no anti-alias low-pass, so every sample
+  // above 16 kHz was folded back into the band, and a bank that cannot reach 460 KiB at 16 kHz anyway (shop04: 7 MB
+  // before, still 7 MB after) paid that damage for nothing - no PSX ARAM was saved and every wave was aliased. A
+  // compaction that does not make the bank fit is not a compaction; the full-rate bake stays.
+  constexpr std::size_t kPsxAramBudget = 460u * 1024u;
+  if (baked.ok() && baked.value.bank.samples.size() > kPsxAramBudget) {
     Result<GcPsxBakeResult> compact = buildAtMaxRate(16000.0);
-    if (compact.ok() && compact.value.bank.samples.size() < baked.value.bank.samples.size()) {
+    if (compact.ok() && compact.value.bank.samples.size() <= kPsxAramBudget) {
       baked = std::move(compact);
       baked.value.report.push_back("baked at <=16 kHz to keep source sample bank inside 512 KiB PSX ARAM");
     }
