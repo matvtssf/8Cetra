@@ -99,6 +99,12 @@ struct HubExportEnvelope {
 struct HubExportZone {
   int lowKey = 0;
   int highKey = 127;
+  // THE REGION'S VELOCITY WINDOW (hub::HubRegion's own, full range by default). Written as the SF2 `velRange`
+  // generator so a source instrument that splits ONE key range into velocity layers reaches the SoundFont as the
+  // same number of layers; a zone with the full window writes no generator and is what every export before
+  // 2026-12-01 produced.
+  int velocityLow = 0;
+  int velocityHigh = 127;
   std::string sampleId;
   double volume = 1.0;      // hub region volume (linear); written as initialAttenuation
   double ratioCents = 0.0;  // 1200*log2(region pitchRatio); 0 for most regions

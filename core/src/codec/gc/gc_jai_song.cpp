@@ -30,7 +30,7 @@ struct WaveKey {
   }
 };
 
-float clampLevel(float value) { return std::clamp(value, 0.0F, 1.0F); }
+double clampLevel(double value) { return std::clamp(value, 0.0, 1.0); }
 
 }  // namespace
 

@@ -186,6 +186,18 @@ struct HubRegion {
   double pitchRatio = 1.0;
   std::optional<double> pan;     // -1..1; null = inherit the track
   std::optional<int> reverb;     // 0/1; null = inherit
+  // THE REGION'S VELOCITY WINDOW, 0..127, FULL RANGE BY DEFAULT (2026-12-01).
+  //
+  // A JAudio instrument can split ONE key range into velocity LAYERS: several waves for the same keys, selected by
+  // how hard the note was played (`GcVelocityRegion::baseVelocity` is the layer's upper bound, the previous layer's
+  // is its floor — the same "chain ordered by bound" shape key regions use). Until this round the projection kept
+  // only the first layer and said so, so a velocity split was a source fact lost before any writer saw it, and both
+  // the SF2 export and the MIDI file were flat by construction.
+  //
+  // A region with the FULL range is what every hub written before this field has, and JSON writes the two numbers
+  // only when they differ from it, so an old document stays byte-identical and an old reader sees one layer.
+  int velocityLow = 0;
+  int velocityHigh = 127;
 };
 
 struct HubDrumRecord {

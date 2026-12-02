@@ -50,18 +50,27 @@ model and bakes the same fields into those events). Measured without that guard:
 63 cutoff and 2 resonance commands, because comparing against the bank row found differences that were not there
 and the resulting copies pushed instruments out of the module's ceiling.
 
-## 230.4 What is still open, and why it is not in this round
+## 230.4 Velocity splits now reach the SoundFont (and what is left)
 
-* **Velocity splits inside a key region** (SF2/MIDI and IT both collapse them). This is not a writer decision any
-  more: the HUB has no velocity dimension — `HubRegion` carries a key range only — so carrying them means a hub
-  schema field, its JSON, the GC/Wii projection, the SF2 zone dimension and the IT note-level velocity. That is a
-  schema increment, not a writer fix, and pretending otherwise would be the same "flat approximation of a precise
-  source fact" this round exists to remove.
-* **GM drum re-keying** (`hub_export.cpp` merges every kit into one preset and numbers pieces from key 36). It is
-  a deliberate GM/SF2 design with its own pinned tests, not a silent substitution — but it IS a per-target
-  difference, and a source kit wider than 92 pieces runs out (`drumKeysExhausted`).
-* **Baked LFO density** (`bendSamplesPerCycle = 8`): a fast LFO steps. It is an explicit option with an explicit
-  purpose, so it is a quality question rather than a fidelity defect.
+**Landed.** The hub gained the one dimension it was missing: `HubRegion::velocityLow/velocityHigh` (full range by
+default, so every hub written before this field reads as one layer, and JSON writes the two numbers only as data —
+a reader that does not know them ignores them). With it:
+
+* the **GC/Wii projection** emits one hub region per VELOCITY LAYER of a key region, its window computed from the
+  same "chain ordered by bound" law key regions use (`baseVelocity` is the layer's upper bound), instead of keeping
+  `velocities.front()` and reporting the rest as lost;
+* `HubExportZone` carries the window, the **SF2 writer emits `velRange` (gen 44)** for any zone whose window is
+  narrower than the full range — and the zone-clipping pass that keeps key spans non-overlapping now lets layered
+  zones through, because two zones over the same keys with disjoint velocity windows are not an overlap;
+* the plan-level assertion is pinned (`testVelocityLayersSurviveAsZones`) and the old report line that said "only
+  the first layer is projected" now says how many layers WERE projected.
+
+**Still not carried:** a velocity split inside one key region has no meaning for the **IT module** (a tracker
+keyboard table is keyed by note only, and its per-note volume is the note's own velocity, which the IT writer
+already writes). That is a format fact, not a lost source fact, and it is what the MIDI half expresses.
+
+**Also open:** GM drum re-keying (deliberate, pinned, and a source kit wider than 92 pieces runs out), and the baked
+LFO density (`bendSamplesPerCycle = 8`, an explicit option).
 
 ## 230.5 Verification
 

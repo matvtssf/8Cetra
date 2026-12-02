@@ -201,7 +201,9 @@ Result<GcImportResult> importGcSong(const GcSetImage& set, std::size_t sourceSlo
                                        .sample = region.sample,
                                        .volume = region.volume,
                                        .pitchRatio = region.pitchRatio,
-                                       .pan = region.pan});
+                                       .pan = region.pan,
+                                       .velocityLow = region.velocityLow,
+                                       .velocityHigh = region.velocityHigh});
     }
     if (!hubInstrument.regions.empty()) score.instruments.push_back(std::move(hubInstrument));
   }

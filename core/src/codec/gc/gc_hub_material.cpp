@@ -25,6 +25,7 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
   std::map<std::string, std::size_t, std::less<>> sampleIndexById;
   std::uint64_t totalEncodedBytes = 0;
   std::size_t multiVelocity = 0;
+std::size_t layersProjected = 0;  // hub regions written from velocity layers
   std::size_t percussionSkipped = 0;
   // ONE SAMPLE PER (archive, wave) identity, shared by melodic regions and drum keys. A missing archive or a
   // wave range outside it is a NAMED miss, never fabricated frames.
@@ -90,7 +91,17 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
     for (const GcKeyRegion& region : instrument.keyRegions) {
       if (region.velocities.empty()) continue;
       if (region.velocities.size() > 1) ++multiVelocity;
-      const GcVelocityRegion& velocity = region.velocities.front();
+      // EACH VELOCITY LAYER IS ITS OWN HUB REGION (2026-12-01). A JAudio key region may split the SAME keys into
+      // velocity layers - several waves selected by how hard the note was played - and this projection kept only
+      // `velocities.front()`, so a velocity split was a source fact lost before any writer saw it: the SF2 and the
+      // MIDI were flat by construction (docs/230 §230.4). The window comes from the same "chain ordered by bound"
+      // law the key regions use: a layer covers (previous baseVelocity, baseVelocity], the first starts at 0.
+      int previousBaseVelocity = -1;
+      for (const GcVelocityRegion& velocity : region.velocities) {
+      const int velocityLow = previousBaseVelocity < 0 ? 0 : previousBaseVelocity + 1;
+      const int velocityHigh =
+          std::clamp(std::max(velocityLow, static_cast<int>(velocity.baseVelocity)), 0, 127);
+      previousBaseVelocity = std::max(previousBaseVelocity, static_cast<int>(velocity.baseVelocity));
       // THE BANK OWNS THE WAVE BANK (see GcBank::waveBankId): a music bank's wave IDs live in the music
       // wave bank, not in whatever local wsysId its regions happen to carry (always 0 in TP).
       const GcWave* wave = resolveWave(archive, source.waveBankId, velocity.waveId);
@@ -133,7 +144,10 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
       const double rawPitchRatio = velocityPitch * instrumentPitch;
       const double pitchRatio = std::clamp(rawPitchRatio, 1.0 / 64.0, 64.0);
       mapped.regions.push_back({.lowKey = lowKey, .highKey = highKey, .sample = sampleId, .volume = volume,
-                                .pitchRatio = pitchRatio});
+                                .pitchRatio = pitchRatio, .velocityLow = velocityLow,
+                                .velocityHigh = velocityHigh});
+      }
+      ++layersProjected;
     }
     if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
   }
@@ -141,20 +155,36 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
     out.notProjected.push_back(std::to_string(percussionSkipped) +
                                " percussion key(s) could not be resolved to a wave and stay silent");
   }
-  // Spans are closed per region (baseKey is the upper bound); the last region reaches key 127, because JAudio
+  // Spans are closed per KEY REGION (baseKey is the upper bound); the last region reaches key 127, because JAudio
   // clamps a note above the highest region to that region rather than leaving it silent.
+  //
+  // A KEY REGION'S VELOCITY LAYERS SHARE ITS SPAN, so the closing walk treats consecutive regions that start at the
+  // same key as one group: closing them pairwise would set layer 0's highKey to its own lowKey minus one.
   for (GcHubInstrumentMaterial& instrument : out.instruments) {
-    for (std::size_t i = 0; i + 1 < instrument.regions.size(); ++i) {
-      instrument.regions[i].highKey = instrument.regions[i + 1].lowKey - 1;
+    std::size_t groupStart = 0;
+    while (groupStart < instrument.regions.size()) {
+      std::size_t groupEnd = groupStart + 1;
+      while (groupEnd < instrument.regions.size() &&
+             instrument.regions[groupEnd].lowKey == instrument.regions[groupStart].lowKey) {
+        ++groupEnd;
+      }
+      const int highKey = groupEnd < instrument.regions.size()
+                              ? instrument.regions[groupEnd].lowKey - 1
+                              : 127;
+      for (std::size_t i = groupStart; i < groupEnd; ++i) {
+        if (highKey >= instrument.regions[i].lowKey) instrument.regions[i].highKey = highKey;
+      }
+      groupStart = groupEnd;
     }
-    if (!instrument.regions.empty()) instrument.regions.back().highKey = 127;
   }
   out.notProjected.push_back(
       "this material carries samples and key/velocity regions only; the instrument envelope is projected by the "
       "import as hub ADSR lanes (docs/194 §194.11), and the JAS pitch/pan/FX oscillators are still not sounded");
   if (multiVelocity != 0) {
-    out.notProjected.push_back(std::to_string(multiVelocity) +
-                               " key regions have several velocity layers; only the first layer is projected");
+    out.notProjected.push_back(std::to_string(multiVelocity) + " key region(s) carry several velocity layers; " +
+                               std::to_string(layersProjected) +
+                               " hub region(s) were projected, each with its own velocity window (the SF2 export "
+                               "writes them as velRange zones)");
   }
   if (!archive.notProjected.empty()) {
     out.notProjected.insert(out.notProjected.end(), archive.notProjected.begin(), archive.notProjected.end());
@@ -163,3 +193,4 @@ Result<GcHubMaterial> buildHubMaterial(const GcAudioArchive& archive, const GcBa
 }
 
 }  // namespace akseq::codec::gc
+

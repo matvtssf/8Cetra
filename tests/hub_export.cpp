@@ -954,6 +954,50 @@ void testWideSlideRaisesTheBendRangeInsteadOfBeingClamped() {
   std::remove(path.c_str());
 }
 
+// A VELOCITY SPLIT IS SOURCE DATA (2026-12-01). One key range, two velocity layers, two waves: the plan must keep
+// BOTH as SF2 zones with their own velocity windows, because a player selects a layer by how hard the note was
+// played. The zone list used to be clipped into non-overlapping KEY spans, which deleted every layer after the
+// first, and the hub had no velocity dimension at all before this round.
+void testVelocityLayersSurviveAsZones() {
+  HubScore score = makeHub();
+  if (score.tracks.empty() || score.instruments.empty()) return;
+  akseq::hub::HubInstrument& instrument = score.instruments.front();
+  instrument.regions.clear();
+  score.samples.clear();
+  for (int layer = 0; layer < 2; ++layer) {
+    akseq::hub::HubSample sample;
+    sample.id = "gate:smp:" + std::to_string(layer);
+    sample.name = "layer " + std::to_string(layer);
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 44100;
+    sample.rootKey = 72;
+    score.samples.push_back(sample);
+    akseq::hub::HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = sample.id;
+    region.velocityLow = layer == 0 ? 0 : 64;
+    region.velocityHigh = layer == 0 ? 63 : 127;
+    instrument.regions.push_back(region);
+  }
+  score.tracks.front().notes.clear();
+
+  akseq::exporter::MidiSf2ExportOptions options;
+  akseq::exporter::HubExportPlan plan;
+  std::string error;
+  check(akseq::exporter::buildHubExportPlan(score, options, &plan, &error), "the layered hub plans: " + error);
+  check(!plan.variants.empty(), "the layered hub makes a preset variant");
+  if (plan.variants.empty()) return;
+  const akseq::exporter::HubExportVariant& variant = plan.variants.front();
+  check(variant.zones.size() == 2, "both velocity layers reach the plan as zones");
+  if (variant.zones.size() == 2) {
+    check(variant.zones[0].velocityLow == 0 && variant.zones[0].velocityHigh == 63,
+          "layer 0 keeps its own window (0..63)");
+    check(variant.zones[1].velocityLow == 64 && variant.zones[1].velocityHigh == 127,
+          "layer 1 keeps its own window (64..127)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -966,6 +1010,8 @@ int main() {
   testProjectionFoldsTranspose();
   testStoredHubRoundTripKeepsPitchRatio();
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
+  testVelocityLayersSurviveAsZones();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
+

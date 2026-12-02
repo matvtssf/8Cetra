@@ -1121,6 +1121,18 @@ bool exportSf2FromHub(const std::string& path, const hub::HubScore& score, const
         writeU16LE(igenChunk, static_cast<std::uint16_t>(static_cast<std::uint8_t>(zone.lowKey) |
                                                          (static_cast<std::uint8_t>(zone.highKey) << 8)));
         ++igenCount;
+        // A VELOCITY SPLIT IS A SOURCE FACT (hub::HubRegion's window): the layer a note selects is part of the
+        // instrument, not a player preference. Written only when the window is narrower than the full range, so a
+        // one-layer instrument's file is byte-identical to every export before this field existed.
+        if (zone.velocityLow > 0 || zone.velocityHigh < 127) {
+          writeU16LE(igenChunk, 44);  // velRange
+          writeU16LE(igenChunk,
+                     static_cast<std::uint16_t>(static_cast<std::uint8_t>(std::clamp(zone.velocityLow, 0, 127)) |
+                                                (static_cast<std::uint8_t>(
+                                                     std::clamp(zone.velocityHigh, zone.velocityLow, 127))
+                                                 << 8)));
+          ++igenCount;
+        }
         if (zone.pan.has_value()) {
           const int pan = static_cast<int>(std::lround(std::clamp(*zone.pan, -1.0, 1.0) * 500.0));
           writeU16LE(igenChunk, 17);

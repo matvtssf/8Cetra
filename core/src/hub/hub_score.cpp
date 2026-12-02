@@ -257,6 +257,8 @@ Json writeInstrument(const HubInstrument& instrument) {
         // It was in the struct but in no serialised hub, so a `.8ct` project - and every consumer of a stored hub -
         // read the field's default 1.0 and the pitch the export baked was not the one the document stated.
         {"pitch_ratio", number(region.pitchRatio)},
+        {"velocity_low", integer(region.velocityLow)},
+        {"velocity_high", integer(region.velocityHigh)},
         {"pan", region.pan.has_value() ? number(*region.pan) : Json::null()},
         {"reverb", region.reverb.has_value() ? integer(*region.reverb) : Json::null()},
     }));
@@ -769,6 +771,20 @@ bool readInstrument(const Json& object, const std::string& path, HubInstrument* 
                          itemPath + ".reverb", &region.reverb, error)) {
       return false;
     }
+    // THE VELOCITY WINDOW IS OPTIONAL ON READ, like `pitch_ratio`: a hub written before the field existed states
+    // none, and the honest reading is ONE LAYER covering every velocity (the field's own neutral). Present values
+    // are clamped to the MIDI range and ordered, so a malformed pair cannot invert the window.
+    if (const Json* low = regions->array[i].find("velocity_low"); low != nullptr) {
+      std::int64_t value = 0;
+      if (!readInt(low, itemPath + ".velocity_low", &value, error, 0, 127)) return false;
+      region.velocityLow = static_cast<int>(value);
+    }
+    if (const Json* high = regions->array[i].find("velocity_high"); high != nullptr) {
+      std::int64_t value = 0;
+      if (!readInt(high, itemPath + ".velocity_high", &value, error, 0, 127)) return false;
+      region.velocityHigh = static_cast<int>(value);
+    }
+    if (region.velocityHigh < region.velocityLow) region.velocityHigh = region.velocityLow;
     out->regions.push_back(region);
   }
   const Json* drums = member(object, "drum_records", path, error);

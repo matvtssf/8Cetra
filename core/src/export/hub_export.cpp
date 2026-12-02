@@ -287,6 +287,8 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
         HubExportZone zone;
         zone.lowKey = lo;
         zone.highKey = hi;
+        zone.velocityLow = clampInt(region.velocityLow, 0, 127);
+        zone.velocityHigh = clampInt(region.velocityHigh, zone.velocityLow, 127);
         zone.sampleId = sample.id;
         zone.volume = region.volume;
         zone.ratioCents = cents;
@@ -297,14 +299,19 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
       }
       std::stable_sort(zones.begin(), zones.end(),
                        [](const HubExportZone& a, const HubExportZone& b) { return a.lowKey < b.lowKey; });
-      // NON-OVERLAPPING KEY SPANS. An SF2 player takes the LAST zone that answers a key, so overlapping hub
-      // regions (a projection may state one 0..127 row per articulation and a narrower override) would silently
+      // NON-OVERLAPPING KEY SPANS. An SF2 player takes the LAST zone that answers a key AND velocity, so overlapping
+      // hub regions (a projection may state one 0..127 row per articulation and a narrower override) would silently
       // shadow each other. Clipping keeps the hub's own first-stated-region-wins reading.
+      //
+      // A VELOCITY LAYER IS NOT AN OVERLAP (2026-12-01): two zones over the same keys with disjoint velocity
+      // windows are how an SF2 states a velocity split, and clipping them by key would delete every layer after
+      // the first. So only a zone whose window covers the whole velocity range advances the key floor.
       int floorKey = 0;
       for (HubExportZone& zone : zones) {
-        zone.lowKey = std::max(zone.lowKey, floorKey);
+        const bool layered = zone.velocityLow > 0 || zone.velocityHigh < 127;
+        if (!layered) zone.lowKey = std::max(zone.lowKey, floorKey);
         if (zone.lowKey > zone.highKey) continue;
-        floorKey = zone.highKey + 1;
+        if (!layered) floorKey = zone.highKey + 1;
         variant.zones.push_back(std::move(zone));
       }
     }

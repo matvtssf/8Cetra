@@ -67,6 +67,11 @@ struct GcHubRegion {
   // The drum key's pan (-1..1) from the Pmap byte at +0x0C; unset for melodic regions (the hub then inherits the
   // track's pan).
   std::optional<double> pan;
+  // THE REGION'S VELOCITY WINDOW, 0..127 (2026-12-01). A JAudio key region can split its keys into velocity
+  // layers; each layer is projected as its own region with this window, and the hub carries it on to the SF2
+  // export's `velRange` zones. The full range is the neutral value every one-layer instrument has.
+  int velocityLow = 0;
+  int velocityHigh = 127;
 };
 
 struct GcHubInstrumentMaterial {
