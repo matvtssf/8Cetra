@@ -328,3 +328,37 @@ regions, at the same keys, because both come from one place (`bakeHubMaterialToA
 remaining audible difference is a MISSING HUB FIELD (the FX filter), not a conversion path - which is exactly the
 distinction AGENTS.md §16.3 draws, and it is why the earlier attempts (removing the ADPCM generation, moving the bank)
 changed the spectrum by nothing.
+
+## 233.15 The last dropped source fact: per-note velocity
+
+The central format states a velocity per note (`HubNote::velocity`; shop04 uses 17 distinct values). Every IT export
+dropped it:
+
+* `psx_realize` built note events with `key`, `duration` and `tick` and no velocity;
+* the shell always passes a `NoteVelocities` table (usually EMPTY), and `NoteVelocities::get` returns 127 for "nothing
+  set";
+* `it_write` read that table, got the default, and **cleared** the volume column.
+
+So every note played at its instrument's level: accents gone, drum dynamics gone, the mix loud and flat. Measured on
+shop04, before and after the fix:
+
+```
+note cells carrying a velocity   0      -> 876 of 876   (17 distinct values: 52, 40, 50, 41, 54, 55, ...)
+clicks > 0.10 in 12 s            1311   -> 62
+mixer RMS                        0.0500 -> 0.0334      (the source's dynamics, not a flat full-level mix)
+```
+
+The fix is two lines of plumbing and one rule:
+
+* `akao::Event` carries `velocity` (0 = the source stated none, which is NOT "silent"), and `psx_realize` fills it from
+  the hub note;
+* `it_write` **composes** the two sources - the editor's table wins when it has an explicit entry, otherwise the
+  event's own velocity is used - so an empty table can no longer blank a velocity the source states.
+
+Gate: `tests/export_fidelity.cpp`'s hub route now asserts that the three hub velocities (0.75 each) reach three volume
+cells (0.75 x 64 = 48), so a writer that drops them fails a test instead of reaching a listener.
+
+**What this says about the whole thread.** Four source facts were being dropped on the way to IT, each found by a
+different measurement: the envelope (docs/233 §233.6), the region/wave (`§233.10`), the kit piece's key (`§233.11`),
+and now the velocity. All four are things the hub already stated; none was missing from the source. That is the
+defect class AGENTS.md section 16 names, and it is now covered by gates on the hub route rather than by reports.
