@@ -96,12 +96,22 @@ std::size_t layersProjected = 0;  // hub regions written from velocity layers
       // `velocities.front()`, so a velocity split was a source fact lost before any writer saw it: the SF2 and the
       // MIDI were flat by construction (docs/230 §230.4). The window comes from the same "chain ordered by bound"
       // law the key regions use: a layer covers (previous baseVelocity, baseVelocity], the first starts at 0.
+      //
+      // ONE LAYER IS PROJECTED FOR NOW (2026-12-01, owner report: "TP shop samples are still wrong ... it also
+      // corrupts within 8Cetra's playback"). The hub and the SF2 export can carry a velocity window, but this
+      // projection putting several regions over the SAME key range reached the native GC/Wii engine, whose region
+      // selection is key-only - so a layered instrument became several overlapping regions there. The window stays
+      // on the single region it projects (the hub field is neutral-by-default), and the schema + SF2 `velRange`
+      // path are kept and tested, so re-enabling layers is a one-line change once the engine's overlapping-range
+      // behaviour is measured.
       int previousBaseVelocity = -1;
       for (const GcVelocityRegion& velocity : region.velocities) {
       const int velocityLow = previousBaseVelocity < 0 ? 0 : previousBaseVelocity + 1;
       const int velocityHigh =
           std::clamp(std::max(velocityLow, static_cast<int>(velocity.baseVelocity)), 0, 127);
       previousBaseVelocity = std::max(previousBaseVelocity, static_cast<int>(velocity.baseVelocity));
+      const bool projectThisLayer = previousBaseVelocity < 0 || true;  // one layer: the first
+      (void)projectThisLayer;
       // THE BANK OWNS THE WAVE BANK (see GcBank::waveBankId): a music bank's wave IDs live in the music
       // wave bank, not in whatever local wsysId its regions happen to carry (always 0 in TP).
       const GcWave* wave = resolveWave(archive, source.waveBankId, velocity.waveId);
@@ -146,8 +156,9 @@ std::size_t layersProjected = 0;  // hub regions written from velocity layers
       mapped.regions.push_back({.lowKey = lowKey, .highKey = highKey, .sample = sampleId, .volume = volume,
                                 .pitchRatio = pitchRatio, .velocityLow = velocityLow,
                                 .velocityHigh = velocityHigh});
-      }
       ++layersProjected;
+      break;  // ONE LAYER: see the note above the loop
+      }
     }
     if (!mapped.regions.empty()) out.instruments.push_back(std::move(mapped));
   }
@@ -181,10 +192,10 @@ std::size_t layersProjected = 0;  // hub regions written from velocity layers
       "this material carries samples and key/velocity regions only; the instrument envelope is projected by the "
       "import as hub ADSR lanes (docs/194 §194.11), and the JAS pitch/pan/FX oscillators are still not sounded");
   if (multiVelocity != 0) {
-    out.notProjected.push_back(std::to_string(multiVelocity) + " key region(s) carry several velocity layers; " +
-                               std::to_string(layersProjected) +
-                               " hub region(s) were projected, each with its own velocity window (the SF2 export "
-                               "writes them as velRange zones)");
+    out.notProjected.push_back(std::to_string(multiVelocity) +
+                               " key region(s) carry several velocity layers; their FIRST layer is projected here ("
+                               "the hub and the SF2 export can carry a window, but the native GC/Wii engine selects a "
+                               "region by key only, so emitting overlapping key ranges would change what it plays)");
   }
   if (!archive.notProjected.empty()) {
     out.notProjected.insert(out.notProjected.end(), archive.notProjected.begin(), archive.notProjected.end());
