@@ -72,7 +72,34 @@ already writes). That is a format fact, not a lost source fact, and it is what t
 **Also open:** GM drum re-keying (deliberate, pinned, and a source kit wider than 92 pieces runs out), and the baked
 LFO density (`bendSamplesPerCycle = 8`, an explicit option).
 
-## 230.5 Verification
+## 230.6 A HARNESS race found while verifying: the headless export can outrun a COLD load
+
+**Measured 2026-12-01 while checking the packaged build.** The same command line, the same binary, two different
+answers:
+
+```
+8Cetra.exe --gc-set "...Twilight Princess (USA).rvz" --gc-song 139 --output-driver it --export-psf shop04.it
+```
+
+* **cold** (first open after launch, 900 MB image not in the OS cache): the writer reported
+  `3 grouping entr(ies) but none is selected by the used program(s): 0->art0 81->art4 83->art6 85(unmapped)`,
+  wrote 19 one-sample instruments, and carried no key map — i.e. it exported a session whose hub/bake was not the
+  finished one;
+* **warm** (same command again): `2 instrument(s) written from the BANK's own instrument grouping ... 2 of them
+  carry a KEY MAP`, instruments 1 and 2 splitting keys 0-44/45-115 and 0-54/55-64/65-115 exactly as the bank's
+  regions state.
+
+**So it is a timing defect in the HEADLESS SEAM, not in the export law**: `--export-psf` fires on a fixed
+`QTimer::singleShot`, and a cold GameCube load can still have deferred projection/bake work queued when it fires.
+The in-app Export button cannot race this way (the load blocks the window), which is why it has never been
+reported; it only makes an unattended verification lie.
+
+**Named, not fixed here.** The fix is a "load finished, hub adopted, bake published" signal the export seam waits
+on instead of a fixed delay. Until then: **a headless verification of a large GameCube/Wii set must be run twice,
+and only the warm result is a measurement** — the cold one is a harness artefact. Every number in §230.5 and in
+docs/229 was taken on a warm run (the exports were repeated after the first pass).
+
+## 230.7 Verification
 
 | what | how | result |
 |---|---|---|
