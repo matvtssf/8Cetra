@@ -475,6 +475,14 @@ bool buildHubExportPlan(const hub::HubScore& score, const MidiSf2ExportOptions& 
           "); the MIDI file states the wider range as RPN 0 instead of clipping the slides");
     }
   }
+  if (options.effectsToGmCc || options.vibrato == VibratoBake::PitchWheel) {
+    const int points = std::max(4, options.bendSamplesPerCycle);
+    plan->report.push_back(
+        "hub export plan: baked LFOs are sampled at " + std::to_string(points) +
+        " point(s) per cycle (a 40-cent lane moves at most " +
+        std::to_string(static_cast<int>(std::lround(20.0 * 2.0 * 3.14159265358979 / points))) +
+        " cents between points); raise `bendSamplesPerCycle` for a smoother fast LFO at a larger file");
+  }
   plan->report.push_back("hub export plan: " + std::to_string(plan->variants.size()) + " preset(s), " +
                          std::to_string(notes) + " note(s), " + std::to_string(programPoints) +
                          " program change(s)");

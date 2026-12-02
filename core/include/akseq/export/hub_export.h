@@ -76,9 +76,17 @@ struct MidiSf2ExportOptions {
   bool effectsToGmCc = true;
   // Loop markers in the MIDI file (meta Marker events), so a DAW can loop the song where the source does.
   bool loopMarkers = true;
-  // Pitch-wheel sampling density for a baked LFO: samples per LFO cycle. 8 is the smallest that does not audibly
-  // step at the AKAO rates; higher is smoother and larger.
-  int bendSamplesPerCycle = 8;
+  // Pitch-wheel (and pan-CC) sampling density for a baked LFO: points per LFO CYCLE.
+  //
+  // THE STEP LAW IS WHY THIS IS NOT 8 (2026-12-01). A sine sampled `n` times per cycle moves at most
+  // `(depth/2) * 2*pi/n` cents between points, so the old default spent 8 points on a cycle: a 40-cent vibrato
+  // stepped by ~15.7 cents every point, which is audible as a stair-step wobble on a slow AKAO vibrato (the AKAO
+  // rates are 4-8 Hz). At 32 points the step is ~3.9 cents - under the ~5-cent just-noticeable difference - and the
+  // cost is confined to the LFO's own span (a 4 s lane emits 32 x 4 x rate points instead of 8 x ...).
+  //
+  // It stays an option because file size is the trade: a 12 Hz vibrato over a long song is 384 bend events per
+  // second at this density.
+  int bendSamplesPerCycle = 32;
 };
 
 // THE BAKED ENVELOPE of one preset variant, in the hub's physical units.

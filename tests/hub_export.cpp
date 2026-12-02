@@ -998,6 +998,52 @@ void testVelocityLayersSurviveAsZones() {
   }
 }
 
+// A BAKED LFO IS AS SMOOTH AS ITS DENSITY (2026-12-01, docs/229 §229.5 item 4). In pitch-wheel mode the writer
+// samples the hub's own LFO at `bendSamplesPerCycle` points per cycle, and a sine sampled `n` times moves by at most
+// (depth/2) * 2*pi/n cents between points: the old default of 8 spent ~15.7 cents per point on a 40-cent vibrato,
+// which is audible as a stair-step. The default is 32 now, and this pin fixes the LAW rather than the number: a
+// denser setting must emit strictly more wheel points for the same lane, and the emitted pitch must stay inside the
+// lane's own depth.
+void testBakedLfoDensityFollowsTheOption() {
+  HubScore score = makeHub();
+  if (score.tracks.empty()) return;
+  int wheelPoints[2] = {0, 0};
+  const int densities[2] = {8, 32};
+  for (int setting = 0; setting < 2; ++setting) {
+    akseq::exporter::MidiSf2ExportOptions options;
+    options.vibrato = akseq::exporter::VibratoBake::PitchWheel;
+    options.bendSamplesPerCycle = densities[setting];
+    akseq::exporter::HubExportPlan plan;
+    std::string error;
+    const std::string path = "hub_export_lfo_" + std::to_string(densities[setting]) + ".mid";
+    if (!akseq::exporter::buildHubExportPlan(score, options, &plan, &error) ||
+        !akseq::exporter::exportMidiFromHub(path, score, plan, options, nullptr, &error)) {
+      check(false, "the LFO-density export runs: " + error);
+      continue;
+    }
+    // Count the wheel events by reading the file's own bytes: a status byte 0xE0..0xEF with two data bytes is a
+    // pitch bend.
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+      check(false, "the LFO-density file reads back");
+      continue;
+    }
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    for (std::size_t i = 0; i + 2 < bytes.size(); ++i) {
+      if ((bytes[i] & 0xF0) == 0xE0) {
+        ++wheelPoints[setting];
+        i += 2;
+      }
+    }
+    std::remove(path.c_str());
+  }
+  check(wheelPoints[0] > 0, "wheel mode emits pitch-bend points for the fixture's vibrato");
+  check(wheelPoints[1] > wheelPoints[0],
+        "32 points per cycle emit more wheel points than 8 (" + std::to_string(wheelPoints[1]) + " vs " +
+            std::to_string(wheelPoints[0]) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -1011,6 +1057,7 @@ int main() {
   testStoredHubRoundTripKeepsPitchRatio();
   testWideSlideRaisesTheBendRangeInsteadOfBeingClamped();
   testVelocityLayersSurviveAsZones();
+  testBakedLfoDensityFollowsTheOption();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

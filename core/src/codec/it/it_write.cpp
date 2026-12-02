@@ -506,6 +506,9 @@ struct BuildTally {
   int envelopeVariants = 0;           // instrument copies made for a track's own ADSR register
   int notesWithTrackEnvelope = 0;     // notes written through such a copy
   int envelopeVariantCapped = 0;      // register states that could not get a copy (the cap or the ceiling)
+  int hubEnvelopeChanged = 0;         // programs a song plays through a different hub lane after its first use
+  int shortVariantCapped = 0;         // fade-while-held notes that kept `===` because no length copy could be made
+  int lfoBendEvents = 0;              // pitch-wheel points written for baked LFOs (density x cycles)
   int drumInstruments = 0;             // per-drum-key instruments created from kit records
   int bankKitInstruments = 0;          // ... and from the BANK's own `percussionIndex` rows (no 0xEC overlay)
   int bankKitNotes = 0;                // notes placed through a bank kit row
@@ -1822,8 +1825,13 @@ class SongBuilder {
     const int length = std::max(lengthItTicks, 1);
     const auto key = std::make_pair(baseNumber, length);
     if (const auto found = shortVariants_.find(key); found != shortVariants_.end()) return found->second;
-    if (shortVariants_.size() >= kMaxShortVariants) return 0;
-    if (instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) return 0;
+    // A COPY THAT CANNOT BE MADE IS NAMED, NOT A CUT: the caller falls back to a `===` release, which is a longer
+    // tail than the source's own end but never the instant silence a `^^^` would be (docs/229 §229.5 item 8).
+    if (shortVariants_.size() >= kMaxShortVariants ||
+        instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) {
+      ++tally_.shortVariantCapped;
+      return 0;
+    }
 
     Instrument variant = instruments_[static_cast<std::size_t>(baseNumber - 1)];  // a copy: push may move
     const Envelope base = variant.volumeEnvelope;
@@ -1901,6 +1909,16 @@ class SongBuilder {
           if (hubEnvelopes_.count(change.program) == 0) {
             const hub::HubAdsrLane lane = hub::envelopeLaneInForce(track.envelopes, change.tick);
             hubEnvelopes_.emplace(change.program, hub::psxAdsrFromHubEnvelope(lane));
+          } else {
+            // ONE TRACKER INSTRUMENT CARRIES ONE ENVELOPE. A program played through a DIFFERENT lane later keeps the
+            // lane it had at first use; the count says how often a song asks for the impossible, so the limitation is
+            // a measured fact rather than a silent assumption. MEASURED 2026-12-01 over this corpus (Twilight
+            // Princess `shop04.bms`: 4 programs; Ocarina of Time `Hyrule Field`: 10 programs): 0 programs change
+            // their lane, because a JAS volume oscillator and an AKAO articulation are per INSTRUMENT. The count is
+            // here for the source that does change it.
+            const std::array<std::uint8_t, 8> lane =
+                hub::psxAdsrFromHubEnvelope(hub::envelopeLaneInForce(track.envelopes, change.tick));
+            if (lane != hubEnvelopes_[change.program]) ++tally_.hubEnvelopeChanged;
           }
           // ... and the same lane under the grouping entry that owns the articulation the program selects.
           const bool mapped = static_cast<std::size_t>(change.program) < bank_.programMap.size() &&
@@ -3827,6 +3845,16 @@ class SongBuilder {
           " instrument cop(ies) carrying the SEQUENCE's own ADSR register (its 0xAD-0xBF commands patch the "
           "track's envelope field by field; the copy is the only way one tracker instrument can sound two "
           "different registers)");
+    }
+    if (tally_.hubEnvelopeChanged > 0) {
+      add(std::to_string(tally_.hubEnvelopeChanged) +
+          " program(s) are played through MORE THAN ONE hub ADSR lane: a tracker instrument carries one envelope, so "
+          "the module keeps each program's lane from its first use and those later notes sound the first lane");
+    }
+    if (tally_.shortVariantCapped > 0) {
+      add(std::to_string(tally_.shortVariantCapped) +
+          " fade-while-held note(s) could not get a per-length copy (the copy cap or the instrument ceiling) and "
+          "kept a plain `===` release instead — a longer tail, never a cut");
     }
     if (tally_.envelopeVariantCapped > 0) {
       add(std::to_string(tally_.envelopeVariantCapped) +

@@ -72,6 +72,43 @@ already writes). That is a format fact, not a lost source fact, and it is what t
 **Also open:** GM drum re-keying (deliberate, pinned, and a source kit wider than 92 pieces runs out), and the baked
 LFO density (`bendSamplesPerCycle = 8`, an explicit option).
 
+## 230.5 The last three items, each closed by measurement rather than by a guess
+
+**(7) "one envelope per instrument" — measured, and now counted.** The IT writer takes a program's hub ADSR lane from
+its FIRST use, because a tracker instrument carries one envelope. Whether that loses anything is a fact about
+sources, so it was measured on the hub documents themselves (`scratch/central-fidelity/measure_lane_changes.py`):
+
+```
+Twilight Princess shop04.bms : 12 tracks,  4 programs used, 0 played through more than one lane
+Ocarina of Time Hyrule Field : 16 tracks, 10 programs used, 0 played through more than one lane
+```
+
+Zero, because a JAS volume oscillator and an AKAO articulation are per INSTRUMENT: the lane is fitted once for the
+instrument, not per note. So the limitation is theoretical on this corpus, and the writer now COUNTS it
+(`tally_.hubEnvelopeChanged`) and reports it, so a future source that does change its lane is named rather than
+silently given the first one. Sequence-stated changes were already fixed properly in §230.3 (per-register copies).
+
+**(8) the 48-copy cap — no longer silent, and never a cut.** When a fade-while-held note cannot get a per-length
+copy (the cap or the instrument ceiling), the writer falls through to a plain `===` release — a LONGER tail than the
+source's own end, never the instant silence a `^^^` would be. That fallback was already the code's behaviour; what
+was missing was the count, and `tally_.shortVariantCapped` now reports it.
+
+**(4) baked LFO density: 8 → 32 points per cycle.** A sine sampled `n` times per cycle moves at most
+`(depth/2)·2π/n` cents between points. At 8 points a 40-cent vibrato stepped ~15.7 cents per point — a stair-step
+wobble on the 4–8 Hz AKAO vibrato — and at 32 it steps ~3.9 cents, under the just-noticeable difference. It stays an
+option because file size is the trade. **Measured on the two fixtures that have LFO lanes at all**: in the default
+`VibratoBake::Modulation` mode the exported files are byte-identical (that mode sends CC1 depth ramps and bakes no
+wheel LFO), so the change costs nothing where it is unused; in **pitch-wheel** mode the new pin
+(`testBakedLfoDensityFollowsTheOption`) fixes the LAW — 32 points per cycle emit strictly more wheel points than 8 for
+the same lane.
+
+**(1) GM drum key re-assignment — deliberately unchanged.** Every percussion track is on MIDI channel 10, so the
+export must merge the song's kits into ONE preset with one key per piece (a per-kit program change would let one kit's
+change re-sound the next notes with the other kit's samples — measured 308 of 612 drum notes on TP `shop04`). The
+numbering from key 36 is therefore a design the format forces, it is pinned by `testTwoSourceKitsBecomeOnePreset`,
+and a kit with more than 92 pieces is counted (`drumKeysExhausted`). Changing it would trade a documented GM
+convention for a per-song key map no GM player can read.
+
 ## 230.6 A HARNESS race found while verifying: the headless export can outrun a COLD load
 
 **Measured 2026-12-01 while checking the packaged build.** The same command line, the same binary, two different
